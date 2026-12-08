@@ -1,0 +1,25 @@
+[package]
+name = "hdf5-writer"
+description = "Pure-Rust HDF5 file encoder with no C dependencies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/hdf5-writer"
+keywords = ["hdf5", "encoder", "scientific-data"]
+categories = ["science", "encoding"]
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hdf5-core = { path = "../hdf5-core" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+hdf5-reader = { path = "../hdf5-reader" }
+serde_json = "1"
+tempfile = "3"

@@ -1,0 +1,120 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "netcdf-rust"
+dynamic = ["version"]
+description = "Pure-Rust NetCDF-3/CDF-5 and NetCDF-4 (HDF5) reader, writer, and zero-lock xarray backend"
+readme = "README.md"
+authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+keywords = [
+    "atmospheric-science",
+    "meteorology",
+    "climate",
+    "netcdf",
+    "netcdf4",
+    "hdf5",
+    "xarray",
+    "rust",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Rust",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+    "numpy>=1.24.0",
+    "xarray>=2023.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "netCDF4>=1.6",
+    "h5netcdf>=1.3",
+    "scipy>=1.11",
+    "dask",
+    "mypy>=1.10",
+]
+
+[project.urls]
+"Homepage" = "https://github.com/skyborn-org/netcdf-rust"
+"Repository" = "https://github.com/skyborn-org/netcdf-rust"
+"Changelog" = "https://github.com/skyborn-org/netcdf-rust/blob/main/CHANGELOG.md"
+"Issues" = "https://github.com/skyborn-org/netcdf-rust/issues"
+
+[project.entry-points."xarray.backends"]
+netcdf-rust = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
+netcdfrust = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
+
+[project.scripts]
+netcdf-rust = "netcdfrust.cli:main"
+
+[tool.maturin]
+module-name = "netcdfrust._netcdfrust_rs"
+manifest-path = "rust/netcdf-rust-py/Cargo.toml"
+python-source = "src"
+exclude = [
+    "docs/**",
+    "tools/**",
+    "tests/**",
+    "testdata/**",
+    "target/**",
+    "rust/target/**",
+    ".github/**",
+    "ARCHITECTURE.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "README.md",
+    "*.md",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/netcdfrust"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "netCDF4",
+    "netCDF4.*",
+    "h5netcdf",
+    "h5netcdf.*",
+    "dask",
+    "dask.*",
+]
+ignore_missing_imports = true

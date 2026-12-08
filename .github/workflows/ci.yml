@@ -1,0 +1,310 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE_REF="origin/${{ github.base_ref }}"
+          CHANGED=$(git diff --name-only "${BASE_REF}...HEAD" || true)
+          echo "$CHANGED"
+          RUN_RUST=$(python3 - <<'PY' "$CHANGED"
+          import fnmatch, sys
+          files = [l.strip() for l in sys.argv[1].splitlines() if l.strip()]
+          doc_globs = [
+              "docs/**",
+              "README.md",
+              "ARCHITECTURE.md",
+              "SECURITY.md",
+              "CHANGELOG.md",
+              "LICENSE*",
+              "NOTICE",
+              ".github/PULL_REQUEST_TEMPLATE.md",
+              "*.md",
+          ]
+          if not files:
+              print("true")
+              sys.exit(0)
+          for f in files:
+              if not any(fnmatch.fnmatch(f, pat) for pat in doc_globs):
+                  print("true")
+                  sys.exit(0)
+          print("false")
+          PY
+          )
+          echo "rust=$RUN_RUST" >> "$GITHUB_OUTPUT"
+
+      - name: Single-source version & manifest guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = cargo["workspace"]["package"]["version"]
+          assert re.match(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", ver), f"Invalid SemVer: {ver!r}"
+
+          pyproj = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert "version" in pyproj["project"].get("dynamic", []), "pyproject.toml must use dynamic = ['version']"
+          assert "version" not in pyproj["project"], "pyproject.toml must not hardcode version"
+
+          for sub_toml in sorted(pathlib.Path("rust").glob("*/Cargo.toml")):
+              sub = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
+              assert sub["package"]["version"] == {"workspace": True}, f"{sub_toml} must inherit version.workspace = true"
+
+          if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_REF"):
+              base_ref = f"origin/{os.environ['BASE_REF']}"
+              base_raw = subprocess.check_output(["git", "show", f"{base_ref}:Cargo.toml"], text=True)
+              base_ver = tomllib.loads(base_raw)["workspace"]["package"]["version"]
+              if ver != base_ver:
+                  tags = subprocess.check_output(["git", "tag", "-l", f"v{ver}"], text=True).strip()
+                  assert not tags, f"Cargo.toml bumped to {ver}, but tag v{ver} already exists!"
+          print(f"VERSION_GUARD_OK version={ver}")
+          PY
+
+  rust-quality:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check rustdoc without warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --exclude netcdf-rust-py --no-deps
+
+      - name: Check Clippy correctness lints
+        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness
+
+  rust-test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (fast-test)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --profile fast-test --workspace --exclude netcdf-rust-py
+
+  python-test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.10"
+          - os: ubuntu-24.04
+            python-version: "3.12"
+          - os: ubuntu-24.04
+            python-version: "3.14"
+          - os: ubuntu-24.04-arm
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Build release wheel & verify zero C library linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip maturin numpy xarray pytest
+          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
+          SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
+          echo "Wheel: $WHL ($SIZE bytes)"
+          test "$SIZE" -le 6291456
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
+            if ldd "$SO" | grep -iE "lib(netcdf|hdf5)"; then
+              exit 1
+            fi
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
+            if otool -L "$SO" | grep -iE "lib(netcdf|hdf5)"; then
+              exit 1
+            fi
+          fi
+
+      - name: Run zero-C-library pytest suite
+        shell: bash
+        run: python -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_reader_and_xarray.py
+
+  oracle-parity:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install reference NetCDF oracle libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip maturin numpy xarray pytest netCDF4 h5netcdf scipy dask
+
+      - name: Build release wheel & run full oracle parity tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          python -B -m pytest -p no:cacheprovider -v tests/
+
+  hygiene-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Lint Python with Ruff
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: check src tests tools
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Static typecheck with Mypy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
+          mypy src/netcdfrust
+
+      - name: Lint GitHub Actions workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint"
+
+      - name: Privacy & local path hygiene scan
+        run: |
+          python3 -B - <<'PY'
+          import pathlib
+          patterns = [
+              "/" + "Users/",
+              "/" + "Volumes/",
+              "compute" + "14",
+              "gdou" + "_sugon",
+              "qy" + "su",
+              "/data" + "4/",
+          ]
+          paths_to_scan = []
+          for root_name in ("rust", "src", "tests", "tools", ".github", "docs"):
+              root = pathlib.Path(root_name)
+              if root.exists():
+                  paths_to_scan.extend(sorted(p for p in root.rglob("*") if p.is_file()))
+          paths_to_scan.extend(sorted(p for p in pathlib.Path(".").glob("*.md") if p.is_file()))
+
+          leaks = []
+          for path in paths_to_scan:
+              if path.suffix.lower() in {".nc", ".h5", ".zst", ".mp4", ".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2"}:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for pat in patterns:
+                      if pat in line:
+                          if path.name == "with_ramdisk.sh" and pat == "/" + "Volumes/":
+                              continue
+                          leaks.append(f"{path}:{lineno}: [{pat}] {line.strip()}")
+          assert not leaks, "Leaked local/private paths found:\n" + "\n".join(leaks)
+          print("PRIVACY_PATHS_CLEAN")
+          PY

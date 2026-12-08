@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/hdf5-core",
+    "rust/hdf5-reader",
+    "rust/hdf5-writer",
+    "rust/netcdf-core",
+    "rust/netcdf-reader",
+    "rust/netcdf-writer",
+    "rust/netcdf-rust-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["Qianye Su"]
+repository = "https://github.com/skyborn-org/netcdf-rust"
+
+[workspace.dependencies]
+netcdf-core = { path = "rust/netcdf-core" }
+netcdf-reader = { path = "rust/netcdf-reader" }
+
+ndarray = "0.17"
+thiserror = "2"
+memmap2 = "0.9"
+pyo3 = { version = "0.30", features = ["extension-module"] }
+numpy = "0.30"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(test)"] }
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.fast-test]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = true
+lto = false
+codegen-units = 256
+
+[profile.fast-test.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+incremental = true
+strip = "symbols"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "symbols"

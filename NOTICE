@@ -1,0 +1,10 @@
+netcdf-rust
+Copyright 2026 Qianye Su and Skyborn Organization
+
+Licensed under the Apache License, Version 2.0.
+
+This product includes pure-Rust HDF5 and NetCDF codec crates under
+`rust/{hdf5-core,hdf5-reader,hdf5-writer,netcdf-core,netcdf-reader,netcdf-writer}`
+derived from `roteiro-gis/netcdf-rust` (https://github.com/roteiro-gis/netcdf-rust,
+upstream v0.13.0 / commit 09d78c5), originally dual-licensed under `MIT OR Apache-2.0`
+and used and modified here under the Apache License, Version 2.0.
