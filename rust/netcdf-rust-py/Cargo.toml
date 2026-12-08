@@ -1,0 +1,23 @@
+[package]
+name = "netcdf-rust-py"
+description = "PyO3 Python extension module for netcdf-rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "_netcdfrust_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+netcdf-core = { workspace = true }
+netcdf-reader = { workspace = true, features = ["netcdf4", "rayon", "cf"] }
+ndarray = { workspace = true }
+numpy = { workspace = true }
+pyo3 = { workspace = true }
