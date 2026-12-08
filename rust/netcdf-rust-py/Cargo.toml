@@ -17,7 +17,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 netcdf-core = { workspace = true }
-netcdf-reader = { workspace = true, features = ["netcdf4", "rayon", "cf"] }
+netcdf-reader = { workspace = true, features = ["netcdf4", "rayon"] }
 ndarray = { workspace = true }
 numpy = { workspace = true }
 pyo3 = { workspace = true }
