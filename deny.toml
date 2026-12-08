@@ -3,7 +3,9 @@ all-features = true
 
 [advisories]
 yanked = "warn"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is pulled only by optional netcdf-reader cf feature (disabled in netcdf-rust-py)" },
+]
 
 [licenses]
 allow = [
