@@ -292,6 +292,11 @@ def get_active_resource_budget() -> ResourceBudget | None:
     return _ACTIVE_RESOURCE_BUDGET.get()
 
 
+def get_resource_budget() -> ResourceBudget | None:
+    """Return the currently active :class:`ResourceBudget`, or ``None``."""
+    return _ACTIVE_RESOURCE_BUDGET.get()
+
+
 def resolve_budget_value(
     explicit: Any,
     budget: ResourceBudget | None,
@@ -365,6 +370,7 @@ class resource_budget:
         *,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        threads_per_worker: int | None = None,
         auto_stream: AutoStreamLiteral | bool | None = None,
         num_workers: int | None = None,
         shared_mmap_bytes: int | None = None,
@@ -379,11 +385,24 @@ class resource_budget:
         merged: dict[str, Any] = _extract_budget_mapping(parent)
         merged.update(_extract_budget_mapping(plan_or_budget))
 
+        if num_threads is not None and threads_per_worker is not None:
+            parsed_nt = _parse_positive_int(num_threads, "num_threads")
+            parsed_tpw = _parse_positive_int(threads_per_worker, "threads_per_worker")
+            if parsed_nt != parsed_tpw:
+                raise ValueError(
+                    f"Conflicting num_threads ({parsed_nt}) and threads_per_worker ({parsed_tpw})"
+                )
+            eff_threads: int | None = parsed_nt
+        elif num_threads is not None:
+            eff_threads = _parse_positive_int(num_threads, "num_threads")
+        elif threads_per_worker is not None:
+            eff_threads = _parse_positive_int(threads_per_worker, "threads_per_worker")
+        else:
+            eff_threads = None
+
         overrides: dict[str, Any] = {
             "max_mem": parse_memory_size_bytes(max_mem, name="max_mem") if max_mem is not None else None,
-            "num_threads": _parse_positive_int(num_threads, "num_threads")
-            if num_threads is not None
-            else None,
+            "num_threads": eff_threads,
             "auto_stream": parse_auto_stream(auto_stream, name="auto_stream")
             if auto_stream is not None
             else None,
@@ -441,14 +460,32 @@ class scoped_threads:
             self._inner.__exit__(exc_type, exc, tb)
 
 
-def active_num_threads(num_threads: int | None = None) -> int | None:
-    """Resolve effective thread count: explicit > active budget > env > ``None``."""
-    if num_threads is not None:
-        return _parse_positive_int(num_threads, "num_threads")
-    budget = get_active_resource_budget()
+def set_num_threads(n: int | None) -> int | None:
+    """Set or clear the calling thread's scoped Rayon thread count override."""
+    parsed = _parse_positive_int(n, "num_threads") if n is not None else None
+    from ._netcdfrust_rs import set_scoped_threads
+
+    return set_scoped_threads(parsed)
+
+
+def get_num_threads() -> int | None:
+    """Return the effective thread count override (active budget > scoped > env > ``None``)."""
+    budget = get_resource_budget()
     if budget is not None and budget.num_threads is not None:
         return budget.num_threads
+    from ._netcdfrust_rs import current_scoped_threads
+
+    scoped = current_scoped_threads()
+    if scoped is not None:
+        return scoped
     return _read_env_positive_int(_THREAD_ENV_NAMES)
+
+
+def active_num_threads(num_threads: int | None = None) -> int | None:
+    """Resolve effective thread count: explicit > active budget > scoped > env > ``None``."""
+    if num_threads is not None:
+        return _parse_positive_int(num_threads, "num_threads")
+    return get_num_threads()
 
 
 def active_max_mem(max_mem: int | float | str | None = None) -> int | None:
@@ -486,9 +523,12 @@ __all__ = [
     "active_num_threads",
     "coerce_planner_policy",
     "get_active_resource_budget",
+    "get_num_threads",
+    "get_resource_budget",
     "parse_auto_stream",
     "parse_memory_size_bytes",
     "resolve_budget_value",
     "resource_budget",
     "scoped_threads",
+    "set_num_threads",
 ]

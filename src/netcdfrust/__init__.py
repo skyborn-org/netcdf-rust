@@ -10,7 +10,27 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from ._netcdfrust_rs import NcFileHandle, __version__
+    from ._netcdfrust_rs import (
+        CooperativeHostLease,
+        LiveRssGovernor,
+        NcFileHandle,
+        ProgressReporter,
+        __version__,
+        adjust_batch_window,
+        adjust_vertical_chunk_levels,
+        consolidate_chunks,
+        plan_streaming_rechunk,
+        plan_worker_pool,
+        probe_system_memory,
+        probe_system_topology,
+    )
+    from .budget import (
+        ResourceBudget,
+        get_num_threads,
+        get_resource_budget,
+        resource_budget,
+        set_num_threads,
+    )
     from .dataset import NetcdfDataset, NetcdfVariable, open, open_dataset
     from .xarray_plugin import (
         FileHandlePool,
@@ -21,8 +41,23 @@ if TYPE_CHECKING:
     )
 
 _LAZY: dict[str, str] = {
+    "CooperativeHostLease": "._netcdfrust_rs",
+    "LiveRssGovernor": "._netcdfrust_rs",
     "NcFileHandle": "._netcdfrust_rs",
+    "ProgressReporter": "._netcdfrust_rs",
     "__version__": "._netcdfrust_rs",
+    "adjust_batch_window": "._netcdfrust_rs",
+    "adjust_vertical_chunk_levels": "._netcdfrust_rs",
+    "consolidate_chunks": "._netcdfrust_rs",
+    "plan_streaming_rechunk": "._netcdfrust_rs",
+    "plan_worker_pool": "._netcdfrust_rs",
+    "probe_system_memory": "._netcdfrust_rs",
+    "probe_system_topology": "._netcdfrust_rs",
+    "ResourceBudget": ".budget",
+    "get_num_threads": ".budget",
+    "get_resource_budget": ".budget",
+    "resource_budget": ".budget",
+    "set_num_threads": ".budget",
     "NetcdfDataset": ".dataset",
     "NetcdfVariable": ".dataset",
     "open": ".dataset",
@@ -35,17 +70,32 @@ _LAZY: dict[str, str] = {
 }
 
 __all__ = [
+    "CooperativeHostLease",
     "FileHandlePool",
+    "LiveRssGovernor",
     "NcFileHandle",
     "NetcdfDataset",
     "NetcdfRustBackendArray",
     "NetcdfRustBackendEntrypoint",
     "NetcdfRustDataStore",
     "NetcdfVariable",
+    "ProgressReporter",
+    "ResourceBudget",
     "__version__",
+    "adjust_batch_window",
+    "adjust_vertical_chunk_levels",
     "clear_file_cache",
+    "consolidate_chunks",
+    "get_num_threads",
+    "get_resource_budget",
     "open",
     "open_dataset",
+    "plan_streaming_rechunk",
+    "plan_worker_pool",
+    "probe_system_memory",
+    "probe_system_topology",
+    "resource_budget",
+    "set_num_threads",
 ]
 
 

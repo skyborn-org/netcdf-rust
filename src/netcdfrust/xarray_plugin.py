@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import threading
@@ -15,7 +16,13 @@ import xarray as xr
 from xarray.backends.common import AbstractDataStore, BackendArray, BackendEntrypoint
 
 from ._netcdfrust_rs import NcFileHandle
-from .dataset import dtype_from_tag, open_handle, read_var_slice
+from .dataset import (
+    DEFAULT_CHUNK_CACHE_BYTES,
+    dtype_from_tag,
+    open_handle,
+    read_var_slice,
+    resolve_open_options,
+)
 
 _NETCDF_EXTENSIONS = frozenset({".nc", ".nc4", ".cdf"})
 _CDF_MAGICS = (b"CDF\x01", b"CDF\x02", b"CDF\x05")
@@ -42,20 +49,37 @@ def _default_max_open_files() -> int:
     return max(1, cap)
 
 
-_HandleKey = tuple[str, int, int, int, int, int, int, bool]
+_FileIdentity = tuple[int, int, int, int]
+_HandleKey = tuple[str, int, int, int, int, int, int, bool, int | None, int | None]
+
+
+def _stat_identity(path: str) -> _FileIdentity:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+class _PoolEntry:
+    __slots__ = ("handle", "identity", "key", "owners")
+
+    def __init__(self, key: _HandleKey, identity: _FileIdentity, handle: NcFileHandle) -> None:
+        self.key = key
+        self.identity = identity
+        self.handle = handle
+        self.owners: weakref.WeakSet[NetcdfRustDataStore] = weakref.WeakSet()
 
 
 class FileHandlePool:
     """Thread-safe bounded LRU pool of path-backed ``NcFileHandle`` objects.
 
-    Handles are keyed by ``(path, dev, ino, mtime_ns, size, cache params)`` so a replaced
-    file is never served from a stale handle. Evicted handles are closed once no reader
-    holds them and are transparently reopened on the next ``acquire``.
+    Handles are pinned on active stores for zero-stat, zero-lock steady-state reads.
+    When an entry is evicted or explicitly cleared, owning stores fall back to
+    identity-verified reopening on the next read so replaced files never serve stale
+    metadata.
     """
 
     def __init__(self, max_open_files: int | None = None) -> None:
         self._lock = threading.Lock()
-        self._handles: OrderedDict[_HandleKey, NcFileHandle] = OrderedDict()
+        self._handles: OrderedDict[_HandleKey, _PoolEntry] = OrderedDict()
         self._max = max_open_files if max_open_files is not None else _default_max_open_files()
         if self._max < 1:
             raise ValueError("max_open_files must be >= 1")
@@ -70,15 +94,87 @@ class FileHandlePool:
             raise ValueError("max_open_files must be >= 1")
         with self._lock:
             self._max = value
-            self._evict_locked()
+            self._evict_locked(self._max)
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._handles)
 
-    def _evict_locked(self) -> None:
-        while len(self._handles) > self._max:
-            self._handles.popitem(last=False)
+    def _unpin_entry_locked(self, entry: _PoolEntry) -> None:
+        for owner in list(entry.owners):
+            if owner._handle_key == entry.key:
+                owner._pinned_handle = None
+                owner._handle_key = None
+        entry.owners.clear()
+
+    def _evict_locked(self, limit: int) -> None:
+        while len(self._handles) > limit:
+            _k, evicted = self._handles.popitem(last=False)
+            self._unpin_entry_locked(evicted)
+
+    def acquire_pinned(
+        self,
+        path: str,
+        *,
+        owner: NetcdfRustDataStore | None,
+        chunk_cache_bytes: int,
+        chunk_cache_slots: int,
+        lossy_metadata: bool,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+        expected_identity: _FileIdentity | None = None,
+    ) -> tuple[NcFileHandle, _FileIdentity, _HandleKey]:
+        identity = _stat_identity(path)
+        if expected_identity is not None and identity != expected_identity:
+            raise OSError(errno.ESTALE, f"file changed since open: {path!r}")
+        key: _HandleKey = (
+            path,
+            identity[0],
+            identity[1],
+            identity[2],
+            identity[3],
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes,
+            num_threads,
+        )
+        with self._lock:
+            entry = self._handles.get(key)
+            if entry is not None:
+                self._handles.move_to_end(key)
+                if owner is not None:
+                    entry.owners.add(owner)
+                return entry.handle, entry.identity, key
+            # Evict down below capacity before opening so peak open fds stay bounded.
+            self._evict_locked(max(0, self._max - 1))
+
+        handle = NcFileHandle.open(
+            path,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+        )
+        with self._lock:
+            existing = self._handles.get(key)
+            if existing is not None:
+                self._handles.move_to_end(key)
+                if owner is not None:
+                    existing.owners.add(owner)
+                return existing.handle, existing.identity, key
+            # Drop only unowned stale entries for the same path so active stores remain pinned.
+            for stale_key in [
+                k for k, ent in self._handles.items() if k[0] == path and not ent.owners
+            ]:
+                self._handles.pop(stale_key, None)
+            self._evict_locked(max(0, self._max - 1))
+            entry = _PoolEntry(key, identity, handle)
+            if owner is not None:
+                entry.owners.add(owner)
+            self._handles[key] = entry
+        return handle, identity, key
 
     def acquire(
         self,
@@ -87,48 +183,39 @@ class FileHandlePool:
         chunk_cache_bytes: int,
         chunk_cache_slots: int,
         lossy_metadata: bool,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
     ) -> NcFileHandle:
-        st = os.stat(path)
-        key: _HandleKey = (
+        handle, _identity, _key = self.acquire_pinned(
             path,
-            st.st_dev,
-            st.st_ino,
-            st.st_mtime_ns,
-            st.st_size,
-            chunk_cache_bytes,
-            chunk_cache_slots,
-            lossy_metadata,
-        )
-        with self._lock:
-            handle = self._handles.get(key)
-            if handle is not None:
-                self._handles.move_to_end(key)
-                return handle
-        handle = NcFileHandle.open(
-            path,
+            owner=None,
             chunk_cache_bytes=chunk_cache_bytes,
             chunk_cache_slots=chunk_cache_slots,
             lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
         )
-        with self._lock:
-            existing = self._handles.get(key)
-            if existing is not None:
-                self._handles.move_to_end(key)
-                return existing
-            # Drop stale entries for the same path (file replaced on disk).
-            for stale in [k for k in self._handles if k[0] == path]:
-                del self._handles[stale]
-            self._handles[key] = handle
-            self._evict_locked()
         return handle
+
+    def release(self, key: _HandleKey, owner: NetcdfRustDataStore) -> None:
+        with self._lock:
+            entry = self._handles.get(key)
+            if entry is None:
+                return
+            entry.owners.discard(owner)
+            if not entry.owners:
+                self._handles.pop(key, None)
 
     def discard(self, path: str) -> None:
         with self._lock:
             for key in [k for k in self._handles if k[0] == path]:
-                del self._handles[key]
+                entry = self._handles.pop(key)
+                self._unpin_entry_locked(entry)
 
     def clear(self) -> None:
         with self._lock:
+            for entry in self._handles.values():
+                self._unpin_entry_locked(entry)
             self._handles.clear()
 
 
@@ -136,11 +223,20 @@ _POOL = FileHandlePool()
 
 
 def clear_file_cache() -> None:
-    """Close every pooled file handle; they are reopened lazily on next access."""
+    """Close every pooled file handle; active stores reopen lazily with identity checks."""
     _POOL.clear()
 
 
-_StoreParams = tuple[str, str | None, int, int, bool]
+_StoreParams = tuple[
+    str,
+    str | None,
+    int,
+    int,
+    bool,
+    int | None,
+    int | None,
+    _FileIdentity | None,
+]
 _LAZY_STORES: weakref.WeakValueDictionary[_StoreParams, NetcdfRustDataStore] = (
     weakref.WeakValueDictionary()
 )
@@ -153,6 +249,9 @@ def _lazy_store(
     chunk_cache_bytes: int,
     chunk_cache_slots: int,
     lossy_metadata: bool,
+    max_read_bytes: int | None,
+    num_threads: int | None,
+    file_identity: _FileIdentity | None,
 ) -> NetcdfRustDataStore:
     """Shared metadata-free store for unpickled worker tasks (no file is opened here)."""
     params: _StoreParams = (
@@ -161,20 +260,49 @@ def _lazy_store(
         chunk_cache_bytes,
         chunk_cache_slots,
         lossy_metadata,
+        max_read_bytes,
+        num_threads,
+        file_identity,
     )
     with _LAZY_STORES_LOCK:
         store = _LAZY_STORES.get(params)
         if store is None:
             store = NetcdfRustDataStore.__new__(NetcdfRustDataStore)
             store._init_fields(
-                source_path, group_path, chunk_cache_bytes, chunk_cache_slots, lossy_metadata
+                source_path,
+                group_path,
+                chunk_cache_bytes,
+                chunk_cache_slots,
+                lossy_metadata,
+                max_read_bytes=max_read_bytes,
+                num_threads=num_threads,
+                max_open_files=None,
+                pool=_POOL,
+                file_identity=file_identity,
+                handle_key=None,
+                pinned_handle=None,
             )
             _LAZY_STORES[params] = store
         return store
 
 
+_BackendArrayState = tuple[
+    str | None,
+    int,
+    int,
+    bool,
+    int | None,
+    int | None,
+    _FileIdentity | None,
+    str,
+    tuple[int, ...],
+    str,
+    str | None,
+]
+
+
 class NetcdfRustBackendArray(BackendArray):
-    """Lock-free lazy xarray ``BackendArray`` delegating basic slices to ``NcFileHandle``."""
+    """Lock-free lazy xarray ``BackendArray`` delegating basic slices to a pinned ``NcFileHandle``."""
 
     def __init__(
         self,
@@ -191,9 +319,7 @@ class NetcdfRustBackendArray(BackendArray):
         self.dtype = dtype_from_tag(dtype_tag)
         self.group_path = group_path
 
-    def __getstate__(
-        self,
-    ) -> tuple[str | None, int, int, bool, str, tuple[int, ...], str, str | None]:
+    def __getstate__(self) -> _BackendArrayState:
         if self.datastore._source_path is None:
             raise TypeError("Cannot pickle NetcdfRustBackendArray opened from in-memory bytes")
         return (
@@ -201,21 +327,24 @@ class NetcdfRustBackendArray(BackendArray):
             self.datastore._chunk_cache_bytes,
             self.datastore._chunk_cache_slots,
             self.datastore._lossy_metadata,
+            self.datastore._max_read_bytes,
+            self.datastore._num_threads,
+            self.datastore._file_identity,
             self.var_name,
             self.shape,
             self.dtype_tag,
             self.group_path,
         )
 
-    def __setstate__(
-        self,
-        state: tuple[str | None, int, int, bool, str, tuple[int, ...], str, str | None],
-    ) -> None:
+    def __setstate__(self, state: _BackendArrayState) -> None:
         (
             source_path,
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
+            max_read_bytes,
+            num_threads,
+            file_identity,
             var_name,
             shape,
             dtype_tag,
@@ -224,7 +353,14 @@ class NetcdfRustBackendArray(BackendArray):
         if source_path is None:
             raise RuntimeError("Cannot unpickle NetcdfRustBackendArray opened from in-memory bytes")
         self.datastore = _lazy_store(
-            source_path, group_path, chunk_cache_bytes, chunk_cache_slots, lossy_metadata
+            source_path,
+            group_path,
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes,
+            num_threads,
+            file_identity,
         )
         self.var_name = var_name
         self.shape = shape
@@ -241,7 +377,9 @@ class NetcdfRustBackendArray(BackendArray):
         )
 
     def _getitem(self, key: tuple[Any, ...]) -> np.ndarray:
-        handle = self.datastore._require_handle()
+        handle = self.datastore._pinned_handle
+        if handle is None:
+            handle = self.datastore._require_handle()
         return read_var_slice(
             handle,
             self.var_name,
@@ -255,8 +393,10 @@ class NetcdfRustBackendArray(BackendArray):
 class NetcdfRustDataStore(AbstractDataStore):
     """Read-only lock-free ``xr.AbstractDataStore`` backed by ``NcFileHandle``.
 
-    Path-backed stores borrow handles from a bounded, ``RLIMIT_NOFILE``-aware LRU pool and
-    are picklable; in-memory sources keep a private handle and cannot be pickled.
+    Path-backed stores pin the opened handle and its ``(dev, ino, mtime_ns, size)``
+    identity so steady-state chunk reads issue zero ``os.stat`` syscalls and take
+    no global pool lock. Specifying ``max_open_files`` attaches an isolated
+    ``FileHandlePool`` to this store without mutating the process-wide pool.
     """
 
     def __init__(
@@ -265,34 +405,64 @@ class NetcdfRustDataStore(AbstractDataStore):
         *,
         group: str | None = None,
         lock: Any = None,
-        chunk_cache_bytes: int = 64 * 1024 * 1024,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
         chunk_cache_slots: int = 521,
         lossy_metadata: bool = False,
         max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
-        if max_open_files is not None:
-            _POOL.max_open_files = max_open_files
+        eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+        )
         source_path: str | None
+        pool: FileHandlePool | None
+        identity: _FileIdentity | None
+        handle_key: _HandleKey | None
         if isinstance(filename_or_obj, (str, os.PathLike)):
             source_path = os.fspath(filename_or_obj)
-            handle = _POOL.acquire(
+            pool = FileHandlePool(max_open_files=max_open_files) if max_open_files is not None else _POOL
+            handle, identity, handle_key = pool.acquire_pinned(
                 source_path,
-                chunk_cache_bytes=chunk_cache_bytes,
-                chunk_cache_slots=chunk_cache_slots,
-                lossy_metadata=lossy_metadata,
+                owner=self,
+                chunk_cache_bytes=eff_cache,
+                chunk_cache_slots=eff_slots,
+                lossy_metadata=eff_lossy,
+                max_read_bytes=eff_max_read,
+                num_threads=eff_threads,
             )
-            self._mem_handle: NcFileHandle | None = None
         else:
+            if max_open_files is not None and max_open_files < 1:
+                raise ValueError("max_open_files must be >= 1")
             handle, source_path = open_handle(
                 filename_or_obj,
-                chunk_cache_bytes=chunk_cache_bytes,
-                chunk_cache_slots=chunk_cache_slots,
-                lossy_metadata=lossy_metadata,
+                chunk_cache_bytes=eff_cache,
+                chunk_cache_slots=eff_slots,
+                lossy_metadata=eff_lossy,
+                max_read_bytes=eff_max_read,
+                num_threads=eff_threads,
             )
-            self._mem_handle = handle
+            pool = None
+            identity = None
+            handle_key = None
         self._init_fields(
-            source_path, group, chunk_cache_bytes, chunk_cache_slots, lossy_metadata
+            source_path,
+            group,
+            eff_cache,
+            eff_slots,
+            eff_lossy,
+            max_read_bytes=eff_max_read,
+            num_threads=eff_threads,
+            max_open_files=max_open_files,
+            pool=pool,
+            file_identity=identity,
+            handle_key=handle_key,
+            pinned_handle=handle,
         )
         self._load_metadata(handle)
 
@@ -303,14 +473,27 @@ class NetcdfRustDataStore(AbstractDataStore):
         chunk_cache_bytes: int,
         chunk_cache_slots: int,
         lossy_metadata: bool,
+        *,
+        max_read_bytes: int | None,
+        num_threads: int | None,
+        max_open_files: int | None,
+        pool: FileHandlePool | None,
+        file_identity: _FileIdentity | None,
+        handle_key: _HandleKey | None,
+        pinned_handle: NcFileHandle | None,
     ) -> None:
-        if not hasattr(self, "_mem_handle"):
-            self._mem_handle = None
         self._source_path = source_path
         self._group_path = group
         self._chunk_cache_bytes = chunk_cache_bytes
         self._chunk_cache_slots = chunk_cache_slots
         self._lossy_metadata = lossy_metadata
+        self._max_read_bytes = max_read_bytes
+        self._num_threads = num_threads
+        self._max_open_files = max_open_files
+        self._pool = pool
+        self._file_identity = file_identity
+        self._handle_key = handle_key
+        self._pinned_handle = pinned_handle
         self._dims: list[Any] | None = None
         self._vars: list[Any] | None = None
         self._attrs: dict[str, Any] | None = None
@@ -332,23 +515,46 @@ class NetcdfRustDataStore(AbstractDataStore):
         if self._source_path is None:
             raise TypeError("Cannot pickle NetcdfRustDataStore opened from in-memory bytes")
         state = dict(self.__dict__)
-        state["_mem_handle"] = None
+        state["_pinned_handle"] = None
+        state["_handle_key"] = None
+        state["_pool"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        if self._source_path is not None:
+            self._pool = (
+                FileHandlePool(max_open_files=self._max_open_files)
+                if self._max_open_files is not None
+                else _POOL
+            )
 
-    def _require_handle(self) -> NcFileHandle:
+    def _reopen_handle(self) -> NcFileHandle:
         if self._source_path is None:
-            if self._mem_handle is None:
-                raise RuntimeError("NetcdfRustDataStore is closed")
-            return self._mem_handle
-        return _POOL.acquire(
+            raise RuntimeError("NetcdfRustDataStore is closed")
+        pool = self._pool if self._pool is not None else _POOL
+        handle, identity, handle_key = pool.acquire_pinned(
             self._source_path,
+            owner=self,
             chunk_cache_bytes=self._chunk_cache_bytes,
             chunk_cache_slots=self._chunk_cache_slots,
             lossy_metadata=self._lossy_metadata,
+            max_read_bytes=self._max_read_bytes,
+            num_threads=self._num_threads,
+            expected_identity=self._file_identity,
         )
+        self._file_identity = identity
+        self._handle_key = handle_key
+        self._pinned_handle = handle
+        return handle
+
+    def _require_handle(self) -> NcFileHandle:
+        if self._closed:
+            raise RuntimeError("NetcdfRustDataStore is closed")
+        handle = self._pinned_handle
+        if handle is not None:
+            return handle
+        return self._reopen_handle()
 
     def open_store_variable(
         self,
@@ -399,9 +605,15 @@ class NetcdfRustDataStore(AbstractDataStore):
         }
 
     def close(self) -> None:
-        self._mem_handle = None
-        if self._source_path is not None:
-            _POOL.discard(self._source_path)
+        self._closed = True
+        handle = self._pinned_handle
+        key = self._handle_key
+        pool = self._pool
+        self._pinned_handle = None
+        self._handle_key = None
+        if self._source_path is not None and key is not None and pool is not None:
+            pool.release(key, self)
+        del handle
 
 
 class NetcdfRustBackendEntrypoint(BackendEntrypoint):
@@ -424,6 +636,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "chunk_cache_slots",
         "lossy_metadata",
         "max_open_files",
+        "max_read_bytes",
+        "num_threads",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -475,10 +689,12 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         decode_timedelta: bool | None = None,
         group: str | None = None,
         lock: Any = None,
-        chunk_cache_bytes: int = 64 * 1024 * 1024,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
         chunk_cache_slots: int = 521,
         lossy_metadata: bool = False,
         max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -488,6 +704,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             chunk_cache_slots=chunk_cache_slots,
             lossy_metadata=lossy_metadata,
             max_open_files=max_open_files,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
         )
         with xr.core.utils.close_on_error(store):
             vars_dict, attrs = store.load()
