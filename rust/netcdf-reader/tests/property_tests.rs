@@ -55,8 +55,21 @@ where
     assert_eq!(decoded, values);
 }
 
+/// Case count honours `PROPTEST_CASES`; no regression files are written.
+fn proptest_config(default_cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default_cases);
+    ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(proptest_config(256))]
 
     // -- Endian conversion roundtrip for each numeric type --
 
