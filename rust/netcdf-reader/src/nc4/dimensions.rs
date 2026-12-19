@@ -14,12 +14,79 @@ use std::collections::HashMap;
 
 use hdf5_reader::group::Group;
 
-use super::leaf_name;
+use super::{attributes, leaf_name};
 use crate::error::{Error, Result};
 use crate::types::NcDimension;
 
 pub(crate) fn is_dimension_without_variable_name(name: &str) -> bool {
     name.starts_with("This is a netCDF dimension but not a netCDF variable")
+}
+
+/// True when `ds` carries `CLASS = "DIMENSION_SCALE"`, decoded losslessly
+/// through `crate::text`.
+pub(crate) fn is_dimension_scale(ds: &hdf5_reader::Dataset) -> bool {
+    is_dimension_scale_checked(ds, false).unwrap_or(false)
+}
+
+pub(crate) fn is_dimension_scale_checked(ds: &hdf5_reader::Dataset, strict: bool) -> Result<bool> {
+    match ds.attribute("CLASS") {
+        Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
+            Ok(value) => Ok(value == "DIMENSION_SCALE"),
+            Err(err) if strict => Err(Error::InvalidData(format!(
+                "dataset '{}' has unreadable CLASS attribute: {err}",
+                ds.name()
+            ))),
+            Err(_) => Ok(false),
+        },
+        Err(_) => Ok(false),
+    }
+}
+
+/// Resolve which axis of a dimension-scale dataset corresponds to `dimid`.
+///
+/// One-dimensional scales always describe axis 0. Multi-dimensional scales
+/// match `_Netcdf4Dimid` against `_Netcdf4Coordinates` when both are present,
+/// falling back to axis 0 otherwise.
+fn resolve_scale_axis(
+    ds: &hdf5_reader::Dataset,
+    dimid: Option<i64>,
+    strict: bool,
+) -> Result<usize> {
+    if ds.ndim() <= 1 {
+        return Ok(0);
+    }
+    let Some(id) = dimid else {
+        return Ok(0);
+    };
+    let Ok(attr) = ds.attribute("_Netcdf4Coordinates") else {
+        return Ok(0);
+    };
+    let coords = match attr.read_1d::<i32>() {
+        Ok(coords) => coords,
+        Err(err) if strict => {
+            return Err(Error::InvalidData(format!(
+                "dimension scale '{}' has unreadable _Netcdf4Coordinates attribute: {err}",
+                ds.name()
+            )));
+        }
+        Err(_) => return Ok(0),
+    };
+    if let Some(axis) = coords
+        .iter()
+        .position(|&coord_id| i64::from(coord_id) == id)
+    {
+        if axis < ds.shape().len() {
+            return Ok(axis);
+        }
+    }
+    if strict {
+        return Err(Error::InvalidData(format!(
+            "dimension scale '{}' _Netcdf4Dimid {id} does not match _Netcdf4Coordinates {:?}",
+            ds.name(),
+            coords
+        )));
+    }
+    Ok(0)
 }
 
 /// Extract dimensions from an HDF5 group.
@@ -102,26 +169,12 @@ fn extract_dimension_entry(
 ) -> Result<Option<(Option<i64>, NcDimension, u64)>> {
     let strict = metadata_mode == crate::NcMetadataMode::Strict;
 
-    let is_dim_scale = match ds.attribute("CLASS") {
-        Ok(attr) => match attr.read_string() {
-            Ok(value) => value == "DIMENSION_SCALE",
-            Err(err) if strict => {
-                return Err(Error::InvalidData(format!(
-                    "dataset '{}' has unreadable CLASS attribute: {err}",
-                    ds.name()
-                )))
-            }
-            Err(_) => false,
-        },
-        Err(_) => false,
-    };
-
-    if !is_dim_scale {
+    if !is_dimension_scale_checked(ds, strict)? {
         return Ok(None);
     }
 
     let name = match ds.attribute("NAME") {
-        Ok(attr) => match attr.read_string() {
+        Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
             Ok(value) => {
                 if is_dimension_without_variable_name(&value) {
                     leaf_name(ds.name()).to_string()
@@ -140,11 +193,6 @@ fn extract_dimension_entry(
         Err(_) => leaf_name(ds.name()).to_string(),
     };
 
-    let shape = ds.shape();
-    let size = if shape.is_empty() { 0 } else { shape[0] };
-    let is_unlimited = ds
-        .max_dims()
-        .is_some_and(|md| !md.is_empty() && md[0] == u64::MAX);
     let dimid = match ds.attribute("_Netcdf4Dimid") {
         Ok(attr) => match attr.read_scalar::<i32>() {
             Ok(id) => Some(id as i64),
@@ -158,6 +206,14 @@ fn extract_dimension_entry(
         },
         Err(_) => None,
     };
+
+    let axis = resolve_scale_axis(ds, dimid, strict)?;
+    let shape = ds.shape();
+    let size = shape.get(axis).copied().unwrap_or(0);
+    let is_unlimited = ds
+        .max_dims()
+        .and_then(|md| md.get(axis))
+        .is_some_and(|&extent| extent == u64::MAX);
 
     Ok(Some((
         dimid,

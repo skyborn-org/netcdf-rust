@@ -101,7 +101,7 @@ macro_rules! dispatch_read_as_float {
 }
 
 /// True when an HDF5 file carries none of NetCDF-4's markers: no `_NCProperties` root
-/// attribute and no dimension-scale dataset in the root group.
+/// attribute and no dimension-scale dataset anywhere in the group tree.
 fn is_plain_hdf5(hdf5: &Hdf5File) -> bool {
     let Ok(root) = hdf5.root_group() else {
         return false;
@@ -109,21 +109,41 @@ fn is_plain_hdf5(hdf5: &Hdf5File) -> bool {
     if root.attribute("_NCProperties").is_ok() {
         return false;
     }
-    let Ok(datasets) = root.datasets() else {
-        return false;
-    };
-    !datasets.iter().any(|ds| {
-        ds.attribute("CLASS")
-            .ok()
-            .and_then(|a| a.read_string().ok())
-            .is_some_and(|c| c == "DIMENSION_SCALE")
-    })
+    let mut visited = std::collections::HashSet::new();
+    match group_tree_has_dimension_scale(&root, &mut visited, 0) {
+        Ok(found) => !found,
+        Err(_) => false,
+    }
+}
+
+fn group_tree_has_dimension_scale(
+    group: &hdf5_reader::group::Group,
+    visited: &mut std::collections::HashSet<(usize, u64)>,
+    depth: usize,
+) -> Result<bool> {
+    if depth > groups::MAX_GROUP_DEPTH {
+        return Err(Error::InvalidData("NetCDF group nesting exceeds 64".into()));
+    }
+    if !visited.insert((groups::storage_id(group), group.address())) {
+        return Ok(false);
+    }
+    let (children, datasets) = group.members()?;
+    if datasets.iter().any(dimensions::is_dimension_scale) {
+        return Ok(true);
+    }
+    for child in &children {
+        if group_tree_has_dimension_scale(child, visited, depth + 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An opened NetCDF-4 file (backed by HDF5).
 pub struct Nc4File {
     hdf5: Hdf5File,
     metadata_mode: crate::NcMetadataMode,
+    is_plain_hdf5: bool,
     root_metadata: OnceLock<NcGroup>,
     metadata_tree: OnceLock<NcGroup>,
     dimension_extents: OnceLock<groups::DimensionExtents>,
@@ -135,15 +155,16 @@ impl Nc4File {
         // no dimension scales. netCDF-C reads such files with phony dimensions; strict NetCDF-4
         // validation would reject every dataset for lacking `DIMENSION_LIST`, so they are read
         // in lossy mode (dimensions named by size). NetCDF-4 files keep the requested mode.
-        let metadata_mode =
-            if metadata_mode == crate::NcMetadataMode::Strict && is_plain_hdf5(&hdf5) {
-                crate::NcMetadataMode::Lossy
-            } else {
-                metadata_mode
-            };
+        let plain_hdf5 = is_plain_hdf5(&hdf5);
+        let metadata_mode = if metadata_mode == crate::NcMetadataMode::Strict && plain_hdf5 {
+            crate::NcMetadataMode::Lossy
+        } else {
+            metadata_mode
+        };
         Ok(Nc4File {
             hdf5,
             metadata_mode,
+            is_plain_hdf5: plain_hdf5,
             root_metadata: OnceLock::new(),
             metadata_tree: OnceLock::new(),
             dimension_extents: OnceLock::new(),
@@ -199,6 +220,7 @@ impl Nc4File {
             "/",
             self.metadata_mode,
             true,
+            !self.is_plain_hdf5,
             self.dimension_extents()?,
         )?;
         let _ = self.metadata_tree.set(metadata_tree);
@@ -433,7 +455,7 @@ impl Nc4File {
 
     fn dataset(&self, path: &str) -> Result<hdf5_reader::Dataset> {
         let normalized = normalize_dataset_path(path)?;
-        let dataset = self.hdf5.dataset(normalized)?;
+        let dataset = self.resolve_hdf5_dataset(normalized)?;
         if dataset
             .max_dims()
             .is_some_and(|dims| dims.contains(&u64::MAX))
@@ -445,6 +467,35 @@ impl Nc4File {
         }
     }
 
+    fn resolve_hdf5_dataset(&self, normalized: &str) -> Result<hdf5_reader::Dataset> {
+        let (parent, leaf) = match normalized.rsplit_once('/') {
+            Some((parent, leaf)) => (Some(parent), leaf),
+            None => (None, normalized),
+        };
+        if !self.is_plain_hdf5 {
+            let prefixed = match parent {
+                Some(parent) => format!("{parent}/{}{leaf}", variables::NON_COORD_PREPEND),
+                None => format!("{}{leaf}", variables::NON_COORD_PREPEND),
+            };
+            match self.hdf5.dataset(&prefixed) {
+                Ok(dataset) if !dimensions::is_dimension_scale(&dataset) => return Ok(dataset),
+                Ok(_) => {}
+                Err(err) if is_hdf5_dataset_not_found(&err) => {}
+                Err(err) => return Err(err.into()),
+            }
+            if leaf.starts_with(variables::NON_COORD_PREPEND)
+                && leaf.len() > variables::NON_COORD_PREPEND.len()
+            {
+                return Err(Error::VariableNotFound(normalized.to_string()));
+            }
+        }
+        let dataset = self.hdf5.dataset(normalized)?;
+        if !self.is_plain_hdf5 && variables::is_dimension_only_scale(&dataset, false)? {
+            return Err(Error::VariableNotFound(normalized.to_string()));
+        }
+        Ok(dataset)
+    }
+
     fn root_metadata(&self) -> Result<&NcGroup> {
         if let Some(group) = self.root_metadata.get() {
             return Ok(group);
@@ -454,6 +505,7 @@ impl Nc4File {
             "/",
             self.metadata_mode,
             false,
+            !self.is_plain_hdf5,
             self.dimension_extents()?,
         )?;
         let _ = self.root_metadata.set(root_metadata);
@@ -561,6 +613,14 @@ fn to_hdf5_slice_info(selection: &crate::types::NcSliceInfo) -> hdf5_reader::Sli
                 }
             })
             .collect(),
+    }
+}
+
+fn is_hdf5_dataset_not_found(err: &hdf5_reader::error::Error) -> bool {
+    match err {
+        hdf5_reader::error::Error::DatasetNotFound(_) => true,
+        hdf5_reader::error::Error::Context { source, .. } => is_hdf5_dataset_not_found(source),
+        _ => false,
     }
 }
 

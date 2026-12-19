@@ -183,7 +183,8 @@ fn convert_attribute_value_with_source(
             padding,
             encoding,
         } if base.is_vlen_string_base() => {
-            let decoded = read_vlen_string_attribute_lossless(attr, source, *padding, *encoding);
+            let decoded =
+                read_vlen_string_attribute_lossless(attr, source, *padding, *encoding, true);
             match decoded {
                 Ok(values) if attr.shape.is_empty() => Ok(Some(NcAttrValue::Chars(
                     values.into_iter().next().unwrap_or_default(),
@@ -255,8 +256,46 @@ fn read_string_attribute_lossless(
                 .collect())
         }
         hdf5_reader::StringSize::Variable => {
-            read_vlen_string_attribute_lossless(attr, source, padding, encoding)
+            read_vlen_string_attribute_lossless(attr, source, padding, encoding, false)
         }
+    }
+}
+
+/// Decode a scalar string attribute on a dataset using the shared lossless
+/// text decoder (`crate::text`) so non-UTF-8 metadata bytes never fail or get
+/// replaced with `U+FFFD`.
+pub(crate) fn read_dataset_attr_string_lossless(
+    dataset: &hdf5_reader::Dataset,
+    attr: &hdf5_reader::Attribute,
+) -> Result<String> {
+    let source = ValueSource::Dataset(dataset);
+    let values = match &attr.datatype {
+        Datatype::String {
+            size,
+            padding,
+            encoding,
+        } => read_string_attribute_lossless(attr, source, size, *padding, *encoding)?,
+        Datatype::VarLen {
+            base,
+            kind: VarLenKind::String,
+            padding,
+            encoding,
+        } if base.is_vlen_string_base() => {
+            read_vlen_string_attribute_lossless(attr, source, *padding, *encoding, true)?
+        }
+        other => {
+            return Err(Error::InvalidData(format!(
+                "attribute '{}' expected string datatype, got {other:?}",
+                attr.name
+            )));
+        }
+    };
+    match values.len() {
+        1 => Ok(values.into_iter().next().unwrap_or_default()),
+        count => Err(Error::InvalidData(format!(
+            "attribute '{}' expected 1 string element, got {count}",
+            attr.name
+        ))),
     }
 }
 
@@ -265,7 +304,14 @@ fn read_vlen_string_attribute_lossless(
     source: ValueSource<'_>,
     padding: hdf5_reader::StringPadding,
     encoding: hdf5_reader::StringEncoding,
+    is_byte_vlen: bool,
 ) -> Result<Vec<String>> {
+    // For `Datatype::String { Variable }`, `raw_data` always holds raw heap
+    // references, so bypass `attr.decoded_strings` whenever a `source` is
+    // available and decode directly through `crate::text`.
+    if !is_byte_vlen && !matches!(source, ValueSource::None) {
+        return resolve_vlen_strings_from_source(attr, source, padding, encoding);
+    }
     if let Some(decoded) = &attr.decoded_strings {
         return Ok(decoded.clone());
     }
@@ -276,6 +322,35 @@ fn read_vlen_string_attribute_lossless(
             Ok(attr.read_strings()?)
         };
     }
+    let count = attr_element_count(attr)?;
+    if is_byte_vlen && count == 1 {
+        let ref_size = source.vlen_reference_size()?;
+        // For scalar byte-vlen string attributes, `hdf5-reader` replaces `raw_data`
+        // with resolved bytes when heap lookup succeeded. If its length differs from
+        // a vlen reference slot (or resolving fails), decode `raw_data` directly.
+        if attr.raw_data.len() == ref_size {
+            if let Ok(raw) = source.resolve_vlen_reference_bytes(&attr.raw_data, 1) {
+                return Ok(vec![crate::text::decode_hdf5_string_bytes(
+                    &raw, padding, encoding, None,
+                )]);
+            }
+        }
+        return Ok(vec![crate::text::decode_hdf5_string_bytes(
+            &attr.raw_data,
+            padding,
+            encoding,
+            None,
+        )]);
+    }
+    resolve_vlen_strings_from_source(attr, source, padding, encoding)
+}
+
+fn resolve_vlen_strings_from_source(
+    attr: &hdf5_reader::Attribute,
+    source: ValueSource<'_>,
+    padding: hdf5_reader::StringPadding,
+    encoding: hdf5_reader::StringEncoding,
+) -> Result<Vec<String>> {
     let ref_size = source.vlen_reference_size()?;
     let count = attr_element_count(attr)?;
     let needed = count.checked_mul(ref_size).ok_or_else(|| {

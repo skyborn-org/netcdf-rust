@@ -31,6 +31,7 @@ pub enum UnpackDtype {
 /// How to reinterpret integers whose `_Unsigned` attribute contradicts their stored type.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SignParams {
+    bits: u32,
     modulus: f64,
     to_unsigned: bool,
 }
@@ -48,7 +49,7 @@ impl SignParams {
             return None;
         };
 
-        let (bits, stored_unsigned) = match var.dtype {
+        let (bits, stored_unsigned): (u32, bool) = match var.dtype {
             NcType::Byte => (8, false),
             NcType::Short => (16, false),
             NcType::Int => (32, false),
@@ -61,9 +62,27 @@ impl SignParams {
         };
 
         (unsigned != stored_unsigned).then_some(SignParams {
-            modulus: 2f64.powi(bits),
+            bits,
+            modulus: 2f64.powi(bits as i32),
             to_unsigned: unsigned,
         })
+    }
+
+    pub(crate) fn is_to_unsigned(&self) -> bool {
+        self.to_unsigned
+    }
+
+    /// Reinterpret one integer in exact `i128` arithmetic without `f64` rounding.
+    pub(crate) fn reinterpret_i128(&self, value: i128) -> i128 {
+        let modulus = 1i128 << self.bits;
+        let half = modulus >> 1;
+        if self.to_unsigned && value < 0 && value >= -half {
+            value + modulus
+        } else if !self.to_unsigned && value >= half && value < modulus {
+            value - modulus
+        } else {
+            value
+        }
     }
 
     /// The value of one stored integer under the signedness `_Unsigned` declares.
@@ -138,6 +157,27 @@ impl UnpackParams {
         Self::try_from_variable(var).ok().flatten()
     }
 
+    /// Apply unpacking to a single `f64` value using `preferred_dtype` precision.
+    pub(crate) fn apply_value(&self, value: f64) -> f64 {
+        if self.scale_factor == 1.0 && self.add_offset == 0.0 {
+            return value;
+        }
+        match self.preferred_dtype {
+            UnpackDtype::Float32 => f64::from(self.apply_value_f32(value as f32)),
+            UnpackDtype::Float64 => value * self.scale_factor + self.add_offset,
+        }
+    }
+
+    /// Apply unpacking to a single `f32` value.
+    pub(crate) fn apply_value_f32(&self, value: f32) -> f32 {
+        if self.scale_factor == 1.0 && self.add_offset == 0.0 {
+            return value;
+        }
+        let scale = self.scale_factor as f32;
+        let offset = self.add_offset as f32;
+        value * scale + offset
+    }
+
     /// Apply unpacking in-place to an `f64` array.
     ///
     /// When `preferred_dtype` is [`UnpackDtype::Float32`], arithmetic executes in
@@ -146,16 +186,7 @@ impl UnpackParams {
         if self.scale_factor == 1.0 && self.add_offset == 0.0 {
             return;
         }
-        match self.preferred_dtype {
-            UnpackDtype::Float32 => {
-                let scale = self.scale_factor as f32;
-                let offset = self.add_offset as f32;
-                data.mapv_inplace(|v| f64::from((v as f32) * scale + offset));
-            }
-            UnpackDtype::Float64 => {
-                data.mapv_inplace(|v| v * self.scale_factor + self.add_offset);
-            }
-        }
+        data.mapv_inplace(|v| self.apply_value(v));
     }
 
     /// Apply unpacking in-place to an `f32` array.
@@ -163,9 +194,7 @@ impl UnpackParams {
         if self.scale_factor == 1.0 && self.add_offset == 0.0 {
             return;
         }
-        let scale = self.scale_factor as f32;
-        let offset = self.add_offset as f32;
-        data.mapv_inplace(|v| v * scale + offset);
+        data.mapv_inplace(|v| self.apply_value_f32(v));
     }
 }
 
@@ -284,6 +313,25 @@ mod tests {
             .unwrap()
             .reinterpret(f64::NAN)
             .is_nan());
+    }
+
+    #[test]
+    fn unsigned_reinterpretation_preserves_64_bit_precision() {
+        let uint64_as_signed = typed_var(NcType::UInt64, unsigned_attr("false"));
+        let sign = SignParams::from_variable(&uint64_as_signed).unwrap();
+        assert_eq!(sign.reinterpret_i128(i128::from(u64::MAX)), -1);
+        assert_eq!(
+            sign.reinterpret_i128(i128::from(1u64 << 63)),
+            i128::from(i64::MIN)
+        );
+
+        let int64_as_unsigned = typed_var(NcType::Int64, unsigned_attr("true"));
+        let sign = SignParams::from_variable(&int64_as_unsigned).unwrap();
+        assert_eq!(sign.reinterpret_i128(-1), i128::from(u64::MAX));
+        assert_eq!(
+            sign.reinterpret_i128(i128::from(i64::MIN)),
+            i128::from(1u64 << 63)
+        );
     }
 
     #[test]
