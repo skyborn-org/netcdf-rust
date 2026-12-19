@@ -76,7 +76,12 @@ fn element_count(spec: &SchemaSpec, var: &VarSpec) -> u64 {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    // `PROPTEST_CASES` (default 256) scales the run; no regression files are
+    // written next to the sources.
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn classic_schema_roundtrips_through_reader(spec in schema_strategy()) {

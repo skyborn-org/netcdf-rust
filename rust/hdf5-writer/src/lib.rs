@@ -516,6 +516,11 @@ impl DatasetBuilder {
             ));
         }
         if let PlannedLayout::Chunked { chunk_shape } = &self.layout {
+            if self.shape.is_empty() {
+                return Err(Error::InvalidDefinition(
+                    "scalar (0-D) HDF5 datasets cannot use chunked layout".into(),
+                ));
+            }
             if chunk_shape.len() != self.shape.len() {
                 return Err(Error::InvalidDefinition(
                     "chunk shape rank must match dataset rank".into(),
@@ -525,6 +530,17 @@ impl DatasetBuilder {
                 return Err(Error::InvalidDefinition(
                     "chunk dimensions must be non-zero".into(),
                 ));
+            }
+        }
+        if let Some(raw_data) = &self.raw_data {
+            let element_size = datatype_element_size(&self.datatype)?;
+            let expected = expected_data_len(&self.shape, element_size)?;
+            if raw_data.len() != expected {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' expects {expected} data bytes, got {}",
+                    self.name,
+                    raw_data.len()
+                )));
             }
         }
         if let Some(fill_value) = &self.fill_value {
@@ -590,6 +606,8 @@ pub struct AttributeBuilder {
     /// addresses at layout time. Used for HDF5 dimension-scale `REFERENCE_LIST`
     /// back-references.
     object_reference_list: Option<Vec<(String, u32)>>,
+    /// Emit an `H5S_NULL` dataspace (zero-length `NC_CHAR` attributes).
+    null_dataspace: bool,
 }
 
 impl AttributeBuilder {
@@ -608,6 +626,7 @@ impl AttributeBuilder {
             vlen_string_values: None,
             vlen_sequence_values: None,
             object_reference_list: None,
+            null_dataspace: false,
         }
     }
 
@@ -656,6 +675,23 @@ impl AttributeBuilder {
         )
     }
 
+    /// Zero-length fixed-string attribute stored with an `H5S_NULL` dataspace
+    /// (the encoding netCDF-C uses for empty `NC_CHAR` attributes).
+    pub fn null_fixed_string(name: impl Into<String>, encoding: StringEncoding) -> Self {
+        let mut attribute = Self::new(
+            name,
+            Datatype::String {
+                size: StringSize::Fixed(1),
+                encoding,
+                padding: StringPadding::NullPad,
+            },
+            vec![0],
+            Vec::new(),
+        );
+        attribute.null_dataspace = true;
+        attribute
+    }
+
     pub fn fixed_string_vector<S: AsRef<str>>(
         name: impl Into<String>,
         values: &[S],
@@ -688,6 +724,7 @@ impl AttributeBuilder {
             vlen_string_values: None,
             vlen_sequence_values: None,
             object_reference_list: None,
+            null_dataspace: false,
         }
     }
 
@@ -705,6 +742,7 @@ impl AttributeBuilder {
             vlen_string_values: None,
             vlen_sequence_values: None,
             object_reference_list: Some(entries),
+            null_dataspace: false,
         }
     }
 
@@ -745,6 +783,7 @@ impl AttributeBuilder {
             vlen_string_values: Some(strings),
             vlen_sequence_values: None,
             object_reference_list: None,
+            null_dataspace: false,
         })
     }
 
@@ -785,6 +824,7 @@ impl AttributeBuilder {
             vlen_string_values: None,
             vlen_sequence_values: Some(values),
             object_reference_list: None,
+            null_dataspace: false,
         })
     }
 
@@ -1182,6 +1222,7 @@ struct PlannedAttribute {
     datatype: Datatype,
     shape: Vec<u64>,
     raw_data: PlannedAttributeRaw,
+    null_dataspace: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1701,17 +1742,22 @@ fn stabilize_vlen_dataset_storage(
     data_start_address: u64,
     heap: &EncodedGlobalHeap,
 ) -> Result<DataHeapLayout> {
-    let mut layout = compute_data_heap_layout(prepared, data_start_address, &heap.bytes)?;
-    for _ in 0..8 {
-        let mut address_sensitive_size_changed = false;
-        for (prepared_dataset, refs) in prepared
+    // Dataset regions only ever grow: a compressed VLen dataset whose size
+    // oscillates with the (address-dependent) heap references keeps the
+    // largest region seen, so the iteration is monotone and terminates.
+    let mut reserved: Vec<usize> = prepared.iter().map(|p| p.raw_data.len()).collect();
+    let mut layout =
+        compute_data_heap_layout(prepared, &reserved, data_start_address, &heap.bytes)?;
+    for _ in 0..STABILIZE_MAX_ITERATIONS {
+        let mut region_grew = false;
+        for ((prepared_dataset, refs), reserve) in prepared
             .iter_mut()
             .zip(&planned_attributes.dataset_vlen_refs)
+            .zip(reserved.iter_mut())
         {
             let Some(refs) = refs else {
                 continue;
             };
-            let old_data_size = prepared_dataset.data_size;
             let old_chunk_count = prepared_dataset
                 .chunk_index
                 .as_ref()
@@ -1740,14 +1786,16 @@ fn stabilize_vlen_dataset_storage(
             prepared_dataset.raw_data = raw_data;
             prepared_dataset.data_size = data_size;
             prepared_dataset.chunk_index = chunk_index;
-            if data_size != old_data_size {
-                address_sensitive_size_changed = true;
+            let new_len = prepared_dataset.raw_data.len();
+            if new_len > *reserve {
+                *reserve = new_len;
+                region_grew = true;
             }
         }
-        if !address_sensitive_size_changed {
+        if !region_grew {
             return Ok(layout);
         }
-        layout = compute_data_heap_layout(prepared, data_start_address, &heap.bytes)?;
+        layout = compute_data_heap_layout(prepared, &reserved, data_start_address, &heap.bytes)?;
     }
 
     Err(Error::InvalidDefinition(
@@ -1755,22 +1803,23 @@ fn stabilize_vlen_dataset_storage(
     ))
 }
 
+/// Upper bound on VLen address-stabilization passes; regions grow monotonically
+/// and are bounded by the compressed size, so this is only a safety net.
+const STABILIZE_MAX_ITERATIONS: usize = 64;
+
 fn compute_data_heap_layout(
     prepared: &[PreparedDataset<'_>],
+    reserved: &[usize],
     data_start_address: u64,
     heap: &[u8],
 ) -> Result<DataHeapLayout> {
     let mut next_address = data_start_address;
     let mut data_addresses = Vec::with_capacity(prepared.len());
-    for prepared_dataset in prepared {
+    for (prepared_dataset, &region_len) in prepared.iter().zip(reserved) {
         data_addresses.push(next_address);
         if !matches!(prepared_dataset.dataset.layout, PlannedLayout::Compact) {
             next_address = align_u64(
-                checked_add_u64(
-                    next_address,
-                    prepared_dataset.raw_data.len() as u64,
-                    "dataset raw data end",
-                )?,
+                checked_add_u64(next_address, region_len as u64, "dataset raw data end")?,
                 8,
             );
         }
@@ -2207,6 +2256,7 @@ fn plan_attribute(
             datatype: attribute.datatype.clone(),
             shape: attribute.shape.clone(),
             raw_data: PlannedAttributeRaw::GlobalHeapVLenReferences(refs),
+            null_dataspace: false,
         })
     } else if let Some(values) = &attribute.vlen_sequence_values {
         let Datatype::VarLen {
@@ -2229,6 +2279,7 @@ fn plan_attribute(
             datatype: attribute.datatype.clone(),
             shape: attribute.shape.clone(),
             raw_data: PlannedAttributeRaw::GlobalHeapVLenReferences(refs),
+            null_dataspace: false,
         })
     } else if let Some(target_sequences) = &attribute.vlen_object_reference_targets {
         let mut refs = Vec::with_capacity(target_sequences.len());
@@ -2271,6 +2322,7 @@ fn plan_attribute(
             datatype: attribute.datatype.clone(),
             shape: attribute.shape.clone(),
             raw_data: PlannedAttributeRaw::GlobalHeapVLenReferences(refs),
+            null_dataspace: false,
         })
     } else if let Some(entries) = &attribute.object_reference_list {
         // Inline compound of resolved object references + dimension index,
@@ -2293,6 +2345,7 @@ fn plan_attribute(
             datatype: attribute.datatype.clone(),
             shape: attribute.shape.clone(),
             raw_data: PlannedAttributeRaw::Inline(data),
+            null_dataspace: false,
         })
     } else {
         Ok(PlannedAttribute {
@@ -2300,6 +2353,7 @@ fn plan_attribute(
             datatype: attribute.datatype.clone(),
             shape: attribute.shape.clone(),
             raw_data: PlannedAttributeRaw::Inline(attribute.raw_data.clone()),
+            null_dataspace: attribute.null_dataspace,
         })
     }
 }
@@ -2727,12 +2781,9 @@ fn encode_hard_link_message(name: &str, address: u64) -> Result<Vec<u8>> {
 fn encode_attribute_message(attribute: &PlannedAttribute, heap: HeapLayout<'_>) -> Result<Vec<u8>> {
     let name_bytes = attribute.name.as_bytes();
     let datatype = encode_datatype_message(&attribute.datatype)?;
-    // An empty fixed string uses an H5S_NULL dataspace, as netCDF-C does for
-    // zero-length NC_CHAR attributes.
-    let dataspace = if attribute.shape == [0]
-        && attribute.raw_data(heap).is_empty()
-        && matches!(attribute.datatype, Datatype::String { .. })
-    {
+    // A zero-length NC_CHAR attribute uses an H5S_NULL dataspace, as netCDF-C
+    // does; it is opt-in so rank-1 `[0]` string vectors keep their shape.
+    let dataspace = if attribute.null_dataspace {
         vec![2, 0, 0, 2]
     } else {
         encode_dataspace_message(&attribute.shape, None)?
@@ -2931,6 +2982,11 @@ fn encode_datatype_message(datatype: &Datatype) -> Result<Vec<u8>> {
             if n_fields > 0xffff {
                 return Err(Error::UnsupportedFeature(
                     "compound datatype member count exceeds HDF5 class flag capacity".into(),
+                ));
+            }
+            if n_fields == 0 {
+                return Err(Error::InvalidDefinition(
+                    "compound datatype requires at least one member".into(),
                 ));
             }
             let offset_size = compound_member_offset_size(*size);
