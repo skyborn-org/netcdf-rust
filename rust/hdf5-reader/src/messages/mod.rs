@@ -216,101 +216,115 @@ pub fn parse_message(
     offset_size: u8,
     length_size: u8,
 ) -> Result<HdfMessage> {
+    let (msg, _bit_layout) =
+        parse_message_with_bit_layout(type_id, msg_size, cursor, offset_size, length_size)?;
+    Ok(msg)
+}
+
+/// Parse a single header message, also returning any non-default top-level
+/// datatype bit layout carried by a `MSG_DATATYPE` message.
+pub(crate) fn parse_message_with_bit_layout(
+    type_id: u16,
+    msg_size: usize,
+    cursor: &mut Cursor<'_>,
+    offset_size: u8,
+    length_size: u8,
+) -> Result<(HdfMessage, Option<datatype::BitLayout>)> {
     // Short-circuit for NIL (padding) messages.
     if type_id == MSG_NIL {
         if msg_size > 0 {
             cursor.skip(msg_size)?;
         }
-        return Ok(HdfMessage::Nil);
+        return Ok((HdfMessage::Nil, None));
     }
 
     match type_id {
         MSG_DATASPACE => {
             let msg = dataspace::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::Dataspace(msg))
+            Ok((HdfMessage::Dataspace(msg), None))
         }
         MSG_DATATYPE => {
             let start = cursor.position();
-            let msg = datatype::parse(cursor, msg_size)?;
+            let (msg, bit_layout) = datatype::parse_with_bit_layout(cursor, msg_size)?;
             if let Some(raw) = raw_bytes(cursor, start, msg_size) {
                 record_datatype(raw);
             }
-            Ok(HdfMessage::Datatype(msg))
+            Ok((HdfMessage::Datatype(msg), bit_layout))
         }
         MSG_FILL_VALUE_OLD => {
             let msg = fill_value::parse_old(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::FillValue(msg))
+            Ok((HdfMessage::FillValue(msg), None))
         }
         MSG_FILL_VALUE => {
             let msg = fill_value::parse_new(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::FillValue(msg))
+            Ok((HdfMessage::FillValue(msg), None))
         }
         MSG_DATA_LAYOUT => {
             let msg = layout::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::DataLayout(msg))
+            Ok((HdfMessage::DataLayout(msg), None))
         }
         MSG_FILTER_PIPELINE => {
             let msg = filter_pipeline::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::FilterPipeline(msg))
+            Ok((HdfMessage::FilterPipeline(msg), None))
         }
         MSG_ATTRIBUTE => {
             let msg = attribute::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::Attribute(msg))
+            Ok((HdfMessage::Attribute(msg), None))
         }
         MSG_ATTRIBUTE_INFO => {
             let msg = attribute_info::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::AttributeInfo(msg))
+            Ok((HdfMessage::AttributeInfo(msg), None))
         }
         MSG_LINK => {
             let msg = link::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::Link(msg))
+            Ok((HdfMessage::Link(msg), None))
         }
         MSG_LINK_INFO => {
             let msg = link_info::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::LinkInfo(msg))
+            Ok((HdfMessage::LinkInfo(msg), None))
         }
         MSG_GROUP_INFO => {
             let msg = group_info::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::GroupInfo(msg))
+            Ok((HdfMessage::GroupInfo(msg), None))
         }
         MSG_SYMBOL_TABLE => {
             let msg = symbol_table_msg::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::SymbolTable(msg))
+            Ok((HdfMessage::SymbolTable(msg), None))
         }
         MSG_CONTINUATION => {
             let msg = continuation::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::Continuation(msg))
+            Ok((HdfMessage::Continuation(msg), None))
         }
         MSG_MODIFICATION_TIME_OLD => {
             let msg = modification_time::parse_old(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::ModificationTime(msg))
+            Ok((HdfMessage::ModificationTime(msg), None))
         }
         MSG_MODIFICATION_TIME => {
             let msg = modification_time::parse_new(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::ModificationTime(msg))
+            Ok((HdfMessage::ModificationTime(msg), None))
         }
         MSG_BTREE_K => {
             let msg = btree_k::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::BTreeK(msg))
+            Ok((HdfMessage::BTreeK(msg), None))
         }
         MSG_EXTERNAL_FILES => {
             let msg = external_files::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::ExternalFiles(msg))
+            Ok((HdfMessage::ExternalFiles(msg), None))
         }
         MSG_SHARED_TABLE => {
             let msg = shared_table::parse(cursor, offset_size, length_size, msg_size)?;
-            Ok(HdfMessage::SharedTable(msg))
+            Ok((HdfMessage::SharedTable(msg), None))
         }
         MSG_COMMENT => {
             let comment = cursor.read_fixed_string(msg_size)?;
-            Ok(HdfMessage::Comment(comment))
+            Ok((HdfMessage::Comment(comment), None))
         }
         MSG_REFERENCE_COUNT => {
             let count = cursor.read_u32_le()?;
             if msg_size > 4 {
                 cursor.skip(msg_size - 4)?;
             }
-            Ok(HdfMessage::ReferenceCount(count))
+            Ok((HdfMessage::ReferenceCount(count), None))
         }
         _ => {
             // Unknown or unimplemented message — preserve raw bytes.
@@ -319,7 +333,7 @@ pub fn parse_message(
             } else {
                 vec![]
             };
-            Ok(HdfMessage::Unknown { type_id, data })
+            Ok((HdfMessage::Unknown { type_id, data }, None))
         }
     }
 }

@@ -622,14 +622,14 @@ fn collect_fixed_array_chunk_entries_at(
         let Some(page_start) = page_offsets.get(page_idx).copied().flatten() else {
             continue;
         };
-        if !pages.contains_key(&page_idx) {
-            let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
-            let page = read(page_start, page_len)?;
-            verify_trailing_checksum(&page)?;
-            pages.insert(page_idx, page);
-        }
-        let Some(page) = pages.get(&page_idx) else {
-            continue;
+        let page = match pages.entry(page_idx) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
+                let page = read(page_start, page_len)?;
+                verify_trailing_checksum(&page)?;
+                entry.insert(page)
+            }
         };
         let within = geometry.entry_offset(linear_idx.checked_rem(per_page).unwrap_or(0))?;
         push_entry(page, within, offsets)?;

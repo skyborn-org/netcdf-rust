@@ -43,14 +43,63 @@ pub fn decompress_into(data: &[u8], max_output_len: usize, output: &mut Vec<u8>)
     // chunk shape can no longer ask for a multi-gigabyte buffer before a byte is decoded.
     let cap = max_output_len.min(data.len().saturating_mul(1032).saturating_add(64));
     if output.capacity() > max_output_len {
-        // Strict bound: `decompress_vec` writes up to `output.capacity()`, so decode
-        // into an exact-capacity temporary buffer when a caller passed an oversized one.
-        let mut bounded = Vec::new();
-        decompress_into_bounded(data, max_output_len, cap, &mut bounded)?;
-        output.extend_from_slice(&bounded);
-        return Ok(());
+        // Strict bound: `decompress_vec` writes up to `output.capacity()`, so inflate
+        // directly into a slice capped at `cap <= max_output_len` without reallocating.
+        return decompress_into_bounded_slice(data, max_output_len, cap, output);
     }
     decompress_into_bounded(data, max_output_len, cap, output)
+}
+
+fn decompress_into_bounded_slice(
+    data: &[u8],
+    max_output_len: usize,
+    cap: usize,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    output.resize(cap, 0);
+
+    INFLATE_STATE.with(|state| {
+        let mut decoder = state.borrow_mut();
+        decoder.reset(true);
+        let mut remaining = data;
+        let mut written = 0usize;
+        loop {
+            let Some(dst) = output.get_mut(written..cap) else {
+                output.clear();
+                return Err(Error::DecompressionError(
+                    "DEFLATE decompression failed: output cursor out of bounds".into(),
+                ));
+            };
+            let dst_len = dst.len();
+            let before_in = decoder.total_in();
+            let before_out = decoder.total_out();
+            let status = match decoder.decompress(remaining, dst, FlushDecompress::Finish) {
+                Ok(status) => status,
+                Err(e) => {
+                    output.clear();
+                    return Err(Error::DecompressionError(format!(
+                        "DEFLATE decompression failed: {e}"
+                    )));
+                }
+            };
+            let consumed = usize::try_from(decoder.total_in().saturating_sub(before_in))
+                .unwrap_or(remaining.len());
+            let produced =
+                usize::try_from(decoder.total_out().saturating_sub(before_out)).unwrap_or(dst_len);
+            written = written.saturating_add(produced).min(cap);
+            if matches!(status, Status::StreamEnd) || written == max_output_len {
+                output.truncate(written);
+                return Ok(());
+            }
+            remaining = remaining.get(consumed..).unwrap_or(&[]);
+            if consumed == 0 && produced == 0 {
+                output.clear();
+                return Err(Error::DecompressionError(
+                    "DEFLATE decompression failed: stream did not finish".into(),
+                ));
+            }
+        }
+    })
 }
 
 fn decompress_into_bounded(
@@ -183,5 +232,20 @@ mod tests {
         assert_eq!(grow_buf, small);
         decompress_into(&large_z, 281, &mut grow_buf).unwrap();
         assert_eq!(grow_buf, large);
+
+        // Decoding a smaller chunk into a larger-capacity buffer must reuse
+        // the exact same allocation and stop strictly at `max_output_len`.
+        let large_ptr = grow_buf.as_ptr();
+        let large_cap = grow_buf.capacity();
+        assert!(large_cap > 141);
+        decompress_into(&small_z, 141, &mut grow_buf).unwrap();
+        assert_eq!(grow_buf, small);
+        assert_eq!(grow_buf.as_ptr(), large_ptr);
+        assert_eq!(grow_buf.capacity(), large_cap);
+
+        decompress_into(&large_z, 17, &mut grow_buf).unwrap();
+        assert_eq!(grow_buf, large[..17]);
+        assert_eq!(grow_buf.as_ptr(), large_ptr);
+        assert_eq!(grow_buf.capacity(), large_cap);
     }
 }

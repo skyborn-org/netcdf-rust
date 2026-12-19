@@ -794,6 +794,7 @@ fn read_data_block_storage(
 /// How the chunk index numbers a dataset's chunks (`H5D__earray_idx_get_addr`):
 /// row-major over the chunk counts at the maximum dimensions, with the
 /// unlimited dimension moved to the front.
+#[derive(Debug)]
 struct ChunkNumbering {
     /// Dimensions in numbering order: the unlimited one, then the others.
     order: Vec<usize>,
@@ -852,11 +853,19 @@ impl ChunkNumbering {
             })
             .collect();
         // The weight of a position is the product of the later chunk counts.
+        // The leading position's count is never multiplied into a weight, so
+        // only products needed for `weights` must fit in `u64`.
         let mut weights = Vec::with_capacity(ndim);
         let mut weight = 1u64;
-        for &count in max_counts.iter().rev() {
+        for (rev_idx, &count) in max_counts.iter().rev().enumerate() {
             weights.push(weight);
-            weight = weight.saturating_mul(count);
+            if rev_idx.saturating_add(1) < ndim {
+                weight = weight.checked_mul(count).ok_or_else(|| {
+                    Error::InvalidData(
+                        "extensible array chunk stride weight exceeds u64 capacity".into(),
+                    )
+                })?;
+            }
         }
         weights.reverse();
         Ok(ChunkNumbering {
@@ -868,13 +877,18 @@ impl ChunkNumbering {
     }
 
     /// Element index of the chunk at `chunk_indices` (per dimension).
-    fn index(&self, chunk_indices: &[u64]) -> u64 {
+    fn index(&self, chunk_indices: &[u64]) -> Result<u64> {
         self.order
             .iter()
             .zip(&self.weights)
-            .fold(0u64, |index, (&dim, &weight)| {
+            .try_fold(0u64, |index, (&dim, &weight)| {
                 let chunk_index = chunk_indices.get(dim).copied().unwrap_or(0);
-                index.saturating_add(chunk_index.saturating_mul(weight))
+                let term = chunk_index.checked_mul(weight).ok_or_else(|| {
+                    Error::InvalidData("extensible array chunk index overflows u64".into())
+                })?;
+                index.checked_add(term).ok_or_else(|| {
+                    Error::InvalidData("extensible array chunk index overflows u64".into())
+                })
             })
     }
 
@@ -896,16 +910,18 @@ impl ChunkNumbering {
     }
 
     /// One past the largest element index of a chunk inside the extent.
-    fn end(&self) -> u64 {
+    fn end(&self) -> Result<u64> {
         if self.counts.contains(&0) {
-            return 0;
+            return Ok(0);
         }
         let last: Vec<u64> = self
             .counts
             .iter()
             .map(|count| count.saturating_sub(1))
             .collect();
-        self.index(&last).saturating_add(1)
+        self.index(&last)?
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidData("extensible array chunk index overflows u64".into()))
     }
 }
 
@@ -942,7 +958,7 @@ fn linear_target_offsets(
     let mut chunk_indices = first_chunk.to_vec();
     loop {
         let offsets = chunk_offsets(&chunk_indices, chunk_dims)?;
-        targets.push((numbering.index(&chunk_indices), offsets));
+        targets.push((numbering.index(&chunk_indices)?, offsets));
 
         let mut advanced = false;
         for dim in (0..ndim).rev() {
@@ -1229,7 +1245,7 @@ pub(crate) fn collect_extensible_array_chunk_entries_in_set_storage(
         })
         .map(|chunk_indices| {
             let offsets = chunk_offsets(&chunk_indices, chunk_dims)?;
-            Ok((numbering.index(&chunk_indices), offsets))
+            Ok((numbering.index(&chunk_indices)?, offsets))
         })
         .collect::<Result<Vec<_>>>()?;
     collect_extensible_array_chunk_entries_at_storage(
@@ -1277,7 +1293,7 @@ pub fn collect_extensible_array_chunk_entries_storage(
     }
 
     // Entries past the last chunk inside the extent are not read.
-    let num_chunks = numbering.end();
+    let num_chunks = numbering.end()?;
 
     let index = read_index_block_storage(storage, &header, &sb_layout, &params)?;
     let (direct_sblks, _) = index_block_direct_blocks(&header, &sb_layout);
@@ -1617,26 +1633,57 @@ mod tests {
         const U: u64 = UNLIMITED;
         // First unlimited dimension, the other at its maximum: row-major.
         let n = ChunkNumbering::new(&[5, 8], &[2, 4], Some(&[U, 8])).unwrap();
-        assert_eq!(n.index(&[2, 1]), 5);
-        assert_eq!(n.end(), 6);
+        assert_eq!(n.index(&[2, 1]).unwrap(), 5);
+        assert_eq!(n.end().unwrap(), 6);
         // A larger maximum widens every row: 4 chunks per row, 2 in the extent.
         let n = ChunkNumbering::new(&[5, 8], &[2, 4], Some(&[U, 16])).unwrap();
-        assert_eq!(n.index(&[1, 1]), 5);
+        assert_eq!(n.index(&[1, 1]).unwrap(), 5);
         assert_eq!(n.chunk_indices(5), Some(vec![1, 1]));
         assert_eq!(n.chunk_indices(6), None);
-        assert_eq!(n.end(), 10);
+        assert_eq!(n.end().unwrap(), 10);
         // Unlimited last: numbered as if it were first.
         let n = ChunkNumbering::new(&[8, 5], &[4, 2], Some(&[8, U])).unwrap();
-        assert_eq!(n.index(&[1, 0]), 1);
-        assert_eq!(n.index(&[0, 1]), 2);
+        assert_eq!(n.index(&[1, 0]).unwrap(), 1);
+        assert_eq!(n.index(&[0, 1]).unwrap(), 2);
         assert_eq!(n.chunk_indices(5), Some(vec![1, 2]));
         // Unlimited in the middle of three dimensions.
         let n = ChunkNumbering::new(&[2, 25, 3], &[1, 1, 3], Some(&[2, U, 3])).unwrap();
-        assert_eq!(n.index(&[1, 3, 0]), 3 * 2 + 1);
-        assert_eq!(n.end(), 50);
+        assert_eq!(n.index(&[1, 3, 0]).unwrap(), 3 * 2 + 1);
+        assert_eq!(n.end().unwrap(), 50);
         // Without maximum dimensions: the current ones, row-major.
         let n = ChunkNumbering::new(&[5, 8], &[2, 4], None).unwrap();
-        assert_eq!(n.index(&[2, 1]), 5);
+        assert_eq!(n.index(&[2, 1]).unwrap(), 5);
+        // Round-trip inverse mapping holds for every in-extent coordinate.
+        let n = ChunkNumbering::new(&[6, 10, 4], &[2, 5, 2], Some(&[12, U, 8])).unwrap();
+        for a in 0..3 {
+            for b in 0..2 {
+                for c in 0..2 {
+                    let coords = vec![a, b, c];
+                    let linear = n.index(&coords).unwrap();
+                    assert_eq!(n.chunk_indices(linear), Some(coords));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_numbering_rejects_u64_overflow() {
+        // Unused max-extent overflow: max_counts = [10, 2^32, 2^33], counts = [2, 2, 2].
+        let err =
+            ChunkNumbering::new(&[2, 2, 2], &[1, 1, 1], Some(&[10, 1 << 32, 1 << 33])).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+
+        // Active-extent overflow: dataset shape itself exceeds u64 stride weight.
+        let err = ChunkNumbering::new(&[2, 1 << 32, 1 << 33], &[1, 1, 1], None).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+
+        // Leading-dimension weight fits in u64 (2^33), while indexing past the
+        // safe prefix or computing `end()` overflows u64.
+        let n = ChunkNumbering::new(&[1 << 32, 2], &[1, 1], Some(&[1 << 32, 1 << 33])).unwrap();
+        assert_eq!(n.index(&[1, 1]).unwrap(), (1 << 33) + 1);
+        assert_eq!(n.chunk_indices((1 << 33) + 1), Some(vec![1, 1]));
+        assert!(matches!(n.index(&[1 << 31, 0]), Err(Error::InvalidData(_))));
+        assert!(matches!(n.end(), Err(Error::InvalidData(_))));
     }
 
     #[test]

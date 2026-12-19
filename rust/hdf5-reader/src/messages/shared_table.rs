@@ -29,11 +29,8 @@ pub fn parse(
             "unsupported shared message table message version: {version}"
         )));
     }
-    cursor.skip(3)?;
-
     let table_address = cursor.read_offset(offset_size)?;
     let num_indices = cursor.read_u8()?;
-    cursor.skip(3)?;
 
     let consumed = (cursor.position() - start) as usize;
     if consumed < msg_size {
@@ -54,14 +51,28 @@ mod tests {
     fn parses_shared_table_message() {
         let mut bytes = Vec::new();
         bytes.push(0);
-        bytes.extend_from_slice(&[0, 0, 0]);
         bytes.extend_from_slice(&0x1234u64.to_le_bytes());
         bytes.push(2);
-        bytes.extend_from_slice(&[0, 0, 0]);
 
         let mut cursor = Cursor::new(&bytes);
         let msg = parse(&mut cursor, 8, 8, bytes.len()).unwrap();
         assert_eq!(msg.table_address, 0x1234);
         assert_eq!(msg.num_indices, 2);
+        assert_eq!(cursor.position() as usize, bytes.len());
+    }
+
+    #[test]
+    fn parses_shared_table_message_with_4byte_offset_and_padding() {
+        let mut bytes = Vec::new();
+        bytes.push(0);
+        bytes.extend_from_slice(&0x5678u32.to_le_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&[0u8; 6]);
+
+        let mut cursor = Cursor::new(&bytes);
+        let msg = parse(&mut cursor, 4, 4, bytes.len()).unwrap();
+        assert_eq!(msg.table_address, 0x5678);
+        assert_eq!(msg.num_indices, 1);
+        assert_eq!(cursor.position() as usize, bytes.len());
     }
 }

@@ -106,6 +106,11 @@ impl ChunkCache {
         self.max_bytes
     }
 
+    /// Configured slot capacity.
+    pub(crate) fn capacity_slots(&self) -> usize {
+        self.max_slots
+    }
+
     /// Inspect residency without changing statistics or LRU order.
     pub(crate) fn contains(&self, key: &ChunkKey) -> bool {
         self.inner.lock().cache.contains(key)

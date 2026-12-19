@@ -144,6 +144,23 @@ enum ChildObjectKind {
     Other,
 }
 
+enum SoftLinkOutcome {
+    Resolved(ObjectLocation),
+    Dangling,
+    CycleOrLimit(Error),
+}
+
+fn is_link_limit_error(err: &Error) -> bool {
+    matches!(err, Error::Other(msg) if msg.contains("cycle detected")
+        || msg.contains("exceeded maximum depth")
+        || msg.contains("exceeded maximum expansions"))
+}
+
+fn is_dangling_link_error(err: &Error) -> bool {
+    matches!(err, Error::GroupNotFound(_) | Error::DatasetNotFound(_))
+        || matches!(err, Error::Other(msg) if msg.contains("target '") && msg.ends_with("' not found"))
+}
+
 impl Group {
     /// Create a group from a known object header address.
     pub(crate) fn new(
@@ -411,13 +428,14 @@ impl Group {
             match msg {
                 HdfMessage::SymbolTable(st) => {
                     let entries = self.old_group_entries(st)?;
-                    return Ok(entries
+                    let Some((entry_name, target)) = entries
                         .names
                         .get(name)
                         .and_then(|&idx| entries.entries.get(idx))
-                        .and_then(|(entry_name, target)| {
-                            self.resolve_old_style_target(entry_name.clone(), target, walk)
-                        }));
+                    else {
+                        return Ok(None);
+                    };
+                    return self.resolve_old_style_target(entry_name.clone(), target, walk, false);
                 }
                 HdfMessage::Link(link) if link.name == name => {
                     matching_compact_link = Some(link.clone());
@@ -430,7 +448,7 @@ impl Group {
         }
 
         if let Some(link) = matching_compact_link {
-            if let Some(child) = self.resolve_link_message_target(&link, walk)? {
+            if let Some(child) = self.resolve_link_message_target(&link, walk, false)? {
                 return Ok(Some(child));
             }
         }
@@ -461,13 +479,14 @@ impl Group {
                 HdfMessage::SymbolTable(st) => {
                     found_symbol_table = true;
                     let entries = self.old_group_entries(st)?;
-                    children = entries
-                        .entries
-                        .iter()
-                        .filter_map(|(name, target)| {
-                            self.resolve_old_style_target(name.clone(), target, walk)
-                        })
-                        .collect();
+                    children.clear();
+                    for (name, target) in &entries.entries {
+                        if let Some(child) =
+                            self.resolve_old_style_target(name.clone(), target, walk, true)?
+                        {
+                            children.push(child);
+                        }
+                    }
                 }
                 HdfMessage::Link(link) => {
                     links.push(link.clone());
@@ -517,7 +536,7 @@ impl Group {
         children: &mut Vec<ChildEntry>,
     ) -> Result<()> {
         for link in links {
-            if let Some(child) = self.resolve_link_message_target(link, walk)? {
+            if let Some(child) = self.resolve_link_message_target(link, walk, true)? {
                 children.push(child);
             }
         }
@@ -528,6 +547,7 @@ impl Group {
         &self,
         link: &LinkMessage,
         walk: &LinkWalk,
+        skip_cycles: bool,
     ) -> Result<Option<ChildEntry>> {
         match &link.target {
             LinkTarget::Hard { address } => Ok(Some(ChildEntry {
@@ -535,16 +555,13 @@ impl Group {
                 location: self.local_location(*address),
                 creation_order: link.creation_order,
             })),
-            LinkTarget::Soft { path } => {
-                Ok(self
-                    .resolve_soft_link(path, walk)
-                    .ok()
-                    .map(|location| ChildEntry {
-                        name: link.name.clone(),
-                        location,
-                        creation_order: link.creation_order,
-                    }))
-            }
+            LinkTarget::Soft { path } => self.resolve_soft_child(
+                link.name.clone(),
+                path,
+                walk,
+                link.creation_order,
+                skip_cycles,
+            ),
             LinkTarget::External { filename, path } => Ok(self
                 .resolve_external_link(filename, path, walk)?
                 .map(|location| ChildEntry {
@@ -555,23 +572,46 @@ impl Group {
         }
     }
 
-    /// Resolve a symbol table entry. Like soft links in link messages, a soft
-    /// link whose target cannot be resolved is left out.
+    /// Resolve a symbol table entry. Dangling soft links are omitted; during
+    /// enumeration cycle/depth errors are also omitted while I/O and corruption
+    /// errors always propagate.
     fn resolve_old_style_target(
         &self,
         name: String,
         target: &OldStyleTarget,
         walk: &LinkWalk,
-    ) -> Option<ChildEntry> {
-        let location = match target {
-            OldStyleTarget::Hard(address) => self.local_location(*address),
-            OldStyleTarget::Soft(path) => self.resolve_soft_link(path, walk).ok()?,
-        };
-        Some(ChildEntry {
-            name,
-            location,
-            creation_order: None,
-        })
+        skip_cycles: bool,
+    ) -> Result<Option<ChildEntry>> {
+        match target {
+            OldStyleTarget::Hard(address) => Ok(Some(ChildEntry {
+                name,
+                location: self.local_location(*address),
+                creation_order: None,
+            })),
+            OldStyleTarget::Soft(path) => {
+                self.resolve_soft_child(name, path, walk, None, skip_cycles)
+            }
+        }
+    }
+
+    fn resolve_soft_child(
+        &self,
+        name: String,
+        path: &str,
+        walk: &LinkWalk,
+        creation_order: Option<u64>,
+        skip_cycles: bool,
+    ) -> Result<Option<ChildEntry>> {
+        match self.resolve_soft_link_outcome(path, walk)? {
+            SoftLinkOutcome::Resolved(location) => Ok(Some(ChildEntry {
+                name,
+                location,
+                creation_order,
+            })),
+            SoftLinkOutcome::Dangling => Ok(None),
+            SoftLinkOutcome::CycleOrLimit(_) if skip_cycles => Ok(None),
+            SoftLinkOutcome::CycleOrLimit(err) => Err(err),
+        }
     }
 
     /// Read the group's entries without holding the file-wide cache lock.
@@ -774,32 +814,8 @@ impl Group {
                 managed_bytes.len(),
             )?;
 
-            match &link_msg.target {
-                LinkTarget::Hard { address } => {
-                    children.push(ChildEntry {
-                        name: link_msg.name.clone(),
-                        location: self.local_location(*address),
-                        creation_order: link_msg.creation_order,
-                    });
-                }
-                LinkTarget::Soft { path } => {
-                    if let Ok(location) = self.resolve_soft_link(path, walk) {
-                        children.push(ChildEntry {
-                            name: link_msg.name.clone(),
-                            location,
-                            creation_order: link_msg.creation_order,
-                        });
-                    }
-                }
-                LinkTarget::External { filename, path } => {
-                    if let Some(location) = self.resolve_external_link(filename, path, walk)? {
-                        children.push(ChildEntry {
-                            name: link_msg.name.clone(),
-                            location,
-                            creation_order: link_msg.creation_order,
-                        });
-                    }
-                }
+            if let Some(child) = self.resolve_link_message_target(&link_msg, walk, true)? {
+                children.push(child);
             }
         }
 
@@ -857,7 +873,7 @@ impl Group {
                 managed_bytes.len(),
             )?;
             if link_msg.name == name {
-                return self.resolve_link_message_target(&link_msg, walk);
+                return self.resolve_link_message_target(&link_msg, walk, false);
             }
         }
 
@@ -935,16 +951,27 @@ impl Group {
             .get_or_parse_header(child.location.address)
     }
 
-    fn resolve_soft_link(&self, path: &str, walk: &LinkWalk) -> Result<ObjectLocation> {
+    fn resolve_soft_link_outcome(&self, path: &str, walk: &LinkWalk) -> Result<SoftLinkOutcome> {
         let base = if path.starts_with('/') {
             self.root_address
         } else {
             self.address
         };
-        walk.enter(Arc::as_ptr(&self.context) as usize, base, path, "soft link")?;
+        if let Err(err) = walk.enter(Arc::as_ptr(&self.context) as usize, base, path, "soft link") {
+            return if is_link_limit_error(&err) {
+                Ok(SoftLinkOutcome::CycleOrLimit(err))
+            } else {
+                Err(err)
+            };
+        }
         let location = self.resolve_path_location(path, walk, "soft link");
         walk.leave();
-        location
+        match location {
+            Ok(loc) => Ok(SoftLinkOutcome::Resolved(loc)),
+            Err(err) if is_link_limit_error(&err) => Ok(SoftLinkOutcome::CycleOrLimit(err)),
+            Err(err) if is_dangling_link_error(&err) => Ok(SoftLinkOutcome::Dangling),
+            Err(err) => Err(err),
+        }
     }
 
     fn resolve_external_link(
@@ -953,23 +980,26 @@ impl Group {
         path: &str,
         walk: &LinkWalk,
     ) -> Result<Option<ObjectLocation>> {
-        let Some(resolver) = self.context.external_link_resolver.as_ref() else {
+        if self.context.external_link_resolver.is_none() {
             return Ok(None);
-        };
+        }
         walk.enter(
             Arc::as_ptr(&self.context) as usize,
             self.address,
             &format!("{filename}:{path}"),
             "external link",
         )?;
-        let location = resolver.resolve_external_link(filename).and_then(|file| {
-            let Some(file) = file else {
-                return Ok(None);
-            };
-            let root = file.root_group()?;
-            root.resolve_path_location(path, walk, "external link")
-                .map(Some)
-        });
+        let location = self
+            .context
+            .resolve_external_link_file(filename)
+            .and_then(|file| {
+                let Some(file) = file else {
+                    return Ok(None);
+                };
+                let root = file.root_group()?;
+                root.resolve_path_location(path, walk, "external link")
+                    .map(Some)
+            });
         walk.leave();
         location
     }
