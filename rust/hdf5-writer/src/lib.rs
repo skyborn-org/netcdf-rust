@@ -3951,11 +3951,11 @@ fn expected_data_len(shape: &[u64], element_size: usize) -> Result<usize> {
 }
 
 fn size_width_for(value: u64) -> Result<(u8, usize)> {
-    if value <= u8::MAX as u64 {
+    if u8::try_from(value).is_ok() {
         Ok((0, 1))
-    } else if value <= u16::MAX as u64 {
+    } else if u16::try_from(value).is_ok() {
         Ok((1, 2))
-    } else if value <= u32::MAX as u64 {
+    } else if u32::try_from(value).is_ok() {
         Ok((2, 4))
     } else {
         Ok((3, 8))
