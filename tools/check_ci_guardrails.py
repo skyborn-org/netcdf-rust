@@ -22,8 +22,12 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
 import zlib
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 sys.dont_write_bytecode = True
 

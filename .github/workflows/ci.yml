@@ -299,23 +299,13 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Static typecheck with Mypy (Python 3.12)
+      - name: Static typecheck with Mypy (Python 3.10 and 3.12)
         shell: bash
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
-          mypy --python-version 3.12 src/netcdfrust
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.10"
-
-      - name: Static typecheck with Mypy (Python 3.10)
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
-          mypy --python-version 3.10 src/netcdfrust
+          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/netcdfrust
+          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/netcdfrust
 
       - name: Lint GitHub Actions workflows
         env:
