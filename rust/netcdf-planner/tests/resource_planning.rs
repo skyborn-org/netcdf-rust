@@ -316,6 +316,23 @@ fn cooperative_host_lease_tracks_active_and_prunes_stale_entries() {
         .path()
         .join("lease.999999.1048576.2.deadbeef01234567.lock");
     std::fs::write(&stale_path, "pid=999999\n").expect("stale write must succeed");
+    #[cfg(not(unix))]
+    {
+        // On non-Unix targets stale pruning enforces a 5s modification-age grace period;
+        // verify a fresh unlocked file is preserved, then backdate mtime to exercise pruning.
+        let fresh_snap =
+            read_cooperative_ledger(Some(dir.path()), None).expect("fresh ledger read");
+        assert_eq!(fresh_snap.cleaned_stale, 0);
+        assert!(stale_path.exists());
+        let stale_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_path)
+            .expect("open stale file");
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        stale_file
+            .set_modified(past)
+            .expect("set_modified must succeed");
+    }
     let staging_path = dir.path().join(".tmp.999999.deadbeef01234567.lock");
     std::fs::write(&staging_path, "").expect("staging write must succeed");
 
