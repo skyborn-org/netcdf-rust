@@ -1,0 +1,1292 @@
+//! Out-of-core streaming NetCDF writer for Classic (CDF-1/2/5) and NetCDF-4.
+//!
+//! Writes metadata once on [`StreamingNetcdfWriter::create`], streams slabs,
+//! records, or raw chunks straight to a seekable sink without buffering full
+//! variables in memory, and finalizes record counts / B-tree indexes / headers
+//! on [`StreamingNetcdfWriter::finish`].
+
+use std::io::{Seek, SeekFrom, Write};
+
+#[cfg(feature = "netcdf4")]
+use hdf5_writer::{
+    AttributeBuilder as H5AttributeBuilder, FilterDescription as H5FilterDescription,
+    GroupAttributeBuilder as H5GroupAttributeBuilder, StreamingDatasetDef, StreamingDatasetId,
+    StreamingHdf5Writer, WriteOptions as H5WriteOptions, FILTER_DEFLATE as H5_FILTER_DEFLATE,
+    FILTER_FLETCHER32 as H5_FILTER_FLETCHER32, FILTER_SHUFFLE as H5_FILTER_SHUFFLE,
+    UNLIMITED as H5_UNLIMITED,
+};
+
+use netcdf_core::{NcAttrValue, NcFormat, NcType};
+
+use crate::{
+    checked_add, checked_mul_u64, checked_shape_elements, effective_fill_mode, encode_header,
+    plan_variables, require_u32, require_usize, row_major_strides, validate_classic_attr_value,
+    validate_classic_type, validate_root_only_names, variable_fill_pattern, variable_is_record,
+    write_count, write_fill_padding, DimensionId, Error, NcFileBuilder, NcFillMode,
+    NcFillValueType, NcWriteFormat, NcWriteOptions, NcWriteType, PlannedVar, Result, VariableId,
+};
+
+#[cfg(feature = "netcdf4")]
+use crate::{
+    checked_usize, effective_nc4_fill_time, empty_dimension_list_attribute,
+    hdf5_error_to_unsupported, nc4_default_chunk_shape, nc4_hdf5_element_size, nc_attr_to_hdf5,
+    nc_fill_time_to_hdf5, nc_type_to_hdf5, path_leaf_name, validate_nc4_classic_attr_value,
+    validate_nc4_classic_model,
+};
+
+/// Schema builder for [`StreamingNetcdfWriter`].
+///
+/// Wraps [`NcFileBuilder`] without storing variable data arrays.
+#[derive(Debug, Clone, Default)]
+pub struct StreamingNcSchema {
+    inner: NcFileBuilder,
+}
+
+impl StreamingNcSchema {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_dimension(&mut self, name: impl Into<String>, size: u64) -> Result<DimensionId> {
+        self.inner.add_dimension(name, size)
+    }
+
+    pub fn add_dimension_path(
+        &mut self,
+        path: impl Into<String>,
+        size: u64,
+    ) -> Result<DimensionId> {
+        self.inner.add_dimension_path(path, size)
+    }
+
+    pub fn add_unlimited_dimension(&mut self, name: impl Into<String>) -> Result<DimensionId> {
+        self.inner.add_unlimited_dimension(name)
+    }
+
+    pub fn add_unlimited_dimension_path(&mut self, path: impl Into<String>) -> Result<DimensionId> {
+        self.inner.add_unlimited_dimension_path(path)
+    }
+
+    pub fn add_attribute(&mut self, name: impl Into<String>, value: NcAttrValue) -> Result<()> {
+        self.inner.add_attribute(name, value)
+    }
+
+    pub fn add_group_attribute(
+        &mut self,
+        group_path: impl Into<String>,
+        name: impl Into<String>,
+        value: NcAttrValue,
+    ) -> Result<()> {
+        self.inner.add_group_attribute(group_path, name, value)
+    }
+
+    pub fn add_variable<T: NcWriteType>(
+        &mut self,
+        name: impl Into<String>,
+        dimensions: &[DimensionId],
+    ) -> Result<VariableId> {
+        self.inner.add_variable::<T>(name, dimensions)
+    }
+
+    pub fn add_variable_path<T: NcWriteType>(
+        &mut self,
+        path: impl Into<String>,
+        dimensions: &[DimensionId],
+    ) -> Result<VariableId> {
+        self.inner.add_variable_path::<T>(path, dimensions)
+    }
+
+    pub fn add_char_variable(
+        &mut self,
+        name: impl Into<String>,
+        dimensions: &[DimensionId],
+    ) -> Result<VariableId> {
+        self.inner.add_char_variable(name, dimensions)
+    }
+
+    pub fn add_variable_attribute(
+        &mut self,
+        variable: VariableId,
+        name: impl Into<String>,
+        value: NcAttrValue,
+    ) -> Result<()> {
+        self.inner.add_variable_attribute(variable, name, value)
+    }
+
+    pub fn set_fill_mode(&mut self, mode: NcFillMode) -> NcFillMode {
+        self.inner.set_fill_mode(mode)
+    }
+
+    pub fn set_fill_off(&mut self) -> NcFillMode {
+        self.inner.set_fill_off()
+    }
+
+    pub fn set_fill_on(&mut self) -> NcFillMode {
+        self.inner.set_fill_on()
+    }
+
+    pub fn set_variable_fill_value<T: NcFillValueType>(
+        &mut self,
+        variable: VariableId,
+        value: T,
+    ) -> Result<()> {
+        self.inner.set_variable_fill_value(variable, value)
+    }
+
+    pub fn set_variable_fill_mode(&mut self, variable: VariableId, mode: NcFillMode) -> Result<()> {
+        self.inner.set_variable_fill_mode(variable, mode)
+    }
+
+    pub fn set_variable_no_fill(&mut self, variable: VariableId, no_fill: bool) -> Result<()> {
+        self.inner.set_variable_no_fill(variable, no_fill)
+    }
+
+    pub fn set_variable_fill_time(
+        &mut self,
+        variable: VariableId,
+        fill_time: crate::NcFillTime,
+    ) -> Result<()> {
+        self.inner.set_variable_fill_time(variable, fill_time)
+    }
+
+    pub fn set_variable_chunking(
+        &mut self,
+        variable: VariableId,
+        chunk_shape: impl Into<Vec<u64>>,
+    ) -> Result<()> {
+        self.inner.set_variable_chunking(variable, chunk_shape)
+    }
+
+    pub fn set_variable_shuffle(&mut self, variable: VariableId, enabled: bool) -> Result<()> {
+        self.inner.set_variable_shuffle(variable, enabled)
+    }
+
+    pub fn set_variable_deflate(
+        &mut self,
+        variable: VariableId,
+        level: Option<u8>,
+        shuffle: bool,
+    ) -> Result<()> {
+        self.inner.set_variable_deflate(variable, level, shuffle)
+    }
+
+    pub fn set_variable_fletcher32(&mut self, variable: VariableId, enabled: bool) -> Result<()> {
+        self.inner.set_variable_fletcher32(variable, enabled)
+    }
+}
+
+/// Out-of-core NetCDF writer accepting slabs, records, or chunks incrementally.
+pub struct StreamingNetcdfWriter<W: Write + Seek> {
+    format: NcFormat,
+    backend: StreamingBackend<W>,
+}
+
+enum StreamingBackend<W: Write + Seek> {
+    Classic(ClassicStreamingState<W>),
+    #[cfg(feature = "netcdf4")]
+    Nc4(Nc4StreamingState<W>),
+}
+
+struct ClassicStreamingState<W: Write + Seek> {
+    sink: W,
+    format: NcFormat,
+    num_records: u64,
+    record_stride: u64,
+    cursor: u64,
+    file_fill_mode: NcFillMode,
+    dim_sizes: Vec<(u64, bool)>,
+    vars: Vec<PlannedVar>,
+}
+
+#[cfg(feature = "netcdf4")]
+struct Nc4StreamingState<W: Write + Seek> {
+    writer: StreamingHdf5Writer<W>,
+    var_ids: Vec<StreamingDatasetId>,
+    var_dtypes: Vec<NcType>,
+    var_dims: Vec<Vec<DimensionId>>,
+    var_chunked: Vec<bool>,
+    dim_is_unlimited: Vec<bool>,
+    dim_extents: Vec<u64>,
+    hidden_unlimited_scales: Vec<(DimensionId, StreamingDatasetId, Vec<u64>)>,
+}
+
+impl<W: Write + Seek> StreamingNetcdfWriter<W> {
+    /// Open a streaming NetCDF writer on `sink` for the declared `schema`.
+    pub fn create(sink: W, schema: StreamingNcSchema, options: NcWriteOptions) -> Result<Self> {
+        let format = select_streaming_format(&schema.inner, options)?;
+        match format {
+            NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
+                let state = init_classic_stream(sink, &schema.inner, format)?;
+                Ok(Self {
+                    format,
+                    backend: StreamingBackend::Classic(state),
+                })
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFormat::Nc4 | NcFormat::Nc4Classic => {
+                let state = init_nc4_stream(sink, &schema.inner, format)?;
+                Ok(Self {
+                    format,
+                    backend: StreamingBackend::Nc4(state),
+                })
+            }
+            #[cfg(not(feature = "netcdf4"))]
+            NcFormat::Nc4 | NcFormat::Nc4Classic => Err(Error::UnsupportedFeature(
+                "NetCDF-4 streaming writing requires the netcdf4 feature".into(),
+            )),
+        }
+    }
+
+    pub fn format(&self) -> NcFormat {
+        self.format
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        match &self.backend {
+            StreamingBackend::Classic(c) => c.cursor,
+            #[cfg(feature = "netcdf4")]
+            StreamingBackend::Nc4(n) => n.writer.bytes_written(),
+        }
+    }
+
+    /// Write an entire fixed-size variable directly to the sink.
+    pub fn write_variable<T: NcWriteType>(&mut self, var: VariableId, values: &[T]) -> Result<()> {
+        match &mut self.backend {
+            StreamingBackend::Classic(c) => classic_write_full_var(c, var, values),
+            #[cfg(feature = "netcdf4")]
+            StreamingBackend::Nc4(n) => nc4_write_full_var(n, var, values),
+        }
+    }
+
+    /// Write a contiguous N-D hyperslab `(origin, shape)` straight to the sink.
+    pub fn write_slab<T: NcWriteType>(
+        &mut self,
+        var: VariableId,
+        origin: &[u64],
+        shape: &[u64],
+        values: &[T],
+    ) -> Result<()> {
+        match &mut self.backend {
+            StreamingBackend::Classic(c) => classic_write_slab(c, var, origin, shape, values),
+            #[cfg(feature = "netcdf4")]
+            StreamingBackend::Nc4(n) => nc4_write_slab(n, var, origin, shape, values),
+        }
+    }
+
+    /// Write one record slice along leading dimension 0.
+    pub fn write_record<T: NcWriteType>(
+        &mut self,
+        var: VariableId,
+        record_index: u64,
+        values: &[T],
+    ) -> Result<()> {
+        self.write_records(var, record_index, 1, values)
+    }
+
+    /// Write `count` consecutive records starting at `start_record` along
+    /// leading dimension 0.
+    pub fn write_records<T: NcWriteType>(
+        &mut self,
+        var: VariableId,
+        start_record: u64,
+        count: u64,
+        values: &[T],
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let shape: Vec<u64> =
+            match &self.backend {
+                StreamingBackend::Classic(c) => {
+                    let pv = c.vars.get(var.0).ok_or_else(|| {
+                        Error::InvalidDefinition("invalid variable handle".into())
+                    })?;
+                    if pv.def.dim_ids.is_empty() {
+                        return Err(Error::InvalidDefinition(
+                            "scalar variables cannot be written by record".into(),
+                        ));
+                    }
+                    let mut s = Vec::with_capacity(pv.def.dim_ids.len());
+                    s.push(count);
+                    for &did in pv.def.dim_ids.iter().skip(1) {
+                        s.push(c.dim_sizes[did.0].0);
+                    }
+                    s
+                }
+                #[cfg(feature = "netcdf4")]
+                StreamingBackend::Nc4(n) => {
+                    let dims = n.var_dims.get(var.0).ok_or_else(|| {
+                        Error::InvalidDefinition("invalid variable handle".into())
+                    })?;
+                    if dims.is_empty() {
+                        return Err(Error::InvalidDefinition(
+                            "scalar variables cannot be written by record".into(),
+                        ));
+                    }
+                    let mut s = Vec::with_capacity(dims.len());
+                    s.push(count);
+                    for &did in dims.iter().skip(1) {
+                        s.push(n.dim_extents[did.0]);
+                    }
+                    s
+                }
+            };
+        let mut origin = vec![0u64; shape.len()];
+        origin[0] = start_record;
+        self.write_slab(var, &origin, &shape, values)
+    }
+
+    /// Write a single aligned HDF5 chunk directly (NetCDF-4 only).
+    #[cfg(feature = "netcdf4")]
+    pub fn write_chunk<T: NcWriteType>(
+        &mut self,
+        var: VariableId,
+        chunk_coords: &[u64],
+        values: &[T],
+    ) -> Result<()> {
+        let StreamingBackend::Nc4(n) = &mut self.backend else {
+            return Err(Error::UnsupportedFeature(
+                "chunk writes require NetCDF-4 format".into(),
+            ));
+        };
+        let dtype = n
+            .var_dtypes
+            .get(var.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+        if *dtype != T::nc_type() {
+            return Err(Error::TypeMismatch {
+                expected: format!("{dtype:?}"),
+                actual: format!("{:?}", T::nc_type()),
+            });
+        }
+        let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
+        for &v in values {
+            v.write_one_le(&mut bytes);
+        }
+        self.write_chunk_bytes(var, chunk_coords, &bytes)
+    }
+
+    /// Write raw native little-endian bytes for a single aligned HDF5 chunk.
+    #[cfg(feature = "netcdf4")]
+    pub fn write_chunk_bytes(
+        &mut self,
+        var: VariableId,
+        chunk_coords: &[u64],
+        native_le_bytes: &[u8],
+    ) -> Result<()> {
+        let StreamingBackend::Nc4(n) = &mut self.backend else {
+            return Err(Error::UnsupportedFeature(
+                "chunk writes require NetCDF-4 format".into(),
+            ));
+        };
+        let ds_id = *n
+            .var_ids
+            .get(var.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+        n.writer
+            .write_chunk(ds_id, chunk_coords, native_le_bytes)
+            .map_err(hdf5_error_to_unsupported)?;
+        sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)
+    }
+
+    /// Parallel-compress and stream a batch of raw native-endian chunks.
+    #[cfg(feature = "netcdf4")]
+    pub fn write_chunks_bytes(
+        &mut self,
+        var: VariableId,
+        chunks: &[(Vec<u64>, Vec<u8>)],
+    ) -> Result<()> {
+        let StreamingBackend::Nc4(n) = &mut self.backend else {
+            return Err(Error::UnsupportedFeature(
+                "chunk writes require NetCDF-4 format".into(),
+            ));
+        };
+        let ds_id = *n
+            .var_ids
+            .get(var.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+        n.writer
+            .write_chunks(ds_id, chunks)
+            .map_err(hdf5_error_to_unsupported)?;
+        sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)
+    }
+
+    /// Finalize record counts / B-tree indexes / superblock, flush, and return `W`.
+    pub fn finish(self) -> Result<W> {
+        match self.backend {
+            StreamingBackend::Classic(mut c) => {
+                if matches!(c.format, NcFormat::Classic | NcFormat::Offset64) {
+                    require_u32(c.num_records, "record count")?;
+                }
+                c.sink.seek(SeekFrom::Start(4))?;
+                let mut buf = Vec::with_capacity(8);
+                write_count(&mut buf, c.format, c.num_records)?;
+                c.sink.write_all(&buf)?;
+                c.sink.flush()?;
+                Ok(c.sink)
+            }
+            #[cfg(feature = "netcdf4")]
+            StreamingBackend::Nc4(mut n) => {
+                // Ensure hidden unlimited dimension-scale datasets match the final
+                // dimension extents and carry their zero-initialized scale entries.
+                for (dim_id, scale_id, chunk_shape) in n.hidden_unlimited_scales {
+                    let final_len = n.dim_extents[dim_id.0];
+                    if final_len == 0 {
+                        continue;
+                    }
+                    let chunk_len = chunk_shape.first().copied().unwrap_or(1).max(1);
+                    let mut written = 0u64;
+                    let max_block = chunk_len.min(64 * 1024);
+                    while written < final_len {
+                        let step = (final_len - written).min(max_block);
+                        let step_usize = checked_usize(step, "dimension scale block")?;
+                        let zeros =
+                            vec![0u8; step_usize.saturating_mul(std::mem::size_of::<i32>())];
+                        n.writer
+                            .write_slab(scale_id, &[written], &[step], &zeros)
+                            .map_err(hdf5_error_to_unsupported)?;
+                        written += step;
+                    }
+                    n.writer
+                        .set_dataset_shape(scale_id, &[final_len])
+                        .map_err(hdf5_error_to_unsupported)?;
+                }
+                // Sync all datasets that share an unlimited dimension to the max
+                // observed extent along that dimension.
+                for (var_idx, &ds_id) in n.var_ids.iter().enumerate() {
+                    let target_shape: Vec<u64> = n.var_dims[var_idx]
+                        .iter()
+                        .map(|did| n.dim_extents[did.0])
+                        .collect();
+                    if target_shape
+                        != n.writer
+                            .current_shape(ds_id)
+                            .map_err(hdf5_error_to_unsupported)?
+                    {
+                        n.writer
+                            .set_dataset_shape(ds_id, &target_shape)
+                            .map_err(hdf5_error_to_unsupported)?;
+                    }
+                }
+                n.writer.finish().map_err(hdf5_error_to_unsupported)
+            }
+        }
+    }
+}
+
+fn select_streaming_format(builder: &NcFileBuilder, options: NcWriteOptions) -> Result<NcFormat> {
+    match options.format {
+        NcWriteFormat::Nc4 => Ok(NcFormat::Nc4),
+        NcWriteFormat::Nc4Classic => Ok(NcFormat::Nc4Classic),
+        NcWriteFormat::Classic => Ok(NcFormat::Classic),
+        NcWriteFormat::Offset64 => Ok(NcFormat::Offset64),
+        NcWriteFormat::Cdf5 => Ok(NcFormat::Cdf5),
+        NcWriteFormat::AutoClassic => {
+            if builder.requires_cdf5() {
+                Ok(NcFormat::Cdf5)
+            } else {
+                Ok(NcFormat::Classic)
+            }
+        }
+    }
+}
+
+fn validate_classic_schema(builder: &NcFileBuilder, format: NcFormat) -> Result<()> {
+    let unlimited_count = builder.dimensions.iter().filter(|d| d.is_unlimited).count();
+    if unlimited_count > 1 {
+        return Err(Error::RequiresNetcdf4 {
+            reason: "classic NetCDF supports at most one unlimited dimension".into(),
+        });
+    }
+    if format != NcFormat::Cdf5 && builder.requires_cdf5() {
+        return Err(Error::FormatCapacityExceeded {
+            reason: "CDF-5 is required for unsigned/64-bit integer or 64-bit count schema".into(),
+        });
+    }
+    validate_root_only_names(builder)?;
+    for attr in &builder.attributes {
+        validate_classic_attr_value(&attr.value)?;
+    }
+    for var in &builder.variables {
+        if var.storage.has_nc4_options() {
+            return Err(Error::RequiresNetcdf4 {
+                reason: format!("variable '{}' uses NetCDF-4 storage options", var.name),
+            });
+        }
+        for attr in &var.attributes {
+            validate_classic_attr_value(&attr.value)?;
+        }
+        validate_classic_type(&var.dtype)?;
+        if var
+            .dim_ids
+            .iter()
+            .skip(1)
+            .any(|id| builder.dimensions[id.0].is_unlimited)
+        {
+            return Err(Error::InvalidDefinition(format!(
+                "record dimension must be first for variable '{}'",
+                var.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn init_classic_stream<W: Write + Seek>(
+    mut sink: W,
+    builder: &NcFileBuilder,
+    format: NcFormat,
+) -> Result<ClassicStreamingState<W>> {
+    validate_classic_schema(builder, format)?;
+    let mut vars = plan_variables(builder, 0)?;
+    let header0 = encode_header(builder, format, 0, &vars)?;
+    vars = plan_variables(builder, u64::try_from(header0.len()).unwrap_or(0))?;
+    let header = encode_header(builder, format, 0, &vars)?;
+    vars = plan_variables(builder, u64::try_from(header.len()).unwrap_or(0))?;
+    let header = encode_header(builder, format, 0, &vars)?;
+
+    if format == NcFormat::Classic {
+        for var in &vars {
+            require_u32(var.begin, "CDF-1 variable offset")?;
+        }
+    }
+    let record_stride = vars
+        .iter()
+        .filter(|v| v.is_record)
+        .try_fold(0u64, |acc, v| {
+            checked_add(acc, v.layout_vsize, "record stride")
+        })?;
+    let header_len = u64::try_from(header.len())
+        .map_err(|_| Error::InvalidDefinition("classic header length overflow".into()))?;
+    sink.seek(SeekFrom::Start(0))?;
+    sink.write_all(&header)?;
+
+    // Track cursor past fixed variables; in Fill mode prefill fixed variables once.
+    let mut cursor = header_len;
+    for var in &vars {
+        if !var.is_record {
+            let var_end = checked_add(var.begin, var.layout_vsize, "fixed variable end")?;
+            if effective_fill_mode(builder.fill_mode, &var.def) != NcFillMode::NoFill
+                && var.layout_vsize > 0
+            {
+                let pattern = variable_fill_pattern(&var.def)?;
+                write_classic_fill_region(&mut sink, var.begin, var.layout_vsize, &pattern)?;
+            }
+            cursor = cursor.max(var_end);
+        }
+    }
+    let dim_sizes = builder
+        .dimensions
+        .iter()
+        .map(|d| (d.size, d.is_unlimited))
+        .collect();
+    let _ = variable_is_record;
+    Ok(ClassicStreamingState {
+        sink,
+        format,
+        num_records: 0,
+        record_stride,
+        cursor,
+        file_fill_mode: builder.fill_mode,
+        dim_sizes,
+        vars,
+    })
+}
+
+fn write_classic_fill_region<W: Write + Seek>(
+    sink: &mut W,
+    offset: u64,
+    byte_len: u64,
+    pattern: &[u8],
+) -> Result<()> {
+    const BLOCK_BYTES: usize = 64 * 1024;
+    let unit = pattern.len().max(1);
+    let block_len = (BLOCK_BYTES / unit).max(1).saturating_mul(unit);
+    let mut block = vec![0u8; block_len];
+    if !pattern.is_empty() {
+        for slot in block.chunks_exact_mut(pattern.len()) {
+            slot.copy_from_slice(pattern);
+        }
+    }
+    sink.seek(SeekFrom::Start(offset))?;
+    let mut remaining = byte_len;
+    while remaining > 0 {
+        let step = require_usize(
+            remaining.min(u64::try_from(block.len()).unwrap_or(u64::MAX)),
+            "classic fill write step",
+        )?;
+        sink.write_all(&block[..step])?;
+        remaining -= u64::try_from(step)
+            .map_err(|_| Error::InvalidDefinition("classic fill step overflow".into()))?;
+    }
+    Ok(())
+}
+
+fn classic_write_full_var<W: Write + Seek, T: NcWriteType>(
+    state: &mut ClassicStreamingState<W>,
+    var: VariableId,
+    values: &[T],
+) -> Result<()> {
+    let pv = state
+        .vars
+        .get(var.0)
+        .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+    if pv.is_record {
+        let rank = pv.def.dim_ids.len();
+        let rec_elems = pv.def.dim_ids.iter().skip(1).try_fold(1u64, |acc, did| {
+            checked_mul_u64(acc, state.dim_sizes[did.0].0, "rec elems")
+        })?;
+        if rec_elems == 0 {
+            return Ok(());
+        }
+        let val_len = u64::try_from(values.len())
+            .map_err(|_| Error::InvalidDefinition("value count overflow".into()))?;
+        if val_len % rec_elems != 0 {
+            return Err(Error::DataLengthMismatch {
+                expected: require_usize((val_len / rec_elems + 1) * rec_elems, "record elems")?,
+                actual: values.len(),
+            });
+        }
+        let count = val_len / rec_elems;
+        let mut shape = Vec::with_capacity(rank);
+        shape.push(count);
+        for &did in pv.def.dim_ids.iter().skip(1) {
+            shape.push(state.dim_sizes[did.0].0);
+        }
+        let origin = vec![0u64; rank];
+        return classic_write_slab(state, var, &origin, &shape, values);
+    }
+    let shape: Vec<u64> = pv
+        .def
+        .dim_ids
+        .iter()
+        .map(|did| state.dim_sizes[did.0].0)
+        .collect();
+    let origin = vec![0u64; shape.len()];
+    classic_write_slab(state, var, &origin, &shape, values)
+}
+
+fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
+    state: &mut ClassicStreamingState<W>,
+    var: VariableId,
+    origin: &[u64],
+    shape: &[u64],
+    values: &[T],
+) -> Result<()> {
+    let pv = state
+        .vars
+        .get(var.0)
+        .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?
+        .clone();
+    if pv.def.dtype != T::nc_type() {
+        return Err(Error::TypeMismatch {
+            expected: format!("{:?}", pv.def.dtype),
+            actual: format!("{:?}", T::nc_type()),
+        });
+    }
+    let rank = pv.def.dim_ids.len();
+    if origin.len() != rank || shape.len() != rank {
+        return Err(Error::InvalidDefinition(format!(
+            "slab rank mismatch for variable '{}': expected {rank}",
+            pv.def.name
+        )));
+    }
+    let expected_elems = require_usize(
+        checked_shape_elements(shape, "slab element count")?,
+        "slab element count",
+    )?;
+    if values.len() != expected_elems {
+        return Err(Error::DataLengthMismatch {
+            expected: expected_elems,
+            actual: values.len(),
+        });
+    }
+    if expected_elems == 0 {
+        return Ok(());
+    }
+
+    let elem_size = pv.def.dtype.size()?;
+    let elem_u64 = u64::try_from(elem_size)
+        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+    let mut encoded = Vec::with_capacity(values.len().saturating_mul(elem_size));
+    for &v in values {
+        v.write_one_be(&mut encoded);
+    }
+
+    if pv.is_record {
+        let rec_start = origin[0];
+        let rec_count = shape[0];
+        let rec_end = checked_add(rec_start, rec_count, "record end")?;
+        if rec_end > state.num_records {
+            if rec_start > state.num_records {
+                // Prefill skipped records for Fill-mode record variables only.
+                for r in state.num_records..rec_start {
+                    for rv in &state.vars {
+                        if rv.is_record
+                            && effective_fill_mode(state.file_fill_mode, &rv.def)
+                                != NcFillMode::NoFill
+                        {
+                            let pos = checked_add(
+                                rv.begin,
+                                checked_mul_u64(r, state.record_stride, "rec off")?,
+                                "rec pos",
+                            )?;
+                            let pat = variable_fill_pattern(&rv.def)?;
+                            write_classic_fill_region(&mut state.sink, pos, rv.layout_vsize, &pat)?;
+                        }
+                    }
+                }
+            }
+            state.num_records = rec_end;
+        }
+        let trailing_dims: Vec<u64> = pv
+            .def
+            .dim_ids
+            .iter()
+            .skip(1)
+            .map(|did| state.dim_sizes[did.0].0)
+            .collect();
+        let slab_rec_elems = require_usize(
+            checked_shape_elements(&shape[1..], "record slab elems")?,
+            "record slab elems",
+        )?;
+        let slab_rec_bytes = slab_rec_elems.saturating_mul(elem_size);
+        let full_rec_cover = origin[1..].iter().all(|&o| o == 0) && shape[1..] == trailing_dims;
+        let pad_len = pv.layout_vsize - pv.record_slab_len;
+        let no_fill = effective_fill_mode(state.file_fill_mode, &pv.def) == NcFillMode::NoFill;
+        let fill_pat = if pad_len > 0 && !no_fill {
+            variable_fill_pattern(&pv.def)?
+        } else {
+            Vec::new()
+        };
+
+        for r in 0..rec_count {
+            let rec_idx = rec_start + r;
+            let rec_base = checked_add(
+                pv.begin,
+                checked_mul_u64(rec_idx, state.record_stride, "record stride")?,
+                "record address",
+            )?;
+            let src_start = require_usize(r, "record index")?.saturating_mul(slab_rec_bytes);
+            if full_rec_cover {
+                state.sink.seek(SeekFrom::Start(rec_base))?;
+                state
+                    .sink
+                    .write_all(&encoded[src_start..src_start + slab_rec_bytes])?;
+                if pad_len > 0 {
+                    write_fill_padding(&mut state.sink, pad_len, &fill_pat)?;
+                }
+            } else {
+                write_strided_rows(
+                    &mut state.sink,
+                    rec_base,
+                    &trailing_dims,
+                    &origin[1..],
+                    &shape[1..],
+                    elem_u64,
+                    &encoded[src_start..src_start + slab_rec_bytes],
+                )?;
+            }
+            let end_pos = checked_add(rec_base, pv.layout_vsize, "record end")?;
+            state.cursor = state.cursor.max(end_pos);
+        }
+        return Ok(());
+    }
+
+    let full_shape: Vec<u64> = pv
+        .def
+        .dim_ids
+        .iter()
+        .map(|did| state.dim_sizes[did.0].0)
+        .collect();
+    if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
+        state.sink.seek(SeekFrom::Start(pv.begin))?;
+        state.sink.write_all(&encoded)?;
+        let pad_len = pv.layout_vsize - pv.fixed_data_len;
+        if pad_len > 0 {
+            let pat = if effective_fill_mode(state.file_fill_mode, &pv.def) == NcFillMode::NoFill {
+                Vec::new()
+            } else {
+                variable_fill_pattern(&pv.def)?
+            };
+            write_fill_padding(&mut state.sink, pad_len, &pat)?;
+        }
+    } else {
+        write_strided_rows(
+            &mut state.sink,
+            pv.begin,
+            &full_shape,
+            origin,
+            shape,
+            elem_u64,
+            &encoded,
+        )?;
+    }
+    state.cursor = state
+        .cursor
+        .max(checked_add(pv.begin, pv.layout_vsize, "fixed end")?);
+    Ok(())
+}
+
+fn write_strided_rows<W: Write + Seek>(
+    sink: &mut W,
+    base_addr: u64,
+    full_shape: &[u64],
+    origin: &[u64],
+    slab_shape: &[u64],
+    elem_u64: u64,
+    encoded: &[u8],
+) -> Result<()> {
+    let rank = full_shape.len();
+    for d in 0..rank {
+        let end = checked_add(origin[d], slab_shape[d], "slab end")?;
+        if end > full_shape[d] {
+            return Err(Error::InvalidDefinition(format!(
+                "slab range {}..{end} exceeds dimension {d} size {}",
+                origin[d], full_shape[d]
+            )));
+        }
+    }
+    if rank == 0 {
+        sink.seek(SeekFrom::Start(base_addr))?;
+        sink.write_all(encoded)?;
+        return Ok(());
+    }
+    let dst_strides = row_major_strides(full_shape, "classic dst stride")?;
+    let src_strides = row_major_strides(slab_shape, "classic src stride")?;
+    let row_bytes = require_usize(
+        checked_mul_u64(slab_shape[rank - 1], elem_u64, "row bytes")?,
+        "row bytes",
+    )?;
+    let outer = require_usize(
+        checked_shape_elements(&slab_shape[..rank - 1], "outer rows")?,
+        "outer rows",
+    )?;
+    let mut coords = vec![0u64; rank - 1];
+    for row_idx in 0..outer {
+        let mut src_elem = 0u64;
+        let mut dst_elem = origin[rank - 1];
+        for d in 0..rank - 1 {
+            src_elem = checked_add(
+                src_elem,
+                checked_mul_u64(coords[d], src_strides[d], "src off")?,
+                "src off",
+            )?;
+            dst_elem = checked_add(
+                dst_elem,
+                checked_mul_u64(origin[d] + coords[d], dst_strides[d], "dst off")?,
+                "dst off",
+            )?;
+        }
+        let src_byte = require_usize(checked_mul_u64(src_elem, elem_u64, "src byte")?, "src byte")?;
+        let dst_addr = checked_add(
+            base_addr,
+            checked_mul_u64(dst_elem, elem_u64, "dst byte")?,
+            "dst addr",
+        )?;
+        sink.seek(SeekFrom::Start(dst_addr))?;
+        sink.write_all(&encoded[src_byte..src_byte + row_bytes])?;
+        if row_idx + 1 < outer {
+            for d in (0..rank - 1).rev() {
+                coords[d] += 1;
+                if coords[d] < slab_shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn init_nc4_stream<W: Write + Seek>(
+    sink: W,
+    builder: &NcFileBuilder,
+    format: NcFormat,
+) -> Result<Nc4StreamingState<W>> {
+    if format == NcFormat::Nc4Classic {
+        validate_nc4_classic_model(builder)?;
+        for variable in &builder.variables {
+            validate_classic_type(&variable.dtype)?;
+            for attr in &variable.attributes {
+                validate_nc4_classic_attr_value(&attr.value)?;
+            }
+        }
+        for attr in &builder.attributes {
+            validate_nc4_classic_attr_value(&attr.value)?;
+        }
+    }
+
+    let mut root_attrs = Vec::new();
+    if format == NcFormat::Nc4Classic {
+        root_attrs.push(
+            H5AttributeBuilder::scalar("_nc3_strict", 1_i32).map_err(hdf5_error_to_unsupported)?,
+        );
+    }
+    for attr in &builder.attributes {
+        root_attrs.push(nc_attr_to_hdf5(attr)?);
+    }
+    let mut group_attrs = Vec::new();
+    for ga in &builder.group_attributes {
+        group_attrs.push(H5GroupAttributeBuilder::new(
+            ga.group_path.as_str(),
+            nc_attr_to_hdf5(&ga.attribute)?,
+        ));
+    }
+
+    let mut h5_defs = Vec::new();
+    let mut hidden_scale_indices: Vec<(DimensionId, usize, Vec<u64>)> = Vec::new();
+    let mut fixed_scale_fills: Vec<(usize, u64)> = Vec::new();
+
+    for (dim_id, dim) in builder.dimensions.iter().enumerate() {
+        if builder
+            .coordinate_variable_for_dimension(DimensionId(dim_id))
+            .is_some()
+        {
+            continue;
+        }
+        let init_size = if dim.is_unlimited { 0 } else { dim.size };
+        let mut def = StreamingDatasetDef::typed::<i32>(&dim.name, vec![init_size])
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string(
+                "NAME",
+                format!(
+                    "This is a netCDF dimension but not a netCDF variable. {}",
+                    path_leaf_name(&dim.name)
+                ),
+            ))
+            .attribute(
+                H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id as i32)
+                    .map_err(hdf5_error_to_unsupported)?,
+            );
+        if let Some(ref_list) = builder.reference_list_attribute(DimensionId(dim_id))? {
+            def = def.attribute(ref_list);
+        }
+        let ds_idx = h5_defs.len();
+        if dim.is_unlimited {
+            let chunk_shape = nc4_default_chunk_shape(&[1], std::mem::size_of::<i32>())?;
+            def = def
+                .max_shape(vec![H5_UNLIMITED])
+                .chunked(chunk_shape.clone());
+            hidden_scale_indices.push((DimensionId(dim_id), ds_idx, chunk_shape));
+        } else {
+            fixed_scale_fills.push((ds_idx, init_size));
+        }
+        h5_defs.push(def);
+    }
+
+    let mut var_ds_indices = Vec::with_capacity(builder.variables.len());
+    let mut var_dtypes = Vec::with_capacity(builder.variables.len());
+    let mut var_dims = Vec::with_capacity(builder.variables.len());
+    let mut var_chunked = Vec::with_capacity(builder.variables.len());
+
+    for variable in &builder.variables {
+        if matches!(variable.dtype, NcType::String | NcType::VLen { .. }) {
+            return Err(Error::UnsupportedFeature(format!(
+                "streaming writer does not yet support heap-backed variable '{}' ({:?})",
+                variable.name, variable.dtype
+            )));
+        }
+        let init_shape: Vec<u64> = variable
+            .dim_ids
+            .iter()
+            .map(|id| {
+                let d = &builder.dimensions[id.0];
+                if d.is_unlimited {
+                    0
+                } else {
+                    d.size
+                }
+            })
+            .collect();
+        let max_shape = builder.nc4_variable_max_shape(variable);
+        let fill_time = nc_fill_time_to_hdf5(effective_nc4_fill_time(builder.fill_mode, variable));
+
+        let mut def = StreamingDatasetDef::new(
+            &variable.name,
+            nc_type_to_hdf5(&variable.dtype)?,
+            init_shape.clone(),
+        )
+        .fill_time(fill_time);
+        if let Some(fv) = &variable.fill_value {
+            def = def.fill_value(fv.hdf5_bytes.clone());
+        }
+        let chunk_shape = match &variable.storage.chunk_shape {
+            Some(cs) => Some(cs.clone()),
+            None if max_shape.is_some() || variable.storage.has_filters() => Some(
+                nc4_default_chunk_shape(&init_shape, nc4_hdf5_element_size(&variable.dtype)?)?,
+            ),
+            None => None,
+        };
+        if let Some(ms) = max_shape {
+            def = def.max_shape(ms);
+        }
+        let is_chunked = chunk_shape.is_some();
+        if let Some(cs) = chunk_shape {
+            def = def.chunked(cs);
+        }
+        for filter in streaming_nc4_filters(variable) {
+            def = def.filter(filter);
+        }
+
+        if builder.variable_is_coordinate_scale(variable)? {
+            let dim_id = variable.dim_ids[0];
+            def = def
+                .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+                .attribute(H5AttributeBuilder::fixed_string(
+                    "NAME",
+                    path_leaf_name(&builder.dimensions[dim_id.0].name),
+                ))
+                .attribute(
+                    H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id.0 as i32)
+                        .map_err(hdf5_error_to_unsupported)?,
+                );
+            if variable.dim_ids.len() > 1 {
+                let coords: Vec<i32> = variable
+                    .dim_ids
+                    .iter()
+                    .map(|id| {
+                        i32::try_from(id.0).map_err(|_| {
+                            Error::InvalidDefinition("dimension id exceeds i32 capacity".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                def = def.attribute(
+                    H5AttributeBuilder::vector("_Netcdf4Coordinates", &coords)
+                        .map_err(hdf5_error_to_unsupported)?,
+                );
+            }
+            if let Some(ref_list) = builder.reference_list_attribute(dim_id)? {
+                def = def.attribute(ref_list);
+            }
+        } else if variable.dim_ids.is_empty() {
+            def = def.attribute(empty_dimension_list_attribute());
+        } else {
+            def = def.attribute(builder.dimension_list_attribute(variable)?);
+        }
+        for attr in &variable.attributes {
+            def = def.attribute(nc_attr_to_hdf5(attr)?);
+        }
+
+        var_ds_indices.push(h5_defs.len());
+        var_dtypes.push(variable.dtype.clone());
+        var_dims.push(variable.dim_ids.clone());
+        var_chunked.push(is_chunked);
+        h5_defs.push(def);
+    }
+
+    let ds_names: Vec<String> = h5_defs.iter().map(|d| d.name().to_string()).collect();
+    let mut writer = StreamingHdf5Writer::create(
+        sink,
+        h5_defs,
+        root_attrs,
+        group_attrs,
+        H5WriteOptions::default(),
+    )
+    .map_err(hdf5_error_to_unsupported)?;
+
+    // Resolve handles by dataset name so order cannot drift.
+    let mut all_ids = Vec::with_capacity(ds_names.len());
+    for name in &ds_names {
+        let id = writer.dataset_id(name).ok_or_else(|| {
+            Error::InvalidDefinition(format!("missing streaming dataset handle for '{name}'"))
+        })?;
+        all_ids.push(id);
+    }
+    // Zero-initialize fixed hidden dimension-scale datasets once.
+    for (ds_idx, size) in fixed_scale_fills {
+        if size > 0 {
+            let zeros = vec![0u8; checked_usize(size, "scale size")?.saturating_mul(4)];
+            writer
+                .write_contiguous_at(all_ids[ds_idx], 0, &zeros)
+                .map_err(hdf5_error_to_unsupported)?;
+        }
+    }
+
+    let hidden_unlimited_scales = hidden_scale_indices
+        .into_iter()
+        .map(|(did, idx, cs)| (did, all_ids[idx], cs))
+        .collect();
+    let var_ids = var_ds_indices.into_iter().map(|idx| all_ids[idx]).collect();
+    let dim_is_unlimited = builder.dimensions.iter().map(|d| d.is_unlimited).collect();
+    let dim_extents = builder
+        .dimensions
+        .iter()
+        .map(|d| if d.is_unlimited { 0 } else { d.size })
+        .collect();
+
+    Ok(Nc4StreamingState {
+        writer,
+        var_ids,
+        var_dtypes,
+        var_dims,
+        var_chunked,
+        dim_is_unlimited,
+        dim_extents,
+        hidden_unlimited_scales,
+    })
+}
+
+#[cfg(feature = "netcdf4")]
+fn streaming_nc4_filters(variable: &crate::VariableDef) -> Vec<H5FilterDescription> {
+    crate::nc4_variable_filters(variable)
+}
+
+#[cfg(feature = "netcdf4")]
+fn nc4_write_full_var<W: Write + Seek, T: NcWriteType>(
+    state: &mut Nc4StreamingState<W>,
+    var: VariableId,
+    values: &[T],
+) -> Result<()> {
+    let dtype = state
+        .var_dtypes
+        .get(var.0)
+        .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+    if *dtype != T::nc_type() {
+        return Err(Error::TypeMismatch {
+            expected: format!("{dtype:?}"),
+            actual: format!("{:?}", T::nc_type()),
+        });
+    }
+    let dims = &state.var_dims[var.0];
+    let unlimited_positions: Vec<usize> = dims
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, did)| state.dim_is_unlimited[did.0].then_some(pos))
+        .collect();
+    let mut shape: Vec<u64> = dims.iter().map(|did| state.dim_extents[did.0]).collect();
+    if unlimited_positions.len() == 1 {
+        let u_pos = unlimited_positions[0];
+        let known = dims
+            .iter()
+            .enumerate()
+            .filter(|&(p, _)| p != u_pos)
+            .try_fold(1u64, |acc, (_, did)| {
+                checked_mul_u64(acc, state.dim_extents[did.0], "known dim product")
+            })?;
+        let val_len = u64::try_from(values.len())
+            .map_err(|_| Error::InvalidDefinition("value count overflow".into()))?;
+        if known == 0 || val_len % known != 0 {
+            return Err(Error::DataLengthMismatch {
+                expected: require_usize(known, "slab product")?,
+                actual: values.len(),
+            });
+        }
+        shape[u_pos] = val_len / known;
+    }
+    let origin = vec![0u64; shape.len()];
+    nc4_write_slab(state, var, &origin, &shape, values)
+}
+
+#[cfg(feature = "netcdf4")]
+fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
+    state: &mut Nc4StreamingState<W>,
+    var: VariableId,
+    origin: &[u64],
+    shape: &[u64],
+    values: &[T],
+) -> Result<()> {
+    let dtype = state
+        .var_dtypes
+        .get(var.0)
+        .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+    if *dtype != T::nc_type() {
+        return Err(Error::TypeMismatch {
+            expected: format!("{dtype:?}"),
+            actual: format!("{:?}", T::nc_type()),
+        });
+    }
+    let ds_id = state.var_ids[var.0];
+    let elem_size = dtype.size()?;
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
+    for &v in values {
+        v.write_one_le(&mut bytes);
+    }
+
+    if state.var_chunked[var.0] {
+        state
+            .writer
+            .write_slab(ds_id, origin, shape, &bytes)
+            .map_err(hdf5_error_to_unsupported)?;
+        sync_nc4_dim_extents_from_dataset(state, var.0, ds_id)?;
+    } else {
+        let full_shape: Vec<u64> = state.var_dims[var.0]
+            .iter()
+            .map(|did| state.dim_extents[did.0])
+            .collect();
+        let rank = full_shape.len();
+        if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
+            state
+                .writer
+                .write_contiguous_at(ds_id, 0, &bytes)
+                .map_err(hdf5_error_to_unsupported)?;
+        } else {
+            let elem_u64 = u64::try_from(elem_size)
+                .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+            let dst_strides = row_major_strides(&full_shape, "nc4 contig dst stride")?;
+            let src_strides = row_major_strides(shape, "nc4 contig src stride")?;
+            let row_bytes = require_usize(
+                checked_mul_u64(shape[rank - 1], elem_u64, "row bytes")?,
+                "row bytes",
+            )?;
+            let outer = require_usize(
+                checked_shape_elements(&shape[..rank - 1], "outer rows")?,
+                "outer rows",
+            )?;
+            let mut coords = vec![0u64; rank - 1];
+            for row_idx in 0..outer {
+                let mut src_elem = 0u64;
+                let mut dst_elem = origin[rank - 1];
+                for d in 0..rank - 1 {
+                    src_elem = checked_add(
+                        src_elem,
+                        checked_mul_u64(coords[d], src_strides[d], "src off")?,
+                        "src off",
+                    )?;
+                    dst_elem = checked_add(
+                        dst_elem,
+                        checked_mul_u64(origin[d] + coords[d], dst_strides[d], "dst off")?,
+                        "dst off",
+                    )?;
+                }
+                let src_byte =
+                    require_usize(checked_mul_u64(src_elem, elem_u64, "src byte")?, "src byte")?;
+                let dst_byte = checked_mul_u64(dst_elem, elem_u64, "dst byte")?;
+                state
+                    .writer
+                    .write_contiguous_at(ds_id, dst_byte, &bytes[src_byte..src_byte + row_bytes])
+                    .map_err(hdf5_error_to_unsupported)?;
+                if row_idx + 1 < outer {
+                    for d in (0..rank - 1).rev() {
+                        coords[d] += 1;
+                        if coords[d] < shape[d] {
+                            break;
+                        }
+                        coords[d] = 0;
+                    }
+                }
+            }
+        }
+    }
+    let _ = (H5_FILTER_SHUFFLE, H5_FILTER_DEFLATE, H5_FILTER_FLETCHER32);
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn sync_nc4_dim_extents_from_dataset<W: Write + Seek>(
+    state: &mut Nc4StreamingState<W>,
+    var_idx: usize,
+    ds_id: StreamingDatasetId,
+) -> Result<()> {
+    let cur = state
+        .writer
+        .current_shape(ds_id)
+        .map_err(hdf5_error_to_unsupported)?;
+    for (did, &extent) in state.var_dims[var_idx].iter().zip(cur) {
+        if state.dim_is_unlimited[did.0] && extent > state.dim_extents[did.0] {
+            state.dim_extents[did.0] = extent;
+        }
+    }
+    Ok(())
+}

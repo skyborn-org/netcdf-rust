@@ -1,0 +1,1480 @@
+//! Out-of-core streaming HDF5 writer.
+//!
+//! Writes headers up front with fixed-width slots, streams raw or
+//! parallel-compressed chunks directly to a seekable sink without buffering
+//! whole datasets in memory, appends version-1 B-tree chunk indexes at EOF,
+//! and patches dataset headers plus the superblock on [`StreamingHdf5Writer::finish`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom, Write};
+
+use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
+
+use crate::filters::encode_chunks_indexed;
+use crate::{
+    align_u64, checked_add_u64, checked_mul_u64, checked_mul_usize, checked_usize, copy_chunk_rows,
+    datatype_element_size, datatype_numeric_order, encode_btree_v1_chunk_index_abs,
+    encode_dataset_header_raw, encode_global_heap, encode_group_header_from_plan,
+    encode_superblock_v2, expected_data_len, increment_row_major_index, pad_sink_to,
+    plan_attribute_list, plan_group_hierarchy_from_meta, row_major_strides, validate_attributes,
+    validate_group_attributes, validate_name, validate_writer_filters_raw, AllocTime,
+    AttributeBuilder, ChunkLocation, GroupAttributeBuilder, H5WriteType, Hdf5Variant, HeapLayout,
+    PlannedLayout, WriteOptions, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+};
+use crate::{Error, Result};
+
+/// Schema definition for a dataset written through [`StreamingHdf5Writer`].
+#[derive(Debug, Clone)]
+pub struct StreamingDatasetDef {
+    pub(crate) name: String,
+    pub(crate) datatype: Datatype,
+    pub(crate) shape: Vec<u64>,
+    pub(crate) max_shape: Option<Vec<u64>>,
+    pub(crate) layout: PlannedLayout,
+    pub(crate) filters: Vec<FilterDescription>,
+    pub(crate) fill_value: Option<Vec<u8>>,
+    pub(crate) fill_time: Option<FillTime>,
+    pub(crate) alloc_time: Option<AllocTime>,
+    pub(crate) attributes: Vec<AttributeBuilder>,
+}
+
+impl StreamingDatasetDef {
+    pub fn new(name: impl Into<String>, datatype: Datatype, shape: impl Into<Vec<u64>>) -> Self {
+        Self {
+            name: name.into(),
+            datatype,
+            shape: shape.into(),
+            max_shape: None,
+            layout: PlannedLayout::Contiguous,
+            filters: Vec::new(),
+            fill_value: None,
+            fill_time: None,
+            alloc_time: None,
+            attributes: Vec::new(),
+        }
+    }
+
+    pub fn typed<T: H5WriteType>(name: impl Into<String>, shape: impl Into<Vec<u64>>) -> Self {
+        Self::new(name, T::hdf5_type(), shape)
+    }
+
+    pub fn max_shape(mut self, max_shape: impl Into<Vec<u64>>) -> Self {
+        self.max_shape = Some(max_shape.into());
+        self
+    }
+
+    pub fn chunked(mut self, chunk_shape: impl Into<Vec<u64>>) -> Self {
+        self.layout = PlannedLayout::Chunked {
+            chunk_shape: chunk_shape.into(),
+        };
+        self
+    }
+
+    pub fn filter(mut self, filter: FilterDescription) -> Self {
+        self.filters.push(filter);
+        self
+    }
+
+    pub fn fill_value(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.fill_value = Some(bytes.into());
+        self
+    }
+
+    pub fn fill_time(mut self, fill_time: FillTime) -> Self {
+        self.fill_time = Some(fill_time);
+        self
+    }
+
+    pub fn alloc_time(mut self, alloc_time: AllocTime) -> Self {
+        self.alloc_time = Some(alloc_time);
+        self
+    }
+
+    /// Skip fill-value prefill passes (`H5D_FILL_TIME_NEVER`).
+    pub fn no_fill(mut self) -> Self {
+        self.fill_time = Some(FillTime::Never);
+        self
+    }
+
+    pub fn attribute(mut self, attribute: AttributeBuilder) -> Self {
+        self.attributes.push(attribute);
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn datatype(&self) -> &Datatype {
+        &self.datatype
+    }
+
+    pub fn shape(&self) -> &[u64] {
+        &self.shape
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_name(&self.name)?;
+        if self.shape.len() > usize::from(u8::MAX) {
+            return Err(Error::InvalidDefinition(
+                "dataset rank exceeds HDF5 rank field capacity".into(),
+            ));
+        }
+        let element_size = datatype_element_size(&self.datatype)?;
+        if let Some(max_shape) = &self.max_shape {
+            if max_shape.len() != self.shape.len() {
+                return Err(Error::InvalidDefinition(
+                    "dataset max_shape rank must match shape rank".into(),
+                ));
+            }
+            if !matches!(self.layout, PlannedLayout::Chunked { .. }) {
+                return Err(Error::InvalidDefinition(
+                    "resizable HDF5 datasets must use chunked layout".into(),
+                ));
+            }
+            for (&dim, &max_dim) in self.shape.iter().zip(max_shape) {
+                if max_dim != UNLIMITED && max_dim < dim {
+                    return Err(Error::InvalidDefinition(
+                        "dataset max_shape cannot be smaller than current shape".into(),
+                    ));
+                }
+            }
+        }
+        match &self.layout {
+            PlannedLayout::Compact => {
+                return Err(Error::UnsupportedFeature(format!(
+                    "streaming writer does not support compact dataset '{}'",
+                    self.name
+                )));
+            }
+            PlannedLayout::Contiguous => {
+                if !self.filters.is_empty() {
+                    return Err(Error::InvalidDefinition(
+                        "filtered HDF5 datasets must use chunked layout".into(),
+                    ));
+                }
+                let _ = expected_data_len(&self.shape, element_size)?;
+            }
+            PlannedLayout::Chunked { chunk_shape } => {
+                if self.shape.is_empty() {
+                    return Err(Error::InvalidDefinition(
+                        "scalar (0-D) HDF5 datasets cannot use chunked layout".into(),
+                    ));
+                }
+                if chunk_shape.len() != self.shape.len() {
+                    return Err(Error::InvalidDefinition(
+                        "chunk shape rank must match dataset rank".into(),
+                    ));
+                }
+                if chunk_shape.contains(&0) {
+                    return Err(Error::InvalidDefinition(
+                        "chunk dimensions must be non-zero".into(),
+                    ));
+                }
+                for &dim in chunk_shape {
+                    u32::try_from(dim).map_err(|_| {
+                        Error::InvalidDefinition(
+                            "chunk dimension exceeds HDF5 layout message capacity".into(),
+                        )
+                    })?;
+                }
+            }
+        }
+        if let Some(fill_value) = &self.fill_value {
+            if fill_value.len() != element_size {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' fill value byte length must match datatype element size: expected {element_size}, got {}",
+                    self.name,
+                    fill_value.len()
+                )));
+            }
+        }
+        let _ =
+            validate_writer_filters_raw(&self.layout, &self.shape, &self.filters, element_size)?;
+        validate_attributes(&self.attributes)?;
+        Ok(())
+    }
+}
+
+/// Handle referencing a dataset registered with [`StreamingHdf5Writer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamingDatasetId(usize);
+
+struct StreamingDatasetState {
+    def: StreamingDatasetDef,
+    element_size: usize,
+    chunk_shape: Option<Vec<u64>>,
+    chunk_bytes: usize,
+    filters: Vec<FilterDescription>,
+    fill_time: FillTime,
+    alloc_time: AllocTime,
+    current_shape: Vec<u64>,
+    header_address: u64,
+    header_len: usize,
+    /// For contiguous datasets, the reserved raw-data address and byte size.
+    contiguous_address: u64,
+    contiguous_bytes: u64,
+    planned_attributes: Vec<crate::PlannedAttribute>,
+    /// Written chunk locations keyed by chunk grid coordinates (B-tree order).
+    chunks: BTreeMap<Vec<u64>, ChunkLocation>,
+    /// Active partial chunks accumulated by non-chunk-aligned `write_slab` calls.
+    partial_chunks: BTreeMap<Vec<u64>, PartialChunkBuffer>,
+}
+
+struct PartialChunkBuffer {
+    bytes: Vec<u8>,
+    written_elements: u64,
+    regions: Vec<(Vec<u64>, Vec<u64>)>,
+    has_overlap: bool,
+}
+
+/// Out-of-core HDF5 writer that streams chunks straight to `W` without holding
+/// complete datasets in memory.
+pub struct StreamingHdf5Writer<W: Write + Seek> {
+    sink: W,
+    root_address: u64,
+    cursor: u64,
+    heap_address: u64,
+    heap_collection_offsets: Vec<u64>,
+    datasets: Vec<StreamingDatasetState>,
+    name_to_id: BTreeMap<String, StreamingDatasetId>,
+}
+
+impl<W: Write + Seek> StreamingHdf5Writer<W> {
+    /// Initialize a streaming HDF5 file on `sink` with the given schema.
+    pub fn create(
+        mut sink: W,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        options: WriteOptions,
+    ) -> Result<Self> {
+        if options.variant != Hdf5Variant::Modern {
+            return Err(Error::UnsupportedFeature(format!(
+                "unsupported HDF5 variant {:?}",
+                options.variant
+            )));
+        }
+
+        let mut names = BTreeSet::new();
+        let mut group_paths = BTreeSet::new();
+        for dataset in &datasets {
+            dataset.validate()?;
+            if let Some(order) = datatype_numeric_order(&dataset.datatype) {
+                if order != options.byte_order {
+                    return Err(Error::InvalidDefinition(format!(
+                        "dataset '{}' datatype byte order {:?} does not match writer byte order {:?}",
+                        dataset.name, order, options.byte_order
+                    )));
+                }
+            }
+            if !names.insert(dataset.name.as_str()) {
+                return Err(Error::InvalidDefinition(format!(
+                    "duplicate dataset '{}'",
+                    dataset.name
+                )));
+            }
+            let mut parent = crate::parent_path(&dataset.name);
+            while let Some(path) = parent {
+                group_paths.insert(path.to_string());
+                parent = crate::parent_path(path);
+            }
+        }
+        validate_attributes(&root_attributes)?;
+        validate_group_attributes(&group_attributes)?;
+        for ga in &group_attributes {
+            let mut path = Some(ga.path.as_str());
+            while let Some(gp) = path {
+                group_paths.insert(gp.to_string());
+                path = crate::parent_path(gp);
+            }
+        }
+        for dataset in &datasets {
+            if group_paths.contains(dataset.name.as_str()) {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' conflicts with an implicit HDF5 group at the same path",
+                    dataset.name
+                )));
+            }
+        }
+
+        let dataset_names: Vec<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
+        let groups = plan_group_hierarchy_from_meta(&dataset_names, &group_attributes)?;
+        let placeholder_group_addrs = vec![0u64; groups.paths.len()];
+        let placeholder_dataset_addrs = vec![0u64; datasets.len()];
+        let placeholder_targets = object_target_addresses_from_names(
+            &dataset_names,
+            &placeholder_dataset_addrs,
+            &groups,
+            &placeholder_group_addrs,
+        );
+
+        let mut placeholder_heap_objects = Vec::new();
+        let placeholder_root_attrs = plan_attribute_list(
+            root_attributes.iter(),
+            &placeholder_targets,
+            &mut placeholder_heap_objects,
+        )?;
+        let placeholder_group_attrs: Vec<_> = groups
+            .paths
+            .iter()
+            .map(|path| {
+                plan_attribute_list(
+                    group_attributes
+                        .iter()
+                        .filter_map(|ga| (ga.path == *path).then_some(&ga.attribute)),
+                    &placeholder_targets,
+                    &mut placeholder_heap_objects,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let placeholder_ds_attrs: Vec<_> = datasets
+            .iter()
+            .map(|ds| {
+                plan_attribute_list(
+                    ds.attributes.iter(),
+                    &placeholder_targets,
+                    &mut placeholder_heap_objects,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let root_header_size = encode_group_header_from_plan(
+            &groups.root_links,
+            &placeholder_group_addrs,
+            &placeholder_dataset_addrs,
+            &placeholder_root_attrs,
+            HeapLayout::PLACEHOLDER,
+        )?
+        .len();
+
+        let mut next_addr = align_u64(
+            u64::try_from(SUPERBLOCK_V2_SIZE)
+                .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?,
+            8,
+        );
+        let root_address = next_addr;
+        next_addr = align_u64(
+            checked_add_u64(
+                next_addr,
+                u64::try_from(root_header_size)
+                    .map_err(|_| Error::InvalidDefinition("root header size overflow".into()))?,
+                "root header end",
+            )?,
+            8,
+        );
+
+        let mut group_addresses = Vec::with_capacity(groups.paths.len());
+        for (links, attrs) in groups.group_links.iter().zip(&placeholder_group_attrs) {
+            group_addresses.push(next_addr);
+            let len = encode_group_header_from_plan(
+                links,
+                &placeholder_group_addrs,
+                &placeholder_dataset_addrs,
+                attrs,
+                HeapLayout::PLACEHOLDER,
+            )?
+            .len();
+            next_addr = align_u64(
+                checked_add_u64(
+                    next_addr,
+                    u64::try_from(len).map_err(|_| {
+                        Error::InvalidDefinition("group header size overflow".into())
+                    })?,
+                    "group header end",
+                )?,
+                8,
+            );
+        }
+
+        let mut ds_meta = Vec::with_capacity(datasets.len());
+        let mut header_addresses = Vec::with_capacity(datasets.len());
+        for (ds, attrs) in datasets.iter().zip(&placeholder_ds_attrs) {
+            let element_size = datatype_element_size(&ds.datatype)?;
+            let filters =
+                validate_writer_filters_raw(&ds.layout, &ds.shape, &ds.filters, element_size)?;
+            let fill_time = ds.fill_time.unwrap_or(FillTime::IfSet);
+            let alloc_time = ds.alloc_time.unwrap_or(match ds.layout {
+                PlannedLayout::Compact => AllocTime::Early,
+                PlannedLayout::Contiguous => AllocTime::Late,
+                PlannedLayout::Chunked { .. } => AllocTime::Incremental,
+            });
+            let (chunk_shape, chunk_bytes, contiguous_bytes) = match &ds.layout {
+                PlannedLayout::Chunked { chunk_shape } => {
+                    let chunk_elems = chunk_shape.iter().try_fold(1u64, |acc, &d| {
+                        checked_mul_u64(acc, d, "chunk element count")
+                    })?;
+                    let elem_u64 = u64::try_from(element_size)
+                        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+                    let cbytes_u64 = checked_mul_u64(chunk_elems, elem_u64, "chunk byte length")?;
+                    let _ = u32::try_from(cbytes_u64).map_err(|_| {
+                        Error::UnsupportedFeature(
+                            "chunk byte length exceeds the 4-byte chunk index size field".into(),
+                        )
+                    })?;
+                    (
+                        Some(chunk_shape.clone()),
+                        checked_usize(cbytes_u64, "chunk byte length")?,
+                        0u64,
+                    )
+                }
+                PlannedLayout::Contiguous => {
+                    let total_bytes = expected_data_len(&ds.shape, element_size)?;
+                    let total_u64 = u64::try_from(total_bytes).map_err(|_| {
+                        Error::InvalidDefinition("contiguous byte length overflow".into())
+                    })?;
+                    (None, 0usize, total_u64)
+                }
+                PlannedLayout::Compact => {
+                    return Err(Error::UnsupportedFeature(
+                        "streaming writer does not support compact datasets".into(),
+                    ));
+                }
+            };
+            let placeholder_header = encode_dataset_header_raw(
+                &ds.datatype,
+                &ds.shape,
+                ds.max_shape.as_deref(),
+                &ds.layout,
+                &filters,
+                ds.fill_value.as_deref(),
+                fill_time,
+                alloc_time,
+                contiguous_bytes,
+                &[],
+                UNDEFINED_ADDRESS,
+                attrs,
+                HeapLayout::PLACEHOLDER,
+            )?;
+            let header_len = placeholder_header.len();
+            header_addresses.push(next_addr);
+            next_addr = align_u64(
+                checked_add_u64(
+                    next_addr,
+                    u64::try_from(header_len).map_err(|_| {
+                        Error::InvalidDefinition("dataset header size overflow".into())
+                    })?,
+                    "dataset header end",
+                )?,
+                8,
+            );
+            ds_meta.push((
+                element_size,
+                chunk_shape,
+                chunk_bytes,
+                filters,
+                fill_time,
+                alloc_time,
+                header_len,
+                contiguous_bytes,
+            ));
+        }
+
+        // Resolve final targets and build the attribute global heap before data streaming.
+        let targets = object_target_addresses_from_names(
+            &dataset_names,
+            &header_addresses,
+            &groups,
+            &group_addresses,
+        );
+        let mut heap_objects = Vec::new();
+        let planned_root_attrs =
+            plan_attribute_list(root_attributes.iter(), &targets, &mut heap_objects)?;
+        let planned_group_attrs: Vec<_> = groups
+            .paths
+            .iter()
+            .map(|path| {
+                plan_attribute_list(
+                    group_attributes
+                        .iter()
+                        .filter_map(|ga| (ga.path == *path).then_some(&ga.attribute)),
+                    &targets,
+                    &mut heap_objects,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let planned_ds_attrs: Vec<_> = datasets
+            .iter()
+            .map(|ds| plan_attribute_list(ds.attributes.iter(), &targets, &mut heap_objects))
+            .collect::<Result<Vec<_>>>()?;
+
+        let global_heap = encode_global_heap(&heap_objects)?;
+        let heap_address = if global_heap.bytes.is_empty() {
+            0
+        } else {
+            next_addr
+        };
+        if !global_heap.bytes.is_empty() {
+            next_addr = align_u64(
+                checked_add_u64(
+                    next_addr,
+                    u64::try_from(global_heap.bytes.len()).map_err(|_| {
+                        Error::InvalidDefinition("global heap size overflow".into())
+                    })?,
+                    "global heap end",
+                )?,
+                8,
+            );
+        }
+        let heap = global_heap.layout(heap_address);
+
+        // Emit superblock placeholder, root header, group headers, dataset headers, and heap.
+        sink.seek(SeekFrom::Start(0))?;
+        let mut written = 0u64;
+        let sb_placeholder = [0u8; SUPERBLOCK_V2_SIZE];
+        sink.write_all(&sb_placeholder)?;
+        written += u64::try_from(sb_placeholder.len())
+            .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?;
+
+        written = pad_sink_to(&mut sink, written, root_address)?;
+        let root_header = encode_group_header_from_plan(
+            &groups.root_links,
+            &group_addresses,
+            &header_addresses,
+            &planned_root_attrs,
+            heap,
+        )?;
+        if root_header.len() != root_header_size {
+            return Err(Error::InvalidDefinition(
+                "root header size changed between planning and emission".into(),
+            ));
+        }
+        sink.write_all(&root_header)?;
+        written += u64::try_from(root_header.len())
+            .map_err(|_| Error::InvalidDefinition("root header size overflow".into()))?;
+
+        for ((links, attrs), &gaddr) in groups
+            .group_links
+            .iter()
+            .zip(&planned_group_attrs)
+            .zip(&group_addresses)
+        {
+            written = pad_sink_to(&mut sink, written, gaddr)?;
+            let header = encode_group_header_from_plan(
+                links,
+                &group_addresses,
+                &header_addresses,
+                attrs,
+                heap,
+            )?;
+            sink.write_all(&header)?;
+            written += u64::try_from(header.len())
+                .map_err(|_| Error::InvalidDefinition("group header size overflow".into()))?;
+        }
+
+        let mut states = Vec::with_capacity(datasets.len());
+        let mut name_to_id = BTreeMap::new();
+        // Pre-allocate contiguous storage slots right after headers (data cursor moves past them).
+        let mut data_cursor = next_addr;
+        let mut contiguous_addrs = vec![UNDEFINED_ADDRESS; datasets.len()];
+        for (idx, meta) in ds_meta.iter().enumerate() {
+            let contiguous_bytes = meta.7;
+            if meta.1.is_none() && contiguous_bytes > 0 {
+                contiguous_addrs[idx] = data_cursor;
+                data_cursor = align_u64(
+                    checked_add_u64(data_cursor, contiguous_bytes, "contiguous dataset end")?,
+                    8,
+                );
+            }
+        }
+
+        for (idx, (((ds, meta), attrs), &haddr)) in datasets
+            .into_iter()
+            .zip(ds_meta)
+            .zip(planned_ds_attrs)
+            .zip(&header_addresses)
+            .enumerate()
+        {
+            let (
+                element_size,
+                chunk_shape,
+                chunk_bytes,
+                filters,
+                fill_time,
+                alloc_time,
+                header_len,
+                contiguous_bytes,
+            ) = meta;
+            let contiguous_address = contiguous_addrs[idx];
+            let layout_addr = if chunk_shape.is_some() {
+                UNDEFINED_ADDRESS
+            } else {
+                contiguous_address
+            };
+            let header = encode_dataset_header_raw(
+                &ds.datatype,
+                &ds.shape,
+                ds.max_shape.as_deref(),
+                &ds.layout,
+                &filters,
+                ds.fill_value.as_deref(),
+                fill_time,
+                alloc_time,
+                contiguous_bytes,
+                &[],
+                layout_addr,
+                &attrs,
+                heap,
+            )?;
+            if header.len() != header_len {
+                return Err(Error::InvalidDefinition(
+                    "dataset header size changed between planning and emission".into(),
+                ));
+            }
+            written = pad_sink_to(&mut sink, written, haddr)?;
+            sink.write_all(&header)?;
+            written += u64::try_from(header.len())
+                .map_err(|_| Error::InvalidDefinition("dataset header size overflow".into()))?;
+            name_to_id.insert(ds.name.clone(), StreamingDatasetId(idx));
+            let current_shape = ds.shape.clone();
+            states.push(StreamingDatasetState {
+                def: ds,
+                element_size,
+                chunk_shape,
+                chunk_bytes,
+                filters,
+                fill_time,
+                alloc_time,
+                current_shape,
+                header_address: haddr,
+                header_len,
+                contiguous_address,
+                contiguous_bytes,
+                planned_attributes: attrs,
+                chunks: BTreeMap::new(),
+                partial_chunks: BTreeMap::new(),
+            });
+        }
+
+        if !global_heap.bytes.is_empty() {
+            written = pad_sink_to(&mut sink, written, heap_address)?;
+            sink.write_all(&global_heap.bytes)?;
+            written += u64::try_from(global_heap.bytes.len())
+                .map_err(|_| Error::InvalidDefinition("global heap size overflow".into()))?;
+        }
+
+        // Prefill contiguous datasets only when FillTime::Always (or IfSet with explicit fill).
+        // Under FillTime::Never, skip the prefill write pass completely.
+        for state in &states {
+            if state.chunk_shape.is_some() || state.contiguous_bytes == 0 {
+                continue;
+            }
+            let should_prefill = match state.fill_time {
+                FillTime::Never => false,
+                FillTime::IfSet => state.def.fill_value.is_some(),
+                FillTime::Always => true,
+            };
+            if should_prefill {
+                write_fill_region(
+                    &mut sink,
+                    state.contiguous_address,
+                    state.contiguous_bytes,
+                    state.def.fill_value.as_deref(),
+                    state.element_size,
+                )?;
+            }
+        }
+
+        let cursor = align_u64(data_cursor.max(written), 8);
+        sink.seek(SeekFrom::Start(cursor))?;
+
+        Ok(Self {
+            sink,
+            root_address,
+            cursor,
+            heap_address,
+            heap_collection_offsets: global_heap.collection_offsets,
+            datasets: states,
+            name_to_id,
+        })
+    }
+
+    pub fn dataset_id(&self, name: &str) -> Option<StreamingDatasetId> {
+        self.name_to_id.get(name).copied()
+    }
+
+    pub fn current_shape(&self, id: StreamingDatasetId) -> Result<&[u64]> {
+        Ok(&self.dataset(id)?.current_shape)
+    }
+
+    /// Current EOF write cursor (bytes reserved/written so far).
+    pub fn bytes_written(&self) -> u64 {
+        self.cursor
+    }
+
+    /// Explicitly update a resizable dataset's logical shape along unlimited
+    /// dimensions (for example, to trim trailing chunk slack after raw chunk
+    /// writes or sync a dimension scale dataset).
+    pub fn set_dataset_shape(&mut self, id: StreamingDatasetId, new_shape: &[u64]) -> Result<()> {
+        let state = self.dataset_mut(id)?;
+        if new_shape.len() != state.current_shape.len() {
+            return Err(Error::InvalidDefinition(
+                "new dataset shape rank must match declared rank".into(),
+            ));
+        }
+        for (dim, (&new_dim, &old_dim)) in new_shape.iter().zip(&state.current_shape).enumerate() {
+            let max_dim = state
+                .def
+                .max_shape
+                .as_ref()
+                .map_or(state.def.shape[dim], |m| m[dim]);
+            if max_dim != UNLIMITED && new_dim != old_dim {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' fixed dimension {dim} cannot change from {old_dim} to {new_dim}",
+                    state.def.name
+                )));
+            }
+            if max_dim != UNLIMITED && new_dim > max_dim {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' dimension {dim} exceeds max_shape {max_dim}",
+                    state.def.name
+                )));
+            }
+        }
+        state.current_shape.copy_from_slice(new_shape);
+        Ok(())
+    }
+
+    /// Write raw bytes into a fixed-size contiguous dataset at `byte_offset`.
+    pub fn write_contiguous_at(
+        &mut self,
+        id: StreamingDatasetId,
+        byte_offset: u64,
+        raw_bytes: &[u8],
+    ) -> Result<()> {
+        let (base_addr, total_bytes, name) = {
+            let state = self.dataset(id)?;
+            if state.chunk_shape.is_some() {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' is chunked; use write_chunk or write_slab",
+                    state.def.name
+                )));
+            }
+            (
+                state.contiguous_address,
+                state.contiguous_bytes,
+                state.def.name.clone(),
+            )
+        };
+        let len_u64 = u64::try_from(raw_bytes.len())
+            .map_err(|_| Error::InvalidDefinition("contiguous write length overflow".into()))?;
+        let end = checked_add_u64(byte_offset, len_u64, "contiguous write end")?;
+        if end > total_bytes {
+            return Err(Error::InvalidDefinition(format!(
+                "contiguous write range {byte_offset}..{end} exceeds dataset '{name}' size {total_bytes}"
+            )));
+        }
+        if raw_bytes.is_empty() {
+            return Ok(());
+        }
+        let target = checked_add_u64(base_addr, byte_offset, "contiguous write address")?;
+        self.sink.seek(SeekFrom::Start(target))?;
+        self.sink.write_all(raw_bytes)?;
+        let file_end = checked_add_u64(target, len_u64, "contiguous file end")?;
+        if file_end > self.cursor {
+            self.cursor = align_u64(file_end, 8);
+        }
+        Ok(())
+    }
+
+    /// Encode and stream a single full chunk at grid coordinates `chunk_coords`.
+    pub fn write_chunk(
+        &mut self,
+        id: StreamingDatasetId,
+        chunk_coords: &[u64],
+        raw_bytes: &[u8],
+    ) -> Result<()> {
+        self.write_chunk_refs(id, &[(chunk_coords, raw_bytes)])
+    }
+
+    /// Encode and stream a batch of owned `(chunk_coords, raw_bytes)` chunks,
+    /// compressing in parallel with Rayon when beneficial.
+    pub fn write_chunks(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: &[(Vec<u64>, Vec<u8>)],
+    ) -> Result<()> {
+        let refs: Vec<(&[u64], &[u8])> = chunks
+            .iter()
+            .map(|(coords, data)| (coords.as_slice(), data.as_slice()))
+            .collect();
+        self.write_chunk_refs(id, &refs)
+    }
+
+    /// Zero-copy parallel batch write of full chunks.
+    pub fn write_chunk_refs(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: &[(&[u64], &[u8])],
+    ) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let (chunk_shape, chunk_bytes, element_size, filters, max_shape, base_shape, name) = {
+            let state = self.dataset(id)?;
+            let Some(chunk_shape) = state.chunk_shape.clone() else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' is not chunked",
+                    state.def.name
+                )));
+            };
+            (
+                chunk_shape,
+                state.chunk_bytes,
+                state.element_size,
+                state.filters.clone(),
+                state.def.max_shape.clone(),
+                state.def.shape.clone(),
+                state.def.name.clone(),
+            )
+        };
+
+        for &(coords, raw) in chunks {
+            validate_chunk_coords(
+                &name,
+                coords,
+                &chunk_shape,
+                &base_shape,
+                max_shape.as_deref(),
+            )?;
+            if raw.len() != chunk_bytes {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{name}' chunk byte length mismatch: expected {chunk_bytes}, got {}",
+                    raw.len()
+                )));
+            }
+        }
+
+        let encoded = if filters.is_empty() {
+            None
+        } else {
+            let raw_slices: Vec<&[u8]> = chunks.iter().map(|&(_, raw)| raw).collect();
+            Some(crate::filters::encode_chunk_slice(
+                &raw_slices,
+                &filters,
+                element_size,
+                chunk_bytes,
+            )?)
+        };
+
+        for (idx, &(coords, raw)) in chunks.iter().enumerate() {
+            let payload: &[u8] = match &encoded {
+                Some(enc) => &enc[idx],
+                None => raw,
+            };
+            self.write_encoded_chunk(id, coords, payload, true)?;
+        }
+        Ok(())
+    }
+
+    /// Stream an arbitrary N-D hyperslab (`origin`, `slab_shape`) into a
+    /// chunked dataset without buffering the full variable.
+    ///
+    /// Full chunks covered by the slab are compressed in parallel and flushed
+    /// immediately. Partial chunks are merged in a bounded per-chunk buffer and
+    /// flushed automatically once complete (or during [`finish`](Self::finish)).
+    pub fn write_slab(
+        &mut self,
+        id: StreamingDatasetId,
+        origin: &[u64],
+        slab_shape: &[u64],
+        raw_bytes: &[u8],
+    ) -> Result<()> {
+        let (
+            chunk_shape,
+            chunk_bytes,
+            element_size,
+            filters,
+            fill_value,
+            max_shape,
+            base_shape,
+            name,
+        ) = {
+            let state = self.dataset(id)?;
+            let Some(chunk_shape) = state.chunk_shape.clone() else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' is not chunked; use write_contiguous_at",
+                    state.def.name
+                )));
+            };
+            (
+                chunk_shape,
+                state.chunk_bytes,
+                state.element_size,
+                state.filters.clone(),
+                state.def.fill_value.clone(),
+                state.def.max_shape.clone(),
+                state.def.shape.clone(),
+                state.def.name.clone(),
+            )
+        };
+
+        let rank = chunk_shape.len();
+        if origin.len() != rank || slab_shape.len() != rank {
+            return Err(Error::InvalidDefinition(format!(
+                "slab rank mismatch for dataset '{name}': expected {rank}"
+            )));
+        }
+        let expected = expected_data_len(slab_shape, element_size)?;
+        if raw_bytes.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{name}' slab"),
+                expected,
+                actual: raw_bytes.len(),
+            });
+        }
+        if expected == 0 {
+            return Ok(());
+        }
+
+        let mut slab_end = Vec::with_capacity(rank);
+        let mut first_chunk = Vec::with_capacity(rank);
+        let mut chunk_counts = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let end = checked_add_u64(origin[d], slab_shape[d], "slab end")?;
+            let max_dim = max_shape.as_ref().map_or(base_shape[d], |m| m[d]);
+            if max_dim != UNLIMITED && end > max_dim {
+                return Err(Error::InvalidDefinition(format!(
+                    "slab range {}..{end} exceeds dataset '{name}' dimension {d} limit {max_dim}",
+                    origin[d]
+                )));
+            }
+            let c_start = origin[d] / chunk_shape[d];
+            let c_last = (end - 1) / chunk_shape[d];
+            slab_end.push(end);
+            first_chunk.push(c_start);
+            chunk_counts.push(c_last - c_start + 1);
+        }
+
+        // Grow logical extent for unlimited dimensions to exact slab end.
+        {
+            let state = self.dataset_mut(id)?;
+            for d in 0..rank {
+                if state
+                    .def
+                    .max_shape
+                    .as_ref()
+                    .is_some_and(|m| m[d] == UNLIMITED)
+                    && slab_end[d] > state.current_shape[d]
+                {
+                    state.current_shape[d] = slab_end[d];
+                }
+            }
+        }
+
+        let total_touched = chunk_counts
+            .iter()
+            .try_fold(1u64, |acc, &c| checked_mul_u64(acc, c, "slab chunk count"))?;
+        let touched_usize = checked_usize(total_touched, "slab chunk count")?;
+
+        let slab_strides = row_major_strides(slab_shape, "slab stride")?;
+        let chunk_strides = row_major_strides(&chunk_shape, "chunk stride")?;
+
+        // Fast path: separate full-cover chunks (encode directly in parallel!)
+        // from partial chunks (merge into `partial_chunks`).
+        let mut full_coords: Vec<Vec<u64>> = Vec::new();
+        let mut rel = vec![0u64; rank];
+        let mut full_scratch_check = Vec::with_capacity(rank);
+
+        for _ in 0..touched_usize {
+            let mut coords = Vec::with_capacity(rank);
+            let mut dst_offsets = Vec::with_capacity(rank);
+            let mut counts = Vec::with_capacity(rank);
+            let mut src_elem = 0u64;
+            let mut dst_elem = 0u64;
+            let mut covers_all = true;
+
+            for d in 0..rank {
+                let c_idx = first_chunk[d] + rel[d];
+                coords.push(c_idx);
+                let c_base = checked_mul_u64(c_idx, chunk_shape[d], "chunk base")?;
+                let c_end = checked_add_u64(c_base, chunk_shape[d], "chunk end")?;
+                let ov_start = origin[d].max(c_base);
+                let ov_end = slab_end[d].min(c_end);
+                let count = ov_end - ov_start;
+                let s_off = ov_start - origin[d];
+                let d_off = ov_start - c_base;
+                src_elem = checked_add_u64(
+                    src_elem,
+                    checked_mul_u64(s_off, slab_strides[d], "slab src offset")?,
+                    "slab src offset",
+                )?;
+                dst_elem = checked_add_u64(
+                    dst_elem,
+                    checked_mul_u64(d_off, chunk_strides[d], "chunk dst offset")?,
+                    "chunk dst offset",
+                )?;
+                dst_offsets.push(d_off);
+                counts.push(count);
+                let max_dim = max_shape.as_ref().map_or(base_shape[d], |m| m[d]);
+                let valid_dim = if max_dim == UNLIMITED {
+                    chunk_shape[d]
+                } else {
+                    base_shape[d].saturating_sub(c_base).min(chunk_shape[d])
+                };
+                if d_off != 0 || count != valid_dim {
+                    covers_all = false;
+                }
+            }
+
+            if covers_all && !self.dataset(id)?.partial_chunks.contains_key(&coords) {
+                full_scratch_check.push((src_elem, dst_elem, counts));
+                full_coords.push(coords);
+            } else {
+                let written_elems = counts.iter().try_fold(1u64, |acc, &c| {
+                    checked_mul_u64(acc, c, "partial chunk count")
+                })?;
+                let mut flush_now = None;
+                {
+                    let state = self.dataset_mut(id)?;
+                    if state.chunks.contains_key(&coords) && !state.filters.is_empty() {
+                        return Err(Error::InvalidDefinition(format!(
+                            "cannot partially update an already-flushed filtered chunk in dataset '{name}'; align slabs to chunk boundaries"
+                        )));
+                    }
+                    let partial = state
+                        .partial_chunks
+                        .entry(coords.clone())
+                        .or_insert_with(|| {
+                            let bytes =
+                                make_fill_buffer(chunk_bytes, fill_value.as_deref(), element_size);
+                            PartialChunkBuffer {
+                                bytes,
+                                written_elements: 0,
+                                regions: Vec::new(),
+                                has_overlap: false,
+                            }
+                        });
+                    copy_chunk_rows(
+                        raw_bytes,
+                        &mut partial.bytes,
+                        element_size,
+                        &slab_strides,
+                        &chunk_strides,
+                        &counts,
+                        0,
+                        src_elem,
+                        dst_elem,
+                        0,
+                    )?;
+                    let reg_end: Vec<u64> = dst_offsets
+                        .iter()
+                        .zip(&counts)
+                        .map(|(&s, &c)| s.saturating_add(c))
+                        .collect();
+                    let overlaps = partial.regions.iter().any(|(ps, pe)| {
+                        dst_offsets
+                            .iter()
+                            .zip(&reg_end)
+                            .zip(ps.iter().zip(pe.iter()))
+                            .all(|((&ns, &ne), (&os, &oe))| ns < oe && os < ne)
+                    });
+                    if overlaps {
+                        partial.has_overlap = true;
+                    } else {
+                        partial.written_elements =
+                            partial.written_elements.saturating_add(written_elems);
+                        partial.regions.push((dst_offsets.clone(), reg_end));
+                    }
+                    let valid_elems = valid_chunk_elements(
+                        &coords,
+                        &chunk_shape,
+                        &base_shape,
+                        max_shape.as_deref(),
+                    )?;
+                    if !partial.has_overlap && partial.written_elements >= valid_elems {
+                        flush_now = state.partial_chunks.remove(&coords).map(|p| p.bytes);
+                    }
+                }
+                if let Some(bytes) = flush_now {
+                    self.write_chunk(id, &coords, &bytes)?;
+                }
+            }
+            increment_row_major_index(&mut rel, &chunk_counts);
+        }
+
+        if !full_coords.is_empty() {
+            let encoded = encode_chunks_indexed(full_coords.len(), chunk_bytes, |scratch, idx| {
+                let (src_elem, dst_elem, ref counts) = full_scratch_check[idx];
+                let chunk_is_full = counts.iter().zip(&chunk_shape).all(|(&c, &cd)| c == cd);
+                if scratch.raw_chunk.len() != chunk_bytes {
+                    scratch.raw_chunk.resize(chunk_bytes, 0);
+                }
+                if !chunk_is_full {
+                    fill_slice_in_place(
+                        &mut scratch.raw_chunk,
+                        fill_value.as_deref(),
+                        element_size,
+                    );
+                }
+                copy_chunk_rows(
+                    raw_bytes,
+                    &mut scratch.raw_chunk,
+                    element_size,
+                    &slab_strides,
+                    &chunk_strides,
+                    counts,
+                    0,
+                    src_elem,
+                    dst_elem,
+                    0,
+                )?;
+                let mut out = Vec::new();
+                scratch.apply_raw_chunk_into(&filters, element_size, &mut out)?;
+                Ok(out)
+            })?;
+            for (coords, payload) in full_coords.into_iter().zip(encoded) {
+                self.write_encoded_chunk(id, &coords, &payload, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush all buffered partial chunks straight to the sink.
+    pub fn flush_pending(&mut self) -> Result<()> {
+        let mut to_flush: Vec<(StreamingDatasetId, Vec<u64>, Vec<u8>)> = Vec::new();
+        for (idx, state) in self.datasets.iter_mut().enumerate() {
+            let pending = std::mem::take(&mut state.partial_chunks);
+            for (coords, buf) in pending {
+                to_flush.push((StreamingDatasetId(idx), coords, buf.bytes));
+            }
+        }
+        for (id, coords, bytes) in to_flush {
+            let (filters, element_size, chunk_bytes) = {
+                let state = self.dataset(id)?;
+                (state.filters.clone(), state.element_size, state.chunk_bytes)
+            };
+            let payload = if filters.is_empty() {
+                bytes
+            } else {
+                let encoded = crate::filters::encode_chunk_slice(
+                    &[bytes.as_slice()],
+                    &filters,
+                    element_size,
+                    chunk_bytes,
+                )?;
+                encoded.into_iter().next().ok_or_else(|| {
+                    Error::InvalidDefinition("missing encoded chunk output".into())
+                })?
+            };
+            self.write_encoded_chunk(id, &coords, &payload, false)?;
+        }
+        Ok(())
+    }
+
+    /// Finalize all chunk indexes, patch dataset headers and the superblock,
+    /// flush the sink, and return it.
+    pub fn finish(mut self) -> Result<W> {
+        self.flush_pending()?;
+
+        // Materialize missing chunks only when FillTime::Always + AllocTime::Early.
+        let mut early_fill_jobs: Vec<(StreamingDatasetId, Vec<Vec<u64>>, Vec<u8>)> = Vec::new();
+        for (idx, state) in self.datasets.iter().enumerate() {
+            if state.fill_time != FillTime::Always || state.alloc_time != AllocTime::Early {
+                continue;
+            }
+            let Some(chunk_shape) = &state.chunk_shape else {
+                continue;
+            };
+            if state.current_shape.contains(&0) {
+                continue;
+            }
+            let mut missing = Vec::new();
+            let chunks_per_dim: Vec<u64> = state
+                .current_shape
+                .iter()
+                .zip(chunk_shape)
+                .map(|(&dim, &cd)| dim.div_ceil(cd))
+                .collect();
+            let total = chunks_per_dim
+                .iter()
+                .try_fold(1u64, |acc, &c| checked_mul_u64(acc, c, "chunk count"))?;
+            let mut coords = vec![0u64; chunk_shape.len()];
+            for _ in 0..total {
+                if !state.chunks.contains_key(&coords) {
+                    missing.push(coords.clone());
+                }
+                increment_row_major_index(&mut coords, &chunks_per_dim);
+            }
+            if !missing.is_empty() {
+                let fill_buf = make_fill_buffer(
+                    state.chunk_bytes,
+                    state.def.fill_value.as_deref(),
+                    state.element_size,
+                );
+                early_fill_jobs.push((StreamingDatasetId(idx), missing, fill_buf));
+            }
+        }
+        for (id, missing, fill_buf) in early_fill_jobs {
+            let refs: Vec<(&[u64], &[u8])> = missing
+                .iter()
+                .map(|c| (c.as_slice(), fill_buf.as_slice()))
+                .collect();
+            self.write_chunk_refs(id, &refs)?;
+        }
+
+        // Write v1 B-tree chunk indexes at EOF and patch each dataset header in place.
+        let heap = HeapLayout {
+            address: self.heap_address,
+            collection_offsets: &self.heap_collection_offsets,
+        };
+        let mut cursor = align_u64(self.cursor, 8);
+        let mut patches: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(self.datasets.len());
+
+        for state in &self.datasets {
+            let layout_address = if let Some(chunk_shape) = &state.chunk_shape {
+                if state.chunks.is_empty() {
+                    UNDEFINED_ADDRESS
+                } else {
+                    let entries: Vec<(Vec<u64>, ChunkLocation)> =
+                        state.chunks.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                    let nodes = encode_btree_v1_chunk_index_abs(chunk_shape, &entries, cursor)?;
+                    let index_addr = cursor;
+                    self.sink.seek(SeekFrom::Start(index_addr))?;
+                    self.sink.write_all(&nodes)?;
+                    cursor = align_u64(
+                        checked_add_u64(
+                            index_addr,
+                            u64::try_from(nodes.len()).map_err(|_| {
+                                Error::InvalidDefinition("B-tree size overflow".into())
+                            })?,
+                            "B-tree end",
+                        )?,
+                        8,
+                    );
+                    index_addr
+                }
+            } else {
+                state.contiguous_address
+            };
+
+            let updated_header = encode_dataset_header_raw(
+                &state.def.datatype,
+                &state.current_shape,
+                state.def.max_shape.as_deref(),
+                &state.def.layout,
+                &state.filters,
+                state.def.fill_value.as_deref(),
+                state.fill_time,
+                state.alloc_time,
+                state.contiguous_bytes,
+                &[],
+                layout_address,
+                &state.planned_attributes,
+                heap,
+            )?;
+            patches.push((state.header_address, state.header_len, updated_header));
+        }
+
+        for (header_address, expected_len, header) in patches {
+            if header.len() != expected_len {
+                return Err(Error::InvalidDefinition(
+                    "dataset header size changed during finalization".into(),
+                ));
+            }
+            self.sink.seek(SeekFrom::Start(header_address))?;
+            self.sink.write_all(&header)?;
+        }
+
+        let eof_address = align_u64(cursor, 8);
+        if eof_address > cursor {
+            let pad = vec![0u8; checked_usize(eof_address - cursor, "EOF padding")?];
+            self.sink.seek(SeekFrom::Start(cursor))?;
+            self.sink.write_all(&pad)?;
+        }
+        let superblock = encode_superblock_v2(self.root_address, eof_address);
+        self.sink.seek(SeekFrom::Start(0))?;
+        self.sink.write_all(&superblock)?;
+        self.sink.flush()?;
+        Ok(self.sink)
+    }
+
+    fn write_encoded_chunk(
+        &mut self,
+        id: StreamingDatasetId,
+        coords: &[u64],
+        payload: &[u8],
+        grow_shape: bool,
+    ) -> Result<()> {
+        let size = u32::try_from(payload.len()).map_err(|_| {
+            Error::UnsupportedFeature(
+                "encoded chunk byte length exceeds the 4-byte chunk index size field".into(),
+            )
+        })?;
+        let existing = self.dataset(id)?.chunks.get(coords).copied();
+        let target_address = match existing {
+            Some(prev) if usize::try_from(prev.size).ok() >= Some(payload.len()) => prev.address,
+            _ => {
+                let addr = self.cursor;
+                self.cursor = checked_add_u64(
+                    self.cursor,
+                    u64::try_from(payload.len())
+                        .map_err(|_| Error::InvalidDefinition("chunk payload overflow".into()))?,
+                    "streamed chunk end",
+                )?;
+                addr
+            }
+        };
+        self.sink.seek(SeekFrom::Start(target_address))?;
+        self.sink.write_all(payload)?;
+
+        let state = self.dataset_mut(id)?;
+        state.chunks.insert(
+            coords.to_vec(),
+            ChunkLocation {
+                address: target_address,
+                size,
+                filter_mask: 0,
+            },
+        );
+        if grow_shape {
+            if let Some(chunk_shape) = &state.chunk_shape {
+                for (d, (&coord, &chunk_dim)) in coords.iter().zip(chunk_shape).enumerate() {
+                    if state
+                        .def
+                        .max_shape
+                        .as_ref()
+                        .is_some_and(|m| m[d] == UNLIMITED)
+                    {
+                        let end = checked_mul_u64(coord + 1, chunk_dim, "unlimited chunk extent")?;
+                        if end > state.current_shape[d] {
+                            state.current_shape[d] = end;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn dataset(&self, id: StreamingDatasetId) -> Result<&StreamingDatasetState> {
+        self.datasets
+            .get(id.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid streaming dataset handle".into()))
+    }
+
+    fn dataset_mut(&mut self, id: StreamingDatasetId) -> Result<&mut StreamingDatasetState> {
+        self.datasets
+            .get_mut(id.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid streaming dataset handle".into()))
+    }
+}
+
+fn validate_chunk_coords(
+    name: &str,
+    coords: &[u64],
+    chunk_shape: &[u64],
+    base_shape: &[u64],
+    max_shape: Option<&[u64]>,
+) -> Result<()> {
+    if coords.len() != chunk_shape.len() {
+        return Err(Error::InvalidDefinition(format!(
+            "dataset '{name}' chunk coordinate rank mismatch: expected {}, got {}",
+            chunk_shape.len(),
+            coords.len()
+        )));
+    }
+    for (d, (&coord, &chunk_dim)) in coords.iter().zip(chunk_shape).enumerate() {
+        let max_dim = max_shape.map_or(base_shape[d], |m| m[d]);
+        if max_dim != UNLIMITED {
+            let max_chunks = base_shape[d].div_ceil(chunk_dim);
+            if coord >= max_chunks {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{name}' chunk coordinate {coord} out of bounds for dim {d} ({max_chunks} chunks)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_chunk_elements(
+    coords: &[u64],
+    chunk_shape: &[u64],
+    base_shape: &[u64],
+    max_shape: Option<&[u64]>,
+) -> Result<u64> {
+    coords
+        .iter()
+        .zip(chunk_shape)
+        .enumerate()
+        .try_fold(1u64, |acc, (d, (&coord, &cd))| {
+            let max_dim = max_shape.map_or(base_shape[d], |m| m[d]);
+            let valid_dim = if max_dim == UNLIMITED {
+                cd
+            } else {
+                let start = checked_mul_u64(coord, cd, "chunk start")?;
+                base_shape[d].saturating_sub(start).min(cd)
+            };
+            checked_mul_u64(acc, valid_dim, "valid chunk element count")
+        })
+}
+
+pub(crate) fn make_fill_buffer(
+    byte_len: usize,
+    fill_value: Option<&[u8]>,
+    element_size: usize,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; byte_len];
+    if fill_value.is_some() {
+        fill_slice_in_place(&mut buf, fill_value, element_size);
+    }
+    buf
+}
+
+pub(crate) fn fill_slice_in_place(buf: &mut [u8], fill_value: Option<&[u8]>, element_size: usize) {
+    match fill_value {
+        Some(fill)
+            if !fill.is_empty() && fill.len() == element_size && buf.len() % fill.len() == 0 =>
+        {
+            for slot in buf.chunks_exact_mut(fill.len()) {
+                slot.copy_from_slice(fill);
+            }
+        }
+        _ => buf.fill(0),
+    }
+}
+
+fn write_fill_region<W: Write + Seek>(
+    sink: &mut W,
+    address: u64,
+    total_bytes: u64,
+    fill_value: Option<&[u8]>,
+    element_size: usize,
+) -> Result<()> {
+    const BLOCK_BYTES: usize = 64 * 1024;
+    let unit = element_size.max(1);
+    let block_elems = (BLOCK_BYTES / unit).max(1);
+    let block_len = checked_mul_usize(block_elems, unit, "fill block length")?;
+    let block = make_fill_buffer(block_len, fill_value, element_size);
+    sink.seek(SeekFrom::Start(address))?;
+    let mut remaining = total_bytes;
+    while remaining > 0 {
+        let step = checked_usize(
+            remaining.min(u64::try_from(block.len()).unwrap_or(u64::MAX)),
+            "fill write step",
+        )?;
+        sink.write_all(&block[..step])?;
+        remaining -= u64::try_from(step)
+            .map_err(|_| Error::InvalidDefinition("fill write step overflow".into()))?;
+    }
+    Ok(())
+}
+
+fn object_target_addresses_from_names(
+    dataset_names: &[&str],
+    header_addresses: &[u64],
+    groups: &crate::GroupHierarchy,
+    group_addresses: &[u64],
+) -> BTreeMap<String, u64> {
+    let mut targets: BTreeMap<String, u64> = groups
+        .paths
+        .iter()
+        .zip(group_addresses.iter().copied())
+        .map(|(path, addr)| (path.clone(), addr))
+        .collect();
+    for (&name, &addr) in dataset_names.iter().zip(header_addresses) {
+        targets.insert(name.to_string(), addr);
+    }
+    targets
+}
