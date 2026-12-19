@@ -12,9 +12,12 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
+mod cf;
+mod indexing;
+mod mf;
 mod planner;
 
-fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
+pub(crate) fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
     match &err {
         netcdf_reader::Error::VariableNotFound(_)
         | netcdf_reader::Error::GroupNotFound(_)
@@ -29,7 +32,7 @@ fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
     }
 }
 
-fn format_str(fmt: NcFormat) -> &'static str {
+pub(crate) fn format_str(fmt: NcFormat) -> &'static str {
     match fmt {
         NcFormat::Classic => "CLASSIC",
         NcFormat::Offset64 => "OFFSET64",
@@ -64,7 +67,8 @@ fn nc_type_str(dtype: &NcType) -> &'static str {
 fn nc_value_to_py<'py>(py: Python<'py>, val: &NcValue) -> PyResult<Py<PyAny>> {
     match val {
         NcValue::Byte(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
-        NcValue::UByte(v) | NcValue::Char(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        NcValue::UByte(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+        NcValue::Char(v) => Ok(PyBytes::new(py, &[*v]).into_any().unbind()),
         NcValue::Short(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         NcValue::UShort(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         NcValue::Int(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
@@ -162,10 +166,47 @@ fn vlen_items_to_py<'py>(
     Ok(PyList::new(py, list_items)?.into_any().unbind())
 }
 
-/// Convert one element of a variable of type `dtype`, using the declared VLen base type.
-fn typed_value_to_py<'py>(py: Python<'py>, val: &NcValue, dtype: &NcType) -> PyResult<Py<PyAny>> {
+/// Convert one element of a variable of type `dtype`, using the declared schema for nested
+/// `VLen`, `Compound`, `Array`, and `Char` fields.
+pub(crate) fn typed_value_to_py<'py>(
+    py: Python<'py>,
+    val: &NcValue,
+    dtype: &NcType,
+) -> PyResult<Py<PyAny>> {
     match (val, dtype) {
-        (NcValue::VLen(items), NcType::VLen { base }) => vlen_items_to_py(py, items, Some(base)),
+        (NcValue::Char(v), _) => Ok(PyBytes::new(py, &[*v]).into_any().unbind()),
+        (NcValue::String(s), NcType::Char) => {
+            Ok(PyBytes::new(py, s.as_bytes()).into_any().unbind())
+        }
+        (NcValue::VLen(items), NcType::VLen { base }) => {
+            if matches!(
+                base.as_ref(),
+                NcType::Char | NcType::Compound { .. } | NcType::Array { .. } | NcType::VLen { .. }
+            ) {
+                let list_items: Vec<Py<PyAny>> = items
+                    .iter()
+                    .map(|v| typed_value_to_py(py, v, base))
+                    .collect::<PyResult<_>>()?;
+                Ok(PyList::new(py, list_items)?.into_any().unbind())
+            } else {
+                vlen_items_to_py(py, items, Some(base))
+            }
+        }
+        (NcValue::Compound(fields), NcType::Compound { fields: schema, .. }) => {
+            let d = PyDict::new(py);
+            for (f, sf) in fields.iter().zip(schema.iter()) {
+                d.set_item(&f.name, typed_value_to_py(py, &f.value, &sf.dtype)?)?;
+            }
+            Ok(d.into_any().unbind())
+        }
+        (NcValue::Array(arr), NcType::Array { base, .. }) => {
+            let items: Vec<Py<PyAny>> = arr
+                .values
+                .iter()
+                .map(|v| typed_value_to_py(py, v, base))
+                .collect::<PyResult<_>>()?;
+            Ok(PyList::new(py, items)?.into_any().unbind())
+        }
         _ => nc_value_to_py(py, val),
     }
 }
@@ -249,6 +290,15 @@ fn full_selection(shape: &[u64]) -> NcSliceInfo {
     }
 }
 
+pub(crate) fn empty_object_array_py<'py>(
+    py: Python<'py>,
+    out_shape: &[usize],
+) -> PyResult<Py<PyAny>> {
+    let arr = ndarray::ArrayD::<Py<PyAny>>::from_shape_vec(ndarray::IxDyn(out_shape), Vec::new())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py).into_any().unbind())
+}
+
 /// Selection-aware read of String variables into an object ndarray of `str`.
 fn read_strings_py<'py>(
     py: Python<'py>,
@@ -256,8 +306,12 @@ fn read_strings_py<'py>(
     full_path: String,
     shape: &[u64],
     sel: &NcSliceInfo,
+    out_shape: &[usize],
     threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
+    if out_shape.contains(&0) {
+        return empty_object_array_py(py, out_shape);
+    }
     let file_cloned = Arc::clone(file);
     let strings = py
         .detach(move || {
@@ -284,8 +338,12 @@ fn read_user_defined_py<'py>(
     full_path: String,
     dtype: &NcType,
     sel: &NcSliceInfo,
+    out_shape: &[usize],
     threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
+    if out_shape.contains(&0) {
+        return empty_object_array_py(py, out_shape);
+    }
     let file_cloned = Arc::clone(file);
     let values = py
         .detach(move || {
@@ -337,7 +395,7 @@ fn nc_attr_value_to_py<'py>(py: Python<'py>, val: &NcAttrValue) -> PyResult<Py<P
     }
 }
 
-fn attrs_to_py_dict<'py>(
+pub(crate) fn attrs_to_py_dict<'py>(
     py: Python<'py>,
     attrs: &[netcdf_core::NcAttribute],
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -348,7 +406,10 @@ fn attrs_to_py_dict<'py>(
     Ok(dict)
 }
 
-fn dims_to_py_list<'py>(py: Python<'py>, dims: &[NcDimension]) -> PyResult<Bound<'py, PyList>> {
+pub(crate) fn dims_to_py_list<'py>(
+    py: Python<'py>,
+    dims: &[NcDimension],
+) -> PyResult<Bound<'py, PyList>> {
     let items: Vec<Bound<'py, PyTuple>> = dims
         .iter()
         .map(|d| {
@@ -365,7 +426,10 @@ fn dims_to_py_list<'py>(py: Python<'py>, dims: &[NcDimension]) -> PyResult<Bound
     PyList::new(py, items)
 }
 
-fn var_to_py_tuple<'py>(py: Python<'py>, var: &NcVariable) -> PyResult<Bound<'py, PyTuple>> {
+pub(crate) fn var_to_py_tuple<'py>(
+    py: Python<'py>,
+    var: &NcVariable,
+) -> PyResult<Bound<'py, PyTuple>> {
     let dim_names: Vec<&str> = var.dimensions.iter().map(|d| d.name.as_str()).collect();
     let shape: Vec<u64> = var.shape();
     let attrs = attrs_to_py_dict(py, &var.attributes)?;
@@ -386,14 +450,14 @@ fn var_to_py_tuple<'py>(py: Python<'py>, var: &NcVariable) -> PyResult<Bound<'py
     )
 }
 
-fn validate_num_threads(num_threads: Option<usize>) -> PyResult<Option<usize>> {
+pub(crate) fn validate_num_threads(num_threads: Option<usize>) -> PyResult<Option<usize>> {
     if num_threads == Some(0) {
         return Err(PyValueError::new_err("num_threads must be positive"));
     }
     Ok(num_threads)
 }
 
-fn make_open_options(
+pub(crate) fn make_open_options(
     chunk_cache_bytes: usize,
     chunk_cache_slots: usize,
     lossy_metadata: bool,
@@ -412,7 +476,7 @@ fn make_open_options(
     }
 }
 
-fn qualify_var_path(group_path: &str, name: &str) -> String {
+pub(crate) fn qualify_var_path(group_path: &str, name: &str) -> String {
     let trimmed = group_path.trim_matches('/');
     if trimmed.is_empty() {
         name.to_string()
@@ -421,7 +485,63 @@ fn qualify_var_path(group_path: &str, name: &str) -> String {
     }
 }
 
-fn group_by_path<'a>(file: &'a NcFile, group_path: Option<&str>) -> PyResult<&'a NcGroup> {
+fn qualify_group_path(parent: &str, child: &str) -> String {
+    let p = parent.trim_matches('/');
+    let c = child.trim_matches('/');
+    if p.is_empty() {
+        format!("/{c}")
+    } else if c.is_empty() {
+        format!("/{p}")
+    } else {
+        format!("/{p}/{c}")
+    }
+}
+
+fn collect_group_paths(group: &NcGroup, current_path: &str, out: &mut Vec<String>) {
+    out.push(current_path.to_string());
+    for child in &group.groups {
+        let child_path = qualify_group_path(current_path, &child.name);
+        collect_group_paths(child, &child_path, out);
+    }
+}
+
+fn collect_groups_metadata<'py>(
+    py: Python<'py>,
+    group: &NcGroup,
+    current_path: &str,
+    out: &mut Vec<Bound<'py, PyTuple>>,
+) -> PyResult<()> {
+    let dims = dims_to_py_list(py, &group.dimensions)?;
+    let vars_vec: Vec<Bound<'py, PyTuple>> = group
+        .variables
+        .iter()
+        .map(|v| var_to_py_tuple(py, v))
+        .collect::<PyResult<_>>()?;
+    let vars = PyList::new(py, vars_vec)?;
+    let attrs = attrs_to_py_dict(py, &group.attributes)?;
+    let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
+    let children = PyList::new(py, child_names)?;
+    out.push(PyTuple::new(
+        py,
+        [
+            current_path.to_string().into_pyobject(py)?.into_any(),
+            dims.into_any(),
+            vars.into_any(),
+            attrs.into_any(),
+            children.into_any(),
+        ],
+    )?);
+    for child in &group.groups {
+        let child_path = qualify_group_path(current_path, &child.name);
+        collect_groups_metadata(py, child, &child_path, out)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn group_by_path<'a>(
+    file: &'a NcFile,
+    group_path: Option<&str>,
+) -> PyResult<&'a NcGroup> {
     let raw = group_path.unwrap_or("").trim_matches('/');
     if raw.is_empty() {
         file.root_group().map_err(nc_err_to_py)
@@ -430,7 +550,7 @@ fn group_by_path<'a>(file: &'a NcFile, group_path: Option<&str>) -> PyResult<&'a
     }
 }
 
-fn read_full_typed<'py, T>(
+pub(crate) fn read_full_typed<'py, T>(
     py: Python<'py>,
     file: &Arc<NcFile>,
     var_path: &str,
@@ -525,7 +645,10 @@ fn parse_selections(
             } else {
                 0
             };
-            out_shape.push(count as usize);
+            let count_usize = usize::try_from(count).map_err(|_| {
+                PyValueError::new_err(format!("slice length {count} on axis {axis} exceeds usize"))
+            })?;
+            out_shape.push(count_usize);
             elems.push(NcSliceInfoElem::Slice {
                 start,
                 end,
@@ -690,16 +813,28 @@ impl NcFileHandle {
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             NcType::String => {
-                let sel = full_selection(&var.shape());
-                read_strings_py(py, &self.file, full_path, &var.shape(), &sel, threads)
+                let shape = var.shape();
+                let out_shape: Vec<usize> = shape
+                    .iter()
+                    .map(|&d| usize::try_from(d))
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
+                let sel = full_selection(&shape);
+                read_strings_py(py, &self.file, full_path, &shape, &sel, &out_shape, threads)
             }
             NcType::Enum { .. }
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
             | NcType::VLen { .. } => {
-                let sel = full_selection(&var.shape());
-                read_user_defined_py(py, &self.file, full_path, &dtype, &sel, threads)
+                let shape = var.shape();
+                let out_shape: Vec<usize> = shape
+                    .iter()
+                    .map(|&d| usize::try_from(d))
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
+                let sel = full_selection(&shape);
+                read_user_defined_py(py, &self.file, full_path, &dtype, &sel, &out_shape, threads)
             }
         }
     }
@@ -806,17 +941,321 @@ impl NcFileHandle {
                     .map_err(nc_err_to_py)?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
-            NcType::String => {
-                read_strings_py(py, &self.file, full_path, &shape, &slice_info, threads)
-            }
+            NcType::String => read_strings_py(
+                py,
+                &self.file,
+                full_path,
+                &shape,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
             NcType::Enum { .. }
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
-            | NcType::VLen { .. } => {
-                read_user_defined_py(py, &self.file, full_path, &dtype, &slice_info, threads)
-            }
+            | NcType::VLen { .. } => read_user_defined_py(
+                py,
+                &self.file,
+                full_path,
+                &dtype,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
         }
+    }
+
+    #[pyo3(signature = (group_path=None))]
+    fn group_paths(&self, group_path: Option<&str>) -> PyResult<Vec<String>> {
+        let group = group_by_path(&self.file, group_path)?;
+        let root_path = cf::normalize_group_arg(group_path);
+        let start = if root_path == "/" {
+            "/".to_string()
+        } else {
+            format!("/{root_path}")
+        };
+        let mut out = Vec::new();
+        collect_group_paths(group, &start, &mut out);
+        Ok(out)
+    }
+
+    #[pyo3(signature = (group_path=None))]
+    fn walk_groups_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyList>> {
+        let group = group_by_path(&self.file, group_path)?;
+        let root_path = cf::normalize_group_arg(group_path);
+        let start = if root_path == "/" {
+            "/".to_string()
+        } else {
+            format!("/{root_path}")
+        };
+        let mut out = Vec::new();
+        collect_groups_metadata(py, group, &start, &mut out)?;
+        Ok(PyList::new(py, out)?.unbind())
+    }
+
+    #[pyo3(signature = (name, axes, group_path=None))]
+    fn read_outer<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        axes: Vec<Bound<'py, PyAny>>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+        let shape = var.shape();
+        let dtype = var.dtype.clone();
+        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        let (parsed_axes, out_shape) = indexing::parse_outer_axes(axes, &shape, &full_path)?;
+        let threads = self.effective_threads();
+        let cs = chunk_shape.as_deref();
+
+        match dtype {
+            NcType::Byte => indexing::read_outer_typed::<i8>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::UByte => indexing::read_outer_typed::<u8>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::Short => indexing::read_outer_typed::<i16>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::UShort => indexing::read_outer_typed::<u16>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::Int => indexing::read_outer_typed::<i32>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::UInt => indexing::read_outer_typed::<u32>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::Int64 => indexing::read_outer_typed::<i64>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::UInt64 => indexing::read_outer_typed::<u64>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::Float => indexing::read_outer_typed::<f32>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::Double => indexing::read_outer_typed::<f64>(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::Char => indexing::read_outer_char(
+                py,
+                &self.file,
+                full_path,
+                &parsed_axes,
+                &out_shape,
+                cs,
+                threads,
+            ),
+            NcType::String
+            | NcType::Enum { .. }
+            | NcType::Compound { .. }
+            | NcType::Opaque { .. }
+            | NcType::Array { .. }
+            | NcType::VLen { .. } => indexing::read_outer_object(
+                py,
+                indexing::VarReadTarget {
+                    file: &self.file,
+                    full_path,
+                    shape: &shape,
+                    chunk_shape: cs,
+                    threads,
+                },
+                &dtype,
+                &parsed_axes,
+                &out_shape,
+            ),
+        }
+    }
+
+    #[pyo3(signature = (name, axes, vec_shape, group_path=None))]
+    fn read_vectorized<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        axes: Vec<Bound<'py, PyAny>>,
+        vec_shape: Vec<usize>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+        let shape = var.shape();
+        let dtype = var.dtype.clone();
+        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        let plan = indexing::parse_vectorized_axes(axes, vec_shape, &shape, &full_path)?;
+        let threads = self.effective_threads();
+        let target = indexing::VarReadTarget {
+            file: &self.file,
+            full_path,
+            shape: &shape,
+            chunk_shape: chunk_shape.as_deref(),
+            threads,
+        };
+
+        match dtype {
+            NcType::Byte => indexing::read_vectorized_typed::<i8>(py, target, &plan),
+            NcType::UByte => indexing::read_vectorized_typed::<u8>(py, target, &plan),
+            NcType::Short => indexing::read_vectorized_typed::<i16>(py, target, &plan),
+            NcType::UShort => indexing::read_vectorized_typed::<u16>(py, target, &plan),
+            NcType::Int => indexing::read_vectorized_typed::<i32>(py, target, &plan),
+            NcType::UInt => indexing::read_vectorized_typed::<u32>(py, target, &plan),
+            NcType::Int64 => indexing::read_vectorized_typed::<i64>(py, target, &plan),
+            NcType::UInt64 => indexing::read_vectorized_typed::<u64>(py, target, &plan),
+            NcType::Float => indexing::read_vectorized_typed::<f32>(py, target, &plan),
+            NcType::Double => indexing::read_vectorized_typed::<f64>(py, target, &plan),
+            NcType::Char => indexing::read_vectorized_char(py, target, &plan),
+            NcType::String
+            | NcType::Enum { .. }
+            | NcType::Compound { .. }
+            | NcType::Opaque { .. }
+            | NcType::Array { .. }
+            | NcType::VLen { .. } => indexing::read_vectorized_object(py, target, &dtype, &plan),
+        }
+    }
+
+    #[pyo3(signature = (group_path=None))]
+    fn cf_coordinate_axes<'py>(
+        &self,
+        py: Python<'py>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyList>> {
+        cf::coordinate_axes(py, &self.file, group_path)
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn cf_variable_axes<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyList>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        cf::variable_axes(py, &self.file, &full_path)
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn cf_variable_bounds(&self, name: &str, group_path: Option<&str>) -> PyResult<Option<String>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        cf::variable_bounds(&self.file, &full_path)
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn cf_variable_crs<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        cf::variable_crs(py, &self.file, &full_path)
+    }
+
+    #[pyo3(signature = (group_path=None))]
+    fn cf_time_coordinates<'py>(
+        &self,
+        py: Python<'py>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyList>> {
+        cf::time_coordinates(py, &self.file, group_path)
+    }
+
+    #[pyo3(signature = (group_path=None))]
+    fn cf_time_coordinates_with_errors<'py>(
+        &self,
+        py: Python<'py>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyTuple>> {
+        cf::time_coordinates_with_errors(py, &self.file, group_path)
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn cf_variable_time_coordinate<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        cf::variable_time_coordinate(py, &self.file, &full_path)
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn decode_cf_time_variable<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyTuple>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        cf::decode_time_variable(py, &self.file, full_path, self.effective_threads())
     }
 }
 
@@ -824,6 +1263,25 @@ impl NcFileHandle {
 fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NcFileHandle>()?;
+    cf::register(m)?;
+    mf::register(m)?;
     planner::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_selections_checks_shape_and_bounds() {
+        let (sel, out_shape) =
+            parse_selections(vec![(true, 1, 5, 2), (false, 2, 0, 0)], &[6, 4], "v").unwrap();
+        assert_eq!(out_shape, vec![2]);
+        assert_eq!(sel.selections.len(), 2);
+        assert!(parse_selections(vec![(true, 0, 1, 0)], &[5], "v").is_err());
+        assert!(parse_selections(vec![(false, 5, 0, 0)], &[5], "v").is_err());
+        let (_empty_sel, empty_shape) = parse_selections(vec![(true, 3, 1, 1)], &[5], "v").unwrap();
+        assert_eq!(empty_shape, vec![0]);
+    }
 }

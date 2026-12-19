@@ -212,6 +212,102 @@ def normalize_basic_key(
     return rust_selections, tuple(flip_axes), tuple(expanded)
 
 
+def _normalize_slice_tuple(elem: slice) -> tuple[str, int | None, int | None, int]:
+    step = 1 if elem.step is None else int(elem.step)
+    if step == 0:
+        raise ValueError("slice step cannot be zero")
+    start = None if elem.start is None else int(elem.start)
+    stop = None if elem.stop is None else int(elem.stop)
+    return ("s", start, stop, step)
+
+
+def _expand_key_tuple(key: Any, ndim: int) -> tuple[Any, ...]:
+    key_tuple: tuple[Any, ...] = key if isinstance(key, tuple) else (key,)
+    expanded: list[Any] = []
+    ellipsis_seen = False
+    for item in key_tuple:
+        if item is Ellipsis:
+            if ellipsis_seen:
+                raise IndexError("an index can only have a single ellipsis ('...')")
+            ellipsis_seen = True
+            non_ell = sum(1 for x in key_tuple if x is not Ellipsis)
+            fill = ndim - non_ell
+            if fill < 0:
+                raise IndexError("too many indices for array")
+            expanded.extend([slice(None)] * fill)
+        else:
+            expanded.append(item)
+    if len(expanded) < ndim:
+        expanded.extend([slice(None)] * (ndim - len(expanded)))
+    elif len(expanded) > ndim:
+        raise IndexError(
+            f"too many indices for array: array is {ndim}-dimensional, "
+            f"but {len(expanded)} were indexed"
+        )
+    return tuple(expanded)
+
+
+def encode_outer_axes(key: Any, shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
+    """Encode basic or outer indexers into Rust axis spec tuples without Python axis flips."""
+    expanded = _expand_key_tuple(key, len(shape))
+    axes: list[tuple[Any, ...]] = []
+    for elem in expanded:
+        if isinstance(elem, (bool, np.bool_)):
+            raise IndexError("boolean index elements are not supported")
+        if isinstance(elem, (int, np.integer)):
+            axes.append(("i", int(elem)))
+        elif isinstance(elem, slice):
+            axes.append(_normalize_slice_tuple(elem))
+        elif isinstance(elem, (np.ndarray, list, tuple)):
+            arr = np.asarray(elem)
+            if arr.dtype == np.bool_ or arr.dtype.kind not in {"i", "u"}:
+                raise IndexError(f"unsupported outer index array dtype: {arr.dtype!r}")
+            if arr.ndim == 0:
+                axes.append(("i", int(arr.item())))
+            elif arr.ndim == 1:
+                axes.append(("a", np.ascontiguousarray(arr, dtype=np.int64)))
+            else:
+                raise IndexError(f"outer index array must be 1-D, got {arr.ndim}-D")
+        else:
+            raise IndexError(f"unsupported index element type: {type(elem)!r}")
+    return axes
+
+
+def encode_vectorized_axes(
+    key: tuple[Any, ...],
+    shape: tuple[int, ...],
+) -> tuple[list[tuple[Any, ...]], list[int]]:
+    """Encode an xarray ``VectorizedIndexer`` tuple for Rust chunk-bucketed scatter."""
+    expanded = _expand_key_tuple(key, len(shape))
+    array_positions: list[int] = []
+    raw_arrays: list[np.ndarray] = []
+    for pos, elem in enumerate(expanded):
+        if isinstance(elem, (bool, np.bool_)):
+            raise IndexError("boolean index elements are not supported")
+        if isinstance(elem, slice):
+            continue
+        arr = np.asarray(elem)
+        if arr.dtype == np.bool_ or arr.dtype.kind not in {"i", "u"}:
+            raise IndexError(f"unsupported vectorized index array dtype: {arr.dtype!r}")
+        array_positions.append(pos)
+        raw_arrays.append(arr)
+
+    if not raw_arrays:
+        return encode_outer_axes(expanded, shape), []
+
+    broadcasted = np.broadcast_arrays(*raw_arrays)
+    vec_shape = [int(d) for d in broadcasted[0].shape]
+    b_iter = iter(broadcasted)
+    axes: list[tuple[Any, ...]] = []
+    for elem in expanded:
+        if isinstance(elem, slice):
+            axes.append(_normalize_slice_tuple(elem))
+        else:
+            flat = np.ascontiguousarray(next(b_iter), dtype=np.int64).ravel()
+            axes.append(("v", flat))
+    return axes, vec_shape
+
+
 def read_var_slice(
     handle: NcFileHandle,
     name: str,
@@ -220,21 +316,36 @@ def read_var_slice(
     key: Any,
     group_path: str | None = None,
 ) -> np.ndarray:
-    """Read an arbitrary basic slice from ``NcFileHandle`` into a NumPy array."""
-    rust_sel, flip_axes, _py_key = normalize_basic_key(key, shape)
-
+    """Read a basic or outer slice from ``NcFileHandle`` with Rust-native reversal/scatter."""
     if len(shape) == 0:
+        _ = _expand_key_tuple(key, 0)
         out = np.asarray(handle.read_variable(name, group_path=group_path))
     else:
-        out = np.asarray(handle.read_slice(name, rust_sel, group_path=group_path))
+        axes = encode_outer_axes(key, shape)
+        out = np.asarray(handle.read_outer(name, axes, group_path=group_path))
 
     if dtype_tag == "S1":
         out = out.view("S1")
+    return out
 
-    if flip_axes:
-        slices = tuple(slice(None, None, -1) if i in flip_axes else slice(None) for i in range(out.ndim))
-        out = np.ascontiguousarray(out[slices])
 
+def read_var_vectorized(
+    handle: NcFileHandle,
+    name: str,
+    shape: tuple[int, ...],
+    dtype_tag: str,
+    key: tuple[Any, ...],
+    group_path: str | None = None,
+) -> np.ndarray:
+    """Read a vectorized selection from ``NcFileHandle`` with Rust-native chunk bucketing."""
+    if len(shape) == 0:
+        out = np.asarray(handle.read_variable(name, group_path=group_path))
+    else:
+        axes, vec_shape = encode_vectorized_axes(key, shape)
+        out = np.asarray(handle.read_vectorized(name, axes, vec_shape, group_path=group_path))
+
+    if dtype_tag == "S1":
+        out = out.view("S1")
     return out
 
 
@@ -410,3 +521,17 @@ def open_dataset(filename_or_obj: Any, **kwargs: Any) -> Any:
 
         kwargs["engine"] = NetcdfRustBackendEntrypoint
     return xr.open_dataset(filename_or_obj, **kwargs)
+
+
+def open_groups_as_dict(filename_or_obj: Any, **kwargs: Any) -> dict[str, Any]:
+    """Open all NetCDF-4 groups in a file into a ``dict[str, xarray.Dataset]``."""
+    from .xarray_plugin import NetcdfRustBackendEntrypoint
+
+    return NetcdfRustBackendEntrypoint().open_groups_as_dict(filename_or_obj, **kwargs)
+
+
+def open_datatree(filename_or_obj: Any, **kwargs: Any) -> Any:
+    """Open a hierarchical NetCDF-4 file as an ``xarray.DataTree``."""
+    from .xarray_plugin import NetcdfRustBackendEntrypoint
+
+    return NetcdfRustBackendEntrypoint().open_datatree(filename_or_obj, **kwargs)

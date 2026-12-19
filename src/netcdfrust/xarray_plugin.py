@@ -21,6 +21,7 @@ from .dataset import (
     dtype_from_tag,
     open_handle,
     read_var_slice,
+    read_var_vectorized,
     resolve_open_options,
 )
 
@@ -301,8 +302,16 @@ _BackendArrayState = tuple[
 ]
 
 
+def _normalize_drop_variables(drop_variables: str | Iterable[str] | None) -> set[str]:
+    if drop_variables is None:
+        return set()
+    if isinstance(drop_variables, str):
+        return {drop_variables}
+    return set(drop_variables)
+
+
 class NetcdfRustBackendArray(BackendArray):
-    """Lock-free lazy xarray ``BackendArray`` delegating basic slices to a pinned ``NcFileHandle``."""
+    """Lock-free lazy xarray ``BackendArray`` supporting basic, outer, and vectorized Rust indexing."""
 
     def __init__(
         self,
@@ -369,6 +378,27 @@ class NetcdfRustBackendArray(BackendArray):
         self.group_path = group_path
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
+        handle = self.datastore._pinned_handle
+        if handle is None:
+            handle = self.datastore._require_handle()
+        if isinstance(key, (xr.core.indexing.BasicIndexer, xr.core.indexing.OuterIndexer)):
+            return read_var_slice(
+                handle,
+                self.var_name,
+                self.shape,
+                self.dtype_tag,
+                key.tuple,
+                group_path=self.group_path,
+            )
+        if isinstance(key, xr.core.indexing.VectorizedIndexer):
+            return read_var_vectorized(
+                handle,
+                self.var_name,
+                self.shape,
+                self.dtype_tag,
+                key.tuple,
+                group_path=self.group_path,
+            )
         return xr.core.indexing.explicit_indexing_adapter(
             key,
             self.shape,
@@ -586,12 +616,63 @@ class NetcdfRustDataStore(AbstractDataStore):
             encoding["source"] = self._source_path
         return xr.Variable(dims, data, dict(attrs), encoding)
 
-    def get_variables(self) -> xr.core.utils.Frozen[Any, xr.Variable]:
+    @classmethod
+    def from_handle(
+        cls,
+        handle: NcFileHandle,
+        *,
+        source_path: str | None,
+        group: str | None,
+        chunk_cache_bytes: int,
+        chunk_cache_slots: int,
+        lossy_metadata: bool,
+        max_read_bytes: int | None,
+        num_threads: int | None,
+        max_open_files: int | None,
+        file_identity: _FileIdentity | None,
+        dims: list[Any],
+        vars_list: list[Any],
+        attrs: dict[str, Any],
+    ) -> NetcdfRustDataStore:
+        """Build a subgroup store reusing an already-opened ``NcFileHandle`` and scanned metadata."""
+        store = cls.__new__(cls)
+        store._init_fields(
+            source_path,
+            group,
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            max_open_files=max_open_files,
+            pool=None,
+            file_identity=file_identity,
+            handle_key=None,
+            pinned_handle=handle,
+        )
+        store._dims = dims
+        store._vars = vars_list
+        store._attrs = attrs
+        return store
+
+    def get_variables(
+        self,
+        drop_variables: str | Iterable[str] | None = None,
+    ) -> xr.core.utils.Frozen[Any, xr.Variable]:
         _dims, vars_list, _attrs = self._metadata()
+        dropped = _normalize_drop_variables(drop_variables)
         return xr.core.utils.FrozenDict(
             (name, self.open_store_variable(name, dims, shape, dtype_tag, attrs, *extra))
             for name, dims, shape, dtype_tag, attrs, *extra in vars_list
+            if name not in dropped
         )
+
+    def load_filtered(
+        self,
+        drop_variables: str | Iterable[str] | None = None,
+    ) -> tuple[dict[Any, xr.Variable], dict[Any, Any]]:
+        """Load variable wrappers and attributes while skipping dropped variables."""
+        return dict(self.get_variables(drop_variables=drop_variables)), dict(self.get_attrs())
 
     def get_attrs(self) -> xr.core.utils.Frozen[Any, Any]:
         return xr.core.utils.Frozen(self._metadata()[2])
@@ -599,10 +680,13 @@ class NetcdfRustDataStore(AbstractDataStore):
     def get_dimensions(self) -> xr.core.utils.Frozen[Any, Any]:
         return xr.core.utils.Frozen({name: size for name, size, _unlim in self._metadata()[0]})
 
-    def get_encoding(self) -> dict[str, set[str]]:
-        return {
+    def get_encoding(self) -> dict[str, Any]:
+        encoding: dict[str, Any] = {
             "unlimited_dims": {name for name, _size, is_unlim in self._metadata()[0] if is_unlim}
         }
+        if self._source_path is not None:
+            encoding["source"] = self._source_path
+        return encoding
 
     def close(self) -> None:
         self._closed = True
@@ -676,6 +760,38 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         except OSError:
             return False
 
+    def _decode_store(
+        self,
+        store: NetcdfRustDataStore,
+        *,
+        mask_and_scale: bool,
+        decode_times: bool,
+        concat_characters: bool,
+        decode_coords: bool,
+        drop_variables: str | Iterable[str] | None,
+        use_cftime: bool | None,
+        decode_timedelta: bool | None,
+    ) -> xr.Dataset:
+        with xr.core.utils.close_on_error(store):
+            vars_dict, attrs = store.load_filtered(drop_variables=drop_variables)
+            encoding = store.get_encoding()
+            decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+                vars_dict,
+                attrs,
+                mask_and_scale=mask_and_scale,
+                decode_times=decode_times,
+                concat_characters=concat_characters,
+                decode_coords=decode_coords,
+                drop_variables=drop_variables,
+                use_cftime=use_cftime,
+                decode_timedelta=decode_timedelta,
+            )
+            ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
+            ds = ds.set_coords(coord_names.intersection(decoded_vars))
+            ds.set_close(store.close)
+            ds.encoding = encoding
+        return ds
+
     def open_dataset(
         self,
         filename_or_obj: Any,
@@ -684,7 +800,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         decode_times: bool = True,
         concat_characters: bool = True,
         decode_coords: bool = True,
-        drop_variables: Iterable[str] | None = None,
+        drop_variables: str | Iterable[str] | None = None,
         use_cftime: bool | None = None,
         decode_timedelta: bool | None = None,
         group: str | None = None,
@@ -707,22 +823,461 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
         )
-        with xr.core.utils.close_on_error(store):
-            vars_dict, attrs = store.load()
-            encoding = store.get_encoding()
-            vars_dict, attrs, coord_names = xr.conventions.decode_cf_variables(
-                vars_dict,
-                attrs,
-                mask_and_scale=mask_and_scale,
-                decode_times=decode_times,
-                concat_characters=concat_characters,
-                decode_coords=decode_coords,
-                drop_variables=drop_variables,
-                use_cftime=use_cftime,
-                decode_timedelta=decode_timedelta,
+        return self._decode_store(
+            store,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+        )
+
+    def open_groups_as_dict(
+        self,
+        filename_or_obj: Any,
+        *,
+        mask_and_scale: bool = True,
+        decode_times: bool = True,
+        concat_characters: bool = True,
+        decode_coords: bool = True,
+        drop_variables: str | Iterable[str] | None = None,
+        use_cftime: bool | None = None,
+        decode_timedelta: bool | None = None,
+        group: str | None = None,
+        lock: Any = None,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+    ) -> dict[str, xr.Dataset]:
+        from xarray.core.treenode import NodePath
+
+        root_store = NetcdfRustDataStore(
+            filename_or_obj,
+            group=group,
+            lock=lock,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_open_files=max_open_files,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+        )
+        parent = NodePath("/") / NodePath(group) if group else NodePath("/")
+        groups_dict: dict[str, xr.Dataset] = {}
+        try:
+            handle = root_store._require_handle()
+            tree_entries = handle.walk_groups_metadata(group_path=group)
+            for full_path, dims_list, vars_list, attrs, _children in tree_entries:
+                rel_group = None if full_path == "/" else full_path.lstrip("/")
+                group_store = NetcdfRustDataStore.from_handle(
+                    handle,
+                    source_path=root_store._source_path,
+                    group=rel_group,
+                    chunk_cache_bytes=root_store._chunk_cache_bytes,
+                    chunk_cache_slots=root_store._chunk_cache_slots,
+                    lossy_metadata=root_store._lossy_metadata,
+                    max_read_bytes=root_store._max_read_bytes,
+                    num_threads=root_store._num_threads,
+                    max_open_files=root_store._max_open_files,
+                    file_identity=root_store._file_identity,
+                    dims=dims_list,
+                    vars_list=vars_list,
+                    attrs=attrs,
+                )
+                ds = self._decode_store(
+                    group_store,
+                    mask_and_scale=mask_and_scale,
+                    decode_times=decode_times,
+                    concat_characters=concat_characters,
+                    decode_coords=decode_coords,
+                    drop_variables=drop_variables,
+                    use_cftime=use_cftime,
+                    decode_timedelta=decode_timedelta,
+                )
+                key = str(NodePath(full_path).relative_to(parent)) if group else str(NodePath(full_path))
+                groups_dict[key] = ds
+        except Exception:
+            for ds in groups_dict.values():
+                ds.close()
+            raise
+        finally:
+            root_store.close()
+        return groups_dict
+
+    def open_datatree(
+        self,
+        filename_or_obj: Any,
+        *,
+        mask_and_scale: bool = True,
+        decode_times: bool = True,
+        concat_characters: bool = True,
+        decode_coords: bool = True,
+        drop_variables: str | Iterable[str] | None = None,
+        use_cftime: bool | None = None,
+        decode_timedelta: bool | None = None,
+        group: str | None = None,
+        lock: Any = None,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+    ) -> Any:
+        from xarray.backends.common import datatree_from_dict_with_io_cleanup
+
+        groups_dict = self.open_groups_as_dict(
+            filename_or_obj,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+            group=group,
+            lock=lock,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_open_files=max_open_files,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+        )
+        return datatree_from_dict_with_io_cleanup(groups_dict)
+
+
+def _resolve_mf_paths(
+    paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+) -> list[str]:
+    import glob as _glob
+
+    if isinstance(paths, (str, os.PathLike)):
+        pattern = os.fspath(paths)
+        if _glob.has_magic(pattern):
+            matched = sorted(_glob.glob(pattern, recursive=True))
+            if not matched:
+                raise FileNotFoundError(f"no files matched pattern {pattern!r}")
+            return matched
+        return [pattern]
+    result = [os.fspath(p) for p in paths]
+    if not result:
+        raise ValueError("paths must be non-empty")
+    return result
+
+
+class MfNcBackendArray(BackendArray):
+    """Single virtual ``BackendArray`` dispatching cross-file slices directly in Rust."""
+
+    def __init__(
+        self,
+        store: Any,
+        var_name: str,
+        concat_axis: int,
+        file_lengths: tuple[int, ...],
+        shape: tuple[int, ...],
+        dtype_tag: str,
+        *,
+        open_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self._store = store
+        self.var_name = var_name
+        self.concat_axis = concat_axis
+        self.file_lengths = file_lengths
+        self.shape = shape
+        self.dtype_tag = dtype_tag
+        self.dtype = dtype_from_tag(dtype_tag)
+        self._open_kwargs = dict(open_kwargs) if open_kwargs is not None else {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "paths": self._store.paths,
+            "group_path": self._store.group_path,
+            "open_kwargs": self._open_kwargs,
+            "var_name": self.var_name,
+            "concat_axis": self.concat_axis,
+            "file_lengths": self.file_lengths,
+            "shape": self.shape,
+            "dtype_tag": self.dtype_tag,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        from ._netcdfrust_rs import MfNcStore
+
+        self._open_kwargs = state["open_kwargs"]
+        self._store = MfNcStore.open(
+            state["paths"],
+            group_path=state["group_path"],
+            **self._open_kwargs,
+        )
+        self.var_name = state["var_name"]
+        self.concat_axis = state["concat_axis"]
+        self.file_lengths = state["file_lengths"]
+        self.shape = state["shape"]
+        self.dtype_tag = state["dtype_tag"]
+        self.dtype = dtype_from_tag(state["dtype_tag"])
+
+    def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
+        if isinstance(key, (xr.core.indexing.BasicIndexer, xr.core.indexing.OuterIndexer)):
+            return self._read_outer(key.tuple)
+        return xr.core.indexing.explicit_indexing_adapter(
+            key,
+            self.shape,
+            xr.core.indexing.IndexingSupport.OUTER,
+            self._read_outer,
+        )
+
+    def _read_outer(self, key: tuple[Any, ...]) -> np.ndarray:
+        from .dataset import encode_outer_axes
+
+        axes = encode_outer_axes(key, self.shape)
+        out = np.asarray(
+            self._store.read_concat_slice(
+                self.var_name,
+                self.concat_axis,
+                list(self.file_lengths),
+                axes,
             )
-            ds = xr.Dataset(vars_dict, attrs=attrs)
-            ds = ds.set_coords(coord_names.intersection(vars_dict))
-            ds.set_close(store.close)
-            ds.encoding = encoding
-        return ds
+        )
+        if self.dtype_tag == "S1":
+            out = out.view("S1")
+        return out
+
+
+def _detect_concat_dim(
+    metas: list[Any],
+    store: Any,
+    concat_dim: str | None,
+    combine: str,
+) -> str:
+    if concat_dim is not None:
+        return concat_dim
+    if combine == "nested":
+        raise ValueError("concat_dim must be specified when combine='nested'")
+    if combine != "by_coords":
+        raise ValueError(f"unsupported combine mode {combine!r}; expected 'by_coords' or 'nested'")
+
+    dim_sizes_by_name: dict[str, set[int]] = {}
+    for _path, _fmt, dims, _vars, _attrs, _children in metas:
+        for dname, dsize, _is_unlim in dims:
+            dim_sizes_by_name.setdefault(dname, set()).add(int(dsize))
+
+    varying = [d for d, sizes in dim_sizes_by_name.items() if len(sizes) > 1]
+    if len(varying) == 1:
+        return varying[0]
+
+    time_coords = store.cf_time_coordinates()
+    if time_coords and time_coords[0]:
+        time_dims = {entry["dimension"] for entry in time_coords[0]}
+        if len(time_dims) == 1:
+            return next(iter(time_dims))
+
+    unlim = [dname for dname, _dsize, is_unlim in metas[0][2] if is_unlim]
+    if len(unlim) == 1:
+        return unlim[0]
+
+    raise ValueError(
+        "could not infer a unique concat_dim across files; pass concat_dim explicitly"
+    )
+
+
+def _sort_files_by_coord(
+    paths: list[str],
+    metas: list[Any],
+    store: Any,
+    concat_dim: str,
+) -> tuple[list[str], list[Any]]:
+    from ._netcdfrust_rs import decode_cf_times
+
+    if len(paths) <= 1:
+        return paths, metas
+
+    file_lengths: list[int] = []
+    for meta in metas:
+        dims_map = {name: int(size) for name, size, _unlim in meta[2]}
+        if concat_dim not in dims_map or dims_map[concat_dim] == 0:
+            return paths, metas
+        file_lengths.append(dims_map[concat_dim])
+
+    keys: list[tuple[int, Any, int]] = []
+    offset = 0
+    for idx, meta in enumerate(metas):
+        vars_map = {v[0]: v for v in meta[3]}
+        if concat_dim not in vars_map:
+            return paths, metas
+        vname, vdims, vshape, _vdtype, vattrs, *_extra = vars_map[concat_dim]
+        if list(vdims) != [concat_dim] or len(vshape) != 1 or int(vshape[0]) == 0:
+            return paths, metas
+        raw0 = np.asarray(
+            store.read_concat_slice(vname, 0, file_lengths, [("i", offset)])
+        ).item()
+        offset += file_lengths[idx]
+        units = vattrs.get("units")
+        cal = str(vattrs.get("calendar", "standard"))
+        if isinstance(units, str) and " since " in units.lower() and cal.lower() != "none":
+            ts = decode_cf_times([float(raw0)], units, cal)[0]
+            keys.append((0, ts, idx))
+        else:
+            keys.append((1, float(raw0), idx))
+
+    if len({k[0] for k in keys}) != 1:
+        return paths, metas
+    order = [idx for _kind, _val, idx in sorted(keys, key=lambda item: item[1])]
+    if order == list(range(len(paths))):
+        return paths, metas
+    return [paths[i] for i in order], [metas[i] for i in order]
+
+
+def _validate_and_collect_lengths(
+    metas: list[Any],
+    concat_dim: str,
+) -> list[int]:
+    file_lengths: list[int] = []
+    ref_vars: dict[str, tuple[list[str], list[int], str]] = {}
+    for file_idx, meta in enumerate(metas):
+        dims_map = {name: int(size) for name, size, _unlim in meta[2]}
+        if concat_dim not in dims_map:
+            raise ValueError(f"concat_dim {concat_dim!r} missing from file {meta[0]!r}")
+        file_lengths.append(dims_map[concat_dim])
+        vars_by_name = {v[0]: v for v in meta[3]}
+        if file_idx == 0:
+            for vname, vdims, vshape, vdtype, _vattrs, *_extra in meta[3]:
+                ref_vars[vname] = (list(vdims), [int(s) for s in vshape], vdtype)
+            continue
+        for vname, (rdims, rshape, rdtype) in ref_vars.items():
+            if vname not in vars_by_name:
+                raise ValueError(f"variable {vname!r} missing from file {meta[0]!r}")
+            _, vdims, vshape, vdtype, _vattrs, *_extra = vars_by_name[vname]
+            if list(vdims) != rdims or vdtype != rdtype:
+                raise ValueError(f"incompatible schema for variable {vname!r} in {meta[0]!r}")
+            for ax_i, (dname, dlen) in enumerate(zip(rdims, vshape, strict=True)):
+                if dname != concat_dim and int(dlen) != rshape[ax_i]:
+                    raise ValueError(f"incompatible length for dimension {dname!r} in {meta[0]!r}")
+    return file_lengths
+
+
+def open_mfdataset(
+    paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+    *,
+    concat_dim: str | None = None,
+    combine: str = "by_coords",
+    group: str | None = None,
+    mask_and_scale: bool = True,
+    decode_times: bool = True,
+    concat_characters: bool = True,
+    decode_coords: bool = True,
+    drop_variables: str | Iterable[str] | None = None,
+    use_cftime: bool | None = None,
+    decode_timedelta: bool | None = None,
+    chunks: int | dict[str, Any] | None = None,
+    parallel: bool = True,
+    max_open_files: int | None = None,
+    chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+    chunk_cache_slots: int = 521,
+    lossy_metadata: bool = False,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
+) -> xr.Dataset:
+    """Open multiple NetCDF files via Rust parallel scanning and a virtual BackendArray."""
+    from ._netcdfrust_rs import MfNcStore
+
+    path_list = _resolve_mf_paths(paths)
+    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
+        chunk_cache_bytes=chunk_cache_bytes,
+        chunk_cache_slots=chunk_cache_slots,
+        lossy_metadata=lossy_metadata,
+        max_read_bytes=max_read_bytes,
+        num_threads=(1 if not parallel else num_threads),
+    )
+    open_kwargs: dict[str, Any] = {
+        "chunk_cache_bytes": eff_cache,
+        "chunk_cache_slots": eff_slots,
+        "lossy_metadata": eff_lossy,
+        "max_open_files": max_open_files,
+        "max_read_bytes": eff_max_read,
+        "num_threads": eff_threads,
+    }
+    store = MfNcStore.open(path_list, group_path=group, **open_kwargs)
+    metas = store.metadata()
+    resolved_dim = _detect_concat_dim(metas, store, concat_dim, combine)
+    if combine == "by_coords":
+        sorted_paths, sorted_metas = _sort_files_by_coord(path_list, metas, store, resolved_dim)
+        if sorted_paths != path_list:
+            path_list = sorted_paths
+            store = MfNcStore.open(path_list, group_path=group, **open_kwargs)
+            metas = sorted_metas
+
+    file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
+    total_concat = sum(file_lengths)
+    dropped = _normalize_drop_variables(drop_variables)
+
+    first_store: NetcdfRustDataStore | None = None
+    vars_dict: dict[Any, xr.Variable] = {}
+    raw_attrs = dict(metas[0][4])
+    for vname, vdims, vshape, vdtype, vattrs, *vextra in metas[0][3]:
+        if vname in dropped:
+            continue
+        if resolved_dim in vdims:
+            concat_axis = list(vdims).index(resolved_dim)
+            virtual_shape = tuple(
+                total_concat if i == concat_axis else int(s) for i, s in enumerate(vshape)
+            )
+            backend_arr = MfNcBackendArray(
+                store,
+                vname,
+                concat_axis,
+                tuple(file_lengths),
+                virtual_shape,
+                vdtype,
+                open_kwargs=open_kwargs,
+            )
+            data: Any = xr.core.indexing.LazilyIndexedArray(backend_arr)
+            encoding: dict[str, Any] = {
+                "original_shape": virtual_shape,
+                "dtype": backend_arr.dtype,
+            }
+            raw_chunks = vextra[0] if vextra else None
+            if raw_chunks is not None and len(raw_chunks) == len(virtual_shape):
+                chunks_t = tuple(int(c) for c in raw_chunks)
+                if all(c > 0 for c in chunks_t):
+                    encoding["preferred_chunks"] = dict(zip(vdims, chunks_t, strict=True))
+            vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), encoding)
+        else:
+            if first_store is None:
+                first_store = NetcdfRustDataStore(
+                    path_list[0],
+                    group=group,
+                    chunk_cache_bytes=eff_cache,
+                    chunk_cache_slots=eff_slots,
+                    lossy_metadata=eff_lossy,
+                    max_open_files=max_open_files,
+                    max_read_bytes=eff_max_read,
+                    num_threads=eff_threads,
+                )
+            vars_dict[vname] = first_store.open_store_variable(
+                vname, vdims, vshape, vdtype, vattrs, *vextra
+            )
+
+    decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+        vars_dict,
+        raw_attrs,
+        mask_and_scale=mask_and_scale,
+        decode_times=decode_times,
+        concat_characters=concat_characters,
+        decode_coords=decode_coords,
+        drop_variables=drop_variables,
+        use_cftime=use_cftime,
+        decode_timedelta=decode_timedelta,
+    )
+    ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
+    ds = ds.set_coords(coord_names.intersection(decoded_vars))
+    if first_store is not None:
+        ds.set_close(first_store.close)
+    if chunks is not None:
+        ds = ds.chunk(chunks)
+    return ds
