@@ -2,7 +2,8 @@
 
 pub use netcdf_core::{
     NcAttrValue, NcAttribute, NcCompoundField, NcDimension, NcEnumMember, NcFormat, NcGroup,
-    NcIntegerValue, NcMetadataMode, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable,
+    NcIntegerValue, NcMetadataMode, NcSliceInfo, NcSliceInfoElem, NcStorageMode, NcType,
+    NcVariable,
 };
 
 pub(crate) fn checked_usize_from_u64(value: u64, context: &str) -> crate::Result<usize> {

@@ -70,12 +70,45 @@ pub enum CfTimeUnit {
     Minutes,
     Hours,
     Days,
-    /// Calendar month offsets. Integer offsets are applied as calendar months
-    /// in every calendar; fractional offsets are exact only in `360_day`.
+    /// Fixed 7-day duration (used by `timedelta` units).
+    Weeks,
+    /// Bare `month`/`months` (CF-sanctioned only in `360_day` or legacy opt-in mode).
     Months,
-    /// Calendar year offsets (12 calendar months). Integer offsets are applied
-    /// as calendar years; fractional offsets are exact only in `360_day`.
+    /// Bare `year`/`years` (CF-sanctioned only in `360_day` or legacy opt-in mode).
     Years,
+    /// CF-1.9 `calendar_month`/`calendar_months` (integer calendar-month offsets).
+    CalendarMonths,
+    /// CF-1.9 `calendar_year`/`calendar_years` (12 calendar-month offsets).
+    CalendarYears,
+    /// CF-1.9 `common_year`/`common_years` (exact fixed 365 days).
+    CommonYears,
+    /// CF-1.9 `leap_year`/`leap_years` (exact fixed 366 days).
+    LeapYears,
+}
+
+/// Classification of a CF time `units` attribute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CfTimeKind {
+    /// Reference-epoch units (`<unit> since <epoch>`).
+    Since(CfTimeRef),
+    /// Plain duration / timedelta units (e.g., `"hours"`, `"days"`, `"seconds"`).
+    Duration(CfTimeUnit),
+    /// CDO absolute calendar encoding (`"day as %Y%m%d.%f"` or `"day as %Y%m%d"`).
+    DayAsFormat,
+}
+
+/// A discovered CF time variable (1-D numeric, 0-D scalar, or rank-2 char `Times`).
+#[derive(Debug, Clone)]
+pub enum CfTimeVariable<'a> {
+    Numeric {
+        variable: &'a NcVariable,
+        dimension: Option<&'a NcDimension>,
+        kind: CfTimeKind,
+    },
+    Char {
+        variable: &'a NcVariable,
+        dimension: &'a NcDimension,
+    },
 }
 
 /// Calendar date components for a CF date-time.
@@ -160,7 +193,7 @@ impl fmt::Display for CfDateTime {
 }
 
 /// Parsed CF time reference.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfTimeRef {
     pub unit: CfTimeUnit,
     pub epoch: CfDateTime,
@@ -178,30 +211,70 @@ pub struct CfTimeCoordinate<'a> {
     pub time_ref: CfTimeRef,
 }
 
+fn parse_fixed_or_cf_unit(
+    unit_raw: &str,
+    calendar: CfCalendar,
+    allow_legacy: bool,
+) -> Result<CfTimeUnit> {
+    match unit_raw.trim().to_lowercase().as_str() {
+        "nanosecond" | "nanoseconds" | "ns" => Ok(CfTimeUnit::Nanoseconds),
+        "microsecond" | "microseconds" | "us" => Ok(CfTimeUnit::Microseconds),
+        "millisecond" | "milliseconds" | "ms" => Ok(CfTimeUnit::Milliseconds),
+        "second" | "seconds" | "sec" | "secs" | "s" => Ok(CfTimeUnit::Seconds),
+        "minute" | "minutes" | "min" | "mins" => Ok(CfTimeUnit::Minutes),
+        "hour" | "hours" | "hr" | "hrs" | "h" => Ok(CfTimeUnit::Hours),
+        "day" | "days" | "d" => Ok(CfTimeUnit::Days),
+        "week" | "weeks" => Ok(CfTimeUnit::Weeks),
+        "calendar_month" | "calendar_months" => Ok(CfTimeUnit::CalendarMonths),
+        "calendar_year" | "calendar_years" => Ok(CfTimeUnit::CalendarYears),
+        "common_year" | "common_years" => Ok(CfTimeUnit::CommonYears),
+        "leap_year" | "leap_years" => Ok(CfTimeUnit::LeapYears),
+        "month" | "months" => {
+            if calendar == CfCalendar::Day360 || allow_legacy {
+                Ok(CfTimeUnit::Months)
+            } else {
+                Err(Error::InvalidData(format!(
+                    "ambiguous CF time unit '{unit_raw}' is not allowed for calendar {calendar:?}; use 'calendar_months' (CF-1.9) or switch to '360_day'"
+                )))
+            }
+        }
+        "year" | "years" | "yr" | "yrs" => {
+            if calendar == CfCalendar::Day360 || allow_legacy {
+                Ok(CfTimeUnit::Years)
+            } else {
+                Err(Error::InvalidData(format!(
+                    "ambiguous CF time unit '{unit_raw}' is not allowed for calendar {calendar:?}; use 'calendar_years' or 'common_years' (CF-1.9) or switch to '360_day'"
+                )))
+            }
+        }
+        u => Err(Error::InvalidData(format!(
+            "unsupported CF time unit '{u}'"
+        ))),
+    }
+}
+
 /// Parse a CF time units string like "days since 1970-01-01 00:00:00".
 ///
-/// Format: `<unit> since <date>[ <time>]`
+/// Format: `<unit> since <date>[ <time>]`. Bare `month(s)` / `year(s)` / `yr(s)`
+/// are accepted only for `360_day`; other calendars require CF-1.9 spellings
+/// (`calendar_months`, `calendar_years`, `common_years`, `leap_years`).
 pub fn parse_time_units(units: &str, calendar: CfCalendar) -> Result<CfTimeRef> {
+    parse_time_units_inner(units, calendar, false)
+}
+
+/// Opt-in legacy parser accepting bare `month(s)` / `year(s)` as calendar offsets
+/// outside `360_day`.
+pub fn parse_time_units_legacy(units: &str, calendar: CfCalendar) -> Result<CfTimeRef> {
+    parse_time_units_inner(units, calendar, true)
+}
+
+fn parse_time_units_inner(
+    units: &str,
+    calendar: CfCalendar,
+    allow_legacy: bool,
+) -> Result<CfTimeRef> {
     let (unit_text, epoch_text) = split_time_units(units)?;
-
-    let unit = match unit_text.trim().to_lowercase().as_str() {
-        "nanosecond" | "nanoseconds" | "ns" => CfTimeUnit::Nanoseconds,
-        "microsecond" | "microseconds" | "us" => CfTimeUnit::Microseconds,
-        "millisecond" | "milliseconds" | "ms" => CfTimeUnit::Milliseconds,
-        "second" | "seconds" | "sec" | "secs" | "s" => CfTimeUnit::Seconds,
-        "minute" | "minutes" | "min" => CfTimeUnit::Minutes,
-        "hour" | "hours" | "hr" | "h" => CfTimeUnit::Hours,
-        "day" | "days" | "d" => CfTimeUnit::Days,
-        "month" | "months" => CfTimeUnit::Months,
-        "year" | "years" | "yr" | "yrs" => CfTimeUnit::Years,
-        u => {
-            return Err(Error::InvalidData(format!(
-                "unsupported CF time unit '{}'",
-                u
-            )));
-        }
-    };
-
+    let unit = parse_fixed_or_cf_unit(unit_text, calendar, allow_legacy)?;
     let epoch = parse_epoch(epoch_text.trim(), calendar)?;
 
     Ok(CfTimeRef {
@@ -209,6 +282,43 @@ pub fn parse_time_units(units: &str, calendar: CfCalendar) -> Result<CfTimeRef> 
         epoch,
         calendar,
     })
+}
+
+/// Classify a CF `units` string as reference-epoch (`since`), CDO `day as %Y%m%d.%f`,
+/// or standalone duration (`timedelta`). Returns `Ok(None)` for non-time units.
+pub fn parse_time_kind(units: &str, calendar: CfCalendar) -> Result<Option<CfTimeKind>> {
+    let trimmed = units.trim();
+    if contains_since_keyword(trimmed) {
+        return parse_time_units(trimmed, calendar).map(|tr| Some(CfTimeKind::Since(tr)));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "day as %y%m%d.%f" | "day as %y%m%d") {
+        return Ok(Some(CfTimeKind::DayAsFormat));
+    }
+    match lower.as_str() {
+        "nanosecond" | "nanoseconds" | "ns" | "microsecond" | "microseconds" | "us"
+        | "millisecond" | "milliseconds" | "ms" | "second" | "seconds" | "sec" | "secs" | "s"
+        | "minute" | "minutes" | "min" | "mins" | "hour" | "hours" | "hr" | "hrs" | "h" | "day"
+        | "days" | "d" | "week" | "weeks" | "common_year" | "common_years" | "leap_year"
+        | "leap_years" => {
+            parse_fixed_or_cf_unit(&lower, calendar, false).map(|u| Some(CfTimeKind::Duration(u)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn contains_since_keyword(units: &str) -> bool {
+    units
+        .split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("since"))
+}
+
+fn parse_variable_calendar(var: &NcVariable) -> Result<CfCalendar> {
+    var.attribute("calendar")
+        .and_then(|attr| attr.value.as_string())
+        .map(|value| CfCalendar::parse(&value))
+        .transpose()
+        .map(|opt| opt.unwrap_or(CfCalendar::Standard))
 }
 
 /// Parse CF time metadata from a variable.
@@ -223,37 +333,91 @@ pub fn time_ref_from_variable(var: &NcVariable) -> Result<Option<CfTimeRef>> {
         return Ok(None);
     };
 
-    if !units.trim().to_ascii_lowercase().contains(" since ") {
+    if !contains_since_keyword(&units) {
         return Ok(None);
     }
 
-    let calendar = var
-        .attribute("calendar")
-        .and_then(|attr| attr.value.as_string())
-        .map(|value| CfCalendar::parse(&value))
-        .transpose()?
-        .unwrap_or(CfCalendar::Standard);
-
+    let calendar = parse_variable_calendar(var)?;
     parse_time_units(&units, calendar).map(Some)
+}
+
+/// Parse CDO/timedelta/since time classification from a variable.
+pub fn time_kind_from_variable(var: &NcVariable) -> Result<Option<CfTimeKind>> {
+    let Some(units) = var
+        .attribute("units")
+        .and_then(|attr| attr.value.as_string())
+    else {
+        return Ok(None);
+    };
+    let calendar = parse_variable_calendar(var)?;
+    parse_time_kind(&units, calendar)
+}
+
+/// Returns `true` for WRF-style rank-2 `NC_CHAR` time variables such as `Times(Time, DateStrLen)`.
+pub fn is_char_time_variable(var: &NcVariable) -> bool {
+    if var.dtype != crate::types::NcType::Char || var.ndim() != 2 {
+        return false;
+    }
+    if var.name.eq_ignore_ascii_case("times") {
+        return true;
+    }
+    if crate::cf::axes::identify_axis(var) == crate::cf::axes::CfAxisType::T {
+        return true;
+    }
+    var.dimensions
+        .get(1)
+        .is_some_and(|d| d.name.eq_ignore_ascii_case("datestrlen"))
+}
+
+fn is_non_coord_time_candidate(var: &NcVariable) -> bool {
+    use crate::cf::axes::{identify_axis, CfAxisType};
+    if var.dtype == crate::types::NcType::Char || var.dtype == crate::types::NcType::String {
+        return false;
+    }
+    // Honor `identify_axis` precedence: an explicit `axis="X"`/`"Y"`/`"Z"` overrides `units`.
+    match identify_axis(var) {
+        CfAxisType::X | CfAxisType::Y | CfAxisType::Z => return false,
+        CfAxisType::T => return true,
+        CfAxisType::Unknown => {}
+    }
+    var.attribute("units")
+        .and_then(|a| a.value.as_string())
+        .is_some_and(|u| contains_since_keyword(&u))
 }
 
 /// Discover CF time coordinate variables in a group, isolating malformed variables.
 ///
-/// Only true coordinate variables are considered. Non-time coordinate variables
-/// are skipped, and malformed time metadata on one variable does not prevent
-/// discovering valid time coordinates on sibling variables.
+/// Considers true 1-D coordinate variables as well as 1-D non-coordinate time
+/// variables (e.g., WRF `XTIME(Time)` or variables flagged with `axis = "T"` /
+/// `standard_name = "time"`), using the precedence of [`crate::cf::identify_axis`].
+/// Malformed time metadata on one variable does not prevent discovering valid
+/// time coordinates on sibling variables.
 /// Use [`discover_time_coordinates_with_errors`] to inspect skipped errors.
 pub fn discover_time_coordinates(group: &NcGroup) -> Result<Vec<CfTimeCoordinate<'_>>> {
     Ok(discover_time_coordinates_with_errors(group).0)
 }
 
-/// Discover CF time coordinate variables in a group and return per-variable parse errors.
-pub fn discover_time_coordinates_with_errors(
-    group: &NcGroup,
-) -> (Vec<CfTimeCoordinate<'_>>, Vec<(String, Error)>) {
+/// Result pair for group time-coordinate discovery with isolated per-variable errors.
+pub type CfTimeCoordinatesWithErrors<'a> = (Vec<CfTimeCoordinate<'a>>, Vec<(String, Error)>);
+
+/// Result pair for group time-variable discovery with isolated per-variable errors.
+pub type CfTimeVariablesWithErrors<'a> = (Vec<CfTimeVariable<'a>>, Vec<(String, Error)>);
+
+/// Discover 1-D CF time coordinate variables in a group and return per-variable parse errors.
+pub fn discover_time_coordinates_with_errors(group: &NcGroup) -> CfTimeCoordinatesWithErrors<'_> {
     let mut coordinates = Vec::new();
     let mut errors = Vec::new();
-    for variable in group.coordinate_variables() {
+    for variable in &group.variables {
+        let Some(dimension) = (if let Some(dim) = variable.coordinate_dimension() {
+            Some(dim)
+        } else if variable.ndim() == 1 && is_non_coord_time_candidate(variable) {
+            variable.dimensions.first()
+        } else {
+            None
+        }) else {
+            continue;
+        };
+
         let time_ref = match time_ref_from_variable(variable) {
             Ok(Some(time_ref)) => time_ref,
             Ok(None) => continue,
@@ -261,9 +425,6 @@ pub fn discover_time_coordinates_with_errors(
                 errors.push((variable.name.clone(), err));
                 continue;
             }
-        };
-        let Some(dimension) = variable.coordinate_dimension() else {
-            continue;
         };
         coordinates.push(CfTimeCoordinate {
             variable,
@@ -274,26 +435,104 @@ pub fn discover_time_coordinates_with_errors(
     (coordinates, errors)
 }
 
+/// Discover all CF time variables in a group: 1-D numeric (`since`, CDO `day as`,
+/// `timedelta`), 0-D scalar time, and rank-2 WRF `Times(Time, DateStrLen)` char variables.
+pub fn discover_time_variables(group: &NcGroup) -> CfTimeVariablesWithErrors<'_> {
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+
+    for variable in &group.variables {
+        if is_char_time_variable(variable) {
+            if let Some(dim) = variable.dimensions.first() {
+                found.push(CfTimeVariable::Char {
+                    variable,
+                    dimension: dim,
+                });
+            }
+            continue;
+        }
+        if variable.ndim() > 1
+            || (!is_non_coord_time_candidate(variable) && !variable.is_coordinate_variable())
+        {
+            continue;
+        }
+        if variable.dtype == crate::types::NcType::Char
+            || variable.dtype == crate::types::NcType::String
+        {
+            continue;
+        }
+        match time_kind_from_variable(variable) {
+            Ok(Some(kind)) => found.push(CfTimeVariable::Numeric {
+                variable,
+                dimension: variable.dimensions.first(),
+                kind,
+            }),
+            Ok(None) => {}
+            Err(err) => errors.push((variable.name.clone(), err)),
+        }
+    }
+    (found, errors)
+}
+
+/// Detect forecast `(reference_time, step)` pairs such as ERA5 `time` + `step`.
+pub fn discover_forecast_time_pair(group: &NcGroup) -> Option<(&NcVariable, &NcVariable)> {
+    let ref_var = group.variables.iter().find(|v| {
+        v.attribute("standard_name")
+            .and_then(|a| a.value.as_string())
+            .is_some_and(|s| s.trim() == "forecast_reference_time")
+            || v.name == "time"
+    })?;
+    let step_var = group.variables.iter().find(|v| {
+        v.name != ref_var.name
+            && (v
+                .attribute("standard_name")
+                .and_then(|a| a.value.as_string())
+                .is_some_and(|s| s.trim() == "forecast_period")
+                || v.name == "step")
+    })?;
+    Some((ref_var, step_var))
+}
+
 /// Discover the CF time coordinate used by a variable, if one exists.
+///
+/// Prefers a true coordinate variable named after the dimension, then falls
+/// back to a 1-D non-coordinate time variable (e.g., WRF `XTIME(Time)`).
 pub fn discover_variable_time_coordinate<'a>(
     var: &NcVariable,
     group: &'a NcGroup,
 ) -> Result<Option<CfTimeCoordinate<'a>>> {
     for dimension in var.dimensions() {
-        let Some(variable) = group.coordinate_variable(&dimension.name) else {
-            continue;
-        };
-        let Some(time_ref) = time_ref_from_variable(variable)? else {
-            continue;
-        };
-        let Some(coordinate_dimension) = variable.coordinate_dimension() else {
-            continue;
-        };
-        return Ok(Some(CfTimeCoordinate {
-            variable,
-            dimension: coordinate_dimension,
-            time_ref,
-        }));
+        if let Some(variable) = group.coordinate_variable(&dimension.name) {
+            if let Some(time_ref) = time_ref_from_variable(variable)? {
+                if let Some(coordinate_dimension) = variable.coordinate_dimension() {
+                    return Ok(Some(CfTimeCoordinate {
+                        variable,
+                        dimension: coordinate_dimension,
+                        time_ref,
+                    }));
+                }
+            }
+        }
+        for variable in &group.variables {
+            if variable.ndim() == 1
+                && !variable.is_coordinate_variable()
+                && variable
+                    .dimensions
+                    .first()
+                    .is_some_and(|d| d.name == dimension.name)
+                && is_non_coord_time_candidate(variable)
+            {
+                if let Some(time_ref) = time_ref_from_variable(variable)? {
+                    if let Some(dim) = variable.dimensions.first() {
+                        return Ok(Some(CfTimeCoordinate {
+                            variable,
+                            dimension: dim,
+                            time_ref,
+                        }));
+                    }
+                }
+            }
+        }
     }
 
     Ok(None)
@@ -301,21 +540,29 @@ pub fn discover_variable_time_coordinate<'a>(
 
 fn split_time_units(units: &str) -> Result<(&str, &str)> {
     let trimmed = units.trim();
-    // ASCII lowercasing preserves byte offsets, so the index is valid for
-    // slicing `trimmed` even when the unit text contains non-ASCII characters.
     let lower = trimmed.to_ascii_lowercase();
-    let Some(index) = lower.find(" since ") else {
-        return Err(Error::InvalidData(format!(
-            "invalid CF time units '{}': expected '<unit> since <date>'",
-            units
-        )));
-    };
-    match (trimmed.get(..index), trimmed.get(index + " since ".len()..)) {
-        (Some(unit), Some(epoch)) => Ok((unit, epoch)),
-        _ => Err(Error::InvalidData(format!(
-            "invalid CF time units '{units}': unit text is not on a character boundary"
-        ))),
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if lower.get(start..pos) == Some("since") {
+            let unit = trimmed.get(..start).unwrap_or("").trim();
+            let epoch = trimmed.get(pos..).unwrap_or("").trim();
+            if !unit.is_empty() && !epoch.is_empty() {
+                return Ok((unit, epoch));
+            }
+            break;
+        }
     }
+    Err(Error::InvalidData(format!(
+        "invalid CF time units '{units}': expected '<unit> since <date>'"
+    )))
 }
 
 /// Parse the epoch date/time string in a calendar-aware way, applying any
@@ -386,6 +633,149 @@ pub fn decode_time_coordinate_values_exact(
         return Ok(None);
     };
     decode_times_exact(values, &time_ref).map(Some)
+}
+
+/// Decode a single WRF/ISO timestamp string (`YYYY-MM-DD_hh:mm:ss`,
+/// `YYYY-MM-DD hh:mm:ss`, ISO `T`/`t`, optional fraction/TZ, or `YYYY-MM-DD`).
+pub fn parse_datetime_string(raw: &str, calendar: CfCalendar) -> Result<CfDateTime> {
+    if calendar == CfCalendar::None {
+        return Err(Error::InvalidData(
+            "cannot decode calendar date-times for CF calendar 'none'".into(),
+        ));
+    }
+    let normalized = raw.trim_end_matches(['\0', ' ']).trim();
+    if normalized.is_empty() {
+        return Err(Error::InvalidData("empty CF timestamp string".into()));
+    }
+    // Accept WRF underscore separator between date and time (`2000-01-24_00:00:00`).
+    let replaced;
+    let candidate = if let Some((date_part, rest)) = normalized.split_once('_') {
+        replaced = format!("{date_part} {rest}");
+        replaced.as_str()
+    } else {
+        normalized
+    };
+    parse_epoch(candidate, calendar)
+}
+
+/// Decode WRF-style rank-2 `NC_CHAR` timestamps (e.g., `Times(Time, DateStrLen)`)
+/// supporting `_`, space, ISO `T`, and trailing NUL/space padding for any `DateStrLen`.
+pub fn decode_char_times(var: &NcVariable, bytes: &[u8]) -> Result<Vec<CfDateTime>> {
+    if var.dtype != crate::types::NcType::Char {
+        return Err(Error::TypeMismatch {
+            expected: "Char".to_string(),
+            actual: format!("{:?}", var.dtype),
+        });
+    }
+    if var.ndim() != 2 {
+        return Err(Error::InvalidData(format!(
+            "char time variable '{}' must have rank 2, got {}",
+            var.name,
+            var.ndim()
+        )));
+    }
+    let calendar = parse_variable_calendar(var)?;
+    let n_times =
+        crate::types::checked_usize_from_u64(var.dimensions[0].size, "char time record count")?;
+    let str_len =
+        crate::types::checked_usize_from_u64(var.dimensions[1].size, "char time string length")?;
+    if n_times == 0 {
+        return Ok(Vec::new());
+    }
+    if str_len == 0 {
+        return Err(Error::InvalidData(format!(
+            "char time variable '{}' has zero string length",
+            var.name
+        )));
+    }
+    let expected = n_times
+        .checked_mul(str_len)
+        .ok_or_else(|| Error::InvalidData("char time byte size overflows usize".into()))?;
+    if bytes.len() < expected {
+        return Err(Error::InvalidData(format!(
+            "char time variable '{}' data too short: need {expected} bytes, have {}",
+            var.name,
+            bytes.len()
+        )));
+    }
+    bytes[..expected]
+        .chunks_exact(str_len)
+        .map(|row| {
+            let text = crate::text::decode_bytes_lossless(row, None);
+            parse_datetime_string(&text, calendar)
+        })
+        .collect()
+}
+
+/// Decode string timestamps (e.g., NetCDF-4 fixed-length or vlen string `Times`).
+pub fn decode_string_times(strings: &[String], calendar: CfCalendar) -> Result<Vec<CfDateTime>> {
+    strings
+        .iter()
+        .map(|s| parse_datetime_string(s, calendar))
+        .collect()
+}
+
+/// Decode a CDO `"day as %Y%m%d.%f"` value into an exact [`CfDateTime`].
+pub fn decode_day_as_format(value: f64, calendar: CfCalendar) -> Result<CfDateTime> {
+    if calendar == CfCalendar::None {
+        return Err(Error::InvalidData(
+            "cannot decode CDO day-as-format values for CF calendar 'none'".into(),
+        ));
+    }
+    if !value.is_finite() || value < 0.0 {
+        return Err(Error::InvalidData(format!(
+            "invalid CDO day-as-format value {value}"
+        )));
+    }
+    let whole = value.trunc();
+    let ymd = integer_i64(whole, "CDO day-as-format date")?;
+    let year = checked_i32(i128::from(ymd / 10_000), "CDO day-as-format year")?;
+    let month = ((ymd / 100) % 100) as u8;
+    let day = (ymd % 100) as u8;
+    let base = CfDateTime::new(
+        calendar,
+        CfDate::new(year, month, day),
+        CfTimeOfDay::new(0, 0, 0, 0)?,
+    )?;
+    let frac_nanos = scaled_fraction_to_nanos(value.fract(), NANOS_PER_DAY, "CDO day fraction")?;
+    add_nanoseconds(base, frac_nanos)
+}
+
+/// Decode a fixed-unit duration (`timedelta`) value into exact signed nanoseconds.
+pub fn decode_timedelta(value: f64, unit: CfTimeUnit) -> Result<i128> {
+    if !value.is_finite() {
+        return Err(Error::InvalidData(format!(
+            "CF timedelta value {value} is not finite"
+        )));
+    }
+    let scale = fixed_unit_nanos(unit)?;
+    scaled_value_to_nanos(value, scale, "CF timedelta")
+}
+
+/// Decode a slice of fixed-unit duration (`timedelta`) values into exact signed nanoseconds.
+pub fn decode_timedeltas(values: &[f64], unit: CfTimeUnit) -> Result<Vec<i128>> {
+    values.iter().map(|&v| decode_timedelta(v, unit)).collect()
+}
+
+fn fixed_unit_nanos(unit: CfTimeUnit) -> Result<i128> {
+    match unit {
+        CfTimeUnit::Nanoseconds => Ok(1),
+        CfTimeUnit::Microseconds => Ok(NANOS_PER_MICRO),
+        CfTimeUnit::Milliseconds => Ok(NANOS_PER_MILLI),
+        CfTimeUnit::Seconds => Ok(NANOS_PER_SECOND),
+        CfTimeUnit::Minutes => Ok(NANOS_PER_MINUTE),
+        CfTimeUnit::Hours => Ok(NANOS_PER_HOUR),
+        CfTimeUnit::Days => Ok(NANOS_PER_DAY),
+        CfTimeUnit::Weeks => Ok(7 * NANOS_PER_DAY),
+        CfTimeUnit::CommonYears => Ok(365 * NANOS_PER_DAY),
+        CfTimeUnit::LeapYears => Ok(366 * NANOS_PER_DAY),
+        CfTimeUnit::Months
+        | CfTimeUnit::Years
+        | CfTimeUnit::CalendarMonths
+        | CfTimeUnit::CalendarYears => Err(Error::InvalidData(format!(
+            "CF time unit {unit:?} has variable duration and cannot convert to fixed nanoseconds"
+        ))),
+    }
 }
 
 const NANOS_PER_MICRO: i128 = 1_000;
@@ -524,6 +914,20 @@ fn parse_tz_suffix(tz: &str) -> Result<i128> {
 }
 
 fn parse_date(s: &str) -> Result<(i32, u8, u8)> {
+    // Support compact `YYYYMMDD` dates without separators.
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let year = s[..4]
+            .parse::<i32>()
+            .map_err(|_| Error::InvalidData(format!("cannot parse CF epoch year '{}'", &s[..4])))?;
+        let month = s[4..6].parse::<u8>().map_err(|_| {
+            Error::InvalidData(format!("cannot parse CF epoch month '{}'", &s[4..6]))
+        })?;
+        let day = s[6..8]
+            .parse::<u8>()
+            .map_err(|_| Error::InvalidData(format!("cannot parse CF epoch day '{}'", &s[6..8])))?;
+        return Ok((year, month, day));
+    }
+
     let (year_month, day) = s
         .rsplit_once('-')
         .ok_or_else(|| Error::InvalidData(format!("cannot parse CF epoch date '{}'", s)))?;
@@ -666,8 +1070,15 @@ fn offset_from_value(value: f64, unit: CfTimeUnit, calendar: CfCalendar) -> Resu
         CfTimeUnit::Minutes => nanos(NANOS_PER_MINUTE, "CF minutes offset"),
         CfTimeUnit::Hours => nanos(NANOS_PER_HOUR, "CF hours offset"),
         CfTimeUnit::Days => nanos(NANOS_PER_DAY, "CF days offset"),
-        CfTimeUnit::Months => calendar_months(value, 1, calendar, "CF month offset"),
-        CfTimeUnit::Years => calendar_months(value, 12, calendar, "CF year offset"),
+        CfTimeUnit::Weeks => nanos(7 * NANOS_PER_DAY, "CF weeks offset"),
+        CfTimeUnit::CommonYears => nanos(365 * NANOS_PER_DAY, "CF common_years offset"),
+        CfTimeUnit::LeapYears => nanos(366 * NANOS_PER_DAY, "CF leap_years offset"),
+        CfTimeUnit::Months | CfTimeUnit::CalendarMonths => {
+            calendar_months(value, 1, calendar, "CF month offset")
+        }
+        CfTimeUnit::Years | CfTimeUnit::CalendarYears => {
+            calendar_months(value, 12, calendar, "CF year offset")
+        }
     }
 }
 
@@ -1336,19 +1747,28 @@ mod tests {
         let exact = decode_time_exact(1.0, &tr).unwrap();
         assert_eq!(exact, dt(CfCalendar::Day360, (2000, 2, 30), (0, 0, 0, 0)));
 
-        let gregorian_months =
-            parse_time_units("months since 2000-01-30", CfCalendar::ProlepticGregorian).unwrap();
+        let gregorian_months = parse_time_units(
+            "calendar_months since 2000-01-30",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
         // Integer month offsets are calendar-aware in every calendar.
         let exact = decode_time_exact(2.0, &gregorian_months).unwrap();
         assert_eq!(
             exact,
             dt(CfCalendar::ProlepticGregorian, (2000, 3, 30), (0, 0, 0, 0))
         );
-        let landing_on_short_month =
-            parse_time_units("months since 2000-01-31", CfCalendar::ProlepticGregorian).unwrap();
+        let landing_on_short_month = parse_time_units(
+            "calendar_months since 2000-01-31",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
         assert!(decode_time_exact(1.0, &landing_on_short_month).is_err());
         // Fractional months are exact only in 360_day.
         assert!(decode_time_exact(0.5, &gregorian_months).is_err());
+        // Bare `months` is rejected outside `360_day`.
+        let err = parse_time_units("months since 2000-01-30", CfCalendar::Standard).unwrap_err();
+        assert!(err.to_string().contains("calendar_months"));
         let half = decode_time_exact(0.5, &tr).unwrap();
         assert_eq!(half, dt(CfCalendar::Day360, (2000, 2, 15), (0, 0, 0, 0)));
     }
@@ -1374,15 +1794,37 @@ mod tests {
     }
 
     #[test]
-    fn discover_time_coordinates_only_uses_coordinate_variables() {
+    fn discover_time_coordinates_finds_non_coord_one_dim_variables() {
         let time = coordinate_var("time", 3, vec![attr("units", "days since 1970-01-01")]);
-        let data_time = NcVariable {
-            name: "data_time".into(),
+        let xtime = NcVariable {
+            name: "XTIME".into(),
             dimensions: vec![NcDimension {
-                name: "obs".into(),
+                name: "Time".into(),
                 size: 3,
                 is_unlimited: false,
             }],
+            dtype: NcType::Double,
+            attributes: vec![attr("units", "minutes since 2000-01-24 00:00:00")],
+            data_offset: 0,
+            _data_size: 0,
+            is_record_var: false,
+            record_size: 0,
+            chunk_shape: None,
+        };
+        let two_d = NcVariable {
+            name: "grid_time".into(),
+            dimensions: vec![
+                NcDimension {
+                    name: "x".into(),
+                    size: 2,
+                    is_unlimited: false,
+                },
+                NcDimension {
+                    name: "y".into(),
+                    size: 2,
+                    is_unlimited: false,
+                },
+            ],
             dtype: NcType::Double,
             attributes: vec![attr("units", "days since 1970-01-01")],
             data_offset: 0,
@@ -1393,16 +1835,15 @@ mod tests {
         };
         let group = NcGroup {
             name: "/".into(),
-            dimensions: vec![time.dimensions()[0].clone()],
-            variables: vec![data_time, time],
+            dimensions: vec![time.dimensions()[0].clone(), xtime.dimensions()[0].clone()],
+            variables: vec![xtime, time, two_d],
             attributes: vec![],
             groups: vec![],
         };
 
         let times = discover_time_coordinates(&group).unwrap();
-        assert_eq!(times.len(), 1);
-        assert_eq!(times[0].variable.name(), "time");
-        assert_eq!(times[0].dimension.name, "time");
+        let names: Vec<&str> = times.iter().map(|c| c.variable.name()).collect();
+        assert_eq!(names, vec!["XTIME", "time"]);
     }
 
     #[test]
@@ -1466,12 +1907,28 @@ mod tests {
 
     #[test]
     fn years_units_are_calendar_aware() {
-        let tr = parse_time_units("years since 2000-02-29", CfCalendar::Standard).unwrap();
-        assert_eq!(tr.unit, CfTimeUnit::Years);
+        let tr = parse_time_units("calendar_years since 2000-02-29", CfCalendar::Standard).unwrap();
+        assert_eq!(tr.unit, CfTimeUnit::CalendarYears);
         let d = decode_time_exact(4.0, &tr).unwrap();
         assert_eq!(d, dt(CfCalendar::Standard, (2004, 2, 29), (0, 0, 0, 0)));
         assert!(decode_time_exact(1.0, &tr).is_err());
         assert!(decode_time_exact(0.5, &tr).is_err());
+        assert!(parse_time_units("years since 2000-02-29", CfCalendar::Standard).is_err());
+
+        let common =
+            parse_time_units("common_years since 2000-01-01", CfCalendar::Standard).unwrap();
+        assert_eq!(common.unit, CfTimeUnit::CommonYears);
+        assert_eq!(
+            decode_time_exact(1.0, &common).unwrap(),
+            dt(CfCalendar::Standard, (2000, 12, 31), (0, 0, 0, 0))
+        );
+
+        let leap = parse_time_units("leap_years since 2001-01-01", CfCalendar::Standard).unwrap();
+        assert_eq!(leap.unit, CfTimeUnit::LeapYears);
+        assert_eq!(
+            decode_time_exact(1.0, &leap).unwrap(),
+            dt(CfCalendar::Standard, (2002, 1, 2), (0, 0, 0, 0))
+        );
 
         let d360 = parse_time_units("years since 2000-01-01", CfCalendar::Day360).unwrap();
         let d = decode_time_exact(0.5, &d360).unwrap();

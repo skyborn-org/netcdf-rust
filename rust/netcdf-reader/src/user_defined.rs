@@ -1,6 +1,6 @@
 //! Decoders for NetCDF-4 user-defined data values.
 
-use hdf5_reader::{ByteOrder, Dataset, Datatype, StringSize, VarLenKind};
+use hdf5_reader::{ByteOrder, Dataset, Datatype, H5Type, SliceInfo, StringSize, VarLenKind};
 use ndarray::{ArrayD, IxDyn};
 
 use crate::error::{Error, Result};
@@ -309,8 +309,120 @@ where
         .map_err(|err| Error::InvalidData(format!("array shape error: {err}")))
 }
 
+/// Single raw 1-byte element used for chunk-scoped `NC_CHAR` hyperslab reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawCharByte(pub(crate) u8);
+
+impl H5Type for RawCharByte {
+    fn hdf5_type() -> Datatype {
+        Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            byte_order: ByteOrder::LittleEndian,
+        }
+    }
+
+    fn from_bytes(bytes: &[u8], _dtype: &Datatype) -> hdf5_reader::error::Result<Self> {
+        let Some(&byte) = bytes.first() else {
+            return Err(hdf5_reader::error::Error::InvalidData(
+                "expected 1 byte for char element, got 0".to_string(),
+            ));
+        };
+        Ok(Self(byte))
+    }
+
+    fn element_size(_dtype: &Datatype) -> usize {
+        1
+    }
+
+    fn decode_vec(
+        raw: &[u8],
+        _dtype: &Datatype,
+        count: usize,
+    ) -> Option<hdf5_reader::error::Result<Vec<Self>>> {
+        if raw.len() != count {
+            return Some(Err(hdf5_reader::error::Error::InvalidData(format!(
+                "char slice buffer has {} bytes, expected {count}",
+                raw.len()
+            ))));
+        }
+        Some(Ok(raw.iter().copied().map(Self).collect()))
+    }
+}
+
+/// Raw element byte slice used for chunk-scoped `NC_STRING` and user-defined hyperslab reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawElement(pub(crate) Vec<u8>);
+
+impl H5Type for RawElement {
+    fn hdf5_type() -> Datatype {
+        Datatype::Opaque {
+            size: 0,
+            tag: "raw".to_string(),
+        }
+    }
+
+    fn from_bytes(bytes: &[u8], _dtype: &Datatype) -> hdf5_reader::error::Result<Self> {
+        Ok(Self(bytes.to_vec()))
+    }
+
+    fn element_size(dtype: &Datatype) -> usize {
+        hdf5_reader::datatype_api::dtype_element_size(dtype).unwrap_or(0)
+    }
+
+    fn decode_vec(
+        raw: &[u8],
+        _dtype: &Datatype,
+        count: usize,
+    ) -> Option<hdf5_reader::error::Result<Vec<Self>>> {
+        if count == 0 {
+            return Some(Ok(Vec::new()));
+        }
+        if raw.is_empty() {
+            return Some(Ok(vec![Self(Vec::new()); count]));
+        }
+        if raw.len() % count != 0 {
+            return None;
+        }
+        let elem_len = raw.len() / count;
+        Some(Ok(raw
+            .chunks_exact(elem_len)
+            .map(|chunk| Self(chunk.to_vec()))
+            .collect()))
+    }
+}
+
 pub(crate) fn read_dataset_values(dataset: &Dataset) -> Result<ArrayD<NcValue>> {
     read_dataset_with_decoder(dataset, |value| value.to_owned_value())
+}
+
+pub(crate) fn read_dataset_slice_with_decoder<T, F>(
+    dataset: &Dataset,
+    selection: &SliceInfo,
+    mut decoder: F,
+) -> Result<ArrayD<T>>
+where
+    F: FnMut(NcValueView<'_>) -> Result<T>,
+{
+    let raw_elements = dataset.read_slice::<RawElement>(selection)?;
+    let shape = raw_elements.shape().to_vec();
+    let mut values = Vec::with_capacity(raw_elements.len());
+    for elem in &raw_elements {
+        values.push(decoder(NcValueView::new(
+            dataset,
+            dataset.dtype(),
+            &elem.0,
+        ))?);
+    }
+    ArrayD::from_shape_vec(IxDyn(&shape), values)
+        .map_err(|err| Error::InvalidData(format!("array shape error: {err}")))
+}
+
+pub(crate) fn read_dataset_slice_values(
+    dataset: &Dataset,
+    selection: &SliceInfo,
+) -> Result<ArrayD<NcValue>> {
+    read_dataset_slice_with_decoder(dataset, selection, |value| value.to_owned_value())
 }
 
 pub(crate) fn read_attribute_values(

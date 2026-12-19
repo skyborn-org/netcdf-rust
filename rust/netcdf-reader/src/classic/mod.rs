@@ -70,6 +70,13 @@ impl ClassicFile {
         )
     }
 
+    /// Open a classic NetCDF file from an already-opened file handle using positional reads.
+    pub fn from_file(file: File, len: u64, format: NcFormat) -> Result<Self> {
+        let storage = ClassicStorage::from_file(file, len);
+        let (header, is_streaming) = parse_header_from_storage(&storage, format)?;
+        Self::from_parsed(header, is_streaming, storage, format)
+    }
+
     /// Open a classic NetCDF file from a random-access storage backend.
     #[cfg(feature = "netcdf4")]
     pub fn from_storage(
@@ -224,7 +231,6 @@ fn is_subfiling_attribute_name(name: &str) -> bool {
     lower.starts_with("_pnetcdf_subfiling") || lower.starts_with("subfiling")
 }
 
-#[cfg(feature = "netcdf4")]
 fn parse_header_from_storage(
     storage: &ClassicStorage,
     format: NcFormat,
