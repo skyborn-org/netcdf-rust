@@ -25,7 +25,7 @@ use crate::NcFormat;
 
 #[cfg(test)]
 use super::types::pad_to_4;
-use super::types::{nc_type_from_code, padding_to_4};
+use super::types::{nc_type_from_code_for_format, padding_to_4};
 
 // Header tag constants.
 const ABSENT: u32 = 0x0000_0000;
@@ -192,9 +192,18 @@ impl<'a> Cursor<'a> {
         if pad > 0 {
             self.skip(pad)?;
         }
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| Error::InvalidData(format!("invalid UTF-8 name: {}", e)))
+        Ok(crate::text::decode_bytes_lossless(bytes, None))
     }
+}
+
+fn expect_absent_zero_count(cur: &mut Cursor<'_>, format: NcFormat, context: &str) -> Result<()> {
+    let count = cur.read_count(format)?;
+    if count != 0 {
+        return Err(Error::InvalidData(format!(
+            "ABSENT {context} must have zero count, got {count}"
+        )));
+    }
+    Ok(())
 }
 
 fn checked_pad_to_4(len: usize, context: &str) -> Result<usize> {
@@ -278,7 +287,7 @@ fn parse_dim_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcDimens
 
     if tag == ABSENT {
         // ABSENT is a zero tag followed by a zero count.
-        let _zero = cur.read_count(format)?;
+        expect_absent_zero_count(cur, format, "dimension list")?;
         return Ok(Vec::new());
     }
 
@@ -326,7 +335,7 @@ fn parse_att_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcAttrib
     let tag = cur.read_u32_be()?;
 
     if tag == ABSENT {
-        let _zero = cur.read_count(format)?;
+        expect_absent_zero_count(cur, format, "attribute list")?;
         return Ok(Vec::new());
     }
 
@@ -344,7 +353,7 @@ fn parse_att_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcAttrib
         let name = cur.read_name(format)?;
         let nc_type = cur.read_u32_be()?;
         let nvalues = checked_usize_from_u64(cur.read_count(format)?, "attribute value count")?;
-        let value = read_attr_values(cur, nc_type, nvalues)?;
+        let value = read_attr_values(cur, nc_type, nvalues, format)?;
 
         attrs.push(NcAttribute { name, value });
     }
@@ -354,8 +363,13 @@ fn parse_att_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcAttrib
 
 /// Read attribute values of the given type and count.
 /// Values are padded to a 4-byte boundary in the file.
-fn read_attr_values(cur: &mut Cursor<'_>, nc_type: u32, nvalues: usize) -> Result<NcAttrValue> {
-    let typ = nc_type_from_code(nc_type)?;
+fn read_attr_values(
+    cur: &mut Cursor<'_>,
+    nc_type: u32,
+    nvalues: usize,
+    format: NcFormat,
+) -> Result<NcAttrValue> {
+    let typ = nc_type_from_code_for_format(nc_type, format)?;
     let elem_size = typ.size()?;
     let raw_bytes = nvalues.checked_mul(elem_size).ok_or_else(|| {
         Error::InvalidData("classic attribute byte count exceeds platform usize".to_string())
@@ -471,7 +485,7 @@ fn parse_var_list(
     let tag = cur.read_u32_be()?;
 
     if tag == ABSENT {
-        let _zero = cur.read_count(format)?;
+        expect_absent_zero_count(cur, format, "variable list")?;
         return Ok(Vec::new());
     }
 
@@ -527,7 +541,7 @@ fn parse_var_list(
 
         // nc_type (always 4 bytes).
         let nc_type_code = cur.read_u32_be()?;
-        let dtype = nc_type_from_code(nc_type_code)?;
+        let dtype = nc_type_from_code_for_format(nc_type_code, format)?;
 
         // vsize: the padded size of one record's worth of data for this
         // variable, or the padded total size for non-record variables.
@@ -1175,5 +1189,113 @@ mod tests {
         let data = build_cdf1_header(&[("time", 0)], &[], &[], u32::MAX);
         assert!(has_streaming_numrecs(&data, NcFormat::Classic));
         assert_eq!(parse_header(&data, NcFormat::Classic).unwrap().numrecs, 0);
+    }
+
+    #[test]
+    fn latin1_header_names_decode_losslessly() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"CDF\x01");
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        let write_raw_name = |out: &mut Vec<u8>, raw: &[u8]| {
+            out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+            out.extend_from_slice(raw);
+            let pad = pad_to_4(raw.len()) - raw.len();
+            out.resize(out.len() + pad, 0);
+        };
+        // dim "x\xe9"
+        buf.extend_from_slice(&NC_DIMENSION.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_raw_name(&mut buf, b"x\xe9");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        // global attr "t\xe4" = "ok"
+        buf.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_raw_name(&mut buf, b"t\xe4");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(b"ok\0\0");
+        // var "v\xfc"
+        buf.extend_from_slice(&NC_VARIABLE.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_raw_name(&mut buf, b"v\xfc");
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&ABSENT.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&4u32.to_be_bytes());
+        buf.extend_from_slice(&8u32.to_be_bytes());
+        let offset = (buf.len() + 4) as u32;
+        buf.extend_from_slice(&offset.to_be_bytes());
+
+        let header = parse_header(&buf, NcFormat::Classic).unwrap();
+        assert_eq!(header.dimensions[0].name, "x\u{e9}");
+        assert_eq!(header.global_attributes[0].name, "t\u{e4}");
+        assert_eq!(header.variables[0].name, "v\u{fc}");
+    }
+
+    #[test]
+    fn cdf1_and_cdf2_reject_cdf5_type_codes_in_attrs_and_vars() {
+        for format in [NcFormat::Classic, NcFormat::Offset64] {
+            for code in 7u32..=11 {
+                let mut attr_buf = Vec::new();
+                attr_buf.extend_from_slice(if format == NcFormat::Classic {
+                    b"CDF\x01"
+                } else {
+                    b"CDF\x02"
+                });
+                attr_buf.extend_from_slice(&0u32.to_be_bytes());
+                attr_buf.extend_from_slice(&ABSENT.to_be_bytes());
+                attr_buf.extend_from_slice(&0u32.to_be_bytes());
+                attr_buf.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
+                attr_buf.extend_from_slice(&1u32.to_be_bytes());
+                write_name_cdf1(&mut attr_buf, "a");
+                attr_buf.extend_from_slice(&code.to_be_bytes());
+                attr_buf.extend_from_slice(&0u32.to_be_bytes());
+                attr_buf.extend_from_slice(&ABSENT.to_be_bytes());
+                attr_buf.extend_from_slice(&0u32.to_be_bytes());
+                assert!(parse_header(&attr_buf, format).is_err());
+
+                let mut var_buf = Vec::new();
+                var_buf.extend_from_slice(if format == NcFormat::Classic {
+                    b"CDF\x01"
+                } else {
+                    b"CDF\x02"
+                });
+                var_buf.extend_from_slice(&0u32.to_be_bytes());
+                var_buf.extend_from_slice(&ABSENT.to_be_bytes());
+                var_buf.extend_from_slice(&0u32.to_be_bytes());
+                var_buf.extend_from_slice(&ABSENT.to_be_bytes());
+                var_buf.extend_from_slice(&0u32.to_be_bytes());
+                var_buf.extend_from_slice(&NC_VARIABLE.to_be_bytes());
+                var_buf.extend_from_slice(&1u32.to_be_bytes());
+                write_name_cdf1(&mut var_buf, "v");
+                var_buf.extend_from_slice(&0u32.to_be_bytes());
+                var_buf.extend_from_slice(&ABSENT.to_be_bytes());
+                var_buf.extend_from_slice(&0u32.to_be_bytes());
+                var_buf.extend_from_slice(&code.to_be_bytes());
+                var_buf.extend_from_slice(&0u32.to_be_bytes());
+                if format == NcFormat::Classic {
+                    var_buf.extend_from_slice(&0u32.to_be_bytes());
+                } else {
+                    var_buf.extend_from_slice(&0u64.to_be_bytes());
+                }
+                assert!(parse_header(&var_buf, format).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn nonzero_absent_counts_are_rejected_in_every_section() {
+        for section in 0..3 {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"CDF\x01");
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            for idx in 0..3 {
+                buf.extend_from_slice(&ABSENT.to_be_bytes());
+                let count = if idx == section { 1u32 } else { 0u32 };
+                buf.extend_from_slice(&count.to_be_bytes());
+            }
+            assert!(parse_header(&buf, NcFormat::Classic).is_err());
+        }
     }
 }

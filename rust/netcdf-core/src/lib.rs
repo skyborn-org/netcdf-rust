@@ -472,6 +472,26 @@ impl NcGroup {
         group.dimensions.iter().find(|d| d.name == dimension_name)
     }
 
+    /// Find a dimension visible from the group named by `name`, searching that
+    /// group first and then each ancestor group up to `self`.
+    pub fn dimension_in_scope(&self, name: &str) -> Option<&NcDimension> {
+        let (mut group_path, dimension_name) = split_parent_path(name)?;
+        loop {
+            if let Some(group) = self.group(group_path) {
+                if let Some(dim) = group.dimensions.iter().find(|d| d.name == dimension_name) {
+                    return Some(dim);
+                }
+            }
+            if group_path.is_empty() {
+                return None;
+            }
+            group_path = group_path
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .unwrap_or("");
+        }
+    }
+
     pub fn coordinate_variable(&self, name: &str) -> Option<&NcVariable> {
         let (group_path, dimension_name) = split_parent_path(name)?;
         let group = self.group(group_path)?;
@@ -577,5 +597,64 @@ impl NcSliceInfo {
                 ndim
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimension_in_scope_walks_ancestors_and_respects_shadowing() {
+        let root_time = NcDimension {
+            name: "time".into(),
+            size: 7,
+            is_unlimited: true,
+        };
+        let shadow_time = NcDimension {
+            name: "time".into(),
+            size: 3,
+            is_unlimited: false,
+        };
+        let grandchild = NcGroup {
+            name: "grandchild".into(),
+            dimensions: vec![],
+            variables: vec![],
+            attributes: vec![],
+            groups: vec![],
+        };
+        let child = NcGroup {
+            name: "child".into(),
+            dimensions: vec![],
+            variables: vec![],
+            attributes: vec![],
+            groups: vec![grandchild],
+        };
+        let shadow = NcGroup {
+            name: "shadow".into(),
+            dimensions: vec![shadow_time],
+            variables: vec![],
+            attributes: vec![],
+            groups: vec![],
+        };
+        let root = NcGroup {
+            name: "/".into(),
+            dimensions: vec![root_time],
+            variables: vec![],
+            attributes: vec![],
+            groups: vec![child, shadow],
+        };
+
+        assert!(root.dimension("child/time").is_none());
+        assert_eq!(root.dimension_in_scope("time").unwrap().size, 7);
+        assert_eq!(root.dimension_in_scope("child/time").unwrap().size, 7);
+        assert_eq!(
+            root.dimension_in_scope("child/grandchild/time")
+                .unwrap()
+                .size,
+            7
+        );
+        assert_eq!(root.dimension_in_scope("shadow/time").unwrap().size, 3);
+        assert!(root.dimension_in_scope("child/missing").is_none());
     }
 }

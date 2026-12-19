@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::types::NcType;
+use crate::NcFormat;
 
 // NetCDF classic type codes (from the binary header).
 pub const NC_BYTE: u32 = 1;
@@ -16,6 +17,18 @@ pub const NC_USHORT: u32 = 8;
 pub const NC_UINT: u32 = 9;
 pub const NC_INT64: u32 = 10;
 pub const NC_UINT64: u32 = 11;
+
+/// Convert a classic NC type code to an `NcType`, validating that CDF-5
+/// extended type codes (`7..=11`) only appear in CDF-5 headers.
+pub fn nc_type_from_code_for_format(code: u32, format: NcFormat) -> Result<NcType> {
+    let dtype = nc_type_from_code(code)?;
+    if code >= NC_UBYTE && format != NcFormat::Cdf5 {
+        return Err(Error::InvalidData(format!(
+            "CDF-5 type code {code} ({dtype:?}) is not valid in {format:?} format"
+        )));
+    }
+    Ok(dtype)
+}
 
 /// Convert a classic NC type code to an `NcType`.
 pub fn nc_type_from_code(code: u32) -> Result<NcType> {
@@ -74,6 +87,20 @@ mod tests {
         assert_eq!(nc_type_from_code(11).unwrap(), NcType::UInt64);
         assert!(nc_type_from_code(0).is_err());
         assert!(nc_type_from_code(12).is_err());
+    }
+
+    #[test]
+    fn cdf5_type_codes_rejected_in_cdf1_and_cdf2() {
+        for code in NC_BYTE..=NC_DOUBLE {
+            assert!(nc_type_from_code_for_format(code, NcFormat::Classic).is_ok());
+            assert!(nc_type_from_code_for_format(code, NcFormat::Offset64).is_ok());
+            assert!(nc_type_from_code_for_format(code, NcFormat::Cdf5).is_ok());
+        }
+        for code in NC_UBYTE..=NC_UINT64 {
+            assert!(nc_type_from_code_for_format(code, NcFormat::Classic).is_err());
+            assert!(nc_type_from_code_for_format(code, NcFormat::Offset64).is_err());
+            assert!(nc_type_from_code_for_format(code, NcFormat::Cdf5).is_ok());
+        }
     }
 
     #[test]

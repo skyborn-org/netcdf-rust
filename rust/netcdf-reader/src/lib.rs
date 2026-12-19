@@ -162,26 +162,6 @@ fn magic_bytes(bytes: &[u8]) -> [u8; 8] {
     magic
 }
 
-/// Groups from the variable's own group up to the root group (nearest first).
-#[cfg(feature = "cf")]
-fn ancestor_groups<'a>(root: &'a NcGroup, name: &str) -> Vec<&'a NcGroup> {
-    let mut path = parent_group_path(name);
-    let mut groups = Vec::new();
-    loop {
-        if let Some(group) = root.group(path) {
-            groups.push(group);
-        }
-        if path.is_empty() {
-            break;
-        }
-        path = path
-            .rsplit_once('/')
-            .map(|(parent, _)| parent)
-            .unwrap_or("");
-    }
-    groups
-}
-
 /// CF axes of `variable` (addressed by `name`), resolving coordinate variables
 /// through the variable's group and then each ancestor group.
 #[cfg(feature = "cf")]
@@ -191,7 +171,7 @@ fn variable_axes_in_tree<'a>(
     name: &str,
 ) -> Vec<cf::CfCoordinateAxis<'a>> {
     let mut axes: Vec<cf::CfCoordinateAxis<'a>> = Vec::new();
-    for group in ancestor_groups(root, name) {
+    for group in cf::ancestor_groups(root, name) {
         for axis in cf::discover_variable_axes(variable, group) {
             // The nearest scope wins when a dimension name is shadowed.
             if !axes
@@ -221,21 +201,12 @@ fn variable_time_coordinate_in_tree<'a>(
     variable: &NcVariable,
     name: &str,
 ) -> Result<Option<cf::CfTimeCoordinate<'a>>> {
-    for group in ancestor_groups(root, name) {
+    for group in cf::ancestor_groups(root, name) {
         if let Some(found) = cf::discover_variable_time_coordinate(variable, group)? {
             return Ok(Some(found));
         }
     }
     Ok(None)
-}
-
-#[cfg(feature = "cf")]
-fn parent_group_path(path: &str) -> &str {
-    let trimmed = path.trim_matches('/');
-    trimmed
-        .rsplit_once('/')
-        .map(|(group_path, _)| group_path)
-        .unwrap_or("")
 }
 
 /// Apply a hyperslab selection to an in-memory NC4 char array.
@@ -554,6 +525,24 @@ impl NcFile {
         variable_time_coordinate_in_tree(self.root_group()?, variable, name)
     }
 
+    /// Resolve the CF `bounds` variable for `name`, walking ancestor groups.
+    #[cfg(feature = "cf")]
+    pub fn cf_variable_bounds(&self, name: &str) -> Result<Option<&NcVariable>> {
+        let variable = self.variable(name)?;
+        Ok(cf::find_bounds_variable_in_tree(
+            self.root_group()?,
+            variable,
+            name,
+        ))
+    }
+
+    /// Resolve the single-name CF `grid_mapping` CRS for `name`, walking ancestor groups.
+    #[cfg(feature = "cf")]
+    pub fn cf_variable_crs(&self, name: &str) -> Result<Option<cf::CfCrs>> {
+        let variable = self.variable(name)?;
+        Ok(cf::extract_crs_in_tree(self.root_group()?, variable, name))
+    }
+
     /// Find a group attribute by name or path relative to the root group.
     pub fn global_attribute(&self, name: &str) -> Result<&NcAttribute> {
         match &self.inner {
@@ -769,7 +758,7 @@ impl NcFile {
                 let shape: Vec<usize> = var
                     .shape()
                     .into_iter()
-                    .map(|d| usize::try_from(d))
+                    .map(usize::try_from)
                     .collect::<std::result::Result<_, _>>()
                     .map_err(|_| {
                         Error::InvalidData(format!(
@@ -841,16 +830,12 @@ impl NcFile {
     /// Multi-element or non-numeric scale attributes return `Error::InvalidData`.
     /// Integers take any signedness declared by `_Unsigned`.
     pub fn read_variable_unpacked(&self, name: &str) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_as_f64(name)?;
-        CfDecode::Unpack.apply_checked(var, data, true)
+        self.decode_variable_f64(name, CfDecode::Unpack, true)
     }
 
     /// Read a variable and unpack directly into `f32` without widening to `f64`.
     pub fn read_variable_unpacked_f32(&self, name: &str) -> Result<ArrayD<f32>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_as_f32(name)?;
-        CfDecode::Unpack.apply_f32_checked(var, data, true)
+        self.decode_variable_f32(name, CfDecode::Unpack, true)
     }
 
     /// Read a variable, replace `_FillValue`/`missing_value` (or NetCDF default
@@ -867,9 +852,7 @@ impl NcFile {
         name: &str,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_as_f64(name)?;
-        CfDecode::Mask.apply_checked(var, data, mask_default_fill)
+        self.decode_variable_f64(name, CfDecode::Mask, mask_default_fill)
     }
 
     /// Read a variable with both masking and unpacking (CF spec order).
@@ -885,9 +868,7 @@ impl NcFile {
         name: &str,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_as_f64(name)?;
-        CfDecode::MaskAndUnpack.apply_checked(var, data, mask_default_fill)
+        self.decode_variable_f64(name, CfDecode::MaskAndUnpack, mask_default_fill)
     }
 
     /// Read a variable with masking and unpacking directly into `f32`.
@@ -901,13 +882,18 @@ impl NcFile {
         name: &str,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f32>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_as_f32(name)?;
-        CfDecode::MaskAndUnpack.apply_f32_checked(var, data, mask_default_fill)
+        self.decode_variable_f32(name, CfDecode::MaskAndUnpack, mask_default_fill)
     }
 
-    /// Read a variable using CF/xarray dtype selection (`f32` for narrow packed data with
-    /// `f32` scale attributes, `f64` otherwise).
+    /// Read a variable using CF/xarray floating-point dtype selection.
+    ///
+    /// Chooses `Float32` for `Float`, `Byte`, `UByte`, `Short`, and `UShort`
+    /// unless unpacking is enabled with `f64` or 32+-bit integer `scale_factor` /
+    /// `add_offset` attributes, and `Float64` otherwise.
+    ///
+    /// Note: [`CfDecodedArray`] is float-only; integer-scaled variables without
+    /// fill values are returned as floating-point rather than preserving an
+    /// integer dtype.
     pub fn read_variable_decoded(
         &self,
         name: &str,
@@ -917,22 +903,17 @@ impl NcFile {
     ) -> Result<CfDecodedArray> {
         let var = self.variable(name)?;
         let mode = CfDecode::from_flags(mask, unpack_values)?;
-        let preferred = unpack::UnpackParams::try_from_variable(var)?
-            .map_or(UnpackDtype::Float64, |p| p.preferred_dtype);
-        if unpack_values && preferred == UnpackDtype::Float32 {
-            let data = self.read_variable_as_f32(name)?;
-            Ok(CfDecodedArray::Float32(mode.apply_f32_checked(
-                var,
-                data,
+        match preferred_decoded_dtype(var, unpack_values)? {
+            UnpackDtype::Float32 => Ok(CfDecodedArray::Float32(self.decode_variable_f32(
+                name,
+                mode,
                 mask_default_fill,
-            )?))
-        } else {
-            let data = self.read_variable_as_f64(name)?;
-            Ok(CfDecodedArray::Float64(mode.apply_checked(
-                var,
-                data,
+            )?)),
+            UnpackDtype::Float64 => Ok(CfDecodedArray::Float64(self.decode_variable_f64(
+                name,
+                mode,
                 mask_default_fill,
-            )?))
+            )?)),
         }
     }
 
@@ -1000,9 +981,7 @@ impl NcFile {
         name: &str,
         selection: &NcSliceInfo,
     ) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_slice_as_f64(name, selection)?;
-        CfDecode::Unpack.apply_checked(var, data, true)
+        self.decode_variable_slice_f64(name, selection, CfDecode::Unpack, true)
     }
 
     /// Read a slice and unpack directly into `f32`.
@@ -1011,9 +990,7 @@ impl NcFile {
         name: &str,
         selection: &NcSliceInfo,
     ) -> Result<ArrayD<f32>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_slice_as_f32(name, selection)?;
-        CfDecode::Unpack.apply_f32_checked(var, data, true)
+        self.decode_variable_slice_f32(name, selection, CfDecode::Unpack, true)
     }
 
     /// Read a slice with fill/missing value masking.
@@ -1032,9 +1009,7 @@ impl NcFile {
         selection: &NcSliceInfo,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_slice_as_f64(name, selection)?;
-        CfDecode::Mask.apply_checked(var, data, mask_default_fill)
+        self.decode_variable_slice_f64(name, selection, CfDecode::Mask, mask_default_fill)
     }
 
     /// Read a slice with both masking and unpacking (CF spec order).
@@ -1053,9 +1028,7 @@ impl NcFile {
         selection: &NcSliceInfo,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_slice_as_f64(name, selection)?;
-        CfDecode::MaskAndUnpack.apply_checked(var, data, mask_default_fill)
+        self.decode_variable_slice_f64(name, selection, CfDecode::MaskAndUnpack, mask_default_fill)
     }
 
     /// Read a slice with masking and unpacking directly into `f32`.
@@ -1074,12 +1047,13 @@ impl NcFile {
         selection: &NcSliceInfo,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f32>> {
-        let var = self.variable(name)?;
-        let data = self.read_variable_slice_as_f32(name, selection)?;
-        CfDecode::MaskAndUnpack.apply_f32_checked(var, data, mask_default_fill)
+        self.decode_variable_slice_f32(name, selection, CfDecode::MaskAndUnpack, mask_default_fill)
     }
 
-    /// Read a slice using CF/xarray dtype selection (`f32` or `f64`).
+    /// Read a slice using CF/xarray floating-point dtype selection.
+    ///
+    /// Follows the same float-only dtype selection contract as
+    /// [`NcFile::read_variable_decoded`].
     pub fn read_variable_slice_decoded(
         &self,
         name: &str,
@@ -1090,22 +1064,19 @@ impl NcFile {
     ) -> Result<CfDecodedArray> {
         let var = self.variable(name)?;
         let mode = CfDecode::from_flags(mask, unpack_values)?;
-        let preferred = unpack::UnpackParams::try_from_variable(var)?
-            .map_or(UnpackDtype::Float64, |p| p.preferred_dtype);
-        if unpack_values && preferred == UnpackDtype::Float32 {
-            let data = self.read_variable_slice_as_f32(name, selection)?;
-            Ok(CfDecodedArray::Float32(mode.apply_f32_checked(
-                var,
-                data,
+        match preferred_decoded_dtype(var, unpack_values)? {
+            UnpackDtype::Float32 => Ok(CfDecodedArray::Float32(self.decode_variable_slice_f32(
+                name,
+                selection,
+                mode,
                 mask_default_fill,
-            )?))
-        } else {
-            let data = self.read_variable_slice_as_f64(name, selection)?;
-            Ok(CfDecodedArray::Float64(mode.apply_checked(
-                var,
-                data,
+            )?)),
+            UnpackDtype::Float64 => Ok(CfDecodedArray::Float64(self.decode_variable_slice_f64(
+                name,
+                selection,
+                mode,
                 mask_default_fill,
-            )?))
+            )?)),
         }
     }
 
@@ -1143,6 +1114,11 @@ impl NcFile {
 }
 
 /// Output of CF-decoded reads whose floating-point precision follows xarray/netCDF-C rules.
+///
+/// This enum is intentionally float-only: variables whose attributes would
+/// permit integer-preserving scaling in xarray (e.g., integer data with integer
+/// `scale_factor` and no fill value) are still decoded into `Float32` or
+/// `Float64`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CfDecodedArray {
     Float32(ArrayD<f32>),
@@ -1168,53 +1144,278 @@ impl CfDecode {
             )),
         }
     }
+}
 
-    fn apply_checked(
-        self,
-        var: &NcVariable,
-        mut data: ArrayD<f64>,
-        mask_default_fill: bool,
-    ) -> Result<ArrayD<f64>> {
-        if let Some(sign) = unpack::SignParams::from_variable(var) {
-            sign.apply(&mut data);
-        }
-        if self != CfDecode::Unpack {
-            if let Some(mask) =
-                masked::MaskParams::from_variable_with_options(var, mask_default_fill)
-            {
-                mask.apply(&mut data);
-            }
-        }
-        if self != CfDecode::Mask {
-            if let Some(unpack) = unpack::UnpackParams::try_from_variable(var)? {
-                unpack.apply(&mut data);
-            }
-        }
-        Ok(data)
+struct PreparedCfDecode {
+    mode: CfDecode,
+    sign: Option<unpack::SignParams>,
+    mask: Option<masked::ResolvedMaskParams>,
+    unpack: Option<unpack::UnpackParams>,
+}
+
+impl PreparedCfDecode {
+    fn from_variable(var: &NcVariable, mode: CfDecode, mask_default_fill: bool) -> Result<Self> {
+        let sign = unpack::SignParams::from_variable(var);
+        let mask = if mode != CfDecode::Unpack {
+            masked::ResolvedMaskParams::try_from_variable_with_options(var, mask_default_fill)?
+        } else {
+            None
+        };
+        let need_unpack = mode != CfDecode::Mask
+            || mask
+                .as_ref()
+                .is_some_and(masked::ResolvedMaskParams::has_unpacked_bounds);
+        let unpack = if need_unpack {
+            unpack::UnpackParams::try_from_variable(var)?
+        } else {
+            None
+        };
+        Ok(Self {
+            mode,
+            sign,
+            mask,
+            unpack,
+        })
     }
 
-    fn apply_f32_checked(
-        self,
-        var: &NcVariable,
-        mut data: ArrayD<f32>,
+    fn decode_int_f64(&self, raw: i128) -> f64 {
+        let val = self.sign.map_or(raw, |s| s.reinterpret_i128(raw));
+        let (masked_out, unpacked) = self.check_int_mask(val);
+        if masked_out {
+            return f64::NAN;
+        }
+        if self.mode == CfDecode::Mask {
+            val as f64
+        } else if let Some(u) = unpacked {
+            u
+        } else {
+            self.unpack
+                .map_or(val as f64, |u| u.apply_value(val as f64))
+        }
+    }
+
+    fn decode_int_f32(&self, raw: i128) -> f32 {
+        let val = self.sign.map_or(raw, |s| s.reinterpret_i128(raw));
+        let (masked_out, unpacked) = self.check_int_mask(val);
+        if masked_out {
+            return f32::NAN;
+        }
+        if self.mode == CfDecode::Mask {
+            val as f32
+        } else if let Some(u) = self.unpack {
+            if u.preferred_dtype == UnpackDtype::Float32 {
+                u.apply_value_f32(val as f32)
+            } else {
+                unpacked.unwrap_or_else(|| u.apply_value(val as f64)) as f32
+            }
+        } else {
+            val as f32
+        }
+    }
+
+    fn check_int_mask(&self, val: i128) -> (bool, Option<f64>) {
+        if let Some(m) = &self.mask {
+            if m.masks_i128(val) {
+                return (true, None);
+            }
+            if m.has_unpacked_bounds() {
+                if let Some(u) = self.unpack {
+                    let unpacked = u.apply_value(val as f64);
+                    return (m.masks_unpacked(unpacked), Some(unpacked));
+                }
+            }
+        }
+        (false, None)
+    }
+
+    fn decode_float_f64(&self, val: f64) -> f64 {
+        let (masked_out, unpacked) = self.check_float_mask(val);
+        if masked_out {
+            return f64::NAN;
+        }
+        if self.mode == CfDecode::Mask {
+            val
+        } else if let Some(u) = unpacked {
+            u
+        } else {
+            self.unpack.map_or(val, |u| u.apply_value(val))
+        }
+    }
+
+    fn decode_float_f32(&self, val: f64) -> f32 {
+        let (masked_out, unpacked) = self.check_float_mask(val);
+        if masked_out {
+            return f32::NAN;
+        }
+        if self.mode == CfDecode::Mask {
+            val as f32
+        } else if let Some(u) = self.unpack {
+            if u.preferred_dtype == UnpackDtype::Float32 {
+                u.apply_value_f32(val as f32)
+            } else {
+                unpacked.unwrap_or_else(|| u.apply_value(val)) as f32
+            }
+        } else {
+            val as f32
+        }
+    }
+
+    fn check_float_mask(&self, val: f64) -> (bool, Option<f64>) {
+        if let Some(m) = &self.mask {
+            if m.masks_f64(val) {
+                return (true, None);
+            }
+            if m.has_unpacked_bounds() {
+                if let Some(u) = self.unpack {
+                    let unpacked = u.apply_value(val);
+                    return (m.masks_unpacked(unpacked), Some(unpacked));
+                }
+            }
+        }
+        (false, None)
+    }
+}
+
+fn preferred_decoded_dtype(var: &NcVariable, unpack_values: bool) -> Result<UnpackDtype> {
+    let var_is_narrow = matches!(
+        var.dtype,
+        NcType::Byte | NcType::UByte | NcType::Short | NcType::UShort | NcType::Float
+    );
+    if !unpack_values {
+        return Ok(if var_is_narrow {
+            UnpackDtype::Float32
+        } else {
+            UnpackDtype::Float64
+        });
+    }
+    Ok(match unpack::UnpackParams::try_from_variable(var)? {
+        Some(params) => params.preferred_dtype,
+        None if var_is_narrow => UnpackDtype::Float32,
+        None => UnpackDtype::Float64,
+    })
+}
+
+macro_rules! decode_native_array {
+    ($dtype:expr, $prepared:expr, $int_fn:ident, $float_fn:ident, |$T:ident| $read_expr:expr) => {{
+        let prepared = $prepared;
+        match $dtype {
+            NcType::Byte => {
+                type $T = i8;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::UByte => {
+                type $T = u8;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::Short => {
+                type $T = i16;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::UShort => {
+                type $T = u16;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::Int => {
+                type $T = i32;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::UInt => {
+                type $T = u32;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::Int64 => {
+                type $T = i64;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::UInt64 => {
+                type $T = u64;
+                Ok($read_expr?.mapv(|v| prepared.$int_fn(i128::from(v))))
+            }
+            NcType::Float => {
+                type $T = f32;
+                Ok($read_expr?.mapv(|v| prepared.$float_fn(f64::from(v))))
+            }
+            NcType::Double => {
+                type $T = f64;
+                Ok($read_expr?.mapv(|v| prepared.$float_fn(v)))
+            }
+            other => Err(Error::TypeMismatch {
+                expected: "numeric type".to_string(),
+                actual: format!("{other:?}"),
+            }),
+        }
+    }};
+}
+
+impl NcFile {
+    fn decode_variable_f64(
+        &self,
+        name: &str,
+        mode: CfDecode,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f64>> {
+        let var = self.variable(name)?;
+        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
+        decode_native_array!(
+            &var.dtype,
+            &prepared,
+            decode_int_f64,
+            decode_float_f64,
+            |T| self.read_variable::<T>(name)
+        )
+    }
+
+    fn decode_variable_f32(
+        &self,
+        name: &str,
+        mode: CfDecode,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f32>> {
-        if let Some(sign) = unpack::SignParams::from_variable(var) {
-            sign.apply_f32(&mut data);
-        }
-        if self != CfDecode::Unpack {
-            if let Some(mask) =
-                masked::MaskParams::from_variable_with_options(var, mask_default_fill)
-            {
-                mask.apply_f32(&mut data);
-            }
-        }
-        if self != CfDecode::Mask {
-            if let Some(unpack) = unpack::UnpackParams::try_from_variable(var)? {
-                unpack.apply_f32(&mut data);
-            }
-        }
-        Ok(data)
+        let var = self.variable(name)?;
+        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
+        decode_native_array!(
+            &var.dtype,
+            &prepared,
+            decode_int_f32,
+            decode_float_f32,
+            |T| self.read_variable::<T>(name)
+        )
+    }
+
+    fn decode_variable_slice_f64(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mode: CfDecode,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f64>> {
+        let var = self.variable(name)?;
+        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
+        decode_native_array!(
+            &var.dtype,
+            &prepared,
+            decode_int_f64,
+            decode_float_f64,
+            |T| self.read_variable_slice::<T>(name, selection)
+        )
+    }
+
+    fn decode_variable_slice_f32(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mode: CfDecode,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f32>> {
+        let var = self.variable(name)?;
+        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
+        decode_native_array!(
+            &var.dtype,
+            &prepared,
+            decode_int_f32,
+            decode_float_f32,
+            |T| self.read_variable_slice::<T>(name, selection)
+        )
     }
 }
 
@@ -2236,8 +2437,287 @@ mod tests {
             let axes = variable_axes_in_tree(&root, &temp, "sub/temp");
             let names: Vec<&str> = axes.iter().map(|a| a.variable.name()).collect();
             assert_eq!(names, vec!["time", "lat"]);
-            assert_eq!(ancestor_groups(&root, "sub/temp").len(), 2);
-            assert_eq!(ancestor_groups(&root, "/temp").len(), 1);
+            assert_eq!(cf::ancestor_groups(&root, "sub/temp").len(), 2);
+            assert_eq!(cf::ancestor_groups(&root, "/temp").len(), 1);
+        }
+
+        #[test]
+        fn nested_group_variable_finds_ancestor_bounds_and_crs() {
+            let lat_bnds = var("lat_bnds", vec![dim("lat", 2), dim("nv", 2)], vec![]);
+            let crs = var(
+                "crs",
+                vec![],
+                vec![("grid_mapping_name", "latitude_longitude")],
+            );
+            let lat = var(
+                "lat",
+                vec![dim("lat", 2)],
+                vec![("units", "degrees_north"), ("bounds", "lat_bnds")],
+            );
+            let temp = var("temp", vec![dim("lat", 2)], vec![("grid_mapping", "crs")]);
+            let sub = NcGroup {
+                name: "sub".into(),
+                dimensions: vec![],
+                variables: vec![lat.clone(), temp.clone()],
+                attributes: vec![],
+                groups: vec![],
+            };
+            let root = NcGroup {
+                name: "/".into(),
+                dimensions: vec![dim("lat", 2), dim("nv", 2)],
+                variables: vec![lat_bnds, crs],
+                attributes: vec![],
+                groups: vec![sub],
+            };
+
+            let bounds = cf::find_bounds_variable_in_tree(&root, &lat, "sub/lat").unwrap();
+            assert_eq!(bounds.name(), "lat_bnds");
+            let found_crs = cf::extract_crs_in_tree(&root, &temp, "sub/temp").unwrap();
+            assert!(found_crs.is_geographic());
+            assert_eq!(found_crs.epsg, Some(4326));
+        }
+    }
+
+    mod native_cf_decode {
+        use super::super::*;
+        use super::{write_cdf5_count, write_cdf5_name};
+
+        fn write_cdf5_var(
+            var_name: &str,
+            nc_type_code: u32,
+            elem_size: u64,
+            attrs: &[(&str, u32, &[u8], u64)],
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let count = (payload.len() as u64) / elem_size;
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"CDF\x05");
+            write_cdf5_count(&mut buf, 0);
+            buf.extend_from_slice(&0x0000_000Au32.to_be_bytes());
+            write_cdf5_count(&mut buf, 1);
+            write_cdf5_name(&mut buf, "x");
+            write_cdf5_count(&mut buf, count);
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            write_cdf5_count(&mut buf, 0);
+            buf.extend_from_slice(&0x0000_000Bu32.to_be_bytes());
+            write_cdf5_count(&mut buf, 1);
+            write_cdf5_name(&mut buf, var_name);
+            write_cdf5_count(&mut buf, 1);
+            write_cdf5_count(&mut buf, 0);
+            if attrs.is_empty() {
+                buf.extend_from_slice(&0u32.to_be_bytes());
+                write_cdf5_count(&mut buf, 0);
+            } else {
+                buf.extend_from_slice(&0x0000_000Cu32.to_be_bytes());
+                write_cdf5_count(&mut buf, attrs.len() as u64);
+                for &(aname, atype, adata, nelems) in attrs {
+                    write_cdf5_name(&mut buf, aname);
+                    buf.extend_from_slice(&atype.to_be_bytes());
+                    write_cdf5_count(&mut buf, nelems);
+                    buf.extend_from_slice(adata);
+                    let pad = (4 - (adata.len() % 4)) % 4;
+                    buf.resize(buf.len() + pad, 0);
+                }
+            }
+            buf.extend_from_slice(&nc_type_code.to_be_bytes());
+            write_cdf5_count(&mut buf, payload.len() as u64);
+            let offset_pos = buf.len();
+            buf.extend_from_slice(&0u64.to_be_bytes());
+            let data_offset = buf.len() as u64;
+            buf[offset_pos..offset_pos + 8].copy_from_slice(&data_offset.to_be_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        }
+
+        #[test]
+        fn int64_and_uint64_masking_and_unsigned_avoid_f64_collapse() {
+            let i64_bytes: Vec<u8> = [i64::MIN, netcdf_core::NC_FILL_INT64, i64::MIN + 512]
+                .into_iter()
+                .flat_map(i64::to_be_bytes)
+                .collect();
+            let i64_file =
+                NcFile::from_bytes(&write_cdf5_var("ll", 10, 8, &[], &i64_bytes)).unwrap();
+            let masked = i64_file.read_variable_masked("ll").unwrap();
+            assert_eq!(masked[[0]], i64::MIN as f64);
+            assert!(masked[[1]].is_nan());
+            assert_eq!(masked[[2]], (i64::MIN + 512) as f64);
+            let slice = i64_file
+                .read_variable_slice_masked("ll", &NcSliceInfo::all(1))
+                .unwrap();
+            assert!(slice[[0]].is_finite());
+            assert!(slice[[1]].is_nan());
+            assert!(slice[[2]].is_finite());
+
+            let u64_bytes: Vec<u8> = [u64::MAX, netcdf_core::NC_FILL_UINT64, u64::MAX - 1023]
+                .into_iter()
+                .flat_map(u64::to_be_bytes)
+                .collect();
+            let u64_file =
+                NcFile::from_bytes(&write_cdf5_var("ull", 11, 8, &[], &u64_bytes)).unwrap();
+            let masked = u64_file.read_variable_masked("ull").unwrap();
+            assert_eq!(masked[[0]], u64::MAX as f64);
+            assert!(masked[[1]].is_nan());
+            assert_eq!(masked[[2]], (u64::MAX - 1023) as f64);
+
+            let u64_signed_file = NcFile::from_bytes(&write_cdf5_var(
+                "ull_s",
+                11,
+                8,
+                &[("_Unsigned", 2, b"false", 5)],
+                &u64::MAX.to_be_bytes(),
+            ))
+            .unwrap();
+            assert_eq!(
+                u64_signed_file.read_variable_masked("ull_s").unwrap()[[0]],
+                -1.0
+            );
+            assert_eq!(
+                u64_signed_file.read_variable_unpacked("ull_s").unwrap()[[0]],
+                -1.0
+            );
+        }
+
+        #[test]
+        fn f32_decode_masks_default_int_and_uint_fills() {
+            let i32_bytes: Vec<u8> = [1, netcdf_core::NC_FILL_INT, i32::MIN]
+                .into_iter()
+                .flat_map(i32::to_be_bytes)
+                .collect();
+            let i32_file =
+                NcFile::from_bytes(&write_cdf5_var("iv", 4, 4, &[], &i32_bytes)).unwrap();
+            let full = i32_file.read_variable_unpacked_masked_f32("iv").unwrap();
+            let sliced = i32_file
+                .read_variable_slice_unpacked_masked_f32("iv", &NcSliceInfo::all(1))
+                .unwrap();
+            for arr in [&full, &sliced] {
+                assert_eq!(arr[[0]], 1.0);
+                assert!(arr[[1]].is_nan());
+                assert!(arr[[2]].is_finite());
+            }
+
+            let u32_bytes: Vec<u8> = [1, netcdf_core::NC_FILL_UINT, netcdf_core::NC_FILL_UINT - 1]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            let u32_file =
+                NcFile::from_bytes(&write_cdf5_var("uv", 9, 4, &[], &u32_bytes)).unwrap();
+            let full = u32_file.read_variable_unpacked_masked_f32("uv").unwrap();
+            let sliced = u32_file
+                .read_variable_slice_unpacked_masked_f32("uv", &NcSliceInfo::all(1))
+                .unwrap();
+            for arr in [&full, &sliced] {
+                assert_eq!(arr[[0]], 1.0);
+                assert!(arr[[1]].is_nan());
+                assert!(arr[[2]].is_finite());
+            }
+        }
+
+        #[test]
+        fn decoded_dtype_selection_matches_xarray_float_rules() {
+            let f32_bytes: Vec<u8> = [1.0f32, -999.0, 3.0]
+                .into_iter()
+                .flat_map(f32::to_be_bytes)
+                .collect();
+            let f32_fill = (-999.0f32).to_be_bytes();
+            let f32_file = NcFile::from_bytes(&write_cdf5_var(
+                "f",
+                5,
+                4,
+                &[("_FillValue", 5, &f32_fill, 1)],
+                &f32_bytes,
+            ))
+            .unwrap();
+            assert!(matches!(
+                f32_file
+                    .read_variable_decoded("f", true, false, true)
+                    .unwrap(),
+                CfDecodedArray::Float32(_)
+            ));
+            assert!(matches!(
+                f32_file
+                    .read_variable_slice_decoded("f", &NcSliceInfo::all(1), true, true, true)
+                    .unwrap(),
+                CfDecodedArray::Float32(_)
+            ));
+
+            let i16_bytes: Vec<u8> = [1i16, -32767, -1]
+                .into_iter()
+                .flat_map(i16::to_be_bytes)
+                .collect();
+            let i16_uns = NcFile::from_bytes(&write_cdf5_var(
+                "s_unsigned",
+                3,
+                2,
+                &[("_Unsigned", 2, b"true", 4)],
+                &i16_bytes,
+            ))
+            .unwrap();
+            let CfDecodedArray::Float32(vals) = i16_uns
+                .read_variable_decoded("s_unsigned", true, false, true)
+                .unwrap()
+            else {
+                panic!("expected Float32 for unsigned short");
+            };
+            assert_eq!(vals.as_slice().unwrap(), &[1.0, 32769.0, 65535.0]);
+
+            let f64_scale = 0.01f64.to_be_bytes();
+            let f32_wide = NcFile::from_bytes(&write_cdf5_var(
+                "fw",
+                5,
+                4,
+                &[("scale_factor", 6, &f64_scale, 1)],
+                &f32_bytes,
+            ))
+            .unwrap();
+            assert!(matches!(
+                f32_wide
+                    .read_variable_decoded("fw", true, true, true)
+                    .unwrap(),
+                CfDecodedArray::Float64(_)
+            ));
+
+            let i16_packed_bytes: Vec<u8> = [50i16, 100, 200]
+                .into_iter()
+                .flat_map(i16::to_be_bytes)
+                .collect();
+            let scale_f32 = 0.01f32.to_be_bytes();
+            let vr_f32: Vec<u8> = [0.0f32, 1.5]
+                .into_iter()
+                .flat_map(f32::to_be_bytes)
+                .collect();
+            let packed_vr = NcFile::from_bytes(&write_cdf5_var(
+                "pv",
+                3,
+                2,
+                &[
+                    ("scale_factor", 5, &scale_f32, 1),
+                    ("valid_range", 5, &vr_f32, 2),
+                ],
+                &i16_packed_bytes,
+            ))
+            .unwrap();
+            let out = packed_vr.read_variable_unpacked_masked("pv").unwrap();
+            assert!((out[[0]] - 0.5).abs() < 1e-6);
+            assert!((out[[1]] - 1.0).abs() < 1e-6);
+            assert!(out[[2]].is_nan());
+            let masked_only = packed_vr.read_variable_masked("pv").unwrap();
+            assert_eq!(masked_only[[0]], 50.0);
+            assert_eq!(masked_only[[1]], 100.0);
+            assert!(masked_only[[2]].is_nan());
+
+            let multi_fill: Vec<u8> = [1.0f32, 2.0]
+                .into_iter()
+                .flat_map(f32::to_be_bytes)
+                .collect();
+            let bad_fill = NcFile::from_bytes(&write_cdf5_var(
+                "bf",
+                5,
+                4,
+                &[("_FillValue", 5, &multi_fill, 2)],
+                &f32_bytes,
+            ))
+            .unwrap();
+            assert!(bad_fill.read_variable_masked("bf").is_err());
         }
     }
 

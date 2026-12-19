@@ -75,6 +75,15 @@ pub fn extract_crs(var: &NcVariable, group: &NcGroup) -> Option<CfCrs> {
     Some(parse_grid_mapping(mapping_var))
 }
 
+/// Extract CRS from a variable addressed by `var_path`, resolving a
+/// single-name `grid_mapping` attribute in the variable's own group first and
+/// then each ancestor group up to `root`.
+pub fn extract_crs_in_tree(root: &NcGroup, var: &NcVariable, var_path: &str) -> Option<CfCrs> {
+    super::ancestor_groups(root, var_path)
+        .into_iter()
+        .find_map(|group| extract_crs(var, group))
+}
+
 /// Parse CRS attributes from a grid mapping variable.
 pub fn parse_grid_mapping(mapping_var: &NcVariable) -> CfCrs {
     let grid_mapping_name = mapping_var
@@ -429,5 +438,46 @@ mod tests {
         assert_eq!(crs.horizontal_datum_name.as_deref(), Some("NTF"));
         assert_eq!(crs.reference_ellipsoid_name.as_deref(), Some("Clarke 1880"));
         assert_eq!(crs.north_pole_grid_longitude, Some(18.0));
+    }
+
+    #[test]
+    fn extract_crs_in_tree_walks_ancestor_groups() {
+        let mapping = mapping_var(vec![NcAttribute {
+            name: "grid_mapping_name".into(),
+            value: NcAttrValue::Chars("latitude_longitude".into()),
+        }]);
+        let data_var = NcVariable {
+            name: "temperature".into(),
+            dimensions: vec![],
+            dtype: NcType::Float,
+            attributes: vec![NcAttribute {
+                name: "grid_mapping".into(),
+                value: NcAttrValue::Chars("crs".into()),
+            }],
+            data_offset: 0,
+            _data_size: 0,
+            is_record_var: false,
+            record_size: 0,
+            chunk_shape: None,
+        };
+        let sub = NcGroup {
+            name: "sub".into(),
+            dimensions: vec![],
+            variables: vec![data_var.clone()],
+            attributes: vec![],
+            groups: vec![],
+        };
+        let root = NcGroup {
+            name: "/".into(),
+            dimensions: vec![],
+            variables: vec![mapping],
+            attributes: vec![],
+            groups: vec![sub],
+        };
+
+        assert!(extract_crs(&data_var, &root.groups[0]).is_none());
+        let crs = extract_crs_in_tree(&root, &data_var, "sub/temperature").unwrap();
+        assert!(crs.is_geographic());
+        assert_eq!(crs.epsg, Some(4326));
     }
 }

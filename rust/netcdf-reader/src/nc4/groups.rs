@@ -43,9 +43,11 @@ fn visible_dim_addr_map(
     visible_dim_addr_map
 }
 
+pub(crate) const MAX_GROUP_DEPTH: usize = 64;
+
 pub(crate) type DimensionExtents = HashMap<usize, HashMap<u64, u64>>;
 
-fn storage_id(group: &hdf5_reader::group::Group) -> usize {
+pub(crate) fn storage_id(group: &hdf5_reader::group::Group) -> usize {
     std::ptr::from_ref(group.storage()) as *const () as usize
 }
 
@@ -71,7 +73,7 @@ fn collect_group_extents(
     visited: &mut HashSet<(usize, u64)>,
     depth: usize,
 ) -> Result<()> {
-    if depth > 64 {
+    if depth > MAX_GROUP_DEPTH {
         return Err(Error::InvalidData("NetCDF group nesting exceeds 64".into()));
     }
     if !visited.insert((storage_id(group), group.address())) {
@@ -88,13 +90,7 @@ fn collect_group_extents(
         return Ok(());
     }
     let mut ids = inherited_ids.clone();
-    let is_scale = |dataset: &hdf5_reader::Dataset| {
-        dataset
-            .attribute("CLASS")
-            .ok()
-            .and_then(|attr| attr.read_string().ok())
-            .is_some_and(|class| class == "DIMENSION_SCALE")
-    };
+    let is_scale = dimensions::is_dimension_scale;
     for dataset in &datasets {
         if is_scale(dataset) {
             if let Ok(id) = dataset
@@ -180,7 +176,15 @@ pub fn build_group_at_path(
     recursive: bool,
 ) -> Result<NcGroup> {
     let extents = collect_dimension_extents(hdf5)?;
-    build_group_at_path_with_extents(hdf5, path, metadata_mode, recursive, &extents)
+    let strip_non_coord_prefix = !super::is_plain_hdf5(hdf5);
+    build_group_at_path_with_extents(
+        hdf5,
+        path,
+        metadata_mode,
+        recursive,
+        strip_non_coord_prefix,
+        &extents,
+    )
 }
 
 pub(crate) fn build_group_at_path_with_extents(
@@ -188,6 +192,7 @@ pub(crate) fn build_group_at_path_with_extents(
     path: &str,
     metadata_mode: crate::NcMetadataMode,
     recursive: bool,
+    strip_non_coord_prefix: bool,
     extents: &DimensionExtents,
 ) -> Result<NcGroup> {
     let normalized = normalize_group_path(path);
@@ -226,6 +231,7 @@ pub(crate) fn build_group_at_path_with_extents(
             &inherited_dim_addr_map,
             &inherited_dim_id_map,
             metadata_mode,
+            strip_non_coord_prefix,
             extents,
         )
     } else {
@@ -236,12 +242,17 @@ pub(crate) fn build_group_at_path_with_extents(
             &inherited_dim_addr_map,
             &inherited_dim_id_map,
             metadata_mode,
+            strip_non_coord_prefix,
             extents,
         )
     }
 }
 
 /// Recursively build an NcGroup from an HDF5 Group.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recursion carries inherited dimension scopes and open-mode flags"
+)]
 fn build_group_recursive(
     hdf5_group: &hdf5_reader::group::Group,
     name: &str,
@@ -249,6 +260,7 @@ fn build_group_recursive(
     inherited_dim_addr_map: &HashMap<u64, NcDimension>,
     inherited_dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
     extents: &DimensionExtents,
 ) -> Result<NcGroup> {
     let (hdf5_children, datasets) = hdf5_group.members()?;
@@ -269,13 +281,14 @@ fn build_group_recursive(
     visible_dim_id_map.extend(index.by_id);
 
     // Extract variables (non-dimension-scale datasets).
-    let variables = variables::extract_variables_from_datasets(
+    let variables = variables::extract_variables_from_datasets_with_options(
         &datasets,
         hdf5_group,
         &visible_dimensions,
         &visible_dim_addr_map,
         &visible_dim_id_map,
         metadata_mode,
+        strip_non_coord_prefix,
     )?;
 
     // Extract group-level attributes, filtering internal NetCDF-4 attributes.
@@ -292,6 +305,7 @@ fn build_group_recursive(
             &visible_dim_addr_map,
             &visible_dim_id_map,
             metadata_mode,
+            strip_non_coord_prefix,
             extents,
         )?;
         child_groups.push(nc_child);
@@ -299,13 +313,17 @@ fn build_group_recursive(
 
     Ok(NcGroup {
         name: name.to_string(),
-        dimensions: visible_dimensions,
+        dimensions: index.dimensions,
         variables,
         attributes: nc_attributes,
         groups: child_groups,
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries inherited dimension scopes and open-mode flags"
+)]
 fn build_group_metadata(
     hdf5_group: &hdf5_reader::group::Group,
     name: &str,
@@ -313,6 +331,7 @@ fn build_group_metadata(
     inherited_dim_addr_map: &HashMap<u64, NcDimension>,
     inherited_dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
     extents: &DimensionExtents,
 ) -> Result<NcGroup> {
     let datasets = hdf5_group.datasets()?;
@@ -327,19 +346,20 @@ fn build_group_metadata(
     let visible_dim_addr_map = visible_dim_addr_map(index.by_address, inherited_dim_addr_map);
     let mut visible_dim_id_map = inherited_dim_id_map.clone();
     visible_dim_id_map.extend(index.by_id);
-    let variables = variables::extract_variables_from_datasets(
+    let variables = variables::extract_variables_from_datasets_with_options(
         &datasets,
         hdf5_group,
         &visible_dimensions,
         &visible_dim_addr_map,
         &visible_dim_id_map,
         metadata_mode,
+        strip_non_coord_prefix,
     )?;
     let attributes = attributes::extract_group_attributes(hdf5_group, metadata_mode)?;
 
     Ok(NcGroup {
         name: name.to_string(),
-        dimensions: visible_dimensions,
+        dimensions: index.dimensions,
         variables,
         attributes,
         groups: Vec::new(),
