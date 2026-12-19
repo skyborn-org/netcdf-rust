@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VOLUME_NAME="NetcdfRustRAM"
-VOLUME_PATH="/Volumes/${VOLUME_NAME}"
-TARGET_SUBDIR="netcdf-rust-target"
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "tools/with_ramdisk.sh requires macOS (Darwin)." >&2
+  exit 1
+fi
+
+VOLUME_NAME="${NETCDF_RUST_RAMDISK_NAME:-NetcdfRustRAM}"
+MOUNT_ROOT="${NETCDF_RUST_RAMDISK_ROOT:-$(printf '/%s' Volumes)}"
+VOLUME_PATH="${MOUNT_ROOT}/${VOLUME_NAME}"
+TARGET_SUBDIR="${NETCDF_RUST_RAMDISK_SUBDIR:-netcdf-rust-target}"
 TARGET_PATH="${VOLUME_PATH}/${TARGET_SUBDIR}"
 # 3 GiB in 512-byte blocks (6,291,456 sectors)
 SECTORS="${NETCDF_RUST_RAMDISK_SECTORS:-6291456}"

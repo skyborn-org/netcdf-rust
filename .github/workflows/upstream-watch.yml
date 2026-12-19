@@ -1,0 +1,115 @@
+name: Upstream Watch
+
+on:
+  schedule:
+    - cron: "0 2 1 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (print the report without creating or updating an issue)"
+        required: false
+        default: false
+        type: boolean
+      lookback_days:
+        description: "Number of days to look back for releases, bug issues and merged fix PRs"
+        required: false
+        default: "35"
+        type: string
+
+concurrency:
+  group: upstream-watch-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Collect upstream activity and report
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+
+          UPSTREAMS = [
+              "roteiro-gis/netcdf-rust",
+              "Unidata/netcdf-c",
+              "HDFGroup/hdf5",
+              "Unidata/netcdf4-python",
+              "h5netcdf/h5netcdf",
+              "UXARRAY/uxarray",
+          ]
+          lookback = int(os.environ.get("INPUT_LOOKBACK_DAYS") or "35")
+          dry_run = os.environ.get("INPUT_DRY_RUN", "false") == "true"
+          since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=lookback)).strftime("%Y-%m-%d")
+
+
+          def gh_json(args):
+              proc = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+              if proc.returncode != 0:
+                  return None
+              return json.loads(proc.stdout or "null")
+
+
+          lines = [f"# Upstream watch (since {since})", ""]
+          for repo in UPSTREAMS:
+              lines.append(f"## {repo}")
+              releases = gh_json(["api", f"repos/{repo}/releases?per_page=10"])
+              if releases is None:
+                  lines += ["- _unavailable (API error)_", ""]
+                  continue
+              recent = [r for r in releases if (r.get("published_at") or "") >= since and not r.get("draft")]
+              for r in recent:
+                  lines.append(f"- release [{r['tag_name']}]({r['html_url']}) ({r['published_at'][:10]})")
+              bugs = gh_json(
+                  ["search", "issues", "--repo", repo, "--label", "bug", "--created", f">={since}",
+                   "--limit", "15", "--json", "title,url,state"]
+              ) or []
+              for b in bugs:
+                  lines.append(f"- bug ({b['state']}): [{b['title']}]({b['url']})")
+              fixes = gh_json(
+                  ["search", "prs", "--repo", repo, "--merged", "--merged-at", f">={since}",
+                   "--limit", "15", "--json", "title,url"]
+              ) or []
+              for f in fixes:
+                  lines.append(f"- merged PR: [{f['title']}]({f['url']})")
+              if not (recent or bugs or fixes):
+                  lines.append("- no activity")
+              lines.append("")
+
+          body = "\n".join(lines)
+          print(body)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(body + "\n")
+
+          if dry_run:
+              raise SystemExit(0)
+          title = "Upstream watch: monthly report"
+          existing = gh_json(
+              ["issue", "list", "--repo", os.environ["REPO"], "--state", "open",
+               "--search", f"{title} in:title", "--json", "number,title", "--limit", "5"]
+          ) or []
+          match = next((i for i in existing if i["title"] == title), None)
+          if match:
+              subprocess.run(["gh", "issue", "comment", str(match["number"]), "--repo", os.environ["REPO"],
+                              "--body", body], check=True)
+          else:
+              subprocess.run(["gh", "issue", "create", "--repo", os.environ["REPO"], "--title", title,
+                              "--body", body], check=True)
+          PY
