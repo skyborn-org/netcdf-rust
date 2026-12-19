@@ -12,7 +12,9 @@ use crate::error::{Error, Result};
 use crate::filters::FilterRegistry;
 use crate::fractal_heap::FractalHeap;
 use crate::io::Cursor;
-use crate::messages::{parse_message, HdfMessage};
+use crate::messages::datatype::BitLayout;
+use crate::messages::{parse_message_with_bit_layout, HdfMessage};
+use crate::object_header::{select_shared_message_at_index, ObjectHeader};
 use crate::storage::Storage;
 
 const SMTB_SIGNATURE: [u8; 4] = *b"SMTB";
@@ -45,14 +47,44 @@ enum SharedMessageIndexType {
 #[derive(Debug, Clone)]
 enum SharedMessageRecord {
     Heap {
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "retains on-disk SOHM lookup3 hash field")
+        )]
         hash: u32,
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "retains on-disk SOHM reference count field")
+        )]
         reference_count: u32,
         heap_id: Vec<u8>,
     },
     ObjectHeader {
+        #[expect(dead_code, reason = "retains on-disk SOHM lookup3 hash field")]
         hash: u32,
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "retains on-disk SOHM message type for location==1 lookup"
+            )
+        )]
         message_type: u16,
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "retains on-disk SOHM header index for location==1 lookup"
+            )
+        )]
         object_header_index: u16,
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "retains on-disk SOHM header address for location==1 lookup"
+            )
+        )]
         object_header_address: u64,
     },
 }
@@ -65,7 +97,7 @@ impl SharedMessageTable {
         num_indices: u8,
         offset_size: u8,
     ) -> Result<Self> {
-        let entry_len = 1 + 1 + 2 + 4 + 2 + 2 + 2 + 2 + usize::from(offset_size) * 2;
+        let entry_len = 1 + 1 + 2 + 4 + 2 + 2 + 2 + usize::from(offset_size) * 2;
         let table_len = 4 + usize::from(num_indices) * entry_len + 4;
         let bytes = storage.read_range(address, table_len)?;
         let mut cursor = Cursor::new(bytes.as_ref());
@@ -98,7 +130,6 @@ impl SharedMessageTable {
             let list_cutoff = cursor.read_u16_le()?;
             let btree_cutoff = cursor.read_u16_le()?;
             let num_messages = cursor.read_u16_le()?;
-            cursor.skip(2)?;
             let index_address = cursor.read_offset(offset_size)?;
             let fractal_heap_address = cursor.read_offset(offset_size)?;
             indexes.push(SharedMessageIndex {
@@ -131,7 +162,8 @@ impl SharedMessageTable {
         Ok(Self { indexes })
     }
 
-    /// Resolve a SOHM heap ID into the concrete object-header message.
+    /// Resolve a SOHM heap ID into the concrete object-header message (and any
+    /// non-default top-level datatype bit layout).
     pub(crate) fn resolve_heap_message(
         &self,
         heap_id: &[u8],
@@ -140,7 +172,7 @@ impl SharedMessageTable {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
-    ) -> Result<Option<HdfMessage>> {
+    ) -> Result<Option<(HdfMessage, Option<BitLayout>)>> {
         let preferred_indexes: Vec<&SharedMessageIndex> = self
             .indexes
             .iter()
@@ -155,31 +187,18 @@ impl SharedMessageTable {
 
         for index in indexes {
             for record in index.records(storage, offset_size, length_size)? {
-                match record {
-                    SharedMessageRecord::Heap {
-                        hash,
-                        reference_count,
-                        heap_id: record_heap_id,
-                    } => {
-                        let _ = (hash, reference_count);
-                        if record_heap_id != heap_id {
-                            continue;
-                        }
-                    }
-                    SharedMessageRecord::ObjectHeader {
-                        hash,
-                        message_type,
-                        object_header_index,
-                        object_header_address,
-                    } => {
-                        let _ = (
-                            hash,
-                            message_type,
-                            object_header_index,
-                            object_header_address,
-                        );
-                        continue;
-                    }
+                let SharedMessageRecord::Heap {
+                    heap_id: record_heap_id,
+                    ..
+                } = record
+                else {
+                    // Object-header records (`location == 1`) carry an address
+                    // and message index rather than a heap ID; they are
+                    // resolved via `resolve_object_header_record`.
+                    continue;
+                };
+                if record_heap_id != heap_id {
+                    continue;
                 }
 
                 if Cursor::is_undefined_offset(index.fractal_heap_address, offset_size) {
@@ -199,18 +218,61 @@ impl SharedMessageTable {
                     filter_registry,
                 )?;
                 let mut cursor = Cursor::new(&payload);
-                let message = parse_message(
+                let parsed = parse_message_with_bit_layout(
                     message_type,
                     payload.len(),
                     &mut cursor,
                     offset_size,
                     length_size,
                 )?;
-                return Ok(Some(message));
+                return Ok(Some(parsed));
             }
         }
 
         Ok(None)
+    }
+
+    /// Resolve a `location == 1` (`SharedMessageRecord::ObjectHeader`) entry
+    /// from its target object header at `object_header_address`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "resolves SOHM location==1 records for callers that inspect index entries directly"
+        )
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the storage-backed message resolution signature in this module"
+    )]
+    pub(crate) fn resolve_object_header_message(
+        &self,
+        object_header_address: u64,
+        message_type: u16,
+        object_header_index: u16,
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+        max_header_bytes: usize,
+    ) -> Result<Option<(HdfMessage, Option<BitLayout>)>> {
+        let target_header = ObjectHeader::parse_at_storage_with_limit(
+            storage,
+            object_header_address,
+            offset_size,
+            length_size,
+            max_header_bytes,
+        )?;
+        let bit_layout = if message_type == crate::messages::MSG_DATATYPE {
+            target_header.datatype_bit_layout
+        } else {
+            None
+        };
+        Ok(select_shared_message_at_index(
+            target_header,
+            message_type,
+            usize::from(object_header_index),
+        )
+        .map(|message| (message, bit_layout)))
     }
 }
 
@@ -260,11 +322,12 @@ impl SharedMessageIndex {
 
 /// Upper bound on the bytes of an SMLI list: signature, records, checksum.
 ///
-/// A heap record is 20 bytes (location, reserved, hash, reference count, 8-byte
-/// heap ID); an object-header record is 12 bytes plus one file address.
+/// A heap record is 17 bytes (location, hash, reference count, 8-byte heap ID);
+/// an object-header record is 9 bytes (location, hash, reserved, message type,
+/// object-header index) plus one file address.
 fn list_max_len(num_records: u16, offset_size: u8) -> usize {
-    let heap_record_len = 20usize;
-    let object_header_record_len = 12usize.saturating_add(usize::from(offset_size));
+    let heap_record_len = 17usize;
+    let object_header_record_len = 9usize.saturating_add(usize::from(offset_size));
     let max_record_len = heap_record_len.max(object_header_record_len);
     usize::from(num_records)
         .saturating_mul(max_record_len)
@@ -315,35 +378,10 @@ fn parse_record_list(
 }
 
 fn parse_record(cursor: &mut Cursor<'_>, offset_size: u8) -> Result<SharedMessageRecord> {
-    let location = cursor.read_u8()?;
-    cursor.skip(3)?;
-    let hash = cursor.read_u32_le()?;
-    match location {
-        0 => {
-            let reference_count = cursor.read_u32_le()?;
-            let heap_id = cursor.read_bytes(8)?.to_vec();
-            Ok(SharedMessageRecord::Heap {
-                hash,
-                reference_count,
-                heap_id,
-            })
-        }
-        1 => {
-            let _reserved = cursor.read_u8()?;
-            let message_type = u16::from(cursor.read_u8()?);
-            let object_header_index = cursor.read_u16_le()?;
-            let object_header_address = cursor.read_offset(offset_size)?;
-            Ok(SharedMessageRecord::ObjectHeader {
-                hash,
-                message_type,
-                object_header_index,
-                object_header_address,
-            })
-        }
-        other => Err(Error::InvalidData(format!(
-            "unknown SOHM record location: {other}"
-        ))),
-    }
+    let btree_record = btree_v2::parse_sohm_record(cursor, offset_size, "SOHM")?;
+    record_from_btree(btree_record)
+        .transpose()?
+        .ok_or_else(|| Error::InvalidData("unexpected non-SOHM record".into()))
 }
 
 fn record_from_btree(record: BTreeV2Record) -> Option<Result<SharedMessageRecord>> {
@@ -401,7 +439,6 @@ mod tests {
         table.extend_from_slice(&8u16.to_le_bytes());
         table.extend_from_slice(&6u16.to_le_bytes());
         table.extend_from_slice(&1u16.to_le_bytes());
-        table.extend_from_slice(&[0, 0]);
         table.extend_from_slice(&64u64.to_le_bytes());
         table.extend_from_slice(&128u64.to_le_bytes());
         let checksum = jenkins_lookup3(&table);
@@ -418,25 +455,24 @@ mod tests {
 
     #[test]
     fn record_list_max_len_derives_from_offset_size() {
-        // Heap records dominate for small addresses.
-        assert_eq!(list_max_len(2, 4), 8 + 2 * 20);
-        assert_eq!(list_max_len(2, 8), 8 + 2 * 20);
+        // Heap records (17 bytes) dominate for small addresses.
+        assert_eq!(list_max_len(2, 4), 8 + 2 * 17);
+        assert_eq!(list_max_len(2, 8), 8 + 2 * 17);
         // An object-header record grows with the address width.
-        assert_eq!(list_max_len(1, 16), 8 + 28);
+        assert_eq!(list_max_len(1, 16), 8 + 25);
         assert_eq!(
             list_max_len(u16::MAX, u8::MAX),
-            8 + usize::from(u16::MAX) * 267
+            8 + usize::from(u16::MAX) * 264
         );
     }
 
     #[test]
     fn record_list_at_end_of_storage_is_not_over_read() {
-        // A 4-byte-offset object-header record (16 bytes) is shorter than the
-        // 20-byte worst case; the list sits at the very end of the file.
+        // A 4-byte-offset object-header record (13 bytes) is shorter than the
+        // 17-byte worst case; the list sits at the very end of the file.
         let mut list = Vec::new();
         list.extend_from_slice(b"SMLI");
         list.push(1);
-        list.extend_from_slice(&[0, 0, 0]);
         list.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
         list.push(0);
         list.push(1);
@@ -462,7 +498,6 @@ mod tests {
         let mut list = Vec::new();
         list.extend_from_slice(b"SMLI");
         list.push(0);
-        list.extend_from_slice(&[0, 0, 0]);
         list.extend_from_slice(&0x1122_3344u32.to_le_bytes());
         list.extend_from_slice(&2u32.to_le_bytes());
         list.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
@@ -484,5 +519,119 @@ mod tests {
             }
             other => panic!("expected heap record, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn resolves_object_header_record_by_message_type_and_index() {
+        // Minimal v2 object header with two Comment messages ("first", "second").
+        let mut ohdr = Vec::new();
+        ohdr.extend_from_slice(b"OHDR");
+        ohdr.push(2);
+        ohdr.push(0);
+        let msg0 = b"first";
+        let msg1 = b"second";
+        ohdr.push((4 + msg0.len() + 4 + msg1.len()) as u8);
+        for payload in [&msg0[..], &msg1[..]] {
+            ohdr.push(crate::messages::MSG_COMMENT as u8);
+            ohdr.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            ohdr.push(0);
+            ohdr.extend_from_slice(payload);
+        }
+        let ck = jenkins_lookup3(&ohdr);
+        ohdr.extend_from_slice(&ck.to_le_bytes());
+        let storage = BytesStorage::new(ohdr);
+        let table = SharedMessageTable { indexes: vec![] };
+        let (msg, bit_layout) = table
+            .resolve_object_header_message(0, crate::messages::MSG_COMMENT, 1, &storage, 8, 8, 1024)
+            .unwrap()
+            .expect("second comment message");
+        assert!(bit_layout.is_none());
+        assert!(matches!(msg, HdfMessage::Comment(s) if s == "second"));
+        assert!(
+            table
+                .resolve_object_header_message(
+                    0,
+                    crate::messages::MSG_COMMENT,
+                    2,
+                    &storage,
+                    8,
+                    8,
+                    1024,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resolves_libhdf5_smli_object_header_records() {
+        let bytes = include_bytes!("../tests/fixtures/sohm_smli_oh.h5");
+        let file = crate::Hdf5File::from_bytes(bytes).unwrap();
+        let sb = file.superblock();
+        let ext = ObjectHeader::parse_at_storage(
+            file.storage(),
+            sb.extension_address.expect("superblock extension"),
+            sb.offset_size,
+            sb.length_size,
+        )
+        .unwrap();
+        let sm_msg = ext
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                HdfMessage::SharedTable(t) => Some(t),
+                _ => None,
+            })
+            .expect("shared message table message");
+        let table = SharedMessageTable::parse_at_storage(
+            file.storage(),
+            sm_msg.table_address,
+            sm_msg.num_indices,
+            sb.offset_size,
+        )
+        .unwrap();
+        assert_eq!(table.indexes.len(), 1);
+        let records = table.indexes[0]
+            .records(file.storage(), sb.offset_size, sb.length_size)
+            .unwrap();
+        let mut saw_dataspace = false;
+        let mut saw_datatype = false;
+        for record in records {
+            if let SharedMessageRecord::ObjectHeader {
+                message_type,
+                object_header_index,
+                object_header_address,
+                ..
+            } = record
+            {
+                let (msg, _) = table
+                    .resolve_object_header_message(
+                        object_header_address,
+                        message_type,
+                        object_header_index,
+                        file.storage(),
+                        sb.offset_size,
+                        sb.length_size,
+                        1024 * 1024,
+                    )
+                    .unwrap()
+                    .expect("location==1 message should resolve");
+                match (message_type, msg) {
+                    (crate::messages::MSG_DATASPACE, HdfMessage::Dataspace(ds)) => {
+                        assert_eq!(ds.dims, vec![4]);
+                        saw_dataspace = true;
+                    }
+                    (crate::messages::MSG_DATATYPE, HdfMessage::Datatype(dt)) => {
+                        assert!(matches!(
+                            dt.datatype,
+                            crate::messages::datatype::Datatype::Enum { .. }
+                        ));
+                        saw_datatype = true;
+                    }
+                    other => panic!("unexpected SOHM location==1 message: {other:?}"),
+                }
+            }
+        }
+        assert!(saw_dataspace && saw_datatype);
     }
 }

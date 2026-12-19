@@ -78,15 +78,15 @@ fn planes_2(src: &[u8], n: usize, swap: bool) -> Option<(&[u8], &[u8])> {
 }
 
 /// Split `src` into exactly 4 byte planes, optionally reversed for byte-swap.
-fn planes_4(src: &[u8], n: usize, swap: bool) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
+fn planes_4(src: &[u8], n: usize, swap: bool) -> Option<[&[u8]; 4]> {
     let (p0, rest) = src.split_at_checked(n)?;
     let (p1, rest) = rest.split_at_checked(n)?;
     let (p2, rest) = rest.split_at_checked(n)?;
     let p3 = rest.get(..n)?;
     Some(if swap {
-        (p3, p2, p1, p0)
+        [p3, p2, p1, p0]
     } else {
-        (p0, p1, p2, p3)
+        [p0, p1, p2, p3]
     })
 }
 
@@ -130,7 +130,7 @@ fn unshuffle_2(src: &[u8], dst: &mut [u8], n: usize, swap: bool) {
 }
 
 fn unshuffle_4(src: &[u8], dst: &mut [u8], n: usize, swap: bool) {
-    let Some((p0, p1, p2, p3)) = planes_4(src, n, swap) else {
+    let Some([p0, p1, p2, p3]) = planes_4(src, n, swap) else {
         return;
     };
     #[cfg(target_arch = "x86_64")]

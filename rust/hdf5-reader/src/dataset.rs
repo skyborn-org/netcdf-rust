@@ -831,6 +831,7 @@ pub struct Dataset {
     storage_dims: Option<Vec<u64>>,
     chunk_shape: Option<Vec<u64>>,
     pub(crate) datatype: Datatype,
+    bit_layout: Option<crate::messages::datatype::BitLayout>,
     pub(crate) layout: DataLayout,
     pub(crate) fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
     pub(crate) filters: Option<FilterPipelineMessage>,
@@ -912,6 +913,7 @@ pub(crate) struct DatasetTemplate {
     storage_dims: Option<Vec<u64>>,
     chunk_shape: Option<Vec<u64>>,
     datatype: Datatype,
+    bit_layout: Option<crate::messages::datatype::BitLayout>,
     layout: DataLayout,
     fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
     filters: Option<FilterPipelineMessage>,
@@ -936,6 +938,7 @@ impl Dataset {
             storage_dims: template.storage_dims.clone(),
             chunk_shape: template.chunk_shape.clone(),
             datatype: template.datatype.clone(),
+            bit_layout: template.bit_layout,
             layout: template.layout.clone(),
             fill_value: template.fill_value.clone(),
             filters: template.filters.clone(),
@@ -957,6 +960,7 @@ impl Dataset {
             storage_dims: self.storage_dims.clone(),
             chunk_shape: self.chunk_shape.clone(),
             datatype: self.datatype.clone(),
+            bit_layout: self.bit_layout,
             layout: self.layout.clone(),
             fill_value: self.fill_value.clone(),
             filters: self.filters.clone(),
@@ -1038,6 +1042,7 @@ impl Dataset {
             storage_dims: None,
             chunk_shape,
             datatype: dt,
+            bit_layout: header.datatype_bit_layout,
             layout,
             fill_value: fill_value_cell,
             filters: filter_pipeline,
@@ -1468,7 +1473,10 @@ impl Dataset {
             }
 
             let elem_size = self.raw_element_size()?;
-            if T::native_copy_compatible(&self.datatype) && std::mem::size_of::<T>() == elem_size {
+            if self.bit_layout.is_none()
+                && T::native_copy_compatible(&self.datatype)
+                && std::mem::size_of::<T>() == elem_size
+            {
                 // SAFETY: `dst` is a live, contiguous mutable slice, and the
                 // checked byte length exactly covers its initialized elements.
                 let dst_bytes = unsafe {
@@ -1646,7 +1654,7 @@ impl Dataset {
             let total_bytes = self.raw_byte_len()?;
             let mut output = try_zeroed_bytes(total_bytes)?;
             self.read_raw_bytes_into_inner(&mut output)?;
-            self.convert_to_native_endian(&mut output)?;
+            self.decode_native_bytes(&mut output)?;
             Ok(output)
         })();
 
@@ -1665,7 +1673,7 @@ impl Dataset {
                 )));
             }
             self.read_raw_bytes_into_inner(dst)?;
-            self.convert_to_native_endian(dst)
+            self.decode_native_bytes(dst)
         })();
 
         result.map_err(|e| e.with_context(&self.name))
@@ -1945,7 +1953,10 @@ impl Dataset {
             }
         };
         if full_chunk_coverage {
-            if T::native_copy_compatible(&self.datatype) && std::mem::size_of::<T>() == elem_size {
+            if self.bit_layout.is_none()
+                && T::native_copy_compatible(&self.datatype)
+                && std::mem::size_of::<T>() == elem_size
+            {
                 let mut result_values: Vec<MaybeUninit<T>> = try_uninit_vec::<T>(total_elements)?;
                 let result_ptr = result_values.as_mut_ptr() as *mut u8;
                 let result_len = checked_mul_usize(
@@ -2220,7 +2231,10 @@ impl Dataset {
             }
         };
         if full_chunk_coverage {
-            if T::native_copy_compatible(&self.datatype) && std::mem::size_of::<T>() == elem_size {
+            if self.bit_layout.is_none()
+                && T::native_copy_compatible(&self.datatype)
+                && std::mem::size_of::<T>() == elem_size
+            {
                 let mut result_values: Vec<MaybeUninit<T>> = try_uninit_vec::<T>(total_elements)?;
                 let flat = FlatBufferPtr {
                     ptr: result_values.as_mut_ptr() as *mut u8,
@@ -3255,7 +3269,10 @@ impl Dataset {
         let fully_covered_unit_stride = use_unit_stride_fast_path && fully_covered_grid;
 
         if fully_covered_unit_stride {
-            if T::native_copy_compatible(&self.datatype) && std::mem::size_of::<T>() == elem_size {
+            if self.bit_layout.is_none()
+                && T::native_copy_compatible(&self.datatype)
+                && std::mem::size_of::<T>() == elem_size
+            {
                 let mut result_values: Vec<MaybeUninit<T>> =
                     try_uninit_vec::<T>(resolved.result_elements)?;
                 let result_ptr = result_values.as_mut_ptr() as *mut u8;
@@ -3437,6 +3454,7 @@ impl Dataset {
             || resolved.result_shape.len() != 2
             || !resolved.is_unit_stride()
             || std::mem::size_of::<T>() != elem_size
+            || self.bit_layout.is_some()
             || !T::native_copy_compatible(&self.datatype)
         {
             return Ok(None);
@@ -3658,7 +3676,10 @@ impl Dataset {
         let fully_covered_unit_stride = use_unit_stride_fast_path && fully_covered_grid;
 
         if fully_covered_unit_stride {
-            if T::native_copy_compatible(&self.datatype) && std::mem::size_of::<T>() == elem_size {
+            if self.bit_layout.is_none()
+                && T::native_copy_compatible(&self.datatype)
+                && std::mem::size_of::<T>() == elem_size
+            {
                 let mut result_values: Vec<MaybeUninit<T>> =
                     try_uninit_vec::<T>(resolved.result_elements)?;
                 let flat = FlatBufferPtr {
@@ -4068,6 +4089,21 @@ impl Dataset {
             )));
         }
 
+        let unpacked;
+        let raw = if let Some(layout) = self.bit_layout {
+            let mut copy = raw.to_vec();
+            crate::messages::datatype::apply_bit_layout_to_buffer(
+                &self.datatype,
+                layout,
+                &mut copy,
+                false,
+            )?;
+            unpacked = copy;
+            unpacked.as_slice()
+        } else {
+            raw
+        };
+
         if let Some(elements) = T::decode_vec(raw, &self.datatype, n) {
             let elements = elements?;
             return ArrayD::from_shape_vec(IxDyn(shape), elements)
@@ -4143,6 +4179,18 @@ impl Dataset {
             )));
         }
         Ok(())
+    }
+
+    fn decode_native_bytes(&self, bytes: &mut [u8]) -> Result<()> {
+        if let Some(layout) = self.bit_layout {
+            return crate::messages::datatype::apply_bit_layout_to_buffer(
+                &self.datatype,
+                layout,
+                bytes,
+                true,
+            );
+        }
+        self.convert_to_native_endian(bytes)
     }
 
     fn convert_to_native_endian(&self, bytes: &mut [u8]) -> Result<()> {
@@ -5069,6 +5117,7 @@ mod tests {
             external_file_resolver: None,
             external_link_resolver: None,
             external_file_cache: Mutex::new(HashMap::new()),
+            external_link_cache: Mutex::new(HashMap::new()),
             max_chunk_bytes: crate::DEFAULT_MAX_CHUNK_BYTES,
             max_read_bytes: crate::DEFAULT_MAX_READ_BYTES,
             max_object_header_bytes: crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
@@ -5110,6 +5159,7 @@ mod tests {
                 signed: false,
                 byte_order: ByteOrder::LittleEndian,
             },
+            bit_layout: None,
             layout,
             fill_value: Arc::new(OnceLock::from(None)),
             filters: None,
@@ -5154,6 +5204,7 @@ mod tests {
                 encoding: crate::messages::datatype::StringEncoding::Ascii,
                 padding: crate::messages::datatype::StringPadding::NullTerminate,
             },
+            bit_layout: None,
             layout,
             fill_value: Arc::new(OnceLock::from(fill_value)),
             filters: None,

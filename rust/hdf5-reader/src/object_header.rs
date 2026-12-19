@@ -25,11 +25,14 @@
     )
 )]
 
+use std::collections::VecDeque;
+
 use crate::checksum::jenkins_lookup3;
 use crate::error::{Error, Result};
 use crate::io::{u64_to_usize, usize_to_u64, Cursor};
+use crate::messages::datatype::BitLayout;
 use crate::messages::shared::SharedMessage;
-use crate::messages::{parse_message, HdfMessage};
+use crate::messages::{parse_message_with_bit_layout, HdfMessage};
 use crate::storage::Storage;
 
 /// Magic signature for v2 object headers.
@@ -133,6 +136,8 @@ pub struct ObjectHeader {
     /// Modification time in seconds since the UNIX epoch (v2 only, when the
     /// "times stored" flag is set).
     pub modification_time: Option<u32>,
+    /// Non-default top-level bit layout for the object's datatype message, if any.
+    pub(crate) datatype_bit_layout: Option<BitLayout>,
 }
 
 impl ObjectHeader {
@@ -210,22 +215,26 @@ impl ObjectHeader {
                     message_type,
                     address,
                 }) => {
-                    match Self::parse_at(data, address, offset_size, length_size) {
-                        Ok(target_header) => {
-                            if let Some(target_msg) =
-                                select_shared_message(target_header, message_type)
-                            {
-                                resolved.push(target_msg);
-                            }
-                        }
-                        Err(_) => {
-                            // If we can't parse the target, keep the shared ref
-                            resolved.push(HdfMessage::Shared(SharedMessage::SharedInOhdr {
-                                message_type,
-                                address,
-                            }));
-                        }
+                    let target_header = Self::parse_at(data, address, offset_size, length_size)
+                        .inspect_err(|_| {
+                            self.messages = std::mem::take(&mut resolved);
+                        })?;
+                    let target_bit_layout = if message_type == crate::messages::MSG_DATATYPE {
+                        target_header.datatype_bit_layout
+                    } else {
+                        None
+                    };
+                    let Some(target_msg) = select_shared_message(target_header, message_type)
+                    else {
+                        self.messages = resolved;
+                        return Err(Error::InvalidData(format!(
+                            "shared object header at {address:#x} contains no message of type {message_type:#x}"
+                        )));
+                    };
+                    if message_type == crate::messages::MSG_DATATYPE {
+                        self.datatype_bit_layout = target_bit_layout;
                     }
+                    resolved.push(target_msg);
                 }
                 HdfMessage::Shared(SharedMessage::SharedInSohm { .. }) => {
                     self.messages = resolved;
@@ -250,7 +259,7 @@ impl ObjectHeader {
         mut resolve_sohm: F,
     ) -> Result<()>
     where
-        F: FnMut(&[u8], u16) -> Result<Option<HdfMessage>>,
+        F: FnMut(&[u8], u16) -> Result<Option<(HdfMessage, Option<BitLayout>)>>,
     {
         let old_messages = std::mem::take(&mut self.messages);
         let mut resolved = Vec::with_capacity(old_messages.len());
@@ -259,35 +268,42 @@ impl ObjectHeader {
                 HdfMessage::Shared(SharedMessage::SharedInOhdr {
                     message_type,
                     address,
-                }) => match Self::parse_at_storage_with_limit(
-                    storage,
-                    address,
-                    offset_size,
-                    length_size,
-                    max_header_bytes,
-                ) {
-                    Ok(target_header) => {
-                        if let Some(target_msg) = select_shared_message(target_header, message_type)
-                        {
-                            resolved.push(target_msg);
-                        }
-                    }
-                    Err(err @ Error::ResourceLimit(_)) => {
+                }) => {
+                    let target_header = Self::parse_at_storage_with_limit(
+                        storage,
+                        address,
+                        offset_size,
+                        length_size,
+                        max_header_bytes,
+                    )
+                    .inspect_err(|_| {
+                        self.messages = std::mem::take(&mut resolved);
+                    })?;
+                    let target_bit_layout = if message_type == crate::messages::MSG_DATATYPE {
+                        target_header.datatype_bit_layout
+                    } else {
+                        None
+                    };
+                    let Some(target_msg) = select_shared_message(target_header, message_type)
+                    else {
                         self.messages = resolved;
-                        return Err(err);
+                        return Err(Error::InvalidData(format!(
+                            "shared object header at {address:#x} contains no message of type {message_type:#x}"
+                        )));
+                    };
+                    if message_type == crate::messages::MSG_DATATYPE {
+                        self.datatype_bit_layout = target_bit_layout;
                     }
-                    Err(_) => {
-                        resolved.push(HdfMessage::Shared(SharedMessage::SharedInOhdr {
-                            message_type,
-                            address,
-                        }));
-                    }
-                },
+                    resolved.push(target_msg);
+                }
                 HdfMessage::Shared(SharedMessage::SharedInSohm {
                     message_type,
                     heap_id,
                 }) => {
-                    if let Some(message) = resolve_sohm(&heap_id, message_type)? {
+                    if let Some((message, bit_layout)) = resolve_sohm(&heap_id, message_type)? {
+                        if message_type == crate::messages::MSG_DATATYPE {
+                            self.datatype_bit_layout = bit_layout;
+                        }
                         resolved.push(message);
                     } else {
                         self.messages = resolved;
@@ -337,7 +353,8 @@ impl ObjectHeader {
         let messages_end = messages_start.saturating_add(header_data_size);
 
         let mut messages: Vec<HdfMessage> = Vec::with_capacity(usize::from(num_messages));
-        let mut continuations: Vec<(u64, u64)> = Vec::new();
+        let mut continuations: VecDeque<(u64, u64)> = VecDeque::new();
+        let mut datatype_bit_layout: Option<BitLayout> = None;
 
         Self::read_v1_messages(
             base,
@@ -347,11 +364,12 @@ impl ObjectHeader {
             length_size,
             &mut messages,
             &mut continuations,
+            &mut datatype_bit_layout,
         )?;
 
-        // Follow continuation messages.
+        // Follow continuation messages in discovery (FIFO) order.
         let mut visited = std::collections::HashSet::new();
-        while let Some((cont_offset, cont_length)) = continuations.pop() {
+        while let Some((cont_offset, cont_length)) = continuations.pop_front() {
             enter_continuation(&mut visited, cont_offset)?;
             let cont_end = cont_offset.checked_add(cont_length).ok_or_else(|| {
                 Error::InvalidData("v1 object header continuation end overflows u64".to_string())
@@ -364,6 +382,7 @@ impl ObjectHeader {
                 length_size,
                 &mut messages,
                 &mut continuations,
+                &mut datatype_bit_layout,
             )?;
         }
 
@@ -372,6 +391,7 @@ impl ObjectHeader {
             messages,
             reference_count,
             modification_time: None,
+            datatype_bit_layout,
         })
     }
 
@@ -402,17 +422,19 @@ impl ObjectHeader {
         budget.take(first_chunk_len)?;
         let first_chunk = storage.read_range(address, first_chunk_len)?;
         let mut messages = Vec::with_capacity(usize::from(num_messages));
-        let mut continuations = Vec::new();
+        let mut continuations = VecDeque::new();
+        let mut datatype_bit_layout: Option<BitLayout> = None;
         Self::read_v1_messages_from_slice(
             checked_slice(first_chunk.as_ref(), 16, first_chunk_len)?,
             offset_size,
             length_size,
             &mut messages,
             &mut continuations,
+            &mut datatype_bit_layout,
         )?;
 
         let mut visited = std::collections::HashSet::new();
-        while let Some((cont_offset, cont_length)) = continuations.pop() {
+        while let Some((cont_offset, cont_length)) = continuations.pop_front() {
             enter_continuation(&mut visited, cont_offset)?;
             let cont_length = checked_usize(cont_length, "v1 object header continuation length")?;
             budget.take(cont_length)?;
@@ -423,6 +445,7 @@ impl ObjectHeader {
                 length_size,
                 &mut messages,
                 &mut continuations,
+                &mut datatype_bit_layout,
             )?;
         }
 
@@ -431,12 +454,17 @@ impl ObjectHeader {
             messages,
             reference_count,
             modification_time: None,
+            datatype_bit_layout,
         })
     }
 
     /// Read v1 header messages from `start..end`, appending to `messages`.
-    /// Any continuation messages encountered are pushed onto `continuations`
-    /// for the caller to follow.
+    /// Any continuation messages encountered are queued onto `continuations`
+    /// in discovery order for the caller to follow.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracks message output, FIFO continuation queue, and top-level bit layout"
+    )]
     fn read_v1_messages(
         base: &Cursor<'_>,
         start: u64,
@@ -444,7 +472,8 @@ impl ObjectHeader {
         offset_size: u8,
         length_size: u8,
         messages: &mut Vec<HdfMessage>,
-        continuations: &mut Vec<(u64, u64)>,
+        continuations: &mut VecDeque<(u64, u64)>,
+        datatype_bit_layout: &mut Option<BitLayout>,
     ) -> Result<()> {
         let mut cursor = base.at_offset(start)?;
 
@@ -496,16 +525,19 @@ impl ObjectHeader {
                     length_size,
                     msg_data_size,
                 )?;
-                continuations.push((cont.offset, cont.length));
+                continuations.push_back((cont.offset, cont.length));
                 messages.push(HdfMessage::ObjectHeaderContinuation);
             } else {
-                let parsed = parse_message(
+                let (parsed, bit_layout) = parse_message_with_bit_layout(
                     msg_type,
                     msg_data.len(),
                     &mut Cursor::new(msg_data),
                     offset_size,
                     length_size,
                 )?;
+                if bit_layout.is_some() {
+                    *datatype_bit_layout = bit_layout;
+                }
                 messages.push(parsed);
             }
         }
@@ -597,7 +629,8 @@ impl ObjectHeader {
         }
 
         let mut messages: Vec<HdfMessage> = Vec::new();
-        let mut continuations: Vec<(u64, u64)> = Vec::new();
+        let mut continuations: VecDeque<(u64, u64)> = VecDeque::new();
+        let mut datatype_bit_layout: Option<BitLayout> = None;
 
         Self::read_v2_messages(
             base,
@@ -608,11 +641,12 @@ impl ObjectHeader {
             creation_order_tracked,
             &mut messages,
             &mut continuations,
+            &mut datatype_bit_layout,
         )?;
 
-        // Follow continuation chunks.
+        // Follow continuation chunks in discovery (FIFO) order.
         let mut visited = std::collections::HashSet::new();
-        while let Some((cont_offset, cont_length)) = continuations.pop() {
+        while let Some((cont_offset, cont_length)) = continuations.pop_front() {
             enter_continuation(&mut visited, cont_offset)?;
             Self::read_v2_continuation_chunk(
                 base,
@@ -623,6 +657,7 @@ impl ObjectHeader {
                 creation_order_tracked,
                 &mut messages,
                 &mut continuations,
+                &mut datatype_bit_layout,
             )?;
         }
 
@@ -631,6 +666,7 @@ impl ObjectHeader {
             messages,
             reference_count: 0, // v2 does not store a reference count in the header
             modification_time,
+            datatype_bit_layout,
         })
     }
 
@@ -719,7 +755,8 @@ impl ObjectHeader {
         }
 
         let mut messages = Vec::new();
-        let mut continuations = Vec::new();
+        let mut continuations = VecDeque::new();
+        let mut datatype_bit_layout: Option<BitLayout> = None;
         Self::read_v2_messages_from_slice(
             checked_slice(chunk.as_ref(), messages_start, chunk0_end)?,
             offset_size,
@@ -727,10 +764,11 @@ impl ObjectHeader {
             creation_order_tracked,
             &mut messages,
             &mut continuations,
+            &mut datatype_bit_layout,
         )?;
 
         let mut visited = std::collections::HashSet::new();
-        while let Some((cont_offset, cont_length)) = continuations.pop() {
+        while let Some((cont_offset, cont_length)) = continuations.pop_front() {
             enter_continuation(&mut visited, cont_offset)?;
             budget.take(checked_usize(
                 cont_length,
@@ -745,6 +783,7 @@ impl ObjectHeader {
                 creation_order_tracked,
                 &mut messages,
                 &mut continuations,
+                &mut datatype_bit_layout,
             )?;
         }
 
@@ -753,11 +792,15 @@ impl ObjectHeader {
             messages,
             reference_count: 0,
             modification_time,
+            datatype_bit_layout,
         })
     }
 
     /// Read v2 messages from `start..end`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracks message output, FIFO continuation queue, and top-level bit layout"
+    )]
     fn read_v2_messages(
         base: &Cursor<'_>,
         start: u64,
@@ -766,7 +809,8 @@ impl ObjectHeader {
         length_size: u8,
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
-        continuations: &mut Vec<(u64, u64)>,
+        continuations: &mut VecDeque<(u64, u64)>,
+        datatype_bit_layout: &mut Option<BitLayout>,
     ) -> Result<()> {
         let mut cursor = base.at_offset(start)?;
 
@@ -829,16 +873,19 @@ impl ObjectHeader {
                     length_size,
                     msg_data_size,
                 )?;
-                continuations.push((cont.offset, cont.length));
+                continuations.push_back((cont.offset, cont.length));
                 messages.push(HdfMessage::ObjectHeaderContinuation);
             } else {
-                let parsed = parse_message(
+                let (parsed, bit_layout) = parse_message_with_bit_layout(
                     msg_type,
                     msg_data.len(),
                     &mut Cursor::new(msg_data),
                     offset_size,
                     length_size,
                 )?;
+                if bit_layout.is_some() {
+                    *datatype_bit_layout = bit_layout;
+                }
                 messages.push(parsed);
             }
         }
@@ -851,7 +898,8 @@ impl ObjectHeader {
         offset_size: u8,
         length_size: u8,
         messages: &mut Vec<HdfMessage>,
-        continuations: &mut Vec<(u64, u64)>,
+        continuations: &mut VecDeque<(u64, u64)>,
+        datatype_bit_layout: &mut Option<BitLayout>,
     ) -> Result<()> {
         let mut cursor = Cursor::new(data);
         while cursor.remaining() >= 8 {
@@ -891,16 +939,19 @@ impl ObjectHeader {
                     length_size,
                     msg_data_size,
                 )?;
-                continuations.push((cont.offset, cont.length));
+                continuations.push_back((cont.offset, cont.length));
                 messages.push(HdfMessage::ObjectHeaderContinuation);
             } else {
-                let parsed = parse_message(
+                let (parsed, bit_layout) = parse_message_with_bit_layout(
                     msg_type,
                     msg_data.len(),
                     &mut Cursor::new(msg_data),
                     offset_size,
                     length_size,
                 )?;
+                if bit_layout.is_some() {
+                    *datatype_bit_layout = bit_layout;
+                }
                 messages.push(parsed);
             }
         }
@@ -913,7 +964,8 @@ impl ObjectHeader {
         length_size: u8,
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
-        continuations: &mut Vec<(u64, u64)>,
+        continuations: &mut VecDeque<(u64, u64)>,
+        datatype_bit_layout: &mut Option<BitLayout>,
     ) -> Result<()> {
         let mut cursor = Cursor::new(data);
         let min_envelope: u64 = if creation_order_tracked { 6 } else { 4 };
@@ -966,16 +1018,19 @@ impl ObjectHeader {
                     length_size,
                     msg_data_size,
                 )?;
-                continuations.push((cont.offset, cont.length));
+                continuations.push_back((cont.offset, cont.length));
                 messages.push(HdfMessage::ObjectHeaderContinuation);
             } else {
-                let parsed = parse_message(
+                let (parsed, bit_layout) = parse_message_with_bit_layout(
                     msg_type,
                     msg_data.len(),
                     &mut Cursor::new(msg_data),
                     offset_size,
                     length_size,
                 )?;
+                if bit_layout.is_some() {
+                    *datatype_bit_layout = bit_layout;
+                }
                 messages.push(parsed);
             }
         }
@@ -983,7 +1038,10 @@ impl ObjectHeader {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracks message output, FIFO continuation queue, and top-level bit layout"
+    )]
     fn read_v2_continuation_chunk_storage(
         storage: &dyn Storage,
         cont_offset: u64,
@@ -992,7 +1050,8 @@ impl ObjectHeader {
         length_size: u8,
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
-        continuations: &mut Vec<(u64, u64)>,
+        continuations: &mut VecDeque<(u64, u64)>,
+        datatype_bit_layout: &mut Option<BitLayout>,
     ) -> Result<()> {
         let cont_length = checked_usize(cont_length, "v2 object header continuation length")?;
         let chunk = storage.read_range(cont_offset, cont_length)?;
@@ -1016,11 +1075,11 @@ impl ObjectHeader {
             creation_order_tracked,
             messages,
             continuations,
+            datatype_bit_layout,
         )
     }
 
     /// Read and verify a v2 continuation chunk (`OCHK`).
-    #[allow(clippy::too_many_arguments)]
     ///
     /// Layout:
     /// ```text
@@ -1028,6 +1087,10 @@ impl ObjectHeader {
     ///   messages  (cont_length - 4 - 4) bytes
     ///   checksum  u32
     /// ```
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracks message output, FIFO continuation queue, and top-level bit layout"
+    )]
     fn read_v2_continuation_chunk(
         base: &Cursor<'_>,
         cont_offset: u64,
@@ -1036,7 +1099,8 @@ impl ObjectHeader {
         length_size: u8,
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
-        continuations: &mut Vec<(u64, u64)>,
+        continuations: &mut VecDeque<(u64, u64)>,
+        datatype_bit_layout: &mut Option<BitLayout>,
     ) -> Result<()> {
         let mut cursor = base.at_offset(cont_offset)?;
 
@@ -1088,30 +1152,44 @@ impl ObjectHeader {
             creation_order_tracked,
             messages,
             continuations,
+            datatype_bit_layout,
         )
     }
 }
 
 fn select_shared_message(header: ObjectHeader, message_type: u16) -> Option<HdfMessage> {
-    let mut first_real_message = None;
+    select_shared_message_at_index(header, message_type, 0)
+}
+
+pub(crate) fn select_shared_message_at_index(
+    header: ObjectHeader,
+    message_type: u16,
+    index: usize,
+) -> Option<HdfMessage> {
+    let mut matched = 0usize;
     for message in header.messages {
         match message {
             HdfMessage::Nil | HdfMessage::ObjectHeaderContinuation | HdfMessage::Shared(_) => {
                 continue;
             }
-            other if message_matches_type(&other, message_type) => return Some(other),
-            other => {
-                if first_real_message.is_none() {
-                    first_real_message = Some(other);
+            other if message_matches_type(&other, message_type) => {
+                if matched == index {
+                    return Some(other);
                 }
+                matched = matched.saturating_add(1);
             }
+            _ => {}
         }
     }
-    first_real_message
+    None
 }
 
 fn message_matches_type(message: &HdfMessage, message_type: u16) -> bool {
     use crate::messages::*;
+
+    if let HdfMessage::Unknown { type_id, .. } = message {
+        return *type_id == message_type;
+    }
 
     matches!(
         (message_type, message),
@@ -1151,7 +1229,8 @@ mod tests {
         data.extend_from_slice(&[0u8; 200]);
         let base = Cursor::new(&data);
         let mut messages = Vec::new();
-        let mut continuations = Vec::new();
+        let mut continuations = VecDeque::new();
+        let mut bit_layout = None;
         let err = ObjectHeader::read_v2_messages(
             &base,
             0,
@@ -1161,6 +1240,7 @@ mod tests {
             false,
             &mut messages,
             &mut continuations,
+            &mut bit_layout,
         )
         .unwrap_err();
         assert!(err.to_string().contains("extends past chunk end"));
@@ -1173,7 +1253,8 @@ mod tests {
         let data = vec![0u8, 2, 0, 0, 9, 9, 0, 0, 0, 0];
         let base = Cursor::new(&data);
         let mut messages = Vec::new();
-        let mut continuations = Vec::new();
+        let mut continuations = VecDeque::new();
+        let mut bit_layout = None;
         ObjectHeader::read_v2_messages(
             &base,
             0,
@@ -1183,6 +1264,7 @@ mod tests {
             false,
             &mut messages,
             &mut continuations,
+            &mut bit_layout,
         )
         .unwrap();
         assert_eq!(messages.len(), 1);
@@ -1203,7 +1285,8 @@ mod tests {
                 8,
                 false,
                 &mut Vec::new(),
-                &mut Vec::new(),
+                &mut VecDeque::new(),
+                &mut None,
             );
             assert!(
                 matches!(result, Err(Error::InvalidData(_))),
@@ -1952,5 +2035,200 @@ mod tests {
             }
             other => panic!("expected SymbolTable, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn select_shared_message_requires_matching_type() {
+        let target = ObjectHeader {
+            version: 2,
+            messages: vec![HdfMessage::Comment("unrelated".into())],
+            reference_count: 0,
+            modification_time: None,
+            datatype_bit_layout: None,
+        };
+        assert!(select_shared_message(target, crate::messages::MSG_FILL_VALUE).is_none());
+
+        let mut source = ObjectHeader {
+            version: 2,
+            messages: vec![HdfMessage::Shared(SharedMessage::SharedInOhdr {
+                message_type: crate::messages::MSG_FILL_VALUE,
+                address: 0,
+            })],
+            reference_count: 0,
+            modification_time: None,
+            datatype_bit_layout: None,
+        };
+        let target_bytes = build_v2_header(0x00, &[(0x0D, 0, b"hello")], None, None);
+        let err = source
+            .resolve_shared_messages(&target_bytes, 8, 8)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+
+        let storage = BytesStorage::new(target_bytes);
+        let mut source_storage = ObjectHeader {
+            version: 2,
+            messages: vec![HdfMessage::Shared(SharedMessage::SharedInOhdr {
+                message_type: crate::messages::MSG_FILL_VALUE,
+                address: 0,
+            })],
+            reference_count: 0,
+            modification_time: None,
+            datatype_bit_layout: None,
+        };
+        let err = source_storage
+            .resolve_shared_messages_storage_with_sohm(&storage, 8, 8, 1024, |_, _| Ok(None))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn resolve_shared_messages_propagates_checksum_and_eof_errors() {
+        let mut corrupt = build_v2_header(0x00, &[(0x0D, 0, b"ok")], None, None);
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+
+        let mut hdr = ObjectHeader {
+            version: 2,
+            messages: vec![HdfMessage::Shared(SharedMessage::SharedInOhdr {
+                message_type: crate::messages::MSG_COMMENT,
+                address: 0,
+            })],
+            reference_count: 0,
+            modification_time: None,
+            datatype_bit_layout: None,
+        };
+        assert!(matches!(
+            hdr.resolve_shared_messages(&corrupt, 8, 8),
+            Err(Error::ChecksumMismatch { .. })
+        ));
+
+        let storage = BytesStorage::new(corrupt);
+        let mut hdr_storage = ObjectHeader {
+            version: 2,
+            messages: vec![HdfMessage::Shared(SharedMessage::SharedInOhdr {
+                message_type: crate::messages::MSG_COMMENT,
+                address: 0,
+            })],
+            reference_count: 0,
+            modification_time: None,
+            datatype_bit_layout: None,
+        };
+        assert!(matches!(
+            hdr_storage
+                .resolve_shared_messages_storage_with_sohm(&storage, 8, 8, 1024, |_, _| Ok(None)),
+            Err(Error::ChecksumMismatch { .. })
+        ));
+
+        let mut hdr_eof = ObjectHeader {
+            version: 2,
+            messages: vec![HdfMessage::Shared(SharedMessage::SharedInOhdr {
+                message_type: crate::messages::MSG_COMMENT,
+                address: 4096,
+            })],
+            reference_count: 0,
+            modification_time: None,
+            datatype_bit_layout: None,
+        };
+        assert!(matches!(
+            hdr_eof.resolve_shared_messages(&[], 8, 8),
+            Err(Error::UnexpectedEof { .. })
+        ));
+        let mut hdr_eof_storage = ObjectHeader {
+            version: 2,
+            messages: vec![HdfMessage::Shared(SharedMessage::SharedInOhdr {
+                message_type: crate::messages::MSG_COMMENT,
+                address: 4096,
+            })],
+            reference_count: 0,
+            modification_time: None,
+            datatype_bit_layout: None,
+        };
+        assert!(matches!(
+            hdr_eof_storage.resolve_shared_messages_storage_with_sohm(
+                &storage,
+                8,
+                8,
+                1024,
+                |_, _| Ok(None)
+            ),
+            Err(Error::UnexpectedEof { .. })
+        ));
+    }
+
+    #[test]
+    fn v1_and_v2_continuations_traverse_in_fifo_order() {
+        // v1: main header lists continuation A (0x0D "A") then B (0x0D "B").
+        let make_v1_msg = |type_id: u16, payload: &[u8]| {
+            let mut m = Vec::new();
+            m.extend_from_slice(&type_id.to_le_bytes());
+            m.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            m.push(0);
+            m.extend_from_slice(&[0u8; 3]);
+            m.extend_from_slice(payload);
+            m
+        };
+        let chunk_a = make_v1_msg(0x0D, b"A");
+        let chunk_b = make_v1_msg(0x0D, b"B");
+        let main_len = 16 + 2 * (8 + 16);
+        let addr_a = main_len as u64;
+        let addr_b = addr_a + chunk_a.len() as u64;
+        let mut p_a = Vec::new();
+        p_a.extend_from_slice(&addr_a.to_le_bytes());
+        p_a.extend_from_slice(&(chunk_a.len() as u64).to_le_bytes());
+        let mut p_b = Vec::new();
+        p_b.extend_from_slice(&addr_b.to_le_bytes());
+        p_b.extend_from_slice(&(chunk_b.len() as u64).to_le_bytes());
+        let mut v1_file = build_v1_header(
+            &[
+                (MSG_TYPE_CONTINUATION, 0, &p_a),
+                (MSG_TYPE_CONTINUATION, 0, &p_b),
+            ],
+            1,
+        );
+        v1_file.extend_from_slice(&chunk_a);
+        v1_file.extend_from_slice(&chunk_b);
+        let comments = |hdr: ObjectHeader| -> Vec<String> {
+            hdr.messages
+                .into_iter()
+                .filter_map(|m| match m {
+                    HdfMessage::Comment(s) => Some(s),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            comments(ObjectHeader::parse_at(&v1_file, 0, 8, 8).unwrap()),
+            vec!["A", "B"]
+        );
+        let v1_storage = BytesStorage::new(v1_file);
+        assert_eq!(
+            comments(ObjectHeader::parse_at_storage(&v1_storage, 0, 8, 8).unwrap()),
+            vec!["A", "B"]
+        );
+
+        // v2: main OHDR lists continuation A (0x0D "A") then B (0x0D "B").
+        let ochk_a = build_v2_ochk(&[(0x0D, 0, b"A")], false);
+        let ochk_b = build_v2_ochk(&[(0x0D, 0, b"B")], false);
+        let ohdr_len = 4 + 1 + 1 + 1 + 2 * (4 + 16) + 4;
+        let v2_addr_a = ohdr_len as u64;
+        let v2_addr_b = v2_addr_a + ochk_a.len() as u64;
+        let mut vp_a = Vec::new();
+        vp_a.extend_from_slice(&v2_addr_a.to_le_bytes());
+        vp_a.extend_from_slice(&(ochk_a.len() as u64).to_le_bytes());
+        let mut vp_b = Vec::new();
+        vp_b.extend_from_slice(&v2_addr_b.to_le_bytes());
+        vp_b.extend_from_slice(&(ochk_b.len() as u64).to_le_bytes());
+        let mut v2_file = build_v2_header(0x00, &[(0x10, 0, &vp_a), (0x10, 0, &vp_b)], None, None);
+        v2_file.extend_from_slice(&ochk_a);
+        v2_file.extend_from_slice(&ochk_b);
+        assert_eq!(
+            comments(ObjectHeader::parse_at(&v2_file, 0, 8, 8).unwrap()),
+            vec!["A", "B"]
+        );
+        let v2_storage = BytesStorage::new(v2_file);
+        assert_eq!(
+            comments(ObjectHeader::parse_at_storage(&v2_storage, 0, 8, 8).unwrap()),
+            vec!["A", "B"]
+        );
     }
 }

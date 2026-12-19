@@ -227,6 +227,47 @@ pub enum BTreeV2Record {
 // Record parsing
 // ---------------------------------------------------------------------------
 
+/// Parse a shared object-header message record shared by v2 B-tree type 7
+/// and `SMLI` record lists.
+///
+/// Format (HDF5 File Format Spec III.C, no reserved bytes after `location`):
+/// - heap (`location == 0`): `location(1) | hash(4) | ref_count(4) | heap_id(8)`
+/// - object header (`location == 1`): `location(1) | hash(4) | reserved(1) | msg_type(1) | oh_index(2) | oh_addr(offset_size)`
+pub(crate) fn parse_sohm_record(
+    cursor: &mut Cursor<'_>,
+    offset_size: u8,
+    context: &str,
+) -> Result<BTreeV2Record> {
+    let location = cursor.read_u8()?;
+    let hash = cursor.read_u32_le()?;
+    match location {
+        0 => {
+            let reference_count = cursor.read_u32_le()?;
+            let heap_id = cursor.read_bytes(8)?.to_vec();
+            Ok(BTreeV2Record::SharedMessageHeap {
+                hash,
+                reference_count,
+                heap_id,
+            })
+        }
+        1 => {
+            let _reserved = cursor.read_u8()?;
+            let message_type = u16::from(cursor.read_u8()?);
+            let object_header_index = cursor.read_u16_le()?;
+            let object_header_address = cursor.read_offset(offset_size)?;
+            Ok(BTreeV2Record::SharedMessageObjectHeader {
+                hash,
+                message_type,
+                object_header_index,
+                object_header_address,
+            })
+        }
+        other => Err(Error::InvalidData(format!(
+            "unknown {context} record location: {other}"
+        ))),
+    }
+}
+
 /// Parse a single record of the given B-tree type.
 #[allow(clippy::too_many_arguments)]
 fn parse_record(
@@ -287,39 +328,7 @@ fn parse_record(
         }
 
         // Type 7: shared object-header messages.
-        7 => {
-            let location = cursor.read_u8()?;
-            cursor.skip(3)?;
-            let hash = cursor.read_u32_le()?;
-            match location {
-                0 => {
-                    let reference_count = cursor.read_u32_le()?;
-                    let heap_id = cursor.read_bytes(8)?.to_vec();
-                    BTreeV2Record::SharedMessageHeap {
-                        hash,
-                        reference_count,
-                        heap_id,
-                    }
-                }
-                1 => {
-                    let _reserved = cursor.read_u8()?;
-                    let message_type = u16::from(cursor.read_u8()?);
-                    let object_header_index = cursor.read_u16_le()?;
-                    let object_header_address = cursor.read_offset(offset_size)?;
-                    BTreeV2Record::SharedMessageObjectHeader {
-                        hash,
-                        message_type,
-                        object_header_index,
-                        object_header_address,
-                    }
-                }
-                other => {
-                    return Err(Error::InvalidData(format!(
-                        "unknown SOHM B-tree record location: {other}"
-                    )));
-                }
-            }
-        }
+        7 => parse_sohm_record(cursor, offset_size, "SOHM B-tree")?,
 
         // Type 8: attribute name hash
         8 => {
@@ -1793,10 +1802,10 @@ mod tests {
     fn parse_shared_heap_record() {
         let mut data = Vec::new();
         data.push(0);
-        data.extend_from_slice(&[0, 0, 0]);
         data.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
         data.extend_from_slice(&3u32.to_le_bytes());
         data.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(data.len(), 17);
         let mut cursor = Cursor::new(&data);
 
         let record = parse_record(&mut cursor, 7, data.len() as u16, 8, 8, None, &[], 0).unwrap();
@@ -1811,6 +1820,35 @@ mod tests {
                 assert_eq!(heap_id, vec![1, 2, 3, 4, 5, 6, 7, 8]);
             }
             other => panic!("expected shared heap record, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_shared_object_header_record() {
+        let mut data = Vec::new();
+        data.push(1);
+        data.extend_from_slice(&0x42F6_D6D4u32.to_le_bytes());
+        data.push(0);
+        data.push(0x03);
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&0x11Au64.to_le_bytes());
+        assert_eq!(data.len(), 17);
+        let mut cursor = Cursor::new(&data);
+
+        let record = parse_record(&mut cursor, 7, data.len() as u16, 8, 8, None, &[], 0).unwrap();
+        match record {
+            BTreeV2Record::SharedMessageObjectHeader {
+                hash,
+                message_type,
+                object_header_index,
+                object_header_address,
+            } => {
+                assert_eq!(hash, 0x42F6_D6D4);
+                assert_eq!(message_type, 0x03);
+                assert_eq!(object_header_index, 2);
+                assert_eq!(object_header_address, 0x11A);
+            }
+            other => panic!("expected shared object-header record, got {:?}", other),
         }
     }
 
