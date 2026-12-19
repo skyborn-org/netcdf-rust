@@ -16,7 +16,9 @@ use hdf5_writer::{
     UNLIMITED as H5_UNLIMITED,
 };
 
-use netcdf_core::{NcAttrValue, NcFormat, NcType};
+#[cfg(feature = "netcdf4")]
+use netcdf_core::NcType;
+use netcdf_core::{NcAttrValue, NcFormat};
 
 use crate::{
     checked_add, checked_mul_u64, checked_shape_elements, effective_fill_mode, encode_header,

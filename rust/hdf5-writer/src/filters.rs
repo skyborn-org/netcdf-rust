@@ -10,6 +10,7 @@ use crate::{Error, Result};
 
 /// Minimum total uncompressed chunk workload (in bytes) before dispatching
 /// chunk encoding across the Rayon thread pool.
+#[cfg(feature = "rayon")]
 pub(crate) const PARALLEL_WORKLOAD_THRESHOLD_BYTES: u64 = 64 * 1024;
 
 /// Block size (in elements) for the generic-width shuffle/unshuffle fallback,
