@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import __version__, open as open_nc
 
 
 def main(argv: list[str] | None = None) -> int:
+    from ._netcdfrust_rs import __version__
+
     parser = argparse.ArgumentParser(
         prog="netcdf-rust",
         description="Inspect NetCDF-3/CDF-5 and NetCDF-4 (HDF5) files with pure Rust.",
@@ -23,6 +24,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command != "info":
         parser.print_help()
         return 0
+
+    from .dataset import open as open_nc
 
     with open_nc(args.path, group=args.group) as ds:
         print(f"Format: {ds.file_format}")
