@@ -269,6 +269,7 @@ dependencies = [
  "flate2",
  "hdf5-core",
  "hdf5-reader",
+ "proptest",
  "serde_json",
  "tempfile",
  "thiserror",
