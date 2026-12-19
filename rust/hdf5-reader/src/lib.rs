@@ -246,6 +246,11 @@ impl OpenOptions {
 /// scope there.
 pub trait ExternalFileResolver: Send + Sync {
     fn resolve_external_file(&self, filename: &str) -> Result<Option<DynStorage>>;
+
+    #[doc(hidden)]
+    fn with_base_dir(&self, _base_dir: &Path) -> Option<Arc<dyn ExternalFileResolver>> {
+        None
+    }
 }
 
 /// Resolves HDF5 external links to another opened file.
@@ -258,6 +263,11 @@ pub trait ExternalFileResolver: Send + Sync {
 /// scope there.
 pub trait ExternalLinkResolver: Send + Sync {
     fn resolve_external_link(&self, filename: &str) -> Result<Option<Hdf5File>>;
+
+    #[doc(hidden)]
+    fn filesystem_base_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 fn normalize_resolver_path(filename: &str, description: &str) -> Result<PathBuf> {
@@ -490,6 +500,10 @@ impl ExternalFileResolver for FilesystemExternalFileResolver {
         };
         Ok(Some(Arc::new(FileStorage::from_file(file)?)))
     }
+
+    fn with_base_dir(&self, base_dir: &Path) -> Option<Arc<dyn ExternalFileResolver>> {
+        Some(Arc::new(FilesystemExternalFileResolver::new(base_dir)))
+    }
 }
 
 /// Filesystem resolver for external links. Linked files are cached after the
@@ -539,6 +553,10 @@ impl ExternalLinkResolver for FilesystemExternalLinkResolver {
         self.cache.lock().insert(relative_path, file.clone());
         Ok(Some(file))
     }
+
+    fn filesystem_base_dir(&self) -> Option<&Path> {
+        Some(&self.base_dir)
+    }
 }
 
 /// Cache for parsed object headers, keyed by file address.
@@ -567,6 +585,7 @@ pub(crate) struct FileContext {
     pub(crate) external_file_resolver: Option<Arc<dyn ExternalFileResolver>>,
     pub(crate) external_link_resolver: Option<Arc<dyn ExternalLinkResolver>>,
     pub(crate) external_file_cache: parking_lot::Mutex<HashMap<String, DynStorage>>,
+    pub(crate) external_link_cache: parking_lot::Mutex<HashMap<String, Hdf5File>>,
     pub(crate) max_chunk_bytes: usize,
     pub(crate) max_read_bytes: usize,
     pub(crate) max_object_header_bytes: usize,
@@ -692,7 +711,7 @@ impl FileContext {
         &self,
         heap_id: &[u8],
         message_type: u16,
-    ) -> Result<Option<HdfMessage>> {
+    ) -> Result<Option<(HdfMessage, Option<messages::datatype::BitLayout>)>> {
         let Some(table) = self.sohm_table()? else {
             return Ok(None);
         };
@@ -763,9 +782,96 @@ impl FileContext {
             .insert(filename.to_string(), storage.clone());
         Ok(Some(storage))
     }
+
+    pub(crate) fn resolve_external_link_file(&self, filename: &str) -> Result<Option<Hdf5File>> {
+        if let Some(file) = self.external_link_cache.lock().get(filename).cloned() {
+            return Ok(Some(file));
+        }
+        let Some(resolver) = self.external_link_resolver.as_ref() else {
+            return Ok(None);
+        };
+        let Some(file) = (if let Some(base_dir) = resolver.filesystem_base_dir() {
+            let relative_path = normalize_resolver_path(filename, "external link")?;
+            let Some(opened) = open_external_file_within_base(
+                base_dir,
+                &relative_path,
+                "external link",
+                filename,
+            )?
+            else {
+                return Ok(None);
+            };
+            let target_parent = base_dir
+                .join(&relative_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| base_dir.to_path_buf());
+            let storage: DynStorage = Arc::new(FileStorage::from_file(opened)?);
+            let child_ext_file_resolver = self.external_file_resolver.as_ref().map(|r| {
+                r.with_base_dir(&target_parent)
+                    .unwrap_or_else(|| Arc::clone(r))
+            });
+            let child_ext_link_resolver: Arc<dyn ExternalLinkResolver> =
+                Arc::new(FilesystemExternalLinkResolver::new(target_parent));
+            Some(Hdf5File::from_parent_storage(
+                storage,
+                self,
+                child_ext_file_resolver,
+                Some(child_ext_link_resolver),
+            )?)
+        } else {
+            resolver.resolve_external_link(filename)?
+        }) else {
+            return Ok(None);
+        };
+        self.external_link_cache
+            .lock()
+            .insert(filename.to_string(), file.clone());
+        Ok(Some(file))
+    }
 }
 
 impl Hdf5File {
+    fn from_parent_storage(
+        storage: DynStorage,
+        parent: &FileContext,
+        external_file_resolver: Option<Arc<dyn ExternalFileResolver>>,
+        external_link_resolver: Option<Arc<dyn ExternalLinkResolver>>,
+    ) -> Result<Self> {
+        let superblock = Superblock::parse_from_storage(storage.as_ref())?;
+        let storage: DynStorage = match superblock.base_address {
+            0 => storage,
+            base => Arc::new(storage::OffsetStorage::new(storage, base)),
+        };
+        let chunk_cache = Arc::new(ChunkCache::new(
+            parent.chunk_cache.capacity_bytes(),
+            parent.chunk_cache.capacity_slots(),
+        ));
+        Ok(Hdf5File {
+            context: Arc::new(FileContext {
+                storage,
+                superblock,
+                chunk_cache,
+                header_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+                old_groups: Default::default(),
+                global_heaps: Default::default(),
+                dataset_path_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+                dataset_object_cache: Default::default(),
+                filter_registry: Arc::clone(&parent.filter_registry),
+                external_file_resolver,
+                external_link_resolver,
+                external_file_cache: parking_lot::Mutex::new(HashMap::new()),
+                external_link_cache: parking_lot::Mutex::new(HashMap::new()),
+                max_chunk_bytes: parent.max_chunk_bytes,
+                max_read_bytes: parent.max_read_bytes,
+                max_object_header_bytes: parent.max_object_header_bytes,
+                lazy_metadata: parent.lazy_metadata,
+                sohm_table: OnceLock::new(),
+                full_file_cache: OnceLock::new(),
+            }),
+        })
+    }
+
     fn from_storage_impl(
         storage: DynStorage,
         options: OpenOptions,
@@ -798,6 +904,7 @@ impl Hdf5File {
                 external_file_resolver,
                 external_link_resolver,
                 external_file_cache: parking_lot::Mutex::new(HashMap::new()),
+                external_link_cache: parking_lot::Mutex::new(HashMap::new()),
                 max_chunk_bytes: options.max_chunk_bytes.min(HDF5_MAX_CHUNK_BYTES),
                 max_read_bytes: options.max_read_bytes,
                 max_object_header_bytes: options.max_object_header_bytes,

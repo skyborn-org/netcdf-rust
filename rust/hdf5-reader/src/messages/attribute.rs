@@ -59,7 +59,7 @@ fn parse_v1(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
 
     // Datatype — padded to 8
     let dt_start = cursor.position();
-    let dt_msg = datatype::parse(cursor, datatype_size)?;
+    let (dt_msg, bit_layout) = datatype::parse_with_bit_layout(cursor, datatype_size)?;
     if let Some(raw) = super::raw_bytes(cursor, dt_start, datatype_size) {
         super::record_attribute_datatype(&name, raw);
     }
@@ -77,13 +77,7 @@ fn parse_v1(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
         cursor.skip(ds_padded - ds_consumed)?;
     }
 
-    // Raw data — remaining bytes are the attribute data
-    let data_size = attribute_raw_data_size(&ds_msg, dt_msg.size)?;
-    let raw_data = if data_size > 0 {
-        cursor.read_bytes(data_size)?.to_vec()
-    } else {
-        vec![]
-    };
+    let raw_data = read_attribute_raw_data(cursor, &ds_msg, &dt_msg, bit_layout)?;
 
     Ok(AttributeMessage {
         name,
@@ -105,7 +99,7 @@ fn parse_v2(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
 
     // Datatype
     let dt_start = cursor.position();
-    let dt_msg = datatype::parse(cursor, datatype_size)?;
+    let (dt_msg, bit_layout) = datatype::parse_with_bit_layout(cursor, datatype_size)?;
     if let Some(raw) = super::raw_bytes(cursor, dt_start, datatype_size) {
         super::record_attribute_datatype(&name, raw);
     }
@@ -113,13 +107,7 @@ fn parse_v2(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
     // Dataspace
     let ds_msg = dataspace::parse(cursor, offset_size, length_size, dataspace_size)?;
 
-    // Raw data
-    let data_size = attribute_raw_data_size(&ds_msg, dt_msg.size)?;
-    let raw_data = if data_size > 0 {
-        cursor.read_bytes(data_size)?.to_vec()
-    } else {
-        vec![]
-    };
+    let raw_data = read_attribute_raw_data(cursor, &ds_msg, &dt_msg, bit_layout)?;
 
     Ok(AttributeMessage {
         name,
@@ -142,7 +130,7 @@ fn parse_v3(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
 
     // Datatype
     let dt_start = cursor.position();
-    let dt_msg = datatype::parse(cursor, datatype_size)?;
+    let (dt_msg, bit_layout) = datatype::parse_with_bit_layout(cursor, datatype_size)?;
     if let Some(raw) = super::raw_bytes(cursor, dt_start, datatype_size) {
         super::record_attribute_datatype(&name, raw);
     }
@@ -150,13 +138,7 @@ fn parse_v3(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
     // Dataspace
     let ds_msg = dataspace::parse(cursor, offset_size, length_size, dataspace_size)?;
 
-    // Raw data
-    let data_size = attribute_raw_data_size(&ds_msg, dt_msg.size)?;
-    let raw_data = if data_size > 0 {
-        cursor.read_bytes(data_size)?.to_vec()
-    } else {
-        vec![]
-    };
+    let raw_data = read_attribute_raw_data(cursor, &ds_msg, &dt_msg, bit_layout)?;
 
     Ok(AttributeMessage {
         name,
@@ -164,6 +146,26 @@ fn parse_v3(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
         dataspace: ds_msg,
         raw_data,
     })
+}
+
+fn read_attribute_raw_data(
+    cursor: &mut Cursor<'_>,
+    ds_msg: &DataspaceMessage,
+    dt_msg: &datatype::DatatypeMessage,
+    bit_layout: Option<datatype::BitLayout>,
+) -> Result<Vec<u8>> {
+    let data_size = attribute_raw_data_size(ds_msg, dt_msg.size)?;
+    let mut raw_data = if data_size > 0 {
+        cursor.read_bytes(data_size)?.to_vec()
+    } else {
+        vec![]
+    };
+    if let Some(layout) = bit_layout {
+        // Preserve the datatype's byte order so Attribute::read_scalar/read_1d
+        // does not double-swap big-endian values.
+        datatype::apply_bit_layout_to_buffer(&dt_msg.datatype, layout, &mut raw_data, false)?;
+    }
+    Ok(raw_data)
 }
 
 /// Version 2 and 3 attribute flags: bit 0 marks a shared datatype, bit 1 a

@@ -29,13 +29,153 @@ pub use hdf5_core::{
 // Parsing
 // ---------------------------------------------------------------------------
 
+/// Sub-width bit-field placement within an integer or bitfield storage word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BitLayout {
+    pub(crate) bit_offset: u16,
+    pub(crate) bit_precision: u16,
+}
+
+impl BitLayout {
+    fn is_default(self, byte_size: u8) -> bool {
+        self.bit_offset == 0 && self.bit_precision == u16::from(byte_size) * 8
+    }
+}
+
+fn validate_bit_layout(
+    class: &str,
+    byte_size: u8,
+    bit_offset: u16,
+    bit_precision: u16,
+    depth: usize,
+) -> Result<Option<BitLayout>> {
+    let total_bits = u16::from(byte_size) * 8;
+    if bit_precision == 0
+        || u32::from(bit_offset) + u32::from(bit_precision) > u32::from(total_bits)
+    {
+        return Err(Error::InvalidData(format!(
+            "{class} datatype has invalid bit layout (offset={bit_offset}, precision={bit_precision}, width={total_bits})"
+        )));
+    }
+    let layout = BitLayout {
+        bit_offset,
+        bit_precision,
+    };
+    if layout.is_default(byte_size) {
+        return Ok(None);
+    }
+    if depth > 0 {
+        return Err(Error::UnsupportedEncoding(format!(
+            "non-default bit layout (offset={bit_offset}, precision={bit_precision}) on nested {class} datatype is not supported"
+        )));
+    }
+    if !matches!(byte_size, 1 | 2 | 4 | 8) {
+        return Err(Error::UnsupportedEncoding(format!(
+            "non-default bit layout (offset={bit_offset}, precision={bit_precision}) on {byte_size}-byte {class} datatype is not supported"
+        )));
+    }
+    Ok(Some(layout))
+}
+
+/// Apply a non-default `BitLayout` (right-shift, mask, and two's-complement
+/// sign extension for signed fixed-point values) in place to raw elements.
+///
+/// When `output_native_endian` is `true`, each decoded word is written back in
+/// host byte order; otherwise it is written back in the datatype's byte order
+/// so downstream endian-aware decoders do not double-swap.
+pub(crate) fn apply_bit_layout_to_buffer(
+    dtype: &Datatype,
+    layout: BitLayout,
+    bytes: &mut [u8],
+    output_native_endian: bool,
+) -> Result<()> {
+    let (byte_size, signed, byte_order) = match dtype {
+        Datatype::FixedPoint {
+            size,
+            signed,
+            byte_order,
+        } => (*size, *signed, *byte_order),
+        Datatype::Bitfield { size, byte_order } => (*size, false, *byte_order),
+        other => {
+            return Err(Error::UnsupportedEncoding(format!(
+                "bit layout cannot be applied to datatype {other:?}"
+            )));
+        }
+    };
+    let elem_size = usize::from(byte_size);
+    if !matches!(byte_size, 1 | 2 | 4 | 8) || bytes.len() % elem_size != 0 {
+        return Err(Error::InvalidData(format!(
+            "bit-layout decode buffer length {} is incompatible with {byte_size}-byte elements",
+            bytes.len()
+        )));
+    }
+    let prec = u32::from(layout.bit_precision);
+    let offset = u32::from(layout.bit_offset);
+    let mask = if prec == 64 {
+        u64::MAX
+    } else {
+        (1u64 << prec) - 1
+    };
+    let sign_shift = 64 - prec;
+    let write_le = if output_native_endian {
+        cfg!(target_endian = "little")
+    } else {
+        byte_order == ByteOrder::LittleEndian
+    };
+
+    for chunk in bytes.chunks_exact_mut(elem_size) {
+        let word = match (elem_size, byte_order) {
+            (1, _) => u64::from(chunk[0]),
+            (2, ByteOrder::LittleEndian) => u64::from(u16::from_le_bytes([chunk[0], chunk[1]])),
+            (2, ByteOrder::BigEndian) => u64::from(u16::from_be_bytes([chunk[0], chunk[1]])),
+            (4, ByteOrder::LittleEndian) => {
+                u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            }
+            (4, ByteOrder::BigEndian) => {
+                u64::from(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            }
+            (8, ByteOrder::LittleEndian) => u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]),
+            (8, ByteOrder::BigEndian) => u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]),
+            _ => unreachable!("validated byte_size in 1|2|4|8"),
+        };
+        let mut extracted = (word >> offset) & mask;
+        if signed && prec < 64 {
+            extracted = (((extracted as i64) << sign_shift) >> sign_shift) as u64;
+        }
+        match (elem_size, write_le) {
+            (1, _) => chunk[0] = extracted as u8,
+            (2, true) => chunk.copy_from_slice(&(extracted as u16).to_le_bytes()),
+            (2, false) => chunk.copy_from_slice(&(extracted as u16).to_be_bytes()),
+            (4, true) => chunk.copy_from_slice(&(extracted as u32).to_le_bytes()),
+            (4, false) => chunk.copy_from_slice(&(extracted as u32).to_be_bytes()),
+            (8, true) => chunk.copy_from_slice(&extracted.to_le_bytes()),
+            (8, false) => chunk.copy_from_slice(&extracted.to_be_bytes()),
+            _ => unreachable!("validated byte_size in 1|2|4|8"),
+        }
+    }
+    Ok(())
+}
+
 /// Parse a datatype message starting at the current cursor position.
 ///
 /// The `msg_size` is the total number of bytes allocated for this message
 /// (used to skip any trailing padding).
 pub fn parse(cursor: &mut Cursor<'_>, msg_size: usize) -> Result<DatatypeMessage> {
+    let (msg, _bit_layout) = parse_with_bit_layout(cursor, msg_size)?;
+    Ok(msg)
+}
+
+/// Parse a datatype message and also return any non-default top-level bit layout.
+pub(crate) fn parse_with_bit_layout(
+    cursor: &mut Cursor<'_>,
+    msg_size: usize,
+) -> Result<(DatatypeMessage, Option<BitLayout>)> {
     let start = cursor.position();
-    let (dt, size) = parse_datatype_description(cursor)?;
+    let (dt, size, bit_layout) = parse_datatype_description_at_depth(cursor, 0)?;
 
     let consumed = (cursor.position() - start) as usize;
     if consumed > msg_size {
@@ -45,7 +185,7 @@ pub fn parse(cursor: &mut Cursor<'_>, msg_size: usize) -> Result<DatatypeMessage
     }
     cursor.skip(msg_size - consumed)?;
 
-    Ok(DatatypeMessage { datatype: dt, size })
+    Ok((DatatypeMessage { datatype: dt, size }, bit_layout))
 }
 
 /// Maximum nesting depth for composite datatypes (compound members, enum,
@@ -57,13 +197,14 @@ const MAX_DATATYPE_NESTING_DEPTH: usize = 32;
 ///
 /// This is also called recursively for compound members, arrays, enums, etc.
 pub fn parse_datatype_description(cursor: &mut Cursor<'_>) -> Result<(Datatype, u32)> {
-    parse_datatype_description_at_depth(cursor, 0)
+    let (dt, size, _bit_layout) = parse_datatype_description_at_depth(cursor, 0)?;
+    Ok((dt, size))
 }
 
 fn parse_datatype_description_at_depth(
     cursor: &mut Cursor<'_>,
     depth: usize,
-) -> Result<(Datatype, u32)> {
+) -> Result<(Datatype, u32, Option<BitLayout>)> {
     if depth > MAX_DATATYPE_NESTING_DEPTH {
         return Err(Error::InvalidData(format!(
             "datatype nesting exceeds {MAX_DATATYPE_NESTING_DEPTH} levels"
@@ -75,22 +216,25 @@ fn parse_datatype_description_at_depth(
     let class_flags = class_and_flags >> 8; // upper 24 bits
     let size = cursor.read_u32_le()?;
 
-    let dt = match class {
-        0 => parse_fixed_point(cursor, class_flags, size)?,
-        1 => parse_floating_point(cursor, class_flags, size)?,
-        2 => parse_time(cursor, size)?,
-        3 => parse_string(class_flags, size)?,
-        4 => parse_bitfield(cursor, class_flags, size)?,
-        5 => parse_opaque(cursor, class_flags, size)?,
-        6 => parse_compound(cursor, class_flags, size, version, depth)?,
-        7 => parse_reference(class_flags, size)?,
-        8 => parse_enum(cursor, class_flags, size, version, depth)?,
-        9 => parse_varlen(cursor, class_flags, size, depth)?,
-        10 => parse_array(cursor, size, version, depth)?,
+    let (dt, bit_layout) = match class {
+        0 => parse_fixed_point(cursor, class_flags, size, depth)?,
+        1 => (parse_floating_point(cursor, class_flags, size)?, None),
+        2 => (parse_time(cursor, size)?, None),
+        3 => (parse_string(class_flags, size)?, None),
+        4 => parse_bitfield(cursor, class_flags, size, depth)?,
+        5 => (parse_opaque(cursor, class_flags, size)?, None),
+        6 => (
+            parse_compound(cursor, class_flags, size, version, depth)?,
+            None,
+        ),
+        7 => (parse_reference(class_flags, size)?, None),
+        8 => (parse_enum(cursor, class_flags, size, version, depth)?, None),
+        9 => (parse_varlen(cursor, class_flags, size, depth)?, None),
+        10 => (parse_array(cursor, size, version, depth)?, None),
         c => return Err(Error::UnsupportedDatatypeClass(c)),
     };
 
-    Ok((dt, size))
+    Ok((dt, size, bit_layout))
 }
 
 /// Reject a zero element size. libhdf5 refuses to create these classes with
@@ -117,7 +261,12 @@ fn small_size(class: &str, size: u32) -> Result<u8> {
 // Class 0: Fixed-point (integer)
 // ---------------------------------------------------------------------------
 
-fn parse_fixed_point(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<Datatype> {
+fn parse_fixed_point(
+    cursor: &mut Cursor<'_>,
+    flags: u32,
+    size: u32,
+    depth: usize,
+) -> Result<(Datatype, Option<BitLayout>)> {
     // Bit 0 of class flags: byte order (0 = LE, 1 = BE)
     let byte_order = if (flags & 0x01) != 0 {
         ByteOrder::BigEndian
@@ -128,14 +277,20 @@ fn parse_fixed_point(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<D
     let signed = (flags & 0x08) != 0;
 
     // Properties: bit offset (u16) + bit precision (u16)
-    let _bit_offset = cursor.read_u16_le()?;
-    let _bit_precision = cursor.read_u16_le()?;
+    let bit_offset = cursor.read_u16_le()?;
+    let bit_precision = cursor.read_u16_le()?;
+    let byte_size = small_size("fixed-point", size)?;
+    let bit_layout =
+        validate_bit_layout("fixed-point", byte_size, bit_offset, bit_precision, depth)?;
 
-    Ok(Datatype::FixedPoint {
-        size: small_size("fixed-point", size)?,
-        signed,
-        byte_order,
-    })
+    Ok((
+        Datatype::FixedPoint {
+            size: byte_size,
+            signed,
+            byte_order,
+        },
+        bit_layout,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -144,30 +299,64 @@ fn parse_fixed_point(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<D
 
 fn parse_floating_point(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<Datatype> {
     // Byte order: bit 0 low-order, bit 6 high-order
-    //   00 = LE, 01 = BE, 10 = VAX (treated as LE for our purposes)
+    //   00 = LE, 01 = BE, 10 = VAX, 11 = reserved
     let bo_lo = flags & 0x01;
     let bo_hi = (flags >> 6) & 0x01;
     let byte_order = match (bo_hi, bo_lo) {
         (0, 0) => ByteOrder::LittleEndian,
         (0, 1) => ByteOrder::BigEndian,
-        // VAX order — map to little endian (close enough for decoding)
-        _ => ByteOrder::LittleEndian,
+        (1, 0) => {
+            return Err(Error::UnsupportedEncoding(
+                "VAX floating-point byte order is not supported".into(),
+            ));
+        }
+        other => {
+            return Err(Error::UnsupportedEncoding(format!(
+                "unsupported floating-point byte order flags ({}, {})",
+                other.0, other.1
+            )));
+        }
     };
 
     // Properties: 12 bytes
     // bit offset (u16), bit precision (u16), exponent location (u8),
     // exponent size (u8), mantissa location (u8), mantissa size (u8),
     // exponent bias (u32)
-    let _bit_offset = cursor.read_u16_le()?;
-    let _bit_precision = cursor.read_u16_le()?;
-    let _exp_location = cursor.read_u8()?;
-    let _exp_size = cursor.read_u8()?;
-    let _mant_location = cursor.read_u8()?;
-    let _mant_size = cursor.read_u8()?;
-    let _exp_bias = cursor.read_u32_le()?;
+    let bit_offset = cursor.read_u16_le()?;
+    let bit_precision = cursor.read_u16_le()?;
+    let exp_location = cursor.read_u8()?;
+    let exp_size = cursor.read_u8()?;
+    let mant_location = cursor.read_u8()?;
+    let mant_size = cursor.read_u8()?;
+    let exp_bias = cursor.read_u32_le()?;
+
+    let byte_size = small_size("floating-point", size)?;
+    let is_standard_ieee = matches!(
+        (
+            byte_size,
+            bit_offset,
+            bit_precision,
+            exp_location,
+            exp_size,
+            mant_location,
+            mant_size,
+            exp_bias,
+        ),
+        (2, 0, 16, 10, 5, 0, 10, 15)
+            | (4, 0, 32, 23, 8, 0, 23, 127)
+            | (8, 0, 64, 52, 11, 0, 52, 1023)
+            | (16, 0, 128, 112, 15, 0, 112, 16383)
+    );
+    if !is_standard_ieee {
+        return Err(Error::UnsupportedEncoding(format!(
+            "unsupported floating-point layout: size={byte_size}, bit_offset={bit_offset}, \
+             bit_precision={bit_precision}, exp=({exp_location}, {exp_size}), \
+             mant=({mant_location}, {mant_size}), bias={exp_bias}"
+        )));
+    }
 
     Ok(Datatype::FloatingPoint {
-        size: small_size("floating-point", size)?,
+        size: byte_size,
         byte_order,
     })
 }
@@ -217,7 +406,12 @@ fn parse_string(flags: u32, size: u32) -> Result<Datatype> {
 // Class 4: Bitfield
 // ---------------------------------------------------------------------------
 
-fn parse_bitfield(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<Datatype> {
+fn parse_bitfield(
+    cursor: &mut Cursor<'_>,
+    flags: u32,
+    size: u32,
+    depth: usize,
+) -> Result<(Datatype, Option<BitLayout>)> {
     let byte_order = if (flags & 0x01) != 0 {
         ByteOrder::BigEndian
     } else {
@@ -225,13 +419,18 @@ fn parse_bitfield(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Result<Data
     };
 
     // Properties: bit offset (u16) + bit precision (u16)
-    let _bit_offset = cursor.read_u16_le()?;
-    let _bit_precision = cursor.read_u16_le()?;
+    let bit_offset = cursor.read_u16_le()?;
+    let bit_precision = cursor.read_u16_le()?;
+    let byte_size = small_size("bitfield", size)?;
+    let bit_layout = validate_bit_layout("bitfield", byte_size, bit_offset, bit_precision, depth)?;
 
-    Ok(Datatype::Bitfield {
-        size: small_size("bitfield", size)?,
-        byte_order,
-    })
+    Ok((
+        Datatype::Bitfield {
+            size: byte_size,
+            byte_order,
+        },
+        bit_layout,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +512,7 @@ fn parse_compound(
             cursor.skip(16)?; // 4 dimension sizes (each u32)
         }
 
-        let (member_dt, _member_size) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+        let (member_dt, _member_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
 
         fields.push(CompoundField {
             name,
@@ -368,7 +567,7 @@ fn parse_enum(
     let n_members = (flags & 0xFFFF) as usize;
 
     // Base type
-    let (base_dt, _base_size) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, _base_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
 
     // Member names (null-terminated)
     let mut names = Vec::with_capacity(n_members);
@@ -415,7 +614,7 @@ fn parse_varlen(cursor: &mut Cursor<'_>, flags: u32, _size: u32, depth: usize) -
     let encoding = string_encoding_from_bits((flags >> 8) & 0x0F);
 
     // Base type follows
-    let (base_dt, _base_size) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, _base_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
 
     Ok(Datatype::VarLen {
         base: Box::new(base_dt),
@@ -473,7 +672,7 @@ fn parse_array(cursor: &mut Cursor<'_>, _size: u32, version: u8, depth: usize) -
     }
 
     // Base type
-    let (base_dt, _base_size) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, _base_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
 
     Ok(Datatype::Array {
         base: Box::new(base_dt),
@@ -1105,12 +1304,135 @@ mod tests {
             let err = parse(&mut Cursor::new(&data), data.len()).unwrap_err();
             assert!(matches!(err, Error::UnsupportedEncoding(_)), "{err}");
         }
-        let data = datatype_with_size(0, 0, 255, &[0; 4]);
+        let props = [
+            0,
+            0,
+            (255u16 * 8).to_le_bytes()[0],
+            (255u16 * 8).to_le_bytes()[1],
+        ];
+        let data = datatype_with_size(0, 0, 255, &props);
         let msg = parse(&mut Cursor::new(&data), data.len()).unwrap();
         assert!(matches!(
             msg.datatype,
             Datatype::FixedPoint { size: 255, .. }
         ));
+    }
+
+    #[test]
+    fn fixed_point_and_bitfield_preserve_and_apply_bit_layout() {
+        // Unsigned 12-bit integer at bit offset 4 inside a 32-bit LE word.
+        let mut props = Vec::new();
+        props.extend_from_slice(&4u16.to_le_bytes());
+        props.extend_from_slice(&12u16.to_le_bytes());
+        let data = datatype_with_size(0, 0x00, 4, &props);
+        let (msg, layout) = parse_with_bit_layout(&mut Cursor::new(&data), data.len()).unwrap();
+        assert_eq!(
+            layout,
+            Some(BitLayout {
+                bit_offset: 4,
+                bit_precision: 12
+            })
+        );
+        let raw_words: [u32; 8] = [0x0, 0x10, 0x20, 0x640, 0x4000, 0x7ff0, 0xfff0, 0x70];
+        let mut bytes: Vec<u8> = raw_words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        apply_bit_layout_to_buffer(&msg.datatype, layout.unwrap(), &mut bytes, true).unwrap();
+        let decoded: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(decoded, vec![0, 1, 2, 100, 1024, 2047, 4095, 7]);
+
+        // Signed 12-bit integer at bit offset 4 inside a 32-bit BE word.
+        let be_data = datatype_with_size(0, 0x09, 4, &props);
+        let (be_msg, be_layout) =
+            parse_with_bit_layout(&mut Cursor::new(&be_data), be_data.len()).unwrap();
+        let be_words: [u32; 8] = [0x0, 0x10, 0xfff0, 0x8000, 0x7ff0, 0xf9c0, 0x640, 0xff90];
+        let mut be_bytes: Vec<u8> = be_words.iter().flat_map(|v| v.to_be_bytes()).collect();
+        apply_bit_layout_to_buffer(&be_msg.datatype, be_layout.unwrap(), &mut be_bytes, false)
+            .unwrap();
+        let decoded_signed: Vec<i32> = be_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(decoded_signed, vec![0, 1, -1, -2048, 2047, -100, 100, -7]);
+
+        // Bitfield preserves layout and masks without sign-extending.
+        let bf_data = datatype_with_size(4, 0x00, 4, &props);
+        let (bf_msg, bf_layout) =
+            parse_with_bit_layout(&mut Cursor::new(&bf_data), bf_data.len()).unwrap();
+        let mut bf_bytes = 0xFFFF_FFF0u32.to_le_bytes().to_vec();
+        apply_bit_layout_to_buffer(&bf_msg.datatype, bf_layout.unwrap(), &mut bf_bytes, true)
+            .unwrap();
+        assert_eq!(u32::from_ne_bytes(bf_bytes.try_into().unwrap()), 0x0FFF);
+
+        // Out-of-bounds bit layout is rejected as InvalidData.
+        let mut bad_props = Vec::new();
+        bad_props.extend_from_slice(&28u16.to_le_bytes());
+        bad_props.extend_from_slice(&8u16.to_le_bytes());
+        let bad = datatype_with_size(0, 0, 4, &bad_props);
+        assert!(matches!(
+            parse(&mut Cursor::new(&bad), bad.len()),
+            Err(Error::InvalidData(_))
+        ));
+
+        // Nested non-default bit layout is rejected as UnsupportedEncoding.
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&class_word(10, 3, 0).to_le_bytes());
+        arr.extend_from_slice(&8u32.to_le_bytes());
+        arr.push(1);
+        arr.extend_from_slice(&2u32.to_le_bytes());
+        arr.extend_from_slice(&data);
+        assert!(matches!(
+            parse(&mut Cursor::new(&arr), arr.len()),
+            Err(Error::UnsupportedEncoding(_))
+        ));
+    }
+
+    #[test]
+    fn vax_and_custom_float_layouts_are_rejected() {
+        let mut ieee_f32 = Vec::new();
+        ieee_f32.extend_from_slice(&0u16.to_le_bytes());
+        ieee_f32.extend_from_slice(&32u16.to_le_bytes());
+        ieee_f32.extend_from_slice(&[23, 8, 0, 23]);
+        ieee_f32.extend_from_slice(&127u32.to_le_bytes());
+
+        // VAX byte order: bo_hi=1 (bit 6), bo_lo=0 (bit 0).
+        let vax = datatype_with_size(1, 0x40, 4, &ieee_f32);
+        assert!(matches!(
+            parse(&mut Cursor::new(&vax), vax.len()),
+            Err(Error::UnsupportedEncoding(_))
+        ));
+
+        // Unknown byte order: bo_hi=1, bo_lo=1.
+        let bad_bo = datatype_with_size(1, 0x41, 4, &ieee_f32);
+        assert!(matches!(
+            parse(&mut Cursor::new(&bad_bo), bad_bo.len()),
+            Err(Error::UnsupportedEncoding(_))
+        ));
+
+        // Non-standard bit offset, precision, exponent, mantissa, and bias.
+        let custom_variants = [
+            (4u16, 28u16, 23u8, 8u8, 0u8, 23u8, 127u32),
+            (0, 32, 22, 9, 0, 22, 127),
+            (0, 32, 23, 8, 1, 22, 127),
+            (0, 32, 23, 8, 0, 23, 128),
+        ];
+        for (bo, bp, el, es, ml, ms, bias) in custom_variants {
+            let mut props = Vec::new();
+            props.extend_from_slice(&bo.to_le_bytes());
+            props.extend_from_slice(&bp.to_le_bytes());
+            props.extend_from_slice(&[el, es, ml, ms]);
+            props.extend_from_slice(&bias.to_le_bytes());
+            let data = datatype_with_size(1, 0x20, 4, &props);
+            assert!(
+                matches!(
+                    parse(&mut Cursor::new(&data), data.len()),
+                    Err(Error::UnsupportedEncoding(_))
+                ),
+                "expected UnsupportedEncoding for {:?}",
+                (bo, bp, el, es, ml, ms, bias)
+            );
+        }
     }
 
     #[test]
