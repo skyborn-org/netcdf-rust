@@ -11,9 +11,10 @@
 //! - 360_day
 //! - julian
 //!
+//! All calendar arithmetic is implemented in pure Rust (no date-time crate).
+//!
 //! Reference: CF Conventions §4.4 "Time Coordinate"
 
-use chrono::{DateTime, NaiveDate, Utc};
 use std::fmt;
 
 use crate::error::{Error, Result};
@@ -38,15 +39,20 @@ pub enum CfCalendar {
 
 impl CfCalendar {
     /// Parse a calendar name from a CF `calendar` attribute value.
-    pub fn parse(s: &str) -> Self {
+    ///
+    /// Unrecognized names (including `none`) are rejected instead of being
+    /// silently treated as `standard`.
+    pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_lowercase().as_str() {
-            "standard" | "gregorian" => CfCalendar::Standard,
-            "proleptic_gregorian" => CfCalendar::ProlepticGregorian,
-            "noleap" | "365_day" => CfCalendar::NoLeap,
-            "all_leap" | "366_day" => CfCalendar::AllLeap,
-            "360_day" => CfCalendar::Day360,
-            "julian" => CfCalendar::Julian,
-            _ => CfCalendar::Standard, // Default per CF spec
+            "standard" | "gregorian" => Ok(CfCalendar::Standard),
+            "proleptic_gregorian" => Ok(CfCalendar::ProlepticGregorian),
+            "noleap" | "365_day" => Ok(CfCalendar::NoLeap),
+            "all_leap" | "366_day" => Ok(CfCalendar::AllLeap),
+            "360_day" => Ok(CfCalendar::Day360),
+            "julian" => Ok(CfCalendar::Julian),
+            other => Err(Error::InvalidData(format!(
+                "unsupported CF calendar '{other}'"
+            ))),
         }
     }
 }
@@ -54,13 +60,19 @@ impl CfCalendar {
 /// Time unit for CF time coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CfTimeUnit {
+    Nanoseconds,
+    Microseconds,
+    Milliseconds,
     Seconds,
     Minutes,
     Hours,
     Days,
-    /// Calendar month offsets. Exact decoding currently accepts these only for
-    /// integer offsets in the `360_day` calendar.
+    /// Calendar month offsets. Integer offsets are applied as calendar months
+    /// in every calendar; fractional offsets are exact only in `360_day`.
     Months,
+    /// Calendar year offsets (12 calendar months). Integer offsets are applied
+    /// as calendar years; fractional offsets are exact only in `360_day`.
+    Years,
 }
 
 /// Calendar date components for a CF date-time.
@@ -100,8 +112,8 @@ impl CfTimeOfDay {
 
 /// Exact date-time in a CF calendar.
 ///
-/// This type can represent calendar dates that `chrono` cannot, such as
-/// `360_day` February 30 or `all_leap` February 29 in a Gregorian common year.
+/// This type can represent calendar dates that the proleptic Gregorian
+/// calendar cannot, such as `360_day` February 30 or `all_leap` February 29 in a Gregorian common year.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CfDateTime {
     pub calendar: CfCalendar,
@@ -127,30 +139,6 @@ impl CfDateTime {
             second: time.second,
             nanosecond: time.nanosecond,
         })
-    }
-
-    /// Convert to `chrono::DateTime<Utc>` using the same displayed components.
-    ///
-    /// This succeeds for exact CF date-times whose year/month/day exists in
-    /// chrono's proleptic Gregorian calendar. Use [`decode_time_exact`] when
-    /// the source calendar itself must be preserved.
-    pub fn to_chrono_utc(&self) -> Result<DateTime<Utc>> {
-        let date = NaiveDate::from_ymd_opt(self.year, self.month as u32, self.day as u32)
-            .ok_or_else(|| {
-                Error::InvalidData(format!(
-                    "CF {:?} date {} cannot be represented as a Gregorian chrono date",
-                    self.calendar, self
-                ))
-            })?;
-        let datetime = date
-            .and_hms_nano_opt(
-                self.hour as u32,
-                self.minute as u32,
-                self.second as u32,
-                self.nanosecond,
-            )
-            .ok_or_else(|| Error::InvalidData(format!("invalid CF time component in {}", self)))?;
-        Ok(DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc))
     }
 }
 
@@ -194,11 +182,15 @@ pub fn parse_time_units(units: &str, calendar: CfCalendar) -> Result<CfTimeRef> 
     let (unit_text, epoch_text) = split_time_units(units)?;
 
     let unit = match unit_text.trim().to_lowercase().as_str() {
-        "second" | "seconds" | "s" => CfTimeUnit::Seconds,
+        "nanosecond" | "nanoseconds" | "ns" => CfTimeUnit::Nanoseconds,
+        "microsecond" | "microseconds" | "us" => CfTimeUnit::Microseconds,
+        "millisecond" | "milliseconds" | "ms" => CfTimeUnit::Milliseconds,
+        "second" | "seconds" | "sec" | "secs" | "s" => CfTimeUnit::Seconds,
         "minute" | "minutes" | "min" => CfTimeUnit::Minutes,
         "hour" | "hours" | "hr" | "h" => CfTimeUnit::Hours,
         "day" | "days" | "d" => CfTimeUnit::Days,
         "month" | "months" => CfTimeUnit::Months,
+        "year" | "years" | "yr" | "yrs" => CfTimeUnit::Years,
         u => {
             return Err(Error::InvalidData(format!(
                 "unsupported CF time unit '{}'",
@@ -228,7 +220,7 @@ pub fn time_ref_from_variable(var: &NcVariable) -> Result<Option<CfTimeRef>> {
         return Ok(None);
     };
 
-    if !units.trim().to_lowercase().contains(" since ") {
+    if !units.trim().to_ascii_lowercase().contains(" since ") {
         return Ok(None);
     }
 
@@ -236,6 +228,7 @@ pub fn time_ref_from_variable(var: &NcVariable) -> Result<Option<CfTimeRef>> {
         .attribute("calendar")
         .and_then(|attr| attr.value.as_string())
         .map(|value| CfCalendar::parse(&value))
+        .transpose()?
         .unwrap_or(CfCalendar::Standard);
 
     parse_time_units(&units, calendar).map(Some)
@@ -289,15 +282,22 @@ pub fn discover_variable_time_coordinate<'a>(
 }
 
 fn split_time_units(units: &str) -> Result<(&str, &str)> {
-    let lower = units.trim().to_lowercase();
+    let trimmed = units.trim();
+    // ASCII lowercasing preserves byte offsets, so the index is valid for
+    // slicing `trimmed` even when the unit text contains non-ASCII characters.
+    let lower = trimmed.to_ascii_lowercase();
     let Some(index) = lower.find(" since ") else {
         return Err(Error::InvalidData(format!(
             "invalid CF time units '{}': expected '<unit> since <date>'",
             units
         )));
     };
-    let trimmed = units.trim();
-    Ok((&trimmed[..index], &trimmed[index + " since ".len()..]))
+    match (trimmed.get(..index), trimmed.get(index + " since ".len()..)) {
+        (Some(unit), Some(epoch)) => Ok((unit, epoch)),
+        _ => Err(Error::InvalidData(format!(
+            "invalid CF time units '{units}': unit text is not on a character boundary"
+        ))),
+    }
 }
 
 /// Parse the epoch date/time string in a calendar-aware way.
@@ -331,22 +331,6 @@ pub fn decode_times_exact(values: &[f64], time_ref: &CfTimeRef) -> Result<Vec<Cf
         .collect()
 }
 
-/// Decode a numeric time value to a UTC DateTime.
-///
-/// The calendar arithmetic is exact. Conversion to `chrono::DateTime<Utc>`
-/// succeeds only when the exact CF date also exists in chrono's proleptic
-/// Gregorian calendar, and preserves displayed components rather than the
-/// source calendar. Use [`decode_time_exact`] whenever the decoded calendar
-/// itself matters.
-pub fn decode_time(value: f64, time_ref: &CfTimeRef) -> Result<DateTime<Utc>> {
-    decode_time_exact(value, time_ref)?.to_chrono_utc()
-}
-
-/// Decode a vector of numeric time values.
-pub fn decode_times(values: &[f64], time_ref: &CfTimeRef) -> Result<Vec<DateTime<Utc>>> {
-    values.iter().map(|&v| decode_time(v, time_ref)).collect()
-}
-
 /// Decode numeric values using the exact CF time metadata on a variable.
 pub fn decode_time_coordinate_values_exact(
     var: &NcVariable,
@@ -358,17 +342,8 @@ pub fn decode_time_coordinate_values_exact(
     decode_times_exact(values, &time_ref).map(Some)
 }
 
-/// Decode numeric values using the CF time metadata on a variable.
-pub fn decode_time_coordinate_values(
-    var: &NcVariable,
-    values: &[f64],
-) -> Result<Option<Vec<DateTime<Utc>>>> {
-    let Some(time_ref) = time_ref_from_variable(var)? else {
-        return Ok(None);
-    };
-    decode_times(values, &time_ref).map(Some)
-}
-
+const NANOS_PER_MICRO: i128 = 1_000;
+const NANOS_PER_MILLI: i128 = 1_000_000;
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 const NANOS_PER_MINUTE: i128 = 60 * NANOS_PER_SECOND;
 const NANOS_PER_HOUR: i128 = 60 * NANOS_PER_MINUTE;
@@ -526,37 +501,56 @@ fn offset_from_value(value: f64, unit: CfTimeUnit, calendar: CfCalendar) -> Resu
         )));
     }
 
+    let nanos = |scale: i128, context: &str| -> Result<CalendarOffset> {
+        Ok(CalendarOffset {
+            months: 0,
+            nanoseconds: rounded_i128(value * scale as f64, context)?,
+        })
+    };
+
     match unit {
-        CfTimeUnit::Seconds => Ok(CalendarOffset {
-            months: 0,
-            nanoseconds: rounded_i128(value * NANOS_PER_SECOND as f64, "CF seconds offset")?,
-        }),
-        CfTimeUnit::Minutes => Ok(CalendarOffset {
-            months: 0,
-            nanoseconds: rounded_i128(value * NANOS_PER_MINUTE as f64, "CF minutes offset")?,
-        }),
-        CfTimeUnit::Hours => Ok(CalendarOffset {
-            months: 0,
-            nanoseconds: rounded_i128(value * NANOS_PER_HOUR as f64, "CF hours offset")?,
-        }),
-        CfTimeUnit::Days => Ok(CalendarOffset {
-            months: 0,
-            nanoseconds: rounded_i128(value * NANOS_PER_DAY as f64, "CF days offset")?,
-        }),
-        CfTimeUnit::Months => {
-            let months = integer_i64(value, "CF month offset")?;
-            if calendar != CfCalendar::Day360 {
-                return Err(Error::InvalidData(format!(
-                    "CF month offsets are exact only for the 360_day calendar, got {:?}",
-                    calendar
-                )));
-            }
-            Ok(CalendarOffset {
-                months,
-                nanoseconds: 0,
-            })
-        }
+        CfTimeUnit::Nanoseconds => nanos(1, "CF nanoseconds offset"),
+        CfTimeUnit::Microseconds => nanos(NANOS_PER_MICRO, "CF microseconds offset"),
+        CfTimeUnit::Milliseconds => nanos(NANOS_PER_MILLI, "CF milliseconds offset"),
+        CfTimeUnit::Seconds => nanos(NANOS_PER_SECOND, "CF seconds offset"),
+        CfTimeUnit::Minutes => nanos(NANOS_PER_MINUTE, "CF minutes offset"),
+        CfTimeUnit::Hours => nanos(NANOS_PER_HOUR, "CF hours offset"),
+        CfTimeUnit::Days => nanos(NANOS_PER_DAY, "CF days offset"),
+        CfTimeUnit::Months => calendar_months(value, 1, calendar, "CF month offset"),
+        CfTimeUnit::Years => calendar_months(value, 12, calendar, "CF year offset"),
     }
+}
+
+/// Offset expressed in calendar months (`months_per_unit` months per value).
+///
+/// Integer values shift the calendar month index directly. Fractional values
+/// have an exact meaning only in `360_day`, where a month is 30 days.
+fn calendar_months(
+    value: f64,
+    months_per_unit: i64,
+    calendar: CfCalendar,
+    context: &str,
+) -> Result<CalendarOffset> {
+    if value.fract() == 0.0 {
+        let units = integer_i64(value, context)?;
+        let months = units
+            .checked_mul(months_per_unit)
+            .ok_or_else(|| Error::InvalidData(format!("{context} is out of range")))?;
+        return Ok(CalendarOffset {
+            months,
+            nanoseconds: 0,
+        });
+    }
+    if calendar != CfCalendar::Day360 {
+        return Err(Error::InvalidData(format!(
+            "fractional {context} is exact only for the 360_day calendar, got {calendar:?}"
+        )));
+    }
+    let days = value * (months_per_unit * 30) as f64;
+    Ok(CalendarOffset {
+        months: 0,
+        nanoseconds: rounded_i128(days * NANOS_PER_DAY as f64, context)?,
+    })
 }
 
 fn rounded_i128(value: f64, context: &str) -> Result<i128> {
@@ -910,27 +904,42 @@ mod tests {
     #[test]
     fn decode_days() {
         let tr = parse_time_units("days since 1970-01-01", CfCalendar::Standard).unwrap();
-        let dt = decode_time(365.0, &tr).unwrap();
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "1971-01-01");
+        let decoded = decode_time_exact(365.0, &tr).unwrap();
+        assert_eq!(decoded.to_string(), "1971-01-01 00:00:00");
     }
 
     #[test]
     fn decode_hours() {
         let tr = parse_time_units("hours since 2000-01-01 00:00:00", CfCalendar::Standard).unwrap();
-        let dt = decode_time(24.0, &tr).unwrap();
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2000-01-02");
+        let decoded = decode_time_exact(24.0, &tr).unwrap();
+        assert_eq!(decoded.to_string(), "2000-01-02 00:00:00");
     }
 
     #[test]
     fn calendar_from_str() {
-        assert_eq!(CfCalendar::parse("standard"), CfCalendar::Standard);
-        assert_eq!(CfCalendar::parse("noleap"), CfCalendar::NoLeap);
-        assert_eq!(CfCalendar::parse("365_day"), CfCalendar::NoLeap);
-        assert_eq!(CfCalendar::parse("360_day"), CfCalendar::Day360);
+        assert_eq!(CfCalendar::parse("standard").unwrap(), CfCalendar::Standard);
+        assert_eq!(CfCalendar::parse("noleap").unwrap(), CfCalendar::NoLeap);
+        assert_eq!(CfCalendar::parse("365_day").unwrap(), CfCalendar::NoLeap);
+        assert_eq!(CfCalendar::parse("360_day").unwrap(), CfCalendar::Day360);
         assert_eq!(
-            CfCalendar::parse("proleptic_gregorian"),
+            CfCalendar::parse("proleptic_gregorian").unwrap(),
             CfCalendar::ProlepticGregorian
         );
+    }
+
+    #[test]
+    fn calendar_parse_rejects_unrecognized() {
+        assert!(CfCalendar::parse("none").is_err());
+        assert!(CfCalendar::parse("martian").is_err());
+        let var = coordinate_var(
+            "time",
+            1,
+            vec![
+                attr("units", "days since 2000-01-01"),
+                attr("calendar", "none"),
+            ],
+        );
+        assert!(time_ref_from_variable(&var).is_err());
     }
 
     #[test]
@@ -969,9 +978,6 @@ mod tests {
 
         let exact = decode_time_exact(59.0, &tr).unwrap();
         assert_eq!(exact, dt(CfCalendar::NoLeap, (2000, 3, 1), (0, 0, 0, 0)));
-
-        let chrono = decode_time(59.0, &tr).unwrap();
-        assert_eq!(chrono.format("%Y-%m-%d").to_string(), "2000-03-01");
     }
 
     #[test]
@@ -980,7 +986,6 @@ mod tests {
 
         let exact = decode_time_exact(1.0, &tr).unwrap();
         assert_eq!(exact, dt(CfCalendar::AllLeap, (2001, 2, 29), (0, 0, 0, 0)));
-        assert!(decode_time(1.0, &tr).is_err());
     }
 
     #[test]
@@ -993,7 +998,6 @@ mod tests {
         let feb30 = parse_time_units("days since 2000-01-01", CfCalendar::Day360).unwrap();
         let exact = decode_time_exact(59.0, &feb30).unwrap();
         assert_eq!(exact, dt(CfCalendar::Day360, (2000, 2, 30), (0, 0, 0, 0)));
-        assert!(decode_time(59.0, &feb30).is_err());
     }
 
     #[test]
@@ -1002,7 +1006,6 @@ mod tests {
 
         let exact = decode_time_exact(1.0, &tr).unwrap();
         assert_eq!(exact, dt(CfCalendar::Julian, (1900, 2, 29), (0, 0, 0, 0)));
-        assert!(decode_time(1.0, &tr).is_err());
 
         let exact = decode_time_exact(2.0, &tr).unwrap();
         assert_eq!(exact, dt(CfCalendar::Julian, (1900, 3, 1), (0, 0, 0, 0)));
@@ -1023,10 +1026,21 @@ mod tests {
         let exact = decode_time_exact(1.0, &tr).unwrap();
         assert_eq!(exact, dt(CfCalendar::Day360, (2000, 2, 30), (0, 0, 0, 0)));
 
-        assert!(decode_time_exact(0.5, &tr).is_err());
         let gregorian_months =
             parse_time_units("months since 2000-01-30", CfCalendar::ProlepticGregorian).unwrap();
-        assert!(decode_time_exact(1.0, &gregorian_months).is_err());
+        // Integer month offsets are calendar-aware in every calendar.
+        let exact = decode_time_exact(2.0, &gregorian_months).unwrap();
+        assert_eq!(
+            exact,
+            dt(CfCalendar::ProlepticGregorian, (2000, 3, 30), (0, 0, 0, 0))
+        );
+        let landing_on_short_month =
+            parse_time_units("months since 2000-01-31", CfCalendar::ProlepticGregorian).unwrap();
+        assert!(decode_time_exact(1.0, &landing_on_short_month).is_err());
+        // Fractional months are exact only in 360_day.
+        assert!(decode_time_exact(0.5, &gregorian_months).is_err());
+        let half = decode_time_exact(0.5, &tr).unwrap();
+        assert_eq!(half, dt(CfCalendar::Day360, (2000, 2, 15), (0, 0, 0, 0)));
     }
 
     #[test]
@@ -1113,10 +1127,59 @@ mod tests {
     fn time_coordinate_values_decode_from_units() {
         let var = coordinate_var("time", 2, vec![attr("units", "days since 1970-01-01")]);
 
-        let decoded = decode_time_coordinate_values(&var, &[0.0, 1.0])
+        let decoded = decode_time_coordinate_values_exact(&var, &[0.0, 1.0])
             .unwrap()
             .unwrap();
-        assert_eq!(decoded[0].format("%Y-%m-%d").to_string(), "1970-01-01");
-        assert_eq!(decoded[1].format("%Y-%m-%d").to_string(), "1970-01-02");
+        assert_eq!(decoded[0].to_string(), "1970-01-01 00:00:00");
+        assert_eq!(decoded[1].to_string(), "1970-01-02 00:00:00");
+    }
+
+    #[test]
+    fn sub_second_units_decode_exactly() {
+        let ms = parse_time_units("milliseconds since 2000-01-01", CfCalendar::Standard).unwrap();
+        assert_eq!(ms.unit, CfTimeUnit::Milliseconds);
+        let d = decode_time_exact(1500.0, &ms).unwrap();
+        assert_eq!(d.to_string(), "2000-01-01 00:00:01.500000000");
+
+        let us = parse_time_units("microseconds since 2000-01-01", CfCalendar::Standard).unwrap();
+        assert_eq!(us.unit, CfTimeUnit::Microseconds);
+        let d = decode_time_exact(1.0, &us).unwrap();
+        assert_eq!(d.nanosecond, 1_000);
+
+        let ns = parse_time_units("ns since 2000-01-01", CfCalendar::Standard).unwrap();
+        assert_eq!(ns.unit, CfTimeUnit::Nanoseconds);
+        let d = decode_time_exact(7.0, &ns).unwrap();
+        assert_eq!(d.nanosecond, 7);
+    }
+
+    #[test]
+    fn years_units_are_calendar_aware() {
+        let tr = parse_time_units("years since 2000-02-29", CfCalendar::Standard).unwrap();
+        assert_eq!(tr.unit, CfTimeUnit::Years);
+        let d = decode_time_exact(4.0, &tr).unwrap();
+        assert_eq!(d, dt(CfCalendar::Standard, (2004, 2, 29), (0, 0, 0, 0)));
+        assert!(decode_time_exact(1.0, &tr).is_err());
+        assert!(decode_time_exact(0.5, &tr).is_err());
+
+        let d360 = parse_time_units("years since 2000-01-01", CfCalendar::Day360).unwrap();
+        let d = decode_time_exact(0.5, &d360).unwrap();
+        assert_eq!(d, dt(CfCalendar::Day360, (2000, 7, 1), (0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn non_ascii_units_do_not_panic() {
+        // U+212A KELVIN SIGN lowercases to ASCII 'k' with a different UTF-8 length.
+        assert!(parse_time_units("\u{212A} since 2000-01-01", CfCalendar::Standard).is_err());
+        assert!(parse_time_units(
+            "\u{130}\u{130}\u{130} since 2000-01-01",
+            CfCalendar::Standard
+        )
+        .is_err());
+        let var = coordinate_var(
+            "time",
+            1,
+            vec![attr("units", "\u{212A}\u{212A} since 2000-01-01")],
+        );
+        assert!(time_ref_from_variable(&var).is_err());
     }
 }

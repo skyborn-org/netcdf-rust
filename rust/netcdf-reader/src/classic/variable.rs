@@ -3,6 +3,17 @@
 //! Provides convenience methods for reading variable data from a `ClassicFile`,
 //! with type-checked access and support for both record and non-record variables.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use ndarray::ArrayD;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -377,7 +388,12 @@ pub(crate) fn decode_char_variable_strings(var: &NcVariable, bytes: &[u8]) -> Re
             .ok_or_else(|| Error::InvalidData("char variable missing string axis".into()))?,
         "char string length",
     )?;
-    let string_count_u64 = checked_shape_elements(&shape[..shape.len() - 1], "char string count")?;
+    let string_count_u64 = checked_shape_elements(
+        shape
+            .get(..shape.len().saturating_sub(1))
+            .unwrap_or_default(),
+        "char string count",
+    )?;
     let string_count = checked_usize_from_u64(string_count_u64, "char string count")?;
     let expected_bytes = string_count.checked_mul(string_len).ok_or_else(|| {
         Error::InvalidData("char string byte count exceeds platform usize".to_string())
@@ -396,7 +412,9 @@ pub(crate) fn decode_char_variable_strings(var: &NcVariable, bytes: &[u8]) -> Re
         return Ok(vec![String::new(); string_count]);
     }
 
-    Ok(bytes[..expected_bytes]
+    Ok(bytes
+        .get(..expected_bytes)
+        .unwrap_or_default()
         .chunks_exact(string_len)
         .map(decode_char_string)
         .collect())
@@ -410,8 +428,10 @@ fn decode_char_string(bytes: &[u8]) -> String {
 
 fn variable_shape_for_selection(var: &NcVariable, numrecs: u64) -> Vec<u64> {
     let mut shape = var.shape();
-    if var.is_record_var && !shape.is_empty() {
-        shape[0] = numrecs;
+    if var.is_record_var {
+        if let Some(first) = shape.first_mut() {
+            *first = numrecs;
+        }
     }
     shape
 }
@@ -423,8 +443,13 @@ fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<u64>> {
     }
 
     let mut strides = vec![1u64; ndim];
-    for i in (0..ndim - 1).rev() {
-        strides[i] = checked_mul_u64(strides[i + 1], shape[i + 1], context)?;
+    let mut acc = 1u64;
+    for (axis, (stride, &dim)) in strides.iter_mut().zip(shape.iter()).enumerate().rev() {
+        *stride = acc;
+        // The slowest axis has no outer stride to feed, so skip its product.
+        if axis > 0 {
+            acc = checked_mul_u64(acc, dim, context)?;
+        }
     }
     Ok(strides)
 }
@@ -480,7 +505,7 @@ fn resolve_classic_selection(
                 let count_u64 = if *start >= actual_end {
                     0
                 } else {
-                    (actual_end - *start).div_ceil(*step)
+                    actual_end.saturating_sub(*start).div_ceil(*step)
                 };
                 let count = checked_usize_from_u64(count_u64, "classic slice result dimension")?;
 
@@ -567,8 +592,16 @@ fn read_record_variable_slice_direct<T: NcReadType>(
     }
 
     let shape = variable_shape_for_selection(var, numrecs);
-    let inner_shape = &shape[1..];
-    let inner_dims = resolved.dims[1..].to_vec();
+    let (Some(inner_shape), Some(inner_dims_slice), Some(record_dim)) = (
+        shape.get(1..),
+        resolved.dims.get(1..),
+        resolved.dims.first(),
+    ) else {
+        return Err(Error::InvalidData(
+            "record variable selection must have at least one dimension".to_string(),
+        ));
+    };
+    let inner_dims = inner_dims_slice.to_vec();
     let inner_resolved = ResolvedClassicSelection {
         result_shape: selection_result_shape(&inner_dims),
         result_elements: selection_result_elements(&inner_dims)?,
@@ -584,7 +617,7 @@ fn read_record_variable_slice_direct<T: NcReadType>(
         inner_plan: &inner_plan,
     };
 
-    match &resolved.dims[0] {
+    match record_dim {
         ResolvedClassicSelectionDim::Index(record) => {
             append_one_record_slice::<T>(&context, *record, &mut values)?
         }
@@ -629,8 +662,16 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
     }
 
     let shape = variable_shape_for_selection(var, numrecs);
-    let inner_shape = &shape[1..];
-    let inner_dims = resolved.dims[1..].to_vec();
+    let (Some(inner_shape), Some(inner_dims_slice), Some(record_dim)) = (
+        shape.get(1..),
+        resolved.dims.get(1..),
+        resolved.dims.first(),
+    ) else {
+        return Err(Error::InvalidData(
+            "record variable selection must have at least one dimension".to_string(),
+        ));
+    };
+    let inner_dims = inner_dims_slice.to_vec();
     let inner_resolved = ResolvedClassicSelection {
         result_shape: selection_result_shape(&inner_dims),
         result_elements: selection_result_elements(&inner_dims)?,
@@ -639,7 +680,7 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
     let inner_plan = build_contiguous_selection_plan::<T>(inner_shape, &inner_resolved.dims)?;
     let mut spans = Vec::new();
 
-    match &resolved.dims[0] {
+    match record_dim {
         ResolvedClassicSelectionDim::Index(record) => append_one_record_slice_spans(
             var.data_offset,
             record_stride,
@@ -728,9 +769,11 @@ fn build_contiguous_selection_plan<T: NcReadType>(
     let tail_start = dims
         .iter()
         .rposition(|dim| !dim.is_full_unit_stride())
-        .map_or(0, |idx| idx + 1);
+        .map_or(0, |idx| idx.saturating_add(1));
     let block_elements_u64 = checked_shape_elements(
-        &shape[tail_start..],
+        shape.get(tail_start..).ok_or_else(|| {
+            Error::InvalidData("classic slice tail axis out of range".to_string())
+        })?,
         "classic slice contiguous block element count",
     )?;
     let block_elements = checked_usize_from_u64(
@@ -806,7 +849,10 @@ fn read_planned_spans_serial<T: NcReadType>(
                 "classic planned destination range exceeds platform usize".to_string(),
             )
         })?;
-        T::decode_bulk_be_into(data.as_ref(), &mut values[dst_start..dst_end])?;
+        T::decode_bulk_be_into(
+            data.as_ref(),
+            super::data::subslice_mut(&mut values, dst_start, dst_end)?,
+        )?;
         dst_start = dst_end;
     }
     debug_assert_eq!(values.len(), result_elements);
@@ -894,13 +940,22 @@ fn plan_selected_blocks_recursive(
         return Ok(());
     }
 
-    match &context.plan.dims[level] {
+    let next_level = level.saturating_add(1);
+    let (Some(dim), Some(&stride)) = (
+        context.plan.dims.get(level),
+        context.plan.strides.get(level),
+    ) else {
+        return Err(Error::InvalidData(
+            "classic slice plan level out of range".to_string(),
+        ));
+    };
+    match dim {
         ResolvedClassicSelectionDim::Index(idx) => plan_selected_blocks_recursive(
-            level + 1,
+            next_level,
             current_offset
                 .checked_add(checked_mul_u64(
                     *idx,
-                    context.plan.strides[level],
+                    stride,
                     "classic slice logical element offset",
                 )?)
                 .ok_or_else(|| {
@@ -928,11 +983,11 @@ fn plan_selected_blocks_recursive(
                         Error::InvalidData("classic slice coordinate exceeds u64".to_string())
                     })?;
                 plan_selected_blocks_recursive(
-                    level + 1,
+                    next_level,
                     current_offset
                         .checked_add(checked_mul_u64(
                             coord,
-                            context.plan.strides[level],
+                            stride,
                             "classic slice logical element offset",
                         )?)
                         .ok_or_else(|| {
@@ -1022,7 +1077,10 @@ fn split_planned_spans_for_parallel<T: NcReadType>(
     target_chunk_bytes: usize,
 ) -> Result<(Vec<PlannedReadChunk>, usize)> {
     let elem_size = T::element_size();
-    let elements_per_chunk = (target_chunk_bytes / elem_size.max(1)).max(1);
+    let elements_per_chunk = target_chunk_bytes
+        .checked_div(elem_size)
+        .unwrap_or(1)
+        .max(1);
     let mut chunks = Vec::new();
     let mut current = PlannedReadChunk {
         spans: Vec::new(),
@@ -1041,7 +1099,7 @@ fn split_planned_spans_for_parallel<T: NcReadType>(
                 };
             }
 
-            let available = elements_per_chunk - current.elements;
+            let available = elements_per_chunk.saturating_sub(current.elements);
             let elements = remaining.min(available);
             let bytes = elements.checked_mul(elem_size).ok_or_else(|| {
                 Error::InvalidData(
@@ -1059,7 +1117,7 @@ fn split_planned_spans_for_parallel<T: NcReadType>(
                     "classic planned chunk element count exceeds platform usize".to_string(),
                 )
             })?;
-            remaining -= elements;
+            remaining = remaining.saturating_sub(elements);
             offset = offset.checked_add(bytes as u64).ok_or_else(|| {
                 Error::InvalidData("classic planned chunk byte offset exceeds u64".to_string())
             })?;
@@ -1095,7 +1153,10 @@ fn read_planned_chunk_into<T: NcReadType>(
                 "classic planned chunk destination range exceeds platform usize".to_string(),
             )
         })?;
-        T::decode_bulk_be_into(data.as_ref(), &mut dst[dst_start..dst_end])?;
+        T::decode_bulk_be_into(
+            data.as_ref(),
+            super::data::subslice_mut(dst, dst_start, dst_end)?,
+        )?;
         dst_start = dst_end;
     }
     Ok(())

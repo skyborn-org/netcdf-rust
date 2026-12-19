@@ -7,6 +7,17 @@
 //!   record size is the sum of all record variables' vsize values (each padded to 4-byte
 //!   boundary in CDF-1/2).
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use ndarray::{ArrayD, IxDyn};
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -46,10 +57,10 @@ pub trait NcReadType: Clone + Default + Send + 'static {
                 raw.len()
             )));
         }
+        let bytes = raw.get(..needed).unwrap_or_default();
         let mut values = Vec::with_capacity(count);
-        for i in 0..count {
-            let start = i * elem_size;
-            values.push(Self::from_be_bytes(&raw[start..start + elem_size])?);
+        for chunk in bytes.chunks_exact(elem_size.max(1)) {
+            values.push(Self::from_be_bytes(chunk)?);
         }
         Ok(values)
     }
@@ -69,7 +80,8 @@ pub trait NcReadType: Clone + Default + Send + 'static {
                 raw.len()
             )));
         }
-        for (out, chunk) in dst.iter_mut().zip(raw[..needed].chunks_exact(elem_size)) {
+        let bytes = raw.get(..needed).unwrap_or_default();
+        for (out, chunk) in dst.iter_mut().zip(bytes.chunks_exact(elem_size.max(1))) {
             *out = Self::from_be_bytes(chunk)?;
         }
         Ok(())
@@ -92,8 +104,17 @@ macro_rules! impl_nc_read_type {
                         bytes.len()
                     )));
                 }
-                let mut arr = [0u8; $size];
-                arr.copy_from_slice(&bytes[..$size]);
+                let arr = bytes
+                    .get(..$size)
+                    .and_then(|head| <[u8; $size]>::try_from(head).ok())
+                    .ok_or_else(|| {
+                        Error::InvalidData(format!(
+                            "need {} bytes for {}, got {}",
+                            $size,
+                            stringify!($ty),
+                            bytes.len()
+                        ))
+                    })?;
                 Ok(<$ty>::from_be_bytes(arr))
             }
 
@@ -116,7 +137,7 @@ macro_rules! impl_nc_read_type {
                         raw.len()
                     )));
                 }
-                let bytes = &raw[..total_bytes];
+                let bytes = raw.get(..total_bytes).unwrap_or_default();
                 #[cfg(target_endian = "big")]
                 {
                     let mut values = Vec::<$ty>::with_capacity(count);
@@ -162,7 +183,7 @@ macro_rules! impl_nc_read_type {
                         raw.len()
                     )));
                 }
-                let bytes = &raw[..total_bytes];
+                let bytes = raw.get(..total_bytes).unwrap_or_default();
                 #[cfg(target_endian = "big")]
                 {
                     // SAFETY: `values` has capacity for `count` bytes and
@@ -200,6 +221,24 @@ impl_nc_read_type!(u16, NcType::UShort, 2);
 impl_nc_read_type!(u32, NcType::UInt, 4);
 impl_nc_read_type!(i64, NcType::Int64, 8);
 impl_nc_read_type!(u64, NcType::UInt64, 8);
+
+pub(super) fn subslice<T>(data: &[T], start: usize, end: usize) -> Result<&[T]> {
+    data.get(start..end).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "range {start}..{end} is out of bounds for length {}",
+            data.len()
+        ))
+    })
+}
+
+pub(super) fn subslice_mut<T>(data: &mut [T], start: usize, end: usize) -> Result<&mut [T]> {
+    let len = data.len();
+    data.get_mut(start..end).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "range {start}..{end} is out of bounds for length {len}"
+        ))
+    })
+}
 
 /// Read the entire data for a non-record variable into an ndarray.
 ///
@@ -241,7 +280,7 @@ pub fn read_non_record_variable<T: NcReadType>(
         )));
     }
 
-    let data_slice = &file_data[offset..end];
+    let data_slice = subslice(file_data, offset, end)?;
     let values = T::decode_bulk_be(data_slice, total_elements)?;
 
     let shape = checked_variable_shape(var)?;
@@ -365,7 +404,7 @@ pub fn read_non_record_variable_into<T: NcReadType>(
         )));
     }
 
-    T::decode_bulk_be_into(&file_data[offset..end], dst)
+    T::decode_bulk_be_into(subslice(file_data, offset, end)?, dst)
 }
 
 /// Read a non-record variable from range-backed storage into a caller-provided buffer.
@@ -422,12 +461,17 @@ pub fn read_record_variable<T: NcReadType>(
     let shape = checked_record_shape(var, numrecs)?;
     let elements_per_record = checked_record_elements_per_record(var)?;
     let bytes_per_record = variable_data_bytes::<T>(var.name.as_str(), elements_per_record)?;
-    let total_elements = shape[0].checked_mul(elements_per_record).ok_or_else(|| {
-        Error::InvalidData(format!(
-            "record variable '{}' element count exceeds platform usize",
-            var.name
-        ))
+    let record_count = shape.first().copied().ok_or_else(|| {
+        Error::InvalidData("record variable must have at least one dimension".to_string())
     })?;
+    let total_elements = record_count
+        .checked_mul(elements_per_record)
+        .ok_or_else(|| {
+            Error::InvalidData(format!(
+                "record variable '{}' element count exceeds platform usize",
+                var.name
+            ))
+        })?;
 
     // Validate that every record fits in the file before allocating, so a
     // crafted `numrecs` cannot force a huge up-front allocation.
@@ -531,7 +575,11 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
         return read_record_variable_from_storage(storage, var, numrecs, record_stride);
     }
 
-    let records_per_chunk = (policy.target_chunk_bytes / bytes_per_record.max(1)).max(1);
+    let records_per_chunk = policy
+        .target_chunk_bytes
+        .checked_div(bytes_per_record)
+        .unwrap_or(1)
+        .max(1);
     let elements_per_chunk = records_per_chunk
         .checked_mul(elements_per_record)
         .ok_or_else(|| {
@@ -653,8 +701,8 @@ pub fn read_record_variable_into<T: NcReadType>(
             ))
         })?;
         T::decode_bulk_be_into(
-            &file_data[rec_offset..rec_end],
-            &mut dst[dst_start..dst_end],
+            subslice(file_data, rec_offset, rec_end)?,
+            subslice_mut(dst, dst_start, dst_end)?,
         )?;
     }
 
@@ -718,7 +766,7 @@ pub(crate) fn read_record_variable_into_from_storage<T: NcReadType>(
                 var.name
             ))
         })?;
-        T::decode_bulk_be_into(rec_slice.as_ref(), &mut dst[dst_start..dst_end])?;
+        T::decode_bulk_be_into(rec_slice.as_ref(), subslice_mut(dst, dst_start, dst_end)?)?;
     }
 
     Ok(())
@@ -746,7 +794,7 @@ pub fn compute_record_stride(variables: &[NcVariable]) -> Result<u64> {
             let padded = if rem == 0 {
                 size
             } else {
-                size.checked_add(4 - rem).ok_or_else(|| {
+                size.checked_add(4u64.saturating_sub(rem)).ok_or_else(|| {
                     Error::InvalidData(format!(
                         "record variable '{}' padded record size exceeds u64",
                         v.name
@@ -787,7 +835,9 @@ fn checked_record_shape(var: &NcVariable, numrecs: u64) -> Result<Vec<usize>> {
             "record variable must have at least one dimension".to_string(),
         ));
     }
-    shape[0] = crate::types::checked_usize_from_u64(numrecs, "record count")?;
+    if let Some(first) = shape.first_mut() {
+        *first = crate::types::checked_usize_from_u64(numrecs, "record count")?;
+    }
     Ok(shape)
 }
 
@@ -829,7 +879,7 @@ pub(crate) fn validate_record_span(
     if numrecs == 0 {
         return Ok(());
     }
-    let last_record_start = record_byte_offset(var, numrecs - 1, record_stride)?;
+    let last_record_start = record_byte_offset(var, numrecs.saturating_sub(1), record_stride)?;
     let end = last_record_start
         .checked_add(bytes_per_record)
         .ok_or_else(|| {
@@ -875,7 +925,10 @@ pub(crate) fn read_contiguous_range_parallel<T: NcReadType>(
     }
 
     let elem_size = T::element_size();
-    let elements_per_chunk = (target_chunk_bytes / elem_size.max(1)).max(1);
+    let elements_per_chunk = target_chunk_bytes
+        .checked_div(elem_size)
+        .unwrap_or(1)
+        .max(1);
     let mut values = vec![T::default(); total_elements];
     values
         .par_chunks_mut(elements_per_chunk)
@@ -973,7 +1026,7 @@ fn read_record_chunk_into<T: NcReadType>(
                     plan.var.name
                 ))
             })?;
-        T::decode_bulk_be_into(data.as_ref(), &mut dst[dst_start..dst_end])?;
+        T::decode_bulk_be_into(data.as_ref(), subslice_mut(dst, dst_start, dst_end)?)?;
     }
     Ok(())
 }

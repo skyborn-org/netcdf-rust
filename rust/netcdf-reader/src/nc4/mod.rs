@@ -201,10 +201,9 @@ impl Nc4File {
             self.dimension_extents()?,
         )?;
         let _ = self.metadata_tree.set(metadata_tree);
-        Ok(self
-            .metadata_tree
+        self.metadata_tree
             .get()
-            .expect("metadata tree must be initialized after successful build"))
+            .ok_or_else(|| Error::InvalidData("metadata tree was not initialized".to_string()))
     }
 
     /// Check if this file uses the classic data model (`_nc3_strict`).
@@ -385,10 +384,9 @@ impl Nc4File {
         }
         let extents = groups::collect_dimension_extents(&self.hdf5)?;
         let _ = self.dimension_extents.set(extents);
-        Ok(self
-            .dimension_extents
+        self.dimension_extents
             .get()
-            .expect("dimension extents initialized"))
+            .ok_or_else(|| Error::InvalidData("dimension extents were not initialized".to_string()))
     }
 
     fn dataset(&self, path: &str) -> Result<hdf5_reader::Dataset> {
@@ -417,10 +415,9 @@ impl Nc4File {
             self.dimension_extents()?,
         )?;
         let _ = self.root_metadata.set(root_metadata);
-        Ok(self
-            .root_metadata
+        self.root_metadata
             .get()
-            .expect("root metadata must be initialized after successful build"))
+            .ok_or_else(|| Error::InvalidData("root metadata was not initialized".to_string()))
     }
 }
 

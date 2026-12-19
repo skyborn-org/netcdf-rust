@@ -160,6 +160,73 @@ fn magic_bytes(bytes: &[u8]) -> [u8; 8] {
     magic
 }
 
+/// Groups from the variable's own group up to the root group (nearest first).
+#[cfg(feature = "cf")]
+fn ancestor_groups<'a>(root: &'a NcGroup, name: &str) -> Vec<&'a NcGroup> {
+    let mut path = parent_group_path(name);
+    let mut groups = Vec::new();
+    loop {
+        if let Some(group) = root.group(path) {
+            groups.push(group);
+        }
+        if path.is_empty() {
+            break;
+        }
+        path = path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
+    }
+    groups
+}
+
+/// CF axes of `variable` (addressed by `name`), resolving coordinate variables
+/// through the variable's group and then each ancestor group.
+#[cfg(feature = "cf")]
+fn variable_axes_in_tree<'a>(
+    root: &'a NcGroup,
+    variable: &NcVariable,
+    name: &str,
+) -> Vec<cf::CfCoordinateAxis<'a>> {
+    let mut axes: Vec<cf::CfCoordinateAxis<'a>> = Vec::new();
+    for group in ancestor_groups(root, name) {
+        for axis in cf::discover_variable_axes(variable, group) {
+            // The nearest scope wins when a dimension name is shadowed.
+            if !axes
+                .iter()
+                .any(|seen| seen.dimension.name == axis.dimension.name)
+            {
+                axes.push(axis);
+            }
+        }
+    }
+    // Report axes in the variable's dimension order.
+    axes.sort_by_key(|axis| {
+        variable
+            .dimensions()
+            .iter()
+            .position(|dim| dim.name == axis.dimension.name)
+            .unwrap_or(usize::MAX)
+    });
+    axes
+}
+
+/// CF time coordinate of `variable` (addressed by `name`), resolving through
+/// the variable's group and then each ancestor group.
+#[cfg(feature = "cf")]
+fn variable_time_coordinate_in_tree<'a>(
+    root: &'a NcGroup,
+    variable: &NcVariable,
+    name: &str,
+) -> Result<Option<cf::CfTimeCoordinate<'a>>> {
+    for group in ancestor_groups(root, name) {
+        if let Some(found) = cf::discover_variable_time_coordinate(variable, group)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(feature = "cf")]
 fn parent_group_path(path: &str) -> &str {
     let trimmed = path.trim_matches('/');
@@ -167,6 +234,75 @@ fn parent_group_path(path: &str) -> &str {
         .rsplit_once('/')
         .map(|(group_path, _)| group_path)
         .unwrap_or("")
+}
+
+/// Apply a hyperslab selection to an in-memory NC4 char array.
+///
+/// Mirrors the classic backend: a zero step and a start beyond the dimension
+/// length are errors, while `end` is clamped to the dimension length.
+#[cfg(feature = "netcdf4")]
+fn slice_char_array(
+    full: &ArrayD<u8>,
+    shape: &[u64],
+    name: &str,
+    selection: &NcSliceInfo,
+) -> Result<ArrayD<u8>> {
+    if selection.selections.len() != shape.len() {
+        return Err(Error::InvalidData(format!(
+            "slice selection rank {} does not match variable '{}' rank {}",
+            selection.selections.len(),
+            name,
+            shape.len()
+        )));
+    }
+    let mut view = full.view();
+    let mut axis_offset = 0usize;
+    for (dim_idx, elem) in selection.selections.iter().enumerate() {
+        let dim_len_u64 = shape.get(dim_idx).copied().ok_or_else(|| {
+            Error::InvalidData(format!("missing dimension {dim_idx} for '{name}'"))
+        })?;
+        let dim_len = usize::try_from(dim_len_u64)
+            .map_err(|_| Error::InvalidData("slice dimension length exceeds usize".to_string()))?;
+        match *elem {
+            NcSliceInfoElem::Index(i) => {
+                let idx = usize::try_from(i)
+                    .map_err(|_| Error::InvalidData("slice index exceeds usize".to_string()))?;
+                if idx >= dim_len {
+                    return Err(Error::InvalidData(format!(
+                        "slice index {idx} out of bounds for dim len {dim_len}"
+                    )));
+                }
+                view.index_axis_inplace(ndarray::Axis(axis_offset), idx);
+            }
+            NcSliceInfoElem::Slice { start, end, step } => {
+                if step == 0 {
+                    return Err(Error::InvalidData("slice step cannot be 0".to_string()));
+                }
+                if start > dim_len_u64 {
+                    return Err(Error::InvalidData(format!(
+                        "slice start {start} out of bounds for dimension {dim_idx} (size {dim_len_u64})"
+                    )));
+                }
+                // `end` is clamped to the dimension length (u64::MAX means "to the end").
+                let e = usize::try_from(end.min(dim_len_u64))
+                    .map_err(|_| Error::InvalidData("slice end exceeds usize".to_string()))?;
+                let s = usize::try_from(start)
+                    .map_err(|_| Error::InvalidData("slice start exceeds usize".to_string()))?;
+                let st = isize::try_from(step)
+                    .map_err(|_| Error::InvalidData("slice step exceeds isize".to_string()))?;
+                let s = isize::try_from(s.min(e))
+                    .map_err(|_| Error::InvalidData("slice start exceeds isize".to_string()))?;
+                let e = isize::try_from(e)
+                    .map_err(|_| Error::InvalidData("slice end exceeds isize".to_string()))?;
+                view.slice_axis_inplace(
+                    ndarray::Axis(axis_offset),
+                    ndarray::Slice::new(s, Some(e), st),
+                );
+                axis_offset += 1;
+            }
+        }
+    }
+    Ok(view.to_owned())
 }
 
 impl NcFile {
@@ -384,8 +520,7 @@ impl NcFile {
     #[cfg(feature = "cf")]
     pub fn cf_variable_axes(&self, name: &str) -> Result<Vec<cf::CfCoordinateAxis<'_>>> {
         let variable = self.variable(name)?;
-        let group = self.group(parent_group_path(name))?;
-        Ok(cf::discover_variable_axes(variable, group))
+        Ok(variable_axes_in_tree(self.root_group()?, variable, name))
     }
 
     /// Discover CF time coordinate variables in a group.
@@ -402,8 +537,7 @@ impl NcFile {
         name: &str,
     ) -> Result<Option<cf::CfTimeCoordinate<'_>>> {
         let variable = self.variable(name)?;
-        let group = self.group(parent_group_path(name))?;
-        cf::discover_variable_time_coordinate(variable, group)
+        variable_time_coordinate_in_tree(self.root_group()?, variable, name)
     }
 
     /// Find a group attribute by name or path relative to the root group.
@@ -599,7 +733,16 @@ impl NcFile {
                         actual: format!("{:?}", var.dtype),
                     });
                 }
-                let shape: Vec<usize> = var.shape().into_iter().map(|d| d as usize).collect();
+                let shape: Vec<usize> = var
+                    .shape()
+                    .into_iter()
+                    .map(|d| usize::try_from(d))
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| {
+                        Error::InvalidData(format!(
+                            "char variable '{name}' dimension exceeds usize"
+                        ))
+                    })?;
                 let bytes = n.read_variable_raw_bytes(name)?;
                 ArrayD::from_shape_vec(ndarray::IxDyn(&shape), bytes).map_err(|e| {
                     Error::InvalidData(format!("char array shape mismatch for {name}: {e}"))
@@ -616,46 +759,7 @@ impl NcFile {
             NcFileInner::Nc4(_) => {
                 let full = self.read_char_bytes(name)?;
                 let var = self.variable(name)?;
-                let shape = var.shape();
-                if selection.selections.len() != shape.len() {
-                    return Err(Error::InvalidData(format!(
-                        "slice selection rank {} does not match variable '{}' rank {}",
-                        selection.selections.len(),
-                        name,
-                        shape.len()
-                    )));
-                }
-                let mut view = full.view();
-                let mut axis_offset = 0usize;
-                for (dim_idx, elem) in selection.selections.iter().enumerate() {
-                    let dim_len = shape[dim_idx] as usize;
-                    match *elem {
-                        NcSliceInfoElem::Index(i) => {
-                            let idx = usize::try_from(i).map_err(|_| {
-                                Error::InvalidData("slice index exceeds usize".to_string())
-                            })?;
-                            if idx >= dim_len {
-                                return Err(Error::InvalidData(format!(
-                                    "slice index {idx} out of bounds for dim len {dim_len}"
-                                )));
-                            }
-                            view.index_axis_inplace(ndarray::Axis(axis_offset), idx);
-                        }
-                        NcSliceInfoElem::Slice { start, end, step } => {
-                            let s = (start as usize).min(dim_len);
-                            let e = (end as usize).min(dim_len);
-                            let st = isize::try_from(step).map_err(|_| {
-                                Error::InvalidData("slice step exceeds isize".to_string())
-                            })?;
-                            view.slice_axis_inplace(
-                                ndarray::Axis(axis_offset),
-                                ndarray::Slice::new(s as isize, Some(e as isize), st),
-                            );
-                            axis_offset += 1;
-                        }
-                    }
-                }
-                Ok(view.to_owned())
+                slice_char_array(&full, &var.shape(), name, selection)
             }
         }
     }
@@ -1707,5 +1811,118 @@ mod tests {
             file.group("nonexistent").unwrap_err(),
             Error::GroupNotFound(_)
         ));
+    }
+
+    #[cfg(feature = "cf")]
+    mod cf_nested {
+        use super::super::*;
+        use crate::types::{NcAttrValue, NcAttribute};
+
+        fn dim(name: &str, size: u64) -> NcDimension {
+            NcDimension {
+                name: name.into(),
+                size,
+                is_unlimited: false,
+            }
+        }
+
+        fn var(name: &str, dims: Vec<NcDimension>, attrs: Vec<(&str, &str)>) -> NcVariable {
+            NcVariable {
+                name: name.into(),
+                dimensions: dims,
+                dtype: NcType::Double,
+                attributes: attrs
+                    .into_iter()
+                    .map(|(k, v)| NcAttribute {
+                        name: k.into(),
+                        value: NcAttrValue::Chars(v.into()),
+                    })
+                    .collect(),
+                data_offset: 0,
+                _data_size: 0,
+                is_record_var: false,
+                record_size: 0,
+            }
+        }
+
+        fn nested_tree() -> (NcGroup, NcVariable) {
+            let time = var(
+                "time",
+                vec![dim("time", 3)],
+                vec![("units", "days since 2000-01-01")],
+            );
+            let lat = var("lat", vec![dim("lat", 2)], vec![("units", "degrees_north")]);
+            let temp = var("temp", vec![dim("time", 3), dim("lat", 2)], vec![]);
+            let sub = NcGroup {
+                name: "sub".into(),
+                dimensions: vec![],
+                variables: vec![temp.clone()],
+                attributes: vec![],
+                groups: vec![],
+            };
+            let root = NcGroup {
+                name: "/".into(),
+                dimensions: vec![dim("time", 3), dim("lat", 2)],
+                variables: vec![time, lat],
+                attributes: vec![],
+                groups: vec![sub],
+            };
+            (root, temp)
+        }
+
+        #[test]
+        fn nested_group_variable_finds_ancestor_time_coordinate() {
+            let (root, temp) = nested_tree();
+            let found = variable_time_coordinate_in_tree(&root, &temp, "sub/temp")
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.variable.name(), "time");
+        }
+
+        #[test]
+        fn nested_group_variable_finds_ancestor_axes() {
+            let (root, temp) = nested_tree();
+            let axes = variable_axes_in_tree(&root, &temp, "sub/temp");
+            let names: Vec<&str> = axes.iter().map(|a| a.variable.name()).collect();
+            assert_eq!(names, vec!["time", "lat"]);
+            assert_eq!(ancestor_groups(&root, "sub/temp").len(), 2);
+            assert_eq!(ancestor_groups(&root, "/temp").len(), 1);
+        }
+    }
+
+    #[cfg(feature = "netcdf4")]
+    mod char_slice {
+        use super::super::*;
+
+        fn full() -> ArrayD<u8> {
+            ArrayD::from_shape_vec(ndarray::IxDyn(&[2, 4]), (0u8..8).collect()).unwrap()
+        }
+
+        fn slice(start: u64, end: u64, step: u64) -> NcSliceInfo {
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Index(1),
+                    NcSliceInfoElem::Slice { start, end, step },
+                ],
+            }
+        }
+
+        #[test]
+        fn zero_step_is_an_error_not_a_panic() {
+            assert!(slice_char_array(&full(), &[2, 4], "c", &slice(0, 4, 0)).is_err());
+        }
+
+        #[test]
+        fn out_of_bounds_start_is_an_error() {
+            assert!(slice_char_array(&full(), &[2, 4], "c", &slice(5, 8, 1)).is_err());
+        }
+
+        #[test]
+        fn end_is_clamped_and_start_at_len_is_empty() {
+            let got = slice_char_array(&full(), &[2, 4], "c", &slice(1, u64::MAX, 2)).unwrap();
+            assert_eq!(got.iter().copied().collect::<Vec<_>>(), vec![5, 7]);
+            let empty = slice_char_array(&full(), &[2, 4], "c", &slice(4, 9, 1)).unwrap();
+            assert!(empty.is_empty());
+        }
     }
 }
