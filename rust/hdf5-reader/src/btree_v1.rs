@@ -408,8 +408,16 @@ fn collect_recursive(
             }
         }
     } else {
-        // Internal node — recurse into each child.
-        for child_addr in &node.children {
+        // Internal node — recurse only into children whose key interval may
+        // overlap the requested chunk bounds.
+        for (i, child_addr) in node.children.iter().enumerate() {
+            if let Some(bounds) = context.chunk_bounds {
+                let low = raw_data_key_offsets(node.keys.get(i));
+                let high = raw_data_key_offsets(node.keys.get(i.saturating_add(1)));
+                if !bounds_may_contain_between(bounds, low, high, context.chunk_dims) {
+                    continue;
+                }
+            }
             collect_recursive(
                 context,
                 *child_addr,
@@ -485,8 +493,19 @@ fn collect_recursive_storage(
         usize_to_u64(node_len),
         "B-tree v1 traversal",
     )?;
-    let node_bytes = context.storage.read_range(address, node_len)?;
-    let mut cursor = Cursor::new(node_bytes.as_ref());
+    let tail_offset = address
+        .checked_add(usize_to_u64(header_len))
+        .ok_or(Error::OffsetOutOfBounds(address))?;
+    let tail_len = node_len.saturating_sub(header_len);
+    let mut node_bytes = Vec::with_capacity(node_len);
+    node_bytes.extend_from_slice(header.as_ref());
+    if tail_len > 0 {
+        node_bytes.resize(node_len, 0);
+        if let Some(tail) = node_bytes.get_mut(header_len..node_len) {
+            context.storage.read_range_into(tail_offset, tail)?;
+        }
+    }
+    let mut cursor = Cursor::new(&node_bytes);
     let node = BTreeV1Node::parse(
         &mut cursor,
         context.offset_size,
@@ -535,11 +554,18 @@ fn collect_recursive_storage(
         }
     } else {
         for (i, child_addr) in node.children.iter().enumerate() {
-            if let Some(set) = context.chunk_set {
+            if context.chunk_set.is_some() || context.chunk_bounds.is_some() {
                 let low = raw_data_key_offsets(node.keys.get(i));
                 let high = raw_data_key_offsets(node.keys.get(i.saturating_add(1)));
-                if !set.may_contain_between(low, high, context.chunk_dims) {
-                    continue;
+                if let Some(set) = context.chunk_set {
+                    if !set.may_contain_between(low, high, context.chunk_dims) {
+                        continue;
+                    }
+                }
+                if let Some(bounds) = context.chunk_bounds {
+                    if !bounds_may_contain_between(bounds, low, high, context.chunk_dims) {
+                        continue;
+                    }
                 }
             }
             collect_recursive_storage(
@@ -553,6 +579,80 @@ fn collect_recursive_storage(
     }
 
     Ok(())
+}
+
+/// Whether a chunk-index hyper-rectangle `first..=last` may contain any chunk
+/// lying lexicographically within `low..=high` (inclusive; `None` is unbounded).
+///
+/// Conservatively returns `true` whenever key metadata is missing or ranks do
+/// not match so pruning never skips a valid chunk.
+fn bounds_may_contain_between(
+    bounds: (&[u64], &[u64]),
+    low: Option<&[u64]>,
+    high: Option<&[u64]>,
+    chunk_dims: &[u32],
+) -> bool {
+    let (first, last) = bounds;
+    let ndim = first.len();
+    if ndim == 0 || last.len() != ndim || chunk_dims.len() < ndim {
+        return true;
+    }
+    if first.iter().zip(last).any(|(lo, hi)| lo > hi) {
+        return false;
+    }
+    let scale = |offsets: &[u64]| -> Option<Vec<u64>> {
+        let prefix = offsets.get(..ndim)?;
+        let mut scaled = Vec::with_capacity(ndim);
+        for (&offset, &chunk_dim) in prefix.iter().zip(chunk_dims) {
+            if chunk_dim == 0 {
+                return None;
+            }
+            scaled.push(offset.checked_div(u64::from(chunk_dim))?);
+        }
+        Some(scaled)
+    };
+    let low_idx = match low.map(scale) {
+        Some(None) => return true,
+        Some(Some(idx)) => idx,
+        None => first.to_vec(),
+    };
+    let Some(first_hit) = first_box_point_at_or_after(&low_idx, first, last) else {
+        return false;
+    };
+    match high.map(scale) {
+        Some(None) | None => true,
+        Some(Some(high_idx)) => first_hit <= high_idx,
+    }
+}
+
+/// Smallest point in the inclusive box `first..=last` that is lexicographically
+/// at or after `low`.
+fn first_box_point_at_or_after(low: &[u64], first: &[u64], last: &[u64]) -> Option<Vec<u64>> {
+    let ndim = first.len();
+    let mut point = Vec::with_capacity(ndim);
+    for dim in 0..ndim {
+        let (&lo, &hi, &target) = (first.get(dim)?, last.get(dim)?, low.get(dim)?);
+        if target < lo {
+            point.push(lo);
+            point.extend_from_slice(first.get(dim.saturating_add(1)..)?);
+            return Some(point);
+        }
+        if target <= hi {
+            point.push(target);
+            continue;
+        }
+        for back in (0..dim).rev() {
+            let (&back_hi, cur) = (last.get(back)?, point.get_mut(back)?);
+            if *cur < back_hi {
+                *cur = cur.saturating_add(1);
+                point.truncate(back.saturating_add(1));
+                point.extend_from_slice(first.get(back.saturating_add(1)..)?);
+                return Some(point);
+            }
+        }
+        return None;
+    }
+    Some(point)
 }
 
 fn raw_data_key_offsets(key: Option<&BTreeV1Key>) -> Option<&[u64]> {
@@ -888,5 +988,122 @@ mod tests {
         let storage = crate::storage::BytesStorage::new(data);
         let err = collect_btree_v1_leaves_storage(&storage, 0, 8, 8, None, &[], None).unwrap_err();
         assert!(err.to_string().contains("overlapping"));
+    }
+
+    #[test]
+    fn bounds_pruning_matches_brute_force_and_skips_unmatched_children() {
+        let shape = [4u64, 3, 2];
+        let chunk_dims = [2u32, 3, 4];
+        let mut all = Vec::new();
+        for a in 0..shape[0] {
+            for b in 0..shape[1] {
+                for c in 0..shape[2] {
+                    all.push(vec![a, b, c]);
+                }
+            }
+        }
+        let offsets = |p: &[u64]| vec![p[0] * 2, p[1] * 3, p[2] * 4, 0];
+        for &(first, last) in &[
+            ([0u64, 0, 0], [0u64, 2, 1]),
+            ([1, 1, 0], [2, 1, 0]),
+            ([0, 0, 1], [3, 0, 1]),
+            ([2, 2, 1], [3, 2, 1]),
+        ] {
+            for low in &all {
+                for high in all.iter().filter(|h| *h >= low) {
+                    let expected = all.iter().any(|p| {
+                        p >= low && p <= high && (0..3).all(|d| p[d] >= first[d] && p[d] <= last[d])
+                    });
+                    assert_eq!(
+                        bounds_may_contain_between(
+                            (&first, &last),
+                            Some(&offsets(low)),
+                            Some(&offsets(high)),
+                            &chunk_dims,
+                        ),
+                        expected,
+                        "box={first:?}..={last:?} key={low:?}..={high:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify a 2-level raw-data B-tree skips the unmatched leaf node completely.
+        let undef8 = u64::MAX;
+        let leaf_a = build_rawdata_node(
+            0,
+            2,
+            undef8,
+            undef8,
+            &[
+                (16, 0, vec![0, 0]),
+                (16, 0, vec![4, 0]),
+                (16, 0, vec![8, 0]),
+            ],
+            &[0x1000, 0x2000],
+            8,
+        );
+        let leaf_b = build_rawdata_node(
+            0,
+            2,
+            undef8,
+            undef8,
+            &[
+                (16, 0, vec![8, 0]),
+                (16, 0, vec![12, 0]),
+                (16, 0, vec![16, 0]),
+            ],
+            &[0x3000, 0x4000],
+            8,
+        );
+        let root = build_rawdata_node(
+            1,
+            2,
+            undef8,
+            undef8,
+            &[(0, 0, vec![0, 0]), (0, 0, vec![8, 0]), (0, 0, vec![16, 0])],
+            &[512, 1024],
+            8,
+        );
+        let mut image = vec![0u8; 1536];
+        image[..root.len()].copy_from_slice(&root);
+        image[512..512 + leaf_a.len()].copy_from_slice(&leaf_a);
+        image[1024..1024 + leaf_b.len()].copy_from_slice(&leaf_b);
+
+        struct Spy(crate::storage::BytesStorage, std::sync::Mutex<Vec<u64>>);
+        impl Storage for Spy {
+            fn len(&self) -> u64 {
+                self.0.len()
+            }
+            fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
+                self.1.lock().unwrap().push(offset);
+                self.0.read_range(offset, len)
+            }
+            fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+                self.1.lock().unwrap().push(offset);
+                self.0.read_range_into(offset, dst)
+            }
+        }
+        let spy = Spy(
+            crate::storage::BytesStorage::new(image.clone()),
+            Default::default(),
+        );
+        let first = [0u64];
+        let last = [0u64];
+        let hits =
+            collect_btree_v1_leaves_storage(&spy, 0, 8, 8, Some(1), &[4], Some((&first, &last)))
+                .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, 0x1000);
+        let offsets_read = spy.1.lock().unwrap().clone();
+        assert!(
+            offsets_read.iter().all(|&off| off < 1024),
+            "unmatched child at offset 1024 must be pruned, reads={offsets_read:?}"
+        );
+
+        let mem_hits =
+            collect_btree_v1_leaves(&image, 0, 8, 8, Some(1), &[4], Some((&first, &last))).unwrap();
+        assert_eq!(mem_hits.len(), 1);
+        assert_eq!(mem_hits[0].1, 0x1000);
     }
 }

@@ -26,6 +26,7 @@ pub mod attribute_api;
 pub mod dataset;
 pub mod datatype_api;
 pub mod group;
+pub mod manifest;
 pub mod reference;
 pub mod storage;
 
@@ -50,7 +51,6 @@ use std::sync::{Arc, OnceLock};
 use memmap2::Mmap;
 // parking_lot::Mutex used via fully-qualified paths in HeaderCache and constructors.
 
-use cache::ChunkCache;
 use error::{Error, Result};
 use global_heap::{GlobalHeapCache, GlobalHeapCollection};
 use group::Group;
@@ -62,15 +62,24 @@ use superblock::Superblock;
 
 // Re-exports
 pub use attribute_api::{Attribute, RawAttribute};
-pub use cache::ChunkCacheStats;
+pub use cache::{
+    ChunkCache, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats,
+    DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION, DEFAULT_MIN_AUTO_CACHE_SLOTS,
+};
 use dataset::DatasetTemplate;
-pub use dataset::{Dataset, DatasetChunk, DatasetChunkIterator, SliceInfo, SliceInfoElem};
+pub use dataset::{
+    Dataset, DatasetChunk, DatasetChunkIterator, RawChunk, SliceInfo, SliceInfoElem,
+};
 pub use datatype_api::{
     dtype_element_size, CompoundField, EnumMember, H5Type, ReferenceType, StringEncoding,
     StringPadding, StringSize, VarLenKind,
 };
 pub use error::ByteOrder;
 pub use filters::FilterRegistry;
+pub use manifest::{
+    map_filters_to_zarr, ChunkManifest, ChunkSpan, ManifestChunk, ManifestLayout, ZarrCodec,
+    ZarrFilterMapping,
+};
 pub use messages::datatype::Datatype;
 pub use storage::{
     BlockCacheStats, BlockCacheStorage, BytesStorage, FileStorage, MmapStorage,
@@ -843,10 +852,10 @@ impl Hdf5File {
             0 => storage,
             base => Arc::new(storage::OffsetStorage::new(storage, base)),
         };
-        let chunk_cache = Arc::new(ChunkCache::new(
-            parent.chunk_cache.capacity_bytes(),
-            parent.chunk_cache.capacity_slots(),
-        ));
+        let chunk_cache = Arc::new(
+            ChunkCache::with_config(parent.chunk_cache.config())
+                .unwrap_or_else(|_| ChunkCache::new(0, parent.chunk_cache.capacity_slots())),
+        );
         Ok(Hdf5File {
             context: Arc::new(FileContext {
                 storage,
@@ -1034,6 +1043,57 @@ impl Hdf5File {
     /// Return current chunk-cache statistics for this file.
     pub fn chunk_cache_stats(&self) -> ChunkCacheStats {
         self.context.chunk_cache.stats()
+    }
+
+    /// Return the active file-level chunk-cache configuration.
+    pub fn chunk_cache_config(&self) -> ChunkCacheConfig {
+        self.context.chunk_cache.config()
+    }
+
+    /// Reconfigure the file-level chunk cache (`nc_set_chunk_cache` equivalent).
+    pub fn set_chunk_cache(
+        &self,
+        max_bytes: usize,
+        max_slots: usize,
+        preemption: f64,
+    ) -> Result<()> {
+        self.context
+            .chunk_cache
+            .reconfigure(max_bytes, max_slots, preemption)
+    }
+
+    /// Extract a metadata-only [`ChunkManifest`] for the dataset at `path`
+    /// without reading chunk payloads.
+    pub fn chunk_manifest(&self, path: &str) -> Result<ChunkManifest> {
+        self.dataset(path)?.chunk_manifest()
+    }
+
+    /// Extract metadata-only [`ChunkManifest`] entries for every dataset in
+    /// the file, sorted by full HDF5 path, without reading chunk payloads.
+    pub fn chunk_manifests(&self) -> Result<Vec<(String, ChunkManifest)>> {
+        let root = self.root_group()?;
+        let mut manifests = Vec::new();
+        let mut stack = vec![(String::new(), root)];
+        while let Some((prefix, group)) = stack.pop() {
+            for dataset in group.datasets()? {
+                let full_path = if prefix.is_empty() {
+                    format!("/{}", dataset.name())
+                } else {
+                    format!("{prefix}/{}", dataset.name())
+                };
+                manifests.push((full_path, dataset.chunk_manifest()?));
+            }
+            for child in group.groups()? {
+                let child_path = if prefix.is_empty() {
+                    format!("/{}", child.name())
+                } else {
+                    format!("{prefix}/{}", child.name())
+                };
+                stack.push((child_path, child));
+            }
+        }
+        manifests.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(manifests)
     }
 
     /// Look up or parse an object header at the given address.

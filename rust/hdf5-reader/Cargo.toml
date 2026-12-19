@@ -19,7 +19,7 @@ hdf5-core = { path = "../hdf5-core" }
 ndarray = { workspace = true }
 thiserror = { workspace = true }
 memmap2 = { workspace = true }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 libc = "0.2"
 lru = "0.19"
 parking_lot = "0.12"

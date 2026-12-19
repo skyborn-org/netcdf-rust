@@ -15,6 +15,7 @@ use crate::messages::filter_pipeline::FilterDescription;
 
 thread_local! {
     static FILTER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static FILTER_SCRATCH_AUX: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Standard HDF5 filter IDs.
@@ -153,6 +154,26 @@ fn is_builtin_filter_active(
         })
 }
 
+/// Resolve the effective byte width for HDF5 shuffle (`H5Z_filter_shuffle`).
+///
+/// Per the HDF5 specification, `client_data[0]` records the shuffle byte width
+/// used when the chunk was encoded. When `client_data` is empty, falls back to
+/// `element_size`. Rejects an explicit width of `0`.
+pub(crate) fn resolve_shuffle_width(
+    filter: &FilterDescription,
+    element_size: usize,
+) -> Result<usize> {
+    match filter.client_data.first().copied() {
+        None => Ok(element_size),
+        Some(0) => Err(Error::InvalidData(
+            "shuffle filter byte width must be non-zero".into(),
+        )),
+        Some(width) => usize::try_from(width).map_err(|_| {
+            Error::InvalidData("shuffle filter byte width exceeds platform usize".into())
+        }),
+    }
+}
+
 fn is_builtin_shuffle_deflate(
     filters: &[FilterDescription],
     filter_mask: u32,
@@ -163,12 +184,36 @@ fn is_builtin_shuffle_deflate(
         && is_builtin_filter_active(&filters[1], filter_mask, 1, FILTER_DEFLATE, registry)
 }
 
+fn is_builtin_fletcher32_shuffle_deflate(
+    filters: &[FilterDescription],
+    filter_mask: u32,
+    registry: Option<&FilterRegistry>,
+) -> bool {
+    filters.len() == 3
+        && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_FLETCHER32, registry)
+        && is_builtin_filter_active(&filters[1], filter_mask, 1, FILTER_SHUFFLE, registry)
+        && is_builtin_filter_active(&filters[2], filter_mask, 2, FILTER_DEFLATE, registry)
+}
+
+fn is_builtin_shuffle_deflate_fletcher32(
+    filters: &[FilterDescription],
+    filter_mask: u32,
+    registry: Option<&FilterRegistry>,
+) -> bool {
+    filters.len() == 3
+        && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_SHUFFLE, registry)
+        && is_builtin_filter_active(&filters[1], filter_mask, 1, FILTER_DEFLATE, registry)
+        && is_builtin_filter_active(&filters[2], filter_mask, 2, FILTER_FLETCHER32, registry)
+}
+
 /// Apply the filter pipeline in reverse (decompression direction) into a
 /// caller-owned reusable buffer.
 ///
-/// For the common built-in `[shuffle, deflate]` and `[deflate]` pipelines,
-/// intermediate decompression reuses a thread-local scratch buffer and inflate
-/// state, yielding zero per-chunk heap allocations after warmup.
+/// For the common built-in `[fletcher32, shuffle, deflate]`,
+/// `[shuffle, deflate, fletcher32]`, `[shuffle, deflate]`, `[deflate]`,
+/// `[shuffle]`, and `[fletcher32]` pipelines, intermediate stages reuse
+/// thread-local scratch buffers and inflate state, yielding zero per-chunk
+/// heap allocations after warmup.
 pub fn apply_pipeline_into(
     data: &[u8],
     filters: &[FilterDescription],
@@ -178,14 +223,56 @@ pub fn apply_pipeline_into(
     max_output_len: Option<usize>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    // Fast path: all-builtin `[fletcher32, shuffle, deflate]` with none skipped.
+    if is_builtin_fletcher32_shuffle_deflate(filters, filter_mask, registry) {
+        let width = resolve_shuffle_width(&filters[1], element_size)?;
+        let deflate_limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| {
+            encoded_size_bound(FILTER_FLETCHER32, n)
+                .unwrap_or(MAX_FILTER_OUTPUT)
+                .min(MAX_FILTER_OUTPUT)
+        });
+        FILTER_SCRATCH.with(|inflated_cell| {
+            FILTER_SCRATCH_AUX.with(|unshuffled_cell| {
+                let mut inflated = inflated_cell.borrow_mut();
+                let mut unshuffled = unshuffled_cell.borrow_mut();
+                deflate::decompress_into(data, deflate_limit, &mut inflated)?;
+                shuffle::unshuffle_into(&inflated, width, &mut unshuffled);
+                let payload = fletcher32::verify_and_strip_slice(&unshuffled)?;
+                validate_output_limit("filter pipeline", payload.len(), max_output_len)?;
+                output.clear();
+                output.reserve(payload.len());
+                output.extend_from_slice(payload);
+                Result::Ok(())
+            })
+        })?;
+        return Ok(());
+    }
+
+    // Fast path: all-builtin `[shuffle, deflate, fletcher32]` with none skipped.
+    if is_builtin_shuffle_deflate_fletcher32(filters, filter_mask, registry) {
+        let width = resolve_shuffle_width(&filters[0], element_size)?;
+        let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
+        let verified = fletcher32::verify_and_strip_slice(data)?;
+        FILTER_SCRATCH.with(|scratch| {
+            let mut inflated = scratch.borrow_mut();
+            deflate::decompress_into(verified, limit, &mut inflated)?;
+            validate_output_limit("filter pipeline", inflated.len(), max_output_len)?;
+            shuffle::unshuffle_into(&inflated, width, output);
+            Result::Ok(())
+        })?;
+        validate_output_limit("filter pipeline", output.len(), max_output_len)?;
+        return Ok(());
+    }
+
     // Fast path: all-builtin `[shuffle, deflate]` with neither skipped.
     if is_builtin_shuffle_deflate(filters, filter_mask, registry) {
+        let width = resolve_shuffle_width(&filters[0], element_size)?;
         let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
         FILTER_SCRATCH.with(|scratch| {
             let mut inflated = scratch.borrow_mut();
             deflate::decompress_into(data, limit, &mut inflated)?;
             validate_output_limit("filter pipeline", inflated.len(), max_output_len)?;
-            shuffle::unshuffle_into(&inflated, element_size, output);
+            shuffle::unshuffle_into(&inflated, width, output);
             Result::Ok(())
         })?;
         validate_output_limit("filter pipeline", output.len(), max_output_len)?;
@@ -206,8 +293,21 @@ pub fn apply_pipeline_into(
     if filters.len() == 1
         && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_SHUFFLE, registry)
     {
+        let width = resolve_shuffle_width(&filters[0], element_size)?;
         validate_output_limit("filter pipeline", data.len(), max_output_len)?;
-        shuffle::unshuffle_into(data, element_size, output);
+        shuffle::unshuffle_into(data, width, output);
+        return Ok(());
+    }
+
+    // Fast path: single built-in fletcher32 filter.
+    if filters.len() == 1
+        && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_FLETCHER32, registry)
+    {
+        let payload = fletcher32::verify_and_strip_slice(data)?;
+        validate_output_limit("filter pipeline", payload.len(), max_output_len)?;
+        output.clear();
+        output.reserve(payload.len());
+        output.extend_from_slice(payload);
         return Ok(());
     }
 
@@ -235,8 +335,11 @@ pub fn apply_pipeline_with_limit(
     registry: Option<&FilterRegistry>,
     max_output_len: Option<usize>,
 ) -> Result<Vec<u8>> {
-    // Fast path: avoid allocating an intermediate buffer for `[shuffle, deflate]`.
-    if is_builtin_shuffle_deflate(filters, filter_mask, registry) {
+    // Fast path: avoid allocating intermediate buffers for common multi-stage pipelines.
+    if is_builtin_shuffle_deflate(filters, filter_mask, registry)
+        || is_builtin_fletcher32_shuffle_deflate(filters, filter_mask, registry)
+        || is_builtin_shuffle_deflate_fletcher32(filters, filter_mask, registry)
+    {
         let mut output = Vec::new();
         apply_pipeline_into(
             data,
@@ -366,7 +469,10 @@ fn apply_builtin_filter_with_limit(
     let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
     match filter.id {
         FILTER_DEFLATE => deflate::decompress_with_limit(data, limit),
-        FILTER_SHUFFLE => Ok(shuffle::unshuffle(data, element_size)),
+        FILTER_SHUFFLE => {
+            let width = resolve_shuffle_width(filter, element_size)?;
+            Ok(shuffle::unshuffle(data, width))
+        }
         FILTER_FLETCHER32 => fletcher32::verify_and_strip(data),
         FILTER_SZIP => szip::decompress_with_limit(data, &filter.client_data, limit),
         FILTER_NBIT => nbit::decompress_with_limit(data, &filter.client_data, limit),

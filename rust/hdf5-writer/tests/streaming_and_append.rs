@@ -371,3 +371,137 @@ fn appender_rejects_corrupted_superblock_cleanly() {
     bytes[45] ^= 0xFF;
     assert!(Hdf5Appender::open(Cursor::new(bytes)).is_err());
 }
+
+#[test]
+fn raw_chunk_passthrough_preserves_compressed_bytes_and_filter_mask() {
+    let values: Vec<f32> = (0..48).map(|i| (i as f32) * 0.75 - 3.0).collect();
+    let mut src_def = StreamingDatasetDef::typed::<f32>("field", vec![6, 8]).chunked(vec![2, 4]);
+    for f in combo_filters(5) {
+        src_def = src_def.filter(f);
+    }
+    let mut src_writer = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![src_def],
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let src_id = src_writer.dataset_id("field").unwrap();
+    src_writer
+        .write_slab(src_id, &[0, 0], &[6, 8], &f32_bytes(&values))
+        .unwrap();
+    let src_bytes = src_writer.finish().unwrap().into_inner();
+    let src_file = Hdf5File::from_bytes(&src_bytes).unwrap();
+    let src_ds = src_file.dataset("/field").unwrap();
+
+    // Copy every chunk verbatim via read_raw_chunk -> write_raw_chunk, plus
+    // inject one chunk with all filters masked out (filter_mask = 0b111).
+    let mut dst_def = StreamingDatasetDef::typed::<f32>("field", vec![6, 8]).chunked(vec![2, 4]);
+    for f in combo_filters(5) {
+        dst_def = dst_def.filter(f);
+    }
+    let mut dst_writer = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![dst_def],
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let dst_id = dst_writer.dataset_id("field").unwrap();
+
+    let mut expected_raw = Vec::new();
+    for r in 0..3u64 {
+        for c in 0..2u64 {
+            let chunk = src_ds.read_raw_chunk(&[r, c]).unwrap().unwrap();
+            if r == 2 && c == 1 {
+                let mut raw_unfiltered = Vec::with_capacity(8 * 4);
+                for dr in 0..2u64 {
+                    for dc in 0..4u64 {
+                        let idx = ((r * 2 + dr) * 8 + (c * 4 + dc)) as usize;
+                        raw_unfiltered.extend_from_slice(&values[idx].to_le_bytes());
+                    }
+                }
+                dst_writer
+                    .write_raw_chunk(dst_id, &[r, c], 0b111, &raw_unfiltered)
+                    .unwrap();
+                expected_raw.push((r, c, 0b111u32, raw_unfiltered));
+            } else {
+                dst_writer
+                    .write_raw_chunk(dst_id, &[r, c], chunk.filter_mask, &chunk.data)
+                    .unwrap();
+                expected_raw.push((r, c, chunk.filter_mask, chunk.data));
+            }
+        }
+    }
+    // Invalid filter_mask bit beyond declared pipeline must be rejected.
+    assert!(dst_writer
+        .write_raw_chunk(dst_id, &[0, 0], 0b1000, &[0u8; 32])
+        .is_err());
+
+    let dst_bytes = dst_writer.finish().unwrap().into_inner();
+    let dst_file = Hdf5File::from_bytes(&dst_bytes).unwrap();
+    let dst_ds = dst_file.dataset("/field").unwrap();
+
+    for (r, c, mask, payload) in expected_raw {
+        let got = dst_ds.read_raw_chunk(&[r, c]).unwrap().unwrap();
+        assert_eq!(got.filter_mask, mask);
+        assert_eq!(got.data, payload);
+    }
+
+    let decoded = dst_ds.read_array::<f32>().unwrap();
+    assert!(equal_f32_nan(
+        decoded.as_slice_memory_order().unwrap(),
+        &values
+    ));
+}
+
+#[test]
+fn targeted_btree_v1_lookup_reads_subset_of_multi_level_tree() {
+    // 200 chunks of 1x4 f32 exceeds BTREE_V1_MAX_CHILDREN (64), forcing a
+    // multi-level v1 B-tree.
+    let num_steps = 200u64;
+    let values: Vec<f32> = (0..(num_steps * 4)).map(|i| i as f32).collect();
+    let def = StreamingDatasetDef::typed::<f32>("series", vec![num_steps, 4]).chunked(vec![1, 4]);
+    let mut writer = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![def],
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let id = writer.dataset_id("series").unwrap();
+    writer
+        .write_slab(id, &[0, 0], &[num_steps, 4], &f32_bytes(&values))
+        .unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+
+    let file = Hdf5File::from_bytes(&bytes).unwrap();
+    let ds = file.dataset("/series").unwrap();
+    let chunk = ds.read_raw_chunk(&[0, 0]).unwrap().unwrap();
+    assert_eq!(chunk.data, f32_bytes(&values[..4]));
+    let last = ds.read_raw_chunk(&[num_steps - 1, 0]).unwrap().unwrap();
+    assert_eq!(
+        last.data,
+        f32_bytes(&values[(num_steps as usize - 1) * 4..])
+    );
+    let slice = ds
+        .read_slice::<f32>(&hdf5_reader::SliceInfo {
+            selections: vec![
+                hdf5_reader::SliceInfoElem::Slice {
+                    start: 5,
+                    end: 6,
+                    step: 1,
+                },
+                hdf5_reader::SliceInfoElem::Slice {
+                    start: 0,
+                    end: 4,
+                    step: 1,
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(slice.as_slice_memory_order().unwrap(), &values[20..24]);
+}
