@@ -1,0 +1,23 @@
+[package]
+name = "netcdf-planner"
+description = "OS/cgroup/scheduler memory probe, scoped Rayon pool, cooperative host lease, and N-D chunk wavefront planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/netcdf-planner"
+keywords = ["netcdf", "planner", "rayon", "hpc", "streaming"]
+categories = ["science", "concurrency", "memory-management"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rayon = "1"
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
