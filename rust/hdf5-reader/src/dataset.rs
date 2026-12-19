@@ -85,13 +85,14 @@ use crate::attribute_api::{
     collect_attribute_messages_storage, decode_string, decoded_vlen_strings_storage,
     read_one_vlen_string_storage, resolve_vlen_bytes_storage, Attribute,
 };
-use crate::cache::{ChunkCache, ChunkCacheStats, ChunkKey};
+use crate::cache::{ChunkCache, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats, ChunkKey};
 use crate::chunk_index;
 use crate::datatype_api::H5Type;
 use crate::error::{ByteOrder, Error, Result};
 use crate::filters::{self, FilterRegistry};
 use crate::io::Cursor;
 use crate::local_heap::LocalHeap;
+use crate::manifest::{datatype_byte_order, ChunkManifest, ManifestChunk, ManifestLayout};
 use crate::messages::attribute::AttributeMessage;
 use crate::messages::dataspace::{DataspaceMessage, DataspaceType};
 use crate::messages::datatype::{Datatype, StringSize, VarLenKind};
@@ -846,6 +847,15 @@ pub struct Dataset {
     pub(crate) filter_registry: Arc<FilterRegistry>,
 }
 
+/// Raw, unfiltered chunk payload and filter mask as stored on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawChunk {
+    /// Per-chunk HDF5 filter mask (bit `i` set means filter `i` was skipped).
+    pub filter_mask: u32,
+    /// Raw (possibly compressed/filtered) bytes from storage.
+    pub data: Vec<u8>,
+}
+
 /// One decoded chunk from a chunked dataset.
 pub struct DatasetChunk {
     offsets: Vec<u64>,
@@ -1197,9 +1207,310 @@ impl Dataset {
         })
     }
 
-    /// Return current chunk-cache statistics for this dataset's file.
+    /// Return current chunk-cache statistics for this dataset's handle.
     pub fn chunk_cache_stats(&self) -> ChunkCacheStats {
         self.chunk_cache.stats()
+    }
+
+    /// Return the active chunk-cache configuration for this dataset handle.
+    pub fn chunk_cache_config(&self) -> ChunkCacheConfig {
+        self.chunk_cache.config()
+    }
+
+    /// Override this dataset handle with its own dedicated chunk cache
+    /// (`nc_set_var_chunk_cache` / `H5Pset_chunk_cache` equivalent).
+    ///
+    /// Other dataset handles and the parent file cache are not affected.
+    pub fn set_chunk_cache(
+        &mut self,
+        max_bytes: usize,
+        max_slots: usize,
+        preemption: f64,
+    ) -> Result<()> {
+        let cache = ChunkCache::with_config(ChunkCacheConfig {
+            max_bytes,
+            max_slots,
+            preemption,
+        })?;
+        self.chunk_cache = Arc::new(cache);
+        Ok(())
+    }
+
+    /// Builder variant of [`Dataset::set_chunk_cache`].
+    pub fn with_chunk_cache(mut self, config: ChunkCacheConfig) -> Result<Self> {
+        self.chunk_cache = Arc::new(ChunkCache::with_config(config)?);
+        Ok(self)
+    }
+
+    /// Auto-size and install a dedicated chunk cache tuned for reading along
+    /// `fastest_axis` within `budget_bytes`.
+    pub fn auto_size_chunk_cache(
+        &mut self,
+        fastest_axis: usize,
+        budget_bytes: usize,
+        policy: ChunkCacheAutoPolicy,
+    ) -> Result<ChunkCacheConfig> {
+        let elem_size = self.raw_element_size()?;
+        let chunk_shape = self.chunk_shape.as_deref().unwrap_or(&self.dataspace.dims);
+        let config = ChunkCache::auto_size_for_access(
+            &self.dataspace.dims,
+            chunk_shape,
+            elem_size,
+            fastest_axis,
+            budget_bytes,
+            policy,
+        )?;
+        self.chunk_cache = Arc::new(ChunkCache::with_config(config)?);
+        Ok(config)
+    }
+
+    /// Read the raw on-disk bytes and filter mask for a single chunk at grid
+    /// coordinates `chunk_coords` without decoding filters or touching the
+    /// decoded chunk cache (`H5Dread_chunk` equivalent).
+    ///
+    /// Returns `Ok(None)` when the chunk is sparse / unallocated.
+    pub fn read_raw_chunk(&self, chunk_coords: &[u64]) -> Result<Option<RawChunk>> {
+        let DataLayout::Chunked {
+            address,
+            dims,
+            chunk_indexing,
+            ..
+        } = &self.layout
+        else {
+            return Err(Error::InvalidData(format!(
+                "dataset '{}' is not chunked",
+                self.name
+            )));
+        };
+
+        let shape = &self.dataspace.dims;
+        let ndim = shape.len();
+        if chunk_coords.len() != ndim {
+            return Err(Error::InvalidData(format!(
+                "dataset '{}' expected {ndim} chunk coordinate(s), got {}",
+                self.name,
+                chunk_coords.len()
+            )));
+        }
+
+        let chunk_shape: Vec<u64> = dims.iter().map(|&d| u64::from(d)).collect();
+        validate_chunk_shape(shape, &chunk_shape)?;
+        for (dim, (&coord, (&extent, &chunk_dim))) in chunk_coords
+            .iter()
+            .zip(shape.iter().zip(&chunk_shape))
+            .enumerate()
+        {
+            let grid_extent = extent.div_ceil(chunk_dim);
+            if coord >= grid_extent {
+                return Err(Error::SliceOutOfBounds {
+                    dim,
+                    index: coord,
+                    size: grid_extent,
+                });
+            }
+        }
+
+        if Cursor::is_undefined_offset(*address, self.offset_size()) {
+            return Ok(None);
+        }
+
+        let elem_size = self.raw_element_size()?;
+        let set = chunk_index::ChunkSet::new(chunk_coords.iter().map(|&c| vec![c]).collect());
+        let entries = self.collect_chunk_entries_in_set(
+            *address,
+            dims,
+            chunk_indexing.as_ref(),
+            shape,
+            elem_size,
+            &set,
+        )?;
+        let Some(entry) = entries.first() else {
+            return Ok(None);
+        };
+        if Cursor::is_undefined_offset(entry.address, self.offset_size()) {
+            return Ok(None);
+        }
+        let read_len = if entry.size > 0 {
+            checked_usize(entry.size, "raw chunk size")?
+        } else {
+            let chunk_elems = chunk_shape.iter().try_fold(1usize, |acc, &d| {
+                checked_mul_usize(acc, checked_usize(d, "chunk extent")?, "chunk elements")
+            })?;
+            checked_mul_usize(chunk_elems, elem_size, "unfiltered chunk size")?
+        };
+        let bytes = self.context.read_range(entry.address, read_len)?;
+        Ok(Some(RawChunk {
+            filter_mask: entry.filter_mask,
+            data: bytes.to_vec(),
+        }))
+    }
+
+    /// Extract a metadata-only [`ChunkManifest`] for this dataset without
+    /// reading any chunk payload bytes.
+    pub fn chunk_manifest(&self) -> Result<ChunkManifest> {
+        let shape = self.dataspace.dims.clone();
+        let ndim = shape.len();
+        let element_size = self.raw_element_size()?;
+        let byte_order = datatype_byte_order(&self.datatype);
+        let fill_value = self.try_fill_value()?.and_then(|fv| fv.value.clone());
+        let filters = self
+            .filters
+            .as_ref()
+            .map(|fp| fp.filters.clone())
+            .unwrap_or_default();
+
+        match &self.layout {
+            DataLayout::Chunked {
+                address,
+                dims,
+                chunk_indexing,
+                ..
+            } => {
+                let chunk_shape: Vec<u64> = dims.iter().map(|&d| u64::from(d)).collect();
+                validate_chunk_shape(&shape, &chunk_shape)?;
+                let chunk_grid_shape: Vec<u64> = shape
+                    .iter()
+                    .zip(&chunk_shape)
+                    .map(|(&extent, &cd)| extent.div_ceil(cd))
+                    .collect();
+                let mut chunks = Vec::new();
+                if !Cursor::is_undefined_offset(*address, self.offset_size()) {
+                    let entries = self.collect_chunk_entries(
+                        *address,
+                        dims,
+                        chunk_indexing.as_ref(),
+                        ChunkEntrySelection {
+                            shape: &shape,
+                            ndim,
+                            elem_size: element_size,
+                            chunk_bounds: None,
+                        },
+                    )?;
+                    let default_chunk_bytes = chunk_shape
+                        .iter()
+                        .try_fold(1u64, |acc, &d| checked_mul_u64(acc, d, "chunk elements"))
+                        .and_then(|elems| {
+                            checked_mul_u64(elems, element_size as u64, "unfiltered chunk size")
+                        })?;
+                    chunks.reserve(entries.len());
+                    for entry in entries {
+                        if Cursor::is_undefined_offset(entry.address, self.offset_size()) {
+                            continue;
+                        }
+                        if entry.offsets.len() != ndim {
+                            return Err(Error::InvalidData(
+                                "chunk offset rank does not match dataset rank".into(),
+                            ));
+                        }
+                        let chunk_coords: Vec<u64> = entry
+                            .offsets
+                            .iter()
+                            .zip(&chunk_shape)
+                            .map(|(&off, &cd)| off.checked_div(cd).unwrap_or(0))
+                            .collect();
+                        let length = if entry.size > 0 {
+                            entry.size
+                        } else {
+                            default_chunk_bytes
+                        };
+                        chunks.push(ManifestChunk {
+                            chunk_coords,
+                            offsets: entry.offsets,
+                            offset: entry.address,
+                            length,
+                            filter_mask: entry.filter_mask,
+                        });
+                    }
+                    chunks.sort_by(|a, b| a.chunk_coords.cmp(&b.chunk_coords));
+                }
+                Ok(ChunkManifest {
+                    dataset_name: self.name.clone(),
+                    dataset_shape: shape,
+                    chunk_grid_shape,
+                    chunk_shape,
+                    datatype: self.datatype.clone(),
+                    byte_order,
+                    element_size,
+                    fill_value,
+                    layout: ManifestLayout::Chunked,
+                    filters,
+                    chunks,
+                    inline_data: None,
+                })
+            }
+            DataLayout::Contiguous { address, size } => {
+                let chunk_grid_shape = if shape.contains(&0) {
+                    shape.iter().map(|&d| u64::from(d > 0)).collect()
+                } else {
+                    vec![1u64; ndim]
+                };
+                if self.external_files.is_some() {
+                    return Ok(ChunkManifest {
+                        dataset_name: self.name.clone(),
+                        chunk_shape: shape.clone(),
+                        dataset_shape: shape,
+                        chunk_grid_shape,
+                        datatype: self.datatype.clone(),
+                        byte_order,
+                        element_size,
+                        fill_value,
+                        layout: ManifestLayout::External,
+                        filters,
+                        chunks: Vec::new(),
+                        inline_data: None,
+                    });
+                }
+                let chunks = if Cursor::is_undefined_offset(*address, self.offset_size())
+                    || *size == 0
+                    || shape.contains(&0)
+                {
+                    Vec::new()
+                } else {
+                    vec![ManifestChunk {
+                        chunk_coords: vec![0u64; ndim],
+                        offsets: vec![0u64; ndim],
+                        offset: *address,
+                        length: *size,
+                        filter_mask: 0,
+                    }]
+                };
+                Ok(ChunkManifest {
+                    dataset_name: self.name.clone(),
+                    chunk_shape: shape.clone(),
+                    dataset_shape: shape,
+                    chunk_grid_shape,
+                    datatype: self.datatype.clone(),
+                    byte_order,
+                    element_size,
+                    fill_value,
+                    layout: ManifestLayout::Contiguous,
+                    filters,
+                    chunks,
+                    inline_data: None,
+                })
+            }
+            DataLayout::Compact { data } => {
+                let chunk_grid_shape = if shape.contains(&0) {
+                    shape.iter().map(|&d| u64::from(d > 0)).collect()
+                } else {
+                    vec![1u64; ndim]
+                };
+                Ok(ChunkManifest {
+                    dataset_name: self.name.clone(),
+                    chunk_shape: shape.clone(),
+                    dataset_shape: shape,
+                    chunk_grid_shape,
+                    datatype: self.datatype.clone(),
+                    byte_order,
+                    element_size,
+                    fill_value,
+                    layout: ManifestLayout::Compact,
+                    filters,
+                    chunks: Vec::new(),
+                    inline_data: Some(data.clone()),
+                })
+            }
+        }
     }
 
     /// Fill value, if defined. In lazy metadata mode, resolves a `_FillValue`
@@ -1762,9 +2073,13 @@ impl Dataset {
         if dst.is_empty() {
             return Ok(());
         }
-        let raw = self.context.read_range(address, sz)?;
-        dst.copy_from_slice(raw.as_ref());
-        Ok(())
+        if dst.len() != sz {
+            return Err(Error::InvalidData(format!(
+                "contiguous dataset destination has {} bytes, dataset has {sz}",
+                dst.len()
+            )));
+        }
+        self.context.storage.read_range_into(address, dst)
     }
 
     fn read_contiguous_logical_range(
@@ -2163,7 +2478,14 @@ impl Dataset {
                         chunk_strides: &chunk_strides,
                         elem_size,
                     },
-                )
+                )?;
+                if self.chunk_cache.capacity_bytes() > 0 {
+                    self.chunk_cache.mark_fully_read(&ChunkKey {
+                        dataset_addr: index_address,
+                        chunk_offsets: SmallVec::from_slice(&entry.offsets),
+                    });
+                }
+                Ok(())
             },
         )?;
 
@@ -2956,33 +3278,43 @@ impl Dataset {
     where
         F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
     {
-        let use_cache = self.chunk_cache.capacity_bytes() > 0;
-        let can_coalesce = span.entries.len() > 1 && span.end > span.start;
-        let all_uncached = can_coalesce
-            && (!use_cache
-                || span.entries.iter().all(|&idx| {
-                    let key = ChunkKey {
+        if self.chunk_cache.capacity_bytes() == 0 {
+            return self.visit_uncached_chunk_run(
+                entries,
+                &span.entries,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                on_chunk,
+            );
+        }
+
+        // Split the span around resident chunks so adjacent uncached chunks
+        // remain coalesced into minimal range reads.
+        let mut run_start: Option<usize> = None;
+        for (pos, &idx) in span.entries.iter().enumerate() {
+            let key = ChunkKey {
+                dataset_addr,
+                chunk_offsets: smallvec::SmallVec::from_slice(&entries[idx].offsets),
+            };
+            if self.chunk_cache.contains(&key) {
+                if let Some(start) = run_start.take() {
+                    self.visit_uncached_chunk_run(
+                        entries,
+                        &span.entries[start..pos],
                         dataset_addr,
-                        chunk_offsets: smallvec::SmallVec::from_slice(&entries[idx].offsets),
-                    };
-                    !self.chunk_cache.contains(&key)
-                }));
-        if all_uncached {
-            let span_len = checked_usize(span.end - span.start, "coalesced chunk span length")?;
-            let span_buf = self.context.read_range(span.start, span_len)?;
-            let slice = span_buf.as_ref();
-            for &idx in &span.entries {
-                let entry = &entries[idx];
-                let rel_start =
-                    checked_usize(entry.address - span.start, "coalesced chunk offset")?;
-                let size = checked_usize(entry.size, "encoded chunk size")?;
-                let rel_end = checked_add_usize(rel_start, size, "coalesced chunk end")?;
-                let raw = slice.get(rel_start..rel_end).ok_or_else(|| {
-                    Error::InvalidData("coalesced chunk span out of bounds".into())
-                })?;
+                        chunk_shape,
+                        elem_size,
+                        expected_len,
+                        filter_output_limit,
+                        on_chunk,
+                    )?;
+                }
                 self.with_exact_chunk_bytes(
-                    entry,
-                    Some(raw),
+                    &entries[idx],
+                    None,
                     dataset_addr,
                     chunk_shape,
                     elem_size,
@@ -2990,10 +3322,78 @@ impl Dataset {
                     filter_output_limit,
                     on_chunk,
                 )?;
+            } else if run_start.is_none() {
+                run_start = Some(pos);
             }
-            return Ok(());
         }
-        for &idx in &span.entries {
+        if let Some(start) = run_start {
+            self.visit_uncached_chunk_run(
+                entries,
+                &span.entries[start..],
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                on_chunk,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal uncached run reader")]
+    fn visit_uncached_chunk_run<F>(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        run: &[usize],
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        expected_len: usize,
+        filter_output_limit: usize,
+        on_chunk: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
+    {
+        if run.len() > 1 {
+            let run_start_addr = entries[run[0]].address;
+            let run_end_addr = run.iter().try_fold(run_start_addr, |acc, &idx| {
+                let entry = &entries[idx];
+                if entry.size == 0 || entry.address < run_start_addr {
+                    return None;
+                }
+                entry.address.checked_add(entry.size).map(|e| acc.max(e))
+            });
+            if let Some(sub_end) = run_end_addr.filter(|&end| end > run_start_addr) {
+                let span_len =
+                    checked_usize(sub_end - run_start_addr, "coalesced chunk span length")?;
+                let span_buf = self.context.read_range(run_start_addr, span_len)?;
+                let slice = span_buf.as_ref();
+                for &idx in run {
+                    let entry = &entries[idx];
+                    let rel_start =
+                        checked_usize(entry.address - run_start_addr, "coalesced chunk offset")?;
+                    let size = checked_usize(entry.size, "encoded chunk size")?;
+                    let rel_end = checked_add_usize(rel_start, size, "coalesced chunk end")?;
+                    let raw = slice.get(rel_start..rel_end).ok_or_else(|| {
+                        Error::InvalidData("coalesced chunk span out of bounds".into())
+                    })?;
+                    self.with_exact_chunk_bytes(
+                        entry,
+                        Some(raw),
+                        dataset_addr,
+                        chunk_shape,
+                        elem_size,
+                        expected_len,
+                        filter_output_limit,
+                        on_chunk,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        for &idx in run {
             self.with_exact_chunk_bytes(
                 &entries[idx],
                 None,
@@ -3773,19 +4173,19 @@ impl Dataset {
             len: result_buf.len(),
         };
 
-        overlapping
-            .par_iter()
-            .map(|entry| {
-                let chunk_data =
-                    self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
-
+        self.visit_chunks_parallel(
+            &overlapping,
+            index_address,
+            &chunk_shape,
+            elem_size,
+            |entry, chunk_data| {
                 if use_unit_stride_fast_path {
                     // SAFETY: validated chunk offsets are unique, so parallel
                     // overlap copies write disjoint ranges; `result_buf`
                     // remains live through collect.
                     unsafe {
                         flat.copy_unit_stride_chunk_overlap(
-                            &chunk_data,
+                            chunk_data,
                             UnitStrideCopyLayout {
                                 chunk_offsets: &entry.offsets,
                                 chunk_shape: &chunk_shape,
@@ -3837,7 +4237,7 @@ impl Dataset {
                 // the selection maps each dataset coordinate to a unique result index.
                 unsafe {
                     flat.copy_selected(
-                        &chunk_data,
+                        chunk_data,
                         &dim_indices,
                         &chunk_strides,
                         &result_strides,
@@ -3847,8 +4247,8 @@ impl Dataset {
                 }
 
                 Ok(())
-            })
-            .collect::<std::result::Result<Vec<_>, Error>>()?;
+            },
+        )?;
 
         self.decode_buffer_with_shape::<T>(
             &result_buf,

@@ -1,7 +1,12 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use hdf5_reader::filters::{apply_pipeline_into, FILTER_DEFLATE, FILTER_SHUFFLE};
+use hdf5_reader::checksum::fletcher32;
+use hdf5_reader::error::Error;
+use hdf5_reader::filters::{
+    apply_pipeline, apply_pipeline_into, apply_pipeline_with_limit, FilterRegistry, FILTER_DEFLATE,
+    FILTER_FLETCHER32, FILTER_SHUFFLE,
+};
 use hdf5_reader::messages::filter_pipeline::FilterDescription;
 
 struct CountingAllocator;
@@ -205,4 +210,315 @@ fn smaller_chunks_after_larger_chunk_perform_zero_heap_allocations() {
     assert_eq!(allocs, 0);
     assert_eq!(output.len(), 123);
     assert_eq!(output, small_raw[..123]);
+}
+
+#[test]
+fn fletcher32_shuffle_deflate_fast_paths_avoid_steady_state_allocations() {
+    let raw_len = 65_536usize;
+    let small_len = 8_192usize;
+    let raw_large: Vec<u8> = (0..raw_len).map(|i| i.wrapping_mul(29) as u8).collect();
+    let raw_small: Vec<u8> = (0..small_len)
+        .map(|i| (i.wrapping_mul(13) ^ 0x3c) as u8)
+        .collect();
+
+    let append_fletcher = |data: &[u8]| {
+        let mut out = data.to_vec();
+        out.extend_from_slice(&fletcher32(data).to_le_bytes());
+        out
+    };
+
+    // NetCDF-4 forward order: [fletcher32, shuffle, deflate].
+    let fsd_filters = [
+        FilterDescription {
+            id: FILTER_FLETCHER32,
+            name: None,
+            client_data: Vec::new(),
+        },
+        FilterDescription {
+            id: FILTER_SHUFFLE,
+            name: None,
+            client_data: vec![4],
+        },
+        FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![1],
+        },
+    ];
+    let fsd_large = zlib_stored(&shuffle_bytes(&append_fletcher(&raw_large), 4));
+    let fsd_small = zlib_stored(&shuffle_bytes(&append_fletcher(&raw_small), 4));
+
+    let mut output = Vec::new();
+    apply_pipeline_into(
+        &fsd_large,
+        &fsd_filters,
+        0,
+        4,
+        None,
+        Some(raw_len),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(output, raw_large);
+    let out_ptr = output.as_ptr();
+    let out_cap = output.capacity();
+    for _ in 0..8 {
+        let (res, allocs) = count_allocs(|| {
+            apply_pipeline_into(
+                &fsd_small,
+                &fsd_filters,
+                0,
+                4,
+                None,
+                Some(small_len),
+                &mut output,
+            )
+        });
+        res.unwrap();
+        assert_eq!(
+            allocs, 0,
+            "[fletcher32, shuffle, deflate] allocated after warmup"
+        );
+        assert_eq!(output.as_ptr(), out_ptr);
+        assert_eq!(output.capacity(), out_cap);
+        assert_eq!(output, raw_small);
+    }
+
+    // Corrupt checksum must be rejected cleanly.
+    let mut bad_payload = append_fletcher(&raw_small);
+    let last = bad_payload.len() - 1;
+    bad_payload[last] ^= 0xFF;
+    let bad_fsd = zlib_stored(&shuffle_bytes(&bad_payload, 4));
+    let err = apply_pipeline_into(
+        &bad_fsd,
+        &fsd_filters,
+        0,
+        4,
+        None,
+        Some(small_len),
+        &mut output,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+
+    // Alternate forward order: [shuffle, deflate, fletcher32].
+    let sdf_filters = [
+        FilterDescription {
+            id: FILTER_SHUFFLE,
+            name: None,
+            client_data: vec![4],
+        },
+        FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![1],
+        },
+        FilterDescription {
+            id: FILTER_FLETCHER32,
+            name: None,
+            client_data: Vec::new(),
+        },
+    ];
+    let sdf_large = append_fletcher(&zlib_stored(&shuffle_bytes(&raw_large, 4)));
+    let sdf_small = append_fletcher(&zlib_stored(&shuffle_bytes(&raw_small, 4)));
+    apply_pipeline_into(
+        &sdf_large,
+        &sdf_filters,
+        0,
+        4,
+        None,
+        Some(raw_len),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(output, raw_large);
+    let out_ptr = output.as_ptr();
+    let out_cap = output.capacity();
+    for _ in 0..8 {
+        let (res, allocs) = count_allocs(|| {
+            apply_pipeline_into(
+                &sdf_small,
+                &sdf_filters,
+                0,
+                4,
+                None,
+                Some(small_len),
+                &mut output,
+            )
+        });
+        res.unwrap();
+        assert_eq!(
+            allocs, 0,
+            "[shuffle, deflate, fletcher32] allocated after warmup"
+        );
+        assert_eq!(output.as_ptr(), out_ptr);
+        assert_eq!(output.capacity(), out_cap);
+        assert_eq!(output, raw_small);
+    }
+
+    // Single [fletcher32] fast path also reuses caller buffer.
+    let f_only = [FilterDescription {
+        id: FILTER_FLETCHER32,
+        name: None,
+        client_data: Vec::new(),
+    }];
+    let f_small = append_fletcher(&raw_small);
+    let (res, allocs) = count_allocs(|| {
+        apply_pipeline_into(&f_small, &f_only, 0, 4, None, Some(small_len), &mut output)
+    });
+    res.unwrap();
+    assert_eq!(allocs, 0);
+    assert_eq!(output, raw_small);
+}
+
+#[test]
+fn shuffle_filter_honors_client_data_width_and_rejects_zero() {
+    let values: Vec<i32> = (1..=16).map(|i| if i == 1 { 999 } else { i }).collect();
+    let mut raw = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        raw.extend_from_slice(&value.to_le_bytes());
+    }
+    // Deliberately shuffle with width=2 on a 4-byte i32 dataset.
+    let shuffled = shuffle_bytes(&raw, 2);
+    let compressed = zlib_stored(&shuffled);
+    let mut with_checksum = raw.clone();
+    with_checksum.extend_from_slice(&fletcher32(&raw).to_le_bytes());
+    let fsd_encoded = zlib_stored(&shuffle_bytes(&with_checksum, 2));
+
+    let shuffle_only = [FilterDescription {
+        id: FILTER_SHUFFLE,
+        name: None,
+        client_data: vec![2],
+    }];
+    let shuffle_deflate = [
+        FilterDescription {
+            id: FILTER_SHUFFLE,
+            name: None,
+            client_data: vec![2],
+        },
+        FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![1],
+        },
+    ];
+    let fsd = [
+        FilterDescription {
+            id: FILTER_FLETCHER32,
+            name: None,
+            client_data: Vec::new(),
+        },
+        FilterDescription {
+            id: FILTER_SHUFFLE,
+            name: None,
+            client_data: vec![2],
+        },
+        FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![1],
+        },
+    ];
+    let registry = FilterRegistry::new();
+    let mut output = Vec::new();
+
+    // Fast paths and general pipeline must all honor client_data[0] == 2.
+    apply_pipeline_into(
+        &shuffled,
+        &shuffle_only,
+        0,
+        4,
+        None,
+        Some(raw.len()),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(output, raw);
+    assert_eq!(
+        apply_pipeline(&shuffled, &shuffle_only, 0, 4, Some(&registry)).unwrap(),
+        raw
+    );
+    apply_pipeline_into(
+        &compressed,
+        &shuffle_deflate,
+        0,
+        4,
+        None,
+        Some(raw.len()),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(output, raw);
+    assert_eq!(
+        apply_pipeline_with_limit(
+            &compressed,
+            &shuffle_deflate,
+            0,
+            4,
+            Some(&registry),
+            Some(raw.len())
+        )
+        .unwrap(),
+        raw
+    );
+    apply_pipeline_into(&fsd_encoded, &fsd, 0, 4, None, Some(raw.len()), &mut output).unwrap();
+    assert_eq!(output, raw);
+
+    // Explicit width 0 must fail cleanly across every decode path.
+    let zero_only = [FilterDescription {
+        id: FILTER_SHUFFLE,
+        name: None,
+        client_data: vec![0],
+    }];
+    let zero_sd = [
+        FilterDescription {
+            id: FILTER_SHUFFLE,
+            name: None,
+            client_data: vec![0],
+        },
+        FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![1],
+        },
+    ];
+    assert!(matches!(
+        apply_pipeline_into(
+            &shuffled,
+            &zero_only,
+            0,
+            4,
+            None,
+            Some(raw.len()),
+            &mut output
+        ),
+        Err(Error::InvalidData(_))
+    ));
+    assert!(matches!(
+        apply_pipeline(&shuffled, &zero_only, 0, 4, Some(&registry)),
+        Err(Error::InvalidData(_))
+    ));
+    assert!(matches!(
+        apply_pipeline_into(
+            &compressed,
+            &zero_sd,
+            0,
+            4,
+            None,
+            Some(raw.len()),
+            &mut output
+        ),
+        Err(Error::InvalidData(_))
+    ));
+    assert!(matches!(
+        apply_pipeline_with_limit(
+            &compressed,
+            &zero_sd,
+            0,
+            4,
+            Some(&registry),
+            Some(raw.len())
+        ),
+        Err(Error::InvalidData(_))
+    ));
 }

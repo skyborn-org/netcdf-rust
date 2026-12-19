@@ -4,7 +4,10 @@
 //! one or more shared-message indexes. Each index is either an `SMLI` list or
 //! a v2 B-tree with record type 7.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::btree_v2::{self, BTreeV2Record};
 use crate::checksum::jenkins_lookup3;
@@ -26,6 +29,14 @@ pub(crate) struct SharedMessageTable {
     indexes: Vec<SharedMessageIndex>,
 }
 
+#[derive(Debug, Default)]
+struct CachedSharedIndex {
+    heap_ids: HashSet<Vec<u8>>,
+    oh_entries: HashMap<(u64, u16), Vec<u16>>,
+    #[cfg(test)]
+    records: Vec<SharedMessageRecord>,
+}
+
 #[derive(Debug, Clone)]
 struct SharedMessageIndex {
     index_type: SharedMessageIndexType,
@@ -36,6 +47,8 @@ struct SharedMessageIndex {
     num_messages: u16,
     index_address: u64,
     fractal_heap_address: u64,
+    cached_index: Arc<Mutex<Option<Arc<CachedSharedIndex>>>>,
+    cached_heap: Arc<Mutex<Option<Arc<FractalHeap>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,29 +75,8 @@ enum SharedMessageRecord {
     ObjectHeader {
         #[expect(dead_code, reason = "retains on-disk SOHM lookup3 hash field")]
         hash: u32,
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "retains on-disk SOHM message type for location==1 lookup"
-            )
-        )]
         message_type: u16,
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "retains on-disk SOHM header index for location==1 lookup"
-            )
-        )]
         object_header_index: u16,
-        #[cfg_attr(
-            not(test),
-            expect(
-                dead_code,
-                reason = "retains on-disk SOHM header address for location==1 lookup"
-            )
-        )]
         object_header_address: u64,
     },
 }
@@ -141,6 +133,8 @@ impl SharedMessageTable {
                 num_messages,
                 index_address,
                 fractal_heap_address,
+                cached_index: Arc::new(Mutex::new(None)),
+                cached_heap: Arc::new(Mutex::new(None)),
             });
         }
 
@@ -186,50 +180,72 @@ impl SharedMessageTable {
         };
 
         for index in indexes {
-            for record in index.records(storage, offset_size, length_size)? {
-                let SharedMessageRecord::Heap {
-                    heap_id: record_heap_id,
-                    ..
-                } = record
-                else {
-                    // Object-header records (`location == 1`) carry an address
-                    // and message index rather than a heap ID; they are
-                    // resolved via `resolve_object_header_record`.
-                    continue;
-                };
-                if record_heap_id != heap_id {
-                    continue;
-                }
-
-                if Cursor::is_undefined_offset(index.fractal_heap_address, offset_size) {
-                    return Err(Error::UndefinedAddress);
-                }
-                let heap = FractalHeap::parse_at_storage(
-                    storage,
-                    index.fractal_heap_address,
-                    offset_size,
-                    length_size,
-                )?;
-                let payload = heap.get_object_storage_with_registry(
-                    heap_id,
-                    storage,
-                    offset_size,
-                    length_size,
-                    filter_registry,
-                )?;
-                let mut cursor = Cursor::new(&payload);
-                let parsed = parse_message_with_bit_layout(
-                    message_type,
-                    payload.len(),
-                    &mut cursor,
-                    offset_size,
-                    length_size,
-                )?;
-                return Ok(Some(parsed));
+            let cached = index.cached_entries(storage, offset_size, length_size)?;
+            if !cached.heap_ids.contains(heap_id) {
+                continue;
             }
+            let heap = index.fractal_heap(storage, offset_size, length_size)?;
+            let payload = heap.get_object_storage_with_registry(
+                heap_id,
+                storage,
+                offset_size,
+                length_size,
+                filter_registry,
+            )?;
+            let mut cursor = Cursor::new(&payload);
+            let parsed = parse_message_with_bit_layout(
+                message_type,
+                payload.len(),
+                &mut cursor,
+                offset_size,
+                length_size,
+            )?;
+            return Ok(Some(parsed));
         }
 
         Ok(None)
+    }
+
+    /// Check whether any cached SOHM index records the given object-header
+    /// shared message entry.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exposes cached SOHM location==1 index lookup by (address, message_type)"
+        )
+    )]
+    pub(crate) fn contains_object_header_entry(
+        &self,
+        object_header_address: u64,
+        message_type: u16,
+        object_header_index: u16,
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+    ) -> Result<bool> {
+        let preferred_indexes: Vec<&SharedMessageIndex> = self
+            .indexes
+            .iter()
+            .filter(|index| index.tracks_message_type(message_type))
+            .collect();
+        let indexes: Vec<&SharedMessageIndex> = if preferred_indexes.is_empty() {
+            self.indexes.iter().collect()
+        } else {
+            preferred_indexes
+        };
+        let key = (object_header_address, message_type);
+        for index in indexes {
+            let cached = index.cached_entries(storage, offset_size, length_size)?;
+            if cached
+                .oh_entries
+                .get(&key)
+                .is_some_and(|indices| indices.contains(&object_header_index))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Resolve a `location == 1` (`SharedMessageRecord::ObjectHeader`) entry
@@ -284,7 +300,84 @@ impl SharedMessageIndex {
         (self.message_type_flags & (1u16 << bit)) != 0
     }
 
+    fn cached_entries(
+        &self,
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+    ) -> Result<Arc<CachedSharedIndex>> {
+        let mut guard = self.cached_index.lock();
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
+        }
+        let records = self.parse_records(storage, offset_size, length_size)?;
+        let mut heap_ids = HashSet::new();
+        let mut oh_entries: HashMap<(u64, u16), Vec<u16>> = HashMap::new();
+        for record in &records {
+            match record {
+                SharedMessageRecord::Heap { heap_id, .. } => {
+                    heap_ids.insert(heap_id.clone());
+                }
+                SharedMessageRecord::ObjectHeader {
+                    message_type,
+                    object_header_index,
+                    object_header_address,
+                    ..
+                } => {
+                    oh_entries
+                        .entry((*object_header_address, *message_type))
+                        .or_default()
+                        .push(*object_header_index);
+                }
+            }
+        }
+        let cached = Arc::new(CachedSharedIndex {
+            heap_ids,
+            oh_entries,
+            #[cfg(test)]
+            records,
+        });
+        *guard = Some(Arc::clone(&cached));
+        Ok(cached)
+    }
+
+    fn fractal_heap(
+        &self,
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+    ) -> Result<Arc<FractalHeap>> {
+        let mut guard = self.cached_heap.lock();
+        if let Some(heap) = guard.as_ref() {
+            return Ok(Arc::clone(heap));
+        }
+        if Cursor::is_undefined_offset(self.fractal_heap_address, offset_size) {
+            return Err(Error::UndefinedAddress);
+        }
+        let heap = Arc::new(FractalHeap::parse_at_storage(
+            storage,
+            self.fractal_heap_address,
+            offset_size,
+            length_size,
+        )?);
+        *guard = Some(Arc::clone(&heap));
+        Ok(heap)
+    }
+
+    #[cfg(test)]
     fn records(
+        &self,
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+    ) -> Result<Vec<SharedMessageRecord>> {
+        Ok(self
+            .cached_entries(storage, offset_size, length_size)?
+            .records
+            .clone())
+    }
+
+    fn parse_records(
         &self,
         storage: &dyn Storage,
         offset_size: u8,
@@ -633,5 +726,70 @@ mod tests {
             }
         }
         assert!(saw_dataspace && saw_datatype);
+    }
+
+    #[test]
+    fn smli_index_is_parsed_once_across_500_lookups() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBytes(BytesStorage, AtomicUsize);
+        impl Storage for CountingBytes {
+            fn len(&self) -> u64 {
+                self.0.len()
+            }
+            fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.read_range(offset, len)
+            }
+        }
+
+        let count = 500u16;
+        let smtb_addr = 0u64;
+        let smli_addr = 64u64;
+        let mut list = Vec::new();
+        list.extend_from_slice(b"SMLI");
+        for i in 0..count {
+            list.push(1);
+            list.extend_from_slice(&u32::from(i).to_le_bytes());
+            list.push(0);
+            list.push(0x03);
+            list.extend_from_slice(&i.to_le_bytes());
+            list.extend_from_slice(&(0x2000u64 + u64::from(i) * 64).to_le_bytes());
+        }
+        let list_ck = jenkins_lookup3(&list);
+        list.extend_from_slice(&list_ck.to_le_bytes());
+
+        let mut table = Vec::new();
+        table.extend_from_slice(b"SMTB");
+        table.push(0);
+        table.push(0);
+        table.extend_from_slice(&0x0002u16.to_le_bytes());
+        table.extend_from_slice(&16u32.to_le_bytes());
+        table.extend_from_slice(&8u16.to_le_bytes());
+        table.extend_from_slice(&6u16.to_le_bytes());
+        table.extend_from_slice(&count.to_le_bytes());
+        table.extend_from_slice(&smli_addr.to_le_bytes());
+        table.extend_from_slice(&u64::MAX.to_le_bytes());
+        let table_ck = jenkins_lookup3(&table);
+        table.extend_from_slice(&table_ck.to_le_bytes());
+
+        let mut image = vec![0u8; smli_addr as usize + list.len()];
+        image[smtb_addr as usize..smtb_addr as usize + table.len()].copy_from_slice(&table);
+        image[smli_addr as usize..smli_addr as usize + list.len()].copy_from_slice(&list);
+
+        let spy = CountingBytes(BytesStorage::new(image), AtomicUsize::new(0));
+        let parsed = SharedMessageTable::parse_at_storage(&spy, smtb_addr, 1, 8).unwrap();
+        spy.1.store(0, Ordering::SeqCst);
+
+        for i in 0..count {
+            assert!(parsed
+                .contains_object_header_entry(0x2000u64 + u64::from(i) * 64, 0x03, i, &spy, 8, 8,)
+                .unwrap());
+        }
+        assert_eq!(
+            spy.1.load(Ordering::SeqCst),
+            1,
+            "SMLI index must be parsed at most once across 500 lookups"
+        );
     }
 }

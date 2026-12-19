@@ -164,6 +164,23 @@ pub trait Storage: Send + Sync {
     /// Read a byte range from `offset..offset+len`.
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer>;
 
+    /// Read `dst.len()` bytes starting at `offset` directly into `dst`.
+    ///
+    /// Built-in storage backends override this to eliminate an intermediate
+    /// heap allocation.
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let buf = self.read_range(offset, dst.len())?;
+        if buf.len() != dst.len() {
+            return Err(Error::UnexpectedEof {
+                offset,
+                needed: dst.len() as u64,
+                available: buf.len() as u64,
+            });
+        }
+        dst.copy_from_slice(buf.as_ref());
+        Ok(())
+    }
+
     /// Advisory hint that `offset..offset+len` will be read soon.
     ///
     /// Implemented on Linux for [`MmapStorage`] (`MADV_WILLNEED`) and
@@ -204,6 +221,13 @@ impl Storage for OffsetStorage {
         self.inner.read_range(position, len)
     }
 
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let position = offset
+            .checked_add(self.base)
+            .ok_or(Error::OffsetOutOfBounds(offset))?;
+        self.inner.read_range_into(position, dst)
+    }
+
     fn prefetch_range(&self, offset: u64, len: usize) {
         if let Some(position) = offset.checked_add(self.base) {
             self.inner.prefetch_range(position, len);
@@ -215,6 +239,21 @@ impl Storage for OffsetStorage {
             self.inner.release_range(position, len);
         }
     }
+}
+
+fn checked_in_memory_range(total_len: usize, offset: u64, len: usize) -> Result<usize> {
+    let start = usize::try_from(offset).map_err(|_| Error::OffsetOutOfBounds(offset))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(Error::OffsetOutOfBounds(offset))?;
+    if end > total_len {
+        return Err(Error::UnexpectedEof {
+            offset,
+            needed: len as u64,
+            available: (total_len as u64).saturating_sub(offset),
+        });
+    }
+    Ok(start)
 }
 
 fn check_storage_range(total_len: u64, offset: u64, len: usize) -> Result<u64> {
@@ -290,22 +329,19 @@ impl Storage for BytesStorage {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
-        let start = usize::try_from(offset).map_err(|_| Error::OffsetOutOfBounds(offset))?;
-        let end = start
-            .checked_add(len)
-            .ok_or(Error::OffsetOutOfBounds(offset))?;
-        if end > self.bytes().len() {
-            return Err(Error::UnexpectedEof {
-                offset,
-                needed: len as u64,
-                available: self.len().saturating_sub(offset),
-            });
-        }
+        let start = checked_in_memory_range(self.bytes().len(), offset, len)?;
         Ok(StorageBuffer {
             backing: self.data.clone(),
             start,
             len,
         })
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let bytes = self.bytes();
+        let start = checked_in_memory_range(bytes.len(), offset, dst.len())?;
+        dst.copy_from_slice(&bytes[start..start + dst.len()]);
+        Ok(())
     }
 }
 
@@ -328,18 +364,14 @@ impl Storage for MmapStorage {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
-        let start = usize::try_from(offset).map_err(|_| Error::OffsetOutOfBounds(offset))?;
-        let end = start
-            .checked_add(len)
-            .ok_or(Error::OffsetOutOfBounds(offset))?;
-        if end > self.mmap.len() {
-            return Err(Error::UnexpectedEof {
-                offset,
-                needed: len as u64,
-                available: self.len().saturating_sub(offset),
-            });
-        }
+        let start = checked_in_memory_range(self.mmap.len(), offset, len)?;
         Ok(StorageBuffer::from_arc_mmap(self.mmap.clone(), start, len))
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let start = checked_in_memory_range(self.mmap.len(), offset, dst.len())?;
+        dst.copy_from_slice(&self.mmap[start..start + dst.len()]);
+        Ok(())
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
@@ -384,21 +416,19 @@ impl Storage for FileStorage {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
-        let needed = u64::try_from(len).map_err(|_| Error::OffsetOutOfBounds(offset))?;
-        let end = offset
-            .checked_add(needed)
-            .ok_or(Error::OffsetOutOfBounds(offset))?;
-        if end > self.len {
-            return Err(Error::UnexpectedEof {
-                offset,
-                needed,
-                available: self.len.saturating_sub(offset),
-            });
-        }
-
+        check_storage_range(self.len, offset, len)?;
         let mut buf = vec![0u8; len];
         read_exact_at(self.file.as_ref(), &mut buf, offset)?;
         Ok(StorageBuffer::from_vec(buf))
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        check_storage_range(self.len, offset, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        read_exact_at(self.file.as_ref(), dst, offset)?;
+        Ok(())
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
@@ -728,6 +758,32 @@ impl Storage for BlockCacheStorage {
         }
 
         let mut output = vec![0u8; len];
+        self.copy_blocks_into(offset, end, first_block, last_block, &mut output)?;
+        Ok(StorageBuffer::from_vec(output))
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let end = check_storage_range(self.len(), offset, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let block_size = self.block_size.get() as u64;
+        let first_block = offset / block_size;
+        let last_block = (end - 1) / block_size;
+        self.copy_blocks_into(offset, end, first_block, last_block, dst)
+    }
+}
+
+impl BlockCacheStorage {
+    fn copy_blocks_into(
+        &self,
+        offset: u64,
+        end: u64,
+        first_block: u64,
+        last_block: u64,
+        output: &mut [u8],
+    ) -> Result<()> {
+        let block_size = self.block_size.get() as u64;
         let mut written = 0usize;
         for block_index in first_block..=last_block {
             let block = self.read_block(block_index)?;
@@ -744,8 +800,7 @@ impl Storage for BlockCacheStorage {
                 .copy_from_slice(&block[src_start..src_start + copy_len]);
             written += copy_len;
         }
-
-        Ok(StorageBuffer::from_vec(output))
+        Ok(())
     }
 }
 
