@@ -1228,7 +1228,7 @@ impl FractalHeap {
                         }
                         // Determine how many rows the sub-indirect has.
                         let sub_rows = self.rows_for_block_size_checked(block_size)?;
-                        return self.find_direct_block_via_indirect(
+                        let mut location = self.find_direct_block_via_indirect(
                             block_address,
                             heap_offset.saturating_sub(running_offset),
                             file_data,
@@ -1237,7 +1237,14 @@ impl FractalHeap {
                             sub_rows,
                             depth_remaining.saturating_sub(1),
                             visited,
-                        );
+                        )?;
+                        location.block_offset_in_heap = location
+                            .block_offset_in_heap
+                            .checked_add(running_offset)
+                            .ok_or_else(|| {
+                                Error::InvalidData("fractal heap block offset overflows u64".into())
+                            })?;
+                        return Ok(location);
                     }
                 }
                 running_offset = block_end;
@@ -1387,7 +1394,7 @@ impl FractalHeap {
                     }
 
                     let sub_rows = self.rows_for_block_size_checked(block_size)?;
-                    return self.find_direct_block_via_indirect_storage(
+                    let mut location = self.find_direct_block_via_indirect_storage(
                         block_address,
                         heap_offset.saturating_sub(running_offset),
                         storage,
@@ -1396,7 +1403,14 @@ impl FractalHeap {
                         sub_rows,
                         depth_remaining.saturating_sub(1),
                         visited,
-                    );
+                    )?;
+                    location.block_offset_in_heap = location
+                        .block_offset_in_heap
+                        .checked_add(running_offset)
+                        .ok_or_else(|| {
+                            Error::InvalidData("fractal heap block offset overflows u64".into())
+                        })?;
+                    return Ok(location);
                 }
                 running_offset = block_end;
             }
@@ -2342,5 +2356,255 @@ mod tests {
             })
             .count();
         assert_eq!(direct_block_reads, 1);
+    }
+
+    fn build_direct_block_at(
+        heap: &FractalHeap,
+        block_size: usize,
+        block_offset_in_heap: u64,
+        obj_offset_in_block: usize,
+        obj: &[u8],
+    ) -> Vec<u8> {
+        let offset_size = 8u8;
+        let mut block = vec![0u8; block_size];
+        block[0..4].copy_from_slice(b"FHDB");
+        block[4] = 0;
+        let offset_bytes = usize::from(heap.max_heap_size).div_ceil(8);
+        let offset_pos = 5 + usize::from(offset_size);
+        let encoded_offset = block_offset_in_heap.to_le_bytes();
+        block[offset_pos..offset_pos + offset_bytes]
+            .copy_from_slice(&encoded_offset[..offset_bytes]);
+        block[obj_offset_in_block..obj_offset_in_block + obj.len()].copy_from_slice(obj);
+        if let Some(checksum_pos) = heap.direct_block_checksum_pos(offset_size) {
+            let mut checksum_data = block.clone();
+            checksum_data[checksum_pos..checksum_pos + 4].fill(0);
+            let checksum = jenkins_lookup3(&checksum_data);
+            block[checksum_pos..checksum_pos + 4].copy_from_slice(&checksum.to_le_bytes());
+        }
+        block
+    }
+
+    fn encode_managed_id(
+        max_heap_size: u16,
+        offset: u64,
+        len: u64,
+        length_bytes: usize,
+    ) -> Vec<u8> {
+        let offset_bytes = usize::from(max_heap_size).div_ceil(8).max(1);
+        let mut id = vec![0u8; 1 + offset_bytes + length_bytes];
+        id[0] = 0x00;
+        let off_le = offset.to_le_bytes();
+        id[1..1 + offset_bytes].copy_from_slice(&off_le[..offset_bytes]);
+        let len_le = len.to_le_bytes();
+        id[1 + offset_bytes..].copy_from_slice(&len_le[..length_bytes]);
+        id
+    }
+
+    #[test]
+    fn child_indirect_blocks_return_objects_across_multiple_depths() {
+        // table_width=2, starting_block_size=256, max_direct_block_size=512:
+        // Row 0: 2 x 256  (direct, offsets 0..512)
+        // Row 1: 2 x 256  (direct, offsets 512..1024)
+        // Row 2: 2 x 512  (direct, offsets 1024..2048)
+        // Row 3: 2 x 1024 (child indirect, sub_rows=2, offsets 2048..4096)
+        // Row 4: 2 x 2048 (child indirect, sub_rows=3, offsets 4096..8192)
+        // Row 5: 2 x 4096 (child indirect, sub_rows=4, offsets 8192..16384)
+        let offset_size = 8u8;
+        let length_size = 8u8;
+        for filtered in [false, true] {
+            let mut heap = if filtered {
+                filtered_heap_with_info(deflate_filter_info())
+            } else {
+                base_heap()
+            };
+            heap.table_width = 2;
+            heap.starting_block_size = 256;
+            heap.max_direct_block_size = 512;
+            heap.max_heap_size = 24;
+            heap.max_managed_object_size = 128;
+            heap.current_rows_in_root_indirect = 6;
+            heap.root_block_address = 128;
+
+            let iblock_hdr = heap.indirect_block_header_size(offset_size) as usize;
+            let direct_entry_size = heap.direct_block_entry_size(offset_size, length_size) as usize;
+            let root_rows = 6u16;
+            let child_l1_rows = heap.rows_for_block_size_checked(1024).unwrap();
+            let child_l2_rows = heap.rows_for_block_size_checked(4096).unwrap();
+            let grand_rows = heap.rows_for_block_size_checked(1024).unwrap();
+            assert_eq!(child_l1_rows, 2);
+            assert_eq!(child_l2_rows, 4);
+            assert_eq!(grand_rows, 2);
+
+            let root_len = heap
+                .indirect_block_len_usize(root_rows, offset_size, length_size)
+                .unwrap();
+            let child_l1_len = heap
+                .indirect_block_len_usize(child_l1_rows, offset_size, length_size)
+                .unwrap();
+            let child_l2_len = heap
+                .indirect_block_len_usize(child_l2_rows, offset_size, length_size)
+                .unwrap();
+            let grand_len = heap
+                .indirect_block_len_usize(grand_rows, offset_size, length_size)
+                .unwrap();
+
+            let root_addr = 128u64;
+            let child_l1_addr = root_addr + root_len as u64 + 32;
+            let child_l1_db_addr = child_l1_addr + child_l1_len as u64 + 32;
+            let child_l2_addr = child_l1_db_addr + 512;
+            let grand_addr = child_l2_addr + child_l2_len as u64 + 32;
+            let grand_db_addr = grand_addr + grand_len as u64 + 32;
+
+            let obj_offset_in_block = heap.direct_block_header_size(offset_size) + 12;
+            let payload_l1 = b"depth-one child indirect payload";
+            let payload_l2 = b"depth-two grandchild indirect payload";
+
+            // Heap offset inside child_l1 (row 3 col 1 -> base 2048+1024=3072, child row 1 col 0 -> +512).
+            let l1_heap_base = 3072u64 + 512;
+            let l1_raw =
+                build_direct_block_at(&heap, 256, l1_heap_base, obj_offset_in_block, payload_l1);
+            let l1_stored = if filtered {
+                zlib_compress(&l1_raw)
+            } else {
+                l1_raw
+            };
+
+            // Heap offset inside grand indirect block under child_l2 (row 5 col 0 -> base 8192,
+            // child_l2 row 3 col 0 -> +2048, grand row 0 col 1 -> +256 => 10496).
+            let l2_heap_base = 8192u64 + 2048 + 256;
+            let l2_raw =
+                build_direct_block_at(&heap, 256, l2_heap_base, obj_offset_in_block, payload_l2);
+            let l2_stored = if filtered {
+                zlib_compress(&l2_raw)
+            } else {
+                l2_raw
+            };
+
+            let mut file_data = vec![0u8; grand_db_addr as usize + 512];
+            let write_iblock = |buf: &mut [u8],
+                                addr: u64,
+                                nrows: u16,
+                                direct_entries: &[(usize, u64, u64)],
+                                indirect_entries: &[(usize, u64)]| {
+                let mut block = vec![
+                    0u8;
+                    heap.indirect_block_len_usize(nrows, offset_size, length_size)
+                        .unwrap()
+                ];
+                block[0..4].copy_from_slice(b"FHIB");
+                block[4] = 0;
+                for &(slot, target, stored_len) in direct_entries {
+                    let pos = iblock_hdr + slot * direct_entry_size;
+                    block[pos..pos + 8].copy_from_slice(&target.to_le_bytes());
+                    if filtered {
+                        block[pos + 8..pos + 16].copy_from_slice(&stored_len.to_le_bytes());
+                        block[pos + 16..pos + 20].copy_from_slice(&0u32.to_le_bytes());
+                    }
+                }
+                let direct_count = heap.max_direct_block_rows_checked().unwrap() as usize
+                    * usize::from(heap.table_width);
+                let indirect_base = iblock_hdr + direct_count * direct_entry_size;
+                for &(slot, target) in indirect_entries {
+                    let pos = indirect_base + slot * 8;
+                    block[pos..pos + 8].copy_from_slice(&target.to_le_bytes());
+                }
+                let csum_pos = block.len() - 4;
+                let csum = jenkins_lookup3(&block[..csum_pos]);
+                block[csum_pos..].copy_from_slice(&csum.to_le_bytes());
+                let start = addr as usize;
+                buf[start..start + block.len()].copy_from_slice(&block);
+            };
+
+            // Root: indirect slot 1 -> child_l1 (row 3 col 1), indirect slot 4 -> child_l2 (row 5 col 0).
+            write_iblock(
+                &mut file_data,
+                root_addr,
+                root_rows,
+                &[],
+                &[(1, child_l1_addr), (4, child_l2_addr)],
+            );
+            // child_l1: row 1 col 0 is direct slot 2.
+            write_iblock(
+                &mut file_data,
+                child_l1_addr,
+                child_l1_rows,
+                &[(2, child_l1_db_addr, l1_stored.len() as u64)],
+                &[],
+            );
+            file_data[child_l1_db_addr as usize..child_l1_db_addr as usize + l1_stored.len()]
+                .copy_from_slice(&l1_stored);
+
+            // child_l2: row 3 col 0 is indirect slot 0 -> grand.
+            write_iblock(
+                &mut file_data,
+                child_l2_addr,
+                child_l2_rows,
+                &[],
+                &[(0, grand_addr)],
+            );
+            // grand: row 0 col 1 is direct slot 1.
+            write_iblock(
+                &mut file_data,
+                grand_addr,
+                grand_rows,
+                &[(1, grand_db_addr, l2_stored.len() as u64)],
+                &[],
+            );
+            file_data[grand_db_addr as usize..grand_db_addr as usize + l2_stored.len()]
+                .copy_from_slice(&l2_stored);
+
+            let id_l1 = encode_managed_id(
+                heap.max_heap_size,
+                l1_heap_base + obj_offset_in_block as u64,
+                payload_l1.len() as u64,
+                1,
+            );
+            let id_l2 = encode_managed_id(
+                heap.max_heap_size,
+                l2_heap_base + obj_offset_in_block as u64,
+                payload_l2.len() as u64,
+                1,
+            );
+
+            assert_eq!(
+                heap.get_managed_object(&id_l1, &file_data, offset_size, length_size)
+                    .unwrap(),
+                payload_l1
+            );
+            assert_eq!(
+                heap.get_managed_object(&id_l2, &file_data, offset_size, length_size)
+                    .unwrap(),
+                payload_l2
+            );
+
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let storage = CountingStorage {
+                data: file_data,
+                reads,
+            };
+            let mut cache = FractalHeapDirectBlockCache::default();
+            assert_eq!(
+                heap.get_object_storage_cached(
+                    &id_l1,
+                    &storage,
+                    offset_size,
+                    length_size,
+                    &mut cache
+                )
+                .unwrap(),
+                payload_l1
+            );
+            assert_eq!(
+                heap.get_object_storage_cached(
+                    &id_l2,
+                    &storage,
+                    offset_size,
+                    length_size,
+                    &mut cache
+                )
+                .unwrap(),
+                payload_l2
+            );
+        }
     }
 }
