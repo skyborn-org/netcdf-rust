@@ -74,6 +74,7 @@ python-source = "src"
 exclude = [
     "docs/**",
     "tools/**",
+    "fuzz/**",
     "tests/**",
     "testdata/**",
     "target/**",
@@ -97,8 +98,25 @@ target-version = "py310"
 line-length = 110
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "UP"]
+select = ["E", "F", "W", "UP", "TID251"]
 ignore = ["E501"]
+
+# Heavy optional dependencies must stay lazy in the import-light entry modules
+# (`import netcdfrust` and `netcdf-rust --version` must not import them).
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"numpy".msg = "Import numpy lazily inside functions in __init__.py / cli.py (startup hygiene)."
+"xarray".msg = "Import xarray lazily inside functions in __init__.py / cli.py (startup hygiene)."
+"dask".msg = "Import dask lazily inside functions (optional dependency)."
+"pandas".msg = "Import pandas lazily inside functions (optional dependency)."
+
+# The banned-api rules apply only to the import-light entry modules; modules
+# that legitimately need NumPy/xarray at import time are exempt.
+[tool.ruff.lint.per-file-ignores]
+"src/netcdfrust/dataset.py" = ["TID251"]
+"src/netcdfrust/xarray_plugin.py" = ["TID251"]
+"tests/**" = ["TID251"]
+"tools/**" = ["TID251"]
+"testdata/**" = ["TID251"]
 
 [tool.mypy]
 python_version = "3.10"

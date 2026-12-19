@@ -1,0 +1,55 @@
+[package]
+name = "netcdf-rust-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hdf5-reader = { path = "../rust/hdf5-reader" }
+netcdf-reader = { path = "../rust/netcdf-reader" }
+netcdf-writer = { path = "../rust/netcdf-writer" }
+
+# Standalone crate: not a member of the root workspace (see `exclude` there).
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "fuzz_hdf5_open_and_read"
+path = "fuzz_targets/fuzz_hdf5_open_and_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_netcdf_open_and_read"
+path = "fuzz_targets/fuzz_netcdf_open_and_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_classic_cdf_parse"
+path = "fuzz_targets/fuzz_classic_cdf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hdf5_filters"
+path = "fuzz_targets/fuzz_hdf5_filters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_nc4_mutated_roundtrip"
+path = "fuzz_targets/fuzz_nc4_mutated_roundtrip.rs"
+test = false
+doc = false
+bench = false

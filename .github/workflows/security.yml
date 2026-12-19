@@ -45,7 +45,7 @@ jobs:
       - name: Audit dependencies against RustSec advisories
         run: |
           set -euo pipefail
-          cargo generate-lockfile
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
           cargo audit
 
       - name: Enforce cargo-deny policies (advisories, licenses, bans, sources)

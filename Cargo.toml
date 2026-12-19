@@ -9,6 +9,8 @@ members = [
     "rust/netcdf-writer",
     "rust/netcdf-rust-py",
 ]
+# Standalone cargo-fuzz crate; never built by default workspace commands.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
