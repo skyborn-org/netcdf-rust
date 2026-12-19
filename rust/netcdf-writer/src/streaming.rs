@@ -21,8 +21,8 @@ use netcdf_core::NcType;
 use netcdf_core::{NcAttrValue, NcFormat};
 
 use crate::{
-    checked_add, checked_mul_u64, checked_shape_elements, effective_fill_mode, encode_header,
-    plan_variables, require_u32, require_usize, row_major_strides, validate_classic_attr_value,
+    checked_add, checked_mul_u64, checked_shape_elements, effective_fill_mode, plan_classic_layout,
+    require_u32, require_usize, row_major_strides, validate_classic_attr_value,
     validate_classic_type, validate_root_only_names, variable_fill_pattern, variable_is_record,
     write_count, write_fill_padding, DimensionId, Error, NcFileBuilder, NcFillMode,
     NcFillValueType, NcWriteFormat, NcWriteOptions, NcWriteType, PlannedVar, Result, VariableId,
@@ -31,9 +31,9 @@ use crate::{
 #[cfg(feature = "netcdf4")]
 use crate::{
     checked_usize, effective_nc4_fill_time, empty_dimension_list_attribute,
-    hdf5_error_to_unsupported, nc4_default_chunk_shape, nc4_hdf5_element_size, nc_attr_to_hdf5,
-    nc_fill_time_to_hdf5, nc_type_to_hdf5, path_leaf_name, validate_nc4_classic_attr_value,
-    validate_nc4_classic_model,
+    hdf5_error_to_unsupported, nc4_default_chunk_shape, nc4_default_fill_bytes,
+    nc4_hdf5_element_size, nc_attr_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5, path_leaf_name,
+    validate_nc4_classic_attr_value, validate_nc4_classic_model,
 };
 
 /// Schema builder for [`StreamingNetcdfWriter`].
@@ -485,9 +485,17 @@ fn select_streaming_format(builder: &NcFileBuilder, options: NcWriteOptions) -> 
         NcWriteFormat::Cdf5 => Ok(NcFormat::Cdf5),
         NcWriteFormat::AutoClassic => {
             if builder.requires_cdf5() {
-                Ok(NcFormat::Cdf5)
-            } else {
-                Ok(NcFormat::Classic)
+                return Ok(NcFormat::Cdf5);
+            }
+            validate_classic_schema(builder, NcFormat::Classic)?;
+            match plan_classic_layout(builder, NcFormat::Classic, 0) {
+                Ok(_) => Ok(NcFormat::Classic),
+                Err(Error::FormatCapacityExceeded { .. }) => {
+                    validate_classic_schema(builder, NcFormat::Offset64)?;
+                    let _ = plan_classic_layout(builder, NcFormat::Offset64, 0)?;
+                    Ok(NcFormat::Offset64)
+                }
+                Err(err) => Err(err),
             }
         }
     }
@@ -540,18 +548,7 @@ fn init_classic_stream<W: Write + Seek>(
     format: NcFormat,
 ) -> Result<ClassicStreamingState<W>> {
     validate_classic_schema(builder, format)?;
-    let mut vars = plan_variables(builder, 0)?;
-    let header0 = encode_header(builder, format, 0, &vars)?;
-    vars = plan_variables(builder, u64::try_from(header0.len()).unwrap_or(0))?;
-    let header = encode_header(builder, format, 0, &vars)?;
-    vars = plan_variables(builder, u64::try_from(header.len()).unwrap_or(0))?;
-    let header = encode_header(builder, format, 0, &vars)?;
-
-    if format == NcFormat::Classic {
-        for var in &vars {
-            require_u32(var.begin, "CDF-1 variable offset")?;
-        }
-    }
+    let (vars, header) = plan_classic_layout(builder, format, 0)?;
     let record_stride = vars
         .iter()
         .filter(|v| v.is_record)
@@ -719,28 +716,6 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
         let rec_start = origin[0];
         let rec_count = shape[0];
         let rec_end = checked_add(rec_start, rec_count, "record end")?;
-        if rec_end > state.num_records {
-            if rec_start > state.num_records {
-                // Prefill skipped records for Fill-mode record variables only.
-                for r in state.num_records..rec_start {
-                    for rv in &state.vars {
-                        if rv.is_record
-                            && effective_fill_mode(state.file_fill_mode, &rv.def)
-                                != NcFillMode::NoFill
-                        {
-                            let pos = checked_add(
-                                rv.begin,
-                                checked_mul_u64(r, state.record_stride, "rec off")?,
-                                "rec pos",
-                            )?;
-                            let pat = variable_fill_pattern(&rv.def)?;
-                            write_classic_fill_region(&mut state.sink, pos, rv.layout_vsize, &pat)?;
-                        }
-                    }
-                }
-            }
-            state.num_records = rec_end;
-        }
         let trailing_dims: Vec<u64> = pv
             .def
             .dim_ids
@@ -748,6 +723,17 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
             .skip(1)
             .map(|did| state.dim_sizes[did.0].0)
             .collect();
+        for d in 0..trailing_dims.len() {
+            let end = checked_add(origin[d + 1], shape[d + 1], "slab end")?;
+            if end > trailing_dims[d] {
+                return Err(Error::InvalidDefinition(format!(
+                    "slab range {}..{end} exceeds dimension {} size {}",
+                    origin[d + 1],
+                    d + 1,
+                    trailing_dims[d]
+                )));
+            }
+        }
         let slab_rec_elems = require_usize(
             checked_shape_elements(&shape[1..], "record slab elems")?,
             "record slab elems",
@@ -761,6 +747,35 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
         } else {
             Vec::new()
         };
+
+        if rec_end > state.num_records {
+            // Prefill every newly initialized record (old_num_records..rec_end)
+            // across all Fill-mode record variables, skipping only full-record
+            // overwrites belonging to the current variable write.
+            let old_records = state.num_records;
+            for r in old_records..rec_end {
+                for rv in &state.vars {
+                    if !rv.is_record {
+                        continue;
+                    }
+                    let pos = checked_add(
+                        rv.begin,
+                        checked_mul_u64(r, state.record_stride, "rec off")?,
+                        "rec pos",
+                    )?;
+                    let skip_fill = r >= rec_start && rv.def.name == pv.def.name && full_rec_cover;
+                    if !skip_fill
+                        && effective_fill_mode(state.file_fill_mode, &rv.def) != NcFillMode::NoFill
+                    {
+                        let pat = variable_fill_pattern(&rv.def)?;
+                        write_classic_fill_region(&mut state.sink, pos, rv.layout_vsize, &pat)?;
+                        let end_pos = checked_add(pos, rv.layout_vsize, "record end")?;
+                        state.cursor = state.cursor.max(end_pos);
+                    }
+                }
+            }
+            state.num_records = rec_end;
+        }
 
         for r in 0..rec_count {
             let rec_idx = rec_start + r;
@@ -1003,7 +1018,8 @@ fn init_nc4_stream<W: Write + Seek>(
             })
             .collect();
         let max_shape = builder.nc4_variable_max_shape(variable);
-        let fill_time = nc_fill_time_to_hdf5(effective_nc4_fill_time(builder.fill_mode, variable));
+        let eff_fill_time = effective_nc4_fill_time(builder.fill_mode, variable);
+        let fill_time = nc_fill_time_to_hdf5(eff_fill_time);
 
         let mut def = StreamingDatasetDef::new(
             &variable.name,
@@ -1011,8 +1027,10 @@ fn init_nc4_stream<W: Write + Seek>(
             init_shape.clone(),
         )
         .fill_time(fill_time);
-        if let Some(fv) = &variable.fill_value {
-            def = def.fill_value(fv.hdf5_bytes.clone());
+        if let Some(fill_bytes) =
+            nc4_default_fill_bytes(&variable.dtype, eff_fill_time, variable.fill_value.as_ref())?
+        {
+            def = def.fill_value(fill_bytes);
         }
         let chunk_shape = match &variable.storage.chunk_shape {
             Some(cs) => Some(cs.clone()),

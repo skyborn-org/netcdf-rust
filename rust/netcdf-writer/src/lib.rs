@@ -19,9 +19,10 @@ pub use append::{AppendVarSlice, AppendVariableSpec, Nc4Appender};
 #[cfg(feature = "netcdf4")]
 use hdf5_writer::{
     AttributeBuilder as H5AttributeBuilder, ByteOrder as H5ByteOrder,
-    CompoundField as H5CompoundField, DatasetBuilder as H5DatasetBuilder, Datatype as H5Datatype,
-    EnumMember as H5EnumMember, FillTime as H5FillTime, FilterDescription as H5FilterDescription,
-    Hdf5Builder, Hdf5Writer as H5FileWriter, ReferenceType as H5ReferenceType,
+    CommittedDatatypeBuilder as H5CommittedDatatypeBuilder, CompoundField as H5CompoundField,
+    DatasetBuilder as H5DatasetBuilder, Datatype as H5Datatype, EnumMember as H5EnumMember,
+    FillTime as H5FillTime, FilterDescription as H5FilterDescription, Hdf5Builder,
+    Hdf5Writer as H5FileWriter, ReferenceType as H5ReferenceType,
     StringEncoding as H5StringEncoding, StringPadding as H5StringPadding,
     StringSize as H5StringSize, VarLenKind as H5VarLenKind, WriteOptions as H5WriteOptions,
     FILTER_DEFLATE as H5_FILTER_DEFLATE, FILTER_FLETCHER32 as H5_FILTER_FLETCHER32,
@@ -232,7 +233,7 @@ impl_fill_value_type!(u64, UInt64s);
 impl_fill_value_type!(f32, Floats);
 impl_fill_value_type!(f64, Doubles);
 
-const FILL_VALUE_ATTR_NAME: &str = "_FillValue";
+pub(crate) const FILL_VALUE_ATTR_NAME: &str = "_FillValue";
 
 #[derive(Debug, Clone)]
 struct DimensionDef {
@@ -278,7 +279,7 @@ enum VariableDataEncoding {
 }
 
 #[derive(Debug, Clone)]
-struct VariableFillValue {
+pub(crate) struct VariableFillValue {
     classic_bytes: Vec<u8>,
     hdf5_bytes: Vec<u8>,
 }
@@ -455,6 +456,10 @@ impl NcFileBuilder {
         validate_name(&name, "attribute")?;
         let variable = self.variable_mut(variable)?;
         ensure_unique_attr(&variable.attributes, &name)?;
+        if name == FILL_VALUE_ATTR_NAME {
+            let fv = fill_value_from_attr(&variable.dtype, &value)?;
+            variable.fill_value = Some(fv);
+        }
         variable.attributes.push(NcAttribute { name, value });
         Ok(())
     }
@@ -1496,6 +1501,27 @@ impl NcFileBuilder {
             );
         }
 
+        // Reserve all existing group, dimension, and variable paths so generated
+        // committed datatype link names never collide.
+        let mut reserved_paths = std::collections::BTreeSet::<String>::new();
+        for dim in &self.dimensions {
+            reserved_paths.insert(dim.name.clone());
+            let mut parent = dim.name.rsplit_once('/').map(|(p, _)| p);
+            while let Some(p) = parent {
+                reserved_paths.insert(p.to_string());
+                parent = p.rsplit_once('/').map(|(gp, _)| gp);
+            }
+        }
+        for var in &self.variables {
+            reserved_paths.insert(var.name.clone());
+            let mut parent = var.name.rsplit_once('/').map(|(p, _)| p);
+            while let Some(p) = parent {
+                reserved_paths.insert(p.to_string());
+                parent = p.rsplit_once('/').map(|(gp, _)| gp);
+            }
+        }
+        let mut committed_cache: Vec<(String, H5Datatype, String)> = Vec::new();
+
         for (dim_id, dimension) in self.dimensions.iter().enumerate() {
             if self
                 .coordinate_variable_for_dimension(DimensionId(dim_id))
@@ -1593,8 +1619,54 @@ impl NcFileBuilder {
                 }
             };
             dataset = dataset.fill_time(nc_fill_time_to_hdf5(effective_fill));
-            if let Some(fill_value) = &variable.fill_value {
-                dataset = dataset.fill_value(fill_value.hdf5_bytes.clone());
+            if let Some(fill_bytes) = nc4_default_fill_bytes(
+                &variable.dtype,
+                effective_fill,
+                variable.fill_value.as_ref(),
+            )? {
+                dataset = dataset.fill_value(fill_bytes);
+            }
+            if matches!(
+                variable.dtype,
+                NcType::Enum { .. }
+                    | NcType::Compound { .. }
+                    | NcType::Opaque { .. }
+                    | NcType::VLen { .. }
+            ) {
+                let h5_dt = dataset.datatype().clone();
+                let parent = variable.name.rsplit_once('/').map_or("", |(p, _)| p);
+                let dt_path = if let Some((_, _, existing_path)) = committed_cache
+                    .iter()
+                    .find(|(grp, dt, _)| grp == parent && dt == &h5_dt)
+                {
+                    existing_path.clone()
+                } else {
+                    let leaf = path_leaf_name(&variable.name);
+                    let mut suffix = 0usize;
+                    let candidate = loop {
+                        let base_name = if suffix == 0 {
+                            format!("{leaf}_type")
+                        } else {
+                            format!("{leaf}_type_{suffix}")
+                        };
+                        let full = if parent.is_empty() {
+                            base_name
+                        } else {
+                            format!("{parent}/{base_name}")
+                        };
+                        if reserved_paths.insert(full.clone()) {
+                            break full;
+                        }
+                        suffix += 1;
+                    };
+                    builder = builder.committed_datatype(H5CommittedDatatypeBuilder::new(
+                        candidate.clone(),
+                        h5_dt.clone(),
+                    ));
+                    committed_cache.push((parent.to_string(), h5_dt, candidate.clone()));
+                    candidate
+                };
+                dataset = dataset.committed_datatype(dt_path);
             }
             let chunk_shape = nc4_variable_chunk_shape(
                 variable,
@@ -2365,18 +2437,7 @@ impl ClassicWritePlan {
     fn build(builder: &NcFileBuilder, format: NcFormat) -> Result<Self> {
         builder.validate_for_format(format)?;
         let num_records = infer_num_records(builder)?;
-        let mut planned = plan_variables(builder, 0)?;
-        let header_without_offsets = encode_header(builder, format, num_records, &planned)?;
-        planned = plan_variables(builder, header_without_offsets.len() as u64)?;
-        let header = encode_header(builder, format, num_records, &planned)?;
-        let planned = plan_variables(builder, header.len() as u64)?;
-        let header = encode_header(builder, format, num_records, &planned)?;
-
-        if format == NcFormat::Classic {
-            for var in &planned {
-                require_u32(var.begin, "CDF-1 variable offset")?;
-            }
-        }
+        let (planned, header) = plan_classic_layout(builder, format, num_records)?;
         if matches!(format, NcFormat::Classic | NcFormat::Offset64) {
             require_u32(num_records, "record count")?;
         }
@@ -2476,11 +2537,48 @@ fn native_fill_pattern(def: &VariableDef, elem_size: usize) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(feature = "netcdf4")]
+pub(crate) fn nc4_default_fill_bytes(
+    dtype: &NcType,
+    fill_time: NcFillTime,
+    explicit: Option<&VariableFillValue>,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(fv) = explicit {
+        return Ok(Some(fv.hdf5_bytes.clone()));
+    }
+    if fill_time == NcFillTime::Never {
+        return Ok(None);
+    }
+    match default_classic_fill_bytes(dtype) {
+        Ok(be) => Ok(Some(convert_classic_be_data_to_hdf5_le(dtype, &be)?)),
+        Err(_) => Ok(None),
+    }
+}
+
 pub(crate) fn variable_fill_pattern(def: &VariableDef) -> Result<Vec<u8>> {
     match &def.fill_value {
         Some(fill_value) => Ok(fill_value.classic_bytes.clone()),
         None => default_classic_fill_bytes(&def.dtype),
     }
+}
+
+pub(crate) fn plan_classic_layout(
+    builder: &NcFileBuilder,
+    format: NcFormat,
+    num_records: u64,
+) -> Result<(Vec<PlannedVar>, Vec<u8>)> {
+    let mut planned = plan_variables(builder, 0)?;
+    let header_without_offsets = encode_header(builder, format, num_records, &planned)?;
+    planned = plan_variables(builder, header_without_offsets.len() as u64)?;
+    let header = encode_header(builder, format, num_records, &planned)?;
+    let planned = plan_variables(builder, header.len() as u64)?;
+    let header = encode_header(builder, format, num_records, &planned)?;
+    if format == NcFormat::Classic {
+        for var in &planned {
+            require_cdf1_offset(var.begin, "CDF-1 variable offset")?;
+        }
+    }
+    Ok((planned, header))
 }
 
 fn plan_variables(builder: &NcFileBuilder, data_start: u64) -> Result<Vec<PlannedVar>> {
@@ -2641,7 +2739,7 @@ fn encode_variables(
         };
         write_count(out, format, header_vsize)?;
         match format {
-            NcFormat::Classic => write_u32(out, require_u32(var.begin, "CDF-1 begin")?),
+            NcFormat::Classic => write_u32(out, require_cdf1_offset(var.begin, "CDF-1 begin")?),
             NcFormat::Offset64 | NcFormat::Cdf5 => write_u64(out, var.begin),
             _ => unreachable!("classic header only"),
         }
@@ -2916,6 +3014,12 @@ pub(crate) fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuil
     match &attribute.value {
         NcAttrValue::Chars(value) => {
             let bytes = value.as_bytes();
+            if bytes.contains(&0) {
+                return Err(Error::InvalidDefinition(format!(
+                    "attribute '{}' text cannot contain NUL bytes",
+                    attribute.name
+                )));
+            }
             if bytes.is_empty() {
                 return Ok(H5AttributeBuilder::null_fixed_string(
                     &attribute.name,
@@ -4422,9 +4526,10 @@ fn validate_vlen_base_nc4_type(dtype: &NcType) -> Result<()> {
 
 #[cfg(feature = "netcdf4")]
 fn validate_nc4_classic_attr_value(value: &NcAttrValue) -> Result<()> {
-    if matches!(value, NcAttrValue::Strings(_)) {
+    validate_classic_attr_value(value)?;
+    if attr_requires_cdf5(value) {
         return Err(Error::UnsupportedFeature(
-            "NC_STRING attributes require full NetCDF-4".into(),
+            "CDF-5 extended attribute types require full NetCDF-4".into(),
         ));
     }
     Ok(())
@@ -4496,7 +4601,7 @@ pub(crate) fn validate_name(name: &str, kind: &str) -> Result<()> {
             "{kind} name must not be empty"
         )));
     }
-    if name.contains('/') || name.bytes().any(|b| b == 0) {
+    if name.ends_with(' ') || name.contains('/') || name.bytes().any(|b| b <= 0x1f || b == 0x7f) {
         return Err(Error::InvalidDefinition(format!(
             "{kind} name '{name}' contains invalid characters"
         )));
@@ -4662,6 +4767,69 @@ pub(crate) fn checked_mul_u64(lhs: u64, rhs: u64, context: &str) -> Result<u64> 
 pub(crate) fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
     lhs.checked_mul(rhs)
         .ok_or_else(|| Error::InvalidDefinition(format!("{context} overflow")))
+}
+
+pub(crate) fn fill_value_from_attr(
+    dtype: &NcType,
+    value: &NcAttrValue,
+) -> Result<VariableFillValue> {
+    let (classic_bytes, hdf5_bytes) = match (dtype, value) {
+        (NcType::Byte, NcAttrValue::Bytes(v)) if v.len() == 1 => {
+            (vec![v[0] as u8], vec![v[0] as u8])
+        }
+        (NcType::Char, NcAttrValue::Chars(s)) if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            (vec![b], vec![b])
+        }
+        (NcType::Short, NcAttrValue::Shorts(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        (NcType::Int, NcAttrValue::Ints(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        (NcType::Float, NcAttrValue::Floats(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        (NcType::Double, NcAttrValue::Doubles(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        (NcType::UByte, NcAttrValue::UBytes(v)) if v.len() == 1 => (vec![v[0]], vec![v[0]]),
+        (NcType::UShort, NcAttrValue::UShorts(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        (NcType::UInt, NcAttrValue::UInts(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        (NcType::Int64, NcAttrValue::Int64s(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        (NcType::UInt64, NcAttrValue::UInt64s(v)) if v.len() == 1 => {
+            (v[0].to_be_bytes().to_vec(), v[0].to_le_bytes().to_vec())
+        }
+        _ => {
+            return Err(Error::TypeMismatch {
+                expected: format!("scalar _FillValue matching {dtype:?}"),
+                actual: format!("{value:?}"),
+            });
+        }
+    };
+    Ok(VariableFillValue {
+        classic_bytes,
+        hdf5_bytes,
+    })
+}
+
+/// Maximum variable `begin` offset allowed in NetCDF Classic (CDF-1), which
+/// stores non-negative offsets as signed 32-bit integers (2 GiB limit).
+pub(crate) const CDF1_MAX_OFFSET: u64 = i32::MAX as u64;
+
+pub(crate) fn require_cdf1_offset(value: u64, context: &str) -> Result<u32> {
+    if value > CDF1_MAX_OFFSET {
+        return Err(Error::FormatCapacityExceeded {
+            reason: format!("{context} exceeds the 2 GiB CDF-1 signed 32-bit offset limit"),
+        });
+    }
+    Ok(value as u32)
 }
 
 pub(crate) fn require_u32(value: u64, context: &str) -> Result<u32> {

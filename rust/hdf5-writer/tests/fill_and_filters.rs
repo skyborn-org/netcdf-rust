@@ -86,8 +86,12 @@ fn fill_value_message_encodes_spec_compliant_fill_time_and_alloc_time() {
     assert_eq!(ifset_flags & 0x20, 0);
 }
 
+/// Note: under `libhdf5`, reading unallocated `H5D_FILL_TIME_NEVER` chunks
+/// returns undefined heap bytes even when an explicit fill value is defined in
+/// the message header. This crate's `hdf5-reader` currently synthesizes the
+/// stored fill value when defined.
 #[test]
-fn no_fill_chunked_dataset_skips_prefill_and_reads_fill_value() {
+fn no_fill_chunked_dataset_skips_prefill_and_records_fill_value() {
     let fill = -9999.0_f32;
     let plan = Hdf5Builder::new()
         .fill_time(FillTime::Never)

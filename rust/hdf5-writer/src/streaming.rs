@@ -19,7 +19,7 @@ use crate::{
     plan_attribute_list, plan_group_hierarchy_from_meta, row_major_strides, validate_attributes,
     validate_group_attributes, validate_name, validate_writer_filters_raw, AllocTime,
     AttributeBuilder, ChunkLocation, GroupAttributeBuilder, H5WriteType, Hdf5Variant, HeapLayout,
-    PlannedLayout, WriteOptions, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+    PlannedLayout, WriteOptions, HDF5_MAX_RANK, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
@@ -58,48 +58,7 @@ impl StreamingDatasetDef {
         Self::new(name, T::hdf5_type(), shape)
     }
 
-    pub fn max_shape(mut self, max_shape: impl Into<Vec<u64>>) -> Self {
-        self.max_shape = Some(max_shape.into());
-        self
-    }
-
-    pub fn chunked(mut self, chunk_shape: impl Into<Vec<u64>>) -> Self {
-        self.layout = PlannedLayout::Chunked {
-            chunk_shape: chunk_shape.into(),
-        };
-        self
-    }
-
-    pub fn filter(mut self, filter: FilterDescription) -> Self {
-        self.filters.push(filter);
-        self
-    }
-
-    pub fn fill_value(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        self.fill_value = Some(bytes.into());
-        self
-    }
-
-    pub fn fill_time(mut self, fill_time: FillTime) -> Self {
-        self.fill_time = Some(fill_time);
-        self
-    }
-
-    pub fn alloc_time(mut self, alloc_time: AllocTime) -> Self {
-        self.alloc_time = Some(alloc_time);
-        self
-    }
-
-    /// Skip fill-value prefill passes (`H5D_FILL_TIME_NEVER`).
-    pub fn no_fill(mut self) -> Self {
-        self.fill_time = Some(FillTime::Never);
-        self
-    }
-
-    pub fn attribute(mut self, attribute: AttributeBuilder) -> Self {
-        self.attributes.push(attribute);
-        self
-    }
+    crate::impl_dataset_common_setters!();
 
     pub fn name(&self) -> &str {
         &self.name
@@ -115,10 +74,11 @@ impl StreamingDatasetDef {
 
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.name)?;
-        if self.shape.len() > usize::from(u8::MAX) {
-            return Err(Error::InvalidDefinition(
-                "dataset rank exceeds HDF5 rank field capacity".into(),
-            ));
+        if self.shape.len() > HDF5_MAX_RANK {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset rank {} exceeds HDF5 maximum rank {HDF5_MAX_RANK}",
+                self.shape.len()
+            )));
         }
         let element_size = datatype_element_size(&self.datatype)?;
         if let Some(max_shape) = &self.max_shape {
@@ -343,6 +303,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             &groups.root_links,
             &placeholder_group_addrs,
             &placeholder_dataset_addrs,
+            &[],
             &placeholder_root_attrs,
             HeapLayout::PLACEHOLDER,
         )?
@@ -371,6 +332,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 links,
                 &placeholder_group_addrs,
                 &placeholder_dataset_addrs,
+                &[],
                 attrs,
                 HeapLayout::PLACEHOLDER,
             )?
@@ -531,6 +493,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             &groups.root_links,
             &group_addresses,
             &header_addresses,
+            &[],
             &planned_root_attrs,
             heap,
         )?;
@@ -554,6 +517,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 links,
                 &group_addresses,
                 &header_addresses,
+                &[],
                 attrs,
                 heap,
             )?;
@@ -946,22 +910,6 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             chunk_counts.push(c_last - c_start + 1);
         }
 
-        // Grow logical extent for unlimited dimensions to exact slab end.
-        {
-            let state = self.dataset_mut(id)?;
-            for d in 0..rank {
-                if state
-                    .def
-                    .max_shape
-                    .as_ref()
-                    .is_some_and(|m| m[d] == UNLIMITED)
-                    && slab_end[d] > state.current_shape[d]
-                {
-                    state.current_shape[d] = slab_end[d];
-                }
-            }
-        }
-
         let total_touched = chunk_counts
             .iter()
             .try_fold(1u64, |acc, &c| checked_mul_u64(acc, c, "slab chunk count"))?;
@@ -970,131 +918,103 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let slab_strides = row_major_strides(slab_shape, "slab stride")?;
         let chunk_strides = row_major_strides(&chunk_shape, "chunk stride")?;
 
-        // Fast path: separate full-cover chunks (encode directly in parallel!)
-        // from partial chunks (merge into `partial_chunks`).
+        // Phase 1: classify and pre-validate every touched chunk before mutating
+        // `current_shape`, `partial_chunks`, or the sink.
+        struct PartialTouch {
+            coords: Vec<u64>,
+            dst_offsets: Vec<u64>,
+            counts: Vec<u64>,
+            src_elem: u64,
+            dst_elem: u64,
+            written_elems: u64,
+            valid_elems: u64,
+        }
+
         let mut full_coords: Vec<Vec<u64>> = Vec::new();
-        let mut rel = vec![0u64; rank];
         let mut full_scratch_check = Vec::with_capacity(rank);
+        let mut partial_touches: Vec<PartialTouch> = Vec::new();
+        let mut rel = vec![0u64; rank];
 
-        for _ in 0..touched_usize {
-            let mut coords = Vec::with_capacity(rank);
-            let mut dst_offsets = Vec::with_capacity(rank);
-            let mut counts = Vec::with_capacity(rank);
-            let mut src_elem = 0u64;
-            let mut dst_elem = 0u64;
-            let mut covers_all = true;
+        {
+            let state = self.dataset(id)?;
+            for _ in 0..touched_usize {
+                let mut coords = Vec::with_capacity(rank);
+                let mut dst_offsets = Vec::with_capacity(rank);
+                let mut counts = Vec::with_capacity(rank);
+                let mut src_elem = 0u64;
+                let mut dst_elem = 0u64;
+                let mut covers_all = true;
 
-            for d in 0..rank {
-                let c_idx = first_chunk[d] + rel[d];
-                coords.push(c_idx);
-                let c_base = checked_mul_u64(c_idx, chunk_shape[d], "chunk base")?;
-                let c_end = checked_add_u64(c_base, chunk_shape[d], "chunk end")?;
-                let ov_start = origin[d].max(c_base);
-                let ov_end = slab_end[d].min(c_end);
-                let count = ov_end - ov_start;
-                let s_off = ov_start - origin[d];
-                let d_off = ov_start - c_base;
-                src_elem = checked_add_u64(
-                    src_elem,
-                    checked_mul_u64(s_off, slab_strides[d], "slab src offset")?,
-                    "slab src offset",
-                )?;
-                dst_elem = checked_add_u64(
-                    dst_elem,
-                    checked_mul_u64(d_off, chunk_strides[d], "chunk dst offset")?,
-                    "chunk dst offset",
-                )?;
-                dst_offsets.push(d_off);
-                counts.push(count);
-                let max_dim = max_shape.as_ref().map_or(base_shape[d], |m| m[d]);
-                let valid_dim = if max_dim == UNLIMITED {
-                    chunk_shape[d]
-                } else {
-                    base_shape[d].saturating_sub(c_base).min(chunk_shape[d])
-                };
-                if d_off != 0 || count != valid_dim {
-                    covers_all = false;
+                for d in 0..rank {
+                    let c_idx = first_chunk[d] + rel[d];
+                    coords.push(c_idx);
+                    let c_base = checked_mul_u64(c_idx, chunk_shape[d], "chunk base")?;
+                    let c_end = checked_add_u64(c_base, chunk_shape[d], "chunk end")?;
+                    let ov_start = origin[d].max(c_base);
+                    let ov_end = slab_end[d].min(c_end);
+                    let count = ov_end - ov_start;
+                    let s_off = ov_start - origin[d];
+                    let d_off = ov_start - c_base;
+                    src_elem = checked_add_u64(
+                        src_elem,
+                        checked_mul_u64(s_off, slab_strides[d], "slab src offset")?,
+                        "slab src offset",
+                    )?;
+                    dst_elem = checked_add_u64(
+                        dst_elem,
+                        checked_mul_u64(d_off, chunk_strides[d], "chunk dst offset")?,
+                        "chunk dst offset",
+                    )?;
+                    dst_offsets.push(d_off);
+                    counts.push(count);
+                    let max_dim = max_shape.as_ref().map_or(base_shape[d], |m| m[d]);
+                    let valid_dim = if max_dim == UNLIMITED {
+                        chunk_shape[d]
+                    } else {
+                        base_shape[d].saturating_sub(c_base).min(chunk_shape[d])
+                    };
+                    if d_off != 0 || count != valid_dim {
+                        covers_all = false;
+                    }
                 }
-            }
 
-            if covers_all && !self.dataset(id)?.partial_chunks.contains_key(&coords) {
-                full_scratch_check.push((src_elem, dst_elem, counts));
-                full_coords.push(coords);
-            } else {
-                let written_elems = counts.iter().try_fold(1u64, |acc, &c| {
-                    checked_mul_u64(acc, c, "partial chunk count")
-                })?;
-                let mut flush_now = None;
-                {
-                    let state = self.dataset_mut(id)?;
-                    if state.chunks.contains_key(&coords) && !state.filters.is_empty() {
+                if covers_all && !state.partial_chunks.contains_key(&coords) {
+                    full_scratch_check.push((src_elem, dst_elem, counts));
+                    full_coords.push(coords);
+                } else {
+                    if state.chunks.contains_key(&coords) {
                         return Err(Error::InvalidDefinition(format!(
-                            "cannot partially update an already-flushed filtered chunk in dataset '{name}'; align slabs to chunk boundaries"
+                            "cannot partially update an already-flushed chunk in dataset '{name}'; align slabs to chunk boundaries or use Hdf5Appender"
                         )));
                     }
-                    let partial = state
-                        .partial_chunks
-                        .entry(coords.clone())
-                        .or_insert_with(|| {
-                            let bytes =
-                                make_fill_buffer(chunk_bytes, fill_value.as_deref(), element_size);
-                            PartialChunkBuffer {
-                                bytes,
-                                written_elements: 0,
-                                regions: Vec::new(),
-                                has_overlap: false,
-                            }
-                        });
-                    copy_chunk_rows(
-                        raw_bytes,
-                        &mut partial.bytes,
-                        element_size,
-                        &slab_strides,
-                        &chunk_strides,
-                        &counts,
-                        0,
-                        src_elem,
-                        dst_elem,
-                        0,
-                    )?;
-                    let reg_end: Vec<u64> = dst_offsets
-                        .iter()
-                        .zip(&counts)
-                        .map(|(&s, &c)| s.saturating_add(c))
-                        .collect();
-                    let overlaps = partial.regions.iter().any(|(ps, pe)| {
-                        dst_offsets
-                            .iter()
-                            .zip(&reg_end)
-                            .zip(ps.iter().zip(pe.iter()))
-                            .all(|((&ns, &ne), (&os, &oe))| ns < oe && os < ne)
-                    });
-                    if overlaps {
-                        partial.has_overlap = true;
-                    } else {
-                        partial.written_elements =
-                            partial.written_elements.saturating_add(written_elems);
-                        partial.regions.push((dst_offsets.clone(), reg_end));
-                    }
+                    let written_elems = counts.iter().try_fold(1u64, |acc, &c| {
+                        checked_mul_u64(acc, c, "partial chunk count")
+                    })?;
                     let valid_elems = valid_chunk_elements(
                         &coords,
                         &chunk_shape,
                         &base_shape,
                         max_shape.as_deref(),
                     )?;
-                    if !partial.has_overlap && partial.written_elements >= valid_elems {
-                        flush_now = state.partial_chunks.remove(&coords).map(|p| p.bytes);
-                    }
+                    partial_touches.push(PartialTouch {
+                        coords,
+                        dst_offsets,
+                        counts,
+                        src_elem,
+                        dst_elem,
+                        written_elems,
+                        valid_elems,
+                    });
                 }
-                if let Some(bytes) = flush_now {
-                    self.write_chunk(id, &coords, &bytes)?;
-                }
+                increment_row_major_index(&mut rel, &chunk_counts);
             }
-            increment_row_major_index(&mut rel, &chunk_counts);
         }
 
-        if !full_coords.is_empty() {
-            let encoded = encode_chunks_indexed(full_coords.len(), chunk_bytes, |scratch, idx| {
+        // Phase 2: encode all full-cover chunks before mutating state or sink.
+        let encoded_full = if full_coords.is_empty() {
+            Vec::new()
+        } else {
+            encode_chunks_indexed(full_coords.len(), chunk_bytes, |scratch, idx| {
                 let (src_elem, dst_elem, ref counts) = full_scratch_check[idx];
                 let chunk_is_full = counts.iter().zip(&chunk_shape).all(|(&c, &cd)| c == cd);
                 if scratch.raw_chunk.len() != chunk_bytes {
@@ -1122,9 +1042,84 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 let mut out = Vec::new();
                 scratch.apply_raw_chunk_into(&filters, element_size, &mut out)?;
                 Ok(out)
-            })?;
-            for (coords, payload) in full_coords.into_iter().zip(encoded) {
-                self.write_encoded_chunk(id, &coords, &payload, false)?;
+            })?
+        };
+
+        // Phase 3: apply validated partial-chunk merges, flush completed chunks,
+        // emit encoded full chunks, and grow logical shape along unlimited dims.
+        for touch in partial_touches {
+            let mut flush_now = None;
+            {
+                let state = self.dataset_mut(id)?;
+                let partial = state
+                    .partial_chunks
+                    .entry(touch.coords.clone())
+                    .or_insert_with(|| {
+                        let bytes =
+                            make_fill_buffer(chunk_bytes, fill_value.as_deref(), element_size);
+                        PartialChunkBuffer {
+                            bytes,
+                            written_elements: 0,
+                            regions: Vec::new(),
+                            has_overlap: false,
+                        }
+                    });
+                copy_chunk_rows(
+                    raw_bytes,
+                    &mut partial.bytes,
+                    element_size,
+                    &slab_strides,
+                    &chunk_strides,
+                    &touch.counts,
+                    0,
+                    touch.src_elem,
+                    touch.dst_elem,
+                    0,
+                )?;
+                let reg_end: Vec<u64> = touch
+                    .dst_offsets
+                    .iter()
+                    .zip(&touch.counts)
+                    .map(|(&s, &c)| s.saturating_add(c))
+                    .collect();
+                let overlaps = partial.regions.iter().any(|(ps, pe)| {
+                    touch
+                        .dst_offsets
+                        .iter()
+                        .zip(&reg_end)
+                        .zip(ps.iter().zip(pe.iter()))
+                        .all(|((&ns, &ne), (&os, &oe))| ns < oe && os < ne)
+                });
+                if overlaps {
+                    partial.has_overlap = true;
+                } else {
+                    partial.written_elements =
+                        partial.written_elements.saturating_add(touch.written_elems);
+                    partial.regions.push((touch.dst_offsets, reg_end));
+                }
+                if !partial.has_overlap && partial.written_elements >= touch.valid_elems {
+                    flush_now = state.partial_chunks.remove(&touch.coords).map(|p| p.bytes);
+                }
+            }
+            if let Some(bytes) = flush_now {
+                self.write_chunk(id, &touch.coords, &bytes)?;
+            }
+        }
+
+        for (coords, payload) in full_coords.into_iter().zip(encoded_full) {
+            self.write_encoded_chunk(id, &coords, &payload, false)?;
+        }
+
+        let state = self.dataset_mut(id)?;
+        for d in 0..rank {
+            if state
+                .def
+                .max_shape
+                .as_ref()
+                .is_some_and(|m| m[d] == UNLIMITED)
+                && slab_end[d] > state.current_shape[d]
+            {
+                state.current_shape[d] = slab_end[d];
             }
         }
         Ok(())
@@ -1276,11 +1271,11 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             self.sink.write_all(&header)?;
         }
 
-        let eof_address = align_u64(cursor, 8);
-        if eof_address > cursor {
-            let pad = vec![0u8; checked_usize(eof_address - cursor, "EOF padding")?];
-            self.sink.seek(SeekFrom::Start(cursor))?;
-            self.sink.write_all(&pad)?;
+        let physical_len = self.sink.seek(SeekFrom::End(0))?;
+        let eof_address = align_u64(cursor.max(physical_len), 8);
+        if physical_len < eof_address {
+            self.sink.seek(SeekFrom::Start(physical_len))?;
+            let _ = pad_sink_to(&mut self.sink, physical_len, eof_address)?;
         }
         let superblock = encode_superblock_v2(self.root_address, eof_address);
         self.sink.seek(SeekFrom::Start(0))?;
@@ -1319,6 +1314,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         self.sink.write_all(payload)?;
 
         let state = self.dataset_mut(id)?;
+        state.partial_chunks.remove(coords);
         state.chunks.insert(
             coords.to_vec(),
             ChunkLocation {
