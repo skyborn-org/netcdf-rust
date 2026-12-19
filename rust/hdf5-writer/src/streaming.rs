@@ -826,9 +826,67 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 Some(enc) => &enc[idx],
                 None => raw,
             };
-            self.write_encoded_chunk(id, coords, payload, true)?;
+            self.write_encoded_chunk(id, coords, payload, 0, true)?;
         }
         Ok(())
+    }
+
+    /// Write an already-filtered raw chunk payload with its exact HDF5
+    /// `filter_mask` (`H5Dwrite_chunk` equivalent) without re-running filters.
+    pub fn write_raw_chunk(
+        &mut self,
+        id: StreamingDatasetId,
+        chunk_coords: &[u64],
+        filter_mask: u32,
+        raw_bytes: &[u8],
+    ) -> Result<()> {
+        let (chunk_shape, chunk_bytes, filters, max_shape, base_shape, name) = {
+            let state = self.dataset(id)?;
+            let Some(chunk_shape) = state.chunk_shape.clone() else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' is not chunked",
+                    state.def.name
+                )));
+            };
+            (
+                chunk_shape,
+                state.chunk_bytes,
+                state.filters.clone(),
+                state.def.max_shape.clone(),
+                state.def.shape.clone(),
+                state.def.name.clone(),
+            )
+        };
+
+        validate_chunk_coords(
+            &name,
+            chunk_coords,
+            &chunk_shape,
+            &base_shape,
+            max_shape.as_deref(),
+        )?;
+
+        let valid_mask_bits = if filters.len() >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << filters.len()) - 1
+        };
+        if (filter_mask & !valid_mask_bits) != 0 {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset '{name}' raw chunk filter_mask {filter_mask:#x} sets bits beyond {} declared filter(s)",
+                filters.len()
+            )));
+        }
+
+        let all_skipped = filters.is_empty() || (filter_mask & valid_mask_bits) == valid_mask_bits;
+        if all_skipped && raw_bytes.len() != chunk_bytes {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset '{name}' unfiltered raw chunk byte length mismatch: expected {chunk_bytes}, got {}",
+                raw_bytes.len()
+            )));
+        }
+
+        self.write_encoded_chunk(id, chunk_coords, raw_bytes, filter_mask, true)
     }
 
     /// Stream an arbitrary N-D hyperslab (`origin`, `slab_shape`) into a
@@ -1107,7 +1165,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         }
 
         for (coords, payload) in full_coords.into_iter().zip(encoded_full) {
-            self.write_encoded_chunk(id, &coords, &payload, false)?;
+            self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
         }
 
         let state = self.dataset_mut(id)?;
@@ -1152,7 +1210,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     Error::InvalidDefinition("missing encoded chunk output".into())
                 })?
             };
-            self.write_encoded_chunk(id, &coords, &payload, false)?;
+            self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
         }
         Ok(())
     }
@@ -1289,6 +1347,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         id: StreamingDatasetId,
         coords: &[u64],
         payload: &[u8],
+        filter_mask: u32,
         grow_shape: bool,
     ) -> Result<()> {
         let size = u32::try_from(payload.len()).map_err(|_| {
@@ -1320,7 +1379,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             ChunkLocation {
                 address: target_address,
                 size,
-                filter_mask: 0,
+                filter_mask,
             },
         );
         if grow_shape {

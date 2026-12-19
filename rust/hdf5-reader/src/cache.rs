@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lru::LruCache;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::storage::InFlightSignal;
 
 /// Default maximum number of cached chunk slots.
@@ -14,6 +15,114 @@ const DEFAULT_MAX_SLOTS: NonZeroUsize = match NonZeroUsize::new(521) {
     Some(v) => v,
     None => NonZeroUsize::MIN,
 };
+
+/// Default HDF5 chunk-cache preemption weight (`H5Pset_chunk_cache` `rdcc_w0`).
+pub const DEFAULT_CHUNK_CACHE_PREEMPTION: f64 = 0.75;
+
+/// Default slot-count multiplier relative to the number of chunks fitting in
+/// the byte budget when auto-sizing a cache.
+pub const DEFAULT_CACHE_SLOT_MULTIPLIER: usize = 100;
+
+/// Minimum prime slot count produced by [`ChunkCacheAutoPolicy`].
+pub const DEFAULT_MIN_AUTO_CACHE_SLOTS: usize = 521;
+
+/// Configuration parameters for a [`ChunkCache`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunkCacheConfig {
+    /// Maximum cached bytes of decoded chunk data (`0` disables caching).
+    pub max_bytes: usize,
+    /// Maximum number of cached chunk slots.
+    pub max_slots: usize,
+    /// Preemption weight `rdcc_w0` in `[0.0, 1.0]`.
+    ///
+    /// `0.0` performs strict global LRU eviction; `1.0` always evicts
+    /// fully-read chunks before partially-read chunks; intermediate values
+    /// bias eviction toward fully-read chunks proportionally.
+    pub preemption: f64,
+}
+
+impl Default for ChunkCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: crate::DEFAULT_CHUNK_CACHE_BYTES,
+            max_slots: crate::DEFAULT_CHUNK_CACHE_SLOTS,
+            preemption: DEFAULT_CHUNK_CACHE_PREEMPTION,
+        }
+    }
+}
+
+/// Tunable policy parameters for [`ChunkCache::auto_size_for_access`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunkCacheAutoPolicy {
+    /// Multiplier applied to estimated chunks resident in the cache when
+    /// choosing the hash-slot table size.
+    pub slot_multiplier: usize,
+    /// Lower bound for the returned prime slot count.
+    pub min_slots: usize,
+    /// Preemption weight `rdcc_w0` stored in the returned config.
+    pub preemption: f64,
+}
+
+impl Default for ChunkCacheAutoPolicy {
+    fn default() -> Self {
+        Self {
+            slot_multiplier: DEFAULT_CACHE_SLOT_MULTIPLIER,
+            min_slots: DEFAULT_MIN_AUTO_CACHE_SLOTS,
+            preemption: DEFAULT_CHUNK_CACHE_PREEMPTION,
+        }
+    }
+}
+
+fn validate_preemption(preemption: f64) -> Result<f64> {
+    if preemption.is_finite() && (0.0..=1.0).contains(&preemption) {
+        Ok(preemption)
+    } else {
+        Err(Error::InvalidData(format!(
+            "chunk cache preemption (rdcc_w0) must be finite and within [0.0, 1.0], got {preemption}"
+        )))
+    }
+}
+
+fn next_prime(mut n: usize) -> usize {
+    if n <= 2 {
+        return 2;
+    }
+    if n % 2 == 0 {
+        n = n.saturating_add(1);
+    }
+    loop {
+        if is_prime(n) {
+            return n;
+        }
+        let Some(next) = n.checked_add(2) else {
+            return n;
+        };
+        n = next;
+    }
+}
+
+fn is_prime(n: usize) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if n == 2 || n == 3 {
+        return true;
+    }
+    if n % 2 == 0 || n % 3 == 0 {
+        return false;
+    }
+    let mut d = 5usize;
+    while d.checked_mul(d).is_some_and(|sq| sq <= n) {
+        if n % d == 0 || n % d.saturating_add(2) == 0 {
+            return false;
+        }
+        let Some(next) = d.checked_add(6) else {
+            break;
+        };
+        d = next;
+    }
+    true
+}
 
 /// Key for the chunk cache: (dataset object header address, chunk offset tuple).
 ///
@@ -25,24 +134,100 @@ pub struct ChunkKey {
     pub chunk_offsets: SmallVec<[u64; 4]>,
 }
 
-/// LRU cache for decompressed chunks.
+struct CacheEntry {
+    data: Arc<Vec<u8>>,
+    last_seq: u64,
+}
+
+/// LRU cache for decompressed chunks with HDF5 `rdcc_w0` preemption support.
 ///
 /// Thread-safe via `parking_lot::Mutex` (non-poisoning). Values are
 /// `Arc<Vec<u8>>` so multiple readers can share the same decompressed chunk data.
 pub struct ChunkCache {
     inner: Mutex<ChunkCacheState>,
-    max_bytes: usize,
-    max_slots: usize,
+    max_bytes: AtomicUsize,
+    max_slots: AtomicUsize,
 }
 
 struct ChunkCacheState {
-    cache: LruCache<ChunkKey, Arc<Vec<u8>>>,
+    partial: LruCache<ChunkKey, CacheEntry>,
+    full: LruCache<ChunkKey, CacheEntry>,
+    seq: u64,
+    max_bytes: usize,
+    max_slots: usize,
+    preemption: f64,
     current_bytes: usize,
     in_flight: HashMap<ChunkKey, Arc<InFlightSignal>>,
     hits: u64,
     misses: u64,
     inserts: u64,
     evictions: u64,
+}
+
+impl ChunkCacheState {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn total_entries(&self) -> usize {
+        self.partial.len().saturating_add(self.full.len())
+    }
+
+    fn remove_key(&mut self, key: &ChunkKey) -> Option<(CacheEntry, bool)> {
+        if let Some(entry) = self.partial.pop(key) {
+            self.current_bytes = self.current_bytes.saturating_sub(entry.data.len());
+            return Some((entry, false));
+        }
+        if let Some(entry) = self.full.pop(key) {
+            self.current_bytes = self.current_bytes.saturating_sub(entry.data.len());
+            return Some((entry, true));
+        }
+        None
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let pick_full = match (self.partial.peek_lru(), self.full.peek_lru()) {
+            (None, None) => return false,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some((_, p)), Some((_, f))) => {
+                if self.preemption <= 0.0 {
+                    f.last_seq < p.last_seq
+                } else if self.preemption >= 1.0 {
+                    true
+                } else {
+                    let age_full = self.seq.saturating_sub(f.last_seq) as f64;
+                    let age_partial = self.seq.saturating_sub(p.last_seq) as f64;
+                    age_full >= (1.0 - self.preemption) * age_partial
+                }
+            }
+        };
+        let evicted = if pick_full {
+            self.full.pop_lru()
+        } else {
+            self.partial.pop_lru()
+        };
+        if let Some((_, entry)) = evicted {
+            self.current_bytes = self.current_bytes.saturating_sub(entry.data.len());
+            self.evictions = self.evictions.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn evict_to_fit(&mut self, incoming_bytes: usize, reserve_slot: bool) {
+        let slot_limit = if reserve_slot {
+            self.max_slots.saturating_sub(1)
+        } else {
+            self.max_slots
+        };
+        while (self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes
+            || self.total_entries() > slot_limit)
+            && self.evict_one()
+        {}
+    }
 }
 
 /// Clears an in-flight load and wakes its waiters when dropped, including
@@ -79,15 +264,30 @@ pub struct ChunkCacheStats {
 }
 
 impl ChunkCache {
-    /// Create a new chunk cache.
+    /// Create a new chunk cache with the default preemption weight.
     ///
     /// - `max_bytes`: maximum total bytes of decompressed data to cache (default 64 MiB)
     /// - `max_slots`: maximum number of entries (default 521)
     pub fn new(max_bytes: usize, max_slots: usize) -> Self {
+        Self::build(max_bytes, max_slots, DEFAULT_CHUNK_CACHE_PREEMPTION)
+    }
+
+    /// Create a new chunk cache from a validated [`ChunkCacheConfig`].
+    pub fn with_config(config: ChunkCacheConfig) -> Result<Self> {
+        let preemption = validate_preemption(config.preemption)?;
+        Ok(Self::build(config.max_bytes, config.max_slots, preemption))
+    }
+
+    fn build(max_bytes: usize, max_slots: usize, preemption: f64) -> Self {
         let slots = NonZeroUsize::new(max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
         ChunkCache {
             inner: Mutex::new(ChunkCacheState {
-                cache: LruCache::new(slots),
+                partial: LruCache::unbounded(),
+                full: LruCache::unbounded(),
+                seq: 0,
+                max_bytes,
+                max_slots: slots.get(),
+                preemption,
                 current_bytes: 0,
                 in_flight: HashMap::new(),
                 hits: 0,
@@ -95,70 +295,193 @@ impl ChunkCache {
                 inserts: 0,
                 evictions: 0,
             }),
-            max_bytes,
-            max_slots: slots.get(),
+            max_bytes: AtomicUsize::new(max_bytes),
+            max_slots: AtomicUsize::new(slots.get()),
         }
+    }
+
+    /// Compute a cache configuration tailored to reading along `fastest_axis`
+    /// inside `budget_bytes`.
+    ///
+    /// Sizes the cache to hold at least one chunk row along `fastest_axis`
+    /// (clamped to `budget_bytes`) and chooses a prime slot count scaled by
+    /// `policy.slot_multiplier`.
+    pub fn auto_size_for_access(
+        dataset_shape: &[u64],
+        chunk_shape: &[u64],
+        elem_size: usize,
+        fastest_axis: usize,
+        budget_bytes: usize,
+        policy: ChunkCacheAutoPolicy,
+    ) -> Result<ChunkCacheConfig> {
+        let preemption = validate_preemption(policy.preemption)?;
+        if budget_bytes == 0 || elem_size == 0 || chunk_shape.is_empty() {
+            return Ok(ChunkCacheConfig {
+                max_bytes: 0,
+                max_slots: next_prime(policy.min_slots.max(1)),
+                preemption,
+            });
+        }
+        let chunk_elems = chunk_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| {
+                usize::try_from(d).ok().and_then(|v| acc.checked_mul(v))
+            })
+            .unwrap_or(usize::MAX);
+        let chunk_bytes = chunk_elems.saturating_mul(elem_size);
+        if chunk_bytes == 0 {
+            return Ok(ChunkCacheConfig {
+                max_bytes: 0,
+                max_slots: next_prime(policy.min_slots.max(1)),
+                preemption,
+            });
+        }
+        let chunks_along_axis = match (
+            dataset_shape.get(fastest_axis),
+            chunk_shape.get(fastest_axis),
+        ) {
+            (Some(&extent), Some(&cd)) if cd > 0 => usize::try_from(extent.div_ceil(cd))
+                .unwrap_or(usize::MAX)
+                .max(1),
+            _ => 1,
+        };
+        let desired_bytes = chunks_along_axis.saturating_mul(chunk_bytes);
+        let max_bytes = desired_bytes.min(budget_bytes);
+        let chunks_in_cache = max_bytes.checked_div(chunk_bytes).unwrap_or(0).max(1);
+        let raw_slots = chunks_in_cache
+            .saturating_mul(policy.slot_multiplier.max(1))
+            .max(policy.min_slots.max(1));
+        Ok(ChunkCacheConfig {
+            max_bytes,
+            max_slots: next_prime(raw_slots),
+            preemption,
+        })
+    }
+
+    /// Reconfigure capacity and `rdcc_w0` preemption in place, evicting excess
+    /// entries immediately.
+    pub fn reconfigure(&self, max_bytes: usize, max_slots: usize, preemption: f64) -> Result<()> {
+        let preemption = validate_preemption(preemption)?;
+        let slots = NonZeroUsize::new(max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
+        let mut state = self.inner.lock();
+        state.max_bytes = max_bytes;
+        state.max_slots = slots.get();
+        state.preemption = preemption;
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+        self.max_slots.store(slots.get(), Ordering::Relaxed);
+        if max_bytes == 0 {
+            let drained = state.total_entries();
+            state.partial.clear();
+            state.full.clear();
+            state.current_bytes = 0;
+            state.evictions = state.evictions.saturating_add(drained as u64);
+        } else {
+            state.evict_to_fit(0, false);
+        }
+        Ok(())
+    }
+
+    /// Return the active cache configuration.
+    pub fn config(&self) -> ChunkCacheConfig {
+        let state = self.inner.lock();
+        ChunkCacheConfig {
+            max_bytes: state.max_bytes,
+            max_slots: state.max_slots,
+            preemption: state.preemption,
+        }
+    }
+
+    /// Configured preemption weight (`rdcc_w0`).
+    pub fn preemption(&self) -> f64 {
+        self.inner.lock().preemption
     }
 
     /// Configured byte capacity. A cache of zero bytes keeps no chunks: every
     /// load runs directly, without in-flight bookkeeping.
     pub fn capacity_bytes(&self) -> usize {
-        self.max_bytes
+        self.max_bytes.load(Ordering::Relaxed)
     }
 
     /// Configured slot capacity.
     pub(crate) fn capacity_slots(&self) -> usize {
-        self.max_slots
+        self.max_slots.load(Ordering::Relaxed)
     }
 
     /// Inspect residency without changing statistics or LRU order.
     pub(crate) fn contains(&self, key: &ChunkKey) -> bool {
-        self.inner.lock().cache.contains(key)
+        let state = self.inner.lock();
+        state.partial.contains(key) || state.full.contains(key)
+    }
+
+    /// Mark an already-resident chunk as fully read so `rdcc_w0` preemption
+    /// can prioritize evicting it ahead of partially read chunks.
+    pub fn mark_fully_read(&self, key: &ChunkKey) {
+        let mut state = self.inner.lock();
+        if let Some(entry) = state.partial.pop(key) {
+            state.full.put(key.clone(), entry);
+        }
     }
 
     /// Get a cached chunk, if present. Promotes the entry in LRU order.
     pub fn get(&self, key: &ChunkKey) -> Option<Arc<Vec<u8>>> {
-        let mut cache = self.inner.lock();
-        let result = cache.cache.get(key).cloned();
-        if result.is_some() {
-            cache.hits += 1;
-        } else {
-            cache.misses += 1;
+        let mut state = self.inner.lock();
+        let next_seq = state.next_seq();
+        if let Some(entry) = state.partial.get_mut(key) {
+            entry.last_seq = next_seq;
+            let data = Arc::clone(&entry.data);
+            state.hits = state.hits.saturating_add(1);
+            return Some(data);
         }
-        result
+        if let Some(entry) = state.full.get_mut(key) {
+            entry.last_seq = next_seq;
+            let data = Arc::clone(&entry.data);
+            state.hits = state.hits.saturating_add(1);
+            return Some(data);
+        }
+        state.misses = state.misses.saturating_add(1);
+        None
     }
 
-    /// Insert a chunk into the cache. Evicts LRU entries if over capacity.
+    /// Insert a chunk into the cache as partially read. Evicts entries if over
+    /// capacity according to `rdcc_w0`.
     pub fn insert(&self, key: ChunkKey, data: Vec<u8>) -> Arc<Vec<u8>> {
+        self.insert_with_completion(key, data, false)
+    }
+
+    /// Insert a chunk into the cache with explicit full-read status for
+    /// `rdcc_w0` preemption.
+    pub fn insert_with_completion(
+        &self,
+        key: ChunkKey,
+        data: Vec<u8>,
+        fully_read: bool,
+    ) -> Arc<Vec<u8>> {
         let data_len = data.len();
         let arc = Arc::new(data);
 
-        if self.max_bytes == 0 || data_len > self.max_bytes {
+        let mut state = self.inner.lock();
+        if state.max_bytes == 0 || data_len > state.max_bytes {
             return arc;
         }
 
-        let mut state = self.inner.lock();
-        // Drop any existing entry for this key first so its bytes are released.
-        if let Some(replaced) = state.cache.pop(&key) {
-            state.current_bytes = state.current_bytes.saturating_sub(replaced.len());
-        }
-        // Evict until we have room
-        while state.current_bytes.saturating_add(data_len) > self.max_bytes
-            && !state.cache.is_empty()
-        {
-            if let Some((_, evicted)) = state.cache.pop_lru() {
-                state.current_bytes = state.current_bytes.saturating_sub(evicted.len());
-                state.evictions = state.evictions.saturating_add(1);
-            }
-        }
+        // Preserve `full` classification on replacement unless caller specifies full.
+        let was_full = state
+            .remove_key(&key)
+            .is_some_and(|(_, prev_full)| prev_full);
+        let place_in_full = fully_read || was_full;
 
+        state.evict_to_fit(data_len, true);
+        let last_seq = state.next_seq();
         state.current_bytes = state.current_bytes.saturating_add(data_len);
         state.inserts = state.inserts.saturating_add(1);
-        // `push` returns the entry displaced by the slot limit, whose bytes
-        // must be released as well.
-        if let Some((_, evicted)) = state.cache.push(key, arc.clone()) {
-            state.current_bytes = state.current_bytes.saturating_sub(evicted.len());
-            state.evictions = state.evictions.saturating_add(1);
+        let entry = CacheEntry {
+            data: Arc::clone(&arc),
+            last_seq,
+        };
+        if place_in_full {
+            state.full.put(key, entry);
+        } else {
+            state.partial.put(key, entry);
         }
 
         arc
@@ -169,17 +492,30 @@ impl ChunkCache {
     where
         F: FnOnce() -> Result<Vec<u8>>,
     {
-        if self.max_bytes == 0 {
+        if self.capacity_bytes() == 0 {
             return load().map(Arc::new);
         }
         loop {
             let in_flight = {
                 let mut state = self.inner.lock();
-                if let Some(cached) = state.cache.get(&key).cloned() {
-                    state.hits += 1;
-                    return Ok(cached);
+                if state.max_bytes == 0 {
+                    drop(state);
+                    return load().map(Arc::new);
                 }
-                state.misses += 1;
+                let next_seq = state.next_seq();
+                if let Some(entry) = state.partial.get_mut(&key) {
+                    entry.last_seq = next_seq;
+                    let data = Arc::clone(&entry.data);
+                    state.hits = state.hits.saturating_add(1);
+                    return Ok(data);
+                }
+                if let Some(entry) = state.full.get_mut(&key) {
+                    entry.last_seq = next_seq;
+                    let data = Arc::clone(&entry.data);
+                    state.hits = state.hits.saturating_add(1);
+                    return Ok(data);
+                }
+                state.misses = state.misses.saturating_add(1);
 
                 if let Some(in_flight) = state.in_flight.get(&key) {
                     Arc::clone(in_flight)
@@ -213,10 +549,10 @@ impl ChunkCache {
             inserts: state.inserts,
             evictions: state.evictions,
             current_bytes: state.current_bytes,
-            entries: state.cache.len(),
+            entries: state.total_entries(),
             in_flight: state.in_flight.len(),
-            max_bytes: self.max_bytes,
-            max_slots: self.max_slots,
+            max_bytes: state.max_bytes,
+            max_slots: state.max_slots,
         }
     }
 }
