@@ -127,8 +127,12 @@ fn streaming_writer_matches_monolithic_with_nans_and_partial_chunks() {
     ));
 }
 
+/// Note: under `libhdf5`, reading unallocated `H5D_FILL_TIME_NEVER` chunks
+/// returns undefined heap bytes even when an explicit fill value is defined in
+/// the message header. This crate's `hdf5-reader` currently synthesizes the
+/// stored fill value when defined.
 #[test]
-fn streaming_no_fill_omits_unwritten_chunks_and_reads_fill() {
+fn streaming_no_fill_omits_unwritten_chunks_and_records_fill() {
     let fill = -888.0_f32;
     let ds = StreamingDatasetDef::typed::<f32>("field", vec![16, 16])
         .chunked(vec![4, 4])

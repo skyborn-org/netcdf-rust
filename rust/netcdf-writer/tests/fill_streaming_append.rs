@@ -65,11 +65,11 @@ fn incremental_unlimited_extent_tracking_handles_many_vars_and_shrinks() {
     }
     let long_var = builder.add_variable::<f32>("long_v", &[time, lat]).unwrap();
     builder
-        .write_variable_native(long_var, &vec![1.0_f32; 10 * 2])
+        .write_variable_native(long_var, &[1.0_f32; 10 * 2])
         .unwrap();
     // Overwrite the sole longest variable with fewer records; extent must shrink back to 6.
     builder
-        .write_variable_native(long_var, &vec![2.0_f32; 6 * 2])
+        .write_variable_native(long_var, &[2.0_f32; 6 * 2])
         .unwrap();
 
     let mut sink = Cursor::new(Vec::new());
