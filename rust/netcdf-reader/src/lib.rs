@@ -122,25 +122,47 @@ fn detect_format(data: &[u8]) -> Result<NcFormat> {
 }
 
 /// [`detect_format`], also finding HDF5 files behind a user block as netCDF-C does: the
-/// superblock can start at 512 bytes or any doubling of that. `read_magic_at` reads the 8 bytes
-/// at an offset of the `len`-byte file.
+/// superblock can start at 512 bytes or any doubling of that. Returns `(format, magic_offset)`.
 fn detect_format_past_user_block(
     prefix: &[u8],
     len: u64,
     mut read_magic_at: impl FnMut(u64) -> Result<[u8; 8]>,
-) -> Result<NcFormat> {
+) -> Result<(NcFormat, u64)> {
     let format = detect_format(prefix);
-    if !matches!(format, Err(Error::InvalidMagic)) {
-        return format;
+    match format {
+        Ok(fmt) => return Ok((fmt, 0)),
+        Err(Error::InvalidMagic) => {}
+        Err(err) => return Err(err),
     }
 
     let offsets = std::iter::successors(Some(512u64), |offset| offset.checked_mul(2));
     for offset in offsets.take_while(|&offset| offset.saturating_add(8) <= len) {
         if read_magic_at(offset)? == HDF5_MAGIC {
-            return Ok(NcFormat::Nc4);
+            return Ok((NcFormat::Nc4, offset));
         }
     }
-    format
+    Err(Error::InvalidMagic)
+}
+
+/// Detect the NetCDF format and superblock/magic byte offset in a file on disk
+/// (checking HDF5 user-block offsets 0, 512, 1024, ... with a single open).
+pub fn detect_format_with_offset(path: impl AsRef<Path>) -> Result<(NcFormat, u64)> {
+    let mut file = File::open(path)?;
+    let (magic, n) = read_magic_prefix(&mut file)?;
+    let len = file.metadata()?.len();
+    detect_format_past_user_block(&magic[..n], len, |offset| {
+        let mut bytes = [0u8; 8];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+/// Detect the NetCDF format and superblock/magic byte offset in an in-memory buffer.
+pub fn detect_format_in_bytes(data: &[u8]) -> Result<(NcFormat, u64)> {
+    detect_format_past_user_block(data, data.len() as u64, |offset| {
+        Ok(magic_bytes(&data[offset as usize..]))
+    })
 }
 
 fn read_magic_prefix(reader: &mut impl Read) -> std::io::Result<([u8; 8], usize)> {
@@ -209,75 +231,6 @@ fn variable_time_coordinate_in_tree<'a>(
     Ok(None)
 }
 
-/// Apply a hyperslab selection to an in-memory NC4 char array.
-///
-/// Mirrors the classic backend: a zero step and a start beyond the dimension
-/// length are errors, while `end` is clamped to the dimension length.
-#[cfg(feature = "netcdf4")]
-fn slice_char_array(
-    full: &ArrayD<u8>,
-    shape: &[u64],
-    name: &str,
-    selection: &NcSliceInfo,
-) -> Result<ArrayD<u8>> {
-    if selection.selections.len() != shape.len() {
-        return Err(Error::InvalidData(format!(
-            "slice selection rank {} does not match variable '{}' rank {}",
-            selection.selections.len(),
-            name,
-            shape.len()
-        )));
-    }
-    let mut view = full.view();
-    let mut axis_offset = 0usize;
-    for (dim_idx, elem) in selection.selections.iter().enumerate() {
-        let dim_len_u64 = shape.get(dim_idx).copied().ok_or_else(|| {
-            Error::InvalidData(format!("missing dimension {dim_idx} for '{name}'"))
-        })?;
-        let dim_len = usize::try_from(dim_len_u64)
-            .map_err(|_| Error::InvalidData("slice dimension length exceeds usize".to_string()))?;
-        match *elem {
-            NcSliceInfoElem::Index(i) => {
-                let idx = usize::try_from(i)
-                    .map_err(|_| Error::InvalidData("slice index exceeds usize".to_string()))?;
-                if idx >= dim_len {
-                    return Err(Error::InvalidData(format!(
-                        "slice index {idx} out of bounds for dim len {dim_len}"
-                    )));
-                }
-                view.index_axis_inplace(ndarray::Axis(axis_offset), idx);
-            }
-            NcSliceInfoElem::Slice { start, end, step } => {
-                if step == 0 {
-                    return Err(Error::InvalidData("slice step cannot be 0".to_string()));
-                }
-                if start > dim_len_u64 {
-                    return Err(Error::InvalidData(format!(
-                        "slice start {start} out of bounds for dimension {dim_idx} (size {dim_len_u64})"
-                    )));
-                }
-                // `end` is clamped to the dimension length (u64::MAX means "to the end").
-                let e = usize::try_from(end.min(dim_len_u64))
-                    .map_err(|_| Error::InvalidData("slice end exceeds usize".to_string()))?;
-                let s = usize::try_from(start)
-                    .map_err(|_| Error::InvalidData("slice start exceeds usize".to_string()))?;
-                let st = isize::try_from(step)
-                    .map_err(|_| Error::InvalidData("slice step exceeds isize".to_string()))?;
-                let s = isize::try_from(s.min(e))
-                    .map_err(|_| Error::InvalidData("slice start exceeds isize".to_string()))?;
-                let e = isize::try_from(e)
-                    .map_err(|_| Error::InvalidData("slice end exceeds isize".to_string()))?;
-                view.slice_axis_inplace(
-                    ndarray::Axis(axis_offset),
-                    ndarray::Slice::new(s, Some(e), st),
-                );
-                axis_offset += 1;
-            }
-        }
-    }
-    Ok(view.to_owned())
-}
-
 impl NcFile {
     #[cfg(feature = "netcdf4")]
     fn from_nc4(nc4: nc4::Nc4File) -> Self {
@@ -343,10 +296,11 @@ impl NcFile {
     pub fn from_storage_with_options(storage: DynStorage, options: NcOpenOptions) -> Result<Self> {
         let magic_len = storage.len().min(HDF5_MAGIC.len() as u64) as usize;
         let magic = storage.read_range(0, magic_len)?;
-        let format = detect_format_past_user_block(magic.as_ref(), storage.len(), |offset| {
-            let bytes = storage.read_range(offset, HDF5_MAGIC.len())?;
-            Ok(magic_bytes(bytes.as_ref()))
-        })?;
+        let (format, _offset) =
+            detect_format_past_user_block(magic.as_ref(), storage.len(), |offset| {
+                let bytes = storage.read_range(offset, HDF5_MAGIC.len())?;
+                Ok(magic_bytes(bytes.as_ref()))
+            })?;
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
@@ -368,9 +322,7 @@ impl NcFile {
     ///
     /// NC4 options are applied when the payload is HDF5-backed.
     pub fn from_bytes_with_options(data: &[u8], options: NcOpenOptions) -> Result<Self> {
-        let format = detect_format_past_user_block(data, data.len() as u64, |offset| {
-            Ok(magic_bytes(&data[offset as usize..]))
-        })?;
+        let (format, _offset) = detect_format_in_bytes(data)?;
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
@@ -510,7 +462,7 @@ impl NcFile {
     pub fn cf_time_coordinates_with_errors(
         &self,
         group_path: &str,
-    ) -> Result<(Vec<cf::CfTimeCoordinate<'_>>, Vec<(String, Error)>)> {
+    ) -> Result<cf::CfTimeCoordinatesWithErrors<'_>> {
         let group = self.group(group_path)?;
         Ok(cf::discover_time_coordinates_with_errors(group))
     }
@@ -536,7 +488,7 @@ impl NcFile {
         ))
     }
 
-    /// Resolve the single-name CF `grid_mapping` CRS for `name`, walking ancestor groups.
+    /// Resolve the single-name or first CF-1.7+ `grid_mapping` CRS for `name`, walking ancestor groups.
     #[cfg(feature = "cf")]
     pub fn cf_variable_crs(&self, name: &str) -> Result<Option<cf::CfCrs>> {
         let variable = self.variable(name)?;
@@ -778,10 +730,72 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => c.read_char_slice(name, selection),
             #[cfg(feature = "netcdf4")]
-            NcFileInner::Nc4(_) => {
-                let full = self.read_char_bytes(name)?;
-                let var = self.variable(name)?;
-                slice_char_array(&full, &var.shape(), name, selection)
+            NcFileInner::Nc4(n) => n.read_char_slice(name, selection),
+        }
+    }
+
+    /// Read raw byte payloads from a hyperslab of a string or char variable
+    /// without materializing chunks outside `selection`.
+    pub fn read_variable_string_bytes_slice(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+    ) -> Result<Vec<Vec<u8>>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_variable_string_bytes_slice(name, selection),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_variable_string_bytes_slice(name, selection),
+        }
+    }
+
+    /// Read strings from a hyperslab of a string or char variable
+    /// without materializing chunks outside `selection`.
+    pub fn read_variable_strings_slice(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+    ) -> Result<Vec<String>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_variable_strings_slice(name, selection),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_variable_strings_slice(name, selection),
+        }
+    }
+
+    /// Read a chunk-scoped hyperslab of a NetCDF-4 user-defined variable into dynamic values.
+    #[cfg(feature = "netcdf4")]
+    pub fn read_variable_user_defined_slice(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+    ) -> Result<ArrayD<NcValue>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 user-defined variable".to_string(),
+                actual: "classic NetCDF variable".to_string(),
+            }),
+            NcFileInner::Nc4(n) => n.read_variable_user_defined_slice(name, selection),
+        }
+    }
+
+    /// Read a chunk-scoped hyperslab of a NetCDF-4 user-defined variable with a custom decoder.
+    #[cfg(feature = "netcdf4")]
+    pub fn read_variable_user_defined_slice_with<T, F>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        decoder: F,
+    ) -> Result<ArrayD<T>>
+    where
+        F: FnMut(NcValueView<'_>) -> Result<T>,
+    {
+        match &self.inner {
+            NcFileInner::Classic(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 user-defined variable".to_string(),
+                actual: "classic NetCDF variable".to_string(),
+            }),
+            NcFileInner::Nc4(n) => {
+                n.read_variable_user_defined_slice_with(name, selection, decoder)
             }
         }
     }
@@ -1450,6 +1464,19 @@ pub struct NcOpenOptions {
     /// [`hdf5_reader::OpenOptions::max_object_header_bytes`].
     #[cfg(feature = "netcdf4")]
     pub max_object_header_bytes: usize,
+    /// File-backed storage strategy for on-disk opens (Classic and NC4).
+    /// Default: [`NcStorageMode::Auto`] (safe positional file I/O).
+    pub storage_mode: NcStorageMode,
+}
+
+#[cfg(feature = "netcdf4")]
+pub(crate) fn to_hdf5_storage_mode(mode: NcStorageMode) -> hdf5_reader::StorageMode {
+    match mode {
+        NcStorageMode::Auto => hdf5_reader::StorageMode::Auto,
+        NcStorageMode::File => hdf5_reader::StorageMode::File,
+        NcStorageMode::Mmap => hdf5_reader::StorageMode::Mmap,
+        NcStorageMode::BlockCache => hdf5_reader::StorageMode::BlockCache,
+    }
 }
 
 #[cfg(feature = "netcdf4")]
@@ -1465,6 +1492,54 @@ impl From<NcOpenOptions> for hdf5_reader::OpenOptions {
             max_read_bytes: options.max_read_bytes,
             max_object_header_bytes: options.max_object_header_bytes,
         }
+    }
+}
+
+impl NcOpenOptions {
+    /// Set [`NcOpenOptions::storage_mode`].
+    pub fn with_storage_mode(mut self, storage_mode: NcStorageMode) -> Self {
+        self.storage_mode = storage_mode;
+        self
+    }
+
+    /// Set [`NcOpenOptions::max_read_bytes`].
+    pub fn with_max_read_bytes(mut self, max_read_bytes: usize) -> Self {
+        self.max_read_bytes = max_read_bytes;
+        self
+    }
+
+    /// Set [`NcOpenOptions::max_chunk_bytes`].
+    #[cfg(feature = "netcdf4")]
+    pub fn with_max_chunk_bytes(mut self, max_chunk_bytes: usize) -> Self {
+        self.max_chunk_bytes = max_chunk_bytes;
+        self
+    }
+
+    /// Set [`NcOpenOptions::max_object_header_bytes`].
+    #[cfg(feature = "netcdf4")]
+    pub fn with_max_object_header_bytes(mut self, max_object_header_bytes: usize) -> Self {
+        self.max_object_header_bytes = max_object_header_bytes;
+        self
+    }
+
+    /// Set [`NcOpenOptions::external_file_resolver`].
+    #[cfg(feature = "netcdf4")]
+    pub fn with_external_file_resolver(
+        mut self,
+        resolver: Arc<dyn hdf5_reader::ExternalFileResolver>,
+    ) -> Self {
+        self.external_file_resolver = Some(resolver);
+        self
+    }
+
+    /// Set [`NcOpenOptions::external_link_resolver`].
+    #[cfg(feature = "netcdf4")]
+    pub fn with_external_link_resolver(
+        mut self,
+        resolver: Arc<dyn hdf5_reader::ExternalLinkResolver>,
+    ) -> Self {
+        self.external_link_resolver = Some(resolver);
+        self
     }
 }
 
@@ -1485,18 +1560,28 @@ impl Default for NcOpenOptions {
             max_read_bytes: usize::MAX,
             #[cfg(feature = "netcdf4")]
             max_object_header_bytes: hdf5_reader::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            storage_mode: NcStorageMode::default(),
         }
     }
 }
 
 impl NcFile {
+    /// Open a NetCDF file with an explicit storage mode and options.
+    pub fn open_with_storage_mode(
+        path: impl AsRef<Path>,
+        storage_mode: NcStorageMode,
+        options: NcOpenOptions,
+    ) -> Result<Self> {
+        Self::open_with_options(path, options.with_storage_mode(storage_mode))
+    }
+
     /// Open a NetCDF file with custom options.
     pub fn open_with_options(path: impl AsRef<Path>, options: NcOpenOptions) -> Result<Self> {
         let path = path.as_ref();
         let mut file = File::open(path)?;
         let (magic, n) = read_magic_prefix(&mut file)?;
         let len = file.metadata()?.len();
-        let format = detect_format_past_user_block(&magic[..n], len, |offset| {
+        let (format, _offset) = detect_format_past_user_block(&magic[..n], len, |offset| {
             let mut bytes = [0u8; 8];
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut bytes)?;
@@ -1505,11 +1590,32 @@ impl NcFile {
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
-                // Reuse the already-opened file handle for mmap (avoids a duplicate open).
-                // SAFETY: read-only mapping; caller must not modify the file concurrently.
-                let mmap = unsafe { Mmap::map(&file)? };
-                let classic = classic::ClassicFile::from_mmap(mmap, format)?
-                    .with_max_read_bytes(options.max_read_bytes);
+                // Reuse the already-opened file handle across every storage mode (single open).
+                let classic = match options.storage_mode {
+                    NcStorageMode::Mmap => {
+                        // SAFETY: caller opted into read-only memory mapping via `NcStorageMode::Mmap`;
+                        // file must not be concurrently modified or truncated.
+                        let mmap = unsafe { Mmap::map(&file)? };
+                        classic::ClassicFile::from_mmap(mmap, format)?
+                    }
+                    NcStorageMode::BlockCache => {
+                        #[cfg(feature = "netcdf4")]
+                        {
+                            let inner: DynStorage = Arc::new(FileStorage::from_file(file)?);
+                            let cached: DynStorage =
+                                Arc::new(BlockCacheStorage::with_defaults(inner));
+                            classic::ClassicFile::from_storage(cached, format)?
+                        }
+                        #[cfg(not(feature = "netcdf4"))]
+                        {
+                            classic::ClassicFile::from_file(file, len, format)?
+                        }
+                    }
+                    NcStorageMode::Auto | NcStorageMode::File => {
+                        classic::ClassicFile::from_file(file, len, format)?
+                    }
+                }
+                .with_max_read_bytes(options.max_read_bytes);
                 Ok(NcFile {
                     format,
                     inner: NcFileInner::Classic(classic),
@@ -1581,7 +1687,7 @@ mod tests {
     #[cfg(feature = "netcdf4")]
     use std::sync::Mutex;
 
-    fn detect_in_bytes(data: &[u8]) -> Result<NcFormat> {
+    fn detect_in_bytes(data: &[u8]) -> Result<(NcFormat, u64)> {
         let prefix = &data[..data.len().min(8)];
         detect_format_past_user_block(prefix, data.len() as u64, |offset| {
             Ok(magic_bytes(&data[offset as usize..]))
@@ -1593,7 +1699,10 @@ mod tests {
         for offset in [512, 1024, 4096] {
             let mut data = vec![0u8; offset];
             data.extend_from_slice(&HDF5_MAGIC);
-            assert_eq!(detect_in_bytes(&data).unwrap(), NcFormat::Nc4);
+            assert_eq!(
+                detect_in_bytes(&data).unwrap(),
+                (NcFormat::Nc4, offset as u64)
+            );
         }
     }
 
@@ -2721,12 +2830,36 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "netcdf4")]
     mod char_slice {
         use super::super::*;
+        use super::write_cdf1_name;
 
-        fn full() -> ArrayD<u8> {
-            ArrayD::from_shape_vec(ndarray::IxDyn(&[2, 4]), (0u8..8).collect()).unwrap()
+        fn char_fixture() -> NcFile {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"CDF\x01");
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&0x0000_000Au32.to_be_bytes());
+            buf.extend_from_slice(&2u32.to_be_bytes());
+            write_cdf1_name(&mut buf, "r");
+            buf.extend_from_slice(&2u32.to_be_bytes());
+            write_cdf1_name(&mut buf, "c");
+            buf.extend_from_slice(&4u32.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&0x0000_000Bu32.to_be_bytes());
+            buf.extend_from_slice(&1u32.to_be_bytes());
+            write_cdf1_name(&mut buf, "c");
+            buf.extend_from_slice(&2u32.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&1u32.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&2u32.to_be_bytes());
+            buf.extend_from_slice(&8u32.to_be_bytes());
+            let offset = (buf.len() as u32) + 4;
+            buf.extend_from_slice(&offset.to_be_bytes());
+            buf.extend_from_slice(&(0u8..8).collect::<Vec<_>>());
+            NcFile::from_bytes(&buf).unwrap()
         }
 
         fn slice(start: u64, end: u64, step: u64) -> NcSliceInfo {
@@ -2740,19 +2873,24 @@ mod tests {
 
         #[test]
         fn zero_step_is_an_error_not_a_panic() {
-            assert!(slice_char_array(&full(), &[2, 4], "c", &slice(0, 4, 0)).is_err());
+            assert!(char_fixture()
+                .read_char_slice("c", &slice(0, 4, 0))
+                .is_err());
         }
 
         #[test]
         fn out_of_bounds_start_is_an_error() {
-            assert!(slice_char_array(&full(), &[2, 4], "c", &slice(5, 8, 1)).is_err());
+            assert!(char_fixture()
+                .read_char_slice("c", &slice(5, 8, 1))
+                .is_err());
         }
 
         #[test]
         fn end_is_clamped_and_start_at_len_is_empty() {
-            let got = slice_char_array(&full(), &[2, 4], "c", &slice(1, u64::MAX, 2)).unwrap();
+            let file = char_fixture();
+            let got = file.read_char_slice("c", &slice(1, u64::MAX, 2)).unwrap();
             assert_eq!(got.iter().copied().collect::<Vec<_>>(), vec![5, 7]);
-            let empty = slice_char_array(&full(), &[2, 4], "c", &slice(4, 9, 1)).unwrap();
+            let empty = file.read_char_slice("c", &slice(4, 9, 1)).unwrap();
             assert!(empty.is_empty());
         }
     }

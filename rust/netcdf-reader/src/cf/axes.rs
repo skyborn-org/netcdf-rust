@@ -25,6 +25,15 @@ pub enum CfAxisType {
     Unknown,
 }
 
+/// A discovered CF auxiliary or curvilinear coordinate referenced via `coordinates`.
+#[derive(Debug, Clone, Copy)]
+pub struct CfAuxiliaryCoordinate<'a> {
+    /// The auxiliary coordinate variable (may be 0-D, 1-D non-coordinate, or N-D curvilinear).
+    pub variable: &'a NcVariable,
+    /// The inferred CF axis type.
+    pub axis_type: CfAxisType,
+}
+
 /// A discovered CF axis backed by a NetCDF coordinate variable.
 #[derive(Debug, Clone, Copy)]
 pub struct CfCoordinateAxis<'a> {
@@ -71,8 +80,13 @@ pub fn identify_axis(var: &NcVariable) -> CfAxisType {
                 | "atmosphere_hybrid_sigma_pressure_coordinate"
                 | "atmosphere_ln_pressure_coordinate"
                 | "atmosphere_sigma_coordinate"
+                | "atmosphere_hybrid_height_coordinate"
+                | "atmosphere_sleve_coordinate"
                 | "ocean_sigma_coordinate"
                 | "ocean_s_coordinate"
+                | "ocean_s_coordinate_g1"
+                | "ocean_s_coordinate_g2"
+                | "ocean_sigma_z_coordinate"
                 | "ocean_double_sigma_coordinate" => return CfAxisType::Z,
                 "projection_x_coordinate" | "grid_longitude" => return CfAxisType::X,
                 "projection_y_coordinate" | "grid_latitude" => return CfAxisType::Y,
@@ -170,6 +184,60 @@ fn discover_axis_for_coordinate_variable(var: &NcVariable) -> Option<CfCoordinat
         dimension,
         axis_type,
     })
+}
+
+/// Parse whitespace-separated coordinate variable names from the CF `coordinates` attribute.
+pub fn parse_coordinates_attribute(var: &NcVariable) -> Vec<String> {
+    var.attribute("coordinates")
+        .and_then(|attr| attr.value.as_string())
+        .map(|raw| super::split_whitespace_names(&raw))
+        .unwrap_or_default()
+}
+
+/// Discover CF auxiliary and curvilinear coordinates listed in `var`'s `coordinates` attribute.
+pub fn discover_auxiliary_axes<'a>(
+    var: &NcVariable,
+    group: &'a NcGroup,
+) -> Vec<CfAuxiliaryCoordinate<'a>> {
+    parse_coordinates_attribute(var)
+        .into_iter()
+        .filter_map(|name| {
+            group
+                .variables
+                .iter()
+                .find(|candidate| candidate.name == name)
+        })
+        .map(|variable| CfAuxiliaryCoordinate {
+            variable,
+            axis_type: identify_axis(variable),
+        })
+        .collect()
+}
+
+/// Discover CF auxiliary and curvilinear coordinates for `var_path`, walking ancestor groups
+/// from the variable's own group up to `root` (nearest scope wins per variable name).
+pub fn discover_auxiliary_axes_in_tree<'a>(
+    root: &'a NcGroup,
+    var: &NcVariable,
+    var_path: &str,
+) -> Vec<CfAuxiliaryCoordinate<'a>> {
+    let names = parse_coordinates_attribute(var);
+    let groups = super::ancestor_groups(root, var_path);
+    names
+        .into_iter()
+        .filter_map(|name| {
+            groups.iter().find_map(|group| {
+                group
+                    .variables
+                    .iter()
+                    .find(|candidate| candidate.name == name)
+                    .map(|variable| CfAuxiliaryCoordinate {
+                        variable,
+                        axis_type: identify_axis(variable),
+                    })
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
