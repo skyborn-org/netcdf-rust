@@ -1438,3 +1438,118 @@ fn attributes_and_datasets_share_the_split_global_heap() {
         ["over the edge"]
     );
 }
+
+fn write_plan(plan: hdf5_writer::Hdf5WritePlan) -> hdf5_writer::Result<Vec<u8>> {
+    Ok(
+        Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+            .finish(plan)?
+            .into_inner(),
+    )
+}
+
+#[test]
+fn rejects_chunked_scalar_datasets_even_with_a_fill_value() {
+    let err = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::typed::<i32>("scalar", vec![])
+                .fill_value(vec![0, 0, 0, 0])
+                .chunked(vec![]),
+        )
+        .into_plan()
+        .unwrap_err();
+    assert!(err.to_string().contains("scalar"), "{err}");
+}
+
+#[test]
+fn rejects_raw_data_with_the_wrong_length_when_planning() {
+    let err = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed::<i32>("short", vec![3]).raw_data(vec![0u8; 4]))
+        .into_plan()
+        .unwrap_err();
+    assert!(err.to_string().contains("expects 12 data bytes"), "{err}");
+}
+
+#[test]
+fn empty_fixed_string_vector_attribute_keeps_its_rank_one_shape() {
+    let plan = Hdf5Builder::new()
+        .attribute(AttributeBuilder::fixed_string_vector("tags", &[] as &[&str]).unwrap())
+        .attribute(AttributeBuilder::null_fixed_string(
+            "empty_text",
+            StringEncoding::Ascii,
+        ))
+        .into_plan()
+        .unwrap();
+    let bytes = write_plan(plan).unwrap();
+    let file = Hdf5File::from_bytes(&bytes).unwrap();
+    let attrs = file.root_group().unwrap().raw_attributes().unwrap();
+    let find = |name: &str| {
+        attrs
+            .iter()
+            .find(|attr| attr.name() == name)
+            .unwrap()
+            .message()
+    };
+    assert_eq!(find("tags").dataspace.dims, [0]);
+    assert_eq!(
+        find("empty_text").dataspace.dataspace_type,
+        hdf5_reader::messages::dataspace::DataspaceType::Null
+    );
+}
+
+#[test]
+fn rejects_compound_datatypes_without_members() {
+    let plan = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::new(
+                "empty_compound",
+                Datatype::Compound {
+                    size: 4,
+                    fields: Vec::new(),
+                },
+                vec![1],
+            )
+            .raw_data(vec![0u8; 4]),
+        )
+        .into_plan()
+        .unwrap();
+    let err = write_plan(plan).unwrap_err();
+    assert!(err.to_string().contains("at least one member"), "{err}");
+}
+
+#[test]
+fn compressed_vlen_datasets_stabilize_and_roundtrip() {
+    let first: Vec<String> = (0..600).map(|k| format!("first-{}", k * 7919)).collect();
+    let second: Vec<String> = (0..300)
+        .map(|k| format!("second-{}", k * 104_729))
+        .collect();
+    let deflate = || FilterDescription {
+        id: FILTER_DEFLATE,
+        name: None,
+        client_data: vec![6],
+    };
+    let plan = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::vlen_string_data("first", vec![600], &first)
+                .unwrap()
+                .chunked(vec![64])
+                .filter(deflate()),
+        )
+        .dataset(
+            DatasetBuilder::vlen_string_data("second", vec![300], &second)
+                .unwrap()
+                .chunked(vec![50])
+                .filter(deflate()),
+        )
+        .into_plan()
+        .unwrap();
+    let bytes = write_plan(plan).unwrap();
+    let file = Hdf5File::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        file.dataset("/first").unwrap().read_strings().unwrap(),
+        first
+    );
+    assert_eq!(
+        file.dataset("/second").unwrap().read_strings().unwrap(),
+        second
+    );
+}

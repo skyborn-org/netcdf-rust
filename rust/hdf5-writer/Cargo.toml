@@ -21,5 +21,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 hdf5-reader = { path = "../hdf5-reader" }
+proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"
 tempfile = "3"

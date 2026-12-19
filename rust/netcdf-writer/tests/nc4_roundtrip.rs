@@ -1938,3 +1938,175 @@ fn reads_nc4_behind_a_user_block() {
         assert_eq!(read.iter().copied().collect::<Vec<_>>(), [1.0, 2.0, 3.0]);
     }
 }
+
+fn nc4_options() -> NcWriteOptions {
+    NcWriteOptions {
+        format: NcWriteFormat::Nc4,
+    }
+}
+
+fn index_slice(start: u64, end: u64) -> NcSliceInfo {
+    NcSliceInfo {
+        selections: vec![NcSliceInfoElem::Slice {
+            start,
+            end,
+            step: 1,
+        }],
+    }
+}
+
+#[test]
+fn nc4_unlimited_extent_follows_overwrites_and_multiple_variables() {
+    let mut builder = NcFileBuilder::new();
+    let time = builder.add_unlimited_dimension("time").unwrap();
+    let v1 = builder.add_variable::<i32>("v1", &[time]).unwrap();
+    let v2 = builder.add_variable::<i32>("v2", &[time]).unwrap();
+    builder.write_variable(v1, &[1, 2]).unwrap();
+    // Overwrite with a longer buffer: the first write must not freeze the extent.
+    builder.write_variable(v1, &[1, 2, 3, 4]).unwrap();
+    builder.write_variable(v2, &[5, 6, 7, 8]).unwrap();
+    let (_, bytes) = builder.to_vec(nc4_options()).unwrap();
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(file.dimension("time").unwrap().size, 4);
+    assert_eq!(
+        file.read_variable::<i32>("v1")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+
+    // Shrinking the only writer of the dimension shrinks the dimension too.
+    let mut builder = NcFileBuilder::new();
+    let time = builder.add_unlimited_dimension("time").unwrap();
+    let v1 = builder.add_variable::<i32>("v1", &[time]).unwrap();
+    builder.write_variable(v1, &[1, 2, 3, 4]).unwrap();
+    builder.write_variable(v1, &[9, 8]).unwrap();
+    let (_, bytes) = builder.to_vec(nc4_options()).unwrap();
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(file.dimension("time").unwrap().size, 2);
+}
+
+#[test]
+fn nc4_char_strings_can_be_overwritten_with_a_different_record_count() {
+    let mut builder = NcFileBuilder::new();
+    let time = builder.add_unlimited_dimension("time").unwrap();
+    let strlen = builder.add_dimension("strlen", 4).unwrap();
+    let names = builder.add_char_variable("names", &[time, strlen]).unwrap();
+    builder
+        .write_char_variable_strings(names, &["ab", "cd"])
+        .unwrap();
+    builder
+        .write_char_variable_strings(names, &["ab", "cd", "ef"])
+        .unwrap();
+    let (_, bytes) = builder.to_vec(nc4_options()).unwrap();
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(file.dimension("time").unwrap().size, 3);
+}
+
+#[test]
+fn nc4_slice_writes_use_the_variables_own_extent_not_the_shared_dimension() {
+    let mut builder = NcFileBuilder::new();
+    let time = builder.add_unlimited_dimension("time").unwrap();
+    let v1 = builder.add_variable::<i32>("v1", &[time]).unwrap();
+    let v2 = builder.add_variable::<i32>("v2", &[time]).unwrap();
+    builder.write_variable(v1, &[10, 20]).unwrap();
+    builder.write_variable(v2, &[1, 2, 3, 4]).unwrap();
+    builder
+        .write_variable_slice(v1, &index_slice(2, 4), &[30, 40])
+        .unwrap();
+    let (_, bytes) = builder.to_vec(nc4_options()).unwrap();
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        file.read_variable::<i32>("v1")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [10, 20, 30, 40]
+    );
+}
+
+#[test]
+fn classic_formats_report_requires_netcdf4_for_nc4_only_metadata() {
+    let mut builder = NcFileBuilder::new();
+    builder
+        .add_attribute("tags", NcAttrValue::Strings(vec!["a".into(), "b".into()]))
+        .unwrap();
+    let err = builder
+        .to_vec(NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, netcdf_writer::Error::RequiresNetcdf4 { .. }),
+        "{err:?}"
+    );
+
+    let mut builder = NcFileBuilder::new();
+    let x = builder.add_dimension("x", 4).unwrap();
+    let v = builder.add_variable::<i32>("v", &[x]).unwrap();
+    builder.write_variable(v, &[1, 2, 3, 4]).unwrap();
+    builder.set_variable_deflate(v, Some(1), false).unwrap();
+    let err = builder
+        .to_vec(NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, netcdf_writer::Error::RequiresNetcdf4 { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn nc4_zero_element_string_and_vlen_variables_need_no_data() {
+    let mut builder = NcFileBuilder::new();
+    let time = builder.add_unlimited_dimension("time").unwrap();
+    let names = builder.add_string_variable("names", &[time]).unwrap();
+    let _ = names;
+    let (_, bytes) = builder.to_vec(nc4_options()).unwrap();
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(file.dimension("time").unwrap().size, 0);
+}
+
+#[test]
+fn nc4_multidimensional_coordinate_variable_is_its_own_dimension_scale() {
+    let mut builder = NcFileBuilder::new();
+    let time = builder.add_dimension("time", 2).unwrap();
+    let strlen = builder.add_dimension("strlen", 4).unwrap();
+    let time_var = builder.add_char_variable("time", &[time, strlen]).unwrap();
+    builder
+        .write_char_variable_strings(time_var, &["2020", "2021"])
+        .unwrap();
+    let (_, bytes) = builder.to_vec(nc4_options()).unwrap();
+
+    let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+    assert!(
+        h5.dataset("_nc4_non_coord_time").is_err() && h5.dataset("strlen").is_ok(),
+        "no hidden scale may collide with the multi-dimensional coordinate variable"
+    );
+    let coordinates = h5
+        .dataset("time")
+        .unwrap()
+        .attribute("_Netcdf4Coordinates")
+        .unwrap()
+        .read_1d::<i32>()
+        .unwrap();
+    assert_eq!(coordinates, [0, 1]);
+
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    let variable = file.variable("time").unwrap();
+    let names: Vec<&str> = variable
+        .dimensions()
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(names, ["time", "strlen"]);
+    assert_eq!(variable.shape(), [2, 4]);
+    assert_eq!(
+        file.read_variable_as_strings("time").unwrap(),
+        ["2020", "2021"]
+    );
+}

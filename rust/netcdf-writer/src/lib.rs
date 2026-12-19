@@ -1380,26 +1380,35 @@ impl NcFileBuilder {
                 .map(|id| dimension_sizes[id.0])
                 .collect::<Vec<_>>();
             let mut dataset = if variable.dtype == NcType::String {
-                let values = variable.string_values.as_ref().ok_or_else(|| {
-                    Error::InvalidDefinition(format!(
-                        "NC_STRING variable '{}' has no string data",
-                        variable.name
-                    ))
-                })?;
+                let empty = Vec::new();
+                let values = match variable.string_values.as_ref() {
+                    Some(values) => values,
+                    None if shape.contains(&0) => &empty,
+                    None => {
+                        return Err(Error::InvalidDefinition(format!(
+                            "NC_STRING variable '{}' has no string data",
+                            variable.name
+                        )))
+                    }
+                };
                 H5DatasetBuilder::vlen_string_data(&variable.name, shape.clone(), values)
                     .map_err(hdf5_error_to_unsupported)?
             } else if let NcType::VLen { base } = &variable.dtype {
-                let values = variable.vlen_values.as_ref().ok_or_else(|| {
-                    Error::InvalidDefinition(format!(
-                        "NC_VLEN variable '{}' has no sequence data",
-                        variable.name
-                    ))
-                })?;
+                let values = match variable.vlen_values.as_ref() {
+                    Some(values) => values.clone(),
+                    None if shape.contains(&0) => Vec::new(),
+                    None => {
+                        return Err(Error::InvalidDefinition(format!(
+                            "NC_VLEN variable '{}' has no sequence data",
+                            variable.name
+                        )))
+                    }
+                };
                 H5DatasetBuilder::vlen_sequence_data(
                     &variable.name,
                     nc_type_to_hdf5(base)?,
                     shape.clone(),
-                    values.clone(),
+                    values,
                 )
                 .map_err(hdf5_error_to_unsupported)?
             } else {
@@ -1450,6 +1459,22 @@ impl NcFileBuilder {
                         H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id.0 as i32)
                             .map_err(hdf5_error_to_unsupported)?,
                     );
+                if variable.dim_ids.len() > 1 {
+                    let coordinates = variable
+                        .dim_ids
+                        .iter()
+                        .map(|id| i32::try_from(id.0))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|_| {
+                            Error::InvalidDefinition(
+                                "NetCDF-4 dimension id exceeds i32 capacity".into(),
+                            )
+                        })?;
+                    dataset = dataset.attribute(
+                        H5AttributeBuilder::vector("_Netcdf4Coordinates", &coordinates)
+                            .map_err(hdf5_error_to_unsupported)?,
+                    );
+                }
                 if let Some(reference_list) = self.reference_list_attribute(dim_id)? {
                     dataset = dataset.attribute(reference_list);
                 }
@@ -1498,9 +1523,11 @@ impl NcFileBuilder {
 
     #[cfg(feature = "netcdf4")]
     fn variable_is_coordinate_scale(&self, variable: &VariableDef) -> Result<bool> {
-        Ok(match variable.dim_ids.as_slice() {
-            [dim_id] => self.dimension(*dim_id)?.name == variable.name,
-            _ => false,
+        // netCDF-C makes any variable named after its first dimension that
+        // dimension's scale (multi-dimensional ones record `_Netcdf4Coordinates`).
+        Ok(match variable.dim_ids.first() {
+            Some(dim_id) => self.dimension(*dim_id)?.name == variable.name,
+            None => false,
         })
     }
 
@@ -1508,7 +1535,7 @@ impl NcFileBuilder {
     fn coordinate_variable_for_dimension(&self, dimension: DimensionId) -> Option<&VariableDef> {
         let dim = self.dimensions.get(dimension.0)?;
         self.variables.iter().find(|variable| {
-            variable.name == dim.name && variable.dim_ids.as_slice() == [dimension]
+            variable.name == dim.name && variable.dim_ids.first() == Some(&dimension)
         })
     }
 
@@ -1519,12 +1546,15 @@ impl NcFileBuilder {
     /// attribute in that case).
     #[cfg(feature = "netcdf4")]
     fn reference_list_attribute(&self, dim_id: DimensionId) -> Result<Option<H5AttributeBuilder>> {
-        let dim_name = &self.dimensions[dim_id.0].name;
         let mut entries = Vec::new();
         for variable in &self.variables {
-            let is_scale_itself =
-                variable.name == *dim_name && variable.dim_ids.as_slice() == [dim_id];
-            if is_scale_itself {
+            // A coordinate variable is itself a dimension scale and carries no
+            // `DIMENSION_LIST`, so it is never back-referenced.
+            let is_scale = variable
+                .dim_ids
+                .first()
+                .is_some_and(|first| self.dimensions[first.0].name == variable.name);
+            if is_scale {
                 continue;
             }
             for (position, vid) in variable.dim_ids.iter().enumerate() {
@@ -1671,6 +1701,7 @@ impl NcFileBuilder {
         variable: &VariableDef,
         _elem_size: usize,
     ) -> Result<Vec<WriteDimensionExtent>> {
+        let own_extent = self.variable_own_unlimited_extent(variable);
         variable
             .dim_ids
             .iter()
@@ -1679,7 +1710,9 @@ impl NcFileBuilder {
                 let dimension = &self.dimensions[id.0];
                 Ok(WriteDimensionExtent {
                     current: if dimension.is_unlimited {
-                        dimension.current_size
+                        own_extent
+                            .filter(|(own_position, _)| *own_position == position)
+                            .map_or(dimension.current_size, |(_, extent)| extent)
                     } else {
                         dimension.size
                     },
@@ -1729,14 +1762,24 @@ impl NcFileBuilder {
         })?;
         let mut known_product = 1u64;
         let mut unknown = Vec::new();
-        for dim_id in &variable.dim_ids[..variable.dim_ids.len() - 1] {
+        let leading = &variable.dim_ids[..variable.dim_ids.len() - 1];
+        let mut leading_unlimited: Vec<DimensionId> = Vec::new();
+        for dim_id in leading {
+            if self.dimensions[dim_id.0].is_unlimited && !leading_unlimited.contains(dim_id) {
+                leading_unlimited.push(*dim_id);
+            }
+        }
+        // With a single unlimited leading dimension the string count alone
+        // determines its length, so a previously recorded size must not freeze it.
+        let single_unlimited = leading_unlimited.len() == 1;
+        for dim_id in leading {
             let dimension = &self.dimensions[dim_id.0];
             let size = if dimension.is_unlimited {
                 dimension.current_size
             } else {
                 dimension.size
             };
-            if dimension.is_unlimited && size == 0 {
+            if dimension.is_unlimited && (size == 0 || single_unlimited) {
                 if !unknown.contains(dim_id) {
                     unknown.push(*dim_id);
                 }
@@ -1788,7 +1831,26 @@ impl NcFileBuilder {
         variable: VariableId,
         elements: u64,
     ) -> Result<()> {
-        let variable = self.variable(variable)?;
+        let variable_def = self.variable(variable)?;
+        if let Some((position, _)) = self.variable_own_unlimited_extent(variable_def) {
+            let dim_id = variable_def.dim_ids[position];
+            self.recompute_unlimited_extent(dim_id);
+            return Ok(());
+        }
+        if variable_buffer_elements(variable_def).unwrap_or(0) == 0 {
+            // An emptied single-unlimited variable no longer contributes.
+            let unlimited: Vec<DimensionId> = variable_def
+                .dim_ids
+                .iter()
+                .copied()
+                .filter(|id| self.dimensions[id.0].is_unlimited)
+                .collect();
+            if let [only] = unlimited.as_slice() {
+                self.recompute_unlimited_extent(*only);
+                return Ok(());
+            }
+        }
+        let variable = variable_def;
         let mut known_product = 1u64;
         let mut unknown = Vec::new();
         for dim_id in &variable.dim_ids {
@@ -1818,6 +1880,62 @@ impl NcFileBuilder {
         }
         self.dimensions[unknown[0].0].current_size = elements / known_product;
         Ok(())
+    }
+
+    /// Written length of the variable's only unlimited dimension, derived from
+    /// its own buffer (`None` for variables with zero or several unlimited
+    /// dimensions, an empty buffer, or a buffer that is not a whole number of
+    /// slabs).
+    fn variable_own_unlimited_extent(&self, variable: &VariableDef) -> Option<(usize, u64)> {
+        let mut position = None;
+        let mut known = 1u64;
+        for (index, id) in variable.dim_ids.iter().enumerate() {
+            let dimension = &self.dimensions[id.0];
+            if dimension.is_unlimited {
+                if position.is_some() {
+                    return None;
+                }
+                position = Some(index);
+            } else {
+                known = known.checked_mul(dimension.size)?;
+            }
+        }
+        let position = position?;
+        let elements = variable_buffer_elements(variable)?;
+        if elements == 0 || known == 0 || elements % known != 0 {
+            return None;
+        }
+        Some((position, elements / known))
+    }
+
+    /// Recompute an unlimited dimension's length from the variables that only
+    /// use it, so overwrites can shrink it and no earlier write freezes it.
+    fn recompute_unlimited_extent(&mut self, dim_id: DimensionId) {
+        let mut extent: Option<u64> = None;
+        let mut shared_with_multi = false;
+        for variable in &self.variables {
+            if !variable.dim_ids.contains(&dim_id) {
+                continue;
+            }
+            let unlimited_dims = variable
+                .dim_ids
+                .iter()
+                .filter(|id| self.dimensions[id.0].is_unlimited)
+                .count();
+            if unlimited_dims > 1 {
+                shared_with_multi = true;
+                continue;
+            }
+            if let Some((_, own)) = self.variable_own_unlimited_extent(variable) {
+                extent = Some(extent.map_or(own, |current| current.max(own)));
+            }
+        }
+        let dimension = &mut self.dimensions[dim_id.0];
+        dimension.current_size = if shared_with_multi {
+            dimension.current_size.max(extent.unwrap_or(0))
+        } else {
+            extent.unwrap_or(0)
+        };
     }
 
     fn update_unlimited_extents_from_shape(
@@ -1974,12 +2092,20 @@ impl NcFileBuilder {
             });
         }
         validate_root_only_names(self)?;
+        for attribute in &self.attributes {
+            validate_classic_attr_value(&attribute.value)?;
+        }
+        for group_attribute in &self.group_attributes {
+            validate_classic_attr_value(&group_attribute.attribute.value)?;
+        }
         for variable in &self.variables {
             if variable.storage.has_nc4_options() {
-                return Err(Error::UnsupportedFeature(format!(
-                    "variable '{}' uses NetCDF-4 storage options",
-                    variable.name
-                )));
+                return Err(Error::RequiresNetcdf4 {
+                    reason: format!("variable '{}' uses NetCDF-4 storage options", variable.name),
+                });
+            }
+            for attribute in &variable.attributes {
+                validate_classic_attr_value(&attribute.value)?;
             }
             validate_classic_type(&variable.dtype)?;
             let is_record = variable_is_record(self, variable)?;
@@ -2345,14 +2471,14 @@ fn encode_attr_value(value: &NcAttrValue) -> Result<(NcType, u64, Vec<u8>)> {
             (NcType::UInt64, values.len() as u64)
         }
         NcAttrValue::Strings(_) => {
-            return Err(Error::UnsupportedFeature(
-                "NC_STRING attributes require NetCDF-4".into(),
-            ));
+            return Err(Error::RequiresNetcdf4 {
+                reason: "NC_STRING attributes require NetCDF-4".into(),
+            });
         }
         NcAttrValue::UserDefined { .. } => {
-            return Err(Error::UnsupportedFeature(
-                "user-defined attributes require NetCDF-4".into(),
-            ));
+            return Err(Error::RequiresNetcdf4 {
+                reason: "user-defined attributes require NetCDF-4".into(),
+            });
         }
     };
     Ok((dtype, count, out))
@@ -2547,6 +2673,12 @@ fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
     match &attribute.value {
         NcAttrValue::Chars(value) => {
             let bytes = value.as_bytes();
+            if bytes.is_empty() {
+                return Ok(H5AttributeBuilder::null_fixed_string(
+                    &attribute.name,
+                    H5StringEncoding::Ascii,
+                ));
+            }
             let size = u32::try_from(bytes.len().max(1)).map_err(|_| {
                 Error::InvalidDefinition(format!("attribute '{}' text is too long", attribute.name))
             })?;
@@ -2561,11 +2693,7 @@ fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
                     },
                     padding: H5StringPadding::NullPad,
                 },
-                if bytes.is_empty() {
-                    vec![0]
-                } else {
-                    Vec::new()
-                },
+                Vec::new(),
                 bytes,
             ))
         }
@@ -2828,6 +2956,19 @@ fn resolve_write_selection(
         shape,
         can_grow,
     })
+}
+
+/// Number of elements held by a variable's own buffer.
+fn variable_buffer_elements(variable: &VariableDef) -> Option<u64> {
+    let count = match &variable.dtype {
+        NcType::String => variable.string_values.as_ref().map_or(0, Vec::len),
+        NcType::VLen { .. } => variable.vlen_values.as_ref().map_or(0, Vec::len),
+        dtype => {
+            let elem_size = dtype.size().ok().filter(|size| *size > 0)?;
+            variable.data.len() / elem_size
+        }
+    };
+    u64::try_from(count).ok()
 }
 
 fn ensure_variable_slice_buffer(
@@ -3476,13 +3617,16 @@ fn validate_nc4_variable_data(variable: &VariableDef, dimension_sizes: &[u64]) -
     validate_nc4_variable_storage(variable)?;
     validate_nc4_variable_fill_value(variable)?;
     if variable.dtype == NcType::String {
+        let expected = checked_usize(elements, "NetCDF-4 string variable element count")?;
+        if expected == 0 && variable.string_values.is_none() {
+            return Ok(());
+        }
         let values = variable.string_values.as_ref().ok_or_else(|| {
             Error::InvalidDefinition(format!(
                 "NC_STRING variable '{}' has no string data",
                 variable.name
             ))
         })?;
-        let expected = checked_usize(elements, "NetCDF-4 string variable element count")?;
         if values.len() != expected {
             return Err(Error::DataLengthMismatch {
                 expected,
@@ -3492,14 +3636,17 @@ fn validate_nc4_variable_data(variable: &VariableDef, dimension_sizes: &[u64]) -
         return Ok(());
     }
     if let NcType::VLen { base } = &variable.dtype {
+        validate_vlen_base_nc4_type(base)?;
+        let expected = checked_usize(elements, "NetCDF-4 vlen variable element count")?;
+        if expected == 0 && variable.vlen_values.is_none() {
+            return Ok(());
+        }
         let values = variable.vlen_values.as_ref().ok_or_else(|| {
             Error::InvalidDefinition(format!(
                 "NC_VLEN variable '{}' has no sequence data",
                 variable.name
             ))
         })?;
-        validate_vlen_base_nc4_type(base)?;
-        let expected = checked_usize(elements, "NetCDF-4 vlen variable element count")?;
         if values.len() != expected {
             return Err(Error::DataLengthMismatch {
                 expected,
@@ -3778,6 +3925,18 @@ fn infer_num_records_for_var(builder: &NcFileBuilder, variable: &VariableDef) ->
         });
     }
     Ok(data_len / record_bytes)
+}
+
+fn validate_classic_attr_value(value: &NcAttrValue) -> Result<()> {
+    match value {
+        NcAttrValue::Strings(_) => Err(Error::RequiresNetcdf4 {
+            reason: "NC_STRING attributes require NetCDF-4".into(),
+        }),
+        NcAttrValue::UserDefined { .. } => Err(Error::RequiresNetcdf4 {
+            reason: "user-defined attributes require NetCDF-4".into(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn validate_classic_type(dtype: &NcType) -> Result<()> {
