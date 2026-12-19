@@ -8,6 +8,17 @@
 //! - Fixed array indexing (fixed_array module)
 //! - Extensible array indexing (extensible_array module)
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use crate::error::{Error, Result};
 use crate::storage::Storage;
 
@@ -89,9 +100,13 @@ impl ChunkSet {
 
     /// Whether the chunk with element offsets `offsets` is selected.
     pub(crate) fn contains_offsets(&self, offsets: &[u64], chunk_dims: &[u32]) -> bool {
-        offsets.len() >= self.dims.len()
-            && chunk_dims.len() >= self.dims.len()
-            && self.contains(&scaled_offsets(&offsets[..self.dims.len()], chunk_dims))
+        let n = self.dims.len();
+        match offsets.get(..n) {
+            Some(prefix) if chunk_dims.len() >= n => {
+                self.contains(&scaled_offsets(prefix, chunk_dims))
+            }
+            _ => false,
+        }
     }
 
     /// The selected chunks in row-major (lexicographic) order.
@@ -106,13 +121,19 @@ impl ChunkSet {
             let chunk = positions
                 .iter()
                 .zip(&self.dims)
-                .map(|(&pos, indices)| indices[pos])
-                .collect();
+                .map(|(&pos, indices)| indices.get(pos).copied())
+                .collect::<Option<Vec<u64>>>()?;
             let mut advanced = false;
             for dim in (0..positions.len()).rev() {
-                if positions[dim] + 1 < self.dims[dim].len() {
-                    positions[dim] += 1;
-                    positions[dim + 1..].fill(0);
+                let len = self.dims.get(dim).map_or(0, Vec::len);
+                let Some(pos) = positions.get_mut(dim) else {
+                    continue;
+                };
+                if pos.saturating_add(1) < len {
+                    *pos = pos.saturating_add(1);
+                    if let Some(rest) = positions.get_mut(dim.saturating_add(1)..) {
+                        rest.fill(0);
+                    }
                     advanced = true;
                     break;
                 }
@@ -138,21 +159,24 @@ impl ChunkSet {
             .take_while(|(indices, index)| indices.binary_search(index).is_ok())
             .count();
         if prefix == n {
-            return Some(low[..n].to_vec());
+            return low.get(..n).map(<[u64]>::to_vec);
         }
         // Keep `low[..dim]`, raise dimension `dim` and take the smallest
         // selected index in every later dimension.
         for dim in (0..=prefix).rev() {
-            let indices = &self.dims[dim];
+            let indices = self.dims.get(dim)?;
+            let low_dim = *low.get(dim)?;
             let pos = if dim == prefix {
-                indices.partition_point(|&index| index < low[dim])
+                indices.partition_point(|&index| index < low_dim)
             } else {
-                indices.partition_point(|&index| index <= low[dim])
+                indices.partition_point(|&index| index <= low_dim)
             };
             if let Some(&index) = indices.get(pos) {
-                let mut chunk = low[..dim].to_vec();
+                let mut chunk = low.get(..dim)?.to_vec();
                 chunk.push(index);
-                chunk.extend(self.dims[dim + 1..].iter().map(|indices| indices[0]));
+                for later in self.dims.get(dim.saturating_add(1)..)? {
+                    chunk.push(*later.first()?);
+                }
                 return Some(chunk);
             }
         }
@@ -171,8 +195,10 @@ impl ChunkSet {
     ) -> bool {
         let n = self.dims.len();
         let scale = |offsets: &[u64]| {
-            (offsets.len() >= n && chunk_dims.len() >= n)
-                .then(|| scaled_offsets(&offsets[..n], chunk_dims))
+            offsets
+                .get(..n)
+                .filter(|_| chunk_dims.len() >= n)
+                .map(|prefix| scaled_offsets(prefix, chunk_dims))
         };
         let low = match low.map(scale) {
             Some(None) => return true,
@@ -193,7 +219,7 @@ fn scaled_offsets(offsets: &[u64], chunk_dims: &[u32]) -> Vec<u64> {
     offsets
         .iter()
         .zip(chunk_dims)
-        .map(|(&offset, &dim)| offset / u64::from(dim.max(1)))
+        .map(|(&offset, &dim)| offset.checked_div(u64::from(dim.max(1))).unwrap_or(0))
         .collect()
 }
 
@@ -207,8 +233,16 @@ fn chunk_overlaps_bounds(
     };
 
     offsets.iter().enumerate().all(|(dim, offset)| {
-        let chunk_index = *offset / u64::from(chunk_dims[dim]);
-        chunk_index >= first_chunk[dim] && chunk_index <= last_chunk[dim]
+        let (Some(&chunk_dim), Some(&first), Some(&last)) = (
+            chunk_dims.get(dim),
+            first_chunk.get(dim),
+            last_chunk.get(dim),
+        ) else {
+            return false;
+        };
+        offset
+            .checked_div(u64::from(chunk_dim))
+            .is_some_and(|chunk_index| chunk_index >= first && chunk_index <= last)
     })
 }
 
@@ -232,8 +266,13 @@ fn checked_usize(value: u64, context: &str) -> Result<usize> {
 
 fn chunk_linear_index(chunk_indices: &[u64], chunks_per_dim: &[u64]) -> Result<u64> {
     let mut linear = 0u64;
-    for (dim, chunk_index) in chunk_indices.iter().enumerate() {
-        linear = checked_mul_u64(linear, chunks_per_dim[dim], "implicit chunk linear index")?;
+    if chunks_per_dim.len() < chunk_indices.len() {
+        return Err(Error::InvalidData(
+            "implicit chunk index rank exceeds dataset rank".to_string(),
+        ));
+    }
+    for (chunk_index, &per_dim) in chunk_indices.iter().zip(chunks_per_dim) {
+        linear = checked_mul_u64(linear, per_dim, "implicit chunk linear index")?;
         linear = checked_add_u64(linear, *chunk_index, "implicit chunk linear index")?;
     }
     Ok(linear)
@@ -443,10 +482,15 @@ pub fn collect_implicit_chunk_entries(
         ),
     };
 
+    if first_chunk.len() != ndim || last_chunk.len() != ndim {
+        return Err(Error::InvalidData(
+            "implicit chunk selection bounds rank does not match dataset rank".to_string(),
+        ));
+    }
     let mut chunk_counts = Vec::with_capacity(ndim);
-    for dim in 0..ndim {
-        let selected = last_chunk[dim]
-            .checked_sub(first_chunk[dim])
+    for (&first, &last) in first_chunk.iter().zip(&last_chunk) {
+        let selected = last
+            .checked_sub(first)
             .and_then(|value| value.checked_add(1))
             .ok_or_else(|| {
                 Error::InvalidData("implicit chunk selection bounds are invalid".to_string())
@@ -460,8 +504,7 @@ pub fn collect_implicit_chunk_entries(
     // total chunk data cannot exceed the file. Reject a declared chunk count
     // whose data would not fit before pre-allocating the entry vector, so a
     // tiny file cannot declare billions of chunks.
-    if chunk_bytes > 0 {
-        let max_chunks = storage_len / chunk_bytes;
+    if let Some(max_chunks) = storage_len.checked_div(chunk_bytes) {
         if total_selected_chunks > max_chunks.saturating_add(1) {
             return Err(Error::InvalidData(format!(
                 "implicit index declares {total_selected_chunks} chunks ({} bytes each) but the \
@@ -480,13 +523,9 @@ pub fn collect_implicit_chunk_entries(
         let chunk_idx = chunk_linear_index(&chunk_indices, &chunks_per_dim)?;
         let offsets = chunk_indices
             .iter()
-            .enumerate()
-            .map(|(dim, chunk_index)| {
-                checked_mul_u64(
-                    *chunk_index,
-                    u64::from(chunk_dims[dim]),
-                    "implicit chunk offset",
-                )
+            .zip(chunk_dims)
+            .map(|(&chunk_index, &dim)| {
+                checked_mul_u64(chunk_index, u64::from(dim), "implicit chunk offset")
             })
             .collect::<Result<Vec<_>>>()?;
         let chunk_data_offset =
@@ -501,10 +540,17 @@ pub fn collect_implicit_chunk_entries(
 
         let mut advanced = false;
         for dim in (0..ndim).rev() {
-            if chunk_indices[dim] < last_chunk[dim] {
-                chunk_indices[dim] += 1;
-                if dim + 1 < ndim {
-                    chunk_indices[(dim + 1)..ndim].copy_from_slice(&first_chunk[(dim + 1)..ndim]);
+            let (Some(current), Some(&last)) = (chunk_indices.get_mut(dim), last_chunk.get(dim))
+            else {
+                continue;
+            };
+            if *current < last {
+                *current = current.saturating_add(1);
+                let tail = dim.saturating_add(1)..ndim;
+                if let (Some(dst), Some(src)) =
+                    (chunk_indices.get_mut(tail.clone()), first_chunk.get(tail))
+                {
+                    dst.copy_from_slice(src);
                 }
                 advanced = true;
                 break;
@@ -535,14 +581,14 @@ fn implicit_layout(
 
     // Compute how many chunks along each dimension
     let mut chunks_per_dim = Vec::with_capacity(ndim);
-    for i in 0..ndim {
-        let chunk_dim = u64::from(chunk_dims[i]);
+    for (i, (&dim, &extent)) in chunk_dims.iter().zip(dataset_shape).enumerate() {
+        let chunk_dim = u64::from(dim);
         if chunk_dim == 0 {
             return Err(Error::InvalidData(format!(
                 "implicit chunk dimension {i} has zero extent"
             )));
         }
-        chunks_per_dim.push(dataset_shape[i].div_ceil(chunk_dim));
+        chunks_per_dim.push(extent.div_ceil(chunk_dim));
     }
 
     let chunk_elements = chunk_dims.iter().try_fold(1u64, |acc, &dim| {
@@ -614,6 +660,28 @@ pub fn single_chunk_entry(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_rank_inputs_do_not_panic() {
+        let set = ChunkSet::new(vec![vec![0, 1], vec![0]]);
+        // Fewer offsets or chunk dims than the set's rank never match.
+        assert!(!set.contains_offsets(&[0], &[4, 4]));
+        assert!(!set.contains_offsets(&[0, 0], &[4]));
+        assert!(set.contains_offsets(&[4, 0], &[4, 4]));
+        assert!(set.may_contain_between(Some(&[0]), None, &[4, 4]));
+        // Offsets longer than the bounds or chunk dims are rejected, not indexed.
+        assert!(!chunk_overlaps_bounds(&[0, 0], &[4], Some((&[0], &[1]))));
+        assert!(!chunk_overlaps_bounds(&[0], &[0], Some((&[0], &[1]))));
+        assert!(chunk_overlaps_bounds(&[4], &[4], Some((&[1], &[1]))));
+    }
+
+    #[test]
+    fn implicit_rejects_bounds_rank_mismatch() {
+        let err =
+            collect_implicit_chunk_entries(0, &[10, 20], &[5, 10], 4, Some((&[0], &[1])), u64::MAX)
+                .unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+    }
+
     use super::*;
 
     #[test]

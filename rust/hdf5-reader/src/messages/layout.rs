@@ -79,7 +79,12 @@ fn parse_v1_v2(
             let size = if dim_values.is_empty() {
                 0
             } else {
-                dim_values.iter().map(|d| *d as u64).product()
+                dim_values
+                    .iter()
+                    .try_fold(1u64, |acc, d| acc.checked_mul(u64::from(*d)))
+                    .ok_or_else(|| {
+                        Error::InvalidData("contiguous layout dimensions overflow u64".to_string())
+                    })?
             };
             Ok(DataLayout::Contiguous {
                 address: data_address,
@@ -91,9 +96,10 @@ fn parse_v1_v2(
             let (element_size, chunk_dims) = if dim_values.is_empty() {
                 (0u32, vec![])
             } else {
-                let es = *dim_values.last().unwrap();
-                let cd: Vec<u32> = dim_values[..dim_values.len() - 1].to_vec();
-                (es, cd)
+                let (es, rest) = dim_values
+                    .split_last()
+                    .ok_or_else(|| Error::InvalidData("empty chunk dimension list".to_string()))?;
+                (*es, rest.to_vec())
             };
             Ok(DataLayout::Chunked {
                 address: data_address,
@@ -141,9 +147,10 @@ fn parse_v3(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
             let (element_size, chunk_dims) = if raw_dims.is_empty() {
                 (0, vec![])
             } else {
-                let es = *raw_dims.last().unwrap();
-                let cd = raw_dims[..raw_dims.len() - 1].to_vec();
-                (es, cd)
+                let (es, rest) = raw_dims
+                    .split_last()
+                    .ok_or_else(|| Error::InvalidData("empty chunk dimension list".to_string()))?;
+                (*es, rest.to_vec())
             };
 
             Ok(DataLayout::Chunked {
@@ -184,7 +191,7 @@ fn parse_v4_v5(
         1 => {
             // Contiguous
             let address = cursor.read_offset(offset_size)?;
-            let size = cursor.read_u64_le()?;
+            let size = cursor.read_length(length_size)?;
             Ok(DataLayout::Contiguous { address, size })
         }
         2 => {
@@ -267,7 +274,7 @@ fn parse_chunk_indexing_v4_v5(
             // inline filtered-chunk size and filter mask; bit 0 is the
             // unrelated "don't filter partial edge chunks" option.
             let idx_flags = if (flags & 0x02) != 0 {
-                let filtered_size = cursor.read_u64_le()?;
+                let filtered_size = cursor.read_length(chunk_size_len)?;
                 let filter_mask = cursor.read_u32_le()?;
                 Some((filtered_size, filter_mask))
             } else {

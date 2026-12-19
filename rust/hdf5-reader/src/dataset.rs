@@ -37,6 +37,11 @@ type GatherPool<'a> = Option<&'a rayon::ThreadPool>;
 #[cfg(not(feature = "rayon"))]
 type GatherPool<'a> = Option<&'a ()>;
 
+/// Number of decoded chunk-index entries kept per dataset handle.
+const CHUNK_ENTRY_CACHE_SLOTS: NonZeroUsize = match NonZeroUsize::new(32) {
+    Some(v) => v,
+    None => NonZeroUsize::MIN,
+};
 const HOT_FULL_DATASET_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -891,7 +896,13 @@ impl Dataset {
         let attr_fill_value = attributes
             .iter()
             .find(|attr| {
-                attr.name == "_FillValue" && matches!(attr.dataspace.num_elements(), Ok(1))
+                attr.name == "_FillValue"
+                    && matches!(attr.dataspace.num_elements(), Ok(1))
+                    && crate::datatype_api::dtype_element_size_with_offset(
+                        &dt,
+                        context.context.superblock.offset_size,
+                    )
+                    .is_ok_and(|n| n != 0 && attr.raw_data.len() == n)
             })
             .map(|attr| FillValueMessage {
                 defined: !attr.raw_data.is_empty(),
@@ -916,7 +927,7 @@ impl Dataset {
             external_files,
             attributes: attributes.into(),
             chunk_cache: context.context.chunk_cache.clone(),
-            chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap()))),
+            chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
             full_chunk_entries: Arc::new(OnceLock::new()),
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
@@ -969,8 +980,7 @@ impl Dataset {
         self.dataspace.dims = shape.to_vec();
         // These caches describe the logical extent; decoded chunk bytes remain
         // shared and are padded only after loading from the physical chunk cache.
-        self.chunk_entry_cache =
-            Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())));
+        self.chunk_entry_cache = Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS)));
         self.full_chunk_entries = Arc::new(OnceLock::new());
         self.full_dataset_bytes = Arc::new(OnceLock::new());
         Ok(self)
@@ -1660,12 +1670,15 @@ impl Dataset {
         }
 
         let slots = Arc::new(self.load_external_raw_slots()?);
-        let _ = self.external_slots.set(slots.clone());
-        Ok(self
-            .external_slots
-            .get()
-            .expect("external slot cache must exist after initialization")
-            .clone())
+        Ok(self.external_slots.get_or_init(|| slots).clone())
+    }
+
+    /// Whether a fully materialized dataset of `bytes` may be retained in the
+    /// hot full-dataset cache: it must fit both the fixed hot limit and the
+    /// configured chunk-cache byte budget (a zero budget disables retention).
+    fn hot_full_dataset_fits(&self, bytes: usize) -> bool {
+        let budget = self.chunk_cache.capacity_bytes();
+        budget != 0 && bytes <= HOT_FULL_DATASET_CACHE_MAX_BYTES.min(budget)
     }
 
     fn load_external_raw_slots(&self) -> Result<Vec<ResolvedExternalRawSlot>> {
@@ -1734,8 +1747,7 @@ impl Dataset {
         let total_elements = checked_usize(self.num_elements()?, "dataset element count")?;
         let total_bytes = checked_mul_usize(total_elements, elem_size, "dataset size in bytes")?;
 
-        if total_bytes <= HOT_FULL_DATASET_CACHE_MAX_BYTES && self.chunk_cache.capacity_bytes() != 0
-        {
+        if self.hot_full_dataset_fits(total_bytes) {
             if let Some(cached_bytes) = self.full_dataset_bytes.get() {
                 return self.decode_raw_data::<T>(cached_bytes);
             }
@@ -1808,9 +1820,7 @@ impl Dataset {
                     }
                 }
 
-                if total_bytes <= HOT_FULL_DATASET_CACHE_MAX_BYTES
-                    && self.chunk_cache.capacity_bytes() != 0
-                {
+                if self.hot_full_dataset_fits(total_bytes) {
                     let mut cached_bytes = try_zeroed_bytes(total_bytes)?;
                     // SAFETY: full chunk coverage initialized all
                     // `total_bytes` at `result_ptr`, and both allocations are
@@ -1868,9 +1878,7 @@ impl Dataset {
             // SAFETY: exact, duplicate-free chunk-grid coverage was validated
             // above and every chunk was copied successfully.
             let flat_data = unsafe { assume_init_u8_vec(flat_data) };
-            if total_bytes <= HOT_FULL_DATASET_CACHE_MAX_BYTES
-                && self.chunk_cache.capacity_bytes() != 0
-            {
+            if self.hot_full_dataset_fits(total_bytes) {
                 let _ = self.full_dataset_bytes.set(Arc::new(flat_data.clone()));
             }
             return self.decode_raw_data::<T>(&flat_data);
@@ -1973,7 +1981,7 @@ impl Dataset {
             )?;
         }
 
-        if full_chunk_coverage && dst.len() <= HOT_FULL_DATASET_CACHE_MAX_BYTES {
+        if full_chunk_coverage && self.hot_full_dataset_fits(dst.len()) {
             let _ = self.full_dataset_bytes.set(Arc::new(dst.to_vec()));
         }
 
@@ -1998,8 +2006,7 @@ impl Dataset {
         let total_elements = checked_usize(self.num_elements()?, "dataset element count")?;
         let total_bytes = checked_mul_usize(total_elements, elem_size, "dataset size in bytes")?;
 
-        if total_bytes <= HOT_FULL_DATASET_CACHE_MAX_BYTES && self.chunk_cache.capacity_bytes() != 0
-        {
+        if self.hot_full_dataset_fits(total_bytes) {
             if let Some(cached_bytes) = self.full_dataset_bytes.get() {
                 return self.decode_raw_data::<T>(cached_bytes);
             }
@@ -2078,9 +2085,7 @@ impl Dataset {
                 for &dim in shape {
                     result_shape.push(checked_usize(dim, "dataset dimension")?);
                 }
-                if total_bytes <= HOT_FULL_DATASET_CACHE_MAX_BYTES
-                    && self.chunk_cache.capacity_bytes() != 0
-                {
+                if self.hot_full_dataset_fits(total_bytes) {
                     let mut cached_bytes = try_zeroed_bytes(total_bytes)?;
                     // SAFETY: full chunk coverage initialized all
                     // `total_bytes` at `flat.ptr`, and both allocations are
@@ -2135,9 +2140,7 @@ impl Dataset {
             // SAFETY: exact, duplicate-free chunk-grid coverage was validated
             // above and all parallel copies completed.
             let flat_data = unsafe { assume_init_u8_vec(flat_data) };
-            if total_bytes <= HOT_FULL_DATASET_CACHE_MAX_BYTES
-                && self.chunk_cache.capacity_bytes() != 0
-            {
+            if self.hot_full_dataset_fits(total_bytes) {
                 let _ = self.full_dataset_bytes.set(Arc::new(flat_data.clone()));
             }
             return self.decode_raw_data::<T>(&flat_data);
@@ -2775,7 +2778,9 @@ impl Dataset {
         for d in 0..ndim {
             let (first, last) = resolved.dims[d]
                 .chunk_index_range(chunk_shape[d])
-                .expect("zero-sized result handled above");
+                .ok_or_else(|| {
+                    Error::InvalidData("chunk index range for empty selection".to_string())
+                })?;
             first_chunk[d] = first;
             last_chunk[d] = last;
         }
@@ -3169,7 +3174,9 @@ impl Dataset {
         for d in 0..ndim {
             let (first, last) = resolved.dims[d]
                 .chunk_index_range(chunk_shape[d])
-                .expect("zero-sized result handled above");
+                .ok_or_else(|| {
+                    Error::InvalidData("chunk index range for empty selection".to_string())
+                })?;
             first_chunk[d] = first;
             last_chunk[d] = last;
         }
@@ -3693,7 +3700,9 @@ impl Dataset {
         buf.fill(0);
         if let Some(ref fv) = self.fill_value {
             if let Some(ref fill_bytes) = fv.value {
-                if !fill_bytes.is_empty() {
+                // Only stamp the fill value when it tiles the buffer exactly;
+                // a mis-sized fill would otherwise straddle element boundaries.
+                if !fill_bytes.is_empty() && buf.len() % fill_bytes.len() == 0 {
                     for chunk in buf.chunks_exact_mut(fill_bytes.len()) {
                         chunk.copy_from_slice(fill_bytes);
                     }
@@ -4533,7 +4542,9 @@ fn slice_array<T: H5Type + Clone>(
                         size: shape[i],
                     });
                 }
-                let n = (actual_end - actual_start).div_ceil(actual_step);
+                let n = actual_end
+                    .checked_sub(actual_start)
+                    .map_or(0, |span| span.div_ceil(actual_step));
                 result_shape.push(n);
             }
         }
@@ -4671,7 +4682,7 @@ mod tests {
             external_files: None,
             attributes: Vec::new().into(),
             chunk_cache: context.chunk_cache.clone(),
-            chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap()))),
+            chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
             full_chunk_entries: Arc::new(OnceLock::new()),
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
@@ -4709,7 +4720,7 @@ mod tests {
             external_files: None,
             attributes: Vec::new().into(),
             chunk_cache: context.chunk_cache.clone(),
-            chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap()))),
+            chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
             full_chunk_entries: Arc::new(OnceLock::new()),
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
@@ -4736,6 +4747,20 @@ mod tests {
         fn element_size(dtype: &Datatype) -> usize {
             crate::datatype_api::dtype_element_size(dtype).unwrap_or(0)
         }
+    }
+
+    #[test]
+    fn slice_array_start_past_end_is_empty() {
+        let array = ArrayD::from_shape_vec(IxDyn(&[10]), (0u8..10).collect()).unwrap();
+        let sel = SliceInfo {
+            selections: vec![SliceInfoElem::Slice {
+                start: 5,
+                end: 2,
+                step: 1,
+            }],
+        };
+        let out = slice_array(&array, &sel, &[10]).unwrap();
+        assert_eq!(out.shape(), &[0]);
     }
 
     #[test]

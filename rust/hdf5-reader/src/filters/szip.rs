@@ -10,6 +10,17 @@
 //! 32- and 64-bit pixels are coded as 8-bit samples, one byte plane at a time, and each scanline
 //! is one RSI, padded to a whole number of blocks.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use super::zeroed_output;
 use crate::error::{Error, Result};
 
@@ -115,7 +126,7 @@ pub fn decompress_with_limit(
     } else {
         parameters.bytes_per_sample()
     };
-    if output_len % pixel_bytes != 0 {
+    if output_len.checked_rem(pixel_bytes).unwrap_or(0) != 0 {
         return Err(error(format!(
             "output size {output_len} is not a whole number of {pixel_bytes}-byte pixels"
         )));
@@ -135,11 +146,13 @@ fn error(message: impl std::fmt::Display) -> Error {
 
 /// Reassemble pixels from their byte planes, the first byte of every pixel coming first.
 fn deinterleave(planes: &[u8], pixel_bytes: usize) -> Result<Vec<u8>> {
-    let pixels = planes.len() / pixel_bytes;
+    let pixels = planes.len().checked_div(pixel_bytes).unwrap_or(0);
     let mut output = zeroed_output(planes.len(), "SZIP")?;
     for (byte, plane) in planes.chunks_exact(pixels.max(1)).enumerate() {
-        for (pixel, &value) in plane.iter().enumerate() {
-            output[pixel * pixel_bytes + byte] = value;
+        for (pixel, &value) in output.chunks_exact_mut(pixel_bytes.max(1)).zip(plane) {
+            if let Some(slot) = pixel.get_mut(byte) {
+                *slot = value;
+            }
         }
     }
     Ok(output)
@@ -169,15 +182,15 @@ impl<'a> BitReader<'a> {
             let Some(&byte) = self.data.get(self.next) else {
                 break;
             };
-            self.buffer |= u64::from(byte) << (56 - self.buffered);
-            self.buffered += 8;
-            self.next += 1;
+            self.buffer |= u64::from(byte) << 56u32.saturating_sub(self.buffered);
+            self.buffered = self.buffered.saturating_add(8);
+            self.next = self.next.saturating_add(1);
         }
     }
 
     fn consume(&mut self, bits: u32) {
         self.buffer = if bits == 64 { 0 } else { self.buffer << bits };
-        self.buffered -= bits;
+        self.buffered = self.buffered.saturating_sub(bits);
     }
 
     /// The next `bits` bits, at most 32.
@@ -191,7 +204,8 @@ impl<'a> BitReader<'a> {
                 return Err(error("input ended early"));
             }
         }
-        let value = (self.buffer >> (64 - bits)) as u32;
+        let value = u32::try_from(self.buffer >> 64u32.saturating_sub(bits))
+            .map_err(|_| error("read wider than 32 bits"))?;
         self.consume(bits);
         Ok(value)
     }
@@ -208,10 +222,10 @@ impl<'a> BitReader<'a> {
             }
             let leading = self.buffer.leading_zeros();
             if leading < self.buffered {
-                self.consume(leading + 1);
-                return Ok(zeros + u64::from(leading));
+                self.consume(leading.saturating_add(1));
+                return Ok(zeros.saturating_add(u64::from(leading)));
             }
-            zeros += u64::from(self.buffered);
+            zeros = zeros.saturating_add(u64::from(self.buffered));
             let buffered = self.buffered;
             self.consume(buffered);
         }
@@ -235,19 +249,28 @@ impl<'a> Decoder<'a> {
             bits: BitReader::new(stream),
             parameters,
             sample_bits,
-            sample_max: u32::MAX >> (32 - sample_bits),
+            sample_max: u32::MAX >> 32u32.saturating_sub(sample_bits),
             id_bits: match sample_bits {
                 1..=8 => 3,
                 9..=16 => 4,
                 _ => 5,
             },
-            segment: vec![0; parameters.blocks_per_rsi() * parameters.pixels_per_block],
+            segment: vec![
+                0;
+                parameters
+                    .blocks_per_rsi()
+                    .saturating_mul(parameters.pixels_per_block)
+            ],
         }
     }
 
     fn decode(&mut self, output: &mut [u8]) -> Result<()> {
         let sample_bytes = self.parameters.bytes_per_sample();
-        let line_bytes = self.parameters.pixels_per_scanline * sample_bytes;
+        let line_bytes = self
+            .parameters
+            .pixels_per_scanline
+            .saturating_mul(sample_bytes)
+            .max(1);
         for line in output.chunks_mut(line_bytes) {
             // A whole scanline consumes its RSI's padding too; the last can stop early.
             let wanted = if line.len() == line_bytes {
@@ -257,14 +280,26 @@ impl<'a> Decoder<'a> {
             };
             let filled = self.decode_segment(wanted)?;
             if self.parameters.preprocessed {
-                undo_prediction(&mut self.segment[..filled], self.sample_max);
+                let decoded = self
+                    .segment
+                    .get_mut(..filled)
+                    .ok_or_else(|| error("block runs past its interval"))?;
+                undo_prediction(decoded, self.sample_max);
             }
             for (out, &sample) in line.chunks_mut(sample_bytes).zip(&self.segment) {
                 if self.parameters.msb {
                     let be = sample.to_be_bytes();
-                    out.copy_from_slice(&be[4 - sample_bytes..][..out.len()]);
+                    let src = be
+                        .get(4usize.saturating_sub(sample_bytes)..)
+                        .and_then(|bytes| bytes.get(..out.len()))
+                        .ok_or_else(|| error("sample wider than its pixel"))?;
+                    out.copy_from_slice(src);
                 } else {
-                    out.copy_from_slice(&sample.to_le_bytes()[..out.len()]);
+                    let le = sample.to_le_bytes();
+                    let src = le
+                        .get(..out.len())
+                        .ok_or_else(|| error("sample wider than its pixel"))?;
+                    out.copy_from_slice(src);
                 }
             }
         }
@@ -274,7 +309,7 @@ impl<'a> Decoder<'a> {
     /// Decode blocks of one RSI until at least `wanted` samples are filled, returning how many.
     fn decode_segment(&mut self, wanted: usize) -> Result<usize> {
         let block_size = self.parameters.pixels_per_block;
-        let uncompressed_id = (1u32 << self.id_bits) - 1;
+        let uncompressed_id = (1u32 << self.id_bits).saturating_sub(1);
         let mut filled = 0;
         let mut has_reference = self.parameters.preprocessed;
 
@@ -282,7 +317,7 @@ impl<'a> Decoder<'a> {
             let id = self.bits.read(self.id_bits)?;
             if id == uncompressed_id {
                 self.read_samples(filled, block_size)?;
-                filled += block_size;
+                filled = filled.saturating_add(block_size);
             } else if id == 0 {
                 let second_extension = self.bits.read(1)? == 1;
                 if has_reference {
@@ -297,9 +332,13 @@ impl<'a> Decoder<'a> {
                 let start = filled;
                 if has_reference {
                     self.read_samples(filled, 1)?;
-                    filled += 1;
+                    filled = filled.saturating_add(1);
                 }
-                filled = self.decode_split(filled, start + block_size, id - 1)?;
+                filled = self.decode_split(
+                    filled,
+                    start.saturating_add(block_size),
+                    id.saturating_sub(1),
+                )?;
             }
             has_reference = false;
         }
@@ -310,7 +349,7 @@ impl<'a> Decoder<'a> {
         let sample_bits = self.sample_bits;
         let samples = self
             .segment
-            .get_mut(start..start + count)
+            .get_mut(start..start.saturating_add(count))
             .ok_or_else(|| error("block runs past its interval"))?;
         for sample in samples {
             *sample = self.bits.read(sample_bits)?;
@@ -329,7 +368,8 @@ impl<'a> Decoder<'a> {
             .get_mut(start..end)
             .ok_or_else(|| error("block runs past its interval"))?;
         for sample in samples.iter_mut() {
-            *sample = ((bits.read_fundamental()? << split_bits) & u64::from(sample_max)) as u32;
+            let masked = (bits.read_fundamental()? << split_bits) & u64::from(sample_max);
+            *sample = u32::try_from(masked).map_err(|_| error("split sample overflows"))?;
         }
         for sample in samples {
             *sample |= bits.read(split_bits)?;
@@ -343,24 +383,30 @@ impl<'a> Decoder<'a> {
         has_reference: bool,
     ) -> Result<usize> {
         let block_size = self.parameters.pixels_per_block;
-        let end = block_start + block_size;
+        let end = block_start.saturating_add(block_size);
         if end > self.segment.len() {
             return Err(error("block runs past its interval"));
         }
 
-        let mut position = block_start + usize::from(has_reference);
+        let mut position = block_start.saturating_add(usize::from(has_reference));
         while position < end {
             let (first, second) = second_extension_pair(self.bits.read_fundamental()?)?;
             // A pair starts on an even position, so a reference sample leaves its first half out.
-            if (position - block_start) % 2 == 0 {
-                self.segment[position] = first;
-                position += 1;
+            if position.saturating_sub(block_start) % 2 == 0 {
+                *self
+                    .segment
+                    .get_mut(position)
+                    .ok_or_else(|| error("block runs past its interval"))? = first;
+                position = position.saturating_add(1);
                 if position == end {
                     break;
                 }
             }
-            self.segment[position] = second;
-            position += 1;
+            *self
+                .segment
+                .get_mut(position)
+                .ok_or_else(|| error("block runs past its interval"))? = second;
+            position = position.saturating_add(1);
         }
         Ok(end)
     }
@@ -368,14 +414,16 @@ impl<'a> Decoder<'a> {
     fn decode_zero_blocks(&mut self, block_start: usize, has_reference: bool) -> Result<usize> {
         let block_size = self.parameters.pixels_per_block;
         let blocks_per_rsi = self.parameters.blocks_per_rsi();
-        let code = self.bits.read_fundamental()? + 1;
+        let code = self.bits.read_fundamental()?.saturating_add(1);
 
-        let block = block_start / block_size;
+        let block = block_start.checked_div(block_size).unwrap_or(0);
         let blocks = if code == REMAINDER_OF_SEGMENT {
-            (blocks_per_rsi - block).min(ZERO_BLOCK_SEGMENT - block % ZERO_BLOCK_SEGMENT)
+            blocks_per_rsi
+                .saturating_sub(block)
+                .min(ZERO_BLOCK_SEGMENT.saturating_sub(block % ZERO_BLOCK_SEGMENT))
         } else {
             let count = if code > REMAINDER_OF_SEGMENT {
-                code - 1
+                code.saturating_sub(1)
             } else {
                 code
             };
@@ -387,7 +435,10 @@ impl<'a> Decoder<'a> {
             .and_then(|samples| samples.checked_add(block_start))
             .filter(|&end| end <= self.segment.len())
             .ok_or_else(|| error("zero block run passes its interval"))?;
-        self.segment[block_start + usize::from(has_reference)..end].fill(0);
+        self.segment
+            .get_mut(block_start.saturating_add(usize::from(has_reference))..end)
+            .ok_or_else(|| error("zero block run passes its interval"))?
+            .fill(0);
         Ok(end)
     }
 }
@@ -395,13 +446,17 @@ impl<'a> Decoder<'a> {
 /// The two mapped residuals a second-extension code stands for. Codes count through the pairs by
 /// their sum `s`, then by `second` within a sum, so a sum starts at code `s * (s + 1) / 2`.
 fn second_extension_pair(code: u64) -> Result<(u32, u32)> {
-    let mut sum_start = 0;
+    let mut sum_start = 0u64;
     for sum in 0..SECOND_EXTENSION_MAX_SUM {
-        if code <= sum_start + sum {
-            let second = (code - sum_start) as u32;
-            return Ok((sum as u32 - second, second));
+        if code <= sum_start.saturating_add(sum) {
+            let second = code.saturating_sub(sum_start);
+            let first = sum.saturating_sub(second);
+            if let (Ok(first), Ok(second)) = (u32::try_from(first), u32::try_from(second)) {
+                return Ok((first, second));
+            }
+            break;
         }
-        sum_start += sum + 1;
+        sum_start = sum_start.saturating_add(sum).saturating_add(1);
     }
     Err(error(format!("invalid second extension code {code}")))
 }
@@ -409,28 +464,28 @@ fn second_extension_pair(code: u64) -> Result<(u32, u32)> {
 /// Undo nearest-neighbour preprocessing: `samples[0]` is the reference sample, and each other
 /// sample is its value's mapped difference from the one before.
 fn undo_prediction(samples: &mut [u32], sample_max: u32) {
-    let midpoint = sample_max / 2 + 1;
+    let midpoint = (sample_max / 2).saturating_add(1);
     let Some(mut previous) = samples.first().copied() else {
         return;
     };
-    for sample in &mut samples[1..] {
+    for sample in samples.iter_mut().skip(1) {
         let mapped = *sample;
-        let magnitude = (mapped >> 1) + (mapped & 1);
+        let magnitude = (mapped >> 1).saturating_add(mapped & 1);
         let headroom = if previous < midpoint {
             previous
         } else {
-            sample_max - previous
+            sample_max.saturating_sub(previous)
         };
         previous = if magnitude <= headroom {
             if mapped & 1 == 1 {
-                previous - magnitude
+                previous.saturating_sub(magnitude)
             } else {
-                previous + magnitude
+                previous.saturating_add(magnitude)
             }
         } else if previous < midpoint {
             mapped
         } else {
-            sample_max - mapped
+            sample_max.saturating_sub(mapped)
         };
         *sample = previous;
     }

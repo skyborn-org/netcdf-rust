@@ -348,8 +348,22 @@ impl H5Type for f64 {
     }
 }
 
-/// Get the element size from a datatype.
+/// Size in bytes of an in-file variable-length reference: a 4-byte length,
+/// a global heap collection address, and a 4-byte object index.
+fn vlen_reference_size(offset_size: u8) -> usize {
+    8usize.saturating_add(usize::from(offset_size))
+}
+
+/// Get the element size from a datatype, assuming 8-byte file offsets.
+///
+/// Use [`dtype_element_size_with_offset`] when the file's offset size is known.
 pub fn dtype_element_size(dtype: &Datatype) -> Result<usize> {
+    dtype_element_size_with_offset(dtype, 8)
+}
+
+/// Get the element size from a datatype for a file whose addresses are
+/// `offset_size` bytes wide (this sets the size of variable-length references).
+pub fn dtype_element_size_with_offset(dtype: &Datatype, offset_size: u8) -> Result<usize> {
     match dtype {
         Datatype::FixedPoint { size, .. } => Ok(*size as usize),
         Datatype::FloatingPoint { size, .. } => Ok(*size as usize),
@@ -360,10 +374,10 @@ pub fn dtype_element_size(dtype: &Datatype) -> Result<usize> {
         Datatype::String {
             size: StringSize::Variable,
             ..
-        } => Ok(16),
+        } => Ok(vlen_reference_size(offset_size)),
         Datatype::Compound { size, .. } => Ok(*size as usize),
         Datatype::Array { base, dims } => {
-            let base_size = dtype_element_size(base)?;
+            let base_size = dtype_element_size_with_offset(base, offset_size)?;
             let count = dims.iter().try_fold(1usize, |acc, &dim| {
                 let dim = usize::try_from(dim).map_err(|_| {
                     Error::InvalidData(
@@ -382,8 +396,8 @@ pub fn dtype_element_size(dtype: &Datatype) -> Result<usize> {
                 )
             })
         }
-        Datatype::Enum { base, .. } => dtype_element_size(base),
-        Datatype::VarLen { .. } => Ok(16),
+        Datatype::Enum { base, .. } => dtype_element_size_with_offset(base, offset_size),
+        Datatype::VarLen { .. } => Ok(vlen_reference_size(offset_size)),
         Datatype::Opaque { size, .. } => Ok(*size as usize),
         Datatype::Reference { size, .. } => Ok(*size as usize),
         Datatype::Bitfield { size, .. } => Ok(*size as usize),
@@ -478,6 +492,28 @@ mod tests {
         assert!(!<u16 as H5Type>::native_copy_compatible(&signed_dtype));
         assert!(<u16 as H5Type>::native_copy_compatible(&unsigned_dtype));
         assert!(<i16 as H5Type>::native_copy_compatible(&signed_dtype));
+    }
+
+    #[test]
+    fn vlen_element_size_follows_offset_size() {
+        let vlen = Datatype::VarLen {
+            kind: VarLenKind::Sequence,
+            base: Box::new(Datatype::FixedPoint {
+                size: 4,
+                signed: true,
+                byte_order: ByteOrder::LittleEndian,
+            }),
+            encoding: StringEncoding::Ascii,
+            padding: StringPadding::NullTerminate,
+        };
+        assert_eq!(dtype_element_size_with_offset(&vlen, 8).unwrap(), 16);
+        assert_eq!(dtype_element_size_with_offset(&vlen, 4).unwrap(), 12);
+        assert_eq!(dtype_element_size(&vlen).unwrap(), 16);
+        let array = Datatype::Array {
+            base: Box::new(vlen),
+            dims: vec![3],
+        };
+        assert_eq!(dtype_element_size_with_offset(&array, 4).unwrap(), 36);
     }
 
     #[test]

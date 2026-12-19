@@ -14,9 +14,20 @@
 //! to an additional chunk of messages (an `OCHK` block in v2, or a raw message
 //! run in v1).
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use crate::checksum::jenkins_lookup3;
 use crate::error::{Error, Result};
-use crate::io::Cursor;
+use crate::io::{u64_to_usize, usize_to_u64, Cursor};
 use crate::messages::shared::SharedMessage;
 use crate::messages::{parse_message, HdfMessage};
 use crate::storage::Storage;
@@ -87,6 +98,24 @@ fn checked_usize(value: u64, context: &str) -> Result<usize> {
     })
 }
 
+/// Borrow `data[start..end]`, failing instead of panicking when out of range.
+fn checked_slice(data: &[u8], start: usize, end: usize) -> Result<&[u8]> {
+    data.get(start..end).ok_or_else(|| Error::UnexpectedEof {
+        offset: usize_to_u64(start),
+        needed: usize_to_u64(end.saturating_sub(start)),
+        available: usize_to_u64(data.len().saturating_sub(start)),
+    })
+}
+
+/// Read the little-endian `u32` stored at `data[pos..pos + 4]`.
+fn read_u32_le_at(data: &[u8], pos: usize) -> Result<u32> {
+    let end = checked_add_usize(pos, 4, "object header checksum position")?;
+    let bytes: [u8; 4] = checked_slice(data, pos, end)?
+        .try_into()
+        .map_err(|_| Error::InvalidData("object header checksum field is truncated".into()))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
 fn checked_add_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
     lhs.checked_add(rhs)
         .ok_or_else(|| Error::InvalidData(format!("{context} exceeds platform usize capacity")))
@@ -151,11 +180,11 @@ impl ObjectHeader {
             return Err(Error::UnexpectedEof {
                 offset: address,
                 needed: 4,
-                available: prefix.len() as u64,
+                available: usize_to_u64(prefix.len()),
             });
         }
 
-        if prefix.as_ref()[..4] == OHDR_SIGNATURE {
+        if prefix.as_ref().get(..4) == Some(&OHDR_SIGNATURE[..]) {
             Self::parse_v2_storage(storage, address, offset_size, length_size, &mut budget)
         } else {
             Self::parse_v1_storage(storage, address, offset_size, length_size, &mut budget)
@@ -300,14 +329,14 @@ impl ObjectHeader {
         let _reserved = cursor.read_u8()?;
         let num_messages = cursor.read_u16_le()?;
         let reference_count = cursor.read_u32_le()?;
-        let header_data_size = cursor.read_u32_le()? as u64;
+        let header_data_size = u64::from(cursor.read_u32_le()?);
         let _reserved2 = cursor.read_u32_le()?; // alignment padding
 
         // Messages start right after the 16-byte prefix.
         let messages_start = cursor.position();
-        let messages_end = messages_start + header_data_size;
+        let messages_end = messages_start.saturating_add(header_data_size);
 
-        let mut messages: Vec<HdfMessage> = Vec::with_capacity(num_messages as usize);
+        let mut messages: Vec<HdfMessage> = Vec::with_capacity(usize::from(num_messages));
         let mut continuations: Vec<(u64, u64)> = Vec::new();
 
         Self::read_v1_messages(
@@ -364,7 +393,7 @@ impl ObjectHeader {
         let _reserved = cursor.read_u8()?;
         let num_messages = cursor.read_u16_le()?;
         let reference_count = cursor.read_u32_le()?;
-        let header_data_size = cursor.read_u32_le()? as u64;
+        let header_data_size = u64::from(cursor.read_u32_le()?);
         let _reserved2 = cursor.read_u32_le()?;
 
         let header_data_size = checked_usize(header_data_size, "v1 object header data size")?;
@@ -372,10 +401,10 @@ impl ObjectHeader {
             checked_add_usize(16, header_data_size, "v1 object header chunk length")?;
         budget.take(first_chunk_len)?;
         let first_chunk = storage.read_range(address, first_chunk_len)?;
-        let mut messages = Vec::with_capacity(num_messages as usize);
+        let mut messages = Vec::with_capacity(usize::from(num_messages));
         let mut continuations = Vec::new();
         Self::read_v1_messages_from_slice(
-            &first_chunk.as_ref()[16..],
+            checked_slice(first_chunk.as_ref(), 16, first_chunk_len)?,
             offset_size,
             length_size,
             &mut messages,
@@ -419,14 +448,18 @@ impl ObjectHeader {
     ) -> Result<()> {
         let mut cursor = base.at_offset(start)?;
 
-        while cursor.position() + 8 <= end {
+        while cursor.position().saturating_add(8) <= end {
             let msg_type = cursor.read_u16_le()?;
-            let msg_data_size = cursor.read_u16_le()? as usize;
+            let msg_data_size = usize::from(cursor.read_u16_le()?);
             let msg_flags = cursor.read_u8()?;
             let _reserved = cursor.read_bytes(3)?; // 3 reserved bytes
 
             // Bounds-check the message data within this chunk.
-            if cursor.position() + msg_data_size as u64 > end {
+            if cursor
+                .position()
+                .saturating_add(usize_to_u64(msg_data_size))
+                > end
+            {
                 return Err(Error::InvalidData(format!(
                     "v1 message data ({} bytes) extends past header chunk end",
                     msg_data_size
@@ -545,8 +578,8 @@ impl ObjectHeader {
 
         // The checksum covers everything from "OHDR" through the last byte
         // before the checksum field.
-        let checksum_start = address as usize;
-        let checksum_end = chunk0_end as usize; // the checksum itself sits at chunk0_end
+        let checksum_start = u64_to_usize(address)?;
+        let checksum_end = u64_to_usize(chunk0_end)?; // the checksum itself sits at chunk0_end
         let stored_checksum = {
             let mut ck = base.at_offset(chunk0_end)?;
             ck.read_u32_le()?
@@ -676,12 +709,8 @@ impl ObjectHeader {
             checked_add_usize(chunk0_end, 4, "v2 object header chunk0 checksum end")?;
         budget.take(chunk_with_checksum_len)?;
         let chunk = storage.read_range(address, chunk_with_checksum_len)?;
-        let stored_checksum = u32::from_le_bytes(
-            chunk.as_ref()[chunk0_end..chunk0_end + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let computed = jenkins_lookup3(&chunk.as_ref()[..chunk0_end]);
+        let stored_checksum = read_u32_le_at(chunk.as_ref(), chunk0_end)?;
+        let computed = jenkins_lookup3(checked_slice(chunk.as_ref(), 0, chunk0_end)?);
         if computed != stored_checksum {
             return Err(Error::ChecksumMismatch {
                 expected: stored_checksum,
@@ -692,7 +721,7 @@ impl ObjectHeader {
         let mut messages = Vec::new();
         let mut continuations = Vec::new();
         Self::read_v2_messages_from_slice(
-            &chunk.as_ref()[messages_start..chunk0_end],
+            checked_slice(chunk.as_ref(), messages_start, chunk0_end)?,
             offset_size,
             length_size,
             creation_order_tracked,
@@ -743,35 +772,42 @@ impl ObjectHeader {
 
         // Minimum envelope: type(1) + size(2) + flags(1) = 4 bytes, optionally
         // +2 for creation order.
-        let min_envelope = if creation_order_tracked { 6 } else { 4 };
+        let min_envelope: u64 = if creation_order_tracked { 6 } else { 4 };
 
-        while cursor.position() + min_envelope as u64 <= end {
-            let msg_type = cursor.read_u8()? as u16;
-            let msg_data_size = cursor.read_u16_le()? as usize;
+        while cursor.position().saturating_add(min_envelope) <= end {
+            let msg_type = u16::from(cursor.read_u8()?);
+            let msg_data_size = usize::from(cursor.read_u16_le()?);
             let msg_flags = cursor.read_u8()?;
 
             if creation_order_tracked {
                 let _creation_order = cursor.read_u16_le()?;
             }
 
-            if msg_type == MSG_TYPE_NIL {
-                if msg_data_size == 0
-                    && base.data()[cursor.position() as usize..end as usize]
-                        .iter()
-                        .all(|byte| *byte == 0)
-                {
-                    break;
-                }
-                cursor.skip(msg_data_size)?;
-                messages.push(HdfMessage::Nil);
-                continue;
-            }
-
-            if cursor.position() + msg_data_size as u64 > end {
+            // Every message body, NIL included, must lie within this chunk.
+            if cursor
+                .position()
+                .saturating_add(usize_to_u64(msg_data_size))
+                > end
+            {
                 return Err(Error::InvalidData(format!(
                     "v2 message data ({} bytes) extends past chunk end",
                     msg_data_size
                 )));
+            }
+
+            if msg_type == MSG_TYPE_NIL {
+                if msg_data_size == 0 {
+                    let tail = base
+                        .data()
+                        .get(u64_to_usize(cursor.position())?..u64_to_usize(end)?)
+                        .ok_or(Error::OffsetOutOfBounds(end))?;
+                    if tail.iter().all(|byte| *byte == 0) {
+                        break;
+                    }
+                }
+                cursor.skip(msg_data_size)?;
+                messages.push(HdfMessage::Nil);
+                continue;
             }
 
             let msg_data = cursor.read_bytes(msg_data_size)?;
@@ -880,11 +916,11 @@ impl ObjectHeader {
         continuations: &mut Vec<(u64, u64)>,
     ) -> Result<()> {
         let mut cursor = Cursor::new(data);
-        let min_envelope = if creation_order_tracked { 6 } else { 4 };
+        let min_envelope: u64 = if creation_order_tracked { 6 } else { 4 };
 
-        while cursor.remaining() >= min_envelope as u64 {
-            let msg_type = cursor.read_u8()? as u16;
-            let msg_data_size = cursor.read_u16_le()? as usize;
+        while cursor.remaining() >= min_envelope {
+            let msg_type = u16::from(cursor.read_u8()?);
+            let msg_data_size = usize::from(cursor.read_u16_le()?);
             let msg_flags = cursor.read_u8()?;
 
             if creation_order_tracked {
@@ -892,12 +928,13 @@ impl ObjectHeader {
             }
 
             if msg_type == MSG_TYPE_NIL {
-                if msg_data_size == 0
-                    && data[cursor.position() as usize..]
-                        .iter()
-                        .all(|byte| *byte == 0)
-                {
-                    break;
+                if msg_data_size == 0 {
+                    let tail = data
+                        .get(u64_to_usize(cursor.position())?..)
+                        .ok_or(Error::OffsetOutOfBounds(cursor.position()))?;
+                    if tail.iter().all(|byte| *byte == 0) {
+                        break;
+                    }
                 }
                 cursor.skip(msg_data_size)?;
                 messages.push(HdfMessage::Nil);
@@ -959,16 +996,12 @@ impl ObjectHeader {
     ) -> Result<()> {
         let cont_length = checked_usize(cont_length, "v2 object header continuation length")?;
         let chunk = storage.read_range(cont_offset, cont_length)?;
-        if chunk.len() < 8 || chunk.as_ref()[..4] != OCHK_SIGNATURE {
+        if chunk.len() < 8 || chunk.as_ref().get(..4) != Some(&OCHK_SIGNATURE[..]) {
             return Err(Error::InvalidObjectHeaderSignature);
         }
-        let messages_end = chunk.len() - 4;
-        let stored_checksum = u32::from_le_bytes(
-            chunk.as_ref()[messages_end..messages_end + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let computed = jenkins_lookup3(&chunk.as_ref()[..messages_end]);
+        let messages_end = chunk.len().saturating_sub(4);
+        let stored_checksum = read_u32_le_at(chunk.as_ref(), messages_end)?;
+        let computed = jenkins_lookup3(checked_slice(chunk.as_ref(), 0, messages_end)?);
         if computed != stored_checksum {
             return Err(Error::ChecksumMismatch {
                 expected: stored_checksum,
@@ -977,7 +1010,7 @@ impl ObjectHeader {
         }
 
         Self::read_v2_messages_from_slice(
-            &chunk.as_ref()[4..messages_end],
+            checked_slice(chunk.as_ref(), 4, messages_end)?,
             offset_size,
             length_size,
             creation_order_tracked,
@@ -1022,7 +1055,7 @@ impl ObjectHeader {
             Error::InvalidData("object header continuation range overflows".into())
         })?;
         // The last 4 bytes of the chunk are the checksum.
-        let messages_end = chunk_end - 4;
+        let messages_end = chunk_end.saturating_sub(4);
         let messages_start = cursor.position(); // right after "OCHK"
 
         // Verify checksum: covers "OCHK" through the byte before the checksum.
@@ -1108,6 +1141,52 @@ fn message_matches_type(message: &HdfMessage, message_type: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_nil_message_past_chunk_end_is_rejected() {
+        // A NIL message claiming 100 bytes inside a chunk that ends after 8
+        // bytes, with plenty of unrelated file data following the chunk.
+        let mut data = vec![0u8, 100, 0, 0];
+        data.extend_from_slice(&[1u8; 4]);
+        data.extend_from_slice(&[0u8; 200]);
+        let base = Cursor::new(&data);
+        let mut messages = Vec::new();
+        let mut continuations = Vec::new();
+        let err = ObjectHeader::read_v2_messages(
+            &base,
+            0,
+            8,
+            8,
+            8,
+            false,
+            &mut messages,
+            &mut continuations,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("extends past chunk end"));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn v2_nil_message_within_chunk_is_skipped() {
+        // NIL(2 bytes of payload) followed by an all-zero tail ends the chunk.
+        let data = vec![0u8, 2, 0, 0, 9, 9, 0, 0, 0, 0];
+        let base = Cursor::new(&data);
+        let mut messages = Vec::new();
+        let mut continuations = Vec::new();
+        ObjectHeader::read_v2_messages(
+            &base,
+            0,
+            10,
+            8,
+            8,
+            false,
+            &mut messages,
+            &mut continuations,
+        )
+        .unwrap();
+        assert_eq!(messages.len(), 1);
+    }
     use crate::checksum::jenkins_lookup3;
     use crate::storage::BytesStorage;
 

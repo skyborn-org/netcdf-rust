@@ -401,8 +401,8 @@ impl BlockCacheStorage {
     ///
     /// `block_size` and `max_blocks` values of zero are normalized to 1.
     pub fn new(inner: DynStorage, block_size: usize, max_blocks: usize) -> Self {
-        let block_size = NonZeroUsize::new(block_size).unwrap_or(NonZeroUsize::new(1).unwrap());
-        let max_blocks = NonZeroUsize::new(max_blocks).unwrap_or(NonZeroUsize::new(1).unwrap());
+        let block_size = NonZeroUsize::new(block_size).unwrap_or(NonZeroUsize::MIN);
+        let max_blocks = NonZeroUsize::new(max_blocks).unwrap_or(NonZeroUsize::MIN);
         Self {
             inner,
             block_size,

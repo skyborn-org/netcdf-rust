@@ -1,6 +1,16 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 use crate::checksum::jenkins_lookup3;
 use crate::error::{Error, Result};
-use crate::io::Cursor;
+use crate::io::{u64_to_usize, Cursor};
 use crate::storage::Storage;
 use crate::symbol_table::SymbolTableEntry;
 
@@ -49,7 +59,11 @@ impl Superblock {
     pub fn parse(cursor: &mut Cursor<'_>) -> Result<Self> {
         // Search for magic at positions 0, 512, 1024, 2048, ...
         let magic_offset = find_magic(cursor)?;
-        cursor.set_position(magic_offset + 8);
+        cursor.set_position(
+            magic_offset
+                .checked_add(8)
+                .ok_or(Error::OffsetOutOfBounds(magic_offset))?,
+        );
 
         let version = cursor.read_u8()?;
         let superblock = match version {
@@ -67,7 +81,7 @@ impl Superblock {
     pub fn parse_from_storage(storage: &dyn Storage) -> Result<Self> {
         let magic_offset = find_magic_in_storage(storage)?;
         let remaining = storage.len().saturating_sub(magic_offset);
-        let header_len = remaining.min(256) as usize;
+        let header_len = u64_to_usize(remaining.min(256))?;
         let header = storage.read_range(magic_offset, header_len)?;
         let mut cursor = Cursor::new(header.as_ref());
         cursor.set_position(8);
@@ -134,7 +148,7 @@ impl Superblock {
     fn parse_v2_v3(cursor: &mut Cursor<'_>, version: u8, magic_offset: u64) -> Result<Self> {
         let offset_size = cursor.read_u8()?;
         let length_size = cursor.read_u8()?;
-        let consistency_flags = cursor.read_u8()? as u32;
+        let consistency_flags = u32::from(cursor.read_u8()?);
 
         let base_address = cursor.read_offset(offset_size)?;
         let extension_address = cursor.read_offset(offset_size)?;
@@ -144,9 +158,13 @@ impl Superblock {
         let stored_checksum = cursor.read_u32_le()?;
 
         // Verify checksum: covers everything from magic to just before the checksum
-        let checksum_start = magic_offset as usize;
-        let checksum_end = cursor.position() as usize - 4;
-        let computed = jenkins_lookup3(&cursor.data()[checksum_start..checksum_end]);
+        let checksum_start = u64_to_usize(magic_offset)?;
+        let checksum_end = u64_to_usize(cursor.position().saturating_sub(4))?;
+        let covered = cursor
+            .data()
+            .get(checksum_start..checksum_end)
+            .ok_or(Error::OffsetOutOfBounds(magic_offset))?;
+        let computed = jenkins_lookup3(covered);
         if computed != stored_checksum {
             return Err(Error::ChecksumMismatch {
                 expected: stored_checksum,

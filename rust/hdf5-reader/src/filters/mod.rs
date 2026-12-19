@@ -104,6 +104,15 @@ impl Default for FilterRegistry {
     }
 }
 
+/// Whether filter `index` is skipped by `filter_mask`. Only 32 mask bits exist,
+/// so filters at index 32 or beyond are never skipped.
+fn filter_skipped(filter_mask: u32, index: usize) -> bool {
+    u32::try_from(index)
+        .ok()
+        .and_then(|i| filter_mask.checked_shr(i))
+        .is_some_and(|m| m & 1 != 0)
+}
+
 /// Apply the filter pipeline in reverse (decompression direction) to a chunk.
 ///
 /// HDF5 stores filters in the order they were applied during writing.
@@ -138,7 +147,7 @@ pub fn apply_pipeline_with_limit(
         .iter()
         .enumerate()
         .rev()
-        .filter(|(i, _)| filter_mask & (1 << i) == 0)
+        .filter(|(i, _)| !filter_skipped(filter_mask, *i))
         .count();
 
     if active_count == 0 {
@@ -149,7 +158,7 @@ pub fn apply_pipeline_with_limit(
     // For a single active filter, avoid the double-buffer loop overhead.
     if active_count == 1 {
         for (i, filter) in filters.iter().enumerate().rev() {
-            if filter_mask & (1 << i) != 0 {
+            if filter_skipped(filter_mask, i) {
                 continue;
             }
             let output = if let Some(reg) = registry {
@@ -169,7 +178,7 @@ pub fn apply_pipeline_with_limit(
     let mut owned: Option<Vec<u8>> = None;
 
     for (i, filter) in filters.iter().enumerate().rev() {
-        if filter_mask & (1 << i) != 0 {
+        if filter_skipped(filter_mask, i) {
             continue;
         }
 
@@ -184,10 +193,11 @@ pub fn apply_pipeline_with_limit(
         // A prefix with no known bound leaves the stage unbounded; the final
         // output is still checked against the limit.
         let stage_limit = max_output_len.and_then(|n| {
-            filters[..i]
+            filters
                 .iter()
+                .take(i)
                 .enumerate()
-                .filter(|(j, _)| filter_mask & (1 << j) == 0)
+                .filter(|(j, _)| !filter_skipped(filter_mask, *j))
                 .try_fold(n, |n, (_, earlier)| {
                     let custom = registry.is_some_and(|reg| {
                         matches!(
@@ -329,6 +339,24 @@ mod tests {
             Some(usize::MAX)
         );
         assert_eq!(encoded_size_bound(50000, 256), None);
+    }
+
+    #[test]
+    fn filter_mask_bits_beyond_32_do_not_overflow() {
+        assert!(filter_skipped(0b10, 1));
+        assert!(!filter_skipped(0b10, 0));
+        assert!(!filter_skipped(u32::MAX, 32));
+        assert!(!filter_skipped(u32::MAX, 100));
+        let filters = vec![
+            FilterDescription {
+                id: FILTER_SHUFFLE,
+                name: None,
+                client_data: Vec::new(),
+            };
+            40
+        ];
+        let out = apply_pipeline(&[1, 2, 3, 4], &filters, u32::MAX, 1, None).unwrap();
+        assert_eq!(out.len(), 4);
     }
 
     #[test]

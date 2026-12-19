@@ -1,3 +1,13 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 /// Unshuffle bytes — reverses the HDF5 shuffle filter.
 ///
 /// The shuffle filter rearranges bytes so that byte 0 of all elements comes first,
@@ -11,26 +21,27 @@ pub fn unshuffle(data: &[u8], element_size: usize) -> Vec<u8> {
         return data.to_vec();
     }
 
-    let n_elements = data.len() / element_size;
+    let n_elements = data.len().checked_div(element_size).unwrap_or(0);
     if n_elements == 0 {
         return data.to_vec();
     }
 
     let mut output = vec![0u8; data.len()];
 
-    for byte_idx in 0..element_size {
-        let src_start = byte_idx * n_elements;
-        for elem in 0..n_elements {
-            if src_start + elem < data.len() && elem * element_size + byte_idx < output.len() {
-                output[elem * element_size + byte_idx] = data[src_start + elem];
+    // Each plane holds one byte position of every element; `n_elements > 0`, so the planes
+    // are exactly the first `element_size` chunks.
+    for (byte_idx, plane) in data.chunks_exact(n_elements).enumerate().take(element_size) {
+        for (element, &value) in output.chunks_exact_mut(element_size).zip(plane) {
+            if let Some(slot) = element.get_mut(byte_idx) {
+                *slot = value;
             }
         }
     }
 
     // Copy any trailing bytes that don't form a complete element
-    let complete = n_elements * element_size;
-    if complete < data.len() {
-        output[complete..].copy_from_slice(&data[complete..]);
+    let complete = n_elements.saturating_mul(element_size);
+    if let (Some(dst), Some(src)) = (output.get_mut(complete..), data.get(complete..)) {
+        dst.copy_from_slice(src);
     }
 
     output

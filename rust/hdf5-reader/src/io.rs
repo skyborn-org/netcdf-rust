@@ -1,4 +1,26 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 use crate::error::{ByteOrder, Error, Result};
+
+/// Convert a file offset/length to `usize`, failing instead of truncating.
+#[inline]
+pub(crate) fn u64_to_usize(value: u64) -> Result<usize> {
+    usize::try_from(value).map_err(|_| Error::OffsetOutOfBounds(value))
+}
+
+/// Convert an in-memory size to `u64` (infallible on supported targets).
+#[inline]
+pub(crate) fn usize_to_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
 
 /// A cursor over a byte slice for sequential reading with endian-aware helpers.
 ///
@@ -19,18 +41,18 @@ impl<'a> Cursor<'a> {
     /// Current byte position.
     #[inline]
     pub fn position(&self) -> u64 {
-        self.pos as u64
+        usize_to_u64(self.pos)
     }
 
     /// Set the position.
     pub fn set_position(&mut self, pos: u64) {
-        self.pos = pos as usize;
+        self.pos = usize::try_from(pos).unwrap_or(usize::MAX);
     }
 
     /// Total length of the underlying data.
     #[inline]
     pub fn len(&self) -> u64 {
-        self.data.len() as u64
+        usize_to_u64(self.data.len())
     }
 
     /// Returns `true` if the underlying data is empty.
@@ -42,7 +64,7 @@ impl<'a> Cursor<'a> {
     /// Remaining bytes from current position.
     #[inline]
     pub fn remaining(&self) -> u64 {
-        self.data.len().saturating_sub(self.pos) as u64
+        usize_to_u64(self.data.len().saturating_sub(self.pos))
     }
 
     /// Get the underlying data slice.
@@ -53,39 +75,42 @@ impl<'a> Cursor<'a> {
 
     /// Get a slice starting from an absolute offset.
     pub fn slice_from(&self, offset: u64) -> Result<&'a [u8]> {
-        let offset = offset as usize;
-        if offset > self.data.len() {
-            return Err(Error::OffsetOutOfBounds(offset as u64));
-        }
-        Ok(&self.data[offset..])
+        let start = u64_to_usize(offset)?;
+        self.data
+            .get(start..)
+            .ok_or(Error::OffsetOutOfBounds(offset))
     }
 
     /// Create a new cursor at a given absolute offset.
     pub fn at_offset(&self, offset: u64) -> Result<Cursor<'a>> {
-        if offset as usize > self.data.len() {
+        let pos = u64_to_usize(offset)?;
+        if pos > self.data.len() {
             return Err(Error::OffsetOutOfBounds(offset));
         }
         Ok(Cursor {
             data: self.data,
-            pos: offset as usize,
+            pos,
         })
     }
 
     /// Read exactly `n` bytes and advance.
     pub fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or(Error::UnexpectedEof {
-            offset: self.pos as u64,
-            needed: n as u64,
+            offset: usize_to_u64(self.pos),
+            needed: usize_to_u64(n),
             available: self.remaining(),
         })?;
         if end > self.data.len() {
             return Err(Error::UnexpectedEof {
-                offset: self.pos as u64,
-                needed: n as u64,
+                offset: usize_to_u64(self.pos),
+                needed: usize_to_u64(n),
                 available: self.remaining(),
             });
         }
-        let slice = &self.data[self.pos..end];
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(Error::OffsetOutOfBounds(usize_to_u64(end)))?;
         self.pos = end;
         Ok(slice)
     }
@@ -93,31 +118,33 @@ impl<'a> Cursor<'a> {
     /// Peek at the next `n` bytes without advancing.
     pub fn peek_bytes(&self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or(Error::UnexpectedEof {
-            offset: self.pos as u64,
-            needed: n as u64,
+            offset: usize_to_u64(self.pos),
+            needed: usize_to_u64(n),
             available: self.remaining(),
         })?;
         if end > self.data.len() {
             return Err(Error::UnexpectedEof {
-                offset: self.pos as u64,
-                needed: n as u64,
+                offset: usize_to_u64(self.pos),
+                needed: usize_to_u64(n),
                 available: self.remaining(),
             });
         }
-        Ok(&self.data[self.pos..end])
+        self.data
+            .get(self.pos..end)
+            .ok_or(Error::OffsetOutOfBounds(usize_to_u64(end)))
     }
 
     /// Skip `n` bytes.
     pub fn skip(&mut self, n: usize) -> Result<()> {
         let end = self.pos.checked_add(n).ok_or(Error::UnexpectedEof {
-            offset: self.pos as u64,
-            needed: n as u64,
+            offset: usize_to_u64(self.pos),
+            needed: usize_to_u64(n),
             available: self.remaining(),
         })?;
         if end > self.data.len() {
             return Err(Error::UnexpectedEof {
-                offset: self.pos as u64,
-                needed: n as u64,
+                offset: usize_to_u64(self.pos),
+                needed: usize_to_u64(n),
                 available: self.remaining(),
             });
         }
@@ -130,89 +157,92 @@ impl<'a> Cursor<'a> {
         if alignment == 0 || alignment == 1 {
             return Ok(());
         }
-        let remainder = self.pos % alignment;
+        let remainder = self.pos.checked_rem(alignment).unwrap_or(0);
         if remainder != 0 {
-            self.skip(alignment - remainder)?;
+            self.skip(alignment.saturating_sub(remainder))?;
         }
         Ok(())
     }
 
     // ---- Single-byte reads ----
 
+    /// Read exactly `N` bytes into an array.
+    #[inline]
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let b = self.read_bytes(N)?;
+        <[u8; N]>::try_from(b).map_err(|_| Error::UnexpectedEof {
+            offset: self.position(),
+            needed: usize_to_u64(N),
+            available: usize_to_u64(b.len()),
+        })
+    }
+
     pub fn read_u8(&mut self) -> Result<u8> {
-        let b = self.read_bytes(1)?;
-        Ok(b[0])
+        let [b] = self.read_array::<1>()?;
+        Ok(b)
     }
 
     pub fn read_i8(&mut self) -> Result<i8> {
-        Ok(self.read_u8()? as i8)
+        Ok(i8::from_le_bytes([self.read_u8()?]))
     }
 
     // ---- Little-endian reads (HDF5 default) ----
 
     pub fn read_u16_le(&mut self) -> Result<u16> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        let b = self.read_array::<2>()?;
+        Ok(u16::from_le_bytes(b))
     }
 
     pub fn read_u32_le(&mut self) -> Result<u32> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let b = self.read_array::<4>()?;
+        Ok(u32::from_le_bytes(b))
     }
 
     pub fn read_u64_le(&mut self) -> Result<u64> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let b = self.read_array::<8>()?;
+        Ok(u64::from_le_bytes(b))
     }
 
     pub fn read_i16_le(&mut self) -> Result<i16> {
-        let b = self.read_bytes(2)?;
-        Ok(i16::from_le_bytes([b[0], b[1]]))
+        let b = self.read_array::<2>()?;
+        Ok(i16::from_le_bytes(b))
     }
 
     pub fn read_i32_le(&mut self) -> Result<i32> {
-        let b = self.read_bytes(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let b = self.read_array::<4>()?;
+        Ok(i32::from_le_bytes(b))
     }
 
     pub fn read_i64_le(&mut self) -> Result<i64> {
-        let b = self.read_bytes(8)?;
-        Ok(i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let b = self.read_array::<8>()?;
+        Ok(i64::from_le_bytes(b))
     }
 
     pub fn read_f32_le(&mut self) -> Result<f32> {
-        let b = self.read_bytes(4)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let b = self.read_array::<4>()?;
+        Ok(f32::from_le_bytes(b))
     }
 
     pub fn read_f64_le(&mut self) -> Result<f64> {
-        let b = self.read_bytes(8)?;
-        Ok(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let b = self.read_array::<8>()?;
+        Ok(f64::from_le_bytes(b))
     }
 
     // ---- Big-endian reads ----
 
     pub fn read_u16_be(&mut self) -> Result<u16> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
+        let b = self.read_array::<2>()?;
+        Ok(u16::from_be_bytes(b))
     }
 
     pub fn read_u32_be(&mut self) -> Result<u32> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        let b = self.read_array::<4>()?;
+        Ok(u32::from_be_bytes(b))
     }
 
     pub fn read_u64_be(&mut self) -> Result<u64> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let b = self.read_array::<8>()?;
+        Ok(u64::from_be_bytes(b))
     }
 
     // ---- Endian-dispatched reads ----
@@ -272,7 +302,8 @@ impl<'a> Cursor<'a> {
                 let bytes = self.read_bytes(size)?;
                 let mut value = 0u64;
                 for (shift, byte) in bytes.iter().enumerate() {
-                    value |= (*byte as u64) << (shift * 8);
+                    let shift_bits = u32::try_from(shift.saturating_mul(8)).unwrap_or(0);
+                    value |= u64::from(*byte).checked_shl(shift_bits).unwrap_or(0);
                 }
                 Ok(value)
             }
@@ -296,17 +327,17 @@ impl<'a> Cursor<'a> {
     /// Read a null-terminated UTF-8 string.
     pub fn read_null_terminated_string(&mut self) -> Result<String> {
         let start = self.pos;
-        while self.pos < self.data.len() {
-            if self.data[self.pos] == 0 {
-                let s = std::str::from_utf8(&self.data[start..self.pos])
-                    .map_err(|e| Error::InvalidData(format!("invalid UTF-8 string: {e}")))?;
-                self.pos += 1; // skip null terminator
-                return Ok(s.to_string());
-            }
-            self.pos += 1;
+        let tail = self.data.get(start..).unwrap_or(&[]);
+        if let Some(len) = tail.iter().position(|&b| b == 0) {
+            let s = std::str::from_utf8(tail.get(..len).unwrap_or(&[]))
+                .map_err(|e| Error::InvalidData(format!("invalid UTF-8 string: {e}")))?;
+            // Skip the string and its null terminator.
+            self.pos = start.saturating_add(len).saturating_add(1);
+            return Ok(s.to_string());
         }
+        self.pos = self.data.len();
         Err(Error::UnexpectedEof {
-            offset: start as u64,
+            offset: usize_to_u64(start),
             needed: 1,
             available: 0,
         })
@@ -316,8 +347,11 @@ impl<'a> Cursor<'a> {
     pub fn read_fixed_string(&mut self, len: usize) -> Result<String> {
         let bytes = self.read_bytes(len)?;
         // Trim trailing nulls
-        let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        let s = std::str::from_utf8(&bytes[..end])
+        let end = bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| i.saturating_add(1));
+        let s = std::str::from_utf8(bytes.get(..end).unwrap_or(&[]))
             .map_err(|e| Error::InvalidData(format!("invalid UTF-8 string: {e}")))?;
         Ok(s.to_string())
     }

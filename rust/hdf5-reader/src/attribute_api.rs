@@ -38,10 +38,24 @@ impl Attribute {
 
     /// Create from a parsed attribute message with optional file context for
     /// resolving variable-length byte attributes stored in the global heap.
+    ///
+    /// Assumes `length_size == offset_size`; use
+    /// [`Attribute::from_message_with_sizes`] when they may differ.
     pub fn from_message_with_context(
         msg: AttributeMessage,
         file_data: Option<&[u8]>,
         offset_size: u8,
+    ) -> Self {
+        Self::from_message_with_sizes(msg, file_data, offset_size, offset_size)
+    }
+
+    /// Like [`Attribute::from_message_with_context`] with an explicit
+    /// `length_size` for parsing global heap collections.
+    pub fn from_message_with_sizes(
+        msg: AttributeMessage,
+        file_data: Option<&[u8]>,
+        offset_size: u8,
+        length_size: u8,
     ) -> Self {
         let shape = match msg.dataspace.dataspace_type {
             DataspaceType::Scalar => vec![],
@@ -54,6 +68,7 @@ impl Attribute {
                 &msg.raw_data,
                 file_data,
                 offset_size,
+                length_size,
                 msg.dataspace.num_elements().ok()?,
             )
         });
@@ -61,7 +76,7 @@ impl Attribute {
             (file_data, &msg.datatype)
         {
             if *kind == VarLenKind::String && is_byte_vlen(base) && shape.is_empty() {
-                resolve_vlen_bytes(&msg.raw_data, file_data, offset_size)
+                resolve_vlen_bytes(&msg.raw_data, file_data, offset_size, length_size)
                     .unwrap_or_else(|| msg.raw_data.clone())
             } else {
                 msg.raw_data.clone()
@@ -210,7 +225,20 @@ impl Attribute {
     ///
     /// Variable-length strings in HDF5 are stored as references into a global
     /// heap collection. Each reference is: `seq_len(u32) + heap_addr(offset_size) + index(u32)`.
+    ///
+    /// Assumes `length_size == offset_size`; see
+    /// [`Attribute::read_vlen_string_with_sizes`].
     pub fn read_vlen_string(&self, file_data: &[u8], offset_size: u8) -> Result<String> {
+        self.read_vlen_string_with_sizes(file_data, offset_size, offset_size)
+    }
+
+    /// Like [`Attribute::read_vlen_string`] with an explicit `length_size`.
+    pub fn read_vlen_string_with_sizes(
+        &self,
+        file_data: &[u8],
+        offset_size: u8,
+        length_size: u8,
+    ) -> Result<String> {
         if let Some(strings) = &self.decoded_strings {
             return match strings.len() {
                 1 => Ok(strings[0].clone()),
@@ -240,6 +268,7 @@ impl Attribute {
                     0,
                     file_data,
                     offset_size,
+                    length_size,
                     *padding,
                     *encoding,
                 )?;
@@ -257,7 +286,20 @@ impl Attribute {
     }
 
     /// Read an array of variable-length strings from the global heap.
+    ///
+    /// Assumes `length_size == offset_size`; see
+    /// [`Attribute::read_vlen_strings_with_sizes`].
     pub fn read_vlen_strings(&self, file_data: &[u8], offset_size: u8) -> Result<Vec<String>> {
+        self.read_vlen_strings_with_sizes(file_data, offset_size, offset_size)
+    }
+
+    /// Like [`Attribute::read_vlen_strings`] with an explicit `length_size`.
+    pub fn read_vlen_strings_with_sizes(
+        &self,
+        file_data: &[u8],
+        offset_size: u8,
+        length_size: u8,
+    ) -> Result<Vec<String>> {
         if let Some(strings) = &self.decoded_strings {
             return Ok(strings.clone());
         }
@@ -281,6 +323,7 @@ impl Attribute {
                         offset,
                         file_data,
                         offset_size,
+                        length_size,
                         *padding,
                         *encoding,
                     )?);
@@ -607,19 +650,31 @@ fn load_dense_attribute_records_storage(
     }
 }
 
+fn vlen_ref_oob() -> Error {
+    Error::InvalidData("variable-length reference offset out of bounds".to_string())
+}
+
+/// Global heap object indices are 16-bit; reject wider values instead of
+/// silently aliasing them onto a different object.
+fn vlen_object_index(raw: u32) -> Result<u16> {
+    u16::try_from(raw)
+        .map_err(|_| Error::InvalidData(format!("global heap object index {raw} exceeds 65535")))
+}
+
 /// Read one variable-length string from a vlen reference in raw_data.
 pub(crate) fn read_one_vlen_string(
     raw_data: &[u8],
     offset: usize,
     file_data: &[u8],
     offset_size: u8,
+    length_size: u8,
     padding: StringPadding,
     encoding: StringEncoding,
 ) -> Result<String> {
-    let mut cursor = Cursor::new(&raw_data[offset..]);
+    let mut cursor = Cursor::new(raw_data.get(offset..).ok_or_else(vlen_ref_oob)?);
     let _seq_len = cursor.read_u32_le()?;
     let heap_addr = cursor.read_offset(offset_size)?;
-    let obj_index = cursor.read_u32_le()?;
+    let obj_index = vlen_object_index(cursor.read_u32_le()?)?;
 
     if Cursor::is_undefined_offset(heap_addr, offset_size) || obj_index == 0 {
         return Ok(String::new());
@@ -627,9 +682,9 @@ pub(crate) fn read_one_vlen_string(
 
     let mut heap_cursor = Cursor::new(file_data);
     heap_cursor.set_position(heap_addr);
-    let collection = GlobalHeapCollection::parse(&mut heap_cursor, offset_size, offset_size)?;
+    let collection = GlobalHeapCollection::parse(&mut heap_cursor, offset_size, length_size)?;
 
-    match collection.get_object(obj_index as u16) {
+    match collection.get_object(obj_index) {
         Some(obj) => decode_string(&obj.data, padding, encoding),
         None => Ok(String::new()),
     }
@@ -643,10 +698,10 @@ pub(crate) fn read_one_vlen_string_storage(
     encoding: StringEncoding,
 ) -> Result<String> {
     let offset_size = context.superblock.offset_size;
-    let mut cursor = Cursor::new(&raw_data[offset..]);
+    let mut cursor = Cursor::new(raw_data.get(offset..).ok_or_else(vlen_ref_oob)?);
     let _seq_len = cursor.read_u32_le()?;
     let heap_addr = cursor.read_offset(offset_size)?;
-    let obj_index = cursor.read_u32_le()? as u16;
+    let obj_index = vlen_object_index(cursor.read_u32_le()?)?;
 
     if Cursor::is_undefined_offset(heap_addr, offset_size) || obj_index == 0 {
         return Ok(String::new());
@@ -700,6 +755,7 @@ fn decoded_vlen_strings(
     raw_data: &[u8],
     file_data: &[u8],
     offset_size: u8,
+    length_size: u8,
     element_count: u64,
 ) -> Option<Vec<String>> {
     let (padding, encoding) = vlen_string_format(datatype)?;
@@ -716,6 +772,7 @@ fn decoded_vlen_strings(
                 i * ref_size,
                 file_data,
                 offset_size,
+                length_size,
                 padding,
                 encoding,
             )
@@ -784,6 +841,7 @@ pub(crate) fn resolve_vlen_bytes(
     raw_data: &[u8],
     file_data: &[u8],
     offset_size: u8,
+    length_size: u8,
 ) -> Option<Vec<u8>> {
     if raw_data.len() < 4 + offset_size as usize + 4 {
         return None;
@@ -792,7 +850,7 @@ pub(crate) fn resolve_vlen_bytes(
     let mut cursor = Cursor::new(raw_data);
     let seq_len = cursor.read_u32_le().ok()? as usize;
     let heap_addr = cursor.read_offset(offset_size).ok()?;
-    let obj_index = cursor.read_u32_le().ok()? as u16;
+    let obj_index = vlen_object_index(cursor.read_u32_le().ok()?).ok()?;
 
     if Cursor::is_undefined_offset(heap_addr, offset_size) || obj_index == 0 {
         return Some(Vec::new());
@@ -801,7 +859,7 @@ pub(crate) fn resolve_vlen_bytes(
     let mut heap_cursor = Cursor::new(file_data);
     heap_cursor.set_position(heap_addr);
     let collection =
-        GlobalHeapCollection::parse(&mut heap_cursor, offset_size, offset_size).ok()?;
+        GlobalHeapCollection::parse(&mut heap_cursor, offset_size, length_size).ok()?;
     let object = collection.get_object(obj_index)?;
     Some(object.data[..object.data.len().min(seq_len)].to_vec())
 }
@@ -814,7 +872,7 @@ pub(crate) fn resolve_vlen_bytes_storage(
     let mut cursor = Cursor::new(raw_data);
     let seq_len = cursor.read_u32_le()? as usize;
     let heap_addr = cursor.read_offset(offset_size)?;
-    let obj_index = cursor.read_u32_le()? as u16;
+    let obj_index = vlen_object_index(cursor.read_u32_le()?)?;
 
     if Cursor::is_undefined_offset(heap_addr, offset_size) || obj_index == 0 {
         return Ok(Vec::new());

@@ -8,12 +8,25 @@
 //! - `EADB` — Extensible Array Data Block
 //! - `EASB` — Extensible Array Secondary Block
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use crate::checksum::jenkins_lookup3;
 use crate::chunk_index::{ChunkEntry, ChunkSet};
 use crate::error::{Error, Result};
 use crate::io::Cursor;
 use crate::messages::dataspace::UNLIMITED;
 use crate::storage::{Storage, StorageBuffer};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 
 const EAHD_SIGNATURE: [u8; 4] = *b"EAHD";
 const EAIB_SIGNATURE: [u8; 4] = *b"EAIB";
@@ -32,6 +45,43 @@ struct EaHeader {
     max_dblk_page_nelmts_bits: u8,
     _nelmts: u64,
     index_block_address: u64,
+}
+
+/// Bytes `[from, to)` of `data`, or an end-of-file error.
+fn span(data: &[u8], from: u64, to: u64) -> Result<&[u8]> {
+    let eof = || Error::UnexpectedEof {
+        offset: from,
+        needed: to.saturating_sub(from),
+        available: u64::try_from(data.len())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(from),
+    };
+    let from_idx = usize::try_from(from).map_err(|_| eof())?;
+    let to_idx = usize::try_from(to).map_err(|_| eof())?;
+    data.get(from_idx..to_idx).ok_or_else(eof)
+}
+
+fn verify_checksum(covered: &[u8], stored: u32) -> Result<()> {
+    let computed = jenkins_lookup3(covered);
+    if stored != computed {
+        return Err(Error::ChecksumMismatch {
+            expected: stored,
+            actual: computed,
+        });
+    }
+    Ok(())
+}
+
+/// Verify a block whose last four bytes are the checksum of all the others.
+fn verify_trailing_checksum(block: &[u8]) -> Result<()> {
+    let split = block.len().checked_sub(4).ok_or_else(|| {
+        Error::InvalidData("extensible array block is shorter than its checksum".into())
+    })?;
+    let (covered, tail) = block.split_at(split);
+    let stored = <[u8; 4]>::try_from(tail)
+        .map(u32::from_le_bytes)
+        .map_err(|_| Error::InvalidData("extensible array block checksum is truncated".into()))?;
+    verify_checksum(covered, stored)
 }
 
 /// Parse the Extensible Array Header.
@@ -80,16 +130,9 @@ fn parse_header(data: &[u8], address: u64, offset_size: u8, length_size: u8) -> 
     let index_block_address = cursor.read_offset(offset_size)?;
 
     // Checksum
-    let header_end = cursor.position();
-    let header_bytes = &data[address as usize..header_end as usize];
+    let header_bytes = span(data, address, cursor.position())?;
     let stored_checksum = cursor.read_u32_le()?;
-    let computed = jenkins_lookup3(header_bytes);
-    if stored_checksum != computed {
-        return Err(Error::ChecksumMismatch {
-            expected: stored_checksum,
-            actual: computed,
-        });
-    }
+    verify_checksum(header_bytes, stored_checksum)?;
 
     Ok(EaHeader {
         client_id,
@@ -110,18 +153,15 @@ fn parse_header_storage(
     offset_size: u8,
     length_size: u8,
 ) -> Result<EaHeader> {
-    let header_len = 4
-        + 1
-        + 1
-        + 1
-        + 1
-        + 1
-        + 1
-        + 1
-        + 1
-        + 6 * usize::from(length_size)
-        + usize::from(offset_size)
-        + 4;
+    let header_len = checked_mul_usize(6, usize::from(length_size), "extensible array header")
+        .and_then(|statistics| {
+            checked_add_usize(
+                statistics,
+                usize::from(offset_size),
+                "extensible array header",
+            )
+        })
+        .and_then(|len| checked_add_usize(len, 16, "extensible array header"))?;
     let bytes = storage.read_range(address, header_len)?;
     parse_header(bytes.as_ref(), 0, offset_size, length_size)
 }
@@ -142,8 +182,8 @@ fn compute_super_block_layout(header: &EaHeader) -> Result<Vec<(u64, u64)>> {
     }
     let nsblks = u32::from(header.max_nelmts_bits)
         .checked_sub(header.data_blk_min_elmts.trailing_zeros())
-        .ok_or_else(invalid)?
-        + 1;
+        .and_then(|bits| bits.checked_add(1))
+        .ok_or_else(invalid)?;
 
     Ok((0..nsblks)
         .map(|sb_idx| {
@@ -161,8 +201,14 @@ fn index_block_direct_blocks(header: &EaHeader, sb_layout: &[(u64, u64)]) -> (us
     // `sec_blk_min_data_ptrs` is a power of two (checked by
     // `compute_super_block_layout`).
     let min_ptrs = header.sec_blk_min_data_ptrs;
-    let super_blocks = (2 * min_ptrs.trailing_zeros() as usize).min(sb_layout.len());
-    (super_blocks, 2 * (usize::from(min_ptrs) - 1))
+    let super_blocks = usize::try_from(min_ptrs.trailing_zeros())
+        .unwrap_or(usize::MAX)
+        .saturating_mul(2)
+        .min(sb_layout.len());
+    (
+        super_blocks,
+        usize::from(min_ptrs).saturating_sub(1).saturating_mul(2),
+    )
 }
 
 fn checked_add_usize(left: usize, right: usize, context: &str) -> Result<usize> {
@@ -225,7 +271,7 @@ fn index_block_len(header: &EaHeader, sb_layout: &[(u64, u64)], offset_size: u8)
         offset_size,
         "extensible array index block direct data block address bytes",
     )?;
-    let secondary_ptrs = sb_layout.len() - direct_sblks;
+    let secondary_ptrs = sb_layout.len().saturating_sub(direct_sblks);
     let secondary_bytes = checked_mul_usize(
         secondary_ptrs,
         offset_size,
@@ -363,29 +409,6 @@ fn read_entries(
     Ok(entries)
 }
 
-/// Read `count` entries at `position`.
-fn read_entries_at_storage(
-    storage: &dyn Storage,
-    position: u64,
-    count: usize,
-    params: &EaParams,
-) -> Result<Vec<EaRawEntry>> {
-    let len = checked_mul_usize(
-        count,
-        usize::from(params.entry_size),
-        "extensible array entry bytes",
-    )?;
-    let bytes = storage.read_range(position, len)?;
-    let mut cursor = Cursor::new(bytes.as_ref());
-    read_entries(
-        &mut cursor,
-        count,
-        params.is_filtered,
-        params.offset_size,
-        params.entry_size,
-    )
-}
-
 /// A parsed index block.
 struct IndexBlock {
     /// Entries stored in the index block itself.
@@ -407,6 +430,7 @@ fn read_index_block_storage(
         header.index_block_address,
         index_block_len(header, sb_layout, offset_size)?,
     )?;
+    verify_trailing_checksum(data.as_ref())?;
     let mut cursor = Cursor::new(data.as_ref());
 
     let sig = cursor.read_bytes(4)?;
@@ -441,7 +465,7 @@ fn read_index_block_storage(
         dblk_addrs.push(cursor.read_offset(offset_size)?);
     }
 
-    let nsblk_addrs = sb_layout.len() - direct_sblks;
+    let nsblk_addrs = sb_layout.len().saturating_sub(direct_sblks);
     let mut sblk_addrs = Vec::with_capacity(nsblk_addrs);
     for _ in 0..nsblk_addrs {
         sblk_addrs.push(cursor.read_offset(offset_size)?);
@@ -501,8 +525,9 @@ fn parse_secondary_block(
         dblk_addrs.push(cursor.read_offset(offset_size)?);
     }
 
-    // Skip checksum
-    let _checksum = cursor.read_u32_le()?;
+    let covered = span(data, address, cursor.position())?;
+    let stored = cursor.read_u32_le()?;
+    verify_checksum(covered, stored)?;
 
     Ok(SecondaryBlock {
         dblk_addrs,
@@ -542,33 +567,76 @@ fn parse_secondary_block_storage(
     )
 }
 
-/// Check a data block's signature and version; returns the length of its
-/// prefix (signature, version, client ID, header address and block offset).
-fn check_data_block_prefix_storage(
+/// Verified bytes of data block parts read so far, keyed by block address and
+/// page (`None` for a whole unpaged block, or for the prefix of a paged one).
+type VerifiedBlocks = BTreeMap<(u64, Option<usize>), Vec<u8>>;
+
+/// Read `len` bytes at `position` once, checking their trailing checksum.
+fn fetch_verified<'a>(
     storage: &dyn Storage,
-    address: u64,
-    params: &EaParams,
-) -> Result<usize> {
-    let prefix_len = ea_block_header_len(params.offset_size, params.sizeof_nelmts)?;
-    let prefix = storage.read_range(address, prefix_len)?;
-    let mut cursor = Cursor::new(prefix.as_ref());
-
-    let sig = cursor.read_bytes(4)?;
-    if sig != EADB_SIGNATURE {
-        return Err(Error::InvalidExtensibleArraySignature {
-            context: "data block signature mismatch",
-        });
+    cache: &'a mut VerifiedBlocks,
+    key: (u64, Option<usize>),
+    position: u64,
+    len: usize,
+) -> Result<&'a [u8]> {
+    match cache.entry(key) {
+        Entry::Occupied(entry) => Ok(entry.into_mut().as_slice()),
+        Entry::Vacant(entry) => {
+            let bytes = storage.read_range(position, len)?.as_ref().to_vec();
+            verify_trailing_checksum(&bytes)?;
+            Ok(entry.insert(bytes).as_slice())
+        }
     }
+}
 
+/// Check a block's signature and version.
+fn check_block_prefix(
+    bytes: &[u8],
+    signature: [u8; 4],
+    context: &'static str,
+    what: &str,
+) -> Result<()> {
+    let mut cursor = Cursor::new(bytes);
+    if cursor.read_bytes(4)? != signature {
+        return Err(Error::InvalidExtensibleArraySignature { context });
+    }
     let version = cursor.read_u8()?;
     if version != 0 {
         return Err(Error::Other(format!(
-            "unsupported extensible array data block version {}",
-            version
+            "unsupported extensible array {what} version {version}"
         )));
     }
+    Ok(())
+}
 
-    Ok(prefix_len)
+/// A data block's verified prefix (and, when it is not paged, all of it) and
+/// the length of the prefix.
+fn data_block_head<'a>(
+    storage: &dyn Storage,
+    cache: &'a mut VerifiedBlocks,
+    block: &DataBlockRef<'_>,
+    params: &EaParams,
+) -> Result<(&'a [u8], usize)> {
+    let prefix_len = ea_block_header_len(params.offset_size, params.sizeof_nelmts)?;
+    let len = if data_block_pages(params.page_nelmts, block.num_entries)? == 0 {
+        let entries = checked_mul_usize(
+            checked_usize_from_u64(block.num_entries, "extensible array data block entries")?,
+            usize::from(params.entry_size),
+            "extensible array data block entry bytes",
+        )?;
+        let len = checked_add_usize(prefix_len, entries, "extensible array data block length")?;
+        checked_add_usize(len, 4, "extensible array data block length")?
+    } else {
+        checked_add_usize(prefix_len, 4, "extensible array data block prefix length")?
+    };
+    let bytes = fetch_verified(storage, cache, (block.address, None), block.address, len)?;
+    check_block_prefix(
+        bytes,
+        EADB_SIGNATURE,
+        "data block signature mismatch",
+        "data block",
+    )?;
+    Ok((bytes, prefix_len))
 }
 
 /// File position of the first entry of page `page_idx` of a paged data block.
@@ -582,12 +650,7 @@ fn data_block_page_position(
     page_idx: usize,
     params: &EaParams,
 ) -> Result<u64> {
-    let page_bytes = checked_mul_usize(
-        params.page_nelmts,
-        usize::from(params.entry_size),
-        "extensible array data block page entry bytes",
-    )?;
-    let page_size = checked_add_usize(page_bytes, 4, "extensible array data block page size")?;
+    let page_size = data_block_page_size(params)?;
     let pages_offset = checked_mul_usize(
         page_idx,
         page_size,
@@ -606,6 +669,34 @@ fn data_block_page_position(
     )
 }
 
+/// Bytes of one page of a paged data block: its entries and its checksum.
+fn data_block_page_size(params: &EaParams) -> Result<usize> {
+    let page_bytes = checked_mul_usize(
+        params.page_nelmts,
+        usize::from(params.entry_size),
+        "extensible array data block page entry bytes",
+    )?;
+    checked_add_usize(page_bytes, 4, "extensible array data block page size")
+}
+
+/// The verified bytes of page `page_idx` of a paged data block.
+fn data_block_page<'a>(
+    storage: &dyn Storage,
+    cache: &'a mut VerifiedBlocks,
+    block: &DataBlockRef<'_>,
+    prefix_len: usize,
+    page_idx: usize,
+    params: &EaParams,
+) -> Result<&'a [u8]> {
+    fetch_verified(
+        storage,
+        cache,
+        (block.address, Some(page_idx)),
+        data_block_page_position(block.address, prefix_len, page_idx, params)?,
+        data_block_page_size(params)?,
+    )
+}
+
 /// Whether page `page_idx` of a paged data block was ever written.
 fn data_block_page_initialized(block: &DataBlockRef<'_>, page_idx: usize) -> Result<bool> {
     let Some((page_init, first_bit)) = block.page_init else {
@@ -617,43 +708,52 @@ fn data_block_page_initialized(block: &DataBlockRef<'_>, page_idx: usize) -> Res
     Ok(page_initialized(page_init, bit))
 }
 
+/// `count` entries from the start of `bytes`.
+fn entries_from(bytes: &[u8], count: usize, params: &EaParams) -> Result<Vec<EaRawEntry>> {
+    let mut cursor = Cursor::new(bytes);
+    read_entries(
+        &mut cursor,
+        count,
+        params.is_filtered,
+        params.offset_size,
+        params.entry_size,
+    )
+}
+
 /// Read entry `local_idx` of a data block, or `None` if it lies in a page that
-/// was never written.
+/// was never written. Every block part read is verified against its checksum.
 fn read_data_block_entry_storage(
     storage: &dyn Storage,
+    cache: &mut VerifiedBlocks,
     block: &DataBlockRef<'_>,
     local_idx: usize,
     params: &EaParams,
 ) -> Result<Option<EaRawEntry>> {
-    let prefix_len = check_data_block_prefix_storage(storage, block.address, params)?;
     let entry_size = usize::from(params.entry_size);
+    let (head, prefix_len) = data_block_head(storage, cache, block, params)?;
 
-    let position = if data_block_pages(params.page_nelmts, block.num_entries)? == 0 {
+    if data_block_pages(params.page_nelmts, block.num_entries)? == 0 {
         let offset = checked_mul_usize(local_idx, entry_size, "EA entry offset")?;
         let offset = checked_add_usize(prefix_len, offset, "EA entry offset")?;
-        checked_add_u64(
-            block.address,
-            checked_u64_from_usize(offset, "EA entry offset")?,
-            "EA entry position",
-        )?
-    } else {
-        let page_idx = local_idx / params.page_nelmts;
-        if !data_block_page_initialized(block, page_idx)? {
-            return Ok(None);
-        }
-        let within_page = checked_mul_usize(
-            local_idx % params.page_nelmts,
-            entry_size,
-            "EA page entry offset",
-        )?;
-        checked_add_u64(
-            data_block_page_position(block.address, prefix_len, page_idx, params)?,
-            checked_u64_from_usize(within_page, "EA page entry offset")?,
-            "EA page entry position",
-        )?
-    };
+        let tail = head
+            .get(offset..)
+            .ok_or_else(|| Error::InvalidData("EA entry lies outside its data block".into()))?;
+        return Ok(entries_from(tail, 1, params)?.pop());
+    }
 
-    Ok(read_entries_at_storage(storage, position, 1, params)?.pop())
+    let page_idx = local_idx
+        .checked_div(params.page_nelmts)
+        .ok_or_else(|| Error::InvalidData("extensible array page size is zero".into()))?;
+    if !data_block_page_initialized(block, page_idx)? {
+        return Ok(None);
+    }
+    let within = local_idx.checked_rem(params.page_nelmts).unwrap_or(0);
+    let within_page = checked_mul_usize(within, entry_size, "EA page entry offset")?;
+    let page = data_block_page(storage, cache, block, prefix_len, page_idx, params)?;
+    let tail = page
+        .get(within_page..)
+        .ok_or_else(|| Error::InvalidData("EA entry lies outside its page".into()))?;
+    Ok(entries_from(tail, 1, params)?.pop())
 }
 
 /// Read entries `0..count` of a data block, each with its index in the block.
@@ -664,15 +764,14 @@ fn read_data_block_storage(
     count: usize,
     params: &EaParams,
 ) -> Result<Vec<(usize, EaRawEntry)>> {
-    let prefix_len = check_data_block_prefix_storage(storage, block.address, params)?;
+    let mut cache = VerifiedBlocks::new();
+    let (head, prefix_len) = data_block_head(storage, &mut cache, block, params)?;
 
     if data_block_pages(params.page_nelmts, block.num_entries)? == 0 {
-        let position = checked_add_u64(
-            block.address,
-            checked_u64_from_usize(prefix_len, "EA data block prefix length")?,
-            "EA data block entry position",
-        )?;
-        let entries = read_entries_at_storage(storage, position, count, params)?;
+        let tail = head
+            .get(prefix_len..)
+            .ok_or_else(|| Error::InvalidData("EA data block is shorter than its prefix".into()))?;
+        let entries = entries_from(tail, count, params)?;
         return Ok(entries.into_iter().enumerate().collect());
     }
 
@@ -681,19 +780,13 @@ fn read_data_block_storage(
         if !data_block_page_initialized(block, page_idx)? {
             continue;
         }
-        let first = page_idx * params.page_nelmts;
-        let page_entries = read_entries_at_storage(
-            storage,
-            data_block_page_position(block.address, prefix_len, page_idx, params)?,
-            params.page_nelmts.min(count - first),
-            params,
-        )?;
-        entries.extend(
-            page_entries
-                .into_iter()
-                .enumerate()
-                .map(|(i, entry)| (first + i, entry)),
-        );
+        let first = checked_mul_usize(page_idx, params.page_nelmts, "EA page element index")?;
+        let in_page = params.page_nelmts.min(count.saturating_sub(first));
+        let page = data_block_page(storage, &mut cache, block, prefix_len, page_idx, params)?;
+        let page_entries = entries_from(page, in_page, params)?;
+        for (i, entry) in page_entries.into_iter().enumerate() {
+            entries.push((checked_add_usize(first, i, "EA element index")?, entry));
+        }
     }
     Ok(entries)
 }
@@ -712,11 +805,28 @@ struct ChunkNumbering {
     counts: Vec<u64>,
 }
 
+/// Check that `chunk_dims` describes chunks of a `rank`-dimensional dataset.
+fn validate_chunk_dims(rank: usize, chunk_dims: &[u32]) -> Result<()> {
+    if chunk_dims.len() != rank {
+        return Err(Error::InvalidData(format!(
+            "extensible array chunk rank {} does not match the dataset rank {rank}",
+            chunk_dims.len()
+        )));
+    }
+    if chunk_dims.contains(&0) {
+        return Err(Error::InvalidData("chunk dimension has zero extent".into()));
+    }
+    Ok(())
+}
+
 impl ChunkNumbering {
-    fn new(dataset_shape: &[u64], chunk_dims: &[u32], max_dims: Option<&[u64]>) -> Self {
+    fn new(dataset_shape: &[u64], chunk_dims: &[u32], max_dims: Option<&[u64]>) -> Result<Self> {
         let ndim = dataset_shape.len();
-        let counts: Vec<u64> = (0..ndim)
-            .map(|dim| dataset_shape[dim].div_ceil(u64::from(chunk_dims[dim])))
+        validate_chunk_dims(ndim, chunk_dims)?;
+        let counts: Vec<u64> = dataset_shape
+            .iter()
+            .zip(chunk_dims)
+            .map(|(&extent, &chunk)| extent.div_ceil(u64::from(chunk)))
             .collect();
         let max_dims = max_dims.filter(|max_dims| max_dims.len() == ndim);
         let unlimited = max_dims
@@ -728,23 +838,33 @@ impl ChunkNumbering {
             .collect();
         let max_counts: Vec<u64> = order
             .iter()
-            .map(|&dim| match max_dims {
-                Some(max_dims) if max_dims[dim] != UNLIMITED => max_dims[dim]
-                    .div_ceil(u64::from(chunk_dims[dim]))
-                    .max(counts[dim]),
-                _ => counts[dim],
+            .map(|&dim| {
+                let count = counts.get(dim).copied().unwrap_or(0);
+                match (
+                    max_dims.and_then(|max_dims| max_dims.get(dim)),
+                    chunk_dims.get(dim),
+                ) {
+                    (Some(&max), Some(&chunk)) if max != UNLIMITED => {
+                        max.div_ceil(u64::from(chunk)).max(count)
+                    }
+                    _ => count,
+                }
             })
             .collect();
-        let mut weights = vec![1u64; ndim];
-        for pos in (0..ndim.saturating_sub(1)).rev() {
-            weights[pos] = weights[pos + 1].saturating_mul(max_counts[pos + 1]);
+        // The weight of a position is the product of the later chunk counts.
+        let mut weights = Vec::with_capacity(ndim);
+        let mut weight = 1u64;
+        for &count in max_counts.iter().rev() {
+            weights.push(weight);
+            weight = weight.saturating_mul(count);
         }
-        ChunkNumbering {
+        weights.reverse();
+        Ok(ChunkNumbering {
             order,
             weights,
             max_counts,
             counts,
-        }
+        })
     }
 
     /// Element index of the chunk at `chunk_indices` (per dimension).
@@ -753,7 +873,8 @@ impl ChunkNumbering {
             .iter()
             .zip(&self.weights)
             .fold(0u64, |index, (&dim, &weight)| {
-                index.saturating_add(chunk_indices[dim].saturating_mul(weight))
+                let chunk_index = chunk_indices.get(dim).copied().unwrap_or(0);
+                index.saturating_add(chunk_index.saturating_mul(weight))
             })
     }
 
@@ -762,14 +883,14 @@ impl ChunkNumbering {
     fn chunk_indices(&self, index: u64) -> Option<Vec<u64>> {
         let mut chunk_indices = vec![0u64; self.order.len()];
         for (pos, &dim) in self.order.iter().enumerate() {
-            let mut chunk_index = index / self.weights[pos];
+            let mut chunk_index = index.checked_div(*self.weights.get(pos)?)?;
             if pos > 0 {
-                chunk_index %= self.max_counts[pos];
+                chunk_index = chunk_index.checked_rem(*self.max_counts.get(pos)?)?;
             }
-            if chunk_index >= self.counts[dim] {
+            if chunk_index >= *self.counts.get(dim)? {
                 return None;
             }
-            chunk_indices[dim] = chunk_index;
+            *chunk_indices.get_mut(dim)? = chunk_index;
         }
         Some(chunk_indices)
     }
@@ -779,42 +900,69 @@ impl ChunkNumbering {
         if self.counts.contains(&0) {
             return 0;
         }
-        let last: Vec<u64> = self.counts.iter().map(|count| count - 1).collect();
+        let last: Vec<u64> = self
+            .counts
+            .iter()
+            .map(|count| count.saturating_sub(1))
+            .collect();
         self.index(&last).saturating_add(1)
     }
+}
+
+/// Offsets (in elements) of the chunk at `chunk_indices`.
+fn chunk_offsets(chunk_indices: &[u64], chunk_dims: &[u32]) -> Result<Vec<u64>> {
+    chunk_indices
+        .iter()
+        .zip(chunk_dims)
+        .map(|(&index, &chunk)| {
+            index
+                .checked_mul(u64::from(chunk))
+                .ok_or_else(|| Error::InvalidData("chunk offset exceeds u64 capacity".into()))
+        })
+        .collect()
 }
 
 fn linear_target_offsets(
     numbering: &ChunkNumbering,
     chunk_dims: &[u32],
     chunk_bounds: (&[u64], &[u64]),
-) -> Vec<(u64, Vec<u64>)> {
+) -> Result<Vec<(u64, Vec<u64>)>> {
     let ndim = numbering.counts.len();
     if ndim == 0 {
-        return vec![(0, Vec::new())];
+        return Ok(vec![(0, Vec::new())]);
     }
 
     let (first_chunk, last_chunk) = chunk_bounds;
+    if first_chunk.len() != ndim || last_chunk.len() != ndim {
+        return Err(Error::InvalidData(
+            "extensible array chunk bounds do not match the dataset rank".into(),
+        ));
+    }
     let mut targets = Vec::new();
     let mut chunk_indices = first_chunk.to_vec();
     loop {
-        let offsets = chunk_indices
-            .iter()
-            .enumerate()
-            .map(|(dim, chunk_index)| chunk_index * u64::from(chunk_dims[dim]))
-            .collect();
+        let offsets = chunk_offsets(&chunk_indices, chunk_dims)?;
         targets.push((numbering.index(&chunk_indices), offsets));
 
         let mut advanced = false;
         for dim in (0..ndim).rev() {
-            if chunk_indices[dim] < last_chunk[dim] {
-                chunk_indices[dim] += 1;
-                if dim + 1 < ndim {
-                    chunk_indices[(dim + 1)..ndim].copy_from_slice(&first_chunk[(dim + 1)..ndim]);
-                }
-                advanced = true;
-                break;
+            let can_advance = matches!(
+                (chunk_indices.get(dim), last_chunk.get(dim)),
+                (Some(current), Some(last)) if current < last
+            );
+            if !can_advance {
+                continue;
             }
+            if let Some(current) = chunk_indices.get_mut(dim) {
+                *current = current.saturating_add(1);
+            }
+            let next = dim.saturating_add(1);
+            if let (Some(dst), Some(src)) = (chunk_indices.get_mut(next..), first_chunk.get(next..))
+            {
+                dst.copy_from_slice(src);
+            }
+            advanced = true;
+            break;
         }
 
         if !advanced {
@@ -822,7 +970,7 @@ fn linear_target_offsets(
         }
     }
 
-    targets
+    Ok(targets)
 }
 
 /// Look up the entries at `targets` (element index, chunk offsets).
@@ -839,6 +987,7 @@ fn collect_extensible_array_chunk_entries_at_storage(
 
     let mut secondary_block_cache: Vec<Option<SecondaryBlock>> =
         (0..index.sblk_addrs.len()).map(|_| None).collect();
+    let mut verified = VerifiedBlocks::new();
     let mut entries = Vec::new();
 
     for (linear_idx, offsets) in targets {
@@ -850,7 +999,10 @@ fn collect_extensible_array_chunk_entries_at_storage(
             raw
         } else {
             // Element index past the index block's own entries.
-            let mut relative_idx = linear_idx - u64::from(header.idx_blk_elmts);
+            let Some(mut relative_idx) = linear_idx.checked_sub(u64::from(header.idx_blk_elmts))
+            else {
+                continue;
+            };
             let mut sb_idx = None;
             for (candidate_idx, (elmts_per_dblk, num_dblks)) in sb_layout.iter().enumerate() {
                 let capacity = elmts_per_dblk.saturating_mul(*num_dblks);
@@ -858,60 +1010,71 @@ fn collect_extensible_array_chunk_entries_at_storage(
                     sb_idx = Some(candidate_idx);
                     break;
                 }
-                relative_idx -= capacity;
+                relative_idx = relative_idx.saturating_sub(capacity);
             }
 
             let Some(sb_idx) = sb_idx else {
                 continue;
             };
-            let (elmts_per_dblk, num_dblks) = sb_layout[sb_idx];
+            let Some(&(elmts_per_dblk, num_dblks)) = sb_layout.get(sb_idx) else {
+                continue;
+            };
+            let zero_block = || Error::InvalidData("extensible array data block is empty".into());
             let dblk_idx = checked_usize_from_u64(
-                relative_idx / elmts_per_dblk,
+                relative_idx
+                    .checked_div(elmts_per_dblk)
+                    .ok_or_else(zero_block)?,
                 "extensible array data block index",
             )?;
             let local_idx = checked_usize_from_u64(
-                relative_idx % elmts_per_dblk,
+                relative_idx
+                    .checked_rem(elmts_per_dblk)
+                    .ok_or_else(zero_block)?,
                 "extensible array data block element index",
             )?;
 
             let (dblk_addr, page_init) = if sb_idx < direct_sblks {
                 // Super blocks before `sb_idx` are direct too, with few data blocks.
-                let base = sb_layout[..sb_idx]
-                    .iter()
-                    .map(|(_, num_dblks)| *num_dblks as usize)
-                    .sum::<usize>();
-                let dblk_addr = index
-                    .dblk_addrs
-                    .get(base + dblk_idx)
-                    .copied()
-                    .unwrap_or(u64::MAX);
+                let mut base = 0usize;
+                for (_, earlier_dblks) in sb_layout.iter().take(sb_idx) {
+                    let earlier = checked_usize_from_u64(
+                        *earlier_dblks,
+                        "extensible array super block data block count",
+                    )?;
+                    base = checked_add_usize(base, earlier, "extensible array data block index")?;
+                }
+                let dblk_pos =
+                    checked_add_usize(base, dblk_idx, "extensible array data block index")?;
+                let dblk_addr = index.dblk_addrs.get(dblk_pos).copied().unwrap_or(u64::MAX);
                 (dblk_addr, None)
             } else {
-                let sec_cache_idx = sb_idx - direct_sblks;
-                if secondary_block_cache[sec_cache_idx].is_none() {
+                let sec_cache_idx = sb_idx.saturating_sub(direct_sblks);
+                let Some(slot) = secondary_block_cache.get_mut(sec_cache_idx) else {
+                    continue;
+                };
+                if slot.is_none() {
                     let sec_addr = index
                         .sblk_addrs
                         .get(sec_cache_idx)
                         .copied()
                         .unwrap_or(u64::MAX);
-                    secondary_block_cache[sec_cache_idx] =
-                        Some(if Cursor::is_undefined_offset(sec_addr, offset_size) {
-                            SecondaryBlock {
-                                dblk_addrs: Vec::new(),
-                                page_init: Vec::new(),
-                            }
-                        } else {
-                            parse_secondary_block_storage(
-                                storage,
-                                sec_addr,
-                                elmts_per_dblk,
-                                num_dblks,
-                                params,
-                            )?
-                        });
+                    *slot = Some(if Cursor::is_undefined_offset(sec_addr, offset_size) {
+                        SecondaryBlock {
+                            dblk_addrs: Vec::new(),
+                            page_init: Vec::new(),
+                        }
+                    } else {
+                        parse_secondary_block_storage(
+                            storage,
+                            sec_addr,
+                            elmts_per_dblk,
+                            num_dblks,
+                            params,
+                        )?
+                    });
                 }
 
-                let Some(secondary) = secondary_block_cache[sec_cache_idx].as_ref() else {
+                let Some(secondary) = slot.as_ref() else {
                     continue;
                 };
                 let dblk_addr = secondary
@@ -939,7 +1102,8 @@ fn collect_extensible_array_chunk_entries_at_storage(
                 num_entries: elmts_per_dblk,
                 page_init,
             };
-            let Some(raw) = read_data_block_entry_storage(storage, &block, local_idx, params)?
+            let Some(raw) =
+                read_data_block_entry_storage(storage, &mut verified, &block, local_idx, params)?
             else {
                 continue;
             };
@@ -982,7 +1146,11 @@ impl Storage for SliceStorage<'_> {
                 available: self.len().saturating_sub(offset),
             });
         }
-        Ok(StorageBuffer::from_vec(self.0[start..end].to_vec()))
+        let bytes = self
+            .0
+            .get(start..end)
+            .ok_or(Error::OffsetOutOfBounds(offset))?;
+        Ok(StorageBuffer::from_vec(bytes.to_vec()))
     }
 }
 
@@ -994,7 +1162,10 @@ impl Storage for SliceStorage<'_> {
 /// with the unlimited dimension first. Without them the current dimensions
 /// are used, which is right only for a first unlimited dimension whose other
 /// dimensions are at their maximum.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the public chunk-index collection API shared with the other index types"
+)]
 pub fn collect_extensible_array_chunk_entries(
     data: &[u8],
     header_address: u64,
@@ -1019,7 +1190,10 @@ pub fn collect_extensible_array_chunk_entries(
 
 /// Collect the entries of the chunks in `set` from an Extensible Array
 /// index, reading only the blocks that hold their entries.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the public chunk-index collection API shared with the other index types"
+)]
 pub(crate) fn collect_extensible_array_chunk_entries_in_set_storage(
     storage: &dyn Storage,
     header_address: u64,
@@ -1044,7 +1218,7 @@ pub(crate) fn collect_extensible_array_chunk_entries_in_set_storage(
         sizeof_nelmts: usize::from(header.max_nelmts_bits).div_ceil(8),
         page_nelmts: ea_page_nelmts(header.max_dblk_page_nelmts_bits)?,
     };
-    let numbering = ChunkNumbering::new(dataset_shape, chunk_dims, max_dims);
+    let numbering = ChunkNumbering::new(dataset_shape, chunk_dims, max_dims)?;
     let targets = set
         .chunks()
         .filter(|chunk_indices| {
@@ -1054,14 +1228,10 @@ pub(crate) fn collect_extensible_array_chunk_entries_in_set_storage(
                 .all(|(index, count)| index < count)
         })
         .map(|chunk_indices| {
-            let offsets = chunk_indices
-                .iter()
-                .zip(chunk_dims)
-                .map(|(&index, &chunk)| index * u64::from(chunk))
-                .collect();
-            (numbering.index(&chunk_indices), offsets)
+            let offsets = chunk_offsets(&chunk_indices, chunk_dims)?;
+            Ok((numbering.index(&chunk_indices), offsets))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     collect_extensible_array_chunk_entries_at_storage(
         storage, &header, &sb_layout, &params, targets,
     )
@@ -1069,7 +1239,10 @@ pub(crate) fn collect_extensible_array_chunk_entries_in_set_storage(
 
 /// Collect chunk entries from an Extensible Array index using random-access
 /// storage. See [`collect_extensible_array_chunk_entries`].
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the public chunk-index collection API shared with the other index types"
+)]
 pub fn collect_extensible_array_chunk_entries_storage(
     storage: &dyn Storage,
     header_address: u64,
@@ -1095,9 +1268,9 @@ pub fn collect_extensible_array_chunk_entries_storage(
         page_nelmts: ea_page_nelmts(header.max_dblk_page_nelmts_bits)?,
     };
 
-    let numbering = ChunkNumbering::new(dataset_shape, chunk_dims, max_dims);
+    let numbering = ChunkNumbering::new(dataset_shape, chunk_dims, max_dims)?;
     if let Some(bounds) = chunk_bounds {
-        let targets = linear_target_offsets(&numbering, chunk_dims, bounds);
+        let targets = linear_target_offsets(&numbering, chunk_dims, bounds)?;
         return collect_extensible_array_chunk_entries_at_storage(
             storage, &header, &sb_layout, &params, targets,
         );
@@ -1127,11 +1300,12 @@ pub fn collect_extensible_array_chunk_entries_storage(
             return Ok(());
         }
         let count = checked_usize_from_u64(
-            block.num_entries.min(num_chunks - dblk_start),
+            block.num_entries.min(num_chunks.saturating_sub(dblk_start)),
             "extensible array data block element count",
         )?;
         for (local_idx, raw) in read_data_block_storage(storage, &block, count, &params)? {
-            all_entries.push((dblk_start + local_idx as u64, raw));
+            let local_idx = u64::try_from(local_idx).unwrap_or(u64::MAX);
+            all_entries.push((dblk_start.saturating_add(local_idx), raw));
         }
         Ok(())
     };
@@ -1160,7 +1334,7 @@ pub fn collect_extensible_array_chunk_entries_storage(
 
         let sec_addr = index
             .sblk_addrs
-            .get(sb_idx - direct_sblks)
+            .get(sb_idx.saturating_sub(direct_sblks))
             .copied()
             .unwrap_or(u64::MAX);
         if Cursor::is_undefined_offset(sec_addr, offset_size) {
@@ -1202,11 +1376,7 @@ pub fn collect_extensible_array_chunk_entries_storage(
         let Some(chunk_indices) = numbering.chunk_indices(linear_idx) else {
             continue;
         };
-        let offsets = chunk_indices
-            .iter()
-            .enumerate()
-            .map(|(dim, chunk_index)| chunk_index * u64::from(chunk_dims[dim]))
-            .collect();
+        let offsets = chunk_offsets(&chunk_indices, chunk_dims)?;
 
         entries.push(ChunkEntry {
             address: raw.address,
@@ -1297,6 +1467,13 @@ mod tests {
         push_u64(buf, value);
     }
 
+    /// Append the checksum of everything in `buf`.
+    fn seal(mut buf: Vec<u8>) -> Vec<u8> {
+        let checksum = jenkins_lookup3(&buf);
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf
+    }
+
     fn block_prefix(signature: [u8; 4]) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&signature);
@@ -1341,8 +1518,7 @@ mod tests {
         for _ in 4..8 {
             push_offset(&mut buf, u64::MAX); // super blocks 4-7
         }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf
+        seal(buf)
     }
 
     fn data_block_bytes(entries: &[u64]) -> Vec<u8> {
@@ -1351,8 +1527,7 @@ mod tests {
         for &entry in entries {
             push_offset(&mut buf, entry);
         }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf
+        seal(buf)
     }
 
     fn secondary_block_bytes(page_init: &[u8], dblk_addrs: &[u64]) -> Vec<u8> {
@@ -1362,8 +1537,7 @@ mod tests {
         for &addr in dblk_addrs {
             push_offset(&mut buf, addr);
         }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf
+        seal(buf)
     }
 
     /// A paged data block: prefix, prefix checksum, then two pages of four
@@ -1371,12 +1545,13 @@ mod tests {
     fn paged_data_block_bytes(pages: [Option<u64>; 2]) -> Vec<u8> {
         let mut buf = block_prefix(EADB_SIGNATURE);
         buf.push(0); // block offset, sizeof_nelmts = 1
-        buf.extend_from_slice(&0u32.to_le_bytes());
+        let mut buf = seal(buf);
         for page in pages {
+            let mut bytes = Vec::new();
             for i in 0..4 {
-                push_offset(&mut buf, page.map_or(0xdead, |first| first + i));
+                push_offset(&mut bytes, page.map_or(0xdead, |first| first + i));
             }
-            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&seal(bytes));
         }
         buf
     }
@@ -1441,26 +1616,26 @@ mod tests {
     fn chunk_numbering_follows_libhdf5() {
         const U: u64 = UNLIMITED;
         // First unlimited dimension, the other at its maximum: row-major.
-        let n = ChunkNumbering::new(&[5, 8], &[2, 4], Some(&[U, 8]));
+        let n = ChunkNumbering::new(&[5, 8], &[2, 4], Some(&[U, 8])).unwrap();
         assert_eq!(n.index(&[2, 1]), 5);
         assert_eq!(n.end(), 6);
         // A larger maximum widens every row: 4 chunks per row, 2 in the extent.
-        let n = ChunkNumbering::new(&[5, 8], &[2, 4], Some(&[U, 16]));
+        let n = ChunkNumbering::new(&[5, 8], &[2, 4], Some(&[U, 16])).unwrap();
         assert_eq!(n.index(&[1, 1]), 5);
         assert_eq!(n.chunk_indices(5), Some(vec![1, 1]));
         assert_eq!(n.chunk_indices(6), None);
         assert_eq!(n.end(), 10);
         // Unlimited last: numbered as if it were first.
-        let n = ChunkNumbering::new(&[8, 5], &[4, 2], Some(&[8, U]));
+        let n = ChunkNumbering::new(&[8, 5], &[4, 2], Some(&[8, U])).unwrap();
         assert_eq!(n.index(&[1, 0]), 1);
         assert_eq!(n.index(&[0, 1]), 2);
         assert_eq!(n.chunk_indices(5), Some(vec![1, 2]));
         // Unlimited in the middle of three dimensions.
-        let n = ChunkNumbering::new(&[2, 25, 3], &[1, 1, 3], Some(&[2, U, 3]));
+        let n = ChunkNumbering::new(&[2, 25, 3], &[1, 1, 3], Some(&[2, U, 3])).unwrap();
         assert_eq!(n.index(&[1, 3, 0]), 3 * 2 + 1);
         assert_eq!(n.end(), 50);
         // Without maximum dimensions: the current ones, row-major.
-        let n = ChunkNumbering::new(&[5, 8], &[2, 4], None);
+        let n = ChunkNumbering::new(&[5, 8], &[2, 4], None).unwrap();
         assert_eq!(n.index(&[2, 1]), 5);
     }
 
@@ -1660,8 +1835,9 @@ mod tests {
         assert!(ranges.contains(&(TEST_PAGED_SECONDARY_ADDR, 37)));
         // Only the written pages of paged data blocks: after the 15-byte
         // prefix and its checksum, pages of 4 entries and a checksum.
-        assert!(ranges.contains(&(TEST_PAGED_DATA_BLOCK_ADDRS[0] + 19 + 36, 32)));
-        assert!(ranges.contains(&(TEST_PAGED_DATA_BLOCK_ADDRS[1] + 19, 32)));
+        // (verified against their checksums, so read whole).
+        assert!(ranges.contains(&(TEST_PAGED_DATA_BLOCK_ADDRS[0] + 19 + 36, 36)));
+        assert!(ranges.contains(&(TEST_PAGED_DATA_BLOCK_ADDRS[1] + 19, 36)));
         assert!(ranges.iter().all(|(_, len)| *len <= 90), "{ranges:?}");
 
         storage.clear_ranges();
@@ -1680,7 +1856,125 @@ mod tests {
         let ranges = storage.ranges();
         assert!(ranges.contains(&(TEST_INDEX_ADDR, 90)));
         assert!(ranges.contains(&(TEST_SECONDARY_ADDR, 35)));
-        assert!(ranges.contains(&(TEST_DATA_BLOCK_ADDR + 15 + 8, 8)));
+        // The unpaged data block is read whole to verify its checksum:
+        // prefix 15 + 4 entries + checksum.
+        assert!(ranges.contains(&(TEST_DATA_BLOCK_ADDR, 15 + 32 + 4)));
         assert!(ranges.iter().all(|(_, len)| *len <= 90), "{ranges:?}");
+    }
+
+    fn scan(
+        storage: &RecordingStorage,
+        bounds: Option<(&[u64], &[u64])>,
+    ) -> Result<Vec<ChunkEntry>> {
+        collect_extensible_array_chunk_entries_storage(
+            storage,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            bounds,
+        )
+    }
+
+    fn flip_bit(storage: &mut RecordingStorage, offset: u64) {
+        let index = usize::try_from(offset).unwrap();
+        storage.data[index] ^= 0x01;
+    }
+
+    #[test]
+    fn corrupted_blocks_fail_their_checksum() {
+        // Header, index block, secondary block, unpaged data block, and the
+        // prefix of a paged data block (each bit flip is covered by one).
+        for (offset, bounds) in [
+            (TEST_HEADER_ADDR + 20, None),
+            (TEST_INDEX_ADDR + 15, None),
+            (TEST_SECONDARY_ADDR + 16, None),
+            (TEST_DATA_BLOCK_ADDR + 16, None),
+            (TEST_PAGED_DATA_BLOCK_ADDRS[0] + 8, None),
+            (TEST_INDEX_ADDR + 15, Some((&[8u64][..], &[8u64][..]))),
+            (TEST_SECONDARY_ADDR + 16, Some((&[8u64][..], &[8u64][..]))),
+            (TEST_DATA_BLOCK_ADDR + 16, Some((&[8u64][..], &[8u64][..]))),
+        ] {
+            let mut storage = storage_fixture();
+            flip_bit(&mut storage, offset);
+            let err = scan(&storage, bounds).unwrap_err();
+            assert!(
+                matches!(err, Error::ChecksumMismatch { .. }),
+                "offset {offset}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupted_active_page_fails_its_checksum() {
+        // First data block of the paged super block: its second page holds
+        // elements 19-22 and is the only written one.
+        let page = TEST_PAGED_DATA_BLOCK_ADDRS[0] + 19 + 36;
+        let mut storage = storage_fixture();
+        flip_bit(&mut storage, page + 3);
+        let err = scan(&storage, None).unwrap_err();
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+        let err = scan(&storage, Some((&[20], &[20]))).unwrap_err();
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+        // An element in an untouched block is unaffected.
+        assert_eq!(
+            entry_addresses(&scan(&storage, Some((&[8], &[8]))).unwrap()),
+            vec![(8, 0x1008)]
+        );
+    }
+
+    #[test]
+    fn corrupted_unwritten_page_is_not_read() {
+        // Garbage in a page that was never written is not an error.
+        let mut storage = storage_fixture();
+        flip_bit(&mut storage, TEST_PAGED_DATA_BLOCK_ADDRS[0] + 19 + 3);
+        assert_eq!(
+            entry_addresses(&scan(&storage, None).unwrap()),
+            expected_addresses()
+        );
+    }
+
+    #[test]
+    fn chunk_dims_are_validated() {
+        let storage = storage_fixture();
+        for chunk_dims in [&[0u32][..], &[1, 1][..], &[][..]] {
+            for bounds in [None, Some((&[8u64][..], &[8u64][..]))] {
+                let err = collect_extensible_array_chunk_entries_storage(
+                    &storage,
+                    TEST_HEADER_ADDR,
+                    TEST_OFFSET_SIZE,
+                    TEST_LENGTH_SIZE,
+                    &[31],
+                    None,
+                    chunk_dims,
+                    bounds,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidData(_)),
+                    "{chunk_dims:?}: {err:?}"
+                );
+                let err = collect_extensible_array_chunk_entries(
+                    &storage.data,
+                    TEST_HEADER_ADDR,
+                    TEST_OFFSET_SIZE,
+                    TEST_LENGTH_SIZE,
+                    &[31],
+                    None,
+                    chunk_dims,
+                    bounds,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidData(_)),
+                    "{chunk_dims:?}: {err:?}"
+                );
+            }
+        }
+        // Bounds of the wrong rank are an error as well.
+        let err = scan(&storage, Some((&[1, 2], &[1, 2]))).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
     }
 }

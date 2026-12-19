@@ -8,6 +8,12 @@ use smallvec::SmallVec;
 
 use crate::error::Result;
 
+/// Default maximum number of cached chunk slots.
+const DEFAULT_MAX_SLOTS: NonZeroUsize = match NonZeroUsize::new(521) {
+    Some(v) => v,
+    None => NonZeroUsize::MIN,
+};
+
 /// Key for the chunk cache: (dataset object header address, chunk offset tuple).
 ///
 /// Uses `SmallVec<[u64; 4]>` to avoid heap allocation for datasets with up to
@@ -83,7 +89,7 @@ impl ChunkCache {
     /// - `max_bytes`: maximum total bytes of decompressed data to cache (default 64 MiB)
     /// - `max_slots`: maximum number of entries (default 521)
     pub fn new(max_bytes: usize, max_slots: usize) -> Self {
-        let slots = NonZeroUsize::new(max_slots).unwrap_or(NonZeroUsize::new(521).unwrap());
+        let slots = NonZeroUsize::new(max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
         ChunkCache {
             inner: Mutex::new(ChunkCacheState {
                 cache: LruCache::new(slots),
@@ -133,20 +139,28 @@ impl ChunkCache {
         }
 
         let mut state = self.inner.lock();
+        // Drop any existing entry for this key first so its bytes are released.
+        if let Some(replaced) = state.cache.pop(&key) {
+            state.current_bytes = state.current_bytes.saturating_sub(replaced.len());
+        }
         // Evict until we have room
-        while state.current_bytes + data_len > self.max_bytes && !state.cache.is_empty() {
+        while state.current_bytes.saturating_add(data_len) > self.max_bytes
+            && !state.cache.is_empty()
+        {
             if let Some((_, evicted)) = state.cache.pop_lru() {
                 state.current_bytes = state.current_bytes.saturating_sub(evicted.len());
-                state.evictions += 1;
+                state.evictions = state.evictions.saturating_add(1);
             }
         }
 
-        if let Some(replaced) = state.cache.peek(&key) {
-            state.current_bytes = state.current_bytes.saturating_sub(replaced.len());
+        state.current_bytes = state.current_bytes.saturating_add(data_len);
+        state.inserts = state.inserts.saturating_add(1);
+        // `push` returns the entry displaced by the slot limit, whose bytes
+        // must be released as well.
+        if let Some((_, evicted)) = state.cache.push(key, arc.clone()) {
+            state.current_bytes = state.current_bytes.saturating_sub(evicted.len());
+            state.evictions = state.evictions.saturating_add(1);
         }
-        state.current_bytes += data_len;
-        state.inserts += 1;
-        state.cache.put(key, arc.clone());
 
         arc
     }
@@ -456,5 +470,36 @@ mod tests {
         assert_eq!(stats.current_bytes, 8);
         assert_eq!(stats.max_bytes, 8);
         assert_eq!(stats.max_slots, 2);
+    }
+
+    fn key(n: u64) -> ChunkKey {
+        ChunkKey {
+            dataset_addr: 7,
+            chunk_offsets: SmallVec::from_vec(vec![n]),
+        }
+    }
+
+    #[test]
+    fn slot_eviction_releases_bytes() {
+        // Byte budget is far above the total, so only the slot limit evicts.
+        let cache = ChunkCache::new(1 << 20, 4);
+        for n in 0..32 {
+            cache.insert(key(n), vec![0u8; 16]);
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 4);
+        assert_eq!(stats.current_bytes, 4 * 16);
+        assert_eq!(stats.evictions, 28);
+    }
+
+    #[test]
+    fn reinserting_same_key_does_not_leak_bytes() {
+        let cache = ChunkCache::new(1 << 20, 4);
+        for _ in 0..10 {
+            cache.insert(key(1), vec![0u8; 16]);
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.current_bytes, 16);
     }
 }
