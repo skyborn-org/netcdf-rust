@@ -1,6 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+
+/// Upper bound on symbol-table entries collected for one old-style group.
+const MAX_OLD_GROUP_ENTRIES: usize = 1_048_576;
 
 use crate::attribute_api::{
     collect_attribute_messages_storage, decoded_vlen_strings_storage, resolve_vlen_bytes_storage,
@@ -33,6 +36,7 @@ pub struct Group {
 }
 
 /// Target of a symbol table entry in an old-style group.
+#[derive(Debug)]
 enum OldStyleTarget {
     /// Object header address.
     Hard(u64),
@@ -244,6 +248,16 @@ impl Group {
             }
         }
         Ok((groups, datasets))
+    }
+
+    /// Names of all child links in listing order without parsing child object
+    /// headers or opening datasets. Useful when scanning wide groups.
+    pub fn child_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .resolve_children()?
+            .into_iter()
+            .map(|child| child.name)
+            .collect())
     }
 
     /// Names of the child groups and child datasets, in listing order,
@@ -600,8 +614,26 @@ impl Group {
 
         let mut heap_bytes = None;
         let mut children = Vec::new();
+        let mut visited_snods = HashSet::new();
+        let mut snod_ranges = BTreeMap::new();
+        let offset_size = usize::from(self.offset_size());
+        let entry_size = offset_size
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(4 + 4 + 16))
+            .ok_or_else(|| Error::InvalidData("symbol table entry size overflows usize".into()))?;
+        let header_len = 8usize
+            .checked_add(offset_size.checked_mul(2).ok_or_else(|| {
+                Error::InvalidData("symbol table node header size overflows usize".into())
+            })?)
+            .ok_or_else(|| {
+                Error::InvalidData("symbol table node header size overflows usize".into())
+            })?;
         for (_key, snod_address) in &leaves {
-            let header_len = 8 + 2 * usize::from(self.offset_size());
+            if !visited_snods.insert(*snod_address) {
+                return Err(Error::InvalidData(format!(
+                    "old-style group revisits symbol table node at offset {snod_address:#x}"
+                )));
+            }
             let prefix = self.context.read_range(*snod_address, header_len)?;
             let mut prefix_cursor = Cursor::new(prefix.as_ref());
             let sig = prefix_cursor.read_bytes(4)?;
@@ -620,8 +652,34 @@ impl Group {
             }
             prefix_cursor.skip(1)?;
             let num_symbols = prefix_cursor.read_u16_le()?;
-            let node_len =
-                8 + usize::from(num_symbols) * (2 * usize::from(self.offset_size()) + 4 + 4 + 16);
+            let next_total = children
+                .len()
+                .checked_add(usize::from(num_symbols))
+                .ok_or_else(|| {
+                    Error::InvalidData("old-style group entry count overflows".into())
+                })?;
+            if next_total > MAX_OLD_GROUP_ENTRIES {
+                return Err(Error::InvalidData(format!(
+                    "old-style group exceeds entry limit {MAX_OLD_GROUP_ENTRIES}"
+                )));
+            }
+            let node_len = 8usize
+                .checked_add(
+                    usize::from(num_symbols)
+                        .checked_mul(entry_size)
+                        .ok_or_else(|| {
+                            Error::InvalidData("symbol table node size overflows usize".into())
+                        })?,
+                )
+                .ok_or_else(|| {
+                    Error::InvalidData("symbol table node size overflows usize".into())
+                })?;
+            crate::io::record_non_overlapping_range(
+                &mut snod_ranges,
+                *snod_address,
+                node_len as u64,
+                "symbol table node traversal",
+            )?;
             let bytes = self.context.read_range(*snod_address, node_len)?;
             let mut cursor = Cursor::new(bytes.as_ref());
             let snod = crate::symbol_table::SymbolTableNode::parse(
@@ -1071,5 +1129,80 @@ mod tests {
             &children[0].location.context,
             &children[1].location.context
         ));
+    }
+
+    #[test]
+    fn old_style_group_rejects_repeated_symbol_table_node() {
+        let mut data = vec![0u8; 512];
+        // Local heap at offset 64 (size 32, free offset 32, data segment at 128).
+        data[64..68].copy_from_slice(b"HEAP");
+        data[68] = 0;
+        data[72..80].copy_from_slice(&32u64.to_le_bytes());
+        data[80..88].copy_from_slice(&8u64.to_le_bytes());
+        data[88..96].copy_from_slice(&128u64.to_le_bytes());
+        data[128..131].copy_from_slice(b"a\0\0");
+
+        // B-tree v1 leaf (type 0, level 0, 2 entries) at offset 200 both pointing to SNOD 320.
+        let mut tree = Vec::new();
+        tree.extend_from_slice(b"TREE");
+        tree.push(0);
+        tree.push(0);
+        tree.extend_from_slice(&2u16.to_le_bytes());
+        tree.extend_from_slice(&u64::MAX.to_le_bytes());
+        tree.extend_from_slice(&u64::MAX.to_le_bytes());
+        tree.extend_from_slice(&0u64.to_le_bytes());
+        tree.extend_from_slice(&320u64.to_le_bytes());
+        tree.extend_from_slice(&1u64.to_le_bytes());
+        tree.extend_from_slice(&320u64.to_le_bytes());
+        tree.extend_from_slice(&2u64.to_le_bytes());
+        data[200..200 + tree.len()].copy_from_slice(&tree);
+
+        // Minimal SNOD with 1 symbol entry at offset 320.
+        data[320..324].copy_from_slice(b"SNOD");
+        data[324] = 1;
+        data[326..328].copy_from_slice(&1u16.to_le_bytes());
+
+        // Minimal v2 superblock with 8-byte offsets/lengths pointing to a dummy root header at 400.
+        let mut sb = Vec::new();
+        sb.extend_from_slice(&crate::superblock::HDF5_MAGIC);
+        sb.push(2);
+        sb.push(8);
+        sb.push(8);
+        sb.push(0);
+        sb.extend_from_slice(&0u64.to_le_bytes());
+        sb.extend_from_slice(&u64::MAX.to_le_bytes());
+        sb.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        sb.extend_from_slice(&400u64.to_le_bytes());
+        let csum = jenkins_lookup3(&sb);
+        sb.extend_from_slice(&csum.to_le_bytes());
+        data[..sb.len()].copy_from_slice(&sb);
+
+        let mut ohdr = Vec::new();
+        ohdr.extend_from_slice(b"OHDR");
+        ohdr.push(2);
+        ohdr.push(0);
+        ohdr.push(0);
+        let csum = jenkins_lookup3(&ohdr);
+        ohdr.extend_from_slice(&csum.to_le_bytes());
+        data[400..400 + ohdr.len()].copy_from_slice(&ohdr);
+
+        let file = Hdf5File::from_vec(data).unwrap();
+        let group = file.root_group().unwrap();
+        let st = SymbolTableMessage {
+            btree_address: 200,
+            heap_address: 64,
+        };
+        let err = group.read_old_style_group_storage(&st).unwrap_err();
+        assert!(err.to_string().contains("revisits symbol table node"));
+    }
+
+    #[test]
+    fn child_names_lists_links_without_parsing_child_headers() {
+        let file = Hdf5File::from_bytes(DENSE_GROUP).unwrap();
+        let root = file.root_group().unwrap();
+        let names = root.child_names().unwrap();
+        assert!(!names.is_empty());
+        // Only the root group's header should have been parsed.
+        assert_eq!(file.context.header_cache.lock().len(), 1);
     }
 }

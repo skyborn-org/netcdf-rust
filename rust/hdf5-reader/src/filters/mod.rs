@@ -7,10 +7,15 @@ pub mod scaleoffset;
 pub mod shuffle;
 pub mod szip;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 use crate::messages::filter_pipeline::FilterDescription;
+
+thread_local! {
+    static FILTER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Standard HDF5 filter IDs.
 pub const FILTER_DEFLATE: u16 = 1;
@@ -131,10 +136,131 @@ pub fn apply_pipeline(
     apply_pipeline_with_limit(data, filters, filter_mask, element_size, registry, None)
 }
 
+fn is_builtin_filter_active(
+    filter: &FilterDescription,
+    filter_mask: u32,
+    index: usize,
+    expected_id: u16,
+    registry: Option<&FilterRegistry>,
+) -> bool {
+    !filter_skipped(filter_mask, index)
+        && filter.id == expected_id
+        && registry.is_none_or(|reg| {
+            matches!(
+                reg.filters.get(&expected_id),
+                Some(FilterImplementation::Builtin)
+            )
+        })
+}
+
+fn is_builtin_shuffle_deflate(
+    filters: &[FilterDescription],
+    filter_mask: u32,
+    registry: Option<&FilterRegistry>,
+) -> bool {
+    filters.len() == 2
+        && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_SHUFFLE, registry)
+        && is_builtin_filter_active(&filters[1], filter_mask, 1, FILTER_DEFLATE, registry)
+}
+
+/// Apply the filter pipeline in reverse (decompression direction) into a
+/// caller-owned reusable buffer.
+///
+/// For the common built-in `[shuffle, deflate]` and `[deflate]` pipelines,
+/// intermediate decompression reuses a thread-local scratch buffer and inflate
+/// state, yielding zero per-chunk heap allocations after warmup.
+pub fn apply_pipeline_into(
+    data: &[u8],
+    filters: &[FilterDescription],
+    filter_mask: u32,
+    element_size: usize,
+    registry: Option<&FilterRegistry>,
+    max_output_len: Option<usize>,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    // Fast path: all-builtin `[shuffle, deflate]` with neither skipped.
+    if is_builtin_shuffle_deflate(filters, filter_mask, registry) {
+        let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
+        FILTER_SCRATCH.with(|scratch| {
+            let mut inflated = scratch.borrow_mut();
+            deflate::decompress_into(data, limit, &mut inflated)?;
+            validate_output_limit("filter pipeline", inflated.len(), max_output_len)?;
+            shuffle::unshuffle_into(&inflated, element_size, output);
+            Result::Ok(())
+        })?;
+        validate_output_limit("filter pipeline", output.len(), max_output_len)?;
+        return Ok(());
+    }
+
+    // Fast path: single built-in deflate filter.
+    if filters.len() == 1
+        && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_DEFLATE, registry)
+    {
+        let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
+        deflate::decompress_into(data, limit, output)?;
+        validate_output_limit("filter pipeline", output.len(), max_output_len)?;
+        return Ok(());
+    }
+
+    // Fast path: single built-in shuffle filter.
+    if filters.len() == 1
+        && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_SHUFFLE, registry)
+    {
+        validate_output_limit("filter pipeline", data.len(), max_output_len)?;
+        shuffle::unshuffle_into(data, element_size, output);
+        return Ok(());
+    }
+
+    let decoded = apply_pipeline_general(
+        data,
+        filters,
+        filter_mask,
+        element_size,
+        registry,
+        max_output_len,
+    )?;
+    output.clear();
+    output.extend_from_slice(&decoded);
+    Ok(())
+}
+
 /// Apply the filter pipeline in reverse (decompression direction) to a chunk,
 /// passing a maximum decoded output length to built-in filters that support
 /// bounded decompression.
 pub fn apply_pipeline_with_limit(
+    data: &[u8],
+    filters: &[FilterDescription],
+    filter_mask: u32,
+    element_size: usize,
+    registry: Option<&FilterRegistry>,
+    max_output_len: Option<usize>,
+) -> Result<Vec<u8>> {
+    // Fast path: avoid allocating an intermediate buffer for `[shuffle, deflate]`.
+    if is_builtin_shuffle_deflate(filters, filter_mask, registry) {
+        let mut output = Vec::new();
+        apply_pipeline_into(
+            data,
+            filters,
+            filter_mask,
+            element_size,
+            registry,
+            max_output_len,
+            &mut output,
+        )?;
+        return Ok(output);
+    }
+
+    apply_pipeline_general(
+        data,
+        filters,
+        filter_mask,
+        element_size,
+        registry,
+        max_output_len,
+    )
+}
+
+fn apply_pipeline_general(
     data: &[u8],
     filters: &[FilterDescription],
     filter_mask: u32,

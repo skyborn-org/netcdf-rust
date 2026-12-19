@@ -1,14 +1,59 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 
 use lru::LruCache;
 use memmap2::Mmap;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::error::{Error, Result};
+
+/// File-backed storage selection mode when opening HDF5 files from disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageMode {
+    /// Automatically choose the safest backend (positional file reads).
+    Auto,
+    /// Positional reads via [`FileStorage`] (avoids `SIGBUS` on remote filesystems).
+    #[default]
+    File,
+    /// Read-only memory mapping via [`MmapStorage`].
+    Mmap,
+    /// Block-aligned LRU cache over [`FileStorage`] via [`BlockCacheStorage`].
+    BlockCache,
+}
+
+/// Shared single-flight coordination cell woken when a loader finishes or unwinds.
+pub(crate) struct InFlightSignal {
+    completed: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl InFlightSignal {
+    pub(crate) fn new() -> Self {
+        Self {
+            completed: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut completed = self.completed.lock();
+        while !*completed {
+            self.ready.wait(&mut completed);
+        }
+    }
+
+    pub(crate) fn notify_all(&self) {
+        let mut completed = self.completed.lock();
+        *completed = true;
+        self.ready.notify_all();
+    }
+}
 
 /// Bytes owned by any value that can lend them, shared without copying.
 type SharedOwner = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -118,6 +163,18 @@ pub trait Storage: Send + Sync {
 
     /// Read a byte range from `offset..offset+len`.
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer>;
+
+    /// Advisory hint that `offset..offset+len` will be read soon.
+    ///
+    /// Implemented on Linux for [`MmapStorage`] (`MADV_WILLNEED`) and
+    /// [`FileStorage`] (`POSIX_FADV_WILLNEED`); compile-time no-op elsewhere.
+    fn prefetch_range(&self, _offset: u64, _len: usize) {}
+
+    /// Advisory hint that cached pages for `offset..offset+len` may be dropped.
+    ///
+    /// Implemented on Linux for [`MmapStorage`] (`MADV_DONTNEED`) and
+    /// [`FileStorage`] (`POSIX_FADV_DONTNEED`); compile-time no-op elsewhere.
+    fn release_range(&self, _offset: u64, _len: usize) {}
 }
 
 pub type DynStorage = Arc<dyn Storage>;
@@ -145,6 +202,18 @@ impl Storage for OffsetStorage {
             .checked_add(self.base)
             .ok_or(Error::OffsetOutOfBounds(offset))?;
         self.inner.read_range(position, len)
+    }
+
+    fn prefetch_range(&self, offset: u64, len: usize) {
+        if let Some(position) = offset.checked_add(self.base) {
+            self.inner.prefetch_range(position, len);
+        }
+    }
+
+    fn release_range(&self, offset: u64, len: usize) {
+        if let Some(position) = offset.checked_add(self.base) {
+            self.inner.release_range(position, len);
+        }
     }
 }
 
@@ -272,6 +341,20 @@ impl Storage for MmapStorage {
         }
         Ok(StorageBuffer::from_arc_mmap(self.mmap.clone(), start, len))
     }
+
+    fn prefetch_range(&self, offset: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        advise_mmap(&self.mmap, offset, len, libc::MADV_WILLNEED);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+    }
+
+    fn release_range(&self, offset: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        advise_mmap(&self.mmap, offset, len, libc::MADV_DONTNEED);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+    }
 }
 
 /// File-backed storage that serves explicit byte ranges via positional reads.
@@ -316,6 +399,103 @@ impl Storage for FileStorage {
         let mut buf = vec![0u8; len];
         read_exact_at(self.file.as_ref(), &mut buf, offset)?;
         Ok(StorageBuffer::from_vec(buf))
+    }
+
+    fn prefetch_range(&self, offset: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        advise_file(
+            self.file.as_ref(),
+            self.len,
+            offset,
+            len,
+            libc::POSIX_FADV_WILLNEED,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+    }
+
+    fn release_range(&self, offset: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        advise_file(
+            self.file.as_ref(),
+            self.len,
+            offset,
+            len,
+            libc::POSIX_FADV_DONTNEED,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the OS page size.
+        let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(value)
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or(4096)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn advise_mmap(mmap: &Mmap, offset: u64, len: usize, advice: libc::c_int) {
+    if len == 0 {
+        return;
+    }
+    let Ok(start) = usize::try_from(offset) else {
+        return;
+    };
+    let total = mmap.len();
+    if start >= total {
+        return;
+    }
+    let Some(end) = start.checked_add(len).map(|e| e.min(total)) else {
+        return;
+    };
+    let page = page_size();
+    let aligned_start = start & !(page.saturating_sub(1));
+    let aligned_len = end.saturating_sub(aligned_start);
+    if aligned_len == 0 {
+        return;
+    }
+    // SAFETY: `aligned_start` is page-aligned and `aligned_start + aligned_len <= mmap.len()`
+    // within a live read-only mapping; `madvise` hints are advisory and do not mutate memory.
+    unsafe {
+        let ptr = mmap
+            .as_ptr()
+            .add(aligned_start)
+            .cast_mut()
+            .cast::<libc::c_void>();
+        let _ = libc::madvise(ptr, aligned_len, advice);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn advise_file(file: &File, total_len: u64, offset: u64, len: usize, advice: libc::c_int) {
+    use std::os::fd::AsRawFd;
+
+    if len == 0 || offset >= total_len {
+        return;
+    }
+    let clamped_len = u64::try_from(len)
+        .unwrap_or(u64::MAX)
+        .min(total_len.saturating_sub(offset));
+    let (Ok(off), Ok(adv_len)) = (
+        libc::off_t::try_from(offset),
+        libc::off_t::try_from(clamped_len),
+    ) else {
+        return;
+    };
+    if adv_len == 0 {
+        return;
+    }
+    // SAFETY: `file` owns a live descriptor and `posix_fadvise` is purely advisory.
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), off, adv_len, advice);
     }
 }
 
@@ -389,11 +569,27 @@ pub struct BlockCacheStorage {
 
 struct BlockCacheState {
     cache: LruCache<u64, Arc<[u8]>>,
+    in_flight: HashMap<u64, Arc<InFlightSignal>>,
     current_bytes: usize,
     hits: u64,
     misses: u64,
     inserts: u64,
     evictions: u64,
+}
+
+struct BlockInFlightGuard<'a> {
+    storage: &'a BlockCacheStorage,
+    block_index: u64,
+    signal: &'a InFlightSignal,
+}
+
+impl Drop for BlockInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.storage.state.lock();
+        state.in_flight.remove(&self.block_index);
+        drop(state);
+        self.signal.notify_all();
+    }
 }
 
 impl BlockCacheStorage {
@@ -409,6 +605,7 @@ impl BlockCacheStorage {
             max_blocks,
             state: Mutex::new(BlockCacheState {
                 cache: LruCache::new(max_blocks),
+                in_flight: HashMap::new(),
                 current_bytes: 0,
                 hits: 0,
                 misses: 0,
@@ -439,15 +636,36 @@ impl BlockCacheStorage {
     }
 
     fn read_block(&self, block_index: u64) -> Result<Arc<[u8]>> {
-        {
-            let mut state = self.state.lock();
-            if let Some(block) = state.cache.get(&block_index).cloned() {
-                state.hits += 1;
-                return Ok(block);
-            }
-            state.misses += 1;
-        }
+        loop {
+            let waiter = {
+                let mut state = self.state.lock();
+                if let Some(block) = state.cache.get(&block_index).cloned() {
+                    state.hits += 1;
+                    return Ok(block);
+                }
+                if let Some(signal) = state.in_flight.get(&block_index) {
+                    Arc::clone(signal)
+                } else {
+                    state.misses += 1;
+                    let signal = Arc::new(InFlightSignal::new());
+                    state.in_flight.insert(block_index, Arc::clone(&signal));
+                    drop(state);
 
+                    let guard = BlockInFlightGuard {
+                        storage: self,
+                        block_index,
+                        signal: &signal,
+                    };
+                    let block = self.fetch_and_insert_block(block_index);
+                    drop(guard);
+                    return block;
+                }
+            };
+            waiter.wait();
+        }
+    }
+
+    fn fetch_and_insert_block(&self, block_index: u64) -> Result<Arc<[u8]>> {
         let block_size = self.block_size.get();
         let block_start = block_index
             .checked_mul(block_size as u64)
@@ -479,6 +697,14 @@ impl BlockCacheStorage {
 impl Storage for BlockCacheStorage {
     fn len(&self) -> u64 {
         self.inner.len()
+    }
+
+    fn prefetch_range(&self, offset: u64, len: usize) {
+        self.inner.prefetch_range(offset, len);
+    }
+
+    fn release_range(&self, offset: u64, len: usize) {
+        self.inner.release_range(offset, len);
     }
 
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
@@ -691,5 +917,41 @@ mod tests {
         assert_eq!(stats.inserts, 3);
         assert_eq!(stats.evictions, 1);
         assert_eq!(stats.entries, 2);
+    }
+
+    #[test]
+    fn block_cache_single_flight_coalesces_concurrent_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let data: Arc<[u8]> = Arc::from((0u8..64).collect::<Vec<_>>());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(RangeRequestStorage::new(data.len() as u64, {
+            let data = data.clone();
+            let calls = calls.clone();
+            move |offset, len| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let start = offset as usize;
+                Ok(data[start..start + len].to_vec())
+            }
+        }));
+        let storage = Arc::new(BlockCacheStorage::new(inner, 16, 4));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let storage = Arc::clone(&storage);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                storage.read_range(4, 8).unwrap().to_vec()
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), vec![4, 5, 6, 7, 8, 9, 10, 11]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.stats().misses, 1);
+        assert_eq!(storage.stats().hits, 7);
     }
 }
