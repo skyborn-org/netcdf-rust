@@ -310,11 +310,14 @@ fn cooperative_host_lease_tracks_active_and_prunes_stale_entries() {
     assert_eq!(lease_a.reserved_bytes(), 2 * GIB);
     assert_eq!(lease_a.reserved_cpus(), 4);
 
-    // Create an unlocked stale lockfile simulating a crashed process.
+    // Create an unlocked stale lockfile simulating a crashed process, plus an
+    // in-flight hidden staging file that ledger scans must ignore.
     let stale_path = dir
         .path()
         .join("lease.999999.1048576.2.deadbeef01234567.lock");
     std::fs::write(&stale_path, "pid=999999\n").expect("stale write must succeed");
+    let staging_path = dir.path().join(".tmp.999999.deadbeef01234567.lock");
+    std::fs::write(&staging_path, "").expect("staging write must succeed");
 
     let snap = read_cooperative_ledger(Some(dir.path()), None).expect("ledger read must succeed");
     assert_eq!(snap.active_leases, 1);
@@ -322,6 +325,21 @@ fn cooperative_host_lease_tracks_active_and_prunes_stale_entries() {
     assert_eq!(snap.reserved_cpus, 4);
     assert_eq!(snap.cleaned_stale, 1);
     assert!(!stale_path.exists());
+    assert!(staging_path.exists());
+
+    // Default Unix ledger directory is scoped per effective UID.
+    #[cfg(unix)]
+    {
+        let default_dir = netcdf_planner::default_cooperative_ledger_dir(None);
+        let name = default_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("default ledger dir name must be UTF-8");
+        assert!(name.starts_with("netcdfrust_resource_leases_v1_"));
+        assert!(name["netcdfrust_resource_leases_v1_".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_digit()));
+    }
 
     let excluded = read_cooperative_ledger(Some(dir.path()), Some(lease_a.path()))
         .expect("excluded ledger read must succeed");

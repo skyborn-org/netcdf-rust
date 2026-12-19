@@ -189,6 +189,8 @@ pub struct WavefrontPlan {
     pub prefetch_buffers: usize,
     pub num_workers: usize,
     pub threads_per_worker: usize,
+    pub extra_private_bytes: u64,
+    pub shared_mmap_bytes: u64,
     pub oversubscribed: bool,
     pub warnings: Vec<String>,
 }
@@ -864,6 +866,8 @@ pub fn plan_streaming_wavefront(req: &WavefrontRequest<'_>) -> Result<WavefrontP
             prefetch_buffers: prefetch,
             num_workers: eff_workers,
             threads_per_worker,
+            extra_private_bytes: req.extra_private_bytes,
+            shared_mmap_bytes: req.shared_mmap_bytes,
             oversubscribed,
             warnings,
         });
@@ -911,6 +915,8 @@ pub fn plan_streaming_wavefront(req: &WavefrontRequest<'_>) -> Result<WavefrontP
             prefetch_buffers: prefetch,
             num_workers: eff_workers,
             threads_per_worker,
+            extra_private_bytes: req.extra_private_bytes,
+            shared_mmap_bytes: req.shared_mmap_bytes,
             oversubscribed,
             warnings,
         });
@@ -946,6 +952,8 @@ pub fn plan_streaming_wavefront(req: &WavefrontRequest<'_>) -> Result<WavefrontP
             prefetch_buffers: prefetch,
             num_workers: eff_workers,
             threads_per_worker,
+            extra_private_bytes: req.extra_private_bytes,
+            shared_mmap_bytes: req.shared_mmap_bytes,
             oversubscribed,
             warnings,
         });
@@ -997,6 +1005,8 @@ pub fn plan_streaming_wavefront(req: &WavefrontRequest<'_>) -> Result<WavefrontP
             prefetch_buffers: prefetch,
             num_workers: eff_workers,
             threads_per_worker,
+            extra_private_bytes: req.extra_private_bytes,
+            shared_mmap_bytes: req.shared_mmap_bytes,
             oversubscribed,
             warnings,
         });
@@ -1046,6 +1056,8 @@ pub fn plan_streaming_wavefront(req: &WavefrontRequest<'_>) -> Result<WavefrontP
         prefetch_buffers: prefetch,
         num_workers: eff_workers,
         threads_per_worker,
+        extra_private_bytes: req.extra_private_bytes,
+        shared_mmap_bytes: req.shared_mmap_bytes,
         oversubscribed,
         warnings,
     })
@@ -1482,8 +1494,8 @@ impl LiveRssGovernor {
             domain_shape,
             allow_coalesce,
             num_workers: plan.num_workers.max(1),
-            extra_private_bytes: 0,
-            shared_mmap_bytes: 0,
+            extra_private_bytes: plan.extra_private_bytes,
+            shared_mmap_bytes: plan.shared_mmap_bytes,
             policy,
         })
     }

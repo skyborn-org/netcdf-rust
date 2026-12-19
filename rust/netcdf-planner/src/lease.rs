@@ -14,9 +14,33 @@ use crate::{PlannerError, Result};
 
 const DEFAULT_LEDGER_SUBDIR: &str = "netcdfrust_resource_leases_v1";
 const LEASE_PREFIX: &str = "lease.";
+#[cfg(unix)]
+const LEASE_STAGING_PREFIX: &str = ".tmp.";
 const LEASE_SUFFIX: &str = ".lock";
+#[cfg(not(unix))]
+const STALE_PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 static LEASE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes no arguments and always returns the calling process's effective UID.
+    unsafe { geteuid() }
+}
+
+fn default_ledger_subdir_name() -> String {
+    #[cfg(unix)]
+    {
+        format!("{DEFAULT_LEDGER_SUBDIR}_{}", current_effective_uid())
+    }
+    #[cfg(not(unix))]
+    {
+        DEFAULT_LEDGER_SUBDIR.to_string()
+    }
+}
 
 /// Snapshot of active cross-process reservations in a cooperative ledger directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,18 +66,22 @@ impl CooperativeLedgerSnapshot {
 }
 
 /// Resolve the default cooperative lease directory without touching disk.
+///
+/// Scoped per effective UID on Unix so concurrent HPC users sharing `/dev/shm`
+/// never collide on directory or `0o600` lock-file permissions.
 pub fn default_cooperative_ledger_dir(override_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = override_dir {
         return dir.to_path_buf();
     }
+    let subdir = default_ledger_subdir_name();
     #[cfg(target_os = "linux")]
     {
         let shm = Path::new("/dev/shm");
         if fs::metadata(shm).is_ok_and(|m| m.is_dir() && !m.permissions().readonly()) {
-            return shm.join(DEFAULT_LEDGER_SUBDIR);
+            return shm.join(&subdir);
         }
     }
-    std::env::temp_dir().join(DEFAULT_LEDGER_SUBDIR)
+    std::env::temp_dir().join(subdir)
 }
 
 #[cfg(unix)]
@@ -240,34 +268,50 @@ pub struct CooperativeHostLease {
 
 impl CooperativeHostLease {
     /// Acquire a non-blocking exclusive host lease for `reserved_bytes` and `reserved_cpus`.
+    ///
+    /// On Unix the file is created under a hidden `.tmp.*` name, exclusively locked
+    /// via `flock`, populated, and only then atomically renamed into `lease.*.lock`
+    /// so concurrent ledger scans never observe or unlink an unlocked live lease.
     pub fn acquire(
         reserved_bytes: u64,
         reserved_cpus: usize,
         ledger_dir: Option<&Path>,
     ) -> Result<Self> {
         let dir = default_cooperative_ledger_dir(ledger_dir);
-        fs::create_dir_all(&dir)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
         let pid = std::process::id();
         let cpus = reserved_cpus.max(1);
         let token = next_lease_token(pid);
-        let path = dir.join(format!(
+        let final_path = dir.join(format!(
             "{LEASE_PREFIX}{pid}.{reserved_bytes}.{cpus}.{token}{LEASE_SUFFIX}"
         ));
+        #[cfg(unix)]
+        let open_path = dir.join(format!("{LEASE_STAGING_PREFIX}{pid}.{token}{LEASE_SUFFIX}"));
+        #[cfg(not(unix))]
+        let open_path = final_path.clone();
 
-        let mut file = open_rw_lockfile(&path, true)?;
+        let mut file = open_rw_lockfile(&open_path, true)?;
         let acquired = match lock_impl::try_lock_exclusive(&file) {
             Ok(v) => v,
             Err(err) => {
                 drop(file);
-                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(&open_path);
                 return Err(PlannerError::Io(err));
             }
         };
         if !acquired {
-            let _ = fs::remove_file(&path);
+            drop(file);
+            let _ = fs::remove_file(&open_path);
             return Err(PlannerError::LeaseContended(format!(
                 "failed to lock cooperative lease file {}",
-                path.display()
+                final_path.display()
             )));
         }
 
@@ -275,12 +319,20 @@ impl CooperativeHostLease {
         if let Err(err) = file.write_all(payload.as_bytes()) {
             lock_impl::unlock(&file);
             drop(file);
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&open_path);
+            return Err(PlannerError::Io(err));
+        }
+
+        #[cfg(unix)]
+        if let Err(err) = fs::rename(&open_path, &final_path) {
+            lock_impl::unlock(&file);
+            drop(file);
+            let _ = fs::remove_file(&open_path);
             return Err(PlannerError::Io(err));
         }
 
         Ok(Self {
-            path,
+            path: final_path,
             file: Some(file),
             reserved_bytes,
             reserved_cpus: cpus,
@@ -380,10 +432,21 @@ pub fn read_cooperative_ledger(
 
         match lock_impl::try_lock_exclusive(&file) {
             Ok(true) => {
+                #[cfg(not(unix))]
+                let can_prune = file
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                    .is_some_and(|age| age >= STALE_PRUNE_GRACE);
+                #[cfg(unix)]
+                let can_prune = true;
                 lock_impl::unlock(&file);
                 drop(file);
-                let _ = fs::remove_file(&path);
-                cleaned_stale = cleaned_stale.saturating_add(1);
+                if can_prune {
+                    let _ = fs::remove_file(&path);
+                    cleaned_stale = cleaned_stale.saturating_add(1);
+                }
             }
             Ok(false) => {
                 drop(file);
