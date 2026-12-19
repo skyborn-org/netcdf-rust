@@ -26,6 +26,7 @@ pub struct ClassicFile {
     pub(crate) root_group: NcGroup,
     pub(crate) storage: ClassicStorage,
     pub(crate) numrecs: u64,
+    pub(crate) max_read_bytes: usize,
 }
 
 impl ClassicFile {
@@ -92,7 +93,14 @@ impl ClassicFile {
             root_group,
             storage,
             numrecs,
+            max_read_bytes: usize::MAX,
         })
+    }
+
+    /// Configure the per-read allocation cap enforced before classic buffers are allocated.
+    pub(crate) fn with_max_read_bytes(mut self, max_read_bytes: usize) -> Self {
+        self.max_read_bytes = max_read_bytes;
+        self
     }
 
     /// The file format (Classic, Offset64, or Cdf5).

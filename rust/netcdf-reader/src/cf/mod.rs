@@ -24,7 +24,7 @@ pub use axes::{
 };
 pub use time::{
     decode_time_coordinate_values_exact, decode_time_exact, decode_times_exact,
-    discover_time_coordinates, discover_variable_time_coordinate, parse_time_units,
-    time_ref_from_variable, CfCalendar, CfDate, CfDateTime, CfTimeCoordinate, CfTimeOfDay,
-    CfTimeRef, CfTimeUnit,
+    discover_time_coordinates, discover_time_coordinates_with_errors,
+    discover_variable_time_coordinate, parse_time_units, time_ref_from_variable, CfCalendar,
+    CfDate, CfDateTime, CfTimeCoordinate, CfTimeOfDay, CfTimeRef, CfTimeUnit,
 };

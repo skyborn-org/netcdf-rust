@@ -1,6 +1,6 @@
 //! Decoders for NetCDF-4 user-defined data values.
 
-use hdf5_reader::{ByteOrder, Dataset, Datatype, StringPadding, StringSize, VarLenKind};
+use hdf5_reader::{ByteOrder, Dataset, Datatype, StringSize, VarLenKind};
 use ndarray::{ArrayD, IxDyn};
 
 use crate::error::{Error, Result};
@@ -16,7 +16,7 @@ pub(crate) enum ValueSource<'a> {
 }
 
 impl ValueSource<'_> {
-    fn vlen_reference_size(self) -> Result<usize> {
+    pub(crate) fn vlen_reference_size(self) -> Result<usize> {
         match self {
             Self::Dataset(dataset) => Ok(dataset.vlen_reference_size()),
             Self::Group(group) => Ok(8 + usize::from(group.offset_size())),
@@ -26,7 +26,7 @@ impl ValueSource<'_> {
         }
     }
 
-    fn resolve_vlen_reference_bytes(self, bytes: &[u8], size: usize) -> Result<Vec<u8>> {
+    pub(crate) fn resolve_vlen_reference_bytes(self, bytes: &[u8], size: usize) -> Result<Vec<u8>> {
         match self {
             Self::Dataset(dataset) => Ok(dataset.resolve_vlen_reference_bytes(bytes, size)?),
             Self::Group(group) => Ok(group.resolve_vlen_reference_bytes(bytes, size)?),
@@ -363,22 +363,26 @@ fn decode_value(source: ValueSource<'_>, dtype: &Datatype, bytes: &[u8]) -> Resu
         Datatype::String {
             size: StringSize::Fixed(len),
             padding,
-            ..
+            encoding,
         } => {
             let len = checked_usize(*len as u64, "fixed string length")?;
             require_len(bytes, len, "fixed string value")?;
-            Ok(NcValue::String(decode_string_bytes(
+            Ok(NcValue::String(crate::text::decode_hdf5_string_bytes(
                 &bytes[..len],
                 *padding,
-            )?))
+                *encoding,
+                None,
+            )))
         }
         Datatype::String {
             size: StringSize::Variable,
             padding,
-            ..
+            encoding,
         } => {
             let raw = source.resolve_vlen_reference_bytes(bytes, 1)?;
-            Ok(NcValue::String(decode_string_bytes(&raw, *padding)?))
+            Ok(NcValue::String(crate::text::decode_hdf5_string_bytes(
+                &raw, *padding, *encoding, None,
+            )))
         }
         Datatype::Enum { .. } => Ok(NcValue::Enum(
             NcValueView::from_source(source, dtype, bytes).enum_value()?,
@@ -422,10 +426,12 @@ fn decode_value(source: ValueSource<'_>, dtype: &Datatype, bytes: &[u8]) -> Resu
             base,
             kind: VarLenKind::String,
             padding,
-            ..
+            encoding,
         } if base.is_vlen_string_base() => {
             let raw = source.resolve_vlen_reference_bytes(bytes, 1)?;
-            Ok(NcValue::String(decode_string_bytes(&raw, *padding)?))
+            Ok(NcValue::String(crate::text::decode_hdf5_string_bytes(
+                &raw, *padding, *encoding, None,
+            )))
         }
         Datatype::VarLen { base, .. } => {
             Ok(NcValue::VLen(decode_vlen_values(source, base, bytes)?))
@@ -502,34 +508,6 @@ fn value_size(source: ValueSource<'_>, dtype: &Datatype) -> Result<usize> {
         } => Ok(*len as usize),
         Datatype::Compound { size, .. } | Datatype::Opaque { size, .. } => Ok(*size as usize),
     }
-}
-
-fn decode_string_bytes(bytes: &[u8], padding: StringPadding) -> Result<String> {
-    let trimmed = match padding {
-        StringPadding::NullTerminate => {
-            let end = bytes
-                .iter()
-                .position(|&byte| byte == 0)
-                .unwrap_or(bytes.len());
-            &bytes[..end]
-        }
-        StringPadding::NullPad => {
-            let end = bytes
-                .iter()
-                .rposition(|&byte| byte != 0)
-                .map_or(0, |idx| idx + 1);
-            &bytes[..end]
-        }
-        StringPadding::SpacePad => {
-            let end = bytes
-                .iter()
-                .rposition(|&byte| byte != b' ')
-                .map_or(0, |idx| idx + 1);
-            &bytes[..end]
-        }
-    };
-    String::from_utf8(trimmed.to_vec())
-        .map_err(|err| Error::InvalidData(format!("invalid string data: {err}")))
 }
 
 fn read_ordered_bytes<const N: usize>(bytes: &[u8], byte_order: ByteOrder) -> Result<[u8; N]> {

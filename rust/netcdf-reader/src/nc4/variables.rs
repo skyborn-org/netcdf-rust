@@ -127,6 +127,10 @@ pub fn extract_variable(
     let (data_size, record_size) = compute_storage_sizes(shape, elem_size, is_unlimited)?;
     let var_attrs = attributes::extract_variable_attributes(ds, metadata_mode)?;
 
+    let chunk_shape = ds
+        .chunks()
+        .map(|dims| dims.into_iter().map(u64::from).collect());
+
     Ok(Some(NcVariable {
         name: leaf_name(ds.name()).to_string(),
         dimensions: var_dims,
@@ -136,6 +140,7 @@ pub fn extract_variable(
         _data_size: data_size,
         is_record_var: is_unlimited,
         record_size,
+        chunk_shape,
     }))
 }
 

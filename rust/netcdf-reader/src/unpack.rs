@@ -5,13 +5,28 @@
 //!
 //! Defaults: `scale_factor = 1.0`, `add_offset = 0.0`.
 //!
+//! Following CF/xarray (`_choose_float_dtype`) and netCDF4-python semantics,
+//! variables whose packed type is 16 bits or narrower (or `float32`) and whose
+//! `scale_factor`/`add_offset` attributes are `float32` or narrow integers
+//! compute in `f32` precision so results match netCDF-C/xarray bitwise.
+//!
 //! The `_Unsigned` attribute marks integers stored in the type of the opposite signedness,
 //! usually because the classic format had no unsigned types. [`SignParams`] recovers their
 //! values, which comes before masking and unpacking.
 
 use ndarray::ArrayD;
 
-use crate::types::{NcType, NcVariable};
+use crate::error::{Error, Result};
+use crate::types::{NcAttrValue, NcType, NcVariable};
+
+/// Target floating-point precision implied by packed data and scale attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpackDtype {
+    /// Compute `stored * scale_factor + add_offset` in `f32` precision.
+    Float32,
+    /// Compute `stored * scale_factor + add_offset` in `f64` precision.
+    Float64,
+}
 
 /// How to reinterpret integers whose `_Unsigned` attribute contradicts their stored type.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,6 +81,11 @@ impl SignParams {
     pub fn apply(&self, data: &mut ArrayD<f64>) {
         data.mapv_inplace(|value| self.reinterpret(value));
     }
+
+    /// Reinterpret every value in an `f32` array.
+    pub fn apply_f32(&self, data: &mut ArrayD<f32>) {
+        data.mapv_inplace(|value| self.reinterpret(f64::from(value)) as f32);
+    }
 }
 
 /// Parameters for unpacking packed variable data.
@@ -73,33 +93,119 @@ impl SignParams {
 pub struct UnpackParams {
     pub scale_factor: f64,
     pub add_offset: f64,
+    /// Precision selected by CF/xarray dtype promotion rules.
+    pub preferred_dtype: UnpackDtype,
 }
 
 impl UnpackParams {
-    /// Extract unpacking parameters from a variable's attributes.
+    /// Extract and validate unpacking parameters from a variable's attributes.
     ///
-    /// Returns `None` if neither `scale_factor` nor `add_offset` is present
-    /// (i.e., no unpacking needed).
-    pub fn from_variable(var: &NcVariable) -> Option<Self> {
-        let scale = var.attribute("scale_factor").and_then(|a| a.value.as_f64());
-        let offset = var.attribute("add_offset").and_then(|a| a.value.as_f64());
+    /// Returns `Ok(None)` when neither `scale_factor` nor `add_offset` is present.
+    /// Returns `Err(Error::InvalidData)` when either attribute has length != 1
+    /// or holds text / non-numeric data.
+    pub fn try_from_variable(var: &NcVariable) -> Result<Option<Self>> {
+        let scale = parse_scale_attr(var, "scale_factor")?;
+        let offset = parse_scale_attr(var, "add_offset")?;
 
         if scale.is_none() && offset.is_none() {
-            return None;
+            return Ok(None);
         }
 
-        Some(UnpackParams {
-            scale_factor: scale.unwrap_or(1.0),
-            add_offset: offset.unwrap_or(0.0),
-        })
+        let var_is_narrow = matches!(
+            var.dtype,
+            NcType::Byte | NcType::UByte | NcType::Short | NcType::UShort | NcType::Float
+        );
+        let scale_is_narrow = scale.is_none_or(|(_, narrow)| narrow);
+        let offset_is_narrow = offset.is_none_or(|(_, narrow)| narrow);
+        let preferred_dtype = if var_is_narrow && scale_is_narrow && offset_is_narrow {
+            UnpackDtype::Float32
+        } else {
+            UnpackDtype::Float64
+        };
+
+        Ok(Some(UnpackParams {
+            scale_factor: scale.map_or(1.0, |(v, _)| v),
+            add_offset: offset.map_or(0.0, |(v, _)| v),
+            preferred_dtype,
+        }))
     }
 
-    /// Apply unpacking: `actual = stored * scale_factor + add_offset`.
+    /// Extract unpacking parameters, returning `None` when absent or invalid.
+    ///
+    /// Prefer [`UnpackParams::try_from_variable`] when malformed multi-element
+    /// or text scale attributes should be rejected.
+    pub fn from_variable(var: &NcVariable) -> Option<Self> {
+        Self::try_from_variable(var).ok().flatten()
+    }
+
+    /// Apply unpacking in-place to an `f64` array.
+    ///
+    /// When `preferred_dtype` is [`UnpackDtype::Float32`], arithmetic executes in
+    /// `f32` before widening back to `f64` so values match netCDF-C/xarray.
     pub fn apply(&self, data: &mut ArrayD<f64>) {
         if self.scale_factor == 1.0 && self.add_offset == 0.0 {
             return;
         }
-        data.mapv_inplace(|v| v * self.scale_factor + self.add_offset);
+        match self.preferred_dtype {
+            UnpackDtype::Float32 => {
+                let scale = self.scale_factor as f32;
+                let offset = self.add_offset as f32;
+                data.mapv_inplace(|v| f64::from((v as f32) * scale + offset));
+            }
+            UnpackDtype::Float64 => {
+                data.mapv_inplace(|v| v * self.scale_factor + self.add_offset);
+            }
+        }
+    }
+
+    /// Apply unpacking in-place to an `f32` array.
+    pub fn apply_f32(&self, data: &mut ArrayD<f32>) {
+        if self.scale_factor == 1.0 && self.add_offset == 0.0 {
+            return;
+        }
+        let scale = self.scale_factor as f32;
+        let offset = self.add_offset as f32;
+        data.mapv_inplace(|v| v * scale + offset);
+    }
+}
+
+/// Parse a scalar numeric `scale_factor` or `add_offset` attribute.
+/// Returns `Ok(Some((value, is_narrow_for_f32)))` when present and valid.
+fn parse_scale_attr(var: &NcVariable, name: &str) -> Result<Option<(f64, bool)>> {
+    let Some(attr) = var.attribute(name) else {
+        return Ok(None);
+    };
+
+    macro_rules! scalar {
+        ($vec:expr, $narrow:expr) => {{
+            if $vec.len() != 1 {
+                return Err(Error::InvalidData(format!(
+                    "attribute '{name}' on variable '{}' must have length 1, got {}",
+                    var.name,
+                    $vec.len()
+                )));
+            }
+            Ok(Some(($vec[0] as f64, $narrow)))
+        }};
+    }
+
+    match &attr.value {
+        NcAttrValue::Bytes(v) => scalar!(v, true),
+        NcAttrValue::UBytes(v) => scalar!(v, true),
+        NcAttrValue::Shorts(v) => scalar!(v, true),
+        NcAttrValue::UShorts(v) => scalar!(v, true),
+        NcAttrValue::Floats(v) => scalar!(v, true),
+        NcAttrValue::Ints(v) => scalar!(v, false),
+        NcAttrValue::UInts(v) => scalar!(v, false),
+        NcAttrValue::Int64s(v) => scalar!(v, false),
+        NcAttrValue::UInt64s(v) => scalar!(v, false),
+        NcAttrValue::Doubles(v) => scalar!(v, false),
+        NcAttrValue::Chars(_) | NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. } => {
+            Err(Error::InvalidData(format!(
+                "attribute '{name}' on variable '{}' must be a numeric scalar, got non-numeric value",
+                var.name
+            )))
+        }
     }
 }
 
@@ -123,6 +229,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         }
     }
 
@@ -194,6 +301,7 @@ mod tests {
         let params = UnpackParams::from_variable(&var).unwrap();
         assert_eq!(params.scale_factor, 0.01);
         assert_eq!(params.add_offset, 0.0);
+        assert_eq!(params.preferred_dtype, UnpackDtype::Float64);
     }
 
     #[test]
@@ -225,5 +333,129 @@ mod tests {
         assert_eq!(data[[0]], 20.0); // 100 * 0.1 + 10
         assert_eq!(data[[1]], 30.0); // 200 * 0.1 + 10
         assert_eq!(data[[2]], 40.0); // 300 * 0.1 + 10
+    }
+
+    #[test]
+    fn float32_scale_and_offset_preserve_float32_semantics() {
+        let var = typed_var(
+            NcType::Short,
+            vec![
+                NcAttribute {
+                    name: "scale_factor".into(),
+                    value: NcAttrValue::Floats(vec![0.01_f32]),
+                },
+                NcAttribute {
+                    name: "add_offset".into(),
+                    value: NcAttrValue::Floats(vec![0.0_f32]),
+                },
+            ],
+        );
+        let params = UnpackParams::try_from_variable(&var).unwrap().unwrap();
+        assert_eq!(params.preferred_dtype, UnpackDtype::Float32);
+
+        let expected = 12345.0_f32 * 0.01_f32 + 0.0_f32;
+        let mut f64_data = arr1(&[12345.0_f64]).into_dyn();
+        params.apply(&mut f64_data);
+        assert_eq!((f64_data[[0]] as f32).to_bits(), expected.to_bits());
+        assert_eq!(f64_data[[0]], f64::from(expected));
+
+        let mut f32_data = arr1(&[12345.0_f32]).into_dyn();
+        params.apply_f32(&mut f32_data);
+        assert_eq!(f32_data[[0]].to_bits(), expected.to_bits());
+    }
+
+    #[test]
+    fn dtype_promotion_matches_cf_xarray_rules() {
+        let f32_scale = vec![NcAttribute {
+            name: "scale_factor".into(),
+            value: NcAttrValue::Floats(vec![0.1]),
+        }];
+        let f64_scale = vec![NcAttribute {
+            name: "scale_factor".into(),
+            value: NcAttrValue::Doubles(vec![0.1]),
+        }];
+        let mixed = vec![
+            NcAttribute {
+                name: "scale_factor".into(),
+                value: NcAttrValue::Floats(vec![0.1]),
+            },
+            NcAttribute {
+                name: "add_offset".into(),
+                value: NcAttrValue::Doubles(vec![1.0]),
+            },
+        ];
+
+        assert_eq!(
+            UnpackParams::try_from_variable(&typed_var(NcType::Byte, f32_scale.clone()))
+                .unwrap()
+                .unwrap()
+                .preferred_dtype,
+            UnpackDtype::Float32
+        );
+        assert_eq!(
+            UnpackParams::try_from_variable(&typed_var(NcType::Short, f32_scale.clone()))
+                .unwrap()
+                .unwrap()
+                .preferred_dtype,
+            UnpackDtype::Float32
+        );
+        assert_eq!(
+            UnpackParams::try_from_variable(&typed_var(NcType::Short, f64_scale.clone()))
+                .unwrap()
+                .unwrap()
+                .preferred_dtype,
+            UnpackDtype::Float64
+        );
+        assert_eq!(
+            UnpackParams::try_from_variable(&typed_var(NcType::Short, mixed))
+                .unwrap()
+                .unwrap()
+                .preferred_dtype,
+            UnpackDtype::Float64
+        );
+        assert_eq!(
+            UnpackParams::try_from_variable(&typed_var(NcType::Int, f32_scale))
+                .unwrap()
+                .unwrap()
+                .preferred_dtype,
+            UnpackDtype::Float64
+        );
+        assert_eq!(
+            UnpackParams::try_from_variable(&typed_var(NcType::Int, f64_scale))
+                .unwrap()
+                .unwrap()
+                .preferred_dtype,
+            UnpackDtype::Float64
+        );
+    }
+
+    #[test]
+    fn rejects_multi_element_empty_and_text_scale_attributes() {
+        let multi = typed_var(
+            NcType::Short,
+            vec![NcAttribute {
+                name: "scale_factor".into(),
+                value: NcAttrValue::Floats(vec![0.1, 0.2]),
+            }],
+        );
+        assert!(UnpackParams::try_from_variable(&multi).is_err());
+
+        let empty = typed_var(
+            NcType::Short,
+            vec![NcAttribute {
+                name: "add_offset".into(),
+                value: NcAttrValue::Doubles(vec![]),
+            }],
+        );
+        assert!(UnpackParams::try_from_variable(&empty).is_err());
+
+        let text = typed_var(
+            NcType::Short,
+            vec![NcAttribute {
+                name: "scale_factor".into(),
+                value: NcAttrValue::Chars("0.01".into()),
+            }],
+        );
+        assert!(UnpackParams::try_from_variable(&text).is_err());
     }
 }

@@ -222,6 +222,21 @@ impl_nc_read_type!(u32, NcType::UInt, 4);
 impl_nc_read_type!(i64, NcType::Int64, 8);
 impl_nc_read_type!(u64, NcType::UInt64, 8);
 
+/// Largest inter-record gap (bytes) merged into one range read on positional storage.
+pub(super) const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
+/// Largest single coalesced read window (bytes) issued on positional storage.
+pub(super) const COALESCE_MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reject classic reads whose decoded buffer would exceed `max_read_bytes`.
+pub(crate) fn check_read_budget(bytes: usize, max_read_bytes: usize, context: &str) -> Result<()> {
+    if bytes > max_read_bytes {
+        return Err(Error::InvalidData(format!(
+            "{context} requires {bytes} bytes, exceeding max_read_bytes limit of {max_read_bytes}"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn subslice<T>(data: &[T], start: usize, end: usize) -> Result<&[T]> {
     data.get(start..end).ok_or_else(|| {
         Error::InvalidData(format!(
@@ -292,6 +307,7 @@ pub fn read_non_record_variable<T: NcReadType>(
 pub(crate) fn read_non_record_variable_from_storage<T: NcReadType>(
     storage: &ClassicStorage,
     var: &NcVariable,
+    max_read_bytes: usize,
 ) -> Result<ArrayD<T>> {
     if var.is_record_var {
         return Err(Error::InvalidData(
@@ -301,6 +317,11 @@ pub(crate) fn read_non_record_variable_from_storage<T: NcReadType>(
 
     let total_elements = checked_non_record_element_count(var)?;
     let total_bytes = variable_data_bytes::<T>(var.name.as_str(), total_elements)?;
+    check_read_budget(
+        total_bytes,
+        max_read_bytes,
+        &format!("variable '{}'", var.name),
+    )?;
     let data = storage.read_range(var.data_offset, total_bytes)?;
     let values = T::decode_bulk_be(data.as_ref(), total_elements)?;
     let shape = checked_variable_shape(var)?;
@@ -314,6 +335,7 @@ pub(crate) fn read_non_record_variable_from_storage<T: NcReadType>(
 pub(crate) fn read_non_record_variable_parallel_from_storage<T: NcReadType>(
     storage: &ClassicStorage,
     var: &NcVariable,
+    max_read_bytes: usize,
 ) -> Result<ArrayD<T>> {
     if var.is_record_var {
         return Err(Error::InvalidData(
@@ -323,9 +345,14 @@ pub(crate) fn read_non_record_variable_parallel_from_storage<T: NcReadType>(
 
     let total_elements = checked_non_record_element_count(var)?;
     let total_bytes = variable_data_bytes::<T>(var.name.as_str(), total_elements)?;
+    check_read_budget(
+        total_bytes,
+        max_read_bytes,
+        &format!("variable '{}'", var.name),
+    )?;
     let policy = storage.parallel_read_policy();
     if total_bytes < policy.min_bytes || total_elements == 0 {
-        return read_non_record_variable_from_storage(storage, var);
+        return read_non_record_variable_from_storage(storage, var, max_read_bytes);
     }
 
     // The parallel path allocates the whole result up front, so validate the
@@ -496,6 +523,7 @@ pub(crate) fn read_record_variable_from_storage<T: NcReadType>(
     var: &NcVariable,
     numrecs: u64,
     record_stride: u64,
+    max_read_bytes: usize,
 ) -> Result<ArrayD<T>> {
     if !var.is_record_var {
         return Err(Error::InvalidData(
@@ -515,6 +543,17 @@ pub(crate) fn read_record_variable_from_storage<T: NcReadType>(
                 var.name
             ))
         })?;
+    let logical_bytes = numrecs_usize.checked_mul(bytes_per_record).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "record variable '{}' logical byte count exceeds platform usize",
+            var.name
+        ))
+    })?;
+    check_read_budget(
+        logical_bytes,
+        max_read_bytes,
+        &format!("record variable '{}'", var.name),
+    )?;
     validate_record_span(
         var,
         numrecs,
@@ -537,6 +576,7 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
     var: &NcVariable,
     numrecs: u64,
     record_stride: u64,
+    max_read_bytes: usize,
 ) -> Result<ArrayD<T>> {
     if !var.is_record_var {
         return Err(Error::InvalidData(
@@ -563,6 +603,11 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
             var.name
         ))
     })?;
+    check_read_budget(
+        logical_bytes,
+        max_read_bytes,
+        &format!("record variable '{}'", var.name),
+    )?;
     validate_record_span(
         var,
         numrecs,
@@ -572,7 +617,13 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
     )?;
     let policy = storage.parallel_read_policy();
     if logical_bytes < policy.min_bytes || numrecs_usize <= 1 {
-        return read_record_variable_from_storage(storage, var, numrecs, record_stride);
+        return read_record_variable_from_storage(
+            storage,
+            var,
+            numrecs,
+            record_stride,
+            max_read_bytes,
+        );
     }
 
     let records_per_chunk = policy
@@ -749,23 +800,191 @@ pub(crate) fn read_record_variable_into_from_storage<T: NcReadType>(
         )));
     }
 
-    for rec in 0..numrecs {
-        let rec_offset = record_byte_offset(var, rec, record_stride)?;
-        let rec_slice = storage.read_range(rec_offset, bytes_per_record)?;
-        let dst_start = crate::types::checked_usize_from_u64(rec, "record index")?
-            .checked_mul(elements_per_record)
-            .ok_or_else(|| {
-                Error::InvalidData(format!(
-                    "record variable '{}' destination offset exceeds platform usize",
-                    var.name
-                ))
-            })?;
-        let dst_end = dst_start.checked_add(elements_per_record).ok_or_else(|| {
-            Error::InvalidData(format!(
-                "record variable '{}' destination range exceeds platform usize",
-                var.name
-            ))
+    let plan = RecordRangeReadPlan {
+        base_offset: var.data_offset,
+        record_stride,
+        elements_per_record,
+        bytes_per_record,
+    };
+    read_strided_record_slabs_into::<T>(storage, &plan, 0, 1, numrecs_usize, dst)
+}
+
+pub(super) struct RecordRangeReadPlan {
+    pub(super) base_offset: u64,
+    pub(super) record_stride: u64,
+    pub(super) elements_per_record: usize,
+    pub(super) bytes_per_record: usize,
+}
+
+/// Read `records` contiguous inner record slabs spaced by `record_step * record_stride`.
+///
+/// Uses direct slice decoding for in-memory/mmap storage (zero per-record `Arc`
+/// clones or temporary allocations) and coalesces nearby slabs into bounded
+/// range windows on positional storage.
+pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
+    storage: &ClassicStorage,
+    plan: &RecordRangeReadPlan,
+    first_record: u64,
+    record_step: u64,
+    records: usize,
+    dst: &mut [T],
+) -> Result<()> {
+    if records == 0 || plan.elements_per_record == 0 {
+        return Ok(());
+    }
+
+    let expected_elements = records
+        .checked_mul(plan.elements_per_record)
+        .ok_or_else(|| {
+            Error::InvalidData("classic record read element count exceeds platform usize".into())
         })?;
+    if dst.len() != expected_elements {
+        return Err(Error::InvalidData(format!(
+            "classic record read destination has {} elements, expected {expected_elements}",
+            dst.len()
+        )));
+    }
+
+    let eff_stride = record_step
+        .checked_mul(plan.record_stride)
+        .ok_or_else(|| Error::InvalidData("classic record stride exceeds u64".into()))?;
+    let first_offset = plan
+        .base_offset
+        .checked_add(
+            first_record
+                .checked_mul(plan.record_stride)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic record byte offset exceeds u64".into())
+                })?,
+        )
+        .ok_or_else(|| Error::InvalidData("classic record byte offset exceeds u64".into()))?;
+
+    // Fast path 1: contiguous packed records (single read + single bulk decode).
+    if eff_stride == plan.bytes_per_record as u64 {
+        let total_bytes = records.checked_mul(plan.bytes_per_record).ok_or_else(|| {
+            Error::InvalidData("classic record contiguous byte count exceeds usize".into())
+        })?;
+        let data = storage.read_range(first_offset, total_bytes)?;
+        return T::decode_bulk_be_into(data.as_ref(), dst);
+    }
+
+    // Fast path 2: in-memory or mmap backing borrows the file slice directly.
+    if let Some(file_bytes) = storage.as_bytes() {
+        let eff_stride_usize =
+            crate::types::checked_usize_from_u64(eff_stride, "classic effective record stride")?;
+        let start_base =
+            crate::types::checked_usize_from_u64(first_offset, "classic record byte offset")?;
+        for ordinal in 0..records {
+            let rec_start = start_base
+                .checked_add(ordinal.checked_mul(eff_stride_usize).ok_or_else(|| {
+                    Error::InvalidData("classic record byte offset exceeds platform usize".into())
+                })?)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic record byte offset exceeds platform usize".into())
+                })?;
+            let rec_end = rec_start
+                .checked_add(plan.bytes_per_record)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic record byte range exceeds platform usize".into())
+                })?;
+            let dst_start = ordinal
+                .checked_mul(plan.elements_per_record)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic record destination offset exceeds usize".into())
+                })?;
+            let dst_end = dst_start
+                .checked_add(plan.elements_per_record)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic record destination range exceeds usize".into())
+                })?;
+            T::decode_bulk_be_into(
+                subslice(file_bytes, rec_start, rec_end)?,
+                subslice_mut(dst, dst_start, dst_end)?,
+            )?;
+        }
+        return Ok(());
+    }
+
+    // Fast path 3: positional storage coalescing nearby record slabs into bounded windows.
+    let gap = eff_stride.saturating_sub(plan.bytes_per_record as u64);
+    let can_coalesce = gap <= COALESCE_MAX_GAP_BYTES
+        && plan.bytes_per_record <= COALESCE_MAX_WINDOW_BYTES
+        && eff_stride <= COALESCE_MAX_WINDOW_BYTES as u64;
+    if can_coalesce && eff_stride > 0 {
+        let eff_stride_usize =
+            crate::types::checked_usize_from_u64(eff_stride, "classic effective record stride")?;
+        let max_extra = COALESCE_MAX_WINDOW_BYTES.saturating_sub(plan.bytes_per_record);
+        let batch_cap = (max_extra.checked_div(eff_stride_usize).unwrap_or(0))
+            .saturating_add(1)
+            .max(1);
+        let mut ordinal = 0usize;
+        while ordinal < records {
+            let batch = records.saturating_sub(ordinal).min(batch_cap);
+            let win_start = first_offset
+                .checked_add((ordinal as u64).checked_mul(eff_stride).ok_or_else(|| {
+                    Error::InvalidData("classic coalesced window offset exceeds u64".into())
+                })?)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic coalesced window offset exceeds u64".into())
+                })?;
+            let win_bytes = (batch.saturating_sub(1))
+                .checked_mul(eff_stride_usize)
+                .and_then(|span| span.checked_add(plan.bytes_per_record))
+                .ok_or_else(|| {
+                    Error::InvalidData("classic coalesced window size exceeds usize".into())
+                })?;
+            let buf = storage.read_range(win_start, win_bytes)?;
+            let raw = buf.as_ref();
+            for inner in 0..batch {
+                let rel_start = inner.checked_mul(eff_stride_usize).ok_or_else(|| {
+                    Error::InvalidData("classic coalesced record offset exceeds usize".into())
+                })?;
+                let rel_end = rel_start
+                    .checked_add(plan.bytes_per_record)
+                    .ok_or_else(|| {
+                        Error::InvalidData("classic coalesced record range exceeds usize".into())
+                    })?;
+                let dst_ordinal = ordinal.checked_add(inner).ok_or_else(|| {
+                    Error::InvalidData("classic destination ordinal exceeds usize".into())
+                })?;
+                let dst_start = dst_ordinal
+                    .checked_mul(plan.elements_per_record)
+                    .ok_or_else(|| {
+                        Error::InvalidData("classic destination offset exceeds usize".into())
+                    })?;
+                let dst_end = dst_start
+                    .checked_add(plan.elements_per_record)
+                    .ok_or_else(|| {
+                        Error::InvalidData("classic destination range exceeds usize".into())
+                    })?;
+                T::decode_bulk_be_into(
+                    subslice(raw, rel_start, rel_end)?,
+                    subslice_mut(dst, dst_start, dst_end)?,
+                )?;
+            }
+            ordinal = ordinal.saturating_add(batch);
+        }
+        return Ok(());
+    }
+
+    // Fallback: sparse large-stride records read individually.
+    for ordinal in 0..records {
+        let rec_offset = first_offset
+            .checked_add((ordinal as u64).checked_mul(eff_stride).ok_or_else(|| {
+                Error::InvalidData("classic record byte offset exceeds u64".into())
+            })?)
+            .ok_or_else(|| Error::InvalidData("classic record byte offset exceeds u64".into()))?;
+        let rec_slice = storage.read_range(rec_offset, plan.bytes_per_record)?;
+        let dst_start = ordinal
+            .checked_mul(plan.elements_per_record)
+            .ok_or_else(|| {
+                Error::InvalidData("classic record destination offset exceeds usize".into())
+            })?;
+        let dst_end = dst_start
+            .checked_add(plan.elements_per_record)
+            .ok_or_else(|| {
+                Error::InvalidData("classic record destination range exceeds usize".into())
+            })?;
         T::decode_bulk_be_into(rec_slice.as_ref(), subslice_mut(dst, dst_start, dst_end)?)?;
     }
 
@@ -992,43 +1211,13 @@ fn read_record_chunk_into<T: NcReadType>(
         )));
     }
 
-    if plan.record_stride == plan.bytes_per_record as u64 {
-        let offset = record_byte_offset(plan.var, first_record, plan.record_stride)?;
-        let bytes = records.checked_mul(plan.bytes_per_record).ok_or_else(|| {
-            Error::InvalidData(format!(
-                "record variable '{}' chunk byte count exceeds platform usize",
-                plan.var.name
-            ))
-        })?;
-        let data = storage.read_range(offset, bytes)?;
-        return T::decode_bulk_be_into(data.as_ref(), dst);
-    }
-
-    for ordinal in 0..records {
-        let record = first_record
-            .checked_add(ordinal as u64)
-            .ok_or_else(|| Error::InvalidData("classic record index exceeds u64".to_string()))?;
-        let offset = record_byte_offset(plan.var, record, plan.record_stride)?;
-        let data = storage.read_range(offset, plan.bytes_per_record)?;
-        let dst_start = ordinal
-            .checked_mul(plan.elements_per_record)
-            .ok_or_else(|| {
-                Error::InvalidData(format!(
-                    "record variable '{}' chunk destination offset exceeds platform usize",
-                    plan.var.name
-                ))
-            })?;
-        let dst_end = dst_start
-            .checked_add(plan.elements_per_record)
-            .ok_or_else(|| {
-                Error::InvalidData(format!(
-                    "record variable '{}' chunk destination range exceeds platform usize",
-                    plan.var.name
-                ))
-            })?;
-        T::decode_bulk_be_into(data.as_ref(), subslice_mut(dst, dst_start, dst_end)?)?;
-    }
-    Ok(())
+    let range_plan = RecordRangeReadPlan {
+        base_offset: plan.var.data_offset,
+        record_stride: plan.record_stride,
+        elements_per_record: plan.elements_per_record,
+        bytes_per_record: plan.bytes_per_record,
+    };
+    read_strided_record_slabs_into::<T>(storage, &range_plan, first_record, 1, records, dst)
 }
 
 #[cfg(test)]
@@ -1059,6 +1248,7 @@ mod tests {
             _data_size: 12,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let arr: ArrayD<f32> = read_non_record_variable(&file_data, &var).unwrap();
@@ -1089,6 +1279,7 @@ mod tests {
             _data_size: 12,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let mut dst = [0.0f32; 3];
@@ -1125,6 +1316,7 @@ mod tests {
             _data_size: 24,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let arr: ArrayD<i32> = read_non_record_variable(&file_data, &var).unwrap();
@@ -1150,6 +1342,7 @@ mod tests {
             _data_size: 12,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let mut dst = [0.0f32; 2];
@@ -1169,6 +1362,7 @@ mod tests {
                 _data_size: 0,
                 is_record_var: true,
                 record_size: 20, // 5 floats
+                chunk_shape: None,
             },
             NcVariable {
                 name: "b".to_string(),
@@ -1179,6 +1373,7 @@ mod tests {
                 _data_size: 0,
                 is_record_var: true,
                 record_size: 6, // 3 shorts -> padded to 8
+                chunk_shape: None,
             },
             NcVariable {
                 name: "c".to_string(),
@@ -1189,6 +1384,7 @@ mod tests {
                 _data_size: 100,
                 is_record_var: false, // not a record var, should be excluded
                 record_size: 0,
+                chunk_shape: None,
             },
         ];
         // a: 20 (already 4-aligned), b: 6 -> 8 = total 28
@@ -1209,6 +1405,7 @@ mod tests {
                 _data_size: 0,
                 is_record_var: true,
                 record_size: u64::MAX,
+                chunk_shape: None,
             },
             NcVariable {
                 name: "small".to_string(),
@@ -1219,6 +1416,7 @@ mod tests {
                 _data_size: 0,
                 is_record_var: true,
                 record_size: 4,
+                chunk_shape: None,
             },
         ];
 
@@ -1238,6 +1436,7 @@ mod tests {
                 _data_size: 0,
                 is_record_var: true,
                 record_size: u64::MAX - 7,
+                chunk_shape: None,
             },
             NcVariable {
                 name: "b".to_string(),
@@ -1248,6 +1447,7 @@ mod tests {
                 _data_size: 0,
                 is_record_var: true,
                 record_size: 8,
+                chunk_shape: None,
             },
         ];
 
@@ -1290,6 +1490,7 @@ mod tests {
             _data_size: 0,
             is_record_var: true,
             record_size: 8,
+            chunk_shape: None,
         };
 
         let arr: ArrayD<f32> = read_record_variable(&file_data, &var, 3, 8).unwrap();
@@ -1332,6 +1533,7 @@ mod tests {
             _data_size: 0,
             is_record_var: true,
             record_size: 8,
+            chunk_shape: None,
         };
 
         let mut dst = [0.0f32; 6];
@@ -1361,6 +1563,7 @@ mod tests {
             _data_size: 0,
             is_record_var: true,
             record_size: 8,
+            chunk_shape: None,
         };
 
         let mut dst = [0.0f32; 5];
@@ -1390,6 +1593,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let err = read_non_record_variable::<f32>(&[], &var).unwrap_err();
@@ -1423,6 +1627,7 @@ mod tests {
             _data_size: 0,
             is_record_var: true,
             record_size: 4,
+            chunk_shape: None,
         };
 
         let err = read_record_variable::<f32>(&[], &var, 1, 4).unwrap_err();
@@ -1451,6 +1656,7 @@ mod tests {
             _data_size: 0,
             is_record_var: true,
             record_size: 4,
+            chunk_shape: None,
         };
 
         let err = read_record_variable::<f32>(&[], &var, 1, 4).unwrap_err();

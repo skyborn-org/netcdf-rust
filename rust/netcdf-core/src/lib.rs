@@ -377,6 +377,8 @@ pub struct NcVariable {
     pub is_record_var: bool,
     #[doc(hidden)]
     pub record_size: u64,
+    /// On-disk chunk dimensions for chunked NetCDF-4/HDF5 variables.
+    pub chunk_shape: Option<Vec<u64>>,
 }
 
 impl NcVariable {
@@ -422,6 +424,10 @@ impl NcVariable {
 
     pub fn ndim(&self) -> usize {
         self.dimensions.len()
+    }
+
+    pub fn chunk_shape(&self) -> Option<&[u64]> {
+        self.chunk_shape.as_deref()
     }
 
     pub fn num_elements(&self) -> Result<u64> {

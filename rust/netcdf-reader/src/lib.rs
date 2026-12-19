@@ -27,6 +27,7 @@
 pub mod classic;
 pub mod error;
 pub mod masked;
+mod text;
 pub mod types;
 pub mod unpack;
 
@@ -49,6 +50,7 @@ pub use hdf5_reader::{
     RangeRequestStorage, Storage, StorageBuffer,
 };
 pub use types::*;
+pub use unpack::UnpackDtype;
 #[cfg(feature = "netcdf4")]
 pub use user_defined::{
     NcArrayValue, NcCompoundFieldView, NcCompoundValueField, NcEnumValue, NcValue, NcValueView,
@@ -377,7 +379,8 @@ impl NcFile {
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
-                let classic = classic::ClassicFile::from_storage(storage, format)?;
+                let classic = classic::ClassicFile::from_storage(storage, format)?
+                    .with_max_read_bytes(options.max_read_bytes);
                 Ok(NcFile {
                     format,
                     inner: NcFileInner::Classic(classic),
@@ -400,7 +403,8 @@ impl NcFile {
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
-                let classic = classic::ClassicFile::from_bytes(data, format)?;
+                let classic = classic::ClassicFile::from_bytes(data, format)?
+                    .with_max_read_bytes(options.max_read_bytes);
                 Ok(NcFile {
                     format,
                     inner: NcFileInner::Classic(classic),
@@ -523,11 +527,21 @@ impl NcFile {
         Ok(variable_axes_in_tree(self.root_group()?, variable, name))
     }
 
-    /// Discover CF time coordinate variables in a group.
+    /// Discover CF time coordinate variables in a group, skipping malformed variables.
     #[cfg(feature = "cf")]
     pub fn cf_time_coordinates(&self, group_path: &str) -> Result<Vec<cf::CfTimeCoordinate<'_>>> {
         let group = self.group(group_path)?;
         cf::discover_time_coordinates(group)
+    }
+
+    /// Discover CF time coordinate variables in a group and return per-variable parse errors.
+    #[cfg(feature = "cf")]
+    pub fn cf_time_coordinates_with_errors(
+        &self,
+        group_path: &str,
+    ) -> Result<(Vec<cf::CfTimeCoordinate<'_>>, Vec<(String, Error)>)> {
+        let group = self.group(group_path)?;
+        Ok(cf::discover_time_coordinates_with_errors(group))
     }
 
     /// Discover the CF time coordinate used by a variable, if one exists.
@@ -696,6 +710,25 @@ impl NcFile {
         }
     }
 
+    /// Read a variable with automatic type promotion to f32.
+    pub fn read_variable_as_f32(&self, name: &str) -> Result<ArrayD<f32>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_variable_as_f32(name),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_variable_as_f32(name),
+        }
+    }
+
+    /// Read raw element byte payloads from a string or char variable so callers
+    /// can apply a custom character codec.
+    pub fn read_variable_string_bytes(&self, name: &str) -> Result<Vec<Vec<u8>>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_variable_string_bytes(name),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_variable_string_bytes(name),
+        }
+    }
+
     /// Read a string variable as a single string.
     ///
     /// Use [`NcFile::read_variable_as_strings`] when the variable contains
@@ -802,33 +835,105 @@ impl NcFile {
     /// Read a variable and apply `scale_factor`/`add_offset` unpacking.
     ///
     /// Returns `actual = stored * scale_factor + add_offset`.
-    /// If neither attribute is present, returns the raw data as f64.
+    /// When the variable is 16-bit or narrower (or `float32`) and both scale
+    /// attributes are `float32` or narrow integers, arithmetic executes in `f32`
+    /// before widening to `f64` so values match netCDF-C/xarray.
+    /// Multi-element or non-numeric scale attributes return `Error::InvalidData`.
     /// Integers take any signedness declared by `_Unsigned`.
-    /// Uses type-promoting read so it works with any numeric storage type.
     pub fn read_variable_unpacked(&self, name: &str) -> Result<ArrayD<f64>> {
         let var = self.variable(name)?;
         let data = self.read_variable_as_f64(name)?;
-        Ok(CfDecode::Unpack.apply(var, data))
+        CfDecode::Unpack.apply_checked(var, data, true)
     }
 
-    /// Read a variable, replace `_FillValue`/`missing_value` with NaN,
+    /// Read a variable and unpack directly into `f32` without widening to `f64`.
+    pub fn read_variable_unpacked_f32(&self, name: &str) -> Result<ArrayD<f32>> {
+        let var = self.variable(name)?;
+        let data = self.read_variable_as_f32(name)?;
+        CfDecode::Unpack.apply_f32_checked(var, data, true)
+    }
+
+    /// Read a variable, replace `_FillValue`/`missing_value` (or NetCDF default
+    /// fill when `_FillValue` is absent, excluding `NC_BYTE`) with NaN,
     /// and mask values outside `valid_min`/`valid_max`/`valid_range`.
     /// Integers take any signedness declared by `_Unsigned`.
-    /// Uses type-promoting read so it works with any numeric storage type.
     pub fn read_variable_masked(&self, name: &str) -> Result<ArrayD<f64>> {
+        self.read_variable_masked_with_options(name, true)
+    }
+
+    /// Read a variable with masking and explicit control over implicit default fill masking.
+    pub fn read_variable_masked_with_options(
+        &self,
+        name: &str,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f64>> {
         let var = self.variable(name)?;
         let data = self.read_variable_as_f64(name)?;
-        Ok(CfDecode::Mask.apply(var, data))
+        CfDecode::Mask.apply_checked(var, data, mask_default_fill)
     }
 
     /// Read a variable with both masking and unpacking (CF spec order).
     ///
-    /// Order: read → apply `_Unsigned` → mask fill/missing → unpack (scale+offset).
-    /// Uses type-promoting read so it works with any numeric storage type.
+    /// Order: read → apply `_Unsigned` → mask fill/missing (incl. default fill) → unpack (scale+offset).
     pub fn read_variable_unpacked_masked(&self, name: &str) -> Result<ArrayD<f64>> {
+        self.read_variable_unpacked_masked_with_options(name, true)
+    }
+
+    /// Read a variable with masking and unpacking, controlling implicit default fill masking.
+    pub fn read_variable_unpacked_masked_with_options(
+        &self,
+        name: &str,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f64>> {
         let var = self.variable(name)?;
         let data = self.read_variable_as_f64(name)?;
-        Ok(CfDecode::MaskAndUnpack.apply(var, data))
+        CfDecode::MaskAndUnpack.apply_checked(var, data, mask_default_fill)
+    }
+
+    /// Read a variable with masking and unpacking directly into `f32`.
+    pub fn read_variable_unpacked_masked_f32(&self, name: &str) -> Result<ArrayD<f32>> {
+        self.read_variable_unpacked_masked_f32_with_options(name, true)
+    }
+
+    /// Read a variable with masking and unpacking into `f32`, controlling default fill masking.
+    pub fn read_variable_unpacked_masked_f32_with_options(
+        &self,
+        name: &str,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f32>> {
+        let var = self.variable(name)?;
+        let data = self.read_variable_as_f32(name)?;
+        CfDecode::MaskAndUnpack.apply_f32_checked(var, data, mask_default_fill)
+    }
+
+    /// Read a variable using CF/xarray dtype selection (`f32` for narrow packed data with
+    /// `f32` scale attributes, `f64` otherwise).
+    pub fn read_variable_decoded(
+        &self,
+        name: &str,
+        mask: bool,
+        unpack_values: bool,
+        mask_default_fill: bool,
+    ) -> Result<CfDecodedArray> {
+        let var = self.variable(name)?;
+        let mode = CfDecode::from_flags(mask, unpack_values)?;
+        let preferred = unpack::UnpackParams::try_from_variable(var)?
+            .map_or(UnpackDtype::Float64, |p| p.preferred_dtype);
+        if unpack_values && preferred == UnpackDtype::Float32 {
+            let data = self.read_variable_as_f32(name)?;
+            Ok(CfDecodedArray::Float32(mode.apply_f32_checked(
+                var,
+                data,
+                mask_default_fill,
+            )?))
+        } else {
+            let data = self.read_variable_as_f64(name)?;
+            Ok(CfDecodedArray::Float64(mode.apply_checked(
+                var,
+                data,
+                mask_default_fill,
+            )?))
+        }
     }
 
     // ----- Slice API -----
@@ -876,6 +981,19 @@ impl NcFile {
         }
     }
 
+    /// Read a slice of a variable with automatic type promotion to f32.
+    pub fn read_variable_slice_as_f32(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+    ) -> Result<ArrayD<f32>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_variable_slice_as_f32(name, selection),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_variable_slice_as_f32(name, selection),
+        }
+    }
+
     /// Read a slice with `scale_factor`/`add_offset` unpacking.
     pub fn read_variable_slice_unpacked(
         &self,
@@ -884,7 +1002,18 @@ impl NcFile {
     ) -> Result<ArrayD<f64>> {
         let var = self.variable(name)?;
         let data = self.read_variable_slice_as_f64(name, selection)?;
-        Ok(CfDecode::Unpack.apply(var, data))
+        CfDecode::Unpack.apply_checked(var, data, true)
+    }
+
+    /// Read a slice and unpack directly into `f32`.
+    pub fn read_variable_slice_unpacked_f32(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+    ) -> Result<ArrayD<f32>> {
+        let var = self.variable(name)?;
+        let data = self.read_variable_slice_as_f32(name, selection)?;
+        CfDecode::Unpack.apply_f32_checked(var, data, true)
     }
 
     /// Read a slice with fill/missing value masking.
@@ -893,9 +1022,19 @@ impl NcFile {
         name: &str,
         selection: &NcSliceInfo,
     ) -> Result<ArrayD<f64>> {
+        self.read_variable_slice_masked_with_options(name, selection, true)
+    }
+
+    /// Read a slice with masking and explicit control over implicit default fill masking.
+    pub fn read_variable_slice_masked_with_options(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f64>> {
         let var = self.variable(name)?;
         let data = self.read_variable_slice_as_f64(name, selection)?;
-        Ok(CfDecode::Mask.apply(var, data))
+        CfDecode::Mask.apply_checked(var, data, mask_default_fill)
     }
 
     /// Read a slice with both masking and unpacking (CF spec order).
@@ -904,9 +1043,70 @@ impl NcFile {
         name: &str,
         selection: &NcSliceInfo,
     ) -> Result<ArrayD<f64>> {
+        self.read_variable_slice_unpacked_masked_with_options(name, selection, true)
+    }
+
+    /// Read a slice with masking and unpacking, controlling implicit default fill masking.
+    pub fn read_variable_slice_unpacked_masked_with_options(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f64>> {
         let var = self.variable(name)?;
         let data = self.read_variable_slice_as_f64(name, selection)?;
-        Ok(CfDecode::MaskAndUnpack.apply(var, data))
+        CfDecode::MaskAndUnpack.apply_checked(var, data, mask_default_fill)
+    }
+
+    /// Read a slice with masking and unpacking directly into `f32`.
+    pub fn read_variable_slice_unpacked_masked_f32(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+    ) -> Result<ArrayD<f32>> {
+        self.read_variable_slice_unpacked_masked_f32_with_options(name, selection, true)
+    }
+
+    /// Read a slice with masking and unpacking into `f32`, controlling default fill masking.
+    pub fn read_variable_slice_unpacked_masked_f32_with_options(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f32>> {
+        let var = self.variable(name)?;
+        let data = self.read_variable_slice_as_f32(name, selection)?;
+        CfDecode::MaskAndUnpack.apply_f32_checked(var, data, mask_default_fill)
+    }
+
+    /// Read a slice using CF/xarray dtype selection (`f32` or `f64`).
+    pub fn read_variable_slice_decoded(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mask: bool,
+        unpack_values: bool,
+        mask_default_fill: bool,
+    ) -> Result<CfDecodedArray> {
+        let var = self.variable(name)?;
+        let mode = CfDecode::from_flags(mask, unpack_values)?;
+        let preferred = unpack::UnpackParams::try_from_variable(var)?
+            .map_or(UnpackDtype::Float64, |p| p.preferred_dtype);
+        if unpack_values && preferred == UnpackDtype::Float32 {
+            let data = self.read_variable_slice_as_f32(name, selection)?;
+            Ok(CfDecodedArray::Float32(mode.apply_f32_checked(
+                var,
+                data,
+                mask_default_fill,
+            )?))
+        } else {
+            let data = self.read_variable_slice_as_f64(name, selection)?;
+            Ok(CfDecodedArray::Float64(mode.apply_checked(
+                var,
+                data,
+                mask_default_fill,
+            )?))
+        }
     }
 
     // ----- Lazy Slice Iterator -----
@@ -942,6 +1142,13 @@ impl NcFile {
     }
 }
 
+/// Output of CF-decoded reads whose floating-point precision follows xarray/netCDF-C rules.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CfDecodedArray {
+    Float32(ArrayD<f32>),
+    Float64(ArrayD<f64>),
+}
+
 /// Which CF decoding steps a read applies to its promoted values.
 #[derive(Clone, Copy, PartialEq)]
 enum CfDecode {
@@ -951,21 +1158,63 @@ enum CfDecode {
 }
 
 impl CfDecode {
-    fn apply(self, var: &NcVariable, mut data: ArrayD<f64>) -> ArrayD<f64> {
+    fn from_flags(mask: bool, unpack_values: bool) -> Result<Self> {
+        match (mask, unpack_values) {
+            (false, true) => Ok(Self::Unpack),
+            (true, false) => Ok(Self::Mask),
+            (true, true) => Ok(Self::MaskAndUnpack),
+            (false, false) => Err(Error::InvalidData(
+                "at least one of mask or unpack must be enabled for CF decode".into(),
+            )),
+        }
+    }
+
+    fn apply_checked(
+        self,
+        var: &NcVariable,
+        mut data: ArrayD<f64>,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f64>> {
         if let Some(sign) = unpack::SignParams::from_variable(var) {
             sign.apply(&mut data);
         }
         if self != CfDecode::Unpack {
-            if let Some(mask) = masked::MaskParams::from_variable(var) {
+            if let Some(mask) =
+                masked::MaskParams::from_variable_with_options(var, mask_default_fill)
+            {
                 mask.apply(&mut data);
             }
         }
         if self != CfDecode::Mask {
-            if let Some(unpack) = unpack::UnpackParams::from_variable(var) {
+            if let Some(unpack) = unpack::UnpackParams::try_from_variable(var)? {
                 unpack.apply(&mut data);
             }
         }
-        data
+        Ok(data)
+    }
+
+    fn apply_f32_checked(
+        self,
+        var: &NcVariable,
+        mut data: ArrayD<f32>,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<f32>> {
+        if let Some(sign) = unpack::SignParams::from_variable(var) {
+            sign.apply_f32(&mut data);
+        }
+        if self != CfDecode::Unpack {
+            if let Some(mask) =
+                masked::MaskParams::from_variable_with_options(var, mask_default_fill)
+            {
+                mask.apply_f32(&mut data);
+            }
+        }
+        if self != CfDecode::Mask {
+            if let Some(unpack) = unpack::UnpackParams::try_from_variable(var)? {
+                unpack.apply_f32(&mut data);
+            }
+        }
+        Ok(data)
     }
 }
 
@@ -992,9 +1241,8 @@ pub struct NcOpenOptions {
     /// [`hdf5_reader::OpenOptions::max_chunk_bytes`].
     #[cfg(feature = "netcdf4")]
     pub max_chunk_bytes: usize,
-    /// Largest decoded selection one read call may allocate (NC4 only). Default: unlimited; see
-    /// [`hdf5_reader::OpenOptions::max_read_bytes`].
-    #[cfg(feature = "netcdf4")]
+    /// Largest decoded selection one read call may allocate (Classic CDF-1/2/5 and NC4).
+    /// Default: `usize::MAX` (unlimited).
     pub max_read_bytes: usize,
     /// Largest object header the reader will parse (NC4 only). Default:
     /// [`hdf5_reader::DEFAULT_MAX_OBJECT_HEADER_BYTES`]; see
@@ -1033,8 +1281,7 @@ impl Default for NcOpenOptions {
             external_link_resolver: None,
             #[cfg(feature = "netcdf4")]
             max_chunk_bytes: hdf5_reader::DEFAULT_MAX_CHUNK_BYTES,
-            #[cfg(feature = "netcdf4")]
-            max_read_bytes: hdf5_reader::DEFAULT_MAX_READ_BYTES,
+            max_read_bytes: usize::MAX,
             #[cfg(feature = "netcdf4")]
             max_object_header_bytes: hdf5_reader::DEFAULT_MAX_OBJECT_HEADER_BYTES,
         }
@@ -1057,10 +1304,11 @@ impl NcFile {
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
-                let file = File::open(path)?;
+                // Reuse the already-opened file handle for mmap (avoids a duplicate open).
                 // SAFETY: read-only mapping; caller must not modify the file concurrently.
                 let mmap = unsafe { Mmap::map(&file)? };
-                let classic = classic::ClassicFile::from_mmap(mmap, format)?;
+                let classic = classic::ClassicFile::from_mmap(mmap, format)?
+                    .with_max_read_bytes(options.max_read_bytes);
                 Ok(NcFile {
                     format,
                     inner: NcFileInner::Classic(classic),
@@ -1599,6 +1847,108 @@ mod tests {
 
     #[cfg(feature = "netcdf4")]
     #[test]
+    fn classic_interleaved_record_slice_coalesces_range_reads() {
+        let records: Vec<(i32, i16)> = (0..16).map(|i| (i * 10, i as i16)).collect();
+        let fixture = streaming_cdf1_two_record_var_fixture(&records);
+        let storage = Arc::new(CountingStorage::new(fixture));
+        let file = NcFile::from_storage(storage.clone()).unwrap();
+        let reads_before = storage.reads().len();
+        let selection = NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Slice {
+                start: 0,
+                end: 16,
+                step: 1,
+            }],
+        };
+        let temps: ndarray::ArrayD<i32> = file.read_variable_slice("temp", &selection).unwrap();
+        assert_eq!(
+            temps.as_slice().unwrap(),
+            &(0..16).map(|i| i * 10).collect::<Vec<_>>()[..]
+        );
+        // All 16 interleaved records fit in a single coalesced window read.
+        assert_eq!(storage.reads().len() - reads_before, 1);
+
+        let reads_before_strided = storage.reads().len();
+        let strided = NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Slice {
+                start: 1,
+                end: 16,
+                step: 2,
+            }],
+        };
+        let even_temps: ndarray::ArrayD<i32> = file.read_variable_slice("temp", &strided).unwrap();
+        assert_eq!(
+            even_temps.as_slice().unwrap(),
+            &(1..16).step_by(2).map(|i| i * 10).collect::<Vec<_>>()[..]
+        );
+        assert_eq!(storage.reads().len() - reads_before_strided, 1);
+    }
+
+    #[test]
+    fn classic_latin1_attribute_and_char_encoding_preserve_bytes() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"CDF\x01");
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        // dim_list: strlen = 8
+        buf.extend_from_slice(&0x0000_000Au32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_cdf1_name(&mut buf, "strlen");
+        buf.extend_from_slice(&8u32.to_be_bytes());
+        // global attr: title = b"Universit\xe4t" (Latin-1)
+        let title = b"Universit\xe4t";
+        buf.extend_from_slice(&0x0000_000Cu32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_cdf1_name(&mut buf, "title");
+        buf.extend_from_slice(&2u32.to_be_bytes()); // NC_CHAR
+        buf.extend_from_slice(&(title.len() as u32).to_be_bytes());
+        buf.extend_from_slice(title);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        // var_list: 1 char variable "name" with _Encoding = "latin-1"
+        buf.extend_from_slice(&0x0000_000Bu32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_cdf1_name(&mut buf, "name");
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        // var attrs: _Encoding = "latin-1"
+        let enc = b"latin-1";
+        buf.extend_from_slice(&0x0000_000Cu32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_cdf1_name(&mut buf, "_Encoding");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&(enc.len() as u32).to_be_bytes());
+        buf.extend_from_slice(enc);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&2u32.to_be_bytes()); // NC_CHAR
+        buf.extend_from_slice(&8u32.to_be_bytes()); // vsize
+        let offset_pos = buf.len();
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        let data_offset = buf.len() as u32;
+        buf[offset_pos..offset_pos + 4].copy_from_slice(&data_offset.to_be_bytes());
+        // Bytes 0xC3 0xA9 are valid UTF-8 ("é") but must decode as "Ã©" under _Encoding="latin-1".
+        buf.extend_from_slice(b"Z\xfcrich\xc3\xa9");
+
+        let file = NcFile::from_bytes(&buf).unwrap();
+        assert_eq!(
+            file.global_attribute("title")
+                .unwrap()
+                .value
+                .as_string()
+                .unwrap(),
+            "Universität"
+        );
+        assert_eq!(file.read_variable_as_string("name").unwrap(), "ZürichÃ©");
+        assert_eq!(
+            file.read_variable_string_bytes("name").unwrap(),
+            vec![b"Z\xfcrich\xc3\xa9".to_vec()]
+        );
+    }
+
+    #[cfg(feature = "netcdf4")]
+    #[test]
     fn streaming_cdf1_from_storage_derives_numrecs() {
         let file = NcFile::from_storage(Arc::new(BytesStorage::new(
             streaming_cdf1_record_fixture(&[10, 20, 30], &[]),
@@ -1842,6 +2192,7 @@ mod tests {
                 _data_size: 0,
                 is_record_var: false,
                 record_size: 0,
+                chunk_shape: None,
             }
         }
 

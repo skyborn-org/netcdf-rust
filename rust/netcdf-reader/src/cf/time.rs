@@ -35,13 +35,15 @@ pub enum CfCalendar {
     Day360,
     /// Julian calendar.
     Julian,
+    /// CF-1.9 `none` calendar (no calendar arithmetic defined).
+    None,
 }
 
 impl CfCalendar {
     /// Parse a calendar name from a CF `calendar` attribute value.
     ///
-    /// Unrecognized names (including `none`) are rejected instead of being
-    /// silently treated as `standard`.
+    /// Recognizes CF-1.9 `none` as [`CfCalendar::None`]. Other unrecognized
+    /// names are rejected instead of being silently treated as `standard`.
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_lowercase().as_str() {
             "standard" | "gregorian" => Ok(CfCalendar::Standard),
@@ -50,6 +52,7 @@ impl CfCalendar {
             "all_leap" | "366_day" => Ok(CfCalendar::AllLeap),
             "360_day" => Ok(CfCalendar::Day360),
             "julian" => Ok(CfCalendar::Julian),
+            "none" => Ok(CfCalendar::None),
             other => Err(Error::InvalidData(format!(
                 "unsupported CF calendar '{other}'"
             ))),
@@ -234,15 +237,30 @@ pub fn time_ref_from_variable(var: &NcVariable) -> Result<Option<CfTimeRef>> {
     parse_time_units(&units, calendar).map(Some)
 }
 
-/// Discover CF time coordinate variables in a group.
+/// Discover CF time coordinate variables in a group, isolating malformed variables.
 ///
 /// Only true coordinate variables are considered. Non-time coordinate variables
-/// are skipped, while malformed time metadata is returned as an error.
+/// are skipped, and malformed time metadata on one variable does not prevent
+/// discovering valid time coordinates on sibling variables.
+/// Use [`discover_time_coordinates_with_errors`] to inspect skipped errors.
 pub fn discover_time_coordinates(group: &NcGroup) -> Result<Vec<CfTimeCoordinate<'_>>> {
+    Ok(discover_time_coordinates_with_errors(group).0)
+}
+
+/// Discover CF time coordinate variables in a group and return per-variable parse errors.
+pub fn discover_time_coordinates_with_errors(
+    group: &NcGroup,
+) -> (Vec<CfTimeCoordinate<'_>>, Vec<(String, Error)>) {
     let mut coordinates = Vec::new();
+    let mut errors = Vec::new();
     for variable in group.coordinate_variables() {
-        let Some(time_ref) = time_ref_from_variable(variable)? else {
-            continue;
+        let time_ref = match time_ref_from_variable(variable) {
+            Ok(Some(time_ref)) => time_ref,
+            Ok(None) => continue,
+            Err(err) => {
+                errors.push((variable.name.clone(), err));
+                continue;
+            }
         };
         let Some(dimension) = variable.coordinate_dimension() else {
             continue;
@@ -253,7 +271,7 @@ pub fn discover_time_coordinates(group: &NcGroup) -> Result<Vec<CfTimeCoordinate
             time_ref,
         });
     }
-    Ok(coordinates)
+    (coordinates, errors)
 }
 
 /// Discover the CF time coordinate used by a variable, if one exists.
@@ -300,7 +318,9 @@ fn split_time_units(units: &str) -> Result<(&str, &str)> {
     }
 }
 
-/// Parse the epoch date/time string in a calendar-aware way.
+/// Parse the epoch date/time string in a calendar-aware way, applying any
+/// trailing timezone designator (`Z`, `UTC`, `GMT`, `±hh`, `±hhmm`, `±hh:mm`)
+/// so the returned epoch is the UTC instant per udunits/CF rules.
 fn parse_epoch(s: &str, calendar: CfCalendar) -> Result<CfDateTime> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -309,16 +329,42 @@ fn parse_epoch(s: &str, calendar: CfCalendar) -> Result<CfDateTime> {
 
     let (date_part, time_part) = split_epoch_date_time(trimmed);
     let (year, month, day) = parse_date(date_part)?;
-    let time = match time_part {
-        Some(time) => parse_time_of_day(time)?,
-        None => CfTimeOfDay::new(0, 0, 0, 0)?,
+    let (time, tz_offset_nanos) = match time_part {
+        Some(time_and_tz) => {
+            let (time_str, tz_offset) = split_time_and_tz(time_and_tz)?;
+            (parse_time_of_day(time_str)?, tz_offset)
+        }
+        None => (CfTimeOfDay::new(0, 0, 0, 0)?, 0),
     };
 
-    CfDateTime::new(calendar, CfDate::new(year, month, day), time)
+    let local = CfDateTime::new(calendar, CfDate::new(year, month, day), time)?;
+    if tz_offset_nanos == 0 {
+        return Ok(local);
+    }
+    if calendar == CfCalendar::None {
+        let shifted = add_nanoseconds(
+            CfDateTime::new(
+                CfCalendar::ProlepticGregorian,
+                CfDate::new(year, month, day),
+                time,
+            )?,
+            -tz_offset_nanos,
+        )?;
+        return Ok(CfDateTime {
+            calendar: CfCalendar::None,
+            ..shifted
+        });
+    }
+    add_nanoseconds(local, -tz_offset_nanos)
 }
 
 /// Decode a numeric time value to an exact CF calendar date-time.
 pub fn decode_time_exact(value: f64, time_ref: &CfTimeRef) -> Result<CfDateTime> {
+    if time_ref.calendar == CfCalendar::None {
+        return Err(Error::InvalidData(
+            "cannot decode calendar date-times for CF calendar 'none'".into(),
+        ));
+    }
     let offset = offset_from_value(value, time_ref.unit, time_ref.calendar)?;
     add_offset(time_ref.epoch, offset)
 }
@@ -362,15 +408,119 @@ struct CalendarOffset {
 }
 
 fn split_epoch_date_time(s: &str) -> (&str, Option<&str>) {
-    if let Some((date, time)) = s.split_once('T') {
-        let time = time.trim();
-        return (date.trim(), (!time.is_empty()).then_some(time));
+    let Some(idx) = s.find(|c: char| c.is_whitespace() || c == 'T' || c == 't') else {
+        return (s.trim(), None);
+    };
+    let date = s.get(..idx).unwrap_or("").trim();
+    let rest = s
+        .get(idx..)
+        .and_then(|tail| tail.chars().next().map(|ch| &tail[ch.len_utf8()..]))
+        .map(str::trim)
+        .filter(|time| !time.is_empty());
+    (date, rest)
+}
+
+/// Split a trailing timezone designator off the time-of-day field and return
+/// `(time_without_tz, offset_east_of_utc_in_nanoseconds)`.
+fn split_time_and_tz(s: &str) -> Result<(&str, i128)> {
+    let trimmed = s.trim();
+    if let Some((head, tail)) = trimmed.rsplit_once(char::is_whitespace) {
+        let offset = parse_tz_suffix(tail)?;
+        return Ok((head.trim_end(), offset));
     }
 
-    let mut parts = s.splitn(2, char::is_whitespace);
-    let date = parts.next().unwrap_or("").trim();
-    let time = parts.next().map(str::trim).filter(|time| !time.is_empty());
-    (date, time)
+    // Handle attached zone suffixes like `00:00:00Z`, `00:00:00.5+05:30`, `00:00:00UTC`.
+    if let Some(prefix) = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+    {
+        return Ok((prefix, 0));
+    }
+    if let Some(split_at) = trimmed.len().checked_sub(3) {
+        if let (Some(prefix), Some(suffix)) = (trimmed.get(..split_at), trimmed.get(split_at..)) {
+            if (suffix.eq_ignore_ascii_case("UTC") || suffix.eq_ignore_ascii_case("GMT"))
+                && prefix.bytes().last().is_some_and(|b| b.is_ascii_digit())
+            {
+                return Ok((prefix, 0));
+            }
+        }
+    }
+    if let Some(pos) = trimmed.rfind(['+', '-']) {
+        let offset = parse_tz_suffix(&trimmed[pos..])?;
+        return Ok((&trimmed[..pos], offset));
+    }
+
+    Ok((trimmed, 0))
+}
+
+/// Parse a timezone suffix: `Z`, `UTC`, `GMT` (case-insensitive), or
+/// `±h`, `±hh`, `±hhmm`, `±h:mm`, `±hh:mm`.
+fn parse_tz_suffix(tz: &str) -> Result<i128> {
+    let tz = tz.trim();
+    if tz.eq_ignore_ascii_case("Z")
+        || tz.eq_ignore_ascii_case("UTC")
+        || tz.eq_ignore_ascii_case("GMT")
+    {
+        return Ok(0);
+    }
+
+    let (sign, rest) = if let Some(rest) = tz.strip_prefix('+') {
+        (1i128, rest)
+    } else if let Some(rest) = tz.strip_prefix('-') {
+        (-1i128, rest)
+    } else {
+        return Err(Error::InvalidData(format!(
+            "cannot parse CF epoch timezone '{tz}'"
+        )));
+    };
+
+    let (hours, minutes): (i128, i128) = if let Some((h, m)) = rest.split_once(':') {
+        if !(1..=2).contains(&h.len())
+            || m.len() != 2
+            || !h.bytes().all(|b| b.is_ascii_digit())
+            || !m.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Error::InvalidData(format!(
+                "cannot parse CF epoch timezone '{tz}'"
+            )));
+        }
+        (
+            h.parse::<i128>().map_err(|_| {
+                Error::InvalidData(format!("cannot parse CF epoch timezone '{tz}'"))
+            })?,
+            m.parse::<i128>().map_err(|_| {
+                Error::InvalidData(format!("cannot parse CF epoch timezone '{tz}'"))
+            })?,
+        )
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (
+            rest[..2].parse::<i128>().map_err(|_| {
+                Error::InvalidData(format!("cannot parse CF epoch timezone '{tz}'"))
+            })?,
+            rest[2..].parse::<i128>().map_err(|_| {
+                Error::InvalidData(format!("cannot parse CF epoch timezone '{tz}'"))
+            })?,
+        )
+    } else if (1..=2).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (
+            rest.parse::<i128>().map_err(|_| {
+                Error::InvalidData(format!("cannot parse CF epoch timezone '{tz}'"))
+            })?,
+            0,
+        )
+    } else {
+        return Err(Error::InvalidData(format!(
+            "cannot parse CF epoch timezone '{tz}'"
+        )));
+    };
+
+    if hours > 23 || minutes > 59 {
+        return Err(Error::InvalidData(format!(
+            "CF epoch timezone offset out of range: '{tz}'"
+        )));
+    }
+
+    Ok(sign * (hours * NANOS_PER_HOUR + minutes * NANOS_PER_MINUTE))
 }
 
 fn parse_date(s: &str) -> Result<(i32, u8, u8)> {
@@ -643,6 +793,9 @@ fn date_from_day_number(calendar: CfCalendar, day_number: i128) -> Result<(i32, 
         CfCalendar::Julian => julian_date(day_number),
         CfCalendar::Standard => standard_date(day_number),
         CfCalendar::ProlepticGregorian => gregorian_date(day_number),
+        CfCalendar::None => Err(Error::InvalidData(
+            "cannot decode calendar date-times for CF calendar 'none'".into(),
+        )),
     }
 }
 
@@ -743,7 +896,9 @@ fn days_before_year(calendar: CfCalendar, year: i128) -> i128 {
         CfCalendar::AllLeap => year * 366,
         CfCalendar::Day360 => year * 360,
         CfCalendar::Julian => year * 365 + floor_div(year + 3, 4),
-        CfCalendar::Standard | CfCalendar::ProlepticGregorian => days_before_gregorian_year(year),
+        CfCalendar::Standard | CfCalendar::ProlepticGregorian | CfCalendar::None => {
+            days_before_gregorian_year(year)
+        }
     }
 }
 
@@ -803,7 +958,7 @@ fn month_length(calendar: CfCalendar, year: i128, month: u8) -> u8 {
                 COMMON_MONTH_LENGTHS[index]
             }
         }
-        CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
+        CfCalendar::Standard | CfCalendar::ProlepticGregorian | CfCalendar::None => {
             if is_gregorian_leap_year(year) {
                 LEAP_MONTH_LENGTHS[index]
             } else {
@@ -869,6 +1024,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         }
     }
 
@@ -928,8 +1084,8 @@ mod tests {
     }
 
     #[test]
-    fn calendar_parse_rejects_unrecognized() {
-        assert!(CfCalendar::parse("none").is_err());
+    fn calendar_parse_handles_none_and_rejects_unrecognized() {
+        assert_eq!(CfCalendar::parse("none").unwrap(), CfCalendar::None);
         assert!(CfCalendar::parse("martian").is_err());
         let var = coordinate_var(
             "time",
@@ -939,7 +1095,100 @@ mod tests {
                 attr("calendar", "none"),
             ],
         );
-        assert!(time_ref_from_variable(&var).is_err());
+        let time_ref = time_ref_from_variable(&var).unwrap().unwrap();
+        assert_eq!(time_ref.calendar, CfCalendar::None);
+        assert!(decode_time_exact(1.0, &time_ref).is_err());
+    }
+
+    #[test]
+    fn parse_epoch_accepts_timezone_designators_and_iso_separator() {
+        let cases = [
+            (
+                "seconds since 1980-01-06 00:00:00 UTC",
+                dt(CfCalendar::Standard, (1980, 1, 6), (0, 0, 0, 0)),
+            ),
+            (
+                "seconds since 1970-01-01T00:00:00Z",
+                dt(CfCalendar::Standard, (1970, 1, 1), (0, 0, 0, 0)),
+            ),
+            (
+                "hours since 1900-01-01 00:00:00.0 +00:00",
+                dt(CfCalendar::Standard, (1900, 1, 1), (0, 0, 0, 0)),
+            ),
+            (
+                "hours since 1900-01-01 00:00:00 +0000",
+                dt(CfCalendar::Standard, (1900, 1, 1), (0, 0, 0, 0)),
+            ),
+            (
+                "days since 2000-01-01 00:00:00 -5:00",
+                dt(CfCalendar::Standard, (2000, 1, 1), (5, 0, 0, 0)),
+            ),
+            (
+                "seconds since 2000-01-01 00:00:00 +05:30",
+                dt(CfCalendar::Standard, (1999, 12, 31), (18, 30, 0, 0)),
+            ),
+            (
+                "seconds since 2000-01-01 00:00:00.5Z",
+                dt(CfCalendar::Standard, (2000, 1, 1), (0, 0, 0, 500_000_000)),
+            ),
+            (
+                "seconds since 2000-01-01t00:00:00gmt",
+                dt(CfCalendar::Standard, (2000, 1, 1), (0, 0, 0, 0)),
+            ),
+            (
+                "seconds since 2000-01-01 00:00:00 +02",
+                dt(CfCalendar::Standard, (1999, 12, 31), (22, 0, 0, 0)),
+            ),
+            (
+                "seconds since 2000-01-01 00:00:00 -0530",
+                dt(CfCalendar::Standard, (2000, 1, 1), (5, 30, 0, 0)),
+            ),
+        ];
+        for (units, expected_epoch) in cases {
+            let tr = parse_time_units(units, CfCalendar::Standard)
+                .unwrap_or_else(|e| panic!("failed to parse '{units}': {e}"));
+            assert_eq!(tr.epoch, expected_epoch, "units = {units}");
+        }
+        assert!(parse_time_units(
+            "seconds since 2000-01-01 00:00:00 +99:00",
+            CfCalendar::Standard
+        )
+        .is_err());
+        assert!(parse_time_units(
+            "seconds since 2000-01-01 00:00:00 FOO",
+            CfCalendar::Standard
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn discover_time_coordinates_isolates_malformed_variable() {
+        let bad = coordinate_var(
+            "bad_time",
+            3,
+            vec![attr("units", "furlongs since yesterday")],
+        );
+        let good = coordinate_var(
+            "time",
+            3,
+            vec![attr("units", "seconds since 1980-01-06 00:00:00 UTC")],
+        );
+        let group = NcGroup {
+            name: "/".into(),
+            dimensions: vec![bad.dimensions()[0].clone(), good.dimensions()[0].clone()],
+            variables: vec![bad, good],
+            attributes: vec![],
+            groups: vec![],
+        };
+
+        let coords = discover_time_coordinates(&group).unwrap();
+        assert_eq!(coords.len(), 1);
+        assert_eq!(coords[0].variable.name(), "time");
+
+        let (coords, errors) = discover_time_coordinates_with_errors(&group);
+        assert_eq!(coords.len(), 1);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "bad_time");
     }
 
     #[test]
@@ -1079,6 +1328,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
         let group = NcGroup {
             name: "/".into(),
@@ -1107,6 +1357,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
         let group = NcGroup {
             name: "/".into(),

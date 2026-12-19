@@ -379,11 +379,11 @@ fn read_attr_values(cur: &mut Cursor<'_>, nc_type: u32, nvalues: usize) -> Resul
         }
         NcType::Char => {
             let bytes = cur.read_bytes(raw_bytes)?;
-            // Trim trailing null bytes (common in NetCDF char attributes).
-            let s = String::from_utf8_lossy(bytes);
-            let trimmed = s.trim_end_matches('\0').to_string();
+            // Trim trailing null bytes on raw bytes and decode losslessly (UTF-8, else Latin-1).
+            let trimmed = crate::text::trim_trailing_nuls(bytes);
+            let decoded = crate::text::decode_bytes_lossless(trimmed, None);
             cur.skip(padded.saturating_sub(raw_bytes))?;
-            Ok(NcAttrValue::Chars(trimmed))
+            Ok(NcAttrValue::Chars(decoded))
         }
         NcType::Short => {
             let mut values = Vec::with_capacity(nvalues);
@@ -585,6 +585,7 @@ fn parse_var_list(
             _data_size: data_size,
             is_record_var,
             record_size,
+            chunk_shape: None,
         });
     }
 

@@ -89,8 +89,79 @@ struct RecordSliceContext<'a> {
     storage: &'a ClassicStorage,
     base_offset: u64,
     record_stride: u64,
-    inner_resolved: &'a ResolvedClassicSelection,
+    inner_elements: usize,
     inner_plan: &'a ContiguousSelectionPlan,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "explicit narrowing conversion to f32 requested by caller"
+)]
+#[inline]
+fn cast_double_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+macro_rules! promote_classic_var {
+    ($self:expr, $var:expr, $out:ty, $from_f64:expr) => {
+        match $var.dtype {
+            NcType::Byte => Ok($self.read_typed_variable::<i8>($var)?.mapv(|v| v as $out)),
+            NcType::Short => Ok($self.read_typed_variable::<i16>($var)?.mapv(|v| v as $out)),
+            NcType::Int => Ok($self.read_typed_variable::<i32>($var)?.mapv(|v| v as $out)),
+            NcType::Float => Ok($self.read_typed_variable::<f32>($var)?.mapv(|v| v as $out)),
+            NcType::Double => Ok($self.read_typed_variable::<f64>($var)?.mapv($from_f64)),
+            NcType::UByte => Ok($self.read_typed_variable::<u8>($var)?.mapv(|v| v as $out)),
+            NcType::UShort => Ok($self.read_typed_variable::<u16>($var)?.mapv(|v| v as $out)),
+            NcType::UInt => Ok($self.read_typed_variable::<u32>($var)?.mapv(|v| v as $out)),
+            NcType::Int64 => Ok($self.read_typed_variable::<i64>($var)?.mapv(|v| v as $out)),
+            NcType::UInt64 => Ok($self.read_typed_variable::<u64>($var)?.mapv(|v| v as $out)),
+            _ => Err(Error::TypeMismatch {
+                expected: "numeric type".to_string(),
+                actual: format!("{:?}", $var.dtype),
+            }),
+        }
+    };
+}
+
+macro_rules! promote_classic_slice {
+    ($self:expr, $name:expr, $var:expr, $selection:expr, $out:ty, $from_f64:expr) => {
+        match $var.dtype {
+            NcType::Byte => Ok($self
+                .read_variable_slice::<i8>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::Short => Ok($self
+                .read_variable_slice::<i16>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::Int => Ok($self
+                .read_variable_slice::<i32>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::Float => Ok($self
+                .read_variable_slice::<f32>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::Double => Ok($self
+                .read_variable_slice::<f64>($name, $selection)?
+                .mapv($from_f64)),
+            NcType::UByte => Ok($self
+                .read_variable_slice::<u8>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::UShort => Ok($self
+                .read_variable_slice::<u16>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::UInt => Ok($self
+                .read_variable_slice::<u32>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::Int64 => Ok($self
+                .read_variable_slice::<i64>($name, $selection)?
+                .mapv(|v| v as $out)),
+            NcType::UInt64 => Ok($self
+                .read_variable_slice::<u64>($name, $selection)?
+                .mapv(|v| v as $out)),
+            _ => Err(Error::TypeMismatch {
+                expected: "numeric type".to_string(),
+                actual: format!("{:?}", $var.dtype),
+            }),
+        }
+    };
 }
 
 impl ClassicFile {
@@ -114,9 +185,14 @@ impl ClassicFile {
                 var,
                 self.numrecs,
                 record_stride,
+                self.max_read_bytes,
             )
         } else {
-            data::read_non_record_variable_parallel_from_storage(&self.storage, var)
+            data::read_non_record_variable_parallel_from_storage(
+                &self.storage,
+                var,
+                self.max_read_bytes,
+            )
         }
     }
 
@@ -144,30 +220,19 @@ impl ClassicFile {
     /// which is convenient for analysis but may lose precision for i64/u64.
     pub fn read_variable_as_f64(&self, name: &str) -> Result<ArrayD<f64>> {
         let var = self.find_variable(name)?;
-
-        macro_rules! promoted {
-            ($ty:ty) => {{
-                let arr = self.read_typed_variable::<$ty>(var)?;
-                Ok(arr.mapv(|v| v as f64))
-            }};
+        if var.dtype == NcType::Double {
+            return self.read_typed_variable::<f64>(var);
         }
+        promote_classic_var!(self, var, f64, |v| v)
+    }
 
-        match var.dtype {
-            NcType::Byte => promoted!(i8),
-            NcType::Short => promoted!(i16),
-            NcType::Int => promoted!(i32),
-            NcType::Float => promoted!(f32),
-            NcType::Double => self.read_typed_variable::<f64>(var),
-            NcType::UByte => promoted!(u8),
-            NcType::UShort => promoted!(u16),
-            NcType::UInt => promoted!(u32),
-            NcType::Int64 => promoted!(i64),
-            NcType::UInt64 => promoted!(u64),
-            _ => Err(Error::TypeMismatch {
-                expected: "numeric type".to_string(),
-                actual: format!("{:?}", var.dtype),
-            }),
+    /// Read a variable's data with automatic type promotion to f32.
+    pub fn read_variable_as_f32(&self, name: &str) -> Result<ArrayD<f32>> {
+        let var = self.find_variable(name)?;
+        if var.dtype == NcType::Float {
+            return self.read_typed_variable::<f32>(var);
         }
+        promote_classic_var!(self, var, f32, cast_double_to_f32)
     }
 
     /// Read a char variable as a `String` (or `Vec<String>` for multi-dimensional).
@@ -216,6 +281,20 @@ impl ClassicFile {
         self.read_typed_variable::<u8>(var)
     }
 
+    /// Read raw byte slices from an `NC_CHAR` variable, split along the trailing axis.
+    pub fn read_variable_string_bytes(&self, name: &str) -> Result<Vec<Vec<u8>>> {
+        let var = self.find_variable(name)?;
+        if var.dtype != NcType::Char {
+            return Err(Error::TypeMismatch {
+                expected: "Char".to_string(),
+                actual: format!("{:?}", var.dtype),
+            });
+        }
+        let arr = self.read_typed_variable::<u8>(var)?;
+        let bytes: Vec<u8> = arr.iter().copied().collect();
+        split_char_variable_bytes(var, &bytes)
+    }
+
     /// Read raw single-byte characters from an `NC_CHAR` hyperslab preserving shape.
     pub fn read_char_slice(
         &self,
@@ -235,6 +314,7 @@ impl ClassicFile {
             if var.is_record_var { self.numrecs } else { 0 },
         )?;
         check_selection_fits_file::<u8>(var, &resolved, self.storage.len())?;
+        check_selection_budget::<u8>(var, &resolved, self.max_read_bytes)?;
 
         if !var.is_record_var {
             return read_non_record_variable_slice_direct(&self.storage, var, &resolved);
@@ -266,6 +346,7 @@ impl ClassicFile {
             if var.is_record_var { self.numrecs } else { 0 },
         )?;
         check_selection_fits_file::<T>(var, &resolved, self.storage.len())?;
+        check_selection_budget::<T>(var, &resolved, self.max_read_bytes)?;
 
         if !var.is_record_var {
             return read_non_record_variable_slice_direct(&self.storage, var, &resolved);
@@ -295,6 +376,7 @@ impl ClassicFile {
             if var.is_record_var { self.numrecs } else { 0 },
         )?;
         check_selection_fits_file::<T>(var, &resolved, self.storage.len())?;
+        check_selection_budget::<T>(var, &resolved, self.max_read_bytes)?;
 
         if !var.is_record_var {
             return read_non_record_variable_slice_parallel(&self.storage, var, &resolved);
@@ -317,30 +399,23 @@ impl ClassicFile {
         selection: &crate::types::NcSliceInfo,
     ) -> Result<ArrayD<f64>> {
         let var = self.find_variable(name)?;
-
-        macro_rules! slice_promoted {
-            ($ty:ty) => {{
-                let sliced = self.read_variable_slice::<$ty>(name, selection)?;
-                Ok(sliced.mapv(|v| v as f64))
-            }};
+        if var.dtype == NcType::Double {
+            return self.read_variable_slice::<f64>(name, selection);
         }
+        promote_classic_slice!(self, name, var, selection, f64, |v| v)
+    }
 
-        match var.dtype {
-            NcType::Byte => slice_promoted!(i8),
-            NcType::Short => slice_promoted!(i16),
-            NcType::Int => slice_promoted!(i32),
-            NcType::Float => slice_promoted!(f32),
-            NcType::Double => slice_promoted!(f64),
-            NcType::UByte => slice_promoted!(u8),
-            NcType::UShort => slice_promoted!(u16),
-            NcType::UInt => slice_promoted!(u32),
-            NcType::Int64 => slice_promoted!(i64),
-            NcType::UInt64 => slice_promoted!(u64),
-            _ => Err(Error::TypeMismatch {
-                expected: "numeric type".to_string(),
-                actual: format!("{:?}", var.dtype),
-            }),
+    /// Read a slice with automatic type promotion to f32.
+    pub fn read_variable_slice_as_f32(
+        &self,
+        name: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<ArrayD<f32>> {
+        let var = self.find_variable(name)?;
+        if var.dtype == NcType::Float {
+            return self.read_variable_slice::<f32>(name, selection);
         }
+        promote_classic_slice!(self, name, var, selection, f32, cast_double_to_f32)
     }
 
     /// Internal: find a variable by name or path, as [`crate::NcFile::variable`] does.
@@ -367,19 +442,24 @@ impl ClassicFile {
     fn read_typed_variable<T: NcReadType>(&self, var: &NcVariable) -> Result<ArrayD<T>> {
         if var.is_record_var {
             let record_stride = compute_record_stride(&self.root_group.variables)?;
-            data::read_record_variable_from_storage(&self.storage, var, self.numrecs, record_stride)
+            data::read_record_variable_from_storage(
+                &self.storage,
+                var,
+                self.numrecs,
+                record_stride,
+                self.max_read_bytes,
+            )
         } else {
-            data::read_non_record_variable_from_storage(&self.storage, var)
+            data::read_non_record_variable_from_storage(&self.storage, var, self.max_read_bytes)
         }
     }
 }
 
-/// Split the bytes of a char variable into strings: the last dimension is the string length,
-/// and the leading dimensions are flattened.
-pub(crate) fn decode_char_variable_strings(var: &NcVariable, bytes: &[u8]) -> Result<Vec<String>> {
+/// Split raw bytes of a char variable into per-string byte slices.
+pub(crate) fn split_char_variable_bytes(var: &NcVariable, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let shape = var.shape();
     if shape.len() <= 1 {
-        return Ok(vec![decode_char_string(bytes)]);
+        return Ok(vec![bytes.to_vec()]);
     }
 
     let string_len = checked_usize_from_u64(
@@ -409,21 +489,32 @@ pub(crate) fn decode_char_variable_strings(var: &NcVariable, bytes: &[u8]) -> Re
     }
 
     if string_len == 0 {
-        return Ok(vec![String::new(); string_count]);
+        return Ok(vec![Vec::new(); string_count]);
     }
 
     Ok(bytes
         .get(..expected_bytes)
         .unwrap_or_default()
         .chunks_exact(string_len)
-        .map(decode_char_string)
+        .map(<[u8]>::to_vec)
         .collect())
 }
 
-fn decode_char_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .trim_end_matches('\0')
-        .to_string()
+/// Split the bytes of a char variable into strings: the last dimension is the string length,
+/// and the leading dimensions are flattened. Honors `_Encoding` and falls back losslessly
+/// to Latin-1 for invalid UTF-8 bytes.
+pub(crate) fn decode_char_variable_strings(var: &NcVariable, bytes: &[u8]) -> Result<Vec<String>> {
+    let encoding = crate::text::variable_encoding(var);
+    let rows = split_char_variable_bytes(var, bytes)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| decode_char_string(&row, encoding.as_deref()))
+        .collect())
+}
+
+fn decode_char_string(bytes: &[u8], encoding: Option<&str>) -> String {
+    let trimmed = crate::text::trim_trailing_nuls(bytes);
+    crate::text::decode_bytes_lossless(trimmed, encoding)
 }
 
 fn variable_shape_for_selection(var: &NcVariable, numrecs: u64) -> Vec<u64> {
@@ -535,6 +626,27 @@ fn resolve_classic_selection(
 /// Classic data are uncompressed: every selected element is its own byte range in the file, so
 /// a selection needing more bytes than the file holds comes from a corrupt header (a dimension
 /// of 4.4e12 asked for a 26 TB buffer and aborted the process; ModernViewer MV-110 fuzzing).
+fn check_selection_budget<T: NcReadType>(
+    var: &NcVariable,
+    resolved: &ResolvedClassicSelection,
+    max_read_bytes: usize,
+) -> Result<()> {
+    let bytes = resolved
+        .result_elements
+        .checked_mul(T::element_size())
+        .ok_or_else(|| {
+            Error::InvalidData(format!(
+                "selection of variable '{}' exceeds platform usize",
+                var.name
+            ))
+        })?;
+    data::check_read_budget(
+        bytes,
+        max_read_bytes,
+        &format!("selection of variable '{}'", var.name),
+    )
+}
+
 fn check_selection_fits_file<T: NcReadType>(
     var: &NcVariable,
     resolved: &ResolvedClassicSelection,
@@ -602,42 +714,25 @@ fn read_record_variable_slice_direct<T: NcReadType>(
         ));
     };
     let inner_dims = inner_dims_slice.to_vec();
-    let inner_resolved = ResolvedClassicSelection {
-        result_shape: selection_result_shape(&inner_dims),
-        result_elements: selection_result_elements(&inner_dims)?,
-        dims: inner_dims,
-    };
-    let inner_plan = build_contiguous_selection_plan::<T>(inner_shape, &inner_resolved.dims)?;
-    let mut values = Vec::with_capacity(resolved.result_elements);
+    let inner_elements = selection_result_elements(&inner_dims)?;
+    let inner_plan = build_contiguous_selection_plan::<T>(inner_shape, &inner_dims)?;
+    let mut values = vec![T::default(); resolved.result_elements];
     let context = RecordSliceContext {
         storage,
         base_offset: var.data_offset,
         record_stride,
-        inner_resolved: &inner_resolved,
+        inner_elements,
         inner_plan: &inner_plan,
     };
 
     match record_dim {
         ResolvedClassicSelectionDim::Index(record) => {
-            append_one_record_slice::<T>(&context, *record, &mut values)?
+            read_records_slice_into::<T>(&context, *record, 1, 1, &mut values)?;
         }
         ResolvedClassicSelectionDim::Slice {
             start, step, count, ..
         } => {
-            for ordinal in 0..*count {
-                let record = start
-                    .checked_add(checked_mul_u64(
-                        ordinal as u64,
-                        *step,
-                        "classic record slice coordinate",
-                    )?)
-                    .ok_or_else(|| {
-                        Error::InvalidData(
-                            "classic record slice coordinate exceeds u64".to_string(),
-                        )
-                    })?;
-                append_one_record_slice::<T>(&context, record, &mut values)?;
-            }
+            read_records_slice_into::<T>(&context, *start, *step, *count, &mut values)?;
         }
     }
 
@@ -672,19 +767,85 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
         ));
     };
     let inner_dims = inner_dims_slice.to_vec();
-    let inner_resolved = ResolvedClassicSelection {
-        result_shape: selection_result_shape(&inner_dims),
-        result_elements: selection_result_elements(&inner_dims)?,
-        dims: inner_dims,
-    };
-    let inner_plan = build_contiguous_selection_plan::<T>(inner_shape, &inner_resolved.dims)?;
-    let mut spans = Vec::new();
+    let inner_elements = selection_result_elements(&inner_dims)?;
+    let inner_plan = build_contiguous_selection_plan::<T>(inner_shape, &inner_dims)?;
+    let total_bytes = resolved
+        .result_elements
+        .checked_mul(T::element_size())
+        .ok_or_else(|| Error::InvalidData("classic slice byte count exceeds usize".into()))?;
+    let policy = storage.parallel_read_policy();
 
+    // Fast path: contiguous inner record slab parallelizes directly over record chunks
+    // without materializing a per-record span vector.
+    if inner_plan.tail_start == 0 && total_bytes >= policy.min_bytes {
+        if let ResolvedClassicSelectionDim::Slice {
+            start, step, count, ..
+        } = *record_dim
+        {
+            if count > 1 && inner_elements > 0 {
+                let range_plan = data::RecordRangeReadPlan {
+                    base_offset: var.data_offset,
+                    record_stride,
+                    elements_per_record: inner_elements,
+                    bytes_per_record: inner_plan.block_bytes,
+                };
+                let records_per_chunk = policy
+                    .target_chunk_bytes
+                    .checked_div(inner_plan.block_bytes)
+                    .unwrap_or(1)
+                    .max(1);
+                let elements_per_chunk =
+                    records_per_chunk
+                        .checked_mul(inner_elements)
+                        .ok_or_else(|| {
+                            Error::InvalidData(
+                                "classic record chunk element count exceeds usize".into(),
+                            )
+                        })?;
+                let mut values = vec![T::default(); resolved.result_elements];
+                values
+                    .par_chunks_mut(elements_per_chunk)
+                    .enumerate()
+                    .try_for_each(|(chunk, dst)| {
+                        let ordinal = chunk.checked_mul(records_per_chunk).ok_or_else(|| {
+                            Error::InvalidData("classic record chunk offset exceeds usize".into())
+                        })?;
+                        let first_record = start
+                            .checked_add(checked_mul_u64(
+                                ordinal as u64,
+                                step,
+                                "classic record slice coordinate",
+                            )?)
+                            .ok_or_else(|| {
+                                Error::InvalidData(
+                                    "classic record slice coordinate exceeds u64".into(),
+                                )
+                            })?;
+                        let records = dst.len().checked_div(inner_elements).ok_or_else(|| {
+                            Error::InvalidData("classic inner elements is zero".into())
+                        })?;
+                        data::read_strided_record_slabs_into::<T>(
+                            storage,
+                            &range_plan,
+                            first_record,
+                            step,
+                            records,
+                            dst,
+                        )
+                    })?;
+                return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), values)
+                    .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")));
+            }
+        }
+    }
+
+    let inner_spans = plan_contiguous_selection_spans(0, &inner_plan, inner_elements)?;
+    let mut spans = Vec::new();
     match record_dim {
-        ResolvedClassicSelectionDim::Index(record) => append_one_record_slice_spans(
+        ResolvedClassicSelectionDim::Index(record) => append_preplanned_record_spans(
             var.data_offset,
             record_stride,
-            &inner_plan,
+            &inner_spans,
             *record,
             &mut spans,
         )?,
@@ -703,10 +864,10 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
                             "classic record slice coordinate exceeds u64".to_string(),
                         )
                     })?;
-                append_one_record_slice_spans(
+                append_preplanned_record_spans(
                     var.data_offset,
                     record_stride,
-                    &inner_plan,
+                    &inner_spans,
                     record,
                     &mut spans,
                 )?;
@@ -719,13 +880,196 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
         .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")))
 }
 
-fn selection_result_shape(dims: &[ResolvedClassicSelectionDim]) -> Vec<usize> {
-    dims.iter()
-        .filter_map(|dim| match dim {
-            ResolvedClassicSelectionDim::Index(_) => None,
-            ResolvedClassicSelectionDim::Slice { count, .. } => Some(*count),
-        })
-        .collect()
+fn read_records_slice_into<T: NcReadType>(
+    context: &RecordSliceContext<'_>,
+    start: u64,
+    step: u64,
+    count: usize,
+    dst: &mut [T],
+) -> Result<()> {
+    if count == 0 || context.inner_elements == 0 {
+        return Ok(());
+    }
+
+    // Common case: entire inner record slab is contiguous (e.g. `var[t0:t1, :, :]`).
+    if context.inner_plan.tail_start == 0 {
+        let range_plan = data::RecordRangeReadPlan {
+            base_offset: context.base_offset,
+            record_stride: context.record_stride,
+            elements_per_record: context.inner_elements,
+            bytes_per_record: context.inner_plan.block_bytes,
+        };
+        return data::read_strided_record_slabs_into::<T>(
+            context.storage,
+            &range_plan,
+            start,
+            step,
+            count,
+            dst,
+        );
+    }
+
+    // Precompute relative spans inside one record once, then decode straight into `dst`.
+    let inner_spans =
+        plan_contiguous_selection_spans(0, context.inner_plan, context.inner_elements)?;
+    if let Some(file_bytes) = context.storage.as_bytes() {
+        let mut dst_start = 0usize;
+        for ordinal in 0..count {
+            let record = start
+                .checked_add(checked_mul_u64(
+                    ordinal as u64,
+                    step,
+                    "classic record slice coordinate",
+                )?)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic record slice coordinate exceeds u64".into())
+                })?;
+            let rec_offset = context
+                .base_offset
+                .checked_add(checked_mul_u64(
+                    record,
+                    context.record_stride,
+                    "classic record byte offset",
+                )?)
+                .ok_or_else(|| {
+                    Error::InvalidData("classic record byte offset exceeds u64".into())
+                })?;
+            for span in &inner_spans {
+                let abs_offset = rec_offset.checked_add(span.offset).ok_or_else(|| {
+                    Error::InvalidData("classic slice byte offset exceeds u64".into())
+                })?;
+                let start_usize = checked_usize_from_u64(abs_offset, "classic slice byte offset")?;
+                let end_usize = start_usize.checked_add(span.bytes).ok_or_else(|| {
+                    Error::InvalidData("classic slice byte end exceeds usize".into())
+                })?;
+                let dst_end = dst_start.checked_add(span.elements).ok_or_else(|| {
+                    Error::InvalidData("classic slice destination end exceeds usize".into())
+                })?;
+                T::decode_bulk_be_into(
+                    data::subslice(file_bytes, start_usize, end_usize)?,
+                    data::subslice_mut(dst, dst_start, dst_end)?,
+                )?;
+                dst_start = dst_end;
+            }
+        }
+        return Ok(());
+    }
+
+    // Positional storage: build merged absolute spans once, then read in coalesced windows.
+    let mut spans = Vec::with_capacity(count.saturating_mul(inner_spans.len()));
+    for ordinal in 0..count {
+        let record = start
+            .checked_add(checked_mul_u64(
+                ordinal as u64,
+                step,
+                "classic record slice coordinate",
+            )?)
+            .ok_or_else(|| {
+                Error::InvalidData("classic record slice coordinate exceeds u64".into())
+            })?;
+        append_preplanned_record_spans(
+            context.base_offset,
+            context.record_stride,
+            &inner_spans,
+            record,
+            &mut spans,
+        )?;
+    }
+    read_planned_spans_coalesced_into::<T>(context.storage, &spans, dst)
+}
+
+fn append_preplanned_record_spans(
+    base_offset: u64,
+    record_stride: u64,
+    inner_spans: &[PlannedReadSpan],
+    record: u64,
+    spans: &mut Vec<PlannedReadSpan>,
+) -> Result<()> {
+    let record_offset = base_offset
+        .checked_add(checked_mul_u64(
+            record,
+            record_stride,
+            "classic record byte offset",
+        )?)
+        .ok_or_else(|| Error::InvalidData("classic record byte offset exceeds u64".into()))?;
+    for rel in inner_spans {
+        let offset = record_offset
+            .checked_add(rel.offset)
+            .ok_or_else(|| Error::InvalidData("classic record span offset exceeds u64".into()))?;
+        push_planned_span(
+            spans,
+            PlannedReadSpan {
+                offset,
+                elements: rel.elements,
+                bytes: rel.bytes,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn read_planned_spans_coalesced_into<T: NcReadType>(
+    storage: &ClassicStorage,
+    spans: &[PlannedReadSpan],
+    dst: &mut [T],
+) -> Result<()> {
+    let mut idx = 0usize;
+    let mut dst_start = 0usize;
+    while idx < spans.len() {
+        let Some(first) = spans.get(idx) else {
+            break;
+        };
+        let win_start = first.offset;
+        let mut win_end = first
+            .offset
+            .checked_add(first.bytes as u64)
+            .ok_or_else(|| Error::InvalidData("classic coalesced span end exceeds u64".into()))?;
+        let mut group_end = idx.saturating_add(1);
+        while let Some(next) = spans.get(group_end) {
+            let next_end = next.offset.checked_add(next.bytes as u64).ok_or_else(|| {
+                Error::InvalidData("classic coalesced span end exceeds u64".into())
+            })?;
+            let Some(gap) = next.offset.checked_sub(win_end) else {
+                break;
+            };
+            let Some(new_len) = next_end.checked_sub(win_start) else {
+                break;
+            };
+            if gap > data::COALESCE_MAX_GAP_BYTES
+                || new_len > data::COALESCE_MAX_WINDOW_BYTES as u64
+            {
+                break;
+            }
+            win_end = next_end;
+            group_end = group_end.saturating_add(1);
+        }
+
+        let win_bytes = checked_usize_from_u64(
+            win_end.saturating_sub(win_start),
+            "classic coalesced window length",
+        )?;
+        let buf = storage.read_range(win_start, win_bytes)?;
+        let raw = buf.as_ref();
+        for span in spans.get(idx..group_end).unwrap_or_default() {
+            let rel_start = checked_usize_from_u64(
+                span.offset.saturating_sub(win_start),
+                "classic coalesced span offset",
+            )?;
+            let rel_end = rel_start.checked_add(span.bytes).ok_or_else(|| {
+                Error::InvalidData("classic coalesced span end exceeds usize".into())
+            })?;
+            let dst_end = dst_start.checked_add(span.elements).ok_or_else(|| {
+                Error::InvalidData("classic planned destination range exceeds usize".into())
+            })?;
+            T::decode_bulk_be_into(
+                data::subslice(raw, rel_start, rel_end)?,
+                data::subslice_mut(dst, dst_start, dst_end)?,
+            )?;
+            dst_start = dst_end;
+        }
+        idx = group_end;
+    }
+    Ok(())
 }
 
 fn selection_result_elements(dims: &[ResolvedClassicSelectionDim]) -> Result<usize> {
@@ -867,47 +1211,6 @@ fn planned_spans_total_elements(spans: &[PlannedReadSpan]) -> Result<usize> {
         })?;
     }
     Ok(total)
-}
-
-fn append_one_record_slice<T: NcReadType>(
-    context: &RecordSliceContext<'_>,
-    record: u64,
-    values: &mut Vec<T>,
-) -> Result<()> {
-    let record_offset = context
-        .base_offset
-        .checked_add(record.checked_mul(context.record_stride).ok_or_else(|| {
-            Error::InvalidData("classic record byte offset exceeds u64".to_string())
-        })?)
-        .ok_or_else(|| Error::InvalidData("classic record byte offset exceeds u64".to_string()))?;
-    let mut decoded = read_contiguous_selection_values_with_plan::<T>(
-        context.storage,
-        record_offset,
-        context.inner_plan,
-        context.inner_resolved.result_elements,
-    )?;
-    values.append(&mut decoded);
-    Ok(())
-}
-
-#[cfg(feature = "rayon")]
-fn append_one_record_slice_spans(
-    base_offset: u64,
-    record_stride: u64,
-    inner_plan: &ContiguousSelectionPlan,
-    record: u64,
-    spans: &mut Vec<PlannedReadSpan>,
-) -> Result<()> {
-    let record_offset = base_offset
-        .checked_add(record.checked_mul(record_stride).ok_or_else(|| {
-            Error::InvalidData("classic record byte offset exceeds u64".to_string())
-        })?)
-        .ok_or_else(|| Error::InvalidData("classic record byte offset exceeds u64".to_string()))?;
-    let record_spans = plan_contiguous_selection_spans(record_offset, inner_plan, 1)?;
-    for span in record_spans {
-        push_planned_span(spans, span)?;
-    }
-    Ok(())
 }
 
 fn plan_selected_blocks_recursive(
@@ -1185,6 +1488,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         }
     }
 

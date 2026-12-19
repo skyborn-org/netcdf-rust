@@ -187,6 +187,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         }
     }
 
@@ -209,6 +210,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         }
     }
 
@@ -328,6 +330,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
         let group = crate::types::NcGroup {
             name: "/".into(),
@@ -389,6 +392,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
         let group = crate::types::NcGroup {
             name: "/".into(),

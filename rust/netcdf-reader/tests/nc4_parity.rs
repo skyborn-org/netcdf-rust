@@ -245,3 +245,14 @@ fn compound_opaque_and_vlen_attributes_are_decoded_on_groups_and_variables() {
         );
     }
 }
+
+#[test]
+fn chunk_shape_metadata_is_exposed_for_chunked_variables() {
+    let file = open();
+    let var = file.variable("short").unwrap();
+    let chunks = var
+        .chunk_shape()
+        .expect("unlimited NC4 variable is chunked");
+    assert_eq!(chunks.len(), var.ndim());
+    assert!(chunks.iter().all(|&dim| dim > 0));
+}
