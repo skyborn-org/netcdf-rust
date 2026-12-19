@@ -74,8 +74,38 @@ pub use filters::FilterRegistry;
 pub use messages::datatype::Datatype;
 pub use storage::{
     BlockCacheStats, BlockCacheStorage, BytesStorage, FileStorage, MmapStorage,
-    RangeRequestStorage, Storage, StorageBuffer,
+    RangeRequestStorage, Storage, StorageBuffer, StorageMode,
 };
+
+/// Detect the byte offset of the HDF5 superblock signature (0, 512, 1024, ...)
+/// past any user block in a random-access storage backend.
+pub fn detect_hdf5_user_block_offset(storage: &dyn Storage) -> Result<u64> {
+    superblock::find_magic_in_storage(storage)
+}
+
+/// Detect the byte offset of the HDF5 superblock signature (0, 512, 1024, ...)
+/// past any user block in a file on disk.
+pub fn detect_hdf5_magic_offset(path: impl AsRef<Path>) -> Result<u64> {
+    let storage = FileStorage::open(path)?;
+    detect_hdf5_user_block_offset(&storage)
+}
+
+fn open_storage_for_mode(path: &Path, storage_mode: StorageMode) -> Result<DynStorage> {
+    match storage_mode {
+        StorageMode::Auto | StorageMode::File => Ok(Arc::new(FileStorage::open(path)?)),
+        StorageMode::Mmap => {
+            let file = File::open(path)?;
+            // SAFETY: caller explicitly opted into read-only memory mapping via
+            // `StorageMode::Mmap`; file must not be concurrently mutated or truncated.
+            let mmap = unsafe { Mmap::map(&file)? };
+            Ok(Arc::new(MmapStorage::new(mmap)))
+        }
+        StorageMode::BlockCache => {
+            let inner: DynStorage = Arc::new(FileStorage::open(path)?);
+            Ok(Arc::new(BlockCacheStorage::with_defaults(inner)))
+        }
+    }
+}
 
 /// Default largest decoded chunk a dataset read will allocate: 256 MiB.
 ///
@@ -540,6 +570,7 @@ pub(crate) struct FileContext {
     pub(crate) max_chunk_bytes: usize,
     pub(crate) max_read_bytes: usize,
     pub(crate) max_object_header_bytes: usize,
+    pub(crate) lazy_metadata: bool,
     sohm_table: OnceLock<std::result::Result<Option<SharedMessageTableRef>, String>>,
     full_file_cache: OnceLock<StorageBuffer>,
 }
@@ -735,7 +766,11 @@ impl FileContext {
 }
 
 impl Hdf5File {
-    fn from_storage_impl(storage: DynStorage, options: OpenOptions) -> Result<Self> {
+    fn from_storage_impl(
+        storage: DynStorage,
+        options: OpenOptions,
+        lazy_metadata: bool,
+    ) -> Result<Self> {
         let superblock = Superblock::parse_from_storage(storage.as_ref())?;
         let storage: DynStorage = match superblock.base_address {
             0 => storage,
@@ -766,6 +801,7 @@ impl Hdf5File {
                 max_chunk_bytes: options.max_chunk_bytes.min(HDF5_MAX_CHUNK_BYTES),
                 max_read_bytes: options.max_read_bytes,
                 max_object_header_bytes: options.max_object_header_bytes,
+                lazy_metadata,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -777,10 +813,34 @@ impl Hdf5File {
         Self::open_with_options(path, OpenOptions::default())
     }
 
+    /// Open an HDF5 file with deferred per-dataset attribute and fill-value parsing.
+    pub fn open_lazy(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_storage_mode_lazy(path, StorageMode::default(), OpenOptions::default())
+    }
+
     /// Open an HDF5 file with custom options.
     pub fn open_with_options(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self> {
-        let path = path.as_ref();
-        Self::from_storage_with_options(Arc::new(FileStorage::open(path)?), options)
+        Self::open_with_storage_mode(path, StorageMode::default(), options)
+    }
+
+    /// Open an HDF5 file using an explicit storage backend mode and options.
+    pub fn open_with_storage_mode(
+        path: impl AsRef<Path>,
+        storage_mode: StorageMode,
+        options: OpenOptions,
+    ) -> Result<Self> {
+        let storage = open_storage_for_mode(path.as_ref(), storage_mode)?;
+        Self::from_storage_impl(storage, options, false)
+    }
+
+    /// Open an HDF5 file with an explicit storage mode and deferred attribute parsing.
+    pub fn open_with_storage_mode_lazy(
+        path: impl AsRef<Path>,
+        storage_mode: StorageMode,
+        options: OpenOptions,
+    ) -> Result<Self> {
+        let storage = open_storage_for_mode(path.as_ref(), storage_mode)?;
+        Self::from_storage_impl(storage, options, true)
     }
 
     /// Open an HDF5 file from an in-memory byte slice.
@@ -839,9 +899,19 @@ impl Hdf5File {
         Self::from_storage_with_options(storage, OpenOptions::default())
     }
 
-    /// Open an HDF5 file from a custom random-access storage backend.
+    /// Open an HDF5 file from a custom random-access storage backend with options.
     pub fn from_storage_with_options(storage: DynStorage, options: OpenOptions) -> Result<Self> {
-        Self::from_storage_impl(storage, options)
+        Self::from_storage_impl(storage, options, false)
+    }
+
+    /// Open an HDF5 file from a custom storage backend with deferred attribute parsing.
+    pub fn from_storage_lazy(storage: DynStorage, options: OpenOptions) -> Result<Self> {
+        Self::from_storage_impl(storage, options, true)
+    }
+
+    /// Whether per-dataset attributes and `_FillValue` fallback are parsed on demand.
+    pub fn is_lazy_metadata(&self) -> bool {
+        self.context.lazy_metadata
     }
 
     /// Get the parsed superblock.
@@ -1232,5 +1302,59 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("escapes"));
+    }
+
+    #[test]
+    fn user_block_detection_finds_offset_past_prefix() {
+        let mut bytes = vec![0u8; 1024 + 8];
+        bytes[1024..1032].copy_from_slice(&superblock::HDF5_MAGIC);
+        let storage = BytesStorage::new(bytes.clone());
+        assert_eq!(detect_hdf5_user_block_offset(&storage).unwrap(), 1024);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefixed.h5");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(detect_hdf5_magic_offset(&path).unwrap(), 1024);
+    }
+
+    #[test]
+    fn storage_modes_open_and_lazy_metadata_matches_eager() {
+        let path = testdata("dense_groups.h5");
+        if !path.exists() {
+            eprintln!("SKIPPED: fixture dense_groups.h5 not found");
+            return;
+        }
+        for mode in [
+            StorageMode::Auto,
+            StorageMode::File,
+            StorageMode::Mmap,
+            StorageMode::BlockCache,
+        ] {
+            let file =
+                Hdf5File::open_with_storage_mode(&path, mode, OpenOptions::default()).unwrap();
+            let root = file.root_group().unwrap();
+            assert!(!root.child_names().unwrap().is_empty());
+        }
+
+        let eager = Hdf5File::open(&path).unwrap();
+        let lazy = Hdf5File::open_lazy(&path).unwrap();
+        assert!(!eager.is_lazy_metadata());
+        assert!(lazy.is_lazy_metadata());
+        let (_, ds_names) = eager.root_group().unwrap().member_names().unwrap();
+        for name in ds_names {
+            let e = eager.root_group().unwrap().dataset(&name).unwrap();
+            let l = lazy.root_group().unwrap().dataset(&name).unwrap();
+            assert_eq!(e.shape(), l.shape());
+            assert_eq!(e.chunk_shape(), l.chunk_shape());
+            assert_eq!(e.fill_value(), l.fill_value());
+            let ea = e.try_attributes().unwrap();
+            let la = l.try_attributes().unwrap();
+            assert_eq!(ea.len(), la.len());
+            for (a, b) in ea.iter().zip(la.iter()) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.shape, b.shape);
+                assert_eq!(a.raw_data, b.raw_data);
+            }
+        }
     }
 }

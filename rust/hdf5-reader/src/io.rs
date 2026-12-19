@@ -8,7 +8,42 @@
         clippy::cast_possible_wrap
     )
 )]
+use std::collections::BTreeMap;
+
 use crate::error::{ByteOrder, Error, Result};
+
+/// Record `[start, start + len)` and reject any overlap or exact revisit.
+pub(crate) fn record_non_overlapping_range(
+    ranges: &mut BTreeMap<u64, u64>,
+    start: u64,
+    len: u64,
+    context: &str,
+) -> Result<()> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| Error::InvalidData(format!("{context} range overflows at {start:#x}")))?;
+    if let Some((&prev_start, &prev_end)) = ranges.range(..=start).next_back() {
+        if prev_start == start {
+            return Err(Error::InvalidData(format!(
+                "{context} revisits node at offset {start:#x}"
+            )));
+        }
+        if prev_end > start {
+            return Err(Error::InvalidData(format!(
+                "{context} has overlapping nodes at offsets {prev_start:#x}..{prev_end:#x} and {start:#x}..{end:#x}"
+            )));
+        }
+    }
+    if let Some((&next_start, &next_end)) = ranges.range(start..).next() {
+        if end > next_start {
+            return Err(Error::InvalidData(format!(
+                "{context} has overlapping nodes at offsets {start:#x}..{end:#x} and {next_start:#x}..{next_end:#x}"
+            )));
+        }
+    }
+    ranges.insert(start, end);
+    Ok(())
+}
 
 /// Convert a file offset/length to `usize`, failing instead of truncating.
 #[inline]
@@ -443,5 +478,25 @@ mod tests {
         assert!(Cursor::is_undefined_offset(0xFFFFFFFF, 4));
         assert!(Cursor::is_undefined_offset(0xFFFFFFFFFFFFFFFF, 8));
         assert!(!Cursor::is_undefined_offset(0, 4));
+    }
+
+    #[test]
+    fn non_overlapping_range_rejects_revisit_and_overlap() {
+        let mut ranges = BTreeMap::new();
+        record_non_overlapping_range(&mut ranges, 100, 50, "tree").unwrap();
+        record_non_overlapping_range(&mut ranges, 150, 20, "tree").unwrap();
+        record_non_overlapping_range(&mut ranges, 50, 50, "tree").unwrap();
+        assert!(record_non_overlapping_range(&mut ranges, 100, 10, "tree")
+            .unwrap_err()
+            .to_string()
+            .contains("revisits node"));
+        assert!(record_non_overlapping_range(&mut ranges, 140, 20, "tree")
+            .unwrap_err()
+            .to_string()
+            .contains("overlapping"));
+        assert!(record_non_overlapping_range(&mut ranges, 160, 20, "tree")
+            .unwrap_err()
+            .to_string()
+            .contains("overlapping"));
     }
 }

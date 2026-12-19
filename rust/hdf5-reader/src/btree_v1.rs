@@ -20,16 +20,48 @@
     )
 )]
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
 use crate::chunk_index::ChunkSet;
 use crate::error::{Error, Result};
-use crate::io::{u64_to_usize, Cursor};
+use crate::io::{record_non_overlapping_range, u64_to_usize, usize_to_u64, Cursor};
 use crate::storage::Storage;
 
 /// Signature bytes for a v1 B-tree node: ASCII `TREE`.
 const BTREE_V1_SIGNATURE: [u8; 4] = *b"TREE";
 const MAX_BTREE_V1_RECURSION_DEPTH: usize = 256;
+/// Upper bound on collected v1 B-tree leaf entries per traversal.
+const MAX_BTREE_V1_COLLECTED_ENTRIES: usize = 1_048_576;
+
+fn check_btree_v1_entry_budget(current: usize, adding: usize) -> Result<()> {
+    match current.checked_add(adding) {
+        Some(total) if total <= MAX_BTREE_V1_COLLECTED_ENTRIES => Ok(()),
+        _ => Err(Error::InvalidData(format!(
+            "B-tree v1 traversal exceeded entry limit {MAX_BTREE_V1_COLLECTED_ENTRIES}"
+        ))),
+    }
+}
+
+fn btree_v1_node_byte_len(entries_used: u16, offset_size: u8, key_size: usize) -> Result<usize> {
+    let header_len =
+        8usize
+            .checked_add(usize::from(offset_size).checked_mul(2).ok_or_else(|| {
+                Error::InvalidData("B-tree v1 header size overflows usize".into())
+            })?)
+            .ok_or_else(|| Error::InvalidData("B-tree v1 header size overflows usize".into()))?;
+    let entries = usize::from(entries_used);
+    let keys_bytes = entries
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(key_size))
+        .ok_or_else(|| Error::InvalidData("B-tree v1 key bytes overflow usize".into()))?;
+    let children_bytes = entries
+        .checked_mul(usize::from(offset_size))
+        .ok_or_else(|| Error::InvalidData("B-tree v1 child bytes overflow usize".into()))?;
+    header_len
+        .checked_add(keys_bytes)
+        .and_then(|n| n.checked_add(children_bytes))
+        .ok_or_else(|| Error::InvalidData("B-tree v1 node size overflows usize".into()))
+}
 
 /// A key within a v1 B-tree node.
 #[derive(Debug, Clone)]
@@ -202,7 +234,7 @@ pub fn collect_btree_v1_leaves(
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
     let mut results = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = BTreeMap::new();
     collect_recursive(
         BTreeV1CollectContext {
             data,
@@ -231,7 +263,7 @@ pub fn collect_btree_v1_leaves_storage(
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
     let mut results = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = BTreeMap::new();
     collect_recursive_storage(
         BTreeV1CollectContextStorage {
             storage,
@@ -264,7 +296,7 @@ pub(crate) fn collect_btree_v1_chunk_leaves_in_set_storage(
     set: &ChunkSet,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
     let mut results = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = BTreeMap::new();
     collect_recursive_storage(
         BTreeV1CollectContextStorage {
             storage,
@@ -309,7 +341,7 @@ fn collect_recursive(
     context: BTreeV1CollectContext<'_>,
     address: u64,
     depth_remaining: usize,
-    visited: &mut HashSet<u64>,
+    visited: &mut BTreeMap<u64, u64>,
     results: &mut Vec<(BTreeV1Key, u64)>,
 ) -> Result<()> {
     if Cursor::is_undefined_offset(address, context.offset_size) {
@@ -320,7 +352,7 @@ fn collect_recursive(
             "B-tree v1 traversal exceeded recursion limit".into(),
         ));
     }
-    if !visited.insert(address) {
+    if visited.contains_key(&address) {
         return Err(Error::InvalidData(format!(
             "B-tree v1 traversal revisits node at offset {address:#x}"
         )));
@@ -339,6 +371,8 @@ fn collect_recursive(
         context.length_size,
         context.ndims,
     )?;
+    let node_len = cursor.position().saturating_sub(address);
+    record_non_overlapping_range(visited, address, node_len, "B-tree v1 traversal")?;
 
     if node.level == 0 {
         // Leaf node — collect (key[i], child[i]) pairs.
@@ -369,6 +403,7 @@ fn collect_recursive(
             };
 
             if include {
+                check_btree_v1_entry_budget(results.len(), 1)?;
                 results.push((key.clone(), *child_addr));
             }
         }
@@ -392,7 +427,7 @@ fn collect_recursive_storage(
     context: BTreeV1CollectContextStorage<'_>,
     address: u64,
     depth_remaining: usize,
-    visited: &mut HashSet<u64>,
+    visited: &mut BTreeMap<u64, u64>,
     results: &mut Vec<(BTreeV1Key, u64)>,
 ) -> Result<()> {
     if Cursor::is_undefined_offset(address, context.offset_size) {
@@ -403,7 +438,7 @@ fn collect_recursive_storage(
             "B-tree v1 traversal exceeded recursion limit".into(),
         ));
     }
-    if !visited.insert(address) {
+    if visited.contains_key(&address) {
         return Err(Error::InvalidData(format!(
             "B-tree v1 traversal revisits node at offset {address:#x}"
         )));
@@ -443,12 +478,13 @@ fn collect_recursive_storage(
             )));
         }
     };
-    let entries = usize::from(entries_used);
-    let node_len = entries
-        .saturating_add(1)
-        .saturating_mul(key_size)
-        .saturating_add(entries.saturating_mul(usize::from(context.offset_size)))
-        .saturating_add(header_len);
+    let node_len = btree_v1_node_byte_len(entries_used, context.offset_size, key_size)?;
+    record_non_overlapping_range(
+        visited,
+        address,
+        usize_to_u64(node_len),
+        "B-tree v1 traversal",
+    )?;
     let node_bytes = context.storage.read_range(address, node_len)?;
     let mut cursor = Cursor::new(node_bytes.as_ref());
     let node = BTreeV1Node::parse(
@@ -493,6 +529,7 @@ fn collect_recursive_storage(
             };
 
             if include && selected {
+                check_btree_v1_entry_budget(results.len(), 1)?;
                 results.push((key.clone(), *child_addr));
             }
         }
@@ -832,5 +869,24 @@ mod tests {
         let data = vec![0u8; 100];
         let results = collect_btree_v1_leaves(&data, u64::MAX, 8, 8, None, &[], None).unwrap();
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn collect_rejects_overlapping_nodes() {
+        let undef8 = u64::MAX;
+        let leaf_a = build_group_node(0, 1, undef8, undef8, &[0, 5], &[0xA00], 8, 8);
+        // Place leaf_b starting inside leaf_a (offset 1016 < 1000 + leaf_a.len()).
+        let leaf_b = build_group_node(0, 1, undef8, undef8, &[0, 5], &[0xB00], 8, 8);
+        let root = build_group_node(1, 2, undef8, undef8, &[0, 5, 10], &[1000, 1016], 8, 8);
+        let mut data = vec![0u8; 1200];
+        data[..root.len()].copy_from_slice(&root);
+        data[1000..1000 + leaf_a.len()].copy_from_slice(&leaf_a);
+        data[1016..1016 + leaf_b.len()].copy_from_slice(&leaf_b);
+
+        let err = collect_btree_v1_leaves(&data, 0, 8, 8, None, &[], None).unwrap_err();
+        assert!(err.to_string().contains("overlapping"));
+        let storage = crate::storage::BytesStorage::new(data);
+        let err = collect_btree_v1_leaves_storage(&storage, 0, 8, 8, None, &[], None).unwrap_err();
+        assert!(err.to_string().contains("overlapping"));
     }
 }

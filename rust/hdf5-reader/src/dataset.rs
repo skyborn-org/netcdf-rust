@@ -1,6 +1,78 @@
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
+
+thread_local! {
+    /// Reusable per-thread decoded-chunk scratch buffer for uncached streaming scans.
+    static CHUNK_DECODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Default maximum gap between adjacent physical chunk offsets to coalesce into one read (64 KiB).
+pub(crate) const DEFAULT_COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
+/// Default maximum span length for a single coalesced physical chunk read (4 MiB).
+pub(crate) const DEFAULT_COALESCE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A contiguous physical byte range covering one or more chunk entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoalescedSpan {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) entries: Vec<usize>,
+}
+
+/// Group chunk entries sorted by ascending physical offset into coalesced read spans.
+pub(crate) fn coalesce_chunk_reads(
+    entries: &[chunk_index::ChunkEntry],
+    max_gap_bytes: u64,
+    max_span_bytes: u64,
+) -> Vec<CoalescedSpan> {
+    let mut order: Vec<(u64, u64, usize)> = Vec::with_capacity(entries.len());
+    let mut singles = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.size == 0 {
+            singles.push(CoalescedSpan {
+                start: entry.address,
+                end: entry.address,
+                entries: vec![idx],
+            });
+            continue;
+        }
+        if let Some(end) = entry.address.checked_add(entry.size) {
+            order.push((entry.address, end, idx));
+        } else {
+            singles.push(CoalescedSpan {
+                start: entry.address,
+                end: entry.address,
+                entries: vec![idx],
+            });
+        }
+    }
+    order.sort_unstable_by_key(|&(start, _, idx)| (start, idx));
+
+    let mut spans: Vec<CoalescedSpan> = Vec::with_capacity(order.len());
+    for (start, end, idx) in order {
+        let merge = spans.last().is_some_and(|prev| {
+            let new_end = prev.end.max(end);
+            start <= prev.end.saturating_add(max_gap_bytes)
+                && new_end.saturating_sub(prev.start) <= max_span_bytes
+        });
+        if merge {
+            if let Some(prev) = spans.last_mut() {
+                prev.end = prev.end.max(end);
+                prev.entries.push(idx);
+            }
+        } else {
+            spans.push(CoalescedSpan {
+                start,
+                end,
+                entries: vec![idx],
+            });
+        }
+    }
+    spans.extend(singles);
+    spans
+}
 
 use lru::LruCache;
 use ndarray::{ArrayD, IxDyn};
@@ -499,6 +571,45 @@ fn advance_chunk_index(index: &mut [u64], first_chunk: &[u64], last_chunk: &[u64
     false
 }
 
+fn extract_attr_fill_value(
+    attributes: &[AttributeMessage],
+    datatype: &Datatype,
+    offset_size: u8,
+) -> Option<FillValueMessage> {
+    attributes
+        .iter()
+        .find(|attr| {
+            attr.name == "_FillValue"
+                && matches!(attr.dataspace.num_elements(), Ok(1))
+                && crate::datatype_api::dtype_element_size_with_offset(datatype, offset_size)
+                    .is_ok_and(|n| n != 0 && attr.raw_data.len() == n)
+        })
+        .map(|attr| FillValueMessage {
+            defined: !attr.raw_data.is_empty(),
+            fill_time: FillTime::IfSet,
+            value: Some(attr.raw_data.clone()),
+        })
+}
+
+fn check_chunk_budget(
+    chunk_shape: &[u64],
+    elem_size: usize,
+    max_chunk_bytes: usize,
+) -> Result<(usize, usize)> {
+    let expected_len = decoded_chunk_expected_len(chunk_shape, elem_size)?;
+    // Chunk dimensions come from the file and are not bounded by the
+    // dataset extent, so a tiny dataset can declare a huge chunk. Refuse it
+    // before the cache, the raw read or any filter allocates for it.
+    if expected_len > max_chunk_bytes {
+        return Err(Error::ResourceLimit(format!(
+            "decoded chunk of {expected_len} bytes exceeds the {max_chunk_bytes} byte chunk limit"
+        )));
+    }
+    let filter_output_limit =
+        checked_add_usize(expected_len, 1, "decoded chunk filter output limit")?;
+    Ok((expected_len, filter_output_limit))
+}
+
 fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<usize>> {
     let ndim = shape.len();
     if ndim == 0 {
@@ -718,12 +829,13 @@ pub struct Dataset {
     pub(crate) dataspace: DataspaceMessage,
     /// Physical extent when this handle exposes a larger, fill-padded shape.
     storage_dims: Option<Vec<u64>>,
+    chunk_shape: Option<Vec<u64>>,
     pub(crate) datatype: Datatype,
     pub(crate) layout: DataLayout,
-    pub(crate) fill_value: Option<FillValueMessage>,
+    pub(crate) fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
     pub(crate) filters: Option<FilterPipelineMessage>,
     pub(crate) external_files: Option<ExternalFilesMessage>,
-    pub(crate) attributes: Arc<[AttributeMessage]>,
+    pub(crate) attributes: Arc<OnceLock<Arc<[AttributeMessage]>>>,
     pub(crate) chunk_cache: Arc<ChunkCache>,
     chunk_entry_cache: Arc<Mutex<LruCache<ChunkEntryCacheKey, Arc<Vec<chunk_index::ChunkEntry>>>>>,
     full_chunk_entries: Arc<OnceLock<Arc<Vec<chunk_index::ChunkEntry>>>>,
@@ -798,12 +910,13 @@ pub(crate) struct DatasetTemplate {
     data_address: u64,
     dataspace: DataspaceMessage,
     storage_dims: Option<Vec<u64>>,
+    chunk_shape: Option<Vec<u64>>,
     datatype: Datatype,
     layout: DataLayout,
-    fill_value: Option<FillValueMessage>,
+    fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
     filters: Option<FilterPipelineMessage>,
     external_files: Option<ExternalFilesMessage>,
-    attributes: Arc<[AttributeMessage]>,
+    attributes: Arc<OnceLock<Arc<[AttributeMessage]>>>,
     chunk_entry_cache: Arc<Mutex<LruCache<ChunkEntryCacheKey, Arc<Vec<chunk_index::ChunkEntry>>>>>,
     full_chunk_entries: Arc<OnceLock<Arc<Vec<chunk_index::ChunkEntry>>>>,
     full_dataset_bytes: Arc<OnceLock<Arc<Vec<u8>>>>,
@@ -821,6 +934,7 @@ impl Dataset {
             data_address: template.data_address,
             dataspace: template.dataspace.clone(),
             storage_dims: template.storage_dims.clone(),
+            chunk_shape: template.chunk_shape.clone(),
             datatype: template.datatype.clone(),
             layout: template.layout.clone(),
             fill_value: template.fill_value.clone(),
@@ -841,6 +955,7 @@ impl Dataset {
             data_address: self.data_address,
             dataspace: self.dataspace.clone(),
             storage_dims: self.storage_dims.clone(),
+            chunk_shape: self.chunk_shape.clone(),
             datatype: self.datatype.clone(),
             layout: self.layout.clone(),
             fill_value: self.fill_value.clone(),
@@ -867,13 +982,6 @@ impl Dataset {
         let mut fill_value: Option<FillValueMessage> = None;
         let mut filter_pipeline: Option<FilterPipelineMessage> = None;
         let mut external_files: Option<ExternalFilesMessage> = None;
-        let attributes = collect_attribute_messages_storage(
-            header,
-            context.context.storage.as_ref(),
-            context.context.superblock.offset_size,
-            context.context.superblock.length_size,
-            Some(context.context.filter_registry.as_ref()),
-        )?;
 
         for msg in &header.messages {
             match msg {
@@ -893,26 +1001,34 @@ impl Dataset {
         let layout =
             layout.ok_or_else(|| Error::InvalidData("dataset missing data layout".into()))?;
         let layout = normalize_layout(layout, &dataspace);
-        let attr_fill_value = attributes
-            .iter()
-            .find(|attr| {
-                attr.name == "_FillValue"
-                    && matches!(attr.dataspace.num_elements(), Ok(1))
-                    && crate::datatype_api::dtype_element_size_with_offset(
-                        &dt,
-                        context.context.superblock.offset_size,
-                    )
-                    .is_ok_and(|n| n != 0 && attr.raw_data.len() == n)
-            })
-            .map(|attr| FillValueMessage {
-                defined: !attr.raw_data.is_empty(),
-                fill_time: FillTime::IfSet,
-                value: Some(attr.raw_data.clone()),
-            });
-        let fill_value = match fill_value {
-            Some(existing) if existing.value.is_some() => Some(existing),
-            _ => attr_fill_value,
+        let chunk_shape = match &layout {
+            DataLayout::Chunked { dims, .. } => Some(dims.iter().map(|&d| u64::from(d)).collect()),
+            _ => None,
         };
+        let has_header_fill_value = fill_value.as_ref().is_some_and(|fv| fv.value.is_some());
+        let attributes_cell: Arc<OnceLock<Arc<[AttributeMessage]>>> = Arc::new(OnceLock::new());
+        let fill_value_cell: Arc<OnceLock<Option<FillValueMessage>>> = Arc::new(OnceLock::new());
+        if has_header_fill_value {
+            let _ = fill_value_cell.set(fill_value);
+        }
+        if !context.context.lazy_metadata {
+            let attributes = collect_attribute_messages_storage(
+                header,
+                context.context.storage.as_ref(),
+                context.context.superblock.offset_size,
+                context.context.superblock.length_size,
+                Some(context.context.filter_registry.as_ref()),
+            )?;
+            if !has_header_fill_value {
+                let fallback = extract_attr_fill_value(
+                    &attributes,
+                    &dt,
+                    context.context.superblock.offset_size,
+                );
+                let _ = fill_value_cell.set(fallback);
+            }
+            let _ = attributes_cell.set(attributes.into());
+        }
 
         Ok(Dataset {
             context: context.context.clone(),
@@ -920,12 +1036,13 @@ impl Dataset {
             data_address: address,
             dataspace,
             storage_dims: None,
+            chunk_shape,
             datatype: dt,
             layout,
-            fill_value,
+            fill_value: fill_value_cell,
             filters: filter_pipeline,
             external_files,
-            attributes: attributes.into(),
+            attributes: attributes_cell,
             chunk_cache: context.context.chunk_cache.clone(),
             chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
             full_chunk_entries: Arc::new(OnceLock::new()),
@@ -1017,6 +1134,11 @@ impl Dataset {
         }
     }
 
+    /// Native chunk dimensions as `u64`, if the dataset is chunked.
+    pub fn chunk_shape(&self) -> Option<&[u64]> {
+        self.chunk_shape.as_deref()
+    }
+
     /// Iterate over decoded chunks for a chunked dataset.
     pub fn iter_chunks(&self) -> Result<DatasetChunkIterator> {
         let DataLayout::Chunked {
@@ -1075,17 +1197,49 @@ impl Dataset {
         self.chunk_cache.stats()
     }
 
-    /// Fill value, if defined.
+    /// Fill value, if defined. In lazy metadata mode, resolves a `_FillValue`
+    /// attribute fallback on first access.
     pub fn fill_value(&self) -> Option<&FillValueMessage> {
-        self.fill_value.as_ref()
+        self.try_fill_value().ok().flatten()
+    }
+
+    /// Fallible variant of [`Dataset::fill_value`] for lazy metadata mode.
+    pub fn try_fill_value(&self) -> Result<Option<&FillValueMessage>> {
+        if let Some(fv) = self.fill_value.get() {
+            return Ok(fv.as_ref());
+        }
+        let attrs = self.load_raw_attributes()?;
+        let fallback = extract_attr_fill_value(attrs, &self.datatype, self.offset_size());
+        Ok(self.fill_value.get_or_init(|| fallback).as_ref())
+    }
+
+    fn load_raw_attributes(&self) -> Result<&Arc<[AttributeMessage]>> {
+        if let Some(attrs) = self.attributes.get() {
+            return Ok(attrs);
+        }
+        let header = self.context.get_or_parse_header(self.data_address)?;
+        let parsed = collect_attribute_messages_storage(
+            header.as_ref(),
+            self.context.storage.as_ref(),
+            self.offset_size(),
+            self.length_size(),
+            Some(self.context.filter_registry.as_ref()),
+        )?;
+        Ok(self.attributes.get_or_init(|| parsed.into()))
     }
 
     /// Dataset attributes.
     pub fn attributes(&self) -> Vec<Attribute> {
-        self.attributes
+        self.try_attributes().unwrap_or_default()
+    }
+
+    /// Fallible variant of [`Dataset::attributes`] that surfaces errors in lazy metadata mode.
+    pub fn try_attributes(&self) -> Result<Vec<Attribute>> {
+        Ok(self
+            .load_raw_attributes()?
             .iter()
             .map(|a| attribute_from_message_storage(a, self.context.as_ref()))
-            .collect()
+            .collect())
     }
 
     /// The exact bytes of the dataset's datatype message, as stored: the
@@ -1120,7 +1274,12 @@ impl Dataset {
 
     /// Find an attribute by name.
     pub fn attribute(&self, name: &str) -> Result<Attribute> {
-        self.attributes
+        self.try_attribute(name)
+    }
+
+    /// Fallible variant of [`Dataset::attribute`] for lazy metadata mode.
+    pub fn try_attribute(&self, name: &str) -> Result<Attribute> {
+        self.load_raw_attributes()?
             .iter()
             .find(|a| a.name == name)
             .map(|a| attribute_from_message_storage(a, self.context.as_ref()))
@@ -1795,30 +1954,34 @@ impl Dataset {
                     "typed dataset size in bytes",
                 )?;
 
-                for entry in &entries {
-                    let chunk_data =
-                        self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
-                    // SAFETY: the validated chunk grid has no duplicate
-                    // offsets, the helper checks every range, and the output
-                    // allocation remains live for the duration of the copy.
-                    unsafe {
-                        copy_chunk_to_flat_with_strides_ptr(
-                            &chunk_data,
-                            FlatBufferPtr {
-                                ptr: result_ptr,
-                                len: result_len,
-                            },
-                            ChunkCopyLayout {
-                                chunk_offsets: &entry.offsets,
-                                chunk_shape: &chunk_shape,
-                                dataset_shape: shape,
-                                dataset_strides: &dataset_strides,
-                                chunk_strides: &chunk_strides,
-                                elem_size,
-                            },
-                        )?;
-                    }
-                }
+                self.visit_chunks(
+                    &entries,
+                    index_address,
+                    &chunk_shape,
+                    elem_size,
+                    |entry, chunk_data| {
+                        // SAFETY: the validated chunk grid has no duplicate
+                        // offsets, the helper checks every range, and the output
+                        // allocation remains live for the duration of the copy.
+                        unsafe {
+                            copy_chunk_to_flat_with_strides_ptr(
+                                chunk_data,
+                                FlatBufferPtr {
+                                    ptr: result_ptr,
+                                    len: result_len,
+                                },
+                                ChunkCopyLayout {
+                                    chunk_offsets: &entry.offsets,
+                                    chunk_shape: &chunk_shape,
+                                    dataset_shape: shape,
+                                    dataset_strides: &dataset_strides,
+                                    chunk_strides: &chunk_strides,
+                                    elem_size,
+                                },
+                            )
+                        }
+                    },
+                )?;
 
                 if self.hot_full_dataset_fits(total_bytes) {
                     let mut cached_bytes = try_zeroed_bytes(total_bytes)?;
@@ -1850,30 +2013,34 @@ impl Dataset {
             let flat_ptr = flat_data.as_mut_ptr() as *mut u8;
             let flat_len = flat_data.len();
 
-            for entry in &entries {
-                let chunk_data =
-                    self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
-                // SAFETY: the validated chunk grid has no duplicate offsets,
-                // the helper checks every range, and the output allocation
-                // remains live for the duration of the copy.
-                unsafe {
-                    copy_chunk_to_flat_with_strides_ptr(
-                        &chunk_data,
-                        FlatBufferPtr {
-                            ptr: flat_ptr,
-                            len: flat_len,
-                        },
-                        ChunkCopyLayout {
-                            chunk_offsets: &entry.offsets,
-                            chunk_shape: &chunk_shape,
-                            dataset_shape: shape,
-                            dataset_strides: &dataset_strides,
-                            chunk_strides: &chunk_strides,
-                            elem_size,
-                        },
-                    )?;
-                }
-            }
+            self.visit_chunks(
+                &entries,
+                index_address,
+                &chunk_shape,
+                elem_size,
+                |entry, chunk_data| {
+                    // SAFETY: the validated chunk grid has no duplicate offsets,
+                    // the helper checks every range, and the output allocation
+                    // remains live for the duration of the copy.
+                    unsafe {
+                        copy_chunk_to_flat_with_strides_ptr(
+                            chunk_data,
+                            FlatBufferPtr {
+                                ptr: flat_ptr,
+                                len: flat_len,
+                            },
+                            ChunkCopyLayout {
+                                chunk_offsets: &entry.offsets,
+                                chunk_shape: &chunk_shape,
+                                dataset_shape: shape,
+                                dataset_strides: &dataset_strides,
+                                chunk_strides: &chunk_strides,
+                                elem_size,
+                            },
+                        )
+                    }
+                },
+            )?;
 
             // SAFETY: exact, duplicate-free chunk-grid coverage was validated
             // above and every chunk was copied successfully.
@@ -1885,22 +2052,26 @@ impl Dataset {
         }
 
         let mut flat_data = self.make_output_buffer(total_bytes)?;
-        for entry in &entries {
-            let chunk_data =
-                self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
-            copy_chunk_to_flat_with_strides(
-                &chunk_data,
-                &mut flat_data,
-                ChunkCopyLayout {
-                    chunk_offsets: &entry.offsets,
-                    chunk_shape: &chunk_shape,
-                    dataset_shape: shape,
-                    dataset_strides: &dataset_strides,
-                    chunk_strides: &chunk_strides,
-                    elem_size,
-                },
-            )?;
-        }
+        self.visit_chunks(
+            &entries,
+            index_address,
+            &chunk_shape,
+            elem_size,
+            |entry, chunk_data| {
+                copy_chunk_to_flat_with_strides(
+                    chunk_data,
+                    &mut flat_data,
+                    ChunkCopyLayout {
+                        chunk_offsets: &entry.offsets,
+                        chunk_shape: &chunk_shape,
+                        dataset_shape: shape,
+                        dataset_strides: &dataset_strides,
+                        chunk_strides: &chunk_strides,
+                        elem_size,
+                    },
+                )
+            },
+        )?;
 
         self.decode_raw_data::<T>(&flat_data)
     }
@@ -1964,22 +2135,26 @@ impl Dataset {
         };
 
         self.fill_output_buffer(dst);
-        for entry in &entries {
-            let chunk_data =
-                self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
-            copy_chunk_to_flat_with_strides(
-                &chunk_data,
-                dst,
-                ChunkCopyLayout {
-                    chunk_offsets: &entry.offsets,
-                    chunk_shape: &chunk_shape,
-                    dataset_shape: shape,
-                    dataset_strides: &dataset_strides,
-                    chunk_strides: &chunk_strides,
-                    elem_size,
-                },
-            )?;
-        }
+        self.visit_chunks(
+            &entries,
+            index_address,
+            &chunk_shape,
+            elem_size,
+            |entry, chunk_data| {
+                copy_chunk_to_flat_with_strides(
+                    chunk_data,
+                    dst,
+                    ChunkCopyLayout {
+                        chunk_offsets: &entry.offsets,
+                        chunk_shape: &chunk_shape,
+                        dataset_shape: shape,
+                        dataset_strides: &dataset_strides,
+                        chunk_strides: &chunk_strides,
+                        elem_size,
+                    },
+                )
+            },
+        )?;
 
         if full_chunk_coverage && self.hot_full_dataset_fits(dst.len()) {
             let _ = self.full_dataset_bytes.set(Arc::new(dst.to_vec()));
@@ -2056,30 +2231,30 @@ impl Dataset {
                     )?,
                 };
 
-                entries
-                    .par_iter()
-                    .map(|entry| {
-                        self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)
-                            .and_then(|data| {
-                                // SAFETY: validated chunk offsets are unique,
-                                // so parallel copies write disjoint ranges;
-                                // `result_values` remains live through collect.
-                                unsafe {
-                                    flat.copy_chunk(
-                                        &data,
-                                        ChunkCopyLayout {
-                                            chunk_offsets: &entry.offsets,
-                                            chunk_shape: &chunk_shape,
-                                            dataset_shape: shape,
-                                            dataset_strides: &dataset_strides,
-                                            chunk_strides: &chunk_strides,
-                                            elem_size,
-                                        },
-                                    )
-                                }
-                            })
-                    })
-                    .collect::<std::result::Result<Vec<_>, Error>>()?;
+                self.visit_chunks_parallel(
+                    &entries,
+                    index_address,
+                    &chunk_shape,
+                    elem_size,
+                    |entry, data| {
+                        // SAFETY: validated chunk offsets are unique,
+                        // so parallel copies write disjoint ranges;
+                        // `result_values` remains live through collect.
+                        unsafe {
+                            flat.copy_chunk(
+                                data,
+                                ChunkCopyLayout {
+                                    chunk_offsets: &entry.offsets,
+                                    chunk_shape: &chunk_shape,
+                                    dataset_shape: shape,
+                                    dataset_strides: &dataset_strides,
+                                    chunk_strides: &chunk_strides,
+                                    elem_size,
+                                },
+                            )
+                        }
+                    },
+                )?;
 
                 let mut result_shape = Vec::with_capacity(shape.len());
                 for &dim in shape {
@@ -2112,30 +2287,30 @@ impl Dataset {
                 len: flat_data.len(),
             };
 
-            entries
-                .par_iter()
-                .map(|entry| {
-                    self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)
-                        .and_then(|data| {
-                            // SAFETY: validated chunk offsets are unique, so
-                            // parallel copies write disjoint ranges;
-                            // `flat_data` remains live through collect.
-                            unsafe {
-                                flat.copy_chunk(
-                                    &data,
-                                    ChunkCopyLayout {
-                                        chunk_offsets: &entry.offsets,
-                                        chunk_shape: &chunk_shape,
-                                        dataset_shape: shape,
-                                        dataset_strides: &dataset_strides,
-                                        chunk_strides: &chunk_strides,
-                                        elem_size,
-                                    },
-                                )
-                            }
-                        })
-                })
-                .collect::<std::result::Result<Vec<_>, Error>>()?;
+            self.visit_chunks_parallel(
+                &entries,
+                index_address,
+                &chunk_shape,
+                elem_size,
+                |entry, data| {
+                    // SAFETY: validated chunk offsets are unique, so
+                    // parallel copies write disjoint ranges;
+                    // `flat_data` remains live through collect.
+                    unsafe {
+                        flat.copy_chunk(
+                            data,
+                            ChunkCopyLayout {
+                                chunk_offsets: &entry.offsets,
+                                chunk_shape: &chunk_shape,
+                                dataset_shape: shape,
+                                dataset_strides: &dataset_strides,
+                                chunk_strides: &chunk_strides,
+                                elem_size,
+                            },
+                        )
+                    }
+                },
+            )?;
 
             // SAFETY: exact, duplicate-free chunk-grid coverage was validated
             // above and all parallel copies completed.
@@ -2152,30 +2327,30 @@ impl Dataset {
             len: flat_data.len(),
         };
 
-        entries
-            .par_iter()
-            .map(|entry| {
-                self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)
-                    .and_then(|data| {
-                        // SAFETY: validated chunk offsets are unique, so
-                        // parallel copies write disjoint ranges; `flat_data`
-                        // remains live through collect.
-                        unsafe {
-                            flat.copy_chunk(
-                                &data,
-                                ChunkCopyLayout {
-                                    chunk_offsets: &entry.offsets,
-                                    chunk_shape: &chunk_shape,
-                                    dataset_shape: shape,
-                                    dataset_strides: &dataset_strides,
-                                    chunk_strides: &chunk_strides,
-                                    elem_size,
-                                },
-                            )
-                        }
-                    })
-            })
-            .collect::<std::result::Result<Vec<_>, Error>>()?;
+        self.visit_chunks_parallel(
+            &entries,
+            index_address,
+            &chunk_shape,
+            elem_size,
+            |entry, data| {
+                // SAFETY: validated chunk offsets are unique, so
+                // parallel copies write disjoint ranges; `flat_data`
+                // remains live through collect.
+                unsafe {
+                    flat.copy_chunk(
+                        data,
+                        ChunkCopyLayout {
+                            chunk_offsets: &entry.offsets,
+                            chunk_shape: &chunk_shape,
+                            dataset_shape: shape,
+                            dataset_strides: &dataset_strides,
+                            chunk_strides: &chunk_strides,
+                            elem_size,
+                        },
+                    )
+                }
+            },
+        )?;
 
         self.decode_raw_data::<T>(&flat_data)
     }
@@ -2644,41 +2819,275 @@ impl Dataset {
         dataset.read_array_parallel::<T>()
     }
 
-    fn load_chunk_data(
+    fn visit_chunks<F>(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
+    {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let (expected_len, filter_output_limit) =
+            check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+        if entries.len() == 1 {
+            return self.with_exact_chunk_bytes(
+                &entries[0],
+                None,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                &mut on_chunk,
+            );
+        }
+        let spans = coalesce_chunk_reads(
+            entries,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+        );
+        for span in &spans {
+            if let Ok(span_len) = usize::try_from(span.end.saturating_sub(span.start)) {
+                if span_len > 0 {
+                    self.context.storage.prefetch_range(span.start, span_len);
+                }
+            }
+            self.visit_coalesced_span(
+                entries,
+                span,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                &mut on_chunk,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rayon")]
+    fn visit_chunks_parallel<F>(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        on_chunk: F,
+    ) -> Result<()>
+    where
+        F: Fn(&chunk_index::ChunkEntry, &[u8]) -> Result<()> + Sync,
+    {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let (expected_len, filter_output_limit) =
+            check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+        if entries.len() == 1 {
+            return self.with_exact_chunk_bytes(
+                &entries[0],
+                None,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                &mut |entry, bytes| on_chunk(entry, bytes),
+            );
+        }
+        let spans = coalesce_chunk_reads(
+            entries,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+        );
+        for span in &spans {
+            if let Ok(span_len) = usize::try_from(span.end.saturating_sub(span.start)) {
+                if span_len > 0 {
+                    self.context.storage.prefetch_range(span.start, span_len);
+                }
+            }
+        }
+        spans.par_iter().try_for_each(|span| {
+            self.visit_coalesced_span(
+                entries,
+                span,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                &mut |entry, bytes| on_chunk(entry, bytes),
+            )
+        })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal coalesced span helper")]
+    fn visit_coalesced_span<F>(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        span: &CoalescedSpan,
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        expected_len: usize,
+        filter_output_limit: usize,
+        on_chunk: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
+    {
+        let use_cache = self.chunk_cache.capacity_bytes() > 0;
+        let can_coalesce = span.entries.len() > 1 && span.end > span.start;
+        let all_uncached = can_coalesce
+            && (!use_cache
+                || span.entries.iter().all(|&idx| {
+                    let key = ChunkKey {
+                        dataset_addr,
+                        chunk_offsets: smallvec::SmallVec::from_slice(&entries[idx].offsets),
+                    };
+                    !self.chunk_cache.contains(&key)
+                }));
+        if all_uncached {
+            let span_len = checked_usize(span.end - span.start, "coalesced chunk span length")?;
+            let span_buf = self.context.read_range(span.start, span_len)?;
+            let slice = span_buf.as_ref();
+            for &idx in &span.entries {
+                let entry = &entries[idx];
+                let rel_start =
+                    checked_usize(entry.address - span.start, "coalesced chunk offset")?;
+                let size = checked_usize(entry.size, "encoded chunk size")?;
+                let rel_end = checked_add_usize(rel_start, size, "coalesced chunk end")?;
+                let raw = slice.get(rel_start..rel_end).ok_or_else(|| {
+                    Error::InvalidData("coalesced chunk span out of bounds".into())
+                })?;
+                self.with_exact_chunk_bytes(
+                    entry,
+                    Some(raw),
+                    dataset_addr,
+                    chunk_shape,
+                    elem_size,
+                    expected_len,
+                    filter_output_limit,
+                    on_chunk,
+                )?;
+            }
+            return Ok(());
+        }
+        for &idx in &span.entries {
+            self.with_exact_chunk_bytes(
+                &entries[idx],
+                None,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                on_chunk,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal chunk decode dispatcher"
+    )]
+    fn with_exact_chunk_bytes<F>(
+        &self,
+        entry: &chunk_index::ChunkEntry,
+        preloaded: Option<&[u8]>,
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        expected_len: usize,
+        filter_output_limit: usize,
+        on_chunk: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
+    {
+        // Zero-allocation steady-state path for uncached, unpadded chunk reads.
+        if self.chunk_cache.capacity_bytes() == 0 && self.storage_dims.is_none() {
+            let owned_raw;
+            let raw: &[u8] = if let Some(bytes) = preloaded {
+                bytes
+            } else {
+                let size = if entry.size > 0 {
+                    checked_usize(entry.size, "encoded chunk size")?
+                } else {
+                    expected_len
+                };
+                owned_raw = self.context.read_range(entry.address, size)?;
+                owned_raw.as_ref()
+            };
+            if let Some(ref pipeline) = self.filters {
+                return CHUNK_DECODE_BUF.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    filters::apply_pipeline_into(
+                        raw,
+                        &pipeline.filters,
+                        entry.filter_mask,
+                        elem_size,
+                        Some(&self.filter_registry),
+                        Some(filter_output_limit),
+                        &mut buf,
+                    )?;
+                    validate_decoded_chunk_len(entry, chunk_shape, elem_size, buf.len())?;
+                    on_chunk(entry, &buf)
+                });
+            }
+            validate_decoded_chunk_len(entry, chunk_shape, elem_size, raw.len())?;
+            return on_chunk(entry, raw);
+        }
+
+        let data = self.load_exact_chunk_data_with_bytes(
+            entry,
+            dataset_addr,
+            chunk_shape,
+            elem_size,
+            preloaded,
+        )?;
+        on_chunk(entry, &data)
+    }
+
+    fn load_chunk_data_with_bytes(
         &self,
         entry: &chunk_index::ChunkEntry,
         dataset_addr: u64,
         chunk_shape: &[u64],
         elem_size: usize,
+        preloaded: Option<&[u8]>,
     ) -> Result<Arc<Vec<u8>>> {
         let cache_key = ChunkKey {
             dataset_addr,
             chunk_offsets: smallvec::SmallVec::from_slice(&entry.offsets),
         };
-        let expected_len = decoded_chunk_expected_len(chunk_shape, elem_size)?;
-        // Chunk dimensions come from the file and are not bounded by the
-        // dataset extent, so a tiny dataset can declare a huge chunk. Refuse it
-        // before the cache, the raw read or any filter allocates for it.
-        if expected_len > self.context.max_chunk_bytes {
-            return Err(Error::ResourceLimit(format!(
-                "decoded chunk of {expected_len} bytes exceeds the {} byte chunk limit",
-                self.context.max_chunk_bytes
-            )));
-        }
-        let filter_output_limit =
-            checked_add_usize(expected_len, 1, "decoded chunk filter output limit")?;
+        let (expected_len, filter_output_limit) =
+            check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
 
         self.chunk_cache.get_or_insert_with(cache_key, || {
-            let size = if entry.size > 0 {
-                checked_usize(entry.size, "encoded chunk size")?
+            let owned_raw;
+            let raw: &[u8] = if let Some(bytes) = preloaded {
+                bytes
             } else {
-                expected_len
+                let size = if entry.size > 0 {
+                    checked_usize(entry.size, "encoded chunk size")?
+                } else {
+                    expected_len
+                };
+                owned_raw = self.context.read_range(entry.address, size)?;
+                owned_raw.as_ref()
             };
-            let raw = self.context.read_range(entry.address, size)?;
 
             if let Some(ref pipeline) = self.filters {
                 filters::apply_pipeline_with_limit(
-                    raw.as_ref(),
+                    raw,
                     &pipeline.filters,
                     entry.filter_mask,
                     elem_size,
@@ -2698,7 +3107,24 @@ impl Dataset {
         chunk_shape: &[u64],
         elem_size: usize,
     ) -> Result<Arc<Vec<u8>>> {
-        let data = self.load_chunk_data(entry, dataset_addr, chunk_shape, elem_size)?;
+        self.load_exact_chunk_data_with_bytes(entry, dataset_addr, chunk_shape, elem_size, None)
+    }
+
+    fn load_exact_chunk_data_with_bytes(
+        &self,
+        entry: &chunk_index::ChunkEntry,
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        preloaded: Option<&[u8]>,
+    ) -> Result<Arc<Vec<u8>>> {
+        let data = self.load_chunk_data_with_bytes(
+            entry,
+            dataset_addr,
+            chunk_shape,
+            elem_size,
+            preloaded,
+        )?;
         validate_decoded_chunk_len(entry, chunk_shape, elem_size, data.len())?;
         let Some(stored) = self.storage_dims.as_deref() else {
             return Ok(data);
@@ -2839,16 +3265,59 @@ impl Dataset {
                     "typed slice result size in bytes",
                 )?;
 
-                for entry in &overlapping {
-                    let chunk_data =
-                        self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
+                self.visit_chunks(
+                    &overlapping,
+                    index_address,
+                    &chunk_shape,
+                    elem_size,
+                    |entry, chunk_data| {
+                        // SAFETY: validated chunk offsets are unique, the overlap
+                        // helper checks every range, and the output allocation
+                        // remains live for the duration of the copy.
+                        unsafe {
+                            copy_unit_stride_chunk_overlap_ptr(
+                                chunk_data,
+                                FlatBufferPtr {
+                                    ptr: result_ptr,
+                                    len: result_len,
+                                },
+                                UnitStrideCopyLayout {
+                                    chunk_offsets: &entry.offsets,
+                                    chunk_shape: &chunk_shape,
+                                    dataset_shape: shape,
+                                    resolved,
+                                    chunk_strides: &chunk_strides,
+                                    result_strides: &result_strides,
+                                    elem_size,
+                                },
+                            )
+                        }
+                    },
+                )?;
 
+                // SAFETY: the fully-covered selection gate proves that the
+                // successful overlap copies initialized every result element.
+                let result_values = unsafe { assume_init_vec(result_values) };
+                return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), result_values)
+                    .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
+            }
+
+            let mut result_buf = try_uninit_vec::<u8>(result_total_bytes)?;
+            let result_ptr = result_buf.as_mut_ptr() as *mut u8;
+            let result_len = result_buf.len();
+
+            self.visit_chunks(
+                &overlapping,
+                index_address,
+                &chunk_shape,
+                elem_size,
+                |entry, chunk_data| {
                     // SAFETY: validated chunk offsets are unique, the overlap
-                    // helper checks every range, and the output allocation
-                    // remains live for the duration of the copy.
+                    // helper checks every range, and the output allocation remains
+                    // live for the duration of the copy.
                     unsafe {
                         copy_unit_stride_chunk_overlap_ptr(
-                            &chunk_data,
+                            chunk_data,
                             FlatBufferPtr {
                                 ptr: result_ptr,
                                 len: result_len,
@@ -2862,47 +3331,10 @@ impl Dataset {
                                 result_strides: &result_strides,
                                 elem_size,
                             },
-                        )?;
+                        )
                     }
-                }
-
-                // SAFETY: the fully-covered selection gate proves that the
-                // successful overlap copies initialized every result element.
-                let result_values = unsafe { assume_init_vec(result_values) };
-                return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), result_values)
-                    .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
-            }
-
-            let mut result_buf = try_uninit_vec::<u8>(result_total_bytes)?;
-            let result_ptr = result_buf.as_mut_ptr() as *mut u8;
-            let result_len = result_buf.len();
-
-            for entry in &overlapping {
-                let chunk_data =
-                    self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
-
-                // SAFETY: validated chunk offsets are unique, the overlap
-                // helper checks every range, and the output allocation remains
-                // live for the duration of the copy.
-                unsafe {
-                    copy_unit_stride_chunk_overlap_ptr(
-                        &chunk_data,
-                        FlatBufferPtr {
-                            ptr: result_ptr,
-                            len: result_len,
-                        },
-                        UnitStrideCopyLayout {
-                            chunk_offsets: &entry.offsets,
-                            chunk_shape: &chunk_shape,
-                            dataset_shape: shape,
-                            resolved,
-                            chunk_strides: &chunk_strides,
-                            result_strides: &result_strides,
-                            elem_size,
-                        },
-                    )?;
-                }
-            }
+                },
+            )?;
 
             // SAFETY: the fully-covered selection gate proves that the
             // successful overlap copies initialized every result byte.
@@ -3238,22 +3670,18 @@ impl Dataset {
                     )?,
                 };
 
-                overlapping
-                    .par_iter()
-                    .map(|entry| {
-                        let chunk_data = self.load_exact_chunk_data(
-                            entry,
-                            index_address,
-                            &chunk_shape,
-                            elem_size,
-                        )?;
-
+                self.visit_chunks_parallel(
+                    &overlapping,
+                    index_address,
+                    &chunk_shape,
+                    elem_size,
+                    |entry, chunk_data| {
                         // SAFETY: validated chunk offsets are unique, so
                         // parallel overlap copies write disjoint ranges;
                         // `result_values` remains live through collect.
                         unsafe {
                             flat.copy_unit_stride_chunk_overlap(
-                                &chunk_data,
+                                chunk_data,
                                 UnitStrideCopyLayout {
                                     chunk_offsets: &entry.offsets,
                                     chunk_shape: &chunk_shape,
@@ -3263,12 +3691,10 @@ impl Dataset {
                                     result_strides: &result_strides,
                                     elem_size,
                                 },
-                            )?;
+                            )
                         }
-
-                        Ok(())
-                    })
-                    .collect::<std::result::Result<Vec<_>, Error>>()?;
+                    },
+                )?;
 
                 // SAFETY: the fully-covered selection gate proves that all
                 // successful parallel copies initialized the result.
@@ -3283,18 +3709,18 @@ impl Dataset {
                 len: result_buf.len(),
             };
 
-            overlapping
-                .par_iter()
-                .map(|entry| {
-                    let chunk_data =
-                        self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
-
+            self.visit_chunks_parallel(
+                &overlapping,
+                index_address,
+                &chunk_shape,
+                elem_size,
+                |entry, chunk_data| {
                     // SAFETY: validated chunk offsets are unique, so parallel
                     // overlap copies write disjoint ranges; `result_buf`
                     // remains live through collect.
                     unsafe {
                         flat.copy_unit_stride_chunk_overlap(
-                            &chunk_data,
+                            chunk_data,
                             UnitStrideCopyLayout {
                                 chunk_offsets: &entry.offsets,
                                 chunk_shape: &chunk_shape,
@@ -3304,12 +3730,10 @@ impl Dataset {
                                 result_strides: &result_strides,
                                 elem_size,
                             },
-                        )?;
+                        )
                     }
-
-                    Ok(())
-                })
-                .collect::<std::result::Result<Vec<_>, Error>>()?;
+                },
+            )?;
 
             // SAFETY: the fully-covered selection gate proves that all
             // successful parallel copies initialized every result byte.
@@ -3698,7 +4122,7 @@ impl Dataset {
 
     fn fill_output_buffer(&self, buf: &mut [u8]) {
         buf.fill(0);
-        if let Some(ref fv) = self.fill_value {
+        if let Some(fv) = self.fill_value() {
             if let Some(ref fill_bytes) = fv.value {
                 // Only stamp the fill value when it tiles the buffer exactly;
                 // a mis-sized fill would otherwise straddle element boundaries.
@@ -4616,8 +5040,7 @@ mod tests {
     use crate::superblock::Superblock;
     use std::collections::HashMap;
 
-    fn test_context_with_offset_size(bytes: Vec<u8>, offset_size: u8) -> Arc<FileContext> {
-        let storage: DynStorage = Arc::new(BytesStorage::new(bytes));
+    fn test_context_with_storage(storage: DynStorage, offset_size: u8) -> Arc<FileContext> {
         Arc::new(FileContext {
             storage,
             superblock: Superblock {
@@ -4649,9 +5072,14 @@ mod tests {
             max_chunk_bytes: crate::DEFAULT_MAX_CHUNK_BYTES,
             max_read_bytes: crate::DEFAULT_MAX_READ_BYTES,
             max_object_header_bytes: crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            lazy_metadata: false,
             sohm_table: OnceLock::new(),
             full_file_cache: OnceLock::new(),
         })
+    }
+
+    fn test_context_with_offset_size(bytes: Vec<u8>, offset_size: u8) -> Arc<FileContext> {
+        test_context_with_storage(Arc::new(BytesStorage::new(bytes)), offset_size)
     }
 
     fn test_context(bytes: Vec<u8>) -> Arc<FileContext> {
@@ -4665,6 +5093,12 @@ mod tests {
             name: "short".to_string(),
             data_address: 0,
             storage_dims: None,
+            chunk_shape: match &layout {
+                DataLayout::Chunked { dims, .. } => {
+                    Some(dims.iter().map(|&d| u64::from(d)).collect())
+                }
+                _ => None,
+            },
             dataspace: DataspaceMessage {
                 rank: 1,
                 dims: vec![3],
@@ -4677,10 +5111,10 @@ mod tests {
                 byte_order: ByteOrder::LittleEndian,
             },
             layout,
-            fill_value: None,
+            fill_value: Arc::new(OnceLock::from(None)),
             filters: None,
             external_files: None,
-            attributes: Vec::new().into(),
+            attributes: Arc::new(OnceLock::from(Arc::<[AttributeMessage]>::from(Vec::new()))),
             chunk_cache: context.chunk_cache.clone(),
             chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
             full_chunk_entries: Arc::new(OnceLock::new()),
@@ -4703,6 +5137,12 @@ mod tests {
             name: "vlen".to_string(),
             data_address: 0,
             storage_dims: None,
+            chunk_shape: match &layout {
+                DataLayout::Chunked { dims, .. } => {
+                    Some(dims.iter().map(|&d| u64::from(d)).collect())
+                }
+                _ => None,
+            },
             dataspace: DataspaceMessage {
                 rank: 1,
                 dims: vec![2],
@@ -4715,10 +5155,10 @@ mod tests {
                 padding: crate::messages::datatype::StringPadding::NullTerminate,
             },
             layout,
-            fill_value,
+            fill_value: Arc::new(OnceLock::from(fill_value)),
             filters: None,
             external_files: None,
-            attributes: Vec::new().into(),
+            attributes: Arc::new(OnceLock::from(Arc::<[AttributeMessage]>::from(Vec::new()))),
             chunk_cache: context.chunk_cache.clone(),
             chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
             full_chunk_entries: Arc::new(OnceLock::new()),
@@ -4928,11 +5368,11 @@ mod tests {
             vec![1, 0, 2, 0, 3, 0, 99, 0],
         );
         dataset.dataspace.max_dims = Some(vec![u64::MAX]);
-        dataset.fill_value = Some(FillValueMessage {
+        dataset.fill_value = Arc::new(OnceLock::from(Some(FillValueMessage {
             defined: true,
             fill_time: FillTime::IfSet,
             value: Some(vec![9, 0]),
-        });
+        })));
         assert_eq!(
             dataset.read_array::<u16>().unwrap().as_slice().unwrap(),
             [1, 2, 3]
@@ -5292,5 +5732,92 @@ mod tests {
             validate_chunk_grid_coverage(&mut entries, &shape, &chunk_shape, &[0, 0], &[1, 1])
                 .unwrap_err();
         assert!(matches!(err, Error::InvalidData(_)));
+    }
+
+    #[test]
+    fn coalesce_chunk_reads_merges_adjacent_and_respects_span_limit() {
+        let mut e0 = chunk_entry(&[0, 0], 0x400);
+        e0.size = 100;
+        let mut e1 = chunk_entry(&[0, 3], 0x100);
+        e1.size = 100;
+        let mut e2 = chunk_entry(&[2, 0], 0x180); // gap of 28 bytes after e1
+        e2.size = 100;
+        let mut e3 = chunk_entry(&[2, 3], 0x10000); // beyond gap limit
+        e3.size = 64;
+
+        let entries = [e0, e1, e2, e3];
+        let spans = coalesce_chunk_reads(&entries, 64, 512);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].start, 0x100);
+        assert_eq!(spans[0].end, 0x180 + 100);
+        assert_eq!(spans[0].entries, vec![1, 2]);
+        assert_eq!(spans[1].entries, vec![0]);
+        assert_eq!(spans[2].entries, vec![3]);
+
+        // Tighter span cap splits e1 and e2 back apart.
+        let split = coalesce_chunk_reads(&entries, 64, 150);
+        assert_eq!(split.len(), 4);
+    }
+
+    #[test]
+    fn coalesced_chunk_visit_reduces_storage_reads_and_exposes_chunk_shape() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBytesStorage {
+            inner: BytesStorage,
+            reads: AtomicUsize,
+        }
+
+        impl crate::storage::Storage for CountingBytesStorage {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+
+            fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_range(offset, len)
+            }
+        }
+
+        // 4 contiguous 4-byte u16[2] chunks starting at offset 0.
+        let raw: Vec<u8> = (0u16..8).flat_map(|v| v.to_le_bytes()).collect();
+        let storage = Arc::new(CountingBytesStorage {
+            inner: BytesStorage::new(raw),
+            reads: AtomicUsize::new(0),
+        });
+        let mut dataset = fixed_u16_dataset(
+            DataLayout::Chunked {
+                address: 0,
+                dims: vec![2],
+                element_size: 2,
+                chunk_indexing: Some(ChunkIndexing::Implicit),
+            },
+            Vec::new(),
+        );
+        dataset.context = test_context_with_storage(storage.clone(), 8);
+        assert_eq!(dataset.chunk_shape(), Some(&[2u64][..]));
+
+        let mut entries = Vec::new();
+        for i in 0u64..4 {
+            entries.push(chunk_index::ChunkEntry {
+                address: i * 4,
+                size: 4,
+                filter_mask: 0,
+                offsets: vec![i * 2],
+            });
+        }
+        let mut out = vec![0u8; 16];
+        dataset
+            .visit_chunks(&entries, 0, &[2], 2, |entry, data| {
+                let start = (entry.offsets[0] as usize) * 2;
+                out[start..start + 4].copy_from_slice(data);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(storage.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            out,
+            (0u16..8).flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
+        );
     }
 }

@@ -3,10 +3,11 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lru::LruCache;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::error::Result;
+use crate::storage::InFlightSignal;
 
 /// Default maximum number of cached chunk slots.
 const DEFAULT_MAX_SLOTS: NonZeroUsize = match NonZeroUsize::new(521) {
@@ -37,16 +38,11 @@ pub struct ChunkCache {
 struct ChunkCacheState {
     cache: LruCache<ChunkKey, Arc<Vec<u8>>>,
     current_bytes: usize,
-    in_flight: HashMap<ChunkKey, Arc<InFlightLoad>>,
+    in_flight: HashMap<ChunkKey, Arc<InFlightSignal>>,
     hits: u64,
     misses: u64,
     inserts: u64,
     evictions: u64,
-}
-
-struct InFlightLoad {
-    completed: Mutex<bool>,
-    ready: Condvar,
 }
 
 /// Clears an in-flight load and wakes its waiters when dropped, including
@@ -56,16 +52,15 @@ struct InFlightLoad {
 struct InFlightGuard<'a> {
     cache: &'a ChunkCache,
     key: &'a ChunkKey,
-    load: &'a InFlightLoad,
+    load: &'a InFlightSignal,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.cache.inner.lock();
         state.in_flight.remove(self.key);
-        let mut completed = self.load.completed.lock();
-        *completed = true;
-        self.load.ready.notify_all();
+        drop(state);
+        self.load.notify_all();
     }
 }
 
@@ -112,7 +107,6 @@ impl ChunkCache {
     }
 
     /// Inspect residency without changing statistics or LRU order.
-    #[cfg(feature = "rayon")]
     pub(crate) fn contains(&self, key: &ChunkKey) -> bool {
         self.inner.lock().cache.contains(key)
     }
@@ -185,10 +179,7 @@ impl ChunkCache {
                 if let Some(in_flight) = state.in_flight.get(&key) {
                     Arc::clone(in_flight)
                 } else {
-                    let in_flight = Arc::new(InFlightLoad {
-                        completed: Mutex::new(false),
-                        ready: Condvar::new(),
-                    });
+                    let in_flight = Arc::new(InFlightSignal::new());
                     state.in_flight.insert(key.clone(), Arc::clone(&in_flight));
                     drop(state);
 
@@ -204,10 +195,7 @@ impl ChunkCache {
                 }
             };
 
-            let mut completed = in_flight.completed.lock();
-            while !*completed {
-                in_flight.ready.wait(&mut completed);
-            }
+            in_flight.wait();
         }
     }
 

@@ -254,7 +254,7 @@ fn find_magic(cursor: &Cursor<'_>) -> Result<u64> {
     Err(Error::InvalidMagic)
 }
 
-fn find_magic_in_storage(storage: &dyn Storage) -> Result<u64> {
+pub(crate) fn find_magic_in_storage(storage: &dyn Storage) -> Result<u64> {
     if storage.len() >= 8 {
         let bytes = storage.read_range(0, 8)?;
         if bytes.as_ref() == HDF5_MAGIC {

@@ -66,17 +66,22 @@ pub fn parse_new(
     })
 }
 
+fn decode_fill_time(code: u8) -> FillTime {
+    // HDF5 fill-value message spec: 0 = ALLOC (Always), 1 = NEVER, 2 = IFSET.
+    match code {
+        0 => FillTime::Always,
+        1 => FillTime::Never,
+        2 => FillTime::IfSet,
+        _ => FillTime::IfSet,
+    }
+}
+
 fn parse_new_v1_v2(cursor: &mut Cursor<'_>, _version: u8) -> Result<FillValueMessage> {
     let _alloc_time = cursor.read_u8()?;
     let fill_time_byte = cursor.read_u8()?;
     let defined_flag = cursor.read_u8()?;
 
-    let fill_time = match fill_time_byte {
-        0 => FillTime::IfSet,
-        1 => FillTime::Always,
-        2 => FillTime::Never,
-        _ => FillTime::IfSet,
-    };
+    let fill_time = decode_fill_time(fill_time_byte);
 
     let defined = defined_flag != 0;
 
@@ -107,12 +112,7 @@ fn parse_new_v3(cursor: &mut Cursor<'_>) -> Result<FillValueMessage> {
     let undefined = (flags & 0x10) != 0;
     let defined = (flags & 0x20) != 0;
 
-    let fill_time = match fill_time_bits {
-        0 => FillTime::IfSet,
-        1 => FillTime::Always,
-        2 => FillTime::Never,
-        _ => FillTime::IfSet,
-    };
+    let fill_time = decode_fill_time(fill_time_bits);
 
     if undefined {
         return Ok(FillValueMessage {
@@ -178,7 +178,7 @@ mod tests {
         let mut data = vec![
             0x02, // version 2
             0x01, // alloc time
-            0x01, // fill time = always
+            0x00, // fill time = alloc (always)
             0x01, // defined = yes
         ];
         // fill value size = 8
@@ -191,6 +191,29 @@ mod tests {
         assert!(msg.defined);
         assert_eq!(msg.fill_time, FillTime::Always);
         assert_eq!(msg.value.unwrap(), vec![0xFF; 8]);
+    }
+
+    #[test]
+    fn parse_new_v2_and_v3_fill_time_codes_follow_spec() {
+        for (code, expected) in [
+            (0u8, FillTime::Always),
+            (1u8, FillTime::Never),
+            (2u8, FillTime::IfSet),
+        ] {
+            let v2 = [0x02, 0x01, code, 0x00];
+            let mut c2 = Cursor::new(&v2);
+            assert_eq!(
+                parse_new(&mut c2, 8, 8, v2.len()).unwrap().fill_time,
+                expected
+            );
+
+            let v3 = [0x03, (code << 2) | 0x02];
+            let mut c3 = Cursor::new(&v3);
+            assert_eq!(
+                parse_new(&mut c3, 8, 8, v3.len()).unwrap().fill_time,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -216,6 +239,7 @@ mod tests {
         let mut cursor = Cursor::new(&data);
         let msg = parse_new(&mut cursor, 8, 8, data.len()).unwrap();
         assert!(msg.defined);
+        assert_eq!(msg.fill_time, FillTime::IfSet);
         assert_eq!(msg.value.unwrap(), vec![0xAB; 4]);
     }
 
