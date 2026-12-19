@@ -38,58 +38,59 @@ use crate::types::{NcGroup, NcType};
 /// ```ignore
 /// dispatch_read_as_f64!(&var.dtype, |$T| dataset.read_array::<$T>())
 /// ```
-macro_rules! dispatch_read_as_f64 {
-    ($dtype:expr, |$T:ident| $read_expr:expr) => {{
+macro_rules! dispatch_read_as_float {
+    ($dtype:expr, $out:ty, |$T:ident| $read_expr:expr) => {{
         use crate::types::NcType;
         match $dtype {
             NcType::Byte => {
                 type $T = i8;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::Short => {
                 type $T = i16;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::Int => {
                 type $T = i32;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::Float => {
                 type $T = f32;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::Double => {
                 type $T = f64;
-                Ok($read_expr?)
+                let arr = $read_expr?;
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::UByte => {
                 type $T = u8;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::UShort => {
                 type $T = u16;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::UInt => {
                 type $T = u32;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::Int64 => {
                 type $T = i64;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             NcType::UInt64 => {
                 type $T = u64;
                 let arr = $read_expr?;
-                Ok(arr.mapv(|v| v as f64))
+                Ok(arr.mapv(|v| v as $out))
             }
             other => Err(Error::TypeMismatch {
                 expected: "numeric type".to_string(),
@@ -324,16 +325,57 @@ impl Nc4File {
         }
     }
 
-    /// Read a string variable as a flat vector of strings.
+    /// Read a string variable as a flat vector of strings, honoring `_Encoding`
+    /// and falling back losslessly to Latin-1 for non-UTF-8 bytes.
     pub fn read_variable_as_strings(&self, path: &str) -> Result<Vec<String>> {
         let dataset = self.dataset(path)?;
         let dtype = dataset_nc_type(&dataset)?;
         match dtype {
-            NcType::String => Ok(dataset.read_strings()?),
+            NcType::String => {
+                let variable = self.variable(path)?;
+                let encoding = crate::text::variable_encoding(variable);
+                let (payloads, padding, h5_encoding) = read_dataset_string_payloads(&dataset)?;
+                Ok(payloads
+                    .into_iter()
+                    .map(|raw| {
+                        crate::text::decode_hdf5_string_bytes(
+                            &raw,
+                            padding,
+                            h5_encoding,
+                            encoding.as_deref(),
+                        )
+                    })
+                    .collect())
+            }
             NcType::Char => {
                 let variable = self.variable(path)?;
                 let raw = dataset.read_raw_bytes()?;
                 decode_char_variable_strings(variable, &raw)
+            }
+            _ => Err(Error::TypeMismatch {
+                expected: "String or Char".to_string(),
+                actual: format!("{dtype:?}"),
+            }),
+        }
+    }
+
+    /// Read raw element byte payloads from a string or char variable so callers
+    /// can apply a custom character codec.
+    pub fn read_variable_string_bytes(&self, path: &str) -> Result<Vec<Vec<u8>>> {
+        let dataset = self.dataset(path)?;
+        let dtype = dataset_nc_type(&dataset)?;
+        match dtype {
+            NcType::String => {
+                let (payloads, padding, _) = read_dataset_string_payloads(&dataset)?;
+                Ok(payloads
+                    .into_iter()
+                    .map(|raw| crate::text::trim_hdf5_string_padding(&raw, padding).to_vec())
+                    .collect())
+            }
+            NcType::Char => {
+                let variable = self.variable(path)?;
+                let raw = dataset.read_raw_bytes()?;
+                crate::classic::variable::split_char_variable_bytes(variable, &raw)
             }
             _ => Err(Error::TypeMismatch {
                 expected: "String or Char".to_string(),
@@ -428,7 +470,20 @@ impl Nc4File {
     pub fn read_variable_as_f64(&self, path: &str) -> Result<ArrayD<f64>> {
         let dataset = self.dataset(path)?;
         let dtype = dataset_nc_type(&dataset)?;
-        dispatch_read_as_f64!(&dtype, |T| dataset.read_array::<T>())
+        if dtype == NcType::Double {
+            return Ok(dataset.read_array::<f64>()?);
+        }
+        dispatch_read_as_float!(&dtype, f64, |T| dataset.read_array::<T>())
+    }
+
+    /// Read a variable with automatic type promotion to f32.
+    pub fn read_variable_as_f32(&self, path: &str) -> Result<ArrayD<f32>> {
+        let dataset = self.dataset(path)?;
+        let dtype = dataset_nc_type(&dataset)?;
+        if dtype == NcType::Float {
+            return Ok(dataset.read_array::<f32>()?);
+        }
+        dispatch_read_as_float!(&dtype, f32, |T| dataset.read_array::<T>())
     }
 
     /// Read a slice of a variable with automatic type promotion to f64.
@@ -440,7 +495,25 @@ impl Nc4File {
         let dataset = self.dataset(path)?;
         let hdf5_sel = to_hdf5_slice_info(selection);
         let dtype = dataset_nc_type(&dataset)?;
-        dispatch_read_as_f64!(&dtype, |T| dataset.read_slice::<T>(&hdf5_sel))
+        if dtype == NcType::Double {
+            return Ok(dataset.read_slice::<f64>(&hdf5_sel)?);
+        }
+        dispatch_read_as_float!(&dtype, f64, |T| dataset.read_slice::<T>(&hdf5_sel))
+    }
+
+    /// Read a slice of a variable with automatic type promotion to f32.
+    pub fn read_variable_slice_as_f32(
+        &self,
+        path: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<ArrayD<f32>> {
+        let dataset = self.dataset(path)?;
+        let hdf5_sel = to_hdf5_slice_info(selection);
+        let dtype = dataset_nc_type(&dataset)?;
+        if dtype == NcType::Float {
+            return Ok(dataset.read_slice::<f32>(&hdf5_sel)?);
+        }
+        dispatch_read_as_float!(&dtype, f32, |T| dataset.read_slice::<T>(&hdf5_sel))
     }
 
     /// Read a typed slice of a variable (NC4 delegation).
@@ -506,6 +579,93 @@ pub(crate) fn normalize_group_path(path: &str) -> &str {
 /// The last component of an HDF5 object path.
 pub(crate) fn leaf_name(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
+}
+
+fn read_dataset_string_payloads(
+    dataset: &hdf5_reader::Dataset,
+) -> Result<(
+    Vec<Vec<u8>>,
+    hdf5_reader::StringPadding,
+    hdf5_reader::StringEncoding,
+)> {
+    let count = crate::types::checked_usize_from_u64(
+        crate::types::checked_shape_elements(dataset.shape(), "dataset string element count")?,
+        "dataset string element count",
+    )?;
+    match dataset.dtype() {
+        hdf5_reader::Datatype::String {
+            size: hdf5_reader::StringSize::Fixed(len),
+            padding,
+            encoding,
+        } => {
+            let elem_len = usize::try_from(*len).map_err(|_| {
+                Error::InvalidData("fixed string dataset length exceeds usize".into())
+            })?;
+            let expected = count.checked_mul(elem_len).ok_or_else(|| {
+                Error::InvalidData("fixed string dataset byte size exceeds usize".into())
+            })?;
+            let raw = dataset.read_raw_bytes()?;
+            if raw.len() < expected {
+                return Err(Error::InvalidData(format!(
+                    "dataset '{}' string data too short: need {expected} bytes, have {}",
+                    dataset.name(),
+                    raw.len()
+                )));
+            }
+            if elem_len == 0 {
+                return Ok((vec![Vec::new(); count], *padding, *encoding));
+            }
+            let payloads = raw[..expected]
+                .chunks_exact(elem_len)
+                .map(|chunk| chunk.to_vec())
+                .collect();
+            Ok((payloads, *padding, *encoding))
+        }
+        hdf5_reader::Datatype::String {
+            size: hdf5_reader::StringSize::Variable,
+            padding,
+            encoding,
+        } => {
+            let payloads = read_vlen_dataset_string_payloads(dataset, count)?;
+            Ok((payloads, *padding, *encoding))
+        }
+        hdf5_reader::Datatype::VarLen {
+            base,
+            kind: hdf5_reader::VarLenKind::String,
+            padding,
+            encoding,
+        } if base.is_vlen_string_base() => {
+            let payloads = read_vlen_dataset_string_payloads(dataset, count)?;
+            Ok((payloads, *padding, *encoding))
+        }
+        other => Err(Error::TypeMismatch {
+            expected: "String".to_string(),
+            actual: format!("{other:?}"),
+        }),
+    }
+}
+
+fn read_vlen_dataset_string_payloads(
+    dataset: &hdf5_reader::Dataset,
+    count: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let raw = dataset.read_raw_bytes()?;
+    let ref_size = dataset.vlen_reference_size();
+    let expected = count.checked_mul(ref_size).ok_or_else(|| {
+        Error::InvalidData("vlen string dataset reference byte size exceeds usize".into())
+    })?;
+    if raw.len() < expected {
+        return Err(Error::InvalidData(format!(
+            "dataset '{}' vlen string data too short: need {expected} bytes, have {}",
+            dataset.name(),
+            raw.len()
+        )));
+    }
+    let mut payloads = Vec::with_capacity(count);
+    for entry in raw[..expected].chunks_exact(ref_size) {
+        payloads.push(dataset.resolve_vlen_reference_bytes(entry, 1)?);
+    }
+    Ok(payloads)
 }
 
 fn dataset_nc_type(dataset: &hdf5_reader::Dataset) -> Result<NcType> {

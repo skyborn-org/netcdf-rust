@@ -50,6 +50,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let coord_var = NcVariable {
@@ -68,6 +69,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let group = NcGroup {
@@ -93,6 +95,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
 
         let group = NcGroup {

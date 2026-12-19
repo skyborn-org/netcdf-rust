@@ -2,11 +2,47 @@
 //!
 //! Replaces fill/missing values with NaN according to CF conventions.
 //! Checks `_FillValue`, `missing_value`, `valid_min`, `valid_max`, and `valid_range`.
+//! When `_FillValue` is absent, the type's NetCDF default fill value (`NC_FILL_*`)
+//! is applied by default (matching libnetcdf and netCDF4-python), except for
+//! `NC_BYTE` (`i1`), `NC_CHAR`, and `NC_STRING`.
 
 use ndarray::ArrayD;
+use netcdf_core::{
+    NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE,
+    NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
+};
 
 use crate::types::{NcType, NcVariable};
 use crate::unpack::SignParams;
+
+/// Return the NetCDF default fill value used for implicit CF masking.
+///
+/// `NC_BYTE` (`i1`), `NC_CHAR`, `NC_STRING`, and user-defined types return
+/// `None` so signed byte data containing `-127` is not silently masked.
+///
+/// Note: for `Int64` and `UInt64`, converting the sentinel to `f64` rounds to
+/// the nearest representable `f64`, matching `read_variable_as_f64`.
+pub fn default_fill_value(dtype: &NcType) -> Option<f64> {
+    match dtype {
+        NcType::Short => Some(f64::from(NC_FILL_SHORT)),
+        NcType::Int => Some(f64::from(NC_FILL_INT)),
+        NcType::Int64 => Some(NC_FILL_INT64 as f64),
+        NcType::Float => Some(f64::from(NC_FILL_FLOAT)),
+        NcType::Double => Some(NC_FILL_DOUBLE),
+        NcType::UByte => Some(f64::from(NC_FILL_UBYTE)),
+        NcType::UShort => Some(f64::from(NC_FILL_USHORT)),
+        NcType::UInt => Some(f64::from(NC_FILL_UINT)),
+        NcType::UInt64 => Some(NC_FILL_UINT64 as f64),
+        NcType::Byte
+        | NcType::Char
+        | NcType::String
+        | NcType::Enum { .. }
+        | NcType::Compound { .. }
+        | NcType::Opaque { .. }
+        | NcType::Array { .. }
+        | NcType::VLen { .. } => None,
+    }
+}
 
 /// Parameters for masking invalid data.
 #[derive(Debug, Clone)]
@@ -19,13 +55,19 @@ pub struct MaskParams {
 }
 
 impl MaskParams {
-    /// Extract masking parameters from a variable's attributes.
+    /// Extract masking parameters from a variable's attributes, applying the
+    /// type's NetCDF default fill value when `_FillValue` is absent (excluding
+    /// `NC_BYTE`, `NC_CHAR`, and `NC_STRING`).
     ///
     /// Values are converted to the variable's stored type, as it is what they are compared
     /// with, and take any signedness its `_Unsigned` attribute declares.
-    ///
-    /// Returns `None` if no masking attributes are present.
     pub fn from_variable(var: &NcVariable) -> Option<Self> {
+        Self::from_variable_with_options(var, true)
+    }
+
+    /// Extract masking parameters with explicit control over implicit default
+    /// fill masking (`mask_default_fill`).
+    pub fn from_variable_with_options(var: &NcVariable, mask_default_fill: bool) -> Option<Self> {
         let sign = SignParams::from_variable(var);
         let value = |value: f64| {
             let value = if var.dtype == NcType::Float {
@@ -41,7 +83,13 @@ impl MaskParams {
                 .map(value)
         };
 
-        let fill = scalar("_FillValue");
+        let fill = if var.attribute("_FillValue").is_some() {
+            scalar("_FillValue")
+        } else if mask_default_fill {
+            default_fill_value(&var.dtype).map(value)
+        } else {
+            None
+        };
         let missing: Vec<f64> = var
             .attribute("missing_value")
             .and_then(|a| a.value.as_f64_vec())
@@ -83,6 +131,17 @@ impl MaskParams {
         data.mapv_inplace(|v| if self.masks(v) { f64::NAN } else { v });
     }
 
+    /// Replace fill/missing values with NaN in an `f32` array without widening.
+    pub fn apply_f32(&self, data: &mut ArrayD<f32>) {
+        data.mapv_inplace(|v| {
+            if self.masks(f64::from(v)) {
+                f32::NAN
+            } else {
+                v
+            }
+        });
+    }
+
     fn masks(&self, v: f64) -> bool {
         self.fill_value == Some(v)
             || self.missing_values.contains(&v)
@@ -97,23 +156,99 @@ mod tests {
     use crate::types::{NcAttrValue, NcAttribute, NcType, NcVariable};
     use ndarray::arr1;
 
-    fn make_var(attrs: Vec<NcAttribute>) -> NcVariable {
+    fn make_var_typed(dtype: NcType, attrs: Vec<NcAttribute>) -> NcVariable {
         NcVariable {
             name: "test".into(),
             dimensions: vec![],
-            dtype: NcType::Float,
+            dtype,
             attributes: attrs,
             data_offset: 0,
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
+        }
+    }
+
+    fn make_var(attrs: Vec<NcAttribute>) -> NcVariable {
+        make_var_typed(NcType::Float, attrs)
+    }
+
+    #[test]
+    fn default_fill_applies_to_non_byte_types_and_can_be_disabled() {
+        let float_var = make_var_typed(NcType::Float, vec![]);
+        let params = MaskParams::from_variable(&float_var).unwrap();
+        assert_eq!(params.fill_value, Some(f64::from(NC_FILL_FLOAT)));
+        let mut data = arr1(&[1.0, f64::from(NC_FILL_FLOAT), 3.0]).into_dyn();
+        params.apply(&mut data);
+        assert_eq!(data[[0]], 1.0);
+        assert!(data[[1]].is_nan());
+        assert_eq!(data[[2]], 3.0);
+
+        assert!(MaskParams::from_variable_with_options(&float_var, false).is_none());
+
+        let byte_var = make_var_typed(NcType::Byte, vec![]);
+        assert!(MaskParams::from_variable(&byte_var).is_none());
+
+        let char_var = make_var_typed(NcType::Char, vec![]);
+        assert!(MaskParams::from_variable(&char_var).is_none());
+    }
+
+    #[test]
+    fn default_fill_covers_signed_unsigned_and_floating_types() {
+        let cases = [
+            (NcType::Short, f64::from(NC_FILL_SHORT)),
+            (NcType::Int, f64::from(NC_FILL_INT)),
+            (NcType::Int64, NC_FILL_INT64 as f64),
+            (NcType::UByte, f64::from(NC_FILL_UBYTE)),
+            (NcType::UShort, f64::from(NC_FILL_USHORT)),
+            (NcType::UInt, f64::from(NC_FILL_UINT)),
+            (NcType::UInt64, NC_FILL_UINT64 as f64),
+            (NcType::Float, f64::from(NC_FILL_FLOAT)),
+            (NcType::Double, NC_FILL_DOUBLE),
+        ];
+        for (dtype, expected) in cases {
+            let var = make_var_typed(dtype, vec![]);
+            let params = MaskParams::from_variable(&var).unwrap();
+            assert_eq!(params.fill_value, Some(expected));
         }
     }
 
     #[test]
-    fn no_mask_attrs() {
-        let var = make_var(vec![]);
-        assert!(MaskParams::from_variable(&var).is_none());
+    fn unsigned_short_reinterprets_default_fill_value() {
+        let var = make_var_typed(
+            NcType::Short,
+            vec![NcAttribute {
+                name: "_Unsigned".into(),
+                value: NcAttrValue::Chars("true".into()),
+            }],
+        );
+        let params = MaskParams::from_variable(&var).unwrap();
+        // Default short fill -32767 reinterpreted as unsigned u16 is 32769.
+        assert_eq!(params.fill_value, Some(32769.0));
+        let mut data = arr1(&[1.0, 32769.0, 65535.0]).into_dyn();
+        params.apply(&mut data);
+        assert_eq!(data[[0]], 1.0);
+        assert!(data[[1]].is_nan());
+        assert_eq!(data[[2]], 65535.0);
+    }
+
+    #[test]
+    fn explicit_fill_value_overrides_default_fill() {
+        let var = make_var_typed(
+            NcType::Short,
+            vec![NcAttribute {
+                name: "_FillValue".into(),
+                value: NcAttrValue::Shorts(vec![-9999]),
+            }],
+        );
+        let params = MaskParams::from_variable(&var).unwrap();
+        assert_eq!(params.fill_value, Some(-9999.0));
+        let mut data = arr1(&[f64::from(NC_FILL_SHORT), -9999.0, 3.0]).into_dyn();
+        params.apply(&mut data);
+        assert_eq!(data[[0]], f64::from(NC_FILL_SHORT));
+        assert!(data[[1]].is_nan());
+        assert_eq!(data[[2]], 3.0);
     }
 
     #[test]
