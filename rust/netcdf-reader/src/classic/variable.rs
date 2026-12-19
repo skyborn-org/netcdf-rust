@@ -330,6 +330,37 @@ impl ClassicFile {
         )
     }
 
+    /// Read raw byte slices from an `NC_CHAR` hyperslab, splitting along the trailing axis.
+    pub fn read_variable_string_bytes_slice(
+        &self,
+        name: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<Vec<Vec<u8>>> {
+        let arr = self.read_char_slice(name, selection)?;
+        let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
+        let bytes: Vec<u8> = arr.iter().copied().collect();
+        split_char_bytes_by_shape(name, &shape, &bytes)
+    }
+
+    /// Read strings from an `NC_CHAR` hyperslab, honoring `_Encoding`.
+    pub fn read_variable_strings_slice(
+        &self,
+        name: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<Vec<String>> {
+        let var = self.find_variable(name)?;
+        if var.dtype != NcType::Char {
+            return Err(Error::TypeMismatch {
+                expected: "Char".to_string(),
+                actual: format!("{:?}", var.dtype),
+            });
+        }
+        let arr = self.read_char_slice(name, selection)?;
+        let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
+        let bytes: Vec<u8> = arr.iter().copied().collect();
+        decode_char_bytes_by_shape(var, &shape, &bytes)
+    }
+
     /// Read a slice (hyperslab) of a variable.
     ///
     /// Classic variables are read directly from the on-disk byte ranges for
@@ -456,8 +487,11 @@ impl ClassicFile {
 }
 
 /// Split raw bytes of a char variable into per-string byte slices.
-pub(crate) fn split_char_variable_bytes(var: &NcVariable, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let shape = var.shape();
+pub(crate) fn split_char_bytes_by_shape(
+    var_name: &str,
+    shape: &[u64],
+    bytes: &[u8],
+) -> Result<Vec<Vec<u8>>> {
     if shape.len() <= 1 {
         return Ok(vec![bytes.to_vec()]);
     }
@@ -481,9 +515,7 @@ pub(crate) fn split_char_variable_bytes(var: &NcVariable, bytes: &[u8]) -> Resul
 
     if bytes.len() < expected_bytes {
         return Err(Error::InvalidData(format!(
-            "char variable '{}' data too short: need {} bytes, have {}",
-            var.name,
-            expected_bytes,
+            "char variable '{var_name}' data too short: need {expected_bytes} bytes, have {}",
             bytes.len()
         )));
     }
@@ -500,16 +532,30 @@ pub(crate) fn split_char_variable_bytes(var: &NcVariable, bytes: &[u8]) -> Resul
         .collect())
 }
 
-/// Split the bytes of a char variable into strings: the last dimension is the string length,
-/// and the leading dimensions are flattened. Honors `_Encoding` and falls back losslessly
-/// to Latin-1 for invalid UTF-8 bytes.
-pub(crate) fn decode_char_variable_strings(var: &NcVariable, bytes: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn split_char_variable_bytes(var: &NcVariable, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    split_char_bytes_by_shape(&var.name, &var.shape(), bytes)
+}
+
+/// Split the bytes of a char array into strings using `shape`, honoring `_Encoding`
+/// and falling back losslessly to Latin-1 for invalid UTF-8 bytes.
+pub(crate) fn decode_char_bytes_by_shape(
+    var: &NcVariable,
+    shape: &[u64],
+    bytes: &[u8],
+) -> Result<Vec<String>> {
     let encoding = crate::text::variable_encoding(var);
-    let rows = split_char_variable_bytes(var, bytes)?;
+    let rows = split_char_bytes_by_shape(&var.name, shape, bytes)?;
     Ok(rows
         .into_iter()
         .map(|row| decode_char_string(&row, encoding.as_deref()))
         .collect())
+}
+
+/// Split the bytes of a char variable into strings: the last dimension is the string length,
+/// and the leading dimensions are flattened. Honors `_Encoding` and falls back losslessly
+/// to Latin-1 for invalid UTF-8 bytes.
+pub(crate) fn decode_char_variable_strings(var: &NcVariable, bytes: &[u8]) -> Result<Vec<String>> {
+    decode_char_bytes_by_shape(var, &var.shape(), bytes)
 }
 
 fn decode_char_string(bytes: &[u8], encoding: Option<&str>) -> String {

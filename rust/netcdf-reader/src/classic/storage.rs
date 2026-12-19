@@ -1,18 +1,85 @@
+use std::fs::File;
 use std::ops::Deref;
 use std::sync::Arc;
+#[cfg(not(any(unix, windows)))]
+use std::sync::Mutex;
 
 use memmap2::Mmap;
 
 use crate::error::{Error, Result};
 
 /// Header prefix read on the first pass for range-backed classic opens.
-#[cfg(feature = "netcdf4")]
 const INITIAL_HEADER_READ: usize = 64 * 1024;
+
+#[cfg(any(unix, windows))]
+struct ClassicFileBacking {
+    file: File,
+}
+
+#[cfg(not(any(unix, windows)))]
+struct ClassicFileBacking {
+    file: Mutex<File>,
+}
+
+impl ClassicFileBacking {
+    fn new(file: File) -> Self {
+        #[cfg(any(unix, windows))]
+        {
+            Self { file }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {
+                file: Mutex::new(file),
+            }
+        }
+    }
+
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(dst, offset)?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut pos = offset;
+            let mut remaining = dst;
+            while !remaining.is_empty() {
+                let n = self.file.seek_read(remaining, pos)?;
+                if n == 0 {
+                    return Err(Error::UnexpectedEof {
+                        offset: pos,
+                        needed: remaining.len() as u64,
+                        available: 0,
+                    });
+                }
+                pos = pos.saturating_add(n as u64);
+                remaining = &mut remaining[n..];
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut guard = self
+                .file
+                .lock()
+                .map_err(|_| Error::InvalidData("classic file handle mutex poisoned".into()))?;
+            guard.seek(SeekFrom::Start(offset))?;
+            guard.read_exact(dst)?;
+            Ok(())
+        }
+    }
+}
 
 #[derive(Clone)]
 enum ClassicStorageBacking {
     Bytes(Arc<Vec<u8>>),
     Mmap(Arc<Mmap>),
+    File(Arc<ClassicFileBacking>),
     #[cfg(feature = "netcdf4")]
     Range(hdf5_reader::storage::DynStorage),
 }
@@ -28,7 +95,6 @@ pub(crate) struct ClassicStorage {
 pub(crate) enum ClassicStorageKind {
     Bytes,
     Mmap,
-    #[cfg(feature = "netcdf4")]
     Range,
 }
 
@@ -43,11 +109,7 @@ pub(crate) struct ClassicParallelReadPolicy {
 impl ClassicParallelReadPolicy {
     const LOCAL_MIN_BYTES: usize = 32 * 1024 * 1024;
     const LOCAL_TARGET_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-    // Only referenced by the range-backed (HDF5-storage) arm below, which is
-    // itself gated on `netcdf4`; without that feature these would be dead code.
-    #[cfg(feature = "netcdf4")]
     const RANGE_MIN_BYTES: usize = 1024 * 1024;
-    #[cfg(feature = "netcdf4")]
     const RANGE_TARGET_CHUNK_BYTES: usize = 1024 * 1024;
 
     fn for_kind(kind: ClassicStorageKind) -> Self {
@@ -56,7 +118,6 @@ impl ClassicParallelReadPolicy {
                 min_bytes: Self::LOCAL_MIN_BYTES,
                 target_chunk_bytes: Self::LOCAL_TARGET_CHUNK_BYTES,
             },
-            #[cfg(feature = "netcdf4")]
             ClassicStorageKind::Range => Self {
                 min_bytes: Self::RANGE_MIN_BYTES,
                 target_chunk_bytes: Self::RANGE_TARGET_CHUNK_BYTES,
@@ -77,6 +138,7 @@ pub(crate) enum ClassicBuffer {
         start: usize,
         len: usize,
     },
+    Owned(Vec<u8>),
     #[cfg(feature = "netcdf4")]
     Range(hdf5_reader::StorageBuffer),
 }
@@ -94,6 +156,13 @@ impl ClassicStorage {
         let len = mmap.len() as u64;
         Self {
             backing: ClassicStorageBacking::Mmap(Arc::new(mmap)),
+            len,
+        }
+    }
+
+    pub(crate) fn from_file(file: File, len: u64) -> Self {
+        Self {
+            backing: ClassicStorageBacking::File(Arc::new(ClassicFileBacking::new(file))),
             len,
         }
     }
@@ -117,6 +186,7 @@ impl ClassicStorage {
         match &self.backing {
             ClassicStorageBacking::Bytes(data) => Some(data.as_slice()),
             ClassicStorageBacking::Mmap(mmap) => Some(mmap.as_ref()),
+            ClassicStorageBacking::File(_) => None,
             #[cfg(feature = "netcdf4")]
             ClassicStorageBacking::Range(_) => None,
         }
@@ -127,6 +197,7 @@ impl ClassicStorage {
         match &self.backing {
             ClassicStorageBacking::Bytes(_) => ClassicStorageKind::Bytes,
             ClassicStorageBacking::Mmap(_) => ClassicStorageKind::Mmap,
+            ClassicStorageBacking::File(_) => ClassicStorageKind::Range,
             #[cfg(feature = "netcdf4")]
             ClassicStorageBacking::Range(_) => ClassicStorageKind::Range,
         }
@@ -137,7 +208,6 @@ impl ClassicStorage {
         ClassicParallelReadPolicy::for_kind(self.kind())
     }
 
-    #[cfg(feature = "netcdf4")]
     pub(crate) fn initial_header_len(&self) -> usize {
         usize::try_from(self.len.min(INITIAL_HEADER_READ as u64)).unwrap_or(INITIAL_HEADER_READ)
     }
@@ -177,6 +247,13 @@ impl ClassicStorage {
                     len,
                 })
             }
+            ClassicStorageBacking::File(file) => {
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    file.read_exact_at(offset, &mut buf)?;
+                }
+                Ok(ClassicBuffer::Owned(buf))
+            }
             #[cfg(feature = "netcdf4")]
             ClassicStorageBacking::Range(storage) => {
                 Ok(ClassicBuffer::Range(storage.read_range(offset, len)?))
@@ -184,7 +261,6 @@ impl ClassicStorage {
         }
     }
 
-    #[cfg(feature = "netcdf4")]
     pub(crate) fn read_header_prefix(&self, len: usize) -> Result<ClassicBuffer> {
         let capped = len.min(usize::try_from(self.len).unwrap_or(usize::MAX));
         self.read_range(0, capped)
@@ -192,10 +268,10 @@ impl ClassicStorage {
 }
 
 impl ClassicBuffer {
-    #[cfg(feature = "netcdf4")]
     pub(crate) fn len(&self) -> usize {
         match self {
             ClassicBuffer::Bytes { len, .. } | ClassicBuffer::Mmap { len, .. } => *len,
+            ClassicBuffer::Owned(buffer) => buffer.len(),
             #[cfg(feature = "netcdf4")]
             ClassicBuffer::Range(buffer) => buffer.len(),
         }
@@ -215,6 +291,7 @@ impl Deref for ClassicBuffer {
         match self {
             ClassicBuffer::Bytes { data, start, len } => &data[*start..*start + *len],
             ClassicBuffer::Mmap { mmap, start, len } => &mmap[*start..*start + *len],
+            ClassicBuffer::Owned(buffer) => buffer.as_slice(),
             #[cfg(feature = "netcdf4")]
             ClassicBuffer::Range(buffer) => buffer.as_ref(),
         }

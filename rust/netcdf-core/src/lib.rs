@@ -27,6 +27,35 @@ pub enum NcMetadataMode {
     Lossy,
 }
 
+/// File-backed storage strategy used when opening NetCDF files from disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NcStorageMode {
+    /// Safe default: positional file I/O (avoids `SIGBUS` on parallel filesystems).
+    #[default]
+    Auto,
+    /// Positional file reads (`pread` / `seek_read`) without memory mapping.
+    File,
+    /// Read-only memory mapping; callers must ensure files are not truncated concurrently.
+    Mmap,
+    /// Positional file reads wrapped in a block cache (NetCDF-4 uses `BlockCacheStorage`).
+    BlockCache,
+}
+
+impl NcStorageMode {
+    /// Parse a storage mode string (`"auto"`, `"file"`, `"mmap"`, `"block_cache"`).
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "file" => Ok(Self::File),
+            "mmap" => Ok(Self::Mmap),
+            "block_cache" | "block-cache" | "blockcache" => Ok(Self::BlockCache),
+            other => Err(Error::InvalidData(format!(
+                "unsupported storage mode '{other}'; expected 'auto', 'file', 'mmap', or 'block_cache'"
+            ))),
+        }
+    }
+}
+
 /// NetCDF classic type codes.
 pub const NC_BYTE: u32 = 1;
 pub const NC_CHAR: u32 = 2;

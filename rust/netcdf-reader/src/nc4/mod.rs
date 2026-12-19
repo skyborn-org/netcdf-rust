@@ -24,7 +24,9 @@ use ndarray::ArrayD;
 #[cfg(feature = "rayon")]
 use rayon::ThreadPool;
 
-use crate::classic::variable::decode_char_variable_strings;
+use crate::classic::variable::{
+    decode_char_bytes_by_shape, decode_char_variable_strings, split_char_bytes_by_shape,
+};
 use crate::error::{Error, Result};
 use crate::types::{NcGroup, NcType};
 
@@ -179,7 +181,8 @@ impl Nc4File {
     /// Open a NetCDF-4 file from disk with custom options.
     pub fn open_with_options(path: &Path, options: crate::NcOpenOptions) -> Result<Self> {
         let metadata_mode = options.metadata_mode;
-        let hdf5 = Hdf5File::open_with_options(path, options.into())?;
+        let storage_mode = crate::to_hdf5_storage_mode(options.storage_mode);
+        let hdf5 = Hdf5File::open_with_storage_mode(path, storage_mode, options.into())?;
         Nc4File::from_hdf5(hdf5, metadata_mode)
     }
 
@@ -422,6 +425,122 @@ impl Nc4File {
     {
         let dataset = self.dataset(path)?;
         crate::user_defined::read_dataset_with_decoder(&dataset, decoder)
+    }
+
+    /// Read a chunk-scoped hyperslab of raw `NC_CHAR` bytes preserving shape.
+    pub fn read_char_slice(
+        &self,
+        path: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<ArrayD<u8>> {
+        let dataset = self.dataset(path)?;
+        let dtype = dataset_nc_type(&dataset)?;
+        if dtype != NcType::Char {
+            return Err(Error::TypeMismatch {
+                expected: "Char".to_string(),
+                actual: format!("{dtype:?}"),
+            });
+        }
+        let hdf5_sel = to_hdf5_slice_info(selection);
+        let raw = dataset.read_slice::<crate::user_defined::RawCharByte>(&hdf5_sel)?;
+        Ok(raw.mapv(|b| b.0))
+    }
+
+    /// Read raw element byte payloads from a hyperslab of a string or char variable.
+    pub fn read_variable_string_bytes_slice(
+        &self,
+        path: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<Vec<Vec<u8>>> {
+        let dataset = self.dataset(path)?;
+        let dtype = dataset_nc_type(&dataset)?;
+        match dtype {
+            NcType::String => {
+                let hdf5_sel = to_hdf5_slice_info(selection);
+                let (payloads, padding, _) =
+                    read_dataset_string_payloads_slice(&dataset, &hdf5_sel)?;
+                Ok(payloads
+                    .into_iter()
+                    .map(|raw| crate::text::trim_hdf5_string_padding(&raw, padding).to_vec())
+                    .collect())
+            }
+            NcType::Char => {
+                let arr = self.read_char_slice(path, selection)?;
+                let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
+                let bytes: Vec<u8> = arr.iter().copied().collect();
+                split_char_bytes_by_shape(path, &shape, &bytes)
+            }
+            _ => Err(Error::TypeMismatch {
+                expected: "String or Char".to_string(),
+                actual: format!("{dtype:?}"),
+            }),
+        }
+    }
+
+    /// Read strings from a chunk-scoped hyperslab of a string or char variable.
+    pub fn read_variable_strings_slice(
+        &self,
+        path: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<Vec<String>> {
+        let dataset = self.dataset(path)?;
+        let dtype = dataset_nc_type(&dataset)?;
+        let variable = self.variable(path)?;
+        match dtype {
+            NcType::String => {
+                let encoding = crate::text::variable_encoding(variable);
+                let hdf5_sel = to_hdf5_slice_info(selection);
+                let (payloads, padding, h5_encoding) =
+                    read_dataset_string_payloads_slice(&dataset, &hdf5_sel)?;
+                Ok(payloads
+                    .into_iter()
+                    .map(|raw| {
+                        crate::text::decode_hdf5_string_bytes(
+                            &raw,
+                            padding,
+                            h5_encoding,
+                            encoding.as_deref(),
+                        )
+                    })
+                    .collect())
+            }
+            NcType::Char => {
+                let arr = self.read_char_slice(path, selection)?;
+                let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
+                let bytes: Vec<u8> = arr.iter().copied().collect();
+                decode_char_bytes_by_shape(variable, &shape, &bytes)
+            }
+            _ => Err(Error::TypeMismatch {
+                expected: "String or Char".to_string(),
+                actual: format!("{dtype:?}"),
+            }),
+        }
+    }
+
+    /// Read a chunk-scoped hyperslab of a NetCDF-4 user-defined variable.
+    pub fn read_variable_user_defined_slice(
+        &self,
+        path: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<ArrayD<crate::user_defined::NcValue>> {
+        let dataset = self.dataset(path)?;
+        let hdf5_sel = to_hdf5_slice_info(selection);
+        crate::user_defined::read_dataset_slice_values(&dataset, &hdf5_sel)
+    }
+
+    /// Read a chunk-scoped hyperslab of a NetCDF-4 user-defined variable with a custom decoder.
+    pub fn read_variable_user_defined_slice_with<T, F>(
+        &self,
+        path: &str,
+        selection: &crate::types::NcSliceInfo,
+        decoder: F,
+    ) -> Result<ArrayD<T>>
+    where
+        F: FnMut(crate::user_defined::NcValueView<'_>) -> Result<T>,
+    {
+        let dataset = self.dataset(path)?;
+        let hdf5_sel = to_hdf5_slice_info(selection);
+        crate::user_defined::read_dataset_slice_with_decoder(&dataset, &hdf5_sel, decoder)
     }
 
     #[cfg(feature = "rayon")]
@@ -724,6 +843,82 @@ fn read_vlen_dataset_string_payloads(
     let mut payloads = Vec::with_capacity(count);
     for entry in raw[..expected].chunks_exact(ref_size) {
         payloads.push(dataset.resolve_vlen_reference_bytes(entry, 1)?);
+    }
+    Ok(payloads)
+}
+
+fn read_dataset_string_payloads_slice(
+    dataset: &hdf5_reader::Dataset,
+    selection: &hdf5_reader::SliceInfo,
+) -> Result<(
+    Vec<Vec<u8>>,
+    hdf5_reader::StringPadding,
+    hdf5_reader::StringEncoding,
+)> {
+    let elements = dataset.read_slice::<crate::user_defined::RawElement>(selection)?;
+    match dataset.dtype() {
+        hdf5_reader::Datatype::String {
+            size: hdf5_reader::StringSize::Fixed(len),
+            padding,
+            encoding,
+        } => {
+            let elem_len = usize::try_from(*len).map_err(|_| {
+                Error::InvalidData("fixed string dataset length exceeds usize".into())
+            })?;
+            let payloads = elements
+                .into_iter()
+                .map(|elem| {
+                    if elem.0.len() < elem_len {
+                        return Err(Error::InvalidData(format!(
+                            "dataset '{}' fixed string element too short: need {elem_len} bytes, have {}",
+                            dataset.name(),
+                            elem.0.len()
+                        )));
+                    }
+                    Ok(elem.0[..elem_len].to_vec())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((payloads, *padding, *encoding))
+        }
+        hdf5_reader::Datatype::String {
+            size: hdf5_reader::StringSize::Variable,
+            padding,
+            encoding,
+        } => {
+            let payloads = resolve_vlen_string_elements(dataset, elements)?;
+            Ok((payloads, *padding, *encoding))
+        }
+        hdf5_reader::Datatype::VarLen {
+            base,
+            kind: hdf5_reader::VarLenKind::String,
+            padding,
+            encoding,
+        } if base.is_vlen_string_base() => {
+            let payloads = resolve_vlen_string_elements(dataset, elements)?;
+            Ok((payloads, *padding, *encoding))
+        }
+        other => Err(Error::TypeMismatch {
+            expected: "String".to_string(),
+            actual: format!("{other:?}"),
+        }),
+    }
+}
+
+fn resolve_vlen_string_elements(
+    dataset: &hdf5_reader::Dataset,
+    elements: ArrayD<crate::user_defined::RawElement>,
+) -> Result<Vec<Vec<u8>>> {
+    let ref_size = dataset.vlen_reference_size();
+    let mut payloads = Vec::with_capacity(elements.len());
+    for elem in elements {
+        if elem.0.len() < ref_size {
+            return Err(Error::InvalidData(format!(
+                "dataset '{}' vlen string reference too short: need {ref_size} bytes, have {}",
+                dataset.name(),
+                elem.0.len()
+            )));
+        }
+        payloads.push(dataset.resolve_vlen_reference_bytes(&elem.0[..ref_size], 1)?);
     }
     Ok(payloads)
 }
