@@ -139,6 +139,22 @@ fn apply_filters_with_scratch(
     Ok(())
 }
 
+/// Resolve the effective byte width for HDF5 shuffle (`H5Z_filter_shuffle`).
+///
+/// Per the HDF5 specification, `client_data[0]` carries the shuffle element
+/// width when present; otherwise the dataset's element size is used.
+fn shuffle_width(filter: &FilterDescription, element_size: usize) -> Result<usize> {
+    match filter.client_data.first().copied() {
+        None => Ok(element_size),
+        Some(0) => Err(Error::InvalidDefinition(
+            "shuffle filter byte width must be non-zero".into(),
+        )),
+        Some(v) => usize::try_from(v).map_err(|_| {
+            Error::InvalidDefinition("shuffle filter byte width exceeds platform usize".into())
+        }),
+    }
+}
+
 fn apply_one_filter(
     filter: &FilterDescription,
     src: &[u8],
@@ -148,7 +164,8 @@ fn apply_one_filter(
 ) -> Result<()> {
     match filter.id {
         FILTER_SHUFFLE => {
-            shuffle_into(src, dst, element_size);
+            let width = shuffle_width(filter, element_size)?;
+            shuffle_into(src, dst, width);
             Ok(())
         }
         FILTER_DEFLATE => {
@@ -168,10 +185,12 @@ fn apply_one_filter(
 }
 
 /// Reverse `filters` on a single stored chunk (used by partial-chunk region
-/// updates in the incremental appender).
+/// updates in the incremental appender), skipping any filter whose bit is set
+/// in `filter_mask`.
 pub(crate) fn reverse_write_filters(
     stored: &[u8],
     filters: &[FilterDescription],
+    filter_mask: u32,
     element_size: usize,
     expected_len: usize,
 ) -> Result<Vec<u8>> {
@@ -179,7 +198,10 @@ pub(crate) fn reverse_write_filters(
         return Ok(stored.to_vec());
     }
     let mut current = stored.to_vec();
-    for filter in filters.iter().rev() {
+    for (idx, filter) in filters.iter().enumerate().rev() {
+        if idx < 32 && ((filter_mask >> idx) & 1) != 0 {
+            continue;
+        }
         current = match filter.id {
             FILTER_FLETCHER32 => {
                 if current.len() < 4 {
@@ -205,11 +227,7 @@ pub(crate) fn reverse_write_filters(
             }
             FILTER_DEFLATE => inflate_chunk(&current, expected_len)?,
             FILTER_SHUFFLE => {
-                let width = filter
-                    .client_data
-                    .first()
-                    .copied()
-                    .map_or(element_size, |v| usize::try_from(v).unwrap_or(element_size));
+                let width = shuffle_width(filter, element_size)?;
                 let mut out = Vec::new();
                 unshuffle_into(&current, &mut out, width);
                 out
@@ -320,12 +338,9 @@ pub(crate) fn shuffle_into(src: &[u8], dst: &mut Vec<u8>, element_size: usize) {
 
 fn shuffle_2(src: &[u8], dst: &mut [u8], n: usize) {
     let (p0, p1) = dst.split_at_mut(n);
-    let mut i = 0usize;
-    let pairs = src.chunks_exact(2);
-    for elem in pairs {
+    for (i, elem) in src.chunks_exact(2).enumerate() {
         p0[i] = elem[0];
         p1[i] = elem[1];
-        i += 1;
     }
 }
 
