@@ -654,7 +654,7 @@ fn offset_from_value(value: f64, unit: CfTimeUnit, calendar: CfCalendar) -> Resu
     let nanos = |scale: i128, context: &str| -> Result<CalendarOffset> {
         Ok(CalendarOffset {
             months: 0,
-            nanoseconds: rounded_i128(value * scale as f64, context)?,
+            nanoseconds: scaled_value_to_nanos(value, scale, context)?,
         })
     };
 
@@ -696,18 +696,79 @@ fn calendar_months(
             "fractional {context} is exact only for the 360_day calendar, got {calendar:?}"
         )));
     }
-    let days = value * (months_per_unit * 30) as f64;
+    let scale = i128::from(months_per_unit)
+        .checked_mul(30)
+        .and_then(|days| days.checked_mul(NANOS_PER_DAY))
+        .ok_or_else(|| Error::InvalidData(format!("{context} is out of range")))?;
     Ok(CalendarOffset {
         months: 0,
-        nanoseconds: rounded_i128(days * NANOS_PER_DAY as f64, context)?,
+        nanoseconds: scaled_value_to_nanos(value, scale, context)?,
     })
 }
 
-fn rounded_i128(value: f64, context: &str) -> Result<i128> {
-    if !value.is_finite() || value < i128::MIN as f64 || value > i128::MAX as f64 {
+/// Convert `value * scale` to exact rounded `i128` nanoseconds without losing
+/// low bits when `value * scale` exceeds IEEE-754 `f64`'s 53-bit significand.
+fn scaled_value_to_nanos(value: f64, scale: i128, context: &str) -> Result<i128> {
+    let whole = integer_to_i128(value.trunc(), context)?;
+    let whole_nanos = whole
+        .checked_mul(scale)
+        .ok_or_else(|| Error::InvalidData(format!("{context} is out of range")))?;
+    let frac_nanos = scaled_fraction_to_nanos(value.fract(), scale, context)?;
+    whole_nanos
+        .checked_add(frac_nanos)
+        .ok_or_else(|| Error::InvalidData(format!("{context} is out of range")))
+}
+
+/// Multiply a fractional `f64` (`|frac| < 1.0`) by a non-negative integer
+/// `scale` using exact IEEE-754 dyadic decomposition, rounding half away from zero.
+fn scaled_fraction_to_nanos(frac: f64, scale: i128, context: &str) -> Result<i128> {
+    if frac == 0.0 {
+        return Ok(0);
+    }
+    let scale_abs = u128::try_from(scale)
+        .map_err(|_| Error::InvalidData(format!("{context} scale must be non-negative")))?;
+    let bits = frac.to_bits();
+    let negative = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (sig, exp): (u128, i32) = if exp_bits == 0 {
+        (u128::from(frac_bits), -1022 - 52)
+    } else {
+        (u128::from(frac_bits | (1u64 << 52)), exp_bits - 1023 - 52)
+    };
+    let shift = (-exp) as u32;
+    // `sig < 2^53` and `scale_abs <= 3.2e16 < 2^55`, so `sig * scale_abs < 2^108`.
+    let prod = sig
+        .checked_mul(scale_abs)
+        .ok_or_else(|| Error::InvalidData(format!("{context} is out of range")))?;
+    let mag = if shift == 0 {
+        prod
+    } else if shift > 127 {
+        0
+    } else {
+        let q = prod >> shift;
+        let rem = prod & ((1u128 << shift) - 1);
+        let half = 1u128 << (shift - 1);
+        if rem >= half {
+            q + 1
+        } else {
+            q
+        }
+    };
+    let mag_i128 = i128::try_from(mag)
+        .map_err(|_| Error::InvalidData(format!("{context} is out of range")))?;
+    Ok(if negative { -mag_i128 } else { mag_i128 })
+}
+
+fn integer_to_i128(value: f64, context: &str) -> Result<i128> {
+    if !value.is_finite() || value < i128::MIN as f64 || value >= -(i128::MIN as f64) {
         return Err(Error::InvalidData(format!("{context} is out of range")));
     }
-    Ok(value.round() as i128)
+    Ok(value as i128)
+}
+
+fn rounded_i128(value: f64, context: &str) -> Result<i128> {
+    integer_to_i128(value.round(), context)
 }
 
 fn integer_i64(value: f64, context: &str) -> Result<i64> {
@@ -1432,5 +1493,41 @@ mod tests {
             vec![attr("units", "\u{212A}\u{212A} since 2000-01-01")],
         );
         assert!(time_ref_from_variable(&var).is_err());
+    }
+
+    #[test]
+    fn large_offsets_preserve_exact_nanoseconds() {
+        let secs =
+            parse_time_units("seconds since 2000-01-01 00:00:00", CfCalendar::Standard).unwrap();
+        let exact = decode_time_exact(1_000_000_000.125, &secs).unwrap();
+        assert_eq!(
+            exact,
+            dt(CfCalendar::Standard, (2031, 9, 9), (1, 46, 40, 125_000_000))
+        );
+
+        let neg = decode_time_exact(-1_000_000_000.125, &secs).unwrap();
+        assert_eq!(
+            neg,
+            dt(
+                CfCalendar::Standard,
+                (1968, 4, 23),
+                (22, 13, 19, 875_000_000)
+            )
+        );
+
+        let days = parse_time_units(
+            "days since 0001-01-01 00:00:00",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
+        let day_exact = decode_time_exact(738_000.5, &days).unwrap();
+        assert_eq!(
+            day_exact,
+            dt(CfCalendar::ProlepticGregorian, (2021, 7, 30), (12, 0, 0, 0))
+        );
+
+        let day360_yr = parse_time_units("years since 0001-01-01", CfCalendar::Day360).unwrap();
+        let y_exact = decode_time_exact(2_000.25, &day360_yr).unwrap();
+        assert_eq!(y_exact, dt(CfCalendar::Day360, (2001, 4, 1), (0, 0, 0, 0)));
     }
 }

@@ -14,7 +14,11 @@ use crate::error::{Error, Result};
 use crate::types::{NcDimension, NcVariable};
 
 use super::types::hdf5_to_nc_type;
-use super::{attributes, leaf_name};
+use super::{attributes, dimensions, leaf_name};
+
+/// Prefix applied by `libnetcdf` to HDF5 datasets that share a name with a
+/// dimension without being a 1-D coordinate variable.
+pub(crate) const NON_COORD_PREPEND: &str = "_nc4_non_coord_";
 
 /// Extract variables from an HDF5 group.
 ///
@@ -52,16 +56,37 @@ pub fn extract_variables_from_datasets(
     dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
 ) -> Result<Vec<NcVariable>> {
+    extract_variables_from_datasets_with_options(
+        datasets,
+        group,
+        dimensions,
+        dim_addr_map,
+        dim_id_map,
+        metadata_mode,
+        true,
+    )
+}
+
+pub(crate) fn extract_variables_from_datasets_with_options(
+    datasets: &[hdf5_reader::Dataset],
+    group: &Group,
+    dimensions: &[NcDimension],
+    dim_addr_map: &HashMap<u64, NcDimension>,
+    dim_id_map: &HashMap<i64, NcDimension>,
+    metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
+) -> Result<Vec<NcVariable>> {
     let mut variables = Vec::new();
 
     for ds in datasets {
-        if let Some(variable) = extract_variable(
+        if let Some(variable) = extract_variable_with_options(
             ds,
             group,
             dimensions,
             dim_addr_map,
             dim_id_map,
             metadata_mode,
+            strip_non_coord_prefix,
         )? {
             variables.push(variable);
         }
@@ -78,21 +103,29 @@ pub fn extract_variable(
     dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
 ) -> Result<Option<NcVariable>> {
+    extract_variable_with_options(
+        ds,
+        group,
+        dimensions,
+        dim_addr_map,
+        dim_id_map,
+        metadata_mode,
+        true,
+    )
+}
+
+fn extract_variable_with_options(
+    ds: &hdf5_reader::Dataset,
+    group: &Group,
+    dimensions: &[NcDimension],
+    dim_addr_map: &HashMap<u64, NcDimension>,
+    dim_id_map: &HashMap<i64, NcDimension>,
+    metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
+) -> Result<Option<NcVariable>> {
     let strict = metadata_mode == crate::NcMetadataMode::Strict;
 
-    let is_dim_scale = match ds.attribute("CLASS") {
-        Ok(attr) => match attr.read_string() {
-            Ok(value) => value == "DIMENSION_SCALE",
-            Err(err) if strict => {
-                return Err(Error::InvalidData(format!(
-                    "dataset '{}' has unreadable CLASS attribute: {err}",
-                    ds.name()
-                )))
-            }
-            Err(_) => false,
-        },
-        Err(_) => false,
-    };
+    let is_dim_scale = dimensions::is_dimension_scale_checked(ds, strict)?;
 
     if is_dim_scale && is_dimension_only_scale(ds, strict)? {
         return Ok(None);
@@ -132,7 +165,7 @@ pub fn extract_variable(
         .map(|dims| dims.into_iter().map(u64::from).collect());
 
     Ok(Some(NcVariable {
-        name: leaf_name(ds.name()).to_string(),
+        name: variable_logical_name(ds.name(), is_dim_scale, strip_non_coord_prefix),
         dimensions: var_dims,
         dtype: nc_type,
         attributes: var_attrs,
@@ -144,12 +177,29 @@ pub fn extract_variable(
     }))
 }
 
-fn is_dimension_only_scale(ds: &hdf5_reader::Dataset, strict: bool) -> Result<bool> {
+fn variable_logical_name(
+    hdf5_name: &str,
+    is_dim_scale: bool,
+    strip_non_coord_prefix: bool,
+) -> String {
+    let leaf = leaf_name(hdf5_name);
+    if strip_non_coord_prefix && !is_dim_scale {
+        if let Some(stripped) = leaf.strip_prefix(NON_COORD_PREPEND) {
+            if !stripped.is_empty() {
+                return stripped.to_string();
+            }
+        }
+    }
+    leaf.to_string()
+}
+
+pub(crate) fn is_dimension_only_scale(ds: &hdf5_reader::Dataset, strict: bool) -> Result<bool> {
+    if !dimensions::is_dimension_scale_checked(ds, strict)? {
+        return Ok(false);
+    }
     match ds.attribute("NAME") {
-        Ok(attr) => match attr.read_string() {
-            Ok(value) => Ok(super::dimensions::is_dimension_without_variable_name(
-                &value,
-            )),
+        Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
+            Ok(value) => Ok(dimensions::is_dimension_without_variable_name(&value)),
             Err(err) if strict => Err(Error::InvalidData(format!(
                 "dimension scale '{}' has unreadable NAME attribute: {err}",
                 ds.name()
@@ -448,5 +498,29 @@ mod tests {
         let (data_size, record_size) = compute_storage_sizes(&[10, 3, 4], 4, true).unwrap();
         assert_eq!(data_size, 480);
         assert_eq!(record_size, 48);
+    }
+
+    #[test]
+    fn non_coord_prefix_strips_only_for_non_scale_nc4_datasets() {
+        assert_eq!(
+            super::variable_logical_name("/_nc4_non_coord_time", false, true),
+            "time"
+        );
+        assert_eq!(
+            super::variable_logical_name("/sub/_nc4_non_coord_nv", false, true),
+            "nv"
+        );
+        assert_eq!(
+            super::variable_logical_name("/sub/_nc4_non_coord_nv", true, true),
+            "_nc4_non_coord_nv"
+        );
+        assert_eq!(
+            super::variable_logical_name("/_nc4_non_coord_raw", false, false),
+            "_nc4_non_coord_raw"
+        );
+        assert_eq!(
+            super::variable_logical_name("/_nc4_non_coord_", false, true),
+            "_nc4_non_coord_"
+        );
     }
 }

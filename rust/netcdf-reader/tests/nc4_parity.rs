@@ -27,7 +27,16 @@ fn descendant_extents_grow_ancestor_dimensions_and_preserve_shadowing() {
     );
     assert_eq!(file.variable("shadow/own").unwrap().shape(), [3]);
     assert_eq!(file.dimension("time").unwrap().size, 7);
-    assert_eq!(file.dimension("child/time").unwrap().size, 7);
+    assert!(file.dimension("child/time").is_err());
+    assert!(file.group("child").unwrap().dimensions.is_empty());
+    assert_eq!(
+        file.root_group()
+            .unwrap()
+            .dimension_in_scope("child/time")
+            .unwrap()
+            .size,
+        7
+    );
     assert_eq!(file.dimension("shadow/time").unwrap().size, 3);
     let hdf5 = hdf5_reader::Hdf5File::open(fixture("nc4_descendant_unlimited.nc")).unwrap();
     let child = netcdf_reader::nc4::groups::build_group_at_path(
@@ -37,7 +46,8 @@ fn descendant_extents_grow_ancestor_dimensions_and_preserve_shadowing() {
         false,
     )
     .unwrap();
-    assert_eq!(child.dimension("time").unwrap().size, 7);
+    assert!(child.dimensions.is_empty());
+    assert_eq!(child.variable("long").unwrap().shape(), [7, 2]);
 }
 
 #[test]
