@@ -70,6 +70,7 @@ rust/target/
 !CONTRIBUTING.md
 !SECURITY.md
 !CHANGELOG.md
+!AGENTS.md
 .ruff_cache/
 
 # Jupyter Notebook

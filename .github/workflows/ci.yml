@@ -119,8 +119,20 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --exclude netcdf-rust-py --no-deps
 
-      - name: Check Clippy correctness lints
-        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness
+      - name: Clippy Tier 1 (all targets, correctness and suspicious)
+        run: >
+          cargo clippy --workspace --all-targets --profile fast-test --
+          -A clippy::all -D clippy::correctness -D clippy::suspicious
+          -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+
+      - name: Clippy Tier 2 (production lib and bins, panic-free parsers)
+        run: >
+          cargo clippy --workspace --lib --bins --profile fast-test --
+          -A clippy::all -D clippy::correctness -D clippy::suspicious
+          -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used
+          -D clippy::expect_used -D clippy::checked_conversions
+          -D clippy::undocumented_unsafe_blocks -D clippy::todo
+          -D clippy::unimplemented -D clippy::disallowed_methods
 
   rust-test:
     needs: changes
@@ -141,9 +153,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests (fast-test)
+        shell: bash
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --profile fast-test --workspace --exclude netcdf-rust-py
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            export PROPTEST_CASES=32
+          else
+            export PROPTEST_CASES=256
+          fi
+          cargo test --profile fast-test --workspace --exclude netcdf-rust-py
+
+      - name: Run workspace tests (release)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            export PROPTEST_CASES=32
+          else
+            export PROPTEST_CASES=256
+          fi
+          cargo test --release --workspace --exclude netcdf-rust-py
 
   python-test:
     needs: changes
@@ -205,7 +238,13 @@ jobs:
 
       - name: Run zero-C-library pytest suite
         shell: bash
-        run: python -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_reader_and_xarray.py
+        run: >
+          python -B -m pytest -p no:cacheprovider -v
+          tests/test_imports.py
+          tests/test_typing_and_stubs.py
+          tests/test_reader_and_xarray.py
+          tests/test_slicing_and_dtypes.py
+          tests/test_xarray_store_and_pool.py
 
   oracle-parity:
     needs: changes
@@ -243,11 +282,12 @@ jobs:
 
   hygiene-check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Lint Python with Ruff
         uses: astral-sh/ruff-action@v3
@@ -259,12 +299,23 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Static typecheck with Mypy
+      - name: Static typecheck with Mypy (Python 3.12)
         shell: bash
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
-          mypy src/netcdfrust
+          mypy --python-version 3.12 src/netcdfrust
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+
+      - name: Static typecheck with Mypy (Python 3.10)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
+          mypy --python-version 3.10 src/netcdfrust
 
       - name: Lint GitHub Actions workflows
         env:
@@ -275,36 +326,53 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
           "$RUNNER_TEMP/actionlint/actionlint"
 
-      - name: Privacy & local path hygiene scan
+      - name: Repository guardrails (privacy, lazy imports, dead_code/allow bans, test naming, fuzz coverage, CPD)
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python3 -B - <<'PY'
-          import pathlib
-          patterns = [
-              "/" + "Users/",
-              "/" + "Volumes/",
-              "compute" + "14",
-              "gdou" + "_sugon",
-              "qy" + "su",
-              "/data" + "4/",
-          ]
-          paths_to_scan = []
-          for root_name in ("rust", "src", "tests", "tools", ".github", "docs"):
-              root = pathlib.Path(root_name)
-              if root.exists():
-                  paths_to_scan.extend(sorted(p for p in root.rglob("*") if p.is_file()))
-          paths_to_scan.extend(sorted(p for p in pathlib.Path(".").glob("*.md") if p.is_file()))
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="origin/${BASE_REF}"
+          else
+            BASE="HEAD~1"
+          fi
+          ARGS=(--cpd --cpd-threshold 1.0 --cpd-summary "$RUNNER_TEMP/cpd-summary.md" --jscpd)
+          if git rev-parse --verify --quiet "$BASE" >/dev/null; then
+            ARGS+=(--base-ref "$BASE")
+          fi
+          python3 -B tools/check_ci_guardrails.py "${ARGS[@]}"
+          if [ -f "$RUNNER_TEMP/cpd-summary.md" ]; then
+            cat "$RUNNER_TEMP/cpd-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-          leaks = []
-          for path in paths_to_scan:
-              if path.suffix.lower() in {".nc", ".h5", ".zst", ".mp4", ".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2"}:
-                  continue
-              text = path.read_text(encoding="utf-8", errors="ignore")
-              for lineno, line in enumerate(text.splitlines(), 1):
-                  for pat in patterns:
-                      if pat in line:
-                          if path.name == "with_ramdisk.sh" and pat == "/" + "Volumes/":
-                              continue
-                          leaks.append(f"{path}:{lineno}: [{pat}] {line.strip()}")
-          assert not leaks, "Leaked local/private paths found:\n" + "\n".join(leaks)
-          print("PRIVACY_PATHS_CLEAN")
-          PY
+  regression-gate:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Build release wheel and run read/write parity regression gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip maturin numpy xarray netCDF4
+          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          python -B tools/check_regression.py --require-oracle
