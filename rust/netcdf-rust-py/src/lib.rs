@@ -12,6 +12,8 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
+mod planner;
+
 fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
     match &err {
         netcdf_reader::Error::VariableNotFound(_)
@@ -254,10 +256,15 @@ fn read_strings_py<'py>(
     full_path: String,
     shape: &[u64],
     sel: &NcSliceInfo,
+    threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
     let file_cloned = Arc::clone(file);
     let strings = py
-        .detach(move || file_cloned.read_variable_as_strings(&full_path))
+        .detach(move || {
+            netcdf_planner::run_with_threads(threads, move || {
+                file_cloned.read_variable_as_strings(&full_path)
+            })
+        })
         .map_err(nc_err_to_py)?;
     let dims: Vec<usize> = shape
         .iter()
@@ -277,10 +284,15 @@ fn read_user_defined_py<'py>(
     full_path: String,
     dtype: &NcType,
     sel: &NcSliceInfo,
+    threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
     let file_cloned = Arc::clone(file);
     let values = py
-        .detach(move || file_cloned.read_variable_user_defined(&full_path))
+        .detach(move || {
+            netcdf_planner::run_with_threads(threads, move || {
+                file_cloned.read_variable_user_defined(&full_path)
+            })
+        })
         .map_err(nc_err_to_py)?;
     let refs = gather_refs(&values, sel)?;
     refs_to_object_array(py, &refs, |v| typed_value_to_py(py, v, dtype))
@@ -357,6 +369,10 @@ fn var_to_py_tuple<'py>(py: Python<'py>, var: &NcVariable) -> PyResult<Bound<'py
     let dim_names: Vec<&str> = var.dimensions.iter().map(|d| d.name.as_str()).collect();
     let shape: Vec<u64> = var.shape();
     let attrs = attrs_to_py_dict(py, &var.attributes)?;
+    let chunk_shape: Py<PyAny> = match var.chunk_shape() {
+        Some(chunks) => PyList::new(py, chunks)?.into_any().unbind(),
+        None => py.None(),
+    };
     PyTuple::new(
         py,
         [
@@ -365,14 +381,23 @@ fn var_to_py_tuple<'py>(py: Python<'py>, var: &NcVariable) -> PyResult<Bound<'py
             PyList::new(py, shape)?.into_any(),
             nc_type_str(&var.dtype).into_pyobject(py)?.into_any(),
             attrs.into_any(),
+            chunk_shape.into_bound(py),
         ],
     )
+}
+
+fn validate_num_threads(num_threads: Option<usize>) -> PyResult<Option<usize>> {
+    if num_threads == Some(0) {
+        return Err(PyValueError::new_err("num_threads must be positive"));
+    }
+    Ok(num_threads)
 }
 
 fn make_open_options(
     chunk_cache_bytes: usize,
     chunk_cache_slots: usize,
     lossy_metadata: bool,
+    max_read_bytes: Option<usize>,
 ) -> NcOpenOptions {
     NcOpenOptions {
         chunk_cache_bytes,
@@ -382,6 +407,7 @@ fn make_open_options(
         } else {
             NcMetadataMode::Strict
         },
+        max_read_bytes: max_read_bytes.unwrap_or(usize::MAX),
         ..Default::default()
     }
 }
@@ -408,6 +434,7 @@ fn read_full_typed<'py, T>(
     py: Python<'py>,
     file: &Arc<NcFile>,
     var_path: &str,
+    threads: Option<usize>,
 ) -> PyResult<Py<PyAny>>
 where
     T: NcReadable + numpy::Element,
@@ -415,7 +442,15 @@ where
     let file_cloned = Arc::clone(file);
     let path_owned = var_path.to_string();
     let arr = py
-        .detach(move || file_cloned.read_variable_parallel::<T>(&path_owned))
+        .detach(move || {
+            netcdf_planner::run_with_threads(threads, move || {
+                if threads == Some(1) {
+                    file_cloned.read_variable::<T>(&path_owned)
+                } else {
+                    file_cloned.read_variable_parallel::<T>(&path_owned)
+                }
+            })
+        })
         .map_err(nc_err_to_py)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
@@ -426,6 +461,7 @@ fn read_slice_typed<'py, T>(
     var_path: &str,
     selection: &NcSliceInfo,
     out_shape: &[usize],
+    threads: Option<usize>,
 ) -> PyResult<Py<PyAny>>
 where
     T: NcReadable + numpy::Element + Clone + Default,
@@ -435,13 +471,21 @@ where
         return Ok(empty.into_pyarray(py).into_any().unbind());
     }
     if out_shape.is_empty() && selection.selections.is_empty() {
-        return read_full_typed::<T>(py, file, var_path);
+        return read_full_typed::<T>(py, file, var_path, threads);
     }
     let file_cloned = Arc::clone(file);
     let path_owned = var_path.to_string();
     let sel_cloned = selection.clone();
     let arr = py
-        .detach(move || file_cloned.read_variable_slice_parallel::<T>(&path_owned, &sel_cloned))
+        .detach(move || {
+            netcdf_planner::run_with_threads(threads, move || {
+                if threads == Some(1) {
+                    file_cloned.read_variable_slice::<T>(&path_owned, &sel_cloned)
+                } else {
+                    file_cloned.read_variable_slice_parallel::<T>(&path_owned, &sel_cloned)
+                }
+            })
+        })
         .map_err(nc_err_to_py)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
@@ -496,51 +540,90 @@ fn parse_selections(
 #[pyclass(frozen, module = "netcdfrust._netcdfrust_rs")]
 struct NcFileHandle {
     file: Arc<NcFile>,
+    num_threads: Option<usize>,
+    max_read_bytes: Option<usize>,
+}
+
+impl NcFileHandle {
+    fn effective_threads(&self) -> Option<usize> {
+        self.num_threads
+            .or_else(netcdf_planner::current_scoped_threads)
+    }
 }
 
 #[pymethods]
 impl NcFileHandle {
     #[staticmethod]
-    #[pyo3(signature = (path, chunk_cache_bytes=67108864, chunk_cache_slots=521, lossy_metadata=false))]
+    #[pyo3(signature = (path, chunk_cache_bytes=67108864, chunk_cache_slots=521, lossy_metadata=false, max_read_bytes=None, num_threads=None))]
     fn open(
         py: Python<'_>,
         path: &str,
         chunk_cache_bytes: usize,
         chunk_cache_slots: usize,
         lossy_metadata: bool,
+        max_read_bytes: Option<usize>,
+        num_threads: Option<usize>,
     ) -> PyResult<Self> {
+        let checked_threads = validate_num_threads(num_threads)?;
         let path_owned = path.to_string();
-        let opts = make_open_options(chunk_cache_bytes, chunk_cache_slots, lossy_metadata);
+        let opts = make_open_options(
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes,
+        );
         let file = py
             .detach(move || NcFile::open_with_options(path_owned, opts))
             .map_err(nc_err_to_py)?;
         Ok(Self {
             file: Arc::new(file),
+            num_threads: checked_threads,
+            max_read_bytes,
         })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (data, chunk_cache_bytes=67108864, chunk_cache_slots=521, lossy_metadata=false))]
+    #[pyo3(signature = (data, chunk_cache_bytes=67108864, chunk_cache_slots=521, lossy_metadata=false, max_read_bytes=None, num_threads=None))]
     fn from_bytes(
         py: Python<'_>,
         data: &[u8],
         chunk_cache_bytes: usize,
         chunk_cache_slots: usize,
         lossy_metadata: bool,
+        max_read_bytes: Option<usize>,
+        num_threads: Option<usize>,
     ) -> PyResult<Self> {
+        let checked_threads = validate_num_threads(num_threads)?;
         let owned = data.to_vec();
-        let opts = make_open_options(chunk_cache_bytes, chunk_cache_slots, lossy_metadata);
+        let opts = make_open_options(
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes,
+        );
         let file = py
             .detach(move || NcFile::from_owner(owned, opts))
             .map_err(nc_err_to_py)?;
         Ok(Self {
             file: Arc::new(file),
+            num_threads: checked_threads,
+            max_read_bytes,
         })
     }
 
     #[getter]
     fn format(&self) -> &'static str {
         format_str(self.file.format())
+    }
+
+    #[getter]
+    fn max_read_bytes(&self) -> Option<usize> {
+        self.max_read_bytes
+    }
+
+    #[getter]
+    fn num_threads(&self) -> Option<usize> {
+        self.num_threads
     }
 
     #[pyo3(signature = (group_path=None))]
@@ -582,28 +665,33 @@ impl NcFileHandle {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
         let dtype = var.dtype.clone();
+        let threads = self.effective_threads();
         match dtype {
-            NcType::Byte => read_full_typed::<i8>(py, &self.file, &full_path),
-            NcType::UByte => read_full_typed::<u8>(py, &self.file, &full_path),
-            NcType::Short => read_full_typed::<i16>(py, &self.file, &full_path),
-            NcType::UShort => read_full_typed::<u16>(py, &self.file, &full_path),
-            NcType::Int => read_full_typed::<i32>(py, &self.file, &full_path),
-            NcType::UInt => read_full_typed::<u32>(py, &self.file, &full_path),
-            NcType::Int64 => read_full_typed::<i64>(py, &self.file, &full_path),
-            NcType::UInt64 => read_full_typed::<u64>(py, &self.file, &full_path),
-            NcType::Float => read_full_typed::<f32>(py, &self.file, &full_path),
-            NcType::Double => read_full_typed::<f64>(py, &self.file, &full_path),
+            NcType::Byte => read_full_typed::<i8>(py, &self.file, &full_path, threads),
+            NcType::UByte => read_full_typed::<u8>(py, &self.file, &full_path, threads),
+            NcType::Short => read_full_typed::<i16>(py, &self.file, &full_path, threads),
+            NcType::UShort => read_full_typed::<u16>(py, &self.file, &full_path, threads),
+            NcType::Int => read_full_typed::<i32>(py, &self.file, &full_path, threads),
+            NcType::UInt => read_full_typed::<u32>(py, &self.file, &full_path, threads),
+            NcType::Int64 => read_full_typed::<i64>(py, &self.file, &full_path, threads),
+            NcType::UInt64 => read_full_typed::<u64>(py, &self.file, &full_path, threads),
+            NcType::Float => read_full_typed::<f32>(py, &self.file, &full_path, threads),
+            NcType::Double => read_full_typed::<f64>(py, &self.file, &full_path, threads),
             NcType::Char => {
                 let file_cloned = Arc::clone(&self.file);
                 let path_owned = full_path;
                 let arr = py
-                    .detach(move || file_cloned.read_char_bytes(&path_owned))
+                    .detach(move || {
+                        netcdf_planner::run_with_threads(threads, move || {
+                            file_cloned.read_char_bytes(&path_owned)
+                        })
+                    })
                     .map_err(nc_err_to_py)?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             NcType::String => {
                 let sel = full_selection(&var.shape());
-                read_strings_py(py, &self.file, full_path, &var.shape(), &sel)
+                read_strings_py(py, &self.file, full_path, &var.shape(), &sel, threads)
             }
             NcType::Enum { .. }
             | NcType::Compound { .. }
@@ -611,7 +699,7 @@ impl NcFileHandle {
             | NcType::Array { .. }
             | NcType::VLen { .. } => {
                 let sel = full_selection(&var.shape());
-                read_user_defined_py(py, &self.file, full_path, &dtype, &sel)
+                read_user_defined_py(py, &self.file, full_path, &dtype, &sel, threads)
             }
         }
     }
@@ -629,38 +717,79 @@ impl NcFileHandle {
         let shape = var.shape();
         let dtype = var.dtype.clone();
         let (slice_info, out_shape) = parse_selections(selections, &shape, &full_path)?;
+        let threads = self.effective_threads();
 
         match dtype {
             NcType::Byte => {
-                read_slice_typed::<i8>(py, &self.file, &full_path, &slice_info, &out_shape)
+                read_slice_typed::<i8>(py, &self.file, &full_path, &slice_info, &out_shape, threads)
             }
             NcType::UByte => {
-                read_slice_typed::<u8>(py, &self.file, &full_path, &slice_info, &out_shape)
+                read_slice_typed::<u8>(py, &self.file, &full_path, &slice_info, &out_shape, threads)
             }
-            NcType::Short => {
-                read_slice_typed::<i16>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
-            NcType::UShort => {
-                read_slice_typed::<u16>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
-            NcType::Int => {
-                read_slice_typed::<i32>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
-            NcType::UInt => {
-                read_slice_typed::<u32>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
-            NcType::Int64 => {
-                read_slice_typed::<i64>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
-            NcType::UInt64 => {
-                read_slice_typed::<u64>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
-            NcType::Float => {
-                read_slice_typed::<f32>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
-            NcType::Double => {
-                read_slice_typed::<f64>(py, &self.file, &full_path, &slice_info, &out_shape)
-            }
+            NcType::Short => read_slice_typed::<i16>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
+            NcType::UShort => read_slice_typed::<u16>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
+            NcType::Int => read_slice_typed::<i32>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
+            NcType::UInt => read_slice_typed::<u32>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
+            NcType::Int64 => read_slice_typed::<i64>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
+            NcType::UInt64 => read_slice_typed::<u64>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
+            NcType::Float => read_slice_typed::<f32>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
+            NcType::Double => read_slice_typed::<f64>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+            ),
             NcType::Char => {
                 if out_shape.contains(&0) {
                     let empty = ndarray::ArrayD::<u8>::default(ndarray::IxDyn(&out_shape));
@@ -669,17 +798,23 @@ impl NcFileHandle {
                 let file_cloned = Arc::clone(&self.file);
                 let path_owned = full_path;
                 let arr = py
-                    .detach(move || file_cloned.read_char_slice(&path_owned, &slice_info))
+                    .detach(move || {
+                        netcdf_planner::run_with_threads(threads, move || {
+                            file_cloned.read_char_slice(&path_owned, &slice_info)
+                        })
+                    })
                     .map_err(nc_err_to_py)?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
-            NcType::String => read_strings_py(py, &self.file, full_path, &shape, &slice_info),
+            NcType::String => {
+                read_strings_py(py, &self.file, full_path, &shape, &slice_info, threads)
+            }
             NcType::Enum { .. }
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
             | NcType::VLen { .. } => {
-                read_user_defined_py(py, &self.file, full_path, &dtype, &slice_info)
+                read_user_defined_py(py, &self.file, full_path, &dtype, &slice_info, threads)
             }
         }
     }
@@ -689,5 +824,6 @@ impl NcFileHandle {
 fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NcFileHandle>()?;
+    planner::register(m)?;
     Ok(())
 }

@@ -9,7 +9,11 @@ from typing import Any
 
 import numpy as np
 
-from ._netcdfrust_rs import NcFileHandle
+from ._netcdfrust_rs import NcFileHandle, clamp_open_limits, probe_system_memory
+from .budget import active_max_mem, active_num_threads, get_resource_budget
+
+DEFAULT_CHUNK_CACHE_BYTES = 64 * 1024 * 1024
+_DEFAULT_READ_CAP_U64 = (1 << 64) - 1
 
 _SUPPORTED_NUMPY_DTYPES = frozenset(
     {"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
@@ -23,21 +27,72 @@ def dtype_from_tag(tag: str) -> np.dtype[Any]:
     raise TypeError(f"Unsupported NetCDF variable dtype for array conversion: {tag!r}")
 
 
+def resolve_open_options(
+    *,
+    chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+    chunk_cache_slots: int = 521,
+    lossy_metadata: bool = False,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
+) -> tuple[int, int, bool, int | None, int | None]:
+    """Resolve open options with active ``resource_budget`` clamping and thread env overrides."""
+    if chunk_cache_bytes < 0:
+        raise ValueError(f"chunk_cache_bytes must be non-negative, got {chunk_cache_bytes}")
+    if chunk_cache_slots < 0:
+        raise ValueError(f"chunk_cache_slots must be non-negative, got {chunk_cache_slots}")
+    if max_read_bytes is not None and max_read_bytes < 0:
+        raise ValueError(f"max_read_bytes must be non-negative, got {max_read_bytes}")
+
+    eff_threads = active_num_threads(num_threads)
+    eff_max_mem = active_max_mem()
+    eff_cache = chunk_cache_bytes
+    eff_max_read = max_read_bytes
+
+    if eff_max_mem is not None:
+        budget = get_resource_budget()
+        policy = budget.policy.to_dict() if (budget is not None and budget.policy is not None) else None
+        avail = int(probe_system_memory()["available_bytes"])
+        limits = clamp_open_limits(
+            avail,
+            explicit_max_mem=eff_max_mem,
+            default_read_cap=_DEFAULT_READ_CAP_U64,
+            default_chunk_cap=max(1, chunk_cache_bytes),
+            policy=policy,
+        )
+        clamped_read = int(limits["max_read_bytes"])
+        clamped_chunk = int(limits["max_chunk_bytes"])
+        eff_max_read = clamped_read if eff_max_read is None else min(eff_max_read, clamped_read)
+        eff_cache = min(eff_cache, clamped_chunk)
+
+    return eff_cache, chunk_cache_slots, lossy_metadata, eff_max_read, eff_threads
+
+
 def open_handle(
     filename_or_obj: Any,
     *,
-    chunk_cache_bytes: int = 64 * 1024 * 1024,
+    chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
     chunk_cache_slots: int = 521,
     lossy_metadata: bool = False,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``."""
+    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
+        chunk_cache_bytes=chunk_cache_bytes,
+        chunk_cache_slots=chunk_cache_slots,
+        lossy_metadata=lossy_metadata,
+        max_read_bytes=max_read_bytes,
+        num_threads=num_threads,
+    )
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
         handle = NcFileHandle.open(
             path_str,
-            chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots,
-            lossy_metadata=lossy_metadata,
+            chunk_cache_bytes=eff_cache,
+            chunk_cache_slots=eff_slots,
+            lossy_metadata=eff_lossy,
+            max_read_bytes=eff_max_read,
+            num_threads=eff_threads,
         )
         return handle, path_str
     if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
@@ -45,9 +100,11 @@ def open_handle(
         return (
             NcFileHandle.from_bytes(
                 raw,
-                chunk_cache_bytes=chunk_cache_bytes,
-                chunk_cache_slots=chunk_cache_slots,
-                lossy_metadata=lossy_metadata,
+                chunk_cache_bytes=eff_cache,
+                chunk_cache_slots=eff_slots,
+                lossy_metadata=eff_lossy,
+                max_read_bytes=eff_max_read,
+                num_threads=eff_threads,
             ),
             None,
         )
@@ -66,9 +123,11 @@ def open_handle(
         return (
             NcFileHandle.from_bytes(
                 bytes(raw),
-                chunk_cache_bytes=chunk_cache_bytes,
-                chunk_cache_slots=chunk_cache_slots,
-                lossy_metadata=lossy_metadata,
+                chunk_cache_bytes=eff_cache,
+                chunk_cache_slots=eff_slots,
+                lossy_metadata=eff_lossy,
+                max_read_bytes=eff_max_read,
+                num_threads=eff_threads,
             ),
             None,
         )
@@ -191,6 +250,7 @@ class NetcdfVariable:
         dtype_tag: str,
         attributes: dict[str, Any],
         group_path: str | None = None,
+        chunk_shape: tuple[int, ...] | None = None,
     ) -> None:
         self._handle = handle
         self.name = name
@@ -200,6 +260,7 @@ class NetcdfVariable:
         self.dtype = dtype_from_tag(dtype_tag)
         self.attrs = attributes
         self._group_path = group_path
+        self.chunk_shape = chunk_shape
 
     @property
     def ndim(self) -> int:
@@ -248,15 +309,19 @@ class NetcdfDataset:
         filename_or_obj: Any,
         *,
         group: str | None = None,
-        chunk_cache_bytes: int = 64 * 1024 * 1024,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
         chunk_cache_slots: int = 521,
         lossy_metadata: bool = False,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
     ) -> None:
         handle, source_path = open_handle(
             filename_or_obj,
             chunk_cache_bytes=chunk_cache_bytes,
             chunk_cache_slots=chunk_cache_slots,
             lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
         )
         self._handle: NcFileHandle | None = handle
         self._source_path = source_path
@@ -268,8 +333,11 @@ class NetcdfDataset:
         self._unlimited_dims: set[str] = {name for name, _, is_unlim in dims_list if is_unlim}
         self.attrs: dict[str, Any] = attrs
         self.groups: tuple[str, ...] = tuple(child_groups)
-        self._variables: dict[str, NetcdfVariable] = {
-            vname: NetcdfVariable(
+        self._variables: dict[str, NetcdfVariable] = {}
+        for vname, vdims, vshape, vdtype, vattrs, *vextra in vars_list:
+            raw_chunks = vextra[0] if vextra else None
+            chunk_tuple = tuple(int(c) for c in raw_chunks) if raw_chunks is not None else None
+            self._variables[vname] = NetcdfVariable(
                 handle,
                 vname,
                 tuple(vdims),
@@ -277,9 +345,8 @@ class NetcdfDataset:
                 vdtype,
                 vattrs,
                 group_path=group,
+                chunk_shape=chunk_tuple,
             )
-            for vname, vdims, vshape, vdtype, vattrs in vars_list
-        }
         self.variables = _VariableMapping(self._variables)
 
     @property
@@ -316,9 +383,11 @@ def open(
     filename_or_obj: Any,
     *,
     group: str | None = None,
-    chunk_cache_bytes: int = 64 * 1024 * 1024,
+    chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
     chunk_cache_slots: int = 521,
     lossy_metadata: bool = False,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust."""
     return NetcdfDataset(
@@ -327,6 +396,8 @@ def open(
         chunk_cache_bytes=chunk_cache_bytes,
         chunk_cache_slots=chunk_cache_slots,
         lossy_metadata=lossy_metadata,
+        max_read_bytes=max_read_bytes,
+        num_threads=num_threads,
     )
 
 

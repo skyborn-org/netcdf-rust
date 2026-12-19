@@ -374,6 +374,7 @@ version = "0.1.0"
 dependencies = [
  "ndarray",
  "netcdf-core",
+ "netcdf-planner",
  "netcdf-reader",
  "numpy",
  "pyo3",
