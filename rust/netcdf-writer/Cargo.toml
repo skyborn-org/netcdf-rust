@@ -22,6 +22,7 @@ thiserror = { workspace = true }
 [features]
 default = ["netcdf4"]
 netcdf4 = ["dep:hdf5-writer"]
+rayon = ["hdf5-writer?/rayon"]
 
 [dev-dependencies]
 hdf5-reader = { path = "../hdf5-reader" }
