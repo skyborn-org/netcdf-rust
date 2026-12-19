@@ -25,8 +25,14 @@
 //! variable-length), reference, variable-length, bitfield, opaque, compound,
 //! enum, and array datatypes. Output is validated against libhdf5.
 
-use flate2::{write::ZlibEncoder, Compression};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
+
+mod append;
+mod filters;
+mod streaming;
+
+pub use append::{ExistingAttribute, ExistingDatasetInfo, Hdf5Appender};
+pub use streaming::{StreamingDatasetDef, StreamingDatasetId, StreamingHdf5Writer};
 
 pub use hdf5_core::{
     fletcher32, jenkins_lookup3, ByteOrder, ChunkIndexing, CompoundField, DataLayout,
@@ -36,10 +42,10 @@ pub use hdf5_core::{
     FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZIP, UNLIMITED,
 };
 
-const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a];
+pub(crate) const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a];
 const OFFSET_SIZE: u8 = 8;
 const LENGTH_SIZE: u8 = 8;
-const UNDEFINED_ADDRESS: u64 = u64::MAX;
+pub(crate) const UNDEFINED_ADDRESS: u64 = u64::MAX;
 
 const MSG_DATASPACE: u8 = 0x01;
 const MSG_LINK_INFO: u8 = 0x02;
@@ -51,7 +57,7 @@ const MSG_GROUP_INFO: u8 = 0x0a;
 const MSG_FILTER_PIPELINE: u8 = 0x0b;
 const MSG_ATTRIBUTE: u8 = 0x0c;
 
-const SUPERBLOCK_V2_SIZE: usize = 48;
+pub(crate) const SUPERBLOCK_V2_SIZE: usize = 48;
 
 /// HDF5 writer errors.
 #[derive(Debug, thiserror::Error)]
@@ -229,6 +235,22 @@ fn native_order() -> ByteOrder {
     }
 }
 
+/// HDF5 space-allocation time (`H5D_alloc_time_t`) for a dataset's storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocTime {
+    Early,
+    Late,
+    Incremental,
+}
+
+/// Stored chunk location in a version-1 B-tree chunk index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChunkLocation {
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    pub(crate) filter_mask: u32,
+}
+
 /// Dataset definition used by the write planner.
 /// Builds a single HDF5 dataset: its name/path, datatype, shape, layout
 /// (contiguous, compact, or chunked), optional max shape, filters, fill value,
@@ -242,6 +264,8 @@ pub struct DatasetBuilder {
     layout: PlannedLayout,
     filters: Vec<FilterDescription>,
     fill_value: Option<Vec<u8>>,
+    fill_time: Option<FillTime>,
+    alloc_time: Option<AllocTime>,
     raw_data: Option<Vec<u8>>,
     vlen_string_values: Option<Vec<String>>,
     vlen_sequence_values: Option<Vec<Vec<u8>>>,
@@ -265,6 +289,8 @@ impl DatasetBuilder {
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
             fill_value: None,
+            fill_time: None,
+            alloc_time: None,
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: None,
@@ -354,6 +380,8 @@ impl DatasetBuilder {
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
             fill_value: None,
+            fill_time: None,
+            alloc_time: None,
             raw_data: None,
             vlen_string_values: Some(strings),
             vlen_sequence_values: None,
@@ -402,6 +430,8 @@ impl DatasetBuilder {
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
             fill_value: None,
+            fill_time: None,
+            alloc_time: None,
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: Some(values),
@@ -433,6 +463,22 @@ impl DatasetBuilder {
 
     pub fn fill_value(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.fill_value = Some(bytes.into());
+        self
+    }
+
+    pub fn fill_time(mut self, fill_time: FillTime) -> Self {
+        self.fill_time = Some(fill_time);
+        self
+    }
+
+    pub fn alloc_time(mut self, alloc_time: AllocTime) -> Self {
+        self.alloc_time = Some(alloc_time);
+        self
+    }
+
+    /// Skip fill-value prefill passes (`H5D_FILL_TIME_NEVER`).
+    pub fn no_fill(mut self) -> Self {
+        self.fill_time = Some(FillTime::Never);
         self
     }
 
@@ -939,7 +985,7 @@ const REFERENCE_LIST_DIMENSION_OFFSET: usize = 8;
 
 /// The compound datatype netcdf-c uses for dimension-scale `REFERENCE_LIST`
 /// attributes: `{ dataset: object reference, dimension: u32 }`.
-fn reference_list_datatype() -> Datatype {
+pub(crate) fn reference_list_datatype() -> Datatype {
     Datatype::Compound {
         size: REFERENCE_LIST_ENTRY_SIZE,
         fields: vec![
@@ -967,8 +1013,8 @@ fn reference_list_datatype() -> Datatype {
 /// Attribute attached to an HDF5 group addressed by relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupAttributeBuilder {
-    path: String,
-    attribute: AttributeBuilder,
+    pub(crate) path: String,
+    pub(crate) attribute: AttributeBuilder,
 }
 
 impl GroupAttributeBuilder {
@@ -996,16 +1042,35 @@ impl GroupAttributeBuilder {
 /// Root HDF5 file builder.
 /// Accumulates datasets, root attributes, and group attributes, then produces
 /// a validated [`Hdf5WritePlan`] via [`Hdf5Builder::into_plan`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Hdf5Builder {
     datasets: Vec<DatasetBuilder>,
     attributes: Vec<AttributeBuilder>,
     group_attributes: Vec<GroupAttributeBuilder>,
+    default_fill_time: FillTime,
+}
+
+impl Default for Hdf5Builder {
+    fn default() -> Self {
+        Self {
+            datasets: Vec::new(),
+            attributes: Vec::new(),
+            group_attributes: Vec::new(),
+            default_fill_time: FillTime::IfSet,
+        }
+    }
 }
 
 impl Hdf5Builder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the default HDF5 fill-value write time inherited by datasets that
+    /// do not specify [`DatasetBuilder::fill_time`] or [`DatasetBuilder::no_fill`].
+    pub fn fill_time(mut self, fill_time: FillTime) -> Self {
+        self.default_fill_time = fill_time;
+        self
     }
 
     pub fn dataset(mut self, dataset: DatasetBuilder) -> Self {
@@ -1072,6 +1137,7 @@ impl Hdf5Builder {
             datasets: self.datasets,
             attributes: self.attributes,
             group_attributes: self.group_attributes,
+            default_fill_time: self.default_fill_time,
         })
     }
 }
@@ -1084,6 +1150,7 @@ pub struct Hdf5WritePlan {
     datasets: Vec<DatasetBuilder>,
     attributes: Vec<AttributeBuilder>,
     group_attributes: Vec<GroupAttributeBuilder>,
+    default_fill_time: FillTime,
 }
 
 impl Hdf5WritePlan {
@@ -1099,11 +1166,16 @@ impl Hdf5WritePlan {
         &self.group_attributes
     }
 
+    pub fn default_fill_time(&self) -> FillTime {
+        self.default_fill_time
+    }
+
     pub fn validate(&self) -> Result<()> {
         Hdf5Builder {
             datasets: self.datasets.clone(),
             attributes: self.attributes.clone(),
             group_attributes: self.group_attributes.clone(),
+            default_fill_time: self.default_fill_time,
         }
         .validate()
     }
@@ -1112,7 +1184,9 @@ impl Hdf5WritePlan {
     /// hold a plain [`Write`] sink (and cannot supply a [`Seek`] one) can write
     /// these bytes directly, avoiding an intermediate in-memory copy.
     pub fn encode(&self, options: WriteOptions) -> Result<Vec<u8>> {
-        encode_hdf5_file(self, options)
+        let mut cursor = Cursor::new(Vec::new());
+        write_hdf5_plan(self, options, &mut cursor)?;
+        Ok(cursor.into_inner())
     }
 }
 
@@ -1128,12 +1202,10 @@ impl<W: Write + Seek> Hdf5Writer<W> {
         Self { sink, options }
     }
 
-    /// Encode `plan` and write the file to the sink. Consumes the writer, so a
-    /// writer can be finished at most once.
+    /// Encode `plan` and stream the file directly to the sink without buffering
+    /// the entire output file in a single allocation. Consumes the writer.
     pub fn finish(mut self, plan: Hdf5WritePlan) -> Result<W> {
-        let bytes = encode_hdf5_file(&plan, self.options)?;
-        self.sink.seek(SeekFrom::Start(0))?;
-        self.sink.write_all(&bytes)?;
+        write_hdf5_plan(&plan, self.options, &mut self.sink)?;
         Ok(self.sink)
     }
 
@@ -1142,7 +1214,7 @@ impl<W: Write + Seek> Hdf5Writer<W> {
     }
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(Error::InvalidDefinition("name must not be empty".into()));
     }
@@ -1154,7 +1226,7 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_attributes(attributes: &[AttributeBuilder]) -> Result<()> {
+pub(crate) fn validate_attributes(attributes: &[AttributeBuilder]) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();
     for attribute in attributes {
         attribute.validate()?;
@@ -1168,7 +1240,7 @@ fn validate_attributes(attributes: &[AttributeBuilder]) -> Result<()> {
     Ok(())
 }
 
-fn validate_group_attributes(group_attributes: &[GroupAttributeBuilder]) -> Result<()> {
+pub(crate) fn validate_group_attributes(group_attributes: &[GroupAttributeBuilder]) -> Result<()> {
     let mut names_by_group =
         std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
     for group_attribute in group_attributes {
@@ -1211,13 +1283,13 @@ struct ChunkIndexEmission {
 }
 
 #[derive(Debug)]
-struct HeaderMessage {
-    type_id: u8,
-    payload: Vec<u8>,
+pub(crate) struct HeaderMessage {
+    pub(crate) type_id: u8,
+    pub(crate) payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
-struct PlannedAttribute {
+pub(crate) struct PlannedAttribute {
     name: String,
     datatype: Datatype,
     shape: Vec<u64>,
@@ -1246,14 +1318,14 @@ struct GlobalHeapObjectPlan {
 
 /// Where the file's global heap collections sit, for encoding references to their objects.
 #[derive(Debug, Clone, Copy)]
-struct HeapLayout<'a> {
-    address: u64,
-    collection_offsets: &'a [u64],
+pub(crate) struct HeapLayout<'a> {
+    pub(crate) address: u64,
+    pub(crate) collection_offsets: &'a [u64],
 }
 
 impl HeapLayout<'_> {
     /// For sizing passes: references have the same width whatever they point at.
-    const PLACEHOLDER: HeapLayout<'static> = HeapLayout {
+    pub(crate) const PLACEHOLDER: HeapLayout<'static> = HeapLayout {
         address: 0,
         collection_offsets: &[],
     };
@@ -1282,10 +1354,10 @@ struct PlannedAttributes {
 }
 
 #[derive(Debug, Clone)]
-struct GroupHierarchy {
-    paths: Vec<String>,
-    root_links: Vec<PlannedLink>,
-    group_links: Vec<Vec<PlannedLink>>,
+pub(crate) struct GroupHierarchy {
+    pub(crate) paths: Vec<String>,
+    pub(crate) root_links: Vec<PlannedLink>,
+    pub(crate) group_links: Vec<Vec<PlannedLink>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1328,7 +1400,11 @@ fn encode_vlen_heap_references(refs: &[VLenHeapReference], heap: HeapLayout<'_>)
     raw_data
 }
 
-fn encode_hdf5_file(plan: &Hdf5WritePlan, options: WriteOptions) -> Result<Vec<u8>> {
+fn write_hdf5_plan<W: Write + Seek>(
+    plan: &Hdf5WritePlan,
+    options: WriteOptions,
+    sink: &mut W,
+) -> Result<()> {
     if options.variant != Hdf5Variant::Modern {
         return Err(Error::UnsupportedFeature(format!(
             "unsupported HDF5 variant {:?}",
@@ -1499,42 +1575,84 @@ fn encode_hdf5_file(plan: &Hdf5WritePlan, options: WriteOptions) -> Result<Vec<u
         });
     }
 
-    let mut file = Vec::with_capacity(checked_usize(eof_address, "HDF5 file size")?);
-    file.extend_from_slice(&encode_superblock_v2(root_address, eof_address));
-    pad_to_address(&mut file, root_address)?;
-    file.extend_from_slice(&root_header);
+    // Stream sections directly to `sink` without materializing a single
+    // full-file `Vec<u8>`.
+    sink.seek(SeekFrom::Start(0))?;
+    let sb = encode_superblock_v2(root_address, eof_address);
+    sink.write_all(&sb)?;
+    let mut written = u64::try_from(sb.len())
+        .map_err(|_| Error::InvalidDefinition("superblock length overflow".into()))?;
+
+    written = pad_sink_to(sink, written, root_address)?;
+    sink.write_all(&root_header)?;
+    written = checked_add_u64(
+        written,
+        u64::try_from(root_header.len())
+            .map_err(|_| Error::InvalidDefinition("root header length overflow".into()))?,
+        "root header end",
+    )?;
 
     for emission in &group_emissions {
-        pad_to_address(&mut file, emission.header_address)?;
-        file.extend_from_slice(&emission.header);
+        written = pad_sink_to(sink, written, emission.header_address)?;
+        sink.write_all(&emission.header)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(emission.header.len())
+                .map_err(|_| Error::InvalidDefinition("group header length overflow".into()))?,
+            "group header end",
+        )?;
     }
 
     for emission in &emissions {
-        pad_to_address(&mut file, emission.header_address)?;
-        file.extend_from_slice(&emission.header);
+        written = pad_sink_to(sink, written, emission.header_address)?;
+        sink.write_all(&emission.header)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(emission.header.len())
+                .map_err(|_| Error::InvalidDefinition("dataset header length overflow".into()))?,
+            "dataset header end",
+        )?;
     }
 
     for emission in &emissions {
         if let Some(chunk_index) = &emission.chunk_index {
-            pad_to_address(&mut file, chunk_index.address)?;
-            file.extend_from_slice(&chunk_index.nodes);
+            written = pad_sink_to(sink, written, chunk_index.address)?;
+            sink.write_all(&chunk_index.nodes)?;
+            written = checked_add_u64(
+                written,
+                u64::try_from(chunk_index.nodes.len())
+                    .map_err(|_| Error::InvalidDefinition("chunk index length overflow".into()))?,
+                "chunk index end",
+            )?;
         }
     }
 
     for emission in &emissions {
         if !matches!(emission.dataset.layout, PlannedLayout::Compact) {
-            pad_to_address(&mut file, emission.data_address)?;
-            file.extend_from_slice(&emission.raw_data);
+            written = pad_sink_to(sink, written, emission.data_address)?;
+            sink.write_all(&emission.raw_data)?;
+            written = checked_add_u64(
+                written,
+                u64::try_from(emission.raw_data.len())
+                    .map_err(|_| Error::InvalidDefinition("dataset data length overflow".into()))?,
+                "dataset data end",
+            )?;
         }
     }
 
     if !global_heap.bytes.is_empty() {
-        pad_to_address(&mut file, heap_address)?;
-        file.extend_from_slice(&global_heap.bytes);
+        written = pad_sink_to(sink, written, heap_address)?;
+        sink.write_all(&global_heap.bytes)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(global_heap.bytes.len())
+                .map_err(|_| Error::InvalidDefinition("global heap length overflow".into()))?,
+            "global heap end",
+        )?;
     }
 
-    pad_to_address(&mut file, eof_address)?;
-    Ok(file)
+    let _ = pad_sink_to(sink, written, eof_address)?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1544,6 +1662,8 @@ struct PreparedDataset<'a> {
     raw_data: Vec<u8>,
     data_size: u64,
     chunk_index: Option<PreparedChunkIndex>,
+    fill_time: FillTime,
+    alloc_time: AllocTime,
 }
 
 /// The chunks of a chunked dataset, indexed on disk by a version-1 B-tree.
@@ -1596,6 +1716,12 @@ fn prepare_datasets(
                 )));
             }
         }
+        let fill_time = dataset.fill_time.unwrap_or(plan.default_fill_time);
+        let alloc_time = dataset.alloc_time.unwrap_or(match dataset.layout {
+            PlannedLayout::Compact => AllocTime::Early,
+            PlannedLayout::Contiguous => AllocTime::Late,
+            PlannedLayout::Chunked { .. } => AllocTime::Incremental,
+        });
         let expected = expected_data_len(&dataset.shape, element_size)?;
         let (storage_data, chunk_index) = if let Some(values) = &dataset.vlen_string_values {
             if dataset.fill_value.is_some() {
@@ -1683,7 +1809,7 @@ fn prepare_datasets(
                 &filters,
                 element_size,
             )?
-        } else if dataset.fill_value.is_some() {
+        } else if dataset.fill_value.is_some() || fill_time == FillTime::Never {
             if matches!(dataset.layout, PlannedLayout::Compact) {
                 return Err(Error::UnsupportedFeature(format!(
                     "compact HDF5 datasets are not emitted yet: '{}'",
@@ -1710,6 +1836,8 @@ fn prepare_datasets(
             raw_data: storage_data,
             data_size,
             chunk_index,
+            fill_time,
+            alloc_time,
         });
     }
     Ok(prepared)
@@ -1841,9 +1969,17 @@ fn plan_group_hierarchy(
     prepared: &[PreparedDataset<'_>],
     group_attributes: &[GroupAttributeBuilder],
 ) -> Result<GroupHierarchy> {
+    let names: Vec<&str> = prepared.iter().map(|p| p.dataset.name.as_str()).collect();
+    plan_group_hierarchy_from_meta(&names, group_attributes)
+}
+
+pub(crate) fn plan_group_hierarchy_from_meta(
+    dataset_names: &[&str],
+    group_attributes: &[GroupAttributeBuilder],
+) -> Result<GroupHierarchy> {
     let mut group_paths = std::collections::BTreeSet::new();
-    for prepared_dataset in prepared {
-        let mut parent = parent_path(&prepared_dataset.dataset.name);
+    for &name in dataset_names {
+        let mut parent = parent_path(name);
         while let Some(path) = parent {
             group_paths.insert(path.to_string());
             parent = parent_path(path);
@@ -1857,11 +1993,10 @@ fn plan_group_hierarchy(
         }
     }
 
-    for prepared_dataset in prepared {
-        if group_paths.contains(&prepared_dataset.dataset.name) {
+    for &name in dataset_names {
+        if group_paths.contains(name) {
             return Err(Error::InvalidDefinition(format!(
-                "dataset '{}' conflicts with an implicit HDF5 group at the same path",
-                prepared_dataset.dataset.name
+                "dataset '{name}' conflicts with an implicit HDF5 group at the same path"
             )));
         }
     }
@@ -1894,8 +2029,7 @@ fn plan_group_hierarchy(
         }
     }
 
-    for (dataset_index, prepared_dataset) in prepared.iter().enumerate() {
-        let path = prepared_dataset.dataset.name.as_str();
+    for (dataset_index, &path) in dataset_names.iter().enumerate() {
         let link = PlannedLink {
             name: path_basename(path).to_string(),
             target: PlannedLinkTarget::Dataset(dataset_index),
@@ -1934,11 +2068,11 @@ fn push_group_link(
     Ok(())
 }
 
-fn parent_path(path: &str) -> Option<&str> {
+pub(crate) fn parent_path(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(parent, _)| parent)
 }
 
-fn path_basename(path: &str) -> &str {
+pub(crate) fn path_basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
@@ -2021,7 +2155,7 @@ const BTREE_V1_RAW_DATA_NODE_TYPE: u8 = 1;
 
 /// Byte size of one raw-data chunk key: chunk size, filter mask, and an
 /// element offset per dataset dimension plus the trailing element-size one.
-fn btree_v1_chunk_key_size(rank: usize) -> Result<u64> {
+pub(crate) fn btree_v1_chunk_key_size(rank: usize) -> Result<u64> {
     let offsets = checked_mul_u64(rank as u64 + 1, 8, "v1 B-tree chunk key size")?;
     checked_add_u64(4 + 4, offsets, "v1 B-tree chunk key size")
 }
@@ -2029,7 +2163,7 @@ fn btree_v1_chunk_key_size(rank: usize) -> Result<u64> {
 /// On-disk size of one chunk-index node. Readers load a node at its full
 /// capacity (2K children, 2K + 1 keys) whatever its entries-used count, so
 /// every node is written at this size.
-fn btree_v1_chunk_node_size(rank: usize) -> Result<u64> {
+pub(crate) fn btree_v1_chunk_node_size(rank: usize) -> Result<u64> {
     let capacity = BTREE_V1_CHUNK_NODE_CAPACITY as u64;
     let children = capacity * u64::from(OFFSET_SIZE);
     let keys = checked_mul_u64(
@@ -2098,30 +2232,50 @@ fn encode_btree_v1_chunk_index(
     index_address: u64,
     data_address: u64,
 ) -> Result<Vec<u8>> {
-    let chunk_shape = &chunk_index.chunk_shape;
-    let last = chunk_index.chunks.last().ok_or_else(|| {
+    let entries = chunk_index
+        .chunks
+        .iter()
+        .map(|chunk| {
+            Ok((
+                chunk.scaled_offsets.clone(),
+                ChunkLocation {
+                    address: checked_add_u64(
+                        data_address,
+                        chunk.relative_address,
+                        "chunk address",
+                    )?,
+                    size: chunk.size,
+                    filter_mask: chunk.filter_mask,
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    encode_btree_v1_chunk_index_abs(&chunk_index.chunk_shape, &entries, index_address)
+}
+
+/// Encode every node of a chunk index's v1 B-tree, root first, using absolute
+/// on-disk chunk addresses.
+pub(crate) fn encode_btree_v1_chunk_index_abs(
+    chunk_shape: &[u64],
+    entries: &[(Vec<u64>, ChunkLocation)],
+    index_address: u64,
+) -> Result<Vec<u8>> {
+    let (last_offsets, _) = entries.last().ok_or_else(|| {
         Error::InvalidDefinition("v1 B-tree chunk index requires at least one chunk".into())
     })?;
-    let upper_bound = last
-        .scaled_offsets
+    let upper_bound = last_offsets
         .iter()
         .map(|&scaled| checked_add_u64(scaled, 1, "v1 B-tree chunk bound"))
         .collect::<Result<Vec<_>>>()?;
     let closing_key = encode_btree_v1_chunk_key(0, 0, &upper_bound, chunk_shape)?;
 
     // (first key, address) of each child of the level being built.
-    let mut children = chunk_index
-        .chunks
+    let mut children = entries
         .iter()
-        .map(|chunk| {
+        .map(|(offsets, loc)| {
             Ok((
-                encode_btree_v1_chunk_key(
-                    chunk.size,
-                    chunk.filter_mask,
-                    &chunk.scaled_offsets,
-                    chunk_shape,
-                )?,
-                checked_add_u64(data_address, chunk.relative_address, "chunk address")?,
+                encode_btree_v1_chunk_key(loc.size, loc.filter_mask, offsets, chunk_shape)?,
+                loc.address,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2232,7 +2386,7 @@ fn plan_attributes(
     })
 }
 
-fn plan_attribute_list<'a>(
+pub(crate) fn plan_attribute_list<'a>(
     attributes: impl IntoIterator<Item = &'a AttributeBuilder>,
     target_addresses: &std::collections::BTreeMap<String, u64>,
     heap_objects: &mut Vec<GlobalHeapObjectPlan>,
@@ -2507,13 +2661,13 @@ const GLOBAL_HEAP_MIN_COLLECTION_SIZE: u64 = 4096;
 const GLOBAL_HEAP_MAX_OBJECTS: usize = u16::MAX as usize;
 
 /// The file's global heap: its collections back to back, each aligned to 8 bytes.
-struct EncodedGlobalHeap {
-    bytes: Vec<u8>,
-    collection_offsets: Vec<u64>,
+pub(crate) struct EncodedGlobalHeap {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) collection_offsets: Vec<u64>,
 }
 
 impl EncodedGlobalHeap {
-    fn layout(&self, address: u64) -> HeapLayout<'_> {
+    pub(crate) fn layout(&self, address: u64) -> HeapLayout<'_> {
         HeapLayout {
             address,
             collection_offsets: &self.collection_offsets,
@@ -2521,7 +2675,7 @@ impl EncodedGlobalHeap {
     }
 }
 
-fn encode_global_heap(objects: &[GlobalHeapObjectPlan]) -> Result<EncodedGlobalHeap> {
+pub(crate) fn encode_global_heap(objects: &[GlobalHeapObjectPlan]) -> Result<EncodedGlobalHeap> {
     let mut bytes = Vec::new();
     let mut collection_offsets = Vec::new();
     for collection in objects.chunks(GLOBAL_HEAP_MAX_OBJECTS) {
@@ -2570,14 +2724,24 @@ fn encode_global_heap_collection(objects: &[GlobalHeapObjectPlan]) -> Result<Vec
 }
 
 fn encode_superblock_v2(root_address: u64, eof_address: u64) -> Vec<u8> {
+    encode_superblock_with_version(2, 0, UNDEFINED_ADDRESS, root_address, eof_address)
+}
+
+pub(crate) fn encode_superblock_with_version(
+    version: u8,
+    consistency_flags: u8,
+    extension_addr: u64,
+    root_address: u64,
+    eof_address: u64,
+) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(SUPERBLOCK_V2_SIZE);
     bytes.extend_from_slice(&HDF5_MAGIC);
-    bytes.push(2);
+    bytes.push(version);
     bytes.push(OFFSET_SIZE);
     bytes.push(LENGTH_SIZE);
-    bytes.push(0);
+    bytes.push(consistency_flags);
     bytes.extend_from_slice(&0u64.to_le_bytes());
-    bytes.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes());
+    bytes.extend_from_slice(&extension_addr.to_le_bytes());
     bytes.extend_from_slice(&eof_address.to_le_bytes());
     bytes.extend_from_slice(&root_address.to_le_bytes());
     let checksum = jenkins_lookup3(&bytes);
@@ -2585,7 +2749,7 @@ fn encode_superblock_v2(root_address: u64, eof_address: u64) -> Vec<u8> {
     bytes
 }
 
-fn encode_group_header_from_plan(
+pub(crate) fn encode_group_header_from_plan(
     links: &[PlannedLink],
     group_addresses: &[u64],
     dataset_addresses: &[u64],
@@ -2630,7 +2794,7 @@ fn encode_group_header_from_links(
 /// Link Info message: version 0, no creation-order tracking. Links are stored
 /// compactly in the header, so the fractal heap and name-index B-tree
 /// addresses are undefined.
-fn encode_link_info_message() -> Vec<u8> {
+pub(crate) fn encode_link_info_message() -> Vec<u8> {
     let mut bytes = Vec::with_capacity(18);
     bytes.push(0);
     bytes.push(0);
@@ -2640,7 +2804,7 @@ fn encode_link_info_message() -> Vec<u8> {
 }
 
 /// Group Info message: version 0, default phase-change values and estimates.
-fn encode_group_info_message() -> Vec<u8> {
+pub(crate) fn encode_group_info_message() -> Vec<u8> {
     vec![0, 0]
 }
 
@@ -2650,66 +2814,98 @@ fn encode_dataset_header(
     data_address: u64,
     heap: HeapLayout<'_>,
 ) -> Result<Vec<u8>> {
-    let mut messages = Vec::new();
-    messages.push(HeaderMessage {
-        type_id: MSG_DATASPACE,
-        payload: encode_dataspace_message(
-            &dataset.dataset.shape,
-            dataset.dataset.max_shape.as_deref(),
-        )?,
-    });
-    messages.push(HeaderMessage {
-        type_id: MSG_DATATYPE,
-        payload: encode_datatype_message(&dataset.dataset.datatype)?,
-    });
-    let alloc_time = space_allocation_time(dataset);
-    messages.push(HeaderMessage {
-        type_id: MSG_FILL_VALUE,
-        payload: match &dataset.dataset.fill_value {
-            Some(fill_value) => encode_fill_value_message(fill_value, alloc_time)?,
-            None => encode_default_fill_value_message(alloc_time),
-        },
-    });
-    if !dataset.filters.is_empty() {
-        messages.push(HeaderMessage {
-            type_id: MSG_FILTER_PIPELINE,
-            payload: encode_filter_pipeline_message(&dataset.filters)?,
-        });
-    }
-    messages.push(HeaderMessage {
-        type_id: MSG_DATA_LAYOUT,
-        payload: encode_data_layout_message(dataset, data_address)?,
-    });
-    messages.extend(encode_attribute_header_messages(attributes, heap)?);
-    encode_object_header_v2(&messages)
-}
-
-fn encode_data_layout_message(dataset: &PreparedDataset<'_>, data_address: u64) -> Result<Vec<u8>> {
-    let storage_address = if dataset.data_size == 0 {
+    let layout_address = if dataset.data_size == 0
+        && !matches!(dataset.dataset.layout, PlannedLayout::Chunked { .. })
+    {
+        UNDEFINED_ADDRESS
+    } else if matches!(dataset.dataset.layout, PlannedLayout::Chunked { .. })
+        && dataset.chunk_index.is_none()
+    {
         UNDEFINED_ADDRESS
     } else {
         data_address
     };
-    match &dataset.dataset.layout {
-        PlannedLayout::Contiguous => Ok(encode_contiguous_layout_message(
-            storage_address,
-            dataset.data_size,
-        )),
-        PlannedLayout::Chunked { chunk_shape } => {
-            // No chunks (an empty or fill-only dataset) means no B-tree.
-            let btree_address = if dataset.chunk_index.is_some() {
-                data_address
-            } else {
-                UNDEFINED_ADDRESS
-            };
-            encode_chunked_layout_message(
-                btree_address,
-                chunk_shape,
-                chunk_element_size(&dataset.dataset.datatype)?,
-            )
-        }
-        PlannedLayout::Compact => encode_compact_layout_message(&dataset.raw_data),
+    encode_dataset_header_raw(
+        &dataset.dataset.datatype,
+        &dataset.dataset.shape,
+        dataset.dataset.max_shape.as_deref(),
+        &dataset.dataset.layout,
+        &dataset.filters,
+        dataset.dataset.fill_value.as_deref(),
+        dataset.fill_time,
+        dataset.alloc_time,
+        dataset.data_size,
+        &dataset.raw_data,
+        layout_address,
+        attributes,
+        heap,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single shared HDF5 dataset object-header encoder used by monolithic, streaming, and append paths"
+)]
+pub(crate) fn encode_dataset_header_raw(
+    datatype: &Datatype,
+    shape: &[u64],
+    max_shape: Option<&[u64]>,
+    layout: &PlannedLayout,
+    filters: &[FilterDescription],
+    fill_value: Option<&[u8]>,
+    fill_time: FillTime,
+    alloc_time: AllocTime,
+    contiguous_size: u64,
+    compact_data: &[u8],
+    layout_address: u64,
+    attributes: &[PlannedAttribute],
+    heap: HeapLayout<'_>,
+) -> Result<Vec<u8>> {
+    let mut messages = Vec::new();
+    messages.push(HeaderMessage {
+        type_id: MSG_DATASPACE,
+        payload: encode_dataspace_message(shape, max_shape)?,
+    });
+    messages.push(HeaderMessage {
+        type_id: MSG_DATATYPE,
+        payload: encode_datatype_message(datatype)?,
+    });
+    let alloc_bits = alloc_time_bits(alloc_time);
+    messages.push(HeaderMessage {
+        type_id: MSG_FILL_VALUE,
+        payload: match fill_value {
+            Some(fill_value) => encode_fill_value_message(fill_value, alloc_bits, fill_time)?,
+            None => encode_default_fill_value_message(alloc_bits, fill_time),
+        },
+    });
+    if !filters.is_empty() {
+        messages.push(HeaderMessage {
+            type_id: MSG_FILTER_PIPELINE,
+            payload: encode_filter_pipeline_message(filters)?,
+        });
     }
+    let layout_payload = match layout {
+        PlannedLayout::Contiguous => {
+            let addr = if contiguous_size == 0 {
+                UNDEFINED_ADDRESS
+            } else {
+                layout_address
+            };
+            encode_contiguous_layout_message(addr, contiguous_size)
+        }
+        PlannedLayout::Chunked { chunk_shape } => encode_chunked_layout_message(
+            layout_address,
+            chunk_shape,
+            chunk_element_size(datatype)?,
+        )?,
+        PlannedLayout::Compact => encode_compact_layout_message(compact_data)?,
+    };
+    messages.push(HeaderMessage {
+        type_id: MSG_DATA_LAYOUT,
+        payload: layout_payload,
+    });
+    messages.extend(encode_attribute_header_messages(attributes, heap)?);
+    encode_object_header_v2(&messages)
 }
 
 /// Byte width of one dataset element as stored in chunked data, appended as
@@ -2736,7 +2932,7 @@ fn encode_attribute_header_messages(
         .collect()
 }
 
-fn encode_object_header_v2(messages: &[HeaderMessage]) -> Result<Vec<u8>> {
+pub(crate) fn encode_object_header_v2(messages: &[HeaderMessage]) -> Result<Vec<u8>> {
     let mut message_bytes = Vec::new();
     for message in messages {
         if message.payload.len() > u16::MAX as usize {
@@ -2762,7 +2958,7 @@ fn encode_object_header_v2(messages: &[HeaderMessage]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn encode_hard_link_message(name: &str, address: u64) -> Result<Vec<u8>> {
+pub(crate) fn encode_hard_link_message(name: &str, address: u64) -> Result<Vec<u8>> {
     let name_bytes = name.as_bytes();
     let (name_len_flag, name_len_width) = size_width_for(name_bytes.len() as u64)?;
     let utf8_flag = if name.is_ascii() { 0 } else { 0x10 };
@@ -2778,7 +2974,10 @@ fn encode_hard_link_message(name: &str, address: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn encode_attribute_message(attribute: &PlannedAttribute, heap: HeapLayout<'_>) -> Result<Vec<u8>> {
+pub(crate) fn encode_attribute_message(
+    attribute: &PlannedAttribute,
+    heap: HeapLayout<'_>,
+) -> Result<Vec<u8>> {
     let name_bytes = attribute.name.as_bytes();
     let datatype = encode_datatype_message(&attribute.datatype)?;
     // A zero-length NC_CHAR attribute uses an H5S_NULL dataspace, as netCDF-C
@@ -3176,32 +3375,44 @@ fn encode_compact_layout_message(data: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Space-allocation-time codes for the v3 fill value message.
+/// Space-allocation-time codes (bits 0-1) for the v3 fill value message.
 const ALLOC_TIME_EARLY: u8 = 1;
 const ALLOC_TIME_LATE: u8 = 2;
 const ALLOC_TIME_INCREMENTAL: u8 = 3;
-/// Fill-value-write-time "if set" (bits 2-3) shared by every emitted message.
+/// Fill-value-write-time codes (bits 2-3) per HDF5 spec and `H5D_fill_time_t`.
+const FILL_WRITE_TIME_ALLOC: u8 = 0 << 2;
+const FILL_WRITE_TIME_NEVER: u8 = 1 << 2;
 const FILL_WRITE_TIME_IFSET: u8 = 2 << 2;
 /// Flag bit 5: the message carries a defined fill value (size + data).
 const FILL_VALUE_DEFINED: u8 = 0x20;
 
-/// When the file's data for each layout is allocated: libhdf5's default for
-/// each layout.
-fn space_allocation_time(dataset: &PreparedDataset<'_>) -> u8 {
-    match &dataset.dataset.layout {
-        PlannedLayout::Compact => ALLOC_TIME_EARLY,
-        PlannedLayout::Contiguous => ALLOC_TIME_LATE,
-        PlannedLayout::Chunked { .. } => ALLOC_TIME_INCREMENTAL,
+fn alloc_time_bits(alloc_time: AllocTime) -> u8 {
+    match alloc_time {
+        AllocTime::Early => ALLOC_TIME_EARLY,
+        AllocTime::Late => ALLOC_TIME_LATE,
+        AllocTime::Incremental => ALLOC_TIME_INCREMENTAL,
     }
 }
 
-fn encode_fill_value_message(fill_value: &[u8], alloc_time: u8) -> Result<Vec<u8>> {
+fn fill_time_bits(fill_time: FillTime) -> u8 {
+    match fill_time {
+        FillTime::Always => FILL_WRITE_TIME_ALLOC,
+        FillTime::Never => FILL_WRITE_TIME_NEVER,
+        FillTime::IfSet => FILL_WRITE_TIME_IFSET,
+    }
+}
+
+fn encode_fill_value_message(
+    fill_value: &[u8],
+    alloc_time: u8,
+    fill_time: FillTime,
+) -> Result<Vec<u8>> {
     let size = u32::try_from(fill_value.len()).map_err(|_| {
         Error::UnsupportedFeature("HDF5 fill value exceeds u32 byte length capacity".into())
     })?;
     let mut bytes = Vec::with_capacity(6 + fill_value.len());
     bytes.push(3);
-    bytes.push(alloc_time | FILL_WRITE_TIME_IFSET | FILL_VALUE_DEFINED);
+    bytes.push(alloc_time | fill_time_bits(fill_time) | FILL_VALUE_DEFINED);
     bytes.extend_from_slice(&size.to_le_bytes());
     bytes.extend_from_slice(fill_value);
     Ok(bytes)
@@ -3209,8 +3420,8 @@ fn encode_fill_value_message(fill_value: &[u8], alloc_time: u8) -> Result<Vec<u8
 
 /// Fill value message for datasets without a user fill: allocation/write time
 /// only, no defined value (readers use the library default of all zeros).
-fn encode_default_fill_value_message(alloc_time: u8) -> Vec<u8> {
-    vec![3, alloc_time | FILL_WRITE_TIME_IFSET]
+fn encode_default_fill_value_message(alloc_time: u8, fill_time: FillTime) -> Vec<u8> {
+    vec![3, alloc_time | fill_time_bits(fill_time)]
 }
 
 fn encode_filter_pipeline_message(filters: &[FilterDescription]) -> Result<Vec<u8>> {
@@ -3279,7 +3490,7 @@ fn string_encoding_bits(encoding: StringEncoding) -> u32 {
     }
 }
 
-fn datatype_element_size(datatype: &Datatype) -> Result<usize> {
+pub(crate) fn datatype_element_size(datatype: &Datatype) -> Result<usize> {
     let size = match datatype {
         Datatype::FixedPoint { size, .. }
         | Datatype::FloatingPoint { size, .. }
@@ -3362,17 +3573,31 @@ fn validate_writer_filters(
     dataset: &DatasetBuilder,
     element_size: usize,
 ) -> Result<Vec<FilterDescription>> {
-    if dataset.filters.is_empty() {
+    validate_writer_filters_raw(
+        &dataset.layout,
+        &dataset.shape,
+        &dataset.filters,
+        element_size,
+    )
+}
+
+pub(crate) fn validate_writer_filters_raw(
+    layout: &PlannedLayout,
+    shape: &[u64],
+    raw_filters: &[FilterDescription],
+    element_size: usize,
+) -> Result<Vec<FilterDescription>> {
+    if raw_filters.is_empty() {
         return Ok(Vec::new());
     }
-    let PlannedLayout::Chunked { chunk_shape } = &dataset.layout else {
+    let PlannedLayout::Chunked { chunk_shape } = layout else {
         return Err(Error::InvalidDefinition(
             "filtered HDF5 datasets must use chunked layout".into(),
         ));
     };
-    let _ = chunk_count(&dataset.shape, chunk_shape)?;
-    let mut filters = Vec::with_capacity(dataset.filters.len());
-    for filter in &dataset.filters {
+    let _ = chunk_count(shape, chunk_shape)?;
+    let mut filters = Vec::with_capacity(raw_filters.len());
+    for filter in raw_filters {
         match filter.id {
             FILTER_DEFLATE => {
                 if filter.client_data.len() != 1 || filter.client_data[0] > 9 {
@@ -3438,66 +3663,6 @@ fn validate_writer_filters(
         }
     }
     Ok(filters)
-}
-
-fn apply_write_filters(
-    data: &[u8],
-    filters: &[FilterDescription],
-    element_size: usize,
-) -> Result<Vec<u8>> {
-    let mut current = data.to_vec();
-    for filter in filters {
-        current = match filter.id {
-            FILTER_SHUFFLE => shuffle_filter(&current, element_size),
-            FILTER_DEFLATE => deflate_filter(&current, filter)?,
-            FILTER_FLETCHER32 => fletcher32_filter(&current),
-            other => {
-                return Err(Error::UnsupportedFeature(format!(
-                    "HDF5 filter id {other} is not implemented for writing"
-                )));
-            }
-        };
-    }
-    Ok(current)
-}
-
-fn shuffle_filter(data: &[u8], element_size: usize) -> Vec<u8> {
-    if element_size <= 1 || data.is_empty() {
-        return data.to_vec();
-    }
-
-    let n_elements = data.len() / element_size;
-    if n_elements == 0 {
-        return data.to_vec();
-    }
-
-    let mut output = vec![0u8; data.len()];
-    for byte_idx in 0..element_size {
-        let dst_start = byte_idx * n_elements;
-        for elem in 0..n_elements {
-            output[dst_start + elem] = data[elem * element_size + byte_idx];
-        }
-    }
-
-    let complete = n_elements * element_size;
-    if complete < data.len() {
-        output[complete..].copy_from_slice(&data[complete..]);
-    }
-    output
-}
-
-fn fletcher32_filter(data: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(data.len() + 4);
-    output.extend_from_slice(data);
-    output.extend_from_slice(&fletcher32(data).to_le_bytes());
-    output
-}
-
-fn deflate_filter(data: &[u8], filter: &FilterDescription) -> Result<Vec<u8>> {
-    let level = filter.client_data[0];
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
-    encoder.write_all(data)?;
-    Ok(encoder.finish()?)
 }
 
 fn ensure_datatype_matches_element<T: H5WriteElement>(datatype: &Datatype) -> Result<()> {
@@ -3621,6 +3786,41 @@ fn filtered_chunk_storage_data(
     element_size: usize,
     filters: &[FilterDescription],
 ) -> Result<(Vec<u8>, Option<PreparedChunkIndex>)> {
+    let (storage, abs_entries) =
+        encode_chunked_raw_abs(raw_data, shape, chunk_shape, element_size, filters, None, 0)?;
+    if abs_entries.is_empty() {
+        return Ok((storage, None));
+    }
+    let entries = abs_entries
+        .into_iter()
+        .map(|(scaled_offsets, loc)| PreparedChunkIndexEntry {
+            relative_address: loc.address,
+            size: loc.size,
+            filter_mask: loc.filter_mask,
+            scaled_offsets,
+        })
+        .collect();
+    Ok((
+        storage,
+        Some(PreparedChunkIndex {
+            chunk_shape: chunk_shape.to_vec(),
+            chunks: entries,
+        }),
+    ))
+}
+
+/// Pack and optionally filter all chunks of `raw_data` in parallel (using
+/// Rayon when enabled and the workload exceeds the threshold), returning the
+/// concatenated chunk bytes and B-tree entries anchored at `base_address`.
+pub(crate) fn encode_chunked_raw_abs(
+    raw_data: &[u8],
+    shape: &[u64],
+    chunk_shape: &[u64],
+    element_size: usize,
+    filters: &[FilterDescription],
+    fill_value: Option<&[u8]>,
+    base_address: u64,
+) -> Result<(Vec<u8>, Vec<(Vec<u64>, ChunkLocation)>)> {
     if shape.is_empty() {
         return Err(Error::InvalidDefinition(
             "chunked scalar HDF5 datasets are not supported".into(),
@@ -3645,7 +3845,7 @@ fn filtered_chunk_storage_data(
         chunks_per_dim.push(dim.div_ceil(chunk_dim));
     }
     if shape.contains(&0) {
-        return Ok((Vec::new(), None));
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let chunk_elements = chunk_shape.iter().try_fold(1u64, |acc, &dim| {
@@ -3659,74 +3859,96 @@ fn filtered_chunk_storage_data(
     let total_chunks = chunks_per_dim.iter().try_fold(1u64, |acc, &count| {
         checked_mul_u64(acc, count, "chunk count")
     })?;
+    let total_chunks_usize = checked_usize(total_chunks, "chunk count")?;
 
     let dataset_strides = row_major_strides(shape, "dataset stride")?;
     let chunk_strides = row_major_strides(chunk_shape, "chunk stride")?;
+    let grid_strides = row_major_strides(&chunks_per_dim, "chunk grid stride")?;
+
+    // Encode every chunk independently in parallel with reusable per-worker
+    // scratch buffers, preserving exact deterministic row-major chunk order.
+    let encoded_chunks =
+        filters::encode_chunks_indexed(total_chunks_usize, chunk_bytes, |scratch, linear_idx| {
+            let mut rem = u64::try_from(linear_idx)
+                .map_err(|_| Error::InvalidDefinition("chunk index overflow".into()))?;
+            let mut starts = Vec::with_capacity(shape.len());
+            let mut counts = Vec::with_capacity(shape.len());
+            let mut is_full = true;
+            for ((&g_stride, &chunk_dim), &dim) in grid_strides.iter().zip(chunk_shape).zip(shape) {
+                let c_idx = rem / g_stride;
+                rem %= g_stride;
+                let start = checked_mul_u64(c_idx, chunk_dim, "chunk start")?;
+                let count = (dim - start).min(chunk_dim);
+                if count != chunk_dim {
+                    is_full = false;
+                }
+                starts.push(start);
+                counts.push(count);
+            }
+            let src_start =
+                starts
+                    .iter()
+                    .zip(&dataset_strides)
+                    .try_fold(0u64, |acc, (&start, &stride)| {
+                        checked_add_u64(
+                            acc,
+                            checked_mul_u64(start, stride, "chunk source element offset")?,
+                            "chunk source element offset",
+                        )
+                    })?;
+            if scratch.raw_chunk.len() != chunk_bytes {
+                scratch.raw_chunk.resize(chunk_bytes, 0);
+            }
+            if !is_full {
+                streaming::fill_slice_in_place(&mut scratch.raw_chunk, fill_value, element_size);
+            }
+            copy_chunk_rows(
+                raw_data,
+                &mut scratch.raw_chunk,
+                element_size,
+                &dataset_strides,
+                &chunk_strides,
+                &counts,
+                0,
+                src_start,
+                0,
+                0,
+            )?;
+            let mut out = Vec::new();
+            scratch.apply_raw_chunk_into(filters, element_size, &mut out)?;
+            Ok(out)
+        })?;
+
+    let total_encoded_bytes = encoded_chunks.iter().try_fold(0usize, |acc, c| {
+        checked_add_usize(acc, c.len(), "encoded chunk storage size")
+    })?;
+    let mut storage = Vec::with_capacity(total_encoded_bytes);
+    let mut entries = Vec::with_capacity(total_chunks_usize);
     let mut chunk_indices = vec![0u64; shape.len()];
-    let mut storage = Vec::new();
-    let mut entries = Vec::with_capacity(checked_usize(total_chunks, "chunk count")?);
 
-    for _ in 0..total_chunks {
-        let mut starts = Vec::with_capacity(shape.len());
-        let mut counts = Vec::with_capacity(shape.len());
-        for ((&chunk_index, &chunk_dim), &dim) in chunk_indices.iter().zip(chunk_shape).zip(shape) {
-            let start = checked_mul_u64(chunk_index, chunk_dim, "chunk start")?;
-            starts.push(start);
-            counts.push((dim - start).min(chunk_dim));
-        }
-        let src_start =
-            starts
-                .iter()
-                .zip(&dataset_strides)
-                .try_fold(0u64, |acc, (&start, &stride)| {
-                    checked_add_u64(
-                        acc,
-                        checked_mul_u64(start, stride, "chunk source element offset")?,
-                        "chunk source element offset",
-                    )
-                })?;
-
-        let mut chunk = vec![0u8; chunk_bytes];
-        copy_chunk_rows(
-            raw_data,
-            &mut chunk,
-            element_size,
-            &dataset_strides,
-            &chunk_strides,
-            &counts,
-            0,
-            src_start,
-            0,
-            0,
-        )?;
-
-        let encoded = apply_write_filters(&chunk, filters, element_size)?;
-        let relative_address = u64::try_from(storage.len()).map_err(|_| {
+    for encoded in encoded_chunks {
+        let rel = u64::try_from(storage.len()).map_err(|_| {
             Error::InvalidDefinition("filtered chunk storage exceeds u64 capacity".into())
         })?;
+        let address = checked_add_u64(base_address, rel, "chunk address")?;
         let size = u32::try_from(encoded.len()).map_err(|_| {
             Error::UnsupportedFeature(
-                "filtered chunk byte length exceeds the 4-byte chunk index size field".into(),
+                "encoded chunk byte length exceeds the 4-byte chunk index size field".into(),
             )
         })?;
         storage.extend_from_slice(&encoded);
-        entries.push(PreparedChunkIndexEntry {
-            relative_address,
-            size,
-            filter_mask: 0,
-            scaled_offsets: chunk_indices.clone(),
-        });
-
+        entries.push((
+            chunk_indices.clone(),
+            ChunkLocation {
+                address,
+                size,
+                filter_mask: 0,
+            },
+        ));
         increment_row_major_index(&mut chunk_indices, &chunks_per_dim);
     }
 
-    Ok((
-        storage,
-        Some(PreparedChunkIndex {
-            chunk_shape: chunk_shape.to_vec(),
-            chunks: entries,
-        }),
-    ))
+    Ok((storage, entries))
 }
 
 /// Build the chunk index over an unfiltered chunked dataset, whose
@@ -3784,7 +4006,7 @@ fn unfiltered_chunk_index(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn copy_chunk_rows(
+pub(crate) fn copy_chunk_rows(
     src: &[u8],
     dst: &mut [u8],
     element_size: usize,
@@ -3846,7 +4068,7 @@ fn copy_chunk_rows(
     Ok(())
 }
 
-fn row_major_strides(dims: &[u64], context: &str) -> Result<Vec<u64>> {
+pub(crate) fn row_major_strides(dims: &[u64], context: &str) -> Result<Vec<u64>> {
     let mut strides = vec![1u64; dims.len()];
     let mut stride = 1u64;
     for index in (0..dims.len()).rev() {
@@ -3856,7 +4078,7 @@ fn row_major_strides(dims: &[u64], context: &str) -> Result<Vec<u64>> {
     Ok(strides)
 }
 
-fn increment_row_major_index(indices: &mut [u64], limits: &[u64]) {
+pub(crate) fn increment_row_major_index(indices: &mut [u64], limits: &[u64]) {
     for dim in (0..indices.len()).rev() {
         indices[dim] += 1;
         if indices[dim] < limits[dim] {
@@ -3884,7 +4106,7 @@ fn numeric_datatype_order(datatype: &Datatype) -> Result<ByteOrder> {
     })
 }
 
-fn datatype_numeric_order(datatype: &Datatype) -> Option<ByteOrder> {
+pub(crate) fn datatype_numeric_order(datatype: &Datatype) -> Option<ByteOrder> {
     match datatype {
         Datatype::FixedPoint { byte_order, .. } | Datatype::FloatingPoint { byte_order, .. } => {
             Some(*byte_order)
@@ -3945,7 +4167,7 @@ fn expected_element_count(shape: &[u64]) -> Result<usize> {
     })
 }
 
-fn expected_data_len(shape: &[u64], element_size: usize) -> Result<usize> {
+pub(crate) fn expected_data_len(shape: &[u64], element_size: usize) -> Result<usize> {
     let elements = expected_element_count(shape)?;
     checked_mul_usize(elements, element_size, "dataset byte length")
 }
@@ -3967,24 +4189,35 @@ fn write_uvar(value: u64, width: usize, dst: &mut Vec<u8>) {
     dst.extend_from_slice(&bytes[..width]);
 }
 
-fn pad_to_address(bytes: &mut Vec<u8>, address: u64) -> Result<()> {
-    let address = checked_usize(address, "HDF5 address")?;
-    if bytes.len() > address {
+pub(crate) fn pad_sink_to<W: Write + Seek>(sink: &mut W, current: u64, target: u64) -> Result<u64> {
+    if current > target {
         return Err(Error::InvalidDefinition(format!(
-            "internal HDF5 layout overlap: current offset {} exceeds target {address}",
-            bytes.len()
+            "internal HDF5 layout overlap: current offset {current} exceeds target {target}"
         )));
     }
-    bytes.resize(address, 0);
-    Ok(())
+    if current == target {
+        return Ok(current);
+    }
+    const ZERO_PAD_BUF: [u8; 4096] = [0u8; 4096];
+    let mut remaining = target - current;
+    while remaining > 0 {
+        let step = checked_usize(
+            remaining.min(u64::try_from(ZERO_PAD_BUF.len()).unwrap_or(4096)),
+            "padding step",
+        )?;
+        sink.write_all(&ZERO_PAD_BUF[..step])?;
+        remaining -= u64::try_from(step)
+            .map_err(|_| Error::InvalidDefinition("padding step overflow".into()))?;
+    }
+    Ok(target)
 }
 
-fn align_u64(value: u64, alignment: u64) -> u64 {
+pub(crate) fn align_u64(value: u64, alignment: u64) -> u64 {
     debug_assert!(alignment.is_power_of_two());
     (value + alignment - 1) & !(alignment - 1)
 }
 
-fn checked_usize(value: u64, context: &str) -> Result<usize> {
+pub(crate) fn checked_usize(value: u64, context: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         Error::InvalidDefinition(format!(
             "{context} value {value} exceeds platform usize capacity"
@@ -3992,7 +4225,7 @@ fn checked_usize(value: u64, context: &str) -> Result<usize> {
     })
 }
 
-fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
+pub(crate) fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
     lhs.checked_mul(rhs).ok_or_else(|| {
         Error::InvalidDefinition(format!("{context} exceeds platform usize capacity"))
     })
@@ -4004,12 +4237,12 @@ fn checked_add_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
     })
 }
 
-fn checked_mul_u64(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
+pub(crate) fn checked_mul_u64(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
     lhs.checked_mul(rhs)
         .ok_or_else(|| Error::InvalidDefinition(format!("{context} exceeds u64 capacity")))
 }
 
-fn checked_add_u64(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
+pub(crate) fn checked_add_u64(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
     lhs.checked_add(rhs)
         .ok_or_else(|| Error::InvalidDefinition(format!("{context} exceeds u64 capacity")))
 }

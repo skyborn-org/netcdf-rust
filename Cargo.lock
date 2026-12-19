@@ -199,6 +199,7 @@ dependencies = [
  "hdf5-core",
  "hdf5-reader",
  "proptest",
+ "rayon",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -339,6 +340,16 @@ dependencies = [
 name = "netcdf-core"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "netcdf-planner"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rayon",
+ "tempfile",
  "thiserror",
 ]
 

@@ -14,9 +14,14 @@ categories = ["science", "encoding"]
 [lints]
 workspace = true
 
+[features]
+default = ["rayon"]
+rayon = ["dep:rayon"]
+
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hdf5-core = { path = "../hdf5-core" }
+rayon = { version = "1", optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

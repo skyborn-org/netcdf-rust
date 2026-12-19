@@ -5,18 +5,27 @@
 //! NetCDF-4 emission is intentionally strict about metadata it cannot yet
 //! represent losslessly.
 
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::io::{Seek, Write};
+
+mod streaming;
+pub use streaming::{StreamingNcSchema, StreamingNetcdfWriter};
+
+#[cfg(feature = "netcdf4")]
+mod append;
+#[cfg(feature = "netcdf4")]
+pub use append::{AppendVarSlice, AppendVariableSpec, Nc4Appender};
 
 #[cfg(feature = "netcdf4")]
 use hdf5_writer::{
     AttributeBuilder as H5AttributeBuilder, ByteOrder as H5ByteOrder,
     CompoundField as H5CompoundField, DatasetBuilder as H5DatasetBuilder, Datatype as H5Datatype,
-    EnumMember as H5EnumMember, FilterDescription as H5FilterDescription, Hdf5Builder,
-    ReferenceType as H5ReferenceType, StringEncoding as H5StringEncoding,
-    StringPadding as H5StringPadding, StringSize as H5StringSize, VarLenKind as H5VarLenKind,
-    WriteOptions as H5WriteOptions, FILTER_DEFLATE as H5_FILTER_DEFLATE,
-    FILTER_FLETCHER32 as H5_FILTER_FLETCHER32, FILTER_SHUFFLE as H5_FILTER_SHUFFLE,
-    UNLIMITED as H5_UNLIMITED,
+    EnumMember as H5EnumMember, FillTime as H5FillTime, FilterDescription as H5FilterDescription,
+    Hdf5Builder, Hdf5Writer as H5FileWriter, ReferenceType as H5ReferenceType,
+    StringEncoding as H5StringEncoding, StringPadding as H5StringPadding,
+    StringSize as H5StringSize, VarLenKind as H5VarLenKind, WriteOptions as H5WriteOptions,
+    FILTER_DEFLATE as H5_FILTER_DEFLATE, FILTER_FLETCHER32 as H5_FILTER_FLETCHER32,
+    FILTER_SHUFFLE as H5_FILTER_SHUFFLE, UNLIMITED as H5_UNLIMITED,
 };
 
 pub use netcdf_core::{
@@ -113,6 +122,30 @@ impl NcWriteOptions {
     }
 }
 
+/// File- and variable-level fill-value prefill policy (`NC_FILL` / `NC_NOFILL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NcFillMode {
+    /// Prefill unwritten regions with `_FillValue` or the NetCDF default fill
+    /// value (`NC_FILL`, `H5D_FILL_TIME_IFSET`).
+    #[default]
+    Fill,
+    /// Skip prefill passes on write (`NC_NOFILL`, `H5D_FILL_TIME_NEVER`).
+    ///
+    /// In NetCDF-4, unwritten chunks are lazily omitted from the B-tree so
+    /// readers still return the fill value. In Classic formats, unwritten gaps
+    /// are left zero-initialized rather than rewritten with fill bytes.
+    NoFill,
+}
+
+/// NetCDF-4/HDF5 fill-value write timing (`H5Pset_fill_time`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NcFillTime {
+    #[default]
+    IfSet,
+    Always,
+    Never,
+}
+
 /// Dimension handle returned by [`NcFileBuilder::add_dimension`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DimensionId(usize);
@@ -207,6 +240,13 @@ struct DimensionDef {
     size: u64,
     is_unlimited: bool,
     current_size: u64,
+    /// Multiset of non-zero extents contributed by variables referencing only
+    /// this unlimited dimension, enabling O(1) max lookup without scanning all
+    /// variables on every write.
+    single_var_extents: BTreeMap<u64, usize>,
+    /// Number of variables referencing this dimension that also reference at
+    /// least one other unlimited dimension.
+    multi_unlimited_var_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +267,8 @@ struct VariableDef {
     vlen_values: Option<Vec<Vec<u8>>>,
     storage: VariableStorageDef,
     fill_value: Option<VariableFillValue>,
+    /// Last `(dim_id, extent)` registered in `DimensionDef::single_var_extents`.
+    tracked_unlimited_contribution: Option<(DimensionId, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +289,8 @@ struct VariableStorageDef {
     shuffle: bool,
     deflate_level: Option<u8>,
     fletcher32: bool,
+    fill_mode: Option<NcFillMode>,
+    fill_time: Option<NcFillTime>,
 }
 
 impl VariableStorageDef {
@@ -266,6 +310,7 @@ pub struct NcFileBuilder {
     attributes: Vec<NcAttribute>,
     group_attributes: Vec<GroupAttributeDef>,
     variables: Vec<VariableDef>,
+    fill_mode: NcFillMode,
 }
 
 impl NcFileBuilder {
@@ -479,11 +524,83 @@ impl NcFileBuilder {
         Ok(())
     }
 
+    pub fn set_fill_mode(&mut self, mode: NcFillMode) -> NcFillMode {
+        std::mem::replace(&mut self.fill_mode, mode)
+    }
+
+    /// Equivalent to `nc_set_fill(ncid, NC_NOFILL, &old)`.
+    pub fn set_fill_off(&mut self) -> NcFillMode {
+        self.set_fill_mode(NcFillMode::NoFill)
+    }
+
+    /// Equivalent to `nc_set_fill(ncid, NC_FILL, &old)`.
+    pub fn set_fill_on(&mut self) -> NcFillMode {
+        self.set_fill_mode(NcFillMode::Fill)
+    }
+
+    pub fn fill_mode(&self) -> NcFillMode {
+        self.fill_mode
+    }
+
+    pub fn set_variable_fill_mode(&mut self, variable: VariableId, mode: NcFillMode) -> Result<()> {
+        let variable = self.variable_mut(variable)?;
+        variable.storage.fill_mode = Some(mode);
+        Ok(())
+    }
+
+    /// Equivalent to `nc_def_var_fill(..., no_fill, ...)`.
+    pub fn set_variable_no_fill(&mut self, variable: VariableId, no_fill: bool) -> Result<()> {
+        let mode = if no_fill {
+            NcFillMode::NoFill
+        } else {
+            NcFillMode::Fill
+        };
+        self.set_variable_fill_mode(variable, mode)
+    }
+
+    pub fn set_variable_fill_time(
+        &mut self,
+        variable: VariableId,
+        fill_time: NcFillTime,
+    ) -> Result<()> {
+        let variable = self.variable_mut(variable)?;
+        variable.storage.fill_time = Some(fill_time);
+        Ok(())
+    }
+
     pub fn set_variable_fletcher32(&mut self, variable: VariableId, enabled: bool) -> Result<()> {
         let variable = self.variable_mut(variable)?;
         reject_scalar_filtered_variable(variable)?;
         variable.storage.fletcher32 = enabled;
         Ok(())
+    }
+
+    /// Write typed values in native little-endian HDF5 byte order directly,
+    /// avoiding an intermediate big-endian conversion pass for NetCDF-4 files.
+    pub fn write_variable_native<T: NcWriteType>(
+        &mut self,
+        variable: VariableId,
+        values: &[T],
+    ) -> Result<()> {
+        {
+            let variable = self.variable_mut(variable)?;
+            let expected = T::nc_type();
+            if variable.dtype != expected {
+                return Err(Error::TypeMismatch {
+                    expected: format!("{:?}", variable.dtype),
+                    actual: format!("{expected:?}"),
+                });
+            }
+            let mut data = Vec::with_capacity(std::mem::size_of_val(values));
+            for &value in values {
+                value.write_one_le(&mut data);
+            }
+            variable.data = data;
+            variable.data_encoding = VariableDataEncoding::Hdf5Native;
+            variable.string_values = None;
+            variable.vlen_values = None;
+        }
+        self.update_unlimited_extents_from_element_count(variable, values.len() as u64)
     }
 
     pub fn write_variable<T: NcWriteType>(
@@ -549,6 +666,7 @@ impl NcFileBuilder {
         let total_elements =
             checked_shape_elements(&resolved.shape, "writer variable element count")?;
         {
+            let file_fill_mode = self.fill_mode;
             let variable_def = self.variable_mut(variable)?;
             ensure_variable_slice_buffer(
                 variable_def,
@@ -557,6 +675,7 @@ impl NcFileBuilder {
                 total_elements,
                 elem_size,
                 resolved.can_grow,
+                file_fill_mode,
             )?;
             scatter_slice_bytes(
                 &mut variable_def.data,
@@ -611,6 +730,7 @@ impl NcFileBuilder {
         let total_elements =
             checked_shape_elements(&resolved.shape, "writer char variable element count")?;
         {
+            let file_fill_mode = self.fill_mode;
             let variable_def = self.variable_mut(variable)?;
             ensure_variable_slice_buffer(
                 variable_def,
@@ -619,6 +739,7 @@ impl NcFileBuilder {
                 total_elements,
                 1,
                 resolved.can_grow,
+                file_fill_mode,
             )?;
             scatter_slice_bytes(&mut variable_def.data, 1, &resolved.dims, &strides, bytes)?;
         }
@@ -1230,10 +1351,49 @@ impl NcFileBuilder {
         }
     }
 
+    /// Write directly to a seekable sink. For NetCDF-4 files this streams the
+    /// HDF5 sections directly to `writer` without buffering the whole file in
+    /// one allocation.
+    pub fn write_seek<W: Write + Seek>(
+        &self,
+        mut writer: W,
+        options: NcWriteOptions,
+    ) -> Result<NcFormat> {
+        if options.format == NcWriteFormat::AutoClassic {
+            return self.write_auto_classic(&mut writer);
+        }
+        let format = self.select_format(options)?;
+        match format {
+            NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
+                let plan = ClassicWritePlan::build(self, format)?;
+                plan.write(&mut writer)?;
+                Ok(format)
+            }
+            NcFormat::Nc4 | NcFormat::Nc4Classic => self.write_nc4_seek(writer, format),
+        }
+    }
+
     pub fn to_vec(&self, options: NcWriteOptions) -> Result<(NcFormat, Vec<u8>)> {
         let mut data = Vec::new();
         let format = self.write(&mut data, options)?;
         Ok((format, data))
+    }
+
+    #[cfg(feature = "netcdf4")]
+    fn write_nc4_seek<W: Write + Seek>(&self, writer: W, format: NcFormat) -> Result<NcFormat> {
+        self.validate_for_nc4_bridge(format)?;
+        let hdf5_plan = self.build_hdf5_plan(format)?;
+        let _ = H5FileWriter::new(writer, H5WriteOptions::default())
+            .finish(hdf5_plan)
+            .map_err(hdf5_error_to_unsupported)?;
+        Ok(format)
+    }
+
+    #[cfg(not(feature = "netcdf4"))]
+    fn write_nc4_seek<W: Write + Seek>(&self, _writer: W, _format: NcFormat) -> Result<NcFormat> {
+        Err(Error::UnsupportedFeature(
+            "NetCDF-4 writing requires the netcdf4 feature".into(),
+        ))
     }
 
     fn write_auto_classic(&self, writer: &mut impl Write) -> Result<NcFormat> {
@@ -1295,7 +1455,7 @@ impl NcFileBuilder {
         }
         let dimension_sizes = self.nc4_dimension_sizes()?;
         for variable in &self.variables {
-            validate_nc4_variable_data(variable, &dimension_sizes)?;
+            validate_nc4_variable_data(variable, &dimension_sizes, self.fill_mode)?;
         }
         for (dim_id, dimension) in self.dimensions.iter().enumerate() {
             let dimension_id = DimensionId(dim_id);
@@ -1379,6 +1539,7 @@ impl NcFileBuilder {
                 .iter()
                 .map(|id| dimension_sizes[id.0])
                 .collect::<Vec<_>>();
+            let effective_fill = effective_nc4_fill_time(self.fill_mode, variable);
             let mut dataset = if variable.dtype == NcType::String {
                 let empty = Vec::new();
                 let values = match variable.string_values.as_ref() {
@@ -1423,12 +1584,15 @@ impl NcFileBuilder {
                     nc_type_to_hdf5(&variable.dtype)?,
                     shape.clone(),
                 );
-                if data.is_empty() && variable.fill_value.is_some() {
+                if data.is_empty()
+                    && (variable.fill_value.is_some() || effective_fill == NcFillTime::Never)
+                {
                     dataset
                 } else {
                     dataset.raw_data(data)
                 }
             };
+            dataset = dataset.fill_time(nc_fill_time_to_hdf5(effective_fill));
             if let Some(fill_value) = &variable.fill_value {
                 dataset = dataset.fill_value(fill_value.hdf5_bytes.clone());
             }
@@ -1598,6 +1762,8 @@ impl NcFileBuilder {
             size,
             is_unlimited,
             current_size: if is_unlimited { 0 } else { size },
+            single_var_extents: BTreeMap::new(),
+            multi_unlimited_var_count: 0,
         });
         Ok(id)
     }
@@ -1637,6 +1803,17 @@ impl NcFileBuilder {
         for dim in dimensions {
             self.dimension(*dim)?;
         }
+        let unlimited_count = dimensions
+            .iter()
+            .filter(|id| self.dimensions[id.0].is_unlimited)
+            .count();
+        if unlimited_count > 1 {
+            for dim in dimensions {
+                if self.dimensions[dim.0].is_unlimited {
+                    self.dimensions[dim.0].multi_unlimited_var_count += 1;
+                }
+            }
+        }
         let id = VariableId(self.variables.len());
         self.variables.push(VariableDef {
             name,
@@ -1649,6 +1826,7 @@ impl NcFileBuilder {
             vlen_values: None,
             storage: VariableStorageDef::default(),
             fill_value: None,
+            tracked_unlimited_contribution: None,
         });
         Ok(id)
     }
@@ -1832,9 +2010,9 @@ impl NcFileBuilder {
         elements: u64,
     ) -> Result<()> {
         let variable_def = self.variable(variable)?;
-        if let Some((position, _)) = self.variable_own_unlimited_extent(variable_def) {
+        if let Some((position, own)) = self.variable_own_unlimited_extent(variable_def) {
             let dim_id = variable_def.dim_ids[position];
-            self.recompute_unlimited_extent(dim_id);
+            self.update_single_unlimited_contribution(variable, Some((dim_id, own)));
             return Ok(());
         }
         if variable_buffer_elements(variable_def).unwrap_or(0) == 0 {
@@ -1845,15 +2023,15 @@ impl NcFileBuilder {
                 .copied()
                 .filter(|id| self.dimensions[id.0].is_unlimited)
                 .collect();
-            if let [only] = unlimited.as_slice() {
-                self.recompute_unlimited_extent(*only);
+            if unlimited.len() == 1 {
+                self.update_single_unlimited_contribution(variable, None);
                 return Ok(());
             }
         }
-        let variable = variable_def;
+        let variable_def = self.variable(variable)?;
         let mut known_product = 1u64;
         let mut unknown = Vec::new();
-        for dim_id in &variable.dim_ids {
+        for dim_id in &variable_def.dim_ids {
             let dimension = &self.dimensions[dim_id.0];
             let size = if dimension.is_unlimited {
                 dimension.current_size
@@ -1908,34 +2086,49 @@ impl NcFileBuilder {
         Some((position, elements / known))
     }
 
-    /// Recompute an unlimited dimension's length from the variables that only
-    /// use it, so overwrites can shrink it and no earlier write freezes it.
-    fn recompute_unlimited_extent(&mut self, dim_id: DimensionId) {
-        let mut extent: Option<u64> = None;
-        let mut shared_with_multi = false;
-        for variable in &self.variables {
-            if !variable.dim_ids.contains(&dim_id) {
-                continue;
-            }
-            let unlimited_dims = variable
-                .dim_ids
-                .iter()
-                .filter(|id| self.dimensions[id.0].is_unlimited)
-                .count();
-            if unlimited_dims > 1 {
-                shared_with_multi = true;
-                continue;
-            }
-            if let Some((_, own)) = self.variable_own_unlimited_extent(variable) {
-                extent = Some(extent.map_or(own, |current| current.max(own)));
-            }
+    /// Incrementally update a single-unlimited variable's extent contribution
+    /// in O(1) amortized (O(log K) distinct extents) without scanning all
+    /// variables on every write.
+    fn update_single_unlimited_contribution(
+        &mut self,
+        variable: VariableId,
+        new_contribution: Option<(DimensionId, u64)>,
+    ) {
+        let old = self.variables[variable.0].tracked_unlimited_contribution;
+        if old == new_contribution {
+            return;
         }
-        let dimension = &mut self.dimensions[dim_id.0];
-        dimension.current_size = if shared_with_multi {
-            dimension.current_size.max(extent.unwrap_or(0))
-        } else {
-            extent.unwrap_or(0)
-        };
+        let mut affected_dim = None;
+        if let Some((old_dim, old_extent)) = old {
+            let dim = &mut self.dimensions[old_dim.0];
+            if let Some(count) = dim.single_var_extents.get_mut(&old_extent) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    dim.single_var_extents.remove(&old_extent);
+                }
+            }
+            affected_dim = Some(old_dim);
+        }
+        if let Some((new_dim, new_extent)) = new_contribution {
+            if new_extent > 0 {
+                let dim = &mut self.dimensions[new_dim.0];
+                *dim.single_var_extents.entry(new_extent).or_insert(0) += 1;
+            }
+            affected_dim = Some(new_dim);
+        }
+        self.variables[variable.0].tracked_unlimited_contribution = new_contribution;
+        if let Some(dim_id) = affected_dim {
+            let dim = &mut self.dimensions[dim_id.0];
+            let tracked_max = dim
+                .single_var_extents
+                .last_key_value()
+                .map_or(0, |(&extent, _)| extent);
+            dim.current_size = if dim.multi_unlimited_var_count > 0 {
+                dim.current_size.max(tracked_max)
+            } else {
+                tracked_max
+            };
+        }
     }
 
     fn update_unlimited_extents_from_shape(
@@ -1951,6 +2144,14 @@ impl NcFileBuilder {
                 self.variable(variable)?.name,
                 dim_ids.len()
             )));
+        }
+        let own = {
+            let variable_def = self.variable(variable)?;
+            self.variable_own_unlimited_extent(variable_def)
+        };
+        if let Some((position, extent)) = own {
+            let dim_id = dim_ids[position];
+            self.update_single_unlimited_contribution(variable, Some((dim_id, extent)));
         }
         for (dim_id, &size) in dim_ids.iter().zip(shape) {
             let dimension = &mut self.dimensions[dim_id.0];
@@ -1986,6 +2187,7 @@ impl NcFileBuilder {
         let total_elements =
             checked_shape_elements(&resolved.shape, "writer native variable element count")?;
         {
+            let file_fill_mode = self.fill_mode;
             let variable_def = self.variable_mut(variable)?;
             ensure_variable_native_slice_buffer(
                 variable_def,
@@ -1994,6 +2196,7 @@ impl NcFileBuilder {
                 total_elements,
                 elem_size,
                 resolved.can_grow,
+                file_fill_mode,
             )?;
             scatter_slice_bytes(
                 &mut variable_def.data,
@@ -2155,6 +2358,7 @@ struct ClassicWritePlan {
     header: Vec<u8>,
     fixed_vars: Vec<PlannedVar>,
     record_vars: Vec<PlannedVar>,
+    file_fill_mode: NcFillMode,
 }
 
 impl ClassicWritePlan {
@@ -2184,6 +2388,7 @@ impl ClassicWritePlan {
             header,
             fixed_vars,
             record_vars,
+            file_fill_mode: builder.fill_mode,
         })
     }
 
@@ -2191,11 +2396,16 @@ impl ClassicWritePlan {
         writer.write_all(&self.header)?;
         for var in &self.fixed_vars {
             writer.write_all(&var.def.data)?;
-            write_fill_padding(
-                writer,
-                var.layout_vsize - var.fixed_data_len,
-                &variable_fill_pattern(&var.def)?,
-            )?;
+            let pad_len = var.layout_vsize - var.fixed_data_len;
+            if pad_len > 0 {
+                let pattern =
+                    if effective_fill_mode(self.file_fill_mode, &var.def) == NcFillMode::NoFill {
+                        Vec::new()
+                    } else {
+                        variable_fill_pattern(&var.def)?
+                    };
+                write_fill_padding(writer, pad_len, &pattern)?;
+            }
         }
         for record in 0..self.num_records {
             for var in &self.record_vars {
@@ -2206,14 +2416,47 @@ impl ClassicWritePlan {
                     Error::InvalidDefinition("record slab length exceeds platform usize".into())
                 })?;
                 writer.write_all(&var.def.data[start..start + slab_len])?;
-                write_fill_padding(
-                    writer,
-                    var.layout_vsize - var.record_slab_len,
-                    &variable_fill_pattern(&var.def)?,
-                )?;
+                let pad_len = var.layout_vsize - var.record_slab_len;
+                if pad_len > 0 {
+                    let pattern = if effective_fill_mode(self.file_fill_mode, &var.def)
+                        == NcFillMode::NoFill
+                    {
+                        Vec::new()
+                    } else {
+                        variable_fill_pattern(&var.def)?
+                    };
+                    write_fill_padding(writer, pad_len, &pattern)?;
+                }
             }
         }
         Ok(())
+    }
+}
+
+fn effective_fill_mode(file_mode: NcFillMode, def: &VariableDef) -> NcFillMode {
+    if def.storage.fill_time == Some(NcFillTime::Never) {
+        return NcFillMode::NoFill;
+    }
+    def.storage.fill_mode.unwrap_or(file_mode)
+}
+
+#[cfg(feature = "netcdf4")]
+fn effective_nc4_fill_time(file_mode: NcFillMode, def: &VariableDef) -> NcFillTime {
+    if let Some(ft) = def.storage.fill_time {
+        return ft;
+    }
+    match def.storage.fill_mode.unwrap_or(file_mode) {
+        NcFillMode::NoFill => NcFillTime::Never,
+        NcFillMode::Fill => NcFillTime::IfSet,
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+pub(crate) fn nc_fill_time_to_hdf5(fill_time: NcFillTime) -> H5FillTime {
+    match fill_time {
+        NcFillTime::IfSet => H5FillTime::IfSet,
+        NcFillTime::Always => H5FillTime::Always,
+        NcFillTime::Never => H5FillTime::Never,
     }
 }
 
@@ -2233,7 +2476,7 @@ fn native_fill_pattern(def: &VariableDef, elem_size: usize) -> Result<Vec<u8>> {
     }
 }
 
-fn variable_fill_pattern(def: &VariableDef) -> Result<Vec<u8>> {
+pub(crate) fn variable_fill_pattern(def: &VariableDef) -> Result<Vec<u8>> {
     match &def.fill_value {
         Some(fill_value) => Ok(fill_value.classic_bytes.clone()),
         None => default_classic_fill_bytes(&def.dtype),
@@ -2485,7 +2728,7 @@ fn encode_attr_value(value: &NcAttrValue) -> Result<(NcType, u64, Vec<u8>)> {
 }
 
 #[cfg(feature = "netcdf4")]
-fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
+pub(crate) fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
     let byte_order = H5ByteOrder::LittleEndian;
     match dtype {
         NcType::Byte => Ok(H5Datatype::FixedPoint {
@@ -2626,7 +2869,7 @@ fn nc_enum_value_to_le_bytes(base: &NcType, value: NcIntegerValue) -> Result<Vec
 }
 
 #[cfg(feature = "netcdf4")]
-fn nc4_hdf5_element_size(dtype: &NcType) -> Result<usize> {
+pub(crate) fn nc4_hdf5_element_size(dtype: &NcType) -> Result<usize> {
     match dtype {
         NcType::String | NcType::VLen { .. } => Ok(16),
         other => other.size().map_err(Error::Core),
@@ -2669,7 +2912,7 @@ fn convert_classic_be_data_to_hdf5_le(dtype: &NcType, data: &[u8]) -> Result<Vec
 }
 
 #[cfg(feature = "netcdf4")]
-fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
+pub(crate) fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
     match &attribute.value {
         NcAttrValue::Chars(value) => {
             let bytes = value.as_bytes();
@@ -2782,7 +3025,7 @@ fn hdf5_numeric_attr<T: NcAttrElement>(
 }
 
 #[cfg(feature = "netcdf4")]
-fn empty_dimension_list_attribute() -> H5AttributeBuilder {
+pub(crate) fn empty_dimension_list_attribute() -> H5AttributeBuilder {
     H5AttributeBuilder::new(
         "DIMENSION_LIST",
         H5Datatype::VarLen {
@@ -2800,12 +3043,12 @@ fn empty_dimension_list_attribute() -> H5AttributeBuilder {
 }
 
 #[cfg(feature = "netcdf4")]
-fn hdf5_error_to_unsupported(err: hdf5_writer::Error) -> Error {
+pub(crate) fn hdf5_error_to_unsupported(err: hdf5_writer::Error) -> Error {
     Error::UnsupportedFeature(format!("HDF5 writer error: {err}"))
 }
 
 #[cfg(feature = "netcdf4")]
-fn checked_usize(value: u64, context: &str) -> Result<usize> {
+pub(crate) fn checked_usize(value: u64, context: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         Error::InvalidDefinition(format!(
             "{context} value {value} exceeds platform usize capacity"
@@ -2978,6 +3221,7 @@ fn ensure_variable_slice_buffer(
     total_elements: u64,
     elem_size: usize,
     can_grow: bool,
+    file_fill_mode: NcFillMode,
 ) -> Result<()> {
     ensure_variable_byte_slice_buffer(
         variable,
@@ -2987,6 +3231,7 @@ fn ensure_variable_slice_buffer(
         elem_size,
         can_grow,
         VariableDataEncoding::ClassicBigEndian,
+        file_fill_mode,
     )
 }
 
@@ -2997,6 +3242,7 @@ fn ensure_variable_native_slice_buffer(
     total_elements: u64,
     elem_size: usize,
     can_grow: bool,
+    file_fill_mode: NcFillMode,
 ) -> Result<()> {
     ensure_variable_byte_slice_buffer(
         variable,
@@ -3006,6 +3252,7 @@ fn ensure_variable_native_slice_buffer(
         elem_size,
         can_grow,
         VariableDataEncoding::Hdf5Native,
+        file_fill_mode,
     )
 }
 
@@ -3013,6 +3260,10 @@ fn ensure_variable_native_slice_buffer(
 /// classic big-endian or HDF5 native little-endian encoding. Gaps are filled
 /// with the encoding-appropriate fill pattern (the variable's fill value, or
 /// the type default).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single shared slice buffer helper for classic and native encodings"
+)]
 fn ensure_variable_byte_slice_buffer(
     variable: &mut VariableDef,
     old_shape: &[u64],
@@ -3021,6 +3272,7 @@ fn ensure_variable_byte_slice_buffer(
     elem_size: usize,
     can_grow: bool,
     encoding: VariableDataEncoding,
+    file_fill_mode: NcFillMode,
 ) -> Result<()> {
     if variable.data_encoding != encoding && !variable.data.is_empty() {
         return Err(Error::UnsupportedFeature(format!(
@@ -3034,16 +3286,32 @@ fn ensure_variable_byte_slice_buffer(
         elem_size,
         "variable byte size",
     )?;
-    let fill_pattern = match encoding {
-        VariableDataEncoding::Hdf5Native => native_fill_pattern(variable, elem_size)?,
-        VariableDataEncoding::ClassicBigEndian => match &variable.fill_value {
-            Some(fill_value) => fill_value.classic_bytes.clone(),
-            None => default_classic_fill_bytes(&variable.dtype)?,
-        },
-    };
+    let skip_prefill = effective_fill_mode(file_fill_mode, variable) == NcFillMode::NoFill;
     if variable.data.is_empty() {
-        variable.data = filled_data_buffer(expected, elem_size, &fill_pattern)?;
+        variable.data = if skip_prefill {
+            vec![0u8; expected]
+        } else {
+            let fill_pattern = match encoding {
+                VariableDataEncoding::Hdf5Native => native_fill_pattern(variable, elem_size)?,
+                VariableDataEncoding::ClassicBigEndian => match &variable.fill_value {
+                    Some(fill_value) => fill_value.classic_bytes.clone(),
+                    None => default_classic_fill_bytes(&variable.dtype)?,
+                },
+            };
+            filled_data_buffer(expected, elem_size, &fill_pattern)?
+        };
     } else if variable.data.len() < expected && can_grow {
+        let fill_pattern = if skip_prefill {
+            vec![0u8; elem_size]
+        } else {
+            match encoding {
+                VariableDataEncoding::Hdf5Native => native_fill_pattern(variable, elem_size)?,
+                VariableDataEncoding::ClassicBigEndian => match &variable.fill_value {
+                    Some(fill_value) => fill_value.classic_bytes.clone(),
+                    None => default_classic_fill_bytes(&variable.dtype)?,
+                },
+            }
+        };
         resize_variable_data(
             &mut variable.data,
             old_shape,
@@ -3403,7 +3671,7 @@ fn filled_data_buffer(len: usize, elem_size: usize, fill_pattern: &[u8]) -> Resu
     Ok(data)
 }
 
-fn default_classic_fill_bytes(dtype: &NcType) -> Result<Vec<u8>> {
+pub(crate) fn default_classic_fill_bytes(dtype: &NcType) -> Result<Vec<u8>> {
     match dtype {
         NcType::Byte => Ok(vec![NC_FILL_BYTE as u8]),
         NcType::Char => Ok(vec![NC_FILL_CHAR]),
@@ -3594,7 +3862,7 @@ fn scatter_slice_bytes_recursive(
     }
 }
 
-fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<u64>> {
+pub(crate) fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<u64>> {
     if shape.is_empty() {
         return Ok(Vec::new());
     }
@@ -3605,14 +3873,18 @@ fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<u64>> {
     Ok(strides)
 }
 
-fn checked_shape_elements(shape: &[u64], context: &str) -> Result<u64> {
+pub(crate) fn checked_shape_elements(shape: &[u64], context: &str) -> Result<u64> {
     shape
         .iter()
         .try_fold(1u64, |acc, &dim| checked_mul_u64(acc, dim, context))
 }
 
 #[cfg(feature = "netcdf4")]
-fn validate_nc4_variable_data(variable: &VariableDef, dimension_sizes: &[u64]) -> Result<()> {
+fn validate_nc4_variable_data(
+    variable: &VariableDef,
+    dimension_sizes: &[u64],
+    file_fill_mode: NcFillMode,
+) -> Result<()> {
     let elements = nc4_variable_elements(variable, dimension_sizes)?;
     validate_nc4_variable_storage(variable)?;
     validate_nc4_variable_fill_value(variable)?;
@@ -3674,7 +3946,10 @@ fn validate_nc4_variable_data(variable: &VariableDef, dimension_sizes: &[u64]) -
     let expected = usize::try_from(bytes).map_err(|_| {
         Error::InvalidDefinition("NetCDF-4 variable byte size exceeds platform usize".into())
     })?;
-    if variable.data.is_empty() && variable.fill_value.is_some() {
+    if variable.data.is_empty()
+        && (variable.fill_value.is_some()
+            || effective_nc4_fill_time(file_fill_mode, variable) == NcFillTime::Never)
+    {
         return Ok(());
     }
     if variable.data.len() != expected {
@@ -4185,7 +4460,7 @@ fn validate_nc4_classic_model(builder: &NcFileBuilder) -> Result<()> {
 }
 
 #[cfg(feature = "netcdf4")]
-fn nc4_default_chunk_shape(shape: &[u64], element_size: usize) -> Result<Vec<u64>> {
+pub(crate) fn nc4_default_chunk_shape(shape: &[u64], element_size: usize) -> Result<Vec<u64>> {
     if shape.is_empty() {
         return Err(Error::InvalidDefinition(
             "chunked NetCDF-4 scalar variables are not supported".into(),
@@ -4215,7 +4490,7 @@ fn attr_requires_cdf5(value: &NcAttrValue) -> bool {
     )
 }
 
-fn validate_name(name: &str, kind: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str, kind: &str) -> Result<()> {
     if name.is_empty() {
         return Err(Error::InvalidDefinition(format!(
             "{kind} name must not be empty"
@@ -4229,7 +4504,7 @@ fn validate_name(name: &str, kind: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_path_name(path: String, kind: &str) -> Result<String> {
+pub(crate) fn validate_path_name(path: String, kind: &str) -> Result<String> {
     let trimmed = path.trim_matches('/').to_string();
     if trimmed.is_empty() {
         return Err(Error::InvalidDefinition(format!(
@@ -4243,7 +4518,7 @@ fn validate_path_name(path: String, kind: &str) -> Result<String> {
 }
 
 #[cfg(feature = "netcdf4")]
-fn path_leaf_name(path: &str) -> &str {
+pub(crate) fn path_leaf_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -4345,7 +4620,11 @@ fn pad_vec_to_4(out: &mut Vec<u8>) {
 
 /// Write up to 3 padding bytes, cycling the variable's fill pattern the way
 /// netcdf-c fills the slack between a value slab and its 4-byte boundary.
-fn write_fill_padding(writer: &mut impl Write, len: u64, fill_pattern: &[u8]) -> Result<()> {
+pub(crate) fn write_fill_padding(
+    writer: &mut impl Write,
+    len: u64,
+    fill_pattern: &[u8],
+) -> Result<()> {
     if len == 0 {
         return Ok(());
     }
@@ -4361,7 +4640,7 @@ fn write_fill_padding(writer: &mut impl Write, len: u64, fill_pattern: &[u8]) ->
     Ok(())
 }
 
-fn pad4_u64(value: u64) -> Result<u64> {
+pub(crate) fn pad4_u64(value: u64) -> Result<u64> {
     let rem = value % 4;
     if rem == 0 {
         Ok(value)
@@ -4370,28 +4649,28 @@ fn pad4_u64(value: u64) -> Result<u64> {
     }
 }
 
-fn checked_add(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
+pub(crate) fn checked_add(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
     lhs.checked_add(rhs)
         .ok_or_else(|| Error::InvalidDefinition(format!("{context} overflow")))
 }
 
-fn checked_mul_u64(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
+pub(crate) fn checked_mul_u64(lhs: u64, rhs: u64, context: &str) -> Result<u64> {
     lhs.checked_mul(rhs)
         .ok_or_else(|| Error::InvalidDefinition(format!("{context} overflow")))
 }
 
-fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
+pub(crate) fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
     lhs.checked_mul(rhs)
         .ok_or_else(|| Error::InvalidDefinition(format!("{context} overflow")))
 }
 
-fn require_u32(value: u64, context: &str) -> Result<u32> {
+pub(crate) fn require_u32(value: u64, context: &str) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::FormatCapacityExceeded {
         reason: format!("{context} exceeds the 32-bit classic field capacity"),
     })
 }
 
-fn require_usize(value: u64, context: &str) -> Result<usize> {
+pub(crate) fn require_usize(value: u64, context: &str) -> Result<usize> {
     usize::try_from(value)
         .map_err(|_| Error::InvalidDefinition(format!("{context} exceeds platform usize capacity")))
 }
