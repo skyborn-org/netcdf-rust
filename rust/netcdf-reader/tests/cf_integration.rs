@@ -539,3 +539,107 @@ fn promoted_reads_keep_the_stored_values() {
     let file = NcFile::from_bytes(&unsigned_packed_file()).unwrap();
     assert_eq!(file.read_variable_as_f64("v").unwrap()[[0]], -32768.0);
 }
+
+#[test]
+fn float32_packed_decode_matches_float32_arithmetic_and_rejects_bad_scale() {
+    let mut scale_payload = 0.01_f32.to_be_bytes().to_vec();
+    let mut offset_payload = 0.0_f32.to_be_bytes().to_vec();
+    let attrs = vec![
+        AttrSpec {
+            name: "scale_factor",
+            nc_type: 5,
+            nelems: 1,
+            payload: std::mem::take(&mut scale_payload),
+        },
+        AttrSpec {
+            name: "add_offset",
+            nc_type: 5,
+            nelems: 1,
+            payload: std::mem::take(&mut offset_payload),
+        },
+    ];
+    let data = build_cdf1_short_var("packed_f32", &[12345, -32767], attrs);
+    let file = NcFile::from_bytes(&data).unwrap();
+    let expected = 12345.0_f32 * 0.01_f32 + 0.0_f32;
+
+    let f32_out = file
+        .read_variable_unpacked_masked_f32("packed_f32")
+        .unwrap();
+    assert_eq!(f32_out[[0]].to_bits(), expected.to_bits());
+    assert!(f32_out[[1]].is_nan());
+
+    let f64_out = file.read_variable_unpacked_masked("packed_f32").unwrap();
+    assert_eq!(f64_out[[0]], f64::from(expected));
+    assert!(f64_out[[1]].is_nan());
+
+    let unmasked = file
+        .read_variable_masked_with_options("packed_f32", false)
+        .unwrap();
+    assert_eq!(unmasked[[1]], -32767.0);
+
+    let decoded = file
+        .read_variable_decoded("packed_f32", true, true, true)
+        .unwrap();
+    assert!(matches!(decoded, netcdf_reader::CfDecodedArray::Float32(_)));
+
+    // Text scale_factor must be rejected rather than silently ignored.
+    let bad = build_cdf1_short_var("bad", &[1, 2], vec![char_attr("scale_factor", "0.01")]);
+    let bad_file = NcFile::from_bytes(&bad).unwrap();
+    assert!(bad_file.read_variable_unpacked("bad").is_err());
+
+    // Multi-element scale_factor must be rejected rather than silently truncated.
+    let mut multi = Vec::new();
+    multi.extend_from_slice(&0.1_f32.to_be_bytes());
+    multi.extend_from_slice(&0.2_f32.to_be_bytes());
+    let bad_multi = build_cdf1_short_var(
+        "bad_multi",
+        &[1, 2],
+        vec![AttrSpec {
+            name: "scale_factor",
+            nc_type: 5,
+            nelems: 2,
+            payload: multi,
+        }],
+    );
+    let bad_multi_file = NcFile::from_bytes(&bad_multi).unwrap();
+    assert!(bad_multi_file.read_variable_unpacked("bad_multi").is_err());
+}
+
+#[test]
+fn classic_max_read_bytes_rejects_oversized_reads_and_slices() {
+    let values: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let data = build_cdf1_float_var("data", &values, vec![]);
+    let file = NcFile::from_bytes_with_options(
+        &data,
+        netcdf_reader::NcOpenOptions {
+            max_read_bytes: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(file.read_variable::<f32>("data").is_err());
+    let ok_slice = NcSliceInfo {
+        selections: vec![NcSliceInfoElem::Slice {
+            start: 0,
+            end: 2,
+            step: 1,
+        }],
+    };
+    assert_eq!(
+        file.read_variable_slice::<f32>("data", &ok_slice)
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0]
+    );
+    let too_big_slice = NcSliceInfo {
+        selections: vec![NcSliceInfoElem::Slice {
+            start: 0,
+            end: 3,
+            step: 1,
+        }],
+    };
+    assert!(file
+        .read_variable_slice::<f32>("data", &too_big_slice)
+        .is_err());
+}

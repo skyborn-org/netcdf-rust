@@ -19,8 +19,18 @@ pub struct CfCrs {
     pub grid_mapping_name: String,
     /// Semi-major axis of the ellipsoid in meters.
     pub semi_major_axis: Option<f64>,
+    /// Semi-minor axis of the ellipsoid in meters.
+    pub semi_minor_axis: Option<f64>,
+    /// Radius of the spherical Earth in meters.
+    pub earth_radius: Option<f64>,
     /// Inverse flattening of the ellipsoid.
     pub inverse_flattening: Option<f64>,
+    /// Name of the prime meridian (e.g., "Greenwich").
+    pub prime_meridian_name: Option<String>,
+    /// Name of the reference ellipsoid (e.g., "WGS 84").
+    pub reference_ellipsoid_name: Option<String>,
+    /// Name of the horizontal datum (e.g., "World Geodetic System 1984").
+    pub horizontal_datum_name: Option<String>,
     /// Latitude of projection origin.
     pub latitude_of_projection_origin: Option<f64>,
     /// Longitude of central meridian.
@@ -37,8 +47,10 @@ pub struct CfCrs {
     pub longitude_of_projection_origin: Option<f64>,
     /// Straight vertical longitude from pole (polar stereographic).
     pub straight_vertical_longitude_from_pole: Option<f64>,
-    /// North pole grid longitude (rotated pole).
+    /// North pole grid longitude (rotated pole, `grid_north_pole_longitude`).
     pub grid_north_pole_longitude: Option<f64>,
+    /// North pole grid longitude angle (CF `north_pole_grid_longitude`).
+    pub north_pole_grid_longitude: Option<f64>,
     /// North pole grid latitude (rotated pole).
     pub grid_north_pole_latitude: Option<f64>,
     /// EPSG code if identifiable.
@@ -46,7 +58,7 @@ pub struct CfCrs {
 }
 
 impl CfCrs {
-    /// Returns true if this is a standard geographic CRS (lat/lon on WGS84).
+    /// Returns true if this is a geographic CRS (`latitude_longitude`).
     pub fn is_geographic(&self) -> bool {
         self.grid_mapping_name == "latitude_longitude"
     }
@@ -73,9 +85,24 @@ pub fn parse_grid_mapping(mapping_var: &NcVariable) -> CfCrs {
     let semi_major_axis = mapping_var
         .attribute("semi_major_axis")
         .and_then(|a| a.value.as_f64());
+    let semi_minor_axis = mapping_var
+        .attribute("semi_minor_axis")
+        .and_then(|a| a.value.as_f64());
+    let earth_radius = mapping_var
+        .attribute("earth_radius")
+        .and_then(|a| a.value.as_f64());
     let inverse_flattening = mapping_var
         .attribute("inverse_flattening")
         .and_then(|a| a.value.as_f64());
+    let prime_meridian_name = mapping_var
+        .attribute("prime_meridian_name")
+        .and_then(|a| a.value.as_string());
+    let reference_ellipsoid_name = mapping_var
+        .attribute("reference_ellipsoid_name")
+        .and_then(|a| a.value.as_string());
+    let horizontal_datum_name = mapping_var
+        .attribute("horizontal_datum_name")
+        .and_then(|a| a.value.as_string());
     let latitude_of_projection_origin = mapping_var
         .attribute("latitude_of_projection_origin")
         .and_then(|a| a.value.as_f64());
@@ -105,17 +132,22 @@ pub fn parse_grid_mapping(mapping_var: &NcVariable) -> CfCrs {
     let grid_north_pole_longitude = mapping_var
         .attribute("grid_north_pole_longitude")
         .and_then(|a| a.value.as_f64());
+    let north_pole_grid_longitude = mapping_var
+        .attribute("north_pole_grid_longitude")
+        .and_then(|a| a.value.as_f64());
     let grid_north_pole_latitude = mapping_var
         .attribute("grid_north_pole_latitude")
         .and_then(|a| a.value.as_f64());
 
-    // Try to identify EPSG code for common cases
-    let epsg = identify_epsg(&grid_mapping_name, semi_major_axis, inverse_flattening);
-
-    CfCrs {
+    let mut crs = CfCrs {
         grid_mapping_name,
         semi_major_axis,
+        semi_minor_axis,
+        earth_radius,
         inverse_flattening,
+        prime_meridian_name,
+        reference_ellipsoid_name,
+        horizontal_datum_name,
         latitude_of_projection_origin,
         longitude_of_central_meridian,
         scale_factor_at_projection_origin,
@@ -125,30 +157,82 @@ pub fn parse_grid_mapping(mapping_var: &NcVariable) -> CfCrs {
         longitude_of_projection_origin,
         straight_vertical_longitude_from_pole,
         grid_north_pole_longitude,
+        north_pole_grid_longitude,
         grid_north_pole_latitude,
-        epsg,
-    }
+        epsg: None,
+    };
+    crs.epsg = identify_epsg(&crs);
+    crs
+}
+
+fn is_wgs84_name(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(normalized.as_str(), "wgs84" | "worldgeodeticsystem1984")
+}
+
+fn is_greenwich_meridian(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("greenwich")
 }
 
 /// Try to identify the EPSG code from common parameter combinations.
-fn identify_epsg(
-    grid_mapping_name: &str,
-    semi_major_axis: Option<f64>,
-    inverse_flattening: Option<f64>,
-) -> Option<u32> {
-    if grid_mapping_name == "latitude_longitude" {
-        // Check for WGS84 ellipsoid
-        if let (Some(a), Some(f)) = (semi_major_axis, inverse_flattening) {
-            if (a - 6378137.0).abs() < 1.0 && (f - 298.257223563).abs() < 0.001 {
-                return Some(4326);
-            }
-        }
-        // Default lat/lon without explicit ellipsoid
-        if semi_major_axis.is_none() {
-            return Some(4326);
+///
+/// For `latitude_longitude`, returns `Some(4326)` when WGS84 is explicitly
+/// matched (within ellipsoid tolerances and without a conflicting datum/prime
+/// meridian) or when no ellipsoid/datum parameter of any kind is declared
+/// (legacy CF assumption). Spherical definitions (`earth_radius`,
+/// `inverse_flattening == 0`, or `semi_major_axis == semi_minor_axis`) never
+/// map to EPSG:4326.
+fn identify_epsg(crs: &CfCrs) -> Option<u32> {
+    if crs.grid_mapping_name != "latitude_longitude" {
+        return None;
+    }
+
+    if let Some(pm) = crs.prime_meridian_name.as_deref() {
+        if !is_greenwich_meridian(pm) {
+            return None;
         }
     }
-    None
+    if let Some(ellipsoid) = crs.reference_ellipsoid_name.as_deref() {
+        if !is_wgs84_name(ellipsoid) {
+            return None;
+        }
+    }
+    if let Some(datum) = crs.horizontal_datum_name.as_deref() {
+        if !is_wgs84_name(datum) {
+            return None;
+        }
+    }
+
+    if crs.earth_radius.is_some() || crs.inverse_flattening == Some(0.0) {
+        return None;
+    }
+
+    const WGS84_A: f64 = 6_378_137.0;
+    const WGS84_INV_F: f64 = 298.257_223_563;
+
+    match (
+        crs.semi_major_axis,
+        crs.inverse_flattening,
+        crs.semi_minor_axis,
+    ) {
+        (Some(a), Some(inv_f), _) => {
+            ((a - WGS84_A).abs() < 1.0 && (inv_f - WGS84_INV_F).abs() < 0.001).then_some(4326)
+        }
+        (Some(a), None, Some(b)) => {
+            let diff = a - b;
+            if diff <= 0.0 {
+                return None;
+            }
+            let inv_f = a / diff;
+            ((a - WGS84_A).abs() < 1.0 && (inv_f - WGS84_INV_F).abs() < 0.001).then_some(4326)
+        }
+        (None, None, None) => Some(4326),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +250,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         }
     }
 
@@ -240,6 +325,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
         let data_var = NcVariable {
             name: "temperature".into(),
@@ -253,6 +339,7 @@ mod tests {
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
+            chunk_shape: None,
         };
         let group = NcGroup {
             name: "/".into(),
@@ -265,5 +352,82 @@ mod tests {
         let crs = extract_crs(&data_var, &group).unwrap();
         assert!(crs.is_geographic());
         assert_eq!(crs.epsg, Some(4326));
+    }
+
+    #[test]
+    fn spherical_and_non_wgs84_latitude_longitude_are_not_epsg_4326() {
+        let sphere = mapping_var(vec![
+            NcAttribute {
+                name: "grid_mapping_name".into(),
+                value: NcAttrValue::Chars("latitude_longitude".into()),
+            },
+            NcAttribute {
+                name: "earth_radius".into(),
+                value: NcAttrValue::Doubles(vec![6_371_229.0]),
+            },
+        ]);
+        let crs = parse_grid_mapping(&sphere);
+        assert!(crs.is_geographic());
+        assert_eq!(crs.earth_radius, Some(6_371_229.0));
+        assert_eq!(crs.epsg, None);
+
+        let zero_inv_f = mapping_var(vec![
+            NcAttribute {
+                name: "grid_mapping_name".into(),
+                value: NcAttrValue::Chars("latitude_longitude".into()),
+            },
+            NcAttribute {
+                name: "inverse_flattening".into(),
+                value: NcAttrValue::Doubles(vec![0.0]),
+            },
+        ]);
+        assert_eq!(parse_grid_mapping(&zero_inv_f).epsg, None);
+
+        let wgs84_by_minor = mapping_var(vec![
+            NcAttribute {
+                name: "grid_mapping_name".into(),
+                value: NcAttrValue::Chars("latitude_longitude".into()),
+            },
+            NcAttribute {
+                name: "semi_major_axis".into(),
+                value: NcAttrValue::Doubles(vec![6_378_137.0]),
+            },
+            NcAttribute {
+                name: "semi_minor_axis".into(),
+                value: NcAttrValue::Doubles(vec![6_356_752.314_245]),
+            },
+        ]);
+        let crs = parse_grid_mapping(&wgs84_by_minor);
+        assert_eq!(crs.semi_minor_axis, Some(6_356_752.314_245));
+        assert_eq!(crs.epsg, Some(4326));
+
+        let non_greenwich = mapping_var(vec![
+            NcAttribute {
+                name: "grid_mapping_name".into(),
+                value: NcAttrValue::Chars("latitude_longitude".into()),
+            },
+            NcAttribute {
+                name: "prime_meridian_name".into(),
+                value: NcAttrValue::Chars("Paris".into()),
+            },
+            NcAttribute {
+                name: "horizontal_datum_name".into(),
+                value: NcAttrValue::Chars("NTF".into()),
+            },
+            NcAttribute {
+                name: "reference_ellipsoid_name".into(),
+                value: NcAttrValue::Chars("Clarke 1880".into()),
+            },
+            NcAttribute {
+                name: "north_pole_grid_longitude".into(),
+                value: NcAttrValue::Doubles(vec![18.0]),
+            },
+        ]);
+        let crs = parse_grid_mapping(&non_greenwich);
+        assert_eq!(crs.epsg, None);
+        assert_eq!(crs.prime_meridian_name.as_deref(), Some("Paris"));
+        assert_eq!(crs.horizontal_datum_name.as_deref(), Some("NTF"));
+        assert_eq!(crs.reference_ellipsoid_name.as_deref(), Some("Clarke 1880"));
+        assert_eq!(crs.north_pole_grid_longitude, Some(18.0));
     }
 }

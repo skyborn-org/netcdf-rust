@@ -159,22 +159,41 @@ fn convert_attribute_value_with_source(
             _ if strict => Err(unsupported()),
             _ => Ok(None),
         },
-        Datatype::String { .. } => {
-            if attr.shape.is_empty() {
-                read_attr(attr.read_string().map(NcAttrValue::Chars))
-            } else {
-                read_attr(attr.read_strings().map(NcAttrValue::Strings))
+        Datatype::String {
+            size,
+            padding,
+            encoding,
+        } => {
+            let decoded = read_string_attribute_lossless(attr, source, size, *padding, *encoding);
+            match decoded {
+                Ok(values) if attr.shape.is_empty() => Ok(Some(NcAttrValue::Chars(
+                    values.into_iter().next().unwrap_or_default(),
+                ))),
+                Ok(values) => Ok(Some(NcAttrValue::Strings(values))),
+                Err(err) if strict => Err(Error::InvalidData(format!(
+                    "attribute '{}' could not be decoded: {err}",
+                    attr.name
+                ))),
+                Err(_) => Ok(None),
             }
         }
         Datatype::VarLen {
             base,
             kind: VarLenKind::String,
-            ..
+            padding,
+            encoding,
         } if base.is_vlen_string_base() => {
-            if attr.shape.is_empty() {
-                read_attr(attr.read_string().map(NcAttrValue::Chars))
-            } else {
-                read_attr(attr.read_strings().map(NcAttrValue::Strings))
+            let decoded = read_vlen_string_attribute_lossless(attr, source, *padding, *encoding);
+            match decoded {
+                Ok(values) if attr.shape.is_empty() => Ok(Some(NcAttrValue::Chars(
+                    values.into_iter().next().unwrap_or_default(),
+                ))),
+                Ok(values) => Ok(Some(NcAttrValue::Strings(values))),
+                Err(err) if strict => Err(Error::InvalidData(format!(
+                    "attribute '{}' could not be decoded: {err}",
+                    attr.name
+                ))),
+                Err(_) => Ok(None),
             }
         }
         Datatype::Enum { base, .. } => {
@@ -193,6 +212,90 @@ fn convert_attribute_value_with_source(
         _ if strict => Err(unsupported()),
         _ => Ok(None),
     }
+}
+
+fn attr_element_count(attr: &hdf5_reader::Attribute) -> Result<usize> {
+    if attr.shape.is_empty() {
+        return Ok(1);
+    }
+    let count =
+        crate::types::checked_shape_elements(&attr.shape, "string attribute element count")?;
+    crate::types::checked_usize_from_u64(count, "string attribute element count")
+}
+
+fn read_string_attribute_lossless(
+    attr: &hdf5_reader::Attribute,
+    source: ValueSource<'_>,
+    size: &hdf5_reader::StringSize,
+    padding: hdf5_reader::StringPadding,
+    encoding: hdf5_reader::StringEncoding,
+) -> Result<Vec<String>> {
+    match size {
+        hdf5_reader::StringSize::Fixed(len) => {
+            let elem_len = usize::try_from(*len).map_err(|_| {
+                Error::InvalidData("fixed string attribute length exceeds usize".into())
+            })?;
+            let count = attr_element_count(attr)?;
+            let needed = count.checked_mul(elem_len).ok_or_else(|| {
+                Error::InvalidData("fixed string attribute byte size exceeds usize".into())
+            })?;
+            if attr.raw_data.len() < needed {
+                return Err(Error::InvalidData(format!(
+                    "fixed string attribute '{}' data too short: need {needed}, have {}",
+                    attr.name,
+                    attr.raw_data.len()
+                )));
+            }
+            if elem_len == 0 {
+                return Ok(vec![String::new(); count]);
+            }
+            Ok(attr.raw_data[..needed]
+                .chunks_exact(elem_len)
+                .map(|raw| crate::text::decode_hdf5_string_bytes(raw, padding, encoding, None))
+                .collect())
+        }
+        hdf5_reader::StringSize::Variable => {
+            read_vlen_string_attribute_lossless(attr, source, padding, encoding)
+        }
+    }
+}
+
+fn read_vlen_string_attribute_lossless(
+    attr: &hdf5_reader::Attribute,
+    source: ValueSource<'_>,
+    padding: hdf5_reader::StringPadding,
+    encoding: hdf5_reader::StringEncoding,
+) -> Result<Vec<String>> {
+    if let Some(decoded) = &attr.decoded_strings {
+        return Ok(decoded.clone());
+    }
+    if matches!(source, ValueSource::None) {
+        return if attr.shape.is_empty() {
+            Ok(vec![attr.read_string()?])
+        } else {
+            Ok(attr.read_strings()?)
+        };
+    }
+    let ref_size = source.vlen_reference_size()?;
+    let count = attr_element_count(attr)?;
+    let needed = count.checked_mul(ref_size).ok_or_else(|| {
+        Error::InvalidData("variable-length string attribute size exceeds usize".into())
+    })?;
+    if attr.raw_data.len() < needed {
+        return Err(Error::InvalidData(format!(
+            "variable-length string attribute '{}' data too short: need {needed}, have {}",
+            attr.name,
+            attr.raw_data.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    for entry in attr.raw_data[..needed].chunks_exact(ref_size) {
+        let raw = source.resolve_vlen_reference_bytes(entry, 1)?;
+        out.push(crate::text::decode_hdf5_string_bytes(
+            &raw, padding, encoding, None,
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -305,5 +408,25 @@ mod tests {
         assert!(convert_attribute_value(&attr, crate::NcMetadataMode::Lossy)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn fixed_latin1_string_attribute_decodes_losslessly_in_strict_mode() {
+        let attr = Attribute {
+            name: "institution".to_string(),
+            datatype: Datatype::String {
+                size: hdf5_reader::StringSize::Fixed(14),
+                padding: hdf5_reader::StringPadding::NullPad,
+                encoding: hdf5_reader::StringEncoding::Ascii,
+            },
+            shape: vec![],
+            raw_data: b"Universit\xe4t\0\0\0".to_vec(),
+            decoded_strings: None,
+        };
+
+        let decoded = convert_attribute_value(&attr, crate::NcMetadataMode::Strict)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, NcAttrValue::Chars("Universität".to_string()));
     }
 }

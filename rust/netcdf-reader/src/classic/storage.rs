@@ -111,6 +111,17 @@ impl ClassicStorage {
         self.len
     }
 
+    /// Borrow the full backing byte slice directly for in-memory or mmap storage,
+    /// avoiding per-record `Arc` clones and temporary buffers on hot loops.
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match &self.backing {
+            ClassicStorageBacking::Bytes(data) => Some(data.as_slice()),
+            ClassicStorageBacking::Mmap(mmap) => Some(mmap.as_ref()),
+            #[cfg(feature = "netcdf4")]
+            ClassicStorageBacking::Range(_) => None,
+        }
+    }
+
     #[cfg(feature = "rayon")]
     pub(crate) fn kind(&self) -> ClassicStorageKind {
         match &self.backing {
