@@ -5,6 +5,17 @@
 //! Strings are padded to 4-byte alignment. CDF-5 uses 8-byte counts and sizes
 //! where CDF-1/2 use 4-byte values.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use crate::error::{Error, Result};
 use crate::types::{
     checked_mul_u64, checked_usize_from_u64, NcAttrValue, NcAttribute, NcDimension, NcType,
@@ -22,8 +33,50 @@ const NC_DIMENSION: u32 = 0x0000_000A;
 const NC_VARIABLE: u32 = 0x0000_000B;
 const NC_ATTRIBUTE: u32 = 0x0000_000C;
 
-/// Streaming (indeterminate) record count sentinel.
+/// Streaming (indeterminate) record count sentinel for CDF-1/2 (32-bit `numrecs`).
 const STREAMING: u32 = 0xFFFF_FFFF;
+/// Streaming (indeterminate) record count sentinel for CDF-5 (64-bit `numrecs`).
+const STREAMING_64: u64 = u64::MAX;
+
+/// Smallest on-disk size of one `dim_list` entry: `name` (empty) + `dim_length`.
+fn min_dim_entry_bytes(format: NcFormat) -> u64 {
+    match format {
+        NcFormat::Cdf5 => 16,
+        _ => 8,
+    }
+}
+
+/// Smallest on-disk size of one `attr_list` entry: `name` + `nc_type` + `nelems`.
+fn min_attr_entry_bytes(format: NcFormat) -> u64 {
+    match format {
+        NcFormat::Cdf5 => 20,
+        _ => 12,
+    }
+}
+
+/// Smallest on-disk size of one `var_list` entry (empty name, no dims, no attrs).
+fn min_var_entry_bytes(format: NcFormat) -> u64 {
+    match format {
+        NcFormat::Cdf5 => 48,
+        NcFormat::Offset64 => 32,
+        _ => 28,
+    }
+}
+
+/// Size of one dimension id inside a variable's `dimid` list.
+fn dimid_bytes(format: NcFormat) -> u64 {
+    match format {
+        NcFormat::Cdf5 => 8,
+        _ => 4,
+    }
+}
+
+fn is_streaming_count(raw: u64, format: NcFormat) -> bool {
+    match format {
+        NcFormat::Cdf5 => raw == STREAMING_64,
+        _ => u32::try_from(raw) == Ok(STREAMING),
+    }
+}
 
 /// Result of parsing a classic NetCDF header.
 pub struct ClassicHeader {
@@ -48,119 +101,76 @@ impl<'a> Cursor<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
+    fn eof(&self, needed: usize) -> Error {
+        Error::UnexpectedEof {
+            offset: self.pos as u64,
+            needed: needed as u64,
+            available: self.remaining() as u64,
+        }
+    }
+
     fn ensure(&self, n: usize) -> Result<()> {
         if self.remaining() < n {
-            Err(Error::UnexpectedEof {
-                offset: self.pos as u64,
-                needed: n as u64,
-                available: self.remaining() as u64,
-            })
+            Err(self.eof(n))
         } else {
             Ok(())
         }
     }
 
+    /// Consume exactly `N` bytes as a fixed-size array.
+    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let end = self.pos.checked_add(N).ok_or_else(|| self.eof(N))?;
+        let bytes: [u8; N] = self
+            .data
+            .get(self.pos..end)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or_else(|| self.eof(N))?;
+        self.pos = end;
+        Ok(bytes)
+    }
+
     fn read_u16_be(&mut self) -> Result<u16> {
-        self.ensure(2)?;
-        let v = u16::from_be_bytes([self.data[self.pos], self.data[self.pos + 1]]);
-        self.pos += 2;
-        Ok(v)
+        self.take::<2>().map(u16::from_be_bytes)
+    }
+
+    fn read_i16_be(&mut self) -> Result<i16> {
+        self.take::<2>().map(i16::from_be_bytes)
     }
 
     fn read_u32_be(&mut self) -> Result<u32> {
-        self.ensure(4)?;
-        let v = u32::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ]);
-        self.pos += 4;
-        Ok(v)
+        self.take::<4>().map(u32::from_be_bytes)
     }
 
     fn read_i32_be(&mut self) -> Result<i32> {
-        self.ensure(4)?;
-        let v = i32::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ]);
-        self.pos += 4;
-        Ok(v)
+        self.take::<4>().map(i32::from_be_bytes)
     }
 
     fn read_u64_be(&mut self) -> Result<u64> {
-        self.ensure(8)?;
-        let v = u64::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-            self.data[self.pos + 4],
-            self.data[self.pos + 5],
-            self.data[self.pos + 6],
-            self.data[self.pos + 7],
-        ]);
-        self.pos += 8;
-        Ok(v)
+        self.take::<8>().map(u64::from_be_bytes)
     }
 
     fn read_i64_be(&mut self) -> Result<i64> {
-        self.ensure(8)?;
-        let v = i64::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-            self.data[self.pos + 4],
-            self.data[self.pos + 5],
-            self.data[self.pos + 6],
-            self.data[self.pos + 7],
-        ]);
-        self.pos += 8;
-        Ok(v)
+        self.take::<8>().map(i64::from_be_bytes)
     }
 
     fn read_f32_be(&mut self) -> Result<f32> {
-        self.ensure(4)?;
-        let v = f32::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ]);
-        self.pos += 4;
-        Ok(v)
+        self.take::<4>().map(f32::from_be_bytes)
     }
 
     fn read_f64_be(&mut self) -> Result<f64> {
-        self.ensure(8)?;
-        let v = f64::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-            self.data[self.pos + 4],
-            self.data[self.pos + 5],
-            self.data[self.pos + 6],
-            self.data[self.pos + 7],
-        ]);
-        self.pos += 8;
-        Ok(v)
+        self.take::<8>().map(f64::from_be_bytes)
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        self.ensure(n)?;
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self.pos.checked_add(n).ok_or_else(|| self.eof(n))?;
+        let slice = self.data.get(self.pos..end).ok_or_else(|| self.eof(n))?;
+        self.pos = end;
         Ok(slice)
     }
 
     fn skip(&mut self, n: usize) -> Result<()> {
         self.ensure(n)?;
-        self.pos += n;
+        self.pos = self.pos.saturating_add(n);
         Ok(())
     }
 
@@ -168,7 +178,7 @@ impl<'a> Cursor<'a> {
     fn read_count(&mut self, format: NcFormat) -> Result<u64> {
         match format {
             NcFormat::Cdf5 => self.read_u64_be(),
-            _ => self.read_u32_be().map(|v| v as u64),
+            _ => self.read_u32_be().map(u64::from),
         }
     }
 
@@ -178,7 +188,7 @@ impl<'a> Cursor<'a> {
         let len = checked_usize_from_u64(self.read_count(format)?, "classic name length")?;
         let bytes = self.read_bytes(len)?;
         let padded_len = checked_pad_to_4(len, "classic name length")?;
-        let pad = padded_len - len;
+        let pad = padded_len.saturating_sub(len);
         if pad > 0 {
             self.skip(pad)?;
         }
@@ -223,7 +233,7 @@ pub fn parse_header(data: &[u8], format: NcFormat) -> Result<ClassicHeader> {
 
     // numrecs: 4 bytes for CDF-1/2, 8 bytes for CDF-5.
     let numrecs_raw = cur.read_count(format)?;
-    let is_streaming = format != NcFormat::Cdf5 && (numrecs_raw as u32) == STREAMING;
+    let is_streaming = is_streaming_count(numrecs_raw, format);
     let numrecs = if is_streaming { 0 } else { numrecs_raw };
 
     // dim_list
@@ -248,15 +258,18 @@ pub fn parse_header(data: &[u8], format: NcFormat) -> Result<ClassicHeader> {
 }
 
 pub(crate) fn has_streaming_numrecs(data: &[u8], format: NcFormat) -> bool {
-    if format == NcFormat::Cdf5 {
-        return false;
-    }
-
-    let Some(bytes) = data.get(4..8) else {
-        return false;
+    let raw = match format {
+        NcFormat::Cdf5 => data
+            .get(4..12)
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+            .map(u64::from_be_bytes),
+        _ => data
+            .get(4..8)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(|bytes| u64::from(u32::from_be_bytes(bytes))),
     };
 
-    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == STREAMING
+    raw.is_some_and(|raw| is_streaming_count(raw, format))
 }
 
 /// Parse the dimension list.
@@ -276,7 +289,7 @@ fn parse_dim_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcDimens
         )));
     }
 
-    let nelems = read_list_count(cur, format, 16, "dimension count")?;
+    let nelems = read_list_count(cur, format, min_dim_entry_bytes(format), "dimension count")?;
     let mut dims = Vec::with_capacity(nelems);
 
     for _ in 0..nelems {
@@ -289,6 +302,20 @@ fn parse_dim_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcDimens
             size,
             is_unlimited,
         });
+    }
+
+    // The classic format allows at most one record (unlimited) dimension.
+    let unlimited: Vec<&str> = dims
+        .iter()
+        .filter(|dim| dim.is_unlimited)
+        .map(|dim| dim.name.as_str())
+        .collect();
+    if unlimited.len() > 1 {
+        return Err(Error::InvalidData(format!(
+            "classic header declares {} unlimited dimensions ({}); at most one is allowed",
+            unlimited.len(),
+            unlimited.join(", ")
+        )));
     }
 
     Ok(dims)
@@ -310,7 +337,7 @@ fn parse_att_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcAttrib
         )));
     }
 
-    let nelems = read_list_count(cur, format, 12, "attribute count")?;
+    let nelems = read_list_count(cur, format, min_attr_entry_bytes(format), "attribute count")?;
     let mut attrs = Vec::with_capacity(nelems);
 
     for _ in 0..nelems {
@@ -346,8 +373,8 @@ fn read_attr_values(cur: &mut Cursor<'_>, nc_type: u32, nvalues: usize) -> Resul
     match typ {
         NcType::Byte => {
             let bytes = cur.read_bytes(raw_bytes)?;
-            let values: Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
-            cur.skip(padded - raw_bytes)?;
+            let values: Vec<i8> = bytes.iter().map(|&b| i8::from_be_bytes([b])).collect();
+            cur.skip(padded.saturating_sub(raw_bytes))?;
             Ok(NcAttrValue::Bytes(values))
         }
         NcType::Char => {
@@ -355,15 +382,15 @@ fn read_attr_values(cur: &mut Cursor<'_>, nc_type: u32, nvalues: usize) -> Resul
             // Trim trailing null bytes (common in NetCDF char attributes).
             let s = String::from_utf8_lossy(bytes);
             let trimmed = s.trim_end_matches('\0').to_string();
-            cur.skip(padded - raw_bytes)?;
+            cur.skip(padded.saturating_sub(raw_bytes))?;
             Ok(NcAttrValue::Chars(trimmed))
         }
         NcType::Short => {
             let mut values = Vec::with_capacity(nvalues);
             for _ in 0..nvalues {
-                values.push(cur.read_u16_be()? as i16);
+                values.push(cur.read_i16_be()?);
             }
-            let pad = padded - raw_bytes;
+            let pad = padded.saturating_sub(raw_bytes);
             cur.skip(pad)?;
             Ok(NcAttrValue::Shorts(values))
         }
@@ -390,7 +417,7 @@ fn read_attr_values(cur: &mut Cursor<'_>, nc_type: u32, nvalues: usize) -> Resul
         }
         NcType::UByte => {
             let bytes = cur.read_bytes(raw_bytes)?;
-            cur.skip(padded - raw_bytes)?;
+            cur.skip(padded.saturating_sub(raw_bytes))?;
             Ok(NcAttrValue::UBytes(bytes.to_vec()))
         }
         NcType::UShort => {
@@ -398,7 +425,7 @@ fn read_attr_values(cur: &mut Cursor<'_>, nc_type: u32, nvalues: usize) -> Resul
             for _ in 0..nvalues {
                 values.push(cur.read_u16_be()?);
             }
-            let pad = padded - raw_bytes;
+            let pad = padded.saturating_sub(raw_bytes);
             cur.skip(pad)?;
             Ok(NcAttrValue::UShorts(values))
         }
@@ -455,7 +482,7 @@ fn parse_var_list(
         )));
     }
 
-    let nelems = read_list_count(cur, format, 28, "variable count")?;
+    let nelems = read_list_count(cur, format, min_var_entry_bytes(format), "variable count")?;
     let mut vars = Vec::with_capacity(nelems);
 
     for _ in 0..nelems {
@@ -464,25 +491,35 @@ fn parse_var_list(
         // Number of dimensions for this variable. Each dimension id is a
         // NON_NEG value (at least 4 bytes), so bound the count by the bytes
         // remaining before allocating.
-        let ndims = read_list_count(cur, format, 4, "variable dimension count")?;
+        let ndims = read_list_count(cur, format, dimid_bytes(format), "variable dimension count")?;
 
         // Dimension IDs are NON_NEG values and widen to 64 bits in CDF-5.
         let mut var_dims = Vec::with_capacity(ndims);
         let mut is_record_var = false;
         for _ in 0..ndims {
             let dimid = checked_usize_from_u64(cur.read_count(format)?, "dimension id")?;
-            if dimid >= dims.len() {
-                return Err(Error::InvalidData(format!(
+            let dim = dims.get(dimid).ok_or_else(|| {
+                Error::InvalidData(format!(
                     "variable '{}' references dimension index {} but only {} dimensions exist",
                     name,
                     dimid,
                     dims.len()
-                )));
-            }
-            if dims[dimid].is_unlimited {
+                ))
+            })?;
+            if dim.is_unlimited {
+                // The record dimension must be the slowest-varying (first) one.
+                if !var_dims.is_empty() {
+                    return Err(Error::InvalidData(format!(
+                        "variable '{}' uses the unlimited dimension '{}' at axis {}; \
+                         it must be the first dimension",
+                        name,
+                        dim.name,
+                        var_dims.len()
+                    )));
+                }
                 is_record_var = true;
             }
-            var_dims.push(dims[dimid].clone());
+            var_dims.push(dim.clone());
         }
 
         // Variable attributes.
@@ -503,9 +540,13 @@ fn parse_var_list(
 
         // begin (data offset): 4 bytes for CDF-1, 8 bytes for CDF-2/5.
         let data_offset = match format {
-            NcFormat::Classic => cur.read_u32_be()? as u64,
+            NcFormat::Classic => u64::from(cur.read_u32_be()?),
             NcFormat::Offset64 | NcFormat::Cdf5 => cur.read_u64_be()?,
-            _ => unreachable!("classic parser only handles CDF-1/2/5"),
+            other => {
+                return Err(Error::InvalidData(format!(
+                    "classic parser does not handle {other:?} headers"
+                )))
+            }
         };
 
         // The unpadded per-record slab (record vars) or total byte size
@@ -1080,5 +1121,58 @@ mod tests {
         assert_eq!(header.global_attributes.len(), 2);
         assert_eq!(header.global_attributes[0].name, "count");
         assert_eq!(header.global_attributes[1].name, "scale");
+    }
+
+    #[test]
+    fn many_short_named_dimensions_parse_without_attrs_or_vars() {
+        let data = build_cdf1_header(
+            &[("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)],
+            &[],
+            &[],
+            0,
+        );
+        let header = parse_header(&data, NcFormat::Classic).unwrap();
+        assert_eq!(header.dimensions.len(), 5);
+    }
+
+    #[test]
+    fn multiple_unlimited_dimensions_are_rejected() {
+        let data = build_cdf1_header(&[("t1", 0), ("t2", 0)], &[], &[], 0);
+        assert!(parse_header(&data, NcFormat::Classic).is_err());
+    }
+
+    #[test]
+    fn unlimited_dimension_must_be_first_axis() {
+        let data = build_cdf1_header(
+            &[("x", 3), ("time", 0)],
+            &[],
+            &[("v", &[0, 1], 5, 12, 100)],
+            2,
+        );
+        assert!(parse_header(&data, NcFormat::Classic).is_err());
+    }
+
+    #[test]
+    fn cdf5_streaming_numrecs_sentinel_is_supported() {
+        let data = build_cdf5_header(
+            &[("time", 0), ("x", 2)],
+            &[("v", &[0, 1], 5, 8, 200)],
+            u64::MAX,
+        );
+        assert!(has_streaming_numrecs(&data, NcFormat::Cdf5));
+        let header = parse_header(&data, NcFormat::Cdf5).unwrap();
+        assert_eq!(header.numrecs, 0);
+        assert!(header.variables[0].is_record_var);
+
+        let finite = build_cdf5_header(&[("time", 0)], &[], 3);
+        assert!(!has_streaming_numrecs(&finite, NcFormat::Cdf5));
+        assert_eq!(parse_header(&finite, NcFormat::Cdf5).unwrap().numrecs, 3);
+    }
+
+    #[test]
+    fn cdf1_streaming_sentinel_is_not_cdf5_sentinel() {
+        let data = build_cdf1_header(&[("time", 0)], &[], &[], u32::MAX);
+        assert!(has_streaming_numrecs(&data, NcFormat::Classic));
+        assert_eq!(parse_header(&data, NcFormat::Classic).unwrap().numrecs, 0);
     }
 }

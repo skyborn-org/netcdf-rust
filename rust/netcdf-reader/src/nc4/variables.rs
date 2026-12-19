@@ -193,10 +193,18 @@ fn resolve_multidimensional_coordinate_dimensions(
                     ds.name()
                 ))
             })?;
+            // The unlimited flag comes from the dataset's own maximum extent; the
+            // dimension's file-wide size applies only when both views agree, so
+            // `size` and `is_unlimited` can never describe different shapes.
+            let is_unlimited = max_dims.and_then(|max_dims| max_dims.get(axis)) == Some(&u64::MAX);
             Ok(NcDimension {
                 name: dim.name.clone(),
-                size: if dim.is_unlimited { dim.size } else { size },
-                is_unlimited: max_dims.and_then(|max_dims| max_dims.get(axis)) == Some(&u64::MAX),
+                size: if is_unlimited && dim.is_unlimited {
+                    dim.size
+                } else {
+                    size
+                },
+                is_unlimited,
             })
         })
         .collect()
