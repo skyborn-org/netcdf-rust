@@ -8,6 +8,17 @@
 //! - `FAHD` — Fixed Array Header
 //! - `FADB` — Fixed Array Data Block
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use crate::checksum::jenkins_lookup3;
 use crate::chunk_index::{ChunkEntry, ChunkSet};
 use crate::error::{Error, Result};
@@ -58,16 +69,9 @@ fn parse_header(data: &[u8], address: u64, offset_size: u8, length_size: u8) -> 
     let data_block_address = cursor.read_offset(offset_size)?;
 
     // Checksum covers everything from signature through data_block_address.
-    let header_end = cursor.position();
-    let header_bytes = &data[address as usize..header_end as usize];
+    let header_bytes = span(data, address, cursor.position())?;
     let stored_checksum = cursor.read_u32_le()?;
-    let computed = jenkins_lookup3(header_bytes);
-    if stored_checksum != computed {
-        return Err(Error::ChecksumMismatch {
-            expected: stored_checksum,
-            actual: computed,
-        });
-    }
+    verify_checksum(header_bytes, stored_checksum)?;
 
     Ok(FaHeader {
         client_id,
@@ -84,7 +88,11 @@ fn parse_header_storage(
     offset_size: u8,
     length_size: u8,
 ) -> Result<FaHeader> {
-    let header_len = 4 + 1 + 1 + 1 + 1 + usize::from(length_size) + usize::from(offset_size) + 4;
+    let header_len = add(
+        add(8, usize::from(length_size), "header size")?,
+        add(usize::from(offset_size), 4, "header size")?,
+        "header size",
+    )?;
     let bytes = storage.read_range(address, header_len)?;
     parse_header(bytes.as_ref(), 0, offset_size, length_size)
 }
@@ -95,6 +103,43 @@ struct FaRawEntry {
     address: u64,
     chunk_size: u64,
     filter_mask: u32,
+}
+
+/// Bytes `[from, to)` of `data`, or an end-of-file error.
+fn span(data: &[u8], from: u64, to: u64) -> Result<&[u8]> {
+    let eof = || Error::UnexpectedEof {
+        offset: from,
+        needed: to.saturating_sub(from),
+        available: u64::try_from(data.len())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(from),
+    };
+    let from_idx = usize::try_from(from).map_err(|_| eof())?;
+    let to_idx = usize::try_from(to).map_err(|_| eof())?;
+    data.get(from_idx..to_idx).ok_or_else(eof)
+}
+
+fn verify_checksum(covered: &[u8], stored: u32) -> Result<()> {
+    let computed = jenkins_lookup3(covered);
+    if stored != computed {
+        return Err(Error::ChecksumMismatch {
+            expected: stored,
+            actual: computed,
+        });
+    }
+    Ok(())
+}
+
+/// Verify a block whose last four bytes are the checksum of all the others.
+fn verify_trailing_checksum(block: &[u8]) -> Result<()> {
+    let split = block.len().checked_sub(4).ok_or_else(|| {
+        Error::InvalidData("fixed array block is shorter than its checksum".into())
+    })?;
+    let (covered, tail) = block.split_at(split);
+    let stored = <[u8; 4]>::try_from(tail)
+        .map(u32::from_le_bytes)
+        .map_err(|_| Error::InvalidData("fixed array block checksum is truncated".into()))?;
+    verify_checksum(covered, stored)
 }
 
 fn size_error(what: &str) -> Error {
@@ -163,10 +208,10 @@ impl FaGeometry {
 
     fn entries_in_page(&self, page_idx: usize) -> usize {
         let per_page = self.entries_per_page.unwrap_or(self.num_entries);
-        if page_idx + 1 == self.num_pages() {
-            match self.num_entries % per_page {
-                0 => per_page,
-                remainder => remainder,
+        if page_idx.saturating_add(1) == self.num_pages() {
+            match self.num_entries.checked_rem(per_page) {
+                Some(remainder) if remainder != 0 => remainder,
+                _ => per_page,
             }
         } else {
             per_page
@@ -187,9 +232,12 @@ impl FaGeometry {
                 "data block size",
             ),
             Some(per_page) => {
-                let pages = self.num_pages();
-                let full = mul(pages - 1, self.run_bytes(per_page)?, "data block size")?;
-                let last = self.run_bytes(self.entries_in_page(pages - 1))?;
+                let last_page = self
+                    .num_pages()
+                    .checked_sub(1)
+                    .ok_or_else(|| size_error("page count"))?;
+                let full = mul(last_page, self.run_bytes(per_page)?, "data block size")?;
+                let last = self.run_bytes(self.entries_in_page(last_page))?;
                 let len = add(header_len, self.bitmap_bytes(), "data block size")?;
                 let len = add(len, 4, "data block checksum")?;
                 add(add(len, full, "data block size")?, last, "data block size")
@@ -246,13 +294,16 @@ fn parse_data_block(
 
     // The whole block must be present before anything is sized from it, so
     // the entry vector is bounded by the bytes actually in the file.
-    let header_len = 4 + 1 + 1 + usize::from(offset_size);
+    let header_len = add(6, usize::from(offset_size), "data block header")?;
     let block_len = geometry.block_len(header_len)?;
-    let available = (data.len() as u64).saturating_sub(address);
-    if block_len as u64 > available {
+    let available = u64::try_from(data.len())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(address);
+    let needed = u64::try_from(block_len).unwrap_or(u64::MAX);
+    if needed > available {
         return Err(Error::UnexpectedEof {
             offset: address,
-            needed: block_len as u64,
+            needed,
             available,
         });
     }
@@ -266,8 +317,9 @@ fn parse_data_block(
             offset_size,
             header.entry_size,
         )?;
-        // Skip the trailing checksum (already verified structurally).
-        let _checksum = cursor.read_u32_le()?;
+        let covered = span(data, address, cursor.position())?;
+        let stored = cursor.read_u32_le()?;
+        verify_checksum(covered, stored)?;
         return Ok(entries);
     }
 
@@ -276,7 +328,9 @@ fn parse_data_block(
     // others have undefined addresses that are filtered out later.
     let num_pages = geometry.num_pages();
     let page_bitmap = cursor.read_bytes(geometry.bitmap_bytes())?.to_vec();
-    let _block_checksum = cursor.read_u32_le()?;
+    let covered = span(data, address, cursor.position())?;
+    let stored = cursor.read_u32_le()?;
+    verify_checksum(covered, stored)?;
 
     let mut all_entries = Vec::with_capacity(geometry.num_entries);
 
@@ -284,6 +338,7 @@ fn parse_data_block(
         let entries_in_this_page = geometry.entries_in_page(page_idx);
 
         if page_is_initialized(&page_bitmap, page_idx) {
+            let page_start = cursor.position();
             let page_entries = read_entries(
                 &mut cursor,
                 entries_in_this_page,
@@ -292,7 +347,9 @@ fn parse_data_block(
                 header.entry_size,
             )?;
             // Each page has its own checksum.
-            let _page_checksum = cursor.read_u32_le()?;
+            let covered = span(data, page_start, cursor.position())?;
+            let stored = cursor.read_u32_le()?;
+            verify_checksum(covered, stored)?;
             all_entries.extend(page_entries);
         } else {
             // Uninitialized page — fill with undefined entries.
@@ -349,36 +406,6 @@ fn read_entries(
     Ok(entries)
 }
 
-fn read_entry_at(
-    data: &[u8],
-    position: u64,
-    is_filtered: bool,
-    offset_size: u8,
-    entry_size: u8,
-) -> Result<FaRawEntry> {
-    let mut cursor = Cursor::new(data);
-    cursor.set_position(position);
-    let mut entries = read_entries(&mut cursor, 1, is_filtered, offset_size, entry_size)?;
-    entries
-        .pop()
-        .ok_or_else(|| Error::InvalidData("missing fixed array entry".into()))
-}
-
-fn read_entry_at_storage(
-    storage: &dyn Storage,
-    position: u64,
-    is_filtered: bool,
-    offset_size: u8,
-    entry_size: u8,
-) -> Result<FaRawEntry> {
-    let bytes = storage.read_range(position, usize::from(entry_size))?;
-    let mut cursor = Cursor::new(bytes.as_ref());
-    let mut entries = read_entries(&mut cursor, 1, is_filtered, offset_size, entry_size)?;
-    entries
-        .pop()
-        .ok_or_else(|| Error::InvalidData("missing fixed array entry".into()))
-}
-
 fn chunks_per_dim(dataset_shape: &[u64], chunk_dims: &[u32]) -> Result<Vec<u64>> {
     if chunk_dims.len() < dataset_shape.len() {
         return Err(Error::InvalidData(
@@ -433,34 +460,42 @@ fn linear_target_offsets(
     let mut chunk_indices = first_chunk.clone();
     loop {
         let mut linear_idx = 0u64;
-        for (dim, chunk_index) in chunk_indices.iter().enumerate() {
+        let mut offsets = Vec::with_capacity(ndim);
+        for ((chunk_index, count), chunk) in
+            chunk_indices.iter().zip(&chunks_per_dim).zip(chunk_dims)
+        {
             linear_idx = linear_idx
-                .checked_mul(chunks_per_dim[dim])
+                .checked_mul(*count)
                 .and_then(|n| n.checked_add(*chunk_index))
                 .ok_or_else(|| size_error("chunk index"))?;
-        }
-        let offsets = chunk_indices
-            .iter()
-            .enumerate()
-            .map(|(dim, chunk_index)| {
+            offsets.push(
                 chunk_index
-                    .checked_mul(u64::from(chunk_dims[dim]))
-                    .ok_or_else(|| size_error("chunk offset"))
-            })
-            .collect::<Result<Vec<u64>>>()?;
+                    .checked_mul(u64::from(*chunk))
+                    .ok_or_else(|| size_error("chunk offset"))?,
+            );
+        }
         let linear_idx = usize::try_from(linear_idx).map_err(|_| size_error("chunk index"))?;
         targets.push((linear_idx, offsets));
 
         let mut advanced = false;
         for dim in (0..ndim).rev() {
-            if chunk_indices[dim] < last_chunk[dim] {
-                chunk_indices[dim] += 1;
-                if dim + 1 < ndim {
-                    chunk_indices[(dim + 1)..ndim].copy_from_slice(&first_chunk[(dim + 1)..ndim]);
-                }
-                advanced = true;
-                break;
+            let can_advance = matches!(
+                (chunk_indices.get(dim), last_chunk.get(dim)),
+                (Some(current), Some(last)) if current < last
+            );
+            if !can_advance {
+                continue;
             }
+            if let Some(current) = chunk_indices.get_mut(dim) {
+                *current = current.saturating_add(1);
+            }
+            let next = dim.saturating_add(1);
+            if let (Some(dst), Some(src)) = (chunk_indices.get_mut(next..), first_chunk.get(next..))
+            {
+                dst.copy_from_slice(src);
+            }
+            advanced = true;
+            break;
         }
 
         if !advanced {
@@ -495,29 +530,111 @@ fn page_is_initialized(bitmap: &[u8], page_idx: usize) -> bool {
         .is_some_and(|byte| byte & (0x80 >> (page_idx % 8)) != 0)
 }
 
-/// Position of entry `linear_idx`, or `None` for an uninitialized page.
-fn entry_position(
-    geometry: &FaGeometry,
-    entries_start: u64,
-    page_offsets: &[Option<u64>],
-    linear_idx: usize,
-) -> Result<Option<u64>> {
-    geometry.check_index(linear_idx)?;
-    match geometry.entries_per_page {
-        None => Ok(Some(add_u64(
-            entries_start,
-            geometry.entry_offset(linear_idx)?,
-            "entry offset",
-        )?)),
-        Some(per_page) => {
-            let Some(page_start) = page_offsets.get(linear_idx / per_page).copied().flatten()
-            else {
-                return Ok(None);
-            };
-            let within = geometry.entry_offset(linear_idx % per_page)?;
-            Ok(Some(add_u64(page_start, within, "entry offset")?))
-        }
+/// Reads `len` bytes at an absolute file address.
+type RangeReader<'a> = &'a dyn Fn(u64, usize) -> Result<Vec<u8>>;
+
+/// Look up the entries at `targets` (linear entry index, chunk offsets),
+/// reading only the pages that hold them. Every block read is verified
+/// against its trailing checksum before an entry is taken from it.
+fn collect_fixed_array_chunk_entries_at(
+    read: RangeReader<'_>,
+    header: &FaHeader,
+    offset_size: u8,
+    targets: Vec<(usize, Vec<u64>)>,
+) -> Result<Vec<ChunkEntry>> {
+    let block_header_len = add(6, usize::from(offset_size), "data block header")?;
+    let prefix = read(header.data_block_address, block_header_len)?;
+    let mut cursor = Cursor::new(&prefix);
+
+    let sig = cursor.read_bytes(4)?;
+    if sig != FADB_SIGNATURE {
+        return Err(Error::InvalidFixedArraySignature {
+            context: "data block signature mismatch",
+        });
     }
+
+    let version = cursor.read_u8()?;
+    if version != 0 {
+        return Err(Error::Other(format!(
+            "unsupported fixed array data block version {}",
+            version
+        )));
+    }
+
+    let geometry = FaGeometry::new(header, offset_size)?;
+    let is_filtered = header.client_id == 1;
+    let mut entries = Vec::new();
+
+    let mut push_entry = |run: &[u8], within: usize, offsets: Vec<u64>| -> Result<()> {
+        let tail = run
+            .get(within..)
+            .ok_or_else(|| Error::InvalidData("fixed array entry lies outside its block".into()))?;
+        let mut cursor = Cursor::new(tail);
+        let raw = read_entries(&mut cursor, 1, is_filtered, offset_size, header.entry_size)?
+            .pop()
+            .ok_or_else(|| Error::InvalidData("missing fixed array entry".into()))?;
+        if !Cursor::is_undefined_offset(raw.address, offset_size) {
+            entries.push(ChunkEntry {
+                address: raw.address,
+                size: raw.chunk_size,
+                filter_mask: raw.filter_mask,
+                offsets,
+            });
+        }
+        Ok(())
+    };
+
+    let Some(per_page) = geometry.entries_per_page else {
+        let block = read(
+            header.data_block_address,
+            geometry.block_len(block_header_len)?,
+        )?;
+        verify_trailing_checksum(&block)?;
+        for (linear_idx, offsets) in targets {
+            geometry.check_index(linear_idx)?;
+            let within = add(
+                block_header_len,
+                geometry.entry_offset(linear_idx)?,
+                "entry offset",
+            )?;
+            push_entry(&block, within, offsets)?;
+        }
+        return Ok(entries);
+    };
+
+    let head_len = add(block_header_len, geometry.bitmap_bytes(), "page bitmap")?;
+    let head = read(header.data_block_address, add(head_len, 4, "page bitmap")?)?;
+    verify_trailing_checksum(&head)?;
+    let page_bitmap = head
+        .get(block_header_len..head_len)
+        .ok_or_else(|| Error::InvalidData("fixed array page bitmap is truncated".into()))?;
+    let pages_start = add_u64(
+        header.data_block_address,
+        add(head_len, 4, "page bitmap")?,
+        "page bitmap",
+    )?;
+    let page_offsets = page_offsets(&geometry, page_bitmap, pages_start)?;
+
+    let mut pages: std::collections::BTreeMap<usize, Vec<u8>> = std::collections::BTreeMap::new();
+    for (linear_idx, offsets) in targets {
+        geometry.check_index(linear_idx)?;
+        let page_idx = linear_idx.checked_div(per_page).unwrap_or(0);
+        let Some(page_start) = page_offsets.get(page_idx).copied().flatten() else {
+            continue;
+        };
+        if !pages.contains_key(&page_idx) {
+            let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
+            let page = read(page_start, page_len)?;
+            verify_trailing_checksum(&page)?;
+            pages.insert(page_idx, page);
+        }
+        let Some(page) = pages.get(&page_idx) else {
+            continue;
+        };
+        let within = geometry.entry_offset(linear_idx.checked_rem(per_page).unwrap_or(0))?;
+        push_entry(page, within, offsets)?;
+    }
+    Ok(entries)
 }
 
 fn collect_fixed_array_chunk_entries_bounded(
@@ -529,133 +646,29 @@ fn collect_fixed_array_chunk_entries_bounded(
     chunk_bounds: (&[u64], &[u64]),
 ) -> Result<Vec<ChunkEntry>> {
     let targets = linear_target_offsets(dataset_shape, chunk_dims, Some(chunk_bounds))?;
-    let mut cursor = Cursor::new(data);
-    cursor.set_position(header.data_block_address);
-
-    let sig = cursor.read_bytes(4)?;
-    if sig != FADB_SIGNATURE {
-        return Err(Error::InvalidFixedArraySignature {
-            context: "data block signature mismatch",
-        });
-    }
-
-    let version = cursor.read_u8()?;
-    if version != 0 {
-        return Err(Error::Other(format!(
-            "unsupported fixed array data block version {}",
-            version
-        )));
-    }
-
-    let _client_id = cursor.read_u8()?;
-    let _header_address = cursor.read_offset(offset_size)?;
-
-    let geometry = FaGeometry::new(header, offset_size)?;
-    let is_filtered = header.client_id == 1;
-
-    let page_offsets = if geometry.entries_per_page.is_some() {
-        let page_bitmap = cursor.read_bytes(geometry.bitmap_bytes())?.to_vec();
-        let _block_checksum = cursor.read_u32_le()?;
-        page_offsets(&geometry, &page_bitmap, cursor.position())?
-    } else {
-        Vec::new()
-    };
-    let entries_start = cursor.position();
-
-    let mut entries = Vec::new();
-    for (linear_idx, offsets) in targets {
-        let Some(position) = entry_position(&geometry, entries_start, &page_offsets, linear_idx)?
-        else {
-            continue;
-        };
-        let raw = read_entry_at(data, position, is_filtered, offset_size, header.entry_size)?;
-        if Cursor::is_undefined_offset(raw.address, offset_size) {
-            continue;
-        }
-        entries.push(ChunkEntry {
-            address: raw.address,
-            size: raw.chunk_size,
-            filter_mask: raw.filter_mask,
-            offsets,
-        });
-    }
-
-    Ok(entries)
+    collect_fixed_array_chunk_entries_at(
+        &|address, len| {
+            let end = add_u64(address, len, "data block range")?;
+            span(data, address, end).map(<[u8]>::to_vec)
+        },
+        header,
+        offset_size,
+        targets,
+    )
 }
 
-/// Look up the entries at `targets` (linear entry index, chunk offsets).
 fn collect_fixed_array_chunk_entries_at_storage(
     storage: &dyn Storage,
     header: &FaHeader,
     offset_size: u8,
     targets: Vec<(usize, Vec<u64>)>,
 ) -> Result<Vec<ChunkEntry>> {
-    let block_header_len = 4 + 1 + 1 + usize::from(offset_size);
-    let header_bytes = storage.read_range(header.data_block_address, block_header_len)?;
-    let mut cursor = Cursor::new(header_bytes.as_ref());
-
-    let sig = cursor.read_bytes(4)?;
-    if sig != FADB_SIGNATURE {
-        return Err(Error::InvalidFixedArraySignature {
-            context: "data block signature mismatch",
-        });
-    }
-
-    let version = cursor.read_u8()?;
-    if version != 0 {
-        return Err(Error::Other(format!(
-            "unsupported fixed array data block version {}",
-            version
-        )));
-    }
-
-    let _client_id = cursor.read_u8()?;
-    let _header_address = cursor.read_offset(offset_size)?;
-
-    let geometry = FaGeometry::new(header, offset_size)?;
-    let is_filtered = header.client_id == 1;
-    let entries_start = add_u64(
-        header.data_block_address,
-        block_header_len,
-        "data block address",
-    )?;
-
-    let (entries_start, page_offsets) = if geometry.entries_per_page.is_some() {
-        let bitmap_bytes = geometry.bitmap_bytes();
-        let page_bitmap = storage.read_range(entries_start, bitmap_bytes)?;
-        let bitmap_and_checksum = add(bitmap_bytes, 4, "page bitmap")?;
-        let pages_start = add_u64(entries_start, bitmap_and_checksum, "page bitmap")?;
-        let offsets = page_offsets(&geometry, page_bitmap.as_ref(), pages_start)?;
-        (pages_start, offsets)
-    } else {
-        (entries_start, Vec::new())
-    };
-
-    let mut entries = Vec::new();
-    for (linear_idx, offsets) in targets {
-        let Some(position) = entry_position(&geometry, entries_start, &page_offsets, linear_idx)?
-        else {
-            continue;
-        };
-        let raw = read_entry_at_storage(
-            storage,
-            position,
-            is_filtered,
-            offset_size,
-            header.entry_size,
-        )?;
-        if Cursor::is_undefined_offset(raw.address, offset_size) {
-            continue;
-        }
-        entries.push(ChunkEntry {
-            address: raw.address,
-            size: raw.chunk_size,
-            filter_mask: raw.filter_mask,
-            offsets,
-        });
-    }
-
-    Ok(entries)
+    collect_fixed_array_chunk_entries_at(
+        &|address, len| Ok(storage.read_range(address, len)?.as_ref().to_vec()),
+        header,
+        offset_size,
+        targets,
+    )
 }
 
 /// Convert defined raw entries to chunk entries, in linear index order.
@@ -681,13 +694,19 @@ fn raw_entries_to_chunks(
         }
 
         // Convert linear index to multi-dimensional chunk offsets.
-        let mut remaining = linear_idx as u64;
+        let mut remaining = u64::try_from(linear_idx).map_err(|_| size_error("chunk index"))?;
         let mut offsets = vec![0u64; ndim];
-        for d in (0..ndim).rev() {
-            offsets[d] = (remaining % chunks_per_dim[d])
-                .checked_mul(u64::from(chunk_dims[d]))
+        for ((slot, count), chunk) in offsets
+            .iter_mut()
+            .zip(&chunks_per_dim)
+            .zip(chunk_dims)
+            .rev()
+        {
+            *slot = remaining
+                .checked_rem(*count)
+                .and_then(|index| index.checked_mul(u64::from(*chunk)))
                 .ok_or_else(|| size_error("chunk offset"))?;
-            remaining /= chunks_per_dim[d];
+            remaining = remaining.checked_div(*count).unwrap_or(0);
         }
 
         entries.push(ChunkEntry {
@@ -953,5 +972,205 @@ mod tests {
         data[0..4].copy_from_slice(b"XXXX");
         let err = parse_data_block(&data, 0, &header, 8).unwrap_err();
         assert!(matches!(err, Error::InvalidFixedArraySignature { .. }));
+    }
+
+    use crate::storage::BytesStorage;
+
+    const DBLK_ADDR: u64 = 64;
+
+    fn seal(mut buf: Vec<u8>) -> Vec<u8> {
+        let checksum = jenkins_lookup3(&buf);
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf
+    }
+
+    fn fahd(num_entries: u64, page_bits: u8) -> Vec<u8> {
+        let mut buf = b"FAHD".to_vec();
+        buf.extend_from_slice(&[0, 0, 8, page_bits]);
+        buf.extend_from_slice(&num_entries.to_le_bytes());
+        buf.extend_from_slice(&DBLK_ADDR.to_le_bytes());
+        seal(buf)
+    }
+
+    fn fadb_prefix() -> Vec<u8> {
+        let mut buf = b"FADB".to_vec();
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf
+    }
+
+    fn entry_bytes(first: u64, count: u64) -> Vec<u8> {
+        (0..count)
+            .flat_map(|i| (0x1000 + first + i).to_le_bytes())
+            .collect()
+    }
+
+    /// Header at 0 and an unpaged data block of `count` entries at 64.
+    fn unpaged_file(count: u64) -> Vec<u8> {
+        let mut data = fahd(count, 0);
+        data.resize(64, 0);
+        let mut block = fadb_prefix();
+        block.extend(entry_bytes(0, count));
+        data.extend(seal(block));
+        data
+    }
+
+    /// Header at 0 and a data block at 64 of 2^2-entry pages, of which pages
+    /// 0 and 2 are initialized (bitmap bits numbered from the high bit).
+    fn paged_file(count: u64) -> Vec<u8> {
+        let mut data = fahd(count, 2);
+        data.resize(64, 0);
+        let mut block = fadb_prefix();
+        block.push(0b1010_0000);
+        data.extend(seal(block));
+        for page in 0..count.div_ceil(4) {
+            let first = page * 4;
+            let entries = (count - first).min(4);
+            let bytes = if page % 2 == 0 {
+                entry_bytes(first, entries)
+            } else {
+                vec![0xff; usize::try_from(entries * 8).unwrap()]
+            };
+            data.extend(seal(bytes));
+        }
+        data
+    }
+
+    fn scan_all(
+        data: &[u8],
+        count: u64,
+        bounds: Option<(&[u64], &[u64])>,
+    ) -> Result<Vec<ChunkEntry>> {
+        let in_memory = collect_fixed_array_chunk_entries(data, 0, 8, 8, &[count], &[1], bounds);
+        let storage = BytesStorage::new(data.to_vec());
+        let lazy =
+            collect_fixed_array_chunk_entries_storage(&storage, 0, 8, 8, &[count], &[1], bounds);
+        match (in_memory, lazy) {
+            (Ok(a), Ok(b)) => {
+                let addresses = |entries: &[ChunkEntry]| -> Vec<u64> {
+                    entries.iter().map(|entry| entry.address).collect()
+                };
+                assert_eq!(addresses(&a), addresses(&b));
+                Ok(a)
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a.to_string(), b.to_string());
+                Err(a)
+            }
+            (a, b) => panic!("in-memory and storage scans disagree: {a:?} vs {b:?}"),
+        }
+    }
+
+    fn addresses(entries: &[ChunkEntry]) -> Vec<u64> {
+        entries.iter().map(|entry| entry.address).collect()
+    }
+
+    #[test]
+    fn unpaged_block_reads_and_verifies() {
+        let data = unpaged_file(5);
+        let entries = scan_all(&data, 5, None).unwrap();
+        assert_eq!(
+            addresses(&entries),
+            (0..5).map(|i| 0x1000 + i).collect::<Vec<_>>()
+        );
+        let entries = scan_all(&data, 5, Some((&[3], &[3]))).unwrap();
+        assert_eq!(addresses(&entries), vec![0x1003]);
+    }
+
+    #[test]
+    fn unpaged_block_bit_flips_fail_the_checksum() {
+        let data = unpaged_file(5);
+        // Prefix, entry, and the stored checksum itself.
+        for offset in [DBLK_ADDR + 7, DBLK_ADDR + 14 + 9, DBLK_ADDR + 14 + 40] {
+            let mut bad = data.clone();
+            bad[usize::try_from(offset).unwrap()] ^= 0x04;
+            for bounds in [None, Some((&[3u64][..], &[3u64][..]))] {
+                let err = scan_all(&bad, 5, bounds).unwrap_err();
+                assert!(
+                    matches!(err, Error::ChecksumMismatch { .. }),
+                    "{offset}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paged_block_reads_initialized_pages_only() {
+        let data = paged_file(10);
+        let entries = scan_all(&data, 10, None).unwrap();
+        // Pages 0 (0-3) and 2 (8-9) are initialized; page 1 is garbage.
+        assert_eq!(
+            addresses(&entries),
+            vec![0x1000, 0x1001, 0x1002, 0x1003, 0x1008, 0x1009]
+        );
+        for (idx, expected) in [(2u64, Some(0x1002)), (5, None), (9, Some(0x1009))] {
+            let entries = scan_all(&data, 10, Some((&[idx], &[idx]))).unwrap();
+            assert_eq!(
+                addresses(&entries),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn paged_block_bit_flips_fail_the_checksum() {
+        let data = paged_file(10);
+        let pages_start = DBLK_ADDR + 14 + 1 + 4;
+        // Prefix/bitmap, first page, last (short) page.
+        let cases = [
+            (DBLK_ADDR + 8, Some((&[2u64][..], &[2u64][..]))),
+            (DBLK_ADDR + 14, Some((&[2], &[2]))),
+            (pages_start + 5, Some((&[2], &[2]))),
+            (pages_start + 2 * 36 + 3, Some((&[9], &[9]))),
+            (DBLK_ADDR + 8, None),
+            (pages_start + 5, None),
+            (pages_start + 2 * 36 + 3, None),
+        ];
+        for (offset, bounds) in cases {
+            let mut bad = data.clone();
+            bad[usize::try_from(offset).unwrap()] ^= 0x10;
+            let err = scan_all(&bad, 10, bounds).unwrap_err();
+            assert!(
+                matches!(err, Error::ChecksumMismatch { .. }),
+                "{offset}: {err:?}"
+            );
+        }
+        // Corruption in an uninitialized page is never read.
+        let mut garbage = data.clone();
+        garbage[usize::try_from(pages_start + 36 + 2).unwrap()] ^= 0x10;
+        assert!(scan_all(&garbage, 10, None).is_ok());
+    }
+
+    #[test]
+    fn corrupted_header_fails_the_checksum() {
+        let mut data = unpaged_file(5);
+        data[9] ^= 0x01;
+        let err = scan_all(&data, 5, None).unwrap_err();
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn chunk_dims_are_validated() {
+        let data = unpaged_file(5);
+        for chunk_dims in [&[0u32][..], &[][..]] {
+            for bounds in [None, Some((&[3u64][..], &[3u64][..]))] {
+                let err =
+                    collect_fixed_array_chunk_entries(&data, 0, 8, 8, &[5], chunk_dims, bounds)
+                        .unwrap_err();
+                assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+                let storage = BytesStorage::new(data.clone());
+                let err = collect_fixed_array_chunk_entries_storage(
+                    &storage,
+                    0,
+                    8,
+                    8,
+                    &[5],
+                    chunk_dims,
+                    bounds,
+                )
+                .unwrap_err();
+                assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+            }
+        }
     }
 }

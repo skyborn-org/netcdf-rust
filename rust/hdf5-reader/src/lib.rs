@@ -585,12 +585,7 @@ impl FileContext {
             Error::InvalidData("file size exceeds platform usize capacity".to_string())
         })?;
         let buffer = self.storage.read_range(0, len)?;
-        let _ = self.full_file_cache.set(buffer);
-        Ok(self
-            .full_file_cache
-            .get()
-            .expect("full-file buffer must exist after successful initialization")
-            .clone())
+        Ok(self.full_file_cache.get_or_init(|| buffer).clone())
     }
 
     /// The global heap collection at `address`, parsed at most once while it stays cached.

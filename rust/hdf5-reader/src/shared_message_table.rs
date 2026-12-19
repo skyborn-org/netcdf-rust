@@ -113,9 +113,14 @@ impl SharedMessageTable {
             });
         }
 
-        let checksum_pos = cursor.position() as usize;
+        let checksum_pos = usize::try_from(cursor.position())
+            .map_err(|_| Error::InvalidData("SOHM checksum offset exceeds usize".into()))?;
         let stored_checksum = cursor.read_u32_le()?;
-        let computed = jenkins_lookup3(&bytes.as_ref()[..checksum_pos]);
+        let covered = bytes
+            .as_ref()
+            .get(..checksum_pos)
+            .ok_or(Error::OffsetOutOfBounds(cursor.position()))?;
+        let computed = jenkins_lookup3(covered);
         if computed != stored_checksum {
             return Err(Error::ChecksumMismatch {
                 expected: stored_checksum,
@@ -253,6 +258,19 @@ impl SharedMessageIndex {
     }
 }
 
+/// Upper bound on the bytes of an SMLI list: signature, records, checksum.
+///
+/// A heap record is 20 bytes (location, reserved, hash, reference count, 8-byte
+/// heap ID); an object-header record is 12 bytes plus one file address.
+fn list_max_len(num_records: u16, offset_size: u8) -> usize {
+    let heap_record_len = 20usize;
+    let object_header_record_len = 12usize.saturating_add(usize::from(offset_size));
+    let max_record_len = heap_record_len.max(object_header_record_len);
+    usize::from(num_records)
+        .saturating_mul(max_record_len)
+        .saturating_add(8)
+}
+
 fn parse_record_list(
     storage: &dyn Storage,
     address: u64,
@@ -262,8 +280,8 @@ fn parse_record_list(
     if num_records == 0 {
         return Ok(Vec::new());
     }
-    let max_record_len = 20usize;
-    let max_len = 4 + usize::from(num_records) * max_record_len + 4;
+    let max_len = list_max_len(num_records, offset_size)
+        .min(usize::try_from(storage.len().saturating_sub(address)).unwrap_or(usize::MAX));
     let bytes = storage.read_range(address, max_len)?;
     let mut cursor = Cursor::new(bytes.as_ref());
     let sig = cursor.read_bytes(4)?;
@@ -278,9 +296,14 @@ fn parse_record_list(
         records.push(parse_record(&mut cursor, offset_size)?);
     }
 
-    let checksum_pos = cursor.position() as usize;
+    let checksum_pos = usize::try_from(cursor.position())
+        .map_err(|_| Error::InvalidData("SOHM checksum offset exceeds usize".into()))?;
     let stored_checksum = cursor.read_u32_le()?;
-    let computed = jenkins_lookup3(&bytes.as_ref()[..checksum_pos]);
+    let covered = bytes
+        .as_ref()
+        .get(..checksum_pos)
+        .ok_or(Error::OffsetOutOfBounds(cursor.position()))?;
+    let computed = jenkins_lookup3(covered);
     if computed != stored_checksum {
         return Err(Error::ChecksumMismatch {
             expected: stored_checksum,
@@ -391,6 +414,46 @@ mod tests {
         assert_eq!(parsed.indexes[0].num_messages, 1);
         assert_eq!(parsed.indexes[0].index_address, 64);
         assert_eq!(parsed.indexes[0].fractal_heap_address, 128);
+    }
+
+    #[test]
+    fn record_list_max_len_derives_from_offset_size() {
+        // Heap records dominate for small addresses.
+        assert_eq!(list_max_len(2, 4), 8 + 2 * 20);
+        assert_eq!(list_max_len(2, 8), 8 + 2 * 20);
+        // An object-header record grows with the address width.
+        assert_eq!(list_max_len(1, 16), 8 + 28);
+        assert_eq!(
+            list_max_len(u16::MAX, u8::MAX),
+            8 + usize::from(u16::MAX) * 267
+        );
+    }
+
+    #[test]
+    fn record_list_at_end_of_storage_is_not_over_read() {
+        // A 4-byte-offset object-header record (16 bytes) is shorter than the
+        // 20-byte worst case; the list sits at the very end of the file.
+        let mut list = Vec::new();
+        list.extend_from_slice(b"SMLI");
+        list.push(1);
+        list.extend_from_slice(&[0, 0, 0]);
+        list.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+        list.push(0);
+        list.push(1);
+        list.extend_from_slice(&3u16.to_le_bytes());
+        list.extend_from_slice(&0x1000u32.to_le_bytes());
+        let checksum = jenkins_lookup3(&list);
+        list.extend_from_slice(&checksum.to_le_bytes());
+        let storage = BytesStorage::new(list);
+        let records = parse_record_list(&storage, 0, 1, 4).unwrap();
+        assert!(matches!(
+            records[0],
+            SharedMessageRecord::ObjectHeader {
+                object_header_index: 3,
+                object_header_address: 0x1000,
+                ..
+            }
+        ));
     }
 
     #[test]
