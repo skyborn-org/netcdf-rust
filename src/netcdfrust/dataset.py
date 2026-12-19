@@ -58,6 +58,11 @@ def open_handle(
         finally:
             if pos is not None and callable(getattr(filename_or_obj, "seek", None)):
                 filename_or_obj.seek(pos)
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                "NetCDF stream must be opened in binary mode and return bytes, "
+                f"got {type(raw).__name__!r} from read()"
+            )
         return (
             NcFileHandle.from_bytes(
                 bytes(raw),
@@ -113,6 +118,8 @@ def normalize_basic_key(
 
     for dim_idx, elem in enumerate(expanded):
         dim_len = shape[dim_idx]
+        if isinstance(elem, (bool, np.bool_)):
+            raise IndexError("boolean index elements are not supported")
         if isinstance(elem, (int, np.integer)):
             idx = int(elem)
             if idx < 0:
@@ -146,22 +153,6 @@ def normalize_basic_key(
     return rust_selections, tuple(flip_axes), tuple(expanded)
 
 
-def _slice_object_list(
-    raw: list[Any],
-    shape: tuple[int, ...],
-    rust_sel: list[tuple[bool, int, int, int]],
-    py_key: tuple[Any, ...],
-) -> np.ndarray:
-    arr: np.ndarray[Any, Any] = np.empty(len(raw), dtype=object)
-    arr[:] = raw
-    sliced = arr.reshape(shape)[py_key]
-    if all(not is_slice for is_slice, _, _, _ in rust_sel):
-        out: np.ndarray[Any, Any] = np.empty((), dtype=object)
-        out[()] = sliced
-        return out
-    return np.asarray(sliced, dtype=object)
-
-
 def read_var_slice(
     handle: NcFileHandle,
     name: str,
@@ -171,23 +162,12 @@ def read_var_slice(
     group_path: str | None = None,
 ) -> np.ndarray:
     """Read an arbitrary basic slice from ``NcFileHandle`` into a NumPy array."""
-    rust_sel, flip_axes, py_key = normalize_basic_key(key, shape)
+    rust_sel, flip_axes, _py_key = normalize_basic_key(key, shape)
 
     if len(shape) == 0:
-        raw = handle.read_variable(name, group_path=group_path)
-        if isinstance(raw, list):
-            scalar_out: np.ndarray[Any, Any] = np.empty((), dtype=object)
-            scalar_out[()] = raw[0] if len(raw) == 1 else raw
-            return scalar_out
-        out = np.asarray(raw)
-    elif dtype_tag == "object":
-        raw = handle.read_variable(name, group_path=group_path)
-        return _slice_object_list(raw, shape, rust_sel, py_key)
+        out = np.asarray(handle.read_variable(name, group_path=group_path))
     else:
-        raw = handle.read_slice(name, rust_sel, group_path=group_path)
-        if isinstance(raw, list):
-            return _slice_object_list(raw, shape, rust_sel, py_key)
-        out = np.asarray(raw)
+        out = np.asarray(handle.read_slice(name, rust_sel, group_path=group_path))
 
     if dtype_tag == "S1":
         out = out.view("S1")
@@ -354,5 +334,8 @@ def open_dataset(filename_or_obj: Any, **kwargs: Any) -> Any:
     """Convenience wrapper calling ``xarray.open_dataset(..., engine='netcdf-rust')``."""
     import xarray as xr
 
-    kwargs.setdefault("engine", "netcdf-rust")
+    if "engine" not in kwargs:
+        from .xarray_plugin import NetcdfRustBackendEntrypoint
+
+        kwargs["engine"] = NetcdfRustBackendEntrypoint
     return xr.open_dataset(filename_or_obj, **kwargs)

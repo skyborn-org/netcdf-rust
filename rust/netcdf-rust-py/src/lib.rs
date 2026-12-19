@@ -50,10 +50,12 @@ fn nc_type_str(dtype: &NcType) -> &'static str {
         NcType::UInt64 => "u8",
         NcType::Float => "f4",
         NcType::Double => "f8",
-        NcType::Enum { base, .. } | NcType::VLen { base } => nc_type_str(base),
-        NcType::String | NcType::Compound { .. } | NcType::Opaque { .. } | NcType::Array { .. } => {
-            "object"
-        }
+        NcType::Enum { .. }
+        | NcType::VLen { .. }
+        | NcType::String
+        | NcType::Compound { .. }
+        | NcType::Opaque { .. }
+        | NcType::Array { .. } => "object",
     }
 }
 
@@ -70,13 +72,13 @@ fn nc_value_to_py<'py>(py: Python<'py>, val: &NcValue) -> PyResult<Py<PyAny>> {
         NcValue::Float(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         NcValue::Double(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         NcValue::String(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-        NcValue::Enum(ev) => Ok(ev
-            .value
-            .as_i128()
-            .expect("enum value fits i128")
-            .into_pyobject(py)?
-            .into_any()
-            .unbind()),
+        NcValue::Enum(ev) => {
+            let wide = ev
+                .value
+                .as_i128()
+                .ok_or_else(|| PyValueError::new_err("enum value does not fit in i128"))?;
+            Ok(wide.into_pyobject(py)?.into_any().unbind())
+        }
         NcValue::Opaque(bytes) => Ok(PyBytes::new(py, bytes).into_any().unbind()),
         NcValue::Compound(fields) => {
             let d = PyDict::new(py);
@@ -93,64 +95,63 @@ fn nc_value_to_py<'py>(py: Python<'py>, val: &NcValue) -> PyResult<Py<PyAny>> {
                 .collect::<PyResult<_>>()?;
             Ok(PyList::new(py, items)?.into_any().unbind())
         }
-        NcValue::VLen(items) => vlen_items_to_py(py, items),
+        NcValue::VLen(items) => vlen_items_to_py(py, items, None),
     }
 }
 
-fn vlen_items_to_py<'py>(py: Python<'py>, items: &[NcValue]) -> PyResult<Py<PyAny>> {
-    if items.is_empty() {
-        return Ok(PyArray1::<i32>::from_slice(py, &[]).into_any().unbind());
-    }
-    match &items[0] {
-        NcValue::Int(_) => {
-            let vals: Vec<i32> = items
-                .iter()
-                .filter_map(|v| match v {
-                    NcValue::Int(x) => Some(*x),
-                    _ => None,
-                })
-                .collect();
-            if vals.len() == items.len() {
-                return Ok(PyArray1::from_slice(py, &vals).into_any().unbind());
+/// Try to pack homogeneous scalar VLen items into a NumPy array; falls through otherwise.
+macro_rules! vlen_fast_path {
+    ($py:expr, $items:expr, $variant:ident, $ty:ty) => {{
+        let mut vals: Vec<$ty> = Vec::with_capacity($items.len());
+        for v in $items {
+            if let NcValue::$variant(x) = v {
+                vals.push(*x);
+            } else {
+                break;
             }
         }
-        NcValue::Float(_) => {
-            let vals: Vec<f32> = items
-                .iter()
-                .filter_map(|v| match v {
-                    NcValue::Float(x) => Some(*x),
-                    _ => None,
-                })
-                .collect();
-            if vals.len() == items.len() {
-                return Ok(PyArray1::from_slice(py, &vals).into_any().unbind());
-            }
+        if vals.len() == $items.len() {
+            return Ok(PyArray1::from_slice($py, &vals).into_any().unbind());
         }
-        NcValue::Double(_) => {
-            let vals: Vec<f64> = items
-                .iter()
-                .filter_map(|v| match v {
-                    NcValue::Double(x) => Some(*x),
-                    _ => None,
-                })
-                .collect();
-            if vals.len() == items.len() {
-                return Ok(PyArray1::from_slice(py, &vals).into_any().unbind());
-            }
-        }
-        NcValue::Short(_) => {
-            let vals: Vec<i16> = items
-                .iter()
-                .filter_map(|v| match v {
-                    NcValue::Short(x) => Some(*x),
-                    _ => None,
-                })
-                .collect();
-            if vals.len() == items.len() {
-                return Ok(PyArray1::from_slice(py, &vals).into_any().unbind());
-            }
-        }
-        _ => {}
+    }};
+}
+
+fn empty_vlen_py<'py>(py: Python<'py>, base: Option<&NcType>) -> PyResult<Py<PyAny>> {
+    let arr = match base {
+        Some(NcType::Byte) => PyArray1::<i8>::from_slice(py, &[]).into_any(),
+        Some(NcType::UByte) => PyArray1::<u8>::from_slice(py, &[]).into_any(),
+        Some(NcType::Short) => PyArray1::<i16>::from_slice(py, &[]).into_any(),
+        Some(NcType::UShort) => PyArray1::<u16>::from_slice(py, &[]).into_any(),
+        Some(NcType::UInt) => PyArray1::<u32>::from_slice(py, &[]).into_any(),
+        Some(NcType::Int64) => PyArray1::<i64>::from_slice(py, &[]).into_any(),
+        Some(NcType::UInt64) => PyArray1::<u64>::from_slice(py, &[]).into_any(),
+        Some(NcType::Float) => PyArray1::<f32>::from_slice(py, &[]).into_any(),
+        Some(NcType::Double) => PyArray1::<f64>::from_slice(py, &[]).into_any(),
+        Some(NcType::Enum { base, .. }) => return empty_vlen_py(py, Some(base)),
+        Some(NcType::Int) | None => PyArray1::<i32>::from_slice(py, &[]).into_any(),
+        Some(_) => return Ok(PyList::empty(py).into_any().unbind()),
+    };
+    Ok(arr.unbind())
+}
+
+fn vlen_items_to_py<'py>(
+    py: Python<'py>,
+    items: &[NcValue],
+    base: Option<&NcType>,
+) -> PyResult<Py<PyAny>> {
+    match items.first() {
+        None => return empty_vlen_py(py, base),
+        Some(NcValue::Byte(_)) => vlen_fast_path!(py, items, Byte, i8),
+        Some(NcValue::UByte(_)) => vlen_fast_path!(py, items, UByte, u8),
+        Some(NcValue::Short(_)) => vlen_fast_path!(py, items, Short, i16),
+        Some(NcValue::UShort(_)) => vlen_fast_path!(py, items, UShort, u16),
+        Some(NcValue::Int(_)) => vlen_fast_path!(py, items, Int, i32),
+        Some(NcValue::UInt(_)) => vlen_fast_path!(py, items, UInt, u32),
+        Some(NcValue::Int64(_)) => vlen_fast_path!(py, items, Int64, i64),
+        Some(NcValue::UInt64(_)) => vlen_fast_path!(py, items, UInt64, u64),
+        Some(NcValue::Float(_)) => vlen_fast_path!(py, items, Float, f32),
+        Some(NcValue::Double(_)) => vlen_fast_path!(py, items, Double, f64),
+        Some(_) => {}
     }
     let list_items: Vec<Py<PyAny>> = items
         .iter()
@@ -159,20 +160,130 @@ fn vlen_items_to_py<'py>(py: Python<'py>, items: &[NcValue]) -> PyResult<Py<PyAn
     Ok(PyList::new(py, list_items)?.into_any().unbind())
 }
 
+/// Convert one element of a variable of type `dtype`, using the declared VLen base type.
+fn typed_value_to_py<'py>(py: Python<'py>, val: &NcValue, dtype: &NcType) -> PyResult<Py<PyAny>> {
+    match (val, dtype) {
+        (NcValue::VLen(items), NcType::VLen { base }) => vlen_items_to_py(py, items, Some(base)),
+        _ => nc_value_to_py(py, val),
+    }
+}
+
+/// Select `sel` out of `src`, returning references in output (index axes dropped) order.
+fn gather_refs<'a, T>(
+    src: &'a ndarray::ArrayD<T>,
+    sel: &NcSliceInfo,
+) -> PyResult<ndarray::ArrayD<&'a T>> {
+    if sel.selections.len() != src.ndim() {
+        return Err(PyValueError::new_err(format!(
+            "selection rank {} does not match data rank {}",
+            sel.selections.len(),
+            src.ndim()
+        )));
+    }
+    let mut axes: Vec<(Vec<usize>, bool)> = Vec::with_capacity(sel.selections.len());
+    let mut out_shape: Vec<usize> = Vec::new();
+    for (axis, elem) in sel.selections.iter().enumerate() {
+        let dim_len = src.shape()[axis];
+        match elem {
+            NcSliceInfoElem::Index(i) => {
+                let i = usize::try_from(*i)
+                    .ok()
+                    .filter(|i| *i < dim_len)
+                    .ok_or_else(|| PyValueError::new_err("index out of bounds"))?;
+                axes.push((vec![i], false));
+            }
+            NcSliceInfoElem::Slice { start, end, step } => {
+                let step = usize::try_from(*step)
+                    .ok()
+                    .filter(|s| *s > 0)
+                    .ok_or_else(|| PyValueError::new_err("invalid slice step"))?;
+                let start = usize::try_from(*start).unwrap_or(dim_len).min(dim_len);
+                let end = usize::try_from(*end).unwrap_or(dim_len).min(dim_len);
+                let idxs: Vec<usize> = (start..end).step_by(step).collect();
+                out_shape.push(idxs.len());
+                axes.push((idxs, true));
+            }
+        }
+    }
+    Ok(ndarray::ArrayD::from_shape_fn(
+        ndarray::IxDyn(&out_shape),
+        move |ix| {
+            let mut full: Vec<usize> = Vec::with_capacity(axes.len());
+            let mut k = 0;
+            for (idxs, kept) in &axes {
+                if *kept {
+                    full.push(idxs[ix[k]]);
+                    k += 1;
+                } else {
+                    full.push(idxs[0]);
+                }
+            }
+            &src[&full[..]]
+        },
+    ))
+}
+
+fn refs_to_object_array<'py, T>(
+    py: Python<'py>,
+    refs: &ndarray::ArrayD<&T>,
+    conv: impl Fn(&T) -> PyResult<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let items: Vec<Py<PyAny>> = refs.iter().map(|r| conv(r)).collect::<PyResult<_>>()?;
+    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(refs.shape()), items)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py).into_any().unbind())
+}
+
+fn full_selection(shape: &[u64]) -> NcSliceInfo {
+    NcSliceInfo {
+        selections: shape
+            .iter()
+            .map(|&n| NcSliceInfoElem::Slice {
+                start: 0,
+                end: n,
+                step: 1,
+            })
+            .collect(),
+    }
+}
+
+/// Selection-aware read of String variables into an object ndarray of `str`.
+fn read_strings_py<'py>(
+    py: Python<'py>,
+    file: &Arc<NcFile>,
+    full_path: String,
+    shape: &[u64],
+    sel: &NcSliceInfo,
+) -> PyResult<Py<PyAny>> {
+    let file_cloned = Arc::clone(file);
+    let strings = py
+        .detach(move || file_cloned.read_variable_as_strings(&full_path))
+        .map_err(nc_err_to_py)?;
+    let dims: Vec<usize> = shape
+        .iter()
+        .map(|&d| usize::try_from(d))
+        .collect::<Result<_, _>>()
+        .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
+    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&dims), strings)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let refs = gather_refs(&arr, sel)?;
+    refs_to_object_array(py, &refs, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
+}
+
+/// Selection-aware read of enum/compound/opaque/array/vlen variables into an object ndarray.
 fn read_user_defined_py<'py>(
     py: Python<'py>,
     file: &Arc<NcFile>,
     full_path: String,
+    dtype: &NcType,
+    sel: &NcSliceInfo,
 ) -> PyResult<Py<PyAny>> {
     let file_cloned = Arc::clone(file);
     let values = py
         .detach(move || file_cloned.read_variable_user_defined(&full_path))
         .map_err(nc_err_to_py)?;
-    let py_items: Vec<Py<PyAny>> = values
-        .iter()
-        .map(|v| nc_value_to_py(py, v))
-        .collect::<PyResult<_>>()?;
-    Ok(PyList::new(py, py_items)?.into_any().unbind())
+    let refs = gather_refs(&values, sel)?;
+    refs_to_object_array(py, &refs, |v| typed_value_to_py(py, v, dtype))
 }
 
 fn slice_to_py_attr<'py, T>(py: Python<'py>, values: &[T]) -> PyResult<Py<PyAny>>
@@ -491,18 +602,17 @@ impl NcFileHandle {
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             NcType::String => {
-                let file_cloned = Arc::clone(&self.file);
-                let path_owned = full_path;
-                let strings = py
-                    .detach(move || file_cloned.read_variable_as_strings(&path_owned))
-                    .map_err(nc_err_to_py)?;
-                Ok(PyList::new(py, strings)?.into_any().unbind())
+                let sel = full_selection(&var.shape());
+                read_strings_py(py, &self.file, full_path, &var.shape(), &sel)
             }
             NcType::Enum { .. }
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
-            | NcType::VLen { .. } => read_user_defined_py(py, &self.file, full_path),
+            | NcType::VLen { .. } => {
+                let sel = full_selection(&var.shape());
+                read_user_defined_py(py, &self.file, full_path, &dtype, &sel)
+            }
         }
     }
 
@@ -563,19 +673,14 @@ impl NcFileHandle {
                     .map_err(nc_err_to_py)?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
-            NcType::String => {
-                let file_cloned = Arc::clone(&self.file);
-                let path_owned = full_path;
-                let strings = py
-                    .detach(move || file_cloned.read_variable_as_strings(&path_owned))
-                    .map_err(nc_err_to_py)?;
-                Ok(PyList::new(py, strings)?.into_any().unbind())
-            }
+            NcType::String => read_strings_py(py, &self.file, full_path, &shape, &slice_info),
             NcType::Enum { .. }
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
-            | NcType::VLen { .. } => read_user_defined_py(py, &self.file, full_path),
+            | NcType::VLen { .. } => {
+                read_user_defined_py(py, &self.file, full_path, &dtype, &slice_info)
+            }
         }
     }
 }
