@@ -49,6 +49,114 @@ class NcFileHandle:
         selections: list[tuple[bool, int, int, int]],
         group_path: str | None = None,
     ) -> Any: ...
+    def group_paths(self, group_path: str | None = None) -> list[str]: ...
+    def walk_groups_metadata(
+        self,
+        group_path: str | None = None,
+    ) -> list[
+        tuple[
+            str,
+            list[tuple[str, int, bool]],
+            list[tuple[str, list[str], list[int], str, dict[str, Any], list[int] | None]],
+            dict[str, Any],
+            list[str],
+        ]
+    ]: ...
+    def read_outer(
+        self,
+        name: str,
+        axes: list[tuple[Any, ...]],
+        group_path: str | None = None,
+    ) -> Any: ...
+    def read_vectorized(
+        self,
+        name: str,
+        axes: list[tuple[Any, ...]],
+        vec_shape: list[int],
+        group_path: str | None = None,
+    ) -> Any: ...
+    def cf_coordinate_axes(
+        self,
+        group_path: str | None = None,
+    ) -> list[tuple[str, str, str]]: ...
+    def cf_variable_axes(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> list[tuple[str, str, str]]: ...
+    def cf_variable_bounds(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> str | None: ...
+    def cf_variable_crs(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> dict[str, Any] | None: ...
+    def cf_time_coordinates(
+        self,
+        group_path: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+    def cf_time_coordinates_with_errors(
+        self,
+        group_path: str | None = None,
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]: ...
+    def cf_variable_time_coordinate(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> dict[str, Any] | None: ...
+    def decode_cf_time_variable(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> tuple[dict[str, Any], list[tuple[int, int, int, int, int, int, int]]]: ...
+
+def decode_cf_times(
+    values: list[float],
+    units: str,
+    calendar: str = "standard",
+) -> list[tuple[int, int, int, int, int, int, int]]: ...
+
+class MfNcStore:
+    @staticmethod
+    def open(
+        paths: list[str],
+        group_path: str | None = None,
+        chunk_cache_bytes: int = 67108864,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+    ) -> MfNcStore: ...
+    @property
+    def paths(self) -> list[str]: ...
+    @property
+    def num_files(self) -> int: ...
+    @property
+    def group_path(self) -> str | None: ...
+    def metadata(
+        self,
+    ) -> list[
+        tuple[
+            str,
+            str,
+            list[tuple[str, int, bool]],
+            list[tuple[str, list[str], list[int], str, dict[str, Any], list[int] | None]],
+            dict[str, Any],
+            list[str],
+        ]
+    ]: ...
+    def cf_time_coordinates(self) -> list[list[dict[str, Any]]]: ...
+    def read_concat_slice(
+        self,
+        name: str,
+        concat_axis: int,
+        file_lengths: list[int],
+        axes: list[tuple[Any, ...]],
+    ) -> Any: ...
 
 def probe_system_memory() -> dict[str, Any]: ...
 def probe_system_topology() -> dict[str, Any]: ...
