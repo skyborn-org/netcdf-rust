@@ -745,6 +745,12 @@ fn simple_contiguous_with_datatype_size(
         let side = 1u64 << 20;
         bytes[dims_offset..dims_offset + 8].copy_from_slice(&side.to_le_bytes());
         bytes[dims_offset + 8..dims_offset + 16].copy_from_slice(&side.to_le_bytes());
+        // Keep the (fixture-declared) maximum extent at or above the new
+        // current extent so only the datatype corruption is under test.
+        for axis in 0..2 {
+            let max_offset = dims_offset + 16 + axis * 8;
+            bytes[max_offset..max_offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
         let storage_size_offset = dataset_address
             + find_bytes(&bytes[dataset_address..], &160u64.to_le_bytes())
                 .expect("contiguous storage size");
@@ -783,4 +789,25 @@ fn datatype_size_wider_than_supported_is_not_truncated() {
         err = *source;
     }
     assert!(matches!(err, Error::UnsupportedEncoding(_)), "{err}");
+}
+
+#[test]
+fn dataspace_current_dim_exceeding_declared_max_is_rejected() {
+    // simple_contiguous.h5 stores current dims (4, 5) followed by identical
+    // maximum dims; growing a current dim past its finite maximum is
+    // malformed and must be refused when the dataset is opened.
+    let Some(mut bytes) = fixture_bytes("simple_contiguous.h5") else {
+        eprintln!("SKIPPED: fixture simple_contiguous.h5 not found");
+        return;
+    };
+    let mut dims = 4u64.to_le_bytes().to_vec();
+    dims.extend_from_slice(&5u64.to_le_bytes());
+    let dims_offset = find_bytes(&bytes, &dims).expect("dataspace dimensions");
+    bytes[dims_offset..dims_offset + 8].copy_from_slice(&5u64.to_le_bytes());
+    let file = Hdf5File::from_vec(bytes).unwrap();
+    let err = expect_err(file.dataset("/data"));
+    assert!(
+        error_chain_contains_invalid_data(&err, "exceeds maximum size"),
+        "expected dataspace max-dim error, got: {err}"
+    );
 }

@@ -9,11 +9,22 @@
 //! type 0 or raw data chunk addresses for type 1. Internal nodes point to
 //! child B-tree nodes.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use std::collections::HashSet;
 
 use crate::chunk_index::ChunkSet;
 use crate::error::{Error, Result};
-use crate::io::Cursor;
+use crate::io::{u64_to_usize, Cursor};
 use crate::storage::Storage;
 
 /// Signature bytes for a v1 B-tree node: ASCII `TREE`.
@@ -87,8 +98,8 @@ impl BTreeV1Node {
         let left_sibling = cursor.read_offset(offset_size)?;
         let right_sibling = cursor.read_offset(offset_size)?;
 
-        let num_keys = entries_used as usize + 1;
-        let num_children = entries_used as usize;
+        let num_children = usize::from(entries_used);
+        let num_keys = num_children.saturating_add(1);
 
         let mut keys = Vec::with_capacity(num_keys);
         let mut children = Vec::with_capacity(num_children);
@@ -154,8 +165,13 @@ fn parse_raw_data_key(cursor: &mut Cursor, ndims: Option<u32>) -> Result<BTreeV1
     let chunk_size = cursor.read_u32_le()?;
     let filter_mask = cursor.read_u32_le()?;
 
-    let num_offsets = nd as usize + 1;
-    let mut offsets = Vec::with_capacity(num_offsets);
+    let num_offsets = usize::try_from(nd)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| {
+            Error::InvalidData("B-tree v1 ndims exceeds platform usize capacity".into())
+        })?;
+    let mut offsets = Vec::with_capacity(num_offsets.min(64));
     for _ in 0..num_offsets {
         // Fixed 64-bit dimension offset per the HDF5 spec — NOT size_of_offsets.
         offsets.push(cursor.read_u64_le()?);
@@ -310,7 +326,7 @@ fn collect_recursive(
         )));
     }
 
-    if address as usize >= context.data.len() {
+    if u64_to_usize(address)? >= context.data.len() {
         return Err(Error::OffsetOutOfBounds(address));
     }
 
@@ -327,7 +343,10 @@ fn collect_recursive(
     if node.level == 0 {
         // Leaf node — collect (key[i], child[i]) pairs.
         for (i, child_addr) in node.children.iter().enumerate() {
-            let include = match &node.keys[i] {
+            let key = node.keys.get(i).ok_or_else(|| {
+                Error::InvalidData("B-tree v1 node has fewer keys than children".into())
+            })?;
+            let include = match key {
                 BTreeV1Key::RawData { offsets, .. } => {
                     context.chunk_bounds.is_none_or(|(first, last)| {
                         offsets
@@ -335,8 +354,14 @@ fn collect_recursive(
                             .zip(context.chunk_dims.iter())
                             .enumerate()
                             .all(|(dim, (offset, chunk_dim))| {
-                                let chunk_index = *offset / u64::from(*chunk_dim);
-                                chunk_index >= first[dim] && chunk_index <= last[dim]
+                                let chunk_index =
+                                    offset.checked_div(u64::from(*chunk_dim)).unwrap_or(0);
+                                match (first.get(dim), last.get(dim)) {
+                                    (Some(lo), Some(hi)) => {
+                                        chunk_index >= *lo && chunk_index <= *hi
+                                    }
+                                    _ => false,
+                                }
                             })
                     })
                 }
@@ -344,13 +369,19 @@ fn collect_recursive(
             };
 
             if include {
-                results.push((node.keys[i].clone(), *child_addr));
+                results.push((key.clone(), *child_addr));
             }
         }
     } else {
         // Internal node — recurse into each child.
         for child_addr in &node.children {
-            collect_recursive(context, *child_addr, depth_remaining - 1, visited, results)?;
+            collect_recursive(
+                context,
+                *child_addr,
+                depth_remaining.saturating_sub(1),
+                visited,
+                results,
+            )?;
         }
     }
 
@@ -378,7 +409,7 @@ fn collect_recursive_storage(
         )));
     }
 
-    let header_len = 4 + 1 + 1 + 2 + 2 * usize::from(context.offset_size);
+    let header_len = 8usize.saturating_add(usize::from(context.offset_size).saturating_mul(2));
     let header = context.storage.read_range(address, header_len)?;
     let mut header_cursor = Cursor::new(header.as_ref());
     let sig = header_cursor.read_bytes(4)?;
@@ -397,10 +428,14 @@ fn collect_recursive_storage(
             })?;
             // chunk_size (4) + filter_mask (4), then (ndims + 1) dimension
             // offsets at a fixed 8 bytes each — NOT size_of_offsets (HDF5 spec).
-            8 + (usize::try_from(ndims).map_err(|_| {
-                Error::InvalidData("B-tree v1 ndims exceeds platform usize capacity".into())
-            })? + 1)
-                * 8
+            usize::try_from(ndims)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_mul(8))
+                .and_then(|n| n.checked_add(8))
+                .ok_or_else(|| {
+                    Error::InvalidData("B-tree v1 ndims exceeds platform usize capacity".into())
+                })?
         }
         _ => {
             return Err(Error::InvalidData(format!(
@@ -408,9 +443,12 @@ fn collect_recursive_storage(
             )));
         }
     };
-    let node_len = header_len
-        + (usize::from(entries_used) + 1) * key_size
-        + usize::from(entries_used) * usize::from(context.offset_size);
+    let entries = usize::from(entries_used);
+    let node_len = entries
+        .saturating_add(1)
+        .saturating_mul(key_size)
+        .saturating_add(entries.saturating_mul(usize::from(context.offset_size)))
+        .saturating_add(header_len);
     let node_bytes = context.storage.read_range(address, node_len)?;
     let mut cursor = Cursor::new(node_bytes.as_ref());
     let node = BTreeV1Node::parse(
@@ -422,7 +460,10 @@ fn collect_recursive_storage(
 
     if node.level == 0 {
         for (i, child_addr) in node.children.iter().enumerate() {
-            let include = match &node.keys[i] {
+            let key = node.keys.get(i).ok_or_else(|| {
+                Error::InvalidData("B-tree v1 node has fewer keys than children".into())
+            })?;
+            let include = match key {
                 BTreeV1Key::RawData { offsets, .. } => {
                     context.chunk_bounds.is_none_or(|(first, last)| {
                         offsets
@@ -430,15 +471,21 @@ fn collect_recursive_storage(
                             .zip(context.chunk_dims.iter())
                             .enumerate()
                             .all(|(dim, (offset, chunk_dim))| {
-                                let chunk_index = *offset / u64::from(*chunk_dim);
-                                chunk_index >= first[dim] && chunk_index <= last[dim]
+                                let chunk_index =
+                                    offset.checked_div(u64::from(*chunk_dim)).unwrap_or(0);
+                                match (first.get(dim), last.get(dim)) {
+                                    (Some(lo), Some(hi)) => {
+                                        chunk_index >= *lo && chunk_index <= *hi
+                                    }
+                                    _ => false,
+                                }
                             })
                     })
                 }
                 _ => true,
             };
 
-            let selected = match (&node.keys[i], context.chunk_set) {
+            let selected = match (key, context.chunk_set) {
                 (BTreeV1Key::RawData { offsets, .. }, Some(set)) => {
                     set.contains_offsets(offsets, context.chunk_dims)
                 }
@@ -446,19 +493,25 @@ fn collect_recursive_storage(
             };
 
             if include && selected {
-                results.push((node.keys[i].clone(), *child_addr));
+                results.push((key.clone(), *child_addr));
             }
         }
     } else {
         for (i, child_addr) in node.children.iter().enumerate() {
             if let Some(set) = context.chunk_set {
                 let low = raw_data_key_offsets(node.keys.get(i));
-                let high = raw_data_key_offsets(node.keys.get(i + 1));
+                let high = raw_data_key_offsets(node.keys.get(i.saturating_add(1)));
                 if !set.may_contain_between(low, high, context.chunk_dims) {
                     continue;
                 }
             }
-            collect_recursive_storage(context, *child_addr, depth_remaining - 1, visited, results)?;
+            collect_recursive_storage(
+                context,
+                *child_addr,
+                depth_remaining.saturating_sub(1),
+                visited,
+                results,
+            )?;
         }
     }
 

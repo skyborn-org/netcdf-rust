@@ -8,8 +8,19 @@
 //! The heap header stores metadata while the actual string data lives in a
 //! contiguous data segment elsewhere in the file.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use crate::error::{Error, Result};
-use crate::io::Cursor;
+use crate::io::{u64_to_usize, usize_to_u64, Cursor};
 use crate::storage::Storage;
 
 /// Signature bytes for a Local Heap: ASCII `HEAP`.
@@ -72,12 +83,9 @@ impl LocalHeap {
         offset_size: u8,
         length_size: u8,
     ) -> Result<Self> {
-        let header_len = 4
-            + 1
-            + 3
-            + usize::from(length_size)
-            + usize::from(length_size)
-            + usize::from(offset_size);
+        let header_len = 8usize
+            .saturating_add(usize::from(length_size).saturating_mul(2))
+            .saturating_add(usize::from(offset_size));
         let bytes = storage.read_range(address, header_len)?;
         let mut cursor = Cursor::new(bytes.as_ref());
         Self::parse(&mut cursor, offset_size, length_size)
@@ -94,23 +102,27 @@ impl LocalHeap {
             .data_segment_address
             .checked_add(offset)
             .ok_or(Error::OffsetOutOfBounds(offset))?;
-        let start = abs as usize;
+        let start = u64_to_usize(abs)?;
 
         if start >= file_data.len() {
             return Err(Error::OffsetOutOfBounds(abs));
         }
 
         // Find the null terminator within the data segment bounds.
-        let segment_end = (self.data_segment_address as usize)
-            .saturating_add(self.data_segment_size as usize)
-            .min(file_data.len());
+        let segment_end = self
+            .data_segment_address
+            .saturating_add(self.data_segment_size)
+            .min(usize_to_u64(file_data.len()));
+        let segment_end = u64_to_usize(segment_end)?;
 
-        let search_region = &file_data[start..segment_end];
+        let search_region = file_data
+            .get(start..segment_end)
+            .ok_or(Error::OffsetOutOfBounds(abs))?;
         let null_pos = search_region.iter().position(|&b| b == 0).ok_or_else(|| {
             Error::InvalidData("local heap string missing null terminator".into())
         })?;
 
-        let s = std::str::from_utf8(&search_region[..null_pos])
+        let s = std::str::from_utf8(search_region.get(..null_pos).unwrap_or(&[]))
             .map_err(|e| Error::InvalidData(format!("invalid UTF-8 in local heap string: {e}")))?;
 
         Ok(s.to_string())
@@ -129,7 +141,7 @@ impl LocalHeap {
         let nul = region.iter().position(|&b| b == 0).ok_or_else(|| {
             Error::InvalidData("local heap string missing null terminator".into())
         })?;
-        std::str::from_utf8(&region[..nul])
+        std::str::from_utf8(region.get(..nul).unwrap_or(&[]))
             .map(str::to_owned)
             .map_err(|e| Error::InvalidData(format!("invalid UTF-8 in local heap string: {e}")))
     }
@@ -154,7 +166,7 @@ impl LocalHeap {
         let null_pos = bytes.iter().position(|&b| b == 0).ok_or_else(|| {
             Error::InvalidData("local heap string missing null terminator".into())
         })?;
-        let s = std::str::from_utf8(&bytes[..null_pos])
+        let s = std::str::from_utf8(bytes.get(..null_pos).unwrap_or(&[]))
             .map_err(|e| Error::InvalidData(format!("invalid UTF-8 in local heap string: {e}")))?;
         Ok(s.to_string())
     }

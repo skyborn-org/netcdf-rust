@@ -1,3 +1,13 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 use crate::error::{Error, Result};
 
 const SCALE_FLOAT_DSCALE: u32 = 0;
@@ -16,6 +26,7 @@ const ORDER_BE: u32 = 1;
 const FILL_UNDEFINED: u32 = 0;
 const HEADER_SIZE: usize = 21;
 const TOTAL_PARAMS: usize = 20;
+const FILL_PARAM_START: usize = 8;
 
 #[derive(Clone, Copy)]
 struct ScaleOffsetParams<'a> {
@@ -62,7 +73,8 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
 
-        let mut remaining = count;
+        let mut remaining = u8::try_from(count)
+            .map_err(|_| filter_error("scaleoffset bit count does not fit in a byte"))?;
         let mut value = 0u16;
 
         while remaining > 0 {
@@ -71,20 +83,21 @@ impl<'a> BitReader<'a> {
                 .get(self.byte_idx)
                 .copied()
                 .ok_or_else(|| filter_error("scaleoffset packed stream ended early"))?;
-            let take = remaining.min(self.bits_left as usize);
-            let shift = self.bits_left as usize - take;
-            let chunk = (current >> shift) & low_mask(take);
-            value = (value << take) | u16::from(chunk);
-            self.bits_left -= take as u8;
-            remaining -= take;
+            let take = remaining.min(self.bits_left);
+            let shift = u32::from(self.bits_left.saturating_sub(take));
+            let chunk = current.checked_shr(shift).unwrap_or(0) & low_mask(usize::from(take));
+            value = value.checked_shl(u32::from(take)).unwrap_or(0) | u16::from(chunk);
+            self.bits_left = self.bits_left.saturating_sub(take);
+            remaining = remaining.saturating_sub(take);
 
             if self.bits_left == 0 {
-                self.byte_idx += 1;
+                self.byte_idx = self.byte_idx.saturating_add(1);
                 self.bits_left = 8;
             }
         }
 
-        Ok(value as u8)
+        u8::try_from(value)
+            .map_err(|_| filter_error("scaleoffset bit value does not fit in a byte"))
     }
 }
 
@@ -115,7 +128,9 @@ fn decompress_inner(
         return Err(Error::UnsupportedFilter("scaleoffset float E-scale".into()));
     }
 
-    if params.scale_type != SCALE_FLOAT_DSCALE && params.scale_factor as usize == full_width_bits {
+    if params.scale_type != SCALE_FLOAT_DSCALE
+        && usize::try_from(params.scale_factor).is_ok_and(|factor| factor == full_width_bits)
+    {
         validate_output_limit(data.len(), max_output_len)?;
         return Ok(data.to_vec());
     }
@@ -142,20 +157,30 @@ fn decompress_inner(
         ));
     }
 
-    let minbits = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let truncated = || filter_error("scaleoffset header is truncated");
+    let minbits_bytes = data
+        .get(..4)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .ok_or_else(truncated)?;
+    let minbits = usize_from_u32(u32::from_le_bytes(minbits_bytes), "scaleoffset minbits")?;
     if minbits > full_width_bits {
         return Err(filter_error(
             "scaleoffset header encodes more bits than the datatype can hold",
         ));
     }
 
-    let minval_size = usize::min(std::mem::size_of::<u64>(), data[4] as usize);
-    if HEADER_SIZE > data.len() || 5 + minval_size > data.len() {
-        return Err(filter_error("scaleoffset header is truncated"));
-    }
-
+    let minval_size = usize::min(
+        std::mem::size_of::<u64>(),
+        usize::from(data.get(4).copied().ok_or_else(truncated)?),
+    );
+    let minval_src = data
+        .get(5..5usize.saturating_add(minval_size))
+        .ok_or_else(truncated)?;
     let mut minval_bytes = [0u8; 8];
-    minval_bytes[..minval_size].copy_from_slice(&data[5..5 + minval_size]);
+    minval_bytes
+        .get_mut(..minval_size)
+        .ok_or_else(truncated)?
+        .copy_from_slice(minval_src);
     let minval = u64::from_le_bytes(minval_bytes);
 
     let total_size = params
@@ -185,13 +210,14 @@ fn decompress_inner(
             minbits,
             native_order: native_order(),
         };
-        unpack_packed(&mut out, params.element_count, &data[HEADER_SIZE..], packed)?;
+        let packed_data = data.get(HEADER_SIZE..).ok_or_else(truncated)?;
+        unpack_packed(&mut out, params.element_count, packed_data, packed)?;
     }
 
     match params.class {
         CLASS_INTEGER => postprocess_integers(&mut out, params, minbits, minval)?,
         CLASS_FLOAT => postprocess_floats(&mut out, params, minbits, minval)?,
-        _ => unreachable!(),
+        _ => return Err(filter_error("scaleoffset datatype class is not supported")),
     }
 
     if params.order != native_order() {
@@ -219,16 +245,23 @@ fn parse_params(client_data: &[u32]) -> Result<ScaleOffsetParams<'_>> {
         ));
     }
 
+    let param = |idx: usize| {
+        client_data
+            .get(idx)
+            .copied()
+            .ok_or_else(|| filter_error("scaleoffset client data is truncated"))
+    };
+
     Ok(ScaleOffsetParams {
         raw: client_data,
-        element_count: usize_from_u32(client_data[2], "scaleoffset element count")?,
-        class: client_data[3],
-        size: usize_from_u32(client_data[4], "scaleoffset datatype size")?,
-        sign: client_data[5],
-        order: client_data[6],
-        fill_available: client_data[7],
-        scale_type: client_data[0],
-        scale_factor: client_data[1] as i32,
+        element_count: usize_from_u32(param(2)?, "scaleoffset element count")?,
+        class: param(3)?,
+        size: usize_from_u32(param(4)?, "scaleoffset datatype size")?,
+        sign: param(5)?,
+        order: param(6)?,
+        fill_available: param(7)?,
+        scale_type: param(0)?,
+        scale_factor: i32::from_ne_bytes(param(1)?.to_ne_bytes()),
     })
 }
 
@@ -243,6 +276,16 @@ fn unpack_packed(
         .size
         .checked_mul(8)
         .ok_or_else(|| filter_error("scaleoffset datatype width overflowed"))?;
+    let skip_bits = dtype_len
+        .checked_sub(packed.minbits)
+        .ok_or_else(|| filter_error("scaleoffset minbits exceeds the datatype width"))?;
+    let skip_bytes = skip_bits / 8;
+    // Number of significant bits stored in the first (partial) packed byte.
+    let first_bits = match skip_bits % 8 {
+        0 => 8,
+        remainder => 8usize.saturating_sub(remainder),
+    };
+    let out_of_bounds = || filter_error("scaleoffset output range is out of bounds");
 
     for i in 0..element_count {
         let offset = i
@@ -250,38 +293,24 @@ fn unpack_packed(
             .ok_or_else(|| filter_error("scaleoffset output offset overflowed"))?;
         let slice = out
             .get_mut(offset..offset.saturating_add(packed.size))
-            .ok_or_else(|| filter_error("scaleoffset output range is out of bounds"))?;
+            .ok_or_else(out_of_bounds)?;
 
         match packed.native_order {
             ORDER_LE => {
-                let begin = packed.size - 1 - (dtype_len - packed.minbits) / 8;
+                let begin = packed
+                    .size
+                    .checked_sub(1)
+                    .and_then(|last| last.checked_sub(skip_bytes))
+                    .ok_or_else(out_of_bounds)?;
                 for k in (0..=begin).rev() {
-                    let bit_count = if k == begin {
-                        let remainder = (dtype_len - packed.minbits) % 8;
-                        if remainder == 0 {
-                            8
-                        } else {
-                            8 - remainder
-                        }
-                    } else {
-                        8
-                    };
-                    slice[k] = bits.read_bits(bit_count)?;
+                    let bit_count = if k == begin { first_bits } else { 8 };
+                    *slice.get_mut(k).ok_or_else(out_of_bounds)? = bits.read_bits(bit_count)?;
                 }
             }
             ORDER_BE => {
-                let begin = (dtype_len - packed.minbits) / 8;
-                for (k, byte) in slice.iter_mut().enumerate().take(packed.size).skip(begin) {
-                    let bit_count = if k == begin {
-                        let remainder = (dtype_len - packed.minbits) % 8;
-                        if remainder == 0 {
-                            8
-                        } else {
-                            8 - remainder
-                        }
-                    } else {
-                        8
-                    };
+                let begin = skip_bytes;
+                for (k, byte) in slice.iter_mut().enumerate().skip(begin) {
+                    let bit_count = if k == begin { first_bits } else { 8 };
                     *byte = bits.read_bits(bit_count)?;
                 }
             }
@@ -312,32 +341,30 @@ fn postprocess_integers(
     match params.sign {
         SIGN_UNSIGNED => {
             let min = truncate_unsigned(minval, params.size)?;
+            let fill_value = match &fill {
+                Some(fill_bytes) => Some(read_unsigned_native(fill_bytes)?),
+                None => None,
+            };
             for chunk in out.chunks_exact_mut(params.size) {
                 let raw = read_unsigned_native(chunk)?;
-                let value = if let Some(fill_bytes) = &fill {
-                    if raw == fill_marker {
-                        read_unsigned_native(fill_bytes)?
-                    } else {
-                        raw.wrapping_add(min)
-                    }
-                } else {
-                    raw.wrapping_add(min)
+                let value = match fill_value {
+                    Some(fill_value) if raw == fill_marker => fill_value,
+                    _ => raw.wrapping_add(min),
                 };
                 write_unsigned_native(chunk, value)?;
             }
         }
         SIGN_SIGNED => {
             let min = truncate_signed(minval, params.size)?;
+            let fill_value = match &fill {
+                Some(fill_bytes) => Some(read_signed_native(fill_bytes)?),
+                None => None,
+            };
             for chunk in out.chunks_exact_mut(params.size) {
                 let raw_unsigned = read_unsigned_native(chunk)?;
-                let value = if let Some(fill_bytes) = &fill {
-                    if raw_unsigned == fill_marker {
-                        read_signed_native(fill_bytes)?
-                    } else {
-                        read_signed_native(chunk)?.wrapping_add(min)
-                    }
-                } else {
-                    read_signed_native(chunk)?.wrapping_add(min)
+                let value = match fill_value {
+                    Some(fill_value) if raw_unsigned == fill_marker => fill_value,
+                    _ => read_signed_native(chunk)?.wrapping_add(min),
                 };
                 write_signed_native(chunk, value)?;
             }
@@ -369,38 +396,43 @@ fn postprocess_floats(
     } else {
         None
     };
+    let bad_chunk = || filter_error("scaleoffset floating-point chunk has an unexpected size");
 
     match params.size {
         4 => {
-            let min_bytes = truncate_minval_bytes(minval, 4)?;
-            let min = f32::from_ne_bytes(min_bytes[..4].try_into().unwrap());
+            let min = f32::from_ne_bytes(truncate_minval_bytes::<4>(minval));
+            let fill_value = match &fill {
+                Some(bytes) => Some(f32::from_ne_bytes(
+                    <[u8; 4]>::try_from(bytes.as_slice()).map_err(|_| bad_chunk())?,
+                )),
+                None => None,
+            };
             for chunk in out.chunks_exact_mut(4) {
-                let raw = i32::from_ne_bytes(chunk.try_into().unwrap());
-                let value = if let Some(fill_bytes) = &fill {
-                    if raw as u32 as u64 == fill_marker {
-                        f32::from_ne_bytes(fill_bytes.clone().try_into().unwrap())
-                    } else {
-                        (raw as f64 / scale) as f32 + min
+                let bytes = <[u8; 4]>::try_from(&*chunk).map_err(|_| bad_chunk())?;
+                let raw = i32::from_ne_bytes(bytes);
+                let value = match fill_value {
+                    Some(fill_value) if u64::from(u32::from_ne_bytes(bytes)) == fill_marker => {
+                        fill_value
                     }
-                } else {
-                    (raw as f64 / scale) as f32 + min
+                    _ => narrow_f32(f64::from(raw) / scale) + min,
                 };
                 chunk.copy_from_slice(&value.to_ne_bytes());
             }
         }
         8 => {
-            let min_bytes = truncate_minval_bytes(minval, 8)?;
-            let min = f64::from_ne_bytes(min_bytes[..8].try_into().unwrap());
+            let min = f64::from_ne_bytes(truncate_minval_bytes::<8>(minval));
+            let fill_value = match &fill {
+                Some(bytes) => Some(f64::from_ne_bytes(
+                    <[u8; 8]>::try_from(bytes.as_slice()).map_err(|_| bad_chunk())?,
+                )),
+                None => None,
+            };
             for chunk in out.chunks_exact_mut(8) {
-                let raw = i64::from_ne_bytes(chunk.try_into().unwrap());
-                let value = if let Some(fill_bytes) = &fill {
-                    if raw as u64 == fill_marker {
-                        f64::from_ne_bytes(fill_bytes.clone().try_into().unwrap())
-                    } else {
-                        raw as f64 / scale + min
-                    }
-                } else {
-                    raw as f64 / scale + min
+                let bytes = <[u8; 8]>::try_from(&*chunk).map_err(|_| bad_chunk())?;
+                let raw = i64::from_ne_bytes(bytes);
+                let value = match fill_value {
+                    Some(fill_value) if u64::from_ne_bytes(bytes) == fill_marker => fill_value,
+                    _ => raw as f64 / scale + min,
                 };
                 chunk.copy_from_slice(&value.to_ne_bytes());
             }
@@ -415,62 +447,59 @@ fn postprocess_floats(
     Ok(())
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "intentional f64 to f32 narrowing, matching the reference decoder"
+)]
+fn narrow_f32(value: f64) -> f32 {
+    value as f32
+}
+
 fn extract_fill_bytes(params: &[u32], size: usize) -> Result<Vec<u8>> {
+    let truncated = || filter_error("scaleoffset fill value is truncated");
+    let available_bytes = params
+        .len()
+        .saturating_sub(FILL_PARAM_START)
+        .saturating_mul(4);
+    if size > available_bytes {
+        return Err(truncated());
+    }
+
     let mut out = vec![0u8; size];
-    let mut idx = 8usize;
     if native_order() == ORDER_LE {
-        let mut pos = 0usize;
-        while pos < size {
-            let word = *params
-                .get(idx)
-                .ok_or_else(|| filter_error("scaleoffset fill value is truncated"))?;
-            let bytes = word.to_ne_bytes();
-            let take = (size - pos).min(4);
-            out[pos..pos + take].copy_from_slice(&bytes[..take]);
-            pos += take;
-            idx += 1;
+        for (chunk, idx) in out.chunks_mut(4).zip(FILL_PARAM_START..) {
+            let bytes = params.get(idx).ok_or_else(truncated)?.to_ne_bytes();
+            let src = bytes.get(..chunk.len()).ok_or_else(truncated)?;
+            chunk.copy_from_slice(src);
         }
     } else {
-        let mut remaining = size;
-        let mut pos = size.saturating_sub(remaining.min(4));
-        while remaining >= 4 {
-            let word = *params
-                .get(idx)
-                .ok_or_else(|| filter_error("scaleoffset fill value is truncated"))?;
-            out[pos..pos + 4].copy_from_slice(&word.to_ne_bytes());
-            idx += 1;
-            remaining -= 4;
-            if remaining >= 4 {
-                pos -= 4;
-            } else if remaining > 0 {
-                pos -= remaining;
-            }
-        }
-        if remaining > 0 {
-            let word = *params
-                .get(idx)
-                .ok_or_else(|| filter_error("scaleoffset fill value is truncated"))?;
-            let bytes = word.to_ne_bytes();
-            out[..remaining].copy_from_slice(&bytes[4 - remaining..]);
+        // Words fill the output from the end; a short leading chunk takes the
+        // low-order bytes of its word.
+        for (chunk, idx) in out.rchunks_mut(4).zip(FILL_PARAM_START..) {
+            let bytes = params.get(idx).ok_or_else(truncated)?.to_ne_bytes();
+            let start = 4usize.saturating_sub(chunk.len());
+            let src = bytes.get(start..).ok_or_else(truncated)?;
+            chunk.copy_from_slice(src);
         }
     }
     Ok(out)
 }
 
-fn truncate_minval_bytes(minval: u64, size: usize) -> Result<Vec<u8>> {
-    match size {
-        4 | 8 => {
-            let bytes = minval.to_ne_bytes();
-            if native_order() == ORDER_LE {
-                Ok(bytes[..size].to_vec())
-            } else {
-                Ok(bytes[8 - size..].to_vec())
-            }
+/// Low `N` bytes of `minval`, laid out in native byte order.
+fn truncate_minval_bytes<const N: usize>(minval: u64) -> [u8; N] {
+    let bytes = minval.to_ne_bytes();
+    let src = if native_order() == ORDER_LE {
+        bytes.get(..N)
+    } else {
+        bytes.get(8usize.saturating_sub(N)..)
+    };
+    let mut out = [0u8; N];
+    if let Some(src) = src {
+        if src.len() == N {
+            out.copy_from_slice(src);
         }
-        _ => Err(filter_error(
-            "scaleoffset floating-point size is not supported",
-        )),
     }
+    out
 }
 
 fn truncate_unsigned(minval: u64, size: usize) -> Result<u64> {
@@ -479,84 +508,74 @@ fn truncate_unsigned(minval: u64, size: usize) -> Result<u64> {
         2 => minval & 0xFFFF,
         4 => minval & 0xFFFF_FFFF,
         8 => minval,
-        _ => {
-            return Err(filter_error(
-                "scaleoffset integer decode only supports 1-, 2-, 4-, and 8-byte values",
-            ))
-        }
+        _ => return Err(unsupported_int_size()),
     })
 }
 
 fn truncate_signed(minval: u64, size: usize) -> Result<i64> {
+    let le = minval.to_le_bytes();
+    let [b0, b1, b2, b3, ..] = le;
     Ok(match size {
-        1 => i8::from_ne_bytes([minval.to_ne_bytes()[0]]) as i64,
-        2 => i16::from_ne_bytes(minval.to_ne_bytes()[..2].try_into().unwrap()) as i64,
-        4 => i32::from_ne_bytes(minval.to_ne_bytes()[..4].try_into().unwrap()) as i64,
-        8 => i64::from_ne_bytes(minval.to_ne_bytes()),
-        _ => {
-            return Err(filter_error(
-                "scaleoffset integer decode only supports 1-, 2-, 4-, and 8-byte values",
-            ))
-        }
+        1 => i64::from(i8::from_le_bytes([b0])),
+        2 => i64::from(i16::from_le_bytes([b0, b1])),
+        4 => i64::from(i32::from_le_bytes([b0, b1, b2, b3])),
+        8 => i64::from_le_bytes(le),
+        _ => return Err(unsupported_int_size()),
     })
+}
+
+fn unsupported_int_size() -> Error {
+    filter_error("scaleoffset integer decode only supports 1-, 2-, 4-, and 8-byte values")
 }
 
 fn read_unsigned_native(bytes: &[u8]) -> Result<u64> {
-    Ok(match bytes.len() {
-        1 => bytes[0] as u64,
-        2 => u16::from_ne_bytes(bytes.try_into().unwrap()) as u64,
-        4 => u32::from_ne_bytes(bytes.try_into().unwrap()) as u64,
-        8 => u64::from_ne_bytes(bytes.try_into().unwrap()),
-        _ => {
-            return Err(filter_error(
-                "scaleoffset integer decode only supports 1-, 2-, 4-, and 8-byte values",
-            ))
+    let value = match *bytes {
+        [b0] => Some(u64::from(b0)),
+        [b0, b1] => Some(u64::from(u16::from_ne_bytes([b0, b1]))),
+        [b0, b1, b2, b3] => Some(u64::from(u32::from_ne_bytes([b0, b1, b2, b3]))),
+        [b0, b1, b2, b3, b4, b5, b6, b7] => {
+            Some(u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
         }
-    })
+        _ => None,
+    };
+    value.ok_or_else(unsupported_int_size)
+}
+
+/// Writes the low `bytes.len()` bytes (native layout) of a 64-bit value.
+fn write_low_native(bytes: &mut [u8], full: [u8; 8]) -> Result<()> {
+    let len = bytes.len();
+    if !matches!(len, 1 | 2 | 4 | 8) {
+        return Err(unsupported_int_size());
+    }
+    let src = if native_order() == ORDER_LE {
+        full.get(..len)
+    } else {
+        full.get(8usize.saturating_sub(len)..)
+    };
+    let src = src.ok_or_else(unsupported_int_size)?;
+    bytes.copy_from_slice(src);
+    Ok(())
 }
 
 fn write_unsigned_native(bytes: &mut [u8], value: u64) -> Result<()> {
-    match bytes.len() {
-        1 => bytes[0] = value as u8,
-        2 => bytes.copy_from_slice(&(value as u16).to_ne_bytes()),
-        4 => bytes.copy_from_slice(&(value as u32).to_ne_bytes()),
-        8 => bytes.copy_from_slice(&value.to_ne_bytes()),
-        _ => {
-            return Err(filter_error(
-                "scaleoffset integer decode only supports 1-, 2-, 4-, and 8-byte values",
-            ))
-        }
-    }
-    Ok(())
+    write_low_native(bytes, value.to_ne_bytes())
 }
 
 fn read_signed_native(bytes: &[u8]) -> Result<i64> {
-    Ok(match bytes.len() {
-        1 => i8::from_ne_bytes([bytes[0]]) as i64,
-        2 => i16::from_ne_bytes(bytes.try_into().unwrap()) as i64,
-        4 => i32::from_ne_bytes(bytes.try_into().unwrap()) as i64,
-        8 => i64::from_ne_bytes(bytes.try_into().unwrap()),
-        _ => {
-            return Err(filter_error(
-                "scaleoffset integer decode only supports 1-, 2-, 4-, and 8-byte values",
-            ))
+    let value = match *bytes {
+        [b0] => Some(i64::from(i8::from_ne_bytes([b0]))),
+        [b0, b1] => Some(i64::from(i16::from_ne_bytes([b0, b1]))),
+        [b0, b1, b2, b3] => Some(i64::from(i32::from_ne_bytes([b0, b1, b2, b3]))),
+        [b0, b1, b2, b3, b4, b5, b6, b7] => {
+            Some(i64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
         }
-    })
+        _ => None,
+    };
+    value.ok_or_else(unsupported_int_size)
 }
 
 fn write_signed_native(bytes: &mut [u8], value: i64) -> Result<()> {
-    match bytes.len() {
-        1 => bytes[0] = value as i8 as u8,
-        2 => bytes.copy_from_slice(&(value as i16).to_ne_bytes()),
-        4 => bytes.copy_from_slice(&(value as i32).to_ne_bytes()),
-        8 => bytes.copy_from_slice(&value.to_ne_bytes()),
-        _ => {
-            return Err(filter_error(
-                "scaleoffset integer decode only supports 1-, 2-, 4-, and 8-byte values",
-            ))
-        }
-    }
-    Ok(())
+    write_low_native(bytes, value.to_ne_bytes())
 }
 
 fn swap_endian_in_place(bytes: &mut [u8], element_size: usize) {
@@ -570,12 +589,12 @@ fn swap_endian_in_place(bytes: &mut [u8], element_size: usize) {
 
 fn bit_marker(minbits: usize) -> u64 {
     if minbits == 0 {
-        0
-    } else if minbits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << minbits) - 1
+        return 0;
     }
+    u32::try_from(minbits)
+        .ok()
+        .and_then(|bits| 1u64.checked_shl(bits))
+        .map_or(u64::MAX, |power| power.saturating_sub(1))
 }
 
 fn native_order() -> u32 {
@@ -594,7 +613,8 @@ fn low_mask(bits: usize) -> u8 {
     if bits >= 8 {
         u8::MAX
     } else {
-        ((1u16 << bits) - 1) as u8
+        let unused = 8u32.saturating_sub(u32::try_from(bits).unwrap_or(8));
+        u8::MAX.checked_shr(unused).unwrap_or(0)
     }
 }
 

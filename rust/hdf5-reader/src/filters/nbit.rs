@@ -1,3 +1,13 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 use crate::error::{Error, Result};
 
 const NBIT_CLASS_ATOMIC: u32 = 1;
@@ -46,12 +56,8 @@ impl TypeDesc {
             TypeDesc::Atomic(desc) => decode_atomic(out, offset, bits, desc),
             TypeDesc::Array { size, base } => {
                 let base_size = base.size();
-                if base_size == 0 || size % base_size != 0 {
-                    return Err(filter_error(
-                        "nbit array size is inconsistent with its base type",
-                    ));
-                }
-                for i in 0..(*size / base_size) {
+                let count = array_len(*size, base_size)?;
+                for i in 0..count {
                     let at = i
                         .checked_mul(base_size)
                         .and_then(|n| n.checked_add(offset))
@@ -114,11 +120,8 @@ impl<'a> BitReader<'a> {
                 "nbit attempted to read more than one byte of packed bits",
             ));
         }
-        if count == 0 {
-            return Ok(0);
-        }
-
-        let mut remaining = count;
+        let mut remaining =
+            u8::try_from(count).map_err(|_| filter_error("nbit bit count does not fit in u8"))?;
         let mut value = 0u16;
 
         while remaining > 0 {
@@ -127,20 +130,21 @@ impl<'a> BitReader<'a> {
                 .get(self.byte_idx)
                 .copied()
                 .ok_or_else(|| filter_error("nbit packed stream ended early"))?;
-            let take = remaining.min(self.bits_left as usize);
-            let shift = self.bits_left as usize - take;
-            let chunk = (current >> shift) & low_mask(take);
-            value = (value << take) | u16::from(chunk);
-            self.bits_left -= take as u8;
-            remaining -= take;
+            let take = remaining.min(self.bits_left);
+            let shift = self.bits_left.saturating_sub(take);
+            let chunk =
+                current.checked_shr(u32::from(shift)).unwrap_or(0) & low_mask(usize::from(take));
+            value = value.checked_shl(u32::from(take)).unwrap_or(0) | u16::from(chunk);
+            self.bits_left = self.bits_left.saturating_sub(take);
+            remaining = remaining.saturating_sub(take);
 
             if self.bits_left == 0 {
-                self.byte_idx += 1;
+                self.byte_idx = self.byte_idx.saturating_add(1);
                 self.bits_left = 8;
             }
         }
 
-        Ok(value as u8)
+        u8::try_from(value).map_err(|_| filter_error("nbit decoded value exceeds one byte"))
     }
 }
 
@@ -156,28 +160,39 @@ pub fn decompress_with_limit(
     decompress_inner(data, client_data, Some(max_output_len))
 }
 
+/// Number of base elements in an array of `size` bytes, or an error when the
+/// base size is zero or does not divide `size`.
+fn array_len(size: usize, base_size: usize) -> Result<usize> {
+    match (size.checked_div(base_size), size.checked_rem(base_size)) {
+        (Some(count), Some(0)) => Ok(count),
+        _ => Err(filter_error(
+            "nbit array size is inconsistent with its base type",
+        )),
+    }
+}
+
 fn decompress_inner(
     data: &[u8],
     client_data: &[u32],
     max_output_len: Option<usize>,
 ) -> Result<Vec<u8>> {
-    if client_data.len() < 3 {
+    let &[param_count, no_op_flag, element_count, ..] = client_data else {
         return Err(filter_error("nbit filter is missing required client data"));
-    }
+    };
 
-    let expected = usize_from_u32(client_data[0], "nbit parameter count")?;
+    let expected = usize_from_u32(param_count, "nbit parameter count")?;
     if client_data.len() != expected {
         return Err(filter_error(
             "nbit client data length does not match the encoded parameter count",
         ));
     }
 
-    if client_data[1] != 0 {
+    if no_op_flag != 0 {
         validate_output_limit(data.len(), max_output_len)?;
         return Ok(data.to_vec());
     }
 
-    let element_count = usize_from_u32(client_data[2], "nbit element count")?;
+    let element_count = usize_from_u32(element_count, "nbit element count")?;
     let mut index = 3;
     let desc = parse_desc(client_data, &mut index)?;
     if index != client_data.len() {
@@ -195,7 +210,10 @@ fn decompress_inner(
     let mut bits = BitReader::new(data);
 
     for i in 0..element_count {
-        desc.decode_into(&mut out, i * size, &mut bits)?;
+        let at = i
+            .checked_mul(size)
+            .ok_or_else(|| filter_error("nbit output size overflowed"))?;
+        desc.decode_into(&mut out, at, &mut bits)?;
     }
 
     Ok(out)
@@ -212,11 +230,22 @@ fn validate_output_limit(len: usize, max_output_len: Option<usize>) -> Result<()
     Ok(())
 }
 
+/// Maximum nesting of array/compound descriptors accepted from client data.
+const MAX_DESC_DEPTH: usize = 32;
+
 fn parse_desc(params: &[u32], index: &mut usize) -> Result<TypeDesc> {
+    parse_desc_at(params, index, 0)
+}
+
+fn parse_desc_at(params: &[u32], index: &mut usize, depth: usize) -> Result<TypeDesc> {
+    if depth > MAX_DESC_DEPTH {
+        return Err(filter_error("nbit type descriptor nesting is too deep"));
+    }
     let class = *params
         .get(*index)
         .ok_or_else(|| filter_error("nbit client data ended while parsing a type descriptor"))?;
-    *index += 1;
+    *index = index.saturating_add(1);
+    let child_depth = depth.saturating_add(1);
 
     match class {
         NBIT_CLASS_ATOMIC => {
@@ -235,13 +264,8 @@ fn parse_desc(params: &[u32], index: &mut usize) -> Result<TypeDesc> {
         }
         NBIT_CLASS_ARRAY => {
             let size = next_usize(params, index, "nbit array size")?;
-            let base = parse_desc(params, index)?;
-            let base_size = base.size();
-            if base_size == 0 || size % base_size != 0 {
-                return Err(filter_error(
-                    "nbit array size is inconsistent with its base type",
-                ));
-            }
+            let base = parse_desc_at(params, index, child_depth)?;
+            array_len(size, base.size())?;
             Ok(TypeDesc::Array {
                 size,
                 base: Box::new(base),
@@ -250,10 +274,17 @@ fn parse_desc(params: &[u32], index: &mut usize) -> Result<TypeDesc> {
         NBIT_CLASS_COMPOUND => {
             let size = next_usize(params, index, "nbit compound size")?;
             let member_count = next_usize(params, index, "nbit compound member count")?;
+            // Each member needs at least an offset word and a class word.
+            let remaining_words = params.len().saturating_sub(*index);
+            if member_count > remaining_words / 2 {
+                return Err(filter_error(
+                    "nbit compound member count exceeds the remaining client data",
+                ));
+            }
             let mut members = Vec::with_capacity(member_count);
             for _ in 0..member_count {
                 let member_offset = next_usize(params, index, "nbit compound member offset")?;
-                let member = parse_desc(params, index)?;
+                let member = parse_desc_at(params, index, child_depth)?;
                 members.push((member_offset, member));
             }
             Ok(TypeDesc::Compound { size, members })
@@ -278,39 +309,59 @@ fn decode_atomic(
         .get_mut(offset..end)
         .ok_or_else(|| filter_error("nbit output range is out of bounds"))?;
 
-    let datatype_len = desc.size * 8;
-    let (begin, end_idx, ascending) = match desc.order {
-        NBIT_ORDER_LE => {
-            let begin = if (desc.precision + desc.offset) % 8 != 0 {
-                (desc.precision + desc.offset) / 8
-            } else {
-                (desc.precision + desc.offset) / 8 - 1
-            };
-            (begin, desc.offset / 8, false)
-        }
-        NBIT_ORDER_BE => {
-            let begin = (datatype_len - desc.precision - desc.offset) / 8;
-            let end = if desc.offset % 8 != 0 {
-                (datatype_len - desc.offset) / 8
-            } else {
-                (datatype_len - desc.offset) / 8 - 1
-            };
-            (begin, end, true)
-        }
-        _ => return Err(filter_error("nbit encountered an unknown byte order")),
-    };
+    let (datatype_len, begin, end_idx, ascending) = atomic_layout(desc)
+        .ok_or_else(|| filter_error("nbit atomic descriptor is inconsistent"))?;
 
     if ascending {
-        for (k, byte) in slice.iter_mut().enumerate().take(end_idx + 1).skip(begin) {
+        for (k, byte) in slice
+            .iter_mut()
+            .enumerate()
+            .take(end_idx.saturating_add(1))
+            .skip(begin)
+        {
             *byte = read_atomic_byte(bits, desc, datatype_len, begin, end_idx, k)?;
         }
     } else {
         for k in (end_idx..=begin).rev() {
-            slice[k] = read_atomic_byte(bits, desc, datatype_len, begin, end_idx, k)?;
+            let byte = slice
+                .get_mut(k)
+                .ok_or_else(|| filter_error("nbit output range is out of bounds"))?;
+            *byte = read_atomic_byte(bits, desc, datatype_len, begin, end_idx, k)?;
         }
     }
 
     Ok(())
+}
+
+/// `(datatype bit width, first byte, last byte, ascending)` of an atomic
+/// descriptor, or `None` for an unknown order or inconsistent geometry.
+fn atomic_layout(desc: &AtomicDesc) -> Option<(usize, usize, usize, bool)> {
+    let datatype_len = desc.size.checked_mul(8)?;
+    match desc.order {
+        NBIT_ORDER_LE => {
+            let sum = desc.precision.checked_add(desc.offset)?;
+            let begin = if sum % 8 != 0 {
+                sum / 8
+            } else {
+                (sum / 8).checked_sub(1)?
+            };
+            Some((datatype_len, begin, desc.offset / 8, false))
+        }
+        NBIT_ORDER_BE => {
+            let begin = datatype_len
+                .checked_sub(desc.precision)?
+                .checked_sub(desc.offset)?
+                / 8;
+            let span = datatype_len.checked_sub(desc.offset)? / 8;
+            let end = if desc.offset % 8 != 0 {
+                span
+            } else {
+                span.checked_sub(1)?
+            };
+            Some((datatype_len, begin, end, true))
+        }
+        _ => None,
+    }
 }
 
 fn read_atomic_byte(
@@ -321,36 +372,55 @@ fn read_atomic_byte(
     end: usize,
     byte_index: usize,
 ) -> Result<u8> {
-    let (bit_count, bit_offset) = if begin != end {
+    let (bit_count, bit_offset): (usize, u32) = if begin != end {
         if byte_index == begin {
-            let remainder = (datatype_len - desc.precision - desc.offset) % 8;
-            (if remainder == 0 { 8 } else { 8 - remainder }, 0)
+            let used = desc.precision.saturating_add(desc.offset);
+            let remainder = datatype_len.saturating_sub(used) % 8;
+            (
+                if remainder == 0 {
+                    8
+                } else {
+                    8usize.saturating_sub(remainder)
+                },
+                0,
+            )
         } else if byte_index == end {
-            let bit_count = if desc.offset % 8 == 0 {
+            let bit_count: usize = if desc.offset % 8 == 0 {
                 8
             } else {
-                8 - (desc.offset % 8)
+                8usize.saturating_sub(desc.offset % 8)
             };
-            (bit_count, 8 - bit_count)
+            (
+                bit_count,
+                u32::try_from(8usize.saturating_sub(bit_count)).unwrap_or(0),
+            )
         } else {
             (8, 0)
         }
     } else {
-        (desc.precision, desc.offset % 8)
+        (desc.precision, u32::try_from(desc.offset % 8).unwrap_or(0))
     };
 
     let value = bits.read_bits(bit_count)?;
-    Ok(value << bit_offset)
+    Ok(value.checked_shl(bit_offset).unwrap_or(0))
 }
 
 fn validate_atomic(desc: &AtomicDesc) -> Result<()> {
     if desc.size == 0 {
         return Err(filter_error("nbit atomic size must be non-zero"));
     }
-    if desc.precision == 0 || desc.precision > desc.size * 8 {
+    let width = desc
+        .size
+        .checked_mul(8)
+        .ok_or_else(|| filter_error("nbit atomic size overflowed"))?;
+    if desc.precision == 0 || desc.precision > width {
         return Err(filter_error("nbit atomic precision is invalid"));
     }
-    if desc.precision + desc.offset > desc.size * 8 {
+    if desc
+        .precision
+        .checked_add(desc.offset)
+        .is_none_or(|n| n > width)
+    {
         return Err(filter_error(
             "nbit atomic precision and offset exceed the type width",
         ));
@@ -362,7 +432,7 @@ fn next_u32(params: &[u32], index: &mut usize, what: &str) -> Result<u32> {
     let value = *params
         .get(*index)
         .ok_or_else(|| filter_error(&format!("{what} is missing")))?;
-    *index += 1;
+    *index = index.saturating_add(1);
     Ok(value)
 }
 
@@ -375,11 +445,11 @@ fn usize_from_u32(value: u32, what: &str) -> Result<usize> {
 }
 
 fn low_mask(bits: usize) -> u8 {
-    if bits >= 8 {
-        u8::MAX
-    } else {
-        ((1u16 << bits) - 1) as u8
-    }
+    let mask = u32::try_from(bits)
+        .ok()
+        .and_then(|b| 1u16.checked_shl(b))
+        .map_or(u16::MAX, |v| v.saturating_sub(1));
+    u8::try_from(mask).unwrap_or(u8::MAX)
 }
 
 fn filter_error(message: &str) -> Error {
@@ -589,5 +659,26 @@ mod tests {
 
         let decoded = decompress(&encoded, &client_data).unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn deeply_nested_descriptor_is_rejected() {
+        // Chain of single-element arrays nested far past the depth bound.
+        let mut params = vec![0u32, 0, 1];
+        for _ in 0..1000 {
+            params.push(NBIT_CLASS_ARRAY);
+            params.push(1);
+        }
+        params.extend_from_slice(&[NBIT_CLASS_ATOMIC, 1, NBIT_ORDER_LE, 8, 0]);
+        params[0] = u32::try_from(params.len()).unwrap();
+        let err = decompress(&[0; 4], &params).unwrap_err();
+        assert!(err.to_string().contains("too deep"));
+    }
+
+    #[test]
+    fn huge_compound_member_count_is_rejected_before_allocation() {
+        let params = vec![6u32, 0, 1, NBIT_CLASS_COMPOUND, 4, u32::MAX];
+        let err = decompress(&[0; 4], &params).unwrap_err();
+        assert!(err.to_string().contains("member count"));
     }
 }

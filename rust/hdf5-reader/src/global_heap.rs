@@ -8,12 +8,23 @@
 //! An object with index 0 marks the free space sentinel and terminates
 //! parsing of the collection.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use std::sync::Arc;
 
 use lru::LruCache;
 
 use crate::error::{Error, Result};
-use crate::io::Cursor;
+use crate::io::{u64_to_usize, Cursor};
 use crate::storage::Storage;
 
 /// Signature bytes for a Global Heap Collection: ASCII `GCOL`.
@@ -86,7 +97,7 @@ impl GlobalHeapCollection {
         loop {
             // Check if we have enough room for at least an object header
             // (2 + 2 + 4 + length_size bytes minimum).
-            let min_obj_header = 8 + length_size as u64;
+            let min_obj_header = 8u64.saturating_add(u64::from(length_size));
             if cursor.position().saturating_add(min_obj_header) > collection_end {
                 break;
             }
@@ -120,7 +131,7 @@ impl GlobalHeapCollection {
             // Object data is padded to an 8-byte boundary.
             let padding = obj_size.wrapping_neg() & 7;
             if padding > 0 && cursor.position().saturating_add(padding) <= collection_end {
-                cursor.skip(padding as usize)?;
+                cursor.skip(u64_to_usize(padding)?)?;
             }
 
             objects.push(GlobalHeapObject {
@@ -140,7 +151,7 @@ impl GlobalHeapCollection {
         offset_size: u8,
         length_size: u8,
     ) -> Result<Self> {
-        let header_len = 4 + 1 + 3 + usize::from(length_size);
+        let header_len = 8usize.saturating_add(usize::from(length_size));
         let header = storage.read_range(address, header_len)?;
         let mut cursor = Cursor::new(header.as_ref());
         let sig = cursor.read_bytes(4)?;
@@ -174,7 +185,9 @@ impl GlobalHeapCollection {
     }
 
     fn data_bytes(&self) -> usize {
-        self.objects.iter().map(|object| object.data.len()).sum()
+        self.objects
+            .iter()
+            .fold(0usize, |acc, object| acc.saturating_add(object.data.len()))
     }
 }
 
@@ -209,13 +222,13 @@ impl GlobalHeapCache {
     /// newest collection always stays, however large, because the next element of the read
     /// that loaded it most likely needs it again.
     pub(crate) fn insert(&mut self, address: u64, collection: Arc<GlobalHeapCollection>) {
-        self.bytes += collection.data_bytes();
+        self.bytes = self.bytes.saturating_add(collection.data_bytes());
         if let Some(replaced) = self.collections.put(address, collection) {
-            self.bytes -= replaced.data_bytes();
+            self.bytes = self.bytes.saturating_sub(replaced.data_bytes());
         }
         while self.bytes > self.max_bytes && self.collections.len() > 1 {
             if let Some((_, evicted)) = self.collections.pop_lru() {
-                self.bytes -= evicted.data_bytes();
+                self.bytes = self.bytes.saturating_sub(evicted.data_bytes());
             }
         }
     }

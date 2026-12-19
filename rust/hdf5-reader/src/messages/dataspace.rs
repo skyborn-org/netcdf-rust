@@ -67,6 +67,7 @@ fn parse_v1(cursor: &mut Cursor<'_>, length_size: u8) -> Result<DataspaceMessage
     } else {
         None
     };
+    validate_dims_within_max(&dims, max_dims.as_deref())?;
 
     if has_permutation {
         // Skip permutation indices — each is `length_size` bytes.
@@ -81,6 +82,21 @@ fn parse_v1(cursor: &mut Cursor<'_>, length_size: u8) -> Result<DataspaceMessage
         max_dims,
         dataspace_type,
     })
+}
+
+/// Reject dataspaces whose current extent exceeds a finite declared maximum.
+fn validate_dims_within_max(dims: &[u64], max_dims: Option<&[u64]>) -> Result<()> {
+    let Some(max_dims) = max_dims else {
+        return Ok(());
+    };
+    for (axis, (cur, max)) in dims.iter().zip(max_dims.iter()).enumerate() {
+        if *max != UNLIMITED && cur > max {
+            return Err(Error::InvalidData(format!(
+                "dataspace dimension {axis} current size {cur} exceeds maximum size {max}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Version 2 dataspace message.
@@ -117,6 +133,7 @@ fn parse_v2(cursor: &mut Cursor<'_>, length_size: u8) -> Result<DataspaceMessage
     } else {
         None
     };
+    validate_dims_within_max(&dims, max_dims.as_deref())?;
 
     Ok(DataspaceMessage {
         rank,
@@ -255,5 +272,29 @@ mod tests {
 
         let err = msg.num_elements().unwrap_err();
         assert!(err.to_string().contains("element count"));
+    }
+
+    fn v2_with_max(cur: u64, max: u64) -> Vec<u8> {
+        let mut data = vec![0x02, 0x01, 0x01, 0x01];
+        data.extend_from_slice(&cur.to_le_bytes());
+        data.extend_from_slice(&max.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn reject_current_dim_exceeding_max() {
+        let data = v2_with_max(11, 10);
+        let mut cursor = Cursor::new(&data);
+        let err = parse(&mut cursor, 8, 8, data.len()).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)));
+    }
+
+    #[test]
+    fn accept_current_dim_within_or_unlimited_max() {
+        for (cur, max) in [(10, 10), (3, 10), (u64::MAX - 1, UNLIMITED)] {
+            let data = v2_with_max(cur, max);
+            let mut cursor = Cursor::new(&data);
+            assert!(parse(&mut cursor, 8, 8, data.len()).is_ok());
+        }
     }
 }

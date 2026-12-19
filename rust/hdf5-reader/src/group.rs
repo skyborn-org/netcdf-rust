@@ -636,7 +636,10 @@ impl Group {
                         .map_err(|_| Error::InvalidData("heap segment exceeds usize".into()))?;
                     heap_bytes = Some(self.context.read_range(heap.data_segment_address, len)?);
                 }
-                let heap_segment = heap_bytes.as_ref().expect("loaded for first name").as_ref();
+                let heap_segment = heap_bytes
+                    .as_ref()
+                    .ok_or_else(|| Error::InvalidData("local heap segment not loaded".into()))?
+                    .as_ref();
                 let name = heap.get_string_segment(entry.link_name_offset, heap_segment)?;
                 let target = if entry.cache_type == 2 {
                     // A soft link: the scratch pad holds the local heap offset

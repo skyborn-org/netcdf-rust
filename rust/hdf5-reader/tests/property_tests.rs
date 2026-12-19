@@ -19,7 +19,35 @@ fn arb_chunk_data() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    // `ProptestConfig::default()` honors the `PROPTEST_CASES` env override.
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Byte accounting must stay exact regardless of slot/byte evictions.
+    #[test]
+    fn cache_byte_accounting_matches_residents(
+        ops in prop::collection::vec((0u64..16, 1usize..=64), 1..200),
+        max_slots in 1usize..8,
+    ) {
+        let cache = ChunkCache::new(256, max_slots);
+        for (n, len) in ops {
+            let key = ChunkKey { dataset_addr: 1, chunk_offsets: SmallVec::from_vec(vec![n]) };
+            cache.insert(key, vec![0u8; len]);
+            let stats = cache.stats();
+            prop_assert!(stats.current_bytes <= 256);
+            prop_assert!(stats.entries <= max_slots);
+        }
+        let mut resident = 0usize;
+        for n in 0u64..16 {
+            let key = ChunkKey { dataset_addr: 1, chunk_offsets: SmallVec::from_vec(vec![n]) };
+            if let Some(v) = cache.get(&key) {
+                resident += v.len();
+            }
+        }
+        prop_assert_eq!(cache.stats().current_bytes, resident);
+    }
 
     /// Inserting data into the cache and immediately retrieving it by the same
     /// key must return the exact bytes that were inserted.

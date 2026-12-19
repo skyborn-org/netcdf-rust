@@ -8,6 +8,17 @@
 //! This module parses the heap header and provides object extraction for
 //! managed, tiny, and unfiltered huge object IDs.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -223,7 +234,14 @@ impl FractalHeap {
         // Verify checksum.
         let checksum_end = cursor.position();
         let stored_checksum = cursor.read_u32_le()?;
-        let computed = jenkins_lookup3(&cursor.data()[start as usize..checksum_end as usize]);
+        let hashed = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(checksum_end).ok())
+            .and_then(|(from, to)| cursor.data().get(from..to))
+            .ok_or_else(|| {
+                Error::InvalidData("fractal heap header checksum range is out of bounds".into())
+            })?;
+        let computed = jenkins_lookup3(hashed);
         if computed != stored_checksum {
             return Err(Error::ChecksumMismatch {
                 expected: stored_checksum,
@@ -267,9 +285,30 @@ impl FractalHeap {
         offset_size: u8,
         length_size: u8,
     ) -> Result<Self> {
-        let max_header_len = 256usize;
+        // The header size depends on `io_filters_len`, which sits right after
+        // the signature (4), version (1) and heap ID length (2).
+        let prefix = storage.read_range(address, 9)?;
+        let io_filters_len = prefix
+            .get(7..9)
+            .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| Error::InvalidData("fractal heap header is truncated".into()))?;
+        let offsets = usize::from(offset_size);
+        let lengths = usize::from(length_size);
+        // Fixed fields: 22 bytes, twelve lengths and three offsets, plus the
+        // trailing checksum (4).
+        let mut header_len = (22 + 4usize)
+            .saturating_add(lengths.saturating_mul(12))
+            .saturating_add(offsets.saturating_mul(3));
+        if io_filters_len > 0 {
+            // Filtered root direct block size, filter mask and encoded pipeline.
+            header_len = header_len
+                .saturating_add(lengths)
+                .saturating_add(4)
+                .saturating_add(usize::from(io_filters_len));
+        }
         let available = storage.len().saturating_sub(address);
-        let len = usize::try_from(available.min(max_header_len as u64)).map_err(|_| {
+        let len = usize::try_from(available.min(header_len as u64)).map_err(|_| {
             Error::InvalidData("fractal heap header exceeds platform usize capacity".into())
         })?;
         let bytes = storage.read_range(address, len)?;
@@ -466,7 +505,10 @@ impl FractalHeap {
             });
         }
 
-        Ok(block[data_start..data_end].to_vec())
+        block
+            .get(data_start..data_end)
+            .map(<[u8]>::to_vec)
+            .ok_or(Error::OffsetOutOfBounds(location.address))
     }
 
     fn get_managed_object_storage_cached_impl(
@@ -516,7 +558,10 @@ impl FractalHeap {
                 available: block.len().saturating_sub(start) as u64,
             });
         }
-        Ok(block[start..end].to_vec())
+        block
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or(Error::OffsetOutOfBounds(location.address))
     }
 
     fn get_huge_object(
@@ -549,7 +594,10 @@ impl FractalHeap {
                 available: file_data.len().saturating_sub(start) as u64,
             });
         }
-        self.decode_huge_object_bytes(&file_data[start..end], location, filter_registry)
+        let bytes = file_data
+            .get(start..end)
+            .ok_or(Error::OffsetOutOfBounds(location.address))?;
+        self.decode_huge_object_bytes(bytes, location, filter_registry)
     }
 
     fn get_huge_object_storage(
@@ -615,16 +663,19 @@ impl FractalHeap {
                 available: file_data.len().saturating_sub(start) as u64,
             });
         }
+        let raw = file_data
+            .get(start..end)
+            .ok_or(Error::OffsetOutOfBounds(location.address))?;
         let block = if location.filtered_size.is_some() {
             self.apply_heap_filters(
-                &file_data[start..end],
+                raw,
                 location.filter_mask,
                 location.block_size,
                 "filtered fractal heap direct block",
                 filter_registry,
             )?
         } else {
-            file_data[start..end].to_vec()
+            raw.to_vec()
         };
         let expected = usize::try_from(location.block_size).map_err(|_| {
             Error::InvalidData("fractal heap direct block size exceeds platform usize".into())
@@ -728,11 +779,16 @@ impl FractalHeap {
         offset_size: u8,
         length_size: u8,
     ) -> Result<HugeObjectLocation> {
-        let direct_unfiltered_len = 1 + usize::from(offset_size) + usize::from(length_size);
-        let direct_filtered_len = direct_unfiltered_len + 4 + usize::from(length_size);
+        let direct_unfiltered_len = 1usize
+            .saturating_add(usize::from(offset_size))
+            .saturating_add(usize::from(length_size));
+        let direct_filtered_len = direct_unfiltered_len
+            .saturating_add(4)
+            .saturating_add(usize::from(length_size));
+        let id_body = heap_id.get(1..).unwrap_or_default();
 
         if self.io_filters_len > 0 && heap_id.len() >= direct_filtered_len {
-            let mut cursor = Cursor::new(&heap_id[1..]);
+            let mut cursor = Cursor::new(id_body);
             let address = cursor.read_offset(offset_size)?;
             let disk_length = cursor.read_length(length_size)?;
             let filter_mask = cursor.read_u32_le()?;
@@ -746,7 +802,7 @@ impl FractalHeap {
         }
 
         if self.io_filters_len == 0 && heap_id.len() >= direct_unfiltered_len {
-            let mut cursor = Cursor::new(&heap_id[1..]);
+            let mut cursor = Cursor::new(id_body);
             let address = cursor.read_offset(offset_size)?;
             let disk_length = cursor.read_length(length_size)?;
             return Ok(HugeObjectLocation {
@@ -769,7 +825,7 @@ impl FractalHeap {
             return Err(Error::UndefinedAddress);
         }
 
-        let mut key_cursor = Cursor::new(&heap_id[1..]);
+        let mut key_cursor = Cursor::new(id_body);
         let object_id = key_cursor.read_uvar(key_len)?;
 
         let header = if let Some(storage) = storage {
@@ -780,7 +836,9 @@ impl FractalHeap {
                 length_size,
             )?
         } else {
-            let data = file_data.expect("file_data must exist when storage is None");
+            let data = file_data.ok_or_else(|| {
+                Error::InvalidData("fractal heap huge object lookup has no data source".into())
+            })?;
             let mut cursor = Cursor::new(data);
             cursor.set_position(self.btree_huge_objects_address);
             crate::btree_v2::BTreeV2Header::parse(&mut cursor, offset_size, length_size)?
@@ -798,7 +856,9 @@ impl FractalHeap {
             )?
         } else {
             crate::btree_v2::collect_btree_v2_records(
-                file_data.expect("file_data must exist when storage is None"),
+                file_data.ok_or_else(|| {
+                    Error::InvalidData("fractal heap huge object lookup has no data source".into())
+                })?,
                 &header,
                 offset_size,
                 length_size,
@@ -849,15 +909,19 @@ impl FractalHeap {
     fn decode_tiny_object(&self, heap_id: &[u8]) -> Result<Vec<u8>> {
         let extended = self.heap_id_len > 18;
         let (data_start, len) = if extended {
-            if heap_id.len() < 2 {
+            let (Some(&first), Some(&second)) = (heap_id.first(), heap_id.get(1)) else {
                 return Err(Error::InvalidData(
                     "extended tiny heap ID is too short".into(),
                 ));
-            }
-            let encoded = (u16::from(heap_id[0] & 0x0F) << 8) | u16::from(heap_id[1]);
-            (2usize, usize::from(encoded) + 1)
+            };
+            let encoded = (u16::from(first & 0x0F) << 8) | u16::from(second);
+            (2usize, usize::from(encoded).saturating_add(1))
         } else {
-            (1usize, usize::from(heap_id[0] & 0x0F) + 1)
+            let first = heap_id
+                .first()
+                .copied()
+                .ok_or_else(|| Error::InvalidData("tiny heap ID is empty".into()))?;
+            (1usize, usize::from(first & 0x0F).saturating_add(1))
         };
         let data_end = data_start
             .checked_add(len)
@@ -869,21 +933,25 @@ impl FractalHeap {
                 heap_id.len()
             )));
         }
-        Ok(heap_id[data_start..data_end].to_vec())
+        heap_id
+            .get(data_start..data_end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| Error::InvalidData("tiny heap object exceeds heap ID".into()))
     }
 
     fn heap_id_kind(&self, heap_id: &[u8]) -> Result<HeapIdKind> {
-        if heap_id.is_empty() {
-            return Err(Error::InvalidData("empty fractal heap ID".into()));
-        }
-        let version = heap_id[0] >> 6;
+        let first = heap_id
+            .first()
+            .copied()
+            .ok_or_else(|| Error::InvalidData("empty fractal heap ID".into()))?;
+        let version = first >> 6;
         if version != 0 {
             return Err(Error::InvalidData(format!(
                 "unsupported fractal heap ID version {}",
                 version
             )));
         }
-        match (heap_id[0] >> 4) & 0x03 {
+        match (first >> 4) & 0x03 {
             0 => Ok(HeapIdKind::Managed),
             1 => Ok(HeapIdKind::Huge),
             2 => Ok(HeapIdKind::Tiny),
@@ -896,15 +964,15 @@ impl FractalHeap {
 
     fn decode_managed_heap_id(&self, heap_id: &[u8]) -> Result<(u64, u64)> {
         let (offset_bytes, length_bytes) = self.managed_id_widths();
-        let needed = 1 + offset_bytes + length_bytes;
-        if heap_id.len() < needed {
+        let needed = offset_bytes.saturating_add(length_bytes).saturating_add(1);
+        let Some(body) = heap_id.get(1..needed) else {
             return Err(Error::InvalidData(format!(
                 "managed fractal heap ID too short: need {} bytes, have {}",
                 needed,
                 heap_id.len()
             )));
-        }
-        let mut cursor = Cursor::new(&heap_id[1..needed]);
+        };
+        let mut cursor = Cursor::new(body);
         let heap_offset = cursor.read_uvar(offset_bytes)?;
         let obj_length = cursor.read_uvar(length_bytes)?;
         Ok((heap_offset, obj_length))
@@ -1006,19 +1074,20 @@ impl FractalHeap {
     ) -> Result<DirectBlockLocation> {
         self.enter_indirect_block(indirect_address, nrows, depth_remaining, visited)?;
 
-        // Validate FHIB signature
+        // Validate the FHIB signature, version and trailing checksum.
         let addr = usize::try_from(indirect_address)
             .map_err(|_| Error::OffsetOutOfBounds(indirect_address))?;
-        if addr.checked_add(4).is_none_or(|end| end > file_data.len()) {
-            return Err(Error::OffsetOutOfBounds(indirect_address));
-        }
-        if file_data[addr..addr + 4] != FHIB_SIGNATURE {
-            return Err(Error::InvalidData(format!(
-                "expected FHIB signature at offset {:#x}, got {:?}",
-                indirect_address,
-                &file_data[addr..addr + 4]
-            )));
-        }
+        let sig = addr
+            .checked_add(4)
+            .and_then(|end| file_data.get(addr..end))
+            .ok_or(Error::OffsetOutOfBounds(indirect_address))?;
+        check_indirect_signature(sig, indirect_address)?;
+        let block_len = self.indirect_block_len_usize(nrows, offset_size, length_size)?;
+        let block = addr
+            .checked_add(block_len)
+            .and_then(|end| file_data.get(addr..end))
+            .ok_or(Error::OffsetOutOfBounds(indirect_address))?;
+        self.verify_indirect_block_bytes(block)?;
 
         // The doubling table has `table_width` entries per row.
         // Row 0 and 1 have blocks of size `starting_block_size`.
@@ -1027,10 +1096,10 @@ impl FractalHeap {
         // We iterate through the rows to find which block contains the
         // target offset, then read the block address from the indirect block.
 
-        let width = self.table_width as u64;
+        let width = u64::from(self.table_width);
         let mut running_offset: u64 = 0;
 
-        for row in 0..nrows as u64 {
+        for row in 0..u64::from(nrows) {
             let block_size = self.block_size_for_row_checked(row)?;
             let is_direct = block_size <= self.max_direct_block_size;
 
@@ -1041,14 +1110,18 @@ impl FractalHeap {
                 if heap_offset >= running_offset && heap_offset < block_end {
                     // This is the block we want. Read its address from the
                     // indirect block.
-                    let entry_index = row * width + col;
+                    let entry_index = row
+                        .checked_mul(width)
+                        .and_then(|value| value.checked_add(col))
+                        .ok_or_else(|| {
+                            Error::InvalidData("fractal heap entry index overflows u64".into())
+                        })?;
 
                     // Indirect block layout: signature(4) + version(1) +
                     // heap_header_addr(offset_size) + block_offset(max_heap_size/8 rounded up)
                     // Then direct-block entries, optionally with filtered size
                     // and mask, followed by child indirect-block addresses.
-                    let iblock_header_size =
-                        4 + 1 + offset_size as u64 + (self.max_heap_size as u64).div_ceil(8);
+                    let iblock_header_size = self.indirect_block_header_size(offset_size);
 
                     if is_direct {
                         let entry_size = self.direct_block_entry_size(offset_size, length_size);
@@ -1157,12 +1230,12 @@ impl FractalHeap {
                         let sub_rows = self.rows_for_block_size_checked(block_size)?;
                         return self.find_direct_block_via_indirect(
                             block_address,
-                            heap_offset - running_offset,
+                            heap_offset.saturating_sub(running_offset),
                             file_data,
                             offset_size,
                             length_size,
                             sub_rows,
-                            depth_remaining - 1,
+                            depth_remaining.saturating_sub(1),
                             visited,
                         );
                     }
@@ -1192,15 +1265,20 @@ impl FractalHeap {
         self.enter_indirect_block(indirect_address, nrows, depth_remaining, visited)?;
 
         let sig = storage.read_range(indirect_address, 4)?;
-        if sig.as_ref() != FHIB_SIGNATURE {
-            return Err(Error::InvalidData(format!(
-                "expected FHIB signature at offset {:#x}, got {:?}",
-                indirect_address,
-                sig.as_ref()
-            )));
+        check_indirect_signature(sig.as_ref(), indirect_address)?;
+        let block_len = self.indirect_block_len_usize(nrows, offset_size, length_size)?;
+        let available = storage.len().saturating_sub(indirect_address);
+        if (block_len as u64) > available {
+            return Err(Error::UnexpectedEof {
+                offset: indirect_address,
+                needed: block_len as u64,
+                available,
+            });
         }
+        let block = storage.read_range(indirect_address, block_len)?;
+        self.verify_indirect_block_bytes(block.as_ref())?;
 
-        let width = self.table_width as u64;
+        let width = u64::from(self.table_width);
         let mut running_offset = 0u64;
 
         for row in 0..u64::from(nrows) {
@@ -1212,11 +1290,13 @@ impl FractalHeap {
                     Error::InvalidData("fractal heap indirect block offset overflows u64".into())
                 })?;
                 if heap_offset >= running_offset && heap_offset < block_end {
-                    let entry_index = row * width + col;
-                    let iblock_header_size = 4
-                        + 1
-                        + u64::from(offset_size)
-                        + (u64::from(self.max_heap_size)).div_ceil(8);
+                    let entry_index = row
+                        .checked_mul(width)
+                        .and_then(|value| value.checked_add(col))
+                        .ok_or_else(|| {
+                            Error::InvalidData("fractal heap entry index overflows u64".into())
+                        })?;
+                    let iblock_header_size = self.indirect_block_header_size(offset_size);
 
                     if is_direct {
                         let entry_size = self.direct_block_entry_size(offset_size, length_size);
@@ -1309,12 +1389,12 @@ impl FractalHeap {
                     let sub_rows = self.rows_for_block_size_checked(block_size)?;
                     return self.find_direct_block_via_indirect_storage(
                         block_address,
-                        heap_offset - running_offset,
+                        heap_offset.saturating_sub(running_offset),
                         storage,
                         offset_size,
                         length_size,
                         sub_rows,
-                        depth_remaining - 1,
+                        depth_remaining.saturating_sub(1),
                         visited,
                     );
                 }
@@ -1360,7 +1440,7 @@ impl FractalHeap {
         if row == 0 {
             Ok(self.starting_block_size)
         } else {
-            let shift = u32::try_from(row - 1)
+            let shift = u32::try_from(row.saturating_sub(1))
                 .map_err(|_| Error::InvalidData("fractal heap indirect row exceeds u32".into()))?;
             let factor = 1u64.checked_shl(shift).ok_or_else(|| {
                 Error::InvalidData("fractal heap indirect row shift overflows u64".into())
@@ -1408,7 +1488,7 @@ impl FractalHeap {
             if self.block_size_for_row_checked(rows)? > self.max_direct_block_size {
                 break;
             }
-            rows += 1;
+            rows = rows.saturating_add(1);
         }
         Ok(rows)
     }
@@ -1416,7 +1496,9 @@ impl FractalHeap {
     fn direct_block_entry_size(&self, offset_size: u8, length_size: u8) -> u64 {
         let mut size = u64::from(offset_size);
         if self.io_filters_len > 0 {
-            size += u64::from(length_size) + 4;
+            size = size
+                .saturating_add(u64::from(length_size))
+                .saturating_add(4);
         }
         size
     }
@@ -1426,13 +1508,16 @@ impl FractalHeap {
         // Signature(4) + Version(1) + Heap header address(offset_size) +
         // Block offset within heap (max_heap_size bits, rounded up to bytes) +
         // optional Checksum(4).
-        let offset_bytes = (self.max_heap_size as usize).div_ceil(8);
+        let offset_bytes = usize::from(self.max_heap_size).div_ceil(8);
         let checksum_bytes = if self.direct_blocks_are_checksummed() {
             4
         } else {
             0
         };
-        4 + 1 + offset_size as usize + offset_bytes + checksum_bytes
+        (4 + 1usize)
+            .saturating_add(usize::from(offset_size))
+            .saturating_add(offset_bytes)
+            .saturating_add(checksum_bytes)
     }
 
     fn direct_blocks_are_checksummed(&self) -> bool {
@@ -1440,11 +1525,77 @@ impl FractalHeap {
     }
 
     fn direct_block_checksum_pos(&self, offset_size: u8) -> Option<usize> {
-        if self.direct_blocks_are_checksummed() {
-            Some(self.direct_block_header_size(offset_size) - 4)
-        } else {
-            None
+        self.direct_blocks_are_checksummed()
+            .then(|| self.direct_block_header_size(offset_size).saturating_sub(4))
+    }
+
+    /// Size in bytes of an indirect block's fixed header: signature (4),
+    /// version (1), heap header address and block offset within the heap.
+    fn indirect_block_header_size(&self, offset_size: u8) -> u64 {
+        u64::from(offset_size)
+            .saturating_add(u64::from(self.max_heap_size).div_ceil(8))
+            .saturating_add(5)
+    }
+
+    /// Total size in bytes of an indirect block with `nrows` rows, including
+    /// its trailing checksum.
+    fn indirect_block_len(&self, nrows: u16, offset_size: u8, length_size: u8) -> Result<u64> {
+        let overflow =
+            || Error::InvalidData("fractal heap indirect block size overflows u64".into());
+        let width = u64::from(self.table_width);
+        let rows = u64::from(nrows);
+        let direct_rows = rows.min(self.max_direct_block_rows_checked()?);
+        let indirect_rows = rows.saturating_sub(direct_rows);
+        let direct_bytes = direct_rows
+            .checked_mul(width)
+            .and_then(|entries| {
+                entries.checked_mul(self.direct_block_entry_size(offset_size, length_size))
+            })
+            .ok_or_else(overflow)?;
+        let indirect_bytes = indirect_rows
+            .checked_mul(width)
+            .and_then(|entries| entries.checked_mul(u64::from(offset_size)))
+            .ok_or_else(overflow)?;
+        self.indirect_block_header_size(offset_size)
+            .checked_add(direct_bytes)
+            .and_then(|len| len.checked_add(indirect_bytes))
+            .and_then(|len| len.checked_add(4))
+            .ok_or_else(overflow)
+    }
+
+    fn indirect_block_len_usize(
+        &self,
+        nrows: u16,
+        offset_size: u8,
+        length_size: u8,
+    ) -> Result<usize> {
+        usize::try_from(self.indirect_block_len(nrows, offset_size, length_size)?).map_err(|_| {
+            Error::InvalidData("fractal heap indirect block exceeds platform usize capacity".into())
+        })
+    }
+
+    /// Verify an indirect block's version and its trailing Jenkins lookup3
+    /// checksum, which covers every byte before the checksum field.
+    fn verify_indirect_block_bytes(&self, block: &[u8]) -> Result<()> {
+        let too_short = || Error::InvalidData("fractal heap indirect block is truncated".into());
+        let version = block.get(4).copied().ok_or_else(too_short)?;
+        if version != 0 {
+            return Err(Error::UnsupportedFractalHeapVersion(version));
         }
+        let checksum_pos = block.len().checked_sub(4).ok_or_else(too_short)?;
+        let stored_checksum = block
+            .get(checksum_pos..)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(too_short)?;
+        let computed = jenkins_lookup3(block.get(..checksum_pos).ok_or_else(too_short)?);
+        if computed != stored_checksum {
+            return Err(Error::ChecksumMismatch {
+                expected: stored_checksum,
+                actual: computed,
+            });
+        }
+        Ok(())
     }
 
     fn verify_direct_block_bytes(&self, block: &[u8], offset_size: u8) -> Result<()> {
@@ -1455,23 +1606,31 @@ impl FractalHeap {
                 self.direct_block_header_size(offset_size)
             )));
         }
-        if block[..4] != _FHDB_SIGNATURE {
+        if block.get(..4) != Some(&_FHDB_SIGNATURE[..]) {
             return Err(Error::InvalidData(
                 "invalid fractal heap direct block signature".into(),
             ));
         }
-        let version = block[4];
+        let version = block
+            .get(4)
+            .copied()
+            .ok_or_else(|| Error::InvalidData("fractal heap direct block is truncated".into()))?;
         if version != 0 {
             return Err(Error::UnsupportedFractalHeapVersion(version));
         }
         if let Some(checksum_pos) = self.direct_block_checksum_pos(offset_size) {
-            let stored_checksum = u32::from_le_bytes(
-                block[checksum_pos..checksum_pos + 4]
-                    .try_into()
-                    .expect("direct block checksum slice has four bytes"),
-            );
+            let checksum_range = checksum_pos..checksum_pos.saturating_add(4);
+            let stored_checksum = block
+                .get(checksum_range.clone())
+                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                .map(u32::from_le_bytes)
+                .ok_or_else(|| {
+                    Error::InvalidData("fractal heap direct block is truncated".into())
+                })?;
             let mut checksum_data = block.to_vec();
-            checksum_data[checksum_pos..checksum_pos + 4].fill(0);
+            if let Some(field) = checksum_data.get_mut(checksum_range) {
+                field.fill(0);
+            }
             let computed = jenkins_lookup3(&checksum_data);
             if computed != stored_checksum {
                 return Err(Error::ChecksumMismatch {
@@ -1491,14 +1650,23 @@ enum HeapIdKind {
     Tiny,
 }
 
+fn check_indirect_signature(sig: &[u8], indirect_address: u64) -> Result<()> {
+    if sig != FHIB_SIGNATURE {
+        return Err(Error::InvalidData(format!(
+            "expected FHIB signature at offset {indirect_address:#x}, got {sig:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn bytes_needed_to_encode(value: u64) -> usize {
-    if value <= u8::MAX as u64 {
+    if u8::try_from(value).is_ok() {
         1
-    } else if value <= u16::MAX as u64 {
+    } else if u16::try_from(value).is_ok() {
         2
     } else if value <= 0x00FF_FFFF {
         3
-    } else if value <= u32::MAX as u64 {
+    } else if u32::try_from(value).is_ok() {
         4
     } else if value <= 0x00FF_FFFF_FFFF {
         5
@@ -1586,6 +1754,156 @@ mod tests {
             block[checksum_pos..checksum_pos + 4].copy_from_slice(&checksum.to_le_bytes());
         }
         block
+    }
+
+    /// Pad an indirect block body to its full size for `nrows` rows and append
+    /// the trailing Jenkins lookup3 checksum over all preceding bytes.
+    fn seal_indirect_block(heap: &FractalHeap, nrows: u16, mut body: Vec<u8>) -> Vec<u8> {
+        let len = usize::try_from(heap.indirect_block_len(nrows, 8, 8).unwrap()).unwrap();
+        assert!(body.len() <= len - 4);
+        body.resize(len - 4, 0);
+        let checksum = jenkins_lookup3(&body);
+        body.extend_from_slice(&checksum.to_le_bytes());
+        body
+    }
+
+    /// Build a heap with a single indirect root block and one direct entry.
+    fn heap_with_indirect_root() -> (FractalHeap, Vec<u8>, u64) {
+        let mut heap = base_heap();
+        let indirect_address = 512u64;
+        heap.root_block_address = indirect_address;
+        heap.current_rows_in_root_indirect = 1;
+        let header_size = heap.indirect_block_header_size(8) as usize;
+        let mut body = vec![0u8; header_size + 8];
+        body[0..4].copy_from_slice(b"FHIB");
+        body[header_size..header_size + 8].copy_from_slice(&1024u64.to_le_bytes());
+        let indirect = seal_indirect_block(&heap, 1, body);
+        let mut file_data = vec![0u8; 512 + indirect.len()];
+        file_data[512..].copy_from_slice(&indirect);
+        (heap, file_data, indirect_address)
+    }
+
+    #[test]
+    fn indirect_block_checksum_accepts_valid_and_rejects_bit_flip() {
+        let (heap, file_data, _) = heap_with_indirect_root();
+        let location = heap.find_direct_block(0, &file_data, 8, 8).unwrap();
+        assert_eq!(location.address, 1024);
+        let storage = crate::storage::BytesStorage::new(file_data.clone());
+        assert_eq!(
+            heap.find_direct_block_storage(0, &storage, 8, 8)
+                .unwrap()
+                .address,
+            1024
+        );
+
+        // Flip one bit inside the checksummed range (a child address byte).
+        let mut corrupted = file_data;
+        let flip = 512 + heap.indirect_block_header_size(8) as usize;
+        corrupted[flip] ^= 0x01;
+        let err = heap.find_direct_block(0, &corrupted, 8, 8).unwrap_err();
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+        let storage = crate::storage::BytesStorage::new(corrupted);
+        let err = heap
+            .find_direct_block_storage(0, &storage, 8, 8)
+            .unwrap_err();
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn indirect_block_checksum_field_corruption_is_rejected() {
+        let (heap, mut file_data, _) = heap_with_indirect_root();
+        let last = file_data.len() - 1;
+        file_data[last] ^= 0x80;
+        let err = heap.find_direct_block(0, &file_data, 8, 8).unwrap_err();
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn indirect_block_unsupported_version_is_rejected() {
+        let (heap, mut file_data, _) = heap_with_indirect_root();
+        file_data[512 + 4] = 1;
+        let err = heap.find_direct_block(0, &file_data, 8, 8).unwrap_err();
+        assert!(
+            matches!(err, Error::UnsupportedFractalHeapVersion(1)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn indirect_block_truncated_by_file_end_is_rejected() {
+        let (heap, mut file_data, _) = heap_with_indirect_root();
+        file_data.truncate(file_data.len() - 2);
+        let err = heap.find_direct_block(0, &file_data, 8, 8).unwrap_err();
+        assert!(matches!(err, Error::OffsetOutOfBounds(_)), "{err:?}");
+        let storage = crate::storage::BytesStorage::new(file_data);
+        let err = heap
+            .find_direct_block_storage(0, &storage, 8, 8)
+            .unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof { .. }), "{err:?}");
+    }
+
+    fn build_header_bytes(io_filter_info: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"FRHP");
+        buf.push(0);
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&(io_filter_info.len() as u16).to_le_bytes());
+        buf.push(0x02);
+        buf.extend_from_slice(&128u32.to_le_bytes());
+        // next huge id, huge btree address, free amount, free-space address,
+        // managed space/alloc/iter/count, huge size/count, tiny size/count.
+        for _ in 0..12 {
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+        // The two offsets (btree and free-space addresses) are undefined.
+        for field in [1usize, 3] {
+            let at = 14 + field * 8;
+            buf[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        }
+        buf.extend_from_slice(&4u16.to_le_bytes()); // table width
+        buf.extend_from_slice(&256u64.to_le_bytes()); // starting block size
+        buf.extend_from_slice(&4096u64.to_le_bytes()); // max direct block size
+        buf.extend_from_slice(&16u16.to_le_bytes()); // max heap size
+        buf.extend_from_slice(&0u16.to_le_bytes()); // starting row
+        buf.extend_from_slice(&1000u64.to_le_bytes()); // root block address
+        buf.extend_from_slice(&0u16.to_le_bytes()); // current rows
+        if !io_filter_info.is_empty() {
+            buf.extend_from_slice(&77u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(io_filter_info);
+        }
+        let checksum = jenkins_lookup3(&buf);
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn parse_at_storage_reads_header_larger_than_256_bytes() {
+        let info = vec![0xAB; 400];
+        let header = build_header_bytes(&info);
+        assert!(header.len() > 256);
+        let mut file_data = vec![0u8; 64];
+        file_data.extend_from_slice(&header);
+        let storage = crate::storage::BytesStorage::new(file_data);
+        let heap = FractalHeap::parse_at_storage(&storage, 64, 8, 8).unwrap();
+        assert_eq!(heap.io_filters_len, 400);
+        assert_eq!(heap.io_filter_info, info);
+        assert_eq!(heap.io_filter_size, Some(77));
+        assert_eq!(heap.root_block_address, 1000);
+
+        let plain = build_header_bytes(&[]);
+        let storage = crate::storage::BytesStorage::new(plain);
+        let heap = FractalHeap::parse_at_storage(&storage, 0, 8, 8).unwrap();
+        assert_eq!(heap.io_filters_len, 0);
+        assert!(heap.io_filter_info.is_empty());
+    }
+
+    #[test]
+    fn parse_at_storage_rejects_truncated_header() {
+        let mut header = build_header_bytes(&[0xAB; 400]);
+        header.truncate(header.len() - 10);
+        let storage = crate::storage::BytesStorage::new(header);
+        assert!(FractalHeap::parse_at_storage(&storage, 0, 8, 8).is_err());
     }
 
     struct CountingStorage {
@@ -1701,6 +2019,7 @@ mod tests {
         indirect[indirect_entry_pos..indirect_entry_pos + usize::from(offset_size)]
             .copy_from_slice(&indirect_address.to_le_bytes());
 
+        let indirect = seal_indirect_block(&heap, 3, indirect);
         let mut file_data = vec![0u8; indirect_address as usize + indirect.len()];
         file_data[indirect_address as usize..indirect_address as usize + indirect.len()]
             .copy_from_slice(&indirect);
@@ -1813,6 +2132,7 @@ mod tests {
         indirect[entry_pos + 8..entry_pos + 16]
             .copy_from_slice(&(compressed.len() as u64).to_le_bytes());
         indirect[entry_pos + 16..entry_pos + 20].copy_from_slice(&0u32.to_le_bytes());
+        let indirect = seal_indirect_block(&heap, 1, indirect);
 
         let file_size = block_address as usize + compressed.len();
         let mut file_data = vec![0u8; file_size];
