@@ -4304,12 +4304,12 @@ fn encode_raw_object_header_v2(
         push_raw_header_message(&mut body, msg, track_order)?;
     }
     let mut flags = 0u8;
-    let size_width: usize = if body.len() <= usize::from(u8::MAX) {
+    let size_width: usize = if u8::try_from(body.len()).is_ok() {
         1
-    } else if body.len() <= usize::from(u16::MAX) {
+    } else if u16::try_from(body.len()).is_ok() {
         flags |= 0x01;
         2
-    } else if body.len() <= u32::MAX as usize {
+    } else if u32::try_from(body.len()).is_ok() {
         flags |= 0x02;
         4
     } else {

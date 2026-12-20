@@ -104,10 +104,6 @@ impl Default for ExtArrayParams {
 }
 
 /// Encode a v4 or v5 chunked Data Layout message (`0x0008`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors HDF5 v4/v5 chunked layout wire fields"
-)]
 pub(crate) fn encode_chunked_layout_v4_v5(
     format: ChunkIndexFormat,
     chunk_shape: &[u64],
@@ -132,7 +128,7 @@ pub(crate) fn encode_chunked_layout_v4_v5(
         2u8
     } else if max_dim <= 0xff_ffff {
         3u8
-    } else if max_dim <= u64::from(u32::MAX) {
+    } else if u32::try_from(max_dim).is_ok() {
         4u8
     } else {
         return Err(Error::InvalidDefinition(
