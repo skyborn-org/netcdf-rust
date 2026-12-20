@@ -4,19 +4,62 @@
 //! concatenation, `H5S_SEL_ALL`, and `%b` unlimited block templates. Missing
 //! source files or datasets yield the virtual dataset's declared fill value.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::sync::Arc;
 
 use hdf5_core::{
     decode_virtual_mappings, expand_vds_block_template, has_printf_block_token, VirtualMapping,
     VirtualSelection, UNLIMITED,
 };
+use ndarray::{ArrayD, IxDyn};
 
-use crate::dataset::{Dataset, SliceInfo, SliceInfoElem};
+use crate::dataset::{row_major_strides, Dataset, SliceInfo, SliceInfoElem};
 use crate::datatype_api::H5Type;
 use crate::error::{Error, Result};
 use crate::{open_external_file_within_base, FileStorage, Hdf5File, OpenOptions};
-use ndarray::{ArrayD, IxDyn};
-use std::sync::Arc;
+
+const MAX_VDS_DEPTH: usize = 8;
+
+thread_local! {
+    static VDS_RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct VdsDepthGuard;
+
+impl VdsDepthGuard {
+    fn enter() -> Result<Self> {
+        let next = VDS_RECURSION_DEPTH.with(|cell| {
+            let current = cell.get();
+            let updated = current.checked_add(1)?;
+            if updated > MAX_VDS_DEPTH {
+                return None;
+            }
+            cell.set(updated);
+            Some(updated)
+        });
+        if next.is_none() {
+            return Err(Error::InvalidData(format!(
+                "virtual dataset recursion depth exceeded limit {MAX_VDS_DEPTH}"
+            )));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for VdsDepthGuard {
+    fn drop(&mut self) {
+        VDS_RECURSION_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
+
+fn is_missing_dataset_err(err: &Error) -> bool {
+    match err {
+        Error::DatasetNotFound(_) | Error::GroupNotFound(_) => true,
+        Error::Context { source, .. } => is_missing_dataset_err(source),
+        _ => false,
+    }
+}
 
 impl Dataset {
     /// Load and decode the virtual-dataset mapping table stored in the global heap.
@@ -59,7 +102,16 @@ impl Dataset {
         let total_bytes = total_elems
             .checked_mul(elem_size)
             .ok_or_else(|| Error::InvalidData("VDS byte size overflows usize".into()))?;
-        let mut raw = vec![0u8; total_bytes];
+        if total_bytes > self.context.max_read_bytes {
+            return Err(Error::ResourceLimit(format!(
+                "VDS read size ({total_bytes} bytes) exceeds max_read_bytes ({})",
+                self.context.max_read_bytes
+            )));
+        }
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(total_bytes)
+            .map_err(|_| Error::ResourceLimit("failed to allocate VDS read buffer".into()))?;
+        raw.resize(total_bytes, 0);
         self.read_virtual_bytes_into(heap_address, heap_index, &mut raw)?;
         let arr = self.decode_raw_data::<T>(&raw)?;
         if arr.shape() == shape_usize.as_slice() {
@@ -155,17 +207,18 @@ impl Dataset {
         heap_index: u32,
         dst: &mut [u8],
     ) -> Result<()> {
+        let _guard = VdsDepthGuard::enter()?;
         let elem_size = self.raw_element_size()?;
         let fv_msg = self.fill_value();
         let fill = fv_msg.and_then(|fv| fv.value.as_deref());
-        fill_raw_buffer(dst, fill, elem_size);
+        fill_raw_buffer(dst, fill, elem_size)?;
 
         let vshape = &self.dataspace.dims;
         if vshape.contains(&0) || dst.is_empty() {
             return Ok(());
         }
         let mappings = self.load_virtual_mappings(heap_address, heap_index)?;
-        let v_strides = row_major_strides_usize(vshape)?;
+        let v_strides = row_major_strides(vshape, "VDS stride")?;
 
         for mapping in &mappings {
             if let Some(unlim_axis) = mapping.virtual_selection.unlimited_axis() {
@@ -178,8 +231,12 @@ impl Dataset {
                 {
                     let mut block_idx = 0u64;
                     loop {
-                        let v_start = start[unlim_axis]
-                            .saturating_add(block_idx.saturating_mul(stride[unlim_axis]));
+                        let Some(offset) = block_idx.checked_mul(stride[unlim_axis]) else {
+                            break;
+                        };
+                        let Some(v_start) = start[unlim_axis].checked_add(offset) else {
+                            break;
+                        };
                         if v_start >= vshape[unlim_axis] {
                             break;
                         }
@@ -209,7 +266,10 @@ impl Dataset {
                             elem_size,
                             dst,
                         )?;
-                        block_idx = block_idx.saturating_add(1);
+                        let Some(next_idx) = block_idx.checked_add(1) else {
+                            break;
+                        };
+                        block_idx = next_idx;
                     }
                 }
                 continue;
@@ -254,9 +314,18 @@ impl Dataset {
         } else {
             format!("/{source_dataset}")
         };
-        let Ok(src_ds) = src_h5.dataset(&ds_path) else {
-            return Ok(());
+        let src_ds = match src_h5.dataset(&ds_path) {
+            Ok(ds) => ds,
+            Err(err) if is_missing_dataset_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
         };
+        if src_ds.dtype() != self.dtype() {
+            return Err(Error::InvalidData(format!(
+                "VDS source '{source_file}:{ds_path}' datatype {:?} does not match virtual datatype {:?}",
+                src_ds.dtype(),
+                self.dtype()
+            )));
+        }
         if src_ds.raw_element_size()? != elem_size {
             return Err(Error::InvalidData(format!(
                 "VDS source '{source_file}:{ds_path}' element size does not match virtual dataset"
@@ -264,7 +333,7 @@ impl Dataset {
         }
         let sshape = src_ds.shape();
         let src_bytes = src_ds.read_raw_bytes()?;
-        let s_strides = row_major_strides_usize(sshape)?;
+        let s_strides = row_major_strides(sshape, "VDS source stride")?;
 
         let (v_start, v_stride, v_count, v_block) = expand_selection(virtual_selection, vshape)?;
         let (s_start, s_stride, s_count, s_block) = expand_selection(source_selection, sshape)?;
@@ -301,37 +370,58 @@ impl Dataset {
         }
 
         // General regular-hyperslab element-wise copy fallback.
-        let v_coords = collect_hyperslab_coords(&v_start, &v_stride, &v_count, &v_block, vshape)?;
-        let s_coords = collect_hyperslab_coords(&s_start, &s_stride, &s_count, &s_block, sshape)?;
-        let n = v_coords.len().min(s_coords.len());
-        for i in 0..n {
+        let max_elems = self.context.max_read_bytes / elem_size.max(1);
+        let v_coords =
+            collect_hyperslab_coords(&v_start, &v_stride, &v_count, &v_block, vshape, max_elems)?;
+        let s_coords =
+            collect_hyperslab_coords(&s_start, &s_stride, &s_count, &s_block, sshape, max_elems)?;
+        if v_coords.len() != s_coords.len() {
+            return Err(Error::InvalidData(format!(
+                "VDS mapping '{source_file}:{ds_path}' selection element count mismatch (source {}, virtual {})",
+                s_coords.len(),
+                v_coords.len()
+            )));
+        }
+        for i in 0..v_coords.len() {
             let s_idx = linear_index(&s_coords[i], &s_strides)?;
             let v_idx = linear_index(&v_coords[i], v_strides)?;
             let sb = s_idx
                 .checked_mul(elem_size)
                 .ok_or_else(|| Error::InvalidData("VDS source offset overflow".into()))?;
+            let se = sb
+                .checked_add(elem_size)
+                .ok_or_else(|| Error::InvalidData("VDS source end overflow".into()))?;
             let vb = v_idx
                 .checked_mul(elem_size)
                 .ok_or_else(|| Error::InvalidData("VDS target offset overflow".into()))?;
-            if let (Some(src), Some(target)) = (
-                src_bytes.get(sb..sb + elem_size),
-                dst.get_mut(vb..vb + elem_size),
-            ) {
-                target.copy_from_slice(src);
-            }
+            let ve = vb
+                .checked_add(elem_size)
+                .ok_or_else(|| Error::InvalidData("VDS target end overflow".into()))?;
+            let src = src_bytes
+                .get(sb..se)
+                .ok_or_else(|| Error::InvalidData("VDS source byte range out of bounds".into()))?;
+            let target = dst
+                .get_mut(vb..ve)
+                .ok_or_else(|| Error::InvalidData("VDS target byte range out of bounds".into()))?;
+            target.copy_from_slice(src);
         }
         Ok(())
     }
 
     fn open_vds_source(&self, source_file: &str) -> Result<Option<Hdf5File>> {
+        if source_file == "." {
+            return Ok(Some(Hdf5File {
+                context: Arc::clone(&self.context),
+            }));
+        }
+        let path = Path::new(source_file);
+        if path.is_absolute() && !self.context.allow_vds_absolute_paths {
+            return Ok(None);
+        }
         if let Some(resolver) = self.context.external_link_resolver.as_ref() {
             return resolver.resolve_external_link(source_file);
         }
-        let path = Path::new(source_file);
         if path.is_absolute() {
-            if !self.context.allow_vds_absolute_paths {
-                return Ok(None);
-            }
             if !path.exists() {
                 return Ok(None);
             }
@@ -341,10 +431,7 @@ impl Dataset {
         let Some(base_dir) = self.context.base_dir.as_deref() else {
             return Ok(None);
         };
-        let rel = match crate::normalize_resolver_path(source_file, "virtual dataset source") {
-            Ok(p) => p,
-            Err(_) => return Ok(None),
-        };
+        let rel = crate::normalize_resolver_path(source_file, "virtual dataset source")?;
         let Some(file) =
             open_external_file_within_base(base_dir, &rel, "virtual dataset source", source_file)?
         else {
@@ -354,7 +441,13 @@ impl Dataset {
         let target_parent = base_dir
             .join(&rel)
             .parent()
-            .map(Path::to_path_buf)
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    base_dir.to_path_buf()
+                } else {
+                    p.to_path_buf()
+                }
+            })
             .unwrap_or_else(|| base_dir.to_path_buf());
         let opts = OpenOptions::default()
             .with_allow_vds_absolute_paths(self.context.allow_vds_absolute_paths);
@@ -364,30 +457,24 @@ impl Dataset {
     }
 }
 
-fn fill_raw_buffer(dst: &mut [u8], fill_value: Option<&[u8]>, elem_size: usize) {
+fn fill_raw_buffer(dst: &mut [u8], fill_value: Option<&[u8]>, elem_size: usize) -> Result<()> {
     let Some(fv) = fill_value else {
         dst.fill(0);
-        return;
+        return Ok(());
     };
-    if fv.len() != elem_size || elem_size == 0 {
-        dst.fill(0);
-        return;
+    if elem_size == 0 || dst.is_empty() {
+        return Ok(());
+    }
+    if fv.len() != elem_size {
+        return Err(Error::InvalidData(format!(
+            "VDS fill value length ({}) does not match element size ({elem_size})",
+            fv.len()
+        )));
     }
     for chunk in dst.chunks_exact_mut(elem_size) {
         chunk.copy_from_slice(fv);
     }
-}
-
-fn row_major_strides_usize(shape: &[u64]) -> Result<Vec<usize>> {
-    let mut strides = vec![1usize; shape.len()];
-    for d in (0..shape.len().saturating_sub(1)).rev() {
-        let next_dim = usize::try_from(shape[d + 1])
-            .map_err(|_| Error::InvalidData("VDS stride dim overflows usize".into()))?;
-        strides[d] = strides[d + 1]
-            .checked_mul(next_dim)
-            .ok_or_else(|| Error::InvalidData("VDS stride overflow".into()))?;
-    }
-    Ok(strides)
+    Ok(())
 }
 
 fn expand_selection(
@@ -443,10 +530,19 @@ fn copy_strided_block(
         .checked_mul(elem_size)
         .ok_or_else(|| Error::InvalidData("VDS row bytes overflow".into()))?;
     if rank == 1 {
-        let s0 = linear_index(src_start, src_strides)? * elem_size;
-        let d0 = linear_index(dst_start, dst_strides)? * elem_size;
-        if let (Some(sb), Some(db)) = (src.get(s0..s0 + row_bytes), dst.get_mut(d0..d0 + row_bytes))
-        {
+        let s0 = linear_index(src_start, src_strides)?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS source offset overflow".into()))?;
+        let s0_end = s0
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::InvalidData("VDS source end overflow".into()))?;
+        let d0 = linear_index(dst_start, dst_strides)?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS target offset overflow".into()))?;
+        let d0_end = d0
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::InvalidData("VDS target end overflow".into()))?;
+        if let (Some(sb), Some(db)) = (src.get(s0..s0_end), dst.get_mut(d0..d0_end)) {
             db.copy_from_slice(sb);
         }
         return Ok(());
@@ -466,12 +562,19 @@ fn copy_strided_block(
             s_pos[axis] = src_start[axis] + coord[axis];
             d_pos[axis] = dst_start[axis] + coord[axis];
         }
-        let s_off = linear_index(&s_pos, src_strides)? * elem_size;
-        let d_off = linear_index(&d_pos, dst_strides)? * elem_size;
-        if let (Some(sb), Some(db)) = (
-            src.get(s_off..s_off + row_bytes),
-            dst.get_mut(d_off..d_off + row_bytes),
-        ) {
+        let s_off = linear_index(&s_pos, src_strides)?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS source offset overflow".into()))?;
+        let s_end = s_off
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::InvalidData("VDS source end overflow".into()))?;
+        let d_off = linear_index(&d_pos, dst_strides)?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS target offset overflow".into()))?;
+        let d_end = d_off
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::InvalidData("VDS target end overflow".into()))?;
+        if let (Some(sb), Some(db)) = (src.get(s_off..s_end), dst.get_mut(d_off..d_end)) {
             db.copy_from_slice(sb);
         }
         for axis in (0..rank - 1).rev() {
@@ -491,18 +594,43 @@ fn collect_hyperslab_coords(
     count: &[u64],
     block: &[u64],
     shape: &[u64],
+    max_elems: usize,
 ) -> Result<Vec<Vec<u64>>> {
     let rank = shape.len();
     let mut per_axis = Vec::with_capacity(rank);
     for d in 0..rank {
+        let axis_elems = count[d]
+            .checked_mul(block[d])
+            .ok_or_else(|| Error::InvalidData("VDS hyperslab axis count overflow".into()))?;
+        let axis_cap = usize::try_from(axis_elems)
+            .map_err(|_| Error::ResourceLimit("VDS hyperslab axis exceeds usize".into()))?;
+        if axis_cap > max_elems {
+            return Err(Error::ResourceLimit(format!(
+                "VDS hyperslab axis ({axis_cap} elems) exceeds limit ({max_elems})"
+            )));
+        }
         let mut axis_coords = Vec::new();
+        axis_coords
+            .try_reserve_exact(axis_cap)
+            .map_err(|_| Error::ResourceLimit("failed to allocate VDS axis coordinates".into()))?;
         for c in 0..count[d] {
-            let base = start[d].saturating_add(c.saturating_mul(stride[d]));
+            let step = c
+                .checked_mul(stride[d])
+                .ok_or_else(|| Error::InvalidData("VDS hyperslab stride overflow".into()))?;
+            let base = start[d]
+                .checked_add(step)
+                .ok_or_else(|| Error::InvalidData("VDS hyperslab start overflow".into()))?;
             for b in 0..block[d] {
-                let idx = base.saturating_add(b);
-                if idx < shape[d] {
-                    axis_coords.push(idx);
+                let idx = base
+                    .checked_add(b)
+                    .ok_or_else(|| Error::InvalidData("VDS hyperslab index overflow".into()))?;
+                if idx >= shape[d] {
+                    return Err(Error::InvalidData(format!(
+                        "VDS hyperslab index {idx} out of bounds for axis {d} length {}",
+                        shape[d]
+                    )));
                 }
+                axis_coords.push(idx);
             }
         }
         per_axis.push(axis_coords);
@@ -511,7 +639,14 @@ fn collect_hyperslab_coords(
         acc.checked_mul(v.len())
             .ok_or_else(|| Error::InvalidData("VDS coordinate expansion overflow".into()))
     })?;
-    let mut out = Vec::with_capacity(total);
+    if total > max_elems {
+        return Err(Error::ResourceLimit(format!(
+            "VDS coordinate expansion ({total} elems) exceeds limit ({max_elems})"
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| Error::ResourceLimit("failed to allocate VDS coordinates".into()))?;
     if total == 0 {
         return Ok(out);
     }

@@ -271,4 +271,94 @@ fn write_dataset_rejects_invalid_append_and_region_combinations() {
         ..Default::default()
     };
     assert!(write_dataset(&path, &[], &[], &bad_overwrite).is_err());
+
+    // Short data_le must error cleanly instead of slicing out of bounds.
+    let short_var = vec![WriteVarInput {
+        name: "t".into(),
+        dim_names: vec!["time".into()],
+        dtype: NcType::Float,
+        shape: vec![4],
+        data_le: f32_bytes(&[1.0, 2.0]),
+        chunk_shape: Some(vec![2]),
+        deflate_level: None,
+        shuffle: false,
+        fletcher32: false,
+        fill_value_le: None,
+        attributes: Vec::new(),
+    }];
+    assert!(write_dataset(
+        &path,
+        &[("time".into(), 4)],
+        &short_var,
+        &WriteDatasetOptions::default(),
+    )
+    .is_err());
+
+    // Zero-length axis with non-empty payload must error instead of panicking in clamp(1, 0).
+    let zero_dim_var = vec![WriteVarInput {
+        name: "t".into(),
+        dim_names: vec!["time".into()],
+        dtype: NcType::Float,
+        shape: vec![0],
+        data_le: f32_bytes(&[1.0]),
+        chunk_shape: Some(vec![1]),
+        deflate_level: None,
+        shuffle: false,
+        fletcher32: false,
+        fill_value_le: None,
+        attributes: Vec::new(),
+    }];
+    assert!(write_dataset(
+        &path,
+        &[("time".into(), 0)],
+        &zero_dim_var,
+        &WriteDatasetOptions::default(),
+    )
+    .is_err());
+
+    // mode='a' on classic format must reject cleanly.
+    let bad_classic_append = WriteDatasetOptions {
+        mode: WriteDatasetMode::Append,
+        format: NcWriteFormat::Classic,
+        ..Default::default()
+    };
+    assert!(write_dataset(&path, &[], &[], &bad_classic_append).is_err());
+
+    // Region update rejecting a variable that spans none of the region dimensions.
+    let base_vars = vec![WriteVarInput {
+        name: "t".into(),
+        dim_names: vec!["time".into(), "x".into()],
+        dtype: NcType::Float,
+        shape: vec![2, 2],
+        data_le: f32_bytes(&[1.0, 2.0, 3.0, 4.0]),
+        chunk_shape: Some(vec![2, 2]),
+        deflate_level: None,
+        shuffle: false,
+        fletcher32: false,
+        fill_value_le: None,
+        attributes: Vec::new(),
+    }];
+    let reg_path = dir.path().join("region_check.nc");
+    write_dataset(
+        &reg_path,
+        &[("time".into(), 2), ("x".into(), 2)],
+        &base_vars,
+        &WriteDatasetOptions::default(),
+    )
+    .unwrap();
+    let bad_region_opts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Append,
+        region: Some(BTreeMap::from([(
+            "other".into(),
+            RegionSliceSpec { start: 0, stop: 1 },
+        )])),
+        ..Default::default()
+    };
+    assert!(write_dataset(
+        &reg_path,
+        &[("time".into(), 2), ("x".into(), 2)],
+        &base_vars,
+        &bad_region_opts,
+    )
+    .is_err());
 }

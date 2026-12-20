@@ -435,6 +435,12 @@ pub fn decode_virtual_mappings(bytes: &[u8]) -> Result<Vec<VirtualMapping>> {
         mapping.validate()?;
         mappings.push(mapping);
     }
+    if pos != body.len() {
+        return Err(Error::InvalidData(format!(
+            "VDS mapping table has {} trailing unparsed byte(s)",
+            body.len() - pos
+        )));
+    }
     Ok(mappings)
 }
 
@@ -733,5 +739,14 @@ mod tests {
         );
         corrupt[10] ^= 0xFF;
         assert!(decode_virtual_mappings(&corrupt).is_err());
+
+        // Trailing unparsed bytes inside the checksummed body must be rejected.
+        let mut padded_body = from_hex(
+            "0001000000000000007372635f302e68350078000300000001000000000000000000000003000000010000000000000000000000",
+        );
+        padded_body.push(0x00);
+        let cksum = jenkins_lookup3(&padded_body);
+        padded_body.extend_from_slice(&cksum.to_le_bytes());
+        assert!(decode_virtual_mappings(&padded_body).is_err());
     }
 }

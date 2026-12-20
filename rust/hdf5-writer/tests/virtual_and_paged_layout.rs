@@ -365,3 +365,86 @@ fn streaming_writer_supports_paged_file_space_and_session_callbacks() {
     let got = h5.dataset("/series").unwrap().read_array::<f32>().unwrap();
     assert_eq!(got.as_slice_memory_order().unwrap(), expected.as_slice());
 }
+
+#[test]
+fn vds_guards_same_file_cycles_dtypes_and_mismatched_selections() {
+    use hdf5_writer::vds::{VirtualLayoutSpec, VirtualMapping, VirtualSelection};
+
+    // 1. Valid same-file "." VDS plus cyclic self-reference rejected without stack overflow.
+    let raw_vals: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+    let same_file_spec = VirtualLayoutSpec::new(vec![VirtualMapping {
+        source_file: ".".into(),
+        source_dataset: "/src".into(),
+        source_selection: VirtualSelection::All,
+        virtual_selection: VirtualSelection::All,
+    }]);
+    let cycle_spec = VirtualLayoutSpec::new(vec![VirtualMapping {
+        source_file: ".".into(),
+        source_dataset: "/cycle".into(),
+        source_selection: VirtualSelection::All,
+        virtual_selection: VirtualSelection::All,
+    }]);
+    let mismatch_count_spec = VirtualLayoutSpec::new(vec![VirtualMapping {
+        source_file: ".".into(),
+        source_dataset: "/src".into(),
+        source_selection: VirtualSelection::Hyperslab {
+            start: vec![0],
+            stride: vec![2],
+            count: vec![2],
+            block: vec![1],
+        },
+        virtual_selection: VirtualSelection::Hyperslab {
+            start: vec![0],
+            stride: vec![1],
+            count: vec![4],
+            block: vec![1],
+        },
+    }]);
+    let dtype_mismatch_spec = VirtualLayoutSpec::new(vec![VirtualMapping {
+        source_file: ".".into(),
+        source_dataset: "/src_i32".into(),
+        source_selection: VirtualSelection::All,
+        virtual_selection: VirtualSelection::All,
+    }]);
+    let i32_vals: Vec<i32> = vec![10, 20, 30, 40];
+    let plan = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed_data("src", vec![4], &raw_vals).unwrap())
+        .dataset(DatasetBuilder::typed_data("src_i32", vec![4], &i32_vals).unwrap())
+        .dataset(DatasetBuilder::typed::<f32>("same", vec![4]).virtual_layout(same_file_spec))
+        .dataset(DatasetBuilder::typed::<f32>("cycle", vec![4]).virtual_layout(cycle_spec))
+        .dataset(
+            DatasetBuilder::typed::<f32>("mismatch_count", vec![4])
+                .virtual_layout(mismatch_count_spec),
+        )
+        .dataset(
+            DatasetBuilder::typed::<f32>("dtype_mismatch", vec![4])
+                .virtual_layout(dtype_mismatch_spec),
+        )
+        .into_plan()
+        .unwrap();
+    let bytes = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(plan)
+        .unwrap()
+        .into_inner();
+    let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        h5.dataset("/same")
+            .unwrap()
+            .read_array::<f32>()
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap(),
+        raw_vals.as_slice()
+    );
+    assert!(h5.dataset("/cycle").unwrap().read_array::<f32>().is_err());
+    assert!(h5
+        .dataset("/mismatch_count")
+        .unwrap()
+        .read_array::<f32>()
+        .is_err());
+    assert!(h5
+        .dataset("/dtype_mismatch")
+        .unwrap()
+        .read_array::<f32>()
+        .is_err());
+}

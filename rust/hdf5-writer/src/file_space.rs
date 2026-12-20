@@ -147,7 +147,8 @@ pub fn place_paged_allocation(cursor: u64, size: u64, page_size: u64) -> Result<
         return Ok(cursor);
     }
     if size >= page_size {
-        return Ok(align_u64(cursor, page_size));
+        let rem = page_size - 1;
+        return checked_add_u64(cursor, rem, "paged large allocation alignment").map(|v| v & !rem);
     }
     let offset_in_page = cursor % page_size;
     let remaining = page_size - offset_in_page;

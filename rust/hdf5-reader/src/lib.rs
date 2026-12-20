@@ -991,6 +991,16 @@ impl FileContext {
     }
 }
 
+fn normalized_parent_dir(path: &Path) -> Option<PathBuf> {
+    path.parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        }
+    })
+}
+
 impl Hdf5File {
     fn from_parent_storage(
         storage: DynStorage,
@@ -1265,8 +1275,8 @@ impl Hdf5File {
         let policy = options.file_open_policy();
         let storage = open_storage_for_mode(path.as_ref(), storage_mode, policy)?;
         let mut file = Self::from_storage_impl(storage, options, false)?;
-        if let Some(parent) = path.as_ref().parent() {
-            file.set_base_dir(parent.to_path_buf());
+        if let Some(parent) = normalized_parent_dir(path.as_ref()) {
+            file.set_base_dir(parent);
         }
         Ok(file)
     }
@@ -1281,8 +1291,8 @@ impl Hdf5File {
         let policy = options.file_open_policy();
         let storage = open_storage_from_file(file, path, storage_mode, policy)?;
         let mut h5 = Self::from_storage_impl(storage, options, false)?;
-        if let Some(parent) = path.and_then(Path::parent) {
-            h5.set_base_dir(parent.to_path_buf());
+        if let Some(parent) = path.and_then(normalized_parent_dir) {
+            h5.set_base_dir(parent);
         }
         Ok(h5)
     }
@@ -1296,8 +1306,8 @@ impl Hdf5File {
         let policy = options.file_open_policy();
         let storage = open_storage_for_mode(path.as_ref(), storage_mode, policy)?;
         let mut file = Self::from_storage_impl(storage, options, true)?;
-        if let Some(parent) = path.as_ref().parent() {
-            file.set_base_dir(parent.to_path_buf());
+        if let Some(parent) = normalized_parent_dir(path.as_ref()) {
+            file.set_base_dir(parent);
         }
         Ok(file)
     }
@@ -1720,6 +1730,19 @@ mod tests {
         assert_eq!(opts.retry_policy, retry);
         assert!(opts.strict_snapshot);
         assert!(opts.legacy_fletcher32_fallback);
+    }
+
+    #[test]
+    fn normalized_parent_dir_maps_bare_filename_to_dot() {
+        assert_eq!(
+            normalized_parent_dir(Path::new("foo.nc")),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(
+            normalized_parent_dir(Path::new("dir/foo.nc")),
+            Some(PathBuf::from("dir"))
+        );
+        assert_eq!(normalized_parent_dir(Path::new("/")), None);
     }
 
     #[test]

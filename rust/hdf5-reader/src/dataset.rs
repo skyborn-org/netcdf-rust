@@ -642,7 +642,7 @@ pub(crate) fn check_chunk_budget(
     Ok((expected_len, filter_output_limit))
 }
 
-fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<usize>> {
+pub(crate) fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<usize>> {
     let ndim = shape.len();
     if ndim == 0 {
         return Ok(Vec::new());

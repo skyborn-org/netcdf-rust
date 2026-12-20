@@ -365,6 +365,7 @@ macro_rules! match_numeric_fill {
         }
     };
 }
+pub(crate) use match_numeric_fill;
 
 /// Extract an explicit `_FillValue` as little-endian bytes if present and sized to `elem_size`.
 pub(crate) fn extract_fill_bytes_le(

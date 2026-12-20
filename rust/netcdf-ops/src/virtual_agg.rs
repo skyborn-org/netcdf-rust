@@ -192,39 +192,10 @@ fn apply_fill_value_attr(
     }
     for attr in attrs {
         if attr.name == "_FillValue" {
-            match &attr.value {
-                NcAttrValue::Floats(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::Doubles(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::Ints(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::Shorts(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::Bytes(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::UBytes(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::UShorts(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::UInts(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::Int64s(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                NcAttrValue::UInt64s(v) if !v.is_empty() => {
-                    builder.set_variable_fill_value(var_id, v[0])?;
-                }
-                _ => {}
-            }
+            let _ = crate::common::match_numeric_fill!(&attr.value, dtype, v => {
+                builder.set_variable_fill_value(var_id, v[0])
+            })
+            .transpose()?;
         }
     }
     Ok(())

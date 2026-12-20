@@ -128,3 +128,45 @@ def test_virtual_aggregation_and_missing_source_match_netcdf4(tmp_path: Path) ->
         got = np.asarray(ds.variables["temp"][:])
         np.testing.assert_array_equal(got[0], expected[0])
         assert np.all(np.asarray(ds.variables["temp"][1].filled(-999.0)) == -999.0)
+
+
+def test_to_netcdf_validates_dims_fill_value_mode_and_chunks_alias(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    import netcdfrust
+
+    out = tmp_path / "validated.nc"
+    with pytest.raises(ValueError, match="unsupported write mode"):
+        netcdfrust.to_netcdf({"a": (("x",), np.arange(4, dtype=np.float32))}, out, mode="bad")
+
+    with pytest.raises(ValueError, match="dim name"):
+        netcdfrust.to_netcdf({"a": (("x", "y"), np.arange(4, dtype=np.float32))}, out)
+
+    with pytest.raises(ValueError, match="conflicting size"):
+        netcdfrust.to_netcdf(
+            {
+                "a": (("x",), np.arange(4, dtype=np.float32)),
+                "b": (("x",), np.arange(5, dtype=np.float32)),
+            },
+            out,
+        )
+
+    with pytest.raises(ValueError, match="scalar"):
+        netcdfrust.to_netcdf(
+            {"a": (("x",), np.arange(4, dtype=np.float32))},
+            out,
+            encoding={"a": {"_FillValue": [1.0, 2.0]}},
+        )
+
+    with pytest.raises(ValueError, match="conflicting 'chunksizes' and 'chunks'"):
+        netcdfrust.to_netcdf(
+            {"a": (("x",), np.arange(4, dtype=np.float32))},
+            out,
+            encoding={"a": {"chunksizes": (2,), "chunks": (4,)}},
+        )
+
+    netcdfrust.to_netcdf(
+        {"a": (("x",), np.arange(4, dtype=np.float32))},
+        out,
+        encoding={"a": {"chunks": (2,)}},
+    )
+    assert out.exists()

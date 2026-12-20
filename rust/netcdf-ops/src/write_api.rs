@@ -14,10 +14,41 @@ use netcdf_writer::{
 };
 
 use crate::common::{
-    classic_write_scalar_bytes, classic_write_slab_bytes, schema_add_variable,
-    set_fill_value_from_le,
+    classic_write_scalar_bytes, classic_write_slab_bytes, is_nc4_write_format, schema_add_variable,
+    set_fill_value_from_le, unique_temp_path,
 };
 use crate::{OpsError, Result};
+
+fn validate_var_payload(var: &WriteVarInput) -> Result<usize> {
+    if var.dim_names.len() != var.shape.len() {
+        return Err(OpsError::SchemaMismatch(format!(
+            "variable '{}' has {} dim name(s) but shape rank {}",
+            var.name,
+            var.dim_names.len(),
+            var.shape.len()
+        )));
+    }
+    let elem_bytes = var.dtype.size()?;
+    let elem_count = var.shape.iter().try_fold(1u64, |acc, &d| {
+        acc.checked_mul(d)
+            .ok_or_else(|| OpsError::InvalidOption("variable element count overflow".into()))
+    })?;
+    let expected_u64 = elem_count
+        .checked_mul(u64::try_from(elem_bytes).unwrap_or(0))
+        .ok_or_else(|| OpsError::InvalidOption("variable byte count overflow".into()))?;
+    let expected = usize::try_from(expected_u64)
+        .map_err(|_| OpsError::InvalidOption("variable byte count overflows usize".into()))?;
+    if var.data_le.len() != expected {
+        return Err(OpsError::SchemaMismatch(format!(
+            "variable '{}' data length {} does not match shape {:?} * {} bytes ({expected})",
+            var.name,
+            var.data_le.len(),
+            var.shape,
+            elem_bytes
+        )));
+    }
+    Ok(expected)
+}
 
 /// Write open mode matching xarray `to_netcdf` semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,6 +145,14 @@ pub fn write_dataset(
     }
 
     if options.mode == WriteDatasetMode::Append {
+        if !matches!(options.format, NcWriteFormat::AutoClassic)
+            && !is_nc4_write_format(options.format)
+        {
+            return Err(OpsError::InvalidOption(format!(
+                "incremental mode='a' requires NetCDF-4 format, got {:?}",
+                options.format
+            )));
+        }
         if let Some(region) = &options.region {
             if !output_path.exists() {
                 return Err(OpsError::Io(std::io::Error::new(
@@ -150,8 +189,10 @@ fn write_region_update(
     }
     let mut appender = Nc4Appender::open_path(path)?;
     for var in vars {
+        validate_var_payload(var)?;
         let rank = var.dim_names.len();
         let mut origin = vec![0u64; rank];
+        let mut matched_region_dim = false;
         for (axis, dname) in var.dim_names.iter().enumerate() {
             if let Some(slice) = region.get(dname.trim_matches('/')) {
                 if slice.stop < slice.start {
@@ -168,7 +209,14 @@ fn write_region_update(
                     )));
                 }
                 origin[axis] = slice.start;
+                matched_region_dim = true;
             }
+        }
+        if !matched_region_dim {
+            return Err(OpsError::InvalidOption(format!(
+                "variable '{}' does not span any dimension in region",
+                var.name
+            )));
         }
         appender.write_region_bytes(
             &var.name,
@@ -199,6 +247,7 @@ fn write_append_dim_update(
     let mut append_count: Option<u64> = None;
     let mut slices = Vec::new();
     for var in vars {
+        validate_var_payload(var)?;
         let Some(axis) = var
             .dim_names
             .iter()
@@ -241,6 +290,7 @@ fn write_append_dim_update(
 fn write_add_new_vars(path: &Path, vars: &[WriteVarInput]) -> Result<WriteDatasetReport> {
     let mut appender = Nc4Appender::open_path(path)?;
     for var in vars {
+        validate_var_payload(var)?;
         let mut spec = AppendVariableSpec {
             name: var.name.clone(),
             dim_names: var.dim_names.clone(),
@@ -310,6 +360,7 @@ fn write_new_streaming_file(
 
     let mut var_ids = Vec::with_capacity(vars.len());
     for var in vars {
+        validate_var_payload(var)?;
         let vdims: Vec<_> = var
             .dim_names
             .iter()
@@ -348,7 +399,34 @@ fn write_new_streaming_file(
         ..Default::default()
     };
     let session = PlannedSession::new(budget)?;
-    let mut writer = StreamingNetcdfWriter::create_path(path, schema, NcWriteOptions { format })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let tmp_path = unique_temp_path(parent, stem, ".tmp");
+
+    struct CleanupGuard<'a> {
+        path: &'a Path,
+        committed: bool,
+    }
+    impl Drop for CleanupGuard<'_> {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut guard = CleanupGuard {
+        path: &tmp_path,
+        committed: false,
+    };
+
+    let mut writer =
+        StreamingNetcdfWriter::create_path(&tmp_path, schema, NcWriteOptions { format })?;
     let mut windows_written = 0usize;
     for (var, &vid) in vars.iter().zip(&var_ids) {
         if var.data_le.is_empty() {
@@ -357,6 +435,9 @@ fn write_new_streaming_file(
         if var.shape.is_empty() {
             classic_write_scalar_bytes(&mut writer, vid, &var.dtype, &var.data_le)?;
             windows_written += 1;
+            continue;
+        }
+        if var.shape[0] == 0 {
             continue;
         }
         if matches!(format, NcWriteFormat::Nc4 | NcWriteFormat::Nc4Classic)
@@ -411,13 +492,23 @@ fn write_new_streaming_file(
                     .map_err(|_| OpsError::InvalidOption("window len overflow".into()))?
                     .checked_mul(row_bytes)
                     .ok_or_else(|| OpsError::InvalidOption("window byte len overflow".into()))?;
+                let end_b = start_b
+                    .checked_add(len_b)
+                    .ok_or_else(|| OpsError::InvalidOption("window byte end overflow".into()))?;
+                let slice_bytes = var.data_le.get(start_b..end_b).ok_or_else(|| {
+                    OpsError::SchemaMismatch(format!(
+                        "variable '{}' window [{start_b}..{end_b}) exceeds data length {}",
+                        var.name,
+                        var.data_le.len()
+                    ))
+                })?;
                 classic_write_slab_bytes(
                     &mut writer,
                     vid,
                     &var.dtype,
                     &sub_origin,
                     &sub_shape,
-                    &var.data_le[start_b..start_b + len_b],
+                    slice_bytes,
                 )?;
                 pos = pos.saturating_add(step);
                 windows_written += 1;
@@ -444,6 +535,9 @@ fn write_new_streaming_file(
         }
     }
     writer.finish()?;
+    std::fs::File::open(&tmp_path)?.sync_all()?;
+    std::fs::rename(&tmp_path, path)?;
+    guard.committed = true;
     Ok(WriteDatasetReport {
         output_path: path.to_path_buf(),
         format: format!("{format:?}"),

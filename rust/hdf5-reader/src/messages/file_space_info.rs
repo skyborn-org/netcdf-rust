@@ -118,6 +118,11 @@ pub fn parse(
 
     let consumed = usize::try_from(cursor.position().saturating_sub(start))
         .map_err(|_| Error::InvalidData("FileSpaceInfo message length overflow".into()))?;
+    if consumed > msg_size {
+        return Err(Error::InvalidData(format!(
+            "FileSpaceInfo message payload ({consumed} bytes) exceeds declared message size ({msg_size} bytes)"
+        )));
+    }
     if consumed < msg_size {
         cursor.skip(msg_size - consumed)?;
     }
@@ -146,5 +151,8 @@ mod tests {
         assert_eq!(msg.effective_page_size(), Some(65536));
         assert_eq!(msg.page_end_meta_threshold, 0);
         assert_eq!(msg.eoa_pre_fsm, u64::MAX);
+
+        let mut truncated = Cursor::new(&raw);
+        assert!(parse(&mut truncated, 8, 8, raw.len() - 1).is_err());
     }
 }

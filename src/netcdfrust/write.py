@@ -15,7 +15,14 @@ def _extract_encoding(
     np_mod: Any,
 ) -> dict[str, Any]:
     raw = dict(encoding.get(var_name, {})) if encoding else {}
-    chunks = raw.get("chunksizes")
+    chunksizes = raw.get("chunksizes")
+    chunks_alias = raw.get("chunks")
+    if chunksizes is not None and chunks_alias is not None:
+        if tuple(int(c) for c in chunksizes) != tuple(int(c) for c in chunks_alias):
+            raise ValueError(
+                f"variable {var_name!r} specifies conflicting 'chunksizes' and 'chunks'"
+            )
+    chunks = chunksizes if chunksizes is not None else chunks_alias
     chunks_list = [int(c) for c in chunks] if chunks is not None else None
     zlib = bool(raw.get("zlib", False))
     complevel = raw.get("complevel")
@@ -27,7 +34,12 @@ def _extract_encoding(
     fill_raw = raw.get("_FillValue")
     fill_value_le: bytes | None = None
     if fill_raw is not None:
-        fill_value_le = np_mod.asarray(fill_raw, dtype=dtype.newbyteorder("<")).tobytes()
+        fill_arr = np_mod.asarray(fill_raw, dtype=dtype.newbyteorder("<"))
+        if fill_arr.size != 1:
+            raise ValueError(
+                f"variable {var_name!r} _FillValue must be a scalar, got shape {fill_arr.shape}"
+            )
+        fill_value_le = fill_arr.tobytes()
     return {
         "chunksizes": chunks_list,
         "deflate_level": deflate_level,
@@ -35,6 +47,28 @@ def _extract_encoding(
         "fletcher32": fletcher32,
         "fill_value_le": fill_value_le,
     }
+
+
+def _record_dim_sizes(
+    dims_map: dict[str, int],
+    vdims: tuple[str, ...],
+    shape: tuple[int, ...],
+    var_name: str,
+) -> None:
+    if len(vdims) != len(shape):
+        raise ValueError(
+            f"variable {var_name!r} has {len(vdims)} dim name(s) {vdims!r} "
+            f"but array has ndim={len(shape)} (shape={shape!r})"
+        )
+    for d, s in zip(vdims, shape):
+        size = int(s)
+        existing = dims_map.get(d)
+        if existing is not None and existing != size:
+            raise ValueError(
+                f"conflicting size for dimension {d!r} on variable {var_name!r}: "
+                f"{size} != {existing}"
+            )
+        dims_map[d] = size
 
 
 def _collect_dataset_payload(
@@ -53,20 +87,20 @@ def _collect_dataset_payload(
         for name in (*obj.coords, *obj.data_vars):
             da = obj[name]
             vdims = tuple(str(d) for d in da.dims)
+            arr = np.asarray(da.values)
+            _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
             vattrs = {str(k): v for k, v in getattr(da, "attrs", {}).items()}
-            raw_vars.append((str(name), vdims, da.values, vattrs))
+            raw_vars.append((str(name), vdims, arr, vattrs))
     elif hasattr(obj, "dims") and hasattr(obj, "values") and hasattr(obj, "coords"):
         vname = str(obj.name or "value")
         vdims = tuple(str(d) for d in obj.dims)
         arr = np.asarray(obj.values)
-        for d, s in zip(vdims, arr.shape):
-            dims_map[d] = int(s)
+        _record_dim_sizes(dims_map, vdims, arr.shape, vname)
         for cname in obj.coords:
             coord = obj.coords[cname]
             cdims = tuple(str(d) for d in coord.dims)
             carr = np.asarray(coord.values)
-            for d, s in zip(cdims, carr.shape):
-                dims_map.setdefault(d, int(s))
+            _record_dim_sizes(dims_map, cdims, carr.shape, str(cname))
             cattrs = {str(k): v for k, v in getattr(coord, "attrs", {}).items()}
             raw_vars.append((str(cname), cdims, carr, cattrs))
         vattrs = {str(k): v for k, v in getattr(obj, "attrs", {}).items()}
@@ -90,8 +124,7 @@ def _collect_dataset_payload(
                 )
             vdims = tuple(str(d) for d in spec_dims)
             arr = np.asarray(values)
-            for d, s in zip(vdims, arr.shape):
-                dims_map.setdefault(d, int(s))
+            _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
             raw_vars.append((str(name), vdims, arr, {str(k): v for k, v in dict(vattrs).items()}))
     else:
         raise TypeError("obj must be an xarray Dataset/DataArray or mapping of variables")
@@ -166,9 +199,13 @@ def to_netcdf(
     """
     from ._netcdfrust_rs import write_netcdf_dataset
 
+    mode_norm = mode.strip().lower()
+    if mode_norm not in {"w", "write", "overwrite", "a", "append"}:
+        raise ValueError(f"unsupported write mode {mode!r}; expected 'w' or 'a'")
+    is_write = mode_norm in {"w", "write", "overwrite"}
     if append_dim is not None and region is not None:
         raise ValueError("append_dim and region are mutually exclusive")
-    if mode == "w" and (append_dim is not None or region is not None):
+    if is_write and (append_dim is not None or region is not None):
         raise ValueError("append_dim and region require mode='a'")
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
