@@ -6,6 +6,34 @@ pub use netcdf_core::{
     NcVariable,
 };
 
+/// On-disk byte order for numeric storage metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcByteOrder {
+    Little,
+    Big,
+}
+
+/// Physical storage layout of a NetCDF variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcStorageLayout {
+    Contiguous,
+    Chunked,
+    Compact,
+    External,
+}
+
+/// Metadata-only storage and filter summary for a NetCDF variable (`ncdump -s`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NcVariableStorageInfo {
+    pub layout: NcStorageLayout,
+    pub chunk_shape: Option<Vec<u64>>,
+    pub deflate_level: Option<u32>,
+    pub shuffle: bool,
+    pub fletcher32: bool,
+    pub endianness: Option<NcByteOrder>,
+    pub no_fill: bool,
+}
+
 pub(crate) fn checked_usize_from_u64(value: u64, context: &str) -> crate::Result<usize> {
     netcdf_core::checked_usize_from_u64(value, context).map_err(Into::into)
 }

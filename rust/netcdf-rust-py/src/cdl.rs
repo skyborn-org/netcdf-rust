@@ -1,0 +1,149 @@
+//! PyO3 bindings for pure-Rust `netcdf-cdl` (`dump_cdl` and `compile_cdl`).
+
+use netcdf_cdl::{
+    compile_cdl_to_bytes, compile_cdl_to_file, dump_file_to_path, dump_file_to_string,
+    format_kind_name, parse_format_kind, CdlError, DumpFormat, DumpOptions, IndexStyle,
+};
+use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+fn cdl_err_to_py(err: CdlError) -> PyErr {
+    match &err {
+        CdlError::Io(_) => PyIOError::new_err(err.to_string()),
+        CdlError::Syntax { .. } | CdlError::Semantic { .. } | CdlError::InvalidOption(_) => {
+            PyValueError::new_err(err.to_string())
+        }
+        CdlError::Core(_) | CdlError::Reader(_) | CdlError::Writer(_) => {
+            PyRuntimeError::new_err(err.to_string())
+        }
+    }
+}
+
+fn parse_dump_format(raw: &str) -> PyResult<DumpFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cdl" => Ok(DumpFormat::Cdl),
+        "ncml" | "xml" => Ok(DumpFormat::Ncml),
+        "json" => Ok(DumpFormat::Json),
+        "kind" | "format" => Ok(DumpFormat::FormatKind),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported dump output_format '{other}'; expected 'cdl', 'ncml', 'json', or 'kind'"
+        ))),
+    }
+}
+
+fn parse_index_style(raw: Option<&str>, flag: &str) -> PyResult<IndexStyle> {
+    match raw {
+        None => Ok(IndexStyle::None),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Ok(IndexStyle::None),
+            "c" => Ok(IndexStyle::C),
+            "fortran" | "f" => Ok(IndexStyle::Fortran),
+            other => Err(PyValueError::new_err(format!(
+                "invalid {flag} index style '{other}'; expected 'c' or 'fortran'"
+            ))),
+        },
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    path,
+    *,
+    output_format="cdl",
+    header_only=false,
+    coord_data_only=false,
+    special_attrs=false,
+    iso_times=false,
+    variables=None,
+    groups=None,
+    precision=None,
+    line_length=80,
+    brief_annotation=None,
+    full_annotation=None,
+    output_path=None,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors ncdump CLI flags directly in Python API"
+)]
+fn dump_cdl(
+    py: Python<'_>,
+    path: &str,
+    output_format: &str,
+    header_only: bool,
+    coord_data_only: bool,
+    special_attrs: bool,
+    iso_times: bool,
+    variables: Option<Vec<String>>,
+    groups: Option<Vec<String>>,
+    precision: Option<(usize, usize)>,
+    line_length: usize,
+    brief_annotation: Option<&str>,
+    full_annotation: Option<&str>,
+    output_path: Option<&str>,
+) -> PyResult<Option<String>> {
+    let options = DumpOptions {
+        format: parse_dump_format(output_format)?,
+        header_only,
+        coord_data_only,
+        special_attrs,
+        iso_times,
+        variables,
+        groups,
+        precision,
+        line_length,
+        brief_annotation: parse_index_style(brief_annotation, "brief_annotation")?,
+        full_annotation: parse_index_style(full_annotation, "full_annotation")?,
+        dataset_name: None,
+        location: None,
+    };
+    let path_owned = path.to_string();
+    if let Some(out) = output_path {
+        let out_owned = out.to_string();
+        py.detach(move || dump_file_to_path(&path_owned, &out_owned, &options))
+            .map_err(cdl_err_to_py)?;
+        Ok(None)
+    } else {
+        let text = py
+            .detach(move || dump_file_to_string(&path_owned, &options))
+            .map_err(cdl_err_to_py)?;
+        Ok(Some(text))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (cdl, output_path=None, *, format=None))]
+fn compile_cdl<'py>(
+    py: Python<'py>,
+    cdl: &str,
+    output_path: Option<&str>,
+    format: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let fmt = format
+        .map(parse_format_kind)
+        .transpose()
+        .map_err(cdl_err_to_py)?;
+    let cdl_owned = cdl.to_string();
+    if let Some(out) = output_path {
+        let out_owned = out.to_string();
+        let written = py
+            .detach(move || compile_cdl_to_file(&cdl_owned, &out_owned, fmt))
+            .map_err(cdl_err_to_py)?;
+        Ok(format_kind_name(written)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind())
+    } else {
+        let (_written, bytes) = py
+            .detach(move || compile_cdl_to_bytes(&cdl_owned, fmt))
+            .map_err(cdl_err_to_py)?;
+        Ok(PyBytes::new(py, &bytes).into_any().unbind())
+    }
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(dump_cdl, m)?)?;
+    m.add_function(wrap_pyfunction!(compile_cdl, m)?)?;
+    Ok(())
+}

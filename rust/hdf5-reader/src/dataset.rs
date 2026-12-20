@@ -134,6 +134,7 @@ use crate::messages::HdfMessage;
 use crate::object_header::ObjectHeader;
 use crate::storage::DynStorage;
 use crate::FileContext;
+use hdf5_core::FilterDescription;
 
 #[cfg(feature = "rayon")]
 type GatherPool<'a> = Option<&'a rayon::ThreadPool>;
@@ -865,6 +866,7 @@ pub struct Dataset {
     bit_layout: Option<crate::messages::datatype::BitLayout>,
     pub(crate) layout: DataLayout,
     pub(crate) fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
+    header_fill_time: FillTime,
     pub(crate) filters: Option<FilterPipelineMessage>,
     pub(crate) external_files: Option<ExternalFilesMessage>,
     pub(crate) attributes: Arc<OnceLock<Arc<[AttributeMessage]>>>,
@@ -956,6 +958,7 @@ pub(crate) struct DatasetTemplate {
     bit_layout: Option<crate::messages::datatype::BitLayout>,
     layout: DataLayout,
     fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
+    header_fill_time: FillTime,
     filters: Option<FilterPipelineMessage>,
     external_files: Option<ExternalFilesMessage>,
     attributes: Arc<OnceLock<Arc<[AttributeMessage]>>>,
@@ -981,6 +984,7 @@ impl Dataset {
             bit_layout: template.bit_layout,
             layout: template.layout.clone(),
             fill_value: template.fill_value.clone(),
+            header_fill_time: template.header_fill_time,
             filters: template.filters.clone(),
             external_files: template.external_files.clone(),
             attributes: template.attributes.clone(),
@@ -1003,6 +1007,7 @@ impl Dataset {
             bit_layout: self.bit_layout,
             layout: self.layout.clone(),
             fill_value: self.fill_value.clone(),
+            header_fill_time: self.header_fill_time,
             filters: self.filters.clone(),
             external_files: self.external_files.clone(),
             attributes: self.attributes.clone(),
@@ -1049,6 +1054,9 @@ impl Dataset {
             DataLayout::Chunked { dims, .. } => Some(dims.iter().map(|&d| u64::from(d)).collect()),
             _ => None,
         };
+        let header_fill_time = fill_value
+            .as_ref()
+            .map_or(FillTime::IfSet, |fv| fv.fill_time);
         let has_header_fill_value = fill_value.as_ref().is_some_and(|fv| fv.value.is_some());
         let attributes_cell: Arc<OnceLock<Arc<[AttributeMessage]>>> = Arc::new(OnceLock::new());
         let fill_value_cell: Arc<OnceLock<Option<FillValueMessage>>> = Arc::new(OnceLock::new());
@@ -1085,6 +1093,7 @@ impl Dataset {
             bit_layout: header.datatype_bit_layout,
             layout,
             fill_value: fill_value_cell,
+            header_fill_time,
             filters: filter_pipeline,
             external_files,
             attributes: attributes_cell,
@@ -1182,6 +1191,36 @@ impl Dataset {
     /// Native chunk dimensions as `u64`, if the dataset is chunked.
     pub fn chunk_shape(&self) -> Option<&[u64]> {
         self.chunk_shape.as_deref()
+    }
+
+    /// Physical storage layout kind without enumerating chunk B-tree entries.
+    pub fn layout_kind(&self) -> ManifestLayout {
+        match &self.layout {
+            DataLayout::Contiguous { .. } if self.external_files.is_some() => {
+                ManifestLayout::External
+            }
+            DataLayout::Contiguous { .. } => ManifestLayout::Contiguous,
+            DataLayout::Chunked { .. } => ManifestLayout::Chunked,
+            DataLayout::Compact { .. } => ManifestLayout::Compact,
+        }
+    }
+
+    /// Filter pipeline configured on this dataset, if any.
+    pub fn filters(&self) -> &[FilterDescription] {
+        self.filters
+            .as_ref()
+            .map(|fp| fp.filters.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Byte order of the dataset's datatype, if endianness applies.
+    pub fn byte_order(&self) -> Option<ByteOrder> {
+        datatype_byte_order(&self.datatype)
+    }
+
+    /// Fill-value write timing recorded in the dataset's object header message.
+    pub fn fill_time(&self) -> FillTime {
+        self.header_fill_time
     }
 
     /// Iterate over decoded chunks for a chunked dataset.
@@ -5568,6 +5607,7 @@ mod tests {
             bit_layout: None,
             layout,
             fill_value: Arc::new(OnceLock::from(None)),
+            header_fill_time: FillTime::IfSet,
             filters: None,
             external_files: None,
             attributes: Arc::new(OnceLock::from(Arc::<[AttributeMessage]>::from(Vec::new()))),
@@ -5612,6 +5652,9 @@ mod tests {
             },
             bit_layout: None,
             layout,
+            header_fill_time: fill_value
+                .as_ref()
+                .map_or(FillTime::IfSet, |fv| fv.fill_time),
             fill_value: Arc::new(OnceLock::from(fill_value)),
             filters: None,
             external_files: None,
