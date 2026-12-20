@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use netcdf_core::{NcAttrValue, NcGroup, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable};
 use netcdf_reader::cf::crs::extract_all_crs_in_tree;
 use netcdf_reader::cf::dsg::{DsgFeatureType, DsgInstanceIndex, DsgLayout, DsgStorageLayout};
-use netcdf_reader::cf::geometries::{read_geometry_collection, CfGeometrySchema};
+use netcdf_reader::cf::geometries::{read_geometry, CfGeometrySchema};
 use netcdf_reader::cf::time::{
     decode_times_exact, parse_datetime_string, parse_time_units, CfCalendar, CfDateTime,
 };
@@ -41,64 +41,103 @@ pub(crate) struct PushdownStats {
     pub(crate) crs_wkt: Option<String>,
 }
 
-/// Extracted numeric `_FillValue` and optional unpacking parameters.
-#[derive(Debug, Clone, Copy)]
+/// Extracted numeric `_FillValue`/`missing_value` sets and optional unpacking parameters.
+#[derive(Debug, Clone)]
 struct VarCoding {
-    fill_f64: Option<f64>,
-    fill_i128: Option<i128>,
+    fill_f64: Vec<f64>,
+    fill_i128: Vec<i128>,
     scale: Option<f64>,
     offset: Option<f64>,
     has_scaling: bool,
 }
 
-fn attr_as_f64(attr: &NcAttrValue) -> Option<f64> {
+fn attr_values_as_f64(attr: &NcAttrValue) -> Vec<f64> {
     match attr {
-        NcAttrValue::Bytes(v) if v.len() == 1 => Some(f64::from(v[0])),
-        NcAttrValue::UBytes(v) if v.len() == 1 => Some(f64::from(v[0])),
-        NcAttrValue::Shorts(v) if v.len() == 1 => Some(f64::from(v[0])),
-        NcAttrValue::UShorts(v) if v.len() == 1 => Some(f64::from(v[0])),
-        NcAttrValue::Ints(v) if v.len() == 1 => Some(f64::from(v[0])),
-        NcAttrValue::UInts(v) if v.len() == 1 => Some(f64::from(v[0])),
-        NcAttrValue::Int64s(v) if v.len() == 1 => Some(v[0] as f64),
-        NcAttrValue::UInt64s(v) if v.len() == 1 => Some(v[0] as f64),
-        NcAttrValue::Floats(v) if v.len() == 1 => Some(f64::from(v[0])),
-        NcAttrValue::Doubles(v) if v.len() == 1 => Some(v[0]),
-        _ => None,
+        NcAttrValue::Bytes(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        NcAttrValue::UBytes(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        NcAttrValue::Shorts(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        NcAttrValue::UShorts(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        NcAttrValue::Ints(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        NcAttrValue::UInts(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        NcAttrValue::Int64s(v) => v.iter().map(|&x| x as f64).collect(),
+        NcAttrValue::UInt64s(v) => v.iter().map(|&x| x as f64).collect(),
+        NcAttrValue::Floats(v) => v.iter().map(|&x| f64::from(x)).collect(),
+        NcAttrValue::Doubles(v) => v.clone(),
+        _ => Vec::new(),
     }
 }
 
-fn attr_as_i128(attr: &NcAttrValue) -> Option<i128> {
-    match attr {
-        NcAttrValue::Bytes(v) if v.len() == 1 => Some(i128::from(v[0])),
-        NcAttrValue::UBytes(v) if v.len() == 1 => Some(i128::from(v[0])),
-        NcAttrValue::Shorts(v) if v.len() == 1 => Some(i128::from(v[0])),
-        NcAttrValue::UShorts(v) if v.len() == 1 => Some(i128::from(v[0])),
-        NcAttrValue::Ints(v) if v.len() == 1 => Some(i128::from(v[0])),
-        NcAttrValue::UInts(v) if v.len() == 1 => Some(i128::from(v[0])),
-        NcAttrValue::Int64s(v) if v.len() == 1 => Some(i128::from(v[0])),
-        NcAttrValue::UInt64s(v) if v.len() == 1 => Some(i128::from(v[0])),
-        _ => None,
+fn attr_scalar_as_f64(attr: &NcAttrValue) -> Option<f64> {
+    let vals = attr_values_as_f64(attr);
+    (vals.len() == 1).then_some(vals[0])
+}
+
+fn float_to_exact_i128(f: f64) -> Option<i128> {
+    if f.is_finite() && f == f.trunc() && f >= (i128::MIN as f64) && f < -(i128::MIN as f64) {
+        Some(f as i128)
+    } else {
+        None
     }
+}
+
+fn attr_values_as_i128(attr: &NcAttrValue) -> Vec<i128> {
+    match attr {
+        NcAttrValue::Bytes(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::UBytes(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::Shorts(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::UShorts(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::Ints(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::UInts(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::Int64s(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::UInt64s(v) => v.iter().map(|&x| i128::from(x)).collect(),
+        NcAttrValue::Floats(v) => v
+            .iter()
+            .filter_map(|&x| float_to_exact_i128(f64::from(x)))
+            .collect(),
+        NcAttrValue::Doubles(v) => v.iter().filter_map(|&x| float_to_exact_i128(x)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn matches_any_float_fill(val: f64, fills: &[f64], is_f32: bool) -> bool {
+    for &fv in fills {
+        if fv.is_nan() {
+            if val.is_nan() {
+                return true;
+            }
+        } else if is_f32 {
+            let v32 = val as f32;
+            let fv32 = fv as f32;
+            if v32.to_bits() == fv32.to_bits() || val == fv {
+                return true;
+            }
+        } else if val.to_bits() == fv.to_bits() || val == fv {
+            return true;
+        }
+    }
+    false
 }
 
 fn var_coding(var: &NcVariable, mask_fill: bool, scale_values: bool) -> VarCoding {
-    let fill_attr = if mask_fill {
-        var.attribute("_FillValue")
-            .or_else(|| var.attribute("missing_value"))
-    } else {
-        None
-    };
-    let fill_f64 = fill_attr.and_then(|a| attr_as_f64(&a.value));
-    let fill_i128 = fill_attr.and_then(|a| attr_as_i128(&a.value));
+    let mut fill_f64 = Vec::new();
+    let mut fill_i128 = Vec::new();
+    if mask_fill {
+        for key in ["_FillValue", "missing_value"] {
+            if let Some(attr) = var.attribute(key) {
+                fill_f64.extend(attr_values_as_f64(&attr.value));
+                fill_i128.extend(attr_values_as_i128(&attr.value));
+            }
+        }
+    }
     let scale = if scale_values {
         var.attribute("scale_factor")
-            .and_then(|a| attr_as_f64(&a.value))
+            .and_then(|a| attr_scalar_as_f64(&a.value))
     } else {
         None
     };
     let offset = if scale_values {
         var.attribute("add_offset")
-            .and_then(|a| attr_as_f64(&a.value))
+            .and_then(|a| attr_scalar_as_f64(&a.value))
     } else {
         None
     };
@@ -211,9 +250,10 @@ where
         .read_variable_slice::<T>(full_path, sel)
         .map_err(|e| e.to_string())?;
     let raw: Vec<T> = arr.into_raw_vec_and_offset().0;
-    let fill = coding.fill_i128;
-    let (validity, null_count) =
-        build_validity_bitmap(raw.len(), |i| fill.is_none_or(|fv| to_i128(raw[i]) != fv));
+    let (validity, null_count) = build_validity_bitmap(raw.len(), |i| {
+        let iv = to_i128(raw[i]);
+        !coding.fill_i128.contains(&iv)
+    });
     if coding.has_scaling {
         let scale = coding.scale.unwrap_or(1.0);
         let off = coding.offset.unwrap_or(0.0);
@@ -237,19 +277,12 @@ fn read_float_column(
             .read_variable_slice::<f64>(full_path, sel)
             .map_err(|e| e.to_string())?;
         let raw = arr.into_raw_vec_and_offset().0;
-        let fill = coding.fill_f64;
         let (validity, null_count) = build_validity_bitmap(raw.len(), |i| {
             let v = raw[i];
             if nan_as_null && v.is_nan() {
                 return false;
             }
-            if let Some(fv) = fill {
-                if fv.is_nan() {
-                    return !v.is_nan();
-                }
-                return v.to_bits() != fv.to_bits() && v != fv;
-            }
-            true
+            !matches_any_float_fill(v, &coding.fill_f64, false)
         });
         if coding.has_scaling {
             let scale = coding.scale.unwrap_or(1.0);
@@ -264,20 +297,12 @@ fn read_float_column(
             .read_variable_slice::<f32>(full_path, sel)
             .map_err(|e| e.to_string())?;
         let raw = arr.into_raw_vec_and_offset().0;
-        let fill = coding.fill_f64;
         let (validity, null_count) = build_validity_bitmap(raw.len(), |i| {
             let v = f64::from(raw[i]);
             if nan_as_null && v.is_nan() {
                 return false;
             }
-            if let Some(fv) = fill {
-                if fv.is_nan() {
-                    return !v.is_nan();
-                }
-                let fv32 = fv as f32;
-                return raw[i].to_bits() != fv32.to_bits() && v != fv;
-            }
-            true
+            !matches_any_float_fill(v, &coding.fill_f64, true)
         });
         if coding.has_scaling {
             let scale = coding.scale.unwrap_or(1.0);
@@ -385,35 +410,125 @@ fn read_variable_arrow_slice(
     }
 }
 
-fn read_coord_f64(file: &NcFile, full_path: &str, var: &NcVariable) -> Result<Vec<f64>, String> {
+fn is_numeric_nc_type(dtype: &NcType) -> bool {
+    matches!(
+        dtype,
+        NcType::Byte
+            | NcType::UByte
+            | NcType::Short
+            | NcType::UShort
+            | NcType::Int
+            | NcType::UInt
+            | NcType::Int64
+            | NcType::UInt64
+            | NcType::Float
+            | NcType::Double
+    )
+}
+
+fn is_unsigned_attr_var(var: &NcVariable) -> bool {
+    var.attribute("_Unsigned")
+        .and_then(|a| a.value.as_string())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+}
+
+struct CoordValues {
+    filter_vals: Vec<f64>,
+    emit_vals: Vec<f64>,
+}
+
+fn read_coord_values(
+    file: &NcFile,
+    full_path: &str,
+    var: &NcVariable,
+    scale_emit: bool,
+) -> Result<CoordValues, String> {
     let sel = full_slice(&var.shape());
+    let unsigned = is_unsigned_attr_var(var);
     macro_rules! read_as_f64 {
-        ($ty:ty) => {
-            Ok(file
-                .read_variable_slice::<$ty>(full_path, &sel)
+        ($ty:ty, $conv:expr) => {
+            file.read_variable_slice::<$ty>(full_path, &sel)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|v| v as f64)
-                .collect())
+                .map($conv)
+                .collect::<Vec<f64>>()
         };
     }
-    match var.dtype {
-        NcType::Byte => read_as_f64!(i8),
-        NcType::UByte => read_as_f64!(u8),
-        NcType::Short => read_as_f64!(i16),
-        NcType::UShort => read_as_f64!(u16),
-        NcType::Int => read_as_f64!(i32),
-        NcType::UInt => read_as_f64!(u32),
-        NcType::Int64 => read_as_f64!(i64),
-        NcType::UInt64 => read_as_f64!(u64),
-        NcType::Float => read_as_f64!(f32),
-        NcType::Double => Ok(file
-            .read_variable_slice::<f64>(full_path, &sel)
-            .map_err(|e| e.to_string())?
-            .into_raw_vec_and_offset()
-            .0),
-        ref other => Err(format!("non-numeric coordinate dtype {other:?}")),
-    }
+    let raw_vals: Vec<f64> = match var.dtype {
+        NcType::Byte => {
+            if unsigned {
+                read_as_f64!(i8, |v| f64::from(v as u8))
+            } else {
+                read_as_f64!(i8, f64::from)
+            }
+        }
+        NcType::UByte => read_as_f64!(u8, f64::from),
+        NcType::Short => {
+            if unsigned {
+                read_as_f64!(i16, |v| f64::from(v as u16))
+            } else {
+                read_as_f64!(i16, f64::from)
+            }
+        }
+        NcType::UShort => read_as_f64!(u16, f64::from),
+        NcType::Int => {
+            if unsigned {
+                read_as_f64!(i32, |v| f64::from(v as u32))
+            } else {
+                read_as_f64!(i32, f64::from)
+            }
+        }
+        NcType::UInt => read_as_f64!(u32, f64::from),
+        NcType::Int64 => {
+            if unsigned {
+                read_as_f64!(i64, |v| (v as u64) as f64)
+            } else {
+                read_as_f64!(i64, |v| v as f64)
+            }
+        }
+        NcType::UInt64 => read_as_f64!(u64, |v| v as f64),
+        NcType::Float => read_as_f64!(f32, f64::from),
+        NcType::Double => {
+            file.read_variable_slice::<f64>(full_path, &sel)
+                .map_err(|e| e.to_string())?
+                .into_raw_vec_and_offset()
+                .0
+        }
+        ref other => return Err(format!("non-numeric coordinate dtype {other:?}")),
+    };
+    let coding = var_coding(var, true, true);
+    let is_f32 = var.dtype == NcType::Float;
+    let is_int = !matches!(var.dtype, NcType::Float | NcType::Double);
+    let scale = coding.scale.unwrap_or(1.0);
+    let offset = coding.offset.unwrap_or(0.0);
+    let filter_vals: Vec<f64> = raw_vals
+        .iter()
+        .map(|&v| {
+            let masked = if is_int {
+                let exact_i = float_to_exact_i128(v);
+                exact_i.is_some_and(|iv| coding.fill_i128.contains(&iv))
+                    || matches_any_float_fill(v, &coding.fill_f64, false)
+            } else {
+                matches_any_float_fill(v, &coding.fill_f64, is_f32)
+            };
+            if masked {
+                f64::NAN
+            } else if coding.has_scaling {
+                v * scale + offset
+            } else {
+                v
+            }
+        })
+        .collect();
+    let emit_vals = if scale_emit && coding.has_scaling {
+        filter_vals.clone()
+    } else {
+        raw_vals
+    };
+    Ok(CoordValues {
+        filter_vals,
+        emit_vals,
+    })
 }
 
 fn dt_key(dt: &CfDateTime) -> (i32, u8, u8, u8, u8, u8, u32) {
@@ -428,43 +543,154 @@ fn dt_key(dt: &CfDateTime) -> (i32, u8, u8, u8, u8, u8, u32) {
     )
 }
 
-fn matching_numeric_span(values: &[f64], lo: f64, hi: f64) -> Option<(usize, usize)> {
-    if values.is_empty() {
-        return None;
-    }
-    let asc = values.windows(2).all(|w| w[0] <= w[1]);
-    let desc = !asc && values.windows(2).all(|w| w[0] >= w[1]);
-    if asc {
-        let start = values.partition_point(|&v| v < lo);
-        let end = values.partition_point(|&v| v <= hi);
-        return (start < end).then_some((start, end));
-    }
-    if desc {
-        let start = values.partition_point(|&v| v > hi);
-        let end = values.partition_point(|&v| v >= lo);
-        return (start < end).then_some((start, end));
-    }
-    let mut first = None;
-    let mut last = 0usize;
-    for (i, &v) in values.iter().enumerate() {
-        if v >= lo && v <= hi {
-            if first.is_none() {
-                first = Some(i);
-            }
-            last = i + 1;
-        }
-    }
-    first.map(|s| (s, last))
+#[derive(Debug, Clone)]
+enum AxisMatch {
+    Contiguous(usize, usize),
+    Indices(Vec<usize>),
 }
 
-fn resolve_time_span(
+impl AxisMatch {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Contiguous(s, e) => s >= e,
+            Self::Indices(v) => v.is_empty(),
+        }
+    }
+
+    fn bounds(&self) -> (usize, usize) {
+        match self {
+            Self::Contiguous(s, e) if s < e => (*s, *e),
+            Self::Indices(v) if !v.is_empty() => (v[0], v[v.len() - 1] + 1),
+            _ => (0, 0),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(s, e) => e.saturating_sub(*s),
+            Self::Indices(v) => v.len(),
+        }
+    }
+
+    fn to_indices(&self) -> Vec<usize> {
+        match self {
+            Self::Contiguous(s, e) => (*s..*e).collect(),
+            Self::Indices(v) => v.clone(),
+        }
+    }
+}
+
+fn collapse_sorted_indices(idxs: Vec<usize>) -> AxisMatch {
+    if idxs.is_empty() {
+        return AxisMatch::Contiguous(0, 0);
+    }
+    let is_contig = idxs.windows(2).all(|w| w[1] == w[0] + 1);
+    if is_contig {
+        AxisMatch::Contiguous(idxs[0], idxs[idxs.len() - 1] + 1)
+    } else {
+        AxisMatch::Indices(idxs)
+    }
+}
+
+fn intersect_axis(cur: AxisMatch, next: AxisMatch) -> AxisMatch {
+    if cur.is_empty() || next.is_empty() {
+        return AxisMatch::Contiguous(0, 0);
+    }
+    match (cur, next) {
+        (AxisMatch::Contiguous(s1, e1), AxisMatch::Contiguous(s2, e2)) => {
+            let s = s1.max(s2);
+            let e = e1.min(e2);
+            if s < e {
+                AxisMatch::Contiguous(s, e)
+            } else {
+                AxisMatch::Contiguous(0, 0)
+            }
+        }
+        (a, b) => {
+            let va = a.to_indices();
+            let vb = b.to_indices();
+            let mut out = Vec::new();
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < va.len() && j < vb.len() {
+                match va[i].cmp(&vb[j]) {
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => {
+                        out.push(va[i]);
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            collapse_sorted_indices(out)
+        }
+    }
+}
+
+fn matching_numeric_axis(values: &[f64], lo: f64, hi: f64, wrap_lon: bool) -> AxisMatch {
+    if values.is_empty() {
+        return AxisMatch::Contiguous(0, 0);
+    }
+    if wrap_lon && lo > hi {
+        let lo_n = lo.rem_euclid(360.0);
+        let hi_n = hi.rem_euclid(360.0);
+        let matched: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                if !v.is_finite() {
+                    return None;
+                }
+                let vn = v.rem_euclid(360.0);
+                let ok = if lo_n > hi_n {
+                    vn >= lo_n || vn <= hi_n
+                } else {
+                    vn >= lo_n && vn <= hi_n
+                };
+                ok.then_some(i)
+            })
+            .collect();
+        return collapse_sorted_indices(matched);
+    }
+    let all_finite = values.iter().all(|v| v.is_finite());
+    if all_finite {
+        let asc = values.windows(2).all(|w| w[0] <= w[1]);
+        let desc = !asc && values.windows(2).all(|w| w[0] >= w[1]);
+        if asc {
+            let start = values.partition_point(|&v| v < lo);
+            let end = values.partition_point(|&v| v <= hi);
+            return if start < end {
+                AxisMatch::Contiguous(start, end)
+            } else {
+                AxisMatch::Contiguous(0, 0)
+            };
+        }
+        if desc {
+            let start = values.partition_point(|&v| v > hi);
+            let end = values.partition_point(|&v| v >= lo);
+            return if start < end {
+                AxisMatch::Contiguous(start, end)
+            } else {
+                AxisMatch::Contiguous(0, 0)
+            };
+        }
+    }
+    let matched: Vec<usize> = values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (v.is_finite() && v >= lo && v <= hi).then_some(i))
+        .collect();
+    collapse_sorted_indices(matched)
+}
+
+fn resolve_time_axis(
     var: &NcVariable,
     values: &[f64],
     start_raw: &str,
     end_raw: &str,
-) -> Result<Option<(usize, usize)>, String> {
+) -> Result<AxisMatch, String> {
     if let (Ok(lo), Ok(hi)) = (start_raw.parse::<f64>(), end_raw.parse::<f64>()) {
-        return Ok(matching_numeric_span(values, lo, hi));
+        return Ok(matching_numeric_axis(values, lo, hi, false));
     }
     let units = var
         .attribute("units")
@@ -480,19 +706,18 @@ fn resolve_time_span(
     let hi_dt = parse_datetime_string(end_raw, cal).map_err(|e| e.to_string())?;
     let lo_k = dt_key(&lo_dt);
     let hi_k = dt_key(&hi_dt);
-    let decoded = decode_times_exact(values, &tref).map_err(|e| e.to_string())?;
-    let mut first = None;
-    let mut last = 0usize;
-    for (i, dt) in decoded.iter().enumerate() {
-        let k = dt_key(dt);
+    let mut matched = Vec::new();
+    for (i, &val) in values.iter().enumerate() {
+        if !val.is_finite() {
+            continue;
+        }
+        let decoded = decode_times_exact(&[val], &tref).map_err(|e| e.to_string())?;
+        let k = dt_key(&decoded[0]);
         if k >= lo_k && k <= hi_k {
-            if first.is_none() {
-                first = Some(i);
-            }
-            last = i + 1;
+            matched.push(i);
         }
     }
-    Ok(first.map(|s| (s, last)))
+    Ok(collapse_sorted_indices(matched))
 }
 
 fn classify_coord_role(var: &NcVariable) -> Option<&'static str> {
@@ -568,14 +793,186 @@ fn broadcast_coord_f64(
     OwnedArrowArray::primitive(ArrowType::Float64, out, None, 0)
 }
 
-fn build_dict_column_for_instance(
-    dict_values: &OwnedArrowArray,
-    row_instance_ids: &[u32],
+fn build_validity_from_opt(arrays: &[OwnedArrowArray], total: usize) -> (Option<Vec<u8>>, usize) {
+    let any_null = arrays.iter().any(|a| a.null_count > 0);
+    if !any_null {
+        return (None, 0);
+    }
+    build_validity_bitmap(total, |pos| {
+        let mut rem = pos;
+        for a in arrays {
+            if rem < a.length {
+                return match a.buffers.first().and_then(|o| o.as_deref()) {
+                    None => true,
+                    Some(bm) => bm.get(rem / 8).is_some_and(|&b| (b >> (rem % 8)) & 1 == 1),
+                };
+            }
+            rem -= a.length;
+        }
+        false
+    })
+}
+
+fn concat_owned_arrays(arrays: &[OwnedArrowArray]) -> Result<OwnedArrowArray, String> {
+    if arrays.is_empty() {
+        return Err("cannot concatenate empty Arrow array slice".into());
+    }
+    if arrays.len() == 1 {
+        return Ok(clone_owned_array(&arrays[0]));
+    }
+    let dtype = arrays[0].dtype.clone();
+    let total: usize = arrays.iter().map(|a| a.length).sum();
+    let (validity, null_count) = build_validity_from_opt(arrays, total);
+    if matches!(dtype, ArrowType::Utf8 | ArrowType::Binary) {
+        let mut out_offsets = Vec::with_capacity((total + 1) * 4);
+        let mut out_data = Vec::new();
+        out_offsets.extend_from_slice(&0i32.to_le_bytes());
+        let mut running = 0i32;
+        for a in arrays {
+            let Some(Some(off_bytes)) = a.buffers.get(1) else {
+                return Err("variable-width Arrow array missing offsets".into());
+            };
+            let Some(Some(data_bytes)) = a.buffers.get(2) else {
+                return Err("variable-width Arrow array missing data".into());
+            };
+            for i in 0..a.length {
+                let s = i32::from_le_bytes(
+                    off_bytes[i * 4..(i + 1) * 4]
+                        .try_into()
+                        .map_err(|_| "offset slice error")?,
+                );
+                let e = i32::from_le_bytes(
+                    off_bytes[(i + 1) * 4..(i + 2) * 4]
+                        .try_into()
+                        .map_err(|_| "offset slice error")?,
+                );
+                let su = usize::try_from(s).map_err(|_| "negative offset")?;
+                let eu = usize::try_from(e).map_err(|_| "negative offset")?;
+                out_data.extend_from_slice(&data_bytes[su..eu]);
+                running = running
+                    .checked_add(e - s)
+                    .ok_or_else(|| "Arrow UTF-8/Binary offset overflow".to_string())?;
+                out_offsets.extend_from_slice(&running.to_le_bytes());
+            }
+        }
+        return Ok(OwnedArrowArray {
+            dtype,
+            length: total,
+            null_count,
+            buffers: vec![
+                validity.map(Vec::into_boxed_slice),
+                Some(out_offsets.into_boxed_slice()),
+                Some(out_data.into_boxed_slice()),
+            ],
+            children: Vec::new(),
+            dictionary: None,
+        });
+    }
+    let mut out_data = Vec::new();
+    for a in arrays {
+        let Some(Some(val_bytes)) = a.buffers.get(1) else {
+            return Err("primitive Arrow array missing values".into());
+        };
+        out_data.extend_from_slice(val_bytes);
+    }
+    Ok(OwnedArrowArray {
+        dtype,
+        length: total,
+        null_count,
+        buffers: vec![
+            validity.map(Vec::into_boxed_slice),
+            Some(out_data.into_boxed_slice()),
+        ],
+        children: Vec::new(),
+        dictionary: None,
+    })
+}
+
+fn estimate_var_row_bytes(var: &NcVariable) -> usize {
+    if var.dtype == NcType::Char && var.ndim() == 2 {
+        return usize::try_from(var.dimensions[1].size).unwrap_or(16).max(1);
+    }
+    var.dtype.size().unwrap_or(16).max(1)
+}
+
+fn read_instance_subset_dict(
+    file: &NcFile,
+    full_path: &str,
+    var: &NcVariable,
+    coding: &VarCoding,
+    unique_insts: &[usize],
+    nan_as_null: bool,
 ) -> Result<OwnedArrowArray, String> {
-    let indices =
-        OwnedArrowArray::primitive(ArrowType::UInt32, row_instance_ids.to_vec(), None, 0)?;
-    let dict_clone = clone_owned_array(dict_values);
-    Ok(OwnedArrowArray::dictionary(indices, dict_clone))
+    if unique_insts.is_empty() {
+        let empty_sel = NcSliceInfo {
+            selections: if var.ndim() == 2 {
+                vec![
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 0,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: var.dimensions[1].size,
+                        step: 1,
+                    },
+                ]
+            } else {
+                vec![NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 0,
+                    step: 1,
+                }]
+            },
+        };
+        return read_variable_arrow_slice(file, full_path, var, &empty_sel, coding, nan_as_null);
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut r_start = unique_insts[0];
+    let mut r_end = r_start + 1;
+    for &idx in &unique_insts[1..] {
+        if idx == r_end {
+            r_end += 1;
+        } else {
+            runs.push((r_start, r_end));
+            r_start = idx;
+            r_end = idx + 1;
+        }
+    }
+    runs.push((r_start, r_end));
+    let mut parts = Vec::with_capacity(runs.len());
+    for (s, e) in runs {
+        let mut sels = vec![NcSliceInfoElem::Slice {
+            start: u64::try_from(s).map_err(|_| "instance slice start overflow")?,
+            end: u64::try_from(e).map_err(|_| "instance slice end overflow")?,
+            step: 1,
+        }];
+        if var.ndim() == 2 {
+            sels.push(NcSliceInfoElem::Slice {
+                start: 0,
+                end: var.dimensions[1].size,
+                step: 1,
+            });
+        }
+        parts.push(read_variable_arrow_slice(
+            file,
+            full_path,
+            var,
+            &NcSliceInfo { selections: sels },
+            coding,
+            nan_as_null,
+        )?);
+    }
+    concat_owned_arrays(&parts)
+}
+
+fn build_dict_column_for_instance(
+    dict_values: OwnedArrowArray,
+    local_instance_ids: Vec<u32>,
+) -> Result<OwnedArrowArray, String> {
+    let indices = OwnedArrowArray::primitive(ArrowType::UInt32, local_instance_ids, None, 0)?;
+    Ok(OwnedArrowArray::dictionary(indices, dict_values))
 }
 
 fn clone_owned_array(src: &OwnedArrowArray) -> OwnedArrowArray {
@@ -602,13 +999,18 @@ fn extract_crs_wkt(root: &NcGroup, var: &NcVariable, var_path: &str) -> Option<S
     None
 }
 
-fn count_chunks_for_var(
+fn count_chunks_for_var_outer(
     file: &NcFile,
     full_path: &str,
     outer_dim_size: usize,
-    kept_start: usize,
-    kept_end: usize,
+    outer_match: &AxisMatch,
+    empty_slab: bool,
 ) -> (usize, usize, usize) {
+    let (kept_start, kept_end) = if empty_slab {
+        (0, 0)
+    } else {
+        outer_match.bounds()
+    };
     let Ok(manifest) = file.variable_manifest(full_path) else {
         return (
             1,
@@ -627,10 +1029,18 @@ fn count_chunks_for_var(
         let start = usize::try_from(c.offsets.first().copied().unwrap_or(0)).unwrap_or(usize::MAX);
         let span = usize::try_from(chunk_outer).unwrap_or(usize::MAX);
         let end = start.saturating_add(span).min(outer_dim_size);
-        if end <= kept_start || start >= kept_end {
-            skipped = skipped.saturating_add(1);
+        let hits = if empty_slab {
+            false
         } else {
+            match outer_match {
+                AxisMatch::Contiguous(ks, ke) => !(end <= *ks || start >= *ke),
+                AxisMatch::Indices(idxs) => idxs.iter().any(|&idx| idx >= start && idx < end),
+            }
+        };
+        if hits {
             read = read.saturating_add(1);
+        } else {
+            skipped = skipped.saturating_add(1);
         }
     }
     (total, skipped, read)
@@ -680,13 +1090,60 @@ struct GridProducer {
     schema: ArrowField,
     coord_specs: Vec<(String, usize, Vec<f64>)>, // (full_path, axis, filtered_vals)
     var_specs: Vec<(String, NcVariable, VarCoding)>,
-    slab_shape: Vec<usize>, // full shape after inner dim pruning
-    outer_range: (usize, usize),
+    slab_shape: Vec<usize>, // emitted shape after pruning/filtering all inner axes
+    read_slab_shape: Vec<usize>, // bounding contiguous shape read for inner axes
+    outer_match: AxisMatch,
     axis_ranges: Vec<(usize, usize)>,
-    cursor: usize,
+    inner_gather: Option<Vec<u32>>,
+    cursor: usize, // absolute outer index for Contiguous, position in Indices otherwise
     outer_step: usize,
     nan_as_null: bool,
     stats: Arc<Mutex<PushdownStats>>,
+}
+
+fn build_inner_gather(
+    axis_matches: &[AxisMatch],
+    axis_ranges: &[(usize, usize)],
+) -> Option<Vec<u32>> {
+    if axis_matches.len() <= 1
+        || axis_matches[1..]
+            .iter()
+            .all(|m| matches!(m, AxisMatch::Contiguous(..)))
+    {
+        return None;
+    }
+    let rel_axes: Vec<Vec<usize>> = axis_matches[1..]
+        .iter()
+        .zip(axis_ranges[1..].iter())
+        .map(|(m, &(base, _end))| m.to_indices().into_iter().map(|i| i - base).collect())
+        .collect();
+    let mut idxs: Vec<usize> = vec![0];
+    for (ax_pos, rel) in rel_axes.iter().enumerate() {
+        let dim_span = axis_ranges[ax_pos + 1]
+            .1
+            .saturating_sub(axis_ranges[ax_pos + 1].0);
+        let mut next = Vec::with_capacity(idxs.len().saturating_mul(rel.len()));
+        for prefix in idxs {
+            let scaled = prefix.saturating_mul(dim_span);
+            for &r in rel {
+                next.push(scaled.saturating_add(r));
+            }
+        }
+        idxs = next;
+    }
+    idxs.into_iter().map(|i| u32::try_from(i).ok()).collect()
+}
+
+fn expand_gather_indices(base_inner: &[u32], outer_len: usize, read_inner: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(outer_len.saturating_mul(base_inner.len()));
+    let stride = u32::try_from(read_inner).unwrap_or(0);
+    for o in 0..outer_len {
+        let off = u32::try_from(o).unwrap_or(0).saturating_mul(stride);
+        for &idx in base_inner {
+            out.push(off.saturating_add(idx));
+        }
+    }
+    out
 }
 
 impl ArrowBatchProducer for GridProducer {
@@ -695,12 +1152,30 @@ impl ArrowBatchProducer for GridProducer {
     }
 
     fn next_batch(&mut self) -> Result<Option<OwnedArrowArray>, String> {
-        if self.cursor >= self.outer_range.1 {
-            return Ok(None);
-        }
-        let start = self.cursor;
-        let end = (start + self.outer_step).min(self.outer_range.1);
-        self.cursor = end;
+        let (start, end, rel_s, rel_e) = match &self.outer_match {
+            AxisMatch::Contiguous(os, oe) => {
+                if self.cursor >= *oe {
+                    return Ok(None);
+                }
+                let s = self.cursor;
+                let e = (s + self.outer_step).min(*oe);
+                self.cursor = e;
+                (s, e, s - os, e - os)
+            }
+            AxisMatch::Indices(idxs) => {
+                if self.cursor >= idxs.len() {
+                    return Ok(None);
+                }
+                let rel_start = self.cursor;
+                let max_rel = (rel_start + self.outer_step).min(idxs.len());
+                let mut rel_end = rel_start + 1;
+                while rel_end < max_rel && idxs[rel_end] == idxs[rel_end - 1] + 1 {
+                    rel_end += 1;
+                }
+                self.cursor = rel_end;
+                (idxs[rel_start], idxs[rel_end - 1] + 1, rel_start, rel_end)
+            }
+        };
         let outer_len = end - start;
 
         let mut batch_shape = self.slab_shape.clone();
@@ -709,8 +1184,6 @@ impl ArrowBatchProducer for GridProducer {
 
         for (_path, axis, filtered_vals) in &self.coord_specs {
             let slice = if *axis == 0 {
-                let rel_s = start - self.outer_range.0;
-                let rel_e = end - self.outer_range.0;
                 &filtered_vals[rel_s..rel_e]
             } else {
                 filtered_vals.as_slice()
@@ -732,16 +1205,26 @@ impl ArrowBatchProducer for GridProducer {
             });
         }
         let sel = NcSliceInfo { selections: sels };
+        let read_inner: usize = self.read_slab_shape[1..].iter().product();
+        let gather_opt = self
+            .inner_gather
+            .as_deref()
+            .map(|inner| expand_gather_indices(inner, outer_len, read_inner));
 
         for (full_path, var, coding) in &self.var_specs {
-            columns.push(read_variable_arrow_slice(
+            let col = read_variable_arrow_slice(
                 &self.file,
                 full_path,
                 var,
                 &sel,
                 coding,
                 self.nan_as_null,
-            )?);
+            )?;
+            if let Some(ref g_idxs) = gather_opt {
+                columns.push(take_owned_array(&col, g_idxs)?);
+            } else {
+                columns.push(col);
+            }
         }
 
         let batch = OwnedArrowArray::struct_batch(
@@ -759,15 +1242,15 @@ impl ArrowBatchProducer for GridProducer {
     }
 }
 
-/// Pure-Rust CF DSG streaming producer with dictionary-encoded instance columns.
+/// Pure-Rust CF DSG streaming producer with lazy per-batch dictionary encoding.
 struct DsgProducer {
     file: Arc<NcFile>,
     schema: ArrowField,
-    instance_dicts: Vec<(ArrowField, OwnedArrowArray)>,
+    instance_vars: Vec<(String, NcVariable, VarCoding, ArrowField)>,
     sample_vars: Vec<(String, NcVariable, VarCoding)>,
     sample_rows: Vec<(usize, u32)>, // (sample_index, instance_id)
     cursor: usize,
-    row_group_rows: usize,
+    batch_rows: usize,
     nan_as_null: bool,
     stats: Arc<Mutex<PushdownStats>>,
 }
@@ -799,16 +1282,40 @@ impl ArrowBatchProducer for DsgProducer {
             return Ok(None);
         }
         let start = self.cursor;
-        let end = next_contiguous_sample_window(&self.sample_rows, start, self.row_group_rows);
+        let end = next_contiguous_sample_window(&self.sample_rows, start, self.batch_rows);
         self.cursor = end;
         let window = &self.sample_rows[start..end];
-        let inst_ids: Vec<u32> = window.iter().map(|&(_, id)| id).collect();
+        let mut unique_insts: Vec<usize> = window.iter().map(|&(_, id)| id as usize).collect();
+        unique_insts.sort_unstable();
+        unique_insts.dedup();
+        let inst_map: HashMap<u32, u32> = unique_insts
+            .iter()
+            .enumerate()
+            .filter_map(|(local, &orig)| {
+                Some((u32::try_from(orig).ok()?, u32::try_from(local).ok()?))
+            })
+            .collect();
+        let local_inst_ids: Vec<u32> = window
+            .iter()
+            .map(|&(_, id)| *inst_map.get(&id).unwrap_or(&0))
+            .collect();
         let first_s = window[0].0;
         let last_s = window[window.len() - 1].0;
 
-        let mut columns = Vec::with_capacity(self.instance_dicts.len() + self.sample_vars.len());
-        for (_field, dict_arr) in &self.instance_dicts {
-            columns.push(build_dict_column_for_instance(dict_arr, &inst_ids)?);
+        let mut columns = Vec::with_capacity(self.instance_vars.len() + self.sample_vars.len());
+        for (vp, var, coding, _field) in &self.instance_vars {
+            let dict_arr = read_instance_subset_dict(
+                &self.file,
+                vp,
+                var,
+                coding,
+                &unique_insts,
+                self.nan_as_null,
+            )?;
+            columns.push(build_dict_column_for_instance(
+                dict_arr,
+                local_inst_ids.clone(),
+            )?);
         }
 
         let sel = NcSliceInfo {
@@ -947,13 +1454,18 @@ fn take_owned_array(src: &OwnedArrowArray, indices: &[u32]) -> Result<OwnedArrow
     })
 }
 
-/// Pure-Rust CF Simple Geometries producer emitting WKB `geometry` binary column.
+/// Pure-Rust CF Simple Geometries streaming producer emitting bounded WKB batches.
 struct GeometryProducer {
+    file: Arc<NcFile>,
+    geom_schema: CfGeometrySchema,
+    attr_vars: Vec<(String, NcVariable, VarCoding)>,
+    attr_row_bytes: usize,
+    instance_count: usize,
+    max_mem_bytes: Option<usize>,
     schema: ArrowField,
-    wkb_items: Vec<Vec<u8>>,
-    attr_cols: Vec<OwnedArrowArray>,
     cursor: usize,
-    row_group_rows: usize,
+    batch_rows: usize,
+    nan_as_null: bool,
     stats: Arc<Mutex<PushdownStats>>,
 }
 
@@ -963,23 +1475,45 @@ impl ArrowBatchProducer for GeometryProducer {
     }
 
     fn next_batch(&mut self) -> Result<Option<OwnedArrowArray>, String> {
-        if self.cursor >= self.wkb_items.len() {
+        if self.cursor >= self.instance_count {
             return Ok(None);
         }
         let start = self.cursor;
-        let end = (start + self.row_group_rows).min(self.wkb_items.len());
+        let max_end = (start + self.batch_rows).min(self.instance_count);
+        let mut wkb_batch = Vec::with_capacity(max_end - start);
+        let mut est_bytes = 0usize;
+        for i in start..max_end {
+            let geom =
+                read_geometry(&self.file, &self.geom_schema, i).map_err(|e| e.to_string())?;
+            let wkb = geom.to_wkb().map_err(|e| e.to_string())?;
+            est_bytes = est_bytes.saturating_add(wkb.len().saturating_add(self.attr_row_bytes));
+            wkb_batch.push(wkb);
+            if let Some(mem) = self.max_mem_bytes {
+                if est_bytes >= mem {
+                    break;
+                }
+            }
+        }
+        let end = start + wkb_batch.len();
         self.cursor = end;
-        let mut columns = Vec::with_capacity(1 + self.attr_cols.len());
-        columns.push(OwnedArrowArray::binary(
-            &self.wkb_items[start..end],
-            None,
-            0,
-        )?);
-        let take_idxs: Vec<u32> = (start..end)
-            .map(|i| u32::try_from(i).unwrap_or(0))
-            .collect();
-        for col in &self.attr_cols {
-            columns.push(take_owned_array(col, &take_idxs)?);
+        let mut columns = Vec::with_capacity(1 + self.attr_vars.len());
+        columns.push(OwnedArrowArray::binary(&wkb_batch, None, 0)?);
+        let sel = NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Slice {
+                start: u64::try_from(start).map_err(|_| "geometry slice start overflow")?,
+                end: u64::try_from(end).map_err(|_| "geometry slice end overflow")?,
+                step: 1,
+            }],
+        };
+        for (vp, var, coding) in &self.attr_vars {
+            columns.push(read_variable_arrow_slice(
+                &self.file,
+                vp,
+                var,
+                &sel,
+                coding,
+                self.nan_as_null,
+            )?);
         }
         let batch = OwnedArrowArray::struct_batch(
             match &self.schema.dtype {
@@ -1062,68 +1596,65 @@ fn build_grid_producer(
         }
     }
 
-    let mut axis_ranges: Vec<(usize, usize)> = full_shape.iter().map(|&len| (0, len)).collect();
-    let mut coord_cache: HashMap<usize, (String, NcVariable, Vec<f64>)> = HashMap::new();
+    let mut axis_matches: Vec<AxisMatch> = full_shape
+        .iter()
+        .map(|&len| AxisMatch::Contiguous(0, len))
+        .collect();
+    let mut coord_cache: HashMap<usize, (String, NcVariable, CoordValues)> = HashMap::new();
     for (ax_idx, dname) in primary_dims.iter().enumerate() {
         if let Some(cvar) = group
             .variables
             .iter()
             .find(|v| v.name == *dname && v.ndim() == 1)
         {
-            let cpath = qualify_var_path(prefix, &cvar.name);
-            if let Ok(vals) = read_coord_f64(&file, &cpath, cvar) {
-                let mut cur = axis_ranges[ax_idx];
-                for (fdim, flo, fhi) in &cfg.filters {
-                    if fdim == dname {
-                        if let Some((s, e)) = matching_numeric_span(&vals, *flo, *fhi) {
-                            cur = (cur.0.max(s), cur.1.min(e));
-                        } else {
-                            cur = (0, 0);
-                        }
-                    }
-                }
-                if let Some((min_lon, min_lat, max_lon, max_lat)) = cfg.bbox {
-                    match classify_coord_role(cvar) {
-                        Some("X") => {
-                            if let Some((s, e)) = matching_numeric_span(&vals, min_lon, max_lon) {
-                                cur = (cur.0.max(s), cur.1.min(e));
-                            } else {
-                                cur = (0, 0);
-                            }
-                        }
-                        Some("Y") => {
-                            if let Some((s, e)) = matching_numeric_span(&vals, min_lat, max_lat) {
-                                cur = (cur.0.max(s), cur.1.min(e));
-                            } else {
-                                cur = (0, 0);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some((ref t_start, ref t_end)) = cfg.time_range {
-                    if classify_coord_role(cvar) == Some("T") {
-                        if let Some((s, e)) = resolve_time_span(cvar, &vals, t_start, t_end)? {
-                            cur = (cur.0.max(s), cur.1.min(e));
-                        } else {
-                            cur = (0, 0);
-                        }
-                    }
-                }
-                if cur.0 >= cur.1 {
-                    cur = (0, 0);
-                }
-                axis_ranges[ax_idx] = cur;
-                coord_cache.insert(ax_idx, (cpath, cvar.clone(), vals));
+            let role = classify_coord_role(cvar);
+            let has_filter = cfg.filters.iter().any(|(fdim, _, _)| fdim == dname)
+                || (cfg.bbox.is_some() && matches!(role, Some("X") | Some("Y")))
+                || (cfg.time_range.is_some() && role == Some("T"));
+            if !is_numeric_nc_type(&cvar.dtype) && !has_filter {
+                continue;
             }
+            let cpath = qualify_var_path(prefix, &cvar.name);
+            let coords = read_coord_values(&file, &cpath, cvar, cfg.scale_values)?;
+            let mut cur = axis_matches[ax_idx].clone();
+            for (fdim, flo, fhi) in &cfg.filters {
+                if fdim == dname {
+                    let m =
+                        matching_numeric_axis(&coords.filter_vals, *flo, *fhi, role == Some("X"));
+                    cur = intersect_axis(cur, m);
+                }
+            }
+            if let Some((min_lon, min_lat, max_lon, max_lat)) = cfg.bbox {
+                match role {
+                    Some("X") => {
+                        let m = matching_numeric_axis(&coords.filter_vals, min_lon, max_lon, true);
+                        cur = intersect_axis(cur, m);
+                    }
+                    Some("Y") => {
+                        let m = matching_numeric_axis(&coords.filter_vals, min_lat, max_lat, false);
+                        cur = intersect_axis(cur, m);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((ref t_start, ref t_end)) = cfg.time_range {
+                if role == Some("T") {
+                    let m = resolve_time_axis(cvar, &coords.filter_vals, t_start, t_end)?;
+                    cur = intersect_axis(cur, m);
+                }
+            }
+            axis_matches[ax_idx] = cur;
+            coord_cache.insert(ax_idx, (cpath, cvar.clone(), coords));
         }
     }
 
-    let slab_shape: Vec<usize> = axis_ranges
+    let axis_ranges: Vec<(usize, usize)> = axis_matches.iter().map(AxisMatch::bounds).collect();
+    let slab_shape: Vec<usize> = axis_matches.iter().map(AxisMatch::len).collect();
+    let read_slab_shape: Vec<usize> = axis_ranges
         .iter()
         .map(|&(s, e)| e.saturating_sub(s))
         .collect();
-    let outer_range = axis_ranges[0];
+    let outer_match = axis_matches[0].clone();
     let outer_total = full_shape[0];
     let row_bytes_est: usize = aligned_vars
         .iter()
@@ -1131,7 +1662,7 @@ fn build_grid_producer(
         .sum::<usize>()
         .saturating_add(primary_dims.len().saturating_mul(8))
         .max(1);
-    let inner_elems: usize = slab_shape[1..]
+    let inner_elems: usize = read_slab_shape[1..]
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
         .unwrap_or(1)
@@ -1145,13 +1676,27 @@ fn build_grid_producer(
     };
     let outer_step = (max_rows / inner_elems).max(1);
     let total_windows = outer_total.div_ceil(outer_step);
-    let read_windows_est = if outer_range.0 >= outer_range.1 || slab_shape.contains(&0) {
+    let empty = slab_shape.contains(&0) || outer_match.is_empty();
+    let read_windows_est = if empty {
         0
     } else {
-        outer_range
-            .1
-            .saturating_sub(outer_range.0)
-            .div_ceil(outer_step)
+        match &outer_match {
+            AxisMatch::Contiguous(s, e) => e.saturating_sub(*s).div_ceil(outer_step),
+            AxisMatch::Indices(idxs) => {
+                let mut wins = 0usize;
+                let mut c = 0usize;
+                while c < idxs.len() {
+                    let max_e = (c + outer_step).min(idxs.len());
+                    let mut e = c + 1;
+                    while e < max_e && idxs[e] == idxs[e - 1] + 1 {
+                        e += 1;
+                    }
+                    wins += 1;
+                    c = e;
+                }
+                wins
+            }
+        }
     };
 
     let (mut total_chunks, mut skipped_chunks, mut read_chunks) = (0usize, 0usize, 0usize);
@@ -1161,8 +1706,7 @@ fn build_grid_producer(
 
     if cfg.include_coords {
         for (ax_idx, dname) in primary_dims.iter().enumerate() {
-            let (s, e) = axis_ranges[ax_idx];
-            if let Some((cpath, cvar, vals)) = coord_cache.remove(&ax_idx) {
+            if let Some((cpath, cvar, coords)) = coord_cache.remove(&ax_idx) {
                 let mut f = ArrowField {
                     name: dname.clone(),
                     dtype: ArrowType::Float64,
@@ -1173,7 +1717,11 @@ fn build_grid_producer(
                     f.metadata.push(("cf:coord".into(), "true".into()));
                 }
                 fields.push(f);
-                coord_specs.push((cpath, ax_idx, vals[s..e].to_vec()));
+                let filtered = match &axis_matches[ax_idx] {
+                    AxisMatch::Contiguous(s, e) => coords.emit_vals[*s..*e].to_vec(),
+                    AxisMatch::Indices(idxs) => idxs.iter().map(|&i| coords.emit_vals[i]).collect(),
+                };
+                coord_specs.push((cpath, ax_idx, filtered));
             }
         }
     }
@@ -1181,21 +1729,8 @@ fn build_grid_producer(
     for v in aligned_vars {
         let full_path = qualify_var_path(prefix, &v.name);
         let coding = var_coding(&v, cfg.mask_fill, cfg.scale_values);
-        let (tc, sc, rc) = count_chunks_for_var(
-            &file,
-            &full_path,
-            outer_total,
-            if slab_shape.contains(&0) {
-                0
-            } else {
-                outer_range.0
-            },
-            if slab_shape.contains(&0) {
-                0
-            } else {
-                outer_range.1
-            },
-        );
+        let (tc, sc, rc) =
+            count_chunks_for_var_outer(&file, &full_path, outer_total, &outer_match, empty);
         total_chunks = total_chunks.saturating_add(tc);
         skipped_chunks = skipped_chunks.saturating_add(sc);
         read_chunks = read_chunks.saturating_add(rc);
@@ -1225,7 +1760,20 @@ fn build_grid_producer(
         st.read_chunks = read_chunks;
     }
 
-    let empty = slab_shape.contains(&0) || outer_range.0 >= outer_range.1;
+    let inner_gather = if empty {
+        None
+    } else {
+        build_inner_gather(&axis_matches, &axis_ranges)
+    };
+    let cursor = match &outer_match {
+        AxisMatch::Contiguous(s, _e) if !empty => *s,
+        _ => 0,
+    };
+    let norm_outer = if empty {
+        AxisMatch::Contiguous(0, 0)
+    } else {
+        outer_match
+    };
     Ok(Box::new(GridProducer {
         file,
         schema: ArrowField {
@@ -1237,9 +1785,11 @@ fn build_grid_producer(
         coord_specs,
         var_specs,
         slab_shape,
-        outer_range: if empty { (0, 0) } else { outer_range },
+        read_slab_shape,
+        outer_match: norm_outer,
         axis_ranges,
-        cursor: if empty { 0 } else { outer_range.0 },
+        inner_gather,
+        cursor,
         outer_step,
         nan_as_null: cfg.nan_as_null,
         stats,
@@ -1288,16 +1838,27 @@ fn build_dsg_producer(
                 let role = classify_coord_role(v);
                 if matches!(role, Some("X") | Some("Y")) {
                     let vp = qualify_var_path(prefix, &v.name);
-                    if let Ok(vals) = read_coord_f64(&file, &vp, v) {
-                        for (i, &val) in vals.iter().enumerate().take(instance_len) {
-                            let ok = if role == Some("X") {
-                                val >= min_lon && val <= max_lon
+                    let coords = read_coord_values(&file, &vp, v, true)?;
+                    for (i, &val) in coords.filter_vals.iter().enumerate().take(instance_len) {
+                        let ok = if role == Some("X") {
+                            if min_lon > max_lon {
+                                let lo_n = min_lon.rem_euclid(360.0);
+                                let hi_n = max_lon.rem_euclid(360.0);
+                                let vn = val.rem_euclid(360.0);
+                                val.is_finite()
+                                    && if lo_n > hi_n {
+                                        vn >= lo_n || vn <= hi_n
+                                    } else {
+                                        vn >= lo_n && vn <= hi_n
+                                    }
                             } else {
-                                val >= min_lat && val <= max_lat
-                            };
-                            if !ok {
-                                allowed_instances[i] = false;
+                                val.is_finite() && val >= min_lon && val <= max_lon
                             }
+                        } else {
+                            val.is_finite() && val >= min_lat && val <= max_lat
+                        };
+                        if !ok {
+                            allowed_instances[i] = false;
                         }
                     }
                 }
@@ -1332,7 +1893,7 @@ fn build_dsg_producer(
     sample_rows.sort_by_key(|&(s, _)| s);
 
     let mut fields = Vec::new();
-    let mut instance_dicts = Vec::new();
+    let mut instance_vars = Vec::new();
     let mut sample_vars = Vec::new();
     let req_set: Option<HashSet<&str>> = cfg
         .variables
@@ -1347,24 +1908,30 @@ fn build_dsg_producer(
             if matches!(v.attribute("sample_dimension").map(|_| ()), Some(())) {
                 continue;
             }
+            if matches!(
+                v.dtype,
+                NcType::Enum { .. }
+                    | NcType::Compound { .. }
+                    | NcType::Opaque { .. }
+                    | NcType::Array { .. }
+                    | NcType::VLen { .. }
+            ) {
+                continue;
+            }
             let vp = qualify_var_path(prefix, &v.name);
             let coding = var_coding(v, cfg.mask_fill, cfg.scale_values);
-            let sel = full_slice(&v.shape());
-            if let Ok(dict_arr) =
-                read_variable_arrow_slice(&file, &vp, v, &sel, &coding, cfg.nan_as_null)
-            {
-                let f = ArrowField {
-                    name: v.name.clone(),
-                    dtype: ArrowType::Dictionary {
-                        index_type: Box::new(ArrowType::UInt32),
-                        value_type: Box::new(dict_arr.dtype.clone()),
-                    },
-                    nullable: true,
-                    metadata: cf_field_metadata(v),
-                };
-                fields.push(f.clone());
-                instance_dicts.push((f, dict_arr));
-            }
+            let value_type = arrow_type_for_var(v, &coding)?;
+            let f = ArrowField {
+                name: v.name.clone(),
+                dtype: ArrowType::Dictionary {
+                    index_type: Box::new(ArrowType::UInt32),
+                    value_type: Box::new(value_type),
+                },
+                nullable: true,
+                metadata: cf_field_metadata(v),
+            };
+            fields.push(f.clone());
+            instance_vars.push((vp, v.clone(), coding, f));
             continue;
         }
         let is_sample = v.ndim() == 1 && v.dimensions[0].name == sample_dim;
@@ -1389,9 +1956,9 @@ fn build_dsg_producer(
             .iter()
             .map(|(_, v, _)| v.name.as_str())
             .collect();
-        let known_inst: HashSet<&str> = instance_dicts
+        let known_inst: HashSet<&str> = instance_vars
             .iter()
-            .map(|(f, _)| f.name.as_str())
+            .map(|(_, _, _, f)| f.name.as_str())
             .collect();
         let mut missing: Vec<&str> = req
             .iter()
@@ -1403,6 +1970,23 @@ fn build_dsg_producer(
             return Err(format!("requested DSG variable(s) not found: {missing:?}"));
         }
     }
+
+    let row_bytes_est: usize = instance_vars
+        .iter()
+        .map(|(_, v, _, _)| estimate_var_row_bytes(v).saturating_add(4))
+        .sum::<usize>()
+        .saturating_add(
+            sample_vars
+                .iter()
+                .map(|(_, v, _)| estimate_var_row_bytes(v))
+                .sum::<usize>(),
+        )
+        .max(1);
+    let batch_rows = if let Some(mem) = cfg.max_mem_bytes {
+        (mem / row_bytes_est).max(1).min(cfg.row_group_rows)
+    } else {
+        cfg.row_group_rows
+    };
 
     let feat_label = match layout.feature_type {
         DsgFeatureType::Point => "point",
@@ -1418,7 +2002,7 @@ fn build_dsg_producer(
     ];
     let total_windows = sample_rows
         .len()
-        .div_ceil(cfg.row_group_rows)
+        .div_ceil(batch_rows)
         .max(usize::from(skipped_instances > 0));
     if let Ok(mut st) = stats.lock() {
         st.mode = "dsg";
@@ -1436,11 +2020,11 @@ fn build_dsg_producer(
             nullable: false,
             metadata: schema_meta,
         },
-        instance_dicts,
+        instance_vars,
         sample_vars,
         sample_rows,
         cursor: 0,
-        row_group_rows: cfg.row_group_rows,
+        batch_rows,
         nan_as_null: cfg.nan_as_null,
         stats,
     }))
@@ -1455,14 +2039,10 @@ fn build_geometry_producer(
     cfg: &StreamConfig,
     stats: Arc<Mutex<PushdownStats>>,
 ) -> Result<Box<dyn ArrowBatchProducer>, String> {
-    let collection = read_geometry_collection(&file, geom_schema).map_err(|e| e.to_string())?;
-    let mut wkb_items = Vec::with_capacity(collection.len());
-    for i in 0..collection.len() {
-        let geom = collection
-            .geometry(i)
-            .ok_or_else(|| format!("missing geometry instance {i}"))?;
-        wkb_items.push(geom.to_wkb().map_err(|e| e.to_string())?);
-    }
+    let inst_dim = data_var.dimensions.first().map(|d| d.name.as_str());
+    let inst_count_u64 = data_var.dimensions.first().map(|d| d.size).unwrap_or(0);
+    let instance_count =
+        usize::try_from(inst_count_u64).map_err(|_| "geometry instance count exceeds usize")?;
     let gtype_name = format!("{:?}", geom_schema.geometry_type);
     let root = file.group("/").map_err(|e| e.to_string())?;
     let full_var_path = qualify_var_path(prefix, &data_var.name);
@@ -1474,8 +2054,7 @@ fn build_geometry_producer(
         nullable: false,
         metadata: vec![("geo:encoding".to_string(), "WKB".to_string())],
     }];
-    let mut attr_cols = Vec::new();
-    let inst_dim = data_var.dimensions.first().map(|d| d.name.as_str());
+    let mut attr_vars = Vec::new();
     for v in &group.variables {
         if v.name == geom_schema.container_name {
             continue;
@@ -1483,22 +2062,25 @@ fn build_geometry_producer(
         if inst_dim.is_some()
             && v.dimensions.first().map(|d| d.name.as_str()) == inst_dim
             && v.ndim() == 1
-            && v.dimensions[0].size == u64::try_from(collection.len()).unwrap_or(0)
+            && v.dimensions[0].size == inst_count_u64
         {
             let vp = qualify_var_path(prefix, &v.name);
             let coding = var_coding(v, cfg.mask_fill, cfg.scale_values);
-            let col = read_variable_arrow_slice(
-                &file,
-                &vp,
-                v,
-                &full_slice(&v.shape()),
-                &coding,
-                cfg.nan_as_null,
-            )?;
             fields.push(build_var_field(v, &coding)?);
-            attr_cols.push(col);
+            attr_vars.push((vp, v.clone(), coding));
         }
     }
+
+    let attr_row_bytes: usize = attr_vars
+        .iter()
+        .map(|(_, v, _)| estimate_var_row_bytes(v))
+        .sum();
+    let est_geom_row_bytes = attr_row_bytes.saturating_add(64).max(1);
+    let batch_rows = if let Some(mem) = cfg.max_mem_bytes {
+        (mem / est_geom_row_bytes).max(1).min(cfg.row_group_rows)
+    } else {
+        cfg.row_group_rows
+    };
 
     let mut schema_meta = vec![
         ("netcdfrust:mode".to_string(), "geometry".to_string()),
@@ -1509,21 +2091,26 @@ fn build_geometry_producer(
     }
     if let Ok(mut st) = stats.lock() {
         st.mode = "geometry";
-        st.total_windows = wkb_items.len().div_ceil(cfg.row_group_rows);
+        st.total_windows = instance_count.div_ceil(batch_rows);
         st.geometry_type = Some(gtype_name);
         st.crs_wkt = crs_wkt;
     }
     Ok(Box::new(GeometryProducer {
+        file,
+        geom_schema: geom_schema.clone(),
+        attr_vars,
+        attr_row_bytes,
+        instance_count,
+        max_mem_bytes: cfg.max_mem_bytes,
         schema: ArrowField {
             name: String::new(),
             dtype: ArrowType::Struct(fields),
             nullable: false,
             metadata: schema_meta,
         },
-        wkb_items,
-        attr_cols,
         cursor: 0,
-        row_group_rows: cfg.row_group_rows,
+        batch_rows,
+        nan_as_null: cfg.nan_as_null,
         stats,
     }))
 }
