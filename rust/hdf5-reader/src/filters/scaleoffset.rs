@@ -624,49 +624,8 @@ fn filter_error(message: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use super::super::BitWriter;
     use super::*;
-
-    struct BitWriter {
-        data: Vec<u8>,
-        bits_left: u8,
-    }
-
-    impl BitWriter {
-        fn new() -> Self {
-            Self {
-                data: vec![0],
-                bits_left: 8,
-            }
-        }
-
-        fn write_bits(&mut self, value: u8, count: usize) {
-            if count == 0 {
-                return;
-            }
-
-            let mut remaining = count;
-            while remaining > 0 {
-                let take = remaining.min(self.bits_left as usize);
-                let shift = remaining - take;
-                let chunk = (value >> shift) & low_mask(take);
-                let idx = self.data.len() - 1;
-                self.data[idx] |= chunk << (self.bits_left as usize - take);
-                self.bits_left -= take as u8;
-                remaining -= take;
-                if self.bits_left == 0 {
-                    self.data.push(0);
-                    self.bits_left = 8;
-                }
-            }
-        }
-
-        fn finish(mut self) -> Vec<u8> {
-            if self.bits_left == 8 {
-                self.data.pop();
-            }
-            self.data
-        }
-    }
 
     fn pack_values(elements: &[Vec<u8>], size: usize, minbits: usize) -> Vec<u8> {
         let mut writer = BitWriter::new();

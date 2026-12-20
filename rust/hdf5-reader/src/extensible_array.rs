@@ -19,8 +19,11 @@
     )
 )]
 
+#[cfg(test)]
 use crate::checksum::jenkins_lookup3;
-use crate::chunk_index::{ChunkEntry, ChunkSet};
+use crate::chunk_index::{
+    advance_chunk_indices, span, verify_checksum, verify_trailing_checksum, ChunkEntry, ChunkSet,
+};
 use crate::error::{Error, Result};
 use crate::io::Cursor;
 use crate::messages::dataspace::UNLIMITED;
@@ -45,43 +48,6 @@ struct EaHeader {
     max_dblk_page_nelmts_bits: u8,
     _nelmts: u64,
     index_block_address: u64,
-}
-
-/// Bytes `[from, to)` of `data`, or an end-of-file error.
-fn span(data: &[u8], from: u64, to: u64) -> Result<&[u8]> {
-    let eof = || Error::UnexpectedEof {
-        offset: from,
-        needed: to.saturating_sub(from),
-        available: u64::try_from(data.len())
-            .unwrap_or(u64::MAX)
-            .saturating_sub(from),
-    };
-    let from_idx = usize::try_from(from).map_err(|_| eof())?;
-    let to_idx = usize::try_from(to).map_err(|_| eof())?;
-    data.get(from_idx..to_idx).ok_or_else(eof)
-}
-
-fn verify_checksum(covered: &[u8], stored: u32) -> Result<()> {
-    let computed = jenkins_lookup3(covered);
-    if stored != computed {
-        return Err(Error::ChecksumMismatch {
-            expected: stored,
-            actual: computed,
-        });
-    }
-    Ok(())
-}
-
-/// Verify a block whose last four bytes are the checksum of all the others.
-fn verify_trailing_checksum(block: &[u8]) -> Result<()> {
-    let split = block.len().checked_sub(4).ok_or_else(|| {
-        Error::InvalidData("extensible array block is shorter than its checksum".into())
-    })?;
-    let (covered, tail) = block.split_at(split);
-    let stored = <[u8; 4]>::try_from(tail)
-        .map(u32::from_le_bytes)
-        .map_err(|_| Error::InvalidData("extensible array block checksum is truncated".into()))?;
-    verify_checksum(covered, stored)
 }
 
 /// Parse the Extensible Array Header.
@@ -430,7 +396,7 @@ fn read_index_block_storage(
         header.index_block_address,
         index_block_len(header, sb_layout, offset_size)?,
     )?;
-    verify_trailing_checksum(data.as_ref())?;
+    verify_trailing_checksum(data.as_ref(), "extensible array block")?;
     let mut cursor = Cursor::new(data.as_ref());
 
     let sig = cursor.read_bytes(4)?;
@@ -583,7 +549,7 @@ fn fetch_verified<'a>(
         Entry::Occupied(entry) => Ok(entry.into_mut().as_slice()),
         Entry::Vacant(entry) => {
             let bytes = storage.read_range(position, len)?.as_ref().to_vec();
-            verify_trailing_checksum(&bytes)?;
+            verify_trailing_checksum(&bytes, "extensible array block")?;
             Ok(entry.insert(bytes).as_slice())
         }
     }
@@ -960,28 +926,7 @@ fn linear_target_offsets(
         let offsets = chunk_offsets(&chunk_indices, chunk_dims)?;
         targets.push((numbering.index(&chunk_indices)?, offsets));
 
-        let mut advanced = false;
-        for dim in (0..ndim).rev() {
-            let can_advance = matches!(
-                (chunk_indices.get(dim), last_chunk.get(dim)),
-                (Some(current), Some(last)) if current < last
-            );
-            if !can_advance {
-                continue;
-            }
-            if let Some(current) = chunk_indices.get_mut(dim) {
-                *current = current.saturating_add(1);
-            }
-            let next = dim.saturating_add(1);
-            if let (Some(dst), Some(src)) = (chunk_indices.get_mut(next..), first_chunk.get(next..))
-            {
-                dst.copy_from_slice(src);
-            }
-            advanced = true;
-            break;
-        }
-
-        if !advanced {
+        if !advance_chunk_indices(&mut chunk_indices, first_chunk, last_chunk) {
             break;
         }
     }

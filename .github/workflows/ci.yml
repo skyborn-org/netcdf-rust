@@ -333,7 +333,7 @@ jobs:
           else
             BASE="HEAD~1"
           fi
-          ARGS=(--cpd --cpd-threshold 1.0 --cpd-summary "$RUNNER_TEMP/cpd-summary.md" --jscpd)
+          ARGS=(--cpd --cpd-threshold 0.2 --cpd-summary "$RUNNER_TEMP/cpd-summary.md" --jscpd)
           if git rev-parse --verify --quiet "$BASE" >/dev/null; then
             ARGS+=(--base-ref "$BASE")
           fi
