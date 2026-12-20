@@ -6,8 +6,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use io_guard::{replace_file_with_retry, AtomicReplacePolicy, FileLockingMode, WriterGuards};
+use io_guard::{
+    acquire_advisory_lock, display_clean_path, file_id_from_file, global_registry,
+    open_options_for_path, open_writer_for_append, replace_file_with_retry, AccessMode,
+    AtomicReplacePolicy, FileAccessLease, FileId, FileLockingMode, GuardError, WriterGuards,
+};
 use netcdf_core::{
     NcAttrValue, NcAttribute, NcFormat, NcType, NC_BYTE, NC_CHAR, NC_DOUBLE, NC_FLOAT, NC_INT,
     NC_INT64, NC_SHORT, NC_UBYTE, NC_UINT, NC_UINT64, NC_USHORT,
@@ -170,6 +175,68 @@ struct ParsedClassicHeader {
     record_size: u64,
 }
 
+enum ClassicReopen {
+    /// Reopen the replaced target file, attaching the pre-acquired inode lease
+    /// and re-acquiring any advisory lock on the reopened descriptor.
+    AttachReplaced {
+        lease: FileAccessLease,
+        locking_mode: FileLockingMode,
+    },
+    /// Reopen and acquire fresh writer guards (restore after a failed replace,
+    /// or path-fallback filesystems without device/inode identities).
+    AcquireFresh(FileLockingMode),
+    /// Reopen without writer guards.
+    Unguarded,
+}
+
+type ClassicReopenFn<F> = fn(&Path, ClassicReopen) -> Result<(F, Option<WriterGuards>)>;
+
+fn open_read_write_shared(path: &Path) -> Result<File> {
+    let (normalized, mut opts) = open_options_for_path(path);
+    opts.read(true)
+        .write(true)
+        .open(normalized)
+        .map_err(Error::from)
+}
+
+fn reopen_classic_file(path: &Path, mode: ClassicReopen) -> Result<(File, Option<WriterGuards>)> {
+    match mode {
+        ClassicReopen::AttachReplaced {
+            lease,
+            locking_mode,
+        } => {
+            let file = open_read_write_shared(path)?;
+            let reopened_id = file_id_from_file(&file, Some(path))?;
+            if reopened_id != *lease.file_id() {
+                return Err(GuardError::FileModifiedExternally {
+                    path: display_clean_path(path),
+                    reason: "replacement file identity changed before reopen".into(),
+                }
+                .into());
+            }
+            let lock_guard = if locking_mode != FileLockingMode::None {
+                let cloned = Arc::new(file.try_clone()?);
+                acquire_advisory_lock(cloned, locking_mode, true)?
+            } else {
+                None
+            };
+            Ok((
+                file,
+                Some(WriterGuards {
+                    locking_mode,
+                    _access_lease: lease,
+                    _lock_guard: lock_guard,
+                }),
+            ))
+        }
+        ClassicReopen::AcquireFresh(locking_mode) => {
+            let (file, guards) = open_writer_for_append(path, Some(locking_mode))?;
+            Ok((file, Some(guards)))
+        }
+        ClassicReopen::Unguarded => Ok((open_read_write_shared(path)?, None)),
+    }
+}
+
 /// Lifecycle editor over an existing Classic (CDF-1/2/5) file or in-memory
 /// diskless buffer.
 pub struct ClassicFileEditor<F: Read + Write + Seek> {
@@ -183,7 +250,7 @@ pub struct ClassicFileEditor<F: Read + Write + Seek> {
     dirty_header: bool,
     file_len: u64,
     sync_fn: Option<fn(&mut F) -> std::io::Result<()>>,
-    reopen_fn: Option<fn(&Path) -> Result<F>>,
+    reopen_fn: Option<ClassicReopenFn<F>>,
     truncate_fn: Option<fn(&mut F, u64) -> std::io::Result<()>>,
     persist_fn: Option<fn(&F, &Path) -> Result<()>>,
 }
@@ -234,13 +301,7 @@ impl ClassicFileEditor<File> {
         editor.guards = guards;
         editor.sync_fn = Some(|f| f.sync_all());
         editor.truncate_fn = Some(|f, len| f.set_len(len));
-        editor.reopen_fn = Some(|p| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(p)
-                .map_err(Error::from)
-        });
+        editor.reopen_fn = Some(reopen_classic_file);
         Ok(editor)
     }
 
@@ -998,20 +1059,58 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                 copy_buf_bytes,
             )?;
             out.sync_all()?;
+            let prev_locking_mode = self.guards.as_ref().map(|g| g.locking_mode);
+            let new_lease = if prev_locking_mode.is_some() {
+                let new_id = file_id_from_file(&out, Some(&tmp_path))?;
+                if matches!(new_id, FileId::DeviceInode { .. }) {
+                    // Acquire an FD-free write lease on the replacement inode
+                    // before releasing the old handle and guards.
+                    Some(global_registry().acquire(
+                        new_id,
+                        AccessMode::Write,
+                        display_clean_path(&target_path),
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // Release all open handles, advisory locks, and old-inode lease
+            // before atomic rename (required on Windows and avoids stale leases).
             drop(out);
-            // Release old handle before atomic rename (required on Windows).
             drop(self.sink.take());
+            drop(self.guards.take());
             let replace_res =
                 replace_file_with_retry(&tmp_path, &target_path, AtomicReplacePolicy::default());
-            if replace_res.is_ok() {
-                guard.keep = true;
+            match replace_res {
+                Ok(()) => {
+                    guard.keep = true;
+                    let reopen_mode = match (new_lease, prev_locking_mode) {
+                        (Some(lease), Some(locking_mode)) => ClassicReopen::AttachReplaced {
+                            lease,
+                            locking_mode,
+                        },
+                        (None, Some(locking_mode)) => ClassicReopen::AcquireFresh(locking_mode),
+                        _ => ClassicReopen::Unguarded,
+                    };
+                    let (reopened, guards) = reopen_fn(&target_path, reopen_mode)?;
+                    self.sink = Some(reopened);
+                    self.guards = guards;
+                    self.file_len = written;
+                    written
+                }
+                Err(replace_err) => {
+                    drop(new_lease);
+                    let restore_mode = prev_locking_mode
+                        .map_or(ClassicReopen::Unguarded, ClassicReopen::AcquireFresh);
+                    if let Ok((reopened, guards)) = reopen_fn(&target_path, restore_mode) {
+                        self.sink = Some(reopened);
+                        self.guards = guards;
+                    }
+                    return Err(replace_err.into());
+                }
             }
-            // Always attempt to restore a valid sink handle on target_path.
-            let reopened = reopen_fn(&target_path)?;
-            self.sink = Some(reopened);
-            replace_res?;
-            self.file_len = written;
-            written
         } else {
             let mut staged = Cursor::new(Vec::new());
             let copy_buf_bytes = self.config.copy_buffer_bytes;
@@ -1668,4 +1767,75 @@ fn decode_classic_attr_value(dtype: &NcType, raw: &[u8]) -> Result<NcAttrValue> 
             )))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopen_classic_file_rejects_identity_mismatch_and_releases_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.nc");
+        let path_b = dir.path().join("b.nc");
+        std::fs::write(&path_a, b"aaaa").unwrap();
+        std::fs::write(&path_b, b"bbbb").unwrap();
+
+        let id_a = file_id_from_file(&File::open(&path_a).unwrap(), Some(&path_a)).unwrap();
+        let lease_a = global_registry()
+            .acquire(id_a.clone(), AccessMode::Write, "a.nc")
+            .unwrap();
+
+        let Err(err) = reopen_classic_file(
+            &path_b,
+            ClassicReopen::AttachReplaced {
+                lease: lease_a,
+                locking_mode: FileLockingMode::None,
+            },
+        ) else {
+            panic!("expected identity mismatch error");
+        };
+        assert!(matches!(
+            err,
+            Error::Guard(GuardError::FileModifiedExternally { .. })
+        ));
+
+        let reacquired = global_registry()
+            .acquire(id_a, AccessMode::Write, "a.nc")
+            .expect("lease must be dropped when reopen identity mismatches");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn reopen_classic_file_lock_failure_releases_lease() {
+        use io_guard::locking::{try_lock_file_nb, unlock_file};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contended.nc");
+        std::fs::write(&path, b"data").unwrap();
+
+        let holder = open_read_write_shared(&path).unwrap();
+        try_lock_file_nb(&holder, true).unwrap();
+        let id = file_id_from_file(&holder, Some(&path)).unwrap();
+        let lease = global_registry()
+            .acquire(id.clone(), AccessMode::Write, "contended.nc")
+            .unwrap();
+
+        let Err(err) = reopen_classic_file(
+            &path,
+            ClassicReopen::AttachReplaced {
+                lease,
+                locking_mode: FileLockingMode::AdvisoryExclusive,
+            },
+        ) else {
+            panic!("expected lock contention error");
+        };
+        assert!(matches!(err, Error::Guard(GuardError::LockFailed { .. })));
+
+        let reacquired = global_registry()
+            .acquire(id, AccessMode::Write, "contended.nc")
+            .expect("lease must be dropped when lock re-acquisition fails");
+        drop(reacquired);
+        unlock_file(&holder);
+    }
 }
