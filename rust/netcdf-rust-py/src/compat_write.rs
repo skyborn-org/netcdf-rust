@@ -878,11 +878,13 @@ impl Nc4Editor {
         dtype_tag: Option<&str>,
     ) -> PyResult<()> {
         let attr = extract_typed_attr(name.to_string(), dtype_tag, value)?;
-        self.with_appender(|app| app.set_attribute(path, &attr).map_err(writer_err_to_py))
+        let target = Some(path).filter(|p| !p.trim_matches('/').is_empty());
+        self.with_appender(|app| app.set_attribute(target, &attr).map_err(writer_err_to_py))
     }
 
     fn delete_attribute(&self, path: &str, name: &str) -> PyResult<bool> {
-        self.with_appender(|app| app.delete_attribute(path, name).map_err(writer_err_to_py))
+        let target = Some(path).filter(|p| !p.trim_matches('/').is_empty());
+        self.with_appender(|app| app.delete_attribute(target, name).map_err(writer_err_to_py))
     }
 
     fn dimension_names(&self) -> PyResult<Vec<String>> {

@@ -74,9 +74,10 @@ pub use hdf5_reader::{
     DatasetChunkIterator, DirectFileStorage, DynAsyncStorage, ExternalFileResolver,
     ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
     FilesystemExternalLinkResolver, HeaderCacheStats, ManifestLayout, PrefetchedSpan,
-    RangeRequestStorage, Storage, StorageBuffer, SyncToAsyncStorage, ZarrCodec, ZarrFilterMapping,
-    DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION, DEFAULT_COALESCE_MAX_GAP_BYTES,
-    DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES, DEFAULT_MIN_AUTO_CACHE_SLOTS,
+    RangeRequestStorage, Storage, StorageBuffer, SyncToAsyncStorage, ZarrCodec, ZarrCodecValue,
+    ZarrFilterMapping, DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION,
+    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES,
+    DEFAULT_MIN_AUTO_CACHE_SLOTS,
 };
 pub use io_guard::{
     global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
@@ -876,10 +877,26 @@ impl NcFile {
     /// (CDF-1/2/5 fixed contiguous & interleaved record) and NetCDF-4
     /// (chunked/contiguous/compact/external) variables without reading payloads.
     pub fn variable_manifest(&self, name: &str) -> Result<NcChunkManifest> {
+        self.variable_manifest_with_options(name, None)
+    }
+
+    /// Extract a unified metadata-only [`NcChunkManifest`] with optional
+    /// outer-dimension virtual chunk slicing (`virtual_chunk_bytes`) for large
+    /// contiguous Classic variables.
+    pub fn variable_manifest_with_options(
+        &self,
+        name: &str,
+        virtual_chunk_bytes: Option<u64>,
+    ) -> Result<NcChunkManifest> {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let var = self.variable(name)?;
-                NcChunkManifest::from_classic(var, c.numrecs, c.record_stride)
+                NcChunkManifest::from_classic_with_options(
+                    var,
+                    c.numrecs,
+                    c.record_stride,
+                    virtual_chunk_bytes,
+                )
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => {
@@ -894,13 +911,27 @@ impl NcFile {
     /// Extract unified metadata-only [`NcChunkManifest`] entries for every
     /// variable in the file without reading payloads.
     pub fn all_variable_manifests(&self) -> Result<Vec<(String, NcChunkManifest)>> {
+        self.all_variable_manifests_with_options(None)
+    }
+
+    /// Extract unified metadata-only [`NcChunkManifest`] entries with optional
+    /// outer-dimension virtual chunk slicing for large contiguous Classic vars.
+    pub fn all_variable_manifests_with_options(
+        &self,
+        virtual_chunk_bytes: Option<u64>,
+    ) -> Result<Vec<(String, NcChunkManifest)>> {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let mut out = Vec::with_capacity(c.root_group.variables.len());
                 for var in &c.root_group.variables {
                     out.push((
                         var.name.clone(),
-                        NcChunkManifest::from_classic(var, c.numrecs, c.record_stride)?,
+                        NcChunkManifest::from_classic_with_options(
+                            var,
+                            c.numrecs,
+                            c.record_stride,
+                            virtual_chunk_bytes,
+                        )?,
                     ));
                 }
                 Ok(out)

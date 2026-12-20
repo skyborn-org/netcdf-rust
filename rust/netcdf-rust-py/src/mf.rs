@@ -53,6 +53,7 @@ struct HandleCache {
     slots: Vec<Option<Arc<NcFile>>>,
     lru: VecDeque<usize>,
     cap: usize,
+    peak_live: usize,
 }
 
 impl HandleCache {
@@ -61,11 +62,16 @@ impl HandleCache {
             slots: vec![None; n_files],
             lru: VecDeque::with_capacity(cap.min(n_files)),
             cap: cap.max(1),
+            peak_live: 0,
         }
     }
 
     fn live_count(&self) -> usize {
         self.lru.len()
+    }
+
+    fn peak_live_count(&self) -> usize {
+        self.peak_live
     }
 
     fn clear(&mut self, n_files: usize) {
@@ -94,6 +100,9 @@ impl HandleCache {
         }
         self.slots[idx] = Some(file);
         self.lru.push_back(idx);
+        if self.lru.len() > self.peak_live {
+            self.peak_live = self.lru.len();
+        }
     }
 
     fn get(&mut self, idx: usize) -> Option<Arc<NcFile>> {
@@ -550,6 +559,183 @@ impl MfNcStore {
             guard.cache.insert(idx, Arc::clone(&file));
         }
         Ok(file)
+    }
+
+    fn read_file_slice_in_group<'py>(
+        &self,
+        py: Python<'py>,
+        file_idx: usize,
+        group_path: Option<&str>,
+        name: &str,
+        axes: Vec<Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let file = self.open_or_get(file_idx)?;
+        let var = file.variable(&full_path).map_err(nc_err_to_py)?;
+        let shape = var.shape();
+        let dtype = var.dtype.clone();
+        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        let (parsed_axes, out_shape) = parse_outer_axes(axes, &shape, &full_path)?;
+
+        macro_rules! dispatch_single {
+            ($ty:ty) => {
+                self.read_single_typed::<$ty>(
+                    py,
+                    &file,
+                    &full_path,
+                    chunk_shape.as_deref(),
+                    &parsed_axes,
+                    &out_shape,
+                )
+            };
+        }
+
+        match dtype {
+            NcType::Byte => dispatch_single!(i8),
+            NcType::UByte => dispatch_single!(u8),
+            NcType::Short => dispatch_single!(i16),
+            NcType::UShort => dispatch_single!(u16),
+            NcType::Int => dispatch_single!(i32),
+            NcType::UInt => dispatch_single!(u32),
+            NcType::Int64 => dispatch_single!(i64),
+            NcType::UInt64 => dispatch_single!(u64),
+            NcType::Float => dispatch_single!(f32),
+            NcType::Double => dispatch_single!(f64),
+            NcType::Char => {
+                let arr = read_outer_with_reader(
+                    py,
+                    &parsed_axes,
+                    &out_shape,
+                    chunk_shape.as_deref(),
+                    |sl| file.read_char_slice(&full_path, sl),
+                )?;
+                Ok(arr.into_pyarray(py).into_any().unbind())
+            }
+            NcType::String
+            | NcType::Enum { .. }
+            | NcType::Compound { .. }
+            | NcType::Opaque { .. }
+            | NcType::Array { .. }
+            | NcType::VLen { .. } => crate::indexing::read_outer_object(
+                py,
+                crate::indexing::VarReadTarget {
+                    file: &file,
+                    full_path,
+                    shape: &shape,
+                    chunk_shape: chunk_shape.as_deref(),
+                    threads: Some(self.flat_threads.max(1)),
+                },
+                &dtype,
+                &parsed_axes,
+                &out_shape,
+            ),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared char-array concat helper across root and explicit group paths"
+    )]
+    fn read_concat_char_mapped<'py>(
+        &self,
+        py: Python<'py>,
+        full_path: &str,
+        concat_axis: usize,
+        parsed_axes: &[AxisSelection],
+        out_shape: &[usize],
+        touched: &[(usize, Vec<(usize, usize)>)],
+        out_c_ax: Option<usize>,
+        file_indices: Option<&[usize]>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut out = ArrayD::<u8>::default(IxDyn(out_shape));
+        for (pos, mapping) in touched {
+            let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
+            let file = self.open_or_get(f_idx)?;
+            let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
+            let (local_axes, local_shape) =
+                build_local_axes(parsed_axes, concat_axis, &local_vals, out_c_ax.is_none());
+            let var = file.variable(full_path).map_err(nc_err_to_py)?;
+            let cs = var.chunk_shape().map(|c| c.to_vec());
+            let piece =
+                read_outer_with_reader(py, &local_axes, &local_shape, cs.as_deref(), |sl| {
+                    file.read_char_slice(full_path, sl)
+                })?;
+            if let Some(c_ax) = out_c_ax {
+                for (p_i, &(o_i, _)) in mapping.iter().enumerate() {
+                    out.index_axis_mut(ndarray::Axis(c_ax), o_i)
+                        .assign(&piece.index_axis(ndarray::Axis(c_ax), p_i));
+                }
+            } else {
+                return Ok(piece.into_pyarray(py).into_any().unbind());
+            }
+        }
+        Ok(out.into_pyarray(py).into_any().unbind())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared object-array concat helper across root and explicit group paths"
+    )]
+    fn read_concat_object_mapped<'py>(
+        &self,
+        py: Python<'py>,
+        full_path: &str,
+        dtype: &NcType,
+        concat_axis: usize,
+        parsed_axes: &[AxisSelection],
+        out_shape: &[usize],
+        touched: &[(usize, Vec<(usize, usize)>)],
+        out_c_ax: Option<usize>,
+        file_indices: Option<&[usize]>,
+    ) -> PyResult<Py<PyAny>> {
+        let total_out = checked_shape_elems(out_shape)?;
+        let out_strides = row_major_strides_checked(out_shape)?;
+        let mut out_items: Vec<Option<Py<PyAny>>> = (0..total_out).map(|_| None).collect();
+        for (pos, mapping) in touched {
+            let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
+            let file = self.open_or_get(f_idx)?;
+            let var = file.variable(full_path).map_err(nc_err_to_py)?;
+            let lshape = var.shape();
+            let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
+            let (local_axes, local_out_shape) =
+                build_local_axes(parsed_axes, concat_axis, &local_vals, out_c_ax.is_none());
+            let piece_obj = crate::indexing::read_outer_object(
+                py,
+                crate::indexing::VarReadTarget {
+                    file: &file,
+                    full_path: full_path.to_string(),
+                    shape: &lshape,
+                    chunk_shape: None,
+                    threads: Some(self.flat_threads.max(1)),
+                },
+                dtype,
+                &local_axes,
+                &local_out_shape,
+            )?;
+            let Some(c_ax) = out_c_ax else {
+                return Ok(piece_obj);
+            };
+            let flat_piece: Vec<Py<PyAny>> = piece_obj.bind(py).call_method0("ravel")?.extract()?;
+            let p_strides = row_major_strides_checked(&local_out_shape)?;
+            for (p_flat, item) in flat_piece.into_iter().enumerate() {
+                let mut rem = p_flat;
+                let mut o_flat = 0usize;
+                for d in 0..local_out_shape.len() {
+                    let c = rem / p_strides[d];
+                    rem %= p_strides[d];
+                    let o_c = if d == c_ax { mapping[c].0 } else { c };
+                    o_flat += o_c * out_strides[d];
+                }
+                out_items[o_flat] = Some(item);
+            }
+        }
+        let final_items: Vec<Py<PyAny>> = out_items
+            .into_iter()
+            .map(|x| x.unwrap_or_else(|| py.None()))
+            .collect();
+        let arr = ArrayD::from_shape_vec(IxDyn(out_shape), final_items)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py).into_any().unbind())
     }
 
     fn read_concat_typed<'py, T>(
@@ -1379,6 +1565,10 @@ impl MfNcStore {
         lock_unpoisoned(&self.state).cache.live_count()
     }
 
+    fn peak_open_file_count(&self) -> usize {
+        lock_unpoisoned(&self.state).cache.peak_live_count()
+    }
+
     #[getter]
     fn max_open_files(&self) -> usize {
         self.plan.max_open_files
@@ -1564,65 +1754,424 @@ impl MfNcStore {
         name: &str,
         axes: Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let full_path = qualify_var_path(self.group_path.as_deref().unwrap_or(""), name);
-        let file = self.open_or_get(file_idx)?;
-        let var = file.variable(&full_path).map_err(nc_err_to_py)?;
-        let shape = var.shape();
-        let dtype = var.dtype.clone();
-        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
-        let (parsed_axes, out_shape) = parse_outer_axes(axes, &shape, &full_path)?;
+        self.read_file_slice_in_group(py, file_idx, self.group_path.as_deref(), name, axes)
+    }
 
-        macro_rules! dispatch_single {
-            ($ty:ty) => {
-                self.read_single_typed::<$ty>(
-                    py,
-                    &file,
-                    &full_path,
-                    chunk_shape.as_deref(),
-                    &parsed_axes,
-                    &out_shape,
-                )
+    /// Read an outer/basic slice of a variable inside an explicit NetCDF-4
+    /// group path using the same shared bounded LRU handle pool.
+    #[pyo3(signature = (file_idx, group_path, name, axes))]
+    fn read_group_file_slice<'py>(
+        &self,
+        py: Python<'py>,
+        file_idx: usize,
+        group_path: Option<&str>,
+        name: &str,
+        axes: Vec<Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        self.read_file_slice_in_group(py, file_idx, group_path, name, axes)
+    }
+
+    /// Execute coalesced multi-variable / multi-slice reads against one file
+    /// and group through the shared bounded handle pool in a single GIL-free call.
+    #[pyo3(signature = (file_idx, requests, group_path=None, on_error="raise", max_gap_bytes=DEFAULT_COALESCE_MAX_GAP_BYTES, max_coalesced_bytes=None, max_memory_bytes=None, use_parallel_decode=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        reason = "mirrors NcFileHandle::read_many batch control interface"
+    )]
+    fn read_batch_chunks<'py>(
+        &self,
+        py: Python<'py>,
+        file_idx: usize,
+        requests: Vec<(
+            String,
+            Option<Vec<(bool, u64, u64, u64)>>,
+            Vec<usize>,
+            Option<Vec<(Vec<(bool, u64, u64, u64)>, Vec<usize>)>>,
+        )>,
+        group_path: Option<&str>,
+        on_error: &str,
+        max_gap_bytes: u64,
+        max_coalesced_bytes: Option<usize>,
+        max_memory_bytes: Option<usize>,
+        use_parallel_decode: bool,
+    ) -> PyResult<Py<PyList>> {
+        let file = self.open_or_get(file_idx)?;
+        crate::batch_manifest::read_many_impl(
+            py,
+            &file,
+            requests,
+            group_path,
+            on_error,
+            max_gap_bytes,
+            max_coalesced_bytes,
+            max_memory_bytes,
+            use_parallel_decode,
+        )
+    }
+
+    /// Recursively discover group trees across all files in parallel while
+    /// enforcing bounded open handles (`max_open_files`).
+    #[pyo3(signature = (group_filter=None, policy="strict"))]
+    fn discover_tree_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        group_filter: Option<Vec<String>>,
+        policy: &str,
+    ) -> PyResult<Py<PyDict>> {
+        if policy != "strict" && policy != "union" {
+            return Err(PyValueError::new_err(format!(
+                "policy must be 'strict' or 'union', got {policy:?}"
+            )));
+        }
+        let paths = lock_unpoisoned(&self.state).paths.clone();
+        let open_spec = self.open_spec;
+        let window = self.plan.max_open_files.max(1);
+        let workers_cap = self.plan.scan_workers.max(1);
+        let filters: Option<Vec<String>> = group_filter.map(|items| {
+            items
+                .into_iter()
+                .map(|s| {
+                    let trimmed = s.trim_matches('/');
+                    if trimmed.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("/{trimmed}")
+                    }
+                })
+                .collect()
+        });
+
+        let scanned: Vec<(String, BTreeMap<String, FileMetadata>)> =
+            py.detach(move || -> PyResult<_> {
+                fn matches_group_filter(path: &str, filters: &Option<Vec<String>>) -> bool {
+                    let Some(ref list) = filters else {
+                        return true;
+                    };
+                    list.iter().any(|f| {
+                        if f == "/" {
+                            return path == "/";
+                        }
+                        path == f
+                            || path
+                                .strip_prefix(f.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                }
+
+                fn collect_recursive(
+                    file: &NcFile,
+                    group: &netcdf_core::NcGroup,
+                    full_path: &str,
+                    filters: &Option<Vec<String>>,
+                    out: &mut BTreeMap<String, FileMetadata>,
+                ) {
+                    if matches_group_filter(full_path, filters) {
+                        out.insert(
+                            full_path.to_string(),
+                            FileMetadata {
+                                format: file.format(),
+                                dimensions: group.dimensions.clone(),
+                                variables: group.variables.clone(),
+                                attributes: group.attributes.clone(),
+                                children: group.groups.iter().map(|g| g.name.clone()).collect(),
+                                manifests: BTreeMap::new(),
+                            },
+                        );
+                    }
+                    for sub in &group.groups {
+                        let child_path = if full_path == "/" {
+                            format!("/{}", sub.name)
+                        } else {
+                            format!("{full_path}/{}", sub.name)
+                        };
+                        collect_recursive(file, sub, &child_path, filters, out);
+                    }
+                }
+
+                let mut all = Vec::with_capacity(paths.len());
+                for chunk in paths.chunks(window) {
+                    let workers = workers_cap.min(chunk.len()).max(1);
+                    if workers > 1 && chunk.len() > 1 {
+                        type TreeScanSlot =
+                            Option<PyResult<(String, BTreeMap<String, FileMetadata>)>>;
+                        let next_idx = AtomicUsize::new(0);
+                        let slots: Mutex<Vec<TreeScanSlot>> =
+                            Mutex::new((0..chunk.len()).map(|_| None).collect());
+                        std::thread::scope(|scope| {
+                            for _ in 0..workers {
+                                scope.spawn(|| loop {
+                                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                    if i >= chunk.len() {
+                                        break;
+                                    }
+                                    let p = &chunk[i];
+                                    let res = open_spec.open_file(p).and_then(|file| {
+                                        let root = file.group("/").map_err(nc_err_to_py)?;
+                                        let mut tree = BTreeMap::new();
+                                        collect_recursive(&file, root, "/", &filters, &mut tree);
+                                        Ok((p.clone(), tree))
+                                    });
+                                    lock_unpoisoned(&slots)[i] = Some(res);
+                                });
+                            }
+                        });
+                        let finalized = slots.into_inner().unwrap_or_else(|e| e.into_inner());
+                        for entry in finalized.into_iter().flatten() {
+                            all.push(entry?);
+                        }
+                    } else {
+                        for p in chunk {
+                            let file = open_spec.open_file(p)?;
+                            let root = file.group("/").map_err(nc_err_to_py)?;
+                            let mut tree = BTreeMap::new();
+                            collect_recursive(&file, root, "/", &filters, &mut tree);
+                            all.push((p.clone(), tree));
+                        }
+                    }
+                }
+                Ok(all)
+            })?;
+
+        // Gather union of all group paths in sorted order.
+        let mut all_groups: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (_p, tree) in &scanned {
+            for k in tree.keys() {
+                all_groups.insert(k.clone());
+            }
+        }
+
+        if policy == "strict" && scanned.len() > 1 {
+            let ref_keys: std::collections::BTreeSet<&str> =
+                scanned[0].1.keys().map(String::as_str).collect();
+            for (path, tree) in &scanned[1..] {
+                let cur_keys: std::collections::BTreeSet<&str> =
+                    tree.keys().map(String::as_str).collect();
+                if cur_keys != ref_keys {
+                    let missing: Vec<&str> = ref_keys.difference(&cur_keys).copied().collect();
+                    let extra: Vec<&str> = cur_keys.difference(&ref_keys).copied().collect();
+                    return Err(PyValueError::new_err(format!(
+                        "group hierarchy mismatch in {path:?}: missing={missing:?}, extra={extra:?}"
+                    )));
+                }
+            }
+        }
+
+        let groups_dict = PyDict::new(py);
+        let presence_dict = PyDict::new(py);
+        let missing_dict = PyDict::new(py);
+        let group_paths_list = PyList::empty(py);
+        for gpath in &all_groups {
+            group_paths_list.append(gpath)?;
+            let meta_list = PyList::empty(py);
+            let pres_list = PyList::empty(py);
+            let miss_list = PyList::empty(py);
+            for (f_idx, (path, tree)) in scanned.iter().enumerate() {
+                if let Some(meta) = tree.get(gpath) {
+                    let dims = dims_to_py_list(py, &meta.dimensions)?;
+                    let vars_vec: Vec<Bound<'py, PyTuple>> = meta
+                        .variables
+                        .iter()
+                        .map(|v| var_to_py_tuple(py, v))
+                        .collect::<PyResult<_>>()?;
+                    let vars = PyList::new(py, vars_vec)?;
+                    let attrs = attrs_to_py_dict(py, &meta.attributes)?;
+                    let children = PyList::new(py, &meta.children)?;
+                    meta_list.append(PyTuple::new(
+                        py,
+                        [
+                            path.clone().into_pyobject(py)?.into_any(),
+                            format_str(meta.format).into_pyobject(py)?.into_any(),
+                            dims.into_any(),
+                            vars.into_any(),
+                            attrs.into_any(),
+                            children.into_any(),
+                        ],
+                    )?)?;
+                    pres_list.append(f_idx)?;
+                } else {
+                    miss_list.append(path)?;
+                }
+            }
+            groups_dict.set_item(gpath, meta_list)?;
+            presence_dict.set_item(gpath, pres_list)?;
+            if !miss_list.is_empty() {
+                missing_dict.set_item(gpath, miss_list)?;
+            }
+        }
+
+        let out = PyDict::new(py);
+        out.set_item("group_paths", group_paths_list)?;
+        out.set_item("groups", groups_dict)?;
+        out.set_item("presence", presence_dict)?;
+        out.set_item("missing_groups", missing_dict)?;
+        out.set_item("policy", policy)?;
+        out.set_item("num_files", scanned.len())?;
+        Ok(out.unbind())
+    }
+
+    /// Read a concatenated outer/basic slice of a variable inside an explicit
+    /// group path across an arbitrary subset of file indices using the shared
+    /// bounded handle pool.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors public Python read_group_concat_slice signature"
+    )]
+    #[pyo3(signature = (group_path, name, file_indices, concat_axis, file_lengths, axes))]
+    fn read_group_concat_slice<'py>(
+        &self,
+        py: Python<'py>,
+        group_path: Option<&str>,
+        name: &str,
+        file_indices: Vec<usize>,
+        concat_axis: usize,
+        file_lengths: Vec<usize>,
+        axes: Vec<Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        if file_indices.is_empty() || file_indices.len() != file_lengths.len() {
+            return Err(PyValueError::new_err(
+                "file_indices and file_lengths must be non-empty and match in length",
+            ));
+        }
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let first_file = self.open_or_get(file_indices[0])?;
+        let first_var = first_file.variable(&full_path).map_err(nc_err_to_py)?;
+        let base_shape = first_var.shape();
+        let dtype = first_var.dtype.clone();
+        if concat_axis >= base_shape.len() {
+            return Err(PyValueError::new_err(format!(
+                "concat_axis {concat_axis} out of range for rank {}",
+                base_shape.len()
+            )));
+        }
+        let mut virtual_shape = base_shape;
+        let total_concat: u64 = file_lengths
+            .iter()
+            .try_fold(0u64, |acc, &l| acc.checked_add(u64::try_from(l).ok()?))
+            .ok_or_else(|| PyValueError::new_err("virtual concat length overflows u64"))?;
+        virtual_shape[concat_axis] = total_concat;
+        let (parsed_axes, out_shape) = parse_outer_axes(axes, &virtual_shape, &full_path)?;
+        if out_shape.contains(&0) {
+            return match dtype {
+                NcType::Byte => Ok(ArrayD::<i8>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::UByte | NcType::Char => Ok(ArrayD::<u8>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::Short => Ok(ArrayD::<i16>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::UShort => Ok(ArrayD::<u16>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::Int => Ok(ArrayD::<i32>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::UInt => Ok(ArrayD::<u32>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::Int64 => Ok(ArrayD::<i64>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::UInt64 => Ok(ArrayD::<u64>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::Float => Ok(ArrayD::<f32>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                NcType::Double => Ok(ArrayD::<f64>::default(IxDyn(&out_shape))
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind()),
+                _ => empty_object_array_py(py, &out_shape),
             };
+        }
+        let file_starts = prefix_starts(&file_lengths)?;
+        let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
+        let touched = map_file_range(&global_vals, &file_starts, &file_lengths);
+        let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
+
+        macro_rules! concat_group_typed {
+            ($ty:ty) => {{
+                let mut out = ArrayD::<$ty>::default(IxDyn(&out_shape));
+                for (pos, mapping) in touched {
+                    let f_idx = file_indices[pos];
+                    let file = self.open_or_get(f_idx)?;
+                    let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
+                    let (local_axes, local_shape) = build_local_axes(
+                        &parsed_axes,
+                        concat_axis,
+                        &local_vals,
+                        out_c_ax.is_none(),
+                    );
+                    let var = file.variable(&full_path).map_err(nc_err_to_py)?;
+                    let cs = var.chunk_shape().map(|c| c.to_vec());
+                    let piece = read_outer_with_reader(
+                        py,
+                        &local_axes,
+                        &local_shape,
+                        cs.as_deref(),
+                        |sl| file.read_variable_slice::<$ty>(&full_path, sl),
+                    )?;
+                    if let Some(c_ax) = out_c_ax {
+                        for (p_i, &(o_i, _)) in mapping.iter().enumerate() {
+                            out.index_axis_mut(ndarray::Axis(c_ax), o_i)
+                                .assign(&piece.index_axis(ndarray::Axis(c_ax), p_i));
+                        }
+                    } else {
+                        return Ok(piece.into_pyarray(py).into_any().unbind());
+                    }
+                }
+                Ok(out.into_pyarray(py).into_any().unbind())
+            }};
         }
 
         match dtype {
-            NcType::Byte => dispatch_single!(i8),
-            NcType::UByte => dispatch_single!(u8),
-            NcType::Short => dispatch_single!(i16),
-            NcType::UShort => dispatch_single!(u16),
-            NcType::Int => dispatch_single!(i32),
-            NcType::UInt => dispatch_single!(u32),
-            NcType::Int64 => dispatch_single!(i64),
-            NcType::UInt64 => dispatch_single!(u64),
-            NcType::Float => dispatch_single!(f32),
-            NcType::Double => dispatch_single!(f64),
-            NcType::Char => {
-                let arr = read_outer_with_reader(
-                    py,
-                    &parsed_axes,
-                    &out_shape,
-                    chunk_shape.as_deref(),
-                    |sl| file.read_char_slice(&full_path, sl),
-                )?;
-                Ok(arr.into_pyarray(py).into_any().unbind())
-            }
+            NcType::Byte => concat_group_typed!(i8),
+            NcType::UByte => concat_group_typed!(u8),
+            NcType::Short => concat_group_typed!(i16),
+            NcType::UShort => concat_group_typed!(u16),
+            NcType::Int => concat_group_typed!(i32),
+            NcType::UInt => concat_group_typed!(u32),
+            NcType::Int64 => concat_group_typed!(i64),
+            NcType::UInt64 => concat_group_typed!(u64),
+            NcType::Float => concat_group_typed!(f32),
+            NcType::Double => concat_group_typed!(f64),
+            NcType::Char => self.read_concat_char_mapped(
+                py,
+                &full_path,
+                concat_axis,
+                &parsed_axes,
+                &out_shape,
+                &touched,
+                out_c_ax,
+                Some(&file_indices),
+            ),
             NcType::String
             | NcType::Enum { .. }
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
-            | NcType::VLen { .. } => crate::indexing::read_outer_object(
+            | NcType::VLen { .. } => self.read_concat_object_mapped(
                 py,
-                crate::indexing::VarReadTarget {
-                    file: &file,
-                    full_path,
-                    shape: &shape,
-                    chunk_shape: chunk_shape.as_deref(),
-                    threads: Some(self.flat_threads.max(1)),
-                },
+                &full_path,
                 &dtype,
+                concat_axis,
                 &parsed_axes,
                 &out_shape,
+                &touched,
+                out_c_ax,
+                Some(&file_indices),
             ),
         }
     }
@@ -1703,35 +2252,16 @@ impl MfNcStore {
                 let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
                 let touched = map_file_range(&global_vals, &file_starts, &file_lengths);
                 let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
-                let mut out = ArrayD::<u8>::default(IxDyn(&out_shape));
-                for (f_idx, mapping) in touched {
-                    let file = self.open_or_get(f_idx)?;
-                    let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
-                    let (local_axes, local_shape) = build_local_axes(
-                        &parsed_axes,
-                        concat_axis,
-                        &local_vals,
-                        out_c_ax.is_none(),
-                    );
-                    let var = file.variable(&full_path).map_err(nc_err_to_py)?;
-                    let cs = var.chunk_shape().map(|c| c.to_vec());
-                    let piece = read_outer_with_reader(
-                        py,
-                        &local_axes,
-                        &local_shape,
-                        cs.as_deref(),
-                        |sl| file.read_char_slice(&full_path, sl),
-                    )?;
-                    if let Some(c_ax) = out_c_ax {
-                        for (p_i, &(o_i, _)) in mapping.iter().enumerate() {
-                            out.index_axis_mut(ndarray::Axis(c_ax), o_i)
-                                .assign(&piece.index_axis(ndarray::Axis(c_ax), p_i));
-                        }
-                    } else {
-                        return Ok(piece.into_pyarray(py).into_any().unbind());
-                    }
-                }
-                Ok(out.into_pyarray(py).into_any().unbind())
+                self.read_concat_char_mapped(
+                    py,
+                    &full_path,
+                    concat_axis,
+                    &parsed_axes,
+                    &out_shape,
+                    &touched,
+                    out_c_ax,
+                    None,
+                )
             }
             NcType::String
             | NcType::Enum { .. }
@@ -1746,67 +2276,17 @@ impl MfNcStore {
                 let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
                 let touched = map_file_range(&global_vals, &file_starts, &file_lengths);
                 let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
-                let total_out = out_shape
-                    .iter()
-                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                    .ok_or_else(|| PyValueError::new_err("output size overflows usize"))?;
-                let mut out_items: Vec<Option<Py<PyAny>>> = (0..total_out).map(|_| None).collect();
-                let mut out_strides = vec![1usize; out_shape.len()];
-                for i in (0..out_shape.len()).rev().skip(1) {
-                    out_strides[i] = out_strides[i + 1] * out_shape[i + 1];
-                }
-                for (f_idx, mapping) in touched {
-                    let file = self.open_or_get(f_idx)?;
-                    let var = file.variable(&full_path).map_err(nc_err_to_py)?;
-                    let lshape = var.shape();
-                    let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
-                    let (local_axes, local_out_shape) = build_local_axes(
-                        &parsed_axes,
-                        concat_axis,
-                        &local_vals,
-                        out_c_ax.is_none(),
-                    );
-                    let piece_obj = crate::indexing::read_outer_object(
-                        py,
-                        crate::indexing::VarReadTarget {
-                            file: &file,
-                            full_path: full_path.clone(),
-                            shape: &lshape,
-                            chunk_shape: None,
-                            threads: Some(self.flat_threads.max(1)),
-                        },
-                        &dtype,
-                        &local_axes,
-                        &local_out_shape,
-                    )?;
-                    let Some(c_ax) = out_c_ax else {
-                        return Ok(piece_obj);
-                    };
-                    let flat_piece: Vec<Py<PyAny>> =
-                        piece_obj.bind(py).call_method0("ravel")?.extract()?;
-                    let mut p_strides = vec![1usize; local_out_shape.len()];
-                    for i in (0..local_out_shape.len()).rev().skip(1) {
-                        p_strides[i] = p_strides[i + 1] * local_out_shape[i + 1];
-                    }
-                    for (p_flat, item) in flat_piece.into_iter().enumerate() {
-                        let mut rem = p_flat;
-                        let mut o_flat = 0usize;
-                        for d in 0..local_out_shape.len() {
-                            let c = rem / p_strides[d];
-                            rem %= p_strides[d];
-                            let o_c = if d == c_ax { mapping[c].0 } else { c };
-                            o_flat += o_c * out_strides[d];
-                        }
-                        out_items[o_flat] = Some(item);
-                    }
-                }
-                let final_items: Vec<Py<PyAny>> = out_items
-                    .into_iter()
-                    .map(|x| x.unwrap_or_else(|| py.None()))
-                    .collect();
-                let arr = ArrayD::from_shape_vec(IxDyn(&out_shape), final_items)
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                Ok(arr.into_pyarray(py).into_any().unbind())
+                self.read_concat_object_mapped(
+                    py,
+                    &full_path,
+                    &dtype,
+                    concat_axis,
+                    &parsed_axes,
+                    &out_shape,
+                    &touched,
+                    out_c_ax,
+                    None,
+                )
             }
         }
     }

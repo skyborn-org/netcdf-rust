@@ -2,13 +2,32 @@
 //! (CDF-1/2/5) and NetCDF-4 (HDF5) variables.
 
 use crate::error::{Error, Result};
-use crate::types::{NcByteOrder, NcType, NcVariable};
+use crate::types::{NcAttrValue, NcByteOrder, NcType, NcVariable};
 
 #[cfg(feature = "netcdf4")]
 use hdf5_reader::{
     map_filters_to_zarr, ChunkManifest as H5ChunkManifest, ManifestLayout as H5ManifestLayout,
     ZarrFilterMapping,
 };
+
+fn encode_classic_fill_value(var: &NcVariable) -> Option<Vec<u8>> {
+    let attr = var.attribute("_FillValue")?;
+    let mut out = Vec::new();
+    match &attr.value {
+        NcAttrValue::Bytes(v) if v.len() == 1 => out.push(v[0].to_be_bytes()[0]),
+        NcAttrValue::UBytes(v) if v.len() == 1 => out.push(v[0]),
+        NcAttrValue::Shorts(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        NcAttrValue::UShorts(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        NcAttrValue::Ints(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        NcAttrValue::UInts(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        NcAttrValue::Int64s(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        NcAttrValue::UInt64s(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        NcAttrValue::Floats(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        NcAttrValue::Doubles(v) if v.len() == 1 => out.extend_from_slice(&v[0].to_be_bytes()),
+        _ => return None,
+    }
+    Some(out)
+}
 
 /// Physical storage layout reported by [`NcChunkManifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,14 +98,138 @@ pub struct NcChunkManifest {
 }
 
 impl NcChunkManifest {
+    /// Compute the O(1) `(byte_offset, byte_length)` span for one Classic CDF
+    /// record slab without scanning the file.
+    pub fn classic_record_span(
+        var: &NcVariable,
+        record_idx: u64,
+        record_stride: u64,
+    ) -> Result<Option<(u64, u64)>> {
+        if !var.is_record_var || var.record_size == 0 {
+            return Ok(None);
+        }
+        let delta = record_idx
+            .checked_mul(record_stride)
+            .ok_or_else(|| Error::InvalidData("classic record byte offset overflows u64".into()))?;
+        let offset = var
+            .data_offset
+            .checked_add(delta)
+            .ok_or_else(|| Error::InvalidData("classic record byte offset overflows u64".into()))?;
+        Ok(Some((offset, var.record_size)))
+    }
+
     /// Build a manifest for a Classic CDF-1/2/5 variable strictly from header
     /// metadata (zero payload reads).
     pub fn from_classic(var: &NcVariable, numrecs: u64, record_stride: u64) -> Result<Self> {
+        Self::from_classic_with_options(var, numrecs, record_stride, None)
+    }
+
+    /// Build a Classic CDF-1/2/5 manifest with optional outer-dimension virtual
+    /// chunk slicing for large contiguous variables.
+    pub fn from_classic_with_options(
+        var: &NcVariable,
+        numrecs: u64,
+        record_stride: u64,
+        virtual_chunk_bytes: Option<u64>,
+    ) -> Result<Self> {
         let mut shape = var.shape();
         let element_size = var.dtype.size().unwrap_or(0);
         let ndim = shape.len();
+        let fill_value = encode_classic_fill_value(var);
 
         if !var.is_record_var {
+            if let Some(target_bytes) = virtual_chunk_bytes.filter(|&b| b > 0) {
+                if ndim > 0
+                    && element_size > 0
+                    && var._data_size > target_bytes
+                    && !shape.contains(&0)
+                {
+                    let inner_elems = shape[1..].iter().try_fold(1u64, |acc, &d| {
+                        acc.checked_mul(d).ok_or_else(|| {
+                            Error::InvalidData("classic inner slice size overflow".into())
+                        })
+                    })?;
+                    let row_bytes =
+                        inner_elems
+                            .checked_mul(u64::try_from(element_size).map_err(|_| {
+                                Error::InvalidData("element size exceeds u64".into())
+                            })?)
+                            .ok_or_else(|| {
+                                Error::InvalidData("classic outer slice byte size overflow".into())
+                            })?;
+                    if row_bytes > 0 {
+                        let outer_len = shape[0];
+                        let rows_per_chunk = (target_bytes / row_bytes).max(1).min(outer_len);
+                        if rows_per_chunk < outer_len {
+                            let n_chunks = outer_len.div_ceil(rows_per_chunk);
+                            let mut chunk_shape = shape.clone();
+                            chunk_shape[0] = rows_per_chunk;
+                            let mut chunk_grid_shape = vec![1u64; ndim];
+                            chunk_grid_shape[0] = n_chunks;
+                            let cap = usize::try_from(n_chunks).map_err(|_| {
+                                Error::InvalidData("virtual chunk count exceeds usize".into())
+                            })?;
+                            let mut chunks = Vec::new();
+                            chunks.try_reserve_exact(cap).map_err(|_| {
+                                Error::InvalidData(
+                                    "virtual chunk manifest allocation failed".into(),
+                                )
+                            })?;
+                            for ci in 0..n_chunks {
+                                let start_row =
+                                    ci.checked_mul(rows_per_chunk).ok_or_else(|| {
+                                        Error::InvalidData(
+                                            "virtual chunk row offset overflow".into(),
+                                        )
+                                    })?;
+                                let rows = (outer_len - start_row).min(rows_per_chunk);
+                                let byte_off = var
+                                    .data_offset
+                                    .checked_add(start_row.checked_mul(row_bytes).ok_or_else(
+                                        || {
+                                            Error::InvalidData(
+                                                "virtual chunk byte offset overflow".into(),
+                                            )
+                                        },
+                                    )?)
+                                    .ok_or_else(|| {
+                                        Error::InvalidData("virtual chunk offset overflow".into())
+                                    })?;
+                                let byte_len = rows.checked_mul(row_bytes).ok_or_else(|| {
+                                    Error::InvalidData("virtual chunk byte length overflow".into())
+                                })?;
+                                let mut coords = vec![0u64; ndim];
+                                coords[0] = ci;
+                                let mut offsets = vec![0u64; ndim];
+                                offsets[0] = start_row;
+                                chunks.push(NcManifestChunk {
+                                    chunk_coords: coords,
+                                    offsets,
+                                    offset: byte_off,
+                                    length: byte_len,
+                                    filter_mask: 0,
+                                });
+                            }
+                            return Ok(Self {
+                                variable_name: var.name.clone(),
+                                dimensions: var.dimensions.iter().map(|d| d.name.clone()).collect(),
+                                dataset_shape: shape,
+                                chunk_grid_shape,
+                                chunk_shape,
+                                dtype: var.dtype.clone(),
+                                byte_order: Some(NcByteOrder::Big),
+                                element_size,
+                                fill_value,
+                                layout: NcManifestLayout::ClassicContiguous,
+                                filters: Vec::new(),
+                                chunks,
+                                inline_data: None,
+                                record_stride: None,
+                            });
+                        }
+                    }
+                }
+            }
             let chunk_grid_shape = if shape.contains(&0) {
                 shape.iter().map(|&d| u64::from(d > 0)).collect()
             } else {
@@ -112,7 +255,7 @@ impl NcChunkManifest {
                 dtype: var.dtype.clone(),
                 byte_order: Some(NcByteOrder::Big),
                 element_size,
-                fill_value: None,
+                fill_value,
                 layout: NcManifestLayout::ClassicContiguous,
                 filters: Vec::new(),
                 chunks,
@@ -143,12 +286,8 @@ impl NcChunkManifest {
                 ))
             })?;
             for rec in 0..numrecs {
-                let delta = rec.checked_mul(record_stride).ok_or_else(|| {
-                    Error::InvalidData("classic record byte offset overflows u64".into())
-                })?;
-                let offset = var.data_offset.checked_add(delta).ok_or_else(|| {
-                    Error::InvalidData("classic record byte offset overflows u64".into())
-                })?;
+                let (offset, length) = Self::classic_record_span(var, rec, record_stride)?
+                    .ok_or_else(|| Error::InvalidData("classic record span unavailable".into()))?;
                 let mut coords = vec![0u64; ndim];
                 if let Some(first) = coords.first_mut() {
                     *first = rec;
@@ -157,7 +296,7 @@ impl NcChunkManifest {
                     offsets: coords.clone(),
                     chunk_coords: coords,
                     offset,
-                    length: var.record_size,
+                    length,
                     filter_mask: 0,
                 });
             }
@@ -171,7 +310,7 @@ impl NcChunkManifest {
             dtype: var.dtype.clone(),
             byte_order: Some(NcByteOrder::Big),
             element_size,
-            fill_value: None,
+            fill_value,
             layout: NcManifestLayout::ClassicRecord,
             filters: Vec::new(),
             chunks,

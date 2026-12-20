@@ -3,8 +3,138 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import signal
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
+
+
+def _atomic_write_text(path: str | os.PathLike[str], text: str) -> None:
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".nc_cli_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _emit_output(text: str, output_path: str | None = None, *, end: str = "\n") -> None:
+    payload = text if text.endswith(end) or not end else text + end
+    if output_path is not None:
+        _atomic_write_text(output_path, payload)
+        return
+    sys.stdout.write(payload)
+    sys.stdout.flush()
+
+
+def _parse_bbox(raw: str | None) -> tuple[float, float, float, float] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError("--bbox expects min_lon,min_lat,max_lon,max_lat")
+    return (float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3]))
+
+
+def _parse_coord_filters(items: list[str] | None) -> list[tuple[str, float, float]] | None:
+    if not items:
+        return None
+    out: list[tuple[str, float, float]] = []
+    for raw in items:
+        if "=" not in raw or ":" not in raw:
+            raise ValueError(f"--filter expects dim=min:max, got {raw!r}")
+        dim, bounds = raw.split("=", 1)
+        lo_s, hi_s = bounds.split(":", 1)
+        out.append((dim.strip(), float(lo_s.strip()), float(hi_s.strip())))
+    return out
+
+
+def _compute_var_stats(ds: Any, var_name: str, *, slab_elems: int = 1_048_576) -> dict[str, Any]:
+    import numpy as np  # noqa: TID251
+
+    var = ds.variables[var_name]
+    shape = tuple(int(d) for d in var.shape)
+    dtype_str = str(var.dtype)
+    total = 1
+    for d in shape:
+        total *= d
+    attrs = dict(getattr(var, "attrs", {}) or {})
+    fill_raw = attrs.get("_FillValue")
+    if total == 0 or not dtype_str.startswith(("int", "uint", "float", "i", "u", "f")):
+        return {
+            "count": total,
+            "finite_count": 0,
+            "nan_count": 0,
+            "fill_count": 0,
+            "min": None,
+            "max": None,
+            "mean": None,
+            "std": None,
+        }
+    outer = shape[0] if shape else 1
+    inner = max(1, total // outer) if shape else 1
+    step = max(1, slab_elems // inner) if shape else 1
+    finite_count = 0
+    nan_count = 0
+    fill_count = 0
+    vmin: float | None = None
+    vmax: float | None = None
+    total_sum = 0.0
+    total_sq = 0.0
+    for start in range(0, outer, step):
+        stop = min(outer, start + step)
+        slab = np.asarray(var[start:stop] if shape else var[()]).astype(np.float64, copy=False).ravel()
+        if fill_raw is not None:
+            try:
+                fv = float(fill_raw)
+                if np.isnan(fv):
+                    is_fill = np.isnan(slab)
+                else:
+                    is_fill = slab == fv
+                fill_count += int(np.count_nonzero(is_fill))
+                slab = slab[~is_fill]
+            except (TypeError, ValueError):
+                pass
+        is_nan = np.isnan(slab)
+        nan_count += int(np.count_nonzero(is_nan))
+        finite = slab[np.isfinite(slab)]
+        if finite.size == 0:
+            continue
+        f_min = float(np.min(finite))
+        f_max = float(np.max(finite))
+        vmin = f_min if vmin is None else min(vmin, f_min)
+        vmax = f_max if vmax is None else max(vmax, f_max)
+        finite_count += int(finite.size)
+        total_sum += float(np.sum(finite))
+        total_sq += float(np.sum(finite * finite))
+    mean = (total_sum / finite_count) if finite_count > 0 else None
+    std: float | None = None
+    if finite_count > 0 and mean is not None:
+        var_val = max(0.0, (total_sq / finite_count) - (mean * mean))
+        std = float(np.sqrt(var_val))
+    return {
+        "count": total,
+        "finite_count": finite_count,
+        "nan_count": nan_count,
+        "fill_count": fill_count,
+        "min": vmin,
+        "max": vmax,
+        "mean": mean,
+        "std": std,
+    }
 
 
 def _parse_csv(raw: str | None) -> list[str] | None:
@@ -131,6 +261,7 @@ def _add_diff_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         help="Report output format.",
     )
     diff_parser.add_argument("--json", action="store_true", help="Alias for --format json.")
+    diff_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
 
 
 def _add_cf_check_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -164,6 +295,7 @@ def _add_cf_check_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         default=None,
         help="Path to an offline CF Standard Name Table XML file.",
     )
+    cf_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
 
 
 def _run_diff(args: argparse.Namespace) -> int:
@@ -208,9 +340,9 @@ def _run_diff(args: argparse.Namespace) -> int:
         return 2
 
     if args.json or args.format == "json":
-        print(report.to_json())
+        _emit_output(report.to_json(), args.output)
     else:
-        print(report.to_text(), end="")
+        _emit_output(report.to_text(), args.output, end="")
     return report.exit_code
 
 
@@ -231,12 +363,12 @@ def _run_cf_check(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if args.format == "json":
-        print(report.to_json())
+    if args.format == "json" or getattr(args, "json", False):
+        _emit_output(report.to_json(), args.output)
     elif args.format == "sarif":
-        print(report.to_sarif())
+        _emit_output(report.to_sarif(), args.output)
     else:
-        print(report.to_text(), end="")
+        _emit_output(report.to_text(), args.output, end="")
     return report.exit_code(args.strict)
 
 
@@ -410,6 +542,65 @@ def _build_parser() -> argparse.ArgumentParser:
     info_parser = sub.add_parser("info", help="Print file format, dimensions, and variables.")
     info_parser.add_argument("path", help="Path to the NetCDF file.")
     info_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
+    info_parser.add_argument("--values", action="store_true", help="Compute summary statistics per variable.")
+    info_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    info_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+
+    stats_parser = sub.add_parser("stats", help="Compute per-variable summary statistics.")
+    stats_parser.add_argument("path", help="Path to the NetCDF file.")
+    stats_parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    stats_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
+    stats_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    stats_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+
+    val_parser = sub.add_parser("validate", help="Validate file integrity and CF compliance.")
+    val_parser.add_argument("path", help="Path to the NetCDF file.")
+    val_parser.add_argument("--cf-version", default=None, help="Target CF version profile.")
+    val_parser.add_argument("--strict", action="store_true", help="Fail with exit code 1 on warnings.")
+    val_parser.add_argument(
+        "--format",
+        choices=["text", "json", "sarif"],
+        default="text",
+        help="Report output format.",
+    )
+    val_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    val_parser.add_argument("--check-coord-monotonic", action="store_true", help="Verify coordinate monotonicity.")
+    val_parser.add_argument("--no-verify-decompress", action="store_true", help="Skip decompression verification.")
+    val_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+
+    copy_parser = sub.add_parser("copy", help="Copy or repack a NetCDF file (nccopy parity).")
+    copy_parser.add_argument("input", help="Input NetCDF file.")
+    copy_parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    copy_parser.add_argument("-k", "--kind", default=None, help="Optional target format kind.")
+    copy_parser.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
+    copy_parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
+    copy_parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
+    copy_parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter.")
+    copy_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    copy_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
+    copy_parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+
+    pq_parser = sub.add_parser("export-parquet", help="Stream a NetCDF file to Parquet or GeoParquet.")
+    pq_parser.add_argument("input", help="Input NetCDF file.")
+    pq_parser.add_argument("-o", "--output", required=True, help="Output Parquet file path.")
+    pq_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
+    pq_parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    pq_parser.add_argument("--mode", choices=("auto", "grid", "dsg", "geometry"), default="auto", help="Export mode.")
+    pq_parser.add_argument("--row-group-rows", type=int, default=65536, help="Target rows per Parquet row group.")
+    pq_parser.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    pq_parser.add_argument("--compression", default="zstd", help="Parquet compression codec (zstd, snappy, gzip, none).")
+    pq_parser.add_argument("--bbox", default=None, help="Bounding box filter: min_lon,min_lat,max_lon,max_lat.")
+    pq_parser.add_argument("--time-start", default=None, help="Minimum time bound (ISO-8601 or numeric).")
+    pq_parser.add_argument("--time-end", default=None, help="Maximum time bound (ISO-8601 or numeric).")
+    pq_parser.add_argument("--filter", action="append", default=[], metavar="DIM=MIN:MAX", help="Coordinate range filter.")
+    pq_parser.add_argument("--nan-as-null", action="store_true", help="Encode IEEE NaN values as Arrow nulls.")
+    pq_parser.add_argument("--no-coords", action="store_true", help="Omit broadcast coordinate columns in grid mode.")
+    pq_parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+
+    cap_parser = sub.add_parser("capabilities", help="Show backend metadata and feature capabilities.")
+    cap_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    cap_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+
     _add_diff_parser(sub)
     _add_cf_check_parser(sub)
     _add_catalog_parser(sub)
@@ -674,16 +865,189 @@ def _cmd_info(args: argparse.Namespace) -> int:
     from .dataset import open as open_nc
 
     with open_nc(args.path, group=args.group) as ds:
-        print(f"Format: {ds.file_format}")
-        print("Dimensions:")
-        for name, dim in ds.dimensions.items():
-            label = f"UNLIMITED ({dim.size})" if dim.isunlimited() else str(dim.size)
-            print(f"  {name}: {label}")
-        print("Variables:")
+        dims_info = {
+            name: (None if dim.isunlimited() else int(dim.size))
+            for name, dim in ds.dimensions.items()
+        }
+        unlim_sizes = {
+            name: int(dim.size) for name, dim in ds.dimensions.items() if dim.isunlimited()
+        }
+        vars_info: dict[str, dict[str, Any]] = {}
         for name, var in ds.variables.items():
-            print(f"  {name}{var.dimensions}: {var.dtype} shape={var.shape}")
-        if ds.groups:
-            print(f"Groups: {', '.join(ds.groups)}")
+            entry: dict[str, Any] = {
+                "dimensions": list(var.dimensions),
+                "dtype": str(var.dtype),
+                "shape": [int(d) for d in var.shape],
+            }
+            if args.values:
+                entry["stats"] = _compute_var_stats(ds, name)
+            vars_info[name] = entry
+        groups_list = list(ds.groups)
+        file_format = ds.file_format
+
+    if args.json:
+        payload = {
+            "path": args.path,
+            "format": file_format,
+            "dimensions": dims_info,
+            "variables": vars_info,
+            "groups": groups_list,
+        }
+        _emit_output(json.dumps(payload, indent=2), args.output)
+        return 0
+
+    lines = [f"Format: {file_format}", "Dimensions:"]
+    for name, size in dims_info.items():
+        label = f"UNLIMITED ({unlim_sizes[name]})" if size is None else str(size)
+        lines.append(f"  {name}: {label}")
+    lines.append("Variables:")
+    for name, entry in vars_info.items():
+        dims_str = "(" + ", ".join(entry["dimensions"]) + ")"
+        lines.append(f"  {name}{dims_str}: {entry['dtype']} shape={tuple(entry['shape'])}")
+        if "stats" in entry:
+            st = entry["stats"]
+            lines.append(
+                f"    min={st['min']} max={st['max']} mean={st['mean']} "
+                f"std={st['std']} finite={st['finite_count']} nan={st['nan_count']} fill={st['fill_count']}"
+            )
+    if groups_list:
+        lines.append(f"Groups: {', '.join(groups_list)}")
+    _emit_output("\n".join(lines) + "\n", args.output, end="")
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    from .dataset import open as open_nc
+
+    wanted = _parse_csv(args.variables)
+    result: dict[str, dict[str, Any]] = {}
+    with open_nc(args.path, group=args.group) as ds:
+        names = wanted if wanted is not None else list(ds.variables.keys())
+        for name in names:
+            if name not in ds.variables:
+                raise KeyError(f"variable {name!r} not found")
+            var = ds.variables[name]
+            result[name] = {
+                "dtype": str(var.dtype),
+                "shape": [int(d) for d in var.shape],
+                **_compute_var_stats(ds, name),
+            }
+    if args.json:
+        _emit_output(json.dumps(result, indent=2), args.output)
+        return 0
+    lines = []
+    for name, st in result.items():
+        lines.append(
+            f"{name} ({st['dtype']} {tuple(st['shape'])}): "
+            f"min={st['min']} max={st['max']} mean={st['mean']} std={st['std']} "
+            f"finite={st['finite_count']} nan={st['nan_count']} fill={st['fill_count']}"
+        )
+    _emit_output("\n".join(lines) + ("\n" if lines else ""), args.output, end="")
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    from ._netcdfrust_rs import lint_cf, scan_file
+
+    scan_rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress)
+    cf_rep = lint_cf(args.path, cf_version=args.cf_version, strict=args.strict, check_coord_monotonic=args.check_coord_monotonic)
+    scan_code = int(scan_rep["exit_code"])
+    cf_code = int(cf_rep.exit_code(args.strict))
+    combined_code = 0 if (scan_code == 0 and cf_code == 0) else 1
+
+    if args.json or args.format == "json":
+        payload = {
+            "path": args.path,
+            "ok": combined_code == 0,
+            "integrity": json.loads(scan_rep["json"]),
+            "cf": json.loads(cf_rep.to_json()),
+        }
+        _emit_output(json.dumps(payload, indent=2), args.output)
+    elif args.format == "sarif":
+        _emit_output(cf_rep.to_sarif(), args.output)
+    else:
+        text = scan_rep["text"] + cf_rep.to_text()
+        _emit_output(text, args.output, end="")
+    return combined_code
+
+
+def _cmd_copy(args: argparse.Namespace) -> int:
+    from ._netcdfrust_rs import convert_netcdf_kind, rechunk_netcdf
+
+    chunks = _parse_chunk_spec(args.chunks)
+    if args.kind is not None:
+        rep = convert_netcdf_kind(
+            args.input,
+            args.output,
+            args.kind,
+            default_chunks=chunks,
+            deflate_level=args.deflate,
+            shuffle=args.shuffle,
+            fletcher32=args.fletcher32,
+            jobs=args.jobs,
+            dry_run=args.dry_run,
+        )
+    else:
+        rep = rechunk_netcdf(
+            args.input,
+            args.output,
+            default_chunks=chunks,
+            deflate_level=args.deflate,
+            shuffle=args.shuffle,
+            fletcher32=args.fletcher32,
+            dry_run=args.dry_run,
+        )
+    _emit_output(rep["json"], None)
+    return 0
+
+
+def _cmd_export_parquet(args: argparse.Namespace) -> int:
+    from .dataframe import to_parquet
+
+    if bool(args.time_start) != bool(args.time_end):
+        raise ValueError("--time-start and --time-end must be specified together")
+    time_range = (args.time_start, args.time_end) if args.time_start and args.time_end else None
+    summary = to_parquet(
+        args.input,
+        args.output,
+        variables=_parse_csv(args.variables),
+        group=args.group,
+        mode=args.mode,
+        row_group_rows=args.row_group_rows,
+        max_mem_bytes=args.max_mem,
+        compression=args.compression,
+        bbox=_parse_bbox(args.bbox),
+        time_range=time_range,
+        filters=_parse_coord_filters(args.filter),
+        nan_as_null=bool(args.nan_as_null),
+        include_coords=not bool(args.no_coords),
+    )
+    if args.json:
+        _emit_output(json.dumps(summary, indent=2), None)
+    else:
+        _emit_output(
+            f"Exported {summary['rows_written']} rows ({summary['row_groups']} row groups, "
+            f"mode={summary['mode']}, skipped_chunks={summary['skipped_chunks']}) -> {summary['output_path']}",
+            None,
+        )
+    return 0
+
+
+def _cmd_capabilities(args: argparse.Namespace) -> int:
+    from ._netcdfrust_rs import backend_info, capabilities
+
+    payload = {"backend": backend_info(), "capabilities": capabilities()}
+    if args.json:
+        _emit_output(json.dumps(payload, indent=2), args.output)
+        return 0
+    lines = [
+        f"{payload['backend']['name']} {payload['backend']['version']} (gil_free={payload['backend']['gil_free']})",
+        f"formats: {', '.join(payload['backend']['supported_formats'])}",
+        "capabilities:",
+    ]
+    for k, v in sorted(payload["capabilities"].items()):
+        lines.append(f"  {k}: {v}")
+    _emit_output("\n".join(lines) + "\n", args.output, end="")
     return 0
 
 
@@ -714,10 +1078,10 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         line_length=args.line_length,
         brief_annotation=args.brief_annotation,
         full_annotation=args.full_annotation,
-        output_path=args.output,
+        output_path=None,
     )
     if text is not None:
-        sys.stdout.write(text)
+        _emit_output(text, args.output, end="")
     return 0
 
 
@@ -738,11 +1102,24 @@ def _cmd_gen(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     parser = _build_parser()
     args = parser.parse_args(argv)
+    wants_json = bool(getattr(args, "json", False) or getattr(args, "format", None) == "json")
     try:
         if args.command == "info":
             return _cmd_info(args)
+        if args.command == "stats":
+            return _cmd_stats(args)
+        if args.command == "validate":
+            return _cmd_validate(args)
+        if args.command == "copy":
+            return _cmd_copy(args)
+        if args.command == "export-parquet":
+            return _cmd_export_parquet(args)
+        if args.command == "capabilities":
+            return _cmd_capabilities(args)
         if args.command in ("diff", "compare"):
             return _run_diff(args)
         if args.command == "cf-check":
@@ -755,8 +1132,20 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_gen(args)
         if args.command in ("cat", "subset", "convert", "rechunk", "scan", "recover", "trace"):
             return _cmd_ops(args)
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
+    except Exception as exc:
+        if wants_json:
+            payload = {"error": {"type": type(exc).__name__, "message": str(exc)}}
+            print(json.dumps(payload), file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
         return 1
     parser.print_help()
     return 0
