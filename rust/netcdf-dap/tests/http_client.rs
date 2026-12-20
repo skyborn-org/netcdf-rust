@@ -339,6 +339,10 @@ fn std_http_transport_handles_chunked_redirect_cookies_auth_and_retries() {
         ParsedUrl::parse("http://bad.local/a\r\nb"),
         Err(Error::InvalidUrl(_))
     ));
+    assert!(matches!(
+        ParsedUrl::parse("http://bad.local/a?x=1\r\n2"),
+        Err(Error::InvalidUrl(_))
+    ));
 }
 
 #[test]
@@ -405,7 +409,18 @@ fn cross_origin_redirect_strips_authorization_header() {
         let mut buf = [0u8; 2048];
         let n = sock.read(&mut buf).unwrap();
         let req = String::from_utf8_lossy(&buf[..n]);
-        assert!(!req.to_ascii_lowercase().contains("authorization:"));
+        let req_lower = req.to_ascii_lowercase();
+        for forbidden in [
+            "authorization:",
+            "proxy-authorization:",
+            "x-api-key:",
+            "x-custom-auth:",
+        ] {
+            assert!(
+                !req_lower.contains(forbidden),
+                "unexpected leaked header '{forbidden}' on cross-origin redirect"
+            );
+        }
         let body = br#"<Dataset name="redir" dapVersion="4.0" dmrVersion="1.0"><Int32 name="v"/></Dataset>"#;
         let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
         sock.write_all(header.as_bytes()).unwrap();
@@ -414,12 +429,143 @@ fn cross_origin_redirect_strips_authorization_header() {
 
     let cfg = HttpClientConfig {
         auth: Some(AuthConfig::Bearer("secret-tok".to_string())),
+        extra_headers: vec![("X-API-Key".to_string(), "top-secret".to_string())],
         ..HttpClientConfig::default()
     };
-    let transport = StdHttpTransport::new(cfg);
+    let transport = RetryingTransport::new(
+        StdHttpTransport::new(cfg),
+        RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        },
+        Some(AuthConfig::Header {
+            name: "X-Custom-Auth".to_string(),
+            value: "secret-hdr".to_string(),
+        }),
+        vec![(
+            "Proxy-Authorization".to_string(),
+            "Basic secret".to_string(),
+        )],
+    );
     let url = format!("dap4://127.0.0.1:{origin_port}/start");
     let ds = DapDataset::open(&url, transport, DapClientOptions::default()).unwrap();
     assert_eq!(ds.metadata().name, "redir");
     t1.join().unwrap();
     t2.join().unwrap();
+}
+
+#[test]
+fn http_hardening_rejects_spoofed_cookies_bad_content_length_and_trailer_flood() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        // 1) Set spoofed domain cookie + /admin cookie.
+        {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).unwrap();
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Set-Cookie: evil=1; Domain=other.invalid; Path=/\r\n",
+                "Set-Cookie: ok=1; Path=/admin\r\n",
+                "Content-Length: 2\r\n\r\nok"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        }
+        // 2) Request to /admin2 must NOT receive ok=1 or evil=1.
+        {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(!req.contains("cookie:"));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        }
+        // 3) Conflicting duplicate Content-Length headers.
+        {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nok")
+                .unwrap();
+        }
+        // 4) Leading '+' in Content-Length.
+        {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok")
+                .unwrap();
+        }
+        // 5) Chunked trailer flood exceeding max_headers.
+        {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).unwrap();
+            let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+            for i in 0..20 {
+                resp.extend_from_slice(format!("X-T{i}: val\r\n").as_bytes());
+            }
+            resp.extend_from_slice(b"\r\n");
+            let _ = sock.write_all(&resp);
+        }
+    });
+
+    let transport = StdHttpTransport::default();
+    let limits = DapLimits {
+        max_headers: 8,
+        ..DapLimits::default()
+    };
+    let req = |p: &str| {
+        DapRequest::get(
+            format!("http://127.0.0.1:{port}{p}"),
+            Duration::from_secs(2),
+        )
+    };
+    assert_eq!(
+        transport.execute(&req("/admin/a"), &limits).unwrap().status,
+        200
+    );
+    assert_eq!(
+        transport
+            .execute(&req("/admin2/a"), &limits)
+            .unwrap()
+            .status,
+        200
+    );
+    assert!(matches!(
+        transport.execute(&req("/dup"), &limits),
+        Err(Error::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        transport.execute(&req("/plus"), &limits),
+        Err(Error::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        transport.execute(&req("/flood"), &limits),
+        Err(Error::LimitExceeded { .. })
+    ));
+    server.join().unwrap();
+
+    // Oversized optional .das response is bounded by max_response_bytes.
+    let big_das = vec![b' '; 256];
+    let spy = SpyTransport::new(move |url| {
+        if url.ends_with(".dds") {
+            ok_resp(b"Dataset { Int32 x; } d;".to_vec())
+        } else {
+            ok_resp(big_das.clone())
+        }
+    });
+    let opts = DapClientOptions {
+        limits: DapLimits {
+            max_response_bytes: 64,
+            ..DapLimits::default()
+        },
+        ..DapClientOptions::default()
+    };
+    assert!(matches!(
+        DapDataset::open("dap2://mock.local/d", spy, opts),
+        Err(Error::LimitExceeded { .. })
+    ));
 }

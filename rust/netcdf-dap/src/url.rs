@@ -34,68 +34,7 @@ const DAP4_SUFFIXES: &[&str] = &[".dmr", ".dap"];
 impl ParsedUrl {
     /// Parse an `http://`, `https://`, `dap2://`, or `dap4://` dataset URL.
     pub fn parse(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim();
-        let (raw_scheme, rest) = trimmed
-            .split_once("://")
-            .ok_or_else(|| Error::InvalidUrl(format!("missing scheme in '{trimmed}'")))?;
-
-        let scheme_lower = raw_scheme.to_ascii_lowercase();
-        let (scheme, mut version_hint) = match scheme_lower.as_str() {
-            "http" => ("http".to_string(), None),
-            "https" => ("https".to_string(), None),
-            "dap2" => ("http".to_string(), Some(DapVersion::Dap2)),
-            "dap4" => ("http".to_string(), Some(DapVersion::Dap4)),
-            other => {
-                return Err(Error::InvalidUrl(format!(
-                    "unsupported scheme '{other}'; expected http, https, dap2, or dap4"
-                )));
-            }
-        };
-
-        let no_frag = rest.split_once('#').map_or(rest, |(head, _)| head);
-        let (before_query, query) = match no_frag.split_once('?') {
-            Some((head, q)) if !q.is_empty() => (head, Some(q.to_string())),
-            Some((head, _)) => (head, None),
-            None => (no_frag, None),
-        };
-
-        let (authority, raw_path) = match before_query.find('/') {
-            Some(idx) => {
-                let auth = before_query.get(..idx).unwrap_or("");
-                let path = before_query.get(idx..).unwrap_or("/");
-                (auth, path)
-            }
-            None => (before_query, "/"),
-        };
-
-        if authority.is_empty() {
-            return Err(Error::InvalidUrl(format!("missing host in '{trimmed}'")));
-        }
-        if authority.contains('\r')
-            || authority.contains('\n')
-            || raw_path.contains('\r')
-            || raw_path.contains('\n')
-        {
-            return Err(Error::InvalidUrl(
-                "URL must not contain CR/LF characters".to_string(),
-            ));
-        }
-
-        let (host, port, explicit_port) = parse_authority(authority, &scheme)?;
-        let (path, suffix_hint) = strip_dap_suffix(raw_path);
-        if version_hint.is_none() {
-            version_hint = suffix_hint;
-        }
-
-        Ok(Self {
-            scheme,
-            host,
-            port,
-            explicit_port,
-            path,
-            query,
-            version_hint,
-        })
+        Self::parse_url_inner(raw, true)
     }
 
     /// Return origin tuple `(scheme, host_lowercase, port)`.
@@ -198,40 +137,45 @@ impl ParsedUrl {
 
     /// Parse a concrete HTTP(S) URL while preserving any `.dds`/`.dmr`/`.dods`/`.dap` suffix.
     pub fn parse_raw_http(raw: &str) -> Result<Self> {
+        Self::parse_url_inner(raw, false)
+    }
+
+    fn parse_url_inner(raw: &str, strip_suffix: bool) -> Result<Self> {
         let trimmed = raw.trim();
         let (raw_scheme, rest) = trimmed
             .split_once("://")
             .ok_or_else(|| Error::InvalidUrl(format!("missing scheme in '{trimmed}'")))?;
-        let scheme = match raw_scheme.to_ascii_lowercase().as_str() {
-            "http" => "http".to_string(),
-            "https" => "https".to_string(),
-            "dap2" | "dap4" => "http".to_string(),
+        let (scheme, mut version_hint) = match raw_scheme.to_ascii_lowercase().as_str() {
+            "http" => ("http".to_string(), None),
+            "https" => ("https".to_string(), None),
+            "dap2" => ("http".to_string(), Some(DapVersion::Dap2)),
+            "dap4" => ("http".to_string(), Some(DapVersion::Dap4)),
             other => {
                 return Err(Error::InvalidUrl(format!(
-                    "unsupported redirect/request scheme '{other}'"
+                    "unsupported scheme '{other}'; expected http, https, dap2, or dap4"
                 )));
             }
         };
-        let no_frag = rest.split_once('#').map_or(rest, |(h, _)| h);
+        let no_frag = rest.split_once('#').map_or(rest, |(head, _)| head);
         let (before_query, query) = match no_frag.split_once('?') {
-            Some((h, q)) if !q.is_empty() => (h, Some(q.to_string())),
-            Some((h, _)) => (h, None),
+            Some((head, q)) if !q.is_empty() => (head, Some(q.to_string())),
+            Some((head, _)) => (head, None),
             None => (no_frag, None),
         };
-        let (authority, path) = match before_query.find('/') {
+        let (authority, raw_path) = match before_query.find('/') {
             Some(idx) => (
                 before_query.get(..idx).unwrap_or(""),
-                before_query.get(idx..).unwrap_or("/").to_string(),
+                before_query.get(idx..).unwrap_or("/"),
             ),
-            None => (before_query, "/".to_string()),
+            None => (before_query, "/"),
         };
         if authority.is_empty() {
             return Err(Error::InvalidUrl(format!("missing host in '{trimmed}'")));
         }
         if authority.contains('\r')
             || authority.contains('\n')
-            || path.contains('\r')
-            || path.contains('\n')
+            || raw_path.contains('\r')
+            || raw_path.contains('\n')
             || query
                 .as_deref()
                 .is_some_and(|q| q.contains('\r') || q.contains('\n'))
@@ -241,6 +185,16 @@ impl ParsedUrl {
             ));
         }
         let (host, port, explicit_port) = parse_authority(authority, &scheme)?;
+        let path = if strip_suffix {
+            let (stripped, suffix_hint) = strip_dap_suffix(raw_path);
+            if version_hint.is_none() {
+                version_hint = suffix_hint;
+            }
+            stripped
+        } else {
+            version_hint = None;
+            raw_path.to_string()
+        };
         Ok(Self {
             scheme,
             host,
@@ -248,7 +202,7 @@ impl ParsedUrl {
             explicit_port,
             path,
             query,
-            version_hint: None,
+            version_hint,
         })
     }
 }

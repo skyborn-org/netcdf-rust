@@ -398,7 +398,7 @@ fn dap2_constraint_expression_and_corrupt_payload_rejection() {
         Err(Error::LimitExceeded { .. })
     ));
 
-    // DAP2 error document parsing.
+    // DAP2 error document parsing (multiline and single-line).
     let err_body = "Error {\n    code = 403;\n    message = \"Access denied\";\n};\n";
     assert!(matches!(
         parse_dap2_error(err_body),
@@ -406,5 +406,85 @@ fn dap2_constraint_expression_and_corrupt_payload_rejection() {
             code: Some(403),
             ..
         })
+    ));
+    let single_line = r#"Error { code = 500; message = "Boom"; };"#;
+    assert!(matches!(
+        parse_dap2_error(single_line),
+        Some(Error::RemoteError {
+            code: Some(500),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn das_handles_chained_root_dotted_aliases_exact_f32_and_trailing_tokens() {
+    let das = r#"
+Attributes {
+    NC_GLOBAL {
+        String title "RootTitle";
+        Alias step1 .NC_GLOBAL.title;
+        Alias step2 .NC_GLOBAL.step1;
+        Float32 tricky 1.0000001788139343261718;
+    }
+    foo.bar {
+        String note "dotted-ok";
+    }
+    Alias root_alias .foo.bar.note;
+}
+"#;
+    let attrs = parse_das(das, &DapLimits::default()).unwrap();
+    let global = attrs.iter().find(|a| a.name == "NC_GLOBAL").unwrap();
+    if let netcdf_dap::DapAttrValue::Container(items) = &global.value {
+        let step2 = items.iter().find(|a| a.name == "step2").unwrap();
+        assert_eq!(step2.value.as_string(), Some("RootTitle"));
+        let tricky = items.iter().find(|a| a.name == "tricky").unwrap();
+        if let netcdf_dap::DapAttrValue::Float32(vals) = &tricky.value {
+            assert_eq!(vals[0].to_bits(), 0x3f80_0001);
+        } else {
+            panic!("expected Float32");
+        }
+    } else {
+        panic!("expected NC_GLOBAL container");
+    }
+    let root_alias = attrs.iter().find(|a| a.name == "root_alias").unwrap();
+    assert_eq!(root_alias.value.as_string(), Some("dotted-ok"));
+
+    // Unresolved alias fails cleanly.
+    let bad_alias = "Attributes { NC_GLOBAL { Alias broken .NC_GLOBAL.missing; } }";
+    assert!(matches!(
+        parse_das(bad_alias, &DapLimits::default()),
+        Err(Error::InvalidDas(_))
+    ));
+
+    // Trailing tokens after DDS/DAS root blocks fail cleanly.
+    assert!(matches!(
+        parse_dds("Dataset { Int32 a; } d; junk", &DapLimits::default()),
+        Err(Error::InvalidDds(_))
+    ));
+    assert!(matches!(
+        parse_das("Attributes { } junk", &DapLimits::default()),
+        Err(Error::InvalidDas(_))
+    ));
+
+    // Oversized String[] and Structure[] counts on tiny payloads fail immediately.
+    let mut tiny_str = Vec::new();
+    tiny_str.extend_from_slice(&100_000u32.to_be_bytes());
+    assert!(matches!(
+        decode_dods(
+            &make_dods("Dataset { String s[100000]; } d;", &tiny_str),
+            &DapLimits::default()
+        ),
+        Err(Error::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        decode_dods(
+            &make_dods(
+                "Dataset { Structure { Int32 a; } st[100000]; } d;",
+                &tiny_str
+            ),
+            &DapLimits::default()
+        ),
+        Err(Error::InvalidPayload(_))
     ));
 }

@@ -2,7 +2,8 @@
 
 use crate::dap4::dmr::{parse_dap4_error, parse_dmr};
 use crate::dap_common::{
-    checked_element_count, crc32_dap4, decode_u16, decode_u32, decode_u64, ByteCursor, ByteOrder,
+    bounded_capacity, check_min_remaining, checked_element_count, crc32_dap4, decode_u16,
+    decode_u32, decode_u64, min_var_wire_bytes, ByteCursor, ByteOrder,
 };
 use crate::error::{Error, Result};
 use crate::limits::DapLimits;
@@ -41,6 +42,19 @@ pub struct Dap4ChunkStream {
 
 /// Decode a DAP4 `.dap` chunked binary stream into `(byte_order, dmr_xml, data_bytes)`.
 pub fn decode_dap4_chunks(raw: &[u8], limits: &DapLimits) -> Result<Dap4ChunkStream> {
+    let (byte_order, chunks, total_payload) = parse_dap4_chunk_slices(raw, limits)?;
+    let (dmr_xml, data) = split_chunks_owned(&chunks, total_payload)?;
+    Ok(Dap4ChunkStream {
+        byte_order,
+        dmr_xml,
+        data,
+    })
+}
+
+fn parse_dap4_chunk_slices<'a>(
+    raw: &'a [u8],
+    limits: &DapLimits,
+) -> Result<(ByteOrder, Vec<&'a [u8]>, u64)> {
     limits.check_response_bytes(u64::try_from(raw.len()).unwrap_or(u64::MAX))?;
 
     let mut pos = 0usize;
@@ -121,46 +135,220 @@ pub fn decode_dap4_chunks(raw: &[u8], limits: &DapLimits) -> Result<Dap4ChunkStr
         return Err(Error::InvalidPayload("empty DAP4 chunk stream".to_string()));
     }
 
-    // Reassemble contiguous payload stream and split DMR XML from binary variable data.
-    let mut joined = Vec::with_capacity(usize::try_from(total_payload).unwrap_or(0));
-    for chunk in chunks {
-        joined.extend_from_slice(chunk);
-    }
-    let (dmr_xml, data) = split_dmr_and_data(&joined)?;
-    Ok(Dap4ChunkStream {
-        byte_order,
-        dmr_xml,
-        data,
-    })
+    Ok((byte_order, chunks, total_payload))
 }
 
-fn split_dmr_and_data(stream: &[u8]) -> Result<(String, Vec<u8>)> {
-    const CLOSE_TAG: &[u8] = b"</Dataset>";
-    let Some(tag_pos) = stream.windows(CLOSE_TAG.len()).position(|w| w == CLOSE_TAG) else {
-        return Err(Error::InvalidDmr(
-            "DAP4 stream missing </Dataset> terminator in DMR chunk".to_string(),
-        ));
-    };
-    let dmr_end = tag_pos + CLOSE_TAG.len();
-    let dmr_bytes = stream.get(..dmr_end).unwrap_or(&[]);
-    let dmr_xml = std::str::from_utf8(dmr_bytes)
-        .map_err(|_| Error::InvalidDmr("DAP4 DMR chunk is not valid UTF-8".to_string()))?
-        .to_string();
-
-    // Consume standard CRLF/LF delimiter separating DMR XML from binary data.
+/// Skip up to `max_delims` CRLF/LF delimiters separating DMR XML from binary variable data.
+fn skip_dmr_delimiters(stream: &[u8], dmr_end: usize, max_delims: usize) -> (usize, usize) {
     let mut data_start = dmr_end;
-    for _ in 0..2 {
+    let mut consumed = 0usize;
+    while consumed < max_delims {
         let rest = stream.get(data_start..).unwrap_or(&[]);
         if rest.starts_with(b"\r\n") {
             data_start += 2;
+            consumed += 1;
         } else if rest.starts_with(b"\n") {
             data_start += 1;
+            consumed += 1;
         } else {
             break;
         }
     }
-    let data = stream.get(data_start..).unwrap_or(&[]).to_vec();
-    Ok((dmr_xml, data))
+    (data_start, consumed)
+}
+
+fn split_chunks_owned(chunks: &[&[u8]], total_payload: u64) -> Result<(String, Vec<u8>)> {
+    // Fast path: when the first chunk contains the complete DMR, copy only the
+    // post-DMR payload bytes once (avoiding a 2x joined + split copy).
+    if let Some(&first) = chunks.first() {
+        if let Ok(dmr_end) = find_root_xml_end(first) {
+            let dmr_xml = std::str::from_utf8(first.get(..dmr_end).unwrap_or(&[]))
+                .map_err(|_| Error::InvalidDmr("DAP4 DMR chunk is not valid UTF-8".to_string()))?
+                .to_string();
+            let (first_start, consumed) = skip_dmr_delimiters(first, dmr_end, 2);
+            let first_data = first.get(first_start..).unwrap_or(&[]);
+            let data_len = chunks
+                .iter()
+                .skip(1)
+                .fold(first_data.len(), |acc, c| acc.saturating_add(c.len()));
+            let mut data = Vec::with_capacity(data_len);
+            data.extend_from_slice(first_data);
+            for chunk in chunks.iter().skip(1) {
+                data.extend_from_slice(chunk);
+            }
+            if first_data.is_empty() && consumed < 2 {
+                let (trim, _) = skip_dmr_delimiters(&data, 0, 2 - consumed);
+                if trim > 0 {
+                    data.drain(..trim);
+                }
+            }
+            return Ok((dmr_xml, data));
+        }
+    }
+
+    // Fallback when DMR itself spans multiple chunks: join once and drain DMR prefix in-place.
+    let mut joined = Vec::with_capacity(usize::try_from(total_payload).unwrap_or(0));
+    for chunk in chunks {
+        joined.extend_from_slice(chunk);
+    }
+    let dmr_end = find_root_xml_end(&joined)?;
+    let dmr_xml = std::str::from_utf8(joined.get(..dmr_end).unwrap_or(&[]))
+        .map_err(|_| Error::InvalidDmr("DAP4 DMR chunk is not valid UTF-8".to_string()))?
+        .to_string();
+    let (data_start, _) = skip_dmr_delimiters(&joined, dmr_end, 2);
+    joined.drain(..data_start);
+    Ok((dmr_xml, joined))
+}
+
+/// Locate the byte offset immediately after the closing `>` (or `/>`) of the root XML element,
+/// ignoring comments, processing instructions, DOCTYPE, CDATA, and quoted attribute values.
+fn find_root_xml_end(stream: &[u8]) -> Result<usize> {
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut root_tag: Option<&[u8]> = None;
+
+    while let Some(&b) = stream.get(pos) {
+        if b != b'<' {
+            pos += 1;
+            continue;
+        }
+        let rest = stream.get(pos..).unwrap_or(&[]);
+        if rest.starts_with(b"<!--") {
+            let end = rest
+                .windows(3)
+                .position(|w| w == b"-->")
+                .ok_or_else(|| Error::InvalidDmr("unterminated XML comment in DMR".to_string()))?;
+            pos += end + 3;
+            continue;
+        }
+        if rest.starts_with(b"<?") {
+            let end = rest.windows(2).position(|w| w == b"?>").ok_or_else(|| {
+                Error::InvalidDmr("unterminated processing instruction in DMR".to_string())
+            })?;
+            pos += end + 2;
+            continue;
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            let inner = rest.get(9..).unwrap_or(&[]);
+            let end = inner.windows(3).position(|w| w == b"]]>").ok_or_else(|| {
+                Error::InvalidDmr("unterminated CDATA section in DMR".to_string())
+            })?;
+            pos += 9 + end + 3;
+            continue;
+        }
+        if rest.starts_with(b"<!DOCTYPE") {
+            let mut d = 0usize;
+            let mut scan = pos;
+            while let Some(&db) = stream.get(scan) {
+                scan += 1;
+                if db == b'<' {
+                    d += 1;
+                } else if db == b'>' {
+                    d = d.saturating_sub(1);
+                    if d == 0 {
+                        break;
+                    }
+                }
+            }
+            if d != 0 {
+                return Err(Error::InvalidDmr("unterminated DOCTYPE in DMR".to_string()));
+            }
+            pos = scan;
+            continue;
+        }
+        if rest.starts_with(b"</") {
+            let name_start = pos + 2;
+            let name_end = scan_xml_name_end(stream, name_start);
+            let close_name = stream.get(name_start..name_end).unwrap_or(&[]);
+            let mut scan = name_end;
+            while stream.get(scan).is_some_and(u8::is_ascii_whitespace) {
+                scan += 1;
+            }
+            if stream.get(scan) != Some(&b'>') {
+                return Err(Error::InvalidDmr(
+                    "malformed closing tag in DMR stream".to_string(),
+                ));
+            }
+            depth = depth.saturating_sub(1);
+            pos = scan + 1;
+            if depth == 0 {
+                if root_tag != Some(close_name) {
+                    return Err(Error::InvalidDmr(
+                        "mismatched root closing tag in DMR stream".to_string(),
+                    ));
+                }
+                return Ok(pos);
+            }
+            continue;
+        }
+
+        let name_start = pos + 1;
+        let name_end = scan_xml_name_end(stream, name_start);
+        if name_end == name_start {
+            return Err(Error::InvalidDmr("empty XML tag name in DMR".to_string()));
+        }
+        let tag_name = stream.get(name_start..name_end).unwrap_or(&[]);
+        if depth == 0 {
+            let local = match tag_name.iter().rposition(|&c| c == b':') {
+                Some(idx) => tag_name.get(idx + 1..).unwrap_or(tag_name),
+                None => tag_name,
+            };
+            if local != b"Dataset" {
+                return Err(Error::InvalidDmr(
+                    "DAP4 DMR root element must be Dataset".to_string(),
+                ));
+            }
+            root_tag = Some(tag_name);
+        }
+        let mut scan = name_end;
+        let mut quote: Option<u8> = None;
+        let mut self_closing = false;
+        let mut closed = false;
+        while let Some(&tb) = stream.get(scan) {
+            scan += 1;
+            if let Some(q) = quote {
+                if tb == q {
+                    quote = None;
+                }
+            } else if tb == b'"' || tb == b'\'' {
+                quote = Some(tb);
+            } else if tb == b'/' && stream.get(scan) == Some(&b'>') {
+                scan += 1;
+                self_closing = true;
+                closed = true;
+                break;
+            } else if tb == b'>' {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(Error::InvalidDmr(
+                "unterminated XML start tag in DMR".to_string(),
+            ));
+        }
+        pos = scan;
+        if !self_closing {
+            depth += 1;
+        } else if depth == 0 {
+            return Ok(pos);
+        }
+    }
+
+    Err(Error::InvalidDmr(
+        "DAP4 stream missing closing Dataset tag in DMR chunk".to_string(),
+    ))
+}
+
+fn scan_xml_name_end(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start;
+    while let Some(&b) = bytes.get(pos) {
+        if b.is_ascii_whitespace() || matches!(b, b'>' | b'/' | b'=' | b'<') {
+            break;
+        }
+        pos += 1;
+    }
+    pos
 }
 
 /// Decode a complete DAP4 `.dap` HTTP response body.
@@ -169,9 +357,19 @@ pub fn decode_dap4_response(
     checksum_mode: ChecksumMode,
     limits: &DapLimits,
 ) -> Result<DapDecodedDataset> {
-    let stream = decode_dap4_chunks(raw, limits)?;
-    let meta = parse_dmr(&stream.dmr_xml, limits)?;
-    decode_dap4_data(meta, &stream.data, stream.byte_order, checksum_mode, limits)
+    let (byte_order, chunks, total_payload) = parse_dap4_chunk_slices(raw, limits)?;
+    if let [single] = chunks.as_slice() {
+        let dmr_end = find_root_xml_end(single)?;
+        let dmr_xml = std::str::from_utf8(single.get(..dmr_end).unwrap_or(&[]))
+            .map_err(|_| Error::InvalidDmr("DAP4 DMR chunk is not valid UTF-8".to_string()))?;
+        let (data_start, _) = skip_dmr_delimiters(single, dmr_end, 2);
+        let data = single.get(data_start..).unwrap_or(&[]);
+        let meta = parse_dmr(dmr_xml, limits)?;
+        return decode_dap4_data(meta, data, byte_order, checksum_mode, limits);
+    }
+    let (dmr_xml, data) = split_chunks_owned(&chunks, total_payload)?;
+    let meta = parse_dmr(&dmr_xml, limits)?;
+    decode_dap4_data(meta, &data, byte_order, checksum_mode, limits)
 }
 
 /// Decode DAP4 binary variable payloads given an already-parsed [`DapDatasetMeta`].
@@ -303,7 +501,8 @@ fn decode_var(
             decode_primitive_vec(cursor, *prim, count, byte_order, limits, &var.name)
         }
         DapVarKind::Opaque => {
-            let mut items = Vec::with_capacity(count);
+            check_min_remaining(cursor, count, 8, &var.name)?;
+            let mut items = Vec::with_capacity(bounded_capacity(count, cursor.remaining(), 8));
             for _ in 0..count {
                 let raw_len = cursor.read_u64(byte_order, &var.name)?;
                 let len = usize::try_from(raw_len).map_err(|_| {
@@ -330,7 +529,12 @@ fn decode_var(
             })
         }
         DapVarKind::Structure { fields } => {
-            let mut records = Vec::with_capacity(count);
+            let min_elem = fields.iter().fold(0usize, |acc, f| {
+                acc.saturating_add(min_var_wire_bytes(f, true))
+            });
+            check_min_remaining(cursor, count, min_elem, &var.name)?;
+            let mut records =
+                Vec::with_capacity(bounded_capacity(count, cursor.remaining(), min_elem));
             for _ in 0..count {
                 records.push(decode_record(
                     cursor,
@@ -343,6 +547,12 @@ fn decode_var(
             Ok(DapData::Structure(records))
         }
         DapVarKind::Sequence { fields } => {
+            if count != 1 {
+                return Err(Error::Unsupported(format!(
+                    "dimensioned DAP4 Sequence '{}' (count={count}) is not supported",
+                    var.name
+                )));
+            }
             let row_count_u64 = cursor.read_u64(byte_order, &var.name)?;
             limits.check_sequence_rows(row_count_u64)?;
             let row_count = usize::try_from(row_count_u64).map_err(|_| {
@@ -351,7 +561,12 @@ fn decode_var(
                     var.name
                 ))
             })?;
-            let mut rows = Vec::with_capacity(row_count);
+            let min_row = fields.iter().fold(0usize, |acc, f| {
+                acc.saturating_add(min_var_wire_bytes(f, true))
+            });
+            check_min_remaining(cursor, row_count, min_row, &var.name)?;
+            let mut rows =
+                Vec::with_capacity(bounded_capacity(row_count, cursor.remaining(), min_row));
             for _ in 0..row_count {
                 rows.push(decode_record(
                     cursor,
@@ -452,7 +667,8 @@ fn decode_primitive_vec(
             |c, o| Ok(f64::from_bits(decode_u64(c, o)?)),
         )?)),
         DapPrimitive::String | DapPrimitive::Url => {
-            let mut out = Vec::with_capacity(count);
+            check_min_remaining(cursor, count, 8, name)?;
+            let mut out = Vec::with_capacity(bounded_capacity(count, cursor.remaining(), 8));
             for _ in 0..count {
                 let raw_len = cursor.read_u64(order, name)?;
                 let len = usize::try_from(raw_len).map_err(|_| {

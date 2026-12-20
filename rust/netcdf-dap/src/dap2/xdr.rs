@@ -2,7 +2,8 @@
 
 use crate::dap2::dds::parse_dds;
 use crate::dap_common::{
-    checked_byte_len, checked_element_count, decode_u32, decode_u64, ByteCursor, ByteOrder,
+    bounded_capacity, check_min_remaining, checked_byte_len, checked_element_count, decode_u32,
+    decode_u64, min_var_wire_bytes, ByteCursor, ByteOrder,
 };
 use crate::error::{Error, Result};
 use crate::limits::DapLimits;
@@ -111,7 +112,12 @@ fn decode_var(
             } else {
                 let expected = checked_element_count(&var.shape(), limits, &var.name)?;
                 let wire_len = read_single_length(cursor, expected, &var.name)?;
-                let mut rows = Vec::with_capacity(wire_len);
+                let min_elem = fields.iter().fold(0usize, |acc, f| {
+                    acc.saturating_add(min_var_wire_bytes(f, false))
+                });
+                check_min_remaining(cursor, wire_len, min_elem, &var.name)?;
+                let mut rows =
+                    Vec::with_capacity(bounded_capacity(wire_len, cursor.remaining(), min_elem));
                 for _ in 0..wire_len {
                     rows.push(decode_record(cursor, fields, limits, depth + 1)?);
                 }
@@ -280,7 +286,8 @@ fn decode_primitive_array(
     match prim {
         DapPrimitive::String | DapPrimitive::Url => {
             let count = read_single_length(cursor, expected, name)?;
-            let mut out = Vec::with_capacity(count);
+            check_min_remaining(cursor, count, 4, name)?;
+            let mut out = Vec::with_capacity(bounded_capacity(count, cursor.remaining(), 4));
             for _ in 0..count {
                 out.push(read_xdr_string(cursor, limits, name)?);
             }
@@ -299,9 +306,7 @@ fn decode_primitive_array(
                 cursor.read_array_packed(count, 4, ByteOrder::Big, limits, name, |c, o| {
                     let word = i32::from_ne_bytes(decode_u32(c, o)?.to_ne_bytes());
                     i16::try_from(word).map_err(|_| {
-                        Error::InvalidPayload(format!(
-                            "Int16 element out of range in '{name}': {word}"
-                        ))
+                        Error::InvalidPayload(format!("Int16 element out of range: {word}"))
                     })
                 })?;
             Ok(DapData::Int16(out))
@@ -312,9 +317,7 @@ fn decode_primitive_array(
                 cursor.read_array_packed(count, 4, ByteOrder::Big, limits, name, |c, o| {
                     let word = decode_u32(c, o)?;
                     u16::try_from(word).map_err(|_| {
-                        Error::InvalidPayload(format!(
-                            "UInt16 element out of range in '{name}': {word}"
-                        ))
+                        Error::InvalidPayload(format!("UInt16 element out of range: {word}"))
                     })
                 })?;
             Ok(DapData::UInt16(out))

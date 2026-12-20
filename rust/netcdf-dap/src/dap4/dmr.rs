@@ -252,7 +252,11 @@ fn parse_attr(elem: &XmlElement, limits: &DapLimits, depth: usize) -> Result<Dap
     }
 
     if attr_type.eq_ignore_ascii_case("OtherXML") {
-        let content = elem.text.trim().to_string();
+        let content = if elem.children.is_empty() {
+            elem.text.trim().to_string()
+        } else {
+            elem.raw_inner.trim().to_string()
+        };
         return Ok(DapAttr {
             name: name.to_string(),
             value: DapAttrValue::OtherXml(content),
@@ -326,7 +330,10 @@ fn coerce_dmr_attr(prim: DapPrimitive, raw: &[String]) -> Result<DapAttrValue> {
         DapPrimitive::Float32 => {
             let mut out = Vec::with_capacity(raw.len());
             for s in raw {
-                out.push(parse_float_attr(s, "Float32")? as f32);
+                let val = crate::dap_common::parse_dap_f32(s).ok_or_else(|| {
+                    Error::InvalidDmr(format!("invalid Float32 attribute value '{s}'"))
+                })?;
+                out.push(val);
             }
             Ok(DapAttrValue::Float32(out))
         }

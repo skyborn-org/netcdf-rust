@@ -8,6 +8,7 @@ use crate::url::DapVersion;
 
 /// Parse a DAP2 `.dds` ASCII document into [`DapDatasetMeta`].
 pub fn parse_dds(input: &str, limits: &DapLimits) -> Result<DapDatasetMeta> {
+    limits.check_response_bytes(u64::try_from(input.len()).unwrap_or(u64::MAX))?;
     let tokens = tokenize(input, false)?;
     let mut cursor = TokenCursor::new(tokens, false);
 
@@ -30,6 +31,11 @@ pub fn parse_dds(input: &str, limits: &DapLimits) -> Result<DapDatasetMeta> {
 
     let name = cursor.expect_name("dataset name")?;
     cursor.expect_token(&Token::Semi, "';'")?;
+    if let Some(extra) = cursor.peek() {
+        return Err(Error::InvalidDds(format!(
+            "unexpected trailing token after DDS root block: {extra:?}"
+        )));
+    }
 
     let mut root = DapGroup::empty("/");
     // Populate root shared dimension entries from declared named dimensions.

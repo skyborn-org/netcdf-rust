@@ -7,6 +7,7 @@ use crate::model::{DapAttr, DapAttrValue, DapDatasetMeta, DapPrimitive, DapVar, 
 
 /// Parse a DAP2 `.das` document into top-level attribute containers with `Alias` entries resolved.
 pub fn parse_das(input: &str, limits: &DapLimits) -> Result<Vec<DapAttr>> {
+    limits.check_response_bytes(u64::try_from(input.len()).unwrap_or(u64::MAX))?;
     let tokens = tokenize(input, true)?;
     let mut cursor = TokenCursor::new(tokens, true);
 
@@ -19,10 +20,16 @@ pub fn parse_das(input: &str, limits: &DapLimits) -> Result<Vec<DapAttr>> {
     cursor.expect_token(&Token::LBrace, "'{'")?;
 
     let mut aliases = Vec::new();
-    let mut root_attrs = parse_attr_block(&mut cursor, limits, 0, "", &mut aliases)?;
+    let mut path_stack = Vec::new();
+    let mut root_attrs = parse_attr_block(&mut cursor, limits, 0, &mut path_stack, &mut aliases)?;
     cursor.expect_token(&Token::RBrace, "'}'")?;
+    if let Some(extra) = cursor.peek() {
+        return Err(Error::InvalidDas(format!(
+            "unexpected trailing token after DAS root block: {extra:?}"
+        )));
+    }
 
-    resolve_aliases(&mut root_attrs, &aliases);
+    resolve_aliases(&mut root_attrs, aliases)?;
     Ok(root_attrs)
 }
 
@@ -30,8 +37,8 @@ fn parse_attr_block(
     cursor: &mut TokenCursor,
     limits: &DapLimits,
     depth: usize,
-    prefix: &str,
-    aliases: &mut Vec<(String, String, String)>,
+    path_stack: &mut Vec<String>,
+    aliases: &mut Vec<(Vec<String>, String, String)>,
 ) -> Result<Vec<DapAttr>> {
     limits.check_nesting_depth(depth)?;
     let mut attrs = Vec::new();
@@ -43,12 +50,9 @@ fn parse_attr_block(
         let first = cursor.expect_name("attribute or container name")?;
         if matches!(cursor.peek(), Some(Token::LBrace)) {
             cursor.next();
-            let child_prefix = if prefix.is_empty() {
-                first.clone()
-            } else {
-                format!("{prefix}.{first}")
-            };
-            let children = parse_attr_block(cursor, limits, depth + 1, &child_prefix, aliases)?;
+            path_stack.push(first.clone());
+            let children = parse_attr_block(cursor, limits, depth + 1, path_stack, aliases)?;
+            path_stack.pop();
             cursor.expect_token(&Token::RBrace, "'}'")?;
             attrs.push(DapAttr {
                 name: first,
@@ -61,7 +65,7 @@ fn parse_attr_block(
             let alias_name = cursor.expect_name("alias name")?;
             let target = cursor.expect_name("alias target")?;
             cursor.expect_token(&Token::Semi, "';'")?;
-            aliases.push((prefix.to_string(), alias_name, target));
+            aliases.push((path_stack.clone(), alias_name, target));
             continue;
         }
 
@@ -120,34 +124,47 @@ fn parse_value_list(cursor: &mut TokenCursor) -> Result<Vec<String>> {
     Ok(values)
 }
 
+fn strip_hex_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+}
+
 fn parse_i64_flexible(s: &str) -> Result<i64> {
     let trimmed = s.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        i64::from_str_radix(hex, 16)
-            .map_err(|_| Error::InvalidDas(format!("invalid hex integer '{s}'")))
-    } else {
-        trimmed
+    match strip_hex_prefix(trimmed) {
+        Some(hex) => i64::from_str_radix(hex, 16)
+            .map_err(|_| Error::InvalidDas(format!("invalid hex integer '{s}'"))),
+        None => trimmed
             .parse::<i64>()
-            .map_err(|_| Error::InvalidDas(format!("invalid integer '{s}'")))
+            .map_err(|_| Error::InvalidDas(format!("invalid integer '{s}'"))),
     }
 }
 
 fn parse_u64_flexible(s: &str) -> Result<u64> {
     let trimmed = s.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u64::from_str_radix(hex, 16)
-            .map_err(|_| Error::InvalidDas(format!("invalid hex unsigned integer '{s}'")))
-    } else {
-        trimmed
+    match strip_hex_prefix(trimmed) {
+        Some(hex) => u64::from_str_radix(hex, 16)
+            .map_err(|_| Error::InvalidDas(format!("invalid hex unsigned integer '{s}'"))),
+        None => trimmed
             .parse::<u64>()
-            .map_err(|_| Error::InvalidDas(format!("invalid unsigned integer '{s}'")))
+            .map_err(|_| Error::InvalidDas(format!("invalid unsigned integer '{s}'"))),
     }
+}
+
+fn parse_int_list<W, T: TryFrom<W>>(
+    raw: &[String],
+    type_name: &str,
+    parse_wide: fn(&str) -> Result<W>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let wide = parse_wide(item)?;
+        out.push(
+            T::try_from(wide).map_err(|_| {
+                Error::InvalidDas(format!("{type_name} value out of range: '{item}'"))
+            })?,
+        );
+    }
+    Ok(out)
 }
 
 fn parse_f64_flexible(s: &str) -> Result<f64> {
@@ -159,69 +176,45 @@ fn coerce_attr_values(primitive: DapPrimitive, raw: &[String]) -> Result<DapAttr
     match primitive {
         DapPrimitive::Byte => {
             if raw.iter().any(|s| s.trim_start().starts_with('-')) {
-                let mut out = Vec::with_capacity(raw.len());
-                for item in raw {
-                    let v = parse_i64_flexible(item)?;
-                    out.push(i8::try_from(v).map_err(|_| {
-                        Error::InvalidDas(format!("Byte value out of i8 range: '{item}'"))
-                    })?);
-                }
-                Ok(DapAttrValue::Int8(out))
+                Ok(DapAttrValue::Int8(parse_int_list::<i64, i8>(
+                    raw,
+                    "Byte",
+                    parse_i64_flexible,
+                )?))
             } else {
-                let mut out = Vec::with_capacity(raw.len());
-                for item in raw {
-                    let v = parse_u64_flexible(item)?;
-                    out.push(u8::try_from(v).map_err(|_| {
-                        Error::InvalidDas(format!("Byte value out of u8 range: '{item}'"))
-                    })?);
-                }
-                Ok(DapAttrValue::UInt8(out))
+                Ok(DapAttrValue::UInt8(parse_int_list::<u64, u8>(
+                    raw,
+                    "Byte",
+                    parse_u64_flexible,
+                )?))
             }
         }
-        DapPrimitive::Int16 => {
-            let mut out = Vec::with_capacity(raw.len());
-            for item in raw {
-                let v = parse_i64_flexible(item)?;
-                out.push(i16::try_from(v).map_err(|_| {
-                    Error::InvalidDas(format!("Int16 value out of range: '{item}'"))
-                })?);
-            }
-            Ok(DapAttrValue::Int16(out))
-        }
-        DapPrimitive::UInt16 => {
-            let mut out = Vec::with_capacity(raw.len());
-            for item in raw {
-                let v = parse_u64_flexible(item)?;
-                out.push(u16::try_from(v).map_err(|_| {
-                    Error::InvalidDas(format!("UInt16 value out of range: '{item}'"))
-                })?);
-            }
-            Ok(DapAttrValue::UInt16(out))
-        }
-        DapPrimitive::Int32 => {
-            let mut out = Vec::with_capacity(raw.len());
-            for item in raw {
-                let v = parse_i64_flexible(item)?;
-                out.push(i32::try_from(v).map_err(|_| {
-                    Error::InvalidDas(format!("Int32 value out of range: '{item}'"))
-                })?);
-            }
-            Ok(DapAttrValue::Int32(out))
-        }
-        DapPrimitive::UInt32 => {
-            let mut out = Vec::with_capacity(raw.len());
-            for item in raw {
-                let v = parse_u64_flexible(item)?;
-                out.push(u32::try_from(v).map_err(|_| {
-                    Error::InvalidDas(format!("UInt32 value out of range: '{item}'"))
-                })?);
-            }
-            Ok(DapAttrValue::UInt32(out))
-        }
+        DapPrimitive::Int16 => Ok(DapAttrValue::Int16(parse_int_list::<i64, i16>(
+            raw,
+            "Int16",
+            parse_i64_flexible,
+        )?)),
+        DapPrimitive::UInt16 => Ok(DapAttrValue::UInt16(parse_int_list::<u64, u16>(
+            raw,
+            "UInt16",
+            parse_u64_flexible,
+        )?)),
+        DapPrimitive::Int32 => Ok(DapAttrValue::Int32(parse_int_list::<i64, i32>(
+            raw,
+            "Int32",
+            parse_i64_flexible,
+        )?)),
+        DapPrimitive::UInt32 => Ok(DapAttrValue::UInt32(parse_int_list::<u64, u32>(
+            raw,
+            "UInt32",
+            parse_u64_flexible,
+        )?)),
         DapPrimitive::Float32 => {
             let mut out = Vec::with_capacity(raw.len());
             for item in raw {
-                out.push(parse_f64_flexible(item)? as f32);
+                let val = crate::dap_common::parse_dap_f32(item)
+                    .ok_or_else(|| Error::InvalidDas(format!("invalid Float32 value '{item}'")))?;
+                out.push(val);
             }
             Ok(DapAttrValue::Float32(out))
         }
@@ -239,56 +232,100 @@ fn coerce_attr_values(primitive: DapPrimitive, raw: &[String]) -> Result<DapAttr
     }
 }
 
-fn resolve_aliases(root_attrs: &mut [DapAttr], aliases: &[(String, String, String)]) {
-    let snapshot = root_attrs.to_vec();
-    for (prefix, alias_name, target) in aliases {
-        let Some(target_val) = lookup_attr_path(&snapshot, target) else {
-            continue;
-        };
-        let target_attr = DapAttr {
-            name: alias_name.clone(),
-            value: target_val.clone(),
-        };
-        if prefix.is_empty() {
-            // Root-level alias (rare); skip modifying slice length if container absent.
-            continue;
+fn resolve_aliases(
+    root_attrs: &mut Vec<DapAttr>,
+    mut pending: Vec<(Vec<String>, String, String)>,
+) -> Result<()> {
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        let mut progressed = false;
+        let snapshot = root_attrs.clone();
+        for (path, alias_name, target) in pending {
+            let target_val = lookup_attr_path_segments(&snapshot, target.trim_start_matches('.'))
+                .or_else(|| {
+                    let mut scoped = path.clone();
+                    scoped.push(target.clone());
+                    lookup_attr_slice(&snapshot, &scoped)
+                });
+            if let Some(val) = target_val {
+                let attr = DapAttr {
+                    name: alias_name,
+                    value: val.clone(),
+                };
+                if path.is_empty() {
+                    root_attrs.push(attr);
+                } else {
+                    let container =
+                        lookup_container_mut_slice(root_attrs, &path).ok_or_else(|| {
+                            Error::InvalidDas(format!("missing container for alias '{target}'"))
+                        })?;
+                    container.push(attr);
+                }
+                progressed = true;
+            } else {
+                next.push((path, alias_name, target));
+            }
         }
-        if let Some(container) = lookup_container_mut(root_attrs, prefix) {
-            container.push(target_attr);
+        if !progressed {
+            let unresolved = next
+                .first()
+                .map(|(_, name, target)| format!("{name} -> {target}"))
+                .unwrap_or_default();
+            return Err(Error::InvalidDas(format!(
+                "unresolved or cyclic DAS Alias: {unresolved}"
+            )));
         }
+        pending = next;
+    }
+    Ok(())
+}
+
+/// Match dotted alias target against container trees whose own names may contain `.`.
+fn lookup_attr_path_segments<'a>(attrs: &'a [DapAttr], target: &str) -> Option<&'a DapAttrValue> {
+    for attr in attrs {
+        if attr.name == target {
+            return Some(&attr.value);
+        }
+        if let Some(rest) = target
+            .strip_prefix(&attr.name)
+            .and_then(|s| s.strip_prefix('.'))
+        {
+            if let DapAttrValue::Container(children) = &attr.value {
+                if let Some(hit) = lookup_attr_path_segments(children, rest) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lookup_attr_slice<'a>(attrs: &'a [DapAttr], path: &[String]) -> Option<&'a DapAttrValue> {
+    let (first, rest) = path.split_first()?;
+    let current = attrs.iter().find(|a| a.name == *first)?;
+    if rest.is_empty() {
+        return Some(&current.value);
+    }
+    match &current.value {
+        DapAttrValue::Container(children) => lookup_attr_slice(children, rest),
+        _ => None,
     }
 }
 
-fn lookup_attr_path<'a>(attrs: &'a [DapAttr], path: &str) -> Option<&'a DapAttrValue> {
-    let trimmed = path.trim_start_matches('.');
-    let mut parts = trimmed.split('.');
-    let first = parts.next()?;
-    let mut current = attrs.iter().find(|a| a.name == first)?;
-    for part in parts {
-        match &current.value {
-            DapAttrValue::Container(children) => {
-                current = children.iter().find(|a| a.name == part)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(&current.value)
-}
-
-fn lookup_container_mut<'a>(attrs: &'a mut [DapAttr], path: &str) -> Option<&'a mut Vec<DapAttr>> {
-    let mut parts = path.split('.');
-    let first = parts.next()?;
-    let mut current = attrs.iter_mut().find(|a| a.name == first)?;
-    for part in parts {
-        match &mut current.value {
-            DapAttrValue::Container(children) => {
-                current = children.iter_mut().find(|a| a.name == part)?;
-            }
-            _ => return None,
-        }
-    }
+fn lookup_container_mut_slice<'a>(
+    attrs: &'a mut [DapAttr],
+    path: &[String],
+) -> Option<&'a mut Vec<DapAttr>> {
+    let (first, rest) = path.split_first()?;
+    let current = attrs.iter_mut().find(|a| a.name == *first)?;
     match &mut current.value {
-        DapAttrValue::Container(children) => Some(children),
+        DapAttrValue::Container(children) => {
+            if rest.is_empty() {
+                Some(children)
+            } else {
+                lookup_container_mut_slice(children, rest)
+            }
+        }
         _ => None,
     }
 }
@@ -387,21 +424,27 @@ fn attach_var_attrs(var: &mut DapVar, attrs: Vec<DapAttr>) {
 
 /// Extract a typed [`Error::RemoteError`] from a DAP2 ASCII error response body, if recognized.
 pub fn parse_dap2_error(body: &str) -> Option<Error> {
-    if !body.contains("Error") || !body.contains("message") {
+    let tokens = tokenize(body, true).ok()?;
+    let mut cursor = TokenCursor::new(tokens, true);
+    let root = cursor.expect_ident("Error").ok()?;
+    if !root.eq_ignore_ascii_case("error") {
         return None;
     }
+    cursor.expect_token(&Token::LBrace, "'{'").ok()?;
     let mut code = None;
     let mut message = None;
-    for line in body.lines() {
-        let trimmed = line.trim().trim_end_matches(';');
-        if let Some(rest) = trimmed.strip_prefix("code") {
-            if let Some(val) = rest.trim().strip_prefix('=') {
-                code = val.trim().parse::<u32>().ok();
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("message") {
-            if let Some(val) = rest.trim().strip_prefix('=') {
-                message = Some(val.trim().trim_matches('"').to_string());
-            }
+    while let Some(tok) = cursor.peek() {
+        if *tok == Token::RBrace {
+            break;
+        }
+        let field = cursor.expect_ident("error field").ok()?;
+        cursor.expect_token(&Token::Equal, "'='").ok()?;
+        let val = cursor.expect_name("error value").ok()?;
+        let _ = cursor.expect_token(&Token::Semi, "';'");
+        if field.eq_ignore_ascii_case("code") {
+            code = val.parse::<u32>().ok();
+        } else if field.eq_ignore_ascii_case("message") {
+            message = Some(val);
         }
     }
     message.map(|msg| Error::RemoteError { code, message: msg })

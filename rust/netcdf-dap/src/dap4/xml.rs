@@ -10,6 +10,8 @@ pub struct XmlElement {
     pub attrs: Vec<(String, String)>,
     pub text: String,
     pub children: Vec<XmlElement>,
+    /// Verbatim source slice between the start tag `>` and matching end tag `</...>`.
+    pub raw_inner: String,
 }
 
 impl XmlElement {
@@ -145,6 +147,7 @@ impl<'a> XmlParser<'a> {
                 attrs,
                 text: String::new(),
                 children: Vec::new(),
+                raw_inner: String::new(),
             });
         }
         if !self.rest().starts_with('>') {
@@ -153,15 +156,18 @@ impl<'a> XmlParser<'a> {
             )));
         }
         self.pos += 1;
+        let inner_start = self.pos;
 
         let mut text = String::new();
         let mut children = Vec::new();
+        let inner_end;
         loop {
             let rest = self.rest();
             if rest.is_empty() {
                 return Err(Error::InvalidDmr(format!("unclosed XML element <{name}>")));
             }
             if rest.starts_with("</") {
+                inner_end = self.pos;
                 self.pos += 2;
                 let close_name = self.parse_name()?;
                 self.skip_ws();
@@ -211,11 +217,17 @@ impl<'a> XmlParser<'a> {
             }
         }
 
+        let raw_inner = self
+            .input
+            .get(inner_start..inner_end)
+            .unwrap_or("")
+            .to_string();
         Ok(XmlElement {
             name,
             attrs,
             text,
             children,
+            raw_inner,
         })
     }
 

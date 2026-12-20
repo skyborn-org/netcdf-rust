@@ -175,12 +175,96 @@ pub fn parse_dap_float(raw: &str) -> Option<f64> {
     }
 }
 
+/// Parse an ASCII single-precision floating-point literal directly into `f32`
+/// to avoid double rounding through `f64`.
+pub fn parse_dap_f32(raw: &str) -> Option<f32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nan" => Some(f32::NAN),
+        "inf" | "+inf" | "infinity" | "+infinity" => Some(f32::INFINITY),
+        "-inf" | "-infinity" => Some(f32::NEG_INFINITY),
+        other => other.parse::<f32>().ok(),
+    }
+}
+
+/// Ensure at least `count * min_bytes_each` bytes remain in `cursor` before decoding
+/// variable-length items.
+pub fn check_min_remaining(
+    cursor: &ByteCursor<'_>,
+    count: usize,
+    min_bytes_each: usize,
+    context: &str,
+) -> Result<()> {
+    if min_bytes_each == 0 || count == 0 {
+        return Ok(());
+    }
+    let need = count
+        .checked_mul(min_bytes_each)
+        .ok_or_else(|| Error::InvalidPayload(format!("{context}: wire size overflow")))?;
+    if need > cursor.remaining() {
+        return Err(Error::InvalidPayload(format!(
+            "{context}: truncated stream (need at least {need} bytes for {count} elements, {} remaining)",
+            cursor.remaining()
+        )));
+    }
+    Ok(())
+}
+
+/// Return a conservative upfront `Vec::with_capacity` bound so crafted counts cannot OOM.
+pub fn bounded_capacity(count: usize, remaining: usize, min_bytes_each: usize) -> usize {
+    let by_stream = remaining.checked_div(min_bytes_each).unwrap_or(count);
+    count.min(by_stream).min(1024)
+}
+
+/// Minimum encoded wire bytes required by one variable entry when computing allocation bounds.
+pub fn min_var_wire_bytes(var: &crate::model::DapVar, is_dap4: bool) -> usize {
+    use crate::model::{DapPrimitive, DapVarKind};
+    let elem_min = match &var.kind {
+        DapVarKind::Primitive(p) => {
+            if is_dap4 {
+                p.wire_size_dap4().unwrap_or(8)
+            } else {
+                match p {
+                    DapPrimitive::Float64 => 8,
+                    DapPrimitive::Byte if !var.dims.is_empty() => 1,
+                    _ => 4,
+                }
+            }
+        }
+        DapVarKind::Opaque => 8,
+        DapVarKind::Enum { base_type, .. } => base_type.wire_size_dap4().unwrap_or(1),
+        DapVarKind::Structure { fields } => fields.iter().fold(0usize, |acc, f| {
+            acc.saturating_add(min_var_wire_bytes(f, is_dap4))
+        }),
+        DapVarKind::Sequence { .. } => {
+            if is_dap4 {
+                8
+            } else {
+                4
+            }
+        }
+        DapVarKind::Grid { array, maps } => maps
+            .iter()
+            .fold(min_var_wire_bytes(array, is_dap4), |acc, m| {
+                acc.saturating_add(min_var_wire_bytes(m, is_dap4))
+            }),
+    };
+    if matches!(
+        var.kind,
+        DapVarKind::Sequence { .. } | DapVarKind::Grid { .. }
+    ) {
+        return elem_min;
+    }
+    let count = var.shape().into_iter().fold(1usize, |acc, d| {
+        acc.saturating_mul(usize::try_from(d).unwrap_or(usize::MAX))
+    });
+    count.saturating_mul(elem_min)
+}
+
 /// Checked element-product calculation enforcing `limits.max_elements`.
 pub fn checked_element_count(shape: &[u64], limits: &DapLimits, context: &str) -> Result<usize> {
     let total = netcdf_core::checked_shape_elements(shape, context)?;
     limits.check_elements(total)?;
-    usize::try_from(total)
-        .map_err(|_| Error::InvalidPayload(format!("{context}: element count exceeds usize")))
+    Ok(netcdf_core::checked_usize_from_u64(total, context)?)
 }
 
 /// Compute checked total byte length `count * elem_size` and verify `limits.max_read_bytes`.
@@ -244,36 +328,15 @@ impl<'a> ByteCursor<'a> {
     }
 
     pub fn read_u16(&mut self, order: ByteOrder, context: &str) -> Result<u16> {
-        let s = self.read_bytes(2, context)?;
-        let arr: [u8; 2] = s
-            .try_into()
-            .map_err(|_| Error::InvalidPayload(format!("{context}: truncated u16")))?;
-        Ok(match order {
-            ByteOrder::Big => u16::from_be_bytes(arr),
-            ByteOrder::Little => u16::from_le_bytes(arr),
-        })
+        decode_u16(self.read_bytes(2, context)?, order)
     }
 
     pub fn read_u32(&mut self, order: ByteOrder, context: &str) -> Result<u32> {
-        let s = self.read_bytes(4, context)?;
-        let arr: [u8; 4] = s
-            .try_into()
-            .map_err(|_| Error::InvalidPayload(format!("{context}: truncated u32")))?;
-        Ok(match order {
-            ByteOrder::Big => u32::from_be_bytes(arr),
-            ByteOrder::Little => u32::from_le_bytes(arr),
-        })
+        decode_u32(self.read_bytes(4, context)?, order)
     }
 
     pub fn read_u64(&mut self, order: ByteOrder, context: &str) -> Result<u64> {
-        let s = self.read_bytes(8, context)?;
-        let arr: [u8; 8] = s
-            .try_into()
-            .map_err(|_| Error::InvalidPayload(format!("{context}: truncated u64")))?;
-        Ok(match order {
-            ByteOrder::Big => u64::from_be_bytes(arr),
-            ByteOrder::Little => u64::from_le_bytes(arr),
-        })
+        decode_u64(self.read_bytes(8, context)?, order)
     }
 
     pub fn read_array_packed<T>(
@@ -283,13 +346,16 @@ impl<'a> ByteCursor<'a> {
         order: ByteOrder,
         limits: &DapLimits,
         context: &str,
-        decode: impl Fn(&[u8], ByteOrder) -> Result<T>,
+        decode: fn(&[u8], ByteOrder) -> Result<T>,
     ) -> Result<Vec<T>> {
         let total_bytes = checked_byte_len(count, elem_size, limits, context)?;
         let raw = self.read_bytes(total_bytes, context)?;
         let mut out = Vec::with_capacity(count);
         for chunk in raw.chunks_exact(elem_size) {
-            out.push(decode(chunk, order)?);
+            out.push(
+                decode(chunk, order)
+                    .map_err(|err| Error::InvalidPayload(format!("{context}: {err}")))?,
+            );
         }
         Ok(out)
     }
@@ -337,33 +403,55 @@ pub fn decode_u64(chunk: &[u8], order: ByteOrder) -> Result<u64> {
 }
 
 /// Standard IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`) used by DAP4 checksums.
-/// Uses a compact 16-entry nibble lookup table.
+/// Uses a slicing-by-8 lookup table for multi-GB/s pure-Rust throughput.
 pub fn crc32_dap4(data: &[u8]) -> u32 {
-    const NIBBLE_LUT: [u32; 16] = [
-        0x0000_0000,
-        0x1db7_1064,
-        0x3b6e_20c8,
-        0x26d9_30ac,
-        0x76dc_4190,
-        0x6b6b_51f4,
-        0x4db2_6158,
-        0x5005_713c,
-        0xedb8_8320,
-        0xf00f_9344,
-        0xd6d6_a3e8,
-        0xcb61_b38c,
-        0x9b64_c2b0,
-        0x86d3_d2d4,
-        0xa00a_e278,
-        0xbdbd_f21c,
-    ];
-    let mut state = !0u32;
-    for &byte in data {
-        state ^= u32::from(byte);
-        let lo = (state & 0x0f) as usize;
-        state = (state >> 4) ^ NIBBLE_LUT.get(lo).copied().unwrap_or(0);
-        let hi = (state & 0x0f) as usize;
-        state = (state >> 4) ^ NIBBLE_LUT.get(hi).copied().unwrap_or(0);
+    const fn build_slice8_tables() -> [[u32; 256]; 8] {
+        let mut tables = [[0u32; 256]; 8];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut b = 0;
+            while b < 8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+                b += 1;
+            }
+            tables[0][i] = c;
+            i += 1;
+        }
+        let mut t = 1usize;
+        while t < 8 {
+            let mut j = 0usize;
+            while j < 256 {
+                let prev = tables[t - 1][j];
+                tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+                j += 1;
+            }
+            t += 1;
+        }
+        tables
     }
-    !state
+
+    static TABLES: [[u32; 256]; 8] = build_slice8_tables();
+    let mut crc = !0u32;
+    let mut chunks = data.chunks_exact(8);
+    for block in &mut chunks {
+        let lo = u32::from_le_bytes([block[0], block[1], block[2], block[3]]) ^ crc;
+        let hi = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        crc = TABLES[7][(lo & 0xff) as usize]
+            ^ TABLES[6][((lo >> 8) & 0xff) as usize]
+            ^ TABLES[5][((lo >> 16) & 0xff) as usize]
+            ^ TABLES[4][(lo >> 24) as usize]
+            ^ TABLES[3][(hi & 0xff) as usize]
+            ^ TABLES[2][((hi >> 8) & 0xff) as usize]
+            ^ TABLES[1][((hi >> 16) & 0xff) as usize]
+            ^ TABLES[0][(hi >> 24) as usize];
+    }
+    for &byte in chunks.remainder() {
+        crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(byte)) & 0xff) as usize];
+    }
+    !crc
 }

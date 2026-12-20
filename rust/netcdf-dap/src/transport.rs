@@ -283,11 +283,20 @@ impl CookieJar {
                     let ak = ak.trim().to_ascii_lowercase();
                     let av = av.trim();
                     if ak == "domain" && !av.is_empty() {
-                        domain = av.trim_start_matches('.').to_ascii_lowercase();
+                        let candidate = av.trim_start_matches('.').to_ascii_lowercase();
+                        if cookie_domain_matches(&default_domain, &candidate) {
+                            domain = candidate;
+                        } else {
+                            // Reject cross-domain cookie spoofing.
+                            domain.clear();
+                        }
                     } else if ak == "path" && !av.is_empty() {
                         path = av.to_string();
                     }
                 }
+            }
+            if domain.is_empty() {
+                continue;
             }
             if let Some(existing) = guard
                 .iter_mut()
@@ -310,8 +319,8 @@ impl CookieJar {
         let host = url.host.to_ascii_lowercase();
         let mut pairs = Vec::new();
         for c in guard.iter() {
-            let domain_ok = host == c.domain || host.ends_with(&format!(".{}", c.domain));
-            let path_ok = url.path.starts_with(&c.path);
+            let domain_ok = cookie_domain_matches(&host, &c.domain);
+            let path_ok = cookie_path_matches(&url.path, &c.path);
             if domain_ok && path_ok {
                 pairs.push(format!("{}={}", c.name, c.value));
             }
@@ -383,15 +392,19 @@ impl StdHttpTransport {
             if let Some(auth) = &self.config.auth {
                 headers.push(auth.to_header()?);
             }
-        }
-        for (k, v) in &self.config.extra_headers {
-            headers.push((k.clone(), v.clone()));
-        }
-        for (k, v) in &request.headers {
-            if !include_auth && k.eq_ignore_ascii_case("authorization") {
-                continue;
+            for (k, v) in &self.config.extra_headers {
+                headers.push((k.clone(), v.clone()));
             }
-            headers.push((k.clone(), v.clone()));
+            for (k, v) in &request.headers {
+                headers.push((k.clone(), v.clone()));
+            }
+        } else {
+            // On cross-origin redirects, forward only safe non-credential headers.
+            for (k, v) in &request.headers {
+                if is_safe_cross_origin_header(k) {
+                    headers.push((k.clone(), v.clone()));
+                }
+            }
         }
         if self.config.use_cookies {
             if let Some(cookie_val) = self.cookies.cookie_header(url) {
@@ -573,8 +586,9 @@ fn validate_header_pair(name: &str, value: &str) -> Result<()> {
 fn read_http_response(stream: &mut impl Read, limits: &DapLimits) -> Result<DapResponse> {
     let mut buf = Vec::with_capacity(4096);
     let mut temp = [0u8; 4096];
+    let mut scan_from = 0usize;
     let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = find_header_end(&buf, scan_from) {
             break pos;
         }
         if buf.len() >= limits.max_header_bytes {
@@ -584,12 +598,16 @@ fn read_http_response(stream: &mut impl Read, limits: &DapLimits) -> Result<DapR
                 limit: u64::try_from(limits.max_header_bytes).unwrap_or(u64::MAX),
             });
         }
-        let n = stream.read(&mut temp)?;
+        let remain = limits.max_header_bytes.saturating_sub(buf.len());
+        let to_read = temp.len().min(remain);
+        let slice = temp.get_mut(..to_read).unwrap_or(&mut []);
+        let n = stream.read(slice)?;
         if n == 0 {
             return Err(Error::InvalidPayload(
                 "HTTP connection closed before end of headers".to_string(),
             ));
         }
+        scan_from = buf.len().saturating_sub(3);
         let chunk = temp.get(..n).unwrap_or(&[]);
         buf.extend_from_slice(chunk);
     };
@@ -639,15 +657,7 @@ fn read_http_response(stream: &mut impl Read, limits: &DapLimits) -> Result<DapR
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
-    let content_length = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .map(|(_, v)| {
-            v.trim()
-                .parse::<u64>()
-                .map_err(|_| Error::InvalidPayload(format!("invalid Content-Length header '{v}'")))
-        })
-        .transpose()?;
+    let content_length = parse_content_length(&headers)?;
 
     let mut reader = PrefixedReader {
         prefix: body_prefix,
@@ -656,7 +666,7 @@ fn read_http_response(stream: &mut impl Read, limits: &DapLimits) -> Result<DapR
     };
 
     let body = if is_chunked {
-        read_chunked_body(&mut reader, limits)?
+        read_chunked_body(&mut reader, limits, headers.len())?
     } else if let Some(len) = content_length {
         limits.check_response_bytes(len)?;
         read_exact_bounded(&mut reader, len)?
@@ -672,8 +682,71 @@ fn read_http_response(stream: &mut impl Read, limits: &DapLimits) -> Result<DapR
     })
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
+    let slice = buf.get(start..)?;
+    slice
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|rel| start + rel)
+}
+
+fn cookie_domain_matches(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    // IP addresses only match exactly.
+    if host.parse::<std::net::IpAddr>().is_ok() || domain.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    host.len() > domain.len()
+        && host.ends_with(domain)
+        && host.as_bytes().get(host.len() - domain.len() - 1) == Some(&b'.')
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if !req_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/') || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+fn is_safe_cross_origin_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("accept")
+        || name.eq_ignore_ascii_case("accept-encoding")
+        || name.eq_ignore_ascii_case("accept-language")
+        || name.eq_ignore_ascii_case("cache-control")
+        || name.eq_ignore_ascii_case("pragma")
+}
+
+fn parse_content_length(headers: &[(String, String)]) -> Result<Option<u64>> {
+    let mut parsed: Option<u64> = None;
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        let s = v.trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::InvalidPayload(format!(
+                "invalid Content-Length header '{v}'"
+            )));
+        }
+        let val = s
+            .parse::<u64>()
+            .map_err(|_| Error::InvalidPayload(format!("invalid Content-Length header '{v}'")))?;
+        if let Some(prev) = parsed {
+            if prev != val {
+                return Err(Error::InvalidPayload(format!(
+                    "conflicting Content-Length headers: {prev} vs {val}"
+                )));
+            }
+        } else {
+            parsed = Some(val);
+        }
+    }
+    Ok(parsed)
 }
 
 struct PrefixedReader<'a, R> {
@@ -751,7 +824,11 @@ fn read_line_crlf(reader: &mut impl Read, max_len: usize) -> Result<String> {
     }
 }
 
-fn read_chunked_body(reader: &mut impl Read, limits: &DapLimits) -> Result<Vec<u8>> {
+fn read_chunked_body(
+    reader: &mut impl Read,
+    limits: &DapLimits,
+    existing_headers: usize,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let size_line = read_line_crlf(reader, 1024)?;
@@ -759,12 +836,31 @@ fn read_chunked_body(reader: &mut impl Read, limits: &DapLimits) -> Result<Vec<u
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| Error::InvalidPayload(format!("invalid HTTP chunk size '{hex_part}'")))?;
         if chunk_len == 0 {
-            // Drain optional trailer headers until blank line.
+            let mut trailer_count = 0usize;
+            let mut trailer_bytes = 0usize;
             loop {
-                let trailer = read_line_crlf(reader, 4096)?;
+                let remain_bytes = limits.max_header_bytes.saturating_sub(trailer_bytes);
+                if remain_bytes == 0 {
+                    return Err(Error::LimitExceeded {
+                        label: "max_header_bytes",
+                        actual: u64::try_from(trailer_bytes.saturating_add(1)).unwrap_or(u64::MAX),
+                        limit: u64::try_from(limits.max_header_bytes).unwrap_or(u64::MAX),
+                    });
+                }
+                let trailer = read_line_crlf(reader, remain_bytes.min(4096))?;
                 if trailer.is_empty() {
                     break;
                 }
+                trailer_count += 1;
+                if existing_headers.saturating_add(trailer_count) > limits.max_headers {
+                    return Err(Error::LimitExceeded {
+                        label: "max_headers",
+                        actual: u64::try_from(existing_headers.saturating_add(trailer_count))
+                            .unwrap_or(u64::MAX),
+                        limit: u64::try_from(limits.max_headers).unwrap_or(u64::MAX),
+                    });
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
             }
             break;
         }

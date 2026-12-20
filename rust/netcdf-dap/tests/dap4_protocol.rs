@@ -49,6 +49,8 @@ fn build_dap4_stream(dmr: &str, data: &[u8], order: ByteOrder, split_at: Option<
 #[test]
 fn crc32_matches_standard_ieee_vector() {
     assert_eq!(crc32_dap4(b"123456789"), 0xCBF4_3926);
+    assert_eq!(crc32_dap4(b""), 0x0000_0000);
+    assert_eq!(crc32_dap4(b"12345678901234567890123456789012"), 0xD07C_9C1E);
 }
 
 #[test]
@@ -303,5 +305,74 @@ fn dap4_rejects_bad_crc_reserved_flags_error_chunk_truncation_and_dtd_entities()
     assert!(matches!(
         parse_dmr(dtd, &DapLimits::default()),
         Err(Error::InvalidDmr(_))
+    ));
+}
+
+#[test]
+fn dap4_namespaced_root_other_xml_exact_f32_and_allocation_bounds() {
+    let dmr = r#"<?xml version="1.0"?>
+<!-- misleading </Dataset> in comment -->
+<dap:Dataset xmlns:dap="http://xml.opendap.org/ns/DAP/4.0#" name="ns">
+  <Attribute name="note" type="String"><Value>literal &lt;/Dataset&gt;</Value></Attribute>
+  <Attribute name="xmlmeta" type="OtherXML"><info a="1"><sub/>ok</info></Attribute>
+  <Attribute name="tricky" type="Float32"><Value>1.0000001788139343261718</Value></Attribute>
+  <Int32 name="v"/>
+</dap:Dataset >"#;
+    let mut payload = Vec::new();
+    push_var_with_crc(&mut payload, &77i32.to_le_bytes(), ByteOrder::Little, true);
+    let wire = build_dap4_stream(dmr, &payload, ByteOrder::Little, None);
+
+    let decoded = decode_dap4_response(&wire, ChecksumMode::Verify, &DapLimits::default()).unwrap();
+    assert_eq!(
+        decoded.variable("/v").unwrap().data,
+        DapData::Int32(vec![77])
+    );
+    let meta_attr = decoded.metadata.root.attribute("xmlmeta").unwrap();
+    assert_eq!(
+        meta_attr.value.as_string(),
+        Some(r#"<info a="1"><sub/>ok</info>"#)
+    );
+    let tricky = decoded.metadata.root.attribute("tricky").unwrap();
+    if let netcdf_dap::DapAttrValue::Float32(vals) = &tricky.value {
+        assert_eq!(vals[0].to_bits(), 0x3f80_0001);
+    } else {
+        panic!("expected Float32");
+    }
+
+    // Crafted large counts on tiny buffers must reject before allocating.
+    for var_xml in [
+        r#"<String name="big"><Dim size="100000"/></String>"#,
+        r#"<Opaque name="big"><Dim size="100000"/></Opaque>"#,
+        r#"<Structure name="big"><Int32 name="a"/><Dim size="100000"/></Structure>"#,
+    ] {
+        let tiny_dmr = format!(r#"<Dataset name="t">{var_xml}</Dataset>"#);
+        let tiny_wire = build_dap4_stream(&tiny_dmr, &[0u8; 4], ByteOrder::Little, None);
+        assert!(matches!(
+            decode_dap4_response(&tiny_wire, ChecksumMode::None, &DapLimits::default()),
+            Err(Error::InvalidPayload(_))
+        ));
+    }
+
+    // Cross-chunk CRLF delimiter: chunk 0 ends with "\r\n", chunk 1 starts with "\r\n" + payload.
+    let dmr_half = br#"<Dataset name="split"><Int32 name="x"/></Dataset>"#;
+    let mut c0 = dmr_half.to_vec();
+    c0.extend_from_slice(b"\r\n");
+    let mut c1 = b"\r\n".to_vec();
+    push_var_with_crc(&mut c1, &99i32.to_le_bytes(), ByteOrder::Little, true);
+    let mut split_wire = make_chunk(CHUNK_LITTLE_ENDIAN, &c0);
+    split_wire.extend_from_slice(&make_chunk(CHUNK_END, &c1));
+    let split_decoded =
+        decode_dap4_response(&split_wire, ChecksumMode::Verify, &DapLimits::default()).unwrap();
+    assert_eq!(
+        split_decoded.variable("/x").unwrap().data,
+        DapData::Int32(vec![99])
+    );
+
+    // Dimensioned Sequence rejected cleanly instead of dropping elements.
+    let dim_seq_dmr = r#"<Dataset name="ds"><Sequence name="s"><Int32 name="x"/><Dim size="2"/></Sequence></Dataset>"#;
+    let dim_seq_wire = build_dap4_stream(dim_seq_dmr, &[0u8; 16], ByteOrder::Little, None);
+    assert!(matches!(
+        decode_dap4_response(&dim_seq_wire, ChecksumMode::None, &DapLimits::default()),
+        Err(Error::Unsupported(_))
     ));
 }

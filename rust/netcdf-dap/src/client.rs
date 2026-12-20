@@ -203,9 +203,9 @@ fn collect_and_verify_shapes(
     Ok(out)
 }
 
-fn fetch_dap2_metadata<T: DapTransport>(
+fn fetch_dap2_metadata(
     url: &ParsedUrl,
-    transport: &T,
+    transport: &dyn DapTransport,
     options: &DapClientOptions,
 ) -> Result<DapDatasetMeta> {
     let dds_url = url.endpoint_url(".dds", None);
@@ -224,6 +224,9 @@ fn fetch_dap2_metadata<T: DapTransport>(
         let das_url = url.endpoint_url(".das", None);
         let das_req = DapRequest::get(das_url, options.timeout);
         if let Ok(das_resp) = transport.execute(&das_req, &options.limits) {
+            options
+                .limits
+                .check_response_bytes(u64::try_from(das_resp.body.len()).unwrap_or(u64::MAX))?;
             if das_resp.is_success() {
                 let das_text = std::str::from_utf8(&das_resp.body).map_err(|_| {
                     Error::InvalidDas("DAP2 .das response is not valid UTF-8".to_string())
@@ -237,9 +240,9 @@ fn fetch_dap2_metadata<T: DapTransport>(
     Ok(meta)
 }
 
-fn fetch_dap4_metadata<T: DapTransport>(
+fn fetch_dap4_metadata(
     url: &ParsedUrl,
-    transport: &T,
+    transport: &dyn DapTransport,
     options: &DapClientOptions,
 ) -> Result<DapDatasetMeta> {
     let dmr_url = url.endpoint_url(".dmr", None);
@@ -255,8 +258,8 @@ fn fetch_dap4_metadata<T: DapTransport>(
     parse_dmr(dmr_text, &options.limits)
 }
 
-fn execute_checked<T: DapTransport>(
-    transport: &T,
+fn execute_checked(
+    transport: &dyn DapTransport,
     url: &str,
     timeout: Duration,
     limits: &DapLimits,
