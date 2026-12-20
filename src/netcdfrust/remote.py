@@ -28,7 +28,7 @@ _NCZARR_SUFFIXES = (".zarr", ".nczarr", ".zarr.zip", ".nczarr.zip")
 _NETCDF_FAST_EXTS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
 _SAFE_CROSS_ORIGIN_HEADERS = frozenset(
-    {"accept", "accept-encoding", "accept-language", "cache-control", "pragma", "range"}
+    {"accept", "accept-encoding", "accept-language", "cache-control", "pragma", "range", "if-range"}
 )
 _MAX_ERROR_BODY_BYTES = 4096
 _DEFAULT_MAX_REDIRECTS = 5
@@ -38,6 +38,10 @@ _DEFAULT_MAX_CONCURRENCY = 8
 _DEFAULT_COALESCE_GAP = 64 * 1024
 _DEFAULT_COALESCE_BYTES = 4 * 1024 * 1024
 _DEFAULT_CHUNK_CACHE_BYTES = 64 * 1024 * 1024
+_DEFAULT_POOL_MAX_IDLE_PER_ORIGIN = 8
+_DEFAULT_POOL_MAX_IDLE_TOTAL = 32
+_DEFAULT_POOL_IDLE_TIMEOUT = 60.0
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,6 +61,9 @@ class RemoteRangeConfig:
     follow_redirects: bool = True
     max_redirects: int = _DEFAULT_MAX_REDIRECTS
     headers: Mapping[str, str] | None = None
+    pool_max_idle_per_origin: int = _DEFAULT_POOL_MAX_IDLE_PER_ORIGIN
+    pool_max_idle_total: int = _DEFAULT_POOL_MAX_IDLE_TOTAL
+    pool_idle_timeout: float = _DEFAULT_POOL_IDLE_TIMEOUT
 
     def __post_init__(self) -> None:
         if self.block_size < 1 or self.max_blocks < 1 or self.max_concurrency < 1:
@@ -75,6 +82,10 @@ class RemoteRangeConfig:
             raise ValueError("retry_max_backoff must be finite and >= retry_base_backoff")
         if self.max_redirects < 0:
             raise ValueError("max_redirects must be >= 0")
+        if self.pool_max_idle_per_origin < 0 or self.pool_max_idle_total < 0:
+            raise ValueError("pool_max_idle_per_origin and pool_max_idle_total must be >= 0")
+        if not math.isfinite(self.pool_idle_timeout) or self.pool_idle_timeout < 0:
+            raise ValueError("pool_idle_timeout must be a finite value >= 0")
 
 
 def _url_scheme(value: str) -> str | None:
@@ -375,89 +386,363 @@ def _check_identity_encoding(headers: Any, url: str) -> None:
             )
 
 
-class _UrllibRangeSource:
-    """Lazy stdlib ``urllib.request`` byte-range backend (zero external TLS dependencies).
+def _validate_206_content_range(
+    headers: Any,
+    body: bytes,
+    url: str,
+    offset: int,
+    length: int,
+    expected_total: int | None,
+) -> int | None:
+    _check_identity_encoding(headers, url)
+    content_range = headers.get("Content-Range") if headers is not None else None
+    if not content_range:
+        raise OSError(f"missing Content-Range header on HTTP 206 response for {url!r}")
+    parsed = _parse_content_range(content_range)
+    if parsed is None:
+        raise OSError(f"invalid Content-Range header {content_range!r} for {url!r}")
+    span, total = parsed
+    if span is None:
+        raise OSError(
+            f"unsatisfied or missing byte range in Content-Range {content_range!r} for {url!r}"
+        )
+    end_incl = offset + length - 1
+    if span != (offset, end_incl):
+        raise OSError(
+            f"Content-Range mismatch for {url!r}: expected {offset}-{end_incl}, got {span}"
+        )
+    if total is not None:
+        if expected_total is not None and total != expected_total:
+            raise OSError(
+                f"remote length changed for {url!r}: expected {expected_total}, got {total}"
+            )
+        if expected_total is None and total <= end_incl:
+            raise OSError(
+                f"Content-Range total {total} does not cover {offset}-{end_incl} for {url!r}"
+            )
+    _validate_exact_length(body, offset, length)
+    return total
 
-    Note: stdlib ``urllib.request`` accepts a single socket timeout, so
-    ``config.read_timeout`` applies to both connect and read phases here
-    (``config.connect_timeout`` is enforced separately on the pure-Rust ``http://`` path).
+
+def _safe_close_conn(conn: Any) -> None:
+    try:
+        conn.close()
+    except OSError:
+        return
+
+
+def _request_target_from_url(url: str) -> tuple[tuple[str, str, int], str]:
+    import urllib.parse
+
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
+    path = parts.path or "/"
+    target = f"{path}?{parts.query}" if parts.query else path
+    return (scheme, host, port), target
+
+
+class _HttpConnectionPool:
+    """Thread-safe bounded per-origin HTTP/1.1 keep-alive connection pool."""
+
+    def __init__(self, config: RemoteRangeConfig) -> None:
+        self._max_per_origin = config.pool_max_idle_per_origin
+        self._max_total = config.pool_max_idle_total
+        self._idle_timeout = config.pool_idle_timeout
+        self._connect_timeout = config.connect_timeout
+        self._read_timeout = config.read_timeout
+        self._lock = threading.Lock()
+        self._by_origin: dict[tuple[str, str, int], list[tuple[Any, float]]] = {}
+        self._total_idle = 0
+        self.opened = 0
+        self.reused = 0
+
+    @property
+    def active(self) -> bool:
+        return self._max_per_origin > 0 and self._max_total > 0 and self._idle_timeout > 0
+
+    @property
+    def idle_count(self) -> int:
+        with self._lock:
+            return self._total_idle
+
+    def _evict_expired_locked(self, now: float) -> None:
+        empty_keys: list[tuple[str, str, int]] = []
+        for origin, entries in self._by_origin.items():
+            kept = [(c, ts) for c, ts in entries if (now - ts) < self._idle_timeout]
+            removed = len(entries) - len(kept)
+            for c, ts in entries:
+                if (now - ts) >= self._idle_timeout:
+                    _safe_close_conn(c)
+            self._total_idle = max(0, self._total_idle - removed)
+            if kept:
+                self._by_origin[origin] = kept
+            else:
+                empty_keys.append(origin)
+        for origin in empty_keys:
+            self._by_origin.pop(origin, None)
+
+    def checkout(self, origin: tuple[str, str, int]) -> tuple[Any, bool]:
+        if self.active:
+            now = time.monotonic()
+            while True:
+                with self._lock:
+                    entries = self._by_origin.get(origin)
+                    if not entries:
+                        if entries is not None:
+                            self._by_origin.pop(origin, None)
+                        break
+                    conn, idle_since = entries.pop()
+                    self._total_idle = max(0, self._total_idle - 1)
+                    if not entries:
+                        self._by_origin.pop(origin, None)
+                if (now - idle_since) >= self._idle_timeout:
+                    _safe_close_conn(conn)
+                    continue
+                try:
+                    if conn.sock is not None:
+                        conn.sock.settimeout(self._read_timeout)
+                except OSError:
+                    _safe_close_conn(conn)
+                    continue
+                with self._lock:
+                    self.reused += 1
+                return conn, True
+        return self._open_conn(origin), False
+
+    def _open_conn(self, origin: tuple[str, str, int]) -> Any:
+        import http.client
+        import socket
+
+        scheme, host, port = origin
+        if scheme == "https":
+            conn: Any = http.client.HTTPSConnection(host, port, timeout=self._connect_timeout)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self._connect_timeout)
+        conn.connect()
+        try:
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                conn.sock.settimeout(self._read_timeout)
+        except Exception:
+            _safe_close_conn(conn)
+            raise
+        with self._lock:
+            self.opened += 1
+        return conn
+
+    def checkin(self, origin: tuple[str, str, int], conn: Any) -> None:
+        if not self.active:
+            _safe_close_conn(conn)
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._evict_expired_locked(now)
+            if self._total_idle >= self._max_total:
+                oldest_origin: tuple[str, str, int] | None = None
+                oldest_ts = float("inf")
+                for k, entries in self._by_origin.items():
+                    if entries and entries[0][1] < oldest_ts:
+                        oldest_ts = entries[0][1]
+                        oldest_origin = k
+                if oldest_origin is not None:
+                    evicted, _ = self._by_origin[oldest_origin].pop(0)
+                    self._total_idle = max(0, self._total_idle - 1)
+                    if not self._by_origin[oldest_origin]:
+                        self._by_origin.pop(oldest_origin, None)
+                    _safe_close_conn(evicted)
+            if self._total_idle >= self._max_total:
+                _safe_close_conn(conn)
+                return
+            entries = self._by_origin.setdefault(origin, [])
+            while len(entries) >= self._max_per_origin:
+                evicted, _ = entries.pop(0)
+                self._total_idle = max(0, self._total_idle - 1)
+                _safe_close_conn(evicted)
+            entries.append((conn, now))
+            self._total_idle += 1
+
+    def close(self) -> None:
+        with self._lock:
+            for entries in self._by_origin.values():
+                for conn, _ in entries:
+                    _safe_close_conn(conn)
+            self._by_origin.clear()
+            self._total_idle = 0
+
+
+def _parse_strict_cl(headers: Any) -> int | None:
+    if headers is None:
+        return None
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return int(stripped) if stripped.isdigit() else None
+
+
+class _UrllibRangeSource:
+    """Lazy pooled stdlib ``http.client`` byte-range backend (zero external TLS deps).
+
+    Enforces separate ``connect_timeout`` and ``read_timeout``, bounded per-origin
+    keep-alive pooling, stale-socket recovery, cross-origin redirect auth/cookie
+    stripping, and strict HTTP ``206`` ``Content-Range`` verification.
     """
 
     def __init__(self, url: str, config: RemoteRangeConfig) -> None:
         self.url = url
         self.config = config
         self._lock = threading.Lock()
+        self._pool = _HttpConnectionPool(config)
         self.requests = 0
         self.bytes_fetched = 0
         self.total_len = self._probe_len()
 
-    def _build_opener(self) -> Any:
-        import urllib.error
-        import urllib.parse
-        import urllib.request
+    @property
+    def connections_opened(self) -> int:
+        return self._pool.opened
 
-        initial_origin = _url_origin(self.url)
-        follow = self.config.follow_redirects
-        max_redirects = self.config.max_redirects
+    @property
+    def pool_reuses(self) -> int:
+        return self._pool.reused
 
-        class _RangeRedirectHandler(urllib.request.HTTPRedirectHandler):
-            def __init__(self) -> None:
-                super().__init__()
-                self._hops = 0
+    def close(self) -> None:
+        self._pool.close()
 
-            def http_error_308(
-                self,
-                req: urllib.request.Request,
-                fp: Any,
-                code: int,
-                msg: str,
-                headers: Any,
-            ) -> Any:
-                return self.http_error_307(req, fp, code, msg, headers)
+    def __enter__(self) -> _UrllibRangeSource:
+        return self
 
-            def redirect_request(
-                self,
-                req: urllib.request.Request,
-                fp: Any,
-                code: int,
-                msg: str,
-                headers: Any,
-                newurl: str,
-            ) -> urllib.request.Request | None:
-                if not follow:
-                    return None
-                self._hops += 1
-                if self._hops > max_redirects:
-                    raise urllib.error.HTTPError(
-                        newurl,
-                        code,
-                        f"exceeded max redirects ({max_redirects})",
-                        headers,
-                        fp,
-                    )
-                target_url = urllib.parse.urljoin(req.full_url, newurl)
-                target_scheme = _url_scheme(target_url)
-                if target_scheme not in ("http", "https"):
-                    raise urllib.error.URLError(
-                        f"disallowed redirect scheme {target_scheme!r}"
-                    )
-                new_req = super().redirect_request(req, fp, code, msg, headers, target_url)
-                if new_req is None:
-                    return None
-                if _url_origin(target_url) != initial_origin:
-                    new_req.headers = {
-                        k: v
-                        for k, v in new_req.headers.items()
-                        if k.lower() in _SAFE_CROSS_ORIGIN_HEADERS
-                    }
-                    new_req.unredirected_hdrs = {
-                        k: v
-                        for k, v in new_req.unredirected_hdrs.items()
-                        if k.lower() in _SAFE_CROSS_ORIGIN_HEADERS
-                    }
-                return new_req
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
-        return urllib.request.build_opener(_RangeRedirectHandler())
+    def _headers_for_hop(
+        self,
+        *,
+        same_origin: bool,
+        extra_headers: Mapping[str, str] | None,
+    ) -> tuple[dict[str, str], bool]:
+        by_low: dict[str, tuple[str, str]] = {
+            "accept-encoding": ("Accept-Encoding", "identity")
+        }
+        req_keep_alive = self._pool.active
+        sources: list[Mapping[str, str]] = []
+        if self.config.headers:
+            sources.append(self.config.headers)
+        if extra_headers:
+            sources.append(extra_headers)
+        for src in sources:
+            for k, v in src.items():
+                low = k.lower()
+                if low == "host":
+                    continue
+                if not same_origin and low not in _SAFE_CROSS_ORIGIN_HEADERS:
+                    continue
+                if low == "connection":
+                    if any(tok.strip().lower() == "close" for tok in v.split(",")):
+                        req_keep_alive = False
+                    continue
+                by_low[low] = (k, v)
+        by_low["connection"] = ("Connection", "keep-alive" if req_keep_alive else "close")
+        return {orig_k: val for orig_k, val in by_low.values()}, req_keep_alive
+
+    def _exchange_once(
+        self,
+        url: str,
+        method: str,
+        headers: Mapping[str, str],
+        *,
+        max_body_bytes: int,
+        keep_alive: bool,
+    ) -> tuple[int, Any, bytes]:
+        import http.client
+
+        origin, target = _request_target_from_url(url)
+        retried_stale = False
+        while True:
+            conn, reused = self._pool.checkout(origin)
+            resp: Any = None
+            try:
+                conn.request(method, target, headers=dict(headers))
+                resp = conn.getresponse()
+                status = int(resp.status)
+                resp_headers = resp.headers
+                reusable = False
+                if method == "HEAD" or status in (204, 304):
+                    body = b""
+                    reusable = not resp.will_close
+                elif status in _REDIRECT_STATUSES:
+                    cl = _parse_strict_cl(resp_headers)
+                    if not resp.chunked and cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
+                        body = resp.read(cl)
+                        reusable = (
+                            not resp.will_close
+                            and not resp.chunked
+                            and len(body) == cl
+                            and resp.length == 0
+                        )
+                    else:
+                        body = b""
+                        reusable = False
+                elif 200 <= status < 300:
+                    cl = _parse_strict_cl(resp_headers)
+                    if not resp.chunked and cl is not None and cl <= max_body_bytes:
+                        body = resp.read(cl)
+                        reusable = (
+                            not resp.will_close
+                            and not resp.chunked
+                            and len(body) == cl
+                            and resp.length == 0
+                        )
+                    else:
+                        body = resp.read(max_body_bytes)
+                        reusable = False
+                else:
+                    cl = _parse_strict_cl(resp_headers)
+                    if not resp.chunked and cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
+                        body = resp.read(cl)
+                        reusable = (
+                            not resp.will_close
+                            and not resp.chunked
+                            and len(body) == cl
+                            and resp.length == 0
+                        )
+                    else:
+                        body = resp.read(_MAX_ERROR_BODY_BYTES)
+                        reusable = False
+                resp.close()
+                if keep_alive and reusable and self._pool.active:
+                    self._pool.checkin(origin, conn)
+                else:
+                    _safe_close_conn(conn)
+                return status, resp_headers, body
+            except (
+                http.client.RemoteDisconnected,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ):
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except OSError:
+                        pass
+                _safe_close_conn(conn)
+                if reused and not retried_stale:
+                    retried_stale = True
+                    continue
+                raise
+            except Exception:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except OSError:
+                        pass
+                _safe_close_conn(conn)
+                raise
 
     def _request_once(
         self,
@@ -466,27 +751,37 @@ class _UrllibRangeSource:
         *,
         max_body_bytes: int,
     ) -> tuple[int, Any, bytes]:
-        import urllib.error
-        import urllib.request
+        import urllib.parse
 
-        hdrs: dict[str, str] = {"Accept-Encoding": "identity"}
-        if self.config.headers:
-            hdrs.update(self.config.headers)
-        if extra_headers:
-            hdrs.update(extra_headers)
-        req = urllib.request.Request(self.url, headers=hdrs, method=method)
-        opener = self._build_opener()
-        try:
-            with opener.open(req, timeout=self.config.read_timeout) as resp:
-                status = int(getattr(resp, "status", resp.getcode()))
-                body = b"" if method == "HEAD" else resp.read(max_body_bytes)
-                return status, resp.headers, body
-        except urllib.error.HTTPError as err:
-            try:
-                body = b"" if method == "HEAD" else err.read(_MAX_ERROR_BODY_BYTES)
-                return int(err.code), err.headers, body
-            finally:
-                err.close()
+        initial_origin = _url_origin(self.url)
+        current_url = self.url
+        for hop in range(self.config.max_redirects + 1):
+            same_origin = _url_origin(current_url) == initial_origin
+            hdrs, keep_alive = self._headers_for_hop(
+                same_origin=same_origin, extra_headers=extra_headers
+            )
+            status, resp_headers, body = self._exchange_once(
+                current_url,
+                method,
+                hdrs,
+                max_body_bytes=max_body_bytes,
+                keep_alive=keep_alive,
+            )
+            if status not in _REDIRECT_STATUSES:
+                return status, resp_headers, body
+            if not self.config.follow_redirects:
+                raise OSError(f"HTTP {status} redirect refused (follow_redirects=False) for {current_url!r}")
+            if hop >= self.config.max_redirects:
+                raise OSError(f"exceeded max redirects ({self.config.max_redirects}) for {self.url!r}")
+            location = resp_headers.get("Location") if resp_headers is not None else None
+            if not location:
+                raise OSError(f"HTTP {status} redirect missing Location header for {current_url!r}")
+            target_url = urllib.parse.urljoin(current_url, location.strip())
+            target_scheme = _url_scheme(target_url)
+            if target_scheme not in ("http", "https"):
+                raise OSError(f"disallowed redirect scheme {target_scheme!r} for {target_url!r}")
+            current_url = target_url
+        raise OSError(f"redirect loop terminated unexpectedly for {self.url!r}")
 
     def _execute(
         self,
@@ -495,7 +790,7 @@ class _UrllibRangeSource:
         *,
         max_body_bytes: int,
     ) -> tuple[int, Any, bytes]:
-        import urllib.error
+        import http.client
 
         attempt = 0
         while True:
@@ -505,7 +800,7 @@ class _UrllibRangeSource:
                 status, headers, body = self._request_once(
                     method, extra_headers, max_body_bytes=max_body_bytes
                 )
-            except (urllib.error.URLError, TimeoutError, ConnectionResetError):
+            except (http.client.HTTPException, TimeoutError, ConnectionResetError, OSError):
                 if attempt >= self.config.max_retries:
                     raise
                 delay = _backoff_delay(self.config, attempt, None)
@@ -526,9 +821,9 @@ class _UrllibRangeSource:
         status, headers, _body = self._execute("HEAD", max_body_bytes=0)
         if 200 <= status < 300 and headers is not None:
             _check_identity_encoding(headers, self.url)
-            cl = headers.get("Content-Length")
-            if cl is not None and cl.strip().isdigit():
-                return int(cl.strip())
+            cl = _parse_strict_cl(headers)
+            if cl is not None:
+                return cl
         elif status not in (400, 403, 405, 501):
             raise OSError(f"HEAD {self.url!r} failed with HTTP {status}")
 
@@ -536,11 +831,10 @@ class _UrllibRangeSource:
         with self._lock:
             self.bytes_fetched += len(body)
         if status == 206 and headers is not None:
-            _check_identity_encoding(headers, self.url)
-            parsed = _parse_content_range(headers.get("Content-Range", ""))
-            if parsed is None or parsed[1] is None:
+            total = _validate_206_content_range(headers, body, self.url, 0, 1, None)
+            if total is None:
                 raise OSError(f"HTTP 206 probe for {self.url!r} missing valid total Content-Range")
-            return parsed[1]
+            return total
         if status == 416 and headers is not None:
             parsed = _parse_content_range(headers.get("Content-Range", ""))
             if parsed is not None and parsed[1] == 0:
@@ -565,27 +859,8 @@ class _UrllibRangeSource:
         with self._lock:
             self.bytes_fetched += len(body)
         if status == 206:
-            _check_identity_encoding(headers, self.url)
-            content_range = headers.get("Content-Range") if headers is not None else None
-            if not content_range:
-                raise OSError(f"missing Content-Range header on HTTP 206 response for {self.url!r}")
-            parsed = _parse_content_range(content_range)
-            if parsed is None:
-                raise OSError(f"invalid Content-Range header for {self.url!r}")
-            span, total = parsed
-            if span is None:
-                raise OSError(
-                    f"unsatisfied or missing byte range in Content-Range {content_range!r} for {self.url!r}"
-                )
-            if span != (offset, end_incl):
-                raise OSError(
-                    f"Content-Range mismatch for {self.url!r}: expected {offset}-{end_incl}, got {span}"
-                )
-            if total is not None and total != self.total_len:
-                raise OSError(
-                    f"remote length changed for {self.url!r}: expected {self.total_len}, got {total}"
-                )
-            return _validate_exact_length(body, offset, length)
+            _validate_206_content_range(headers, body, self.url, offset, length, self.total_len)
+            return body
         if status == 200:
             _check_identity_encoding(headers, self.url)
             if offset == 0 and len(body) == length:
@@ -600,6 +875,18 @@ class _UrllibRangeSource:
         workers = min(len(ranges), self.config.max_concurrency)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             return list(pool.map(lambda pair: self.read_range(pair[0], pair[1]), ranges))
+
+    def read_ranges_coalesced(self, ranges: Sequence[tuple[int, int]]) -> list[bytes]:
+        if len(ranges) <= 1:
+            return [self.read_range(off, ln) for off, ln in ranges]
+        groups = _plan_coalesced_groups(ranges, self.total_len, self.config)
+        group_spans = [(g_off, g_len) for g_off, g_len, _slices in groups]
+        group_bufs = self.read_ranges(group_spans)
+        results: list[bytes | None] = [None] * len(ranges)
+        for (_g_off, _g_len, slices), buf in zip(groups, group_bufs, strict=True):
+            for req_idx, rel_off, ln in slices:
+                results[req_idx] = buf[rel_off : rel_off + ln]
+        return [b if b is not None else b"" for b in results]
 
 
 def _prepare_http_storage_options(
