@@ -31,6 +31,7 @@ pub mod prefetch;
 pub mod reference;
 pub mod slice_plan;
 pub mod storage;
+pub mod vfd;
 
 // Filters
 pub mod filters;
@@ -96,6 +97,16 @@ pub use storage::{
     normalize_logical_block_size, BlockCacheStats, BlockCacheStorage, BytesStorage,
     DirectFileStorage, FileStorage, MmapStorage, RangeRequestStorage, Storage, StorageBuffer,
     StorageMode, DEFAULT_DIRECT_BOUNCE_BYTES,
+};
+pub use superblock::{
+    DriverInfo, DriverInfoBlock, MemoryType, MultiFileMember, DEFAULT_MAX_DRIVER_INFO_BYTES,
+    DRIVER_NAME_FAMILY, DRIVER_NAME_MULTI,
+};
+pub use vfd::{
+    FamilyStorage, MultiStorage, MultiStorageMember, OnionRevision, OnionRevisionDiff,
+    OnionRevisionInfo, OnionStorage, SplitStorage, SubfilingConfig, SubfilingStorage,
+    DEFAULT_MAX_ONION_METADATA_BYTES, DEFAULT_MAX_SUBFILING_CONFIG_BYTES,
+    DEFAULT_MAX_SUBFILING_COUNT,
 };
 
 /// Detect the byte offset of the HDF5 superblock signature (0, 512, 1024, ...)
@@ -225,6 +236,9 @@ pub struct OpenOptions {
     pub strict_snapshot: bool,
     /// Opt-in OS page-cache access-pattern and streaming-eviction policy.
     pub cache_advice: CacheAdvice,
+    /// Allow legacy HDF5 `< 1.6.3` little-endian halfword-swapped Fletcher-32
+    /// checksums when the standard checksum does not match. Default: `false`.
+    pub legacy_fletcher32_fallback: bool,
 }
 
 impl Default for OpenOptions {
@@ -243,6 +257,7 @@ impl Default for OpenOptions {
             retry_policy: IoRetryPolicy::default(),
             strict_snapshot: false,
             cache_advice: CacheAdvice::Default,
+            legacy_fletcher32_fallback: false,
         }
     }
 }
@@ -326,6 +341,12 @@ impl OpenOptions {
         self
     }
 
+    /// Set [`OpenOptions::legacy_fletcher32_fallback`].
+    pub fn with_legacy_fletcher32_fallback(mut self, enabled: bool) -> Self {
+        self.legacy_fletcher32_fallback = enabled;
+        self
+    }
+
     fn file_open_policy(&self) -> FileOpenPolicy {
         FileOpenPolicy {
             locking: self.file_locking,
@@ -370,7 +391,7 @@ pub trait ExternalLinkResolver: Send + Sync {
     }
 }
 
-fn normalize_resolver_path(filename: &str, description: &str) -> Result<PathBuf> {
+pub(crate) fn normalize_resolver_path(filename: &str, description: &str) -> Result<PathBuf> {
     let path = Path::new(filename);
     if path.as_os_str().is_empty() {
         return Err(Error::InvalidData(format!("{description} path is empty")));
@@ -403,7 +424,7 @@ fn normalize_resolver_path(filename: &str, description: &str) -> Result<PathBuf>
 }
 
 #[cfg(not(unix))]
-fn open_external_file_within_base(
+pub(crate) fn open_external_file_within_base(
     base_dir: &Path,
     relative_path: &Path,
     description: &str,
@@ -431,7 +452,7 @@ fn open_external_file_within_base(
 }
 
 #[cfg(unix)]
-fn open_external_file_within_base(
+pub(crate) fn open_external_file_within_base(
     base_dir: &Path,
     relative_path: &Path,
     description: &str,
@@ -675,6 +696,7 @@ pub struct Hdf5File {
 pub(crate) struct FileContext {
     pub(crate) storage: DynStorage,
     pub(crate) superblock: Superblock,
+    pub(crate) driver_info: Option<DriverInfoBlock>,
     pub(crate) chunk_cache: Arc<ChunkCache>,
     pub(crate) header_cache: HeaderCache,
     pub(crate) old_groups: parking_lot::Mutex<HashMap<u64, Arc<group::OldGroupEntries>>>,
@@ -958,6 +980,7 @@ impl Hdf5File {
             0 => storage,
             base => Arc::new(storage::OffsetStorage::new(storage, base)),
         };
+        let driver_info = superblock.parse_driver_info(storage.as_ref())?;
         let chunk_cache = Arc::new(
             ChunkCache::with_config(parent.chunk_cache.config())
                 .unwrap_or_else(|_| ChunkCache::new(0, parent.chunk_cache.capacity_slots())),
@@ -966,6 +989,7 @@ impl Hdf5File {
             context: Arc::new(FileContext {
                 storage,
                 superblock,
+                driver_info,
                 chunk_cache,
                 header_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
                 old_groups: Default::default(),
@@ -1024,11 +1048,15 @@ impl Hdf5File {
             0 => storage,
             base => Arc::new(storage::OffsetStorage::new(storage, base)),
         };
+        let driver_info = superblock.parse_driver_info(storage.as_ref())?;
         let cache = Arc::new(ChunkCache::new(
             options.chunk_cache_bytes,
             options.chunk_cache_slots,
         ));
-        let registry = options.filter_registry.unwrap_or_default();
+        let mut registry = options.filter_registry.unwrap_or_default();
+        if options.legacy_fletcher32_fallback {
+            registry = registry.with_legacy_fletcher32_fallback(true);
+        }
         let external_file_resolver = options.external_file_resolver;
         let external_link_resolver = options.external_link_resolver;
 
@@ -1036,6 +1064,7 @@ impl Hdf5File {
             context: Arc::new(FileContext {
                 storage,
                 superblock,
+                driver_info,
                 chunk_cache: cache,
                 header_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
                 old_groups: Default::default(),
@@ -1207,6 +1236,11 @@ impl Hdf5File {
     /// Get the parsed superblock.
     pub fn superblock(&self) -> &Superblock {
         &self.context.superblock
+    }
+
+    /// Get the parsed Superblock v0/v1 Driver Information Block, if present.
+    pub fn driver_info(&self) -> Option<&DriverInfoBlock> {
+        self.context.driver_info.as_ref()
     }
 
     /// Access the underlying random-access storage backend.
@@ -1503,7 +1537,8 @@ mod tests {
             .with_file_locking(FileLockingMode::BestEffort)
             .with_consistency_policy(ConsistencyPolicy::Error)
             .with_retry_policy(retry)
-            .with_strict_snapshot(true);
+            .with_strict_snapshot(true)
+            .with_legacy_fletcher32_fallback(true);
         assert_eq!(opts.chunk_cache_bytes, 1024);
         assert_eq!(opts.chunk_cache_slots, 7);
         assert!(opts.filter_registry.is_some());
@@ -1516,6 +1551,7 @@ mod tests {
         assert_eq!(opts.consistency_policy, ConsistencyPolicy::Error);
         assert_eq!(opts.retry_policy, retry);
         assert!(opts.strict_snapshot);
+        assert!(opts.legacy_fletcher32_fallback);
     }
 
     #[test]
