@@ -3,12 +3,18 @@
 use crate::codec::{decode_pipeline, encode_pipeline, CodecLimits, CodecRegistry, CodecSpec};
 use crate::dtype::Endian;
 use crate::error::{Error, Result};
-use crate::io_util::{checked_div_ceil_u64, checked_product_usize, read_u64_le, row_major_strides};
+use crate::io_util::{
+    checked_div_ceil_u64, checked_product_usize, ravel_with_strides, read_u64_le,
+    row_major_strides, slice_range,
+};
 use crate::store::{ByteRange, ZarrStore};
 use serde_json::{json, Value};
 
 const EMPTY_ENTRY: u64 = u64::MAX;
 const INDEX_PAIR_BYTES: usize = 16;
+
+/// Decoded shard index mapping flat inner-chunk slots to `(offset, nbytes)`.
+pub type ShardIndex = Vec<Option<(u64, u64)>>;
 
 /// Placement of the shard index inside a shard object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -181,24 +187,24 @@ impl ShardingConfig {
         shard_shape: &[u64],
         limits: &CodecLimits,
         registry: &CodecRegistry,
-    ) -> Result<Vec<Option<(u64, u64)>>> {
+    ) -> Result<ShardIndex> {
         let grid = self.chunks_per_shard(shard_shape)?;
         let n_chunks = grid
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| Error::InvalidShape("shard index entry count overflow".into()))?;
+        let expected_bytes = n_chunks
+            .checked_mul(INDEX_PAIR_BYTES)
+            .ok_or_else(|| Error::InvalidShape("shard index size overflow".into()))?;
         let decoded = decode_pipeline(
             raw_index.to_vec(),
             &self.index_codecs,
             &[n_chunks, 2],
             8,
-            Some(n_chunks * INDEX_PAIR_BYTES),
+            Some(expected_bytes),
             limits,
             registry,
         )?;
-        let expected_bytes = n_chunks
-            .checked_mul(INDEX_PAIR_BYTES)
-            .ok_or_else(|| Error::InvalidShape("shard index size overflow".into()))?;
         if decoded.len() != expected_bytes {
             return Err(Error::InvalidMetadata(format!(
                 "shard index decoded to {} bytes, expected {expected_bytes}",
@@ -230,7 +236,7 @@ impl ShardingConfig {
         shard_shape: &[u64],
         limits: &CodecLimits,
         registry: &CodecRegistry,
-    ) -> Result<Option<Vec<Option<(u64, u64)>>>> {
+    ) -> Result<Option<ShardIndex>> {
         let idx_len = self.encoded_index_len(shard_shape)?;
         let idx_range = match self.index_location {
             IndexLocation::Start => ByteRange::new(0, idx_len),
@@ -249,18 +255,13 @@ impl ShardingConfig {
             .map(Some)
     }
 
-    /// Fetch a single inner chunk using a pre-decoded shard index (1 byte-range fetch).
-    pub fn fetch_inner_chunk_with_index(
+    fn resolve_inner_entry(
         &self,
-        store: &dyn ZarrStore,
-        shard_key: &str,
         shard_shape: &[u64],
         index: &[Option<(u64, u64)>],
         inner_coords: &[usize],
-        elem_size: usize,
         limits: &CodecLimits,
-        registry: &CodecRegistry,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<(u64, u64)>> {
         let grid = self.chunks_per_shard(shard_shape)?;
         if inner_coords.len() != grid.len() {
             return Err(Error::InvalidShape(format!(
@@ -277,10 +278,7 @@ impl ShardingConfig {
             }
         }
         let strides = row_major_strides(&grid)?;
-        let flat = inner_coords
-            .iter()
-            .zip(strides.iter())
-            .fold(0usize, |acc, (&c, &s)| acc + c * s);
+        let flat = ravel_with_strides(inner_coords, &strides)?;
         let Some(&(off, nbytes)) = index.get(flat).and_then(Option::as_ref) else {
             return Ok(None);
         };
@@ -293,9 +291,16 @@ impl ShardingConfig {
         let end = off
             .checked_add(nbytes)
             .ok_or_else(|| Error::InvalidShape("inner chunk range overflow".into()))?;
-        let Some(raw_chunk) = store.get_range(shard_key, ByteRange::new(off, end))? else {
-            return Ok(None);
-        };
+        Ok(Some((off, end)))
+    }
+
+    fn decode_inner_payload(
+        &self,
+        raw_chunk: Vec<u8>,
+        elem_size: usize,
+        limits: &CodecLimits,
+        registry: &CodecRegistry,
+    ) -> Result<Vec<u8>> {
         let inner_shape_usize: Vec<usize> = self
             .chunk_shape
             .iter()
@@ -306,7 +311,7 @@ impl ShardingConfig {
             .collect::<Result<_>>()?;
         let expected_len = checked_product_usize(&self.chunk_shape, "inner chunk elements")?
             .checked_mul(elem_size);
-        let decoded = decode_pipeline(
+        decode_pipeline(
             raw_chunk,
             &self.codecs,
             &inner_shape_usize,
@@ -314,13 +319,87 @@ impl ShardingConfig {
             expected_len,
             limits,
             registry,
-        )?;
-        Ok(Some(decoded))
+        )
+    }
+
+    /// Decode the shard index from an already-fetched, outer-codec-decoded shard buffer.
+    pub(crate) fn decode_index_from_shard_bytes(
+        &self,
+        shard_bytes: &[u8],
+        shard_shape: &[u64],
+        limits: &CodecLimits,
+        registry: &CodecRegistry,
+    ) -> Result<ShardIndex> {
+        let idx_len = usize::try_from(self.encoded_index_len(shard_shape)?)
+            .map_err(|_| Error::InvalidShape("shard index length exceeds usize".into()))?;
+        if shard_bytes.len() < idx_len {
+            return Err(Error::InvalidMetadata(format!(
+                "truncated shard buffer: got {} bytes, need index of {idx_len}",
+                shard_bytes.len()
+            )));
+        }
+        let raw_index = match self.index_location {
+            IndexLocation::Start => &shard_bytes[..idx_len],
+            IndexLocation::End => &shard_bytes[shard_bytes.len() - idx_len..],
+        };
+        self.decode_index(raw_index, shard_shape, limits, registry)
+    }
+
+    /// Decode one inner chunk from an already-fetched, outer-codec-decoded shard buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_inner_chunk_from_shard_bytes(
+        &self,
+        shard_bytes: &[u8],
+        shard_shape: &[u64],
+        index: &[Option<(u64, u64)>],
+        inner_coords: &[usize],
+        elem_size: usize,
+        limits: &CodecLimits,
+        registry: &CodecRegistry,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((off, end)) =
+            self.resolve_inner_entry(shard_shape, index, inner_coords, limits)?
+        else {
+            return Ok(None);
+        };
+        let start = usize::try_from(off)
+            .map_err(|_| Error::InvalidShape("inner chunk offset exceeds usize".into()))?;
+        let span = usize::try_from(end - off)
+            .map_err(|_| Error::InvalidShape("inner chunk length exceeds usize".into()))?;
+        let raw = slice_range(shard_bytes, start, span, "shard inner chunk")?.to_vec();
+        self.decode_inner_payload(raw, elem_size, limits, registry)
+            .map(Some)
+    }
+
+    /// Fetch a single inner chunk using a pre-decoded shard index (1 byte-range fetch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_inner_chunk_with_index(
+        &self,
+        store: &dyn ZarrStore,
+        shard_key: &str,
+        shard_shape: &[u64],
+        index: &[Option<(u64, u64)>],
+        inner_coords: &[usize],
+        elem_size: usize,
+        limits: &CodecLimits,
+        registry: &CodecRegistry,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((off, end)) =
+            self.resolve_inner_entry(shard_shape, index, inner_coords, limits)?
+        else {
+            return Ok(None);
+        };
+        let Some(raw_chunk) = store.get_range(shard_key, ByteRange::new(off, end))? else {
+            return Ok(None);
+        };
+        self.decode_inner_payload(raw_chunk, elem_size, limits, registry)
+            .map(Some)
     }
 
     /// Fetch only the shard index and the single requested inner chunk byte range.
     ///
     /// Returns `Ok(None)` if either the shard object or the requested inner chunk is empty.
+    #[allow(clippy::too_many_arguments)]
     pub fn fetch_inner_chunk(
         &self,
         store: &dyn ZarrStore,
@@ -379,8 +458,11 @@ impl ShardingConfig {
             IndexLocation::End => 0u64,
         };
 
+        let index_bytes = n_chunks
+            .checked_mul(INDEX_PAIR_BYTES)
+            .ok_or_else(|| Error::InvalidShape("shard index size overflow".into()))?;
         let mut payload = Vec::new();
-        let mut raw_index = vec![0u8; n_chunks * INDEX_PAIR_BYTES];
+        let mut raw_index = vec![0u8; index_bytes];
         for (i, slot) in inner_chunks.iter().enumerate() {
             let entry_off = i * INDEX_PAIR_BYTES;
             if let Some(chunk_bytes) = slot {
@@ -414,7 +496,10 @@ impl ShardingConfig {
             )));
         }
 
-        let mut shard = Vec::with_capacity(idx_len + payload.len());
+        let total_shard_len = idx_len
+            .checked_add(payload.len())
+            .ok_or_else(|| Error::InvalidShape("shard total byte size overflow".into()))?;
+        let mut shard = Vec::with_capacity(total_shard_len);
         match self.index_location {
             IndexLocation::Start => {
                 shard.extend_from_slice(&encoded_index);

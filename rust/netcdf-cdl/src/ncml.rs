@@ -6,9 +6,11 @@ use netcdf_core::{NcAttrValue, NcFormat, NcGroup, NcType, NcVariable};
 use netcdf_reader::NcFile;
 
 use crate::format_value::{
-    emit_batch_tokens, escape_xml, for_each_variable_batch, format_f64_plain, format_int_value,
-    include_group, include_variable, include_variable_data, join_path, special_var_attrs,
-    subtree_matches_group_filter, try_decode_cf_time_strings, TypeRegistry,
+    char_row_to_string, choose_ncml_separator, emit_batch_tokens, escape_xml,
+    for_each_variable_batch, format_f64_plain, format_int_value, include_group, include_variable,
+    include_variable_data, join_path, special_var_attrs, split_char_rows,
+    subtree_matches_group_filter, try_decode_cf_time_strings, NcmlSeparatorChooser, TypeRegistry,
+    VariableBatch,
 };
 use crate::{format_kind_name, DumpOptions, Result};
 
@@ -99,7 +101,7 @@ fn write_group_ncml<W: Write>(
                 continue;
             }
             let shape_attr: Vec<&str> = var.dimensions.iter().map(|d| d.name.as_str()).collect();
-            let type_attr = ncml_type_label(&var.dtype, &type_registry);
+            let type_attr = ncml_type_label(&var.dtype);
             let show_data = include_variable_data(var, &var_path, options);
             let special = if options.special_attrs {
                 file.variable_storage_info(&var_path)
@@ -162,7 +164,7 @@ fn ncml_enum_type_label(base: &NcType) -> &'static str {
     }
 }
 
-fn ncml_type_label(dtype: &NcType, registry: &TypeRegistry) -> String {
+fn ncml_type_label(dtype: &NcType) -> String {
     match dtype {
         NcType::Byte => "byte".to_string(),
         NcType::Char => "char".to_string(),
@@ -179,8 +181,8 @@ fn ncml_type_label(dtype: &NcType, registry: &TypeRegistry) -> String {
         NcType::Enum { base, .. } => ncml_enum_type_label(base).to_string(),
         NcType::Opaque { .. } => "opaque".to_string(),
         NcType::Compound { .. } => "Structure".to_string(),
-        NcType::Array { base, .. } => ncml_type_label(base, registry),
-        NcType::VLen { base } => ncml_type_label(base, registry),
+        NcType::Array { base, .. } => ncml_type_label(base),
+        NcType::VLen { base } => ncml_type_label(base),
     }
 }
 
@@ -220,10 +222,13 @@ fn write_attr_ncml<W: Write>(
         NcAttrValue::Int64s(v) => ("long", join_disp(v), None),
         NcAttrValue::UInt64s(v) => ("ulong", join_disp(v), None),
         NcAttrValue::Strings(v) => {
-            if v.len() == 1 {
+            if v.is_empty() {
+                ("String", String::new(), None)
+            } else if v.len() == 1 {
                 ("String", v[0].clone(), None)
             } else {
-                ("String", v.join("|"), Some("|"))
+                let sep = choose_ncml_separator(v.iter().map(String::as_str))?;
+                ("String", v.join(&sep), Some(sep))
             }
         }
         NcAttrValue::UserDefined { values, .. } => (
@@ -243,7 +248,7 @@ fn write_attr_ncml<W: Write>(
         escape_xml(&text)
     )?;
     if let Some(sep) = separator {
-        write!(out, " separator=\"{}\"", escape_xml(sep))?;
+        write!(out, " separator=\"{}\"", escape_xml(&sep))?;
     }
     writeln!(out, "/>")?;
     Ok(())
@@ -270,23 +275,47 @@ fn write_variable_values_ncml<W: Write>(
     }
     if options.iso_times {
         if let Some(times) = try_decode_cf_time_strings(file, var, var_path)? {
+            let items: Vec<&str> = times.iter().map(|t| t.as_deref().unwrap_or("_")).collect();
+            let sep = choose_ncml_separator(items.iter().copied())?;
             writeln!(
                 out,
-                "{indent}<values separator=\"|\">{}</values>",
-                escape_xml(&times.join("|"))
+                "{indent}<values separator=\"{}\">{}</values>",
+                escape_xml(&sep),
+                escape_xml(&items.join(&sep))
             )?;
             return Ok(());
         }
     }
 
     let is_str = matches!(var.dtype, NcType::String | NcType::Char);
+    let sep = if is_str {
+        let mut chooser = NcmlSeparatorChooser::new();
+        for_each_variable_batch(file, var, var_path, |batch| {
+            match batch {
+                VariableBatch::CharBytes(bytes, shape) => {
+                    for row in split_char_rows(bytes, shape) {
+                        chooser.observe(&char_row_to_string(row));
+                    }
+                }
+                VariableBatch::Strings(strings) => {
+                    for s in strings {
+                        chooser.observe(s);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        chooser.finish()?
+    } else {
+        " ".to_string()
+    };
     if is_str {
-        write!(out, "{indent}<values separator=\"|\">")?;
+        write!(out, "{indent}<values separator=\"{}\">", escape_xml(&sep))?;
     } else {
         write!(out, "{indent}<values>")?;
     }
     let mut first = true;
-    let sep = if is_str { "|" } else { " " };
 
     for_each_variable_batch(file, var, var_path, |batch| {
         emit_batch_tokens(batch, options.precision, false, |token| {

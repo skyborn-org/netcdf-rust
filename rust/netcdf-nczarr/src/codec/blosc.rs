@@ -277,7 +277,10 @@ pub fn decompress(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
 
     let do_shuffle = (flags & BLOSC_DOSHUFFLE) != 0;
     let do_bitshuffle = (flags & BLOSC_DOBITSHUFFLE) != 0;
-    let split_block = (flags & BLOSC_SPLIT_FLAG) == 0 && blocksize >= BLOSC_SPLIT_MIN_BYTES;
+    let split_block = (flags & BLOSC_SPLIT_FLAG) == 0
+        && (do_shuffle || do_bitshuffle)
+        && typesize > 1
+        && (blocksize / typesize) >= BLOSC_SPLIT_MIN_BYTES;
 
     let mut output = Vec::with_capacity(nbytes);
     for blk_idx in 0..nblocks {
@@ -300,18 +303,20 @@ pub fn decompress(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
             let mut cursor = bstart;
             for _ in 0..typesize {
                 let csize = read_u32_le(frame, cursor, "Blosc split csize")? as usize;
-                cursor += 4;
+                cursor = cursor
+                    .checked_add(4)
+                    .ok_or_else(|| Error::Codec("Blosc split cursor overflow".to_string()))?;
                 if csize == 0 || csize > frame.len() {
                     return Err(Error::Codec("invalid Blosc split stream size".to_string()));
                 }
+                let payload = slice_range(frame, cursor, csize, "Blosc split payload")?;
+                cursor = cursor
+                    .checked_add(csize)
+                    .ok_or_else(|| Error::Codec("Blosc split cursor overflow".to_string()))?;
                 if csize == sub_len {
-                    // Check for uncompressed split stream: csize can match sub_len either raw or compressed.
-                    let payload = slice_range(frame, cursor, csize, "Blosc split payload")?;
-                    cursor += csize;
+                    // Per c-blosc format, csize == sub_len denotes a raw uncompressed split stream.
                     joined.extend_from_slice(payload);
                 } else {
-                    let payload = slice_range(frame, cursor, csize, "Blosc split payload")?;
-                    cursor += csize;
                     let dec = decompress_stream(cname, payload, sub_len)?;
                     joined.extend_from_slice(&dec);
                 }
@@ -319,7 +324,9 @@ pub fn decompress(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
             joined
         } else {
             let csize_raw = read_u32_le(frame, bstart, "Blosc block csize")? as i32;
-            let data_start = bstart + 4;
+            let data_start = bstart
+                .checked_add(4)
+                .ok_or_else(|| Error::Codec("Blosc block offset overflow".to_string()))?;
             if csize_raw < 0 {
                 let copy_len = out_block_len;
                 slice_range(frame, data_start, copy_len, "Blosc raw block")?.to_vec()
@@ -332,9 +339,8 @@ pub fn decompress(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
                 }
                 let payload = slice_range(frame, data_start, csize, "Blosc compressed block")?;
                 if csize == out_block_len {
-                    // Try decompress; fall back to literal only if codec rejects literal equality.
-                    decompress_stream(cname, payload, out_block_len)
-                        .unwrap_or_else(|_| payload.to_vec())
+                    // Per c-blosc format, csize == block_len denotes a raw uncompressed block.
+                    payload.to_vec()
                 } else {
                     decompress_stream(cname, payload, out_block_len)?
                 }
@@ -450,7 +456,9 @@ fn decompress_blosclz(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                     "BloscLZ match offset exceeds output length".to_string(),
                 ));
             }
-            let match_len = len + 2;
+            let match_len = len
+                .checked_add(2)
+                .ok_or_else(|| Error::Codec("BloscLZ match length overflow".to_string()))?;
             if out.len().saturating_add(match_len) > expected_len {
                 return Err(Error::Codec("BloscLZ match overflows output".to_string()));
             }

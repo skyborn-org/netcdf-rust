@@ -141,10 +141,7 @@ fn checksum_known_vectors() {
     assert_eq!(crc32c(b"123456789"), 0xe306_9283);
     assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
     assert_eq!(xxh64(b"", 0), 0xef46_db37_51d8_e999);
-    assert_eq!(
-        fletcher32(b"abcdef"),
-        fletcher32(&[b'a', b'b', b'c', b'd', b'e', b'f'])
-    );
+    assert_eq!(fletcher32(b"abcdef"), fletcher32(b"abcdef"));
 }
 
 #[test]
@@ -613,4 +610,415 @@ proptest! {
         let inv = transpose_bytes(&fwd, &[4, 2, 3], 1, &[1, 2, 0]).unwrap();
         prop_assert_eq!(inv, vals);
     }
+}
+
+#[test]
+fn fixed_string_utf32_width_and_fill_value_roundtrip() {
+    let (dtype, endian) = ZarrDType::parse_v2("|U8").unwrap();
+    assert_eq!(endian, Endian::NotApplicable);
+    assert_eq!(dtype.byte_size(), 32);
+    assert_eq!(dtype.default_nc_fill_bytes().len(), 32);
+
+    let encoded = dtype.decode_fill_value(&json!("aé中😀")).unwrap();
+    assert_eq!(encoded.len(), 32);
+    assert_eq!(&encoded[0..4], &(b'a' as u32).to_le_bytes());
+    assert_eq!(&encoded[4..8], &('é' as u32).to_le_bytes());
+    assert_eq!(&encoded[8..12], &('中' as u32).to_le_bytes());
+    assert_eq!(&encoded[12..16], &('😀' as u32).to_le_bytes());
+    assert!(encoded[16..].iter().all(|&b| b == 0));
+    assert_eq!(dtype.encode_fill_value(&encoded), json!("aé中😀"));
+
+    assert!(matches!(
+        ZarrDType::parse_v2(&format!("|U{}", usize::MAX)),
+        Err(Error::UnsupportedType(_))
+    ));
+    assert!(matches!(
+        dtype.decode_fill_value(&json!(123)),
+        Err(Error::InvalidMetadata(_))
+    ));
+
+    // Big-endian >U<n> rejected rather than silently reversing the full string buffer.
+    let be_store = Arc::new(MemoryStore::new());
+    be_store.put(".zgroup", br#"{"zarr_format":2}"#).unwrap();
+    be_store
+        .put(
+            "s/.zarray",
+            br#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":">U4","fill_value":null,"order":"C","compressor":null,"filters":null}"#,
+        )
+        .unwrap();
+    assert!(matches!(
+        NczarrDataset::open(be_store, OpenOptions::default()),
+        Err(Error::UnsupportedType(_))
+    ));
+}
+
+#[test]
+fn zip_store_rejects_oversized_entry_lengths_and_sets_utf8_flag() {
+    // Craft a tiny valid ZIP32 on disk declaring compressed_size = u32::MAX (DEFLATE)
+    // and uncompressed_size = u32::MAX (STORE), verifying EOF checks run before allocation.
+    let make_crafted_zip = |method: u16, comp_size: u32, uncomp_size: u32| -> Vec<u8> {
+        let name = b"k";
+        let mut buf = Vec::new();
+        // Local File Header
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&comp_size.to_le_bytes());
+        buf.extend_from_slice(&uncomp_size.to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        let cd_off = buf.len() as u32;
+        // Central Directory Header
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&comp_size.to_le_bytes());
+        buf.extend_from_slice(&uncomp_size.to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(name);
+        let cd_size = (buf.len() as u32) - cd_off;
+        // EOCD
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_deflate = tmp.path().join("bad_deflate.zip");
+    std::fs::write(&bad_deflate, make_crafted_zip(8, u32::MAX, 10)).unwrap();
+    let zs = ZipStore::open(&bad_deflate).unwrap();
+    assert!(matches!(zs.get("k"), Err(Error::InvalidArchive(_))));
+
+    let bad_store = tmp.path().join("bad_store.zip");
+    std::fs::write(&bad_store, make_crafted_zip(0, u32::MAX, u32::MAX)).unwrap();
+    let zs2 = ZipStore::open(&bad_store).unwrap();
+    assert!(matches!(
+        zs2.get_range("k", ByteRange::new(0, 16)),
+        Err(Error::InvalidArchive(_))
+    ));
+
+    // Verify ZipStoreWriter sets UTF-8 bit 11 (0x0800) in LFH and CD headers.
+    let mut raw = Vec::new();
+    {
+        let mut zw = ZipStoreWriter::new(&mut raw, ZipCompression::Store);
+        zw.put("sub/café/0", b"hello").unwrap();
+        zw.finish().unwrap();
+    }
+    let lfh_flags = u16::from_le_bytes([raw[6], raw[7]]);
+    assert_eq!(lfh_flags & 0x0800, 0x0800);
+    let cd_pos = raw
+        .windows(4)
+        .position(|w| w == 0x0201_4b50u32.to_le_bytes())
+        .unwrap();
+    let cd_flags = u16::from_le_bytes([raw[cd_pos + 8], raw[cd_pos + 9]]);
+    assert_eq!(cd_flags & 0x0800, 0x0800);
+}
+
+#[test]
+fn zarr_v3_sharding_outer_codecs_roundtrip_and_ordering_validation() {
+    // 1. sharding_indexed + crc32c outer codec
+    let mem = Arc::new(MemoryStore::new());
+    let mut w = NczarrWriter::new(
+        mem.clone(),
+        ZarrFormat::ZarrV3,
+        WriteOptions {
+            consolidate: false,
+            separator: '/',
+            registry: CodecRegistry::new(),
+        },
+    )
+    .unwrap();
+    w.define_dimension("", "y", 4, false).unwrap();
+    w.define_dimension("", "x", 6, false).unwrap();
+    let mut spec = VariableSpec::new(
+        "crc_sharded",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![4, 6],
+    );
+    spec.codecs = vec![CodecSpec::Crc32c];
+    spec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![2, 3],
+        codecs: vec![CodecSpec::Bytes {
+            endian: Endian::Little,
+        }],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::End,
+    });
+    w.define_variable("", spec).unwrap();
+    let vals: Vec<f32> = (0..24).map(|i| i as f32).collect();
+    w.write_variable_bytes("crc_sharded", &f32_to_le(&vals))
+        .unwrap();
+
+    // 2. Non-square transpose + sharding_indexed + gzip + crc32c
+    let mut tspec = VariableSpec::new(
+        "tr_sharded",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![4, 6],
+    );
+    tspec.codecs = vec![
+        CodecSpec::Transpose { order: vec![1, 0] },
+        CodecSpec::Gzip { level: 3 },
+        CodecSpec::Crc32c,
+    ];
+    tspec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![3, 2],
+        codecs: vec![CodecSpec::Bytes {
+            endian: Endian::Little,
+        }],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::Start,
+    });
+    w.define_variable("", tspec).unwrap();
+    w.write_variable_bytes("tr_sharded", &f32_to_le(&vals))
+        .unwrap();
+    w.finish().unwrap();
+
+    // Verify zarr.json preserves [transpose, sharding_indexed, gzip, crc32c] order.
+    let meta_json: Value =
+        serde_json::from_slice(&mem.get("tr_sharded/zarr.json").unwrap().unwrap()).unwrap();
+    let names: Vec<&str> = meta_json["codecs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["transpose", "sharding_indexed", "gzip", "crc32c"]
+    );
+
+    let ds = NczarrDataset::open(mem.clone(), OpenOptions::default()).unwrap();
+    assert_eq!(
+        le_to_f32(&ds.read_variable_bytes("crc_sharded").unwrap()),
+        vals
+    );
+    assert_eq!(
+        le_to_f32(&ds.read_chunk_bytes("crc_sharded", &[1, 1]).unwrap()),
+        vec![15.0, 16.0, 17.0, 21.0, 22.0, 23.0]
+    );
+    assert_eq!(
+        le_to_f32(&ds.read_variable_bytes("tr_sharded").unwrap()),
+        vals
+    );
+    assert_eq!(
+        le_to_f32(&ds.read_chunk_bytes("tr_sharded", &[1, 1]).unwrap()),
+        vec![15.0, 16.0, 17.0, 21.0, 22.0, 23.0]
+    );
+
+    // Corrupting the outer crc32c trailer fails cleanly.
+    let mut corrupt = mem.get("crc_sharded/c/0/0").unwrap().unwrap();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xff;
+    mem.put("crc_sharded/c/0/0", &corrupt).unwrap();
+    assert!(matches!(
+        ds.read_chunk_bytes("crc_sharded", &[0, 0]),
+        Err(Error::ChecksumMismatch { .. })
+    ));
+
+    // Invalid codec orderings around sharding_indexed are rejected.
+    for bad_codecs in [
+        json!([
+            {"name": "crc32c"},
+            {"name": "sharding_indexed", "configuration": {"chunk_shape": [2], "codecs": [{"name": "bytes"}]}}
+        ]),
+        json!([
+            {"name": "sharding_indexed", "configuration": {"chunk_shape": [2], "codecs": [{"name": "bytes"}]}},
+            {"name": "transpose", "configuration": {"order": [0]}}
+        ]),
+        json!([
+            {"name": "sharding_indexed", "configuration": {"chunk_shape": [2], "codecs": [{"name": "bytes"}]}},
+            {"name": "bytes", "configuration": {"endian": "little"}}
+        ]),
+    ] {
+        let bad_store = Arc::new(MemoryStore::new());
+        bad_store
+            .put(
+                "zarr.json",
+                serde_json::to_vec(&json!({
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [4],
+                    "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+                    "fill_value": 0.0,
+                    "codecs": bad_codecs
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+        assert!(matches!(
+            NczarrDataset::open(bad_store, OpenOptions::default()),
+            Err(Error::InvalidMetadata(_))
+        ));
+    }
+}
+
+#[test]
+fn blosc_split_block_respects_shuffle_threshold_and_raw_blocks() {
+    let make_nonsplit_frame = |flags: u8, typesize: u8, payload: &[u8]| -> Vec<u8> {
+        let nbytes = payload.len() as u32;
+        let blocksize = payload.len() as u32;
+        let bstart = 20u32;
+        let cbytes = 24u32 + nbytes;
+        let mut frame = Vec::with_capacity(cbytes as usize);
+        frame.push(2);
+        frame.push(1);
+        frame.push(flags); // BLOSC_NOSPLIT unset (0x10 == 0)
+        frame.push(typesize);
+        frame.extend_from_slice(&nbytes.to_le_bytes());
+        frame.extend_from_slice(&blocksize.to_le_bytes());
+        frame.extend_from_slice(&cbytes.to_le_bytes());
+        frame.extend_from_slice(&bstart.to_le_bytes());
+        // csize == out_block_len denotes raw uncompressed block in c-blosc
+        frame.extend_from_slice(&nbytes.to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    };
+
+    // NOSHUFFLE, typesize=4, blocksize=256, BLOSC_NOSPLIT=0 must NOT enter split mode.
+    let raw256: Vec<u8> = (0..256).map(|i| (i & 0xff) as u8).collect();
+    let frame_noshuffle = make_nonsplit_frame(1 << 5, 4, &raw256);
+    assert_eq!(blosc::decompress(&frame_noshuffle, 1024).unwrap(), raw256);
+
+    // SHUFFLE, typesize=4, blocksize=256 (256/4 = 64 < 128), BLOSC_NOSPLIT=0 must NOT enter split mode.
+    let shuffled256 = blosc::byte_shuffle(&raw256, 4);
+    let frame_small_shuffle = make_nonsplit_frame((1 << 5) | 0x01, 4, &shuffled256);
+    assert_eq!(
+        blosc::decompress(&frame_small_shuffle, 1024).unwrap(),
+        raw256
+    );
+}
+
+#[test]
+fn fill_value_strict_validation_and_u64_attr_preservation() {
+    for (dtype, bad_val) in [
+        (ZarrDType::Bool, json!(1)),
+        (ZarrDType::Int8, json!(200)),
+        (ZarrDType::UInt8, json!(-1)),
+        (ZarrDType::UInt8, json!(300)),
+        (ZarrDType::Int16, json!(40000)),
+        (ZarrDType::Int32, json!("abc")),
+        (ZarrDType::UInt64, json!(-5)),
+        (ZarrDType::FixedBytes(4), json!(42)),
+    ] {
+        assert!(
+            matches!(
+                dtype.decode_fill_value(&bad_val),
+                Err(Error::InvalidMetadata(_))
+            ),
+            "expected InvalidMetadata for {dtype:?} with {bad_val}"
+        );
+    }
+
+    let mid_str = "1.0000000596046447753906250000000000000000000001";
+    let f_bytes = ZarrDType::Float32
+        .decode_fill_value(&json!(mid_str))
+        .unwrap();
+    let f_val = f32::from_le_bytes([f_bytes[0], f_bytes[1], f_bytes[2], f_bytes[3]]);
+    assert_eq!(f_val.to_bits(), mid_str.parse::<f32>().unwrap().to_bits());
+
+    assert_eq!(
+        netcdf_nczarr::dtype::json_to_nc_attr(&json!([0, u64::MAX]), None),
+        NcAttrValue::UInt64s(vec![0, u64::MAX])
+    );
+    assert_eq!(
+        netcdf_nczarr::dtype::json_to_nc_attr(&json!([-1, u64::MAX]), None),
+        NcAttrValue::Doubles(vec![-1.0, u64::MAX as f64])
+    );
+}
+
+#[test]
+fn zstd_untrusted_fcs_bounds_and_dimension_shadowing_resize_and_threaded_read() {
+    // Crafted Zstd frame header declaring 200 MiB FCS with truncated tiny payload.
+    let mut bad_zstd = vec![0x28, 0xb5, 0x2f, 0xfd, 0xE0];
+    bad_zstd.extend_from_slice(&(200u64 * 1024 * 1024).to_le_bytes());
+    bad_zstd.extend_from_slice(&[0x01, 0x00, 0x00]); // truncated block
+    assert!(matches!(
+        zstd::decompress(&bad_zstd, 256 * 1024 * 1024),
+        Err(Error::Codec(_))
+    ));
+
+    // resize_dimension must not clobber child variable using a shadowed dimension of the same name.
+    let mem = Arc::new(MemoryStore::new());
+    let mut w =
+        NczarrWriter::new(mem.clone(), ZarrFormat::NczarrV2, WriteOptions::default()).unwrap();
+    w.define_dimension("", "time", 2, true).unwrap();
+    w.create_group("sub").unwrap();
+    w.define_dimension("sub", "time", 3, true).unwrap();
+    w.define_variable(
+        "",
+        VariableSpec::new("root_v", ZarrDType::Int32, vec!["time".into()], vec![2]),
+    )
+    .unwrap();
+    w.define_variable(
+        "sub",
+        VariableSpec::new("sub_v", ZarrDType::Int32, vec!["time".into()], vec![3]),
+    )
+    .unwrap();
+    w.resize_dimension("", "time", 5).unwrap();
+    w.write_variable_bytes("root_v", &[0u8; 5 * 4]).unwrap();
+    w.write_variable_bytes("sub/sub_v", &[0u8; 3 * 4]).unwrap();
+    w.finish().unwrap();
+
+    let ds = NczarrDataset::open(mem, OpenOptions::default()).unwrap();
+    assert_eq!(ds.array_metadata("root_v").unwrap().shape, vec![5]);
+    assert_eq!(ds.array_metadata("sub/sub_v").unwrap().shape, vec![3]);
+
+    // Multi-chunk unsharded read with explicit num_threads succeeds.
+    let pmem = Arc::new(MemoryStore::new());
+    let mut pw =
+        NczarrWriter::new(pmem.clone(), ZarrFormat::ZarrV2, WriteOptions::default()).unwrap();
+    pw.define_dimension("", "x", 16, false).unwrap();
+    pw.define_variable(
+        "",
+        VariableSpec::new("arr", ZarrDType::Float32, vec!["x".into()], vec![2]),
+    )
+    .unwrap();
+    let pvals: Vec<f32> = (0..16).map(|i| i as f32).collect();
+    pw.write_variable_bytes("arr", &f32_to_le(&pvals)).unwrap();
+    pw.finish().unwrap();
+    let pds = NczarrDataset::open(
+        pmem,
+        OpenOptions {
+            num_threads: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(le_to_f32(&pds.read_variable_bytes("arr").unwrap()), pvals);
 }

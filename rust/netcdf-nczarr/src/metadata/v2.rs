@@ -397,8 +397,16 @@ fn parse_v2_array(
         None => vec![0u8; dtype.byte_size()],
     };
 
+    if matches!(dtype, ZarrDType::FixedString(_)) && endian == Endian::Big {
+        return Err(Error::UnsupportedType(format!(
+            "{label}: big-endian fixed Unicode string dtype is not supported"
+        )));
+    }
     let mut codecs = Vec::new();
-    if endian == Endian::Big && dtype.byte_size() > 1 {
+    if endian == Endian::Big
+        && dtype.byte_size() > 1
+        && !matches!(dtype, ZarrDType::FixedBytes(_) | ZarrDType::FixedString(_))
+    {
         codecs.push(CodecSpec::Bytes { endian });
     }
     if let Some(filters) = zarray.get("filters").and_then(Value::as_array) {

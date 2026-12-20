@@ -12,7 +12,7 @@ use crate::key::{join_key, parse_nczarr_uri, validate_store_prefix, StoreKind};
 use crate::metadata::v2::{self, ZARRAY_KEY, ZATTRS_KEY, ZGROUP_KEY, ZMETADATA_KEY};
 use crate::metadata::v3::{self, ZARR_JSON_KEY};
 use crate::metadata::{ArrayMetadata, ArrayOrder, ChunkKeyEncoding, GroupMetadata, ZarrFormat};
-use crate::sharding::ShardingConfig;
+use crate::sharding::{ShardIndex, ShardingConfig};
 use crate::store::{DirectoryStore, ZarrStore, ZipStore};
 use netcdf_core::{NcAttribute, NcDimension, NcGroup, NcSliceInfo, NcSliceInfoElem, NcVariable};
 use serde_json::Value;
@@ -154,42 +154,104 @@ impl NczarrDataset {
         let meta = self.require_array(var_path)?;
         let elem_size = require_fixed_elem_size(&meta.dtype)?;
         if let Some(shard) = &meta.sharding {
-            let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
-            if chunk_coords.len() != inners_per_shard.len() {
+            let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
+            let has_array_transform = !array_codecs.is_empty() || meta.order == ArrayOrder::F;
+            if !has_array_transform {
+                let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
+                let (shard_coords, local_coords) =
+                    split_shard_coords(chunk_coords, &inners_per_shard)?;
+                let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
+                let inner_elems =
+                    checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
+                let maybe = if bytes_codecs.is_empty() {
+                    shard.fetch_inner_chunk(
+                        self.store.as_ref(),
+                        &shard_key,
+                        &meta.chunk_shape,
+                        &local_coords,
+                        elem_size,
+                        &self.options.limits,
+                        &self.options.registry,
+                    )?
+                } else if let Some(raw_shard) = self.store.get(&shard_key)? {
+                    let decoded_shard =
+                        decode_outer_bytes_codecs(raw_shard, &bytes_codecs, &self.options)?;
+                    let index = shard.decode_index_from_shard_bytes(
+                        &decoded_shard,
+                        &meta.chunk_shape,
+                        &self.options.limits,
+                        &self.options.registry,
+                    )?;
+                    shard.decode_inner_chunk_from_shard_bytes(
+                        &decoded_shard,
+                        &meta.chunk_shape,
+                        &index,
+                        &local_coords,
+                        elem_size,
+                        &self.options.limits,
+                        &self.options.registry,
+                    )?
+                } else {
+                    None
+                };
+                return match maybe {
+                    Some(bytes) => Ok(bytes),
+                    None => fill_buffer(&meta.fill_value, inner_elems),
+                };
+            }
+
+            let logical_inner = logical_inner_chunk_shape(&shard.chunk_shape, &array_codecs)?;
+            if chunk_coords.len() != logical_inner.len() {
                 return Err(Error::InvalidShape(format!(
                     "chunk coords rank {} != array rank {}",
                     chunk_coords.len(),
-                    inners_per_shard.len()
+                    logical_inner.len()
                 )));
             }
             let mut shard_coords = Vec::with_capacity(chunk_coords.len());
             let mut local_coords = Vec::with_capacity(chunk_coords.len());
-            for (&c, &per_shard) in chunk_coords.iter().zip(inners_per_shard.iter()) {
-                let ps = per_shard as u64;
-                shard_coords.push(c / ps);
-                local_coords.push((c % ps) as usize);
+            for (&c, (&ss, &is)) in chunk_coords
+                .iter()
+                .zip(meta.chunk_shape.iter().zip(logical_inner.iter()))
+            {
+                let per_shard = checked_div_ceil_u64(ss, is, "logical inner chunks per shard")?;
+                shard_coords.push(c / per_shard);
+                local_coords.push(c % per_shard);
             }
             let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
-            let inner_elems = checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
-            let maybe = shard.fetch_inner_chunk(
+            let shard_buf = decode_full_logical_shard(
                 self.store.as_ref(),
+                meta,
+                shard,
                 &shard_key,
-                &meta.chunk_shape,
-                &local_coords,
+                &array_codecs,
+                &bytes_codecs,
                 elem_size,
-                &self.options.limits,
-                &self.options.registry,
+                &self.options,
             )?;
-            return Ok(match maybe {
-                Some(bytes) => bytes,
-                None => fill_buffer(&meta.fill_value, inner_elems),
-            });
+            let shard_shape_usize = u64_dims_to_usize(&meta.chunk_shape, "shard dim")?;
+            let shard_strides = row_major_strides(&shard_shape_usize)?;
+            let origin: Vec<u64> = local_coords
+                .iter()
+                .zip(logical_inner.iter())
+                .map(|(&lc, &is)| lc.checked_mul(is))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Error::InvalidShape("inner chunk origin overflow".into()))?;
+            return extract_tile(
+                &shard_buf,
+                &meta.chunk_shape,
+                &shard_strides,
+                &origin,
+                &logical_inner,
+                &meta.fill_value,
+                elem_size,
+            );
         }
 
         let key = meta.key_encoding.chunk_key(&meta.path, chunk_coords);
         let chunk_elems = checked_product_usize(&meta.chunk_shape, "chunk elements")?;
         let Some(raw) = self.store.get(&key)? else {
-            return Ok(fill_buffer(&meta.fill_value, chunk_elems));
+            return fill_buffer(&meta.fill_value, chunk_elems);
         };
         decode_v2_or_v3_chunk(meta, raw, elem_size, &self.options)
     }
@@ -253,16 +315,22 @@ impl NczarrDataset {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| Error::InvalidShape("output slice element count overflow".into()))?;
-        let mut output = fill_buffer(&meta.fill_value, total_out_elems);
+        let mut output = fill_buffer(&meta.fill_value, total_out_elems)?;
         if total_out_elems == 0 {
             return Ok(output);
         }
 
-        let tile_shape: &[u64] = meta
-            .sharding
-            .as_ref()
-            .map(|s| s.chunk_shape.as_slice())
-            .unwrap_or(&meta.chunk_shape);
+        let (array_codecs, bytes_codecs) = if meta.sharding.is_some() {
+            split_outer_codecs(&meta.codecs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_shard_array_transform =
+            meta.sharding.is_some() && (!array_codecs.is_empty() || meta.order == ArrayOrder::F);
+        let tile_shape: &[u64] = match &meta.sharding {
+            Some(s) if !has_shard_array_transform => s.chunk_shape.as_slice(),
+            _ => &meta.chunk_shape,
+        };
         let tile_shape_usize: Vec<usize> = tile_shape
             .iter()
             .map(|&d| {
@@ -274,7 +342,10 @@ impl NczarrDataset {
         // Determine tile index intervals intersecting the requested slice.
         let mut tile_ranges = Vec::with_capacity(ndim);
         for (&(start, count, step), &tlen) in ranges.iter().zip(tile_shape.iter()) {
-            let last = start + (count - 1) * step;
+            let last = (count - 1)
+                .checked_mul(step)
+                .and_then(|d| start.checked_add(d))
+                .ok_or_else(|| Error::InvalidShape("slice upper bound overflow".into()))?;
             let t0 = start / tlen;
             let t1 = last / tlen;
             tile_ranges.push((t0, t1));
@@ -304,77 +375,144 @@ impl NczarrDataset {
 
         // Fetch tiles (batch/parallel for unsharded, cached-index targeted range fetch for sharded).
         let tile_buffers = if let Some(shard) = &meta.sharding {
-            let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
-            let inner_elems = checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
-            let mut index_cache: HashMap<String, Option<Vec<Option<(u64, u64)>>>> = HashMap::new();
-            let mut out_bufs = Vec::with_capacity(n_tiles);
-            for coords in &tile_coords_list {
-                let mut shard_coords = Vec::with_capacity(coords.len());
-                let mut local_coords = Vec::with_capacity(coords.len());
-                for (&c, &per_shard) in coords.iter().zip(inners_per_shard.iter()) {
-                    let ps = per_shard as u64;
-                    shard_coords.push(c / ps);
-                    local_coords.push((c % ps) as usize);
+            if has_shard_array_transform {
+                let mut out_bufs = Vec::with_capacity(n_tiles);
+                for coords in &tile_coords_list {
+                    let shard_key = meta.key_encoding.chunk_key(&meta.path, coords);
+                    out_bufs.push(decode_full_logical_shard(
+                        self.store.as_ref(),
+                        meta,
+                        shard,
+                        &shard_key,
+                        &array_codecs,
+                        &bytes_codecs,
+                        elem_size,
+                        &self.options,
+                    )?);
                 }
-                let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
-                let cached_idx = match index_cache.get(&shard_key) {
-                    Some(v) => v,
-                    None => {
-                        let loaded = shard.fetch_index(
+                out_bufs
+            } else if bytes_codecs.is_empty() {
+                let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
+                let inner_elems =
+                    checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
+                let mut index_cache: HashMap<String, Option<ShardIndex>> = HashMap::new();
+                let mut out_bufs = Vec::with_capacity(n_tiles);
+                for coords in &tile_coords_list {
+                    let (shard_coords, local_coords) =
+                        split_shard_coords(coords, &inners_per_shard)?;
+                    let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
+                    let cached_idx = match index_cache.get(&shard_key) {
+                        Some(v) => v,
+                        None => {
+                            let loaded = shard.fetch_index(
+                                self.store.as_ref(),
+                                &shard_key,
+                                &meta.chunk_shape,
+                                &self.options.limits,
+                                &self.options.registry,
+                            )?;
+                            index_cache.entry(shard_key.clone()).or_insert(loaded)
+                        }
+                    };
+                    let maybe = match cached_idx {
+                        Some(idx) => shard.fetch_inner_chunk_with_index(
                             self.store.as_ref(),
                             &shard_key,
                             &meta.chunk_shape,
+                            idx,
+                            &local_coords,
+                            elem_size,
                             &self.options.limits,
                             &self.options.registry,
-                        )?;
-                        index_cache.entry(shard_key.clone()).or_insert(loaded)
-                    }
-                };
-                let maybe = match cached_idx {
-                    Some(idx) => shard.fetch_inner_chunk_with_index(
-                        self.store.as_ref(),
-                        &shard_key,
-                        &meta.chunk_shape,
-                        idx,
-                        &local_coords,
-                        elem_size,
-                        &self.options.limits,
-                        &self.options.registry,
-                    )?,
-                    None => None,
-                };
-                out_bufs.push(match maybe {
-                    Some(b) => b,
-                    None => fill_buffer(&meta.fill_value, inner_elems),
-                });
+                        )?,
+                        None => None,
+                    };
+                    out_bufs.push(match maybe {
+                        Some(b) => b,
+                        None => fill_buffer(&meta.fill_value, inner_elems)?,
+                    });
+                }
+                out_bufs
+            } else {
+                let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
+                let inner_elems =
+                    checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
+                let mut shard_cache: HashMap<String, Option<(Vec<u8>, ShardIndex)>> =
+                    HashMap::new();
+                let mut out_bufs = Vec::with_capacity(n_tiles);
+                for coords in &tile_coords_list {
+                    let (shard_coords, local_coords) =
+                        split_shard_coords(coords, &inners_per_shard)?;
+                    let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
+                    let cached = match shard_cache.get(&shard_key) {
+                        Some(v) => v,
+                        None => {
+                            let loaded = match self.store.get(&shard_key)? {
+                                Some(raw_shard) => {
+                                    let decoded = decode_outer_bytes_codecs(
+                                        raw_shard,
+                                        &bytes_codecs,
+                                        &self.options,
+                                    )?;
+                                    let idx = shard.decode_index_from_shard_bytes(
+                                        &decoded,
+                                        &meta.chunk_shape,
+                                        &self.options.limits,
+                                        &self.options.registry,
+                                    )?;
+                                    Some((decoded, idx))
+                                }
+                                None => None,
+                            };
+                            shard_cache.entry(shard_key.clone()).or_insert(loaded)
+                        }
+                    };
+                    let maybe = match cached {
+                        Some((decoded, idx)) => shard.decode_inner_chunk_from_shard_bytes(
+                            decoded,
+                            &meta.chunk_shape,
+                            idx,
+                            &local_coords,
+                            elem_size,
+                            &self.options.limits,
+                            &self.options.registry,
+                        )?,
+                        None => None,
+                    };
+                    out_bufs.push(match maybe {
+                        Some(b) => b,
+                        None => fill_buffer(&meta.fill_value, inner_elems)?,
+                    });
+                }
+                out_bufs
             }
-            out_bufs
         } else {
             let keys: Vec<String> = tile_coords_list
                 .iter()
                 .map(|c| meta.key_encoding.chunk_key(&meta.path, c))
                 .collect();
             let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-            let raw_items = self.store.get_many(&key_refs)?;
             let chunk_elems = checked_product_usize(tile_shape, "chunk elements")?;
             let decode_one = |raw_opt: Option<Vec<u8>>| -> Result<Vec<u8>> {
                 match raw_opt {
                     Some(raw) => decode_v2_or_v3_chunk(meta, raw, elem_size, &self.options),
-                    None => Ok(fill_buffer(&meta.fill_value, chunk_elems)),
+                    None => fill_buffer(&meta.fill_value, chunk_elems),
                 }
             };
             #[cfg(feature = "rayon")]
             {
-                if raw_items.len() >= 4 && netcdf_planner::should_parallelize(raw_items.len(), 4) {
+                if key_refs.len() >= 4 && netcdf_planner::should_parallelize(key_refs.len(), 4) {
                     use rayon::prelude::*;
                     let threads = self.options.num_threads;
                     netcdf_planner::run_with_threads(threads, || {
+                        let raw_items = self.store.get_many(&key_refs)?;
                         raw_items
                             .into_par_iter()
                             .map(decode_one)
                             .collect::<Result<Vec<_>>>()
                     })?
                 } else {
+                    let raw_items = self.store.get_many(&key_refs)?;
                     raw_items
                         .into_iter()
                         .map(decode_one)
@@ -383,6 +521,7 @@ impl NczarrDataset {
             }
             #[cfg(not(feature = "rayon"))]
             {
+                let raw_items = self.store.get_many(&key_refs)?;
                 raw_items
                     .into_iter()
                     .map(decode_one)
@@ -413,6 +552,233 @@ impl NczarrDataset {
             .get(norm)
             .ok_or_else(|| Error::NotFound(format!("variable '{norm}' not found")))
     }
+}
+
+fn u64_dims_to_usize(dims: &[u64], label: &str) -> Result<Vec<usize>> {
+    dims.iter()
+        .map(|&d| {
+            usize::try_from(d).map_err(|_| Error::InvalidShape(format!("{label} exceeds usize")))
+        })
+        .collect()
+}
+
+fn split_shard_coords(
+    coords: &[u64],
+    inners_per_shard: &[usize],
+) -> Result<(Vec<u64>, Vec<usize>)> {
+    if coords.len() != inners_per_shard.len() {
+        return Err(Error::InvalidShape(format!(
+            "chunk coords rank {} != array rank {}",
+            coords.len(),
+            inners_per_shard.len()
+        )));
+    }
+    let mut shard_coords = Vec::with_capacity(coords.len());
+    let mut local_coords = Vec::with_capacity(coords.len());
+    for (&c, &per_shard) in coords.iter().zip(inners_per_shard.iter()) {
+        let ps = per_shard as u64;
+        shard_coords.push(c / ps);
+        local_coords.push((c % ps) as usize);
+    }
+    Ok((shard_coords, local_coords))
+}
+
+fn split_outer_codecs(codecs: &[CodecSpec]) -> (Vec<CodecSpec>, Vec<CodecSpec>) {
+    let mut array_codecs = Vec::new();
+    let mut bytes_codecs = Vec::new();
+    for c in codecs {
+        if matches!(c, CodecSpec::Transpose { .. }) {
+            array_codecs.push(c.clone());
+        } else {
+            bytes_codecs.push(c.clone());
+        }
+    }
+    (array_codecs, bytes_codecs)
+}
+
+fn decode_outer_bytes_codecs(
+    raw: Vec<u8>,
+    bytes_codecs: &[CodecSpec],
+    options: &OpenOptions,
+) -> Result<Vec<u8>> {
+    if bytes_codecs.is_empty() {
+        return Ok(raw);
+    }
+    decode_pipeline(
+        raw,
+        bytes_codecs,
+        &[],
+        1,
+        None,
+        &options.limits,
+        &options.registry,
+    )
+}
+
+fn apply_outer_array_encode(
+    mut data: Vec<u8>,
+    logical_shape: &[u64],
+    array_codecs: &[CodecSpec],
+    order: ArrayOrder,
+    elem_size: usize,
+    registry: &CodecRegistry,
+) -> Result<(Vec<u8>, Vec<u64>)> {
+    let mut cur_shape = logical_shape.to_vec();
+    for codec in array_codecs {
+        let cur_usize = u64_dims_to_usize(&cur_shape, "shard dim")?;
+        data = encode_pipeline(
+            data,
+            std::slice::from_ref(codec),
+            &cur_usize,
+            elem_size,
+            registry,
+        )?;
+        if let CodecSpec::Transpose { order: perm } = codec {
+            cur_shape = perm.iter().map(|&ax| cur_shape[ax]).collect();
+        }
+    }
+    if order == ArrayOrder::F && cur_shape.len() > 1 {
+        let cur_usize = u64_dims_to_usize(&cur_shape, "shard dim")?;
+        let rev_perm: Vec<usize> = (0..cur_shape.len()).rev().collect();
+        data = transpose_bytes(&data, &cur_usize, elem_size, &rev_perm)?;
+    }
+    Ok((data, cur_shape))
+}
+
+fn forward_array_shape(logical_shape: &[u64], array_codecs: &[CodecSpec]) -> Result<Vec<u64>> {
+    let mut cur = logical_shape.to_vec();
+    for codec in array_codecs {
+        if let CodecSpec::Transpose { order: perm } = codec {
+            if perm.len() != cur.len() || perm.iter().any(|&ax| ax >= cur.len()) {
+                return Err(Error::InvalidMetadata(format!(
+                    "invalid transpose permutation {perm:?} for rank {}",
+                    cur.len()
+                )));
+            }
+            cur = perm.iter().map(|&ax| cur[ax]).collect();
+        }
+    }
+    Ok(cur)
+}
+
+fn logical_inner_chunk_shape(
+    physical_inner: &[u64],
+    array_codecs: &[CodecSpec],
+) -> Result<Vec<u64>> {
+    let mut cur = physical_inner.to_vec();
+    for codec in array_codecs.iter().rev() {
+        if let CodecSpec::Transpose { order: perm } = codec {
+            if perm.len() != cur.len() {
+                return Err(Error::InvalidMetadata(format!(
+                    "transpose order length {} != rank {}",
+                    perm.len(),
+                    cur.len()
+                )));
+            }
+            let mut next = vec![0u64; cur.len()];
+            for (dst_ax, &src_ax) in perm.iter().enumerate() {
+                if src_ax >= cur.len() {
+                    return Err(Error::InvalidMetadata(format!(
+                        "invalid transpose axis {src_ax} for rank {}",
+                        cur.len()
+                    )));
+                }
+                next[src_ax] = cur[dst_ax];
+            }
+            cur = next;
+        }
+    }
+    Ok(cur)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_full_logical_shard(
+    store: &dyn ZarrStore,
+    meta: &ArrayMetadata,
+    shard: &ShardingConfig,
+    shard_key: &str,
+    array_codecs: &[CodecSpec],
+    bytes_codecs: &[CodecSpec],
+    elem_size: usize,
+    options: &OpenOptions,
+) -> Result<Vec<u8>> {
+    let logical_elems = checked_product_usize(&meta.chunk_shape, "shard elements")?;
+    let mut physical_shape = forward_array_shape(&meta.chunk_shape, array_codecs)?;
+    let Some(raw_shard) = store.get(shard_key)? else {
+        return fill_buffer(&meta.fill_value, logical_elems);
+    };
+    let decoded_shard_bytes = decode_outer_bytes_codecs(raw_shard, bytes_codecs, options)?;
+    let index = shard.decode_index_from_shard_bytes(
+        &decoded_shard_bytes,
+        &physical_shape,
+        &options.limits,
+        &options.registry,
+    )?;
+    let grid = shard.chunks_per_shard(&physical_shape)?;
+    let n_inner = grid
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidShape("inner chunk count overflow".into()))?;
+    let physical_elems = checked_product_usize(&physical_shape, "physical shard elements")?;
+    let mut physical_buf = fill_buffer(&meta.fill_value, physical_elems)?;
+    let phys_usize = u64_dims_to_usize(&physical_shape, "shard dim")?;
+    let inner_usize = u64_dims_to_usize(&shard.chunk_shape, "inner chunk dim")?;
+    let out_strides = row_major_strides(&phys_usize)?;
+    let tile_strides = row_major_strides(&inner_usize)?;
+    let full_ranges: Vec<(u64, u64, u64)> = physical_shape.iter().map(|&d| (0, d, 1)).collect();
+
+    for iflat in 0..n_inner {
+        let icoords = unravel_index(iflat, &grid);
+        if let Some(inner_buf) = shard.decode_inner_chunk_from_shard_bytes(
+            &decoded_shard_bytes,
+            &physical_shape,
+            &index,
+            &icoords,
+            elem_size,
+            &options.limits,
+            &options.registry,
+        )? {
+            let coords_u64: Vec<u64> = icoords.iter().map(|&c| c as u64).collect();
+            copy_tile_into_slice(
+                &inner_buf,
+                &coords_u64,
+                &shard.chunk_shape,
+                &tile_strides,
+                &full_ranges,
+                &out_strides,
+                elem_size,
+                &mut physical_buf,
+            )?;
+        }
+    }
+
+    if meta.order == ArrayOrder::F && physical_shape.len() > 1 {
+        let rev_shape: Vec<usize> = u64_dims_to_usize(&physical_shape, "shard dim")?
+            .into_iter()
+            .rev()
+            .collect();
+        let rev_perm: Vec<usize> = (0..physical_shape.len()).rev().collect();
+        physical_buf = transpose_bytes(&physical_buf, &rev_shape, elem_size, &rev_perm)?;
+    }
+
+    let expected_logical_bytes = logical_elems
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::InvalidShape("shard byte size overflow".into()))?;
+    for codec in array_codecs.iter().rev() {
+        let prev_shape = logical_inner_chunk_shape(&physical_shape, std::slice::from_ref(codec))?;
+        let prev_usize = u64_dims_to_usize(&prev_shape, "shard dim")?;
+        physical_buf = decode_pipeline(
+            physical_buf,
+            std::slice::from_ref(codec),
+            &prev_usize,
+            elem_size,
+            Some(expected_logical_bytes),
+            &options.limits,
+            &options.registry,
+        )?;
+        physical_shape = prev_shape;
+    }
+    Ok(physical_buf)
 }
 
 fn decode_v2_or_v3_chunk(
@@ -477,8 +843,12 @@ fn copy_tile_into_slice(
     let mut overlap_counts = Vec::with_capacity(ndim);
     for d in 0..ndim {
         let (start, count, step) = ranges[d];
-        let tile_lo = tile_coords[d] * tile_shape[d];
-        let tile_hi = tile_lo + tile_shape[d];
+        let tile_lo = tile_coords[d]
+            .checked_mul(tile_shape[d])
+            .ok_or_else(|| Error::InvalidShape("tile lower bound overflow".into()))?;
+        let tile_hi = tile_lo
+            .checked_add(tile_shape[d])
+            .ok_or_else(|| Error::InvalidShape("tile upper bound overflow".into()))?;
         let first_k = if start >= tile_lo {
             0
         } else {
@@ -552,15 +922,19 @@ fn require_fixed_elem_size(dtype: &ZarrDType) -> Result<usize> {
     Ok(sz)
 }
 
-fn fill_buffer(fill_elem: &[u8], count: usize) -> Vec<u8> {
+fn fill_buffer(fill_elem: &[u8], count: usize) -> Result<Vec<u8>> {
     if fill_elem.is_empty() || count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity(fill_elem.len() * count);
+    let total = fill_elem
+        .len()
+        .checked_mul(count)
+        .ok_or_else(|| Error::InvalidShape("fill buffer byte size overflow".into()))?;
+    let mut out = Vec::with_capacity(total);
     for _ in 0..count {
         out.extend_from_slice(fill_elem);
     }
-    out
+    Ok(out)
 }
 
 fn build_nc_group_tree(
@@ -651,15 +1025,15 @@ fn build_nc_group_tree(
     }
 }
 
-fn find_dim_in_ancestors<'a>(
+fn find_dim_with_owner<'a>(
     groups: &'a BTreeMap<String, GroupMetadata>,
     mut group_path: &'a str,
     dim_name: &str,
-) -> Option<&'a NcDimension> {
+) -> Option<(&'a str, &'a NcDimension)> {
     loop {
         if let Some(g) = groups.get(group_path) {
             if let Some(d) = g.dimensions.iter().find(|d| d.name == dim_name) {
-                return Some(d);
+                return Some((group_path, d));
             }
         }
         if group_path.is_empty() {
@@ -667,6 +1041,14 @@ fn find_dim_in_ancestors<'a>(
         }
         group_path = group_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
     }
+}
+
+fn find_dim_in_ancestors<'a>(
+    groups: &'a BTreeMap<String, GroupMetadata>,
+    group_path: &'a str,
+    dim_name: &str,
+) -> Option<&'a NcDimension> {
+    find_dim_with_owner(groups, group_path, dim_name).map(|(_, d)| d)
 }
 
 /// Options controlling how [`NczarrWriter`] emits metadata and chunks.
@@ -978,6 +1360,12 @@ impl NczarrWriter {
         };
         for (ap, ameta) in &mut self.arrays {
             if norm.is_empty() || ap.starts_with(&scope_prefix) {
+                let parent = ap.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                let owned_here = find_dim_with_owner(&self.groups, parent, dim_name)
+                    .is_some_and(|(owner, _)| owner == norm);
+                if !owned_here {
+                    continue;
+                }
                 for (i, dn) in ameta.dim_names.iter().enumerate() {
                     if dn == dim_name {
                         ameta.shape[i] = new_size;
@@ -1026,7 +1414,37 @@ impl NczarrWriter {
             let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
             let key = meta.key_encoding.chunk_key(&meta.path, &coords);
             let encoded = if let Some(shard) = &meta.sharding {
-                let grid = shard.chunks_per_shard(&meta.chunk_shape)?;
+                let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
+                let has_outer_array = !array_codecs.is_empty() || meta.order == ArrayOrder::F;
+                let (shard_data, physical_shape, physical_strides) = if has_outer_array {
+                    let logical_origin: Vec<u64> = (0..ndim)
+                        .map(|d| coords[d].checked_mul(meta.chunk_shape[d]))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| Error::InvalidShape("shard origin overflow".into()))?;
+                    let logical_tile = extract_tile(
+                        data,
+                        &meta.shape,
+                        &data_strides,
+                        &logical_origin,
+                        &meta.chunk_shape,
+                        &meta.fill_value,
+                        elem_size,
+                    )?;
+                    let (transformed, phys_shape) = apply_outer_array_encode(
+                        logical_tile,
+                        &meta.chunk_shape,
+                        &array_codecs,
+                        meta.order,
+                        elem_size,
+                        &self.options.registry,
+                    )?;
+                    let phys_usize = u64_dims_to_usize(&phys_shape, "shard dim")?;
+                    let phys_strides = row_major_strides(&phys_usize)?;
+                    (Some((transformed, phys_strides)), phys_shape, None)
+                } else {
+                    (None, meta.chunk_shape.clone(), Some(&data_strides))
+                };
+                let grid = shard.chunks_per_shard(&physical_shape)?;
                 let n_inner = grid
                     .iter()
                     .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -1034,37 +1452,68 @@ impl NczarrWriter {
                 let mut inner_bufs = Vec::with_capacity(n_inner);
                 for iflat in 0..n_inner {
                     let icoords = unravel_index(iflat, &grid);
-                    let global_origin: Vec<u64> = (0..ndim)
-                        .map(|d| {
-                            coords[d] * meta.chunk_shape[d]
-                                + (icoords[d] as u64) * shard.chunk_shape[d]
-                        })
-                        .collect();
-                    let overlaps = (0..ndim).all(|d| global_origin[d] < meta.shape[d]);
-                    if !overlaps {
-                        inner_bufs.push(None);
-                    } else {
+                    if let Some((ref transformed, ref phys_strides)) = shard_data {
+                        let local_origin: Vec<u64> = (0..ndim)
+                            .map(|d| (icoords[d] as u64).checked_mul(shard.chunk_shape[d]))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(|| {
+                                Error::InvalidShape("inner chunk origin overflow".into())
+                            })?;
                         let tile = extract_tile(
-                            data,
-                            &meta.shape,
-                            &data_strides,
-                            &global_origin,
+                            transformed,
+                            &physical_shape,
+                            phys_strides,
+                            &local_origin,
                             &shard.chunk_shape,
                             &meta.fill_value,
                             elem_size,
                         )?;
                         inner_bufs.push(Some(tile));
+                    } else {
+                        let global_origin: Vec<u64> = (0..ndim)
+                            .map(|d| {
+                                let base = coords[d].checked_mul(meta.chunk_shape[d])?;
+                                let off = (icoords[d] as u64).checked_mul(shard.chunk_shape[d])?;
+                                base.checked_add(off)
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(|| {
+                                Error::InvalidShape("inner chunk global origin overflow".into())
+                            })?;
+                        let overlaps = (0..ndim).all(|d| global_origin[d] < meta.shape[d]);
+                        if !overlaps {
+                            inner_bufs.push(None);
+                        } else {
+                            let strides = physical_strides.unwrap_or(&data_strides);
+                            let tile = extract_tile(
+                                data,
+                                &meta.shape,
+                                strides,
+                                &global_origin,
+                                &shard.chunk_shape,
+                                &meta.fill_value,
+                                elem_size,
+                            )?;
+                            inner_bufs.push(Some(tile));
+                        }
                     }
                 }
-                shard.encode_shard(
-                    &meta.chunk_shape,
+                let raw_shard = shard.encode_shard(
+                    &physical_shape,
                     &inner_bufs,
                     elem_size,
                     &self.options.registry,
-                )?
+                )?;
+                if bytes_codecs.is_empty() {
+                    raw_shard
+                } else {
+                    encode_pipeline(raw_shard, &bytes_codecs, &[], 1, &self.options.registry)?
+                }
             } else {
-                let global_origin: Vec<u64> =
-                    (0..ndim).map(|d| coords[d] * meta.chunk_shape[d]).collect();
+                let global_origin: Vec<u64> = (0..ndim)
+                    .map(|d| coords[d].checked_mul(meta.chunk_shape[d]))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::InvalidShape("chunk origin overflow".into()))?;
                 let mut tile = extract_tile(
                     data,
                     &meta.shape,
@@ -1202,7 +1651,7 @@ fn extract_tile(
 ) -> Result<Vec<u8>> {
     let ndim = array_shape.len();
     let tile_elems = checked_product_usize(tile_shape, "tile elements")?;
-    let mut tile = fill_buffer(fill_elem, tile_elems);
+    let mut tile = fill_buffer(fill_elem, tile_elems)?;
     if ndim == 0 {
         tile[..elem_size].copy_from_slice(&data[..elem_size]);
         return Ok(tile);
