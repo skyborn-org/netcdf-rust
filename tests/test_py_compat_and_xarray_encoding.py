@@ -551,7 +551,7 @@ def test_compat_edge_validation_and_atomic_writes(
         tv.calendar = "standard"
         tv[:] = np.array([0.0, np.nan, 2.0], dtype=np.float64)
     with netcdfrust.Dataset(nan_path, "r") as ds:
-        with pytest.raises(ValueError, match="ascending"):
+        with pytest.raises(ValueError, match="monotonic"):
             netcdfrust.date2index(
                 netcdfrust.num2date(0.0, ds["time"].units, ds["time"].calendar),
                 ds["time"],
