@@ -132,7 +132,7 @@ impl Parser {
             }
             // Global / group attributes may appear in any section (e.g. after variables).
             if self.is_attr_decl() {
-                let attr = self.parse_attr_def()?;
+                let attr = self.parse_attr_def(&group)?;
                 if let Some(var_name) = attr.var_name.clone() {
                     if let Some(var) = group.variables.iter_mut().find(|v| v.name == var_name) {
                         var.attributes.push(attr);
@@ -184,12 +184,33 @@ impl Parser {
         let colon = self.peek_at(1);
         let attr = self.peek_at(2);
         let eq = self.peek_at(3);
-        colon.kind == TokenKind::Colon
-            && matches!(&attr.kind, TokenKind::Ident(_))
-            && eq.kind == TokenKind::Equals
-            && attr.span.line == colon.span.line
-            && attr.span.column == colon.span.column + 1
-            && group.variables.iter().any(|v| v.name == *word)
+        let TokenKind::Ident(attr_name) = &attr.kind else {
+            return false;
+        };
+        if colon.kind != TokenKind::Colon
+            || eq.kind != TokenKind::Equals
+            || !group.variables.iter().any(|v| v.name == *word)
+        {
+            return false;
+        }
+        let tight = attr.span.line == colon.span.line && attr.span.column == colon.span.column + 1;
+        if tight {
+            return true;
+        }
+        if attr.span.line != colon.span.line {
+            return false;
+        }
+        match word.as_str() {
+            "data" => !group.variables.iter().any(|v| v.name == *attr_name),
+            "dimensions" => {
+                !matches!(self.peek_at(4).kind, TokenKind::Int { .. })
+                    && !matches!(
+                        &self.peek_at(4).kind,
+                        TokenKind::Ident(s) if s.eq_ignore_ascii_case("UNLIMITED")
+                    )
+            }
+            _ => true,
+        }
     }
 
     fn try_consume_section_header(&mut self, group: &CdlGroup) -> Result<Option<Section>> {
@@ -247,15 +268,30 @@ impl Parser {
         }
     }
 
-    fn parse_attr_def(&mut self) -> Result<CdlAttrDef> {
+    fn parse_attr_def(&mut self, group: &CdlGroup) -> Result<CdlAttrDef> {
         let start = self.peek().span;
-        let explicit_type =
-            if self.peek().kind != TokenKind::Colon && self.peek_at(1).kind != TokenKind::Colon {
-                let (ty_name, _) = self.expect_ident("attribute type")?;
-                Some(parse_type_ref(&ty_name))
-            } else {
-                None
-            };
+        let typed_global = match (&self.peek().kind, &self.peek_at(1).kind) {
+            (TokenKind::Ident(word), TokenKind::Colon) => {
+                let colon = self.peek_at(1);
+                let spaced = colon.span.line != start.line
+                    || colon.span.column > start.column + word.chars().count();
+                let is_known_type = !matches!(parse_type_ref(word), CdlTypeRef::Named(_))
+                    || group
+                        .types
+                        .iter()
+                        .any(|t| type_def_name(t) == word.as_str());
+                spaced && is_known_type && !group.variables.iter().any(|v| v.name == *word)
+            }
+            _ => false,
+        };
+        let explicit_type = if typed_global
+            || (self.peek().kind != TokenKind::Colon && self.peek_at(1).kind != TokenKind::Colon)
+        {
+            let (ty_name, _) = self.expect_ident("attribute type")?;
+            Some(parse_type_ref(&ty_name))
+        } else {
+            None
+        };
 
         let var_name = if self.peek().kind == TokenKind::Colon {
             None
@@ -655,6 +691,15 @@ static EOF_TOKEN: Token = Token {
     kind: TokenKind::Eof,
     span: Span::new(0, 0),
 };
+
+fn type_def_name(td: &CdlTypeDef) -> &str {
+    match td {
+        CdlTypeDef::Compound { name, .. }
+        | CdlTypeDef::Enum { name, .. }
+        | CdlTypeDef::VLen { name, .. }
+        | CdlTypeDef::Opaque { name, .. } => name.as_str(),
+    }
+}
 
 fn parse_type_ref(raw: &str) -> CdlTypeRef {
     match raw {

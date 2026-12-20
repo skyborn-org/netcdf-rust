@@ -353,19 +353,19 @@ fn dap4_namespaced_root_other_xml_exact_f32_and_allocation_bounds() {
         ));
     }
 
-    // Cross-chunk CRLF delimiter: chunk 0 ends with "\r\n", chunk 1 starts with "\r\n" + payload.
-    let dmr_half = br#"<Dataset name="split"><Int32 name="x"/></Dataset>"#;
+    // Cross-chunk bytes starting with "\r\n" belong to binary payload, never DMR delimiter stripping.
+    let dmr_half = br#"<Dataset name="split"><Int16 name="x"/></Dataset>"#;
     let mut c0 = dmr_half.to_vec();
     c0.extend_from_slice(b"\r\n");
-    let mut c1 = b"\r\n".to_vec();
-    push_var_with_crc(&mut c1, &99i32.to_le_bytes(), ByteOrder::Little, true);
+    let mut c1 = Vec::new();
+    push_var_with_crc(&mut c1, b"\r\n", ByteOrder::Little, true);
     let mut split_wire = make_chunk(CHUNK_LITTLE_ENDIAN, &c0);
     split_wire.extend_from_slice(&make_chunk(CHUNK_END, &c1));
     let split_decoded =
         decode_dap4_response(&split_wire, ChecksumMode::Verify, &DapLimits::default()).unwrap();
     assert_eq!(
         split_decoded.variable("/x").unwrap().data,
-        DapData::Int32(vec![99])
+        DapData::Int16(vec![i16::from_le_bytes(*b"\r\n")])
     );
 
     // Dimensioned Sequence rejected cleanly instead of dropping elements.
@@ -375,4 +375,81 @@ fn dap4_namespaced_root_other_xml_exact_f32_and_allocation_bounds() {
         decode_dap4_response(&dim_seq_wire, ChecksumMode::None, &DapLimits::default()),
         Err(Error::Unsupported(_))
     ));
+}
+
+#[test]
+fn dap4_preserves_leading_lf_and_crlf_payload_bytes() {
+    let dmr_i32 = br#"<Dataset name="lf"><Int32 name="x"/></Dataset>"#;
+    let dmr_i8 = br#"<Dataset name="crlf"><Int8 name="a"/><Int8 name="b"/></Dataset>"#;
+
+    for mode in [ChecksumMode::Verify, ChecksumMode::None] {
+        let with_crc = mode == ChecksumMode::Verify;
+
+        // 1) Chunk 0 ends with "\n", Chunk 1 starts with LE Int32 = 10 ([0x0A, 0, 0, 0]).
+        let mut c0 = dmr_i32.to_vec();
+        c0.push(b'\n');
+        let mut c1 = Vec::new();
+        push_var_with_crc(&mut c1, &10i32.to_le_bytes(), ByteOrder::Little, with_crc);
+        let mut wire = make_chunk(CHUNK_LITTLE_ENDIAN, &c0);
+        wire.extend_from_slice(&make_chunk(CHUNK_END, &c1));
+        let dec = decode_dap4_response(&wire, mode, &DapLimits::default()).unwrap();
+        assert_eq!(dec.variable("/x").unwrap().data, DapData::Int32(vec![10]));
+
+        // 2) Chunk 0 ends with "</Dataset>" (no newline), Chunk 1 starts with [0x0D, 0x0A, 0, 0].
+        let mut c1_crlf = Vec::new();
+        push_var_with_crc(
+            &mut c1_crlf,
+            &0x0A0Di32.to_le_bytes(),
+            ByteOrder::Little,
+            with_crc,
+        );
+        let mut wire_none = make_chunk(CHUNK_LITTLE_ENDIAN, dmr_i32);
+        wire_none.extend_from_slice(&make_chunk(CHUNK_END, &c1_crlf));
+        let dec_none = decode_dap4_response(&wire_none, mode, &DapLimits::default()).unwrap();
+        assert_eq!(
+            dec_none.variable("/x").unwrap().data,
+            DapData::Int32(vec![0x0A0D])
+        );
+
+        // 3) Chunk 0 ends with "\r\n", Chunk 1 starts with Int8 = 13, Int8 = 10.
+        let mut c0_crlf = dmr_i8.to_vec();
+        c0_crlf.extend_from_slice(b"\r\n");
+        let mut c1_i8 = Vec::new();
+        push_var_with_crc(&mut c1_i8, &[0x0Du8], ByteOrder::Little, with_crc);
+        push_var_with_crc(&mut c1_i8, &[0x0Au8], ByteOrder::Little, with_crc);
+        let mut wire_i8 = make_chunk(CHUNK_LITTLE_ENDIAN, &c0_crlf);
+        wire_i8.extend_from_slice(&make_chunk(CHUNK_END, &c1_i8));
+        let dec_i8 = decode_dap4_response(&wire_i8, mode, &DapLimits::default()).unwrap();
+        assert_eq!(dec_i8.variable("/a").unwrap().data, DapData::Int8(vec![13]));
+        assert_eq!(dec_i8.variable("/b").unwrap().data, DapData::Int8(vec![10]));
+
+        // 4) Single-chunk body: "</Dataset>\n" + [0x0A, 0, 0, 0].
+        let mut single = dmr_i32.to_vec();
+        single.push(b'\n');
+        push_var_with_crc(
+            &mut single,
+            &10i32.to_le_bytes(),
+            ByteOrder::Little,
+            with_crc,
+        );
+        let wire_single = make_chunk(CHUNK_LITTLE_ENDIAN | CHUNK_END, &single);
+        let dec_single = decode_dap4_response(&wire_single, mode, &DapLimits::default()).unwrap();
+        assert_eq!(
+            dec_single.variable("/x").unwrap().data,
+            DapData::Int32(vec![10])
+        );
+
+        // 5) Multi-chunk DMR fallback: DMR split across chunks 0 & 1 ending in "\n", data in chunk 2.
+        let split_at = dmr_i32.len() / 2;
+        let mut m1 = dmr_i32[split_at..].to_vec();
+        m1.push(b'\n');
+        let mut wire_multi = make_chunk(CHUNK_LITTLE_ENDIAN, &dmr_i32[..split_at]);
+        wire_multi.extend_from_slice(&make_chunk(0, &m1));
+        wire_multi.extend_from_slice(&make_chunk(CHUNK_END, &c1));
+        let dec_multi = decode_dap4_response(&wire_multi, mode, &DapLimits::default()).unwrap();
+        assert_eq!(
+            dec_multi.variable("/x").unwrap().data,
+            DapData::Int32(vec![10])
+        );
+    }
 }

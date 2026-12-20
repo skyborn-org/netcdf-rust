@@ -429,8 +429,7 @@ impl StdHttpTransport {
             )));
         }
 
-        let addr_str = format!("{}:{}", url.host, url.port);
-        let addr = addr_str
+        let addr = (url.host.as_str(), url.port)
             .to_socket_addrs()
             .map_err(Error::Io)?
             .next()
@@ -845,6 +844,8 @@ fn is_safe_cross_origin_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("accept-language")
         || name.eq_ignore_ascii_case("cache-control")
         || name.eq_ignore_ascii_case("pragma")
+        || name.eq_ignore_ascii_case("range")
+        || name.eq_ignore_ascii_case("if-range")
 }
 
 fn parse_content_length(headers: &[(String, String)]) -> Result<Option<u64>> {

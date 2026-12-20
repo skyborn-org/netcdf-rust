@@ -995,3 +995,278 @@ fn ncml_multi_string_separator_avoids_pipe_collision_and_streams_large_string_va
         "bad tags separator {tags_sep:?}"
     );
 }
+
+#[test]
+fn parser_typed_global_attrs_and_spaced_keyword_var_attrs() {
+    let cdl = r#"
+netcdf attrs_kw {
+dimensions:
+  x = 2;
+variables:
+  int data(x);
+    data: units = "K";
+  int group(x);
+    group: units = "m";
+int :ver = 2;
+string :title = "hi";
+data:
+  data = 1, 2;
+  group = 3, 4;
+}
+"#;
+    let ast = parse_cdl(cdl).unwrap();
+    assert_eq!(ast.root.attributes.len(), 2);
+    assert_eq!(ast.root.attributes[0].name, "ver");
+    assert!(ast.root.attributes[0].var_name.is_none());
+    assert!(ast.root.attributes[0].explicit_type.is_some());
+    assert_eq!(ast.root.attributes[1].name, "title");
+    assert!(ast.root.attributes[1].var_name.is_none());
+    assert!(ast.root.attributes[1].explicit_type.is_some());
+    assert_eq!(ast.root.variables[0].attributes[0].name, "units");
+    assert_eq!(ast.root.variables[1].attributes[0].name, "units");
+
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Nc4)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        nc.root_group().unwrap().attribute("ver").unwrap().value,
+        NcAttrValue::Ints(vec![2])
+    );
+    assert_eq!(
+        nc.root_group().unwrap().attribute("title").unwrap().value,
+        NcAttrValue::Strings(vec!["hi".into()])
+    );
+    assert_eq!(
+        nc.root_group()
+            .unwrap()
+            .variable("data")
+            .unwrap()
+            .attribute("units")
+            .unwrap()
+            .value,
+        NcAttrValue::Chars("K".into())
+    );
+    assert_eq!(
+        nc.root_group()
+            .unwrap()
+            .variable("group")
+            .unwrap()
+            .attribute("units")
+            .unwrap()
+            .value,
+        NcAttrValue::Chars("m".into())
+    );
+
+    // Inline `data: units = 1, 2;` when `units` IS a declared variable must still parse as data.
+    let inline_data = r#"
+netcdf inline_d {
+dimensions:
+  x = 2;
+variables:
+  int data(x);
+  int units(x);
+data: units = 5, 6;
+  data = 1, 2;
+}
+"#;
+    let (_, bytes_d) = compile_cdl_to_bytes(inline_data, Some(NcWriteFormat::Classic)).unwrap();
+    let nc_d = NcFile::from_bytes(&bytes_d).unwrap();
+    assert_eq!(
+        nc_d.read_variable_as_f64("units")
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![5.0, 6.0]
+    );
+}
+
+#[test]
+fn compiler_char_mix_empty_data_and_non_numeric_fill() {
+    let cdl = r#"
+netcdf fill_and_char {
+dimensions:
+  r = 2;
+  w = 4;
+variables:
+  int empty_v(r);
+    empty_v:_FillValue = -99;
+  char names_def(r, w);
+  char names_fill(r, w);
+    names_fill:_FillValue = "?";
+  char c_mix(r);
+    c_mix:_FillValue = "Z";
+  char c_omitted(r);
+    c_omitted:_FillValue = "Z";
+data:
+  empty_v = ;
+  names_def = "ab", _ ;
+  names_fill = "ab", _ ;
+  c_mix = 'a', _ ;
+}
+"#;
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Classic)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        nc.read_variable::<i32>("empty_v")
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![-99, -99]
+    );
+    assert_eq!(
+        nc.read_variable_string_bytes("names_def").unwrap(),
+        vec![b"ab\0\0".to_vec(), b"\0\0\0\0".to_vec()]
+    );
+    assert_eq!(
+        nc.read_variable_string_bytes("names_fill").unwrap(),
+        vec![b"ab\0\0".to_vec(), b"????".to_vec()]
+    );
+    assert_eq!(
+        nc.read_variable_string_bytes("c_mix").unwrap(),
+        vec![b"aZ".to_vec()]
+    );
+    assert_eq!(
+        nc.read_variable_string_bytes("c_omitted").unwrap(),
+        vec![b"ZZ".to_vec()]
+    );
+}
+
+#[test]
+#[cfg(feature = "netcdf4")]
+fn compiler_nested_non_numeric_and_string_fill() {
+    let cdl = r#"
+netcdf nested_non_num {
+types:
+  byte enum Flag { OK = 0, BAD = 1 };
+  opaque(2) Oq2;
+  compound Pt {
+    int x;
+    float y;
+  };
+  int(*) IVlen;
+  compound ArrRec {
+    int a(2);
+  };
+dimensions:
+  r = 2;
+  c = 2;
+variables:
+  string s(r, c);
+  string sf(r);
+    sf:_FillValue = "NA";
+  string sf_empty(r);
+    sf_empty:_FillValue = "NA";
+  Flag e(r, c);
+  Oq2 o(r, c);
+  Pt p(r, c);
+  ArrRec a(r, c);
+  IVlen vl(r, c);
+data:
+  s = {"a", "b"}, {"c", "d"};
+  sf = "ok", _ ;
+  sf_empty = ;
+  e = {OK, BAD}, {BAD, OK};
+  o = {0x0102, 0x0304}, {0x0506, 0x0708};
+  p = {{1, 2.0f}, {3, 4.0f}}, {{5, 6.0f}, {7, 8.0f}};
+  a = {{{1, 2}}, {{3, 4}}}, {{{5, 6}}, {{7, 8}}};
+  vl = {{1, 2}, {3}}, {{4}, {}};
+}
+"#;
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Nc4)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        nc.read_variable_as_strings("s").unwrap(),
+        vec!["a", "b", "c", "d"]
+    );
+    assert_eq!(nc.read_variable_as_strings("sf").unwrap(), vec!["ok", "NA"]);
+    assert_eq!(
+        nc.read_variable_as_strings("sf_empty").unwrap(),
+        vec!["NA", "NA"]
+    );
+
+    let e_vals = nc.read_variable_user_defined("e").unwrap();
+    let members: Vec<Option<&str>> = e_vals
+        .iter()
+        .map(|v| match v {
+            NcValue::Enum(ev) => ev.member.as_deref(),
+            other => panic!("expected enum, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        members,
+        vec![Some("OK"), Some("BAD"), Some("BAD"), Some("OK")]
+    );
+
+    let o_vals = nc.read_variable_user_defined("o").unwrap();
+    let blobs: Vec<Vec<u8>> = o_vals
+        .iter()
+        .map(|v| match v {
+            NcValue::Opaque(b) => b.clone(),
+            other => panic!("expected opaque, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        blobs,
+        vec![
+            vec![0x01, 0x02],
+            vec![0x03, 0x04],
+            vec![0x05, 0x06],
+            vec![0x07, 0x08]
+        ]
+    );
+
+    let p_vals = nc.read_variable_user_defined("p").unwrap();
+    let pts: Vec<(i32, f32)> = p_vals
+        .iter()
+        .map(|v| match v {
+            NcValue::Compound(fields) => {
+                let x = match fields[0].value {
+                    NcValue::Int(i) => i,
+                    ref other => panic!("expected int field, got {other:?}"),
+                };
+                let y = match fields[1].value {
+                    NcValue::Float(f) => f,
+                    ref other => panic!("expected float field, got {other:?}"),
+                };
+                (x, y)
+            }
+            other => panic!("expected compound, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(pts, vec![(1, 2.0), (3, 4.0), (5, 6.0), (7, 8.0)]);
+
+    let a_vals = nc.read_variable_user_defined("a").unwrap();
+    let arrs: Vec<Vec<i32>> = a_vals
+        .iter()
+        .map(|v| match v {
+            NcValue::Compound(fields) => match &fields[0].value {
+                NcValue::Array(av) => av
+                    .values
+                    .iter()
+                    .map(|x| match x {
+                        NcValue::Int(i) => *i,
+                        other => panic!("expected int elem, got {other:?}"),
+                    })
+                    .collect(),
+                other => panic!("expected array field, got {other:?}"),
+            },
+            other => panic!("expected compound, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(arrs, vec![vec![1, 2], vec![3, 4], vec![5, 6], vec![7, 8]]);
+
+    let vl_vals = nc.read_variable_user_defined("vl").unwrap();
+    let vlens: Vec<Vec<i32>> = vl_vals
+        .iter()
+        .map(|v| match v {
+            NcValue::VLen(items) => items
+                .iter()
+                .map(|x| match x {
+                    NcValue::Int(i) => *i,
+                    other => panic!("expected int elem, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected vlen, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(vlens, vec![vec![1, 2], vec![3], vec![4], vec![]]);
+}

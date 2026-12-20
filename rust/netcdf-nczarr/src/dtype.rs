@@ -452,11 +452,22 @@ fn encode_f64_json(v: f64) -> Value {
 
 /// Convert a JSON attribute value (with optional NCZarr `_nczarr_attr.types` hint) into [`NcAttrValue`].
 pub fn json_to_nc_attr(val: &Value, type_hint: Option<&str>) -> NcAttrValue {
+    let is_float_hint = matches!(type_hint, Some("<f4" | ">f4" | "<f8" | ">f8"));
     if let Some(s) = val.as_str() {
+        if is_float_hint && parse_special_float_str(s).is_some() {
+            return numeric_slice_to_nc_attr(std::slice::from_ref(val), type_hint);
+        }
         return NcAttrValue::Chars(s.to_string());
     }
     if let Some(arr) = val.as_array() {
         if arr.iter().all(Value::is_string) {
+            if is_float_hint
+                && arr
+                    .iter()
+                    .all(|v| v.as_str().and_then(parse_special_float_str).is_some())
+            {
+                return numeric_slice_to_nc_attr(arr, type_hint);
+            }
             return NcAttrValue::Strings(
                 arr.iter()
                     .filter_map(Value::as_str)

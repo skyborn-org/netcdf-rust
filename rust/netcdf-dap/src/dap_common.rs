@@ -62,7 +62,10 @@ impl DapSliceRange {
 }
 
 /// Convert `NcSliceInfo` against concrete dimension extents into inclusive DAP ranges
-/// and return `(ranges, expected_output_shape)`.
+/// and return `(ranges, expected_wire_shape)`.
+///
+/// Per the DAP2/DAP4 wire specifications, single-index `[idx]` selections preserve rank
+/// with length `1` on the wire.
 pub fn resolve_dap_slices(
     dim_sizes: &[u64],
     slice: &NcSliceInfo,
@@ -114,9 +117,7 @@ pub fn resolve_dap_slices(
         };
         let selected_len = range.element_count()?;
         ranges.push(range);
-        if !matches!(range, DapSliceRange::Index(_)) {
-            out_shape.push(selected_len);
-        }
+        out_shape.push(selected_len);
     }
     Ok((ranges, out_shape))
 }

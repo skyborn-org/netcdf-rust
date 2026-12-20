@@ -403,10 +403,7 @@ fn parse_v2_array(
         )));
     }
     let mut codecs = Vec::new();
-    if endian == Endian::Big
-        && dtype.byte_size() > 1
-        && !matches!(dtype, ZarrDType::FixedBytes(_) | ZarrDType::FixedString(_))
-    {
+    if crate::metadata::needs_endian_codec(&dtype, endian) {
         codecs.push(CodecSpec::Bytes { endian });
     }
     if let Some(filters) = zarray.get("filters").and_then(Value::as_array) {
@@ -606,15 +603,24 @@ pub fn encode_zarray(meta: &ArrayMetadata) -> Result<Value> {
     for codec in &meta.codecs {
         match codec {
             CodecSpec::Bytes { .. } => {}
-            CodecSpec::Shuffle { .. } | CodecSpec::Fletcher32 => {
+            CodecSpec::Shuffle { .. } | CodecSpec::Fletcher32 | CodecSpec::Custom { .. } => {
+                if !compressor.is_null() {
+                    return Err(Error::UnsupportedCodec(format!(
+                        "Zarr v2 .zarray cannot place filter {codec:?} after compressor"
+                    )));
+                }
                 filters.push(codec.to_v2_json()?);
             }
             CodecSpec::Zlib { .. }
             | CodecSpec::Gzip { .. }
             | CodecSpec::Zstd { .. }
             | CodecSpec::Lz4 { .. }
-            | CodecSpec::Blosc { .. }
-            | CodecSpec::Custom { .. } => {
+            | CodecSpec::Blosc { .. } => {
+                if !compressor.is_null() {
+                    return Err(Error::UnsupportedCodec(
+                        "Zarr v2 .zarray supports at most one compressor".into(),
+                    ));
+                }
                 compressor = codec.to_v2_json()?;
             }
             other => {

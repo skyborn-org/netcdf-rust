@@ -11,6 +11,13 @@ use netcdf_core::{NcAttribute, NcDimension};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Return `true` when multi-byte values require an explicit big-endian `bytes` codec step.
+pub(crate) fn needs_endian_codec(dtype: &ZarrDType, endian: Endian) -> bool {
+    endian == Endian::Big
+        && dtype.byte_size() > 1
+        && !matches!(dtype, ZarrDType::FixedBytes(_) | ZarrDType::FixedString(_))
+}
+
 /// On-disk metadata format flavor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZarrFormat {
