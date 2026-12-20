@@ -67,10 +67,7 @@ fn parse_v1(cursor: &mut Cursor<'_>, start: u64, msg_size: usize) -> Result<Filt
         });
     }
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "filter pipeline")?;
 
     Ok(FilterPipelineMessage { filters })
 }
@@ -112,10 +109,7 @@ fn parse_v2(cursor: &mut Cursor<'_>, start: u64, msg_size: usize) -> Result<Filt
         });
     }
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "filter pipeline")?;
 
     Ok(FilterPipelineMessage { filters })
 }

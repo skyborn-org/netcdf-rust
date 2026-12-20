@@ -66,27 +66,20 @@ pub fn parse(
             LinkTarget::Soft { path }
         }
         64 => {
-            // External link
+            // External link — bound parsing strictly within the declared info_len slice.
             let info_len = cursor.read_u16_le()? as usize;
-            let info_start = cursor.position();
+            let info_bytes = cursor.read_bytes(info_len)?;
+            let mut info_cursor = Cursor::new(info_bytes);
             // Version + flags of the external link info
-            let _ext_flags = cursor.read_u8()?;
-            let filename = cursor.read_null_terminated_string()?;
-            let path = cursor.read_null_terminated_string()?;
-            // Skip any remaining bytes in the info block
-            let info_consumed = (cursor.position() - info_start) as usize;
-            if info_consumed < info_len {
-                cursor.skip(info_len - info_consumed)?;
-            }
+            let _ext_flags = info_cursor.read_u8()?;
+            let filename = info_cursor.read_null_terminated_string()?;
+            let path = info_cursor.read_null_terminated_string()?;
             LinkTarget::External { filename, path }
         }
         t => return Err(Error::UnsupportedLinkType(t)),
     };
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "link")?;
 
     Ok(LinkMessage {
         name,
@@ -166,5 +159,13 @@ mod tests {
         let msg = parse(&mut cursor, 8, 8, data.len()).unwrap();
         assert_eq!(msg.name, "x");
         assert_eq!(msg.creation_order, Some(42));
+    }
+
+    #[test]
+    fn external_link_rejects_info_len_overrun() {
+        let mut data = vec![1, 0x08, 64, 1, b'e'];
+        data.extend_from_slice(&1u16.to_le_bytes()); // info_len = 1 (far too short)
+        data.extend_from_slice(b"a.h5\0/x\0");
+        assert!(parse(&mut Cursor::new(&data), 8, 8, data.len()).is_err());
     }
 }

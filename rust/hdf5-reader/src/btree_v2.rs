@@ -1366,6 +1366,12 @@ fn parse_leaf_node_storage(
     let node_len = usize::try_from(header.node_size).map_err(|_| {
         Error::InvalidData("B-tree v2 node size exceeds platform usize capacity".into())
     })?;
+    crate::io::check_metadata_read_len(
+        node_len,
+        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+        None,
+        "B-tree v2 leaf node",
+    )?;
     let node_bytes = storage.read_range(address, node_len)?;
     let mut cursor = Cursor::new(node_bytes.as_ref());
     parse_leaf_node(
@@ -1410,21 +1416,29 @@ fn parse_internal_node_storage(
     let node_len = usize::try_from(header.node_size).map_err(|_| {
         Error::InvalidData("B-tree v2 node size exceeds platform usize capacity".into())
     })?;
-    let node_bytes = storage.read_range(address, node_len)?;
-    let mut cursor = Cursor::new(node_bytes.as_ref());
-    let parsed = parse_internal_node_contents(
-        &mut cursor,
-        &InternalNodeLayout {
-            header,
-            offset_size,
-            length_size,
-            ndims,
-            chunk_dims,
-            num_records,
-            depth,
-            heap_id_len,
-        },
+    crate::io::check_metadata_read_len(
+        node_len,
+        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+        None,
+        "B-tree v2 internal node",
     )?;
+    let parsed = {
+        let node_bytes = storage.read_range(address, node_len)?;
+        let mut cursor = Cursor::new(node_bytes.as_ref());
+        parse_internal_node_contents(
+            &mut cursor,
+            &InternalNodeLayout {
+                header,
+                offset_size,
+                length_size,
+                ndims,
+                chunk_dims,
+                num_records,
+                depth,
+                heap_id_len,
+            },
+        )?
+    };
 
     visit_internal_node_children(
         &parsed,
@@ -2272,5 +2286,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("total_records"));
+    }
+
+    #[test]
+    fn collect_btree_v2_records_storage_enforces_node_size_limit() {
+        use crate::storage::RangeRequestStorage;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        let storage = RangeRequestStorage::new(1 << 30, move |_off, len| {
+            if len > (64 << 20) {
+                called_cb.store(true, Ordering::SeqCst);
+            }
+            Ok(vec![0u8; len.min(64)])
+        });
+        let header = BTreeV2Header {
+            btree_type: 1,
+            node_size: 256 << 20, // 256 MiB
+            record_size: 16,
+            depth: 0,
+            split_percent: 100,
+            merge_percent: 40,
+            root_node_address: 0,
+            num_records_in_root: 1,
+            total_records: 1,
+        };
+        let err =
+            collect_btree_v2_records_storage(&storage, &header, 8, 8, None, &[], None).unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
+        assert!(!called.load(Ordering::SeqCst));
     }
 }

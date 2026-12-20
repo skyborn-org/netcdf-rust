@@ -27,8 +27,31 @@ pub mod symbol_table_msg;
 pub use dataspace::DataspaceMessage;
 pub use datatype::Datatype;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::io::Cursor;
+
+/// Reject messages whose parsed payload overran `msg_size` and skip trailing padding.
+pub(crate) fn finish_message(
+    cursor: &mut Cursor<'_>,
+    start: u64,
+    msg_size: usize,
+    name: &str,
+) -> Result<()> {
+    let consumed = cursor
+        .position()
+        .checked_sub(start)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::InvalidData(format!("{name} message length overflow")))?;
+    if consumed > msg_size {
+        return Err(Error::InvalidData(format!(
+            "{name} message payload ({consumed} bytes) exceeds declared message size ({msg_size} bytes)"
+        )));
+    }
+    if consumed < msg_size {
+        cursor.skip(msg_size - consumed)?;
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Message type IDs (from the HDF5 specification)
@@ -325,10 +348,9 @@ pub(crate) fn parse_message_with_bit_layout(
             Ok((HdfMessage::Comment(comment), None))
         }
         MSG_REFERENCE_COUNT => {
+            let start = cursor.position();
             let count = cursor.read_u32_le()?;
-            if msg_size > 4 {
-                cursor.skip(msg_size - 4)?;
-            }
+            finish_message(cursor, start, msg_size, "reference count")?;
             Ok((HdfMessage::ReferenceCount(count), None))
         }
         MSG_FILE_SPACE_INFO => {
@@ -467,5 +489,97 @@ mod tests {
         assert_eq!(message_type_name(MSG_DATASPACE), "Dataspace");
         assert_eq!(message_type_name(MSG_DATATYPE), "Datatype");
         assert_eq!(message_type_name(0x9999), "Unknown");
+    }
+
+    #[test]
+    fn all_sixteen_message_parsers_reject_consumed_exceeding_msg_size() {
+        // 1. link (hard link = 1 + 1 + 1 + 1 + 8 = 12 bytes)
+        let mut hard_link = vec![1, 0, 1, b'x'];
+        hard_link.extend_from_slice(&0x1000u64.to_le_bytes());
+        assert!(link::parse(&mut Cursor::new(&hard_link), 8, 8, hard_link.len() - 1).is_err());
+
+        // 2. dataspace (v2 scalar = 4 bytes)
+        let ds = [2u8, 0, 0, 0];
+        assert!(dataspace::parse(&mut Cursor::new(&ds), 8, 8, 2).is_err());
+
+        // 3. shared (v2 committed = 2 + 8 = 10 bytes) + live attribute caller
+        let mut sh = vec![2u8, 2];
+        sh.extend_from_slice(&0x1000u64.to_le_bytes());
+        assert!(shared::parse(&mut Cursor::new(&sh), MSG_DATATYPE, 8, 8, 5).is_err());
+        let mut attr_overrun = vec![2u8, 0x01]; // v2, shared dt
+        attr_overrun.extend_from_slice(&2u16.to_le_bytes()); // name_size = 2
+        attr_overrun.extend_from_slice(&4u16.to_le_bytes()); // dt_size = 4 < 10
+        attr_overrun.extend_from_slice(&4u16.to_le_bytes()); // ds_size = 4
+        attr_overrun.extend_from_slice(b"a\0");
+        attr_overrun.extend_from_slice(&sh);
+        attr_overrun.extend_from_slice(&ds);
+        assert!(
+            attribute::parse(&mut Cursor::new(&attr_overrun), 8, 8, attr_overrun.len()).is_err()
+        );
+
+        // 4. layout (v3 compact = 4 bytes + 4 bytes data = 8 bytes)
+        let mut lay = vec![3u8, 0, 4, 0, 1, 2, 3, 4];
+        assert!(layout::parse(&mut Cursor::new(&lay), 8, 8, 6).is_err());
+        lay.clear();
+
+        // 5. fill_value::parse_new (v3 undefined = 2 bytes; v3 defined = 2+4+4 = 10 bytes)
+        let fv = [3u8, 0x20, 4, 0, 0, 0, 1, 2, 3, 4];
+        assert!(fill_value::parse_new(&mut Cursor::new(&fv), 8, 8, 6).is_err());
+
+        // 6. filter_pipeline v1 and v2
+        let mut fp1 = vec![1u8, 1, 0, 0, 0, 0, 0, 0];
+        fp1.extend_from_slice(&1u16.to_le_bytes());
+        fp1.extend_from_slice(&0u16.to_le_bytes());
+        fp1.extend_from_slice(&0u16.to_le_bytes());
+        fp1.extend_from_slice(&0u16.to_le_bytes());
+        assert!(filter_pipeline::parse(&mut Cursor::new(&fp1), 8, 8, fp1.len() - 1).is_err());
+        let mut fp2 = vec![2u8, 1];
+        fp2.extend_from_slice(&1u16.to_le_bytes());
+        fp2.extend_from_slice(&0u16.to_le_bytes());
+        fp2.extend_from_slice(&1u16.to_le_bytes());
+        fp2.extend_from_slice(&6u32.to_le_bytes());
+        assert!(filter_pipeline::parse(&mut Cursor::new(&fp2), 8, 8, fp2.len() - 1).is_err());
+
+        // 7. attribute_info (2 + 16 = 18 bytes)
+        let mut ai = vec![0u8, 0];
+        ai.extend_from_slice(&[0u8; 16]);
+        assert!(attribute_info::parse(&mut Cursor::new(&ai), 8, 8, ai.len() - 1).is_err());
+
+        // 8. link_info (2 + 16 = 18 bytes)
+        let mut li = vec![0u8, 0];
+        li.extend_from_slice(&[0u8; 16]);
+        assert!(link_info::parse(&mut Cursor::new(&li), 8, 8, li.len() - 1).is_err());
+
+        // 9. group_info (2 + 4 = 6 bytes)
+        let gi = [0u8, 0x01, 8, 0, 6, 0];
+        assert!(group_info::parse(&mut Cursor::new(&gi), 8, 8, gi.len() - 1).is_err());
+
+        // 10. external_files (8 + 8 = 16 bytes)
+        let ef = [0u8; 16];
+        assert!(external_files::parse(&mut Cursor::new(&ef), 8, 8, ef.len() - 1).is_err());
+
+        // 11. modification_time::parse_new (8 bytes)
+        let mt = [1u8, 0, 0, 0, 1, 2, 3, 4];
+        assert!(modification_time::parse_new(&mut Cursor::new(&mt), 8, 8, 4).is_err());
+
+        // 12. btree_k (3 bytes)
+        let bk = [0u8, 16, 0];
+        assert!(btree_k::parse(&mut Cursor::new(&bk), 8, 8, 2).is_err());
+
+        // 13. shared_table (1 + 8 + 1 = 10 bytes)
+        let st = [0u8; 10];
+        assert!(shared_table::parse(&mut Cursor::new(&st), 8, 8, 9).is_err());
+
+        // 14. continuation (16 bytes)
+        let cont = [0u8; 16];
+        assert!(continuation::parse(&mut Cursor::new(&cont), 8, 8, 8).is_err());
+
+        // 15. symbol_table_msg (16 bytes)
+        let sym = [0u8; 16];
+        assert!(symbol_table_msg::parse(&mut Cursor::new(&sym), 8, 8, 8).is_err());
+
+        // 16. MSG_REFERENCE_COUNT (4 bytes)
+        let rc = 1u32.to_le_bytes();
+        assert!(parse_message(MSG_REFERENCE_COUNT, 2, &mut Cursor::new(&rc), 8, 8).is_err());
     }
 }

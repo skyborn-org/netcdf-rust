@@ -54,10 +54,7 @@ pub fn parse_new(
     let _reserved = cursor.read_bytes(3)?;
     let seconds_since_epoch = cursor.read_u32_le()?;
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "modification time")?;
 
     Ok(ModificationTimeMessage {
         seconds_since_epoch,

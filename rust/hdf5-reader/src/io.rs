@@ -12,6 +12,25 @@ use std::collections::BTreeMap;
 
 use crate::error::{ByteOrder, Error, Result};
 
+/// Reject metadata reads exceeding `default_cap` or an explicit `SecurityLimits` allocation cap.
+pub(crate) fn check_metadata_read_len(
+    len: usize,
+    default_cap: usize,
+    security: Option<(&hdf5_core::SecurityLimits, &hdf5_core::SecurityState)>,
+    label: &str,
+) -> Result<()> {
+    let cap = match security {
+        Some((limits, _)) => default_cap.min(limits.max_total_alloc_bytes),
+        None => default_cap,
+    };
+    if len > cap {
+        return Err(Error::ResourceLimit(format!(
+            "{label} ({len} bytes) exceeds metadata read limit ({cap})"
+        )));
+    }
+    Ok(())
+}
+
 /// Record `[start, start + len)` and reject any overlap or exact revisit.
 pub(crate) fn record_non_overlapping_range(
     ranges: &mut BTreeMap<u64, u64>,
