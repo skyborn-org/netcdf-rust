@@ -1890,7 +1890,7 @@ fn rejects_nc4_classic_multiple_unlimited_dimensions() {
 }
 
 #[test]
-fn rejects_nc4_dimension_scale_name_conflict() {
+fn emits_non_coord_prefix_for_scalar_sharing_dimension_name() {
     let mut builder = NcFileBuilder::new();
     let x = builder.add_dimension("x", 2).unwrap();
     let temp = builder.add_variable::<f32>("temp", &[x]).unwrap();
@@ -1898,13 +1898,18 @@ fn rejects_nc4_dimension_scale_name_conflict() {
     let x_scalar = builder.add_variable::<i32>("x", &[]).unwrap();
     builder.write_variable(x_scalar, &[5]).unwrap();
 
-    let err = builder
+    let (_, bytes) = builder
         .to_vec(NcWriteOptions {
             format: NcWriteFormat::Nc4,
         })
-        .unwrap_err();
-
-    assert!(err.to_string().contains("hidden dimension-scale"));
+        .unwrap();
+    let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+    assert!(h5.dataset("x").is_ok());
+    assert!(h5.dataset("_nc4_non_coord_x").is_ok());
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    let values = file.read_variable::<i32>("x").unwrap();
+    assert_eq!(values.shape(), &[] as &[usize]);
+    assert_eq!(values.as_slice_memory_order().unwrap(), &[5]);
 }
 
 #[test]

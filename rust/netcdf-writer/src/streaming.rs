@@ -9,11 +9,11 @@ use std::io::{Seek, SeekFrom, Write};
 
 #[cfg(feature = "netcdf4")]
 use hdf5_writer::{
-    AttributeBuilder as H5AttributeBuilder, FilterDescription as H5FilterDescription,
-    GroupAttributeBuilder as H5GroupAttributeBuilder, StreamingDatasetDef, StreamingDatasetId,
-    StreamingHdf5Writer, WriteOptions as H5WriteOptions, FILTER_DEFLATE as H5_FILTER_DEFLATE,
-    FILTER_FLETCHER32 as H5_FILTER_FLETCHER32, FILTER_SHUFFLE as H5_FILTER_SHUFFLE,
-    UNLIMITED as H5_UNLIMITED,
+    AttributeBuilder as H5AttributeBuilder, ByteOrder as H5ByteOrder, Datatype as H5Datatype,
+    FilterDescription as H5FilterDescription, GroupAttributeBuilder as H5GroupAttributeBuilder,
+    StreamingDatasetDef, StreamingDatasetId, StreamingHdf5Writer,
+    FILTER_DEFLATE as H5_FILTER_DEFLATE, FILTER_FLETCHER32 as H5_FILTER_FLETCHER32,
+    FILTER_SHUFFLE as H5_FILTER_SHUFFLE, UNLIMITED as H5_UNLIMITED,
 };
 
 #[cfg(feature = "netcdf4")]
@@ -24,16 +24,21 @@ use crate::{
     checked_add, checked_mul_u64, checked_shape_elements, effective_fill_mode, plan_classic_layout,
     require_u32, require_usize, row_major_strides, validate_classic_attr_value,
     validate_classic_type, validate_root_only_names, variable_fill_pattern, variable_is_record,
-    write_count, write_fill_padding, DimensionId, Error, NcFileBuilder, NcFillMode,
-    NcFillValueType, NcWriteFormat, NcWriteOptions, NcWriteType, PlannedVar, Result, VariableId,
+    write_count, write_fill_padding, write_zero_padding, ChunkPolicy, ChunkingConfig, DimensionId,
+    Error, LayoutHints, NcFileBuilder, NcFillMode, NcFillValueType, NcWriteFormat, NcWriteOptions,
+    NcWriteType, PlannedVar, Result, VariableId,
 };
 
 #[cfg(feature = "netcdf4")]
 use crate::{
-    checked_usize, effective_nc4_fill_time, empty_dimension_list_attribute,
-    hdf5_error_to_unsupported, nc4_default_chunk_shape, nc4_default_fill_bytes,
-    nc4_hdf5_element_size, nc_attr_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5, path_leaf_name,
-    validate_nc4_classic_attr_value, validate_nc4_classic_model,
+    collect_exempt_bits_f32, collect_exempt_bits_f64, effective_nc4_fill_time,
+    empty_dimension_list_attribute, format_hidden_scale_name, hdf5_error_to_unsupported,
+    insert_reserved_path_ancestors, nc4_coordinates_attribute, nc4_default_fill_bytes,
+    nc_attr_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5, path_leaf_name,
+    plan_cf_quant_container, plan_nc4_var_h5_paths, quantize_f32_le_in_place,
+    quantize_f64_le_in_place, quantize_float_type, quantize_metadata_attrs,
+    validate_nc4_classic_attr_value, validate_nc4_classic_model, validate_nc4_var_paths,
+    QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME, NC_PROPERTIES_VALUE,
 };
 
 /// Schema builder for [`StreamingNetcdfWriter`].
@@ -175,6 +180,39 @@ impl StreamingNcSchema {
     pub fn set_variable_fletcher32(&mut self, variable: VariableId, enabled: bool) -> Result<()> {
         self.inner.set_variable_fletcher32(variable, enabled)
     }
+
+    pub fn set_layout_hints(&mut self, hints: LayoutHints) {
+        self.inner.set_layout_hints(hints);
+    }
+
+    pub fn set_chunking_config(&mut self, config: ChunkingConfig) {
+        self.inner.set_chunking_config(config);
+    }
+
+    pub fn set_chunk_policy(&mut self, policy: ChunkPolicy) {
+        self.inner.set_chunk_policy(policy);
+    }
+
+    pub fn set_chunk_target_bytes(&mut self, bytes: u64) {
+        self.inner.set_chunk_target_bytes(bytes);
+    }
+
+    pub fn set_variable_chunk_policy(
+        &mut self,
+        variable: VariableId,
+        policy: ChunkPolicy,
+    ) -> Result<()> {
+        self.inner.set_variable_chunk_policy(variable, policy)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub fn set_variable_quantize(
+        &mut self,
+        variable: VariableId,
+        config: QuantizeConfig,
+    ) -> Result<()> {
+        self.inner.set_variable_quantize(variable, config)
+    }
 }
 
 /// Out-of-core NetCDF writer accepting slabs, records, or chunks incrementally.
@@ -206,15 +244,24 @@ struct ClassicStreamingState<W: Write + Seek> {
 }
 
 #[cfg(feature = "netcdf4")]
+struct QuantizedStreamVar {
+    config: QuantizeConfig,
+    chunk_shape: Option<Vec<u64>>,
+    exempt_f32: Vec<u32>,
+    exempt_f64: Vec<u64>,
+}
+
+#[cfg(feature = "netcdf4")]
 struct Nc4StreamingState<W: Write + Seek> {
     writer: StreamingHdf5Writer<W>,
     var_ids: Vec<StreamingDatasetId>,
     var_dtypes: Vec<NcType>,
     var_dims: Vec<Vec<DimensionId>>,
     var_chunked: Vec<bool>,
+    var_quantize: Vec<Option<QuantizedStreamVar>>,
     dim_is_unlimited: Vec<bool>,
     dim_extents: Vec<u64>,
-    hidden_unlimited_scales: Vec<(DimensionId, StreamingDatasetId, Vec<u64>)>,
+    hidden_unlimited_scales: Vec<(DimensionId, StreamingDatasetId)>,
     encode_scratch: Vec<u8>,
 }
 
@@ -397,9 +444,21 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        n.writer
-            .write_chunk(ds_id, chunk_coords, native_le_bytes)
-            .map_err(hdf5_error_to_unsupported)?;
+        if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+            let mut buf = std::mem::take(&mut n.encode_scratch);
+            let res = quantize_chunk_into(n, var.0, chunk_coords, native_le_bytes, &mut buf)
+                .and_then(|()| {
+                    n.writer
+                        .write_chunk(ds_id, chunk_coords, &buf)
+                        .map_err(hdf5_error_to_unsupported)
+                });
+            n.encode_scratch = buf;
+            res?;
+        } else {
+            n.writer
+                .write_chunk(ds_id, chunk_coords, native_le_bytes)
+                .map_err(hdf5_error_to_unsupported)?;
+        }
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)
     }
 
@@ -419,9 +478,16 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        n.writer
-            .write_chunks(ds_id, chunks)
-            .map_err(hdf5_error_to_unsupported)?;
+        if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+            let quantized = quantize_chunk_batch(n, var.0, chunks)?;
+            n.writer
+                .write_chunks(ds_id, &quantized)
+                .map_err(hdf5_error_to_unsupported)?;
+        } else {
+            n.writer
+                .write_chunks(ds_id, chunks)
+                .map_err(hdf5_error_to_unsupported)?;
+        }
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)
     }
 
@@ -444,10 +510,27 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let batches = n
-            .writer
-            .write_chunks_bounded(ds_id, chunks, max_batch_bytes)
-            .map_err(hdf5_error_to_unsupported)?;
+        let batches = if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+            if chunks.is_empty() {
+                0
+            } else {
+                let chunk_bytes = chunks[0].1.len().max(1);
+                let per_batch = (max_batch_bytes / chunk_bytes).max(1);
+                let mut count = 0usize;
+                for slice in chunks.chunks(per_batch) {
+                    let quantized = quantize_chunk_batch(n, var.0, slice)?;
+                    n.writer
+                        .write_chunks(ds_id, &quantized)
+                        .map_err(hdf5_error_to_unsupported)?;
+                    count += 1;
+                }
+                count
+            }
+        } else {
+            n.writer
+                .write_chunks_bounded(ds_id, chunks, max_batch_bytes)
+                .map_err(hdf5_error_to_unsupported)?
+        };
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
         Ok(batches)
     }
@@ -470,10 +553,16 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let batches = n
-            .writer
-            .write_chunks_with_session(ds_id, chunks, session)
-            .map_err(hdf5_error_to_unsupported)?;
+        let batches = if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+            let quantized = quantize_chunk_batch(n, var.0, chunks)?;
+            n.writer
+                .write_chunks_with_session(ds_id, &quantized, session)
+                .map_err(hdf5_error_to_unsupported)?
+        } else {
+            n.writer
+                .write_chunks_with_session(ds_id, chunks, session)
+                .map_err(hdf5_error_to_unsupported)?
+        };
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
         Ok(batches)
     }
@@ -580,34 +669,15 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             }
             #[cfg(feature = "netcdf4")]
             StreamingBackend::Nc4(mut n) => {
-                // Ensure hidden unlimited dimension-scale datasets match the final
-                // dimension extents and carry their zero-initialized scale entries.
-                let mut zeros = Vec::new();
-                for (dim_id, scale_id, chunk_shape) in n.hidden_unlimited_scales {
+                // Hidden unlimited dimension scales stay unallocated (`SIZE 0, OFFSET HADDR_UNDEF`):
+                // update only their logical dataspace extent to match the final dimension size.
+                for (dim_id, scale_id) in n.hidden_unlimited_scales {
                     let final_len = n.dim_extents[dim_id.0];
-                    if final_len == 0 {
-                        continue;
-                    }
-                    let chunk_len = chunk_shape.first().copied().unwrap_or(1).max(1);
-                    let mut written = 0u64;
-                    let max_block = chunk_len.min(64 * 1024);
-                    let max_bytes = checked_usize(max_block, "dimension scale block")?
-                        .saturating_mul(std::mem::size_of::<i32>());
-                    if zeros.len() < max_bytes {
-                        zeros.resize(max_bytes, 0);
-                    }
-                    while written < final_len {
-                        let step = (final_len - written).min(max_block);
-                        let step_bytes = checked_usize(step, "dimension scale block")?
-                            .saturating_mul(std::mem::size_of::<i32>());
+                    if final_len > 0 {
                         n.writer
-                            .write_slab(scale_id, &[written], &[step], &zeros[..step_bytes])
+                            .set_dataset_shape(scale_id, &[final_len])
                             .map_err(hdf5_error_to_unsupported)?;
-                        written += step;
                     }
-                    n.writer
-                        .set_dataset_shape(scale_id, &[final_len])
-                        .map_err(hdf5_error_to_unsupported)?;
                 }
                 // Sync all datasets that share an unlimited dimension to the max
                 // observed extent along that dimension.
@@ -713,15 +783,22 @@ fn init_classic_stream<W: Write + Seek>(
         })?;
     let header_len = u64::try_from(header.len())
         .map_err(|_| Error::InvalidDefinition("classic header length overflow".into()))?;
+    let data_start = builder.layout_hints.classic_data_start(header_len)?;
     sink.seek(SeekFrom::Start(0))?;
     sink.write_all(&header)?;
+    if data_start > header_len {
+        write_zero_padding(&mut sink, data_start - header_len)?;
+    }
 
     // Track cursor past fixed variables; in Fill mode prefill fixed variables once.
-    let mut cursor = header_len;
+    let mut cursor = data_start;
     let mut fill_buf = Vec::new();
     let mut fill_buf_pattern = Vec::new();
     for var in &vars {
         if !var.is_record {
+            if var.begin > cursor {
+                write_zero_padding(&mut sink, var.begin - cursor)?;
+            }
             let var_end = checked_add(var.begin, var.layout_vsize, "fixed variable end")?;
             if effective_fill_mode(builder.fill_mode, &var.def) != NcFillMode::NoFill
                 && var.layout_vsize > 0
@@ -737,6 +814,12 @@ fn init_classic_stream<W: Write + Seek>(
                 )?;
             }
             cursor = cursor.max(var_end);
+        }
+    }
+    if let Some(first_rec) = vars.iter().find(|v| v.is_record) {
+        if first_rec.begin > cursor {
+            write_zero_padding(&mut sink, first_rec.begin - cursor)?;
+            cursor = first_rec.begin;
         }
     }
     let dim_sizes = builder
@@ -1148,7 +1231,20 @@ fn init_nc4_stream<W: Write + Seek>(
         }
     }
 
+    let var_h5_paths = plan_nc4_var_h5_paths(builder)?;
+    validate_nc4_var_paths(builder, &var_h5_paths)?;
+
     let mut root_attrs = Vec::new();
+    if !builder
+        .attributes
+        .iter()
+        .any(|attr| attr.name == NC_PROPERTIES_ATTR_NAME)
+    {
+        root_attrs.push(H5AttributeBuilder::fixed_string(
+            NC_PROPERTIES_ATTR_NAME,
+            NC_PROPERTIES_VALUE,
+        ));
+    }
     if format == NcFormat::Nc4Classic {
         root_attrs.push(
             H5AttributeBuilder::scalar("_nc3_strict", 1_i32).map_err(hdf5_error_to_unsupported)?,
@@ -1165,9 +1261,18 @@ fn init_nc4_stream<W: Write + Seek>(
         ));
     }
 
+    let mut reserved_paths = std::collections::BTreeSet::<String>::new();
+    for dim in &builder.dimensions {
+        insert_reserved_path_ancestors(&mut reserved_paths, &dim.name);
+    }
+    for h5_path in &var_h5_paths {
+        insert_reserved_path_ancestors(&mut reserved_paths, h5_path);
+    }
+    let mut cf_quant_containers: crate::CfQuantContainerMap = std::collections::BTreeMap::new();
+    let mut cf_container_defs = Vec::new();
+
     let mut h5_defs = Vec::new();
-    let mut hidden_scale_indices: Vec<(DimensionId, usize, Vec<u64>)> = Vec::new();
-    let mut fixed_scale_fills: Vec<(usize, u64)> = Vec::new();
+    let mut hidden_scale_indices: Vec<(DimensionId, usize)> = Vec::new();
 
     for (dim_id, dim) in builder.dimensions.iter().enumerate() {
         if builder
@@ -1178,30 +1283,25 @@ fn init_nc4_stream<W: Write + Seek>(
         }
         let init_size = if dim.is_unlimited { 0 } else { dim.size };
         let mut def = StreamingDatasetDef::typed::<i32>(&dim.name, vec![init_size])
+            .unallocated()
             .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
             .attribute(H5AttributeBuilder::fixed_string(
                 "NAME",
-                format!(
-                    "This is a netCDF dimension but not a netCDF variable. {}",
-                    path_leaf_name(&dim.name)
-                ),
+                format_hidden_scale_name(init_size),
             ))
             .attribute(
                 H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id as i32)
                     .map_err(hdf5_error_to_unsupported)?,
             );
-        if let Some(ref_list) = builder.reference_list_attribute(DimensionId(dim_id))? {
+        if let Some(ref_list) =
+            builder.reference_list_attribute_with_paths(DimensionId(dim_id), &var_h5_paths)?
+        {
             def = def.attribute(ref_list);
         }
         let ds_idx = h5_defs.len();
         if dim.is_unlimited {
-            let chunk_shape = nc4_default_chunk_shape(&[1], std::mem::size_of::<i32>())?;
-            def = def
-                .max_shape(vec![H5_UNLIMITED])
-                .chunked(chunk_shape.clone());
-            hidden_scale_indices.push((DimensionId(dim_id), ds_idx, chunk_shape));
-        } else {
-            fixed_scale_fills.push((ds_idx, init_size));
+            def = def.max_shape(vec![H5_UNLIMITED]).chunked(vec![1]);
+            hidden_scale_indices.push((DimensionId(dim_id), ds_idx));
         }
         h5_defs.push(def);
     }
@@ -1210,13 +1310,19 @@ fn init_nc4_stream<W: Write + Seek>(
     let mut var_dtypes = Vec::with_capacity(builder.variables.len());
     let mut var_dims = Vec::with_capacity(builder.variables.len());
     let mut var_chunked = Vec::with_capacity(builder.variables.len());
+    let mut var_quantize = Vec::with_capacity(builder.variables.len());
 
-    for variable in &builder.variables {
+    for (var_idx, variable) in builder.variables.iter().enumerate() {
+        let h5_path = &var_h5_paths[var_idx];
         if matches!(variable.dtype, NcType::String | NcType::VLen { .. }) {
             return Err(Error::UnsupportedFeature(format!(
                 "streaming writer does not yet support heap-backed variable '{}' ({:?})",
                 variable.name, variable.dtype
             )));
+        }
+        if let Some(ref q) = variable.storage.quantize {
+            let qtype = quantize_float_type(&variable.dtype)?;
+            q.validate(qtype).map_err(hdf5_error_to_unsupported)?;
         }
         let init_shape: Vec<u64> = variable
             .dim_ids
@@ -1235,7 +1341,7 @@ fn init_nc4_stream<W: Write + Seek>(
         let fill_time = nc_fill_time_to_hdf5(eff_fill_time);
 
         let mut def = StreamingDatasetDef::new(
-            &variable.name,
+            h5_path,
             nc_type_to_hdf5(&variable.dtype)?,
             init_shape.clone(),
         )
@@ -1245,18 +1351,16 @@ fn init_nc4_stream<W: Write + Seek>(
         {
             def = def.fill_value(fill_bytes);
         }
-        let chunk_shape = match &variable.storage.chunk_shape {
-            Some(cs) => Some(cs.clone()),
-            None if max_shape.is_some() || variable.storage.has_filters() => Some(
-                nc4_default_chunk_shape(&init_shape, nc4_hdf5_element_size(&variable.dtype)?)?,
-            ),
-            None => None,
+        let storage_plan = builder.plan_nc4_storage_for_shape(variable, &init_shape, false)?;
+        let chunk_shape = match storage_plan.storage {
+            StorageClass::Chunked(cs) => Some(cs),
+            StorageClass::Compact | StorageClass::Contiguous => None,
         };
         if let Some(ms) = max_shape {
             def = def.max_shape(ms);
         }
         let is_chunked = chunk_shape.is_some();
-        if let Some(cs) = chunk_shape {
+        if let Some(cs) = chunk_shape.clone() {
             def = def.chunked(cs);
         }
         for filter in streaming_nc4_filters(variable) {
@@ -1276,28 +1380,79 @@ fn init_nc4_stream<W: Write + Seek>(
                         .map_err(hdf5_error_to_unsupported)?,
                 );
             if variable.dim_ids.len() > 1 {
-                let coords: Vec<i32> = variable
-                    .dim_ids
-                    .iter()
-                    .map(|id| {
-                        i32::try_from(id.0).map_err(|_| {
-                            Error::InvalidDefinition("dimension id exceeds i32 capacity".into())
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                def = def.attribute(
-                    H5AttributeBuilder::vector("_Netcdf4Coordinates", &coords)
-                        .map_err(hdf5_error_to_unsupported)?,
-                );
+                def = def.attribute(nc4_coordinates_attribute(&variable.dim_ids)?);
             }
-            if let Some(ref_list) = builder.reference_list_attribute(dim_id)? {
+            if let Some(ref_list) =
+                builder.reference_list_attribute_with_paths(dim_id, &var_h5_paths)?
+            {
                 def = def.attribute(ref_list);
             }
         } else if variable.dim_ids.is_empty() {
             def = def.attribute(empty_dimension_list_attribute());
         } else {
             def = def.attribute(builder.dimension_list_attribute(variable)?);
+            if h5_path != &variable.name {
+                def = def.attribute(nc4_coordinates_attribute(&variable.dim_ids)?);
+            }
         }
+        let qstate = if let Some(ref q) = variable.storage.quantize {
+            q.validate(crate::quantize_float_type(&variable.dtype)?)
+                .map_err(hdf5_error_to_unsupported)?;
+            if q.mode == QuantizeMode::BitGroom
+                && variable
+                    .dim_ids
+                    .iter()
+                    .skip(1)
+                    .any(|d| builder.dimensions[d.0].is_unlimited)
+            {
+                return Err(Error::UnsupportedFeature(
+                    "streaming BitGroom does not support non-leading unlimited dimensions".into(),
+                ));
+            }
+            for attr in quantize_metadata_attrs(variable, q)? {
+                def = def.attribute(attr);
+            }
+            let (container_opt, cf_attrs) = plan_cf_quant_container(
+                variable,
+                q,
+                &mut reserved_paths,
+                &mut cf_quant_containers,
+            )?;
+            if let Some(spec) = container_opt {
+                cf_container_defs.push(
+                    StreamingDatasetDef::new(
+                        &spec.path,
+                        H5Datatype::FixedPoint {
+                            size: 1,
+                            signed: true,
+                            byte_order: H5ByteOrder::LittleEndian,
+                        },
+                        Vec::new(),
+                    )
+                    .unallocated()
+                    .attribute(empty_dimension_list_attribute())
+                    .attribute(H5AttributeBuilder::fixed_string(
+                        "algorithm",
+                        &spec.algorithm,
+                    ))
+                    .attribute(H5AttributeBuilder::fixed_string(
+                        "implementation",
+                        &spec.implementation,
+                    )),
+                );
+            }
+            for attr in cf_attrs {
+                def = def.attribute(attr);
+            }
+            Some(QuantizedStreamVar {
+                config: q.clone(),
+                chunk_shape,
+                exempt_f32: collect_exempt_bits_f32(variable),
+                exempt_f64: collect_exempt_bits_f64(variable),
+            })
+        } else {
+            None
+        };
         for attr in &variable.attributes {
             def = def.attribute(nc_attr_to_hdf5(attr)?);
         }
@@ -1306,16 +1461,18 @@ fn init_nc4_stream<W: Write + Seek>(
         var_dtypes.push(variable.dtype.clone());
         var_dims.push(variable.dim_ids.clone());
         var_chunked.push(is_chunked);
+        var_quantize.push(qstate);
         h5_defs.push(def);
     }
+    h5_defs.extend(cf_container_defs);
 
     let ds_names: Vec<String> = h5_defs.iter().map(|d| d.name().to_string()).collect();
-    let mut writer = StreamingHdf5Writer::create(
+    let writer = StreamingHdf5Writer::create(
         sink,
         h5_defs,
         root_attrs,
         group_attrs,
-        H5WriteOptions::default(),
+        builder.hdf5_write_options(),
     )
     .map_err(hdf5_error_to_unsupported)?;
 
@@ -1327,19 +1484,10 @@ fn init_nc4_stream<W: Write + Seek>(
         })?;
         all_ids.push(id);
     }
-    // Zero-initialize fixed hidden dimension-scale datasets once.
-    for (ds_idx, size) in fixed_scale_fills {
-        if size > 0 {
-            let zeros = vec![0u8; checked_usize(size, "scale size")?.saturating_mul(4)];
-            writer
-                .write_contiguous_at(all_ids[ds_idx], 0, &zeros)
-                .map_err(hdf5_error_to_unsupported)?;
-        }
-    }
 
     let hidden_unlimited_scales = hidden_scale_indices
         .into_iter()
-        .map(|(did, idx, cs)| (did, all_ids[idx], cs))
+        .map(|(did, idx)| (did, all_ids[idx]))
         .collect();
     let var_ids = var_ds_indices.into_iter().map(|idx| all_ids[idx]).collect();
     let dim_is_unlimited = builder.dimensions.iter().map(|d| d.is_unlimited).collect();
@@ -1355,6 +1503,7 @@ fn init_nc4_stream<W: Write + Seek>(
         var_dtypes,
         var_dims,
         var_chunked,
+        var_quantize,
         dim_is_unlimited,
         dim_extents,
         hidden_unlimited_scales,
@@ -1433,8 +1582,33 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
     }
     let ds_id = state.var_ids[var.0];
     let elem_size = dtype.size()?;
+    let rank = state.var_dims[var.0].len();
     let mut owned_bytes = None;
-    let bytes: &[u8] = if let Some(native) = T::native_le_bytes(values) {
+    let qstate = state.var_quantize.get(var.0).and_then(|q| q.as_ref());
+    let bytes: &[u8] = if let Some(q) = qstate {
+        let mut buf = std::mem::take(&mut state.encode_scratch);
+        buf.clear();
+        T::write_slice_le(values, &mut buf);
+        let qres =
+            validate_stream_slab_bounds(origin, shape, rank, elem_size, buf.len()).and_then(|()| {
+                quantize_stream_slab(
+                    dtype,
+                    q,
+                    &mut buf,
+                    elem_size,
+                    &state.var_dims[var.0],
+                    &state.dim_extents,
+                    origin,
+                    shape,
+                )
+            });
+        if let Err(err) = qres {
+            state.encode_scratch = buf;
+            return Err(err);
+        }
+        owned_bytes = Some(buf);
+        owned_bytes.as_deref().unwrap_or(&[])
+    } else if let Some(native) = T::native_le_bytes(values) {
         native
     } else {
         let mut buf = std::mem::take(&mut state.encode_scratch);
@@ -1520,6 +1694,195 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
     }
     let _ = (H5_FILTER_SHUFFLE, H5_FILTER_DEFLATE, H5_FILTER_FLETCHER32);
     result
+}
+
+#[cfg(feature = "netcdf4")]
+fn validate_stream_slab_bounds(
+    origin: &[u64],
+    shape: &[u64],
+    rank: usize,
+    elem_size: usize,
+    byte_len: usize,
+) -> Result<()> {
+    if origin.len() != rank || shape.len() != rank {
+        return Err(Error::InvalidDefinition(format!(
+            "slab origin/shape rank mismatch: expected {rank}, got origin={} shape={}",
+            origin.len(),
+            shape.len()
+        )));
+    }
+    let expected_elems = checked_shape_elements(shape, "slab element count")?;
+    let elem_u64 = u64::try_from(elem_size)
+        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+    let expected_bytes = checked_mul_u64(expected_elems, elem_u64, "slab byte size")?;
+    let expected_usize = require_usize(expected_bytes, "slab byte size")?;
+    if byte_len != expected_usize {
+        return Err(Error::DataLengthMismatch {
+            expected: require_usize(expected_elems, "slab element count")?,
+            actual: byte_len / elem_size.max(1),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn quantize_chunk_into<W: Write + Seek>(
+    state: &Nc4StreamingState<W>,
+    var_idx: usize,
+    chunk_coords: &[u64],
+    raw_bytes: &[u8],
+    out_buf: &mut Vec<u8>,
+) -> Result<()> {
+    let qstate = state
+        .var_quantize
+        .get(var_idx)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| {
+            Error::InvalidDefinition("missing quantization state for variable".into())
+        })?;
+    let chunk_shape = qstate.chunk_shape.as_deref().ok_or_else(|| {
+        Error::InvalidDefinition("chunk write requires a chunked variable".into())
+    })?;
+    let dtype = &state.var_dtypes[var_idx];
+    let elem_size = dtype.size()?;
+    let rank = chunk_shape.len();
+    if chunk_coords.len() != rank {
+        return Err(Error::InvalidDefinition(format!(
+            "chunk coordinate rank mismatch: expected {rank}, got {}",
+            chunk_coords.len()
+        )));
+    }
+    validate_stream_slab_bounds(chunk_coords, chunk_shape, rank, elem_size, raw_bytes.len())?;
+    let mut origin = Vec::with_capacity(rank);
+    for (&coord, &csize) in chunk_coords.iter().zip(chunk_shape) {
+        origin.push(checked_mul_u64(coord, csize, "chunk element origin")?);
+    }
+    out_buf.clear();
+    out_buf.extend_from_slice(raw_bytes);
+    quantize_stream_slab(
+        dtype,
+        qstate,
+        out_buf,
+        elem_size,
+        &state.var_dims[var_idx],
+        &state.dim_extents,
+        &origin,
+        chunk_shape,
+    )
+}
+
+#[cfg(feature = "netcdf4")]
+fn quantize_chunk_batch<W: Write + Seek>(
+    state: &Nc4StreamingState<W>,
+    var_idx: usize,
+    chunks: &[(Vec<u64>, Vec<u8>)],
+) -> Result<Vec<(Vec<u64>, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(chunks.len());
+    for (coords, raw) in chunks {
+        let mut qbuf = Vec::with_capacity(raw.len());
+        quantize_chunk_into(state, var_idx, coords, raw, &mut qbuf)?;
+        out.push((coords.clone(), qbuf));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "netcdf4")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row-major BitGroom parity offset depends on slab origin, shape, and full dataset extents"
+)]
+fn quantize_stream_slab(
+    dtype: &NcType,
+    qstate: &QuantizedStreamVar,
+    le_bytes: &mut [u8],
+    elem_size: usize,
+    dim_ids: &[DimensionId],
+    dim_extents: &[u64],
+    origin: &[u64],
+    slab_shape: &[u64],
+) -> Result<()> {
+    let rank = slab_shape.len();
+    if rank <= 1 || qstate.config.mode != QuantizeMode::BitGroom {
+        return apply_stream_quantize(
+            dtype,
+            qstate,
+            le_bytes,
+            origin.first().copied().unwrap_or(0),
+        );
+    }
+    let full_shape: Vec<u64> = dim_ids
+        .iter()
+        .map(|did| dim_extents[did.0].max(1))
+        .collect();
+    let dst_strides = row_major_strides(&full_shape, "quantize full stride")?;
+    let row_elems = slab_shape[rank - 1];
+    let elem_u64 = u64::try_from(elem_size)
+        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+    let row_bytes = require_usize(
+        checked_mul_u64(row_elems, elem_u64, "quantize row bytes")?,
+        "quantize row bytes",
+    )?;
+    let outer = require_usize(
+        checked_shape_elements(&slab_shape[..rank - 1], "quantize outer rows")?,
+        "quantize outer rows",
+    )?;
+    let mut coords = vec![0u64; rank - 1];
+    for row_idx in 0..outer {
+        let mut elem_off = origin[rank - 1];
+        for d in 0..rank - 1 {
+            elem_off = checked_add(
+                elem_off,
+                checked_mul_u64(
+                    checked_add(origin[d], coords[d], "quantize coord")?,
+                    dst_strides[d],
+                    "quantize stride offset",
+                )?,
+                "quantize element offset",
+            )?;
+        }
+        let start = row_idx
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::InvalidDefinition("quantize row byte offset overflow".into()))?;
+        let end = start
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::InvalidDefinition("quantize row byte end overflow".into()))?;
+        let row_slice = le_bytes.get_mut(start..end).ok_or_else(|| {
+            Error::InvalidDefinition("quantize row slice exceeds input buffer".into())
+        })?;
+        apply_stream_quantize(dtype, qstate, row_slice, elem_off)?;
+        if row_idx + 1 < outer {
+            for d in (0..rank - 1).rev() {
+                coords[d] += 1;
+                if coords[d] < slab_shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn apply_stream_quantize(
+    dtype: &NcType,
+    qstate: &QuantizedStreamVar,
+    le_bytes: &mut [u8],
+    element_offset: u64,
+) -> Result<()> {
+    match dtype {
+        NcType::Float => {
+            quantize_f32_le_in_place(le_bytes, &qstate.config, element_offset, &qstate.exempt_f32)
+                .map_err(hdf5_error_to_unsupported)
+        }
+        NcType::Double => {
+            quantize_f64_le_in_place(le_bytes, &qstate.config, element_offset, &qstate.exempt_f64)
+                .map_err(hdf5_error_to_unsupported)
+        }
+        other => Err(Error::InvalidDefinition(format!(
+            "quantization requires float or double variable, got {other:?}"
+        ))),
+    }
 }
 
 #[cfg(feature = "netcdf4")]

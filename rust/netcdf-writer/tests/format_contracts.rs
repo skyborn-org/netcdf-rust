@@ -538,9 +538,10 @@ fn nc4_user_defined_variables_emit_committed_hdf5_datatypes() {
         let mut padded = [0u8; 8];
         padded[..sw].copy_from_slice(&bytes[addr + 6..addr + 6 + sw]);
         let end = addr + 6 + sw + usize::try_from(u64::from_le_bytes(padded)).unwrap();
+        let env_len = if (flags & 0x04) != 0 { 6 } else { 4 };
         let mut pos = addr + 6 + sw;
         let mut saw_shared_dt = false;
-        while pos + 4 <= end {
+        while pos + env_len <= end {
             let tid = bytes[pos];
             let sz = usize::from(u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]));
             let mf = bytes[pos + 3];
@@ -548,7 +549,7 @@ fn nc4_user_defined_variables_emit_committed_hdf5_datatypes() {
                 assert_ne!(mf & 0x02, 0, "{var_name} MSG_DATATYPE must be shared");
                 saw_shared_dt = true;
             }
-            pos += 4 + sz;
+            pos += env_len + sz;
         }
         assert!(saw_shared_dt);
         assert!(

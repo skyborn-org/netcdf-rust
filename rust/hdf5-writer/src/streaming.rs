@@ -10,11 +10,12 @@ use std::io::{Seek, SeekFrom, Write};
 
 use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
 
+use crate::alignment::AlignmentHint;
 use crate::filters::encode_chunks_indexed;
 use crate::{
     align_u64, checked_add_u64, checked_mul_u64, checked_mul_usize, checked_usize, copy_chunk_rows,
     datatype_element_size, datatype_numeric_order, encode_btree_v1_chunk_index_abs,
-    encode_dataset_header_raw, encode_global_heap, encode_group_header_from_plan,
+    encode_dataset_header_raw_ordered, encode_global_heap, encode_group_header_from_plan_ordered,
     encode_superblock_v2, expected_data_len, increment_row_major_index, pad_sink_to,
     plan_attribute_list, plan_group_hierarchy_from_meta, row_major_strides, validate_attributes,
     validate_group_attributes, validate_name, validate_writer_filters_raw, AllocTime,
@@ -35,6 +36,7 @@ pub struct StreamingDatasetDef {
     pub(crate) fill_value: Option<Vec<u8>>,
     pub(crate) fill_time: Option<FillTime>,
     pub(crate) alloc_time: Option<AllocTime>,
+    pub(crate) unallocated: bool,
     pub(crate) attributes: Vec<AttributeBuilder>,
 }
 
@@ -50,8 +52,17 @@ impl StreamingDatasetDef {
             fill_value: None,
             fill_time: None,
             alloc_time: None,
+            unallocated: false,
             attributes: Vec::new(),
         }
+    }
+
+    /// Emit metadata only with zero backing storage (`SIZE 0, OFFSET HADDR_UNDEF`),
+    /// used for hidden NetCDF-4 dimension-scale datasets (`NC_NOFILL`).
+    pub fn unallocated(mut self) -> Self {
+        self.unallocated = true;
+        self.fill_time = Some(FillTime::Never);
+        self
     }
 
     pub fn typed<T: H5WriteType>(name: impl Into<String>, shape: impl Into<Vec<u64>>) -> Self {
@@ -198,6 +209,8 @@ pub struct StreamingHdf5Writer<W: Write + Seek> {
     heap_collection_offsets: Vec<u64>,
     datasets: Vec<StreamingDatasetState>,
     name_to_id: BTreeMap<String, StreamingDatasetId>,
+    alignment: Option<AlignmentHint>,
+    track_creation_order: bool,
 }
 
 impl<W: Write + Seek> StreamingHdf5Writer<W> {
@@ -215,6 +228,11 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 options.variant
             )));
         }
+        if let Some(hint) = options.alignment {
+            hint.validate()?;
+        }
+        let active_alignment = options.alignment.filter(AlignmentHint::is_active);
+        let track_order = options.track_creation_order;
 
         let mut names = BTreeSet::new();
         let mut group_paths = BTreeSet::new();
@@ -299,13 +317,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let root_header_size = encode_group_header_from_plan(
+        let root_header_size = encode_group_header_from_plan_ordered(
             &groups.root_links,
             &placeholder_group_addrs,
             &placeholder_dataset_addrs,
             &[],
             &placeholder_root_attrs,
             HeapLayout::PLACEHOLDER,
+            track_order,
         )?
         .len();
 
@@ -328,13 +347,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let mut group_addresses = Vec::with_capacity(groups.paths.len());
         for (links, attrs) in groups.group_links.iter().zip(&placeholder_group_attrs) {
             group_addresses.push(next_addr);
-            let len = encode_group_header_from_plan(
+            let len = encode_group_header_from_plan_ordered(
                 links,
                 &placeholder_group_addrs,
                 &placeholder_dataset_addrs,
                 &[],
                 attrs,
                 HeapLayout::PLACEHOLDER,
+                track_order,
             )?
             .len();
             next_addr = align_u64(
@@ -381,10 +401,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     )
                 }
                 PlannedLayout::Contiguous => {
-                    let total_bytes = expected_data_len(&ds.shape, element_size)?;
-                    let total_u64 = u64::try_from(total_bytes).map_err(|_| {
-                        Error::InvalidDefinition("contiguous byte length overflow".into())
-                    })?;
+                    let total_u64 = if ds.unallocated {
+                        0u64
+                    } else {
+                        let total_bytes = expected_data_len(&ds.shape, element_size)?;
+                        u64::try_from(total_bytes).map_err(|_| {
+                            Error::InvalidDefinition("contiguous byte length overflow".into())
+                        })?
+                    };
                     (None, 0usize, total_u64)
                 }
                 PlannedLayout::Compact => {
@@ -393,7 +417,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     ));
                 }
             };
-            let placeholder_header = encode_dataset_header_raw(
+            let placeholder_header = encode_dataset_header_raw_ordered(
                 &ds.datatype,
                 &ds.shape,
                 ds.max_shape.as_deref(),
@@ -407,6 +431,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 UNDEFINED_ADDRESS,
                 attrs,
                 HeapLayout::PLACEHOLDER,
+                track_order,
             )?;
             let header_len = placeholder_header.len();
             header_addresses.push(next_addr);
@@ -489,13 +514,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?;
 
         written = pad_sink_to(&mut sink, written, root_address)?;
-        let root_header = encode_group_header_from_plan(
+        let root_header = encode_group_header_from_plan_ordered(
             &groups.root_links,
             &group_addresses,
             &header_addresses,
             &[],
             &planned_root_attrs,
             heap,
+            track_order,
         )?;
         if root_header.len() != root_header_size {
             return Err(Error::InvalidDefinition(
@@ -513,13 +539,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             .zip(&group_addresses)
         {
             written = pad_sink_to(&mut sink, written, gaddr)?;
-            let header = encode_group_header_from_plan(
+            let header = encode_group_header_from_plan_ordered(
                 links,
                 &group_addresses,
                 &header_addresses,
                 &[],
                 attrs,
                 heap,
+                track_order,
             )?;
             sink.write_all(&header)?;
             written += u64::try_from(header.len())
@@ -529,11 +556,15 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let mut states = Vec::with_capacity(datasets.len());
         let mut name_to_id = BTreeMap::new();
         // Pre-allocate contiguous storage slots right after headers (data cursor moves past them).
-        let mut data_cursor = next_addr;
+        let mut data_cursor =
+            AlignmentHint::align_metadata_end(next_addr, options.meta_block_size)?;
         let mut contiguous_addrs = vec![UNDEFINED_ADDRESS; datasets.len()];
         for (idx, meta) in ds_meta.iter().enumerate() {
             let contiguous_bytes = meta.7;
             if meta.1.is_none() && contiguous_bytes > 0 {
+                if let Some(hint) = active_alignment {
+                    data_cursor = hint.align_address(data_cursor, contiguous_bytes)?;
+                }
                 contiguous_addrs[idx] = data_cursor;
                 data_cursor = align_u64(
                     checked_add_u64(data_cursor, contiguous_bytes, "contiguous dataset end")?,
@@ -565,7 +596,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             } else {
                 contiguous_address
             };
-            let header = encode_dataset_header_raw(
+            let header = encode_dataset_header_raw_ordered(
                 &ds.datatype,
                 &ds.shape,
                 ds.max_shape.as_deref(),
@@ -579,6 +610,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 layout_addr,
                 &attrs,
                 heap,
+                track_order,
             )?;
             if header.len() != header_len {
                 return Err(Error::InvalidDefinition(
@@ -650,6 +682,8 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             heap_collection_offsets: global_heap.collection_offsets,
             datasets: states,
             name_to_id,
+            alignment: active_alignment,
+            track_creation_order: track_order,
         })
     }
 
@@ -1469,13 +1503,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
     /// Flush all buffered partial chunks straight to the sink, batch-encoding
     /// each dataset's pending chunks through `encode_chunks_indexed`.
     pub fn flush_pending(&mut self) -> Result<()> {
-        let mut batches: Vec<(
+        type PendingFlushBatch = (
             StreamingDatasetId,
             Vec<FilterDescription>,
             usize,
             usize,
             Vec<(Vec<u64>, Vec<u8>)>,
-        )> = Vec::new();
+        );
+        let mut batches: Vec<PendingFlushBatch> = Vec::new();
         for (idx, state) in self.datasets.iter_mut().enumerate() {
             let pending = std::mem::take(&mut state.partial_chunks);
             if pending.is_empty() {
@@ -1585,7 +1620,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 state.contiguous_address
             };
 
-            let updated_header = encode_dataset_header_raw(
+            let updated_header = encode_dataset_header_raw_ordered(
                 &state.def.datatype,
                 &state.current_shape,
                 state.def.max_shape.as_deref(),
@@ -1599,6 +1634,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 layout_address,
                 &state.planned_attributes,
                 heap,
+                self.track_creation_order,
             )?;
             patches.push((state.header_address, state.header_len, updated_header));
         }
@@ -1643,9 +1679,12 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let target_address = match existing {
             Some(prev) if usize::try_from(prev.size).ok() >= Some(payload.len()) => prev.address,
             _ => {
-                let addr = self.cursor;
+                let mut addr = self.cursor;
+                if let Some(hint) = self.alignment {
+                    addr = hint.align_address(addr, u64::from(size))?;
+                }
                 self.cursor = checked_add_u64(
-                    self.cursor,
+                    addr,
                     u64::try_from(payload.len())
                         .map_err(|_| Error::InvalidDefinition("chunk payload overflow".into()))?,
                     "streamed chunk end",
