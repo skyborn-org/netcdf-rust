@@ -14,16 +14,21 @@ use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
 use io_guard::{FileLockingMode, WriterGuards};
 
 use crate::alignment::AlignmentHint;
+use crate::file_space::{
+    self, align_eof_for_strategy, align_metadata_end_for_strategy, place_paged_allocation,
+    FileSpaceStrategy,
+};
 use crate::filters::{encode_chunks_batched, CompressionBatchConfig};
 use crate::{
     align_u64, checked_add_u64, checked_mul_u64, checked_mul_usize, checked_usize, copy_chunk_rows,
     datatype_element_size, datatype_numeric_order, encode_btree_v1_chunk_index_abs,
     encode_dataset_header_raw_ordered, encode_global_heap, encode_group_header_from_plan_ordered,
-    encode_superblock_v2, expected_data_len, increment_row_major_index, pad_sink_to,
-    plan_attribute_list, plan_group_hierarchy_from_meta, row_major_strides, validate_attributes,
-    validate_group_attributes, validate_name, validate_writer_filters_raw, AllocTime,
-    AttributeBuilder, ChunkLocation, GroupAttributeBuilder, H5WriteType, Hdf5Variant, HeapLayout,
-    PlannedLayout, WriteOptions, HDF5_MAX_RANK, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+    encode_superblock_v2, encode_superblock_with_version, expected_data_len,
+    increment_row_major_index, pad_sink_to, plan_attribute_list, plan_group_hierarchy_from_meta,
+    row_major_strides, validate_attributes, validate_group_attributes, validate_name,
+    validate_writer_filters_raw, AllocTime, AttributeBuilder, ChunkLocation, GroupAttributeBuilder,
+    H5WriteType, Hdf5Variant, HeapLayout, PlannedLayout, WriteOptions, HDF5_MAX_RANK,
+    SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
@@ -115,9 +120,9 @@ impl StreamingDatasetDef {
             }
         }
         match &self.layout {
-            PlannedLayout::Compact => {
+            PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
                 return Err(Error::UnsupportedFeature(format!(
-                    "streaming writer does not support compact dataset '{}'",
+                    "streaming writer does not support compact or virtual dataset '{}'",
                     self.name
                 )));
             }
@@ -213,6 +218,8 @@ pub struct StreamingHdf5Writer<W: Write + Seek> {
     datasets: Vec<StreamingDatasetState>,
     name_to_id: BTreeMap<String, StreamingDatasetId>,
     alignment: Option<AlignmentHint>,
+    file_space: FileSpaceStrategy,
+    sb_extension: Option<(u64, Vec<u8>)>,
     track_creation_order: bool,
     guards: Option<WriterGuards>,
     batch_config: CompressionBatchConfig,
@@ -295,7 +302,16 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if let Some(hint) = options.alignment {
             hint.validate()?;
         }
+        options.file_space.validate()?;
         let active_alignment = options.alignment.filter(AlignmentHint::is_active);
+        let sb_extension = match options.file_space.page_size() {
+            Some(page_size) => {
+                let ext_addr = align_u64(SUPERBLOCK_V2_SIZE as u64, 8);
+                let ext_bytes = file_space::encode_superblock_extension(page_size)?;
+                Some((ext_addr, ext_bytes))
+            }
+            None => None,
+        };
         let track_order = options.track_creation_order;
 
         let mut names = BTreeSet::new();
@@ -392,11 +408,23 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         )?
         .len();
 
-        let mut next_addr = align_u64(
-            u64::try_from(SUPERBLOCK_V2_SIZE)
-                .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?,
-            8,
-        );
+        let mut next_addr = match &sb_extension {
+            Some((ext_addr, ext_bytes)) => align_u64(
+                checked_add_u64(
+                    *ext_addr,
+                    u64::try_from(ext_bytes.len()).map_err(|_| {
+                        Error::InvalidDefinition("superblock extension size overflow".into())
+                    })?,
+                    "superblock extension end",
+                )?,
+                8,
+            ),
+            None => align_u64(
+                u64::try_from(SUPERBLOCK_V2_SIZE)
+                    .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?,
+                8,
+            ),
+        };
         let root_address = next_addr;
         next_addr = align_u64(
             checked_add_u64(
@@ -441,7 +469,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 validate_writer_filters_raw(&ds.layout, &ds.shape, &ds.filters, element_size)?;
             let fill_time = ds.fill_time.unwrap_or(FillTime::IfSet);
             let alloc_time = ds.alloc_time.unwrap_or(match ds.layout {
-                PlannedLayout::Compact => AllocTime::Early,
+                PlannedLayout::Compact | PlannedLayout::Virtual(_) => AllocTime::Early,
                 PlannedLayout::Contiguous => AllocTime::Late,
                 PlannedLayout::Chunked { .. } => AllocTime::Incremental,
             });
@@ -475,9 +503,9 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     };
                     (None, 0usize, total_u64)
                 }
-                PlannedLayout::Compact => {
+                PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
                     return Err(Error::UnsupportedFeature(
-                        "streaming writer does not support compact datasets".into(),
+                        "streaming writer does not support compact or virtual datasets".into(),
                     ));
                 }
             };
@@ -577,6 +605,18 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         written += u64::try_from(sb_placeholder.len())
             .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?;
 
+        if let Some((ext_addr, ext_bytes)) = &sb_extension {
+            written = pad_sink_to(&mut sink, written, *ext_addr)?;
+            sink.write_all(ext_bytes)?;
+            written = checked_add_u64(
+                written,
+                u64::try_from(ext_bytes.len()).map_err(|_| {
+                    Error::InvalidDefinition("superblock extension size overflow".into())
+                })?,
+                "superblock extension end",
+            )?;
+        }
+
         written = pad_sink_to(&mut sink, written, root_address)?;
         let root_header = encode_group_header_from_plan_ordered(
             &groups.root_links,
@@ -620,14 +660,19 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let mut states = Vec::with_capacity(datasets.len());
         let mut name_to_id = BTreeMap::new();
         // Pre-allocate contiguous storage slots right after headers (data cursor moves past them).
-        let mut data_cursor =
-            AlignmentHint::align_metadata_end(next_addr, options.meta_block_size)?;
+        let mut data_cursor = align_metadata_end_for_strategy(
+            AlignmentHint::align_metadata_end(next_addr, options.meta_block_size)?,
+            options.file_space,
+        );
         let mut contiguous_addrs = vec![UNDEFINED_ADDRESS; datasets.len()];
         for (idx, meta) in ds_meta.iter().enumerate() {
             let contiguous_bytes = meta.7;
             if meta.1.is_none() && contiguous_bytes > 0 {
                 if let Some(hint) = active_alignment {
                     data_cursor = hint.align_address(data_cursor, contiguous_bytes)?;
+                }
+                if let Some(page_size) = options.file_space.page_size() {
+                    data_cursor = place_paged_allocation(data_cursor, contiguous_bytes, page_size)?;
                 }
                 contiguous_addrs[idx] = data_cursor;
                 data_cursor = align_u64(
@@ -747,6 +792,8 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             datasets: states,
             name_to_id,
             alignment: active_alignment,
+            file_space: options.file_space,
+            sb_extension,
             track_creation_order: track_order,
             guards,
             batch_config: CompressionBatchConfig::default(),
@@ -1070,6 +1117,27 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         chunks: &[(Vec<u64>, Vec<u8>)],
         session: &netcdf_planner::PlannedSession,
     ) -> Result<usize> {
+        self.write_chunks_with_session_transform(id, chunks, session, |_coords, raw, out| {
+            out.clear();
+            out.extend_from_slice(raw);
+            Ok(())
+        })
+    }
+
+    /// Compress and stream owned chunks in closed-loop bounded batches governed
+    /// by a [`netcdf_planner::PlannedSession`], transforming each chunk per batch
+    /// (for example, quantization) without materializing the full transformed batch.
+    #[cfg(feature = "planner")]
+    pub fn write_chunks_with_session_transform<F>(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: &[(Vec<u64>, Vec<u8>)],
+        session: &netcdf_planner::PlannedSession,
+        mut transform: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&[u64], &[u8], &mut Vec<u8>) -> Result<()>,
+    {
         if chunks.is_empty() {
             return Ok(0);
         }
@@ -1115,9 +1183,17 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let mut cur_batch = max_batch_chunks.min(chunks.len()).max(1);
         let mut offset = 0usize;
         let mut batches = 0usize;
+        let mut transformed_batch: Vec<Vec<u8>> = Vec::new();
         while offset < chunks.len() {
             let step = cur_batch.min(chunks.len() - offset).max(1);
             let slice = &chunks[offset..offset + step];
+            transformed_batch.clear();
+            transformed_batch.reserve(slice.len());
+            for (coords, raw) in slice {
+                let mut buf = Vec::with_capacity(raw.len());
+                transform(coords, raw, &mut buf)?;
+                transformed_batch.push(buf);
+            }
             let encoded = if filters.is_empty() {
                 None
             } else {
@@ -1128,7 +1204,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                         |scratch, idx| {
                             let mut out = Vec::new();
                             scratch.apply_filters_into(
-                                &slice[idx].1,
+                                &transformed_batch[idx],
                                 &filters,
                                 element_size,
                                 &mut out,
@@ -1138,10 +1214,10 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     )
                 })?)
             };
-            for (idx, (coords, raw)) in slice.iter().enumerate() {
+            for (idx, (coords, _)) in slice.iter().enumerate() {
                 let payload: &[u8] = match &encoded {
                     Some(enc) => &enc[idx],
-                    None => raw.as_slice(),
+                    None => transformed_batch[idx].as_slice(),
                 };
                 self.write_encoded_chunk(id, coords, payload, 0, true)?;
             }
@@ -1163,17 +1239,21 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         Ok(batches)
     }
 
-    /// Stream an N-D hyperslab across bounded leading-axis windows governed by
-    /// a [`netcdf_planner::PlannedSession`]. Returns the number of flushed windows.
+    /// Out-of-core slab streaming governed by a [`netcdf_planner::PlannedSession`]
+    /// where each adaptive leading-axis window is produced on demand by `produce`
+    /// so full-variable arrays are never held in memory.
     #[cfg(feature = "planner")]
-    pub fn write_slab_with_session(
+    pub fn write_slab_streaming_with_session<F>(
         &mut self,
         id: StreamingDatasetId,
         origin: &[u64],
-        slab_shape: &[u64],
-        raw_bytes: &[u8],
+        total_shape: &[u64],
         session: &netcdf_planner::PlannedSession,
-    ) -> Result<usize> {
+        mut produce: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&[u64], &[u64]) -> Result<Vec<u8>>,
+    {
         let (chunk_shape, element_size, name) = {
             let state = self.dataset(id)?;
             let Some(chunk_shape) = state.chunk_shape.clone() else {
@@ -1184,39 +1264,23 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             };
             (chunk_shape, state.element_size, state.def.name.clone())
         };
-        if slab_shape.is_empty()
+        if total_shape.is_empty()
             || origin.len() != chunk_shape.len()
-            || slab_shape.len() != chunk_shape.len()
+            || total_shape.len() != chunk_shape.len()
         {
             return Err(Error::InvalidDefinition(format!(
                 "slab rank mismatch for dataset '{name}': expected {}",
                 chunk_shape.len()
             )));
         }
-        let expected = expected_data_len(slab_shape, element_size)?;
-        if raw_bytes.len() != expected {
-            return Err(Error::DataLengthMismatch {
-                context: format!("dataset '{name}' slab"),
-                expected,
-                actual: raw_bytes.len(),
-            });
-        }
-        if expected == 0 {
+        if total_shape.contains(&0) {
             return Ok(0);
         }
-        let row_elems = slab_shape[1..]
-            .iter()
-            .try_fold(1u64, |acc, &d| checked_mul_u64(acc, d, "slab row elements"))?;
-        let row_bytes = checked_mul_usize(
-            checked_usize(row_elems, "slab row elements")?,
-            element_size,
-            "slab row bytes",
-        )?;
         let elem_u64 = u64::try_from(element_size)
             .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
         let plan = session
             .plan_wavefront(
-                slab_shape,
+                total_shape,
                 elem_u64,
                 Some(&chunk_shape),
                 Some(&chunk_shape),
@@ -1230,49 +1294,105 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             .window_shape
             .first()
             .copied()
-            .unwrap_or(slab_shape[0])
-            .clamp(1, slab_shape[0]);
-        let align0 = chunk_shape[0].clamp(1, slab_shape[0]);
+            .unwrap_or(total_shape[0])
+            .clamp(1, total_shape[0]);
+        let align0 = chunk_shape[0].clamp(1, total_shape[0]);
         let governor = session
-            .governor_for(&plan, vec![align0], vec![slab_shape[0]], true)
+            .governor_for(&plan, vec![align0], vec![total_shape[0]], true)
             .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
 
         let mut pos = 0u64;
         let mut windows = 0usize;
-        while pos < slab_shape[0] {
-            let step = cur_step.min(slab_shape[0] - pos).max(1);
+        while pos < total_shape[0] {
+            let step = cur_step.min(total_shape[0] - pos).max(1);
             let mut sub_origin = origin.to_vec();
             sub_origin[0] = checked_add_u64(origin[0], pos, "sub-slab origin")?;
-            let mut sub_shape = slab_shape.to_vec();
+            let mut sub_shape = total_shape.to_vec();
             sub_shape[0] = step;
-            let start_b = checked_mul_usize(
-                checked_usize(pos, "sub-slab start")?,
-                row_bytes,
-                "sub-slab start bytes",
-            )?;
-            let len_b = checked_mul_usize(
-                checked_usize(step, "sub-slab len")?,
-                row_bytes,
-                "sub-slab len bytes",
-            )?;
-            self.write_slab(
-                id,
-                &sub_origin,
-                &sub_shape,
-                &raw_bytes[start_b..start_b + len_b],
-            )?;
+            let bytes = produce(&sub_origin, &sub_shape)?;
+            let expected = expected_data_len(&sub_shape, element_size)?;
+            if bytes.len() != expected {
+                return Err(Error::DataLengthMismatch {
+                    context: format!("dataset '{name}' streamed window"),
+                    expected,
+                    actual: bytes.len(),
+                });
+            }
+            self.write_slab(id, &sub_origin, &sub_shape, &bytes)?;
             pos = checked_add_u64(pos, step, "sub-slab advance")?;
             windows = windows.saturating_add(1);
-            if pos < slab_shape[0] {
-                let est_ws = u128::try_from(len_b).unwrap_or(u128::MAX);
+            if pos < total_shape[0] {
+                let est_ws = u128::try_from(bytes.len()).unwrap_or(u128::MAX);
                 if let Ok(adj) = session.step_governor_live(&governor, &[step], est_ws) {
                     if let Some(&next) = adj.next_batch.first() {
-                        cur_step = next.clamp(1, slab_shape[0]);
+                        cur_step = next.clamp(1, total_shape[0]);
                     }
                 }
             }
         }
         Ok(windows)
+    }
+
+    /// Stream an N-D hyperslab across bounded leading-axis windows governed by
+    /// a [`netcdf_planner::PlannedSession`]. Returns the number of flushed windows.
+    #[cfg(feature = "planner")]
+    pub fn write_slab_with_session(
+        &mut self,
+        id: StreamingDatasetId,
+        origin: &[u64],
+        slab_shape: &[u64],
+        raw_bytes: &[u8],
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<usize> {
+        let (element_size, name) = {
+            let state = self.dataset(id)?;
+            (state.element_size, state.def.name.clone())
+        };
+        if slab_shape.is_empty() || origin.len() != slab_shape.len() {
+            return Err(Error::InvalidDefinition(format!(
+                "slab rank mismatch for dataset '{name}': expected {}",
+                slab_shape.len()
+            )));
+        }
+        let expected = expected_data_len(slab_shape, element_size)?;
+        if raw_bytes.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{name}' slab"),
+                expected,
+                actual: raw_bytes.len(),
+            });
+        }
+        let row_elems = slab_shape[1..]
+            .iter()
+            .try_fold(1u64, |acc, &d| checked_mul_u64(acc, d, "slab row elements"))?;
+        let row_bytes = checked_mul_usize(
+            checked_usize(row_elems, "slab row elements")?,
+            element_size,
+            "slab row bytes",
+        )?;
+        let origin0 = origin[0];
+        self.write_slab_streaming_with_session(
+            id,
+            origin,
+            slab_shape,
+            session,
+            |sub_origin, sub_shape| {
+                let rel = sub_origin[0].checked_sub(origin0).ok_or_else(|| {
+                    Error::InvalidDefinition("streamed window origin underflow".into())
+                })?;
+                let start_b = checked_mul_usize(
+                    checked_usize(rel, "sub-slab start")?,
+                    row_bytes,
+                    "sub-slab start bytes",
+                )?;
+                let len_b = checked_mul_usize(
+                    checked_usize(sub_shape[0], "sub-slab len")?,
+                    row_bytes,
+                    "sub-slab len bytes",
+                )?;
+                Ok(raw_bytes[start_b..start_b + len_b].to_vec())
+            },
+        )
     }
 
     /// Write an already-filtered raw chunk payload with its exact HDF5
@@ -1823,12 +1943,17 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         }
 
         let physical_len = self.sink.seek(SeekFrom::End(0))?;
-        let eof_address = align_u64(cursor.max(physical_len), 8);
+        let eof_address = align_eof_for_strategy(cursor.max(physical_len), self.file_space);
         if physical_len < eof_address {
             self.sink.seek(SeekFrom::Start(physical_len))?;
             let _ = pad_sink_to(&mut self.sink, physical_len, eof_address)?;
         }
-        let superblock = encode_superblock_v2(self.root_address, eof_address);
+        let superblock = match &self.sb_extension {
+            Some((ext_addr, _)) => {
+                encode_superblock_with_version(3, 0, *ext_addr, self.root_address, eof_address)
+            }
+            None => encode_superblock_v2(self.root_address, eof_address),
+        };
         self.sink.seek(SeekFrom::Start(0))?;
         self.sink.write_all(&superblock)?;
         self.sink.flush()?;
@@ -1855,6 +1980,9 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 let mut addr = self.cursor;
                 if let Some(hint) = self.alignment {
                     addr = hint.align_address(addr, u64::from(size))?;
+                }
+                if let Some(page_size) = self.file_space.page_size() {
+                    addr = place_paged_allocation(addr, u64::from(size), page_size)?;
                 }
                 self.cursor = checked_add_u64(
                     addr,

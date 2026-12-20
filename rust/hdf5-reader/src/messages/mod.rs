@@ -11,6 +11,7 @@ pub mod continuation;
 pub mod dataspace;
 pub mod datatype;
 pub mod external_files;
+pub mod file_space_info;
 pub mod fill_value;
 pub mod filter_pipeline;
 pub mod group_info;
@@ -79,8 +80,10 @@ pub const MSG_DRIVER_INFO: u16 = 0x0014;
 pub const MSG_ATTRIBUTE_INFO: u16 = 0x0015;
 /// Object reference count message.
 pub const MSG_REFERENCE_COUNT: u16 = 0x0016;
-/// File space info message (v2).
-pub const MSG_FILE_SPACE_INFO: u16 = 0x0018;
+/// File space info message (`H5O_FSINFO_ID`).
+pub const MSG_FILE_SPACE_INFO: u16 = 0x0017;
+/// Metadata cache image message (`H5O_MDCI_MSG_ID`).
+pub const MSG_MDCI: u16 = 0x0018;
 
 // ---------------------------------------------------------------------------
 // Unified message enum
@@ -132,6 +135,8 @@ pub enum HdfMessage {
     Comment(String),
     /// Object reference count.
     ReferenceCount(u32),
+    /// File space allocation info (`MSG_FILE_SPACE_INFO`, `0x0017`).
+    FileSpaceInfo(file_space_info::FileSpaceInfoMessage),
     /// Unknown or unimplemented message type — raw bytes preserved.
     Unknown { type_id: u16, data: Vec<u8> },
 }
@@ -326,6 +331,10 @@ pub(crate) fn parse_message_with_bit_layout(
             }
             Ok((HdfMessage::ReferenceCount(count), None))
         }
+        MSG_FILE_SPACE_INFO => {
+            let msg = file_space_info::parse(cursor, offset_size, length_size, msg_size)?;
+            Ok((HdfMessage::FileSpaceInfo(msg), None))
+        }
         _ => {
             // Unknown or unimplemented message — preserve raw bytes.
             let data = if msg_size > 0 {
@@ -365,6 +374,7 @@ pub fn message_type_name(type_id: u16) -> &'static str {
         MSG_ATTRIBUTE_INFO => "AttributeInfo",
         MSG_REFERENCE_COUNT => "ReferenceCount",
         MSG_FILE_SPACE_INFO => "FileSpaceInfo",
+        MSG_MDCI => "MetadataCacheImage",
         _ => "Unknown",
     }
 }

@@ -243,6 +243,11 @@ pub trait Storage: Send + Sync {
         false
     }
 
+    /// Whether reads are already served from a block-aligned cache.
+    fn is_block_cached(&self) -> bool {
+        false
+    }
+
     /// Advisory hint that `offset..offset+len` will be read soon.
     ///
     /// Implemented on Linux (`MADV_WILLNEED` / `POSIX_FADV_WILLNEED`) and macOS
@@ -330,6 +335,10 @@ impl Storage for OffsetStorage {
 
     fn is_zero_copy(&self) -> bool {
         self.inner.is_zero_copy()
+    }
+
+    fn is_block_cached(&self) -> bool {
+        self.inner.is_block_cached()
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
@@ -472,6 +481,10 @@ impl Storage for BytesStorage {
         true
     }
 
+    fn is_block_cached(&self) -> bool {
+        true
+    }
+
     fn storage_kind(&self) -> &'static str {
         "bytes"
     }
@@ -521,6 +534,10 @@ impl Storage for MmapStorage {
     }
 
     fn is_zero_copy(&self) -> bool {
+        true
+    }
+
+    fn is_block_cached(&self) -> bool {
         true
     }
 
@@ -1279,6 +1296,15 @@ pub struct BlockCacheStats {
     pub max_blocks: usize,
 }
 
+/// Default block size for [`BlockCacheStorage::with_defaults`] (1 MiB).
+pub const DEFAULT_BLOCK_CACHE_BLOCK_SIZE: usize = 1024 * 1024;
+/// Default LRU slot count for [`BlockCacheStorage::with_defaults`].
+pub const DEFAULT_BLOCK_CACHE_MAX_BLOCKS: usize = 128;
+/// Default front-page metadata prefetch ceiling (1 MiB).
+pub const DEFAULT_METADATA_PREFETCH_BYTES: u64 = 1024 * 1024;
+/// Hard ceiling for automatic paged block-cache sizing / prefetch (16 MiB).
+pub const MAX_PAGE_PREFETCH_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Block-aligned LRU cache for any random-access storage backend.
 ///
 /// This is useful when the underlying storage is remote or has high per-request
@@ -1288,6 +1314,7 @@ pub struct BlockCacheStorage {
     inner: DynStorage,
     block_size: NonZeroUsize,
     max_blocks: NonZeroUsize,
+    prefetched_prefix: Option<Arc<[u8]>>,
     state: Mutex<BlockCacheState>,
 }
 
@@ -1310,6 +1337,10 @@ impl BlockLruCore {
             inserts: 0,
             evictions: 0,
         }
+    }
+
+    pub(crate) fn contains(&self, block_index: u64) -> bool {
+        self.cache.contains(&block_index)
     }
 
     pub(crate) fn get_hit(&mut self, block_index: u64) -> Option<Arc<[u8]>> {
@@ -1421,12 +1452,33 @@ impl BlockCacheStorage {
     ///
     /// `block_size` and `max_blocks` values of zero are normalized to 1.
     pub fn new(inner: DynStorage, block_size: usize, max_blocks: usize) -> Self {
+        Self::new_with_prefix(inner, block_size, max_blocks, None)
+    }
+
+    /// Create a block cache seeded with an immutable front-of-file metadata
+    /// prefetch covering `0..prefix.len()`.
+    pub fn with_prefetched_prefix(
+        inner: DynStorage,
+        block_size: usize,
+        max_blocks: usize,
+        prefix: Arc<[u8]>,
+    ) -> Self {
+        Self::new_with_prefix(inner, block_size, max_blocks, Some(prefix))
+    }
+
+    fn new_with_prefix(
+        inner: DynStorage,
+        block_size: usize,
+        max_blocks: usize,
+        prefetched_prefix: Option<Arc<[u8]>>,
+    ) -> Self {
         let block_size = NonZeroUsize::new(block_size).unwrap_or(NonZeroUsize::MIN);
         let max_blocks = NonZeroUsize::new(max_blocks).unwrap_or(NonZeroUsize::MIN);
         Self {
             inner,
             block_size,
             max_blocks,
+            prefetched_prefix,
             state: Mutex::new(BlockCacheState {
                 lru: BlockLruCore::new(max_blocks),
                 in_flight: HashMap::new(),
@@ -1434,9 +1486,41 @@ impl BlockCacheStorage {
         }
     }
 
+    /// Create a block cache aligned to a file-declared HDF5 page size.
+    pub fn with_page_size(inner: DynStorage, page_size: u64, max_blocks: usize) -> Self {
+        let clamped = page_size.clamp(1, MAX_PAGE_PREFETCH_BYTES);
+        let bs = usize::try_from(clamped).unwrap_or(DEFAULT_BLOCK_CACHE_BLOCK_SIZE);
+        Self::new(inner, bs, max_blocks)
+    }
+
     /// Create a block cache with conservative defaults: 1 MiB blocks, 128 slots.
     pub fn with_defaults(inner: DynStorage) -> Self {
-        Self::new(inner, 1024 * 1024, 128)
+        Self::new(
+            inner,
+            DEFAULT_BLOCK_CACHE_BLOCK_SIZE,
+            DEFAULT_BLOCK_CACHE_MAX_BLOCKS,
+        )
+    }
+
+    /// Configured block size in bytes.
+    pub fn block_size(&self) -> usize {
+        self.block_size.get()
+    }
+
+    fn read_prefix_slice(&self, offset: u64, len: usize) -> Option<(Arc<[u8]>, usize)> {
+        let prefix = self.prefetched_prefix.as_ref()?;
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(len)?;
+        if end <= prefix.len() {
+            Some((Arc::clone(prefix), start))
+        } else {
+            None
+        }
+    }
+
+    fn has_any_cached_block(&self, first_block: u64, last_block: u64) -> bool {
+        let state = self.state.lock();
+        (first_block..=last_block).any(|idx| state.lru.contains(idx))
     }
 
     /// Return current cache statistics.
@@ -1522,6 +1606,10 @@ impl Storage for BlockCacheStorage {
         "block_cache"
     }
 
+    fn is_block_cached(&self) -> bool {
+        true
+    }
+
     fn file_locking_mode(&self) -> FileLockingMode {
         self.inner.file_locking_mode()
     }
@@ -1530,6 +1618,9 @@ impl Storage for BlockCacheStorage {
         let end = check_storage_range(self.len(), offset, len)?;
         if len == 0 {
             return Ok(StorageBuffer::from_vec(Vec::new()));
+        }
+        if let Some((prefix, start)) = self.read_prefix_slice(offset, len) {
+            return Ok(StorageBuffer::from_arc_bytes(prefix, start, len));
         }
 
         let block_size = self.block_size.get() as u64;
@@ -1545,6 +1636,11 @@ impl Storage for BlockCacheStorage {
                 .map_err(|_| Error::OffsetOutOfBounds(offset))?;
             return Ok(StorageBuffer::from_arc_bytes(block, start, len));
         }
+        // Issue a single contiguous backend read for uncached multi-block spans
+        // (such as a single chunk larger than the file-space page size).
+        if !self.has_any_cached_block(first_block, last_block) {
+            return self.inner.read_range(offset, len);
+        }
 
         let mut output = vec![0u8; len];
         self.copy_blocks_into(offset, end, first_block, last_block, &mut output)?;
@@ -1556,9 +1652,16 @@ impl Storage for BlockCacheStorage {
         if dst.is_empty() {
             return Ok(());
         }
+        if let Some((prefix, start)) = self.read_prefix_slice(offset, dst.len()) {
+            dst.copy_from_slice(&prefix[start..start + dst.len()]);
+            return Ok(());
+        }
         let block_size = self.block_size.get() as u64;
         let first_block = offset / block_size;
         let last_block = (end - 1) / block_size;
+        if first_block < last_block && !self.has_any_cached_block(first_block, last_block) {
+            return self.inner.read_range_into(offset, dst);
+        }
         self.copy_blocks_into(offset, end, first_block, last_block, dst)
     }
 
@@ -1567,9 +1670,15 @@ impl Storage for BlockCacheStorage {
         if dst.is_empty() {
             return Ok(());
         }
+        if let Some((prefix, start)) = self.read_prefix_slice(offset, dst.len()) {
+            return copy_slice_to_uninit(&prefix[start..start + dst.len()], 0, dst);
+        }
         let block_size = self.block_size.get() as u64;
         let first_block = offset / block_size;
         let last_block = (end - 1) / block_size;
+        if first_block < last_block && !self.has_any_cached_block(first_block, last_block) {
+            return self.inner.read_range_into_uninit(offset, dst);
+        }
         let mut written = 0usize;
         for block_index in first_block..=last_block {
             let block = self.read_block(block_index)?;

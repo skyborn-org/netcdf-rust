@@ -206,6 +206,14 @@ fn parse_v4_v5(
                 Err(err) => Err(err),
             }
         }
+        3 if version == 4 => {
+            let heap_address = cursor.read_offset(offset_size)?;
+            let heap_index = cursor.read_u32_le()?;
+            Ok(DataLayout::Virtual {
+                heap_address,
+                heap_index,
+            })
+        }
         c => Err(Error::UnsupportedLayoutClass(c)),
     }
 }

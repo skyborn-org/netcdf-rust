@@ -462,6 +462,7 @@ pub(crate) fn manifest_layout_str(layout: ManifestLayout) -> &'static str {
         ManifestLayout::Contiguous => "contiguous",
         ManifestLayout::Compact => "compact",
         ManifestLayout::External => "external",
+        ManifestLayout::Virtual => "virtual",
     }
 }
 

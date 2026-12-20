@@ -32,6 +32,7 @@ pub mod reference;
 pub mod slice_plan;
 pub mod storage;
 pub mod storage_async;
+pub mod vds;
 pub mod vfd;
 
 // Filters
@@ -90,6 +91,7 @@ pub use manifest::{
     ZarrFilterMapping,
 };
 pub use messages::datatype::Datatype;
+pub use messages::file_space_info::{FileSpaceInfoMessage, FileSpaceStrategy};
 pub use prefetch::{run_bounded_prefetch_pipeline, BoundedByteQueue, QueuePermit};
 pub use slice_plan::{
     ChunkSlicePlan, PrefetchedSpan, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
@@ -97,7 +99,8 @@ pub use slice_plan::{
 pub use storage::{
     normalize_logical_block_size, BlockCacheStats, BlockCacheStorage, BytesStorage,
     DirectFileStorage, FileStorage, MmapStorage, RangeRequestStorage, Storage, StorageBuffer,
-    StorageMode, DEFAULT_DIRECT_BOUNCE_BYTES,
+    StorageMode, DEFAULT_BLOCK_CACHE_BLOCK_SIZE, DEFAULT_BLOCK_CACHE_MAX_BLOCKS,
+    DEFAULT_DIRECT_BOUNCE_BYTES, DEFAULT_METADATA_PREFETCH_BYTES, MAX_PAGE_PREFETCH_BYTES,
 };
 pub use storage_async::{
     block_on, plan_coalesced_ranges, scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage,
@@ -245,6 +248,9 @@ pub struct OpenOptions {
     /// Allow legacy HDF5 `< 1.6.3` little-endian halfword-swapped Fletcher-32
     /// checksums when the standard checksum does not match. Default: `false`.
     pub legacy_fletcher32_fallback: bool,
+    /// Permit resolving absolute source file paths inside HDF5 Virtual Datasets.
+    /// Defaults to `false` so untrusted files cannot probe arbitrary paths.
+    pub allow_vds_absolute_paths: bool,
 }
 
 impl Default for OpenOptions {
@@ -264,6 +270,7 @@ impl Default for OpenOptions {
             strict_snapshot: false,
             cache_advice: CacheAdvice::Default,
             legacy_fletcher32_fallback: false,
+            allow_vds_absolute_paths: false,
         }
     }
 }
@@ -296,6 +303,12 @@ impl OpenOptions {
     /// Set [`OpenOptions::external_link_resolver`].
     pub fn with_external_link_resolver(mut self, resolver: Arc<dyn ExternalLinkResolver>) -> Self {
         self.external_link_resolver = Some(resolver);
+        self
+    }
+
+    /// Set [`OpenOptions::allow_vds_absolute_paths`].
+    pub fn with_allow_vds_absolute_paths(mut self, allow: bool) -> Self {
+        self.allow_vds_absolute_paths = allow;
         self
     }
 
@@ -720,6 +733,9 @@ pub(crate) struct FileContext {
     pub(crate) max_object_header_bytes: usize,
     pub(crate) lazy_metadata: bool,
     pub(crate) cache_advice: CacheAdvice,
+    pub(crate) file_space_info: Option<FileSpaceInfoMessage>,
+    pub(crate) base_dir: Option<PathBuf>,
+    pub(crate) allow_vds_absolute_paths: bool,
     sohm_table: OnceLock<std::result::Result<Option<SharedMessageTableRef>, String>>,
     full_file_cache: OnceLock<StorageBuffer>,
 }
@@ -975,6 +991,16 @@ impl FileContext {
     }
 }
 
+fn normalized_parent_dir(path: &Path) -> Option<PathBuf> {
+    path.parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        }
+    })
+}
+
 impl Hdf5File {
     fn from_parent_storage(
         storage: DynStorage,
@@ -1013,6 +1039,9 @@ impl Hdf5File {
                 max_object_header_bytes: parent.max_object_header_bytes,
                 lazy_metadata: parent.lazy_metadata,
                 cache_advice: parent.cache_advice,
+                file_space_info: None,
+                base_dir: None,
+                allow_vds_absolute_paths: parent.allow_vds_absolute_paths,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1024,7 +1053,8 @@ impl Hdf5File {
         options: OpenOptions,
         lazy_metadata: bool,
     ) -> Result<Self> {
-        let mut superblock = Superblock::parse_from_storage(storage.as_ref())?;
+        let (mut superblock, mut probe) =
+            Superblock::parse_from_storage_with_probe(storage.as_ref())?;
         let policy = options.consistency_policy;
         if policy != ConsistencyPolicy::Ignore {
             let mut reload_err: Option<Error> = None;
@@ -1032,10 +1062,11 @@ impl Hdf5File {
                 policy,
                 superblock.version,
                 superblock.consistency_flags,
-                || match Superblock::parse_from_storage(storage.as_ref()) {
-                    Ok(reparsed) => {
+                || match Superblock::parse_from_storage_with_probe(storage.as_ref()) {
+                    Ok((reparsed, new_probe)) => {
                         let pair = (reparsed.version, reparsed.consistency_flags);
                         superblock = reparsed;
+                        probe = new_probe;
                         Ok(pair)
                     }
                     Err(err) => {
@@ -1051,11 +1082,58 @@ impl Hdf5File {
                 return Err(guard_err.into());
             }
         }
-        let storage: DynStorage = match superblock.base_address {
+        let mut storage: DynStorage = match superblock.base_address {
             0 => storage,
             base => Arc::new(storage::OffsetStorage::new(storage, base)),
         };
         let driver_info = superblock.parse_driver_info(storage.as_ref())?;
+        let file_space_info = if let Some(ext_addr) = superblock.extension_address {
+            Self::inspect_file_space_info(
+                storage.as_ref(),
+                &superblock,
+                ext_addr,
+                options.max_object_header_bytes,
+                probe.as_deref(),
+            )
+        } else {
+            None
+        };
+        if superblock.base_address == 0 && !storage.is_block_cached() {
+            if let Some(page_size) = file_space_info
+                .as_ref()
+                .and_then(FileSpaceInfoMessage::effective_page_size)
+            {
+                let cap = page_size
+                    .min(MAX_PAGE_PREFETCH_BYTES)
+                    .min(u64::try_from(options.max_object_header_bytes).unwrap_or(u64::MAX));
+                let prefetch_len = storage.len().min(cap);
+                let prefix = if let Some(mut initial) = probe.take() {
+                    let have = u64::try_from(initial.len()).unwrap_or(u64::MAX);
+                    if have < prefetch_len {
+                        if let Ok(rem_len) = usize::try_from(prefetch_len - have) {
+                            if let Ok(tail) = storage.read_range(have, rem_len) {
+                                initial.extend_from_slice(tail.as_ref());
+                            }
+                        }
+                    }
+                    Arc::<[u8]>::from(initial)
+                } else {
+                    let plen = usize::try_from(prefetch_len).unwrap_or(0);
+                    storage
+                        .read_range(0, plen)
+                        .map(|b| Arc::<[u8]>::from(b.as_ref()))
+                        .unwrap_or_else(|_| Arc::from([]))
+                };
+                let bs = usize::try_from(page_size.clamp(1, MAX_PAGE_PREFETCH_BYTES))
+                    .unwrap_or(DEFAULT_BLOCK_CACHE_BLOCK_SIZE);
+                storage = Arc::new(BlockCacheStorage::with_prefetched_prefix(
+                    storage,
+                    bs,
+                    DEFAULT_BLOCK_CACHE_MAX_BLOCKS,
+                    prefix,
+                ));
+            }
+        }
         let cache = Arc::new(ChunkCache::new(
             options.chunk_cache_bytes,
             options.chunk_cache_slots,
@@ -1088,10 +1166,63 @@ impl Hdf5File {
                 max_object_header_bytes: options.max_object_header_bytes,
                 lazy_metadata,
                 cache_advice: options.cache_advice,
+                file_space_info,
+                base_dir: None,
+                allow_vds_absolute_paths: options.allow_vds_absolute_paths,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
         })
+    }
+
+    fn inspect_file_space_info(
+        storage: &dyn Storage,
+        superblock: &Superblock,
+        ext_addr: u64,
+        max_header_bytes: usize,
+        probe: Option<&[u8]>,
+    ) -> Option<FileSpaceInfoMessage> {
+        let ext_header = if superblock.base_address == 0 {
+            if let Some(buf) = probe {
+                let off = usize::try_from(ext_addr).ok()?;
+                if off < buf.len() {
+                    ObjectHeader::parse_at_storage_with_limit(
+                        &BytesStorage::new(buf.to_vec()),
+                        ext_addr,
+                        superblock.offset_size,
+                        superblock.length_size,
+                        max_header_bytes,
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ext = ext_header.or_else(|| {
+            ObjectHeader::parse_at_storage_with_limit(
+                storage,
+                ext_addr,
+                superblock.offset_size,
+                superblock.length_size,
+                max_header_bytes,
+            )
+            .ok()
+        })?;
+        ext.messages.into_iter().find_map(|m| match m {
+            HdfMessage::FileSpaceInfo(info) => Some(info),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn set_base_dir(&mut self, dir: PathBuf) {
+        if let Some(ctx) = Arc::get_mut(&mut self.context) {
+            ctx.base_dir = Some(dir);
+        }
     }
 
     /// Open an HDF5 file with default options.
@@ -1143,7 +1274,11 @@ impl Hdf5File {
     ) -> Result<Self> {
         let policy = options.file_open_policy();
         let storage = open_storage_for_mode(path.as_ref(), storage_mode, policy)?;
-        Self::from_storage_impl(storage, options, false)
+        let mut file = Self::from_storage_impl(storage, options, false)?;
+        if let Some(parent) = normalized_parent_dir(path.as_ref()) {
+            file.set_base_dir(parent);
+        }
+        Ok(file)
     }
 
     /// Open an HDF5 file by adopting an already-opened [`File`] without reopening.
@@ -1155,7 +1290,11 @@ impl Hdf5File {
     ) -> Result<Self> {
         let policy = options.file_open_policy();
         let storage = open_storage_from_file(file, path, storage_mode, policy)?;
-        Self::from_storage_impl(storage, options, false)
+        let mut h5 = Self::from_storage_impl(storage, options, false)?;
+        if let Some(parent) = path.and_then(normalized_parent_dir) {
+            h5.set_base_dir(parent);
+        }
+        Ok(h5)
     }
 
     /// Open an HDF5 file with an explicit storage mode and deferred attribute parsing.
@@ -1166,7 +1305,11 @@ impl Hdf5File {
     ) -> Result<Self> {
         let policy = options.file_open_policy();
         let storage = open_storage_for_mode(path.as_ref(), storage_mode, policy)?;
-        Self::from_storage_impl(storage, options, true)
+        let mut file = Self::from_storage_impl(storage, options, true)?;
+        if let Some(parent) = normalized_parent_dir(path.as_ref()) {
+            file.set_base_dir(parent);
+        }
+        Ok(file)
     }
 
     /// Open an HDF5 file from an in-memory byte slice.
@@ -1263,6 +1406,19 @@ impl Hdf5File {
     /// Get the parsed Superblock v0/v1 Driver Information Block, if present.
     pub fn driver_info(&self) -> Option<&DriverInfoBlock> {
         self.context.driver_info.as_ref()
+    }
+
+    /// Get the parsed `MSG_FILE_SPACE_INFO` superblock extension message, if present.
+    pub fn file_space_info(&self) -> Option<&FileSpaceInfoMessage> {
+        self.context.file_space_info.as_ref()
+    }
+
+    /// Return the file-declared page size when the file uses `H5F_FSPACE_STRATEGY_PAGE`.
+    pub fn file_space_page_size(&self) -> Option<u64> {
+        self.context
+            .file_space_info
+            .as_ref()
+            .and_then(FileSpaceInfoMessage::effective_page_size)
     }
 
     /// Access the underlying random-access storage backend.
@@ -1574,6 +1730,19 @@ mod tests {
         assert_eq!(opts.retry_policy, retry);
         assert!(opts.strict_snapshot);
         assert!(opts.legacy_fletcher32_fallback);
+    }
+
+    #[test]
+    fn normalized_parent_dir_maps_bare_filename_to_dot() {
+        assert_eq!(
+            normalized_parent_dir(Path::new("foo.nc")),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(
+            normalized_parent_dir(Path::new("dir/foo.nc")),
+            Some(PathBuf::from("dir"))
+        );
+        assert_eq!(normalized_parent_dir(Path::new("/")), None);
     }
 
     #[test]

@@ -277,6 +277,11 @@ impl Nc4File {
         self.hdf5.file_locking_mode()
     }
 
+    /// Return the HDF5 file-space page size when paged aggregation is active.
+    pub fn file_space_page_size(&self) -> Option<u64> {
+        self.hdf5.file_space_page_size()
+    }
+
     /// Open a NetCDF-4 file from in-memory bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Self::from_bytes_with_options(data, crate::NcOpenOptions::default())
@@ -478,7 +483,9 @@ impl Nc4File {
             ManifestLayout::Contiguous => crate::types::NcStorageLayout::Contiguous,
             ManifestLayout::Chunked => crate::types::NcStorageLayout::Chunked,
             ManifestLayout::Compact => crate::types::NcStorageLayout::Compact,
-            ManifestLayout::External => crate::types::NcStorageLayout::External,
+            ManifestLayout::External | ManifestLayout::Virtual => {
+                crate::types::NcStorageLayout::External
+            }
         };
         let chunk_shape = dataset.chunk_shape().map(|c| c.to_vec());
         let mut deflate_level = None;

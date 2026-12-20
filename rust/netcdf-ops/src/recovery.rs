@@ -1791,7 +1791,7 @@ fn audit_dataset(
         ..VariableHealth::default()
     };
     match layout {
-        DataLayout::Compact { .. } => {
+        DataLayout::Compact { .. } | DataLayout::Virtual { .. } => {
             vh.total_units = 1;
             vh.intact = 1;
         }
