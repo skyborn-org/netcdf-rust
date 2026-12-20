@@ -1,0 +1,30 @@
+[package]
+name = "netcdf-cdl"
+description = "Pure-Rust CDL/NcML/JSON dumper (ncdump) and CDL compiler (ncgen) for NetCDF files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["netcdf", "cdl", "ncdump", "ncgen", "ncml"]
+categories = ["science", "parser-implementations"]
+
+[lints]
+workspace = true
+
+[dependencies]
+netcdf-core = { workspace = true }
+netcdf-reader = { path = "../netcdf-reader", default-features = false }
+netcdf-writer = { path = "../netcdf-writer", default-features = false }
+thiserror = { workspace = true }
+
+[features]
+default = ["netcdf4", "cf"]
+netcdf4 = ["netcdf-reader/netcdf4", "netcdf-writer/netcdf4"]
+cf = ["netcdf-reader/cf"]
+rayon = ["netcdf-reader/rayon", "netcdf-writer/rayon"]
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,11 +1,17 @@
-"""Minimal CLI entrypoint for inspecting NetCDF files without C libraries."""
+"""CLI entrypoint for inspecting, comparing, checking, dumping, and compiling NetCDF files without C libraries."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 
+def _parse_csv(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items or None
 
 def _add_diff_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     diff_parser = sub.add_parser(
@@ -234,30 +240,113 @@ def _run_cf_check(args: argparse.Namespace) -> int:
     return report.exit_code(args.strict)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_precision(raw: str | None) -> tuple[int, int] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) == 1:
+        val = int(parts[0])
+        if val < 1:
+            raise ValueError("precision must be >= 1")
+        return (val, val)
+    if len(parts) == 2:
+        f_prec = int(parts[0])
+        d_prec = int(parts[1])
+        if f_prec < 1 or d_prec < 1:
+            raise ValueError("precision values must be >= 1")
+        return (f_prec, d_prec)
+    raise ValueError("precision must be '<f>' or '<f>,<d>'")
+
+
+def _build_parser() -> argparse.ArgumentParser:
     from ._netcdfrust_rs import __version__
 
     parser = argparse.ArgumentParser(
         prog="netcdf-rust",
-        description="Inspect NetCDF-3/CDF-5 and NetCDF-4 (HDF5) files with pure Rust.",
+        description="Inspect, compare, check, dump, and compile NetCDF-3/CDF-5 and NetCDF-4 (HDF5) files with pure Rust.",
     )
     parser.add_argument("--version", action="version", version=f"netcdf-rust {__version__}")
     sub = parser.add_subparsers(dest="command")
+
     info_parser = sub.add_parser("info", help="Print file format, dimensions, and variables.")
     info_parser.add_argument("path", help="Path to the NetCDF file.")
     info_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     _add_diff_parser(sub)
     _add_cf_check_parser(sub)
 
-    args = parser.parse_args(argv)
-    if args.command in ("diff", "compare"):
-        return _run_diff(args)
-    if args.command == "cf-check":
-        return _run_cf_check(args)
-    if args.command != "info":
-        parser.print_help()
-        return 0
+    dump_parser = sub.add_parser(
+        "dump",
+        add_help=False,
+        help="Dump a NetCDF file as CDL, NcML 2.2 XML, JSON, or format kind (ncdump parity).",
+    )
+    dump_parser.add_argument("--help", action="help", help="Show this help message and exit.")
+    dump_parser.add_argument("path", help="Path to the NetCDF file.")
+    dump_parser.add_argument("-h", "--header", dest="header_only", action="store_true", help="Header only.")
+    dump_parser.add_argument(
+        "-c", "--coords", dest="coord_data_only", action="store_true", help="Header + coordinate data."
+    )
+    dump_parser.add_argument(
+        "-s",
+        "--special",
+        dest="special_attrs",
+        action="store_true",
+        help="Include special virtual attributes (_Format, _Storage, _ChunkSizes, ...).",
+    )
+    dump_parser.add_argument(
+        "-t", "--iso-times", dest="iso_times", action="store_true", help="Format CF times as ISO-8601."
+    )
+    dump_parser.add_argument(
+        "-tc",
+        dest="iso_times_coords",
+        action="store_true",
+        help="Format coordinate CF times as ISO-8601 (equivalent to -t -c).",
+    )
+    dump_parser.add_argument("-k", "--kind", dest="kind", action="store_true", help="Print format kind only.")
+    dump_parser.add_argument("-x", "--ncml", dest="ncml", action="store_true", help="Emit NcML 2.2 XML.")
+    dump_parser.add_argument("--json", dest="json", action="store_true", help="Emit structured JSON.")
+    dump_parser.add_argument(
+        "-v", "--vars", dest="variables", default=None, help="Comma-separated variable names/paths."
+    )
+    dump_parser.add_argument(
+        "-g", "--groups", dest="groups", default=None, help="Comma-separated group names/paths."
+    )
+    dump_parser.add_argument(
+        "-p", "--precision", dest="precision", default=None, help="Significant digits: f or f,d."
+    )
+    dump_parser.add_argument(
+        "-l", "--line-length", dest="line_length", type=int, default=80, help="Target data line wrap length."
+    )
+    dump_parser.add_argument(
+        "-b",
+        "--brief",
+        dest="brief_annotation",
+        choices=("c", "fortran"),
+        default=None,
+        help="Brief index annotations on wrapped lines.",
+    )
+    dump_parser.add_argument(
+        "-f",
+        "--full",
+        dest="full_annotation",
+        choices=("c", "fortran"),
+        default=None,
+        help="Full index annotations per element.",
+    )
+    dump_parser.add_argument("-o", "--output", dest="output", default=None, help="Optional output file path.")
 
+    gen_parser = sub.add_parser(
+        "gen",
+        help="Compile CDL text into a NetCDF file (ncgen parity).",
+    )
+    gen_parser.add_argument("input", help="Path to input CDL file, or '-' for stdin.")
+    gen_parser.add_argument(
+        "-k", "--kind", dest="format", default=None, help="Output format kind (classic, cdf5, netCDF-4, ...)."
+    )
+    gen_parser.add_argument("-o", "--output", dest="output", default=None, help="Output NetCDF file path.")
+    return parser
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
     from .dataset import open as open_nc
 
     with open_nc(args.path, group=args.group) as ds:
@@ -271,6 +360,77 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {name}{var.dimensions}: {var.dtype} shape={var.shape}")
         if ds.groups:
             print(f"Groups: {', '.join(ds.groups)}")
+    return 0
+
+
+def _cmd_dump(args: argparse.Namespace) -> int:
+    from ._netcdfrust_rs import dump_cdl
+
+    mode_flags = sum([bool(args.kind), bool(args.ncml), bool(args.json)])
+    if mode_flags > 1:
+        print("error: -k, -x, and --json are mutually exclusive", file=sys.stderr)
+        return 2
+    output_format = "kind" if args.kind else "ncml" if args.ncml else "json" if args.json else "cdl"
+    try:
+        precision = _parse_precision(args.precision)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    text = dump_cdl(
+        args.path,
+        output_format=output_format,
+        header_only=bool(args.header_only),
+        coord_data_only=bool(args.coord_data_only or args.iso_times_coords),
+        special_attrs=bool(args.special_attrs),
+        iso_times=bool(args.iso_times or args.iso_times_coords),
+        variables=_parse_csv(args.variables),
+        groups=_parse_csv(args.groups),
+        precision=precision,
+        line_length=args.line_length,
+        brief_annotation=args.brief_annotation,
+        full_annotation=args.full_annotation,
+        output_path=args.output,
+    )
+    if text is not None:
+        sys.stdout.write(text)
+    return 0
+
+
+def _cmd_gen(args: argparse.Namespace) -> int:
+    from ._netcdfrust_rs import compile_cdl
+
+    if args.input == "-":
+        cdl_text = sys.stdin.read()
+        default_output = "output.nc"
+    else:
+        in_path = Path(args.input)
+        cdl_text = in_path.read_text(encoding="utf-8")
+        default_output = str(in_path.with_suffix(".nc"))
+
+    out_path = args.output if args.output is not None else default_output
+    compile_cdl(cdl_text, out_path, format=args.format)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "info":
+            return _cmd_info(args)
+        if args.command in ("diff", "compare"):
+            return _run_diff(args)
+        if args.command == "cf-check":
+            return _run_cf_check(args)
+        if args.command == "dump":
+            return _cmd_dump(args)
+        if args.command == "gen":
+            return _cmd_gen(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    parser.print_help()
     return 0
 
 

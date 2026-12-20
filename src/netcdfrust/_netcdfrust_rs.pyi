@@ -1,6 +1,6 @@
 import os
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal, overload
 
 __version__: str
 
@@ -129,6 +129,54 @@ def decode_cf_times(
     units: str,
     calendar: str = "standard",
 ) -> list[tuple[int, int, int, int, int, int, int]]: ...
+@overload
+def dump_cdl(
+    path: str,
+    *,
+    output_format: str = "cdl",
+    header_only: bool = False,
+    coord_data_only: bool = False,
+    special_attrs: bool = False,
+    iso_times: bool = False,
+    variables: list[str] | None = None,
+    groups: list[str] | None = None,
+    precision: tuple[int, int] | None = None,
+    line_length: int = 80,
+    brief_annotation: Literal["c", "fortran"] | None = None,
+    full_annotation: Literal["c", "fortran"] | None = None,
+    output_path: None = None,
+) -> str: ...
+@overload
+def dump_cdl(
+    path: str,
+    *,
+    output_format: str = "cdl",
+    header_only: bool = False,
+    coord_data_only: bool = False,
+    special_attrs: bool = False,
+    iso_times: bool = False,
+    variables: list[str] | None = None,
+    groups: list[str] | None = None,
+    precision: tuple[int, int] | None = None,
+    line_length: int = 80,
+    brief_annotation: Literal["c", "fortran"] | None = None,
+    full_annotation: Literal["c", "fortran"] | None = None,
+    output_path: str,
+) -> None: ...
+@overload
+def compile_cdl(
+    cdl: str,
+    output_path: None = None,
+    *,
+    format: str | None = None,
+) -> bytes: ...
+@overload
+def compile_cdl(
+    cdl: str,
+    output_path: str,
+    *,
+    format: str | None = None,
+) -> str: ...
 
 class MfNcStore:
     @staticmethod

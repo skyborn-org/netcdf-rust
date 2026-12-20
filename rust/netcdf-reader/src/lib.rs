@@ -683,6 +683,41 @@ impl NcFile {
         })
     }
 
+    /// Return metadata-only storage and filter properties for a variable (`ncdump -s`)
+    /// without enumerating chunk B-tree entries.
+    pub fn variable_storage_info(&self, name: &str) -> Result<NcVariableStorageInfo> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                let var = c
+                    .root_group()
+                    .variable(name)
+                    .ok_or_else(|| Error::VariableNotFound(name.to_string()))?;
+                let endianness = match var.dtype {
+                    NcType::Short
+                    | NcType::UShort
+                    | NcType::Int
+                    | NcType::UInt
+                    | NcType::Int64
+                    | NcType::UInt64
+                    | NcType::Float
+                    | NcType::Double => Some(NcByteOrder::Big),
+                    _ => None,
+                };
+                Ok(NcVariableStorageInfo {
+                    layout: NcStorageLayout::Contiguous,
+                    chunk_shape: None,
+                    deflate_level: None,
+                    shuffle: false,
+                    fletcher32: false,
+                    endianness,
+                    no_fill: false,
+                })
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.variable_storage_info(name),
+        }
+    }
+
     /// Read a variable using internal chunk-level parallelism when available.
     ///
     /// Classic formats fall back to `read_variable`.
