@@ -77,6 +77,30 @@ def _build_dap4_response_f32_le(
     return hdr1 + dmr + hdr2 + payload_with_crc
 
 
+def _build_dap4_response_strings_le(
+    var_name: str,
+    values: list[str],
+) -> bytes:
+    dmr = (
+        f'<Dataset name="sub" dapVersion="4.0" dmrVersion="1.0">'
+        f'<String name="{var_name}"><Dim size="{len(values)}"/></String>'
+        f"</Dataset>\r\n\r\n"
+    ).encode()
+    parts = [struct.pack("<Q", len(v.encode("utf-8"))) + v.encode("utf-8") for v in values]
+    payload = b"".join(parts)
+    payload_with_crc = payload + struct.pack("<I", _crc32_dap4(payload))
+    hdr1 = bytes([0x04, (len(dmr) >> 16) & 0xFF, (len(dmr) >> 8) & 0xFF, len(dmr) & 0xFF])
+    hdr2 = bytes(
+        [
+            0x01,
+            (len(payload_with_crc) >> 16) & 0xFF,
+            (len(payload_with_crc) >> 8) & 0xFF,
+            len(payload_with_crc) & 0xFF,
+        ]
+    )
+    return hdr1 + dmr + hdr2 + payload_with_crc
+
+
 def _parse_dap_slice_spec(spec: str, shape: tuple[int, ...]) -> tuple[tuple[slice | int, ...], list[int]]:
     parts = re.findall(r"\[([^\]]+)\]", spec)
     assert len(parts) == len(shape), f"slice rank mismatch: {spec!r} for shape {shape}"
@@ -103,9 +127,16 @@ def _parse_dap_slice_spec(spec: str, shape: tuple[int, ...]) -> tuple[tuple[slic
 
 
 class _MockDapAndZarrServer:
-    def __init__(self, temp_grid: np.ndarray, zarr_root: pathlib.Path | None = None) -> None:
+    def __init__(
+        self,
+        temp_grid: np.ndarray,
+        zarr_root: pathlib.Path | None = None,
+        *,
+        zarr_fault: str | None = None,
+    ) -> None:
         self.temp_grid = np.ascontiguousarray(temp_grid, dtype="<f4")
         self.zarr_root = zarr_root
+        self.zarr_fault = zarr_fault
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._httpd: http.server.ThreadingHTTPServer | None = None
@@ -174,6 +205,15 @@ class _MockDapAndZarrServer:
                         self.end_headers()
                         return
                     if range_hdr and range_hdr.startswith("bytes="):
+                        if parent.zarr_fault == "wrong_range":
+                            body = b"0123"
+                            parent._record("GET", self.path, len(body), range_hdr)
+                            self._send(
+                                206,
+                                body,
+                                extra={"Content-Range": "bytes 0-3/10"},
+                            )
+                            return
                         spec = range_hdr[6:].strip()
                         if spec.startswith("-"):
                             suffix = int(spec[1:])
@@ -185,11 +225,12 @@ class _MockDapAndZarrServer:
                             end_incl = int(e_str) if e_str else len(raw) - 1
                         chunk = raw[start : end_incl + 1]
                         parent._record("GET", self.path, len(chunk), range_hdr)
-                        self._send(
-                            206,
-                            chunk,
-                            extra={"Content-Range": f"bytes {start}-{end_incl}/{len(raw)}"},
+                        extra = (
+                            None
+                            if parent.zarr_fault == "missing_cr"
+                            else {"Content-Range": f"bytes {start}-{end_incl}/{len(raw)}"}
                         )
+                        self._send(206, chunk, extra=extra)
                         return
                     parent._record("GET", self.path, len(raw), range_hdr)
                     self._send(200, raw)
@@ -259,6 +300,7 @@ class _MockDapAndZarrServer:
                         '<Float32 name="temp"><Dim name="/y"/><Dim name="/x"/>'
                         '<Attribute name="units" type="String"><Value>K</Value></Attribute>'
                         "</Float32>"
+                        '<String name="label"><Dim name="/y"/></String>'
                         '<Group name="diag">'
                         '<Float32 name="scaled"><Dim name="/y"/><Dim name="/x"/></Float32>'
                         "</Group>"
@@ -306,6 +348,13 @@ class _MockDapAndZarrServer:
                     elif target_var == "x":
                         sub = x_coord if not spec else np.asarray(x_coord[_parse_dap_slice_spec(spec, (cols,))[0]], dtype="<f4")
                         body = _build_dap4_response_f32_le("x", [(None, int(sub.size))], sub)
+                    elif target_var == "label":
+                        labels = [f"row-{i}" for i in range(rows)]
+                        if spec:
+                            key, _ = _parse_dap_slice_spec(spec, (rows,))
+                            selected_lbl = labels[key[0]]
+                            labels = [selected_lbl] if isinstance(selected_lbl, str) else list(selected_lbl)
+                        body = _build_dap4_response_strings_le("label", labels)
                     else:
                         parent._record(self.command, self.path, 0, range_hdr)
                         self._send(400, f"unsupported dap4.ce={ce}".encode(), "text/plain")
@@ -663,3 +712,61 @@ def test_dap2_and_dap4_constraint_pushdown_python_xarray_and_cli(
         assert any("temp[0:2:4][2:2:8]" in urllib.parse.unquote(r["target"]) for r in dap_reqs)
         with xr.open_dataset(dap4_sub_nc, engine="netcdfrust") as xds:
             np.testing.assert_array_equal(xds["temp"].values, grid[0:6:2, 2:9:2])
+
+        # Reject object-dtype (DAP4 String) arrays before creating output store.
+        bad_zarr = tmp_path / "bad_strings.zarr"
+        assert cli_main(["subset", dap4_url, "-o", str(bad_zarr), "-v", "label"]) == 1
+        err_text = capsys.readouterr().err
+        assert "object-dtype" in err_text
+        assert not bad_zarr.exists()
+
+        bad_nc = tmp_path / "bad_strings.nc"
+        assert cli_main(["subset", dap4_url, "-o", str(bad_nc), "-v", "label"]) == 1
+        assert "object-dtype" in capsys.readouterr().err
+        assert not bad_nc.exists()
+
+        # Reject multiple groups instead of silently dropping groups[1:].
+        assert cli_main(["dump", dap4_url, "-h", "-g", "a,b"]) == 1
+        assert "multiple groups" in capsys.readouterr().err
+
+
+def test_http_zarr_query_preservation_faults_and_limits(tmp_path: pathlib.Path) -> None:
+    grid = np.arange(8 * 12, dtype="<f4").reshape(8, 12)
+    zarr_dir = tmp_path / "http_edge.zarr"
+    _create_sample_store(zarr_dir, "zarr_v3", consolidate=True, sharded=True)
+    root_json = json.loads((zarr_dir / "zarr.json").read_text(encoding="utf-8"))
+    cons = {
+        rel: json.loads((zarr_dir / rel / "zarr.json").read_text(encoding="utf-8"))
+        for rel in ("y", "x", "temp", "mask", "sub", "sub/nested")
+    }
+    root_json["consolidated_metadata"] = {"kind": "inline", "must_understand": False, "metadata": cons}
+    (zarr_dir / "zarr.json").write_text(json.dumps(root_json), encoding="utf-8")
+
+    # Query string (e.g. signed token) is preserved on all GET / Range requests.
+    with _MockDapAndZarrServer(grid, zarr_root=zarr_dir) as srv:
+        url = srv.url("/zarr?token=abc") + "#mode=nczarr,bytes"
+        with netcdfrust.open(url) as ds:
+            np.testing.assert_array_equal(ds.variables["temp"][0:4, 0:4], grid[0:4, 0:4])
+        zarr_reqs = [r for r in srv.requests if r["target"].startswith("/zarr/")]
+        assert zarr_reqs
+        assert any(r["method"] == "GET" and r["range"] is not None for r in zarr_reqs)
+        assert all(r["target"].endswith("?token=abc") for r in zarr_reqs), zarr_reqs
+
+        # Caller max_chunk_bytes is propagated to the HTTP transport layer.
+        h_lim = NczarrDatasetHandle.open_uri(srv.url("/zarr") + "#mode=nczarr,bytes", max_chunk_bytes=16)
+        with pytest.raises((OSError, ValueError)):
+            h_lim.read_slice("temp", [(False, 0, 4, 1), (False, 0, 4, 1)])
+
+    # Wrong Content-Range or missing Content-Range on HTTP 206 is rejected.
+    for fault in ("wrong_range", "missing_cr"):
+        with _MockDapAndZarrServer(grid, zarr_root=zarr_dir, zarr_fault=fault) as srv:
+            with pytest.raises((OSError, ValueError)):
+                h = NczarrDatasetHandle.open_uri(srv.url("/zarr") + "#mode=nczarr,bytes")
+                h.read_slice("temp", [(False, 0, 4, 1), (False, 0, 4, 1)])
+
+
+def test_writer_rejects_invalid_zip_deflate_level(tmp_path: pathlib.Path) -> None:
+    target = tmp_path / "invalid.zarr.zip"
+    with pytest.raises(ValueError, match="0\\.\\.=9"):
+        NczarrWriterHandle.create(str(target), format="zarr_v3", zip_compression="deflate:99")
+    assert not target.exists()

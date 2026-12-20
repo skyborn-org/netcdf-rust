@@ -20,6 +20,7 @@ use netcdf_reader::netcdf_nczarr::{
     ObjectStoreAdapter, OpenOptions, ShardingConfig, StoreKind, VariableSpec, WriteOptions,
     ZarrDType, ZarrFormat, ZarrStore, ZipCompression, ZipStore, ZipStoreWriter,
 };
+use numpy::IntoPyArray;
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
@@ -27,6 +28,9 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use crate::exceptions::{
     io_err_to_py, ChecksumError, DatasetNotFoundError, GroupNotFoundError, NetcdfError,
     ResourceLimitError, SliceOutOfBoundsError, UnsupportedEncodingError,
+};
+use crate::indexing::{
+    checked_shape_elems, parse_outer_axes, row_major_strides_checked, AxisSelection,
 };
 use crate::{
     array_to_object_py, attrs_to_py_dict, bytes_to_numpy_array, dims_to_py_list,
@@ -160,19 +164,23 @@ fn parse_zarr_dtype(raw: &str) -> PyResult<(ZarrDType, Endian)> {
     {
         return ZarrDType::parse_v2(trimmed).map_err(nczarr_err_to_py);
     }
-    let dt = match trimmed.to_ascii_lowercase().as_str() {
-        "b1" | "bool" => ZarrDType::Bool,
-        "i1" | "int8" => ZarrDType::Int8,
-        "u1" | "uint8" => ZarrDType::UInt8,
-        "i2" | "int16" => ZarrDType::Int16,
-        "u2" | "uint16" => ZarrDType::UInt16,
-        "i4" | "int32" => ZarrDType::Int32,
-        "u4" | "uint32" => ZarrDType::UInt32,
-        "i8" | "int64" => ZarrDType::Int64,
-        "u8" | "uint64" => ZarrDType::UInt64,
-        "f4" | "float32" => ZarrDType::Float32,
-        "f8" | "float64" => ZarrDType::Float64,
-        "string" | "str" | "o" | "object" => ZarrDType::VLenString,
+    let lower = trimmed.to_ascii_lowercase();
+    if let Ok(dt) = ZarrDType::parse_v3(&lower) {
+        return Ok((dt, Endian::Little));
+    }
+    let dt = match lower.as_str() {
+        "b1" => ZarrDType::Bool,
+        "i1" => ZarrDType::Int8,
+        "u1" => ZarrDType::UInt8,
+        "i2" => ZarrDType::Int16,
+        "u2" => ZarrDType::UInt16,
+        "i4" => ZarrDType::Int32,
+        "u4" => ZarrDType::UInt32,
+        "i8" => ZarrDType::Int64,
+        "u8" => ZarrDType::UInt64,
+        "f4" => ZarrDType::Float32,
+        "f8" => ZarrDType::Float64,
+        "str" | "o" | "object" => ZarrDType::VLenString,
         other if other.starts_with('s') => {
             let n = other
                 .get(1..)
@@ -194,6 +202,24 @@ fn parse_zarr_dtype(raw: &str) -> PyResult<(ZarrDType, Endian)> {
         }
     };
     Ok((dt, Endian::Little))
+}
+
+fn nc_tag_numpy_descr(tag: &str, little_endian: bool) -> Option<&'static str> {
+    match tag {
+        "b1" => Some("b1"),
+        "i1" => Some("i1"),
+        "u1" => Some("u1"),
+        "S1" => Some("|S1"),
+        "i2" => Some(if little_endian { "<i2" } else { "=i2" }),
+        "u2" => Some(if little_endian { "<u2" } else { "=u2" }),
+        "i4" => Some(if little_endian { "<i4" } else { "=i4" }),
+        "u4" => Some(if little_endian { "<u4" } else { "=u4" }),
+        "i8" => Some(if little_endian { "<i8" } else { "=i8" }),
+        "u8" => Some(if little_endian { "<u8" } else { "=u8" }),
+        "f4" => Some(if little_endian { "<f4" } else { "=f4" }),
+        "f8" => Some(if little_endian { "<f8" } else { "=f8" }),
+        _ => None,
+    }
 }
 
 fn zarr_dtype_tag(dtype: &ZarrDType) -> String {
@@ -218,20 +244,12 @@ fn zarr_dtype_tag(dtype: &ZarrDType) -> String {
 
 fn zarr_dtype_numpy_descr(dtype: &ZarrDType) -> String {
     match dtype {
-        ZarrDType::Bool => "b1".to_string(),
-        ZarrDType::Int8 => "i1".to_string(),
-        ZarrDType::UInt8 => "u1".to_string(),
-        ZarrDType::Int16 => "=i2".to_string(),
-        ZarrDType::UInt16 => "=u2".to_string(),
-        ZarrDType::Int32 => "=i4".to_string(),
-        ZarrDType::UInt32 => "=u4".to_string(),
-        ZarrDType::Int64 => "=i8".to_string(),
-        ZarrDType::UInt64 => "=u8".to_string(),
-        ZarrDType::Float32 => "=f4".to_string(),
-        ZarrDType::Float64 => "=f8".to_string(),
         ZarrDType::FixedBytes(n) => format!("|S{n}"),
         ZarrDType::FixedString(n) => format!("<U{n}"),
         ZarrDType::VLenString => "object".to_string(),
+        _ => nc_tag_numpy_descr(&zarr_dtype_tag(dtype), true)
+            .unwrap_or("object")
+            .to_string(),
     }
 }
 
@@ -558,6 +576,49 @@ enum PostAxisOp {
     Gather(Vec<usize>),
 }
 
+fn group_metadata_py<'py, F>(
+    py: Python<'py>,
+    root: &NcGroup,
+    group_path: Option<&str>,
+    build_vars: F,
+) -> PyResult<Py<PyTuple>>
+where
+    F: FnOnce(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
+{
+    let group = find_group(root, group_path)?;
+    let dims = dims_to_py_list(py, &group.dimensions)?;
+    let vars = build_vars(py, group, group_path.unwrap_or(""))?;
+    let attrs = attrs_to_py_dict(py, &group.attributes)?;
+    let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
+    let children = PyList::new(py, child_names)?;
+    Ok(PyTuple::new(
+        py,
+        [
+            dims.into_any(),
+            vars.into_any(),
+            attrs.into_any(),
+            children.into_any(),
+        ],
+    )?
+    .unbind())
+}
+
+fn walk_groups_metadata_py<'py, F>(
+    py: Python<'py>,
+    root: &NcGroup,
+    group_path: Option<&str>,
+    build_vars: F,
+) -> PyResult<Py<PyList>>
+where
+    F: Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
+{
+    let start = find_group(root, group_path)?;
+    let start_path = join_group_path("", group_path.unwrap_or(""));
+    let mut out = Vec::new();
+    walk_groups(py, start, &start_path, &build_vars, &mut out)?;
+    Ok(PyList::new(py, out)?.unbind())
+}
+
 struct OuterSlicePlan {
     is_empty: bool,
     server_slice: NcSliceInfo,
@@ -566,146 +627,58 @@ struct OuterSlicePlan {
     out_shape: Vec<usize>,
 }
 
-fn normalize_index_i64(idx: i64, dim_len: u64, axis: usize) -> PyResult<u64> {
-    let dim_i64 = i64::try_from(dim_len)
-        .map_err(|_| SliceOutOfBoundsError::new_err("dimension length exceeds i64"))?;
-    let mut adj = idx;
-    if adj < 0 {
-        adj = adj
-            .checked_add(dim_i64)
-            .ok_or_else(|| SliceOutOfBoundsError::new_err("index overflow"))?;
-    }
-    if adj < 0 || adj >= dim_i64 {
-        return Err(SliceOutOfBoundsError::new_err(format!(
-            "index {idx} is out of bounds for axis {axis} with size {dim_len}"
-        )));
-    }
-    u64::try_from(adj).map_err(|_| SliceOutOfBoundsError::new_err("negative index"))
-}
-
-fn python_slice_bounds(
-    dim_len: u64,
-    start: Option<i64>,
-    stop: Option<i64>,
-    step: i64,
-) -> PyResult<(u64, u64, u64, bool, u64)> {
-    if step == 0 {
-        return Err(PyValueError::new_err("slice step cannot be zero"));
-    }
-    let dim_i64 = i64::try_from(dim_len)
-        .map_err(|_| SliceOutOfBoundsError::new_err("dimension length exceeds i64"))?;
-    if step > 0 {
-        let mut s = start.unwrap_or(0);
-        if s < 0 {
-            s = s.saturating_add(dim_i64).max(0);
-        } else if s > dim_i64 {
-            s = dim_i64;
-        }
-        let mut e = stop.unwrap_or(dim_i64);
-        if e < 0 {
-            e = e.saturating_add(dim_i64).max(0);
-        } else if e > dim_i64 {
-            e = dim_i64;
-        }
-        let s_u = u64::try_from(s).map_err(|_| PyValueError::new_err("invalid slice start"))?;
-        let e_u = u64::try_from(e).map_err(|_| PyValueError::new_err("invalid slice stop"))?;
-        let st_u = u64::try_from(step).map_err(|_| PyValueError::new_err("invalid slice step"))?;
-        let count = if e_u <= s_u {
-            0
-        } else {
-            (e_u - s_u - 1) / st_u + 1
-        };
-        Ok((s_u, e_u, st_u, false, count))
-    } else {
-        let abs_step = step
-            .checked_neg()
-            .ok_or_else(|| PyValueError::new_err("slice step overflow"))?;
-        let st_u =
-            u64::try_from(abs_step).map_err(|_| PyValueError::new_err("invalid slice step"))?;
-        let last_valid = dim_i64 - 1;
-        let s = match start {
-            None => last_valid,
-            Some(raw) if raw < 0 => raw.saturating_add(dim_i64).max(-1),
-            Some(raw) => raw.min(last_valid),
-        };
-        let e = match stop {
-            None => -1,
-            Some(raw) if raw < 0 => raw.saturating_add(dim_i64).max(-1),
-            Some(raw) => raw.min(last_valid),
-        };
-        if s <= e {
-            return Ok((0, 0, st_u, true, 0));
-        }
-        let diff = u64::try_from(s - e - 1).map_err(|_| PyValueError::new_err("slice overflow"))?;
-        let count = diff / st_u + 1;
-        let min_idx = u64::try_from(s).map_err(|_| PyValueError::new_err("invalid slice"))?
-            - (count - 1) * st_u;
-        let max_idx_excl = u64::try_from(s)
-            .map_err(|_| PyValueError::new_err("invalid slice"))?
-            .saturating_add(1);
-        Ok((min_idx, max_idx_excl, st_u, true, count))
-    }
-}
-
 fn parse_outer_axes_to_plan(
     axes: Vec<Bound<'_, PyAny>>,
     shape: &[u64],
     var_name: &str,
 ) -> PyResult<OuterSlicePlan> {
-    if axes.len() != shape.len() {
-        return Err(PyValueError::new_err(format!(
-            "axis selection rank {} does not match variable '{}' rank {}",
-            axes.len(),
-            var_name,
-            shape.len()
-        )));
-    }
-    let mut selections = Vec::with_capacity(axes.len());
-    let mut wire_shape = Vec::with_capacity(axes.len());
-    let mut post_ops = Vec::with_capacity(axes.len());
-    let mut out_shape = Vec::with_capacity(axes.len());
+    let (parsed, out_shape) = parse_outer_axes(axes, shape, var_name)?;
+    let mut selections = Vec::with_capacity(parsed.len());
+    let mut wire_shape = Vec::with_capacity(parsed.len());
+    let mut post_ops = Vec::with_capacity(parsed.len());
     let mut is_empty = false;
 
-    for (axis, (spec, &dim_len)) in axes.into_iter().zip(shape.iter()).enumerate() {
-        let tup = spec.cast::<PyTuple>()?;
-        let kind: String = tup.get_item(0)?.extract()?;
-        match kind.as_str() {
-            "i" => {
-                let raw: i64 = tup.get_item(1)?.extract()?;
-                let idx = normalize_index_i64(raw, dim_len, axis)?;
-                selections.push(NcSliceInfoElem::Index(idx));
+    for sel in parsed {
+        match sel {
+            AxisSelection::Index(idx) => {
+                let idx_u64 =
+                    u64::try_from(idx).map_err(|_| PyValueError::new_err("index exceeds u64"))?;
+                selections.push(NcSliceInfoElem::Index(idx_u64));
             }
-            "s" => {
-                let start: Option<i64> = tup.get_item(1)?.extract()?;
-                let stop: Option<i64> = tup.get_item(2)?.extract()?;
-                let step: i64 = tup.get_item(3)?.extract()?;
-                let (s, e, st, flip, count) = python_slice_bounds(dim_len, start, stop, step)?;
-                let count_usize = usize::try_from(count)
-                    .map_err(|_| PyValueError::new_err("slice extent exceeds usize"))?;
+            AxisSelection::Slice {
+                start,
+                end,
+                step,
+                reversed,
+            } => {
+                let count = if end > start {
+                    ((end - start - 1) / step) + 1
+                } else {
+                    0
+                };
                 if count == 0 {
                     is_empty = true;
                 }
+                let start_u64 = u64::try_from(start)
+                    .map_err(|_| PyValueError::new_err("slice start exceeds u64"))?;
+                let end_u64 = u64::try_from(end)
+                    .map_err(|_| PyValueError::new_err("slice end exceeds u64"))?;
+                let step_u64 = u64::try_from(step)
+                    .map_err(|_| PyValueError::new_err("slice step exceeds u64"))?;
                 selections.push(NcSliceInfoElem::Slice {
-                    start: s,
-                    end: e,
-                    step: st,
+                    start: start_u64,
+                    end: end_u64,
+                    step: step_u64,
                 });
-                wire_shape.push(count_usize);
-                out_shape.push(count_usize);
-                post_ops.push(if flip {
+                wire_shape.push(count);
+                post_ops.push(if reversed {
                     PostAxisOp::Flip
                 } else {
                     PostAxisOp::Identity
                 });
             }
-            "a" => {
-                let raw_arr = tup.get_item(1)?;
-                let raw_indices: Vec<i64> = if let Ok(v) = raw_arr.extract::<Vec<i64>>() {
-                    v
-                } else {
-                    raw_arr.call_method0("tolist")?.extract::<Vec<i64>>()?
-                };
-                if raw_indices.is_empty() {
+            AxisSelection::Indices(norm) => {
+                if norm.is_empty() {
                     is_empty = true;
                     selections.push(NcSliceInfoElem::Slice {
                         start: 0,
@@ -713,47 +686,34 @@ fn parse_outer_axes_to_plan(
                         step: 1,
                     });
                     wire_shape.push(0);
-                    out_shape.push(0);
                     post_ops.push(PostAxisOp::Identity);
                     continue;
                 }
-                let mut norm = Vec::with_capacity(raw_indices.len());
-                let mut min_i = u64::MAX;
-                let mut max_i = 0u64;
-                for r in raw_indices {
-                    let idx = normalize_index_i64(r, dim_len, axis)?;
+                let mut min_i = usize::MAX;
+                let mut max_i = 0usize;
+                for &idx in &norm {
                     min_i = min_i.min(idx);
                     max_i = max_i.max(idx);
-                    norm.push(idx);
                 }
                 let span_len = max_i.saturating_sub(min_i).saturating_add(1);
-                let span_usize = usize::try_from(span_len)
-                    .map_err(|_| PyValueError::new_err("gather span exceeds usize"))?;
-                let rel: Vec<usize> = norm
-                    .into_iter()
-                    .map(|idx| usize::try_from(idx - min_i))
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| PyValueError::new_err("gather offset exceeds usize"))?;
-                let out_len = rel.len();
+                let rel: Vec<usize> = norm.into_iter().map(|idx| idx - min_i).collect();
                 let is_identity =
-                    rel.len() == span_usize && rel.iter().enumerate().all(|(i, &r)| i == r);
+                    rel.len() == span_len && rel.iter().enumerate().all(|(i, &r)| i == r);
+                let start_u64 = u64::try_from(min_i)
+                    .map_err(|_| PyValueError::new_err("gather start exceeds u64"))?;
+                let end_u64 = u64::try_from(max_i.saturating_add(1))
+                    .map_err(|_| PyValueError::new_err("gather end exceeds u64"))?;
                 selections.push(NcSliceInfoElem::Slice {
-                    start: min_i,
-                    end: max_i.saturating_add(1),
+                    start: start_u64,
+                    end: end_u64,
                     step: 1,
                 });
-                wire_shape.push(span_usize);
-                out_shape.push(out_len);
+                wire_shape.push(span_len);
                 post_ops.push(if is_identity {
                     PostAxisOp::Identity
                 } else {
                     PostAxisOp::Gather(rel)
                 });
-            }
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported outer axis spec '{other}'"
-                )));
             }
         }
     }
@@ -765,16 +725,6 @@ fn parse_outer_axes_to_plan(
         post_ops,
         out_shape,
     })
-}
-
-fn row_major_strides(shape: &[usize]) -> PyResult<Vec<usize>> {
-    let mut strides = vec![1usize; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1]
-            .checked_mul(shape[i + 1])
-            .ok_or_else(|| PyValueError::new_err("array stride overflow"))?;
-    }
-    Ok(strides)
 }
 
 fn post_ops_need_transform(ops: &[PostAxisOp]) -> bool {
@@ -789,44 +739,36 @@ fn map_post_coord(op: &PostAxisOp, dst_idx: usize, src_len: usize) -> usize {
     }
 }
 
-fn apply_post_ops_bytes(
-    src: Vec<u8>,
+fn for_each_post_op_coord(
     wire_shape: &[usize],
-    elem_size: usize,
     ops: &[PostAxisOp],
     out_shape: &[usize],
-) -> PyResult<Vec<u8>> {
-    if !post_ops_need_transform(ops) {
-        return Ok(src);
-    }
-    let out_elems = out_shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| PyValueError::new_err("output element count overflow"))?;
-    let total_bytes = out_elems
-        .checked_mul(elem_size)
-        .ok_or_else(|| PyValueError::new_err("output byte size overflow"))?;
-    let mut out = vec![0u8; total_bytes];
+    out_elems: usize,
+    mut f: impl FnMut(usize, usize) -> PyResult<()>,
+) -> PyResult<()> {
     if out_elems == 0 {
-        return Ok(out);
+        return Ok(());
     }
     let ndim = out_shape.len();
-    let src_strides = row_major_strides(wire_shape)?;
+    if wire_shape.len() != ndim || ops.len() != ndim {
+        return Err(PyValueError::new_err(format!(
+            "post-op rank mismatch: wire={}, ops={}, out={ndim}",
+            wire_shape.len(),
+            ops.len()
+        )));
+    }
+    let src_strides = row_major_strides_checked(wire_shape)?;
     let mut coords = vec![0usize; ndim];
     for dst_flat in 0..out_elems {
         let mut src_flat = 0usize;
         for d in 0..ndim {
             let s_idx = map_post_coord(&ops[d], coords[d], wire_shape[d]);
-            src_flat += s_idx * src_strides[d];
+            src_flat = s_idx
+                .checked_mul(src_strides[d])
+                .and_then(|off| src_flat.checked_add(off))
+                .ok_or_else(|| PyValueError::new_err("post-op source index overflow"))?;
         }
-        let s_off = src_flat * elem_size;
-        let d_off = dst_flat * elem_size;
-        if let (Some(src_sl), Some(dst_sl)) = (
-            src.get(s_off..s_off + elem_size),
-            out.get_mut(d_off..d_off + elem_size),
-        ) {
-            dst_sl.copy_from_slice(src_sl);
-        }
+        f(dst_flat, src_flat)?;
         for d in (0..ndim).rev() {
             coords[d] += 1;
             if coords[d] < out_shape[d] {
@@ -835,6 +777,62 @@ fn apply_post_ops_bytes(
             coords[d] = 0;
         }
     }
+    Ok(())
+}
+
+fn apply_post_ops_bytes(
+    src: Vec<u8>,
+    wire_shape: &[usize],
+    elem_size: usize,
+    ops: &[PostAxisOp],
+    out_shape: &[usize],
+) -> PyResult<Vec<u8>> {
+    let expected_src_elems = checked_shape_elems(wire_shape)?;
+    let expected_src_bytes = expected_src_elems
+        .checked_mul(elem_size)
+        .ok_or_else(|| PyValueError::new_err("wire byte size overflow"))?;
+    if src.len() != expected_src_bytes {
+        return Err(PyValueError::new_err(format!(
+            "wire buffer size mismatch: expected {expected_src_bytes} bytes, got {}",
+            src.len()
+        )));
+    }
+    if !post_ops_need_transform(ops) {
+        return Ok(src);
+    }
+    let out_elems = checked_shape_elems(out_shape)?;
+    let total_bytes = out_elems
+        .checked_mul(elem_size)
+        .ok_or_else(|| PyValueError::new_err("output byte size overflow"))?;
+    let mut out = vec![0u8; total_bytes];
+    for_each_post_op_coord(
+        wire_shape,
+        ops,
+        out_shape,
+        out_elems,
+        |dst_flat, src_flat| {
+            let s_off = src_flat
+                .checked_mul(elem_size)
+                .ok_or_else(|| PyValueError::new_err("source byte offset overflow"))?;
+            let s_end = s_off
+                .checked_add(elem_size)
+                .ok_or_else(|| PyValueError::new_err("source byte end overflow"))?;
+            let d_off = dst_flat
+                .checked_mul(elem_size)
+                .ok_or_else(|| PyValueError::new_err("destination byte offset overflow"))?;
+            let d_end = d_off
+                .checked_add(elem_size)
+                .ok_or_else(|| PyValueError::new_err("destination byte end overflow"))?;
+            let src_sl = src
+                .get(s_off..s_end)
+                .ok_or_else(|| PyValueError::new_err("wire buffer read out of bounds"))?;
+            let dst_sl = out
+                .get_mut(d_off..d_end)
+                .ok_or_else(|| PyValueError::new_err("output buffer write out of bounds"))?;
+            dst_sl.copy_from_slice(src_sl);
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -844,38 +842,163 @@ fn apply_post_ops_vec<T: Clone>(
     ops: &[PostAxisOp],
     out_shape: &[usize],
 ) -> PyResult<Vec<T>> {
+    let expected_src_elems = checked_shape_elems(wire_shape)?;
+    if src.len() != expected_src_elems {
+        return Err(PyValueError::new_err(format!(
+            "wire element count mismatch: expected {expected_src_elems}, got {}",
+            src.len()
+        )));
+    }
     if !post_ops_need_transform(ops) {
         return Ok(src);
     }
-    let out_elems = out_shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| PyValueError::new_err("output element count overflow"))?;
+    let out_elems = checked_shape_elems(out_shape)?;
     let mut out = Vec::with_capacity(out_elems);
-    if out_elems == 0 {
-        return Ok(out);
-    }
-    let ndim = out_shape.len();
-    let src_strides = row_major_strides(wire_shape)?;
-    let mut coords = vec![0usize; ndim];
-    for _ in 0..out_elems {
-        let mut src_flat = 0usize;
-        for d in 0..ndim {
-            let s_idx = map_post_coord(&ops[d], coords[d], wire_shape[d]);
-            src_flat += s_idx * src_strides[d];
-        }
-        if let Some(val) = src.get(src_flat) {
+    for_each_post_op_coord(
+        wire_shape,
+        ops,
+        out_shape,
+        out_elems,
+        |_dst_flat, src_flat| {
+            let val = src
+                .get(src_flat)
+                .ok_or_else(|| PyValueError::new_err("wire element index out of bounds"))?;
             out.push(val.clone());
-        }
-        for d in (0..ndim).rev() {
-            coords[d] += 1;
-            if coords[d] < out_shape[d] {
-                break;
-            }
-            coords[d] = 0;
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+fn format_http_key_url(base_url: &str, key: &str) -> String {
+    let without_frag = base_url
+        .split_once('#')
+        .map_or(base_url, |(before, _)| before);
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    let joined = format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        key.trim_start_matches('/')
+    );
+    match query {
+        Some(q) if !q.is_empty() => format!("{joined}?{q}"),
+        _ => joined,
+    }
+}
+
+fn is_zarr_metadata_key(key: &str) -> bool {
+    let leaf = key.rsplit('/').next().unwrap_or(key);
+    matches!(
+        leaf,
+        "zarr.json" | ".zmetadata" | ".zgroup" | ".zarray" | ".zattrs"
+    )
+}
+
+fn parse_head_content_length(
+    key: &str,
+    content_length: Option<&str>,
+) -> netcdf_nczarr::Result<u64> {
+    let raw_len = content_length.ok_or_else(|| {
+        netcdf_nczarr::Error::Io(std::io::Error::other(format!(
+            "missing Content-Length header for HEAD '{key}'"
+        )))
+    })?;
+    parse_content_length_value(raw_len).ok_or_else(|| {
+        netcdf_nczarr::Error::Io(std::io::Error::other(format!(
+            "invalid Content-Length header '{raw_len}' for HEAD '{key}'"
+        )))
+    })
+}
+
+fn validate_http_206_range(
+    key: &str,
+    range: ByteRange,
+    content_range: Option<&str>,
+    body_len: usize,
+) -> netcdf_nczarr::Result<()> {
+    let invalid = |msg: String| netcdf_nczarr::Error::Io(std::io::Error::other(msg));
+    let cr = content_range.ok_or_else(|| {
+        invalid(format!(
+            "missing Content-Range header on HTTP 206 for '{key}'"
+        ))
+    })?;
+    let (Some((start_b, end_incl)), total_opt) =
+        parse_content_range_header(cr).ok_or_else(|| {
+            invalid(format!(
+                "invalid Content-Range header '{cr}' on HTTP 206 for '{key}'"
+            ))
+        })?
+    else {
+        return Err(invalid(format!(
+            "unsatisfied Content-Range header '{cr}' on HTTP 206 for '{key}'"
+        )));
+    };
+    let expected = end_incl
+        .checked_sub(start_b)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| invalid(format!("Content-Range length overflow '{cr}' for '{key}'")))?;
+    let body_len_u64 = u64::try_from(body_len).unwrap_or(u64::MAX);
+    if body_len_u64 != expected {
+        return Err(invalid(format!(
+            "HTTP 206 body length mismatch for '{key}': expected {expected} bytes, got {body_len}"
+        )));
+    }
+    if let Some(total) = total_opt {
+        if end_incl >= total {
+            return Err(invalid(format!(
+                "Content-Range '{cr}' exceeds total length {total} for '{key}'"
+            )));
         }
     }
-    Ok(out)
+    match range {
+        ByteRange::Range {
+            start,
+            end: Some(end),
+        } => {
+            let expected_end = match total_opt {
+                Some(total) if end > total => total.checked_sub(1),
+                _ => end.checked_sub(1),
+            }
+            .ok_or_else(|| invalid(format!("invalid requested range end for '{key}'")))?;
+            if start_b != start || end_incl != expected_end {
+                return Err(invalid(format!(
+                    "HTTP 206 Content-Range '{cr}' does not match requested bytes={start}-{expected_end} for '{key}'"
+                )));
+            }
+        }
+        ByteRange::Range { start, end: None } => {
+            if start_b != start {
+                return Err(invalid(format!(
+                    "HTTP 206 Content-Range '{cr}' start {start_b} does not match requested {start} for '{key}'"
+                )));
+            }
+            if let Some(total) = total_opt {
+                if end_incl.checked_add(1) != Some(total) {
+                    return Err(invalid(format!(
+                        "HTTP 206 Content-Range '{cr}' does not reach EOF {total} for '{key}'"
+                    )));
+                }
+            }
+        }
+        ByteRange::Suffix(len) => {
+            if let Some(total) = total_opt {
+                let expected_start = total.saturating_sub(len);
+                if start_b != expected_start || end_incl.checked_add(1) != Some(total) {
+                    return Err(invalid(format!(
+                        "HTTP 206 Content-Range '{cr}' does not match requested suffix bytes=-{len} for '{key}'"
+                    )));
+                }
+            } else if expected > len {
+                return Err(invalid(format!(
+                    "HTTP 206 Content-Range '{cr}' exceeds requested suffix length {len} for '{key}'"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read-only HTTP/1.1 `ObjectStoreAdapter` delegating to `netcdf_dap::StdHttpTransport`
@@ -884,12 +1007,21 @@ struct HttpZarrAdapter {
     base_url: String,
     transport: StdHttpTransport,
     timeout: Duration,
-    limits: DapLimits,
+    chunk_limits: DapLimits,
+    metadata_limits: DapLimits,
 }
 
 impl HttpZarrAdapter {
     fn key_url(&self, key: &str) -> String {
-        format!("{}/{}", self.base_url.trim_end_matches('/'), key)
+        format_http_key_url(&self.base_url, key)
+    }
+
+    fn limits_for_key(&self, key: &str) -> &DapLimits {
+        if is_zarr_metadata_key(key) {
+            &self.metadata_limits
+        } else {
+            &self.chunk_limits
+        }
     }
 }
 
@@ -898,7 +1030,7 @@ impl ObjectStoreAdapter for HttpZarrAdapter {
         let req = DapRequest::head(self.key_url(key), self.timeout);
         let resp = self
             .transport
-            .execute(&req, &self.limits)
+            .execute(&req, self.limits_for_key(key))
             .map_err(|e| netcdf_nczarr::Error::Io(std::io::Error::other(e.to_string())))?;
         if resp.status == 404 {
             return Ok(None);
@@ -909,10 +1041,7 @@ impl ObjectStoreAdapter for HttpZarrAdapter {
                 resp.status, resp.reason, key
             ))));
         }
-        let len = resp
-            .header("content-length")
-            .and_then(parse_content_length_value)
-            .unwrap_or(0);
+        let len = parse_head_content_length(key, resp.header("content-length"))?;
         Ok(Some(len))
     }
 
@@ -944,23 +1073,13 @@ impl ObjectStoreAdapter for HttpZarrAdapter {
         }
         let resp = self
             .transport
-            .execute(&req, &self.limits)
+            .execute(&req, self.limits_for_key(key))
             .map_err(|e| netcdf_nczarr::Error::Io(std::io::Error::other(e.to_string())))?;
         if resp.status == 404 {
             return Ok(None);
         }
         if resp.status == 206 {
-            if let Some(cr) = resp.header("content-range") {
-                if let Some((Some((start_b, end_incl)), _)) = parse_content_range_header(cr) {
-                    let expected = end_incl.saturating_sub(start_b).saturating_add(1);
-                    if u64::try_from(resp.body.len()).unwrap_or(u64::MAX) != expected {
-                        return Err(netcdf_nczarr::Error::Io(std::io::Error::other(format!(
-                            "short HTTP 206 body for '{key}': expected {expected} bytes, got {}",
-                            resp.body.len()
-                        ))));
-                    }
-                }
-            }
+            validate_http_206_range(key, range, resp.header("content-range"), resp.body.len())?;
             return Ok(Some(resp.body));
         }
         if !resp.is_success() {
@@ -982,7 +1101,13 @@ impl ObjectStoreAdapter for HttpZarrAdapter {
                 .map_err(|_| netcdf_nczarr::Error::InvalidShape("range start overflow".into()))?;
             let eu = usize::try_from(e)
                 .map_err(|_| netcdf_nczarr::Error::InvalidShape("range end overflow".into()))?;
-            return Ok(Some(resp.body.get(su..eu).unwrap_or(&[]).to_vec()));
+            let sliced = resp.body.get(su..eu).ok_or_else(|| {
+                netcdf_nczarr::Error::Io(std::io::Error::other(format!(
+                    "resolved range {su}..{eu} exceeds HTTP 200 body length {} for '{key}'",
+                    resp.body.len()
+                )))
+            })?;
+            return Ok(Some(sliced.to_vec()));
         }
         Ok(Some(resp.body))
     }
@@ -1161,6 +1286,19 @@ impl NczarrDatasetHandle {
             registry: Default::default(),
             num_threads: checked_threads,
         };
+        let base_dap_limits = DapLimits::default();
+        let mut chunk_limits = base_dap_limits.clone();
+        if let Some(cap) = max_chunk_bytes {
+            let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+            chunk_limits.max_response_bytes = cap_u64;
+            chunk_limits.max_read_bytes = cap_u64;
+        }
+        let mut metadata_limits = base_dap_limits;
+        if let Some(cap) = max_metadata_bytes {
+            let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+            metadata_limits.max_response_bytes = cap_u64;
+            metadata_limits.max_read_bytes = cap_u64;
+        }
         let ds = py
             .detach(move || {
                 if is_http_backend {
@@ -1171,7 +1309,8 @@ impl NczarrDatasetHandle {
                         base_url: target_owned,
                         transport: StdHttpTransport::new(http_cfg),
                         timeout,
-                        limits: DapLimits::default(),
+                        chunk_limits,
+                        metadata_limits,
                     };
                     let store: Arc<dyn ZarrStore> = Arc::new(ObjectStore::new(adapter));
                     NczarrDataset::open(store, opts)
@@ -1311,22 +1450,9 @@ impl NczarrDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
         let _ = schema_version;
-        let group = find_group(self.dataset.root_group(), group_path)?;
-        let dims = dims_to_py_list(py, &group.dimensions)?;
-        let vars = self.build_var_list(py, group, group_path.unwrap_or(""))?;
-        let attrs = attrs_to_py_dict(py, &group.attributes)?;
-        let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
-        let children = PyList::new(py, child_names)?;
-        Ok(PyTuple::new(
-            py,
-            [
-                dims.into_any(),
-                vars.into_any(),
-                attrs.into_any(),
-                children.into_any(),
-            ],
-        )?
-        .unbind())
+        group_metadata_py(py, self.dataset.root_group(), group_path, |p, g, gp| {
+            self.build_var_list(p, g, gp)
+        })
     }
 
     #[pyo3(signature = (group_path=None, schema_version=1))]
@@ -1337,17 +1463,9 @@ impl NczarrDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyList>> {
         let _ = schema_version;
-        let start = find_group(self.dataset.root_group(), group_path)?;
-        let start_path = join_group_path("", group_path.unwrap_or(""));
-        let mut out = Vec::new();
-        walk_groups(
-            py,
-            start,
-            &start_path,
-            &|p, g, gp| self.build_var_list(p, g, gp),
-            &mut out,
-        )?;
-        Ok(PyList::new(py, out)?.unbind())
+        walk_groups_metadata_py(py, self.dataset.root_group(), group_path, |p, g, gp| {
+            self.build_var_list(p, g, gp)
+        })
     }
 
     #[pyo3(signature = (var_path))]
@@ -1544,10 +1662,16 @@ impl NczarrDatasetHandle {
     }
 }
 
+enum WriterState {
+    Ready(NczarrWriter),
+    Busy,
+    Finished,
+}
+
 /// Stateful writer handle wrapping `netcdf_nczarr::NczarrWriter` (directory or `.zip`).
 #[pyclass(module = "netcdfrust._netcdfrust_rs")]
 pub(crate) struct NczarrWriterHandle {
-    writer: Mutex<Option<NczarrWriter>>,
+    writer: Mutex<WriterState>,
     zip_target: Option<(String, ZipCompression, Arc<MemoryStore>)>,
 }
 
@@ -1560,10 +1684,37 @@ impl NczarrWriterHandle {
             .writer
             .lock()
             .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
-        let writer = guard
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("NczarrWriterHandle is already finished"))?;
-        f(writer).map_err(nczarr_err_to_py)
+        match &mut *guard {
+            WriterState::Ready(writer) => f(writer).map_err(nczarr_err_to_py),
+            WriterState::Busy => Err(PyRuntimeError::new_err(
+                "NczarrWriterHandle is busy with a concurrent write",
+            )),
+            WriterState::Finished => Err(PyRuntimeError::new_err(
+                "NczarrWriterHandle is already finished",
+            )),
+        }
+    }
+
+    fn take_writer(&self, next: WriterState) -> PyResult<NczarrWriter> {
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
+        match std::mem::replace(&mut *guard, next) {
+            WriterState::Ready(w) => Ok(w),
+            WriterState::Busy => {
+                *guard = WriterState::Busy;
+                Err(PyRuntimeError::new_err(
+                    "NczarrWriterHandle is busy with a concurrent write",
+                ))
+            }
+            WriterState::Finished => {
+                *guard = WriterState::Finished;
+                Err(PyRuntimeError::new_err(
+                    "NczarrWriterHandle is already finished",
+                ))
+            }
+        }
     }
 }
 
@@ -1603,7 +1754,12 @@ impl NczarrWriterHandle {
                             "invalid zip_compression '{zip_compression}'"
                         ))
                     })?;
-                ZipCompression::Deflate(lvl.min(9))
+                if lvl > 9 {
+                    return Err(PyValueError::new_err(format!(
+                        "invalid zip_compression '{zip_compression}'; deflate level must be in 0..=9"
+                    )));
+                }
+                ZipCompression::Deflate(lvl)
             }
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -1645,7 +1801,7 @@ impl NczarrWriterHandle {
             )
             .map_err(nczarr_err_to_py)?;
         Ok(Self {
-            writer: Mutex::new(Some(writer)),
+            writer: Mutex::new(WriterState::Ready(writer)),
             zip_target,
         })
     }
@@ -1760,48 +1916,49 @@ impl NczarrWriterHandle {
     }
 
     fn write_variable(&self, py: Python<'_>, var_path: &str, data: Vec<u8>) -> PyResult<()> {
-        let mut guard = self
-            .writer
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
-        let mut writer = guard
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("NczarrWriterHandle is already finished"))?;
+        let mut writer = self.take_writer(WriterState::Busy)?;
         let path_owned = var_path.to_string();
         let (res, writer) = py.detach(move || {
             let r = writer.write_variable_bytes(&path_owned, &data);
             (r, writer)
         });
-        *guard = Some(writer);
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
+        *guard = WriterState::Ready(writer);
+        drop(guard);
         res.map_err(nczarr_err_to_py)
     }
 
     fn finish(&self, py: Python<'_>) -> PyResult<()> {
-        let writer = {
-            let mut guard = self
-                .writer
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
-            guard
-                .take()
-                .ok_or_else(|| PyRuntimeError::new_err("NczarrWriterHandle is already finished"))?
-        };
+        let writer = self.take_writer(WriterState::Finished)?;
         let zip_opt = self.zip_target.clone();
         py.detach(move || -> netcdf_nczarr::Result<()> {
             writer.finish()?;
             if let Some((zip_path, comp, mem)) = zip_opt {
-                let mut zw = ZipStoreWriter::create(&zip_path, comp)?;
-                for key in mem.list_prefix("")? {
-                    if let Some(bytes) = mem.get(&key)? {
-                        zw.put(&key, &bytes)?;
-                    }
-                }
-                zw.finish()?;
+                write_zip_atomic(&zip_path, comp, &mem)?;
             }
             Ok(())
         })
         .map_err(nczarr_err_to_py)
     }
+}
+
+fn dap_num_vec_to_py<'py, T>(
+    py: Python<'py>,
+    v: Vec<T>,
+    wire_shape: &[usize],
+    ops: &[PostAxisOp],
+    out_shape: &[usize],
+) -> PyResult<Py<PyAny>>
+where
+    T: Copy + numpy::Element,
+{
+    let vals = apply_post_ops_vec(v, wire_shape, ops, out_shape)?;
+    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(out_shape), vals)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
 fn dap_data_to_py<'py>(
@@ -1812,18 +1969,6 @@ fn dap_data_to_py<'py>(
     ops: &[PostAxisOp],
     out_shape: &[usize],
 ) -> PyResult<Py<PyAny>> {
-    macro_rules! dap_num_to_py {
-        ($vec:expr, $width:expr, $descr:expr) => {{
-            let raw: Vec<u8> = $vec.into_iter().flat_map(|x| x.to_ne_bytes()).collect();
-            let raw = apply_post_ops_bytes(raw, wire_shape, $width, ops, out_shape)?;
-            bytes_to_numpy_array(
-                py,
-                &raw,
-                $descr.into_pyobject(py)?.into_any().unbind(),
-                out_shape,
-            )
-        }};
-    }
     match data {
         DapData::Grid { array, .. } => {
             let inner_kind = match kind {
@@ -1835,24 +1980,16 @@ fn dap_data_to_py<'py>(
         DapData::Enum { values, .. } => {
             dap_data_to_py(py, *values, kind, wire_shape, ops, out_shape)
         }
-        DapData::Int8(v) => dap_num_to_py!(v, 1, "i1"),
-        DapData::UInt8(v) => {
-            let raw = apply_post_ops_bytes(v, wire_shape, 1, ops, out_shape)?;
-            bytes_to_numpy_array(
-                py,
-                &raw,
-                "u1".into_pyobject(py)?.into_any().unbind(),
-                out_shape,
-            )
-        }
-        DapData::Int16(v) => dap_num_to_py!(v, 2, "=i2"),
-        DapData::UInt16(v) => dap_num_to_py!(v, 2, "=u2"),
-        DapData::Int32(v) => dap_num_to_py!(v, 4, "=i4"),
-        DapData::UInt32(v) => dap_num_to_py!(v, 4, "=u4"),
-        DapData::Int64(v) => dap_num_to_py!(v, 8, "=i8"),
-        DapData::UInt64(v) => dap_num_to_py!(v, 8, "=u8"),
-        DapData::Float32(v) => dap_num_to_py!(v, 4, "=f4"),
-        DapData::Float64(v) => dap_num_to_py!(v, 8, "=f8"),
+        DapData::Int8(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::UInt8(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::Int16(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::UInt16(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::Int32(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::UInt32(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::Int64(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::UInt64(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::Float32(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::Float64(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
         DapData::Strings(v) => {
             if out_shape.contains(&0) {
                 return empty_object_array_py(py, out_shape);
@@ -1891,19 +2028,8 @@ fn dap_var_empty_array<'py>(
         },
         _ => NcType::String,
     };
-    let tag = nc_type_str(&nc_type);
-    let descr = match tag {
-        "i1" | "u1" => tag,
-        "S1" => "u1",
-        "i2" => "=i2",
-        "u2" => "=u2",
-        "i4" => "=i4",
-        "u4" => "=u4",
-        "i8" => "=i8",
-        "u8" => "=u8",
-        "f4" => "=f4",
-        "f8" => "=f8",
-        _ => return empty_object_array_py(py, out_shape),
+    let Some(descr) = nc_tag_numpy_descr(nc_type_str(&nc_type), false) else {
+        return empty_object_array_py(py, out_shape);
     };
     bytes_to_numpy_array(
         py,
@@ -2134,22 +2260,7 @@ impl DapDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
         let _ = schema_version;
-        let group = find_group(&self.root_group, group_path)?;
-        let dims = dims_to_py_list(py, &group.dimensions)?;
-        let vars = Self::build_var_list(py, group, group_path.unwrap_or(""))?;
-        let attrs = attrs_to_py_dict(py, &group.attributes)?;
-        let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
-        let children = PyList::new(py, child_names)?;
-        Ok(PyTuple::new(
-            py,
-            [
-                dims.into_any(),
-                vars.into_any(),
-                attrs.into_any(),
-                children.into_any(),
-            ],
-        )?
-        .unbind())
+        group_metadata_py(py, &self.root_group, group_path, Self::build_var_list)
     }
 
     #[pyo3(signature = (group_path=None, schema_version=1))]
@@ -2160,17 +2271,7 @@ impl DapDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyList>> {
         let _ = schema_version;
-        let start = find_group(&self.root_group, group_path)?;
-        let start_path = join_group_path("", group_path.unwrap_or(""));
-        let mut out = Vec::new();
-        walk_groups(
-            py,
-            start,
-            &start_path,
-            &|p, g, gp| Self::build_var_list(p, g, gp),
-            &mut out,
-        )?;
-        Ok(PyList::new(py, out)?.unbind())
+        walk_groups_metadata_py(py, &self.root_group, group_path, Self::build_var_list)
     }
 
     #[pyo3(signature = (name, group_path=None))]
@@ -2329,10 +2430,155 @@ fn is_nczarr_store(py: Python<'_>, path: &str) -> bool {
     })
 }
 
+static ZIP_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct TempFileGuard {
+    path: std::path::PathBuf,
+    active: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_zip_atomic(
+    zip_path: &str,
+    comp: ZipCompression,
+    mem: &MemoryStore,
+) -> netcdf_nczarr::Result<()> {
+    let target = std::path::Path::new(zip_path);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive.zip");
+    let seq = ZIP_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let mut guard = TempFileGuard {
+        path: tmp_path.clone(),
+        active: true,
+    };
+    let mut zw = ZipStoreWriter::new(file, comp);
+    for key in mem.list_prefix("")? {
+        if let Some(bytes) = mem.get(&key)? {
+            zw.put(&key, &bytes)?;
+        }
+    }
+    zw.finish()?;
+    std::fs::rename(&tmp_path, target)?;
+    guard.active = false;
+    Ok(())
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NczarrDatasetHandle>()?;
     m.add_class::<NczarrWriterHandle>()?;
     m.add_class::<DapDatasetHandle>()?;
     m.add_function(wrap_pyfunction!(is_nczarr_store, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zarr_dtype_numpy_descr_is_little_endian() {
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::Int16), "<i2");
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::UInt16), "<u2");
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::Int32), "<i4");
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::UInt32), "<u4");
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::Int64), "<i8");
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::UInt64), "<u8");
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::Float32), "<f4");
+        assert_eq!(zarr_dtype_numpy_descr(&ZarrDType::Float64), "<f8");
+        assert_eq!(nc_tag_numpy_descr("S1", false), Some("|S1"));
+        assert_eq!(nc_tag_numpy_descr("f4", false), Some("=f4"));
+    }
+
+    #[test]
+    fn apply_post_ops_bytes_rejects_short_buffer() {
+        let short = vec![1u8, 2, 3, 4];
+        assert!(apply_post_ops_bytes(
+            short.clone(),
+            &[2, 2],
+            2,
+            &[PostAxisOp::Flip, PostAxisOp::Identity],
+            &[2, 2]
+        )
+        .is_err());
+        assert!(apply_post_ops_bytes(
+            short,
+            &[2, 2],
+            2,
+            &[PostAxisOp::Identity, PostAxisOp::Identity],
+            &[2, 2]
+        )
+        .is_err());
+        assert!(apply_post_ops_vec(
+            vec![1i32, 2],
+            &[2, 2],
+            &[PostAxisOp::Flip, PostAxisOp::Identity],
+            &[2, 2]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn format_http_key_url_preserves_query_and_strips_fragment() {
+        assert_eq!(
+            format_http_key_url(
+                "http://127.0.0.1:8000/zarr/?token=abc#mode=nczarr,bytes",
+                "temp/c/0"
+            ),
+            "http://127.0.0.1:8000/zarr/temp/c/0?token=abc"
+        );
+        assert_eq!(
+            format_http_key_url("http://127.0.0.1:8000/zarr", "/zarr.json"),
+            "http://127.0.0.1:8000/zarr/zarr.json"
+        );
+    }
+
+    #[test]
+    fn validate_http_206_range_checks_bounds_and_headers() {
+        let req = ByteRange::Range {
+            start: 4,
+            end: Some(8),
+        };
+        assert!(validate_http_206_range("k", req, Some("bytes 4-7/10"), 4).is_ok());
+        assert!(validate_http_206_range("k", req, Some("bytes 0-3/10"), 4).is_err());
+        assert!(validate_http_206_range("k", req, None, 4).is_err());
+        assert!(validate_http_206_range("k", req, Some("bytes */10"), 4).is_err());
+        assert!(validate_http_206_range("k", req, Some("bytes 4-7/10"), 3).is_err());
+        assert!(validate_http_206_range(
+            "k",
+            ByteRange::Range {
+                start: 4,
+                end: Some(20)
+            },
+            Some("bytes 4-9/10"),
+            6
+        )
+        .is_ok());
+        assert!(
+            validate_http_206_range("k", ByteRange::Suffix(4), Some("bytes 6-9/10"), 4).is_ok()
+        );
+        assert!(
+            validate_http_206_range("k", ByteRange::Suffix(4), Some("bytes 0-3/10"), 4).is_err()
+        );
+        assert_eq!(parse_head_content_length("k", Some("42")).ok(), Some(42));
+        assert!(parse_head_content_length("k", None).is_err());
+        assert!(parse_head_content_length("k", Some("abc")).is_err());
+    }
 }

@@ -1120,6 +1120,13 @@ def _write_virtual_dataset(
 
     import numpy as np  # noqa: TID251
 
+    for rec in var_records:
+        if np.asarray(rec["array"]).dtype.kind == "O":
+            raise ValueError(
+                f"cannot write object-dtype variable {rec['name']!r}; "
+                "string and opaque object arrays are not supported by this output writer"
+            )
+
     if _is_nczarr_write_path(output_path):
         from ._netcdfrust_rs import NczarrWriterHandle
 
@@ -1223,6 +1230,10 @@ def _transfer_virtual_dataset(
 ) -> dict[str, Any]:
     from .dataset import open as open_nc
 
+    if groups and len(groups) > 1:
+        raise ValueError(
+            f"multiple groups are not supported in a single transfer: {groups}"
+        )
     group_arg = groups[0] if groups else None
     with open_nc(input_path, group=group_arg) as ds:
         if variables is not None:
@@ -1291,6 +1302,10 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
 
     requested_groups = _parse_csv(args.groups)
     requested_vars = _parse_csv(args.variables)
+    if requested_groups and len(requested_groups) > 1:
+        raise ValueError(
+            f"multiple groups are not supported in a single dump: {requested_groups}"
+        )
     group_arg = requested_groups[0] if requested_groups else None
     header_only = bool(args.header_only)
     coord_only = bool(args.coord_data_only or args.iso_times_coords)
