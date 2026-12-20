@@ -1,6 +1,19 @@
 //! Shared NetCDF data model used by reader and writer crates.
 
 pub mod byteswap;
+pub mod json;
+
+/// Compute row-major element strides for `shape`, checking for `u64` overflow.
+pub fn row_major_strides(shape: &[u64]) -> Result<Vec<u64>> {
+    if shape.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut strides = vec![1u64; shape.len()];
+    for dim in (0..shape.len() - 1).rev() {
+        strides[dim] = checked_mul_u64(strides[dim + 1], shape[dim + 1], "row-major stride")?;
+    }
+    Ok(strides)
+}
 
 /// Errors produced by shared NetCDF model helpers.
 #[derive(Debug, thiserror::Error)]

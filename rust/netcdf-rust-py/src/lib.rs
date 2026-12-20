@@ -22,6 +22,7 @@ mod cf_lint;
 mod compare;
 mod indexing;
 mod mf;
+mod ops;
 mod planner;
 
 pub(crate) fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
@@ -1440,6 +1441,7 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cf_lint::register(m)?;
     compare::register(m)?;
     mf::register(m)?;
+    ops::register(m)?;
     planner::register(m)?;
     Ok(())
 }
