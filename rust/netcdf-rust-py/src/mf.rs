@@ -652,6 +652,7 @@ struct MfNcStore {
     plan: MultiFilePlan,
     flat_threads: usize,
     tracker: Arc<FdTracker>,
+    wave_mu: Mutex<()>,
     state: Mutex<MfState>,
     telemetry: Mutex<MfTelemetry>,
     handles_opened_after_scan: AtomicU64,
@@ -967,6 +968,7 @@ impl MfNcStore {
             let mut covered_concat = out_c_ax.map(|c_ax| vec![false; out_shape[c_ax]]);
             let mut offset = 0usize;
             while offset < touched.len() {
+                let _wave_guard = lock_unpoisoned(&self.wave_mu);
                 let wave_len = cur_wave.min(touched.len() - offset).max(1);
                 let wave = &touched[offset..offset + wave_len];
                 let mut jobs: Vec<WaveJobKind> = Vec::with_capacity(wave.len());
@@ -1316,6 +1318,7 @@ impl MfNcStore {
                 })?;
 
                 drop(jobs);
+                drop(_wave_guard);
                 offset = offset.saturating_add(wave_len);
 
                 let mut tel = lock_unpoisoned(&self.telemetry);
@@ -1714,6 +1717,7 @@ impl MfNcStore {
             plan,
             flat_threads,
             tracker,
+            wave_mu: Mutex::new(()),
             state: Mutex::new(MfState {
                 paths,
                 metas,

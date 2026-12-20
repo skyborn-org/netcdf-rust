@@ -695,6 +695,32 @@ def test_group8_mf_max_open_files_ceiling(tmp_path: Path) -> None:
     assert g_out.shape == (4, 3)
     assert g_store.peak_open_file_count() <= 1
 
+    # Concurrent multi-file read_concat_slice calls on the same store must not hold-and-wait deadlock.
+    concat_errors: list[BaseException] = []
+
+    def concat_reader() -> None:
+        try:
+            for _ in range(4):
+                arr = store.read_concat_slice(
+                    "v",
+                    0,
+                    [2] * len(paths),
+                    [("s", None, None, 1), ("s", None, None, 1)],
+                )
+                assert arr.shape == (2 * len(paths), 4)
+        except BaseException as exc:
+            concat_errors.append(exc)
+
+    c_threads = [threading.Thread(target=concat_reader) for _ in range(4)]
+    for t in c_threads:
+        t.start()
+    for t in c_threads:
+        t.join(timeout=30)
+        assert not t.is_alive(), "concurrent read_concat_slice deadlocked under max_open_files=2"
+    assert not concat_errors, concat_errors
+    assert store.open_file_count <= 2
+    assert store.peak_open_file_count() <= 2
+
 
 def test_group9_catalog_update_attrs_and_build_replace_false(tmp_path: Path) -> None:
     dir_a = tmp_path / "a"

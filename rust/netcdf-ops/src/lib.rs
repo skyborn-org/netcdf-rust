@@ -26,7 +26,7 @@ pub mod write_api;
 pub use common::{parse_write_format as common_parse_format, unique_temp_path};
 pub use filters::{
     filter_name, parse_compression_spec, supported_filters, write_netcdf_with_encoding,
-    VariableWriteSpec,
+    write_netcdf_with_encoding_mode, VariableWriteSpec,
 };
 pub use netcdf_writer as writer;
 pub use netcdf_writer::{

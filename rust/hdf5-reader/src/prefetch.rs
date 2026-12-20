@@ -164,7 +164,8 @@ where
     if task_count == 0 {
         return Ok(());
     }
-    let producers = io_concurrency.max(1).min(task_count);
+    let max_producers = compute_threads.saturating_sub(1).max(1);
+    let producers = io_concurrency.clamp(1, max_producers).min(task_count);
     let consumers = compute_threads
         .saturating_sub(producers)
         .max(1)
@@ -399,7 +400,7 @@ mod tests {
 
     #[test]
     fn total_active_threads_respect_compute_thread_budget() {
-        for (io_conc, compute_budget) in [(1usize, 4usize), (2usize, 4usize)] {
+        for (io_conc, compute_budget) in [(1usize, 4usize), (2usize, 4usize), (4usize, 2usize)] {
             let active = AtomicUsize::new(0);
             let peak = AtomicUsize::new(0);
             let update_peak = |val: usize| {

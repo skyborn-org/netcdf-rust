@@ -439,22 +439,6 @@ def _prepare_http_storage_options(
     return cfg, (extra or None)
 
 
-def _resolve_obstore_store_and_path(
-    url: str,
-    storage_options: Mapping[str, Any] | None,
-) -> tuple[Any, str] | None:
-    try:
-        import obstore
-    except ImportError:
-        return None
-    opts = dict(storage_options or {})
-    try:
-        store = obstore.store.from_url(url, **opts)
-    except Exception:
-        return None
-    return store, ""
-
-
 def _resolve_object_store_or_fsspec(
     url: str,
     storage_options: Mapping[str, Any] | None,
