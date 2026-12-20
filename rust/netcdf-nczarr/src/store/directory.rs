@@ -3,12 +3,40 @@
 use crate::error::{Error, Result};
 use crate::key::{validate_store_key, validate_store_prefix};
 use crate::store::{ByteRange, ZarrStore};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::time::Duration;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn replace_file_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        const MAX_RETRIES: u32 = 8;
+        let mut delay_ms = 5u64;
+        for attempt in 0..=MAX_RETRIES {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < MAX_RETRIES
+                        && matches!(err.raw_os_error(), Some(5 | 32 | 33 | 183)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms.saturating_mul(2)).min(200);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+}
 
 /// Directory-backed [`ZarrStore`] supporting positional range reads and atomic `put`.
 #[derive(Debug, Clone)]
@@ -89,7 +117,10 @@ impl ZarrStore for DirectoryStore {
         let tmp_name = format!(".nczarr_tmp_{pid}_{nonce}");
         let tmp_path = parent.join(tmp_name);
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp_path)?;
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
             file.write_all(value)?;
             file.sync_data()?;
             Ok(())
@@ -98,7 +129,7 @@ impl ZarrStore for DirectoryStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(Error::Io(err));
         }
-        if let Err(err) = fs::rename(&tmp_path, &path) {
+        if let Err(err) = replace_file_with_retry(&tmp_path, &path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(Error::Io(err));
         }

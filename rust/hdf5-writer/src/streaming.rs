@@ -15,20 +15,20 @@ use io_guard::{FileLockingMode, WriterGuards};
 
 use crate::alignment::AlignmentHint;
 use crate::file_space::{
-    self, align_eof_for_strategy, align_metadata_end_for_strategy, place_paged_allocation,
-    FileSpaceStrategy,
+    self, align_eof_for_strategy, align_metadata_end_for_strategy, FileSpaceStrategy,
 };
 use crate::filters::{encode_chunks_batched, CompressionBatchConfig};
+use crate::layout_v4::{self, ChunkIndexFormat, ExtArrayParams, IndexedChunk};
 use crate::{
-    align_u64, checked_add_u64, checked_mul_u64, checked_mul_usize, checked_usize, copy_chunk_rows,
-    datatype_element_size, datatype_numeric_order, encode_btree_v1_chunk_index_abs,
-    encode_dataset_header_raw_ordered, encode_global_heap, encode_group_header_from_plan_ordered,
+    align_u64, build_dense_attrs_for_object, checked_add_u64, checked_mul_u64, checked_mul_usize,
+    checked_usize, copy_chunk_rows, datatype_element_size, encode_btree_v1_chunk_index_abs,
+    encode_dataset_header_core, encode_global_heap, encode_group_header_maybe_dense,
     encode_superblock_v2, encode_superblock_with_version, expected_data_len,
     increment_row_major_index, pad_sink_to, plan_attribute_list, plan_group_hierarchy_from_meta,
     row_major_strides, validate_attributes, validate_group_attributes, validate_name,
-    validate_writer_filters_raw, AllocTime, AttributeBuilder, ChunkLocation, GroupAttributeBuilder,
-    H5WriteType, Hdf5Variant, HeapLayout, PlannedLayout, WriteOptions, HDF5_MAX_RANK,
-    SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+    validate_writer_filters_raw, AllocTime, AttributeBuilder, ChunkLocation, DenseStorageConfig,
+    GroupAttributeBuilder, H5WriteType, Hdf5Variant, HeapLayout, PlannedLayout, WriteOptions,
+    HDF5_MAX_RANK, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
@@ -213,6 +213,8 @@ struct StreamingDatasetState {
     contiguous_address: u64,
     contiguous_bytes: u64,
     planned_attributes: Vec<crate::PlannedAttribute>,
+    dense_base_address: u64,
+    ext_params: ExtArrayParams,
     /// Written chunk locations keyed by chunk grid coordinates (B-tree order).
     chunks: BTreeMap<Vec<u64>, ChunkLocation>,
     /// Active partial chunks accumulated by non-chunk-aligned `write_slab` calls.
@@ -240,6 +242,8 @@ pub struct StreamingHdf5Writer<W: Write + Seek> {
     file_space: FileSpaceStrategy,
     sb_extension: Option<(u64, Vec<u8>)>,
     track_creation_order: bool,
+    dense_storage: Option<DenseStorageConfig>,
+    chunk_index_format: ChunkIndexFormat,
     guards: Option<WriterGuards>,
     batch_config: CompressionBatchConfig,
 }
@@ -332,17 +336,44 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             None => None,
         };
         let track_order = options.track_creation_order;
+        let dense_storage = options.dense_storage;
+        let chunk_index_format = options.chunk_index_format;
+        let base_ext_params = options.ext_array_params;
 
         let mut names = BTreeSet::new();
         let mut group_paths = BTreeSet::new();
         for dataset in &datasets {
             dataset.validate()?;
-            if let Some(order) = datatype_numeric_order(&dataset.datatype) {
-                if order != options.byte_order {
-                    return Err(Error::InvalidDefinition(format!(
-                        "dataset '{}' datatype byte order {:?} does not match writer byte order {:?}",
-                        dataset.name, order, options.byte_order
-                    )));
+            if let PlannedLayout::Chunked { ref chunk_shape } = dataset.layout {
+                let has_unlimited = dataset
+                    .max_shape
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&UNLIMITED));
+                match chunk_index_format {
+                    ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "streaming writer does not support {:?} chunk index for dataset '{}'",
+                            chunk_index_format, dataset.name
+                        )));
+                    }
+                    ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray
+                        if has_unlimited =>
+                    {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "{:?} chunk index does not support unlimited dataset '{}'",
+                            chunk_index_format, dataset.name
+                        )));
+                    }
+                    ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
+                        let grid_count = crate::chunk_count(&dataset.shape, chunk_shape)?;
+                        if has_unlimited || grid_count > 1 {
+                            return Err(Error::UnsupportedFeature(format!(
+                                "{:?} chunk index requires a fixed single-chunk dataset for '{}'",
+                                chunk_index_format, dataset.name
+                            )));
+                        }
+                    }
+                    _ => {}
                 }
             }
             if !names.insert(dataset.name.as_str()) {
@@ -416,16 +447,20 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let root_header_size = encode_group_header_from_plan_ordered(
+        let (root_placeholder_hdr, root_placeholder_dense) = encode_group_header_maybe_dense(
             &groups.root_links,
             &placeholder_group_addrs,
             &placeholder_dataset_addrs,
             &[],
+            &[],
             &placeholder_root_attrs,
             HeapLayout::PLACEHOLDER,
             track_order,
-        )?
-        .len();
+            1,
+            dense_storage,
+            0,
+        )?;
+        let root_header_size = root_placeholder_hdr.len();
 
         let mut next_addr = match &sb_extension {
             Some((ext_addr, ext_bytes)) => align_u64(
@@ -456,22 +491,27 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         );
 
         let mut group_addresses = Vec::with_capacity(groups.paths.len());
+        let mut group_placeholder_dense_lens = Vec::with_capacity(groups.paths.len());
         for (links, attrs) in groups.group_links.iter().zip(&placeholder_group_attrs) {
             group_addresses.push(next_addr);
-            let len = encode_group_header_from_plan_ordered(
+            let (hdr, dbytes) = encode_group_header_maybe_dense(
                 links,
                 &placeholder_group_addrs,
                 &placeholder_dataset_addrs,
                 &[],
+                &[],
                 attrs,
                 HeapLayout::PLACEHOLDER,
                 track_order,
-            )?
-            .len();
+                1,
+                dense_storage,
+                0,
+            )?;
+            group_placeholder_dense_lens.push(dbytes.len());
             next_addr = align_u64(
                 checked_add_u64(
                     next_addr,
-                    u64::try_from(len).map_err(|_| {
+                    u64::try_from(hdr.len()).map_err(|_| {
                         Error::InvalidDefinition("group header size overflow".into())
                     })?,
                     "group header end",
@@ -528,8 +568,18 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     ));
                 }
             };
-            let placeholder_header = encode_dataset_header_raw_ordered(
+            let eff_ext = match chunk_shape.as_deref() {
+                Some(cs) => layout_v4::effective_ext_params(
+                    chunk_index_format,
+                    cs,
+                    &ds.shape,
+                    &base_ext_params,
+                ),
+                None => base_ext_params,
+            };
+            let (placeholder_header, _) = encode_dataset_header_core(
                 &ds.datatype,
+                None,
                 &ds.shape,
                 ds.max_shape.as_deref(),
                 &ds.layout,
@@ -540,9 +590,26 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 contiguous_bytes,
                 &[],
                 UNDEFINED_ADDRESS,
+                None,
                 attrs,
                 HeapLayout::PLACEHOLDER,
                 track_order,
+                1,
+                chunk_index_format,
+                if !filters.is_empty()
+                    && matches!(
+                        chunk_index_format,
+                        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+                    )
+                {
+                    Some(0)
+                } else {
+                    None
+                },
+                0,
+                &eff_ext,
+                dense_storage,
+                0,
             )?;
             let header_len = placeholder_header.len();
             header_addresses.push(next_addr);
@@ -565,6 +632,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 alloc_time,
                 header_len,
                 contiguous_bytes,
+                eff_ext,
             ));
         }
 
@@ -615,6 +683,58 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             );
         }
         let heap = global_heap.layout(heap_address);
+        let root_dense_base = next_addr;
+        if !root_placeholder_dense.is_empty() {
+            next_addr = align_u64(
+                checked_add_u64(
+                    next_addr,
+                    u64::try_from(root_placeholder_dense.len()).unwrap_or(0),
+                    "root dense end",
+                )?,
+                8,
+            );
+        }
+        let mut group_dense_bases = Vec::with_capacity(groups.paths.len());
+        for dlen in group_placeholder_dense_lens {
+            group_dense_bases.push(next_addr);
+            if dlen > 0 {
+                next_addr = align_u64(
+                    checked_add_u64(
+                        next_addr,
+                        u64::try_from(dlen).unwrap_or(0),
+                        "group dense end",
+                    )?,
+                    8,
+                );
+            }
+        }
+        let mut ds_dense_bases = Vec::with_capacity(datasets.len());
+        for attrs in &planned_ds_attrs {
+            let base = next_addr;
+            ds_dense_bases.push(base);
+            if let Some(cfg) = dense_storage {
+                if attrs.len() > cfg.max_compact_attrs {
+                    let (_, dbytes) = build_dense_attrs_for_object(
+                        attrs,
+                        HeapLayout::PLACEHOLDER,
+                        track_order,
+                        cfg,
+                        base,
+                    )?;
+                    if !dbytes.is_empty() {
+                        next_addr = align_u64(
+                            checked_add_u64(
+                                next_addr,
+                                u64::try_from(dbytes.len()).unwrap_or(0),
+                                "dataset dense end",
+                            )?,
+                            8,
+                        );
+                    }
+                }
+            }
+        }
+        let mut dense_blobs: Vec<(u64, Vec<u8>)> = Vec::new();
 
         // Emit superblock placeholder, root header, group headers, dataset headers, and heap.
         sink.seek(SeekFrom::Start(0))?;
@@ -637,14 +757,18 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         }
 
         written = pad_sink_to(&mut sink, written, root_address)?;
-        let root_header = encode_group_header_from_plan_ordered(
+        let (root_header, root_dense) = encode_group_header_maybe_dense(
             &groups.root_links,
             &group_addresses,
             &header_addresses,
             &[],
+            &[],
             &planned_root_attrs,
             heap,
             track_order,
+            1,
+            dense_storage,
+            root_dense_base,
         )?;
         if root_header.len() != root_header_size {
             return Err(Error::InvalidDefinition(
@@ -654,26 +778,37 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         sink.write_all(&root_header)?;
         written += u64::try_from(root_header.len())
             .map_err(|_| Error::InvalidDefinition("root header size overflow".into()))?;
+        if !root_dense.is_empty() {
+            dense_blobs.push((root_dense_base, root_dense));
+        }
 
-        for ((links, attrs), &gaddr) in groups
+        for (((links, attrs), &gaddr), &gdbase) in groups
             .group_links
             .iter()
             .zip(&planned_group_attrs)
             .zip(&group_addresses)
+            .zip(&group_dense_bases)
         {
             written = pad_sink_to(&mut sink, written, gaddr)?;
-            let header = encode_group_header_from_plan_ordered(
+            let (header, gdense) = encode_group_header_maybe_dense(
                 links,
                 &group_addresses,
                 &header_addresses,
                 &[],
+                &[],
                 attrs,
                 heap,
                 track_order,
+                1,
+                dense_storage,
+                gdbase,
             )?;
             sink.write_all(&header)?;
             written += u64::try_from(header.len())
                 .map_err(|_| Error::InvalidDefinition("group header size overflow".into()))?;
+            if !gdense.is_empty() {
+                dense_blobs.push((gdbase, gdense));
+            }
         }
 
         let mut states = Vec::with_capacity(datasets.len());
@@ -687,12 +822,12 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         for (idx, meta) in ds_meta.iter().enumerate() {
             let contiguous_bytes = meta.7;
             if meta.1.is_none() && contiguous_bytes > 0 {
-                if let Some(hint) = active_alignment {
-                    data_cursor = hint.align_address(data_cursor, contiguous_bytes)?;
-                }
-                if let Some(page_size) = options.file_space.page_size() {
-                    data_cursor = place_paged_allocation(data_cursor, contiguous_bytes, page_size)?;
-                }
+                data_cursor = file_space::align_and_place_allocation(
+                    data_cursor,
+                    contiguous_bytes,
+                    active_alignment,
+                    options.file_space.page_size(),
+                )?;
                 contiguous_addrs[idx] = data_cursor;
                 data_cursor = align_u64(
                     checked_add_u64(data_cursor, contiguous_bytes, "contiguous dataset end")?,
@@ -717,15 +852,18 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 alloc_time,
                 header_len,
                 contiguous_bytes,
+                ext_params,
             ) = meta;
+            let dense_base_address = ds_dense_bases[idx];
             let contiguous_address = contiguous_addrs[idx];
             let layout_addr = if chunk_shape.is_some() {
                 UNDEFINED_ADDRESS
             } else {
                 contiguous_address
             };
-            let header = encode_dataset_header_raw_ordered(
+            let (header, ddense) = encode_dataset_header_core(
                 &ds.datatype,
+                None,
                 &ds.shape,
                 ds.max_shape.as_deref(),
                 &ds.layout,
@@ -736,14 +874,34 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 contiguous_bytes,
                 &[],
                 layout_addr,
+                None,
                 &attrs,
                 heap,
                 track_order,
+                1,
+                chunk_index_format,
+                if !filters.is_empty()
+                    && matches!(
+                        chunk_index_format,
+                        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+                    )
+                {
+                    Some(0)
+                } else {
+                    None
+                },
+                0,
+                &ext_params,
+                dense_storage,
+                dense_base_address,
             )?;
             if header.len() != header_len {
                 return Err(Error::InvalidDefinition(
                     "dataset header size changed between planning and emission".into(),
                 ));
+            }
+            if !ddense.is_empty() {
+                dense_blobs.push((dense_base_address, ddense));
             }
             written = pad_sink_to(&mut sink, written, haddr)?;
             sink.write_all(&header)?;
@@ -765,6 +923,8 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 contiguous_address,
                 contiguous_bytes,
                 planned_attributes: attrs,
+                dense_base_address,
+                ext_params,
                 chunks: BTreeMap::new(),
                 partial_chunks: BTreeMap::new(),
             });
@@ -775,6 +935,12 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             sink.write_all(&global_heap.bytes)?;
             written += u64::try_from(global_heap.bytes.len())
                 .map_err(|_| Error::InvalidDefinition("global heap size overflow".into()))?;
+        }
+        for (dbase, dbytes) in dense_blobs {
+            written = pad_sink_to(&mut sink, written, dbase)?;
+            sink.write_all(&dbytes)?;
+            written += u64::try_from(dbytes.len())
+                .map_err(|_| Error::InvalidDefinition("dense metadata size overflow".into()))?;
         }
 
         // Prefill contiguous datasets only when FillTime::Always (or IfSet with explicit fill).
@@ -814,6 +980,8 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             file_space: options.file_space,
             sb_extension,
             track_creation_order: track_order,
+            dense_storage,
+            chunk_index_format,
             guards,
             batch_config: CompressionBatchConfig::default(),
         })
@@ -1906,34 +2074,140 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let mut patches: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(self.datasets.len());
 
         for state in &self.datasets {
+            let mut single_filtered_size = None;
+            let mut single_filter_mask = 0u32;
             let layout_address = if let Some(chunk_shape) = &state.chunk_shape {
                 if state.chunks.is_empty() {
+                    if !state.filters.is_empty()
+                        && matches!(
+                            self.chunk_index_format,
+                            ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+                        )
+                    {
+                        single_filtered_size = Some(0);
+                    }
                     UNDEFINED_ADDRESS
                 } else {
-                    let entries: Vec<(Vec<u64>, ChunkLocation)> =
-                        state.chunks.iter().map(|(k, &v)| (k.clone(), v)).collect();
-                    let nodes = encode_btree_v1_chunk_index_abs(chunk_shape, &entries, cursor)?;
-                    let index_addr = cursor;
-                    self.sink.seek(SeekFrom::Start(index_addr))?;
-                    self.sink.write_all(&nodes)?;
-                    cursor = align_u64(
-                        checked_add_u64(
-                            index_addr,
-                            u64::try_from(nodes.len()).map_err(|_| {
-                                Error::InvalidDefinition("B-tree size overflow".into())
-                            })?,
-                            "B-tree end",
-                        )?,
-                        8,
-                    );
-                    index_addr
+                    let is_filtered = !state.filters.is_empty();
+                    let chunk_size_len = self.chunk_index_format.chunk_size_len();
+                    let indexed = || -> Vec<IndexedChunk> {
+                        state
+                            .chunks
+                            .iter()
+                            .map(|(coords, loc)| IndexedChunk {
+                                address: loc.address,
+                                size: loc.size,
+                                filter_mask: loc.filter_mask,
+                                scaled_offsets: coords.clone(),
+                            })
+                            .collect()
+                    };
+                    let nodes = match self.chunk_index_format {
+                        ChunkIndexFormat::V3BTree => {
+                            let entries: Vec<(Vec<u64>, ChunkLocation)> =
+                                state.chunks.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                            Some(encode_btree_v1_chunk_index_abs(
+                                chunk_shape,
+                                &entries,
+                                cursor,
+                            )?)
+                        }
+                        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
+                            if state.chunks.len() > 1 {
+                                return Err(Error::UnsupportedFeature(format!(
+                                    "{:?} chunk index received {} chunks for dataset '{}'",
+                                    self.chunk_index_format,
+                                    state.chunks.len(),
+                                    state.def.name
+                                )));
+                            }
+                            let Some(&loc) = state.chunks.values().next() else {
+                                return Err(Error::InvalidDefinition(
+                                    "missing single-chunk location".into(),
+                                ));
+                            };
+                            if is_filtered {
+                                single_filtered_size = Some(u64::from(loc.size));
+                                single_filter_mask = loc.filter_mask;
+                            }
+                            None
+                        }
+                        ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray => {
+                            Some(layout_v4::encode_fixed_array_index(
+                                &indexed(),
+                                &state.current_shape,
+                                chunk_shape,
+                                is_filtered,
+                                chunk_size_len,
+                                cursor,
+                            )?)
+                        }
+                        ChunkIndexFormat::V4ExtensibleArray
+                        | ChunkIndexFormat::V5ExtensibleArray => {
+                            let (eff, bytes) = layout_v4::encode_extensible_array_index(
+                                &indexed(),
+                                &state.current_shape,
+                                chunk_shape,
+                                is_filtered,
+                                chunk_size_len,
+                                &state.ext_params,
+                                cursor,
+                            )?;
+                            if eff != state.ext_params {
+                                return Err(Error::UnsupportedFeature(format!(
+                                    "{:?} chunk count grew past initial inline block capacity ({}) for dataset '{}'; use V4BTreeV2 for streaming unlimited growth",
+                                    self.chunk_index_format,
+                                    state.ext_params.idx_blk_elmts,
+                                    state.def.name
+                                )));
+                            }
+                            Some(bytes)
+                        }
+                        ChunkIndexFormat::V4BTreeV2 | ChunkIndexFormat::V5BTreeV2 => {
+                            Some(layout_v4::encode_btree_v2_chunk_index(
+                                &indexed(),
+                                is_filtered,
+                                chunk_size_len,
+                                cursor,
+                            )?)
+                        }
+                        ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => {
+                            return Err(Error::UnsupportedFeature(format!(
+                                "streaming writer does not support {:?} chunk index",
+                                self.chunk_index_format
+                            )));
+                        }
+                    };
+                    if let Some(nodes) = nodes {
+                        let index_addr = cursor;
+                        self.sink.seek(SeekFrom::Start(index_addr))?;
+                        self.sink.write_all(&nodes)?;
+                        cursor = align_u64(
+                            checked_add_u64(
+                                index_addr,
+                                u64::try_from(nodes.len()).map_err(|_| {
+                                    Error::InvalidDefinition("chunk index size overflow".into())
+                                })?,
+                                "chunk index end",
+                            )?,
+                            8,
+                        );
+                        index_addr
+                    } else {
+                        state
+                            .chunks
+                            .values()
+                            .next()
+                            .map_or(UNDEFINED_ADDRESS, |c| c.address)
+                    }
                 }
             } else {
                 state.contiguous_address
             };
 
-            let updated_header = encode_dataset_header_raw_ordered(
+            let (updated_header, _) = encode_dataset_header_core(
                 &state.def.datatype,
+                None,
                 &state.current_shape,
                 state.def.max_shape.as_deref(),
                 &state.def.layout,
@@ -1944,9 +2218,17 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 state.contiguous_bytes,
                 &[],
                 layout_address,
+                None,
                 &state.planned_attributes,
                 heap,
                 self.track_creation_order,
+                1,
+                self.chunk_index_format,
+                single_filtered_size,
+                single_filter_mask,
+                &state.ext_params,
+                self.dense_storage,
+                state.dense_base_address,
             )?;
             patches.push((state.header_address, state.header_len, updated_header));
         }
@@ -1996,13 +2278,12 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let target_address = match existing {
             Some(prev) if usize::try_from(prev.size).ok() >= Some(payload.len()) => prev.address,
             _ => {
-                let mut addr = self.cursor;
-                if let Some(hint) = self.alignment {
-                    addr = hint.align_address(addr, u64::from(size))?;
-                }
-                if let Some(page_size) = self.file_space.page_size() {
-                    addr = place_paged_allocation(addr, u64::from(size), page_size)?;
-                }
+                let addr = file_space::align_and_place_allocation(
+                    self.cursor,
+                    u64::from(size),
+                    self.alignment,
+                    self.file_space.page_size(),
+                )?;
                 self.cursor = checked_add_u64(
                     addr,
                     u64::try_from(payload.len())

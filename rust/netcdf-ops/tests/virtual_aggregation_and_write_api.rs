@@ -368,3 +368,145 @@ fn write_dataset_rejects_invalid_append_and_region_combinations() {
     )
     .is_err());
 }
+
+#[test]
+fn write_dataset_append_handles_packing_and_szip_validation() {
+    use netcdf_ops::filters::{
+        parse_compression_spec, write_netcdf_with_encoding, VariableWriteSpec,
+    };
+    use netcdf_ops::write_api::CfPackingInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("packed_append.nc");
+    let base_vars = vec![WriteVarInput {
+        name: "base".into(),
+        dim_names: vec!["time".into(), "x".into()],
+        dtype: NcType::Float,
+        shape: vec![2, 4],
+        data_le: f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        chunk_shape: Some(vec![1, 4]),
+        deflate_level: None,
+        shuffle: false,
+        fletcher32: false,
+        fill_value_le: None,
+        attributes: Vec::new(),
+        packing: None,
+    }];
+    write_dataset(
+        &path,
+        &[("time".into(), 2), ("x".into(), 4)],
+        &base_vars,
+        &WriteDatasetOptions {
+            unlimited_dims: BTreeSet::from(["time".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Adding a new variable with packing in Append mode applies CF packing.
+    let packed_new = vec![WriteVarInput {
+        name: "packed".into(),
+        dim_names: vec!["time".into(), "x".into()],
+        dtype: NcType::Float,
+        shape: vec![2, 4],
+        data_le: f32_bytes(&[270.0, 271.0, 272.0, 273.0, 274.0, 275.0, 276.0, 277.0]),
+        chunk_shape: Some(vec![1, 4]),
+        deflate_level: None,
+        shuffle: false,
+        fletcher32: false,
+        fill_value_le: None,
+        attributes: Vec::new(),
+        packing: Some(CfPackingInput {
+            target_dtype: NcType::Short,
+            scale_factor: Some(0.01),
+            add_offset: Some(273.0),
+            fill_value: Some(-32767),
+            auto_pack: false,
+            allow_saturate: false,
+        }),
+    }];
+    write_dataset(
+        &path,
+        &[("time".into(), 2), ("x".into(), 4)],
+        &packed_new,
+        &WriteDatasetOptions {
+            mode: WriteDatasetMode::Append,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nc = NcFile::open(&path).unwrap();
+    assert_eq!(nc.variable("packed").unwrap().dtype(), &NcType::Short);
+
+    // append_dim and region updates explicitly reject var.packing instead of ignoring it.
+    let app_opts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Append,
+        append_dim: Some("time".into()),
+        ..Default::default()
+    };
+    assert!(write_dataset(
+        &path,
+        &[("time".into(), 2), ("x".into(), 4)],
+        &packed_new,
+        &app_opts,
+    )
+    .is_err());
+    let reg_opts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Append,
+        region: Some(BTreeMap::from([(
+            "time".into(),
+            RegionSliceSpec { start: 0, stop: 2 },
+        )])),
+        ..Default::default()
+    };
+    assert!(write_dataset(
+        &path,
+        &[("time".into(), 2), ("x".into(), 4)],
+        &packed_new,
+        &reg_opts,
+    )
+    .is_err());
+
+    // SZIP rejects odd or out-of-range pixels_per_block and keeps scanline distinct.
+    assert!(parse_compression_spec("szip", None, None, Some(15), 4).is_err());
+    assert!(parse_compression_spec("szip", None, None, Some(0), 4).is_err());
+    assert!(parse_compression_spec("szip", None, None, Some(34), 4).is_err());
+    let sz = parse_compression_spec("szip", None, None, Some(16), 4).unwrap();
+    assert_eq!(sz[0].client_data[1], 16);
+    assert_ne!(sz[0].client_data[3], sz[0].client_data[1]);
+
+    // Overwriting an existing file via write_netcdf_with_encoding succeeds atomically.
+    let sz_path = dir.path().join("szip_overwrite.nc");
+    let spec = VariableWriteSpec {
+        name: "s".into(),
+        dims: vec!["n".into()],
+        dtype: NcType::Float,
+        data_le: f32_bytes(&(0..64).map(|i| i as f32).collect::<Vec<_>>()),
+        chunks: Some(vec![64]),
+        compression: Some("szip".into()),
+        complevel: None,
+        shuffle: None,
+        blosc_shuffle: None,
+        blocksize: Some(16),
+        fletcher32: None,
+        attrs: Vec::new(),
+    };
+    write_netcdf_with_encoding(
+        &sz_path,
+        &[("n".into(), 64, false)],
+        std::slice::from_ref(&spec),
+        &[],
+        NcWriteFormat::Nc4,
+    )
+    .unwrap();
+    write_netcdf_with_encoding(
+        &sz_path,
+        &[("n".into(), 64, false)],
+        &[spec],
+        &[],
+        NcWriteFormat::Nc4,
+    )
+    .unwrap();
+    let h5 = hdf5_reader::Hdf5File::open(&sz_path).unwrap();
+    assert_eq!(h5.dataset("/s").unwrap().filters()[0].client_data[3], 64);
+}

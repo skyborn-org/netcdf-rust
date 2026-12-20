@@ -1,7 +1,7 @@
 //! Shared geometry, type-mapping, fill-value, and atomic-write helpers.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,7 +64,10 @@ where
         committed: false,
     };
 
-    let file = File::create(&tmp_path)?;
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)?;
     let mut writer = BufWriter::new(file);
     let result = f(&mut writer)?;
     writer.flush()?;
@@ -74,7 +77,11 @@ where
     inner.sync_all()?;
     drop(inner);
 
-    fs::rename(&tmp_path, target)?;
+    netcdf_writer::replace_file_with_retry(
+        &tmp_path,
+        target,
+        netcdf_writer::AtomicReplacePolicy::default(),
+    )?;
     guard.committed = true;
     Ok(result)
 }

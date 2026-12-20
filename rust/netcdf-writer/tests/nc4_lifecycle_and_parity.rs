@@ -542,3 +542,203 @@ fn nc4_tracked_order_nil_reuse_replace_and_dense_group_guard() {
     let h5_dense = Hdf5File::from_bytes(&dense_bytes).unwrap();
     assert!(h5_dense.dataset("src/s0").is_ok());
 }
+
+#[test]
+fn big_endian_quantize_roundtrip_matches_little_endian() {
+    use netcdf_writer::{QuantizeConfig, QuantizeMode, StreamingNcSchema, StreamingNetcdfWriter};
+
+    let f32_vals = vec![
+        1.234_567_9_f32,
+        -98.765_43,
+        0.001_234_56,
+        f32::NAN,
+        42.5,
+        std::f32::consts::PI,
+    ];
+    let f64_vals = vec![
+        1.234_567_890_123_f64,
+        -98.765_432_109_8,
+        0.001_234_567_89,
+        f64::NAN,
+        42.5,
+        std::f64::consts::PI,
+    ];
+    let q = QuantizeConfig::new(QuantizeMode::BitGroom, 3);
+
+    let build = |endian: NcEndianness| {
+        let mut b = NcFileBuilder::new();
+        let x = b.add_dimension("x", f32_vals.len() as u64).unwrap();
+        let vf = b.add_variable::<f32>("vf", &[x]).unwrap();
+        let vd = b.add_variable::<f64>("vd", &[x]).unwrap();
+        b.set_variable_endianness(vf, endian).unwrap();
+        b.set_variable_endianness(vd, endian).unwrap();
+        b.set_variable_quantize(vf, q.clone()).unwrap();
+        b.set_variable_quantize(vd, q.clone()).unwrap();
+        b.write_variable_native(vf, &f32_vals).unwrap();
+        b.write_variable_native(vd, &f64_vals).unwrap();
+        b.to_vec(nc4_opts()).unwrap().1
+    };
+    let le_bytes = build(NcEndianness::Little);
+    let be_bytes = build(NcEndianness::Big);
+    let le_nc = NcFile::from_bytes(&le_bytes).unwrap();
+    let be_nc = NcFile::from_bytes(&be_bytes).unwrap();
+    let le_f = le_nc
+        .read_variable::<f32>("vf")
+        .unwrap()
+        .as_slice()
+        .unwrap()
+        .to_vec();
+    let be_f = be_nc
+        .read_variable::<f32>("vf")
+        .unwrap()
+        .as_slice()
+        .unwrap()
+        .to_vec();
+    let le_d = le_nc
+        .read_variable::<f64>("vd")
+        .unwrap()
+        .as_slice()
+        .unwrap()
+        .to_vec();
+    let be_d = be_nc
+        .read_variable::<f64>("vd")
+        .unwrap()
+        .as_slice()
+        .unwrap()
+        .to_vec();
+    for (a, b) in le_f.iter().zip(&be_f) {
+        assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+    }
+    for (a, b) in le_d.iter().zip(&be_d) {
+        assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+    }
+    let be_h5 = Hdf5File::from_bytes(&be_bytes).unwrap();
+    assert!(matches!(
+        be_h5.dataset("/vf").unwrap().dtype(),
+        Datatype::FloatingPoint {
+            byte_order: H5ByteOrder::BigEndian,
+            ..
+        }
+    ));
+
+    // Streaming writer path with big-endian + quantization.
+    let mut schema = StreamingNcSchema::new();
+    let sx = schema.add_dimension("x", f32_vals.len() as u64).unwrap();
+    let svf = schema.add_variable::<f32>("vf", &[sx]).unwrap();
+    schema
+        .set_variable_endianness(svf, NcEndianness::Big)
+        .unwrap();
+    schema.set_variable_quantize(svf, q).unwrap();
+    let mut sw =
+        StreamingNetcdfWriter::create(Cursor::new(Vec::new()), schema, nc4_opts()).unwrap();
+    sw.write_variable(svf, &f32_vals).unwrap();
+    let sbytes = sw.finish().unwrap().into_inner();
+    let s_nc = NcFile::from_bytes(&sbytes).unwrap();
+    let s_f = s_nc
+        .read_variable::<f32>("vf")
+        .unwrap()
+        .as_slice()
+        .unwrap()
+        .to_vec();
+    for (a, b) in le_f.iter().zip(&s_f) {
+        assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+    }
+}
+
+#[test]
+fn vlen_preserves_big_endian_base_byte_order() {
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 2).unwrap();
+    let vlen_ty = NcType::VLen {
+        base: Box::new(NcType::Int),
+    };
+    let v = b.add_user_defined_variable("vl", &[x], vlen_ty).unwrap();
+    b.set_variable_endianness(v, NcEndianness::Big).unwrap();
+    b.write_vlen_variable(v, &[vec![1_i32, 2], vec![3]])
+        .unwrap();
+    let bytes = b.to_vec(nc4_opts()).unwrap().1;
+    let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+    match h5.dataset("/vl").unwrap().dtype() {
+        Datatype::VarLen { base, .. } => {
+            assert!(matches!(
+                base.as_ref(),
+                Datatype::FixedPoint {
+                    byte_order: H5ByteOrder::BigEndian,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected VarLen datatype, got {other:?}"),
+    }
+}
+
+#[test]
+fn rename_coordinate_variable_writes_non_coord_name_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coord_rename.nc");
+    let mut b = NcFileBuilder::new();
+    let t = b.add_dimension("time", 3).unwrap();
+    let tv = b.add_variable::<f64>("time", &[t]).unwrap();
+    let dv = b.add_variable::<f32>("temp", &[t]).unwrap();
+    b.write_variable_native(tv, &[0.0_f64, 1.0, 2.0]).unwrap();
+    b.write_variable_native(dv, &[10.0_f32, 20.0, 30.0])
+        .unwrap();
+    std::fs::write(&path, b.to_vec(nc4_opts()).unwrap().1).unwrap();
+
+    let mut app = Nc4Appender::open_path(&path).unwrap();
+    app.rename_variable("time", "time_orig").unwrap();
+    app.finish().unwrap();
+
+    let h5 = Hdf5File::open(&path).unwrap();
+    let name_attr = h5
+        .dataset("/time_orig")
+        .unwrap()
+        .attributes()
+        .into_iter()
+        .find(|a| a.name == "NAME")
+        .expect("missing NAME attribute");
+    let text = String::from_utf8_lossy(&name_attr.raw_data);
+    assert!(
+        text.starts_with("This is a netCDF dimension but not a netCDF variable."),
+        "unexpected NAME sentinel: {text:?}"
+    );
+}
+
+#[test]
+fn append_along_dim_prevalidates_all_entry_lengths() {
+    use netcdf_writer::AppendVarSlice;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("append_validate.nc");
+    let mut b = NcFileBuilder::new();
+    let t = b.add_unlimited_dimension("time").unwrap();
+    let v1 = b.add_variable::<i32>("v1", &[t]).unwrap();
+    let v2 = b.add_variable::<i32>("v2", &[t]).unwrap();
+    b.write_variable_native(v1, &[1_i32, 2]).unwrap();
+    b.write_variable_native(v2, &[10_i32, 20]).unwrap();
+    std::fs::write(&path, b.to_vec(nc4_opts()).unwrap().1).unwrap();
+
+    let mut app = Nc4Appender::open_path(&path).unwrap();
+    let good_bytes = 3_i32.to_le_bytes();
+    let bad_bytes = [0u8; 3]; // wrong length for i32
+    let err = app.append_along_dim(
+        "time",
+        1,
+        &[
+            AppendVarSlice::from_le_bytes("v1", NcType::Int, &good_bytes),
+            AppendVarSlice::from_le_bytes("v2", NcType::Int, &bad_bytes),
+        ],
+    );
+    assert!(matches!(
+        err,
+        Err(netcdf_writer::Error::DataLengthMismatch { .. })
+    ));
+    app.finish().unwrap();
+
+    let nc = NcFile::open(&path).unwrap();
+    assert_eq!(
+        nc.read_variable::<i32>("v1").unwrap().as_slice().unwrap(),
+        &[1, 2],
+        "entry 1 must not be mutated when entry 2 fails validation"
+    );
+}

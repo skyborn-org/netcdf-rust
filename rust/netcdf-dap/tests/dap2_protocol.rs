@@ -487,4 +487,21 @@ Attributes {
         ),
         Err(Error::InvalidPayload(_))
     ));
+
+    // Chained Alias expansion must honor limits.max_response_bytes.
+    let das_bomb = "Attributes { \
+        A { String p \"0123456789abcdef0123456789abcdef0123456789abcdef\"; } \
+        Alias B .A; Alias C .B; Alias D .C; Alias E .D; Alias F .E; \
+    }";
+    let tight_limits = DapLimits {
+        max_response_bytes: 200,
+        ..DapLimits::default()
+    };
+    assert!(matches!(
+        parse_das(das_bomb, &tight_limits),
+        Err(Error::LimitExceeded {
+            label: "max_response_bytes",
+            ..
+        })
+    ));
 }

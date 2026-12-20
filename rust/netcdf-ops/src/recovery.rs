@@ -1340,9 +1340,57 @@ fn audit_frhp_checksum(
     opts: &ScanOptions,
     report: &mut HealthReport,
 ) {
-    let hdr_len =
-        4 + 1 + 2 + 1 + 1 + 4 + 12 * usize::from(len_sz) + 2 * usize::from(off_sz) + 12 + 4;
+    let base_hdr_len = 14 + 12 * usize::from(len_sz) + 3 * usize::from(off_sz) + 8 + 4;
     let file_addr = sb_off.saturating_add(addr);
+    let prefix = match storage.read_range(file_addr, 9) {
+        Ok(p) => p,
+        Err(_) => {
+            push_event(
+                report,
+                opts,
+                DamageEvent {
+                    variable: Some(label.to_string()),
+                    kind: DamageKind::HeapChecksumMismatch,
+                    offset: file_addr,
+                    length: base_hdr_len as u64,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: "truncated fractal heap header".into(),
+                },
+            );
+            return;
+        }
+    };
+    let pbytes = prefix.as_ref();
+    if !pbytes.starts_with(b"FRHP") {
+        push_event(
+            report,
+            opts,
+            DamageEvent {
+                variable: Some(label.to_string()),
+                kind: DamageKind::HeapChecksumMismatch,
+                offset: file_addr,
+                length: 4,
+                expected_checksum: None,
+                actual_checksum: None,
+                chunk_coords: None,
+                record_index: None,
+                message: "invalid FRHP signature".into(),
+            },
+        );
+        return;
+    }
+    let io_filters_len = u16::from_le_bytes([pbytes[7], pbytes[8]]);
+    let hdr_len = if io_filters_len > 0 {
+        base_hdr_len
+            .saturating_add(usize::from(len_sz))
+            .saturating_add(4)
+            .saturating_add(usize::from(io_filters_len))
+    } else {
+        base_hdr_len
+    };
     let Ok(buf) = storage.read_range(file_addr, hdr_len) else {
         push_event(
             report,
@@ -1424,7 +1472,7 @@ fn audit_btree_v2_checksum(
     if depth > opts.max_tree_depth || is_undef(addr, off_sz) {
         return;
     }
-    let hdr_len = 12 + usize::from(off_sz) + 2 + usize::from(len_sz) + 4;
+    let hdr_len = 16 + usize::from(off_sz) + 2 + usize::from(len_sz) + 4;
     let file_addr = sb_off.saturating_add(addr);
     let Ok(buf) = storage.read_range(file_addr, hdr_len) else {
         push_event(

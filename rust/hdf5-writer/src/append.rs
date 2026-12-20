@@ -56,7 +56,7 @@ const MSG_SHARED_MSG_TABLE: u8 = 0x0f;
 pub const SB_CONSISTENCY_WRITE_ACCESS: u8 = 0x01;
 
 /// Superblock v3 status flag marking SWMR write access (`H5F_SUPER_SWMR_WRITE_ACCESS`).
-pub const SB_CONSISTENCY_SWMR_WRITE_ACCESS: u8 = 0x02;
+pub const SB_CONSISTENCY_SWMR_WRITE_ACCESS: u8 = 0x04;
 
 const SB_CONSISTENCY_DIRTY_MASK: u8 =
     SB_CONSISTENCY_WRITE_ACCESS | SB_CONSISTENCY_SWMR_WRITE_ACCESS;
@@ -77,7 +77,7 @@ const MAX_SUPERBLOCK_PROBE_BYTES: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppenderOptions {
     /// Permit opening files whose superblock consistency flags have bit `0x01`
-    /// or `0x02` set (for inspection or recovery).
+    /// or `0x04` set (for inspection or recovery).
     pub allow_dirty_consistency_flags: bool,
     /// Toggle superblock v3 `consistency_flags` bit `0x01` around mutations,
     /// clearing it after metadata updates succeed.
@@ -1518,6 +1518,12 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     plan.key
                 )));
             }
+            if prev.filter_mask != 0 {
+                return Err(Error::UnsupportedFeature(format!(
+                    "clearing non-zero filter_mask ({:#x}) in dataset '{}' v4 chunk index is not yet supported",
+                    prev.filter_mask, plan.key
+                )));
+            }
             writes.push((prev.address, payload));
         }
         for job in &partial_jobs {
@@ -1532,6 +1538,12 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 return Err(Error::UnsupportedFeature(format!(
                     "resizing filtered chunk in dataset '{}' v4 chunk index is not yet supported",
                     plan.key
+                )));
+            }
+            if job.existing.filter_mask != 0 {
+                return Err(Error::UnsupportedFeature(format!(
+                    "clearing non-zero filter_mask ({:#x}) in dataset '{}' v4 chunk index is not yet supported",
+                    job.existing.filter_mask, plan.key
                 )));
             }
             writes.push((job.existing.address, payload));
@@ -2653,6 +2665,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     if m.chunk_index == ci
                         && !evict_offsets.contains(&m.msg_offset)
                         && m.type_id != MSG_CONTINUATION
+                        && m.type_id != MSG_ATTRIBUTE_INFO
                     {
                         evict_offsets.insert(m.msg_offset);
                         freed += m.msg_total_len;
@@ -2695,6 +2708,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 .filter(|m| {
                     m.type_id != MSG_CONTINUATION
                         && m.type_id != MSG_NIL
+                        && m.type_id != MSG_ATTRIBUTE_INFO
                         && m.msg_total_len >= cont_msg_len
                 })
                 .collect();
@@ -2719,6 +2733,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let chunk_raw = read_exact_at(&mut self.file, file_len, chunk.body_start, chunk.body_len)?;
         let mut kept_prefix_raw = Vec::with_capacity(chunk.body_len);
         let mut evicted_prefix: Vec<RawHeaderMessage> = Vec::new();
+        let mut updated_max_ci_offset = attr_info_max_ci_offset.map(|(off, _)| off);
         let mut pos = 0usize;
         while pos + hdr_len <= chunk_raw.len() {
             let type_id = chunk_raw[pos];
@@ -2746,6 +2761,32 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     });
                 }
             } else if !is_prev_attr {
+                // Track shifted MSG_ATTRIBUTE_INFO creation-index offset across compaction.
+                if let Some((orig_off, _)) = attr_info_max_ci_offset {
+                    let payload_abs = checked_add_u64(
+                        msg_abs,
+                        u64::try_from(hdr_len).unwrap_or(0),
+                        "message payload offset",
+                    )?;
+                    let msg_end = checked_add_u64(
+                        msg_abs,
+                        u64::try_from(total).unwrap_or(0),
+                        "message end offset",
+                    )?;
+                    if orig_off >= payload_abs && orig_off < msg_end {
+                        let delta = orig_off - payload_abs;
+                        let new_payload_abs = checked_add_u64(
+                            chunk.body_start,
+                            u64::try_from(kept_prefix_raw.len() + hdr_len).unwrap_or(0),
+                            "compacted message payload offset",
+                        )?;
+                        updated_max_ci_offset = Some(checked_add_u64(
+                            new_payload_abs,
+                            delta,
+                            "compacted MSG_ATTRIBUTE_INFO max_ci offset",
+                        )?);
+                    }
+                }
                 // Drop replaced attribute in the target chunk so old and new
                 // messages can never coexist when fallback evicted a sibling slot.
                 kept_prefix_raw.extend_from_slice(&chunk_raw[pos..pos + total]);
@@ -2774,7 +2815,12 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         };
 
         let next_attr_info_ci = if existing_msg.is_none() {
-            if let Some((max_ci_off, max_ci)) = attr_info_max_ci_offset {
+            if let Some((_, max_ci)) = attr_info_max_ci_offset {
+                let max_ci_off = updated_max_ci_offset.ok_or_else(|| {
+                    Error::InvalidDefinition(
+                        "lost MSG_ATTRIBUTE_INFO creation index offset during compaction".into(),
+                    )
+                })?;
                 let next_ci = max_ci.checked_add(1).ok_or_else(|| {
                     Error::InvalidDefinition(
                         "MSG_ATTRIBUTE_INFO maximum creation index overflow".into(),
@@ -3371,6 +3417,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "group '{group_key}' uses a read-only object header"
             ))
         })?;
+        self.ensure_group_relocation_safe(group_key, group.address, old_header)?;
         let mut raw_messages = Vec::with_capacity(old_header.messages.len());
         let mut replaced = false;
         for m in &old_header.messages {
@@ -3441,6 +3488,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "group '{group_key}' uses a read-only object header"
             ))
         })?;
+        self.ensure_group_relocation_safe(group_key, group.address, old_header)?;
         let mut new_co: Option<u16> = old_header.track_order.then_some(0);
         let mut messages: Vec<RawHeaderMessage> = old_header
             .messages
@@ -3522,6 +3570,70 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 header: Some(parsed),
             },
         );
+        Ok(())
+    }
+
+    fn ensure_group_relocation_safe(
+        &self,
+        group_key: &str,
+        old_addr: u64,
+        old_header: &ParsedHeader,
+    ) -> Result<()> {
+        for msg in &old_header.messages {
+            if msg.type_id == crate::links::MSG_REF_COUNT && msg.payload.len() >= 5 {
+                let ref_count = u32::from_le_bytes([
+                    msg.payload[1],
+                    msg.payload[2],
+                    msg.payload[3],
+                    msg.payload[4],
+                ]);
+                if ref_count > 1 {
+                    return Err(Error::UnsupportedFeature(format!(
+                        "relocating group '{group_key}' with reference count {ref_count} is not supported"
+                    )));
+                }
+            }
+        }
+        let parent_link_count = self
+            .groups
+            .values()
+            .flat_map(|g| g.links.iter())
+            .filter(|l| l.target_address == old_addr)
+            .count();
+        let expected_links = usize::from(!group_key.is_empty());
+        if parent_link_count != expected_links {
+            return Err(Error::UnsupportedFeature(format!(
+                "relocating group '{group_key}' with {parent_link_count} hard link(s) is not supported"
+            )));
+        }
+        let target_bytes = old_addr.to_le_bytes();
+        let attr_references_group = |attrs: &[ExistingAttribute]| {
+            attrs.iter().any(|attr| {
+                matches!(
+                    attr.datatype,
+                    Datatype::Reference {
+                        ref_type: ReferenceType::Object,
+                        ..
+                    }
+                ) && attr
+                    .raw_data
+                    .chunks_exact(8)
+                    .any(|chunk| chunk == target_bytes)
+            })
+        };
+        if self
+            .groups
+            .values()
+            .any(|g| attr_references_group(&g.attributes))
+            || self
+                .datasets
+                .values()
+                .any(|d| attr_references_group(&d.info.attributes))
+        {
+            return Err(Error::UnsupportedFeature(format!(
+                "relocating group '{group_key}' referenced by an object reference attribute is not supported"
+            )));
+        }
         Ok(())
     }
 

@@ -326,6 +326,21 @@ fn std_http_transport_handles_chunked_redirect_cookies_auth_and_retries() {
             password: "secret".into()
         })
     );
+    let netrc_precedence = "default login fallback password fbpass machine data.example.org login exact password expass";
+    assert_eq!(
+        AuthConfig::from_netrc_str(netrc_precedence, "data.example.org"),
+        Some(AuthConfig::Basic {
+            username: "exact".into(),
+            password: "expass".into()
+        })
+    );
+    assert_eq!(
+        AuthConfig::from_netrc_str(netrc_precedence, "other.example.org"),
+        Some(AuthConfig::Basic {
+            username: "fallback".into(),
+            password: "fbpass".into()
+        })
+    );
 
     // URL parser checks (IPv6, suffix stripping, CRLF rejection).
     let ipv6 = ParsedUrl::parse("dap4://[::1]:8080/thredds/dodsC/a.nc.dmr?foo=1").unwrap();

@@ -1022,3 +1022,20 @@ fn zstd_untrusted_fcs_bounds_and_dimension_shadowing_resize_and_threaded_read() 
     .unwrap();
     assert_eq!(le_to_f32(&pds.read_variable_bytes("arr").unwrap()), pvals);
 }
+
+#[test]
+fn directory_store_put_overwrites_existing_key_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = netcdf_nczarr::store::DirectoryStore::create(dir.path()).unwrap();
+    store.put("group/.zgroup", b"first").unwrap();
+    store.put("group/.zgroup", b"second").unwrap();
+    assert_eq!(
+        store.get("group/.zgroup").unwrap().as_deref(),
+        Some(b"second".as_slice())
+    );
+    let entries: Vec<String> = std::fs::read_dir(dir.path().join("group"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![".zgroup"]);
+}

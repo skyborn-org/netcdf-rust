@@ -402,10 +402,7 @@ fn classic_diskless_shrink_sync_persist_and_rollback_on_io_error() {
     impl Write for FailWriteSink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if self.fail.load(Ordering::SeqCst) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "injected write failure",
-                ));
+                return Err(std::io::Error::other("injected write failure"));
             }
             self.inner.lock().unwrap().write(buf)
         }
@@ -456,4 +453,38 @@ fn classic_diskless_shrink_sync_persist_and_rollback_on_io_error() {
     assert!(after.global_attribute("title").is_ok());
     assert!(after.variable("temp").is_ok());
     assert!(after.variable("tbad").is_err());
+}
+
+#[test]
+fn classic_editor_rejects_invalid_names_and_huge_attr_count() {
+    let init = build_classic_with_hints(NcWriteFormat::Classic, LayoutHints::default(), 2);
+    let mut ed = ClassicFileEditor::open_with_config(
+        std::io::Cursor::new(init.clone()),
+        ClassicEditorConfig::default(),
+    )
+    .unwrap();
+    for bad in ["trail ", "a/b", "bad\x01name", "del\x7fname"] {
+        assert!(
+            ed.rename_variable("temp", bad).is_err(),
+            "expected invalid name rejection for {bad:?}"
+        );
+    }
+
+    // Corrupt global attribute count in CDF-1 header to a huge value.
+    // Layout: magic(4) + numrecs(4) + dim_tag(4) + dim_count(4) + dims...
+    let mut corrupt = init;
+    // Locate NC_ATTRIBUTE (0x0000000C) in the header.
+    let attr_tag_pos = corrupt
+        .windows(4)
+        .position(|w| w == 12u32.to_be_bytes())
+        .unwrap();
+    corrupt[attr_tag_pos + 4..attr_tag_pos + 8].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+    assert!(
+        ClassicFileEditor::open_with_config(
+            std::io::Cursor::new(corrupt),
+            ClassicEditorConfig::default()
+        )
+        .is_err(),
+        "corrupt oversized attribute count must fail cleanly without OOM"
+    );
 }

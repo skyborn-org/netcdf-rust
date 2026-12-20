@@ -99,7 +99,7 @@ fn build_nc4_chunked_file() -> Vec<u8> {
     let mut ids = Vec::new();
     for v in ["a", "b", "c"] {
         let id = b.add_variable::<f32>(v, &[t, y, x]).unwrap();
-        b.set_variable_chunking(id, &[2, 2, 2]).unwrap();
+        b.set_variable_chunking(id, [2, 2, 2]).unwrap();
         b.set_variable_deflate(id, Some(4), true).unwrap();
         ids.push((v, id));
     }
@@ -276,7 +276,7 @@ fn nc4_coalesced_reads_deduplicate_shared_chunks_under_small_budget() -> NcResul
     let m_a = file.variable_manifest("a")?;
     assert_eq!(m_a.layout, NcManifestLayout::Chunked);
     assert!(!m_a.filters.is_empty());
-    assert_eq!(m_a.zarr_codecs()?.compressor.is_some(), true);
+    assert!(m_a.zarr_codecs()?.compressor.is_some());
     for c in &m_a.chunks {
         assert_eq!(
             spy.reads_overlapping(c.offset, c.offset + c.length),

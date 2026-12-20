@@ -29,7 +29,7 @@ pub fn parse_das(input: &str, limits: &DapLimits) -> Result<Vec<DapAttr>> {
         )));
     }
 
-    resolve_aliases(&mut root_attrs, aliases)?;
+    resolve_aliases(&mut root_attrs, aliases, limits)?;
     Ok(root_attrs)
 }
 
@@ -232,41 +232,79 @@ fn coerce_attr_values(primitive: DapPrimitive, raw: &[String]) -> Result<DapAttr
     }
 }
 
+fn attr_value_bytes(val: &DapAttrValue) -> u64 {
+    match val {
+        DapAttrValue::Int8(v) => v.len() as u64,
+        DapAttrValue::UInt8(v) | DapAttrValue::Char(v) => v.len() as u64,
+        DapAttrValue::Int16(v) => (v.len() as u64).saturating_mul(2),
+        DapAttrValue::UInt16(v) => (v.len() as u64).saturating_mul(2),
+        DapAttrValue::Int32(v) => (v.len() as u64).saturating_mul(4),
+        DapAttrValue::UInt32(v) => (v.len() as u64).saturating_mul(4),
+        DapAttrValue::Int64(v) => (v.len() as u64).saturating_mul(8),
+        DapAttrValue::UInt64(v) => (v.len() as u64).saturating_mul(8),
+        DapAttrValue::Float32(v) => (v.len() as u64).saturating_mul(4),
+        DapAttrValue::Float64(v) => (v.len() as u64).saturating_mul(8),
+        DapAttrValue::Strings(v) => v
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.len() as u64)),
+        DapAttrValue::OtherXml(s) => s.len() as u64,
+        DapAttrValue::Container(children) => attrs_bytes(children),
+    }
+}
+
+fn attrs_bytes(attrs: &[DapAttr]) -> u64 {
+    attrs.iter().fold(0u64, |acc, a| {
+        acc.saturating_add(a.name.len() as u64)
+            .saturating_add(attr_value_bytes(&a.value))
+    })
+}
+
+fn attr_value_nesting_depth(val: &DapAttrValue) -> usize {
+    match val {
+        DapAttrValue::Container(children) => children
+            .iter()
+            .map(|c| 1usize.saturating_add(attr_value_nesting_depth(&c.value)))
+            .max()
+            .unwrap_or(1),
+        _ => 0,
+    }
+}
+
 fn resolve_aliases(
     root_attrs: &mut Vec<DapAttr>,
     mut pending: Vec<(Vec<String>, String, String)>,
+    limits: &DapLimits,
 ) -> Result<()> {
+    let mut total_bytes = attrs_bytes(root_attrs);
+    limits.check_response_bytes(total_bytes)?;
     while !pending.is_empty() {
         let mut next = Vec::new();
-        let mut progressed = false;
-        let snapshot = root_attrs.clone();
+        let mut resolved_batch: Vec<(Vec<String>, DapAttr)> = Vec::new();
         for (path, alias_name, target) in pending {
-            let target_val = lookup_attr_path_segments(&snapshot, target.trim_start_matches('.'))
+            let target_val = lookup_attr_path_segments(root_attrs, target.trim_start_matches('.'))
                 .or_else(|| {
                     let mut scoped = path.clone();
                     scoped.push(target.clone());
-                    lookup_attr_slice(&snapshot, &scoped)
+                    lookup_attr_slice(root_attrs, &scoped)
                 });
             if let Some(val) = target_val {
-                let attr = DapAttr {
-                    name: alias_name,
-                    value: val.clone(),
-                };
-                if path.is_empty() {
-                    root_attrs.push(attr);
-                } else {
-                    let container =
-                        lookup_container_mut_slice(root_attrs, &path).ok_or_else(|| {
-                            Error::InvalidDas(format!("missing container for alias '{target}'"))
-                        })?;
-                    container.push(attr);
-                }
-                progressed = true;
+                let added = (alias_name.len() as u64).saturating_add(attr_value_bytes(val));
+                total_bytes = total_bytes.saturating_add(added);
+                limits.check_response_bytes(total_bytes)?;
+                let depth = path.len().saturating_add(attr_value_nesting_depth(val));
+                limits.check_nesting_depth(depth)?;
+                resolved_batch.push((
+                    path,
+                    DapAttr {
+                        name: alias_name,
+                        value: val.clone(),
+                    },
+                ));
             } else {
                 next.push((path, alias_name, target));
             }
         }
-        if !progressed {
+        if resolved_batch.is_empty() {
             let unresolved = next
                 .first()
                 .map(|(_, name, target)| format!("{name} -> {target}"))
@@ -274,6 +312,16 @@ fn resolve_aliases(
             return Err(Error::InvalidDas(format!(
                 "unresolved or cyclic DAS Alias: {unresolved}"
             )));
+        }
+        for (path, attr) in resolved_batch {
+            if path.is_empty() {
+                root_attrs.push(attr);
+            } else {
+                let container = lookup_container_mut_slice(root_attrs, &path).ok_or_else(|| {
+                    Error::InvalidDas(format!("missing container for alias '{}'", attr.name))
+                })?;
+                container.push(attr);
+            }
         }
         pending = next;
     }

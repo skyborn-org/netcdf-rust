@@ -215,3 +215,49 @@ fn nested_group_ancestor_dim_rechunks_cleanly() {
         data.as_slice()
     );
 }
+
+#[test]
+fn rechunk_preserves_inherited_deflate_when_toggling_shuffle_or_fletcher32() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("deflate_src.nc");
+    let dst = dir.path().join("deflate_dst.nc");
+    let mut b = NcFileBuilder::new();
+    let y = b.add_dimension("y", 8).unwrap();
+    let x = b.add_dimension("x", 8).unwrap();
+    let v = b.add_variable::<f32>("field", &[y, x]).unwrap();
+    b.set_variable_chunking(v, vec![4, 4]).unwrap();
+    b.set_variable_deflate(v, Some(4), false).unwrap();
+    let data: Vec<f32> = (0..64).map(|i| i as f32).collect();
+    b.write_variable(v, &data).unwrap();
+    b.write(
+        fs::File::create(&src).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("field".into(), vec![8, 4]);
+    opts.deflate_level = None;
+    opts.shuffle = true;
+    opts.fletcher32 = true;
+    opts.max_mem_bytes = Some(4 * 1024 * 1024);
+    rechunk_netcdf(&src, &dst, &opts).unwrap();
+
+    let out_h5 = hdf5_reader::Hdf5File::open(&dst).unwrap();
+    let ds = out_h5.dataset("/field").unwrap();
+    let ids: Vec<u16> = ds.filters().iter().map(|f| f.id).collect();
+    assert!(
+        ids.contains(&hdf5_core::FILTER_SHUFFLE),
+        "missing shuffle: {ids:?}"
+    );
+    assert!(
+        ids.contains(&hdf5_core::FILTER_DEFLATE),
+        "inherited deflate dropped: {ids:?}"
+    );
+    assert!(
+        ids.contains(&hdf5_core::FILTER_FLETCHER32),
+        "missing fletcher32: {ids:?}"
+    );
+}

@@ -139,52 +139,97 @@ impl AuthConfig {
     }
 
     /// Parse credentials for `host` from `.netrc`-formatted text.
+    ///
+    /// An exact `machine <host>` entry always takes precedence over a `default`
+    /// entry, regardless of order in the file.
     pub fn from_netrc_str(content: &str, host: &str) -> Option<Self> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum MatchKind {
+            None,
+            Exact,
+            Default,
+        }
+
         let tokens: Vec<&str> = content.split_whitespace().collect();
         let mut idx = 0usize;
-        let mut in_match = false;
-        let mut login = None;
-        let mut password = None;
+        let mut active = MatchKind::None;
+        let mut cur_login: Option<String> = None;
+        let mut cur_password: Option<String> = None;
+        let mut default_creds: Option<(String, String)> = None;
+        let mut exact_creds: Option<(String, String)> = None;
+
+        let commit = |kind: MatchKind,
+                      login: &mut Option<String>,
+                      password: &mut Option<String>,
+                      exact_out: &mut Option<(String, String)>,
+                      default_out: &mut Option<(String, String)>| {
+            let l = login.take();
+            let p = password.take();
+            if let (Some(u), Some(pw)) = (l, p) {
+                match kind {
+                    MatchKind::Exact => *exact_out = Some((u, pw)),
+                    MatchKind::Default => *default_out = Some((u, pw)),
+                    MatchKind::None => {}
+                }
+            }
+        };
 
         while let Some(&tok) = tokens.get(idx) {
             idx += 1;
             match tok {
                 "machine" => {
-                    if in_match {
+                    commit(
+                        active,
+                        &mut cur_login,
+                        &mut cur_password,
+                        &mut exact_creds,
+                        &mut default_creds,
+                    );
+                    if active == MatchKind::Exact && exact_creds.is_some() {
                         break;
                     }
                     let machine = tokens.get(idx).copied()?;
                     idx += 1;
-                    if machine.eq_ignore_ascii_case(host) {
-                        in_match = true;
-                        login = None;
-                        password = None;
-                    }
+                    active = if machine.eq_ignore_ascii_case(host) {
+                        MatchKind::Exact
+                    } else {
+                        MatchKind::None
+                    };
                 }
                 "default" => {
-                    if in_match {
+                    commit(
+                        active,
+                        &mut cur_login,
+                        &mut cur_password,
+                        &mut exact_creds,
+                        &mut default_creds,
+                    );
+                    if active == MatchKind::Exact && exact_creds.is_some() {
                         break;
                     }
-                    in_match = true;
-                    login = None;
-                    password = None;
+                    active = MatchKind::Default;
                 }
-                "login" if in_match => {
-                    login = tokens.get(idx).copied().map(str::to_string);
+                "login" if active != MatchKind::None => {
+                    cur_login = tokens.get(idx).copied().map(str::to_string);
                     idx += 1;
                 }
-                "password" if in_match => {
-                    password = tokens.get(idx).copied().map(str::to_string);
+                "password" if active != MatchKind::None => {
+                    cur_password = tokens.get(idx).copied().map(str::to_string);
                     idx += 1;
                 }
                 _ => {}
             }
         }
+        commit(
+            active,
+            &mut cur_login,
+            &mut cur_password,
+            &mut exact_creds,
+            &mut default_creds,
+        );
 
-        Some(Self::Basic {
-            username: login?,
-            password: password?,
-        })
+        let (username, password) = exact_creds.or(default_creds)?;
+        Some(Self::Basic { username, password })
     }
 }
 
@@ -611,6 +656,10 @@ fn validate_header_pair(name: &str, value: &str) -> Result<()> {
 ///
 /// Returns `Some((range_inclusive, total_len))` when syntactically valid in the
 /// `bytes` unit, or `None` otherwise.
+#[expect(
+    clippy::type_complexity,
+    reason = "preserves public (range_inclusive, total_len) return contract"
+)]
 pub fn parse_content_range_header(value: &str) -> Option<(Option<(u64, u64)>, Option<u64>)> {
     let trimmed = value.trim();
     let rest = trimmed.strip_prefix("bytes ")?;

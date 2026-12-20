@@ -113,9 +113,7 @@ pub fn promote_dataset_layout(
     config: LayoutPromotionConfig,
 ) -> Result<PlannedLayout> {
     let elem_size = datatype_element_size(input.datatype)?;
-    let any_unlimited = input
-        .max_shape
-        .is_some_and(|ms| ms.iter().any(|&d| d == UNLIMITED));
+    let any_unlimited = input.max_shape.is_some_and(|ms| ms.contains(&UNLIMITED));
     let requires_chunked = any_unlimited || input.has_filters;
     let payload_bytes = expected_data_len(input.shape, elem_size).map(|n| n as u64);
     let exceeds_compact = input.object_header_exhausted

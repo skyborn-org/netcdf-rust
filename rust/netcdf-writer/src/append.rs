@@ -316,6 +316,12 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             .rename_link(&old_h5, &new_h5)
             .map_err(hdf5_error_to_unsupported)?;
         if is_coord {
+            let dim_size = self.dims.get(&old_key).map_or(0, |d| d.size);
+            let sentinel =
+                H5AttributeBuilder::fixed_string("NAME", crate::format_hidden_scale_name(dim_size));
+            self.h5
+                .set_attribute(&new_h5, &sentinel)
+                .map_err(hdf5_error_to_unsupported)?;
             if let Some(dim) = self.dims.get_mut(&old_key) {
                 dim.scale_path.clone_from(&new_h5);
                 dim.is_coordinate_var = false;
@@ -666,6 +672,19 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             origin[axis] = start;
             let mut slab_shape = info.shape.clone();
             slab_shape[axis] = count;
+            let expected_elems = checked_shape_elements(&slab_shape, "append slab element count")?;
+            let elem_bytes = u64::try_from(entry.dtype.size()?)
+                .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+            let expected_bytes = require_usize(
+                checked_mul_u64(expected_elems, elem_bytes, "append slab byte length")?,
+                "append slab byte length",
+            )?;
+            if entry.native_le_bytes.len() != expected_bytes {
+                return Err(Error::DataLengthMismatch {
+                    expected: expected_bytes,
+                    actual: entry.native_le_bytes.len(),
+                });
+            }
             written_vars.insert(var_key);
             validated.push((h5_key, origin, slab_shape, entry.native_le_bytes));
         }

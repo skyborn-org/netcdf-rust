@@ -203,6 +203,7 @@ fn write_region_update(
             "region mapping must specify at least one dimension".into(),
         ));
     }
+    reject_append_packing(vars, "region update")?;
     let mut appender = Nc4Appender::open_path(path)?;
     for var in vars {
         validate_var_payload(var)?;
@@ -259,6 +260,7 @@ fn write_append_dim_update(
     append_dim: &str,
 ) -> Result<WriteDatasetReport> {
     let dim_key = append_dim.trim_matches('/');
+    reject_append_packing(vars, "append_dim update")?;
     let mut appender = Nc4Appender::open_path(path)?;
     let mut append_count: Option<u64> = None;
     let mut slices = Vec::new();
@@ -303,10 +305,23 @@ fn write_append_dim_update(
     })
 }
 
+fn reject_append_packing(vars: &[WriteVarInput], context: &str) -> Result<()> {
+    for var in vars {
+        if var.packing.is_some() {
+            return Err(OpsError::Unsupported(format!(
+                "CF packing is not supported during {context} for existing variable '{}'; pack values using the existing scale_factor/add_offset before appending",
+                var.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn write_add_new_vars(path: &Path, vars: &[WriteVarInput]) -> Result<WriteDatasetReport> {
     let mut appender = Nc4Appender::open_path(path)?;
-    for var in vars {
-        validate_var_payload(var)?;
+    for raw_var in vars {
+        let var = apply_cf_packing_if_requested(raw_var)?;
+        validate_var_payload(&var)?;
         let mut spec = AppendVariableSpec {
             name: var.name.clone(),
             dim_names: var.dim_names.clone(),

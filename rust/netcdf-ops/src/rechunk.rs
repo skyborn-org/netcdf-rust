@@ -500,14 +500,20 @@ fn build_rechunk_filters(
 ) -> Result<Vec<FilterDescription>> {
     let shuffle = opts.shuffle.then_some(true);
     let fletcher32 = opts.fletcher32.then_some(true);
-    if opts.deflate_level.is_some() || opts.shuffle || opts.fletcher32 {
-        // When the caller sets an explicit filter flag, start from an empty base so
-        // `deflate_level = Some(0)` cleanly disables inherited compression instead of
-        // silently keeping source filters.
-        build_canonical_filters(&[], opts.deflate_level, shuffle, fletcher32, elem_size)
+    let inherited = if opts.deflate_level.is_some() {
+        // Explicit `deflate_level` (including `Some(0)`) replaces inherited compression;
+        // when `deflate_level` is `None`, toggling `shuffle`/`fletcher32` keeps source filters.
+        &[][..]
     } else {
-        Ok(base.to_vec())
-    }
+        base
+    };
+    build_canonical_filters(
+        inherited,
+        opts.deflate_level,
+        shuffle,
+        fletcher32,
+        elem_size,
+    )
 }
 
 fn resolve_budget_bytes(opts: &RechunkOptions) -> Result<u128> {
