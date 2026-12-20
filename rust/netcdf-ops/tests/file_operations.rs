@@ -313,3 +313,69 @@ fn convert_format_and_reject_unsigned_in_classic() {
         "got: {err}"
     );
 }
+
+#[test]
+fn big_endian_dataset_bypasses_raw_passthrough() {
+    use hdf5_core::{ByteOrder, Datatype};
+    use hdf5_writer::{StreamingDatasetDef, StreamingHdf5Writer, WriteOptions};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("be_src.h5");
+    let dst = dir.path().join("le_dst.nc");
+    let raw_vals: Vec<f32> = (0..16).map(|i| i as f32 * 3.25 - 10.0).collect();
+    let mut be_bytes = Vec::with_capacity(raw_vals.len() * 4);
+    for v in &raw_vals {
+        be_bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    let dt = Datatype::FloatingPoint {
+        size: 4,
+        byte_order: ByteOrder::BigEndian,
+    };
+    let def = StreamingDatasetDef::new("data", dt, vec![4, 4]).chunked(vec![2, 4]);
+    let mut w = StreamingHdf5Writer::create(
+        std::fs::File::create(&src).unwrap(),
+        vec![def],
+        vec![],
+        vec![],
+        WriteOptions {
+            byte_order: ByteOrder::BigEndian,
+            ..WriteOptions::default()
+        },
+    )
+    .unwrap();
+    let id = w.dataset_id("data").unwrap();
+    w.write_chunk(id, &[0, 0], &be_bytes[..32]).unwrap();
+    w.write_chunk(id, &[1, 0], &be_bytes[32..]).unwrap();
+    let _ = w.finish().unwrap();
+
+    let rep = convert_netcdf_kind(&src, &dst, &ConvertOptions::new(NcWriteFormat::Nc4)).unwrap();
+    assert_eq!(rep.raw_chunks_copied, 0);
+    assert!(rep.chunks_recoded > 0);
+    let out_h5 = Hdf5File::open(&dst).unwrap();
+    let out_ds = out_h5.dataset("/data").unwrap();
+    assert_eq!(out_ds.byte_order(), Some(ByteOrder::LittleEndian));
+    let out_nc = NcFile::open(&dst).unwrap();
+    let arr = out_nc.read_variable::<f32>("data").unwrap();
+    assert_eq!(arr.as_slice().unwrap(), raw_vals.as_slice());
+
+    // Unknown hyperslab dimension and deflate > 9 are rejected explicitly.
+    let mut bad_sub = SubsetOptions::default();
+    bad_sub.hyperslab.insert(
+        "missing_dim".into(),
+        SlabSpec {
+            start: Some(0),
+            stop: Some(1),
+            stride: 1,
+        },
+    );
+    assert!(subset_netcdf(&dst, dir.path().join("bad_sub.nc"), &bad_sub).is_err());
+
+    let mut bad_conv = ConvertOptions::new(NcWriteFormat::Nc4);
+    bad_conv.default_override = Some(VarOverride {
+        chunk_shape: Some(vec![2, 4]),
+        deflate_level: Some(12),
+        shuffle: None,
+        fletcher32: None,
+    });
+    assert!(convert_netcdf_kind(&dst, dir.path().join("bad_lvl.nc"), &bad_conv).is_err());
+}

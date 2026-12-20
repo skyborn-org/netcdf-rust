@@ -146,3 +146,52 @@ fn concurrent_profiled_reads_and_log_level_roundtrip() {
         }
     });
 }
+
+#[test]
+fn profile_netcdf_read_opens_nc4_once() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("single_open.nc");
+    write_chunked_nc4(&path);
+
+    let baseline_tel = Arc::new(IoTelemetry::new(Default::default()));
+    let h5 = netcdf_ops::telemetry::open_profiled_hdf5(
+        &path,
+        hdf5_reader::OpenOptions::default(),
+        Arc::clone(&baseline_tel),
+    )
+    .unwrap();
+    let ds = {
+        let _pg = enter_phase(IoPhase::Metadata);
+        h5.dataset("/tas").unwrap()
+    };
+    let manifest = {
+        let _pg = enter_phase(IoPhase::Index);
+        ds.chunk_manifest().unwrap()
+    };
+    let single_open_meta_bytes = baseline_tel.report().metadata_bytes;
+    let single_open_ops = baseline_tel.report().read_ops;
+    for chunk in &manifest.chunks {
+        let _pg = enter_phase(IoPhase::Payload);
+        let _ = ds.read_raw_chunk(&chunk.chunk_coords).unwrap();
+    }
+    let baseline_full = baseline_tel.report();
+
+    let full = profile_netcdf_read(
+        &path,
+        Some(&["tas".to_string()]),
+        ProfiledReadOptions::default(),
+    )
+    .unwrap();
+    // Single open + dataset + manifest + chunk reads must match baseline exactly
+    // without paying for a second superblock/root-group open.
+    assert_eq!(
+        full.metadata_bytes, single_open_meta_bytes,
+        "double-open detected: full metadata_bytes={} vs single={single_open_meta_bytes}",
+        full.metadata_bytes
+    );
+    assert_eq!(
+        full.read_ops, baseline_full.read_ops,
+        "expected single-open baseline read_ops={} (open_ops={single_open_ops}), got {}",
+        baseline_full.read_ops, full.read_ops
+    );
+}

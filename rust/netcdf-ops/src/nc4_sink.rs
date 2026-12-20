@@ -84,9 +84,7 @@ impl Nc4SinkBuilder {
             if attr.name == "_nc3_strict" || attr.name == "_NCProperties" {
                 continue;
             }
-            if let Ok(built) = nc_attr_to_h5(attr) {
-                root_attrs.push(built);
-            }
+            root_attrs.push(nc_attr_to_h5(attr)?);
         }
 
         let mut group_attrs = Vec::new();
@@ -96,24 +94,26 @@ impl Nc4SinkBuilder {
                 continue;
             }
             for attr in attrs {
-                if let Ok(built) = nc_attr_to_h5(attr) {
-                    group_attrs.push(GroupAttributeBuilder::new(norm, built));
-                }
+                group_attrs.push(GroupAttributeBuilder::new(norm, nc_attr_to_h5(attr)?));
             }
         }
 
-        // Identify which dimension each variable serves as coordinate scale (if any).
+        // Identify which dimension each 1-D coordinate variable serves as scale.
+        // Only 1-D variables matching `(parent, leaf)` qualify so a 2-D variable
+        // (e.g. `lat(lat, lon)`) defined before `lat(lat)` cannot steal the slot.
         let mut dim_scale_path: Vec<Option<String>> = vec![None; self.dims.len()];
         let mut var_is_scale: Vec<Option<usize>> = vec![None; self.vars.len()];
         let mut h5_var_paths: Vec<String> = self.vars.iter().map(|v| v.path.clone()).collect();
         for (vidx, var) in self.vars.iter().enumerate() {
+            if var.dims.len() != 1 {
+                continue;
+            }
             let (vparent, vleaf) = split_parent_leaf(&var.path);
-            if let Some(&first_dim) = var.dims.first() {
-                let (dparent, dleaf) = split_parent_leaf(&self.dims[first_dim].path);
-                if dparent == vparent && dleaf == vleaf && dim_scale_path[first_dim].is_none() {
-                    dim_scale_path[first_dim] = Some(var.path.clone());
-                    var_is_scale[vidx] = Some(first_dim);
-                }
+            let first_dim = var.dims[0];
+            let (dparent, dleaf) = split_parent_leaf(&self.dims[first_dim].path);
+            if dparent == vparent && dleaf == vleaf && dim_scale_path[first_dim].is_none() {
+                dim_scale_path[first_dim] = Some(var.path.clone());
+                var_is_scale[vidx] = Some(first_dim);
             }
         }
         // Prefix non-coordinate variables that share a path with a dimension scale
@@ -267,9 +267,7 @@ impl Nc4SinkBuilder {
             }
 
             for attr in copy_user_attrs(&var.attributes) {
-                if let Ok(built) = nc_attr_to_h5(&attr) {
-                    def = def.attribute(built);
-                }
+                def = def.attribute(nc_attr_to_h5(&attr)?);
             }
 
             var_names.push(h5_var_paths[vidx].clone());
@@ -378,5 +376,65 @@ impl<W: Write + Seek> Nc4Sink<W> {
     /// Finalize B-tree indexes, headers, and superblock, returning the inner sink.
     pub(crate) fn finish(self) -> Result<W> {
         Ok(self.writer.finish()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdf5_core::ByteOrder;
+    use std::io::Cursor;
+
+    #[test]
+    fn two_dim_variable_before_one_dim_coord_preserves_dimension_scale() {
+        let mut sb = Nc4SinkBuilder::new(NcFormat::Nc4);
+        let lat = sb.add_dim("lat", 2, false);
+        let lon = sb.add_dim("lon", 2, false);
+        let f32_le = Datatype::FloatingPoint {
+            size: 4,
+            byte_order: ByteOrder::LittleEndian,
+        };
+        // Register 2-D `lat(lat, lon)` BEFORE 1-D coordinate `lat(lat)`.
+        sb.add_var(SinkVar {
+            path: "lat".into(),
+            datatype: f32_le.clone(),
+            dims: vec![lat, lon],
+            shape: vec![2, 2],
+            chunk_shape: None,
+            filters: vec![],
+            fill_value: None,
+            fill_time: None,
+            attributes: vec![],
+        });
+        sb.add_var(SinkVar {
+            path: "lat".into(),
+            datatype: f32_le,
+            dims: vec![lat],
+            shape: vec![2],
+            chunk_shape: None,
+            filters: vec![],
+            fill_value: None,
+            fill_time: None,
+            attributes: vec![],
+        });
+        let mut buf = Cursor::new(Vec::new());
+        let mut sink = sb.create(&mut buf).unwrap();
+        let data2d: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let data1d: Vec<u8> = [10.0_f32, 20.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        sink.write_contiguous_at(0, 0, &data2d).unwrap();
+        sink.write_contiguous_at(1, 0, &data1d).unwrap();
+        let _ = sink.finish().unwrap();
+        let bytes = buf.into_inner();
+        let h5 = hdf5_reader::Hdf5File::from_bytes(&bytes).unwrap();
+        let scale_ds = h5.dataset("/lat").unwrap();
+        assert_eq!(scale_ds.shape(), &[2]);
+        let non_coord_ds = h5.dataset("/_nc4_non_coord_lat").unwrap();
+        assert_eq!(non_coord_ds.shape(), &[2, 2]);
     }
 }

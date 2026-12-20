@@ -1,13 +1,13 @@
 //! Shared geometry, type-mapping, fill-value, and atomic-write helpers.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hdf5_core::{
-    ByteOrder, CompoundField, Datatype, EnumMember, StringEncoding, StringPadding, StringSize,
-    VarLenKind,
+    ByteOrder, Datatype, FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
 };
 use hdf5_writer::AttributeBuilder as H5AttrBuilder;
 use netcdf_core::{
@@ -90,7 +90,8 @@ pub(crate) const fn nc_format_to_write(fmt: NcFormat) -> NcWriteFormat {
     }
 }
 
-/// Return the canonical format label string.
+/// Return the NCO/`nccopy`-canonical format label string (distinct from
+/// `netcdf_reader::diff`'s shorthand `"CLASSIC"`/`"64BIT_OFFSET"` labels).
 pub(crate) const fn format_label(fmt: NcFormat) -> &'static str {
     match fmt {
         NcFormat::Classic => "NETCDF3_CLASSIC",
@@ -224,155 +225,109 @@ pub(crate) fn is_hidden_dim_scale_attr(class_attr: Option<&str>, name_attr: Opti
             .is_some_and(|n| n.starts_with("This is a netCDF dimension but not a netCDF variable."))
 }
 
-/// Convert a NetCDF datatype to its little-endian HDF5 representation.
+/// Convert a NetCDF datatype to its little-endian HDF5 representation (reusing `netcdf-writer`).
 pub(crate) fn nc_type_to_h5(dtype: &NcType) -> Result<Datatype> {
-    let le = ByteOrder::LittleEndian;
-    Ok(match dtype {
-        NcType::Byte => Datatype::FixedPoint {
-            size: 1,
-            signed: true,
-            byte_order: le,
-        },
-        NcType::UByte => Datatype::FixedPoint {
-            size: 1,
-            signed: false,
-            byte_order: le,
-        },
-        NcType::Char => Datatype::String {
-            size: StringSize::Fixed(1),
-            encoding: StringEncoding::Ascii,
-            padding: StringPadding::NullPad,
-        },
-        NcType::Short => Datatype::FixedPoint {
-            size: 2,
-            signed: true,
-            byte_order: le,
-        },
-        NcType::UShort => Datatype::FixedPoint {
-            size: 2,
-            signed: false,
-            byte_order: le,
-        },
-        NcType::Int => Datatype::FixedPoint {
-            size: 4,
-            signed: true,
-            byte_order: le,
-        },
-        NcType::UInt => Datatype::FixedPoint {
-            size: 4,
-            signed: false,
-            byte_order: le,
-        },
-        NcType::Int64 => Datatype::FixedPoint {
-            size: 8,
-            signed: true,
-            byte_order: le,
-        },
-        NcType::UInt64 => Datatype::FixedPoint {
-            size: 8,
-            signed: false,
-            byte_order: le,
-        },
-        NcType::Float => Datatype::FloatingPoint {
-            size: 4,
-            byte_order: le,
-        },
-        NcType::Double => Datatype::FloatingPoint {
-            size: 8,
-            byte_order: le,
-        },
-        NcType::String => Datatype::VarLen {
-            base: Box::new(Datatype::FixedPoint {
-                size: 1,
-                signed: false,
-                byte_order: le,
-            }),
-            kind: VarLenKind::String,
-            encoding: StringEncoding::Utf8,
-            padding: StringPadding::NullTerminate,
-        },
-        NcType::Opaque { size, .. } => Datatype::Opaque {
-            size: *size,
-            tag: String::new(),
-        },
-        NcType::Enum { base, members, .. } => Datatype::Enum {
-            base: Box::new(nc_type_to_h5(base)?),
-            members: members
-                .iter()
-                .map(|m| {
-                    let bytes = match m.value {
-                        netcdf_core::NcIntegerValue::I8(v) => vec![v as u8],
-                        netcdf_core::NcIntegerValue::U8(v) => vec![v],
-                        netcdf_core::NcIntegerValue::I16(v) => v.to_le_bytes().to_vec(),
-                        netcdf_core::NcIntegerValue::U16(v) => v.to_le_bytes().to_vec(),
-                        netcdf_core::NcIntegerValue::I32(v) => v.to_le_bytes().to_vec(),
-                        netcdf_core::NcIntegerValue::U32(v) => v.to_le_bytes().to_vec(),
-                        netcdf_core::NcIntegerValue::I64(v) => v.to_le_bytes().to_vec(),
-                        netcdf_core::NcIntegerValue::U64(v) => v.to_le_bytes().to_vec(),
-                    };
-                    EnumMember {
-                        name: m.name.clone(),
-                        value: bytes,
-                    }
-                })
-                .collect(),
-        },
-        NcType::Compound { size, fields, .. } => Datatype::Compound {
-            size: *size,
-            fields: fields
-                .iter()
-                .map(|f| {
-                    let byte_offset = u32::try_from(f.offset).map_err(|_| {
-                        OpsError::Unsupported(format!(
-                            "compound field '{}' offset exceeds u32",
-                            f.name
-                        ))
-                    })?;
-                    Ok(CompoundField {
-                        name: f.name.clone(),
-                        byte_offset,
-                        datatype: nc_type_to_h5(&f.dtype)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-        },
-        NcType::Array { base, dims } => Datatype::Array {
-            base: Box::new(nc_type_to_h5(base)?),
-            dims: dims.clone(),
-        },
-        NcType::VLen { base, .. } => Datatype::VarLen {
-            base: Box::new(nc_type_to_h5(base)?),
-            kind: VarLenKind::Sequence,
-            encoding: StringEncoding::Ascii,
-            padding: StringPadding::NullPad,
-        },
-    })
+    Ok(netcdf_writer::nc_type_to_hdf5(dtype)?)
 }
 
-/// Convert a NetCDF attribute value to an HDF5 [`H5AttrBuilder`].
+/// Convert a NetCDF attribute value to an HDF5 [`H5AttrBuilder`] (reusing `netcdf-writer`).
 pub(crate) fn nc_attr_to_h5(attr: &NcAttribute) -> Result<H5AttrBuilder> {
-    let name = attr.name.as_str();
-    let built = match &attr.value {
-        NcAttrValue::Chars(s) => H5AttrBuilder::fixed_string(name, s),
-        NcAttrValue::Bytes(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::UBytes(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::Shorts(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::UShorts(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::Ints(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::UInts(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::Int64s(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::UInt64s(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::Floats(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::Doubles(v) => H5AttrBuilder::vector(name, v)?,
-        NcAttrValue::Strings(v) => H5AttrBuilder::vlen_strings(name, v)?,
-        NcAttrValue::UserDefined { dtype, values } => {
-            return Err(OpsError::Unsupported(format!(
-                "user-defined attribute '{name}' ({dtype:?}, {} item(s)) cannot be copied directly",
-                values.len()
+    Ok(netcdf_writer::nc_attr_to_hdf5(attr)?)
+}
+
+/// Return `true` only when every numeric leaf of `dt` is encoded little-endian
+/// (or endian-agnostic), making little-endian raw chunk passthrough lossless.
+pub(crate) fn is_little_endian_datatype(dt: &Datatype) -> bool {
+    match dt {
+        Datatype::FixedPoint { size: 1, .. } => true,
+        Datatype::FixedPoint { byte_order, .. } | Datatype::FloatingPoint { byte_order, .. } => {
+            *byte_order == ByteOrder::LittleEndian
+        }
+        Datatype::String { .. } | Datatype::Opaque { .. } | Datatype::Reference { .. } => true,
+        Datatype::Array { base, .. } | Datatype::Enum { base, .. } => {
+            is_little_endian_datatype(base)
+        }
+        Datatype::VarLen { base, .. } => is_little_endian_datatype(base),
+        Datatype::Compound { fields, .. } => fields
+            .iter()
+            .all(|f| is_little_endian_datatype(&f.datatype)),
+        _ => false,
+    }
+}
+
+/// Validate that every extent in `chunk_shape` is strictly positive.
+pub(crate) fn check_chunk_nonzero(chunk_shape: &[u64], context: &str) -> Result<()> {
+    if chunk_shape.contains(&0) {
+        return Err(OpsError::InvalidOption(format!(
+            "zero chunk extent is invalid for {context}: {chunk_shape:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Build an HDF5 filter pipeline in canonical `shuffle -> deflate -> <other> -> fletcher32`
+/// order, validating `deflate_level <= 9` and preserving non-standard codecs (e.g. Zstd/Bzip2).
+pub(crate) fn build_canonical_filters(
+    base: &[FilterDescription],
+    deflate_level: Option<u8>,
+    shuffle: Option<bool>,
+    fletcher32: Option<bool>,
+    elem_size: usize,
+) -> Result<Vec<FilterDescription>> {
+    if let Some(level) = deflate_level {
+        if level > 9 {
+            return Err(OpsError::InvalidOption(format!(
+                "deflate level {level} exceeds valid range 0..=9"
             )));
         }
+    }
+    if deflate_level.is_none() && shuffle.is_none() && fletcher32.is_none() {
+        return Ok(base.to_vec());
+    }
+    let had_shuffle = base.iter().any(|f| f.id == FILTER_SHUFFLE);
+    let had_fletcher = base.iter().any(|f| f.id == FILTER_FLETCHER32);
+    let had_deflate = base
+        .iter()
+        .find(|f| f.id == FILTER_DEFLATE)
+        .and_then(|f| f.client_data.first().copied());
+    let others: Vec<FilterDescription> = base
+        .iter()
+        .filter(|f| !matches!(f.id, FILTER_SHUFFLE | FILTER_DEFLATE | FILTER_FLETCHER32))
+        .cloned()
+        .collect();
+
+    let use_shuffle = shuffle.unwrap_or(had_shuffle);
+    let use_fletcher = fletcher32.unwrap_or(had_fletcher);
+    let deflate = match deflate_level {
+        Some(0) => None,
+        Some(lvl) => Some(u32::from(lvl)),
+        None => had_deflate,
     };
-    Ok(built)
+
+    let mut out = Vec::with_capacity(others.len().saturating_add(3));
+    if use_shuffle {
+        out.push(FilterDescription {
+            id: FILTER_SHUFFLE,
+            name: None,
+            client_data: vec![u32::try_from(elem_size.max(1)).unwrap_or(1)],
+        });
+    }
+    if let Some(level) = deflate {
+        out.push(FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![level],
+        });
+    }
+    out.extend(others);
+    if use_fletcher {
+        out.push(FilterDescription {
+            id: FILTER_FLETCHER32,
+            name: None,
+            client_data: Vec::new(),
+        });
+    }
+    Ok(out)
 }
 
 /// Return the native little-endian default fill bytes for `dtype`.
@@ -393,6 +348,24 @@ pub(crate) fn default_fill_bytes_le(dtype: &NcType) -> Option<Vec<u8>> {
     }
 }
 
+macro_rules! match_numeric_fill {
+    ($val:expr, $dtype:expr, $name:ident => $body:expr) => {
+        match ($val, $dtype) {
+            (NcAttrValue::Bytes($name), NcType::Byte) if !$name.is_empty() => Some($body),
+            (NcAttrValue::UBytes($name), NcType::UByte) if !$name.is_empty() => Some($body),
+            (NcAttrValue::Shorts($name), NcType::Short) if !$name.is_empty() => Some($body),
+            (NcAttrValue::UShorts($name), NcType::UShort) if !$name.is_empty() => Some($body),
+            (NcAttrValue::Ints($name), NcType::Int) if !$name.is_empty() => Some($body),
+            (NcAttrValue::UInts($name), NcType::UInt) if !$name.is_empty() => Some($body),
+            (NcAttrValue::Int64s($name), NcType::Int64) if !$name.is_empty() => Some($body),
+            (NcAttrValue::UInt64s($name), NcType::UInt64) if !$name.is_empty() => Some($body),
+            (NcAttrValue::Floats($name), NcType::Float) if !$name.is_empty() => Some($body),
+            (NcAttrValue::Doubles($name), NcType::Double) if !$name.is_empty() => Some($body),
+            _ => None,
+        }
+    };
+}
+
 /// Extract an explicit `_FillValue` as little-endian bytes if present and sized to `elem_size`.
 pub(crate) fn extract_fill_bytes_le(
     attrs: &[NcAttribute],
@@ -400,19 +373,10 @@ pub(crate) fn extract_fill_bytes_le(
     elem_size: usize,
 ) -> Option<Vec<u8>> {
     let attr = attrs.iter().find(|a| a.name == "_FillValue")?;
-    let bytes = match (&attr.value, dtype) {
-        (NcAttrValue::Bytes(v), NcType::Byte) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::UBytes(v), NcType::UByte) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::Chars(s), NcType::Char) => s.as_bytes().first().map(|x| vec![*x]),
-        (NcAttrValue::Shorts(v), NcType::Short) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::UShorts(v), NcType::UShort) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::Ints(v), NcType::Int) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::UInts(v), NcType::UInt) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::Int64s(v), NcType::Int64) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::UInt64s(v), NcType::UInt64) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::Floats(v), NcType::Float) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        (NcAttrValue::Doubles(v), NcType::Double) => v.first().map(|x| x.to_le_bytes().to_vec()),
-        _ => None,
+    let bytes = if let (NcAttrValue::Chars(s), NcType::Char) = (&attr.value, dtype) {
+        s.as_bytes().first().map(|x| vec![*x])
+    } else {
+        match_numeric_fill!(&attr.value, dtype, v => v[0].to_le_bytes().to_vec())
     }?;
     (bytes.len() == elem_size).then_some(bytes)
 }
@@ -443,38 +407,10 @@ pub(crate) fn apply_classic_fill_attr(
     let Some(attr) = attrs.iter().find(|a| a.name == "_FillValue") else {
         return Ok(());
     };
-    match (&attr.value, dtype) {
-        (NcAttrValue::Bytes(v), NcType::Byte) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::UBytes(v), NcType::UByte) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::Shorts(v), NcType::Short) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::UShorts(v), NcType::UShort) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::Ints(v), NcType::Int) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::UInts(v), NcType::UInt) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::Int64s(v), NcType::Int64) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::UInt64s(v), NcType::UInt64) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::Floats(v), NcType::Float) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        (NcAttrValue::Doubles(v), NcType::Double) if !v.is_empty() => {
-            schema.set_variable_fill_value(var_id, v[0])?;
-        }
-        _ => {}
+    if let Some(res) =
+        match_numeric_fill!(&attr.value, dtype, v => schema.set_variable_fill_value(var_id, v[0]))
+    {
+        res?;
     }
     Ok(())
 }
@@ -642,17 +578,56 @@ pub(crate) fn checked_bytes_usize(dims: &[u64], elem_size: usize) -> Result<usiz
     Ok(netcdf_core::checked_usize_from_u64(bytes, "byte length")?)
 }
 
-/// Row-major element strides for `shape`.
+/// Row-major element strides for `shape` (reusing `netcdf-core`).
 pub(crate) fn row_major_strides(shape: &[u64]) -> Result<Vec<u64>> {
-    let mut strides = vec![1u64; shape.len()];
-    let mut acc = 1u64;
-    for d in (0..shape.len()).rev() {
-        strides[d] = acc;
-        acc = acc
-            .checked_mul(shape[d])
-            .ok_or_else(|| OpsError::InvalidOption("stride overflows u64".into()))?;
+    Ok(netcdf_core::row_major_strides(shape)?)
+}
+
+/// Validate that `order` is a permutation of `0..rank`.
+pub(crate) fn validate_permutation(order: &[usize], rank: usize) -> Result<()> {
+    if order.len() != rank {
+        return Err(OpsError::InvalidOption(format!(
+            "transpose order length {} does not match variable rank {rank}",
+            order.len()
+        )));
     }
-    Ok(strides)
+    let mut seen = vec![false; rank];
+    for &axis in order {
+        if axis >= rank {
+            return Err(OpsError::InvalidOption(format!(
+                "transpose axis {axis} out of bounds for rank {rank}"
+            )));
+        }
+        if seen[axis] {
+            return Err(OpsError::InvalidOption(format!(
+                "duplicate axis {axis} in transpose permutation"
+            )));
+        }
+        seen[axis] = true;
+    }
+    Ok(())
+}
+
+/// Resolve `dim_name` starting from `norm_gp` and walking ancestor groups up to root.
+pub(crate) fn resolve_dim_path_in_ancestors(
+    norm_gp: &str,
+    dim_name: &str,
+    dim_names: &BTreeSet<String>,
+) -> Option<String> {
+    let mut cur = norm_gp.trim_matches('/');
+    loop {
+        let candidate = join_path(cur, dim_name);
+        if dim_names.contains(&candidate) {
+            return Some(candidate);
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
 }
 
 /// Increment a row-major coordinate vector within `extents`, returning `false` at the end.
@@ -679,20 +654,16 @@ pub(crate) fn transpose_bytes(
     elem_size: usize,
 ) -> Result<Vec<u8>> {
     let rank = src_shape.len();
-    if order.len() != rank {
-        return Err(OpsError::InvalidOption(
-            "transpose permutation rank does not match array rank".into(),
-        ));
-    }
-    if rank <= 1 || order.iter().enumerate().all(|(i, &axis)| i == axis) {
-        return Ok(src.to_vec());
-    }
+    validate_permutation(order, rank)?;
     let total_bytes = checked_bytes_usize(src_shape, elem_size)?;
     if src.len() != total_bytes {
         return Err(OpsError::InvalidOption(format!(
             "transpose input length mismatch: expected {total_bytes}, got {}",
             src.len()
         )));
+    }
+    if rank <= 1 || order.iter().enumerate().all(|(i, &axis)| i == axis) {
+        return Ok(src.to_vec());
     }
     let dst_shape: Vec<u64> = order.iter().map(|&axis| src_shape[axis]).collect();
     let dst_strides = row_major_strides(&dst_shape)?;
@@ -713,18 +684,33 @@ pub(crate) fn transpose_bytes(
     for src_idx in 0..total_elems {
         let mut dst_idx = 0u64;
         for d in 0..rank {
-            dst_idx = dst_idx.saturating_add(src_coords[d].saturating_mul(src_axis_dst_stride[d]));
+            let term = src_coords[d]
+                .checked_mul(src_axis_dst_stride[d])
+                .ok_or_else(|| OpsError::InvalidOption("transpose index overflows u64".into()))?;
+            dst_idx = dst_idx
+                .checked_add(term)
+                .ok_or_else(|| OpsError::InvalidOption("transpose index overflows u64".into()))?;
         }
-        let s_off = src_idx.saturating_mul(elem_size);
+        let s_off = src_idx
+            .checked_mul(elem_size)
+            .ok_or_else(|| OpsError::InvalidOption("transpose source offset overflow".into()))?;
         let d_off = usize::try_from(dst_idx)
             .map_err(|_| OpsError::InvalidOption("destination index exceeds usize".into()))?
-            .saturating_mul(elem_size);
-        if let (Some(dst_slice), Some(src_slice)) = (
-            dst.get_mut(d_off..d_off.saturating_add(elem_size)),
-            src.get(s_off..s_off.saturating_add(elem_size)),
-        ) {
-            dst_slice.copy_from_slice(src_slice);
-        }
+            .checked_mul(elem_size)
+            .ok_or_else(|| OpsError::InvalidOption("transpose dest offset overflow".into()))?;
+        let s_end = s_off
+            .checked_add(elem_size)
+            .ok_or_else(|| OpsError::InvalidOption("transpose source end overflow".into()))?;
+        let d_end = d_off
+            .checked_add(elem_size)
+            .ok_or_else(|| OpsError::InvalidOption("transpose dest end overflow".into()))?;
+        let src_slice = src.get(s_off..s_end).ok_or_else(|| {
+            OpsError::InvalidOption("transpose source slice out of bounds".into())
+        })?;
+        let dst_slice = dst
+            .get_mut(d_off..d_end)
+            .ok_or_else(|| OpsError::InvalidOption("transpose dest slice out of bounds".into()))?;
+        dst_slice.copy_from_slice(src_slice);
         let _ = increment_coords(&mut src_coords, src_shape);
     }
     Ok(dst)
@@ -827,55 +813,61 @@ pub(crate) fn is_coord_var(var: &netcdf_core::NcVariable) -> bool {
     var.is_coordinate_variable()
 }
 
-/// Extract a sub-box `[src_origin, src_origin + box_shape)` from `src` (`src_shape`).
-pub(crate) fn extract_box(
-    src: &[u8],
+/// Iterate over contiguous last-axis rows of `box_shape`, passing `(src_byte_off, dst_byte_off, row_bytes)`.
+pub(crate) fn for_each_box_row<F>(
     src_shape: &[u64],
     src_origin: &[u64],
+    dst_shape: &[u64],
+    dst_origin: &[u64],
     box_shape: &[u64],
     elem_size: usize,
-) -> Result<Vec<u8>> {
-    let out_bytes = checked_bytes_usize(box_shape, elem_size)?;
-    let mut out = vec![0u8; out_bytes];
-    if out_bytes == 0 {
-        return Ok(out);
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(u64, u64, usize) -> Result<()>,
+{
+    let rank = box_shape.len();
+    if rank == 0 || box_shape.contains(&0) {
+        return Ok(());
     }
-    let rank = src_shape.len();
+    let elem_u64 = u64::try_from(elem_size)
+        .map_err(|_| OpsError::InvalidOption("element size exceeds u64".into()))?;
     let last_len = usize::try_from(box_shape[rank - 1])
         .map_err(|_| OpsError::InvalidOption("row length exceeds usize".into()))?;
-    let row_bytes = last_len.saturating_mul(elem_size);
+    let row_bytes = last_len
+        .checked_mul(elem_size)
+        .ok_or_else(|| OpsError::InvalidOption("row byte length overflows usize".into()))?;
     let src_strides = row_major_strides(src_shape)?;
-    let dst_strides = row_major_strides(box_shape)?;
+    let dst_strides = row_major_strides(dst_shape)?;
     let outer_dims = &box_shape[..rank - 1];
     let outer_count = usize::try_from(checked_product_u64(outer_dims)?)
         .map_err(|_| OpsError::InvalidOption("outer count exceeds usize".into()))?;
     let mut coords = vec![0u64; rank - 1];
     for _ in 0..outer_count {
         let mut s_elem = src_origin[rank - 1].saturating_mul(src_strides[rank - 1]);
-        let mut d_elem = 0u64;
+        let mut d_elem = dst_origin[rank - 1].saturating_mul(dst_strides[rank - 1]);
         for d in 0..(rank - 1) {
             s_elem = s_elem.saturating_add(
                 src_origin[d]
                     .saturating_add(coords[d])
                     .saturating_mul(src_strides[d]),
             );
-            d_elem = d_elem.saturating_add(coords[d].saturating_mul(dst_strides[d]));
+            d_elem = d_elem.saturating_add(
+                dst_origin[d]
+                    .saturating_add(coords[d])
+                    .saturating_mul(dst_strides[d]),
+            );
         }
-        let s_off = usize::try_from(s_elem)
-            .map_err(|_| OpsError::InvalidOption("src offset exceeds usize".into()))?
-            .saturating_mul(elem_size);
-        let d_off = usize::try_from(d_elem)
-            .map_err(|_| OpsError::InvalidOption("dst offset exceeds usize".into()))?
-            .saturating_mul(elem_size);
-        if let (Some(ds), Some(ss)) = (
-            out.get_mut(d_off..d_off.saturating_add(row_bytes)),
-            src.get(s_off..s_off.saturating_add(row_bytes)),
-        ) {
-            ds.copy_from_slice(ss);
-        }
+        let s_off = s_elem
+            .checked_mul(elem_u64)
+            .ok_or_else(|| OpsError::InvalidOption("source byte offset overflows u64".into()))?;
+        let d_off = d_elem
+            .checked_mul(elem_u64)
+            .ok_or_else(|| OpsError::InvalidOption("dest byte offset overflows u64".into()))?;
+        f(s_off, d_off, row_bytes)?;
         let _ = increment_coords(&mut coords, outer_dims);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Fill a byte buffer with repetitions of `pattern`.

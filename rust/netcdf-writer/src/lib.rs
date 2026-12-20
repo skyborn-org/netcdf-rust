@@ -2925,7 +2925,7 @@ fn encode_attr_value(value: &NcAttrValue) -> Result<(NcType, u64, Vec<u8>)> {
 }
 
 #[cfg(feature = "netcdf4")]
-pub(crate) fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
+pub fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
     let byte_order = H5ByteOrder::LittleEndian;
     match dtype {
         NcType::Byte => Ok(H5Datatype::FixedPoint {
@@ -3109,7 +3109,7 @@ fn convert_classic_be_data_to_hdf5_le(dtype: &NcType, data: &[u8]) -> Result<Vec
 }
 
 #[cfg(feature = "netcdf4")]
-pub(crate) fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
+pub fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
     match &attribute.value {
         NcAttrValue::Chars(value) => {
             let bytes = value.as_bytes();
@@ -4066,14 +4066,8 @@ fn scatter_slice_bytes_recursive(
 }
 
 pub(crate) fn row_major_strides(shape: &[u64], context: &str) -> Result<Vec<u64>> {
-    if shape.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut strides = vec![1u64; shape.len()];
-    for dim in (0..shape.len() - 1).rev() {
-        strides[dim] = checked_mul_u64(strides[dim + 1], shape[dim + 1], context)?;
-    }
-    Ok(strides)
+    netcdf_core::row_major_strides(shape)
+        .map_err(|_| Error::InvalidDefinition(format!("{context} overflows u64")))
 }
 
 pub(crate) fn checked_shape_elements(shape: &[u64], context: &str) -> Result<u64> {

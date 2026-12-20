@@ -8,9 +8,11 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use hdf5_core::{FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE};
+use hdf5_core::FilterDescription;
 use hdf5_reader::Hdf5File;
+use netcdf_core::json::JsonWriter;
 use netcdf_core::{NcFormat, NcVariable};
+use netcdf_planner::chunk_plan::lcm_u128_capped;
 use netcdf_planner::{
     multistage_rechunking_plan, probe_system_memory, run_with_threads, MultiStageRechunkPlan,
 };
@@ -18,16 +20,15 @@ use netcdf_reader::NcFile;
 use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter};
 
 use crate::common::{
-    apply_classic_fill_attr, atomic_write_file, checked_bytes_usize, checked_product_u64,
-    classic_write_slab_bytes, collect_groups, default_fill_bytes_le, extract_box,
-    extract_fill_bytes_le, h5_path, increment_coords, is_classic_format, is_nc4_write_format,
-    join_path, nc_format_to_write, nc_type_to_h5, normalize_rel_path, read_var_slab_bytes_le,
-    schema_add_variable, slice_for_box, split_parent_leaf, transpose_bytes, unique_temp_path,
-};
-use crate::json::{
-    field_bool, field_f64, field_u128, field_usize, key, push_str, push_u64_array, sep,
+    apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_bytes_usize,
+    checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
+    extract_fill_bytes_le, for_each_box_row, h5_path, increment_coords, is_classic_format,
+    is_nc4_write_format, join_path, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
+    read_var_slab_bytes_le, resolve_dim_path_in_ancestors, schema_add_variable, slice_for_box,
+    split_parent_leaf, transpose_bytes, unique_temp_path, validate_permutation,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
+use crate::ops::{validate_schema_for_format, SchemaVar};
 use crate::{OpsError, Result};
 
 /// Input specification for [`plan_two_stage_rechunk`].
@@ -86,68 +87,32 @@ pub struct TwoStageRechunkPlan {
 impl TwoStageRechunkPlan {
     /// Serialize the plan to RFC 8259 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(256);
-        out.push('{');
+        let mut jw = JsonWriter::with_capacity(256);
+        jw.ch('{');
         let mut first = true;
-        field_usize(&mut out, &mut first, "stage_count", self.stage_count);
-        key(&mut out, &mut first, "intermediate_chunks");
-        push_u64_array(&mut out, &self.intermediate_chunks);
-        key(&mut out, &mut first, "source_read_block");
-        push_u64_array(&mut out, &self.source_read_block);
-        key(&mut out, &mut first, "target_chunks");
-        push_u64_array(&mut out, &self.target_chunks);
-        field_u128(
-            &mut out,
+        jw.kv_usize(&mut first, "stage_count", self.stage_count);
+        jw.key(&mut first, "intermediate_chunks");
+        jw.u64_slice(&self.intermediate_chunks);
+        jw.key(&mut first, "source_read_block");
+        jw.u64_slice(&self.source_read_block);
+        jw.key(&mut first, "target_chunks");
+        jw.u64_slice(&self.target_chunks);
+        jw.kv_u128(
             &mut first,
             "estimated_peak_bytes",
             self.estimated_peak_bytes,
         );
-        field_u128(
-            &mut out,
+        jw.kv_u128(
             &mut first,
             "estimated_spill_bytes",
             self.estimated_spill_bytes,
         );
-        field_f64(
-            &mut out,
-            &mut first,
-            "read_amplification",
-            self.read_amplification,
-        );
-        field_f64(
-            &mut out,
-            &mut first,
-            "write_amplification",
-            self.write_amplification,
-        );
-        field_u128(&mut out, &mut first, "total_io_ops", self.total_io_ops);
-        out.push('}');
-        out
+        jw.kv_f64_or_null(&mut first, "read_amplification", self.read_amplification);
+        jw.kv_f64_or_null(&mut first, "write_amplification", self.write_amplification);
+        jw.kv_u128(&mut first, "total_io_ops", self.total_io_ops);
+        jw.ch('}');
+        jw.into_string()
     }
-}
-
-fn validate_permutation(order: &[usize], rank: usize) -> Result<()> {
-    if order.len() != rank {
-        return Err(OpsError::InvalidOption(format!(
-            "transpose order length {} does not match variable rank {rank}",
-            order.len()
-        )));
-    }
-    let mut seen = vec![false; rank];
-    for &axis in order {
-        if axis >= rank {
-            return Err(OpsError::InvalidOption(format!(
-                "transpose axis {axis} out of bounds for rank {rank}"
-            )));
-        }
-        if seen[axis] {
-            return Err(OpsError::InvalidOption(format!(
-                "duplicate axis {axis} in transpose permutation"
-            )));
-        }
-        seen[axis] = true;
-    }
-    Ok(())
 }
 
 fn box_bytes_u128(shape: &[u64], elem_size: usize) -> u128 {
@@ -158,18 +123,9 @@ fn box_bytes_u128(shape: &[u64], elem_size: usize) -> u128 {
         })
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
-}
-
 fn lcm_u64_capped(a: u64, b: u64, cap: u64) -> u64 {
-    let g = gcd_u64(a, b);
-    (a / g).checked_mul(b).map_or(cap, |v| v.min(cap))
+    let val = lcm_u128_capped(u128::from(a), u128::from(b), u128::from(cap));
+    u64::try_from(val).unwrap_or(cap).min(cap)
 }
 
 /// Compute a memory-bounded single- or two-stage rechunking and transpose plan.
@@ -260,6 +216,7 @@ pub fn plan_two_stage_rechunk(cfg: &TwoStageRechunkConfig) -> Result<TwoStageRec
         .collect();
     let single_ws = box_bytes_u128(&single_block, cfg.element_size);
     let needs_transpose = order.iter().enumerate().any(|(i, &ax)| i != ax);
+    let compressed_input_bytes = ((array_bytes as f64) / cfg.compression_ratio_hint).ceil() as u128;
     // Account for transpose scratch buffer when axes are permuted.
     let single_peak = if needs_transpose {
         single_ws.saturating_mul(2)
@@ -268,6 +225,11 @@ pub fn plan_two_stage_rechunk(cfg: &TwoStageRechunkConfig) -> Result<TwoStageRec
     };
 
     if single_peak <= cfg.max_mem_bytes {
+        let ra = if array_bytes == 0 {
+            0.0
+        } else {
+            (compressed_input_bytes as f64) / (array_bytes as f64)
+        };
         return Ok(TwoStageRechunkPlan {
             stage_count: 1,
             source_shape: src_shape,
@@ -278,7 +240,7 @@ pub fn plan_two_stage_rechunk(cfg: &TwoStageRechunkConfig) -> Result<TwoStageRec
             target_chunks: clamped_dst,
             estimated_peak_bytes: single_peak,
             estimated_spill_bytes: 0,
-            read_amplification: 1.0,
+            read_amplification: ra,
             write_amplification: 1.0,
             total_io_ops: base_plan.total_io_ops,
             base_plan,
@@ -435,13 +397,21 @@ pub struct RechunkOptions {
     pub shuffle: bool,
     pub fletcher32: bool,
     pub max_mem_bytes: Option<u128>,
+    /// Fraction of available system RAM used when `max_mem_bytes` is `None`.
+    pub fallback_budget_fraction: f64,
+    /// Minimum fallback budget (bytes) used when `max_mem_bytes` is `None`.
+    pub fallback_min_budget_bytes: u128,
     /// Explicit staging directory required whenever a two-stage spill plan is chosen.
     pub temp_dir: Option<PathBuf>,
     pub format: Option<NcWriteFormat>,
     pub jobs: Option<usize>,
     pub dry_run: bool,
+    /// Estimated compression ratio applied to cost estimates for compressed inputs.
     pub compression_ratio_hint: f64,
 }
+
+const DEFAULT_FALLBACK_BUDGET_FRACTION: f64 = 0.25;
+const DEFAULT_FALLBACK_MIN_BUDGET_BYTES: u128 = 64 * 1024 * 1024;
 
 impl Default for RechunkOptions {
     fn default() -> Self {
@@ -453,6 +423,8 @@ impl Default for RechunkOptions {
             shuffle: false,
             fletcher32: false,
             max_mem_bytes: None,
+            fallback_budget_fraction: DEFAULT_FALLBACK_BUDGET_FRACTION,
+            fallback_min_budget_bytes: DEFAULT_FALLBACK_MIN_BUDGET_BYTES,
             temp_dir: None,
             format: None,
             jobs: None,
@@ -475,33 +447,22 @@ pub struct RechunkReport {
 impl RechunkReport {
     /// Serialize the report to RFC 8259 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(256);
-        out.push('{');
+        let mut jw = JsonWriter::with_capacity(256);
+        jw.ch('{');
         let mut first = true;
-        field_bool(&mut out, &mut first, "dry_run", self.dry_run);
-        field_usize(
-            &mut out,
-            &mut first,
-            "spill_files_created",
-            self.spill_files_created,
-        );
-        field_usize(
-            &mut out,
-            &mut first,
-            "max_stage_count",
-            self.max_stage_count,
-        );
-        sep(&mut out, &mut first);
-        push_str(&mut out, "plans");
-        out.push_str(":{");
+        jw.kv_bool(&mut first, "dry_run", self.dry_run);
+        jw.kv_usize(&mut first, "spill_files_created", self.spill_files_created);
+        jw.kv_usize(&mut first, "max_stage_count", self.max_stage_count);
+        jw.key(&mut first, "plans");
+        jw.ch('{');
         let mut pf = true;
         for (name, plan) in &self.plans {
-            key(&mut out, &mut pf, name);
-            out.push_str(&plan.to_json());
+            jw.key(&mut pf, name);
+            jw.raw(&plan.to_json());
         }
-        out.push('}');
-        out.push('}');
-        out
+        jw.ch('}');
+        jw.ch('}');
+        jw.into_string()
     }
 }
 
@@ -532,40 +493,38 @@ impl Drop for TempSpillGuard {
     }
 }
 
-fn build_rechunk_filters(opts: &RechunkOptions, elem_size: usize) -> Vec<FilterDescription> {
-    let mut out = Vec::new();
-    if opts.shuffle {
-        out.push(FilterDescription {
-            id: FILTER_SHUFFLE,
-            name: None,
-            client_data: vec![u32::try_from(elem_size.max(1)).unwrap_or(1)],
-        });
+fn build_rechunk_filters(
+    base: &[FilterDescription],
+    opts: &RechunkOptions,
+    elem_size: usize,
+) -> Result<Vec<FilterDescription>> {
+    let shuffle = opts.shuffle.then_some(true);
+    let fletcher32 = opts.fletcher32.then_some(true);
+    if opts.deflate_level.is_some() || opts.shuffle || opts.fletcher32 {
+        // When the caller sets an explicit filter flag, start from an empty base so
+        // `deflate_level = Some(0)` cleanly disables inherited compression instead of
+        // silently keeping source filters.
+        build_canonical_filters(&[], opts.deflate_level, shuffle, fletcher32, elem_size)
+    } else {
+        Ok(base.to_vec())
     }
-    if let Some(level) = opts.deflate_level {
-        if level > 0 {
-            out.push(FilterDescription {
-                id: FILTER_DEFLATE,
-                name: None,
-                client_data: vec![u32::from(level.min(9))],
-            });
-        }
-    }
-    if opts.fletcher32 {
-        out.push(FilterDescription {
-            id: FILTER_FLETCHER32,
-            name: None,
-            client_data: Vec::new(),
-        });
-    }
-    out
 }
 
-fn resolve_budget_bytes(explicit: Option<u128>) -> u128 {
-    if let Some(b) = explicit {
-        return b;
+fn resolve_budget_bytes(opts: &RechunkOptions) -> Result<u128> {
+    if let Some(b) = opts.max_mem_bytes {
+        return Ok(b);
+    }
+    if !opts.fallback_budget_fraction.is_finite()
+        || opts.fallback_budget_fraction <= 0.0
+        || opts.fallback_budget_fraction > 1.0
+    {
+        return Err(OpsError::InvalidOption(
+            "fallback_budget_fraction must be in (0.0, 1.0]".into(),
+        ));
     }
     let info = probe_system_memory();
-    u128::from(info.available_bytes / 4).max(64 * 1024 * 1024)
+    let scaled = (info.available_bytes as f64 * opts.fallback_budget_fraction) as u128;
+    Ok(scaled.max(opts.fallback_min_budget_bytes).max(1))
 }
 
 #[derive(Debug, Clone)]
@@ -640,7 +599,7 @@ fn rechunk_inner(
         }
     }
 
-    let max_mem = resolve_budget_bytes(opts.max_mem_bytes);
+    let max_mem = resolve_budget_bytes(opts)?;
     let mut var_metas = Vec::new();
     let mut plans = BTreeMap::new();
     let mut max_stage_count = 1usize;
@@ -654,14 +613,14 @@ fn rechunk_inner(
                 .dimensions()
                 .iter()
                 .map(|d| {
-                    let local = join_path(&norm_gp, &d.name);
-                    if dim_names.contains(&local) {
-                        local
-                    } else {
-                        d.name.clone()
-                    }
+                    resolve_dim_path_in_ancestors(&norm_gp, &d.name, &dim_names).ok_or_else(|| {
+                        OpsError::SchemaMismatch(format!(
+                            "dimension '{}' referenced by '{rel_path}' not found in group ancestry",
+                            d.name
+                        ))
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             let shape = v.shape();
             let elem_sz = v.dtype.size().unwrap_or(1);
             let src_chunks = h5
@@ -743,6 +702,14 @@ fn rechunk_inner(
     }
 
     let target_fmt = opts.format.unwrap_or_else(|| nc_format_to_write(src_fmt));
+    let schema_vars: Vec<SchemaVar<'_>> = var_metas
+        .iter()
+        .map(|vm| SchemaVar {
+            dtype: &vm.var.dtype,
+            attributes: &vm.var.attributes,
+        })
+        .collect();
+    validate_schema_for_format(root, &schema_vars, &dims, target_fmt)?;
     let effective_fmt = match target_fmt {
         NcWriteFormat::AutoClassic => NcFormat::Cdf5,
         NcWriteFormat::Classic => NcFormat::Classic,
@@ -783,15 +750,12 @@ fn rechunk_inner(
                     Some(vm.plan.target_chunks.clone())
                 };
                 let filters = if chunk_shape.is_some() {
-                    let built = build_rechunk_filters(opts, elem_sz);
-                    if built.is_empty() {
-                        h5.as_ref()
-                            .and_then(|f| f.dataset(&h5_path(&vm.rel_path)).ok())
-                            .map(|ds| ds.filters().to_vec())
-                            .unwrap_or_default()
-                    } else {
-                        built
-                    }
+                    let src_filters = h5
+                        .as_ref()
+                        .and_then(|f| f.dataset(&h5_path(&vm.rel_path)).ok())
+                        .map(|ds| ds.filters().to_vec())
+                        .unwrap_or_default();
+                    build_rechunk_filters(&src_filters, opts, elem_sz)?
                 } else {
                     Vec::new()
                 };
@@ -1030,7 +994,14 @@ fn execute_var_rechunk(
             .collect();
         let sel = slice_for_box(&src_origin, &src_box)?;
         let raw = read_var_slab_bytes_le(nc, &vm.rel_path, &vm.var.dtype, &sel)?;
-        let transposed = transpose_bytes(&raw, &src_box, &plan.order, elem_sz)?;
+        let needs_transpose = plan.order.iter().enumerate().any(|(i, &ax)| i != ax);
+        let data = if needs_transpose {
+            let t = transpose_bytes(&raw, &src_box, &plan.order, elem_sz)?;
+            drop(raw);
+            t
+        } else {
+            raw
+        };
         let dst_origin: Vec<u64> = plan.order.iter().map(|&ax| src_origin[ax]).collect();
         let dst_box: Vec<u64> = plan.order.iter().map(|&ax| src_box[ax]).collect();
 
@@ -1079,13 +1050,14 @@ fn execute_var_rechunk(
                 .zip(&shard_origins[lin_idx])
                 .map(|(&a, &b)| a.saturating_sub(b))
                 .collect();
-            let sub_bytes = extract_box(&transposed, &dst_box, &sub_src_off, &inter_box, elem_sz)?;
             write_sub_box_to_file(
                 &shard_paths[lin_idx],
                 &shard_shapes[lin_idx],
                 &sub_dst_off,
                 &inter_box,
-                &sub_bytes,
+                &data,
+                &dst_box,
+                &sub_src_off,
                 elem_sz,
             )?;
             if !increment_coords(&mut rel, &span_extents) {
@@ -1118,55 +1090,54 @@ fn execute_var_rechunk(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct row-by-row shard scatter avoids allocating an extra intermediate sub-box buffer"
+)]
 fn write_sub_box_to_file(
     path: &Path,
     file_shape: &[u64],
     dst_origin: &[u64],
     box_shape: &[u64],
     src_bytes: &[u8],
+    src_shape: &[u64],
+    src_origin: &[u64],
     elem_sz: usize,
 ) -> Result<()> {
-    let rank = file_shape.len();
     if box_shape.contains(&0) {
         return Ok(());
     }
     let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-    if dst_origin.iter().all(|&o| o == 0) && box_shape == file_shape {
+    if src_origin.iter().all(|&o| o == 0)
+        && dst_origin.iter().all(|&o| o == 0)
+        && box_shape == file_shape
+        && box_shape == src_shape
+    {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(src_bytes)?;
         return Ok(());
     }
-    let last_len = usize::try_from(box_shape[rank - 1])
-        .map_err(|_| OpsError::InvalidOption("row length exceeds usize".into()))?;
-    let row_bytes = last_len.saturating_mul(elem_sz);
-    let src_strides = crate::common::row_major_strides(box_shape)?;
-    let dst_strides = crate::common::row_major_strides(file_shape)?;
-    let outer_dims = &box_shape[..rank - 1];
-    let outer_count = usize::try_from(checked_product_u64(outer_dims)?)
-        .map_err(|_| OpsError::InvalidOption("outer count exceeds usize".into()))?;
-    let mut coords = vec![0u64; rank - 1];
-    for _ in 0..outer_count {
-        let mut s_elem = 0u64;
-        let mut d_elem = dst_origin[rank - 1].saturating_mul(dst_strides[rank - 1]);
-        for d in 0..(rank - 1) {
-            s_elem = s_elem.saturating_add(coords[d].saturating_mul(src_strides[d]));
-            d_elem = d_elem.saturating_add(
-                dst_origin[d]
-                    .saturating_add(coords[d])
-                    .saturating_mul(dst_strides[d]),
-            );
-        }
-        let s_off = usize::try_from(s_elem)
-            .map_err(|_| OpsError::InvalidOption("src offset exceeds usize".into()))?
-            .saturating_mul(elem_sz);
-        let d_off = d_elem.saturating_mul(u64::try_from(elem_sz).unwrap_or(1));
-        file.seek(SeekFrom::Start(d_off))?;
-        if let Some(row) = src_bytes.get(s_off..s_off.saturating_add(row_bytes)) {
+    for_each_box_row(
+        src_shape,
+        src_origin,
+        file_shape,
+        dst_origin,
+        box_shape,
+        elem_sz,
+        |s_off_u64, d_off, row_bytes| {
+            let s_off = usize::try_from(s_off_u64)
+                .map_err(|_| OpsError::InvalidOption("src offset exceeds usize".into()))?;
+            let s_end = s_off
+                .checked_add(row_bytes)
+                .ok_or_else(|| OpsError::InvalidOption("src slice end overflow".into()))?;
+            let row = src_bytes.get(s_off..s_end).ok_or_else(|| {
+                OpsError::InvalidOption("shard source slice out of bounds".into())
+            })?;
+            file.seek(SeekFrom::Start(d_off))?;
             file.write_all(row)?;
-        }
-        let _ = increment_coords(&mut coords, outer_dims);
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

@@ -18,12 +18,9 @@ use hdf5_reader::{
     ChunkCache, ChunkCacheConfig, ChunkCacheStats, FileStorage, FilterRegistry, Hdf5File,
     OpenOptions, Storage, StorageBuffer,
 };
+use netcdf_core::json::JsonWriter;
 use netcdf_reader::{NcFile, NcOpenOptions};
 
-use crate::json::{
-    field_bool, field_f64, field_i32, field_opt_str, field_opt_u64, field_str, field_u64,
-    field_usize, push_str, sep,
-};
 use crate::{OpsError, Result};
 
 /// Diagnostic verbosity matching `Unidata/netcdf-c` `nc_set_log_level` (0..=5).
@@ -257,178 +254,138 @@ impl IoReport {
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(512);
         out.push('{');
+        let mut jw = JsonWriter::with_capacity(512);
+        jw.ch('{');
         let mut first = true;
-        field_u64(&mut out, &mut first, "read_ops", self.read_ops);
-        field_u64(&mut out, &mut first, "metadata_bytes", self.metadata_bytes);
-        field_u64(&mut out, &mut first, "index_bytes", self.index_bytes);
-        field_u64(&mut out, &mut first, "payload_bytes", self.payload_bytes);
-        field_u64(&mut out, &mut first, "fetched_bytes", self.fetched_bytes);
-        field_u64(&mut out, &mut first, "logical_bytes", self.logical_bytes);
-        field_u64(&mut out, &mut first, "decoded_bytes", self.decoded_bytes);
-        field_u64(
-            &mut out,
-            &mut first,
-            "coalesced_reads",
-            self.coalesced_reads,
-        );
-        field_u64(&mut out, &mut first, "prefetch_calls", self.prefetch_calls);
-        field_u64(&mut out, &mut first, "chunks_decoded", self.chunks_decoded);
-        field_u64(&mut out, &mut first, "cache_hits", self.cache_hits);
-        field_u64(&mut out, &mut first, "cache_misses", self.cache_misses);
-        field_u64(
-            &mut out,
-            &mut first,
-            "cache_evictions",
-            self.cache_evictions,
-        );
-        field_u64(
-            &mut out,
-            &mut first,
-            "re_decode_count",
-            self.re_decode_count,
-        );
-        field_f64(
-            &mut out,
-            &mut first,
-            "read_amplification",
-            self.read_amplification,
-        );
-        field_f64(
-            &mut out,
+        jw.kv_u64(&mut first, "read_ops", self.read_ops);
+        jw.kv_u64(&mut first, "metadata_bytes", self.metadata_bytes);
+        jw.kv_u64(&mut first, "index_bytes", self.index_bytes);
+        jw.kv_u64(&mut first, "payload_bytes", self.payload_bytes);
+        jw.kv_u64(&mut first, "fetched_bytes", self.fetched_bytes);
+        jw.kv_u64(&mut first, "logical_bytes", self.logical_bytes);
+        jw.kv_u64(&mut first, "decoded_bytes", self.decoded_bytes);
+        jw.kv_u64(&mut first, "coalesced_reads", self.coalesced_reads);
+        jw.kv_u64(&mut first, "prefetch_calls", self.prefetch_calls);
+        jw.kv_u64(&mut first, "chunks_decoded", self.chunks_decoded);
+        jw.kv_u64(&mut first, "cache_hits", self.cache_hits);
+        jw.kv_u64(&mut first, "cache_misses", self.cache_misses);
+        jw.kv_u64(&mut first, "cache_evictions", self.cache_evictions);
+        jw.kv_u64(&mut first, "re_decode_count", self.re_decode_count);
+        jw.kv_f64_or_null(&mut first, "read_amplification", self.read_amplification);
+        jw.kv_f64_or_null(
             &mut first,
             "decode_amplification",
             self.decode_amplification,
         );
 
-        sep(&mut out, &mut first);
-        push_str(&mut out, "index_node_reads");
-        out.push_str(":{");
+        jw.key(&mut first, "index_node_reads");
+        jw.ch('{');
         let mut kf = true;
         for (k, &v) in &self.index_node_reads {
-            field_u64(&mut out, &mut kf, k, v);
+            jw.kv_u64(&mut kf, k, v);
         }
-        out.push('}');
+        jw.ch('}');
 
-        sep(&mut out, &mut first);
-        push_str(&mut out, "index_max_depth");
-        out.push_str(":{");
+        jw.key(&mut first, "index_max_depth");
+        jw.ch('{');
         let mut df = true;
         for (k, &v) in &self.index_max_depth {
-            field_u64(&mut out, &mut df, k, v);
+            jw.kv_u64(&mut df, k, v);
         }
-        out.push('}');
+        jw.ch('}');
 
-        sep(&mut out, &mut first);
-        push_str(&mut out, "filter_timings");
-        out.push_str(":[");
+        jw.key(&mut first, "filter_timings");
+        jw.ch('[');
         for (i, ft) in self.filter_timings.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                jw.ch(',');
             }
-            out.push('{');
+            jw.ch('{');
             let mut ff = true;
-            field_i32(&mut out, &mut ff, "filter_id", i32::from(ft.filter_id));
-            field_u64(&mut out, &mut ff, "calls", ft.calls);
-            field_u64(&mut out, &mut ff, "input_bytes", ft.input_bytes);
-            field_u64(&mut out, &mut ff, "output_bytes", ft.output_bytes);
-            field_u64(&mut out, &mut ff, "duration_ns", ft.duration_ns);
-            out.push('}');
+            jw.kv_i32(&mut ff, "filter_id", i32::from(ft.filter_id));
+            jw.kv_u64(&mut ff, "calls", ft.calls);
+            jw.kv_u64(&mut ff, "input_bytes", ft.input_bytes);
+            jw.kv_u64(&mut ff, "output_bytes", ft.output_bytes);
+            jw.kv_u64(&mut ff, "duration_ns", ft.duration_ns);
+            jw.ch('}');
         }
-        out.push(']');
+        jw.ch(']');
 
-        sep(&mut out, &mut first);
-        push_str(&mut out, "variables");
-        out.push_str(":[");
+        jw.key(&mut first, "variables");
+        jw.ch('[');
         for (i, v) in self.variables.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                jw.ch(',');
             }
-            out.push('{');
+            jw.ch('{');
             let mut vf = true;
-            field_str(&mut out, &mut vf, "name", &v.name);
-            field_u64(&mut out, &mut vf, "read_ops", v.read_ops);
-            field_u64(&mut out, &mut vf, "fetched_bytes", v.fetched_bytes);
-            field_u64(&mut out, &mut vf, "logical_bytes", v.logical_bytes);
-            field_u64(&mut out, &mut vf, "decoded_bytes", v.decoded_bytes);
-            field_u64(&mut out, &mut vf, "chunks_decoded", v.chunks_decoded);
-            field_u64(&mut out, &mut vf, "cache_hits", v.cache_hits);
-            field_u64(&mut out, &mut vf, "cache_misses", v.cache_misses);
-            field_u64(&mut out, &mut vf, "cache_evictions", v.cache_evictions);
-            field_u64(&mut out, &mut vf, "re_decode_count", v.re_decode_count);
-            field_f64(
-                &mut out,
-                &mut vf,
-                "read_amplification",
-                v.read_amplification,
-            );
-            field_f64(
-                &mut out,
-                &mut vf,
-                "decode_amplification",
-                v.decode_amplification,
-            );
-            sep(&mut out, &mut vf);
-            push_str(&mut out, "advisory_hints");
-            out.push_str(":[");
+            jw.kv_str(&mut vf, "name", &v.name);
+            jw.kv_u64(&mut vf, "read_ops", v.read_ops);
+            jw.kv_u64(&mut vf, "fetched_bytes", v.fetched_bytes);
+            jw.kv_u64(&mut vf, "logical_bytes", v.logical_bytes);
+            jw.kv_u64(&mut vf, "decoded_bytes", v.decoded_bytes);
+            jw.kv_u64(&mut vf, "chunks_decoded", v.chunks_decoded);
+            jw.kv_u64(&mut vf, "cache_hits", v.cache_hits);
+            jw.kv_u64(&mut vf, "cache_misses", v.cache_misses);
+            jw.kv_u64(&mut vf, "cache_evictions", v.cache_evictions);
+            jw.kv_u64(&mut vf, "re_decode_count", v.re_decode_count);
+            jw.kv_f64_or_null(&mut vf, "read_amplification", v.read_amplification);
+            jw.kv_f64_or_null(&mut vf, "decode_amplification", v.decode_amplification);
+            jw.key(&mut vf, "advisory_hints");
+            jw.ch('[');
             for (hi, h) in v.advisory_hints.iter().enumerate() {
                 if hi > 0 {
-                    out.push(',');
+                    jw.ch(',');
                 }
-                push_str(&mut out, h);
+                jw.string(h);
             }
-            out.push(']');
-            out.push('}');
+            jw.raw("]}");
         }
-        out.push(']');
+        jw.ch(']');
 
-        sep(&mut out, &mut first);
-        push_str(&mut out, "advisory_hints");
-        out.push_str(":[");
+        jw.key(&mut first, "advisory_hints");
+        jw.ch('[');
         for (i, h) in self.advisory_hints.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                jw.ch(',');
             }
-            push_str(&mut out, h);
+            jw.string(h);
         }
-        out.push(']');
-        field_usize(&mut out, &mut first, "event_count", self.events.len());
-        out.push('}');
-        out
+        jw.ch(']');
+        jw.kv_usize(&mut first, "event_count", self.events.len());
+        jw.ch('}');
+        jw.into_string()
     }
 
     /// Export captured trace events as Chrome Trace Event JSONL (one JSON object per line).
     pub fn to_chrome_trace_jsonl(&self) -> String {
         let pid = std::process::id();
-        let mut lines = String::new();
+        let mut out = String::new();
         for ev in &self.events {
-            lines.push('{');
+            let mut jw = JsonWriter::with_capacity(128);
+            jw.ch('{');
             let mut first = true;
-            field_str(&mut lines, &mut first, "ph", "X");
-            field_str(&mut lines, &mut first, "name", &ev.name);
-            field_str(&mut lines, &mut first, "cat", ev.phase.as_str());
-            field_u64(&mut lines, &mut first, "ts", ev.ts_ns / 1000);
-            field_u64(&mut lines, &mut first, "dur", ev.duration_ns / 1000);
-            field_u64(&mut lines, &mut first, "pid", u64::from(pid));
-            field_u64(&mut lines, &mut first, "tid", ev.thread_id);
-            sep(&mut lines, &mut first);
-            push_str(&mut lines, "args");
-            lines.push_str(":{");
+            jw.kv_str(&mut first, "ph", "X");
+            jw.kv_str(&mut first, "name", &ev.name);
+            jw.kv_str(&mut first, "cat", ev.phase.as_str());
+            jw.kv_u64(&mut first, "ts", ev.ts_ns / 1000);
+            jw.kv_u64(&mut first, "dur", ev.duration_ns / 1000);
+            jw.kv_u64(&mut first, "pid", u64::from(pid));
+            jw.kv_u64(&mut first, "tid", ev.thread_id);
+            jw.key(&mut first, "args");
+            jw.ch('{');
             let mut af = true;
-            field_opt_str(&mut lines, &mut af, "variable", ev.variable.as_deref());
-            field_u64(&mut lines, &mut af, "offset", ev.offset);
-            field_u64(&mut lines, &mut af, "bytes", ev.bytes);
-            field_opt_u64(
-                &mut lines,
-                &mut af,
-                "filter_id",
-                ev.filter_id.map(u64::from),
-            );
+            jw.kv_opt_str(&mut af, "variable", ev.variable.as_deref());
+            jw.kv_u64(&mut af, "offset", ev.offset);
+            jw.kv_u64(&mut af, "bytes", ev.bytes);
+            jw.kv_opt_u64(&mut af, "filter_id", ev.filter_id.map(u64::from));
             if let Some(hit) = ev.cache_hit {
-                field_bool(&mut lines, &mut af, "cache_hit", hit);
+                jw.kv_bool(&mut af, "cache_hit", hit);
             }
-            lines.push_str("}}\n");
+            jw.raw("}}\n");
+            out.push_str(&jw.into_string());
         }
-        lines
+        out
     }
 }
 
@@ -1057,32 +1014,39 @@ pub fn profile_netcdf_read(
     let telemetry = Arc::new(IoTelemetry::new(cfg));
     let file_path = path.as_ref();
 
-    let mut nc_opts = NcOpenOptions::default();
-    if let Some(bytes) = opts.chunk_cache_bytes {
-        nc_opts.chunk_cache_bytes = bytes;
-    }
-    if let Some(slots) = opts.chunk_cache_slots {
-        nc_opts.chunk_cache_slots = slots;
-    }
-
-    let raw_nc = open_profiled_nc(file_path, nc_opts, Arc::clone(&telemetry))?;
-    let format = raw_nc.format();
-    let var_paths: Vec<String> = match variables {
-        Some(list) => list.to_vec(),
-        None => {
-            let mut groups = Vec::new();
-            crate::common::collect_groups(raw_nc.root_group()?, "", &mut groups);
-            let mut out = Vec::new();
-            for (gp, grp) in groups {
-                for v in &grp.variables {
-                    out.push(crate::common::join_path(&gp, &v.name));
-                }
-            }
-            out
-        }
+    // Probe container magic on a non-profiled handle so NetCDF-4 files are
+    // opened exactly once through `open_profiled_hdf5` (zero double-counting).
+    let is_classic = {
+        let probe = FileStorage::open(file_path)?;
+        probe.len() >= 4
+            && probe
+                .read_range(0, 4)
+                .is_ok_and(|b| matches!(b.as_ref(), [b'C', b'D', b'F', 1 | 2 | 5]))
     };
 
-    if crate::common::is_classic_format(format) {
+    if is_classic {
+        let mut nc_opts = NcOpenOptions::default();
+        if let Some(bytes) = opts.chunk_cache_bytes {
+            nc_opts.chunk_cache_bytes = bytes;
+        }
+        if let Some(slots) = opts.chunk_cache_slots {
+            nc_opts.chunk_cache_slots = slots;
+        }
+        let raw_nc = open_profiled_nc(file_path, nc_opts, Arc::clone(&telemetry))?;
+        let var_paths: Vec<String> = match variables {
+            Some(list) => list.to_vec(),
+            None => {
+                let mut groups = Vec::new();
+                crate::common::collect_groups(raw_nc.root_group()?, "", &mut groups);
+                let mut out = Vec::new();
+                for (gp, grp) in groups {
+                    for v in &grp.variables {
+                        out.push(crate::common::join_path(&gp, &v.name));
+                    }
+                }
+                out
+            }
+        };
         for vp in &var_paths {
             let var = raw_nc.variable(vp)?;
             let elem_sz = var.dtype.size().unwrap_or(1) as u64;
@@ -1105,6 +1069,39 @@ pub fn profile_netcdf_read(
         h5_opts.chunk_cache_slots = slots;
     }
     let h5 = open_profiled_hdf5(file_path, h5_opts, Arc::clone(&telemetry))?;
+    let var_paths: Vec<String> = match variables {
+        Some(list) => list.to_vec(),
+        None => {
+            let mut out = Vec::new();
+            let mut stack = vec![("/".to_string(), h5.root_group()?)];
+            while let Some((gp, grp)) = stack.pop() {
+                for ds in grp.datasets()? {
+                    let class_attr = ds
+                        .attributes()
+                        .into_iter()
+                        .find(|a| a.name == "CLASS")
+                        .and_then(|a| a.read_string().ok());
+                    let name_attr = ds
+                        .attributes()
+                        .into_iter()
+                        .find(|a| a.name == "NAME")
+                        .and_then(|a| a.read_string().ok());
+                    if crate::common::is_hidden_dim_scale_attr(
+                        class_attr.as_deref(),
+                        name_attr.as_deref(),
+                    ) {
+                        continue;
+                    }
+                    out.push(crate::common::join_path(&gp, ds.name()));
+                }
+                for child in grp.groups()? {
+                    let cp = crate::common::join_path(&gp, child.name());
+                    stack.push((cp, child));
+                }
+            }
+            out
+        }
+    };
     let cache_cfg = ChunkCacheConfig {
         max_bytes: opts
             .chunk_cache_bytes

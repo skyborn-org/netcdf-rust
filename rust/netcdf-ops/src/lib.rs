@@ -14,7 +14,6 @@
 //!   diagnostics.
 
 mod common;
-mod json;
 mod nc4_sink;
 pub mod ops;
 pub mod rechunk;

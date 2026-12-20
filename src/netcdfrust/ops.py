@@ -5,9 +5,14 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
+
+_TRACE_LOCK = threading.Lock()
+_TRACE_DEPTH = 0
+_TRACE_SAVED_LEVEL: int | None = None
 
 
 @dataclass
@@ -35,19 +40,27 @@ class TraceIoReport:
 
 @contextlib.contextmanager
 def trace_io(level: str = "summary") -> Iterator[TraceIoReport]:
-    """Context manager activating ``NETCDFRUST_LOG_LEVEL`` diagnostics and collecting reports."""
+    """Context manager activating ``NETCDFRUST_LOG_LEVEL`` diagnostics with thread-safe refcounting."""
     from ._netcdfrust_rs import get_log_level, set_log_level
 
-    prev = get_log_level()
-    env_raw = os.environ.get("NETCDFRUST_LOG_LEVEL")
-    if env_raw is not None:
-        set_log_level(env_raw)
-    elif level in ("detailed", "trace"):
-        set_log_level(5)
-    elif level == "summary":
-        set_log_level(3)
+    global _TRACE_DEPTH, _TRACE_SAVED_LEVEL
+    with _TRACE_LOCK:
+        if _TRACE_DEPTH == 0:
+            _TRACE_SAVED_LEVEL = get_log_level()
+        _TRACE_DEPTH += 1
+        env_raw = os.environ.get("NETCDFRUST_LOG_LEVEL")
+        if env_raw is not None:
+            set_log_level(env_raw)
+        elif level in ("detailed", "trace"):
+            set_log_level(5)
+        elif level == "summary":
+            set_log_level(3)
     report = TraceIoReport(level=level)
     try:
         yield report
     finally:
-        set_log_level(prev)
+        with _TRACE_LOCK:
+            _TRACE_DEPTH -= 1
+            if _TRACE_DEPTH == 0 and _TRACE_SAVED_LEVEL is not None:
+                set_log_level(_TRACE_SAVED_LEVEL)
+                _TRACE_SAVED_LEVEL = None

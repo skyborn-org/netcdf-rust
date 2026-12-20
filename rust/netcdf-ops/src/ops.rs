@@ -9,22 +9,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use hdf5_core::{FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE};
+use hdf5_core::{FilterDescription, FILTER_SHUFFLE};
 use hdf5_reader::Hdf5File;
+use netcdf_core::json::JsonWriter;
 use netcdf_core::{NcAttribute, NcFormat, NcGroup, NcType, NcVariable};
 use netcdf_planner::run_with_threads;
 use netcdf_reader::NcFile;
 use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter};
 
 use crate::common::{
-    append_history_attr, apply_classic_fill_attr, atomic_write_file, checked_product_u64,
-    classic_write_slab_bytes, collect_groups, default_fill_bytes_le, extract_fill_bytes_le,
-    format_label, h5_path, increment_coords, is_classic_format, is_coord_var, is_nc4_write_format,
-    join_path, nc_format_to_write, nc_type_to_h5, normalize_rel_path, read_var_all_bytes_le,
-    read_var_slab_bytes_le, schema_add_variable, slice_for_box, split_parent_leaf,
-    validate_attr_for_format, validate_dtype_for_format,
+    append_history_attr, apply_classic_fill_attr, atomic_write_file, build_canonical_filters,
+    check_chunk_nonzero, checked_product_u64, classic_write_slab_bytes, collect_groups,
+    default_fill_bytes_le, extract_fill_bytes_le, format_label, h5_path, increment_coords,
+    is_classic_format, is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
+    nc_format_to_write, nc_type_to_h5, normalize_rel_path, read_var_all_bytes_le,
+    read_var_slab_bytes_le, resolve_dim_path_in_ancestors, schema_add_variable, slice_for_box,
+    split_parent_leaf, validate_attr_for_format, validate_dtype_for_format,
 };
-use crate::json::{field_bool, field_str, field_u64, field_usize, push_str, sep};
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::telemetry::{log_message, LogLevel};
 use crate::{OpsError, Result};
@@ -92,70 +93,42 @@ pub struct OperationReport {
 impl OperationReport {
     /// Serialize the report to RFC 8259 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(256);
-        out.push('{');
+        let mut jw = JsonWriter::with_capacity(256);
+        jw.ch('{');
         let mut first = true;
-        field_bool(&mut out, &mut first, "dry_run", self.dry_run);
-        field_str(
-            &mut out,
-            &mut first,
-            "target_format",
-            &self.plan.target_format,
-        );
-        field_u64(
-            &mut out,
-            &mut first,
-            "raw_chunks_copied",
-            self.raw_chunks_copied,
-        );
-        field_u64(&mut out, &mut first, "chunks_recoded", self.chunks_recoded);
-        field_u64(
-            &mut out,
-            &mut first,
-            "raw_bytes_total",
-            self.plan.raw_bytes_total,
-        );
-        field_u64(
-            &mut out,
+        jw.kv_bool(&mut first, "dry_run", self.dry_run);
+        jw.kv_str(&mut first, "target_format", &self.plan.target_format);
+        jw.kv_u64(&mut first, "raw_chunks_copied", self.raw_chunks_copied);
+        jw.kv_u64(&mut first, "chunks_recoded", self.chunks_recoded);
+        jw.kv_u64(&mut first, "raw_bytes_total", self.plan.raw_bytes_total);
+        jw.kv_u64(
             &mut first,
             "logical_bytes_total",
             self.plan.logical_bytes_total,
         );
-        sep(&mut out, &mut first);
-        push_str(&mut out, "entries");
-        out.push_str(":[");
+        jw.key(&mut first, "entries");
+        jw.ch('[');
         for (i, e) in self.plan.entries.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                jw.ch(',');
             }
-            out.push('{');
+            jw.ch('{');
             let mut ef = true;
-            field_str(&mut out, &mut ef, "variable", &e.variable);
-            field_str(&mut out, &mut ef, "mode", e.mode.as_str());
-            field_u64(
-                &mut out,
-                &mut ef,
-                "estimated_raw_bytes",
-                e.estimated_raw_bytes,
-            );
-            field_u64(
-                &mut out,
+            jw.kv_str(&mut ef, "variable", &e.variable);
+            jw.kv_str(&mut ef, "mode", e.mode.as_str());
+            jw.kv_u64(&mut ef, "estimated_raw_bytes", e.estimated_raw_bytes);
+            jw.kv_u64(
                 &mut ef,
                 "estimated_logical_bytes",
                 e.estimated_logical_bytes,
             );
-            field_str(&mut out, &mut ef, "reason", &e.reason);
-            out.push('}');
+            jw.kv_str(&mut ef, "reason", &e.reason);
+            jw.ch('}');
         }
-        out.push(']');
-        field_usize(
-            &mut out,
-            &mut first,
-            "variable_count",
-            self.plan.entries.len(),
-        );
-        out.push('}');
-        out
+        jw.ch(']');
+        jw.kv_usize(&mut first, "variable_count", self.plan.entries.len());
+        jw.ch('}');
+        jw.into_string()
     }
 }
 
@@ -360,74 +333,85 @@ fn resolve_var_dim_paths(lv: &LogicalVar, known_dims: &BTreeSet<String>) -> Vec<
         .dimensions()
         .iter()
         .map(|d| {
-            let local = join_path(&lv.group_path, &d.name);
-            if known_dims.contains(&local) {
-                return local;
-            }
-            let mut cur = lv.group_path.as_str();
-            loop {
-                let (parent, _) = split_parent_leaf(cur);
-                let cand = join_path(parent, &d.name);
-                if known_dims.contains(&cand) {
-                    return cand;
-                }
-                if cur.is_empty() {
-                    break;
-                }
-                cur = parent;
-            }
-            local
+            resolve_dim_path_in_ancestors(&lv.group_path, &d.name, known_dims)
+                .unwrap_or_else(|| join_path(&lv.group_path, &d.name))
         })
         .collect()
+}
+
+fn raw_concat_attrs_match(a: &[NcAttribute], b: &[NcAttribute]) -> bool {
+    for key in ["_FillValue", "scale_factor", "add_offset"] {
+        let va = a.iter().find(|x| x.name == key).map(|x| &x.value);
+        let vb = b.iter().find(|x| x.name == key).map(|x| &x.value);
+        if va != vb {
+            return false;
+        }
+    }
+    true
+}
+
+fn batch_len_axis0(shape: &[u64], elem_size: usize, max_mem_bytes: Option<u128>) -> u64 {
+    let Some(&dim0) = shape.first() else {
+        return 0;
+    };
+    if dim0 == 0 {
+        return 0;
+    }
+    let Some(budget) = max_mem_bytes else {
+        return dim0;
+    };
+    let row_elems = shape[1..]
+        .iter()
+        .fold(1u128, |acc, &d| acc.saturating_mul(u128::from(d)));
+    let row_bytes = row_elems
+        .saturating_mul(u128::try_from(elem_size.max(1)).unwrap_or(1))
+        .max(1);
+    let rows = (budget / row_bytes).max(1);
+    u64::try_from(rows).unwrap_or(dim0).min(dim0)
+}
+
+fn stream_copy_var_slabs<F>(
+    nc: &NcFile,
+    path: &str,
+    dtype: &NcType,
+    shape: &[u64],
+    max_mem_bytes: Option<u128>,
+    mut write_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&[u64], &[u64], &[u8]) -> Result<()>,
+{
+    if shape.contains(&0) {
+        return Ok(());
+    }
+    if shape.is_empty() {
+        let bytes = read_var_all_bytes_le(nc, path, dtype)?;
+        return write_fn(&[], &[], &bytes);
+    }
+    let elem_sz = dtype.size().unwrap_or(1);
+    let step = batch_len_axis0(shape, elem_sz, max_mem_bytes);
+    let total0 = shape[0];
+    let mut off0 = 0u64;
+    while off0 < total0 {
+        let take = step.min(total0.saturating_sub(off0));
+        let mut origin = vec![0u64; shape.len()];
+        origin[0] = off0;
+        let mut box_shape = shape.to_vec();
+        box_shape[0] = take;
+        let sel = slice_for_box(&origin, &box_shape)?;
+        let bytes = read_var_slab_bytes_le(nc, path, dtype, &sel)?;
+        write_fn(&origin, &box_shape, &bytes)?;
+        off0 = off0.saturating_add(take);
+    }
+    Ok(())
 }
 
 fn apply_filter_override(
     base: &[FilterDescription],
     ov: &VarOverride,
     elem_size: usize,
-) -> Vec<FilterDescription> {
-    if ov.deflate_level.is_none() && ov.shuffle.is_none() && ov.fletcher32.is_none() {
-        return base.to_vec();
-    }
-    let had_shuffle = base.iter().any(|f| f.id == FILTER_SHUFFLE);
-    let had_fletcher = base.iter().any(|f| f.id == FILTER_FLETCHER32);
-    let had_deflate = base
-        .iter()
-        .find(|f| f.id == FILTER_DEFLATE)
-        .and_then(|f| f.client_data.first().copied());
-
-    let use_fletcher = ov.fletcher32.unwrap_or(had_fletcher);
-    let use_shuffle = ov.shuffle.unwrap_or(had_shuffle);
-    let deflate = match ov.deflate_level {
-        Some(0) => None,
-        Some(lvl) => Some(u32::from(lvl.min(9))),
-        None => had_deflate,
-    };
-
-    // Match netcdf-c canonical write pipeline order: shuffle -> deflate -> fletcher32.
-    let mut out = Vec::new();
-    if use_shuffle {
-        out.push(FilterDescription {
-            id: FILTER_SHUFFLE,
-            name: None,
-            client_data: vec![u32::try_from(elem_size.max(1)).unwrap_or(1)],
-        });
-    }
-    if let Some(level) = deflate {
-        out.push(FilterDescription {
-            id: FILTER_DEFLATE,
-            name: None,
-            client_data: vec![level],
-        });
-    }
-    if use_fletcher {
-        out.push(FilterDescription {
-            id: FILTER_FLETCHER32,
-            name: None,
-            client_data: Vec::new(),
-        });
-    }
-    out
+) -> Result<Vec<FilterDescription>> {
+    build_canonical_filters(base, ov.deflate_level, ov.shuffle, ov.fletcher32, elem_size)
 }
 
 fn filters_match(a: &[FilterDescription], b: &[FilterDescription]) -> bool {
@@ -447,9 +431,14 @@ fn open_h5_if_nc4(path: &Path, fmt: NcFormat) -> Result<Option<Hdf5File>> {
     }
 }
 
-fn validate_schema_for_format(
+pub(crate) struct SchemaVar<'a> {
+    pub(crate) dtype: &'a NcType,
+    pub(crate) attributes: &'a [NcAttribute],
+}
+
+pub(crate) fn validate_schema_for_format(
     root: &NcGroup,
-    vars: &[LogicalVar],
+    vars: &[SchemaVar<'_>],
     dims: &[(String, u64, bool)],
     target: NcWriteFormat,
 ) -> Result<()> {
@@ -480,8 +469,8 @@ fn validate_schema_for_format(
         validate_attr_for_format(&attr.name, &attr.value, target)?;
     }
     for lv in vars {
-        validate_dtype_for_format(&lv.var.dtype, target)?;
-        for attr in &lv.var.attributes {
+        validate_dtype_for_format(lv.dtype, target)?;
+        for attr in lv.attributes {
             validate_attr_for_format(&attr.name, &attr.value, target)?;
         }
     }
@@ -626,19 +615,24 @@ fn concat_netcdf_inner(
         if let Some(h5) = first_h5.as_ref() {
             let ds = h5.dataset(&h5_path(&lv.rel_path))?;
             let cs = ds.chunk_shape().map(|c| c.to_vec());
+            if let Some(ref c) = cs {
+                check_chunk_nonzero(c, &lv.rel_path)?;
+            }
             let filters = ds.filters().to_vec();
+            let le_ok = is_little_endian_datatype(ds.dtype());
             let vdims = resolve_var_dim_paths(lv, &first_dim_names);
             let agg_axis = vdims
                 .iter()
                 .position(|dn| dn == &opts.dim || split_parent_leaf(dn).1 == opts.dim);
-            let raw_ok = match (&cs, opts.mode, agg_axis) {
-                (Some(_), ConcatMode::NewDim, _) => true,
-                (Some(c), ConcatMode::Record, Some(0)) => {
-                    inputs.len() == 1 || first_dim_len_for(&lv.var, 0) % c[0] == 0
-                }
-                (Some(_), ConcatMode::Record, None) => true,
-                _ => false,
-            };
+            let raw_ok = le_ok
+                && match (&cs, opts.mode, agg_axis) {
+                    (Some(_), ConcatMode::NewDim, _) => true,
+                    (Some(c), ConcatMode::Record, Some(0)) => {
+                        inputs.len() == 1 || first_dim_len_for(&lv.var, 0) % c[0] == 0
+                    }
+                    (Some(_), ConcatMode::Record, None) => true,
+                    _ => false,
+                };
             per_var_raw_ok.insert(lv.rel_path.clone(), raw_ok);
             per_var_chunk.insert(lv.rel_path.clone(), cs);
             per_var_filters.insert(lv.rel_path.clone(), filters);
@@ -729,6 +723,9 @@ fn concat_netcdf_inner(
                 let ds = c_h5.dataset(&h5_path(&lv.rel_path))?;
                 let first_ds = f_h5.dataset(&h5_path(&lv.rel_path))?;
                 let cs = ds.chunk_shape().map(|c| c.to_vec());
+                if let Some(ref c) = cs {
+                    check_chunk_nonzero(c, &lv.rel_path)?;
+                }
                 let filters = ds.filters().to_vec();
                 let exp_cs = per_var_chunk.get(&lv.rel_path).and_then(|v| v.as_deref());
                 let exp_fl = per_var_filters
@@ -746,9 +743,12 @@ fn concat_netcdf_inner(
                     (Some(_), ConcatMode::Record, None) => true,
                     _ => false,
                 };
-                if cs.as_deref() != exp_cs
+                if !is_little_endian_datatype(ds.dtype())
+                    || cs.as_deref() != exp_cs
                     || !filters_match(&filters, exp_fl)
                     || ds.byte_order() != first_ds.byte_order()
+                    || ds.fill_time() != first_ds.fill_time()
+                    || !raw_concat_attrs_match(&first_lv.var.attributes, &lv.var.attributes)
                     || !aligned
                 {
                     per_var_raw_ok.insert(lv.rel_path.clone(), false);
@@ -948,22 +948,34 @@ fn concat_classic(
                 if file_idx > 0 && agg_axis.is_none() {
                     continue;
                 }
-                let bytes = read_var_all_bytes_le(&nc, &lv.rel_path, &lv.var.dtype)?;
-                let mut shape = lv.var.shape();
-                if opts.mode == ConcatMode::NewDim {
-                    shape.insert(0, 1);
+                let shape = lv.var.shape();
+                if shape.contains(&0) {
+                    continue;
                 }
-                let mut origin = vec![0u64; shape.len()];
-                if let Some(axis) = agg_axis {
-                    origin[axis] = agg_cursor;
-                }
-                classic_write_slab_bytes(
-                    &mut sw,
-                    var_ids[vidx],
+                stream_copy_var_slabs(
+                    &nc,
+                    &lv.rel_path,
                     &lv.var.dtype,
-                    &origin,
                     &shape,
-                    &bytes,
+                    opts.max_mem_bytes,
+                    |sub_orig, sub_box, bytes| {
+                        let mut out_shape = sub_box.to_vec();
+                        let mut origin = sub_orig.to_vec();
+                        if opts.mode == ConcatMode::NewDim {
+                            out_shape.insert(0, 1);
+                            origin.insert(0, agg_cursor);
+                        } else if let Some(axis) = agg_axis {
+                            origin[axis] = origin[axis].saturating_add(agg_cursor);
+                        }
+                        classic_write_slab_bytes(
+                            &mut sw,
+                            var_ids[vidx],
+                            &lv.var.dtype,
+                            &origin,
+                            &out_shape,
+                            bytes,
+                        )
+                    },
                 )?;
                 recoded = recoded.saturating_add(1);
             }
@@ -1124,21 +1136,50 @@ fn concat_nc4(
                     }
                 }
 
-                // Fallback: decode slab and re-encode.
-                let bytes = read_var_all_bytes_le(&nc, &lv.rel_path, &lv.var.dtype)?;
-                let mut slab_shape = lv.var.shape();
-                if opts.mode == ConcatMode::NewDim && agg_axis == Some(0) {
-                    slab_shape.insert(0, 1);
+                // Fallback: stream decode slab bounded by max_mem_bytes and re-encode.
+                let shape = lv.var.shape();
+                if shape.contains(&0) {
+                    continue;
                 }
-                let mut origin = vec![0u64; slab_shape.len()];
-                if let Some(axis) = agg_axis {
-                    origin[axis] = agg_cursor;
-                }
-                if sink.chunk_shape(vidx).is_some() {
-                    sink.write_slab(vidx, &origin, &slab_shape, &bytes)?;
+                let is_chunked = sink.chunk_shape(vidx).is_some();
+                let elem_sz = lv.var.dtype.size().unwrap_or(1) as u64;
+                stream_copy_var_slabs(
+                    &nc,
+                    &lv.rel_path,
+                    &lv.var.dtype,
+                    &shape,
+                    opts.max_mem_bytes,
+                    |sub_orig, sub_box, bytes| {
+                        let mut slab_shape = sub_box.to_vec();
+                        let mut origin = sub_orig.to_vec();
+                        if opts.mode == ConcatMode::NewDim && agg_axis == Some(0) {
+                            slab_shape.insert(0, 1);
+                            origin.insert(0, agg_cursor);
+                        } else if let Some(axis) = agg_axis {
+                            origin[axis] = origin[axis].saturating_add(agg_cursor);
+                        }
+                        if is_chunked {
+                            sink.write_slab(vidx, &origin, &slab_shape, bytes)?;
+                        } else {
+                            let elem_off = if shape.is_empty() {
+                                0
+                            } else {
+                                let row_elems = shape[1..]
+                                    .iter()
+                                    .fold(1u64, |acc, &d| acc.saturating_mul(d));
+                                sub_orig[0].saturating_mul(row_elems)
+                            };
+                            sink.write_contiguous_at(
+                                vidx,
+                                elem_off.saturating_mul(elem_sz),
+                                bytes,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                if is_chunked {
                     recoded = recoded.saturating_add(1);
-                } else {
-                    sink.write_contiguous_at(vidx, 0, &bytes)?;
                 }
             }
             agg_cursor = agg_cursor.saturating_add(step_len);
@@ -1212,6 +1253,18 @@ fn subset_netcdf_inner(
         }
     }
 
+    // Reject hyperslab keys that do not match any selected dimension.
+    for key in opts.hyperslab.keys() {
+        let matched = all_dims
+            .iter()
+            .any(|(dname, _, _)| dname == key || split_parent_leaf(dname).1 == key);
+        if !matched {
+            return Err(OpsError::InvalidOption(format!(
+                "hyperslab dimension '{key}' does not exist in input"
+            )));
+        }
+    }
+
     // Resolve hyperslab ranges per dimension.
     let mut dim_slabs: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     let mut out_dims: Vec<(String, u64, bool)> = Vec::new();
@@ -1264,10 +1317,12 @@ fn subset_netcdf_inner(
         let can_raw = if let Some(h5_file) = h5.as_ref() {
             let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
             if let Some(cs) = ds.chunk_shape() {
-                vdims.iter().zip(cs).all(|(dn, &c)| {
-                    let (start, _, stride) = dim_slabs[dn];
-                    stride == 1 && start % c == 0
-                })
+                check_chunk_nonzero(cs, &lv.rel_path)?;
+                is_little_endian_datatype(ds.dtype())
+                    && vdims.iter().zip(cs).all(|(dn, &c)| {
+                        let (start, _, stride) = dim_slabs[dn];
+                        stride == 1 && start % c == 0
+                    })
             } else {
                 false
             }
@@ -1325,6 +1380,7 @@ fn subset_netcdf_inner(
             &known_dims,
             &dim_slabs,
             &root_attrs,
+            opts.max_mem_bytes,
         )?
     } else {
         subset_write_nc4(
@@ -1339,6 +1395,7 @@ fn subset_netcdf_inner(
             &dim_slabs,
             &root_attrs,
             &var_raw_flags,
+            opts.max_mem_bytes,
         )?
     };
 
@@ -1351,13 +1408,18 @@ fn subset_netcdf_inner(
     })
 }
 
-fn read_strided_slab_bytes_le(
+fn stream_strided_slab_bytes_le<F>(
     nc: &NcFile,
     path: &str,
     dtype: &NcType,
     vdims: &[String],
     dim_slabs: &BTreeMap<String, (u64, u64, u64)>,
-) -> Result<(Vec<u64>, Vec<u8>)> {
+    max_mem_bytes: Option<u128>,
+    mut write_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&[u64], &[u64], &[u8]) -> Result<()>,
+{
     let mut selections = Vec::with_capacity(vdims.len());
     let mut out_shape = Vec::with_capacity(vdims.len());
     for dn in vdims {
@@ -1374,9 +1436,47 @@ fn read_strided_slab_bytes_le(
             step: stride,
         });
     }
-    let sel = netcdf_core::NcSliceInfo { selections };
-    let bytes = read_var_slab_bytes_le(nc, path, dtype, &sel)?;
-    Ok((out_shape, bytes))
+    if out_shape.contains(&0) {
+        return Ok(());
+    }
+    if out_shape.is_empty() {
+        let sel = netcdf_core::NcSliceInfo { selections };
+        let bytes = read_var_slab_bytes_le(nc, path, dtype, &sel)?;
+        return write_fn(&[], &[], &bytes);
+    }
+    let elem_sz = dtype.size().unwrap_or(1);
+    let step_out0 = batch_len_axis0(&out_shape, elem_sz, max_mem_bytes);
+    let (start0, stop0, stride0) = dim_slabs[&vdims[0]];
+    let mut out_off0 = 0u64;
+    while out_off0 < out_shape[0] {
+        let take = step_out0.min(out_shape[0].saturating_sub(out_off0));
+        let src_start0 = start0.saturating_add(out_off0.saturating_mul(stride0));
+        let src_stop0 = src_start0
+            .saturating_add(take.saturating_sub(1).saturating_mul(stride0))
+            .saturating_add(1)
+            .min(stop0);
+        let mut sub_sel = selections.clone();
+        sub_sel[0] = netcdf_core::NcSliceInfoElem::Slice {
+            start: src_start0,
+            end: src_stop0,
+            step: stride0,
+        };
+        let bytes = read_var_slab_bytes_le(
+            nc,
+            path,
+            dtype,
+            &netcdf_core::NcSliceInfo {
+                selections: sub_sel,
+            },
+        )?;
+        let mut origin = vec![0u64; out_shape.len()];
+        origin[0] = out_off0;
+        let mut box_shape = out_shape.clone();
+        box_shape[0] = take;
+        write_fn(&origin, &box_shape, &bytes)?;
+        out_off0 = out_off0.saturating_add(take);
+    }
+    Ok(())
 }
 
 #[expect(
@@ -1392,6 +1492,7 @@ fn subset_write_classic(
     known_dims: &BTreeSet<String>,
     dim_slabs: &BTreeMap<String, (u64, u64, u64)>,
     root_attrs: &[NcAttribute],
+    max_mem_bytes: Option<u128>,
 ) -> Result<(u64, u64)> {
     atomic_write_file(output, |writer| {
         let mut schema = StreamingNcSchema::new();
@@ -1430,19 +1531,24 @@ fn subset_write_classic(
         let mut recoded = 0u64;
         for (vidx, lv) in selected_vars.iter().enumerate() {
             let vdims = resolve_var_dim_paths(lv, known_dims);
-            let (out_shape, bytes) =
-                read_strided_slab_bytes_le(nc, &lv.rel_path, &lv.var.dtype, &vdims, dim_slabs)?;
-            let origin = vec![0u64; out_shape.len()];
-            if !out_shape.contains(&0) {
-                classic_write_slab_bytes(
-                    &mut sw,
-                    var_ids[vidx],
-                    &lv.var.dtype,
-                    &origin,
-                    &out_shape,
-                    &bytes,
-                )?;
-            }
+            stream_strided_slab_bytes_le(
+                nc,
+                &lv.rel_path,
+                &lv.var.dtype,
+                &vdims,
+                dim_slabs,
+                max_mem_bytes,
+                |origin, box_shape, bytes| {
+                    classic_write_slab_bytes(
+                        &mut sw,
+                        var_ids[vidx],
+                        &lv.var.dtype,
+                        origin,
+                        box_shape,
+                        bytes,
+                    )
+                },
+            )?;
             recoded = recoded.saturating_add(1);
         }
         let _ = sw.finish()?;
@@ -1466,6 +1572,7 @@ fn subset_write_nc4(
     dim_slabs: &BTreeMap<String, (u64, u64, u64)>,
     root_attrs: &[NcAttribute],
     var_raw_flags: &[bool],
+    max_mem_bytes: Option<u128>,
 ) -> Result<(u64, u64)> {
     let out_dim_map: BTreeMap<&str, u64> =
         out_dims.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
@@ -1591,16 +1698,31 @@ fn subset_write_nc4(
                 }
             }
 
-            let (out_shape, bytes) =
-                read_strided_slab_bytes_le(nc, &lv.rel_path, &lv.var.dtype, &vdims, dim_slabs)?;
-            let origin = vec![0u64; out_shape.len()];
-            if !out_shape.contains(&0) {
-                if sink.chunk_shape(vidx).is_some() {
-                    sink.write_slab(vidx, &origin, &out_shape, &bytes)?;
-                } else {
-                    sink.write_contiguous_at(vidx, 0, &bytes)?;
-                }
-            }
+            let is_chunked = sink.chunk_shape(vidx).is_some();
+            let elem_sz = lv.var.dtype.size().unwrap_or(1) as u64;
+            let row_elems = sink.shape(vidx).get(1..).map_or(1u64, |rest| {
+                rest.iter().fold(1u64, |acc, &d| acc.saturating_mul(d))
+            });
+            stream_strided_slab_bytes_le(
+                nc,
+                &lv.rel_path,
+                &lv.var.dtype,
+                &vdims,
+                dim_slabs,
+                max_mem_bytes,
+                |origin, box_shape, bytes| {
+                    if is_chunked {
+                        sink.write_slab(vidx, origin, box_shape, bytes)
+                    } else {
+                        let elem_off = origin
+                            .first()
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_mul(row_elems);
+                        sink.write_contiguous_at(vidx, elem_off.saturating_mul(elem_sz), bytes)
+                    }
+                },
+            )?;
             recoded = recoded.saturating_add(1);
         }
 
@@ -1633,14 +1755,31 @@ fn convert_netcdf_inner(
     let root = nc.root_group()?;
     let vars = discover_variables(root, None);
     let mut dims = discover_dims(root);
-    let known_dims: BTreeSet<String> = dims.iter().map(|d| d.0.clone()).collect();
+    let mut known_dims: BTreeSet<String> = dims.iter().map(|d| d.0.clone()).collect();
+    // Register synthetic dimensions (e.g. `phony_dim_*` from plain HDF5 files)
+    // that appear on variables without explicit NetCDF-4 dimension scales.
+    for lv in &vars {
+        let vdims = resolve_var_dim_paths(lv, &known_dims);
+        for (dim_obj, dpath) in lv.var.dimensions().iter().zip(vdims) {
+            if known_dims.insert(dpath.clone()) {
+                dims.push((dpath, dim_obj.size, dim_obj.is_unlimited));
+            }
+        }
+    }
     apply_unlimited_flags(
         &mut dims,
         opts.fix_all_unlimited,
         &opts.fix_unlimited,
         &opts.make_unlimited,
     );
-    validate_schema_for_format(root, &vars, &dims, opts.kind)?;
+    let schema_vars: Vec<SchemaVar<'_>> = vars
+        .iter()
+        .map(|lv| SchemaVar {
+            dtype: &lv.var.dtype,
+            attributes: &lv.var.attributes,
+        })
+        .collect();
+    validate_schema_for_format(root, &schema_vars, &dims, opts.kind)?;
 
     let effective_fmt = match opts.kind {
         NcWriteFormat::AutoClassic => NcFormat::Cdf5,
@@ -1679,6 +1818,9 @@ fn convert_netcdf_inner(
             (None, Vec::new())
         };
 
+        if let Some(ov_cs) = ov.and_then(|o| o.chunk_shape.as_ref()) {
+            check_chunk_nonzero(ov_cs, &lv.rel_path)?;
+        }
         let override_cs = match (specific_ov, ov.and_then(|o| o.chunk_shape.as_ref())) {
             (Some(_), Some(cs)) if cs.len() != lv.var.ndim() => {
                 return Err(OpsError::InvalidOption(format!(
@@ -1693,11 +1835,15 @@ fn convert_netcdf_inner(
         };
         let out_cs = override_cs.or_else(|| src_cs.clone());
         let out_fl = match ov {
-            Some(o) if out_cs.is_some() => apply_filter_override(&src_filters, o, elem_sz),
+            Some(o) if out_cs.is_some() => apply_filter_override(&src_filters, o, elem_sz)?,
             _ => src_filters.clone(),
         };
+        let le_ok = h5
+            .as_ref()
+            .and_then(|f| f.dataset(&h5_path(&lv.rel_path)).ok())
+            .is_some_and(|ds| is_little_endian_datatype(ds.dtype()));
         let can_raw = is_nc4_write_format(opts.kind)
-            && h5.is_some()
+            && le_ok
             && src_cs.is_some()
             && out_cs == src_cs
             && filters_match(&src_filters, &out_fl);
@@ -1761,7 +1907,17 @@ fn convert_netcdf_inner(
             }
             for (vidx, lv) in vars.iter().enumerate() {
                 let vdims = resolve_var_dim_paths(lv, &known_dims);
-                let ids: Vec<usize> = vdims.iter().map(|d| dim_ids[d]).collect();
+                let ids: Vec<usize> = vdims
+                    .iter()
+                    .map(|d| {
+                        dim_ids.get(d).copied().ok_or_else(|| {
+                            OpsError::SchemaMismatch(format!(
+                                "dimension '{d}' referenced by '{}' missing from output schema",
+                                lv.rel_path
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let elem_sz = lv.var.dtype.size().unwrap_or(1);
                 let fill_value = extract_fill_bytes_le(&lv.var.attributes, &lv.var.dtype, elem_sz)
                     .or_else(|| default_fill_bytes_le(&lv.var.dtype));
@@ -1802,16 +1958,33 @@ fn convert_netcdf_inner(
                         continue;
                     }
                 }
-                let bytes = read_var_all_bytes_le(&nc, &lv.rel_path, &lv.var.dtype)?;
                 let shape = lv.var.shape();
-                if !shape.contains(&0) {
-                    if sink.chunk_shape(vidx).is_some() {
-                        let origin = vec![0u64; shape.len()];
-                        sink.write_slab(vidx, &origin, &shape, &bytes)?;
-                        rec = rec.saturating_add(1);
-                    } else {
-                        sink.write_contiguous_at(vidx, 0, &bytes)?;
-                    }
+                let is_chunked = sink.chunk_shape(vidx).is_some();
+                let elem_sz = lv.var.dtype.size().unwrap_or(1) as u64;
+                let row_elems = shape.get(1..).map_or(1u64, |rest| {
+                    rest.iter().fold(1u64, |acc, &d| acc.saturating_mul(d))
+                });
+                stream_copy_var_slabs(
+                    &nc,
+                    &lv.rel_path,
+                    &lv.var.dtype,
+                    &shape,
+                    opts.max_mem_bytes,
+                    |origin, box_shape, bytes| {
+                        if is_chunked {
+                            sink.write_slab(vidx, origin, box_shape, bytes)
+                        } else {
+                            let elem_off = origin
+                                .first()
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_mul(row_elems);
+                            sink.write_contiguous_at(vidx, elem_off.saturating_mul(elem_sz), bytes)
+                        }
+                    },
+                )?;
+                if !shape.contains(&0) && is_chunked {
+                    rec = rec.saturating_add(1);
                 }
             }
             let _ = sink.finish()?;
@@ -1852,19 +2025,24 @@ fn convert_netcdf_inner(
             )?;
             let mut rec = 0u64;
             for (vidx, lv) in vars.iter().enumerate() {
-                let bytes = read_var_all_bytes_le(&nc, &lv.rel_path, &lv.var.dtype)?;
                 let shape = lv.var.shape();
-                if !shape.contains(&0) {
-                    let origin = vec![0u64; shape.len()];
-                    classic_write_slab_bytes(
-                        &mut sw,
-                        var_ids[vidx],
-                        &lv.var.dtype,
-                        &origin,
-                        &shape,
-                        &bytes,
-                    )?;
-                }
+                stream_copy_var_slabs(
+                    &nc,
+                    &lv.rel_path,
+                    &lv.var.dtype,
+                    &shape,
+                    opts.max_mem_bytes,
+                    |origin, box_shape, bytes| {
+                        classic_write_slab_bytes(
+                            &mut sw,
+                            var_ids[vidx],
+                            &lv.var.dtype,
+                            origin,
+                            box_shape,
+                            bytes,
+                        )
+                    },
+                )?;
                 rec = rec.saturating_add(1);
             }
             let _ = sw.finish()?;

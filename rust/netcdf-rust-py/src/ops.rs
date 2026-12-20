@@ -440,6 +440,7 @@ fn rechunk_netcdf<'py>(
         jobs,
         dry_run,
         compression_ratio_hint,
+        ..RechunkOptions::default()
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
@@ -503,6 +504,7 @@ fn transpose_netcdf<'py>(
         jobs,
         dry_run,
         compression_ratio_hint: 1.0,
+        ..RechunkOptions::default()
     };
     let in_path = input.to_string();
     let out_path = output.to_string();

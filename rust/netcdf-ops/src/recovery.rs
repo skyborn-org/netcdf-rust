@@ -18,28 +18,56 @@ use hdf5_core::{
     fletcher32, jenkins_lookup3, ChunkIndexing, DataLayout, DataspaceType, Datatype,
     FilterDescription, LinkTarget, FILTER_FLETCHER32,
 };
+use hdf5_reader::btree_v1;
+use hdf5_reader::btree_v2::{self, BTreeV2Header, BTreeV2Record};
+use hdf5_reader::extensible_array::collect_extensible_array_chunk_entries_storage;
+use hdf5_reader::fixed_array::collect_fixed_array_chunk_entries_storage;
+use hdf5_reader::io::Cursor;
+use hdf5_reader::local_heap::LocalHeap;
+use hdf5_reader::messages::symbol_table_msg::SymbolTableMessage;
 use hdf5_reader::messages::{parse_message, HdfMessage};
 use hdf5_reader::storage::DynStorage;
-use hdf5_reader::{BytesStorage, FileStorage, FilterRegistry, Hdf5File, OpenOptions, Storage};
+use hdf5_reader::superblock::find_magic_in_storage;
+use hdf5_reader::symbol_table::SymbolTableNode;
+use hdf5_reader::{
+    BytesStorage, FileStorage, FilterRegistry, Hdf5File, OpenOptions, Storage, StorageBuffer,
+};
+use netcdf_core::byteswap::be_to_native_in_place;
+use netcdf_core::json::JsonWriter;
 use netcdf_core::NcFormat;
 use netcdf_reader::classic::{data::compute_record_stride, header::parse_header};
 use netcdf_writer::{NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter};
 
 use crate::common::{
-    apply_classic_fill_attr, atomic_write_file, checked_bytes_usize, checked_product_u64,
-    classic_write_slab_bytes, collect_groups, format_label, h5_path, is_classic_format,
-    is_hidden_dim_scale_attr, join_path, make_filled_buffer, nc_format_to_write, nc_type_to_h5,
-    normalize_rel_path, recovery_fill_bytes_le, schema_add_variable,
-};
-use crate::json::{
-    field_bool, field_i32, field_opt_str, field_opt_u32, field_opt_u64, field_opt_u64_array,
-    field_str, field_u64, key, push_str, push_u64_array, sep,
+    apply_classic_fill_attr, atomic_write_file, check_chunk_nonzero, checked_bytes_usize,
+    checked_product_u64, classic_write_slab_bytes, collect_groups, format_label, h5_path,
+    is_classic_format, is_hidden_dim_scale_attr, is_little_endian_datatype, join_path,
+    make_filled_buffer, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
+    read_var_slab_bytes_le, recovery_fill_bytes_le, resolve_dim_path_in_ancestors,
+    schema_add_variable, slice_for_box,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::{OpsError, Result};
 
-const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', 0x0D, 0x0A, 0x1A, 0x0A];
-const UNDEFINED_U64: u64 = u64::MAX;
+/// Storage adapter shifting every offset by `base` so `hdf5-reader` parsers work
+/// identically on HDF5 files carrying a user block (`sb_off > 0`).
+struct OffsetStorage<'a> {
+    inner: &'a dyn Storage,
+    base: u64,
+}
+
+impl Storage for OffsetStorage<'_> {
+    fn len(&self) -> u64 {
+        self.inner.len().saturating_sub(self.base)
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
+        let abs = self.base.checked_add(offset).ok_or_else(|| {
+            hdf5_reader::error::Error::InvalidData("offset past user block overflows u64".into())
+        })?;
+        self.inner.read_range(abs, len)
+    }
+}
 
 /// File-corruption handling policy (`Strict` remains the default everywhere).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -141,82 +169,64 @@ pub struct HealthReport {
 impl HealthReport {
     /// Serialize this report to strict RFC 8259 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push('{');
+        let mut jw = JsonWriter::with_capacity(512);
+        jw.ch('{');
         let mut first = true;
-        field_opt_str(
-            &mut out,
-            &mut first,
-            "format",
-            self.format.map(format_label),
-        );
-        field_u64(&mut out, &mut first, "physical_size", self.physical_size);
-        field_opt_u64(&mut out, &mut first, "declared_eof", self.declared_eof);
-        field_opt_u32(
-            &mut out,
-            &mut first,
-            "consistency_flags",
-            self.consistency_flags,
-        );
-        field_i32(&mut out, &mut first, "exit_code", self.exit_code);
-        field_bool(&mut out, &mut first, "recoverable", self.recoverable);
+        jw.kv_opt_str(&mut first, "format", self.format.map(format_label));
+        jw.kv_u64(&mut first, "physical_size", self.physical_size);
+        jw.kv_opt_u64(&mut first, "declared_eof", self.declared_eof);
+        jw.kv_opt_u32(&mut first, "consistency_flags", self.consistency_flags);
+        jw.kv_i32(&mut first, "exit_code", self.exit_code);
+        jw.kv_bool(&mut first, "recoverable", self.recoverable);
 
-        sep(&mut out, &mut first);
-        push_str(&mut out, "variables");
-        out.push_str(":[");
+        jw.key(&mut first, "variables");
+        jw.ch('[');
         for (i, vh) in self.variables.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                jw.ch(',');
             }
-            out.push('{');
+            jw.ch('{');
             let mut vf = true;
-            field_str(&mut out, &mut vf, "name", &vh.name);
-            field_u64(&mut out, &mut vf, "total_units", vh.total_units);
-            field_u64(&mut out, &mut vf, "intact", vh.intact);
-            field_u64(&mut out, &mut vf, "truncated", vh.truncated);
-            field_u64(&mut out, &mut vf, "checksum_failed", vh.checksum_failed);
-            field_u64(&mut out, &mut vf, "out_of_bounds", vh.out_of_bounds);
-            field_u64(&mut out, &mut vf, "decompress_failed", vh.decompress_failed);
-            sep(&mut out, &mut vf);
-            push_str(&mut out, "damaged_coords");
-            out.push_str(":[");
+            jw.kv_str(&mut vf, "name", &vh.name);
+            jw.kv_u64(&mut vf, "total_units", vh.total_units);
+            jw.kv_u64(&mut vf, "intact", vh.intact);
+            jw.kv_u64(&mut vf, "truncated", vh.truncated);
+            jw.kv_u64(&mut vf, "checksum_failed", vh.checksum_failed);
+            jw.kv_u64(&mut vf, "out_of_bounds", vh.out_of_bounds);
+            jw.kv_u64(&mut vf, "decompress_failed", vh.decompress_failed);
+            jw.key(&mut vf, "damaged_coords");
+            jw.ch('[');
             for (ci, cc) in vh.damaged_coords.iter().enumerate() {
                 if ci > 0 {
-                    out.push(',');
+                    jw.ch(',');
                 }
-                push_u64_array(&mut out, cc);
+                jw.u64_slice(cc);
             }
-            out.push_str("]}");
+            jw.raw("]}");
         }
-        out.push(']');
+        jw.ch(']');
 
-        sep(&mut out, &mut first);
-        push_str(&mut out, "events");
-        out.push_str(":[");
+        jw.key(&mut first, "events");
+        jw.ch('[');
         for (i, ev) in self.events.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                jw.ch(',');
             }
-            out.push('{');
+            jw.ch('{');
             let mut ef = true;
-            field_opt_str(&mut out, &mut ef, "variable", ev.variable.as_deref());
-            field_str(&mut out, &mut ef, "kind", ev.kind.as_str());
-            field_u64(&mut out, &mut ef, "offset", ev.offset);
-            field_u64(&mut out, &mut ef, "length", ev.length);
-            field_opt_u32(&mut out, &mut ef, "expected_checksum", ev.expected_checksum);
-            field_opt_u32(&mut out, &mut ef, "actual_checksum", ev.actual_checksum);
-            field_opt_u64_array(
-                &mut out,
-                &mut ef,
-                "chunk_coords",
-                ev.chunk_coords.as_deref(),
-            );
-            field_opt_u64(&mut out, &mut ef, "record_index", ev.record_index);
-            field_str(&mut out, &mut ef, "message", &ev.message);
-            out.push('}');
+            jw.kv_opt_str(&mut ef, "variable", ev.variable.as_deref());
+            jw.kv_str(&mut ef, "kind", ev.kind.as_str());
+            jw.kv_u64(&mut ef, "offset", ev.offset);
+            jw.kv_u64(&mut ef, "length", ev.length);
+            jw.kv_opt_u32(&mut ef, "expected_checksum", ev.expected_checksum);
+            jw.kv_opt_u32(&mut ef, "actual_checksum", ev.actual_checksum);
+            jw.kv_opt_u64_slice(&mut ef, "chunk_coords", ev.chunk_coords.as_deref());
+            jw.kv_opt_u64(&mut ef, "record_index", ev.record_index);
+            jw.kv_str(&mut ef, "message", &ev.message);
+            jw.ch('}');
         }
-        out.push_str("]}");
-        out
+        jw.raw("]}");
+        jw.into_string()
     }
 
     /// Format a concise human-readable diagnostic summary.
@@ -281,58 +291,44 @@ pub struct RecoveryReport {
 impl RecoveryReport {
     /// Serialize the recovery manifest to RFC 8259 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push('{');
+        let mut jw = JsonWriter::with_capacity(512);
+        jw.ch('{');
         let mut first = true;
-        key(&mut out, &mut first, "health");
-        out.push_str(&self.health.to_json());
-        field_u64(
-            &mut out,
+        jw.key(&mut first, "health");
+        jw.raw(&self.health.to_json());
+        jw.kv_u64(
             &mut first,
             "intact_chunks_copied_raw",
             self.intact_chunks_copied_raw,
         );
-        field_u64(
-            &mut out,
+        jw.kv_u64(
             &mut first,
             "intact_chunks_recoded",
             self.intact_chunks_recoded,
         );
-        field_u64(&mut out, &mut first, "filled_chunks", self.filled_chunks);
-        field_u64(
-            &mut out,
-            &mut first,
-            "recovered_records",
-            self.recovered_records,
-        );
-        field_u64(
-            &mut out,
+        jw.kv_u64(&mut first, "filled_chunks", self.filled_chunks);
+        jw.kv_u64(&mut first, "recovered_records", self.recovered_records);
+        jw.kv_u64(
             &mut first,
             "total_declared_records",
             self.total_declared_records,
         );
-        sep(&mut out, &mut first);
-        push_str(&mut out, "filled_slices");
-        out.push_str(":[");
+        jw.key(&mut first, "filled_slices");
+        jw.ch('[');
         for (i, fs_item) in self.filled_slices.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                jw.ch(',');
             }
-            out.push('{');
+            jw.ch('{');
             let mut sf = true;
-            field_str(&mut out, &mut sf, "variable", &fs_item.variable);
-            field_opt_u64_array(
-                &mut out,
-                &mut sf,
-                "chunk_coords",
-                fs_item.chunk_coords.as_deref(),
-            );
-            field_opt_u64(&mut out, &mut sf, "record_index", fs_item.record_index);
-            field_str(&mut out, &mut sf, "reason", &fs_item.reason);
-            out.push('}');
+            jw.kv_str(&mut sf, "variable", &fs_item.variable);
+            jw.kv_opt_u64_slice(&mut sf, "chunk_coords", fs_item.chunk_coords.as_deref());
+            jw.kv_opt_u64(&mut sf, "record_index", fs_item.record_index);
+            jw.kv_str(&mut sf, "reason", &fs_item.reason);
+            jw.ch('}');
         }
-        out.push_str("]}");
-        out
+        jw.raw("]}");
+        jw.into_string()
     }
 }
 
@@ -460,7 +456,7 @@ pub fn scan_storage(storage: DynStorage, opts: &ScanOptions) -> HealthReport {
         return report;
     }
 
-    if let Some(sb_off) = find_hdf5_magic(storage.as_ref()) {
+    if let Ok(sb_off) = find_magic_in_storage(storage.as_ref()) {
         report.format = Some(NcFormat::Nc4);
         scan_hdf5(storage.as_ref(), sb_off, opts, &mut report);
         return report;
@@ -498,27 +494,6 @@ fn push_event(report: &mut HealthReport, opts: &ScanOptions, ev: DamageEvent) {
     if report.exit_code == 0 {
         report.exit_code = 1;
     }
-}
-
-fn find_hdf5_magic(storage: &dyn Storage) -> Option<u64> {
-    let len = storage.len();
-    if len >= 8 {
-        if let Ok(b) = storage.read_range(0, 8) {
-            if b.as_ref() == HDF5_MAGIC {
-                return Some(0);
-            }
-        }
-    }
-    let mut off = 512u64;
-    while off.checked_add(8).is_some_and(|end| end <= len) {
-        if let Ok(b) = storage.read_range(off, 8) {
-            if b.as_ref() == HDF5_MAGIC {
-                return Some(off);
-            }
-        }
-        off = off.checked_mul(2)?;
-    }
-    None
 }
 
 fn scan_classic(
@@ -727,27 +702,12 @@ struct ParsedSb {
 }
 
 fn read_u_le(bytes: &[u8], off: usize, size: u8) -> Option<u64> {
-    match size {
-        1 => bytes.get(off).map(|&b| u64::from(b)),
-        2 => Some(u64::from(u16::from_le_bytes(
-            bytes.get(off..off + 2)?.try_into().ok()?,
-        ))),
-        4 => Some(u64::from(u32::from_le_bytes(
-            bytes.get(off..off + 4)?.try_into().ok()?,
-        ))),
-        8 => Some(u64::from_le_bytes(
-            bytes.get(off..off + 8)?.try_into().ok()?,
-        )),
-        _ => None,
-    }
+    let slice = bytes.get(off..)?;
+    Cursor::new(slice).read_uvar(usize::from(size)).ok()
 }
 
 fn is_undef(addr: u64, offset_size: u8) -> bool {
-    match offset_size {
-        2 => addr == u64::from(u16::MAX),
-        4 => addr == u64::from(u32::MAX),
-        _ => addr == UNDEFINED_U64,
-    }
+    Cursor::is_undefined_offset(addr, offset_size)
 }
 
 #[expect(
@@ -865,14 +825,17 @@ fn parse_sb_non_destructive(
                 report.recoverable = false;
                 return None;
             }
-            let base_pos = if ver == 1 { 24 } else { 20 };
+            // HDF5 v0/v1 superblock layout:
+            //   16..18 leaf K, 18..20 internal K, 20..24 file consistency flags,
+            //   v1 adds 24..26 indexed internal K + 26..28 reserved.
+            let base_pos = if ver == 1 { 28 } else { 24 };
             let eof_pos = base_pos + usize::from(off_sz) * 2;
             let eof_addr = read_u_le(sb, eof_pos, off_sz);
             let sym_start = base_pos + usize::from(off_sz) * 4;
             let root_addr = read_u_le(sb, sym_start + usize::from(off_sz), off_sz)?;
-            let flags = u32::from_le_bytes(sb.get(16..20)?.try_into().ok()?);
+            let flags = u32::from_le_bytes(sb.get(20..24)?.try_into().ok()?);
             check_sb_eof_and_flags(
-                report, opts, sb_off, phys, eof_pos, off_sz, eof_addr, 16, 4, flags,
+                report, opts, sb_off, phys, eof_pos, off_sz, eof_addr, 20, 4, flags,
             );
             Some(ParsedSb {
                 offset_size: off_sz,
@@ -1184,9 +1147,14 @@ fn parse_ohdr_non_destructive(
         return Some(out);
     }
 
-    // Fallback to strict v1/v2 `ObjectHeader::parse_at_storage_with_limit` for v1 headers.
+    // Fallback to strict v1/v2 `ObjectHeader::parse_at_storage_with_limit` using
+    // user-block-shifted storage so `sb_off > 0` resolves accurately.
+    let view = OffsetStorage {
+        inner: storage,
+        base: sb_off,
+    };
     if let Ok(oh) = hdf5_reader::object_header::ObjectHeader::parse_at_storage_with_limit(
-        storage,
+        &view,
         addr,
         off_sz,
         len_sz,
@@ -1257,6 +1225,9 @@ fn scan_object(
                 if let LinkTarget::Hard { address } = link.target {
                     child_links.push((link.name.clone(), address));
                 }
+            }
+            HdfMessage::SymbolTable(st) => {
+                collect_symtab_children(storage, sb_off, off_sz, len_sz, st, &mut child_links);
             }
             HdfMessage::Attribute(attr) => {
                 if attr.name == "CLASS" {
@@ -1518,6 +1489,77 @@ struct ScannedChunk {
     filter_mask: u32,
 }
 
+fn collect_symtab_children(
+    storage: &dyn Storage,
+    sb_off: u64,
+    off_sz: u8,
+    len_sz: u8,
+    st: &SymbolTableMessage,
+    out: &mut Vec<(String, u64)>,
+) {
+    let view = OffsetStorage {
+        inner: storage,
+        base: sb_off,
+    };
+    let Ok(heap) = LocalHeap::parse_at_storage(&view, st.heap_address, off_sz, len_sz) else {
+        return;
+    };
+    let Ok(leaves) = btree_v1::collect_btree_v1_leaves_storage(
+        &view,
+        st.btree_address,
+        off_sz,
+        len_sz,
+        None,
+        &[],
+        None,
+    ) else {
+        return;
+    };
+    let Ok(heap_len) = usize::try_from(heap.data_segment_size) else {
+        return;
+    };
+    let Ok(heap_buf) = view.read_range(heap.data_segment_address, heap_len) else {
+        return;
+    };
+    let entry_size = usize::from(off_sz) * 2 + 4 + 4 + 16;
+    let hdr_len = 8 + usize::from(off_sz) * 2;
+    let mut visited = HashSet::new();
+    for (_key, snod_addr) in leaves {
+        if !visited.insert(snod_addr) {
+            continue;
+        }
+        let Ok(prefix) = view.read_range(snod_addr, hdr_len) else {
+            continue;
+        };
+        let mut pcur = Cursor::new(prefix.as_ref());
+        if pcur.read_bytes(4).ok() != Some(b"SNOD".as_slice()) || pcur.read_u8().ok() != Some(1) {
+            continue;
+        }
+        if pcur.skip(1).is_err() {
+            continue;
+        }
+        let Ok(num_symbols) = pcur.read_u16_le() else {
+            continue;
+        };
+        let node_len = 8usize.saturating_add(usize::from(num_symbols).saturating_mul(entry_size));
+        let Ok(node_bytes) = view.read_range(snod_addr, node_len) else {
+            continue;
+        };
+        let mut ncur = Cursor::new(node_bytes.as_ref());
+        let Ok(snod) = SymbolTableNode::parse(&mut ncur, off_sz, len_sz) else {
+            continue;
+        };
+        for entry in snod.entries {
+            if entry.cache_type == 2 || is_undef(entry.object_header_address, off_sz) {
+                continue;
+            }
+            if let Ok(name) = heap.get_string_segment(entry.link_name_offset, heap_buf.as_ref()) {
+                out.push((name, entry.object_header_address));
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal B-tree v1 walker retaining sibling recovery context"
@@ -1527,7 +1569,7 @@ fn walk_btree_v1_chunks(
     sb_off: u64,
     off_sz: u8,
     len_sz: u8,
-    addr: u64,
+    start_addr: u64,
     ndims: usize,
     chunk_shape: &[u32],
     label: &str,
@@ -1537,187 +1579,177 @@ fn walk_btree_v1_chunks(
     out: &mut Vec<ScannedChunk>,
     report: &mut HealthReport,
 ) {
-    if depth > opts.max_tree_depth || is_undef(addr, off_sz) || !visited.insert(addr) {
-        return;
-    }
-    let file_addr = sb_off.saturating_add(addr);
-    let phys = storage.len();
-    if file_addr.saturating_add(8) > phys {
-        push_event(
-            report,
-            opts,
-            DamageEvent {
-                variable: Some(label.to_string()),
-                kind: DamageKind::IndexSignatureInvalid,
-                offset: file_addr,
-                length: 0,
-                expected_checksum: None,
-                actual_checksum: None,
-                chunk_coords: None,
-                record_index: None,
-                message: "v1 B-tree node address past EOF".into(),
-            },
-        );
-        return;
-    }
-    let Ok(hdr) = storage.read_range(file_addr, 8) else {
-        return;
-    };
-    let hb = hdr.as_ref();
-    if !hb.starts_with(b"TREE") || hb[4] != 1 {
-        push_event(
-            report,
-            opts,
-            DamageEvent {
-                variable: Some(label.to_string()),
-                kind: DamageKind::IndexSignatureInvalid,
-                offset: file_addr,
-                length: 8,
-                expected_checksum: None,
-                actual_checksum: None,
-                chunk_coords: None,
-                record_index: None,
-                message: "invalid v1 chunk B-tree node signature or type".into(),
-            },
-        );
-        return;
-    }
-    let level = hb[5];
-    let entries_used = u16::from_le_bytes([hb[6], hb[7]]) as usize;
-    let Some(key_bytes) = ndims
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(8))
-        .and_then(|n| n.checked_add(8))
-    else {
-        return;
-    };
-    let Some(node_len) = (entries_used.saturating_add(1))
-        .checked_mul(key_bytes)
-        .and_then(|k| k.checked_add(entries_used.saturating_mul(usize::from(off_sz))))
-        .and_then(|k| {
-            k.checked_add(8usize.saturating_add(2usize.saturating_mul(usize::from(off_sz))))
-        })
-    else {
-        return;
-    };
-    if node_len > opts.max_header_bytes {
-        push_event(
-            report,
-            opts,
-            DamageEvent {
-                variable: Some(label.to_string()),
-                kind: DamageKind::IndexSignatureInvalid,
-                offset: file_addr,
-                length: node_len as u64,
-                expected_checksum: None,
-                actual_checksum: None,
-                chunk_coords: None,
-                record_index: None,
-                message: "v1 B-tree node size exceeds safety cap".into(),
-            },
-        );
-        return;
-    }
-    let Ok(node_buf) = storage.read_range(file_addr, node_len) else {
-        push_event(
-            report,
-            opts,
-            DamageEvent {
-                variable: Some(label.to_string()),
-                kind: DamageKind::HeaderTruncated,
-                offset: file_addr,
-                length: node_len as u64,
-                expected_checksum: None,
-                actual_checksum: None,
-                chunk_coords: None,
-                record_index: None,
-                message: "truncated v1 B-tree node".into(),
-            },
-        );
-        return;
-    };
-    let mut cur = hdf5_reader::io::Cursor::new(node_buf.as_ref());
-    let Ok(node) = hdf5_reader::btree_v1::BTreeV1Node::parse(
-        &mut cur,
-        off_sz,
-        len_sz,
-        Some(u32::try_from(ndims).unwrap_or(0)),
-    ) else {
-        push_event(
-            report,
-            opts,
-            DamageEvent {
-                variable: Some(label.to_string()),
-                kind: DamageKind::IndexSignatureInvalid,
-                offset: file_addr,
-                length: node_len as u64,
-                expected_checksum: None,
-                actual_checksum: None,
-                chunk_coords: None,
-                record_index: None,
-                message: "failed to parse v1 B-tree node entries".into(),
-            },
-        );
-        return;
-    };
-
-    if level == 0 {
-        for (i, &child_addr) in node.children.iter().enumerate() {
-            if let Some(hdf5_reader::btree_v1::BTreeV1Key::RawData {
-                chunk_size,
-                filter_mask,
-                offsets,
-            }) = node.keys.get(i)
-            {
-                let coords: Vec<u64> = offsets
-                    .iter()
-                    .take(ndims)
-                    .zip(chunk_shape)
-                    .map(|(&off, &cs)| off / u64::from(cs.max(1)))
-                    .collect();
-                out.push(ScannedChunk {
-                    coords,
-                    address: child_addr,
-                    size: u64::from(*chunk_size),
-                    filter_mask: *filter_mask,
-                });
-            }
+    let mut addr = start_addr;
+    loop {
+        if depth > opts.max_tree_depth || is_undef(addr, off_sz) || !visited.insert(addr) {
+            return;
         }
-    } else {
-        for &child_addr in &node.children {
-            walk_btree_v1_chunks(
-                storage,
-                sb_off,
-                off_sz,
-                len_sz,
-                child_addr,
-                ndims,
-                chunk_shape,
-                label,
-                opts,
-                visited,
-                depth + 1,
-                out,
+        let file_addr = sb_off.saturating_add(addr);
+        let phys = storage.len();
+        if file_addr.saturating_add(8) > phys {
+            push_event(
                 report,
+                opts,
+                DamageEvent {
+                    variable: Some(label.to_string()),
+                    kind: DamageKind::IndexSignatureInvalid,
+                    offset: file_addr,
+                    length: 0,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: "v1 B-tree node address past EOF".into(),
+                },
             );
+            return;
         }
-    }
-    if !is_undef(node.right_sibling, off_sz) {
-        walk_btree_v1_chunks(
-            storage,
-            sb_off,
+        let Ok(hdr) = storage.read_range(file_addr, 8) else {
+            return;
+        };
+        let hb = hdr.as_ref();
+        if !hb.starts_with(b"TREE") || hb[4] != 1 {
+            push_event(
+                report,
+                opts,
+                DamageEvent {
+                    variable: Some(label.to_string()),
+                    kind: DamageKind::IndexSignatureInvalid,
+                    offset: file_addr,
+                    length: 8,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: "invalid v1 chunk B-tree node signature or type".into(),
+                },
+            );
+            return;
+        }
+        let level = hb[5];
+        let entries_used = u16::from_le_bytes([hb[6], hb[7]]) as usize;
+        let Some(key_bytes) = ndims
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(8))
+            .and_then(|n| n.checked_add(8))
+        else {
+            return;
+        };
+        let Some(node_len) = (entries_used.saturating_add(1))
+            .checked_mul(key_bytes)
+            .and_then(|k| k.checked_add(entries_used.saturating_mul(usize::from(off_sz))))
+            .and_then(|k| {
+                k.checked_add(8usize.saturating_add(2usize.saturating_mul(usize::from(off_sz))))
+            })
+        else {
+            return;
+        };
+        if node_len > opts.max_header_bytes {
+            push_event(
+                report,
+                opts,
+                DamageEvent {
+                    variable: Some(label.to_string()),
+                    kind: DamageKind::IndexSignatureInvalid,
+                    offset: file_addr,
+                    length: node_len as u64,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: "v1 B-tree node size exceeds safety cap".into(),
+                },
+            );
+            return;
+        }
+        let Ok(node_buf) = storage.read_range(file_addr, node_len) else {
+            push_event(
+                report,
+                opts,
+                DamageEvent {
+                    variable: Some(label.to_string()),
+                    kind: DamageKind::HeaderTruncated,
+                    offset: file_addr,
+                    length: node_len as u64,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: "truncated v1 B-tree node".into(),
+                },
+            );
+            return;
+        };
+        let mut cur = Cursor::new(node_buf.as_ref());
+        let Ok(node) = btree_v1::BTreeV1Node::parse(
+            &mut cur,
             off_sz,
             len_sz,
-            node.right_sibling,
-            ndims,
-            chunk_shape,
-            label,
-            opts,
-            visited,
-            depth,
-            out,
-            report,
-        );
+            Some(u32::try_from(ndims).unwrap_or(0)),
+        ) else {
+            push_event(
+                report,
+                opts,
+                DamageEvent {
+                    variable: Some(label.to_string()),
+                    kind: DamageKind::IndexSignatureInvalid,
+                    offset: file_addr,
+                    length: node_len as u64,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: "failed to parse v1 B-tree node entries".into(),
+                },
+            );
+            return;
+        };
+
+        if level == 0 {
+            for (i, &child_addr) in node.children.iter().enumerate() {
+                if let Some(btree_v1::BTreeV1Key::RawData {
+                    chunk_size,
+                    filter_mask,
+                    offsets,
+                }) = node.keys.get(i)
+                {
+                    let coords: Vec<u64> = offsets
+                        .iter()
+                        .take(ndims)
+                        .zip(chunk_shape)
+                        .map(|(&off, &cs)| off / u64::from(cs.max(1)))
+                        .collect();
+                    out.push(ScannedChunk {
+                        coords,
+                        address: child_addr,
+                        size: u64::from(*chunk_size),
+                        filter_mask: *filter_mask,
+                    });
+                }
+            }
+        } else {
+            for &child_addr in &node.children {
+                walk_btree_v1_chunks(
+                    storage,
+                    sb_off,
+                    off_sz,
+                    len_sz,
+                    child_addr,
+                    ndims,
+                    chunk_shape,
+                    label,
+                    opts,
+                    visited,
+                    depth + 1,
+                    out,
+                    report,
+                );
+            }
+        }
+        if is_undef(node.right_sibling, off_sz) {
+            return;
+        }
+        addr = node.right_sibling;
     }
 }
 
@@ -1807,33 +1839,146 @@ fn audit_dataset(
                     );
                 }
                 Some(ChunkIndexing::BTreeV2) => {
-                    audit_btree_v2_checksum(
-                        storage, sb_off, off_sz, len_sz, *address, var_name, opts, 0, report,
-                    );
+                    let view = OffsetStorage {
+                        inner: storage,
+                        base: sb_off,
+                    };
+                    match BTreeV2Header::parse_at_storage(&view, *address, off_sz, len_sz) {
+                        Ok(bthd) => {
+                            let nd = u32::try_from(dims.len()).ok();
+                            match btree_v2::collect_btree_v2_records_storage(
+                                &view, &bthd, off_sz, len_sz, nd, chunk_dims, None,
+                            ) {
+                                Ok(records) => {
+                                    for rec in records {
+                                        match rec {
+                                            BTreeV2Record::ChunkedNonFiltered {
+                                                address: caddr,
+                                                offsets,
+                                            } => {
+                                                let coords = offsets
+                                                    .iter()
+                                                    .zip(chunk_dims)
+                                                    .map(|(&o, &cs)| o / u64::from(cs.max(1)))
+                                                    .collect();
+                                                chunks.push(ScannedChunk {
+                                                    coords,
+                                                    address: caddr,
+                                                    size: 0,
+                                                    filter_mask: 0,
+                                                });
+                                            }
+                                            BTreeV2Record::ChunkedFiltered {
+                                                address: caddr,
+                                                chunk_size,
+                                                filter_mask,
+                                                offsets,
+                                            } => {
+                                                let coords = offsets
+                                                    .iter()
+                                                    .zip(chunk_dims)
+                                                    .map(|(&o, &cs)| o / u64::from(cs.max(1)))
+                                                    .collect();
+                                                chunks.push(ScannedChunk {
+                                                    coords,
+                                                    address: caddr,
+                                                    size: chunk_size,
+                                                    filter_mask,
+                                                });
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Err(err) => push_event(
+                                    report,
+                                    opts,
+                                    DamageEvent {
+                                        variable: Some(var_name.to_string()),
+                                        kind: DamageKind::IndexChecksumMismatch,
+                                        offset: sb_off.saturating_add(*address),
+                                        length: 0,
+                                        expected_checksum: None,
+                                        actual_checksum: None,
+                                        chunk_coords: None,
+                                        record_index: None,
+                                        message: format!("B-tree v2 chunk walk failed: {err}"),
+                                    },
+                                ),
+                            }
+                        }
+                        Err(err) => push_event(
+                            report,
+                            opts,
+                            DamageEvent {
+                                variable: Some(var_name.to_string()),
+                                kind: DamageKind::IndexChecksumMismatch,
+                                offset: sb_off.saturating_add(*address),
+                                length: 0,
+                                expected_checksum: None,
+                                actual_checksum: None,
+                                chunk_coords: None,
+                                record_index: None,
+                                message: format!("B-tree v2 header invalid: {err}"),
+                            },
+                        ),
+                    }
                 }
-                Some(ChunkIndexing::FixedArray { .. }) => {
-                    audit_single_checksum_block(
-                        storage,
-                        sb_off,
-                        *address,
-                        b"FAHD",
-                        DamageKind::IndexChecksumMismatch,
-                        var_name,
-                        opts,
-                        report,
-                    );
-                }
-                Some(ChunkIndexing::ExtensibleArray { .. }) => {
-                    audit_single_checksum_block(
-                        storage,
-                        sb_off,
-                        *address,
-                        b"EAHD",
-                        DamageKind::IndexChecksumMismatch,
-                        var_name,
-                        opts,
-                        report,
-                    );
+                Some(ChunkIndexing::FixedArray { .. })
+                | Some(ChunkIndexing::ExtensibleArray { .. }) => {
+                    let view = OffsetStorage {
+                        inner: storage,
+                        base: sb_off,
+                    };
+                    let (label, res) =
+                        if matches!(chunk_indexing, Some(ChunkIndexing::FixedArray { .. })) {
+                            (
+                                "Fixed Array",
+                                collect_fixed_array_chunk_entries_storage(
+                                    &view, *address, off_sz, len_sz, dims, chunk_dims, None,
+                                ),
+                            )
+                        } else {
+                            (
+                                "Extensible Array",
+                                collect_extensible_array_chunk_entries_storage(
+                                    &view, *address, off_sz, len_sz, dims, None, chunk_dims, None,
+                                ),
+                            )
+                        };
+                    match res {
+                        Ok(entries) => {
+                            for entry in entries {
+                                let coords = entry
+                                    .offsets
+                                    .iter()
+                                    .zip(chunk_dims)
+                                    .map(|(&o, &cs)| o / u64::from(cs.max(1)))
+                                    .collect();
+                                chunks.push(ScannedChunk {
+                                    coords,
+                                    address: entry.address,
+                                    size: entry.size,
+                                    filter_mask: entry.filter_mask,
+                                });
+                            }
+                        }
+                        Err(err) => push_event(
+                            report,
+                            opts,
+                            DamageEvent {
+                                variable: Some(var_name.to_string()),
+                                kind: DamageKind::IndexChecksumMismatch,
+                                offset: sb_off.saturating_add(*address),
+                                length: 0,
+                                expected_checksum: None,
+                                actual_checksum: None,
+                                chunk_coords: None,
+                                record_index: None,
+                                message: format!("{label} index audit failed: {err}"),
+                            },
+                        ),
+                    }
                 }
                 Some(ChunkIndexing::SingleChunk {
                     filtered_size,
@@ -1957,58 +2102,6 @@ fn audit_dataset(
         }
     }
     vh
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "non-destructive index block signature check passes explicit superblock offset and kind"
-)]
-fn audit_single_checksum_block(
-    storage: &dyn Storage,
-    sb_off: u64,
-    addr: u64,
-    expected_sig: &[u8; 4],
-    kind: DamageKind,
-    label: &str,
-    opts: &ScanOptions,
-    report: &mut HealthReport,
-) {
-    let file_addr = sb_off.saturating_add(addr);
-    let Ok(sig_buf) = storage.read_range(file_addr, 4) else {
-        push_event(
-            report,
-            opts,
-            DamageEvent {
-                variable: Some(label.to_string()),
-                kind: DamageKind::IndexSignatureInvalid,
-                offset: file_addr,
-                length: 4,
-                expected_checksum: None,
-                actual_checksum: None,
-                chunk_coords: None,
-                record_index: None,
-                message: "truncated chunk index header".into(),
-            },
-        );
-        return;
-    };
-    if sig_buf.as_ref() != expected_sig {
-        push_event(
-            report,
-            opts,
-            DamageEvent {
-                variable: Some(label.to_string()),
-                kind,
-                offset: file_addr,
-                length: 4,
-                expected_checksum: None,
-                actual_checksum: None,
-                chunk_coords: None,
-                record_index: None,
-                message: "chunk index signature mismatch".into(),
-            },
-        );
-    }
 }
 
 #[expect(
@@ -2223,7 +2316,9 @@ fn recover_classic(
                 let byte_len = checked_bytes_usize(&shape, elem_sz)?;
                 let start = usize::try_from(var.data_offset).unwrap_or(raw.len());
                 let slice_bytes = if let Some(be) = raw.get(start..start.saturating_add(byte_len)) {
-                    be_to_le_bytes(be, elem_sz)
+                    let mut native = be.to_vec();
+                    be_to_native_in_place(&mut native, elem_sz);
+                    native
                 } else {
                     let pat = recovery_fill_bytes_le(&var.attributes, &var.dtype, elem_sz);
                     make_filled_buffer(byte_len, &pat)
@@ -2255,7 +2350,8 @@ fn recover_classic(
                     let start = usize::try_from(off).unwrap_or(raw.len());
                     if r < intact_recs {
                         if let Some(be) = raw.get(start..start.saturating_add(rec_bytes)) {
-                            let le = be_to_le_bytes(be, elem_sz);
+                            let mut le = be.to_vec();
+                            be_to_native_in_place(&mut le, elem_sz);
                             classic_write_slab_bytes(
                                 &mut sw,
                                 var_ids[vidx],
@@ -2301,17 +2397,6 @@ fn recover_classic(
     })
 }
 
-fn be_to_le_bytes(be: &[u8], elem_sz: usize) -> Vec<u8> {
-    if elem_sz <= 1 {
-        return be.to_vec();
-    }
-    let mut out = be.to_vec();
-    for chunk in out.chunks_exact_mut(elem_sz) {
-        chunk.reverse();
-    }
-    out
-}
-
 fn recover_hdf5(
     input: &Path,
     output: &Path,
@@ -2319,8 +2404,8 @@ fn recover_hdf5(
     opts: &RecoveryOptions,
 ) -> Result<RecoveryReport> {
     let storage: DynStorage = Arc::new(FileStorage::open(input)?);
-    let sb_off = find_hdf5_magic(storage.as_ref())
-        .ok_or_else(|| OpsError::UnrecoverableHeader("missing HDF5 superblock".into()))?;
+    let sb_off = find_magic_in_storage(storage.as_ref())
+        .map_err(|_| OpsError::UnrecoverableHeader("missing HDF5 superblock".into()))?;
     let mut dummy_report = HealthReport {
         physical_size: storage.len(),
         ..HealthReport::default()
@@ -2387,17 +2472,27 @@ fn recover_hdf5(
                         .dimensions()
                         .iter()
                         .map(|d| {
-                            let local = join_path(&norm_gp, &d.name);
-                            if dim_ids.contains_key(&local) {
-                                dim_ids[&local]
-                            } else {
-                                dim_ids.values().next().copied().unwrap_or(0)
-                            }
+                            let resolved = resolve_dim_path_in_ancestors(&norm_gp, &d.name, &dim_names)
+                                .ok_or_else(|| {
+                                    OpsError::SchemaMismatch(format!(
+                                        "dimension '{}' referenced by '{rel_path}' not found in group ancestry",
+                                        d.name
+                                    ))
+                                })?;
+                            dim_ids.get(&resolved).copied().ok_or_else(|| {
+                                OpsError::SchemaMismatch(format!(
+                                    "missing dimension id for '{resolved}'"
+                                ))
+                            })
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>>>()?;
                     let elem_sz = v.dtype.size().unwrap_or(1);
                     let fill_val = recovery_fill_bytes_le(&v.attributes, &v.dtype, elem_sz);
                     let chunk_shape = ds.chunk_shape().map(|c| c.to_vec());
+                    if let Some(ref cs) = chunk_shape {
+                        check_chunk_nonzero(cs, &rel_path)?;
+                    }
+                    let le_ok = is_little_endian_datatype(ds.dtype());
                     let filters = ds.filters().to_vec();
                     sb_builder.add_var(SinkVar {
                         path: rel_path.clone(),
@@ -2417,12 +2512,13 @@ fn recover_hdf5(
                         chunk_shape,
                         filters,
                         fill_val,
+                        le_ok,
                     ));
                 }
             }
 
             let mut sink = sb_builder.create(writer)?;
-            for (vidx, (rel_path, _dtype, elem_sz, chunk_shape, filters, fill_pat)) in
+            for (vidx, (rel_path, dtype, elem_sz, chunk_shape, filters, fill_pat, le_ok)) in
                 vars_meta.iter().enumerate()
             {
                 let ds = h5.dataset(&h5_path(rel_path))?;
@@ -2434,28 +2530,53 @@ fn recover_hdf5(
                     for entry in &manifest.chunks {
                         let flagged_bad = bad_set.is_some_and(|s| s.contains(&entry.chunk_coords));
                         if !flagged_bad {
-                            if let Ok(Some(rc)) = ds.read_raw_chunk(&entry.chunk_coords) {
-                                let ok = verify_chunk_integrity(
-                                    &rc.data,
-                                    filters,
-                                    rc.filter_mask,
-                                    *elem_sz,
-                                    rel_path,
-                                    &entry.chunk_coords,
-                                    entry.offset,
-                                    &opts.scan,
-                                    &registry,
-                                )
-                                .is_ok();
-                                if ok {
-                                    sink.write_raw_chunk(
-                                        vidx,
-                                        &entry.chunk_coords,
-                                        rc.filter_mask,
+                            if *le_ok {
+                                if let Ok(Some(rc)) = ds.read_raw_chunk(&entry.chunk_coords) {
+                                    let ok = verify_chunk_integrity(
                                         &rc.data,
-                                    )?;
-                                    raw_copied = raw_copied.saturating_add(1);
-                                    continue;
+                                        filters,
+                                        rc.filter_mask,
+                                        *elem_sz,
+                                        rel_path,
+                                        &entry.chunk_coords,
+                                        entry.offset,
+                                        &opts.scan,
+                                        &registry,
+                                    )
+                                    .is_ok();
+                                    if ok {
+                                        sink.write_raw_chunk(
+                                            vidx,
+                                            &entry.chunk_coords,
+                                            rc.filter_mask,
+                                            &rc.data,
+                                        )?;
+                                        raw_copied = raw_copied.saturating_add(1);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                // Big-endian source: decode to native LE before writing into LE sink.
+                                let origin: Vec<u64> = entry
+                                    .chunk_coords
+                                    .iter()
+                                    .zip(cs)
+                                    .map(|(&c, &s)| c.saturating_mul(s))
+                                    .collect();
+                                let vshape = sink.shape(vidx);
+                                let box_shape: Vec<u64> = origin
+                                    .iter()
+                                    .zip(cs.iter().zip(vshape))
+                                    .map(|(&o, (&c, &tot))| c.min(tot.saturating_sub(o)))
+                                    .collect();
+                                if let Ok(sel) = slice_for_box(&origin, &box_shape) {
+                                    if let Ok(decoded) =
+                                        read_var_slab_bytes_le(nc, rel_path, dtype, &sel)
+                                    {
+                                        sink.write_slab(vidx, &origin, &box_shape, &decoded)?;
+                                        recoded = recoded.saturating_add(1);
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -2659,6 +2780,9 @@ fn collect_raw_datasets(
                 if let LinkTarget::Hard { address } = l.target {
                     links.push((l.name.clone(), address));
                 }
+            }
+            HdfMessage::SymbolTable(st) => {
+                collect_symtab_children(storage, sb_off, off_sz, len_sz, st, &mut links);
             }
             HdfMessage::Attribute(attr) => {
                 if attr.name == "CLASS" {

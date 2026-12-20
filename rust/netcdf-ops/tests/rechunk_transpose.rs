@@ -145,3 +145,73 @@ fn plan_dry_run_reports_metrics() {
     assert!(json.contains("\"stage_count\":2"));
     assert!(json.contains("\"intermediate_chunks\""));
 }
+
+#[test]
+fn explicit_deflate_zero_clears_inherited_filters() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src_comp.nc");
+    let dst = dir.path().join("dst_uncomp.nc");
+    let src_data = make_3d_fixture(&src, [8, 8, 8], [4, 4, 4]);
+    assert!(!hdf5_reader::Hdf5File::open(&src)
+        .unwrap()
+        .dataset("/field")
+        .unwrap()
+        .filters()
+        .is_empty());
+
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("field".into(), vec![2, 8, 8]);
+    opts.deflate_level = Some(0);
+    opts.shuffle = false;
+    opts.fletcher32 = false;
+    opts.max_mem_bytes = Some(4 * 1024 * 1024);
+    rechunk_netcdf(&src, &dst, &opts).unwrap();
+
+    let out_h5 = hdf5_reader::Hdf5File::open(&dst).unwrap();
+    assert!(out_h5.dataset("/field").unwrap().filters().is_empty());
+    let out_nc = NcFile::open(&dst).unwrap();
+    assert_eq!(
+        out_nc
+            .read_variable::<f32>("field")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        src_data.as_slice()
+    );
+}
+
+#[test]
+fn nested_group_ancestor_dim_rechunks_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("nested_src.nc");
+    let dst = dir.path().join("nested_dst.nc");
+    let mut b = NcFileBuilder::new();
+    let t = b.add_dimension("time", 4).unwrap();
+    let x = b.add_dimension_path("sub/x", 6).unwrap();
+    let v = b.add_variable_path::<f32>("sub/temp", &[t, x]).unwrap();
+    b.set_variable_chunking(v, vec![2, 3]).unwrap();
+    let data: Vec<f32> = (0..24).map(|i| i as f32 * 0.5).collect();
+    b.write_variable(v, &data).unwrap();
+    b.write(
+        fs::File::create(&src).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("sub/temp".into(), vec![4, 2]);
+    opts.max_mem_bytes = Some(1024 * 1024);
+    rechunk_netcdf(&src, &dst, &opts).unwrap();
+
+    let out_nc = NcFile::open(&dst).unwrap();
+    assert_eq!(
+        out_nc
+            .read_variable::<f32>("sub/temp")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        data.as_slice()
+    );
+}

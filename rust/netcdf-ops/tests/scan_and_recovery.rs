@@ -215,3 +215,98 @@ fn scan_detects_eof_mismatch_and_never_panics_on_garbage() {
         assert!(!g.recoverable);
     }
 }
+
+#[test]
+fn clean_v0_and_v1_superblock_offsets_and_flags() {
+    // Minimal synthetic v0 and v1 superblocks with non-zero K values at 16..20,
+    // zero consistency flags at 20..24, and valid EOF equal to buffer length.
+    for ver in [0u8, 1u8] {
+        let mut buf = vec![0u8; 256];
+        buf[0..8].copy_from_slice(b"\x89HDF\r\n\x1a\n");
+        buf[8] = ver;
+        buf[13] = 8; // offset size
+        buf[14] = 8; // length size
+        buf[16..18].copy_from_slice(&4u16.to_le_bytes()); // group leaf K (non-zero!)
+        buf[18..20].copy_from_slice(&16u16.to_le_bytes()); // group internal K (non-zero!)
+        buf[20..24].copy_from_slice(&0u32.to_le_bytes()); // consistency flags = clean
+        let base_pos = if ver == 1 { 28usize } else { 24usize };
+        let eof_pos = base_pos + 16;
+        let eof_val = buf.len() as u64;
+        buf[eof_pos..eof_pos + 8].copy_from_slice(&eof_val.to_le_bytes());
+        let sym_start = base_pos + 32;
+        buf[sym_start + 8..sym_start + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let rep = scan_bytes(&buf, &ScanOptions::default());
+        assert_eq!(rep.consistency_flags, Some(0));
+        assert_eq!(rep.declared_eof, Some(eof_val));
+        assert!(
+            !rep.events
+                .iter()
+                .any(|e| e.kind == DamageKind::DirtyConsistencyFlags
+                    || e.kind == DamageKind::EofAddressMismatch),
+            "unexpected flags/EOF error on clean v{ver} superblock: {:?}",
+            rep.events
+        );
+    }
+}
+
+#[test]
+fn nested_group_ancestor_dim_recovers_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("nested_rec_src.nc");
+    let dst = dir.path().join("nested_rec_dst.nc");
+    let mut b = NcFileBuilder::new();
+    let t = b.add_dimension("time", 4).unwrap();
+    let x = b.add_dimension_path("sub/x", 4).unwrap();
+    let v = b.add_variable_path::<f32>("sub/temp", &[t, x]).unwrap();
+    b.set_variable_chunking(v, vec![2, 4]).unwrap();
+    let data: Vec<f32> = (0..16).map(|i| i as f32).collect();
+    b.write_variable(v, &data).unwrap();
+    b.write(
+        fs::File::create(&src).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let rec = recover_file(&src, &dst, &RecoveryOptions::default()).unwrap();
+    assert_eq!(rec.intact_chunks_copied_raw, 2);
+    let nc = NcFile::open(&dst).unwrap();
+    assert_eq!(
+        nc.read_variable::<f32>("sub/temp")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        data.as_slice()
+    );
+}
+
+#[test]
+fn fixed_array_or_btree_v2_index_corruption_is_detected() {
+    let dir = TempDir::new().unwrap();
+    let clean = dir.path().join("modern_clean.nc");
+    write_fletcher_nc4(&clean);
+    let orig = fs::read(&clean).unwrap();
+    let mut corrupted = orig.clone();
+    // Flip a byte inside whichever modern chunk index header is present.
+    let mut flipped = false;
+    for sig in [b"FAHD", b"EAHD", b"BTHD"] {
+        if let Some(pos) = orig.windows(4).position(|w| w == sig) {
+            corrupted[pos + 5] ^= 0xFF;
+            flipped = true;
+            break;
+        }
+    }
+    if flipped {
+        let rep = scan_bytes(&corrupted, &ScanOptions::default());
+        assert_eq!(rep.exit_code, 1);
+        assert!(
+            rep.events
+                .iter()
+                .any(|e| e.kind == DamageKind::IndexChecksumMismatch),
+            "expected IndexChecksumMismatch, got {:?}",
+            rep.events
+        );
+    }
+}
