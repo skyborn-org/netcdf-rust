@@ -67,6 +67,32 @@ def resolve_open_options(
     return eff_cache, chunk_cache_slots, lossy_metadata, eff_max_read, eff_threads
 
 
+_VALID_STORAGE_MODES = frozenset({"auto", "file", "mmap", "block_cache"})
+
+
+def _normalize_storage_and_preemption(
+    storage_mode: str = "auto",
+    chunk_cache_preemption: float | None = None,
+) -> tuple[str, float | None]:
+    norm_mode = storage_mode.strip().lower().replace("-", "_")
+    if norm_mode == "blockcache":
+        norm_mode = "block_cache"
+    if norm_mode not in _VALID_STORAGE_MODES:
+        raise ValueError(
+            f"storage_mode must be one of 'auto', 'file', 'mmap', or 'block_cache'; got {storage_mode!r}"
+        )
+    if chunk_cache_preemption is not None:
+        if isinstance(chunk_cache_preemption, bool):
+            raise ValueError("chunk_cache_preemption must be a float within [0.0, 1.0]")
+        w0 = float(chunk_cache_preemption)
+        if not np.isfinite(w0) or not (0.0 <= w0 <= 1.0):
+            raise ValueError(
+                f"chunk_cache_preemption must be finite and within [0.0, 1.0], got {chunk_cache_preemption!r}"
+            )
+        chunk_cache_preemption = w0
+    return norm_mode, chunk_cache_preemption
+
+
 def open_handle(
     filename_or_obj: Any,
     *,
@@ -75,6 +101,8 @@ def open_handle(
     lossy_metadata: bool = False,
     max_read_bytes: int | None = None,
     num_threads: int | None = None,
+    storage_mode: str = "auto",
+    chunk_cache_preemption: float | None = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``."""
     eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
@@ -84,6 +112,7 @@ def open_handle(
         max_read_bytes=max_read_bytes,
         num_threads=num_threads,
     )
+    eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
         handle = NcFileHandle.open(
@@ -93,6 +122,8 @@ def open_handle(
             lossy_metadata=eff_lossy,
             max_read_bytes=eff_max_read,
             num_threads=eff_threads,
+            storage_mode=eff_mode,
+            chunk_cache_preemption=eff_w0,
         )
         return handle, path_str
     if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
@@ -105,6 +136,7 @@ def open_handle(
                 lossy_metadata=eff_lossy,
                 max_read_bytes=eff_max_read,
                 num_threads=eff_threads,
+                chunk_cache_preemption=eff_w0,
             ),
             None,
         )
@@ -128,6 +160,7 @@ def open_handle(
                 lossy_metadata=eff_lossy,
                 max_read_bytes=eff_max_read,
                 num_threads=eff_threads,
+                chunk_cache_preemption=eff_w0,
             ),
             None,
         )
@@ -425,6 +458,8 @@ class NetcdfDataset:
         lossy_metadata: bool = False,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
     ) -> None:
         handle, source_path = open_handle(
             filename_or_obj,
@@ -433,6 +468,8 @@ class NetcdfDataset:
             lossy_metadata=lossy_metadata,
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
         )
         self._handle: NcFileHandle | None = handle
         self._source_path = source_path
@@ -499,6 +536,8 @@ def open(
     lossy_metadata: bool = False,
     max_read_bytes: int | None = None,
     num_threads: int | None = None,
+    storage_mode: str = "auto",
+    chunk_cache_preemption: float | None = None,
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust."""
     return NetcdfDataset(
@@ -509,6 +548,8 @@ def open(
         lossy_metadata=lossy_metadata,
         max_read_bytes=max_read_bytes,
         num_threads=num_threads,
+        storage_mode=storage_mode,
+        chunk_cache_preemption=chunk_cache_preemption,
     )
 
 

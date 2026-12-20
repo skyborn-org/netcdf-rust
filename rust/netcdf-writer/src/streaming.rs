@@ -413,6 +413,145 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)
     }
 
+    /// Parallel-compress and stream raw native-endian chunks in bounded
+    /// sub-batches whose uncompressed size stays at or below `max_batch_bytes`.
+    /// Returns the number of flushed batches.
+    #[cfg(feature = "netcdf4")]
+    pub fn write_chunks_bytes_bounded(
+        &mut self,
+        var: VariableId,
+        chunks: &[(Vec<u64>, Vec<u8>)],
+        max_batch_bytes: usize,
+    ) -> Result<usize> {
+        let StreamingBackend::Nc4(n) = &mut self.backend else {
+            return Err(Error::UnsupportedFeature(
+                "chunk writes require NetCDF-4 format".into(),
+            ));
+        };
+        let ds_id = *n
+            .var_ids
+            .get(var.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+        let batches = n
+            .writer
+            .write_chunks_bounded(ds_id, chunks, max_batch_bytes)
+            .map_err(hdf5_error_to_unsupported)?;
+        sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
+        Ok(batches)
+    }
+
+    /// Compress and stream raw native-endian chunks in closed-loop bounded
+    /// batches governed by a [`netcdf_planner::PlannedSession`].
+    #[cfg(all(feature = "netcdf4", feature = "planner"))]
+    pub fn write_chunks_bytes_with_session(
+        &mut self,
+        var: VariableId,
+        chunks: &[(Vec<u64>, Vec<u8>)],
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<usize> {
+        let StreamingBackend::Nc4(n) = &mut self.backend else {
+            return Err(Error::UnsupportedFeature(
+                "chunk writes require NetCDF-4 format".into(),
+            ));
+        };
+        let ds_id = *n
+            .var_ids
+            .get(var.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+        let batches = n
+            .writer
+            .write_chunks_with_session(ds_id, chunks, session)
+            .map_err(hdf5_error_to_unsupported)?;
+        sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
+        Ok(batches)
+    }
+
+    /// Stream an N-D hyperslab across bounded leading-axis windows governed by
+    /// a [`netcdf_planner::PlannedSession`] on both Classic and NetCDF-4 sinks.
+    #[cfg(feature = "planner")]
+    pub fn write_slab_with_session<T: NcWriteType>(
+        &mut self,
+        var: VariableId,
+        origin: &[u64],
+        shape: &[u64],
+        values: &[T],
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<usize> {
+        if shape.is_empty() || origin.len() != shape.len() {
+            return Err(Error::InvalidDefinition(
+                "slab origin and shape must be non-empty and share the same rank".into(),
+            ));
+        }
+        let expected = require_usize(
+            checked_shape_elements(shape, "slab element count")?,
+            "slab element count",
+        )?;
+        if values.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                expected,
+                actual: values.len(),
+            });
+        }
+        if expected == 0 {
+            return Ok(0);
+        }
+        let elem_bytes = u64::try_from(std::mem::size_of::<T>().max(1))
+            .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+        let row_elems = require_usize(
+            checked_shape_elements(&shape[1..], "slab row element count")?,
+            "slab row element count",
+        )?;
+        let plan = session
+            .plan_wavefront(shape, elem_bytes, None, None, 1, Some(0), None, None)
+            .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+        let mut cur_step = plan
+            .window_shape
+            .first()
+            .copied()
+            .unwrap_or(shape[0])
+            .clamp(1, shape[0]);
+        let governor = session
+            .governor_for(&plan, vec![1], vec![shape[0]], true)
+            .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+
+        let mut pos = 0u64;
+        let mut windows = 0usize;
+        while pos < shape[0] {
+            let step = cur_step.min(shape[0] - pos).max(1);
+            let mut sub_origin = origin.to_vec();
+            sub_origin[0] = checked_add(origin[0], pos, "sub-slab origin")?;
+            let mut sub_shape = shape.to_vec();
+            sub_shape[0] = step;
+            let start_idx = require_usize(pos, "sub-slab start")?
+                .checked_mul(row_elems)
+                .ok_or_else(|| Error::InvalidDefinition("sub-slab offset overflow".into()))?;
+            let elem_count = require_usize(step, "sub-slab step")?
+                .checked_mul(row_elems)
+                .ok_or_else(|| Error::InvalidDefinition("sub-slab count overflow".into()))?;
+            self.write_slab(
+                var,
+                &sub_origin,
+                &sub_shape,
+                &values[start_idx..start_idx + elem_count],
+            )?;
+            pos = checked_add(pos, step, "sub-slab advance")?;
+            windows = windows.saturating_add(1);
+            if pos < shape[0] {
+                let est_ws = u128::from(
+                    u64::try_from(elem_count)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(elem_bytes),
+                );
+                if let Ok(adj) = session.step_governor_live(&governor, &[step], est_ws) {
+                    if let Some(&next) = adj.next_batch.first() {
+                        cur_step = next.clamp(1, shape[0]);
+                    }
+                }
+            }
+        }
+        Ok(windows)
+    }
+
     /// Finalize record counts / B-tree indexes / superblock, flush, and return `W`.
     pub fn finish(self) -> Result<W> {
         match self.backend {

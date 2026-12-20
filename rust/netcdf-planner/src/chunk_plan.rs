@@ -638,7 +638,11 @@ pub fn multistage_rechunking_plan(
     })
 }
 
-fn pareto_knee_cap(logical_cpus: usize, budget_bytes: u128, policy: &PlannerPolicy) -> u128 {
+pub(crate) fn pareto_knee_cap(
+    logical_cpus: usize,
+    budget_bytes: u128,
+    policy: &PlannerPolicy,
+) -> u128 {
     let raw_cap = if let Some(explicit) = policy.knee_cap_bytes {
         u128::from(explicit.max(1))
     } else {
@@ -652,7 +656,7 @@ fn pareto_knee_cap(logical_cpus: usize, budget_bytes: u128, policy: &PlannerPoli
     raw_cap.min(budget_bytes.max(1))
 }
 
-fn compute_safe_host_pool(
+pub(crate) fn compute_safe_host_pool(
     available_bytes: u64,
     explicit_max_mem: Option<u128>,
     shared_mmap_bytes: u64,

@@ -939,6 +939,32 @@ impl Hdf5File {
         Self::open_with_storage_mode(path, StorageMode::default(), options)
     }
 
+    /// Open an HDF5 file using `options` clamped by a [`netcdf_planner::PlannedSession`].
+    #[cfg(feature = "planner")]
+    pub fn open_with_session(
+        path: impl AsRef<Path>,
+        storage_mode: StorageMode,
+        mut options: OpenOptions,
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<Self> {
+        let limits = session.open_limits(
+            u64::try_from(options.max_read_bytes).unwrap_or(u64::MAX),
+            u64::try_from(options.max_chunk_bytes).unwrap_or(u64::MAX),
+            u64::try_from(options.max_object_header_bytes).unwrap_or(u64::MAX),
+        );
+        options.max_read_bytes = options
+            .max_read_bytes
+            .min(usize::try_from(limits.max_read_bytes).unwrap_or(usize::MAX));
+        options.max_chunk_bytes = options
+            .max_chunk_bytes
+            .min(usize::try_from(limits.max_chunk_bytes).unwrap_or(usize::MAX));
+        options.max_object_header_bytes = options
+            .max_object_header_bytes
+            .min(usize::try_from(limits.max_object_header_bytes).unwrap_or(usize::MAX));
+        options.chunk_cache_bytes = options.chunk_cache_bytes.min(options.max_chunk_bytes);
+        Self::open_with_storage_mode(path, storage_mode, options)
+    }
+
     /// Open an HDF5 file using an explicit storage backend mode and options.
     pub fn open_with_storage_mode(
         path: impl AsRef<Path>,
