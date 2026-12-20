@@ -142,6 +142,7 @@ impl LinkWalk {
 enum ChildObjectKind {
     Group,
     Dataset,
+    CommittedDatatype,
     Other,
 }
 
@@ -234,6 +235,28 @@ impl Group {
         }
     }
 
+    /// Return all named (committed) HDF5 datatypes linked directly into this group.
+    pub fn committed_datatypes(
+        &self,
+    ) -> Result<Vec<(String, crate::messages::datatype::Datatype)>> {
+        let mut out = Vec::new();
+        for child in self.resolve_children()? {
+            let header = self
+                .cached_child_header(&child)
+                .map_err(|err| err.with_context(self.child_context(&child)))?;
+            if classify_child_header(header.as_ref()) != ChildObjectKind::CommittedDatatype {
+                continue;
+            }
+            for msg in &header.messages {
+                if let HdfMessage::Datatype(dt_msg) = msg {
+                    out.push((child.name, dt_msg.datatype.clone()));
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// List all child groups.
     pub fn groups(&self) -> Result<Vec<Group>> {
         let (groups, _) = self.resolve_member_objects()?;
@@ -264,7 +287,7 @@ impl Group {
                         datasets.push(dataset);
                     }
                 }
-                ChildObjectKind::Other => {}
+                ChildObjectKind::CommittedDatatype | ChildObjectKind::Other => {}
             }
         }
         Ok((groups, datasets))
@@ -290,7 +313,7 @@ impl Group {
             match self.child_object_kind(&child)? {
                 ChildObjectKind::Group => groups.push(child.name),
                 ChildObjectKind::Dataset => datasets.push(child.name),
-                ChildObjectKind::Other => {}
+                ChildObjectKind::CommittedDatatype | ChildObjectKind::Other => {}
             }
         }
         Ok((groups, datasets))
@@ -314,7 +337,7 @@ impl Group {
                     "'{}' is a dataset, not a group",
                     name
                 ))),
-                ChildObjectKind::Other => {
+                ChildObjectKind::CommittedDatatype | ChildObjectKind::Other => {
                     Err(Error::GroupNotFound(format!("'{}' is not a group", name)))
                 }
             };
@@ -1057,6 +1080,7 @@ impl Group {
 fn classify_child_header(header: &crate::object_header::ObjectHeader) -> ChildObjectKind {
     let mut has_dataset_message = false;
     let mut has_attribute_message = false;
+    let mut has_datatype_message = false;
 
     for msg in &header.messages {
         match msg {
@@ -1066,6 +1090,9 @@ fn classify_child_header(header: &crate::object_header::ObjectHeader) -> ChildOb
             | HdfMessage::GroupInfo(_) => return ChildObjectKind::Group,
             HdfMessage::Attribute(_) | HdfMessage::AttributeInfo(_) => {
                 has_attribute_message = true;
+            }
+            HdfMessage::Datatype(_) => {
+                has_datatype_message = true;
             }
             HdfMessage::Dataspace(_)
             | HdfMessage::DataLayout(_)
@@ -1077,6 +1104,8 @@ fn classify_child_header(header: &crate::object_header::ObjectHeader) -> ChildOb
 
     if has_dataset_message {
         ChildObjectKind::Dataset
+    } else if has_datatype_message {
+        ChildObjectKind::CommittedDatatype
     } else if has_attribute_message {
         ChildObjectKind::Group
     } else {

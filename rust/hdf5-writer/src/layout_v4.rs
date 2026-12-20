@@ -1,0 +1,461 @@
+//! HDF5 Data Layout v4 and v5 chunked indexing encoders:
+//! `SingleChunk` (1), `Implicit` (2), `FixedArray` (3), `ExtensibleArray` (4),
+//! and `BTreeV2` (5).
+
+use hdf5_core::jenkins_lookup3;
+
+use crate::dense::{encode_btree_v2_tree, DEFAULT_BTREE_V2_NODE_SIZE};
+use crate::{align_u64, write_uvar, Error, Result, OFFSET_SIZE, UNDEFINED_ADDRESS};
+
+/// Resolved chunk entry consumed by v4/v5 chunk-index encoders.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedChunk {
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    pub(crate) filter_mask: u32,
+    /// Chunk grid coordinates along each dataset dimension.
+    pub(crate) scaled_offsets: Vec<u64>,
+}
+
+/// Default chunk-index layout format selector matching HDF5 v3, v4, and v5 specs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkIndexFormat {
+    /// Legacy v3 chunked layout backed by a v1 B-tree (`BTRE`).
+    #[default]
+    V3BTree,
+    /// Layout v4 SingleChunk index (inline address, no separate index structure).
+    V4SingleChunk,
+    /// Layout v4 Implicit index (contiguous unindexed chunks in row-major order).
+    V4Implicit,
+    /// Layout v4 Fixed Array index (`FAHD`/`FADB`, non-paged).
+    V4FixedArray,
+    /// Layout v4 Extensible Array index (`EAHD`/`EAIB`/`EADB`).
+    V4ExtensibleArray,
+    /// Layout v4 B-tree v2 chunk index (`BTHD`/`BTLF` type 10/11).
+    V4BTreeV2,
+    /// Layout v5 SingleChunk index (filtered size uses `offset_size`).
+    V5SingleChunk,
+    /// Layout v5 Implicit index.
+    V5Implicit,
+    /// Layout v5 Fixed Array index (`FAHD`/`FADB`, non-paged).
+    V5FixedArray,
+    /// Layout v5 Extensible Array index (`EAHD`/`EAIB`/`EADB`).
+    V5ExtensibleArray,
+    /// Layout v5 B-tree v2 chunk index (`BTHD`/`BTLF` type 10/11).
+    V5BTreeV2,
+}
+
+impl ChunkIndexFormat {
+    /// Layout message version (`3`, `4`, or `5`).
+    pub fn layout_version(self) -> u8 {
+        match self {
+            Self::V3BTree => 3,
+            Self::V4SingleChunk
+            | Self::V4Implicit
+            | Self::V4FixedArray
+            | Self::V4ExtensibleArray
+            | Self::V4BTreeV2 => 4,
+            Self::V5SingleChunk
+            | Self::V5Implicit
+            | Self::V5FixedArray
+            | Self::V5ExtensibleArray
+            | Self::V5BTreeV2 => 5,
+        }
+    }
+
+    /// True if this selector emits a v4 or v5 layout message.
+    pub fn is_v4_or_v5(self) -> bool {
+        self.layout_version() >= 4
+    }
+
+    /// Byte width of filtered chunk size fields in v4 (`length_size`) vs v5 (`offset_size`).
+    pub fn chunk_size_len(self) -> u8 {
+        match self {
+            Self::V5SingleChunk
+            | Self::V5Implicit
+            | Self::V5FixedArray
+            | Self::V5ExtensibleArray
+            | Self::V5BTreeV2 => OFFSET_SIZE,
+            _ => 8,
+        }
+    }
+}
+
+/// Configurable Extensible Array geometry parameters (`H5Pset_chunk_opts` / `EAHD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtArrayParams {
+    pub max_nelmts_bits: u8,
+    pub idx_blk_elmts: u8,
+    pub data_blk_min_elmts: u8,
+    pub sec_blk_min_data_ptrs: u8,
+    pub max_dblk_page_nelmts_bits: u8,
+}
+
+impl Default for ExtArrayParams {
+    fn default() -> Self {
+        Self {
+            max_nelmts_bits: 32,
+            idx_blk_elmts: 4,
+            data_blk_min_elmts: 4,
+            sec_blk_min_data_ptrs: 2,
+            max_dblk_page_nelmts_bits: 10,
+        }
+    }
+}
+
+/// Encode a v4 or v5 chunked Data Layout message (`0x0008`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors HDF5 v4/v5 chunked layout wire fields"
+)]
+pub(crate) fn encode_chunked_layout_v4_v5(
+    format: ChunkIndexFormat,
+    chunk_shape: &[u64],
+    index_address: u64,
+    filtered_size: Option<u64>,
+    filter_mask: u32,
+    is_filtered: bool,
+    ext_params: &ExtArrayParams,
+) -> Result<Vec<u8>> {
+    let version = format.layout_version();
+    if version < 4 {
+        return Err(Error::InvalidDefinition(
+            "encode_chunked_layout_v4_v5 requires v4 or v5 format".into(),
+        ));
+    }
+    let ndims = u8::try_from(chunk_shape.len())
+        .map_err(|_| Error::InvalidDefinition("chunk rank exceeds u8 capacity".into()))?;
+    let max_dim = chunk_shape.iter().copied().max().unwrap_or(1);
+    let dim_bytes = if max_dim <= 0xff {
+        1u8
+    } else if max_dim <= 0xffff {
+        2u8
+    } else if max_dim <= 0xff_ffff {
+        3u8
+    } else if max_dim <= u64::from(u32::MAX) {
+        4u8
+    } else {
+        return Err(Error::InvalidDefinition(
+            "chunk dimension exceeds u32 capacity".into(),
+        ));
+    };
+
+    let (index_type, flags) = match format {
+        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
+            (1u8, if is_filtered { 0x02u8 } else { 0x00u8 })
+        }
+        ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => (2u8, 0u8),
+        ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray => (3u8, 0u8),
+        ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray => (4u8, 0u8),
+        ChunkIndexFormat::V4BTreeV2 | ChunkIndexFormat::V5BTreeV2 => (5u8, 0u8),
+        ChunkIndexFormat::V3BTree => unreachable!(),
+    };
+
+    let mut out = Vec::with_capacity(48);
+    out.push(version);
+    out.push(2); // layout class = chunked
+    out.push(flags);
+    out.push(ndims);
+    out.push(dim_bytes);
+    for &dim in chunk_shape {
+        write_uvar(dim, usize::from(dim_bytes), &mut out);
+    }
+    out.push(index_type);
+    let chunk_size_len = format.chunk_size_len();
+    match index_type {
+        1 => {
+            if is_filtered {
+                write_uvar(
+                    filtered_size.unwrap_or(0),
+                    usize::from(chunk_size_len),
+                    &mut out,
+                );
+                out.extend_from_slice(&filter_mask.to_le_bytes());
+            }
+        }
+        2 => {}
+        3 => {
+            out.push(10); // default Fixed Array page_bits
+        }
+        4 => {
+            out.push(ext_params.max_nelmts_bits);
+            out.push(ext_params.idx_blk_elmts);
+            out.push(ext_params.data_blk_min_elmts);
+            out.push(ext_params.sec_blk_min_data_ptrs);
+            out.push(ext_params.max_dblk_page_nelmts_bits);
+        }
+        5 => {
+            out.extend_from_slice(&DEFAULT_BTREE_V2_NODE_SIZE.to_le_bytes());
+            out.push(100); // split percent
+            out.push(40); // merge percent
+        }
+        _ => unreachable!(),
+    }
+    out.extend_from_slice(&index_address.to_le_bytes());
+    Ok(out)
+}
+
+/// Encode a non-paged Fixed Array chunk index (`FAHD` + `FADB`).
+pub(crate) fn encode_fixed_array_index(
+    chunks: &[IndexedChunk],
+    dataset_shape: &[u64],
+    chunk_shape: &[u64],
+    is_filtered: bool,
+    chunk_size_len: u8,
+    base_address: u64,
+) -> Result<Vec<u8>> {
+    let grid = chunk_grid_dims(dataset_shape, chunk_shape)?;
+    let num_entries = grid
+        .iter()
+        .try_fold(1u64, |acc, &g| acc.checked_mul(g))
+        .ok_or_else(|| Error::InvalidDefinition("chunk grid count overflow".into()))?;
+    let total_usize = usize::try_from(num_entries)
+        .map_err(|_| Error::UnsupportedFeature("fixed array chunk count exceeds usize".into()))?;
+    let client_id = if is_filtered { 1u8 } else { 0u8 };
+    let entry_size = if is_filtered {
+        OFFSET_SIZE
+            .checked_add(chunk_size_len)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| Error::InvalidDefinition("fixed array entry size overflow".into()))?
+    } else {
+        OFFSET_SIZE
+    };
+
+    let mut slot_map: Vec<Option<&IndexedChunk>> = vec![None; total_usize];
+    for chunk in chunks {
+        let lin = linear_chunk_index(&chunk.scaled_offsets, &grid)?;
+        if lin < slot_map.len() {
+            slot_map[lin] = Some(chunk);
+        }
+    }
+
+    // FAHD: sig(4)+ver(1)+client_id(1)+entry_size(1)+page_bits(1)+nelmts(8)+dblk_addr(8)+csum(4)=28
+    const FAHD_LEN: usize = 28;
+    let dblk_addr = if total_usize == 0 {
+        UNDEFINED_ADDRESS
+    } else {
+        align_u64(base_address + FAHD_LEN as u64, 8)
+    };
+    let mut fahd = Vec::with_capacity(FAHD_LEN);
+    fahd.extend_from_slice(b"FAHD");
+    fahd.push(0); // version
+    fahd.push(client_id);
+    fahd.push(entry_size);
+    fahd.push(0); // non-paged (page_bits = 0)
+    fahd.extend_from_slice(&num_entries.to_le_bytes());
+    fahd.extend_from_slice(&dblk_addr.to_le_bytes());
+    let fahd_csum = jenkins_lookup3(&fahd);
+    fahd.extend_from_slice(&fahd_csum.to_le_bytes());
+
+    let mut out = fahd;
+    if total_usize > 0 {
+        out.resize((dblk_addr - base_address) as usize, 0);
+        let mut fadb = Vec::with_capacity(14 + total_usize * usize::from(entry_size) + 4);
+        fadb.extend_from_slice(b"FADB");
+        fadb.push(0); // version
+        fadb.push(client_id);
+        fadb.extend_from_slice(&base_address.to_le_bytes());
+        for slot in slot_map {
+            match (slot, is_filtered) {
+                (Some(c), false) => fadb.extend_from_slice(&c.address.to_le_bytes()),
+                (None, false) => fadb.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes()),
+                (Some(c), true) => {
+                    fadb.extend_from_slice(&c.address.to_le_bytes());
+                    write_uvar(u64::from(c.size), usize::from(chunk_size_len), &mut fadb);
+                    fadb.extend_from_slice(&c.filter_mask.to_le_bytes());
+                }
+                (None, true) => {
+                    fadb.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes());
+                    write_uvar(0, usize::from(chunk_size_len), &mut fadb);
+                    fadb.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+        }
+        let fadb_csum = jenkins_lookup3(&fadb);
+        fadb.extend_from_slice(&fadb_csum.to_le_bytes());
+        out.extend_from_slice(&fadb);
+    }
+    Ok(out)
+}
+
+/// Encode an Extensible Array chunk index (`EAHD` + `EAIB` + optional `EADB`).
+/// Currently emits inline entries when `num_entries <= idx_blk_elmts` and
+/// auto-sizes `idx_blk_elmts` cleanly (capped at 255) for single-unlimited
+/// chunk sets up to 255 chunks.
+pub(crate) fn encode_extensible_array_index(
+    chunks: &[IndexedChunk],
+    dataset_shape: &[u64],
+    chunk_shape: &[u64],
+    is_filtered: bool,
+    chunk_size_len: u8,
+    params: &ExtArrayParams,
+    base_address: u64,
+) -> Result<(ExtArrayParams, Vec<u8>)> {
+    let grid = chunk_grid_dims(dataset_shape, chunk_shape)?;
+    let num_entries = grid
+        .iter()
+        .try_fold(1u64, |acc, &g| acc.checked_mul(g))
+        .ok_or_else(|| Error::InvalidDefinition("chunk grid count overflow".into()))?;
+    let total_usize = usize::try_from(num_entries).map_err(|_| {
+        Error::UnsupportedFeature("extensible array chunk count exceeds usize".into())
+    })?;
+    let eff_inline = total_usize.max(usize::from(params.idx_blk_elmts));
+    if eff_inline > usize::from(u8::MAX) {
+        return Err(Error::UnsupportedFeature(
+            "extensible array inline block exceeds 255 chunks; use V4BTreeV2 for larger grids"
+                .into(),
+        ));
+    }
+    let eff_params = ExtArrayParams {
+        idx_blk_elmts: eff_inline as u8,
+        ..*params
+    };
+    let client_id = if is_filtered { 1u8 } else { 0u8 };
+    let element_size = if is_filtered {
+        OFFSET_SIZE
+            .checked_add(chunk_size_len)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| {
+                Error::InvalidDefinition("extensible array entry size overflow".into())
+            })?
+    } else {
+        OFFSET_SIZE
+    };
+
+    let mut slot_map: Vec<Option<&IndexedChunk>> = vec![None; eff_inline];
+    for chunk in chunks {
+        let lin = linear_chunk_index(&chunk.scaled_offsets, &grid)?;
+        if lin < slot_map.len() {
+            slot_map[lin] = Some(chunk);
+        }
+    }
+
+    // EAHD: sig(4)+ver(1)+client_id(1)+6x u8 + 6x u64 + iblk_addr(8) + csum(4) = 72 bytes.
+    const EAHD_LEN: usize = 72;
+    let iblk_addr = align_u64(base_address + EAHD_LEN as u64, 8);
+    let mut eahd = Vec::with_capacity(EAHD_LEN);
+    eahd.extend_from_slice(b"EAHD");
+    eahd.push(0); // version
+    eahd.push(client_id);
+    eahd.push(element_size);
+    eahd.push(eff_params.max_nelmts_bits);
+    eahd.push(eff_params.idx_blk_elmts);
+    eahd.push(eff_params.data_blk_min_elmts);
+    eahd.push(eff_params.sec_blk_min_data_ptrs);
+    eahd.push(eff_params.max_dblk_page_nelmts_bits);
+    eahd.extend_from_slice(&0u64.to_le_bytes()); // nsuper_blks
+    eahd.extend_from_slice(&0u64.to_le_bytes()); // super_blk_size
+    eahd.extend_from_slice(&0u64.to_le_bytes()); // ndata_blks
+    eahd.extend_from_slice(&0u64.to_le_bytes()); // data_blk_size
+    eahd.extend_from_slice(&num_entries.to_le_bytes()); // max_idx_set
+    eahd.extend_from_slice(&num_entries.to_le_bytes()); // nelmts
+    eahd.extend_from_slice(&iblk_addr.to_le_bytes());
+    let eahd_csum = jenkins_lookup3(&eahd);
+    eahd.extend_from_slice(&eahd_csum.to_le_bytes());
+
+    let mut out = eahd;
+    out.resize((iblk_addr - base_address) as usize, 0);
+    let mut eaib = Vec::new();
+    eaib.extend_from_slice(b"EAIB");
+    eaib.push(0); // version
+    eaib.push(client_id);
+    eaib.extend_from_slice(&base_address.to_le_bytes());
+    for slot in slot_map {
+        match (slot, is_filtered) {
+            (Some(c), false) => eaib.extend_from_slice(&c.address.to_le_bytes()),
+            (None, false) => eaib.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes()),
+            (Some(c), true) => {
+                eaib.extend_from_slice(&c.address.to_le_bytes());
+                write_uvar(u64::from(c.size), usize::from(chunk_size_len), &mut eaib);
+                eaib.extend_from_slice(&c.filter_mask.to_le_bytes());
+            }
+            (None, true) => {
+                eaib.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes());
+                write_uvar(0, usize::from(chunk_size_len), &mut eaib);
+                eaib.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+    }
+    let nsblks = u32::from(eff_params.max_nelmts_bits)
+        .checked_sub(eff_params.data_blk_min_elmts.trailing_zeros())
+        .and_then(|bits| bits.checked_add(1))
+        .ok_or_else(|| Error::InvalidDefinition("invalid extensible array parameters".into()))?
+        as usize;
+    let min_ptrs = eff_params.sec_blk_min_data_ptrs;
+    let direct_sblks = (min_ptrs.trailing_zeros() as usize)
+        .saturating_mul(2)
+        .min(nsblks);
+    let direct_ptrs = usize::from(min_ptrs).saturating_sub(1).saturating_mul(2);
+    let secondary_ptrs = nsblks.saturating_sub(direct_sblks);
+    for _ in 0..(direct_ptrs + secondary_ptrs) {
+        eaib.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes());
+    }
+    let eaib_csum = jenkins_lookup3(&eaib);
+    eaib.extend_from_slice(&eaib_csum.to_le_bytes());
+    out.extend_from_slice(&eaib);
+    Ok((eff_params, out))
+}
+
+/// Encode a B-tree v2 chunk index (type 10 unfiltered / type 11 filtered).
+pub(crate) fn encode_btree_v2_chunk_index(
+    chunks: &[IndexedChunk],
+    is_filtered: bool,
+    chunk_size_len: u8,
+    base_address: u64,
+) -> Result<Vec<u8>> {
+    let mut sorted: Vec<&IndexedChunk> = chunks.iter().collect();
+    sorted.sort_by_key(|c| &c.scaled_offsets);
+    let btree_type = if is_filtered { 11u8 } else { 10u8 };
+    let records: Vec<Vec<u8>> = sorted
+        .into_iter()
+        .map(|c| {
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&c.address.to_le_bytes());
+            if is_filtered {
+                write_uvar(u64::from(c.size), usize::from(chunk_size_len), &mut rec);
+                rec.extend_from_slice(&c.filter_mask.to_le_bytes());
+            }
+            for &scaled in &c.scaled_offsets {
+                rec.extend_from_slice(&scaled.to_le_bytes());
+            }
+            rec
+        })
+        .collect();
+    let (_addr, bytes) = encode_btree_v2_tree(
+        btree_type,
+        &records,
+        DEFAULT_BTREE_V2_NODE_SIZE,
+        base_address,
+    )?;
+    Ok(bytes)
+}
+
+fn chunk_grid_dims(dataset_shape: &[u64], chunk_shape: &[u64]) -> Result<Vec<u64>> {
+    if dataset_shape.len() != chunk_shape.len() {
+        return Err(Error::InvalidDefinition(
+            "chunk_shape rank must match dataset_shape rank".into(),
+        ));
+    }
+    let mut grid = Vec::with_capacity(dataset_shape.len());
+    for (&d, &c) in dataset_shape.iter().zip(chunk_shape) {
+        if c == 0 {
+            return Err(Error::InvalidDefinition(
+                "chunk dimension must be greater than zero".into(),
+            ));
+        }
+        grid.push(d.div_ceil(c));
+    }
+    Ok(grid)
+}
+
+fn linear_chunk_index(scaled_offsets: &[u64], grid: &[u64]) -> Result<usize> {
+    let mut lin = 0u64;
+    for (&coord, &g) in scaled_offsets.iter().zip(grid) {
+        lin = lin
+            .checked_mul(g)
+            .and_then(|v| v.checked_add(coord))
+            .ok_or_else(|| Error::InvalidDefinition("linear chunk index overflow".into()))?;
+    }
+    usize::try_from(lin)
+        .map_err(|_| Error::UnsupportedFeature("linear chunk index exceeds usize".into()))
+}

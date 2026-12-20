@@ -309,6 +309,7 @@ enum AttributeUpsertPlan {
         chunk_index: usize,
         creation_order: Option<u16>,
         rem: usize,
+        next_attr_info_ci: Option<(u64, u16)>,
     },
     ReplaceSoloOchk {
         chunk_address: u64,
@@ -2077,6 +2078,268 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         })
     }
 
+    /// Rename an attribute on an existing dataset or group in place (preserving
+    /// its datatype, dataspace, and raw payload including any global-heap refs).
+    /// Reuses the existing slot when the new name fits, or marks the old slot
+    /// `MSG_NIL` and inserts into a free `MSG_NIL` / `OCHK` slot otherwise.
+    pub fn rename_attribute(&mut self, path: &str, old_name: &str, new_name: &str) -> Result<()> {
+        self.ensure_writable()?;
+        crate::validate_name(new_name)?;
+        if old_name == new_name {
+            return Ok(());
+        }
+        let key = normalize_path(path);
+        let (is_dataset, obj_addr, header) = self.lookup_editable_header(&key)?;
+        reject_dense_attributes(&header, &key)?;
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+        self.reader_state
+            .ensure_for_header(&mut self.file, file_len, &header)?;
+
+        let mut old_msg: Option<ParsedMessage> = None;
+        for msg in &header.messages {
+            if msg.type_id != MSG_ATTRIBUTE {
+                continue;
+            }
+            let parsed = parse_attribute_payload(&msg.payload, &mut self.reader_state.reader)?;
+            if parsed.name == new_name {
+                return Err(Error::InvalidDefinition(format!(
+                    "attribute '{new_name}' already exists on '{key}'"
+                )));
+            }
+            if parsed.name == old_name {
+                if (msg.flags & MSG_FLAG_SHARED) != 0 {
+                    return Err(Error::UnsupportedFeature(format!(
+                        "renaming shared attribute '{old_name}' on '{key}' is not supported"
+                    )));
+                }
+                old_msg = Some(msg.clone());
+            }
+        }
+        let target = old_msg.ok_or_else(|| {
+            Error::InvalidDefinition(format!("attribute '{old_name}' not found on '{key}'"))
+        })?;
+        let new_payload = rewrite_attribute_payload_name(&target.payload, new_name)?;
+        let hdr_len = if header.track_order { 6usize } else { 4usize };
+        let new_total_len = hdr_len + new_payload.len();
+        let _ = u16::try_from(new_payload.len())
+            .map_err(|_| Error::InvalidDefinition("renamed attribute exceeds 64 KiB".into()))?;
+
+        let plan = if target.msg_total_len >= new_total_len
+            && (target.msg_total_len - new_total_len == 0
+                || target.msg_total_len - new_total_len >= hdr_len)
+        {
+            AttributeUpsertPlan::InPlace {
+                msg_offset: target.msg_offset,
+                msg_total_len: target.msg_total_len,
+                chunk_index: target.chunk_index,
+                creation_order: target.creation_order,
+                rem: target.msg_total_len - new_total_len,
+                next_attr_info_ci: None,
+            }
+        } else {
+            self.plan_attribute_upsert(&header, old_name, &new_payload, &key)?
+        };
+
+        self.with_mutation_guard(|this| {
+            this.apply_attribute_upsert(&header, plan, new_payload)?;
+            this.reader_state.invalidate();
+            if is_dataset {
+                this.refresh_dataset_by_address(&key, obj_addr)?;
+            } else {
+                this.refresh_group(&key, obj_addr)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Rename a hard link (dataset, group, or committed datatype) in place,
+    /// keeping the target object header address and all raw data untouched.
+    /// Supports both same-group renames and moves across existing groups.
+    pub fn rename_link(&mut self, old_path: &str, new_path: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let old_key = normalize_path(old_path);
+        let new_key = normalize_path(new_path);
+        if old_key.is_empty() || new_key.is_empty() {
+            return Err(Error::InvalidDefinition(
+                "cannot rename root group '/'".into(),
+            ));
+        }
+        if old_key == new_key {
+            return Ok(());
+        }
+        if self.datasets.contains_key(&new_key) || self.groups.contains_key(&new_key) {
+            return Err(Error::InvalidDefinition(format!(
+                "HDF5 object '{new_key}' already exists"
+            )));
+        }
+        let is_group = self.groups.contains_key(&old_key);
+        let is_dataset = self.datasets.contains_key(&old_key);
+        if !is_group && !is_dataset {
+            return Err(Error::InvalidDefinition(format!(
+                "HDF5 object '{old_key}' not found"
+            )));
+        }
+        if is_group && new_key.starts_with(&format!("{old_key}/")) {
+            return Err(Error::InvalidDefinition(format!(
+                "cannot move group '{old_key}' inside itself ('{new_key}')"
+            )));
+        }
+
+        let old_parent_key = parent_path(&old_key).unwrap_or("").to_string();
+        let old_leaf = path_basename(&old_key).to_string();
+        let new_parent_key = parent_path(&new_key).unwrap_or("").to_string();
+        let new_leaf = path_basename(&new_key).to_string();
+        crate::validate_name(&new_leaf)?;
+
+        let old_parent = self
+            .groups
+            .get(&old_parent_key)
+            .ok_or_else(|| {
+                Error::InvalidDefinition(format!("parent group '{old_parent_key}' not found"))
+            })?
+            .clone();
+        let old_parent_hdr = old_parent.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "parent group '{old_parent_key}' uses a read-only object header"
+            ))
+        })?;
+        let link_msg = find_hard_link_message(old_parent_hdr, &old_leaf)?;
+        let (target_addr, orig_co) = parse_hard_link_target_and_order(&link_msg.payload)?;
+        let new_payload =
+            crate::encode_hard_link_message_with_order(&new_leaf, target_addr, orig_co)?;
+        let hdr_len = if old_parent_hdr.track_order {
+            6usize
+        } else {
+            4usize
+        };
+        let new_total_len = hdr_len + new_payload.len();
+
+        self.with_mutation_guard(|this| {
+            if old_parent_key == new_parent_key {
+                // Fast path 1: overwrite the existing link slot (+ optional MSG_NIL).
+                if link_msg.msg_total_len >= new_total_len
+                    && (link_msg.msg_total_len - new_total_len == 0
+                        || link_msg.msg_total_len - new_total_len >= hdr_len)
+                {
+                    let rem = link_msg.msg_total_len - new_total_len;
+                    let mut buf = Vec::with_capacity(link_msg.msg_total_len);
+                    push_raw_header_message(
+                        &mut buf,
+                        &RawHeaderMessage {
+                            type_id: MSG_LINK,
+                            flags: link_msg.flags,
+                            creation_order: link_msg.creation_order,
+                            payload: new_payload,
+                        },
+                        old_parent_hdr.track_order,
+                    )?;
+                    if rem >= hdr_len {
+                        push_raw_header_message(
+                            &mut buf,
+                            &RawHeaderMessage {
+                                type_id: MSG_NIL,
+                                flags: 0,
+                                creation_order: old_parent_hdr.track_order.then_some(0),
+                                payload: vec![0u8; rem - hdr_len],
+                            },
+                            old_parent_hdr.track_order,
+                        )?;
+                    }
+                    this.file.seek(SeekFrom::Start(link_msg.msg_offset))?;
+                    this.file.write_all(&buf)?;
+                    this.recompute_chunk_checksum(&old_parent_hdr.chunks[link_msg.chunk_index])?;
+                    this.refresh_group(&old_parent_key, old_parent.address)?;
+                } else {
+                    // Replace old link message inside parent group header (reusing free space).
+                    this.replace_group_link_message(&old_parent_key, &old_leaf, new_payload)?;
+                }
+            } else {
+                // Cross-group move: ensure destination exists, insert new link, NIL old link.
+                if let Some(parent) = parent_path(&new_key) {
+                    this.ensure_group_path(parent)?;
+                }
+                let dst_payload =
+                    this.encode_group_link_message(&new_parent_key, &new_leaf, target_addr)?;
+                this.insert_group_link_message(&new_parent_key, dst_payload)?;
+                let mut nil_msg = Vec::with_capacity(link_msg.msg_total_len);
+                push_raw_header_message(
+                    &mut nil_msg,
+                    &RawHeaderMessage {
+                        type_id: MSG_NIL,
+                        flags: 0,
+                        creation_order: old_parent_hdr.track_order.then_some(0),
+                        payload: vec![0u8; link_msg.msg_total_len - hdr_len],
+                    },
+                    old_parent_hdr.track_order,
+                )?;
+                this.file.seek(SeekFrom::Start(link_msg.msg_offset))?;
+                this.file.write_all(&nil_msg)?;
+                this.recompute_chunk_checksum(&old_parent_hdr.chunks[link_msg.chunk_index])?;
+                this.refresh_group(&old_parent_key, old_parent.address)?;
+            }
+
+            // Re-key cached dataset/group entries without re-reading payload bytes.
+            if is_dataset {
+                if let Some(mut entry) = this.datasets.remove(&old_key) {
+                    entry.info.path.clone_from(&new_key);
+                    this.datasets.insert(new_key, entry);
+                }
+            } else {
+                let prefix = format!("{old_key}/");
+                let moved_groups: Vec<String> = this
+                    .groups
+                    .keys()
+                    .filter(|k| *k == &old_key || k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for gkey in moved_groups {
+                    if let Some(g) = this.groups.remove(&gkey) {
+                        let target = if gkey == old_key {
+                            new_key.clone()
+                        } else {
+                            format!("{new_key}/{}", &gkey[prefix.len()..])
+                        };
+                        this.groups.insert(target, g);
+                    }
+                }
+                let moved_ds: Vec<String> = this
+                    .datasets
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for dkey in moved_ds {
+                    if let Some(mut e) = this.datasets.remove(&dkey) {
+                        let target = format!("{new_key}/{}", &dkey[prefix.len()..]);
+                        e.info.path.clone_from(&target);
+                        this.datasets.insert(target, e);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Flush EOF and buffered metadata writes to the underlying storage
+    /// (`H5Fflush` / `nc_sync` equivalent).
+    pub fn sync(&mut self) -> Result<()> {
+        if self.read_only_reason.is_none() {
+            self.update_eof(self.eof)?;
+        }
+        self.file.flush()?;
+        if let Some(sync_fn) = self.sync_fn {
+            sync_fn(&mut self.file)?;
+        }
+        Ok(())
+    }
+
+    /// Read raw file bytes at `offset` into `dst` (used for diskless snapshots).
+    pub fn read_raw_range(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(dst)?;
+        Ok(())
+    }
+
     /// Delete an attribute from an existing dataset or group by overwriting its
     /// header message with a same-sized `MSG_NIL` record and recomputing only
     /// the affected `OHDR`/`OCHK` checksum. Returns `true` if deleted.
@@ -2305,8 +2568,39 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                         chunk_index: prev.chunk_index,
                         creation_order: new_attr_co,
                         rem,
+                        next_attr_info_ci: None,
                     });
                 }
+            }
+        }
+
+        // Fast path 0 (new attribute): reuse an existing MSG_NIL hole in place so
+        // repeated delete+add cycles do not grow the object header or file.
+        if existing_msg.is_none() {
+            let next_ci = if let Some((max_ci_off, max_ci)) = attr_info_max_ci_offset {
+                let bumped = max_ci.checked_add(1).ok_or_else(|| {
+                    Error::InvalidDefinition(
+                        "MSG_ATTRIBUTE_INFO maximum creation index overflow".into(),
+                    )
+                })?;
+                Some((max_ci_off, bumped))
+            } else {
+                None
+            };
+            if let Some(nil_slot) = header.messages.iter().find(|m| {
+                m.type_id == MSG_NIL
+                    && m.msg_total_len >= new_total_len
+                    && (m.msg_total_len - new_total_len == 0
+                        || m.msg_total_len - new_total_len >= hdr_len)
+            }) {
+                return Ok(AttributeUpsertPlan::InPlace {
+                    msg_offset: nil_slot.msg_offset,
+                    msg_total_len: nil_slot.msg_total_len,
+                    chunk_index: nil_slot.chunk_index,
+                    creation_order: new_attr_co,
+                    rem: nil_slot.msg_total_len - new_total_len,
+                    next_attr_info_ci: next_ci,
+                });
             }
         }
 
@@ -2508,6 +2802,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 chunk_index,
                 creation_order,
                 rem,
+                next_attr_info_ci,
             } => {
                 let mut buf = Vec::with_capacity(msg_total_len);
                 push_raw_header_message(
@@ -2534,7 +2829,13 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 }
                 self.file.seek(SeekFrom::Start(msg_offset))?;
                 self.file.write_all(&buf)?;
-                self.recompute_chunk_checksum(&header.chunks[chunk_index])
+                self.recompute_chunk_checksum(&header.chunks[chunk_index])?;
+                if let Some((max_ci_off, next_ci)) = next_attr_info_ci {
+                    self.file.seek(SeekFrom::Start(max_ci_off))?;
+                    self.file.write_all(&next_ci.to_le_bytes())?;
+                    self.recompute_chunk_checksum_for_offset(header, max_ci_off)?;
+                }
+                Ok(())
             }
             AttributeUpsertPlan::ReplaceSoloOchk {
                 chunk_address,
@@ -2953,6 +3254,134 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     })
             });
         crate::encode_hard_link_message_with_order(link_name, target_addr, next_co)
+    }
+
+    fn insert_group_link_message(&mut self, group_key: &str, payload: Vec<u8>) -> Result<()> {
+        let group = self
+            .groups
+            .get(group_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("group '{group_key}' not found")))?
+            .clone();
+        if let Some(header) = group.header.as_ref() {
+            let hdr_len = if header.track_order { 6usize } else { 4usize };
+            let total_len = hdr_len + payload.len();
+            if let Some(nil_slot) = header.messages.iter().find(|m| {
+                m.type_id == MSG_NIL
+                    && m.msg_total_len >= total_len
+                    && (m.msg_total_len - total_len == 0 || m.msg_total_len - total_len >= hdr_len)
+            }) {
+                let rem = nil_slot.msg_total_len - total_len;
+                let mut buf = Vec::with_capacity(nil_slot.msg_total_len);
+                push_raw_header_message(
+                    &mut buf,
+                    &RawHeaderMessage {
+                        type_id: MSG_LINK,
+                        flags: 0,
+                        creation_order: header.track_order.then_some(0),
+                        payload,
+                    },
+                    header.track_order,
+                )?;
+                if rem >= hdr_len {
+                    push_raw_header_message(
+                        &mut buf,
+                        &RawHeaderMessage {
+                            type_id: MSG_NIL,
+                            flags: 0,
+                            creation_order: header.track_order.then_some(0),
+                            payload: vec![0u8; rem - hdr_len],
+                        },
+                        header.track_order,
+                    )?;
+                }
+                self.file.seek(SeekFrom::Start(nil_slot.msg_offset))?;
+                self.file.write_all(&buf)?;
+                self.recompute_chunk_checksum(&header.chunks[nil_slot.chunk_index])?;
+                // Bump MSG_LINK_INFO creation order index if tracked.
+                if let Some(li) = header.messages.iter().find(|m| {
+                    m.type_id == MSG_LINK_INFO
+                        && m.payload.len() >= 10
+                        && m.payload[0] == 0
+                        && (m.payload[1] & 0x01) != 0
+                }) {
+                    let cur = read_u64_le(&li.payload[2..10])?;
+                    let next = cur.checked_add(1).ok_or_else(|| {
+                        Error::InvalidDefinition("group creation order index overflow".into())
+                    })?;
+                    let off = checked_add_u64(li.payload_offset, 2, "link info max_co")?;
+                    self.file.seek(SeekFrom::Start(off))?;
+                    self.file.write_all(&next.to_le_bytes())?;
+                    self.recompute_chunk_checksum_for_offset(header, off)?;
+                }
+                return self.refresh_group(group_key, group.address);
+            }
+        }
+        self.append_group_message(group_key, MSG_LINK, payload)
+    }
+
+    fn replace_group_link_message(
+        &mut self,
+        group_key: &str,
+        old_leaf: &str,
+        new_payload: Vec<u8>,
+    ) -> Result<()> {
+        let group = self
+            .groups
+            .get(group_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("group '{group_key}' not found")))?
+            .clone();
+        let old_header = group.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "group '{group_key}' uses a read-only object header"
+            ))
+        })?;
+        let mut messages = Vec::with_capacity(old_header.messages.len());
+        let mut replaced = false;
+        for m in &old_header.messages {
+            if m.type_id == MSG_NIL {
+                continue;
+            }
+            if m.type_id == MSG_LINK && (m.flags & MSG_FLAG_SHARED) == 0 {
+                let parsed =
+                    reader_link::parse(&mut HdfCursor::new(&m.payload), 8, 8, m.payload.len())
+                        .map_err(reader_err)?;
+                if parsed.name == old_leaf {
+                    messages.push(HeaderMessage::new(MSG_LINK, new_payload.clone()));
+                    replaced = true;
+                    continue;
+                }
+            }
+            messages.push(HeaderMessage {
+                type_id: m.type_id,
+                flags: m.flags,
+                payload: m.payload.clone(),
+            });
+        }
+        if !replaced {
+            return Err(Error::InvalidDefinition(format!(
+                "link '{old_leaf}' not found in group '{group_key}'"
+            )));
+        }
+        let new_header =
+            crate::encode_object_header_v2_with_order(&messages, old_header.track_order)?;
+        let new_len = u64::try_from(new_header.len())
+            .map_err(|_| Error::InvalidDefinition("group header overflow".into()))?;
+        let new_addr = self.alloc_space(new_len)?;
+        self.file.seek(SeekFrom::Start(new_addr))?;
+        self.file.write_all(&new_header)?;
+        if group_key.is_empty() {
+            self.sb.root_address = new_addr;
+        } else {
+            let parent_key = parent_path(group_key).unwrap_or("").to_string();
+            let leaf = path_basename(group_key).to_string();
+            self.patch_group_link_target(&parent_key, &leaf, new_addr)?;
+        }
+        for chunk in &old_header.chunks {
+            let len = u64::try_from(chunk.header_body_len + 4).unwrap_or(0);
+            self.free_span(chunk.address, len);
+        }
+        self.reader_state.invalidate();
+        self.refresh_group(group_key, new_addr)
     }
 
     fn append_group_message(
@@ -4096,6 +4525,108 @@ fn walk_object<F: Read + Seek>(
             read_only_reason,
         )
     }
+}
+
+fn find_hard_link_message(header: &ParsedHeader, leaf: &str) -> Result<ParsedMessage> {
+    for msg in &header.messages {
+        if msg.type_id != MSG_LINK {
+            continue;
+        }
+        if (msg.flags & MSG_FLAG_SHARED) != 0 {
+            continue;
+        }
+        let parsed = reader_link::parse(&mut HdfCursor::new(&msg.payload), 8, 8, msg.payload.len())
+            .map_err(reader_err)?;
+        if parsed.name == leaf {
+            if matches!(parsed.target, hdf5_core::LinkTarget::Hard { .. }) {
+                return Ok(msg.clone());
+            }
+            return Err(Error::UnsupportedFeature(format!(
+                "link '{leaf}' is not a hard link"
+            )));
+        }
+    }
+    Err(Error::InvalidDefinition(format!("link '{leaf}' not found")))
+}
+
+fn parse_hard_link_target_and_order(payload: &[u8]) -> Result<(u64, Option<u64>)> {
+    let parsed = reader_link::parse(&mut HdfCursor::new(payload), 8, 8, payload.len())
+        .map_err(reader_err)?;
+    let target = match parsed.target {
+        hdf5_core::LinkTarget::Hard { address } => address,
+        _ => {
+            return Err(Error::UnsupportedFeature(
+                "expected hard link target".into(),
+            ))
+        }
+    };
+    Ok((target, parsed.creation_order))
+}
+
+fn rewrite_attribute_payload_name(old_payload: &[u8], new_name: &str) -> Result<Vec<u8>> {
+    if old_payload.len() < 8 {
+        return Err(Error::InvalidDefinition(
+            "truncated attribute message".into(),
+        ));
+    }
+    let version = old_payload[0];
+    let flags = old_payload[1];
+    let old_name_size = usize::from(u16::from_le_bytes([old_payload[2], old_payload[3]]));
+    let dt_size = usize::from(u16::from_le_bytes([old_payload[4], old_payload[5]]));
+    let ds_size = usize::from(u16::from_le_bytes([old_payload[6], old_payload[7]]));
+    let new_bytes = new_name.as_bytes();
+    let new_name_size = u16::try_from(new_bytes.len() + 1)
+        .map_err(|_| Error::InvalidDefinition("attribute name exceeds u16 length".into()))?;
+
+    let (tail_offset, name_enc) = match version {
+        1 => {
+            let name_pad = old_name_size.next_multiple_of(8);
+            let off = 8usize.checked_add(name_pad).ok_or_else(|| {
+                Error::InvalidDefinition("attribute v1 name offset overflow".into())
+            })?;
+            (off, None)
+        }
+        2 => {
+            let off = 8usize.checked_add(old_name_size).ok_or_else(|| {
+                Error::InvalidDefinition("attribute v2 name offset overflow".into())
+            })?;
+            (off, None)
+        }
+        3 => {
+            let off = 9usize.checked_add(old_name_size).ok_or_else(|| {
+                Error::InvalidDefinition("attribute v3 name offset overflow".into())
+            })?;
+            let enc = if new_name.is_ascii() { 0u8 } else { 1u8 };
+            (off, Some(enc))
+        }
+        other => {
+            return Err(Error::UnsupportedFeature(format!(
+                "unsupported attribute message version {other}"
+            )))
+        }
+    };
+    if tail_offset > old_payload.len() {
+        return Err(Error::InvalidDefinition(
+            "attribute message truncated inside name".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(old_payload.len() + new_bytes.len() + 8);
+    out.push(version);
+    out.push(flags);
+    out.extend_from_slice(&new_name_size.to_le_bytes());
+    out.extend_from_slice(&(dt_size as u16).to_le_bytes());
+    out.extend_from_slice(&(ds_size as u16).to_le_bytes());
+    if let Some(enc) = name_enc {
+        out.push(enc);
+    }
+    out.extend_from_slice(new_bytes);
+    out.push(0);
+    if version == 1 {
+        let pad = (8 - ((new_bytes.len() + 1) % 8)) % 8;
+        out.resize(out.len() + pad, 0);
+    }
+    out.extend_from_slice(&old_payload[tail_offset..]);
+    Ok(out)
 }
 
 fn extract_links(header: &ParsedHeader) -> Result<Vec<ParsedLink>> {

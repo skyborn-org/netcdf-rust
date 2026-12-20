@@ -9,13 +9,24 @@ use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 
 pub mod chunking;
+pub mod classic_lifecycle;
 pub mod layout;
+pub mod packing;
 mod streaming;
 pub use chunking::{
     ChunkPlanSummary, ChunkPolicy, ChunkingConfig, NcoChunkMap, NcoChunkPolicy, StorageClass,
 };
+pub use classic_lifecycle::{
+    ClassicEditOutcome, ClassicEditorConfig, ClassicEnddefParams, ClassicFileEditor,
+    ClassicRecordSlice, DEFAULT_CLASSIC_COPY_BUFFER_BYTES,
+};
 pub use io_guard::{replace_file_with_retry, AtomicReplacePolicy};
 pub use layout::{LayoutHints, LayoutPaddingReport};
+pub use packing::{
+    cf_packed_bounds, compute_packing_params, compute_packing_params_f32, pack_f32_to_le_bytes,
+    pack_f64_to_le_bytes, CfPackingConfig, DEFAULT_PACK_PARALLEL_CHUNK_ELEMS,
+    DEFAULT_PACK_PARALLEL_THRESHOLD_ELEMS,
+};
 pub use streaming::{StreamingNcSchema, StreamingNetcdfWriter};
 
 #[cfg(feature = "netcdf4")]
@@ -32,10 +43,18 @@ pub use hdf5_writer::alignment::{
     alignment_from_env, parse_alignment_spec, probe_filesystem_stripe_size, AlignmentHint,
 };
 #[cfg(feature = "netcdf4")]
+pub use hdf5_writer::dense::{
+    DenseStorageConfig, DEFAULT_BTREE_V2_NODE_SIZE, DEFAULT_FRHP_MAX_DIRECT_BLOCK_SIZE,
+    DEFAULT_FRHP_STARTING_BLOCK_SIZE, DEFAULT_MAX_COMPACT_ATTRS, DEFAULT_MAX_COMPACT_LINKS,
+    DEFAULT_MIN_DENSE_ATTRS, DEFAULT_MIN_DENSE_LINKS,
+};
+#[cfg(feature = "netcdf4")]
 pub use hdf5_writer::file_space::{
     FileSpaceStrategy, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE, MAX_FILE_SPACE_PAGE_SIZE,
     MIN_FILE_SPACE_PAGE_SIZE,
 };
+#[cfg(feature = "netcdf4")]
+pub use hdf5_writer::layout_v4::{ChunkIndexFormat, ExtArrayParams};
 #[cfg(feature = "netcdf4")]
 pub use hdf5_writer::quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
@@ -95,10 +114,10 @@ pub use netcdf_core::{
     NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
 };
 
-const ABSENT: u32 = 0x0000_0000;
-const NC_DIMENSION: u32 = 0x0000_000A;
-const NC_VARIABLE: u32 = 0x0000_000B;
-const NC_ATTRIBUTE: u32 = 0x0000_000C;
+pub(crate) const ABSENT: u32 = 0x0000_0000;
+pub(crate) const NC_DIMENSION: u32 = 0x0000_000A;
+pub(crate) const NC_VARIABLE: u32 = 0x0000_000B;
+pub(crate) const NC_ATTRIBUTE: u32 = 0x0000_000C;
 
 /// NetCDF writer errors.
 #[derive(Debug, thiserror::Error)]
@@ -431,6 +450,15 @@ struct GroupAttributeDef {
     attribute: NcAttribute,
 }
 
+/// Per-variable byte order (`NC_ENDIAN_NATIVE` / `NC_ENDIAN_LITTLE` / `NC_ENDIAN_BIG`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NcEndianness {
+    Native,
+    #[default]
+    Little,
+    Big,
+}
+
 #[derive(Debug, Clone)]
 struct VariableDef {
     name: String,
@@ -441,8 +469,11 @@ struct VariableDef {
     data_encoding: VariableDataEncoding,
     string_values: Option<Vec<String>>,
     vlen_values: Option<Vec<Vec<u8>>>,
+    vlen_nested_strings: Option<Vec<Vec<String>>>,
+    vlen_nested_sequences: Option<Vec<Vec<Vec<u8>>>>,
     storage: VariableStorageDef,
     fill_value: Option<VariableFillValue>,
+    fill_value_string: Option<String>,
     #[cfg(feature = "netcdf4")]
     virtual_layout: Option<VirtualLayoutSpec>,
     /// Last `(dim_id, extent)` registered in `DimensionDef::single_var_extents`.
@@ -472,8 +503,11 @@ struct VariableStorageDef {
     extra_filters: Vec<H5FilterDescription>,
     fill_mode: Option<NcFillMode>,
     fill_time: Option<NcFillTime>,
+    endianness: NcEndianness,
     #[cfg(feature = "netcdf4")]
     quantize: Option<QuantizeConfig>,
+    #[cfg(feature = "netcdf4")]
+    chunk_index_format: Option<ChunkIndexFormat>,
 }
 
 impl VariableStorageDef {
@@ -504,6 +538,12 @@ pub struct NcFileBuilder {
     fill_mode: NcFillMode,
     layout_hints: LayoutHints,
     chunking_config: ChunkingConfig,
+    #[cfg(feature = "netcdf4")]
+    dense_storage: Option<DenseStorageConfig>,
+    #[cfg(feature = "netcdf4")]
+    chunk_index_format: ChunkIndexFormat,
+    #[cfg(feature = "netcdf4")]
+    explicit_committed_types: Vec<(String, NcType)>,
 }
 
 impl NcFileBuilder {
@@ -823,6 +863,132 @@ impl NcFileBuilder {
             encoded.extend_from_slice(&slot);
         }
         self.write_user_defined_variable_bytes(variable, &encoded)
+    }
+
+    /// Set per-variable NetCDF-4 on-disk byte order (`NC_ENDIAN_LITTLE` / `NC_ENDIAN_BIG`).
+    pub fn set_variable_endianness(
+        &mut self,
+        variable: VariableId,
+        endianness: NcEndianness,
+    ) -> Result<()> {
+        self.variable_mut(variable)?.storage.endianness = endianness;
+        Ok(())
+    }
+
+    /// Set an explicit `_FillValue` string for an `NC_STRING` variable.
+    pub fn set_variable_fill_value_string(
+        &mut self,
+        variable: VariableId,
+        value: impl Into<String>,
+    ) -> Result<()> {
+        let val = value.into();
+        if val.as_bytes().contains(&0) {
+            return Err(Error::InvalidDefinition(
+                "NC_STRING _FillValue cannot contain NUL bytes".into(),
+            ));
+        }
+        let var = self.variable_mut(variable)?;
+        if var.dtype != NcType::String {
+            return Err(Error::TypeMismatch {
+                expected: "String".into(),
+                actual: format!("{:?}", var.dtype),
+            });
+        }
+        var.fill_value_string = Some(val.clone());
+        var.attributes.retain(|a| a.name != FILL_VALUE_ATTR_NAME);
+        var.attributes.push(NcAttribute {
+            name: FILL_VALUE_ATTR_NAME.to_string(),
+            value: NcAttrValue::Strings(vec![val]),
+        });
+        Ok(())
+    }
+
+    /// Write nested `VLen<String>` sequences into a NetCDF-4 variable.
+    pub fn write_vlen_string_sequences<S: AsRef<str>>(
+        &mut self,
+        variable: VariableId,
+        rows: &[Vec<S>],
+    ) -> Result<()> {
+        let var = self.variable_mut(variable)?;
+        let NcType::VLen { base } = &var.dtype else {
+            return Err(Error::TypeMismatch {
+                expected: "VLen<String>".into(),
+                actual: format!("{:?}", var.dtype),
+            });
+        };
+        if base.as_ref() != &NcType::String {
+            return Err(Error::TypeMismatch {
+                expected: "VLen<String>".into(),
+                actual: format!("{:?}", var.dtype),
+            });
+        }
+        let mut owned = Vec::with_capacity(rows.len());
+        for row in rows {
+            owned.push(row.iter().map(|s| s.as_ref().to_string()).collect());
+        }
+        var.vlen_nested_strings = Some(owned);
+        var.vlen_values = None;
+        Ok(())
+    }
+
+    /// Write nested `VLen<VLen<T>>` byte sequences into a NetCDF-4 variable.
+    pub fn write_vlen_nested_sequences(
+        &mut self,
+        variable: VariableId,
+        rows: Vec<Vec<Vec<u8>>>,
+    ) -> Result<()> {
+        let var = self.variable_mut(variable)?;
+        let NcType::VLen { base } = &var.dtype else {
+            return Err(Error::TypeMismatch {
+                expected: "VLen<VLen<T>>".into(),
+                actual: format!("{:?}", var.dtype),
+            });
+        };
+        if !matches!(base.as_ref(), NcType::VLen { .. }) {
+            return Err(Error::TypeMismatch {
+                expected: "VLen<VLen<T>>".into(),
+                actual: format!("{:?}", var.dtype),
+            });
+        }
+        var.vlen_nested_sequences = Some(rows);
+        var.vlen_values = None;
+        Ok(())
+    }
+
+    /// Register an explicit HDF5 committed (named) datatype path (`H5Tcommit`).
+    #[cfg(feature = "netcdf4")]
+    pub fn commit_datatype_path(&mut self, path: impl Into<String>, dtype: NcType) -> Result<()> {
+        let p = validate_path_name(path.into(), "committed datatype")?;
+        let _ = nc_type_to_hdf5(&dtype)?;
+        self.explicit_committed_types.push((p, dtype));
+        Ok(())
+    }
+
+    /// Configure dense group-link / dense attribute storage thresholds for NetCDF-4 output.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_dense_storage(&mut self, config: Option<DenseStorageConfig>) -> Result<()> {
+        if let Some(cfg) = config {
+            cfg.validate().map_err(hdf5_error_to_unsupported)?;
+        }
+        self.dense_storage = config;
+        Ok(())
+    }
+
+    /// Configure default HDF5 layout v3/v4/v5 chunk index format for NetCDF-4 output.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_chunk_index_format(&mut self, format: ChunkIndexFormat) {
+        self.chunk_index_format = format;
+    }
+
+    /// Override HDF5 layout v3/v4/v5 chunk index format for a single variable.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_variable_chunk_index_format(
+        &mut self,
+        variable: VariableId,
+        format: ChunkIndexFormat,
+    ) -> Result<()> {
+        self.variable_mut(variable)?.storage.chunk_index_format = Some(format);
+        Ok(())
     }
 
     /// Configure file-level Classic / NetCDF-4 alignment layout hints.
@@ -1782,6 +1948,8 @@ impl NcFileBuilder {
             .with_meta_block_size(self.layout_hints.meta_block_size)
             .with_creation_order(true)
             .with_file_space(self.layout_hints.file_space)
+            .with_dense_storage(self.dense_storage)
+            .with_chunk_index_format(self.chunk_index_format)
     }
 
     #[cfg(feature = "netcdf4")]
@@ -1911,6 +2079,16 @@ impl NcFileBuilder {
             insert_reserved_path_ancestors(&mut reserved_paths, h5_path);
         }
         let mut committed_cache: Vec<(String, H5Datatype, String)> = Vec::new();
+        for (dt_path, dt) in &self.explicit_committed_types {
+            let h5_dt = nc_type_to_hdf5(dt)?;
+            reserved_paths.insert(dt_path.clone());
+            builder = builder.committed_datatype(H5CommittedDatatypeBuilder::new(
+                dt_path.clone(),
+                h5_dt.clone(),
+            ));
+            let parent = parent_group_path(dt_path).unwrap_or("");
+            committed_cache.push((parent.to_string(), h5_dt, dt_path.clone()));
+        }
         let mut cf_quant_containers: CfQuantContainerMap = std::collections::BTreeMap::new();
 
         for (dim_id, dimension) in self.dimensions.iter().enumerate() {
@@ -1979,36 +2157,70 @@ impl NcFileBuilder {
                 H5DatasetBuilder::vlen_string_data(h5_path, shape.clone(), values)
                     .map_err(hdf5_error_to_unsupported)?
             } else if let NcType::VLen { base } = &variable.dtype {
-                let values = match variable.vlen_values.as_ref() {
-                    Some(values) => values.clone(),
-                    None if shape.contains(&0) => Vec::new(),
-                    None => {
+                if let Some(rows) = variable.vlen_nested_strings.as_ref() {
+                    H5DatasetBuilder::vlen_string_sequences(h5_path, shape.clone(), rows)
+                        .map_err(hdf5_error_to_unsupported)?
+                } else if let Some(rows) = variable.vlen_nested_sequences.as_ref() {
+                    let NcType::VLen { base: inner_base } = base.as_ref() else {
                         return Err(Error::InvalidDefinition(format!(
-                            "NC_VLEN variable '{}' has no sequence data",
+                            "nested vlen variable '{}' requires VLen<VLen<T>>",
                             variable.name
-                        )))
+                        )));
+                    };
+                    H5DatasetBuilder::vlen_nested_sequences(
+                        h5_path,
+                        nc_type_to_hdf5(inner_base)?,
+                        shape.clone(),
+                        rows.clone(),
+                    )
+                    .map_err(hdf5_error_to_unsupported)?
+                } else {
+                    let values = match variable.vlen_values.as_ref() {
+                        Some(values) => values.clone(),
+                        None if shape.contains(&0) => Vec::new(),
+                        None => {
+                            return Err(Error::InvalidDefinition(format!(
+                                "NC_VLEN variable '{}' has no sequence data",
+                                variable.name
+                            )))
+                        }
+                    };
+                    H5DatasetBuilder::vlen_sequence_data(
+                        h5_path,
+                        nc_type_to_hdf5(base)?,
+                        shape.clone(),
+                        values,
+                    )
+                    .map_err(hdf5_error_to_unsupported)?
+                }
+            } else {
+                let target_order = match variable.storage.endianness {
+                    NcEndianness::Big => H5ByteOrder::BigEndian,
+                    NcEndianness::Little => H5ByteOrder::LittleEndian,
+                    NcEndianness::Native => {
+                        if cfg!(target_endian = "big") {
+                            H5ByteOrder::BigEndian
+                        } else {
+                            H5ByteOrder::LittleEndian
+                        }
                     }
                 };
-                H5DatasetBuilder::vlen_sequence_data(
-                    h5_path,
-                    nc_type_to_hdf5(base)?,
-                    shape.clone(),
-                    values,
-                )
-                .map_err(hdf5_error_to_unsupported)?
-            } else {
-                let mut data = match variable.data_encoding {
-                    VariableDataEncoding::ClassicBigEndian => {
+                let mut data = match (variable.data_encoding, target_order) {
+                    (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::LittleEndian)
+                    | (VariableDataEncoding::Hdf5Native, H5ByteOrder::BigEndian) => {
                         convert_classic_be_data_to_hdf5_le(&variable.dtype, &variable.data)?
                     }
-                    VariableDataEncoding::Hdf5Native => variable.data.clone(),
+                    (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::BigEndian)
+                    | (VariableDataEncoding::Hdf5Native, H5ByteOrder::LittleEndian) => {
+                        variable.data.clone()
+                    }
                 };
                 if let Some(ref q) = variable.storage.quantize {
                     apply_nc4_quantize_in_place(variable, q, &mut data, 0)?;
                 }
                 let dataset = H5DatasetBuilder::new(
                     h5_path,
-                    nc_type_to_hdf5(&variable.dtype)?,
+                    nc_type_to_hdf5_with_order(&variable.dtype, target_order)?,
                     shape.clone(),
                 );
                 if data.is_empty()
@@ -2020,12 +2232,25 @@ impl NcFileBuilder {
                 }
             };
             dataset = dataset.fill_time(nc_fill_time_to_hdf5(effective_fill));
-            if let Some(fill_bytes) = nc4_default_fill_bytes(
+            if let Some(ref sfill) = variable.fill_value_string {
+                dataset = dataset.fill_value(sfill.as_bytes().to_vec());
+            } else if let Some(fill_bytes) = nc4_default_fill_bytes(
                 &variable.dtype,
                 effective_fill,
                 variable.fill_value.as_ref(),
             )? {
-                dataset = dataset.fill_value(fill_bytes);
+                let ordered_fill = if variable.storage.endianness == NcEndianness::Big
+                    || (variable.storage.endianness == NcEndianness::Native
+                        && cfg!(target_endian = "big"))
+                {
+                    convert_classic_be_data_to_hdf5_le(&variable.dtype, &fill_bytes)?
+                } else {
+                    fill_bytes
+                };
+                dataset = dataset.fill_value(ordered_fill);
+            }
+            if let Some(idx_fmt) = variable.storage.chunk_index_format {
+                dataset = dataset.chunk_index_format(idx_fmt);
             }
             if matches!(
                 variable.dtype,
@@ -2074,9 +2299,14 @@ impl NcFileBuilder {
                 dataset = dataset.max_shape(max_shape);
             }
             if !is_virtual {
-                let allow_compact = !matches!(variable.dtype, NcType::String | NcType::VLen { .. })
-                    && max_shape.is_none()
-                    && !variable.data.is_empty();
+                let allow_compact = max_shape.is_none()
+                    && (!variable.data.is_empty()
+                        || variable.string_values.is_some()
+                        || variable.vlen_values.is_some()
+                        || variable.vlen_nested_strings.is_some()
+                        || variable.vlen_nested_sequences.is_some()
+                        || variable.fill_value.is_some()
+                        || variable.fill_value_string.is_some());
                 let storage_plan =
                     self.plan_nc4_storage_for_shape(variable, &shape, allow_compact)?;
                 match storage_plan.storage {
@@ -2362,8 +2592,11 @@ impl NcFileBuilder {
             data_encoding: VariableDataEncoding::ClassicBigEndian,
             string_values: None,
             vlen_values: None,
+            vlen_nested_strings: None,
+            vlen_nested_sequences: None,
             storage: VariableStorageDef::default(),
             fill_value: None,
+            fill_value_string: None,
             #[cfg(feature = "netcdf4")]
             virtual_layout: None,
             tracked_unlimited_contribution: None,
@@ -3137,7 +3370,12 @@ fn plan_variables_with_hints(
         }
     }
 
-    let record_data_start = hints.align_classic_record_start(fixed_offset)?;
+    let record_start_base = checked_add(
+        fixed_offset,
+        hints.var_min_free,
+        "variable section min free",
+    )?;
+    let record_data_start = hints.align_classic_record_start(record_start_base)?;
     let mut record_offset = record_data_start;
     for var in &mut planned {
         if var.is_record {
@@ -3256,7 +3494,7 @@ fn encode_variables(
     Ok(())
 }
 
-fn encode_attr_value(value: &NcAttrValue) -> Result<(NcType, u64, Vec<u8>)> {
+pub(crate) fn encode_attr_value(value: &NcAttrValue) -> Result<(NcType, u64, Vec<u8>)> {
     let mut out = Vec::new();
     let (dtype, count) = match value {
         NcAttrValue::Bytes(values) => {
@@ -3335,7 +3573,11 @@ fn encode_attr_value(value: &NcAttrValue) -> Result<(NcType, u64, Vec<u8>)> {
 
 #[cfg(feature = "netcdf4")]
 pub fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
-    let byte_order = H5ByteOrder::LittleEndian;
+    nc_type_to_hdf5_with_order(dtype, H5ByteOrder::LittleEndian)
+}
+
+#[cfg(feature = "netcdf4")]
+pub fn nc_type_to_hdf5_with_order(dtype: &NcType, byte_order: H5ByteOrder) -> Result<H5Datatype> {
     match dtype {
         NcType::Byte => Ok(H5Datatype::FixedPoint {
             size: 1,
@@ -3396,13 +3638,17 @@ pub fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
             padding: H5StringPadding::NullTerminate,
         }),
         NcType::Enum { base, members } => {
-            let h5_base = nc_type_to_hdf5(base)?;
+            let h5_base = nc_type_to_hdf5_with_order(base, byte_order)?;
             let members = members
                 .iter()
                 .map(|member| {
+                    let mut val = nc_enum_value_to_hdf5(base, member.value)?;
+                    if byte_order == H5ByteOrder::BigEndian {
+                        val.reverse();
+                    }
                     Ok(H5EnumMember {
                         name: member.name.clone(),
-                        value: nc_enum_value_to_hdf5(base, member.value)?,
+                        value: val,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -3424,7 +3670,7 @@ pub fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
                     Ok(H5CompoundField {
                         name: field.name.clone(),
                         byte_offset,
-                        datatype: nc_type_to_hdf5(&field.dtype)?,
+                        datatype: nc_type_to_hdf5_with_order(&field.dtype, byte_order)?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -3438,13 +3684,13 @@ pub fn nc_type_to_hdf5(dtype: &NcType) -> Result<H5Datatype> {
             tag: tag.clone(),
         }),
         NcType::Array { base, dims } => Ok(H5Datatype::Array {
-            base: Box::new(nc_type_to_hdf5(base)?),
+            base: Box::new(nc_type_to_hdf5_with_order(base, byte_order)?),
             dims: dims.clone(),
         }),
         NcType::VLen { base } => {
             validate_vlen_base_nc4_type(base)?;
             Ok(H5Datatype::VarLen {
-                base: Box::new(nc_type_to_hdf5(base)?),
+                base: Box::new(nc_type_to_hdf5_with_order(base, byte_order)?),
                 kind: H5VarLenKind::Sequence,
                 encoding: H5StringEncoding::Ascii,
                 padding: H5StringPadding::NullTerminate,
@@ -3634,10 +3880,96 @@ pub fn nc_attr_to_hdf5_with_meta(
                     .map_err(hdf5_error_to_unsupported)
             }
         }
-        NcAttrValue::UserDefined { .. } => Err(Error::UnsupportedFeature(
-            "writing decoded user-defined attributes is not supported".into(),
-        )),
+        NcAttrValue::UserDefined { dtype, values } => {
+            let h5_dt = nc_type_to_hdf5(dtype)?;
+            let mut raw = Vec::new();
+            for val in values {
+                encode_nc_value_le(dtype, val, &mut raw)?;
+            }
+            Ok(H5AttributeBuilder::new(
+                &attribute.name,
+                h5_dt,
+                vec![values.len() as u64],
+                raw,
+            ))
+        }
     }
+}
+
+#[cfg(feature = "netcdf4")]
+fn encode_nc_value_le(
+    dtype: &NcType,
+    value: &netcdf_core::NcValue,
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    use netcdf_core::NcValue;
+    match (dtype, value) {
+        (NcType::Byte, NcValue::Byte(v)) => dst.push(*v as u8),
+        (NcType::Char, NcValue::Char(v)) => dst.push(*v),
+        (NcType::UByte, NcValue::UByte(v)) => dst.push(*v),
+        (NcType::Short, NcValue::Short(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::UShort, NcValue::UShort(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::Int, NcValue::Int(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::UInt, NcValue::UInt(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::Int64, NcValue::Int64(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::UInt64, NcValue::UInt64(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::Float, NcValue::Float(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::Double, NcValue::Double(v)) => dst.extend_from_slice(&v.to_le_bytes()),
+        (NcType::Enum { base, .. }, NcValue::Enum(ev)) => {
+            dst.extend_from_slice(&nc_enum_value_to_le_bytes(base, ev.value)?);
+        }
+        (NcType::Opaque { size, .. }, NcValue::Opaque(bytes)) => {
+            if bytes.len() != *size as usize {
+                return Err(Error::DataLengthMismatch {
+                    expected: *size as usize,
+                    actual: bytes.len(),
+                });
+            }
+            dst.extend_from_slice(bytes);
+        }
+        (NcType::Compound { size, fields }, NcValue::Compound(vals)) => {
+            let start = dst.len();
+            dst.resize(start + *size as usize, 0);
+            for field in fields {
+                let Some(entry) = vals.iter().find(|f| f.name == field.name) else {
+                    return Err(Error::InvalidDefinition(format!(
+                        "compound attribute value missing field '{}'",
+                        field.name
+                    )));
+                };
+                let mut fbuf = Vec::new();
+                encode_nc_value_le(&field.dtype, &entry.value, &mut fbuf)?;
+                let off = start
+                    + usize::try_from(field.offset).map_err(|_| {
+                        Error::InvalidDefinition("compound field offset overflows usize".into())
+                    })?;
+                if off + fbuf.len() > start + *size as usize {
+                    return Err(Error::InvalidDefinition(format!(
+                        "compound field '{}' exceeds struct size {size}",
+                        field.name
+                    )));
+                }
+                dst[off..off + fbuf.len()].copy_from_slice(&fbuf);
+            }
+        }
+        (NcType::Array { base, .. }, NcValue::Array(arr)) => {
+            for elem in &arr.values {
+                encode_nc_value_le(base, elem, dst)?;
+            }
+        }
+        (NcType::VLen { .. } | NcType::String, _) => {
+            return Err(Error::UnsupportedFeature(
+                "heap-backed VLen/String inside UserDefined attribute values requires explicit heap encoding".into(),
+            ));
+        }
+        (dt, val) => {
+            return Err(Error::TypeMismatch {
+                expected: format!("{dt:?}"),
+                actual: format!("{val:?}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "netcdf4")]
@@ -4593,6 +4925,24 @@ fn validate_nc4_variable_data(
     if let NcType::VLen { base } = &variable.dtype {
         validate_vlen_base_nc4_type(base)?;
         let expected = checked_usize(elements, "NetCDF-4 vlen variable element count")?;
+        if let Some(rows) = &variable.vlen_nested_strings {
+            if rows.len() != expected {
+                return Err(Error::DataLengthMismatch {
+                    expected,
+                    actual: rows.len(),
+                });
+            }
+            return Ok(());
+        }
+        if let Some(rows) = &variable.vlen_nested_sequences {
+            if rows.len() != expected {
+                return Err(Error::DataLengthMismatch {
+                    expected,
+                    actual: rows.len(),
+                });
+            }
+            return Ok(());
+        }
         if expected == 0 && variable.vlen_values.is_none() {
             return Ok(());
         }
@@ -4649,11 +4999,19 @@ fn validate_nc4_variable_fill_value(variable: &VariableDef) -> Result<()> {
     let Some(fill_value) = &variable.fill_value else {
         return Ok(());
     };
-    if matches!(&variable.dtype, NcType::String | NcType::VLen { .. }) {
-        return Err(Error::UnsupportedFeature(format!(
-            "NetCDF-4 variable-length fill values are not supported yet: '{}'",
-            variable.name
-        )));
+    if matches!(&variable.dtype, NcType::String) {
+        return Ok(());
+    }
+    if let NcType::VLen { base } = &variable.dtype {
+        let base_size = nc4_hdf5_element_size(base)?;
+        if fill_value.hdf5_bytes.len() % base_size != 0 {
+            return Err(Error::InvalidDefinition(format!(
+                "variable '{}' vlen fill value byte length {} is not a multiple of base size {base_size}",
+                variable.name,
+                fill_value.hdf5_bytes.len()
+            )));
+        }
+        return Ok(());
     }
     let expected = nc4_hdf5_element_size(&variable.dtype)?;
     if fill_value.hdf5_bytes.len() != expected {
@@ -5225,9 +5583,8 @@ fn validate_vlen_base_nc4_type(dtype: &NcType) -> Result<()> {
             Ok(())
         }
         NcType::Array { base, .. } => validate_vlen_base_nc4_type(base),
-        NcType::String | NcType::VLen { .. } => Err(Error::UnsupportedFeature(format!(
-            "{dtype:?} cannot be used as a vlen base until recursive heap-backed payload writing is implemented"
-        ))),
+        NcType::String => Ok(()),
+        NcType::VLen { base } => validate_vlen_base_nc4_type(base),
     }
 }
 
@@ -5660,14 +6017,14 @@ fn set_variable_fill_value_metadata(
     Ok(())
 }
 
-fn write_name(out: &mut Vec<u8>, format: NcFormat, name: &str) -> Result<()> {
+pub(crate) fn write_name(out: &mut Vec<u8>, format: NcFormat, name: &str) -> Result<()> {
     write_count(out, format, name.len() as u64)?;
     out.extend_from_slice(name.as_bytes());
     pad_vec_to_4(out);
     Ok(())
 }
 
-fn write_count(out: &mut Vec<u8>, format: NcFormat, value: u64) -> Result<()> {
+pub(crate) fn write_count(out: &mut Vec<u8>, format: NcFormat, value: u64) -> Result<()> {
     match format {
         NcFormat::Cdf5 => write_u64(out, value),
         NcFormat::Classic | NcFormat::Offset64 => write_u32(out, require_u32(value, "count")?),
@@ -5676,15 +6033,15 @@ fn write_count(out: &mut Vec<u8>, format: NcFormat, value: u64) -> Result<()> {
     Ok(())
 }
 
-fn write_u32(out: &mut Vec<u8>, value: u32) {
+pub(crate) fn write_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn write_u64(out: &mut Vec<u8>, value: u64) {
+pub(crate) fn write_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-fn pad_vec_to_4(out: &mut Vec<u8>) {
+pub(crate) fn pad_vec_to_4(out: &mut Vec<u8>) {
     let pad = netcdf_core::padding_to_4(out.len());
     out.resize(out.len() + pad, 0);
 }

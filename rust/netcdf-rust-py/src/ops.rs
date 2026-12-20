@@ -29,13 +29,13 @@ use netcdf_ops::virtual_agg::{
     create_virtual_variable_file as rs_create_virtual_var, VirtualAggOptions, VirtualSourceInput,
 };
 use netcdf_ops::write_api::{
-    write_dataset as rs_write_dataset, RegionSliceSpec, WriteDatasetMode, WriteDatasetOptions,
-    WriteVarInput,
+    write_dataset as rs_write_dataset, write_dataset_bytes as rs_write_dataset_bytes,
+    CfPackingInput, RegionSliceSpec, WriteDatasetMode, WriteDatasetOptions, WriteVarInput,
 };
 use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 
 fn extract_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
     if let Ok(s) = obj.extract::<String>() {
@@ -1030,62 +1030,7 @@ fn aggregate_netcdf<'py>(
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (
-    path,
-    dims,
-    vars,
-    *,
-    mode="w",
-    format="NETCDF4",
-    unlimited_dims=None,
-    append_dim=None,
-    region=None,
-    global_attrs=None,
-    cloud_optimized=false,
-    file_space_page_size=None,
-    max_mem_bytes=None,
-))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors to_netcdf writer options directly in Python"
-)]
-fn write_netcdf_dataset<'py>(
-    py: Python<'py>,
-    path: &str,
-    dims: Vec<(String, u64)>,
-    vars: Vec<Bound<'py, PyDict>>,
-    mode: &str,
-    format: &str,
-    unlimited_dims: Option<Vec<String>>,
-    append_dim: Option<String>,
-    region: Option<Bound<'py, PyDict>>,
-    global_attrs: Option<Bound<'py, PyDict>>,
-    cloud_optimized: bool,
-    file_space_page_size: Option<u64>,
-    max_mem_bytes: Option<u128>,
-) -> PyResult<Py<PyDict>> {
-    let write_mode = match mode.trim().to_ascii_lowercase().as_str() {
-        "w" | "write" | "overwrite" => WriteDatasetMode::Overwrite,
-        "a" | "append" => WriteDatasetMode::Append,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unsupported write mode '{other}'; expected 'w' or 'a'"
-            )));
-        }
-    };
-    let parsed_format = common_parse_format(format).map_err(ops_err_to_py)?;
-    let parsed_region = if let Some(rd) = region {
-        let mut map = BTreeMap::new();
-        for (k, v) in rd.iter() {
-            let name: String = k.extract()?;
-            let (start, stop): (u64, u64) = v.extract()?;
-            map.insert(name, RegionSliceSpec { start, stop });
-        }
-        Some(map)
-    } else {
-        None
-    };
+fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<Vec<WriteVarInput>> {
     let mut parsed_vars = Vec::with_capacity(vars.len());
     for vd in vars {
         let name: String = vd
@@ -1133,10 +1078,56 @@ fn write_netcdf_dataset<'py>(
             .map(|o| o.extract())
             .transpose()?
             .flatten();
-        let attrs_dict: Option<Bound<'py, PyDict>> = vd
+        let attrs_dict: Option<Bound<'_, PyDict>> = vd
             .get_item("attrs")?
             .map(|o| o.cast_into::<PyDict>())
             .transpose()?;
+        let packing = if let Some(pd_obj) = vd.get_item("packing")? {
+            if pd_obj.is_none() {
+                None
+            } else {
+                let pd = pd_obj.cast::<PyDict>()?;
+                let target_str: String = pd
+                    .get_item("target_dtype")?
+                    .ok_or_else(|| PyValueError::new_err("packing dict missing 'target_dtype'"))?
+                    .extract()?;
+                let scale_factor: Option<f64> = pd
+                    .get_item("scale_factor")?
+                    .map(|o| o.extract())
+                    .transpose()?
+                    .flatten();
+                let add_offset: Option<f64> = pd
+                    .get_item("add_offset")?
+                    .map(|o| o.extract())
+                    .transpose()?
+                    .flatten();
+                let fill_value: Option<i64> = pd
+                    .get_item("fill_value")?
+                    .map(|o| o.extract())
+                    .transpose()?
+                    .flatten();
+                let auto_pack: bool = pd
+                    .get_item("auto_pack")?
+                    .map(|o| o.extract())
+                    .transpose()?
+                    .unwrap_or(false);
+                let allow_saturate: bool = pd
+                    .get_item("allow_saturate")?
+                    .map(|o| o.extract())
+                    .transpose()?
+                    .unwrap_or(false);
+                Some(CfPackingInput {
+                    target_dtype: parse_nc_type_name(&target_str)?,
+                    scale_factor,
+                    add_offset,
+                    fill_value,
+                    auto_pack,
+                    allow_saturate,
+                })
+            }
+        } else {
+            None
+        };
         parsed_vars.push(WriteVarInput {
             name,
             dim_names,
@@ -1149,8 +1140,71 @@ fn write_netcdf_dataset<'py>(
             fletcher32,
             fill_value_le,
             attributes: extract_py_attrs(attrs_dict)?,
+            packing,
         });
     }
+    Ok(parsed_vars)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    path,
+    dims,
+    vars,
+    *,
+    mode="w",
+    format="NETCDF4",
+    unlimited_dims=None,
+    append_dim=None,
+    region=None,
+    global_attrs=None,
+    cloud_optimized=false,
+    file_space_page_size=None,
+    max_mem_bytes=None,
+    atomic=true,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors to_netcdf writer options directly in Python"
+)]
+fn write_netcdf_dataset<'py>(
+    py: Python<'py>,
+    path: &str,
+    dims: Vec<(String, u64)>,
+    vars: Vec<Bound<'py, PyDict>>,
+    mode: &str,
+    format: &str,
+    unlimited_dims: Option<Vec<String>>,
+    append_dim: Option<String>,
+    region: Option<Bound<'py, PyDict>>,
+    global_attrs: Option<Bound<'py, PyDict>>,
+    cloud_optimized: bool,
+    file_space_page_size: Option<u64>,
+    max_mem_bytes: Option<u128>,
+    atomic: bool,
+) -> PyResult<Py<PyDict>> {
+    let write_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "w" | "write" | "overwrite" => WriteDatasetMode::Overwrite,
+        "a" | "append" => WriteDatasetMode::Append,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported write mode '{other}'; expected 'w' or 'a'"
+            )));
+        }
+    };
+    let parsed_format = common_parse_format(format).map_err(ops_err_to_py)?;
+    let parsed_region = if let Some(rd) = region {
+        let mut map = BTreeMap::new();
+        for (k, v) in rd.iter() {
+            let name: String = k.extract()?;
+            let (start, stop): (u64, u64) = v.extract()?;
+            map.insert(name, RegionSliceSpec { start, stop });
+        }
+        Some(map)
+    } else {
+        None
+    };
+    let parsed_vars = extract_write_vars(vars)?;
     let opts = WriteDatasetOptions {
         mode: write_mode,
         format: parsed_format,
@@ -1160,6 +1214,7 @@ fn write_netcdf_dataset<'py>(
         file_space: resolve_file_space(cloud_optimized, file_space_page_size)?,
         max_mem_bytes,
         global_attrs: extract_py_attrs(global_attrs)?,
+        atomic,
     };
     let out_path = path.to_string();
     let rep = py
@@ -1173,6 +1228,50 @@ fn write_netcdf_dataset<'py>(
     d.set_item("appended_dim", rep.appended_dim)?;
     d.set_item("appended_count", rep.appended_count)?;
     Ok(d.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    dims,
+    vars,
+    *,
+    format="NETCDF4",
+    unlimited_dims=None,
+    global_attrs=None,
+    cloud_optimized=false,
+    file_space_page_size=None,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors to_bytes writer options directly in Python"
+)]
+fn write_netcdf_bytes<'py>(
+    py: Python<'py>,
+    dims: Vec<(String, u64)>,
+    vars: Vec<Bound<'py, PyDict>>,
+    format: &str,
+    unlimited_dims: Option<Vec<String>>,
+    global_attrs: Option<Bound<'py, PyDict>>,
+    cloud_optimized: bool,
+    file_space_page_size: Option<u64>,
+) -> PyResult<(String, Py<PyBytes>)> {
+    let parsed_format = common_parse_format(format).map_err(ops_err_to_py)?;
+    let parsed_vars = extract_write_vars(vars)?;
+    let opts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Overwrite,
+        format: parsed_format,
+        unlimited_dims: unlimited_dims.unwrap_or_default().into_iter().collect(),
+        append_dim: None,
+        region: None,
+        file_space: resolve_file_space(cloud_optimized, file_space_page_size)?,
+        max_mem_bytes: None,
+        global_attrs: extract_py_attrs(global_attrs)?,
+        atomic: false,
+    };
+    let (actual_fmt, bytes) = py
+        .detach(move || rs_write_dataset_bytes(&dims, &parsed_vars, &opts))
+        .map_err(ops_err_to_py)?;
+    Ok((actual_fmt, PyBytes::new(py, &bytes).unbind()))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1193,5 +1292,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(supported_filters, m)?)?;
     m.add_function(wrap_pyfunction!(filter_name, m)?)?;
     m.add_function(wrap_pyfunction!(write_netcdf_with_encoding, m)?)?;
+    m.add_function(wrap_pyfunction!(write_netcdf_bytes, m)?)?;
     Ok(())
 }

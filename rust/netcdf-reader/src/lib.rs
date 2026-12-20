@@ -67,9 +67,9 @@ pub use hdf5_reader::{
     block_on, normalize_logical_block_size, plan_coalesced_ranges, run_bounded_prefetch_pipeline,
     scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage, AsyncRangeRequestStorage,
     AsyncStorage, AsyncToSyncStorage, BlockCacheStats, BlockCacheStorage, BoundedJoin, BoxFuture,
-    BytesStorage, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats, ChunkManifest,
-    ChunkSlicePlan, CoalescePolicy, CoalescedGroup, CoalescedSlice, Dataset, DatasetChunk,
-    DatasetChunkIterator, DirectFileStorage, DynAsyncStorage, ExternalFileResolver,
+    ByteOrder, BytesStorage, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats,
+    ChunkManifest, ChunkSlicePlan, CoalescePolicy, CoalescedGroup, CoalescedSlice, Dataset,
+    DatasetChunk, DatasetChunkIterator, DirectFileStorage, DynAsyncStorage, ExternalFileResolver,
     ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
     FilesystemExternalLinkResolver, HeaderCacheStats, ManifestLayout, PrefetchedSpan,
     RangeRequestStorage, Storage, StorageBuffer, SyncToAsyncStorage, ZarrCodec, ZarrFilterMapping,
@@ -972,6 +972,16 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => Ok(Vec::new()),
             NcFileInner::Nc4(n) => n.chunk_manifests(),
+        }
+    }
+
+    /// Return all named (committed) datatypes registered directly in `group_path`
+    /// (`""` or `"/"` for root). Always returns empty for classic files.
+    #[cfg(feature = "netcdf4")]
+    pub fn group_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(Vec::new()),
+            NcFileInner::Nc4(n) => n.group_types(group_path),
         }
     }
 

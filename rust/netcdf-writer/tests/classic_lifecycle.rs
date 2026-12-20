@@ -1,0 +1,296 @@
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom};
+use std::time::Instant;
+
+use netcdf_core::{NcAttrValue, NcAttribute, NcFormat};
+use netcdf_reader::NcFile;
+use netcdf_writer::{
+    ClassicEditorConfig, ClassicEnddefParams, ClassicFileEditor, ClassicRecordSlice, LayoutHints,
+    NcFileBuilder, NcWriteFormat, NcWriteOptions,
+};
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3u64);
+    }
+    hash
+}
+
+fn build_classic_with_hints(format: NcWriteFormat, hints: LayoutHints, nrecs: u64) -> Vec<u8> {
+    let mut b = NcFileBuilder::new();
+    let time = b.add_unlimited_dimension("time").unwrap();
+    let x = b.add_dimension("x", 16).unwrap();
+    let lat = b.add_variable::<f64>("lat", &[x]).unwrap();
+    let temp = b.add_variable::<f32>("temp", &[time, x]).unwrap();
+    b.add_attribute("title", NcAttrValue::Chars("classic-lifecycle".into()))
+        .unwrap();
+    b.add_variable_attribute(lat, "units", NcAttrValue::Chars("degrees_north".into()))
+        .unwrap();
+    b.add_variable_attribute(temp, "units", NcAttrValue::Chars("K".into()))
+        .unwrap();
+    let lat_vals: Vec<f64> = (0..16).map(|i| -75.0 + i as f64 * 10.0).collect();
+    b.write_variable(lat, &lat_vals).unwrap();
+    let temp_vals: Vec<f32> = (0..(nrecs as usize * 16))
+        .map(|i| 250.0 + i as f32 * 0.25)
+        .collect();
+    b.write_variable(temp, &temp_vals).unwrap();
+    b.set_layout_hints(hints);
+    let (_fmt, bytes) = b.to_vec(NcWriteOptions { format }).unwrap();
+    bytes
+}
+
+#[test]
+fn classic_slack_hints_and_hundred_attr_in_place_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, fmt, expected_fmt) in [
+        ("cdf1", NcWriteFormat::Classic, NcFormat::Classic),
+        ("cdf2", NcWriteFormat::Offset64, NcFormat::Offset64),
+        ("cdf5", NcWriteFormat::Cdf5, NcFormat::Cdf5),
+    ] {
+        let hints = LayoutHints::default()
+            .header_min_free(16 * 1024)
+            .nc_var_align_size(512)
+            .var_min_free(1024)
+            .nc_record_align_size(1024);
+        let bytes = build_classic_with_hints(fmt, hints, 4);
+        let path = dir.path().join(format!("{label}.nc"));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut editor = ClassicFileEditor::open_path(&path).unwrap();
+        assert_eq!(editor.format(), expected_fmt);
+        let orig_data_start = editor.data_start();
+        assert!(
+            editor.header_slack() >= 16 * 1024,
+            "{label}: expected >= 16 KiB header slack, got {}",
+            editor.header_slack()
+        );
+        assert_eq!(orig_data_start % 512, 0, "{label}: var_align violated");
+
+        // Snapshot exact raw data payload bytes before edits.
+        let mut raw_before = vec![0u8; bytes.len() - orig_data_start as usize];
+        let mut rf = std::fs::File::open(&path).unwrap();
+        rf.seek(SeekFrom::Start(orig_data_start)).unwrap();
+        rf.read_exact(&mut raw_before).unwrap();
+        let hash_before = fnv1a64(&raw_before);
+
+        editor.redef().unwrap();
+        assert!(editor.in_define_mode());
+        let mut total_written = 0u64;
+        for i in 0..100usize {
+            let outcome = editor
+                .set_attribute(
+                    None,
+                    NcAttribute {
+                        name: format!("meta_{i:03}"),
+                        value: NcAttrValue::Chars(format!("val_{i:03}")),
+                    },
+                )
+                .unwrap();
+            assert!(outcome.in_place, "{label}: attr {i} triggered rewrite");
+            total_written += outcome.bytes_written;
+        }
+        let end = editor.enddef(ClassicEnddefParams::default()).unwrap();
+        assert!(end.in_place, "{label}: enddef triggered rewrite");
+        total_written += end.bytes_written;
+        assert_eq!(editor.data_start(), orig_data_start);
+        assert!(total_written < 1024 * 1024);
+
+        // Equal-width name-only rename patch.
+        let eq = editor.rename_variable("temp", "tair").unwrap();
+        assert!(eq.in_place);
+        assert!(eq.name_only_patch);
+        let eq_dim = editor.rename_dimension("x", "y").unwrap();
+        assert!(eq_dim.in_place);
+        assert!(eq_dim.name_only_patch);
+        let eq_attr = editor
+            .rename_attribute(Some("tair"), "units", "scale")
+            .unwrap();
+        assert!(eq_attr.in_place);
+
+        // Shorter rename + delete attribute stay in place.
+        let sh = editor.rename_variable("tair", "t").unwrap();
+        assert!(sh.in_place);
+        let (removed, del_out) = editor.delete_attribute(None, "meta_050").unwrap();
+        assert!(removed);
+        assert!(del_out.unwrap().in_place);
+
+        // Longer rename fits inside remaining slack.
+        let lg = editor.rename_variable("t", "temperature_2m").unwrap();
+        assert!(lg.in_place);
+
+        editor.flush().unwrap();
+        editor.sync().unwrap();
+        drop(editor.finish().unwrap());
+
+        // Raw data bytes after data_start must be bit-for-bit unchanged.
+        let mut raw_after = vec![0u8; raw_before.len()];
+        let mut rf2 = std::fs::File::open(&path).unwrap();
+        rf2.seek(SeekFrom::Start(orig_data_start)).unwrap();
+        rf2.read_exact(&mut raw_after).unwrap();
+        assert_eq!(
+            fnv1a64(&raw_after),
+            hash_before,
+            "{label}: data bytes mutated"
+        );
+
+        let reader = NcFile::open(&path).unwrap();
+        assert!(reader.global_attribute("meta_000").is_ok());
+        assert!(reader.global_attribute("meta_099").is_ok());
+        assert!(reader.global_attribute("meta_050").is_err());
+        let var = reader.variable("temperature_2m").unwrap();
+        assert_eq!(var.dimensions[1].name, "y");
+        assert!(var.attribute("scale").is_some());
+        let vals = reader.read_variable::<f32>("temperature_2m").unwrap();
+        assert_eq!(vals.len(), 64);
+        assert_eq!(vals.as_slice().unwrap()[0], 250.0);
+        assert_eq!(vals.as_slice().unwrap()[63], 250.0 + 63.0 * 0.25);
+    }
+}
+
+#[test]
+fn classic_rewrite_fallback_and_record_append_and_diskless() {
+    let dir = tempfile::tempdir().unwrap();
+    // Minimal header without slack forces safe streaming rewrite on large attr growth.
+    let bytes = build_classic_with_hints(NcWriteFormat::Classic, LayoutHints::default(), 2);
+    let path = dir.path().join("grow.nc");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut editor = ClassicFileEditor::open_path(&path).unwrap();
+    let orig_data_start = editor.data_start();
+    let big_val = "X".repeat(2048);
+    let out = editor
+        .set_attribute(
+            None,
+            NcAttribute {
+                name: "long_history".into(),
+                value: NcAttrValue::Chars(big_val.clone()),
+            },
+        )
+        .unwrap();
+    assert!(
+        !out.in_place,
+        "expected safe rewrite fallback when slack exceeded"
+    );
+    assert!(editor.data_start() > orig_data_start);
+
+    // Append 2 records: only numrecs header bytes patched (not full header).
+    let rec_buf: Vec<u8> = (32..64usize)
+        .flat_map(|i| (250.0 + i as f32 * 0.25).to_be_bytes())
+        .collect();
+    let slices = [ClassicRecordSlice::from_be_bytes(
+        "temp",
+        netcdf_core::NcType::Float,
+        &rec_buf,
+    )];
+    let new_nrecs = editor.append_records(2, &slices).unwrap();
+    assert_eq!(new_nrecs, 4);
+    drop(editor.finish().unwrap());
+
+    let reader = NcFile::open(&path).unwrap();
+    assert_eq!(
+        reader
+            .global_attribute("long_history")
+            .unwrap()
+            .value
+            .as_string()
+            .as_deref(),
+        Some(big_val.as_str())
+    );
+    let vals = reader.read_variable::<f32>("temp").unwrap();
+    assert_eq!(vals.shape(), &[4, 16]);
+    assert_eq!(vals.as_slice().unwrap()[63], 250.0 + 63.0 * 0.25);
+
+    // Diskless + persist mode without touching disk until persist_to.
+    let diskless_path = dir.path().join("diskless.nc");
+    let mut db = NcFileBuilder::new();
+    let dx = db.add_dimension("x", 4).unwrap();
+    let dv = db.add_variable::<f32>("v", &[dx]).unwrap();
+    db.write_variable(dv, &[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+    let mut mem = ClassicFileEditor::create_diskless_persist(
+        &diskless_path,
+        &db,
+        NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        },
+        ClassicEditorConfig::default(),
+    )
+    .unwrap();
+    assert!(!diskless_path.exists());
+    mem.set_attribute(
+        None,
+        NcAttribute {
+            name: "source".into(),
+            value: NcAttrValue::Chars("in-memory".into()),
+        },
+    )
+    .unwrap();
+    let persisted = mem.finish_diskless().unwrap();
+    assert!(diskless_path.exists());
+    assert_eq!(std::fs::read(&diskless_path).unwrap(), persisted);
+    let r2 = NcFile::open(&diskless_path).unwrap();
+    assert_eq!(
+        r2.global_attribute("source")
+            .unwrap()
+            .value
+            .as_string()
+            .as_deref(),
+        Some("in-memory")
+    );
+}
+
+#[test]
+#[ignore = "10 GiB sparse padded Classic benchmark; run explicitly with --ignored --nocapture"]
+fn bench_classic_padded_hundred_attrs() {
+    let dir = tempfile::tempdir().unwrap();
+    let hints = LayoutHints::default()
+        .header_min_free(16 * 1024)
+        .nc_var_align_size(4096)
+        .nc_record_align_size(4096);
+    let header_bytes = build_classic_with_hints(NcWriteFormat::Offset64, hints, 2);
+    let path = dir.path().join("padded_10g.nc");
+    std::fs::write(&path, &header_bytes).unwrap();
+    // Extend sparse file to 10 GiB logical size to mirror real large-file rewrite cost.
+    let target_len = 10u64 * 1024 * 1024 * 1024;
+    let f = OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_len(target_len).unwrap();
+    drop(f);
+
+    let mut editor = ClassicFileEditor::open_path(&path).unwrap();
+    let start = Instant::now();
+    editor.redef().unwrap();
+    let mut written = 0u64;
+    for i in 0..100usize {
+        let out = editor
+            .set_attribute(
+                None,
+                NcAttribute {
+                    name: format!("attr_{i:03}"),
+                    value: NcAttrValue::Chars(format!("v{i:03}")),
+                },
+            )
+            .unwrap();
+        assert!(out.in_place);
+        written += out.bytes_written;
+    }
+    let end = editor.enddef(ClassicEnddefParams::default()).unwrap();
+    assert!(end.in_place);
+    written += end.bytes_written;
+    editor.sync().unwrap();
+    let elapsed = start.elapsed();
+    println!(
+        "CLASSIC_100_ATTRS_IN_PLACE elapsed_ms={:.3} bytes_written={} logical_file_bytes={}",
+        elapsed.as_secs_f64() * 1000.0,
+        written,
+        target_len
+    );
+    assert!(
+        elapsed.as_millis() < 100,
+        "expected <100 ms, got {elapsed:?}"
+    );
+    assert!(
+        written < 1024 * 1024,
+        "expected <1 MiB written, got {written}"
+    );
+}
