@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="440" viewBox="0 0 820 440" font-family="system-ui, -apple-system, sans-serif" role="img" aria-label="CESM2-LE model-level V open_mfdataset benchmarks: netcdf-rust vs netCDF4">
+  <title>netcdf-rust vs netCDF4 — CESM2-LE Model-Level V</title>
+  <rect width="100%" height="100%" fill="#0f172a"/>
+  <text x="24" y="34" font-size="18" font-weight="700" fill="#f8fafc">netcdf-rust vs netCDF4 (Wall-Clock Time, Lower Is Better)</text>
+  <text x="24" y="54" font-size="12" fill="#94a3b8">CESM2-LE model-level V · Linux x86_64 · [profile.dist] stripped · combine="by_coords", chunks=None</text>
+  <rect x="520" y="64" width="12" height="12" rx="2" fill="#3b82f6"/>
+  <text x="537" y="74" font-size="12" fill="#e2e8f0">netcdf-rust</text>
+  <rect x="625" y="64" width="12" height="12" rx="2" fill="#94a3b8"/>
+  <text x="642" y="74" font-size="12" fill="#e2e8f0">netCDF4</text>
+
+  <!-- N = 1 (810 MiB): 9.52 s vs 122.40 s (12.86x) — scale 1.98397 px/s -->
+  <text x="171" y="122" text-anchor="end" font-size="13" font-weight="600" fill="#f1f5f9">N = 1 (810 MiB)</text>
+  <rect x="185" y="96" width="18.9" height="18" rx="3" fill="#3b82f6"/>
+  <text x="212" y="109" font-size="11.5" font-weight="600" fill="#60a5fa">9.52 s  (12.86×)</text>
+  <rect x="185" y="122" width="242.8" height="18" rx="3" fill="#94a3b8"/>
+  <text x="436" y="135" font-size="11.5" fill="#cbd5e1">122.40 s</text>
+
+  <!-- N = 2 (1,620 MiB): 10.46 s vs 227.57 s (21.75x) -->
+  <text x="171" y="202" text-anchor="end" font-size="13" font-weight="600" fill="#f1f5f9">N = 2 (1,620 MiB)</text>
+  <rect x="185" y="176" width="20.8" height="18" rx="3" fill="#3b82f6"/>
+  <text x="214" y="189" font-size="11.5" font-weight="600" fill="#60a5fa">10.46 s  (21.75×)</text>
+  <rect x="185" y="202" width="451.5" height="18" rx="3" fill="#94a3b8"/>
+  <text x="645" y="215" font-size="11.5" fill="#cbd5e1">227.57 s</text>
+
+  <!-- N = 4 (3,240 MiB): 13.28 s vs 93.09 s (7.01x) -->
+  <text x="171" y="282" text-anchor="end" font-size="13" font-weight="600" fill="#f1f5f9">N = 4 (3,240 MiB)</text>
+  <rect x="185" y="256" width="26.3" height="18" rx="3" fill="#3b82f6"/>
+  <text x="219" y="269" font-size="11.5" font-weight="600" fill="#60a5fa">13.28 s  (7.01×)</text>
+  <rect x="185" y="282" width="184.7" height="18" rx="3" fill="#94a3b8"/>
+  <text x="378" y="295" font-size="11.5" fill="#cbd5e1">93.09 s</text>
+
+  <!-- N = 8 (6,480 MiB): 21.10 s vs 246.98 s (11.70x) -->
+  <text x="171" y="362" text-anchor="end" font-size="13" font-weight="600" fill="#f1f5f9">N = 8 (6,480 MiB)</text>
+  <rect x="185" y="336" width="41.9" height="18" rx="3" fill="#3b82f6"/>
+  <text x="235" y="349" font-size="11.5" font-weight="600" fill="#60a5fa">21.10 s  (11.70×)</text>
+  <rect x="185" y="362" width="490.0" height="18" rx="3" fill="#94a3b8"/>
+  <text x="683" y="375" font-size="11.5" fill="#cbd5e1">246.98 s</text>
+
+  <text x="24" y="424" font-size="11" fill="#94a3b8">Medians for N = 1–4 (N = 8: single run) · max_abs = 0.0, nan_mm = 0 · 175/175 oracle parity.</text>
+</svg>
