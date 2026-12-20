@@ -3,12 +3,15 @@
 //! without rewriting untouched chunk payloads.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use hdf5_core::{
     jenkins_lookup3, ByteOrder, CompoundField, Datatype, EnumMember, FillTime, FilterDescription,
     ReferenceType, StringEncoding, StringPadding, StringSize, VarLenKind, UNLIMITED,
 };
+use io_guard::{FileLockingMode, WriterGuards};
 
 use crate::filters::{encode_chunk_slice, encode_chunks_indexed, reverse_write_filters};
 use crate::streaming::{fill_slice_in_place, make_fill_buffer, StreamingDatasetDef};
@@ -167,12 +170,51 @@ pub struct Hdf5Appender<F: Read + Write + Seek> {
     datasets: BTreeMap<String, DatasetEntry>,
     /// File offset cursor for new allocations (always >= `sb.eof_address`).
     eof: u64,
+    guards: Option<WriterGuards>,
+}
+
+impl Hdf5Appender<File> {
+    /// Open an existing HDF5 v2/v3 file path for incremental updates with
+    /// exclusive in-process reader/writer isolation. Respects
+    /// `HDF5_USE_FILE_LOCKING` (defaults to lockless `None`).
+    pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
+        let (file, guards) = io_guard::open_writer_for_append(path.as_ref(), None)?;
+        Self::open_with_guards(file, Some(guards))
+    }
+
+    /// Open an existing HDF5 v2/v3 file path with an explicit advisory lock mode.
+    pub fn open_path_with_locking(
+        path: impl AsRef<Path>,
+        locking: FileLockingMode,
+    ) -> Result<Self> {
+        let (file, guards) = io_guard::open_writer_for_append(path.as_ref(), Some(locking))?;
+        Self::open_with_guards(file, Some(guards))
+    }
+
+    /// Adopt an already-opened read-write [`File`] with exclusive in-process isolation.
+    pub fn open_file(file: File) -> Result<Self> {
+        Self::open_file_with_locking(file, None, None)
+    }
+
+    /// Adopt an already-opened read-write [`File`] with an explicit optional lock mode.
+    pub fn open_file_with_locking(
+        file: File,
+        path: Option<&Path>,
+        locking: Option<FileLockingMode>,
+    ) -> Result<Self> {
+        let guards = io_guard::guard_writer_file(&file, path, locking)?;
+        Self::open_with_guards(file, Some(guards))
+    }
 }
 
 impl<F: Read + Write + Seek> Hdf5Appender<F> {
     /// Open and index the metadata tree of an existing HDF5 v2/v3 file.
     /// Raw chunk payloads are never read on open.
-    pub fn open(mut file: F) -> Result<Self> {
+    pub fn open(file: F) -> Result<Self> {
+        Self::open_with_guards(file, None)
+    }
+
+    fn open_with_guards(mut file: F, guards: Option<WriterGuards>) -> Result<Self> {
         let actual_len = file.seek(SeekFrom::End(0))?;
         let sb = read_superblock(&mut file, actual_len)?;
         let eof = sb.eof_address.max(actual_len);
@@ -194,7 +236,15 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             groups,
             datasets,
             eof,
+            guards,
         })
+    }
+
+    /// Active advisory write-locking mode, if opened via a guarded file constructor.
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        self.guards
+            .as_ref()
+            .map_or(FileLockingMode::None, |g| g.locking_mode)
     }
 
     pub fn dataset_info(&self, path: &str) -> Option<&ExistingDatasetInfo> {

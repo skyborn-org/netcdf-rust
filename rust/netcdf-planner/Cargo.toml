@@ -15,6 +15,7 @@ categories = ["science", "concurrency", "memory-management"]
 workspace = true
 
 [dependencies]
+io-guard = { path = "../io-guard" }
 rayon = "1"
 thiserror = { workspace = true }
 

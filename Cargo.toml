@@ -4,6 +4,7 @@ members = [
     "rust/hdf5-core",
     "rust/hdf5-reader",
     "rust/hdf5-writer",
+    "rust/io-guard",
     "rust/netcdf-core",
     "rust/netcdf-dap",
     "rust/netcdf-nczarr",

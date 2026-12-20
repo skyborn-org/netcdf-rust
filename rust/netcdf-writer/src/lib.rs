@@ -57,6 +57,7 @@ use hdf5_writer::{
     FILTER_SHUFFLE as H5_FILTER_SHUFFLE, UNLIMITED as H5_UNLIMITED,
 };
 
+pub use io_guard::{FileLockingMode, GuardError, WriterGuards};
 pub use netcdf_core::{
     NcAttrValue, NcAttribute, NcCompoundField, NcDimension, NcEnumMember, NcFormat, NcGroup,
     NcIntegerValue, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable, NC_FILL_BYTE, NC_FILL_CHAR,
@@ -101,6 +102,9 @@ pub enum Error {
 
     #[error("unsupported write feature: {0}")]
     UnsupportedFeature(String),
+
+    #[error(transparent)]
+    Guard(#[from] io_guard::GuardError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -3538,7 +3542,11 @@ pub(crate) fn empty_dimension_list_attribute() -> H5AttributeBuilder {
 
 #[cfg(feature = "netcdf4")]
 pub(crate) fn hdf5_error_to_unsupported(err: hdf5_writer::Error) -> Error {
-    Error::UnsupportedFeature(format!("HDF5 writer error: {err}"))
+    match err {
+        hdf5_writer::Error::Guard(guard) => Error::Guard(guard),
+        hdf5_writer::Error::Io(io_err) => Error::Io(io_err),
+        other => Error::UnsupportedFeature(format!("HDF5 writer error: {other}")),
+    }
 }
 
 #[cfg(feature = "netcdf4")]

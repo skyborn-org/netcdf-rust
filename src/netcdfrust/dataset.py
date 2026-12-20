@@ -105,8 +105,21 @@ def open_handle(
     chunk_cache_preemption: float | None = None,
     member: str | None = None,
     max_archive_bytes: int | None = None,
+    strict_snapshot: bool = False,
+    file_locking: str | None = None,
+    consistency_policy: str | None = None,
+    io_max_retries: int = 0,
+    retry_estale: bool = False,
 ) -> tuple[NcFileHandle, str | None]:
-    """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``."""
+    """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``.
+
+    For path-backed opens, ``storage_mode="auto"`` classifies the underlying
+    filesystem and defaults to stateless positional I/O (``"file"``) to avoid
+    uncatchable ``SIGBUS`` crashes on network/FUSE or externally truncated files.
+    Explicit ``storage_mode="mmap"`` requires callers to guarantee immutable files.
+    ``file_locking`` defaults to ``None`` (honors ``HDF5_USE_FILE_LOCKING``,
+    otherwise lockless ``"none"``).
+    """
     eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
         chunk_cache_bytes=chunk_cache_bytes,
         chunk_cache_slots=chunk_cache_slots,
@@ -128,6 +141,11 @@ def open_handle(
             chunk_cache_preemption=eff_w0,
             member=member,
             max_archive_bytes=max_archive_bytes,
+            strict_snapshot=strict_snapshot,
+            file_locking=file_locking,
+            consistency_policy=consistency_policy,
+            io_max_retries=io_max_retries,
+            retry_estale=retry_estale,
         )
         return handle, path_str
     if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
@@ -470,6 +488,11 @@ class NetcdfDataset:
         chunk_cache_preemption: float | None = None,
         member: str | None = None,
         max_archive_bytes: int | None = None,
+        strict_snapshot: bool = False,
+        file_locking: str | None = None,
+        consistency_policy: str | None = None,
+        io_max_retries: int = 0,
+        retry_estale: bool = False,
     ) -> None:
         handle, source_path = open_handle(
             filename_or_obj,
@@ -482,6 +505,11 @@ class NetcdfDataset:
             chunk_cache_preemption=chunk_cache_preemption,
             member=member,
             max_archive_bytes=max_archive_bytes,
+            strict_snapshot=strict_snapshot,
+            file_locking=file_locking,
+            consistency_policy=consistency_policy,
+            io_max_retries=io_max_retries,
+            retry_estale=retry_estale,
         )
         self._handle: NcFileHandle | None = handle
         self._source_path = source_path
@@ -514,6 +542,34 @@ class NetcdfDataset:
         if self._handle is None:
             raise RuntimeError("NetcdfDataset is closed")
         return self._handle.format
+
+    @property
+    def storage_mode(self) -> str:
+        """Requested storage mode label (``"auto"``, ``"file"``, ``"mmap"``, ``"block_cache"``)."""
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return self._handle.storage_mode
+
+    @property
+    def resolved_storage_mode(self) -> str:
+        """Resolved storage backend label (``"file"``, ``"mmap"``, ``"block_cache"``, ``"bytes"``)."""
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return self._handle.resolved_storage_mode
+
+    @property
+    def filesystem_kind(self) -> str:
+        """Classified filesystem kind (``"local"``, ``"network"``, ``"fuse"``, ``"unknown"``)."""
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return self._handle.filesystem_kind
+
+    @property
+    def file_locking(self) -> str:
+        """Active advisory file-locking mode (``"none"``, ``"shared"``, ``"exclusive"``, ``"best_effort"``)."""
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return self._handle.file_locking
 
     def __getitem__(self, key: str) -> NetcdfVariable:
         return self._variables[key]
@@ -552,8 +608,17 @@ def open(
     chunk_cache_preemption: float | None = None,
     member: str | None = None,
     max_archive_bytes: int | None = None,
+    strict_snapshot: bool = False,
+    file_locking: str | None = None,
+    consistency_policy: str | None = None,
+    io_max_retries: int = 0,
+    retry_estale: bool = False,
 ) -> NetcdfDataset:
-    """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust."""
+    """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
+
+    See :func:`open_handle` for concurrency, ``storage_mode``, snapshot-drift,
+    ``file_locking``, ``consistency_policy``, and transient I/O retry semantics.
+    """
     return NetcdfDataset(
         filename_or_obj,
         group=group,
@@ -566,6 +631,11 @@ def open(
         chunk_cache_preemption=chunk_cache_preemption,
         member=member,
         max_archive_bytes=max_archive_bytes,
+        strict_snapshot=strict_snapshot,
+        file_locking=file_locking,
+        consistency_policy=consistency_policy,
+        io_max_retries=io_max_retries,
+        retry_estale=retry_estale,
     )
 
 

@@ -84,138 +84,29 @@ pub fn default_cooperative_ledger_dir(override_dir: Option<&Path>) -> PathBuf {
     std::env::temp_dir().join(subdir)
 }
 
-#[cfg(unix)]
 mod lock_impl {
     use std::fs::File;
     use std::io;
-    use std::os::unix::io::AsRawFd;
-
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    const LOCK_UN: i32 = 8;
-
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
 
     pub fn try_lock_exclusive(file: &File) -> io::Result<bool> {
-        // SAFETY: `file` remains open for the call duration, so `as_raw_fd()` is valid.
-        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            return Ok(false);
-        }
-        Err(err)
-    }
-
-    pub fn unlock(file: &File) {
-        // SAFETY: `file` remains open for the call duration, so `as_raw_fd()` is valid.
-        unsafe {
-            let _ = flock(file.as_raw_fd(), LOCK_UN);
-        }
-    }
-}
-
-#[cfg(windows)]
-mod lock_impl {
-    use core::ffi::c_void;
-    use std::fs::File;
-    use std::io;
-    use std::os::windows::io::AsRawHandle;
-
-    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
-    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-    const WIN_LOCK_OFFSET: u32 = 0x7FFF_FFFE;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: *mut c_void,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LockFileEx(
-            h_file: *mut c_void,
-            dw_flags: u32,
-            dw_reserved: u32,
-            n_bytes_low: u32,
-            n_bytes_high: u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-        fn UnlockFileEx(
-            h_file: *mut c_void,
-            dw_reserved: u32,
-            n_bytes_low: u32,
-            n_bytes_high: u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-    }
-
-    pub fn try_lock_exclusive(file: &File) -> io::Result<bool> {
-        let mut overlapped = Overlapped {
-            offset: WIN_LOCK_OFFSET,
-            ..Overlapped::default()
-        };
-        // SAFETY: `file` is open and `overlapped` is a valid writable `OVERLAPPED` struct.
-        let ok = unsafe {
-            LockFileEx(
-                file.as_raw_handle().cast::<c_void>(),
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut overlapped,
-            )
-        };
-        if ok != 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
-            || err.kind() == io::ErrorKind::WouldBlock
+        #[cfg(any(unix, windows))]
         {
-            return Ok(false);
+            match io_guard::locking::try_lock_file_nb(file, true) {
+                Ok(()) => Ok(true),
+                Err(err) if io_guard::locking::is_lock_contention(&err) => Ok(false),
+                Err(err) => Err(err),
+            }
         }
-        Err(err)
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            Ok(true)
+        }
     }
 
     pub fn unlock(file: &File) {
-        let mut overlapped = Overlapped {
-            offset: WIN_LOCK_OFFSET,
-            ..Overlapped::default()
-        };
-        // SAFETY: `file` is open and `overlapped` matches the locked byte range.
-        unsafe {
-            let _ = UnlockFileEx(
-                file.as_raw_handle().cast::<c_void>(),
-                0,
-                1,
-                0,
-                &mut overlapped,
-            );
-        }
+        io_guard::locking::unlock_file(file);
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-mod lock_impl {
-    use std::fs::File;
-    use std::io;
-
-    pub fn try_lock_exclusive(_file: &File) -> io::Result<bool> {
-        Ok(true)
-    }
-
-    pub fn unlock(_file: &File) {}
 }
 
 fn parse_lease_filename(name: &str) -> Option<(u32, u64, usize)> {

@@ -77,6 +77,11 @@ pub use datatype_api::{
 };
 pub use error::ByteOrder;
 pub use filters::FilterRegistry;
+pub use io_guard::{
+    global_registry, AccessMode, ConsistencyPolicy, FileAccessLease, FileAccessRegistry, FileId,
+    FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind, GuardError, IoRetryPolicy,
+    ResolvedStorageKind,
+};
 pub use manifest::{
     map_filters_to_zarr, ChunkManifest, ChunkSpan, ManifestChunk, ManifestLayout, ZarrCodec,
     ZarrFilterMapping,
@@ -103,18 +108,38 @@ pub fn detect_hdf5_magic_offset(path: impl AsRef<Path>) -> Result<u64> {
     detect_hdf5_user_block_offset(&storage)
 }
 
-fn open_storage_for_mode(path: &Path, storage_mode: StorageMode) -> Result<DynStorage> {
+fn open_storage_for_mode(
+    path: &Path,
+    storage_mode: StorageMode,
+    policy: FileOpenPolicy,
+) -> Result<DynStorage> {
+    let file = io_guard::open_file_with_retry(path, policy.retry)?;
+    open_storage_from_file(file, Some(path), storage_mode, policy)
+}
+
+/// Wrap an already-opened [`File`] in the storage backend matching `storage_mode`
+/// without reopening the path.
+pub fn open_storage_from_file(
+    file: File,
+    path: Option<&Path>,
+    storage_mode: StorageMode,
+    policy: FileOpenPolicy,
+) -> Result<DynStorage> {
     match storage_mode {
-        StorageMode::Auto | StorageMode::File => Ok(Arc::new(FileStorage::open(path)?)),
+        StorageMode::Auto | StorageMode::File => Ok(Arc::new(FileStorage::from_file_with_policy(
+            file, path, policy,
+        )?)),
         StorageMode::Mmap => {
-            let file = File::open(path)?;
+            let file_arc = Arc::new(file);
+            let guards = io_guard::guard_mmap_file(Arc::clone(&file_arc), path, policy)?;
             // SAFETY: caller explicitly opted into read-only memory mapping via
             // `StorageMode::Mmap`; file must not be concurrently mutated or truncated.
-            let mmap = unsafe { Mmap::map(&file)? };
-            Ok(Arc::new(MmapStorage::new(mmap)))
+            let mmap = unsafe { Mmap::map(file_arc.as_ref())? };
+            Ok(Arc::new(MmapStorage::with_guards(mmap, guards)))
         }
         StorageMode::BlockCache => {
-            let inner: DynStorage = Arc::new(FileStorage::open(path)?);
+            let inner: DynStorage =
+                Arc::new(FileStorage::from_file_with_policy(file, path, policy)?);
             Ok(Arc::new(BlockCacheStorage::with_defaults(inner)))
         }
     }
@@ -182,6 +207,16 @@ pub struct OpenOptions {
     /// are refused with [`Error::ResourceLimit`] before the chunk that would
     /// exceed the limit is read. Default: [`DEFAULT_MAX_OBJECT_HEADER_BYTES`].
     pub max_object_header_bytes: usize,
+    /// Advisory file-locking mode for disk opens. `None` checks
+    /// `HDF5_USE_FILE_LOCKING` and defaults to lockless [`FileLockingMode::None`].
+    pub file_locking: Option<FileLockingMode>,
+    /// Policy when superblock `consistency_flags` signals a writer in progress.
+    pub consistency_policy: ConsistencyPolicy,
+    /// Bounded retry policy for transient `EINTR` / `EAGAIN` / optional `ESTALE`.
+    pub retry_policy: IoRetryPolicy,
+    /// Check snapshot metadata before every positional read rather than only on
+    /// unexpected short reads / EOF.
+    pub strict_snapshot: bool,
 }
 
 impl Default for OpenOptions {
@@ -195,6 +230,10 @@ impl Default for OpenOptions {
             max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             max_object_header_bytes: DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            file_locking: None,
+            consistency_policy: ConsistencyPolicy::Ignore,
+            retry_policy: IoRetryPolicy::default(),
+            strict_snapshot: false,
         }
     }
 }
@@ -246,6 +285,38 @@ impl OpenOptions {
     pub fn with_max_object_header_bytes(mut self, max_object_header_bytes: usize) -> Self {
         self.max_object_header_bytes = max_object_header_bytes;
         self
+    }
+
+    /// Set [`OpenOptions::file_locking`].
+    pub fn with_file_locking(mut self, locking: FileLockingMode) -> Self {
+        self.file_locking = Some(locking);
+        self
+    }
+
+    /// Set [`OpenOptions::consistency_policy`].
+    pub fn with_consistency_policy(mut self, policy: ConsistencyPolicy) -> Self {
+        self.consistency_policy = policy;
+        self
+    }
+
+    /// Set [`OpenOptions::retry_policy`].
+    pub fn with_retry_policy(mut self, retry_policy: IoRetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Set [`OpenOptions::strict_snapshot`].
+    pub fn with_strict_snapshot(mut self, strict_snapshot: bool) -> Self {
+        self.strict_snapshot = strict_snapshot;
+        self
+    }
+
+    fn file_open_policy(&self) -> FileOpenPolicy {
+        FileOpenPolicy {
+            locking: self.file_locking,
+            retry: self.retry_policy,
+            strict_snapshot: self.strict_snapshot,
+        }
     }
 }
 
@@ -890,7 +961,33 @@ impl Hdf5File {
         options: OpenOptions,
         lazy_metadata: bool,
     ) -> Result<Self> {
-        let superblock = Superblock::parse_from_storage(storage.as_ref())?;
+        let mut superblock = Superblock::parse_from_storage(storage.as_ref())?;
+        let policy = options.consistency_policy;
+        if policy != ConsistencyPolicy::Ignore {
+            let mut reload_err: Option<Error> = None;
+            let eval = io_guard::evaluate_consistency_policy(
+                policy,
+                superblock.version,
+                superblock.consistency_flags,
+                || match Superblock::parse_from_storage(storage.as_ref()) {
+                    Ok(reparsed) => {
+                        let pair = (reparsed.version, reparsed.consistency_flags);
+                        superblock = reparsed;
+                        Ok(pair)
+                    }
+                    Err(err) => {
+                        reload_err = Some(err);
+                        Err(GuardError::InvalidPolicy("superblock reload failed".into()))
+                    }
+                },
+            );
+            if let Err(guard_err) = eval {
+                if let Some(original) = reload_err {
+                    return Err(original);
+                }
+                return Err(guard_err.into());
+            }
+        }
         let storage: DynStorage = match superblock.base_address {
             0 => storage,
             base => Arc::new(storage::OffsetStorage::new(storage, base)),
@@ -975,7 +1072,20 @@ impl Hdf5File {
         storage_mode: StorageMode,
         options: OpenOptions,
     ) -> Result<Self> {
-        let storage = open_storage_for_mode(path.as_ref(), storage_mode)?;
+        let policy = options.file_open_policy();
+        let storage = open_storage_for_mode(path.as_ref(), storage_mode, policy)?;
+        Self::from_storage_impl(storage, options, false)
+    }
+
+    /// Open an HDF5 file by adopting an already-opened [`File`] without reopening.
+    pub fn open_from_file(
+        file: File,
+        path: Option<&Path>,
+        storage_mode: StorageMode,
+        options: OpenOptions,
+    ) -> Result<Self> {
+        let policy = options.file_open_policy();
+        let storage = open_storage_from_file(file, path, storage_mode, policy)?;
         Self::from_storage_impl(storage, options, false)
     }
 
@@ -985,7 +1095,8 @@ impl Hdf5File {
         storage_mode: StorageMode,
         options: OpenOptions,
     ) -> Result<Self> {
-        let storage = open_storage_for_mode(path.as_ref(), storage_mode)?;
+        let policy = options.file_open_policy();
+        let storage = open_storage_for_mode(path.as_ref(), storage_mode, policy)?;
         Self::from_storage_impl(storage, options, true)
     }
 
@@ -1068,6 +1179,21 @@ impl Hdf5File {
     /// Access the underlying random-access storage backend.
     pub fn storage(&self) -> &dyn Storage {
         self.context.storage.as_ref()
+    }
+
+    /// Classified filesystem kind backing this file, if opened from disk.
+    pub fn filesystem_kind(&self) -> FilesystemKind {
+        self.context.storage.filesystem_kind()
+    }
+
+    /// Resolved storage backend label (`"file"`, `"mmap"`, `"block_cache"`, `"bytes"`, ...).
+    pub fn storage_kind(&self) -> &'static str {
+        self.context.storage.storage_kind()
+    }
+
+    /// Active advisory file-locking mode for this file handle.
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        self.context.storage.file_locking_mode()
     }
 
     /// Return current chunk-cache statistics for this file.
@@ -1302,13 +1428,21 @@ mod tests {
     }
     #[test]
     fn open_options_builder_sets_every_field() {
+        let retry = IoRetryPolicy {
+            max_retries: 3,
+            ..IoRetryPolicy::default()
+        };
         let opts = OpenOptions::default()
             .with_chunk_cache_bytes(1024)
             .with_chunk_cache_slots(7)
             .with_filter_registry(FilterRegistry::new())
             .with_max_chunk_bytes(4096)
             .with_max_read_bytes(8192)
-            .with_max_object_header_bytes(16384);
+            .with_max_object_header_bytes(16384)
+            .with_file_locking(FileLockingMode::BestEffort)
+            .with_consistency_policy(ConsistencyPolicy::Error)
+            .with_retry_policy(retry)
+            .with_strict_snapshot(true);
         assert_eq!(opts.chunk_cache_bytes, 1024);
         assert_eq!(opts.chunk_cache_slots, 7);
         assert!(opts.filter_registry.is_some());
@@ -1317,6 +1451,10 @@ mod tests {
         assert_eq!(opts.max_chunk_bytes, 4096);
         assert_eq!(opts.max_read_bytes, 8192);
         assert_eq!(opts.max_object_header_bytes, 16384);
+        assert_eq!(opts.file_locking, Some(FileLockingMode::BestEffort));
+        assert_eq!(opts.consistency_policy, ConsistencyPolicy::Error);
+        assert_eq!(opts.retry_policy, retry);
+        assert!(opts.strict_snapshot);
     }
 
     #[test]

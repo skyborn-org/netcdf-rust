@@ -3,15 +3,16 @@
 //! untouched chunks on disk.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use hdf5_writer::{
     AttributeBuilder as H5AttributeBuilder, Datatype as H5Datatype, ExistingDatasetInfo,
-    FillTime as H5FillTime, FilterDescription as H5FilterDesc, Hdf5Appender, StreamingDatasetDef,
-    FILTER_DEFLATE as H5_FILTER_DEFLATE, FILTER_FLETCHER32 as H5_FILTER_FLETCHER32,
-    FILTER_SHUFFLE as H5_FILTER_SHUFFLE, UNLIMITED as H5_UNLIMITED,
+    FileLockingMode, FillTime as H5FillTime, FilterDescription as H5FilterDesc, Hdf5Appender,
+    StreamingDatasetDef, FILTER_DEFLATE as H5_FILTER_DEFLATE,
+    FILTER_FLETCHER32 as H5_FILTER_FLETCHER32, FILTER_SHUFFLE as H5_FILTER_SHUFFLE,
+    UNLIMITED as H5_UNLIMITED,
 };
 use netcdf_core::{NcAttrValue, NcAttribute, NcType};
 
@@ -144,10 +145,28 @@ pub struct Nc4Appender<F: Read + Write + Seek> {
 }
 
 impl Nc4Appender<File> {
-    /// Open an existing NetCDF-4 file for read-write incremental updates.
+    /// Open an existing NetCDF-4 file for read-write incremental updates with
+    /// exclusive in-process reader/writer isolation. Respects
+    /// `HDF5_USE_FILE_LOCKING` (defaults to lockless `None`).
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        Self::open(file)
+        let h5 = Hdf5Appender::open_path(path).map_err(hdf5_error_to_unsupported)?;
+        Self::from_hdf5_appender(h5)
+    }
+
+    /// Open an existing NetCDF-4 file path with an explicit advisory lock mode.
+    pub fn open_path_with_locking(
+        path: impl AsRef<Path>,
+        locking: FileLockingMode,
+    ) -> Result<Self> {
+        let h5 = Hdf5Appender::open_path_with_locking(path, locking)
+            .map_err(hdf5_error_to_unsupported)?;
+        Self::from_hdf5_appender(h5)
+    }
+
+    /// Adopt an already-opened read-write [`File`] with exclusive in-process isolation.
+    pub fn open_file(file: File) -> Result<Self> {
+        let h5 = Hdf5Appender::open_file(file).map_err(hdf5_error_to_unsupported)?;
+        Self::from_hdf5_appender(h5)
     }
 }
 
@@ -155,7 +174,16 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
     /// Open an existing NetCDF-4 stream/file for incremental updates without
     /// reading existing chunk payloads.
     pub fn open(file: F) -> Result<Self> {
-        let mut h5 = Hdf5Appender::open(file).map_err(hdf5_error_to_unsupported)?;
+        let h5 = Hdf5Appender::open(file).map_err(hdf5_error_to_unsupported)?;
+        Self::from_hdf5_appender(h5)
+    }
+
+    /// Active advisory write-locking mode, if opened via a guarded file constructor.
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        self.h5.file_locking_mode()
+    }
+
+    fn from_hdf5_appender(mut h5: Hdf5Appender<F>) -> Result<Self> {
         let paths = h5.dataset_paths();
         let mut dims: BTreeMap<String, DiscoveredDimension> = BTreeMap::new();
         let mut addr_to_dim_name: BTreeMap<u64, String> = BTreeMap::new();
