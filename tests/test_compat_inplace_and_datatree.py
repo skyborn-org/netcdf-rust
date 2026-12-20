@@ -345,10 +345,16 @@ def test_inplace_vlen_string_and_vltype_updates(tmp_path: pathlib.Path) -> None:
         ds["labels"][2:6:2] = ["TWO", ""]
         ds["labels"][[0, 5]] = ["ZERO", "FIVE"]
 
-        # Scalar, empty sequence, strided, and fancy updates on existing NC_VLEN.
+        # Scalar, empty sequence, strided, fancy, and boolean-mask ragged updates on NC_VLEN / NC_STRING.
         ds["seqs"][0] = np.array([10, 20, 30], dtype=np.int32)
         ds["seqs"][2:6:2] = [np.array([], dtype=np.int32), np.array([70, 80], dtype=np.int32)]
         ds["seqs"][[1, 5]] = [np.array([11], dtype=np.int32), np.array([99, 100], dtype=np.int32)]
+        bool_mask = np.array([False, True, False, True, False, False])
+        ds["labels"][bool_mask] = ["café 世界", "BOOL_THREE"]
+        ds["seqs"][bool_mask] = [
+            np.array([41, 42], dtype=np.int32),
+            np.array([61], dtype=np.int32),
+        ]
 
         # Create brand-new contiguous string and chunked big-endian vlen in r+ mode.
         new_s = ds.createVariable("new_s", str, ("n",), contiguous=True)
@@ -360,13 +366,14 @@ def test_inplace_vlen_string_and_vltype_updates(tmp_path: pathlib.Path) -> None:
         new_v[4] = np.array([3.5], dtype=np.float32)
 
     with netCDF4.Dataset(path, "r") as nc, compat.Dataset(path, "r") as rs:
-        assert list(nc["labels"][:]) == ["ZERO", "café 世界", "TWO", "three", "", "FIVE"]
-        assert list(rs["labels"][:]) == ["ZERO", "café 世界", "TWO", "three", "", "FIVE"]
+        expected_labels = ["ZERO", "café 世界", "TWO", "BOOL_THREE", "", "FIVE"]
+        assert list(nc["labels"][:]) == expected_labels
+        assert list(rs["labels"][:]) == expected_labels
         expected_seqs = [
             np.array([10, 20, 30], dtype=np.int32),
-            np.array([11], dtype=np.int32),
+            np.array([41, 42], dtype=np.int32),
             np.array([], dtype=np.int32),
-            np.array([6], dtype=np.int32),
+            np.array([61], dtype=np.int32),
             np.array([70, 80], dtype=np.int32),
             np.array([99, 100], dtype=np.int32),
         ]
@@ -385,7 +392,7 @@ def test_inplace_vlen_string_and_vltype_updates(tmp_path: pathlib.Path) -> None:
     if h5netcdf is not None:
         with h5netcdf.File(path, "r") as hf:
             vals = [v.decode("utf-8") if isinstance(v, bytes) else v for v in hf["labels"][:]]
-            assert vals == ["ZERO", "café 世界", "TWO", "three", "", "FIVE"]
+            assert vals == ["ZERO", "café 世界", "TWO", "BOOL_THREE", "", "FIVE"]
 
 
 def test_inplace_strided_fancy_bool_and_reopened_udt(tmp_path: pathlib.Path) -> None:
@@ -437,8 +444,10 @@ def test_inplace_strided_fancy_bool_and_reopened_udt(tmp_path: pathlib.Path) -> 
         # Unlimited dimension strided extension.
         ds["grow"][0:6:2] = np.array([10.0, 20.0, 30.0], dtype=np.float32)
 
-        # Reopened compound variable updated via editor.variable_dtype_spec (no _write_spec).
+        # Reopened compound variable updated via Mapping (full + partial) on fancy indices.
         ds["records"][[1, 3]] = [{"id": 10, "val": 10.5}, {"id": 30, "val": 30.5}]
+        ds["records"][[1, 3]] = {"id": [11, 31], "val": [11.5, 31.5]}
+        ds["records"][[1, 3]] = {"val": [99.0, 88.0]}
 
     with netCDF4.Dataset(path, "r") as nc, compat.Dataset(path, "r") as rs:
         np.testing.assert_array_equal(nc["cube"][:], expected)
@@ -448,10 +457,11 @@ def test_inplace_strided_fancy_bool_and_reopened_udt(tmp_path: pathlib.Path) -> 
         nc["grow"].set_auto_mask(False)
         np.testing.assert_array_equal(rs["grow"][:], expected_grow)
         np.testing.assert_array_equal(nc["grow"][:], expected_grow)
-        recs = rs["records"][:]
-        assert recs[1]["id"] == 10 and recs[3]["id"] == 30
-        assert float(recs[1]["val"]) == pytest.approx(10.5)
-        assert float(recs[3]["val"]) == pytest.approx(30.5)
+        for recs in (rs["records"][:], nc["records"][:]):
+            assert int(recs[0]["id"]) == 0 and float(recs[0]["val"]) == pytest.approx(0.0)
+            assert int(recs[1]["id"]) == 11 and float(recs[1]["val"]) == pytest.approx(99.0)
+            assert int(recs[2]["id"]) == 2 and float(recs[2]["val"]) == pytest.approx(1.0)
+            assert int(recs[3]["id"]) == 31 and float(recs[3]["val"]) == pytest.approx(88.0)
 
 
 def test_datatree_to_netcdf_nested_shared_dims_encoding_and_modes(tmp_path: pathlib.Path) -> None:
@@ -553,6 +563,18 @@ def test_datatree_to_netcdf_nested_shared_dims_encoding_and_modes(tmp_path: path
     with netCDF4.Dataset(out_path, "r") as nc:
         np.testing.assert_array_equal(nc["/appended/k"][:], np.array([42, 43], dtype=np.int32))
         np.testing.assert_array_equal(nc["/obs/sub/val"][:], sub_ds["val"].values)
+
+    # Flat root-node encoding accepting scale_factor/add_offset keys.
+    flat_path = tmp_path / "flat_root_enc.nc"
+    flat_vals = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    flat_dt = xr.DataTree.from_dict({"/": xr.Dataset({"s": ("x", flat_vals)})})
+    datatree_to_netcdf(flat_dt, flat_path, encoding={"s": {"scale_factor": 0.5, "add_offset": 1.0}})
+    with netCDF4.Dataset(flat_path, "r") as nc:
+        assert float(nc["s"].scale_factor) == pytest.approx(0.5)
+        assert float(nc["s"].add_offset) == pytest.approx(1.0)
+        np.testing.assert_allclose(nc["s"][:], flat_vals)
+    with xr.open_datatree(flat_path, engine="netcdf-rust") as got_flat:
+        np.testing.assert_allclose(got_flat["s"].values, flat_vals)
 
     # In-memory bytes and BytesIO stream targets.
     raw = datatree_to_netcdf(dt, None)

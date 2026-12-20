@@ -698,30 +698,6 @@ def _ancestor_group_keys(gpath: str) -> list[str]:
     return out
 
 
-def _resolve_node_var_encoding(
-    node_path: str,
-    full_gpath: str,
-    var_name: str,
-    var_encoding: dict[str, Any],
-    user_encoding: dict[str, Any] | None,
-) -> dict[str, Any]:
-    merged = dict(var_encoding)
-    if not user_encoding:
-        return merged
-    norm_keys = {_normalize_group_key(k): v for k, v in user_encoding.items() if isinstance(v, dict)}
-    for candidate in (node_path, full_gpath):
-        grp_enc = norm_keys.get(_normalize_group_key(candidate))
-        if grp_enc is not None and isinstance(grp_enc.get(var_name), dict):
-            merged.update(grp_enc[var_name])
-            return merged
-    # Also accept flat {var_name: {...}} for root nodes.
-    if _normalize_group_key(node_path) == "/" and isinstance(user_encoding.get(var_name), dict):
-        if not any(k in {"chunks", "chunksizes", "zlib", "complevel", "compression", "dtype", "_FillValue", "endian"} for k in user_encoding[var_name]):
-            return merged
-        merged.update(user_encoding[var_name])
-    return merged
-
-
 _STORAGE_ENC_KEYS = frozenset(
     {
         "chunks",
@@ -740,6 +716,31 @@ _STORAGE_ENC_KEYS = frozenset(
         "quantize_mode",
     }
 )
+_ROOT_FLAT_ENC_KEYS = _STORAGE_ENC_KEYS | {"dtype", "_FillValue", "scale_factor", "add_offset"}
+
+
+def _resolve_node_var_encoding(
+    node_path: str,
+    full_gpath: str,
+    var_name: str,
+    var_encoding: dict[str, Any],
+    user_encoding: dict[str, Any] | None,
+) -> dict[str, Any]:
+    merged = dict(var_encoding)
+    if not user_encoding:
+        return merged
+    norm_keys = {_normalize_group_key(k): v for k, v in user_encoding.items() if isinstance(v, dict)}
+    for candidate in (node_path, full_gpath):
+        grp_enc = norm_keys.get(_normalize_group_key(candidate))
+        if grp_enc is not None and isinstance(grp_enc.get(var_name), dict):
+            merged.update(grp_enc[var_name])
+            return merged
+    # Also accept flat {var_name: {...}} for root nodes.
+    if _normalize_group_key(node_path) == "/" and isinstance(user_encoding.get(var_name), dict):
+        if not any(k in _ROOT_FLAT_ENC_KEYS for k in user_encoding[var_name]):
+            return merged
+        merged.update(user_encoding[var_name])
+    return merged
 
 
 def _extract_storage_spec(merged_enc: dict[str, Any]) -> dict[str, Any]:

@@ -1494,27 +1494,29 @@ class Variable(_AttrObject):
                 dst_slices = tuple(slice(0, read_hi[ax] - origin[ax]) for ax in range(rank))
                 buf[dst_slices] = read_arr
 
-        if bool_full is not None:
-            if is_compound and isinstance(value, Mapping) and buf.dtype.kind == "V":
-                for fname, fval in value.items():
-                    buf[fname][bool_full] = fval
-            else:
-                buf[bool_full] = value
-        elif is_compound and isinstance(value, Mapping) and buf.dtype.kind == "V":
-            sub = buf[local_idx]
+        sel = bool_full if bool_full is not None else local_idx
+        if is_compound and isinstance(value, Mapping):
+            if buf.dtype.kind != "V":
+                resolved_dt = _spec_to_numpy_dtype(dtype_spec) if self.dtype == np.dtype(object) else self.dtype
+                if resolved_dt is not None and resolved_dt.kind == "V":
+                    raw_buf = _encode_udt_payload(buf, dtype_spec, self.dtype)
+                    if isinstance(raw_buf, bytes):
+                        buf = np.frombuffer(raw_buf, dtype=resolved_dt.newbyteorder("<")).reshape(tuple(slab_shape)).copy()
+            if buf.dtype.kind != "V":
+                raise TypeError("Mapping assignment requires a fixed-field compound dtype")
             for fname, fval in value.items():
-                sub[fname] = fval
+                buf[fname][sel] = fval
         elif is_vlen_or_str:
-            rhs_shape = buf[local_idx].shape
+            rhs_shape = (int(np.count_nonzero(bool_full)),) if bool_full is not None else buf[local_idx].shape
             rhs_arr = self._build_object_payload_array(
                 value,
                 rhs_shape,
                 is_vlen=is_vlen,
                 is_string=is_string,
             )
-            buf[local_idx] = rhs_arr
+            buf[sel] = rhs_arr
         else:
-            buf[local_idx] = value
+            buf[sel] = value
 
         self._emit_inplace_region(
             editor,
