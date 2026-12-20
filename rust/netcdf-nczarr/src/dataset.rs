@@ -1300,6 +1300,23 @@ impl NczarrWriter {
         let fill_value = spec
             .fill_value
             .unwrap_or_else(|| spec.dtype.default_nc_fill_bytes());
+        let mut codecs = spec.codecs;
+        if spec.sharding.is_none()
+            && crate::metadata::needs_endian_codec(&spec.dtype, spec.endian)
+            && !codecs.iter().any(|c| matches!(c, CodecSpec::Bytes { .. }))
+        {
+            // Keep array->array codecs (Transpose) ahead of array->bytes (Bytes).
+            let insert_at = codecs
+                .iter()
+                .position(|c| !matches!(c, CodecSpec::Transpose { .. }))
+                .unwrap_or(codecs.len());
+            codecs.insert(
+                insert_at,
+                CodecSpec::Bytes {
+                    endian: spec.endian,
+                },
+            );
+        }
         let meta = ArrayMetadata {
             path: full_path.clone(),
             format: self.format,
@@ -1310,7 +1327,7 @@ impl NczarrWriter {
             order: spec.order,
             fill_value,
             key_encoding,
-            codecs: spec.codecs,
+            codecs,
             sharding: spec.sharding,
             dim_names: if spec.is_scalar {
                 Vec::new()

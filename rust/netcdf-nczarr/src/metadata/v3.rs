@@ -383,43 +383,41 @@ pub fn encode_group_json(group: &GroupMetadata) -> Value {
 
 /// Encode a Zarr v3 array `zarr.json` document (supports optional `sharding_indexed`).
 pub fn encode_array_json(meta: &ArrayMetadata) -> Result<Value> {
-    let codecs_val: Vec<Value> = if let Some(shard) = &meta.sharding {
+    let has_bytes = meta
+        .codecs
+        .iter()
+        .any(|c| matches!(c, CodecSpec::Bytes { .. }));
+    let middle = if let Some(shard) = &meta.sharding {
+        Some(shard.to_v3_json()?)
+    } else if !has_bytes {
+        Some(
+            CodecSpec::Bytes {
+                endian: meta.endian,
+            }
+            .to_v3_json()?,
+        )
+    } else {
+        None
+    };
+    let codecs_val: Vec<Value> = if let Some(mid_codec) = middle {
         let mut out = Vec::with_capacity(meta.codecs.len() + 1);
         for c in &meta.codecs {
             if matches!(c, CodecSpec::Transpose { .. }) {
                 out.push(c.to_v3_json()?);
             }
         }
-        out.push(shard.to_v3_json()?);
+        out.push(mid_codec);
         for c in &meta.codecs {
             if !matches!(c, CodecSpec::Transpose { .. }) {
                 out.push(c.to_v3_json()?);
             }
         }
         out
-    } else if meta.codecs.is_empty() {
-        vec![CodecSpec::Bytes {
-            endian: meta.endian,
-        }
-        .to_v3_json()?]
     } else {
-        let has_bytes = meta
-            .codecs
+        meta.codecs
             .iter()
-            .any(|c| matches!(c, CodecSpec::Bytes { .. }));
-        let mut out = Vec::with_capacity(meta.codecs.len() + usize::from(!has_bytes));
-        if !has_bytes {
-            out.push(
-                CodecSpec::Bytes {
-                    endian: meta.endian,
-                }
-                .to_v3_json()?,
-            );
-        }
-        for c in &meta.codecs {
-            out.push(c.to_v3_json()?);
-        }
-        out
+            .map(CodecSpec::to_v3_json)
+            .collect::<Result<_>>()?
     };
 
     let (enc_name, sep) = match &meta.key_encoding {

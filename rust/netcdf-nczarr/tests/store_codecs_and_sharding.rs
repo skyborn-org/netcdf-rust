@@ -963,6 +963,277 @@ fn fill_value_strict_validation_and_u64_attr_preservation() {
 }
 
 #[test]
+fn be_write_v2_and_v3_without_explicit_bytes_codec() {
+    let values = [1i32, 2i32, -3i32, 0x0102_0304i32];
+    let mut raw_le = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        raw_le.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // Zarr v2 / NCZarr v2: Big-Endian with no codecs, with Zlib, and with explicit Bytes(Big).
+    for (name, codecs) in [
+        ("be_bare", vec![]),
+        ("be_zlib", vec![CodecSpec::Zlib { level: 1 }]),
+        (
+            "be_explicit",
+            vec![CodecSpec::Bytes {
+                endian: Endian::Big,
+            }],
+        ),
+    ] {
+        let mem = Arc::new(MemoryStore::new());
+        let mut w =
+            NczarrWriter::new(mem.clone(), ZarrFormat::NczarrV2, WriteOptions::default()).unwrap();
+        w.define_dimension("", "n", values.len() as u64, false)
+            .unwrap();
+        let mut spec = VariableSpec::new(name, ZarrDType::Int32, vec!["n".into()], vec![2]);
+        spec.endian = Endian::Big;
+        spec.codecs = codecs;
+        w.define_variable("", spec).unwrap();
+        w.write_variable_bytes(name, &raw_le).unwrap();
+        w.finish().unwrap();
+
+        let zarray: Value =
+            serde_json::from_slice(&mem.get(&format!("{name}/.zarray")).unwrap().unwrap()).unwrap();
+        assert_eq!(zarray["dtype"], ">i4");
+
+        let ds = NczarrDataset::open(mem, OpenOptions::default()).unwrap();
+        let got = ds.read_variable_bytes(name).unwrap();
+        assert_eq!(got, raw_le, "v2 BE round-trip mismatch for {name}");
+    }
+
+    // Zarr v3: Big-Endian with no codecs, with Gzip, with Transpose + Gzip, and explicit Bytes(Big).
+    for (name, shape, chunk, codecs, expect_names) in [
+        ("be_v3_bare", vec![4u64], vec![2u64], vec![], vec!["bytes"]),
+        (
+            "be_v3_gzip",
+            vec![4u64],
+            vec![2u64],
+            vec![CodecSpec::Gzip { level: 1 }],
+            vec!["bytes", "gzip"],
+        ),
+        (
+            "be_v3_transpose_gzip",
+            vec![2u64, 2u64],
+            vec![2u64, 2u64],
+            vec![
+                CodecSpec::Transpose { order: vec![1, 0] },
+                CodecSpec::Gzip { level: 1 },
+            ],
+            vec!["transpose", "bytes", "gzip"],
+        ),
+        (
+            "be_v3_explicit",
+            vec![4u64],
+            vec![2u64],
+            vec![CodecSpec::Bytes {
+                endian: Endian::Big,
+            }],
+            vec!["bytes"],
+        ),
+    ] {
+        let mem = Arc::new(MemoryStore::new());
+        let mut w =
+            NczarrWriter::new(mem.clone(), ZarrFormat::ZarrV3, WriteOptions::default()).unwrap();
+        let dim_names: Vec<String> = shape
+            .iter()
+            .enumerate()
+            .map(|(i, &sz)| {
+                let d = format!("d{i}");
+                w.define_dimension("", &d, sz, false).unwrap();
+                d
+            })
+            .collect();
+        let mut spec = VariableSpec::new(name, ZarrDType::Int32, dim_names, chunk);
+        spec.endian = Endian::Big;
+        spec.codecs = codecs;
+        w.define_variable("", spec).unwrap();
+        w.write_variable_bytes(name, &raw_le).unwrap();
+        w.finish().unwrap();
+
+        let zjson: Value =
+            serde_json::from_slice(&mem.get(&format!("{name}/zarr.json")).unwrap().unwrap())
+                .unwrap();
+        let names: Vec<&str> = zjson["codecs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, expect_names, "v3 codec order mismatch for {name}");
+        let bytes_codec = zjson["codecs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "bytes")
+            .unwrap();
+        assert_eq!(bytes_codec["configuration"]["endian"], "big");
+
+        let ds = NczarrDataset::open(mem, OpenOptions::default()).unwrap();
+        let got = ds.read_variable_bytes(name).unwrap();
+        assert_eq!(got, raw_le, "v3 BE round-trip mismatch for {name}");
+    }
+
+    // Direct encode_array_json must also place Transpose before auto-inserted Bytes.
+    let meta = netcdf_nczarr::ArrayMetadata {
+        path: "t".into(),
+        format: ZarrFormat::ZarrV3,
+        shape: vec![2, 2],
+        chunk_shape: vec![2, 2],
+        dtype: ZarrDType::Int32,
+        endian: Endian::Big,
+        order: netcdf_nczarr::ArrayOrder::C,
+        fill_value: 0i32.to_le_bytes().to_vec(),
+        key_encoding: netcdf_nczarr::ChunkKeyEncoding::V3Default { separator: '/' },
+        codecs: vec![CodecSpec::Transpose { order: vec![1, 0] }],
+        sharding: None,
+        dim_names: vec!["y".into(), "x".into()],
+        is_scalar: false,
+        attributes: vec![],
+        raw_attributes: BTreeMap::new(),
+    };
+    let doc = netcdf_nczarr::metadata::v3::encode_array_json(&meta).unwrap();
+    let names: Vec<&str> = doc["codecs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["transpose", "bytes"]);
+}
+
+#[test]
+fn v2_custom_filter_and_duplicate_compressor_guard() {
+    let mut reg = CodecRegistry::new();
+    reg.register(Arc::new(XorCodec));
+
+    let mem = Arc::new(MemoryStore::new());
+    let write_opts = WriteOptions {
+        registry: reg.clone(),
+        ..WriteOptions::default()
+    };
+    let mut w = NczarrWriter::new(mem.clone(), ZarrFormat::NczarrV2, write_opts).unwrap();
+    w.define_dimension("", "n", 4, false).unwrap();
+    let mut spec = VariableSpec::new("filtered", ZarrDType::Int32, vec!["n".into()], vec![4]);
+    spec.codecs = vec![
+        CodecSpec::Custom {
+            id: "xor_mask".into(),
+            config: json!({ "id": "xor_mask", "mask": 0x33 }),
+        },
+        CodecSpec::Zlib { level: 1 },
+    ];
+    w.define_variable("", spec).unwrap();
+    let raw: Vec<u8> = [10i32, 20, 30, 40]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    w.write_variable_bytes("filtered", &raw).unwrap();
+    w.finish().unwrap();
+
+    let zarray: Value =
+        serde_json::from_slice(&mem.get("filtered/.zarray").unwrap().unwrap()).unwrap();
+    assert_eq!(zarray["compressor"]["id"], "zlib");
+    let filters = zarray["filters"]
+        .as_array()
+        .expect("filters must not be null");
+    assert_eq!(filters.len(), 1);
+    assert_eq!(filters[0]["id"], "xor_mask");
+
+    let ds = NczarrDataset::open(
+        mem,
+        OpenOptions {
+            registry: reg,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ds.read_variable_bytes("filtered").unwrap(), raw);
+
+    let make_meta = |codecs: Vec<CodecSpec>| netcdf_nczarr::ArrayMetadata {
+        path: "v".into(),
+        format: ZarrFormat::ZarrV2,
+        shape: vec![4],
+        chunk_shape: vec![4],
+        dtype: ZarrDType::Int32,
+        endian: Endian::Little,
+        order: netcdf_nczarr::ArrayOrder::C,
+        fill_value: 0i32.to_le_bytes().to_vec(),
+        key_encoding: netcdf_nczarr::ChunkKeyEncoding::V2 { separator: '.' },
+        codecs,
+        sharding: None,
+        dim_names: vec!["n".into()],
+        is_scalar: false,
+        attributes: vec![],
+        raw_attributes: BTreeMap::new(),
+    };
+    assert!(matches!(
+        netcdf_nczarr::metadata::v2::encode_zarray(&make_meta(vec![
+            CodecSpec::Zlib { level: 1 },
+            CodecSpec::Gzip { level: 1 },
+        ])),
+        Err(Error::UnsupportedCodec(_))
+    ));
+    assert!(matches!(
+        netcdf_nczarr::metadata::v2::encode_zarray(&make_meta(vec![
+            CodecSpec::Zlib { level: 1 },
+            CodecSpec::Custom {
+                id: "xor_mask".into(),
+                config: json!({ "id": "xor_mask" }),
+            },
+        ])),
+        Err(Error::UnsupportedCodec(_))
+    ));
+}
+
+#[test]
+fn special_float_attrs_roundtrip() {
+    use netcdf_nczarr::dtype::{json_to_nc_attr, nc_attr_to_json};
+
+    let (j_nan, hint_nan) = nc_attr_to_json(&NcAttrValue::Floats(vec![f32::NAN]));
+    match json_to_nc_attr(&j_nan, Some(hint_nan)) {
+        NcAttrValue::Floats(v) => assert!(v.len() == 1 && v[0].is_nan()),
+        other => panic!("expected Floats([NaN]), got {other:?}"),
+    }
+
+    let (j_inf, hint_inf) = nc_attr_to_json(&NcAttrValue::Doubles(vec![f64::INFINITY]));
+    assert_eq!(
+        json_to_nc_attr(&j_inf, Some(hint_inf)),
+        NcAttrValue::Doubles(vec![f64::INFINITY])
+    );
+
+    let (j_ninf, _) = nc_attr_to_json(&NcAttrValue::Doubles(vec![f64::NEG_INFINITY]));
+    assert_eq!(
+        json_to_nc_attr(&j_ninf, Some(">f8")),
+        NcAttrValue::Doubles(vec![f64::NEG_INFINITY])
+    );
+
+    let (j_arr, hint_arr) = nc_attr_to_json(&NcAttrValue::Floats(vec![
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ]));
+    match json_to_nc_attr(&j_arr, Some(hint_arr)) {
+        NcAttrValue::Floats(v) => {
+            assert_eq!(v.len(), 3);
+            assert!(v[0].is_nan());
+            assert_eq!(v[1], f32::INFINITY);
+            assert_eq!(v[2], f32::NEG_INFINITY);
+        }
+        other => panic!("expected Floats array, got {other:?}"),
+    }
+
+    // Without float hint, string literals stay Chars/Strings.
+    assert_eq!(
+        json_to_nc_attr(&json!("NaN"), None),
+        NcAttrValue::Chars("NaN".into())
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!(["NaN", "Infinity"]), None),
+        NcAttrValue::Strings(vec!["NaN".into(), "Infinity".into()])
+    );
+}
+
+#[test]
 fn zstd_untrusted_fcs_bounds_and_dimension_shadowing_resize_and_threaded_read() {
     // Crafted Zstd frame header declaring 200 MiB FCS with truncated tiny payload.
     let mut bad_zstd = vec![0x28, 0xb5, 0x2f, 0xfd, 0xE0];

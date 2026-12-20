@@ -632,3 +632,191 @@ fn head_request_skips_body_and_parses_content_range() {
     assert_eq!(resp.header("content-length"), Some("4096"));
     server.join().unwrap();
 }
+
+#[test]
+fn ipv6_loopback_and_cross_origin_range_redirect() {
+    // 1) IPv6 literal host connect via StdHttpTransport.
+    if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
+        let port = v6_listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = v6_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains(&format!("Host: [::1]:{port}")));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        });
+        let transport = StdHttpTransport::default();
+        let resp = transport
+            .execute(
+                &DapRequest::get(format!("http://[::1]:{port}/test"), Duration::from_secs(2)),
+                &DapLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        srv.join().unwrap();
+    }
+
+    // 2) Cross-origin 301/302/307/308 redirects preserve Range and If-Range while stripping auth.
+    for status in [301u16, 302, 307, 308] {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+
+        let t1 = thread::spawn(move || {
+            let (mut sock, _) = origin.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.contains("range: bytes=0-0"));
+            assert!(req.contains("if-range: \"etag-1\""));
+            assert!(req.contains("authorization: bearer secret"));
+            let resp = format!(
+                "HTTP/1.1 {status} Redirect\r\nLocation: http://127.0.0.1:{target_port}/obj\r\nContent-Length: 0\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let t2 = thread::spawn(move || {
+            let (mut sock, _) = target.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                !req.contains("authorization:") && !req.contains("x-api-key:"),
+                "leaked credentials on HTTP {status} cross-origin redirect"
+            );
+            let resp = if req.contains("range: bytes=0-0") && req.contains("if-range: \"etag-1\"") {
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\n\r\nA"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD"
+            };
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let transport = StdHttpTransport::new(HttpClientConfig {
+            auth: Some(AuthConfig::Bearer("secret".into())),
+            extra_headers: vec![("X-API-Key".into(), "top-secret".into())],
+            ..HttpClientConfig::default()
+        });
+        let mut req = DapRequest::get(
+            format!("http://127.0.0.1:{origin_port}/obj"),
+            Duration::from_secs(2),
+        );
+        req.headers.push(("Range".into(), "bytes=0-0".into()));
+        req.headers.push(("If-Range".into(), "\"etag-1\"".into()));
+        let resp = transport.execute(&req, &DapLimits::default()).unwrap();
+        assert_eq!(resp.status, 206, "expected 206 on HTTP {status} redirect");
+        assert_eq!(resp.body, b"A");
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+}
+
+#[test]
+fn dap_single_index_slice_validates_wire_shape_and_squeezes() {
+    let idx_row = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Index(0),
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 3,
+                step: 1,
+            },
+        ],
+    };
+    let idx_scalar = NcSliceInfo {
+        selections: vec![NcSliceInfoElem::Index(0), NcSliceInfoElem::Index(2)],
+    };
+    let len1_slice = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 1,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 3,
+                step: 1,
+            },
+        ],
+    };
+
+    // DAP2 spec-compliant responses preserve length-1 axis for [idx].
+    let row_dods = build_dods_f32("temp", &[(Some("y"), 1), (Some("x"), 3)], &[1.0, 2.0, 3.0]);
+    let scalar_dods = build_dods_f32("temp", &[(Some("y"), 1), (Some("x"), 1)], &[3.0]);
+    let bad_squeezed_dods = build_dods_f32("temp", &[(Some("x"), 3)], &[1.0, 2.0, 3.0]);
+    let spy2 = SpyTransport::new(move |url| {
+        if url.ends_with(".dds") {
+            ok_resp(b"Dataset { Float32 temp[y = 4][x = 3]; } t.nc;".to_vec())
+        } else if url.ends_with(".das") {
+            ok_resp(b"Attributes {}".to_vec())
+        } else if url.contains("temp[0][0:1:2]") && url.contains("bad") {
+            ok_resp(bad_squeezed_dods.clone())
+        } else if url.contains("temp[0][0:1:2]") {
+            ok_resp(row_dods.clone())
+        } else if url.contains("temp[0][2]") {
+            ok_resp(scalar_dods.clone())
+        } else if url.contains("temp[0:1:0][0:1:2]") {
+            ok_resp(row_dods.clone())
+        } else {
+            panic!("unexpected DAP2 URL: {url}");
+        }
+    });
+    let ds2 = DapDataset::open(
+        "dap2://mock.local/ok",
+        spy2.clone(),
+        DapClientOptions::default(),
+    )
+    .unwrap();
+    let arr_row = ds2.read_variable_slice("temp", &idx_row).unwrap();
+    assert_eq!(arr_row.shape, vec![3]);
+    assert_eq!(arr_row.data, DapData::Float32(vec![1.0, 2.0, 3.0]));
+    let arr_scalar = ds2.read_variable_slice("temp", &idx_scalar).unwrap();
+    assert_eq!(arr_scalar.shape, Vec::<u64>::new());
+    assert_eq!(arr_scalar.data, DapData::Float32(vec![3.0]));
+    let arr_len1 = ds2.read_variable_slice("temp", &len1_slice).unwrap();
+    assert_eq!(arr_len1.shape, vec![1, 3]);
+
+    let ds2_bad =
+        DapDataset::open("dap2://mock.local/bad", spy2, DapClientOptions::default()).unwrap();
+    assert!(matches!(
+        ds2_bad.read_variable_slice("temp", &idx_row),
+        Err(Error::InvalidPayload(_))
+    ));
+
+    // DAP4 spec-compliant response preserves length-1 axis for [idx].
+    let row_dap4 = build_dap4_f32_le("g/temp", &[1, 3], &[4.0, 5.0, 6.0]);
+    let scalar_dap4 = build_dap4_f32_le("g/temp", &[1, 1], &[6.0]);
+    let spy4 = SpyTransport::new(move |url| {
+        if url.ends_with(".dmr") {
+            ok_resp(
+                br#"<Dataset name="gds" dapVersion="4.0" dmrVersion="1.0">
+                  <Dimension name="y" size="4"/>
+                  <Dimension name="x" size="3"/>
+                  <Group name="g">
+                    <Float32 name="temp"><Dim name="/y"/><Dim name="/x"/></Float32>
+                  </Group>
+                </Dataset>"#
+                    .to_vec(),
+            )
+        } else if url.contains("/g/temp[0][0:1:2]") {
+            ok_resp(row_dap4.clone())
+        } else if url.contains("/g/temp[0][2]") {
+            ok_resp(scalar_dap4.clone())
+        } else {
+            panic!("unexpected DAP4 URL: {url}");
+        }
+    });
+    let ds4 = DapDataset::open("dap4://mock.local/gds", spy4, DapClientOptions::default()).unwrap();
+    let arr4 = ds4.read_variable_slice("/g/temp", &idx_row).unwrap();
+    assert_eq!(arr4.shape, vec![3]);
+    assert_eq!(arr4.data, DapData::Float32(vec![4.0, 5.0, 6.0]));
+    let s4 = ds4.read_variable_slice("/g/temp", &idx_scalar).unwrap();
+    assert_eq!(s4.shape, Vec::<u64>::new());
+    assert_eq!(s4.data, DapData::Float32(vec![6.0]));
+}
