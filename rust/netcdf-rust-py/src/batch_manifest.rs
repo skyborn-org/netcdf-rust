@@ -73,6 +73,7 @@ fn nc_type_label(dtype: &NcType) -> String {
         NcType::Float => "f4".to_string(),
         NcType::Double => "f8".to_string(),
         NcType::String => "string".to_string(),
+        NcType::Opaque { size, .. } => format!("|V{size}"),
         other => format!("{other:?}"),
     }
 }

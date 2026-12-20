@@ -3263,6 +3263,23 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             .ok_or_else(|| Error::InvalidDefinition(format!("group '{group_key}' not found")))?
             .clone();
         if let Some(header) = group.header.as_ref() {
+            // Reject dense-linked groups (fractal heap address != UNDEFINED_ADDRESS).
+            let link_info = header
+                .messages
+                .iter()
+                .find(|m| m.type_id == MSG_LINK_INFO && m.payload.len() >= 10 && m.payload[0] == 0);
+            if let Some(li) = link_info {
+                let flags = li.payload[1];
+                let fheap_off = if (flags & 0x01) != 0 { 10 } else { 2 };
+                if li.payload.len() >= fheap_off + 8 {
+                    let fheap_addr = read_u64_le(&li.payload[fheap_off..fheap_off + 8])?;
+                    if fheap_addr != UNDEFINED_ADDRESS {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "inserting links into dense-linked group '{group_key}' is not supported"
+                        )));
+                    }
+                }
+            }
             let hdr_len = if header.track_order { 6usize } else { 4usize };
             let total_len = hdr_len + payload.len();
             if let Some(nil_slot) = header.messages.iter().find(|m| {
@@ -3270,6 +3287,20 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     && m.msg_total_len >= total_len
                     && (m.msg_total_len - total_len == 0 || m.msg_total_len - total_len >= hdr_len)
             }) {
+                let tracked_li = link_info.filter(|li| (li.payload[1] & 0x01) != 0);
+                let next_co_u64 = tracked_li
+                    .map(|li| read_u64_le(&li.payload[2..10]))
+                    .transpose()?;
+                let msg_co = if header.track_order {
+                    let co = next_co_u64.unwrap_or(0);
+                    Some(u16::try_from(co).map_err(|_| {
+                        Error::UnsupportedFeature(
+                            "group header creation order exceeds u16 message field".into(),
+                        )
+                    })?)
+                } else {
+                    None
+                };
                 let rem = nil_slot.msg_total_len - total_len;
                 let mut buf = Vec::with_capacity(nil_slot.msg_total_len);
                 push_raw_header_message(
@@ -3277,7 +3308,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     &RawHeaderMessage {
                         type_id: MSG_LINK,
                         flags: 0,
-                        creation_order: header.track_order.then_some(0),
+                        creation_order: msg_co,
                         payload,
                     },
                     header.track_order,
@@ -3298,13 +3329,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 self.file.write_all(&buf)?;
                 self.recompute_chunk_checksum(&header.chunks[nil_slot.chunk_index])?;
                 // Bump MSG_LINK_INFO creation order index if tracked.
-                if let Some(li) = header.messages.iter().find(|m| {
-                    m.type_id == MSG_LINK_INFO
-                        && m.payload.len() >= 10
-                        && m.payload[0] == 0
-                        && (m.payload[1] & 0x01) != 0
-                }) {
-                    let cur = read_u64_le(&li.payload[2..10])?;
+                if let (Some(li), Some(cur)) = (tracked_li, next_co_u64) {
                     let next = cur.checked_add(1).ok_or_else(|| {
                         Error::InvalidDefinition("group creation order index overflow".into())
                     })?;
@@ -3335,7 +3360,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "group '{group_key}' uses a read-only object header"
             ))
         })?;
-        let mut messages = Vec::with_capacity(old_header.messages.len());
+        let mut raw_messages = Vec::with_capacity(old_header.messages.len());
         let mut replaced = false;
         for m in &old_header.messages {
             if m.type_id == MSG_NIL {
@@ -3346,14 +3371,20 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     reader_link::parse(&mut HdfCursor::new(&m.payload), 8, 8, m.payload.len())
                         .map_err(reader_err)?;
                 if parsed.name == old_leaf {
-                    messages.push(HeaderMessage::new(MSG_LINK, new_payload.clone()));
+                    raw_messages.push(RawHeaderMessage {
+                        type_id: MSG_LINK,
+                        flags: m.flags,
+                        creation_order: m.creation_order,
+                        payload: new_payload.clone(),
+                    });
                     replaced = true;
                     continue;
                 }
             }
-            messages.push(HeaderMessage {
+            raw_messages.push(RawHeaderMessage {
                 type_id: m.type_id,
                 flags: m.flags,
+                creation_order: m.creation_order,
                 payload: m.payload.clone(),
             });
         }
@@ -3362,8 +3393,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "link '{old_leaf}' not found in group '{group_key}'"
             )));
         }
-        let new_header =
-            crate::encode_object_header_v2_with_order(&messages, old_header.track_order)?;
+        let new_header = encode_raw_object_header_v2(&raw_messages, old_header.track_order)?;
         let new_len = u64::try_from(new_header.len())
             .map_err(|_| Error::InvalidDefinition("group header overflow".into()))?;
         let new_addr = self.alloc_space(new_len)?;
@@ -3400,7 +3430,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "group '{group_key}' uses a read-only object header"
             ))
         })?;
-        let mut messages: Vec<HeaderMessage> = old_header
+        let mut new_co: Option<u16> = old_header.track_order.then_some(0);
+        let mut messages: Vec<RawHeaderMessage> = old_header
             .messages
             .iter()
             .map(|m| {
@@ -3412,21 +3443,33 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     && (msg_payload[1] & 0x01) != 0
                 {
                     let cur = read_u64_le(&msg_payload[2..10])?;
+                    if old_header.track_order {
+                        new_co = Some(u16::try_from(cur).map_err(|_| {
+                            Error::UnsupportedFeature(
+                                "group header creation order exceeds u16 message field".into(),
+                            )
+                        })?);
+                    }
                     let next = cur.checked_add(1).ok_or_else(|| {
                         Error::InvalidDefinition("group creation order index overflow".into())
                     })?;
                     msg_payload[2..10].copy_from_slice(&next.to_le_bytes());
                 }
-                Ok(HeaderMessage {
+                Ok(RawHeaderMessage {
                     type_id: m.type_id,
                     flags: m.flags,
+                    creation_order: m.creation_order,
                     payload: msg_payload,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        messages.push(HeaderMessage::new(type_id, payload));
-        let new_header =
-            crate::encode_object_header_v2_with_order(&messages, old_header.track_order)?;
+        messages.push(RawHeaderMessage {
+            type_id,
+            flags: 0,
+            creation_order: new_co,
+            payload,
+        });
+        let new_header = encode_raw_object_header_v2(&messages, old_header.track_order)?;
         let new_len = u64::try_from(new_header.len())
             .map_err(|_| Error::InvalidDefinition("group header overflow".into()))?;
         let new_addr = self.alloc_space(new_len)?;
@@ -4250,6 +4293,42 @@ fn push_raw_header_message(
     }
     dst.extend_from_slice(&msg.payload);
     Ok(())
+}
+
+fn encode_raw_object_header_v2(
+    messages: &[RawHeaderMessage],
+    track_order: bool,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    for msg in messages {
+        push_raw_header_message(&mut body, msg, track_order)?;
+    }
+    let mut flags = 0u8;
+    let size_width: usize = if body.len() <= usize::from(u8::MAX) {
+        1
+    } else if body.len() <= usize::from(u16::MAX) {
+        flags |= 0x01;
+        2
+    } else if body.len() <= u32::MAX as usize {
+        flags |= 0x02;
+        4
+    } else {
+        flags |= 0x03;
+        8
+    };
+    if track_order {
+        flags |= 0x04;
+    }
+    let mut header = Vec::with_capacity(6 + size_width + body.len() + 4);
+    header.extend_from_slice(b"OHDR");
+    header.push(2);
+    header.push(flags);
+    let size_le = (body.len() as u64).to_le_bytes();
+    header.extend_from_slice(&size_le[..size_width]);
+    header.extend_from_slice(&body);
+    let checksum = jenkins_lookup3(&header);
+    header.extend_from_slice(&checksum.to_le_bytes());
+    Ok(header)
 }
 
 fn encode_ochk_block(messages: &[RawHeaderMessage], track_order: bool) -> Result<Vec<u8>> {

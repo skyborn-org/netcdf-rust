@@ -294,3 +294,166 @@ fn bench_classic_padded_hundred_attrs() {
         "expected <1 MiB written, got {written}"
     );
 }
+
+#[test]
+fn classic_diskless_shrink_sync_persist_and_rollback_on_io_error() {
+    use std::io::{Cursor, Seek, Write};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    // 1. Diskless shrink rewrite truncates stale trailing bytes.
+    let bytes = build_classic_with_hints(NcWriteFormat::Classic, LayoutHints::default(), 2);
+    let mut mem = ClassicFileEditor::open_bytes(bytes, ClassicEditorConfig::default()).unwrap();
+    let big_val = "Z".repeat(4096);
+    mem.set_attribute(
+        None,
+        NcAttribute {
+            name: "big_attr".into(),
+            value: NcAttrValue::Chars(big_val),
+        },
+    )
+    .unwrap();
+    let expanded_len = mem.as_bytes().len();
+    assert!(expanded_len > 4096);
+    mem.redef().unwrap();
+    let (removed, _) = mem.delete_attribute(None, "big_attr").unwrap();
+    assert!(removed);
+    let shrink_out = mem
+        .enddef(ClassicEnddefParams {
+            v_align: 512,
+            ..ClassicEnddefParams::default()
+        })
+        .unwrap();
+    assert!(
+        !shrink_out.in_place,
+        "expected rewrite fallback on v_align mismatch"
+    );
+    let shrunk_len = mem.as_bytes().len();
+    assert!(
+        shrunk_len < expanded_len,
+        "expected diskless shrink rewrite ({expanded_len} -> {shrunk_len})"
+    );
+    assert_eq!(shrunk_len as u64, shrink_out.bytes_written);
+    let reopened = NcFile::from_bytes(mem.as_bytes()).unwrap();
+    assert!(reopened.global_attribute("big_attr").is_err());
+    assert_eq!(
+        reopened.read_variable::<f32>("temp").unwrap().shape(),
+        &[2, 16]
+    );
+
+    // 2. create_diskless_persist: sync() persists atomically to persist_path.
+    let dir = tempfile::tempdir().unwrap();
+    let persist_path = dir.path().join("sync_persist.nc");
+    let mut db = NcFileBuilder::new();
+    let dx = db.add_dimension("x", 4).unwrap();
+    let dv = db.add_variable::<f32>("v", &[dx]).unwrap();
+    db.write_variable(dv, &[10.0f32, 20.0, 30.0, 40.0]).unwrap();
+    let mut pmem = ClassicFileEditor::create_diskless_persist(
+        &persist_path,
+        &db,
+        NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        },
+        ClassicEditorConfig::default(),
+    )
+    .unwrap();
+    assert!(!persist_path.exists());
+    pmem.set_attribute(
+        None,
+        NcAttribute {
+            name: "persist_state".into(),
+            value: NcAttrValue::Chars("synced".into()),
+        },
+    )
+    .unwrap();
+    pmem.sync().unwrap();
+    assert!(persist_path.exists());
+    assert_eq!(std::fs::read(&persist_path).unwrap(), pmem.as_bytes());
+    let synced_reader = NcFile::open(&persist_path).unwrap();
+    assert_eq!(
+        synced_reader
+            .global_attribute("persist_state")
+            .unwrap()
+            .value
+            .as_string()
+            .as_deref(),
+        Some("synced")
+    );
+
+    // 3. Failed write rolls back in-memory header metadata cleanly.
+    use std::sync::Mutex;
+    #[derive(Clone)]
+    struct FailWriteSink {
+        inner: Arc<Mutex<Cursor<Vec<u8>>>>,
+        fail: Arc<AtomicBool>,
+    }
+    impl Read for FailWriteSink {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.lock().unwrap().read(buf)
+        }
+    }
+    impl Seek for FailWriteSink {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.lock().unwrap().seek(pos)
+        }
+    }
+    impl Write for FailWriteSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected write failure",
+                ));
+            }
+            self.inner.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.lock().unwrap().flush()
+        }
+    }
+
+    let init_bytes = build_classic_with_hints(
+        NcWriteFormat::Classic,
+        LayoutHints::default().header_min_free(4096),
+        2,
+    );
+    let fail = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(Mutex::new(Cursor::new(init_bytes)));
+    let sink = FailWriteSink {
+        inner: Arc::clone(&shared),
+        fail: Arc::clone(&fail),
+    };
+    let mut ed = ClassicFileEditor::open_with_config(sink, ClassicEditorConfig::default()).unwrap();
+    fail.store(true, Ordering::SeqCst);
+    assert!(ed
+        .set_attribute(
+            None,
+            NcAttribute {
+                name: "phantom".into(),
+                value: NcAttrValue::Chars("should-rollback".into()),
+            },
+        )
+        .is_err());
+    assert!(ed.rename_variable("temp", "tbad").is_err());
+    assert!(ed.delete_attribute(None, "title").is_err());
+    fail.store(false, Ordering::SeqCst);
+    ed.set_attribute(
+        None,
+        NcAttribute {
+            name: "after_recovery".into(),
+            value: NcAttrValue::Chars("ok".into()),
+        },
+    )
+    .unwrap();
+    ed.sync().unwrap();
+    drop(ed);
+    let final_bytes = shared.lock().unwrap().get_ref().clone();
+    let after = NcFile::from_bytes(&final_bytes).unwrap();
+    assert!(after.global_attribute("after_recovery").is_ok());
+    assert!(after.global_attribute("phantom").is_err());
+    assert!(after.global_attribute("title").is_ok());
+    assert!(after.variable("temp").is_ok());
+    assert!(after.variable("tbad").is_err());
+}

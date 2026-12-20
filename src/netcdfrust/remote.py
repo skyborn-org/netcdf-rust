@@ -1077,14 +1077,14 @@ def to_virtual_references(
     format: str = "kerchunk",
 ) -> dict[str, Any]:
     """Export zero-payload-read Kerchunk v1 / VirtualiZarr byte-range references."""
-    from ._netcdfrust_rs import export_virtual_references
+    from .manifest import to_kerchunk_refs
 
     fmt = format.strip().lower()
     if fmt not in {"kerchunk", "kerchunk-v1", "virtualizarr"}:
         raise ValueError(
             f"unsupported virtual reference format {format!r}; expected 'kerchunk' or 'virtualizarr'"
         )
-    return export_virtual_references(os.fspath(path), url=url)
+    return to_kerchunk_refs(path, url=url, include_attrs=True)
 
 
 def to_virtual_references_json(

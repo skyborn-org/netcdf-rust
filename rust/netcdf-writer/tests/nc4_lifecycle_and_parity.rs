@@ -406,3 +406,139 @@ fn nc4_dense_groups_dense_attrs_and_v4_v5_chunk_indexes() {
         );
     }
 }
+
+fn parse_ohdr_v2_link_creation_orders(bytes: &[u8], addr: u64) -> (bool, Vec<(u8, u16)>) {
+    let off = addr as usize;
+    assert_eq!(&bytes[off..off + 4], b"OHDR");
+    assert_eq!(bytes[off + 4], 2);
+    let flags = bytes[off + 5];
+    let track_order = (flags & 0x04) != 0;
+    let size_width = 1usize << (flags & 0x03);
+    let mut pos = off + 6;
+    if (flags & 0x20) != 0 {
+        pos += 16;
+    }
+    if (flags & 0x10) != 0 {
+        pos += 4;
+    }
+    let mut chunk0_len = 0usize;
+    for i in 0..size_width {
+        chunk0_len |= usize::from(bytes[pos + i]) << (i * 8);
+    }
+    pos += size_width;
+    let end = pos + chunk0_len;
+    let mut out = Vec::new();
+    while pos + 4 <= end {
+        let type_id = bytes[pos];
+        let msg_size = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize;
+        let msg_flags = bytes[pos + 3];
+        pos += 4;
+        let co = if track_order {
+            let v = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+            v
+        } else {
+            0
+        };
+        if type_id == 0x06 {
+            out.push((msg_flags, co));
+        }
+        pos += msg_size;
+    }
+    (track_order, out)
+}
+
+#[test]
+fn nc4_tracked_order_nil_reuse_replace_and_dense_group_guard() {
+    use hdf5_writer::Hdf5Appender;
+    use std::collections::BTreeSet;
+
+    // 1. Tracked-order group: NIL reuse assigns next creation order, and
+    //    replace_group_link_message preserves original message flags & order.
+    let mut h5b = Hdf5Builder::new();
+    h5b = h5b
+        .dataset(H5DatasetBuilder::typed_data("move_me", vec![2], &[1_i32, 2]).unwrap())
+        .dataset(H5DatasetBuilder::typed_data("dst/keep", vec![2], &[3_i32, 4]).unwrap())
+        .dataset(
+            H5DatasetBuilder::typed_data("dst/placeholder_long", vec![2], &[5_i32, 6]).unwrap(),
+        );
+    let opts = WriteOptions::default().with_creation_order(true);
+    let bytes = Hdf5Writer::new(Cursor::new(Vec::new()), opts)
+        .finish(h5b.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+
+    let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+    app.rename_link("/dst/placeholder_long", "/parked").unwrap();
+    app.rename_link("/move_me", "/dst/in_nil").unwrap();
+    let after_nil = app.finish().unwrap().into_inner();
+
+    let h5 = Hdf5File::from_bytes(&after_nil).unwrap();
+    let dst_addr = h5.group("dst").unwrap().address();
+    let (track_order, links) = parse_ohdr_v2_link_creation_orders(&after_nil, dst_addr);
+    assert!(track_order, "expected OHDR track_order flag");
+    assert_eq!(links.len(), 2, "expected keep + in_nil links in /dst");
+    let unique_co: BTreeSet<u16> = links.iter().map(|&(_, co)| co).collect();
+    assert_eq!(
+        unique_co.len(),
+        links.len(),
+        "duplicate link creation_order after MSG_NIL reuse: {links:?}"
+    );
+    let max_co = *unique_co.iter().max().unwrap();
+
+    // Force replace_group_link_message by renaming to a longer link name.
+    let mut app2 = Hdf5Appender::open(Cursor::new(after_nil)).unwrap();
+    app2.rename_link("/dst/in_nil", "/dst/in_nil_renamed_much_longer_link_name")
+        .unwrap();
+    let after_replace = app2.finish().unwrap().into_inner();
+    let h5_2 = Hdf5File::from_bytes(&after_replace).unwrap();
+    let dst_addr_2 = h5_2.group("dst").unwrap().address();
+    let (track_order_2, links_2) = parse_ohdr_v2_link_creation_orders(&after_replace, dst_addr_2);
+    assert!(track_order_2);
+    assert_eq!(links_2.len(), 2);
+    let unique_co_2: BTreeSet<u16> = links_2.iter().map(|&(_, co)| co).collect();
+    assert_eq!(
+        unique_co_2, unique_co,
+        "replace_group_link_message altered creation orders: {links:?} -> {links_2:?}"
+    );
+    assert!(links_2.iter().any(|&(_, co)| co == max_co));
+    assert_eq!(
+        h5_2.dataset("dst/in_nil_renamed_much_longer_link_name")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1, 2]
+    );
+
+    // 2. Dense-linked group insertion must be rejected instead of writing ignored compact link.
+    let dense_cfg = DenseStorageConfig {
+        max_compact_links: 2,
+        min_dense_links: 1,
+        ..DenseStorageConfig::default()
+    };
+    let mut db = Hdf5Builder::new();
+    for k in 0..3usize {
+        db = db.dataset(
+            H5DatasetBuilder::typed_data(format!("d{k}"), vec![2], &[k as i32, 0]).unwrap(),
+        );
+    }
+    db = db.dataset(H5DatasetBuilder::typed_data("src/s0", vec![2], &[7_i32, 8]).unwrap());
+    let dense_bytes = Hdf5Writer::new(
+        Cursor::new(Vec::new()),
+        WriteOptions::default().with_dense_storage(Some(dense_cfg)),
+    )
+    .finish(db.into_plan().unwrap())
+    .unwrap()
+    .into_inner();
+    let err = Hdf5Appender::open(Cursor::new(dense_bytes.clone()))
+        .err()
+        .expect("expected UnsupportedFeature for dense-linked group");
+    assert!(
+        matches!(err, hdf5_writer::Error::UnsupportedFeature(_)),
+        "expected UnsupportedFeature for dense-linked group, got {err:?}"
+    );
+    let h5_dense = Hdf5File::from_bytes(&dense_bytes).unwrap();
+    assert!(h5_dense.dataset("src/s0").is_ok());
+}

@@ -14,10 +14,10 @@ use netcdf_core::{
 };
 
 use crate::{
-    checked_add, checked_mul_u64, default_classic_fill_bytes, encode_attr_value, pad4_u64,
-    pad_vec_to_4, require_cdf1_offset, require_u32, write_count, write_name, write_u32, write_u64,
-    write_zero_padding, Error, LayoutHints, NcFileBuilder, NcWriteOptions, Result, ABSENT,
-    NC_ATTRIBUTE, NC_DIMENSION, NC_VARIABLE,
+    checked_add, checked_mul_u64, default_classic_fill_bytes, encode_attr_value,
+    encode_classic_attr_iter, encode_classic_var_entry, pad4_u64, require_cdf1_offset, require_u32,
+    write_count, write_name, write_zero_padding, Error, LayoutHints, NcFileBuilder, NcWriteOptions,
+    Result, ABSENT, NC_ATTRIBUTE, NC_DIMENSION, NC_VARIABLE,
 };
 
 /// Default chunk size (4 MiB) used when a Classic metadata rewrite must stream
@@ -184,6 +184,8 @@ pub struct ClassicFileEditor<F: Read + Write + Seek> {
     file_len: u64,
     sync_fn: Option<fn(&mut F) -> std::io::Result<()>>,
     reopen_fn: Option<fn(&Path) -> Result<F>>,
+    truncate_fn: Option<fn(&mut F, u64) -> std::io::Result<()>>,
+    persist_fn: Option<fn(&F, &Path) -> Result<()>>,
 }
 
 impl ClassicFileEditor<File> {
@@ -231,6 +233,7 @@ impl ClassicFileEditor<File> {
         editor.file_path = file_path;
         editor.guards = guards;
         editor.sync_fn = Some(|f| f.sync_all());
+        editor.truncate_fn = Some(|f, len| f.set_len(len));
         editor.reopen_fn = Some(|p| {
             OpenOptions::new()
                 .read(true)
@@ -262,7 +265,7 @@ impl ClassicFileEditor<Cursor<Vec<u8>>> {
     ) -> Result<Self> {
         config.validate()?;
         let (_fmt, bytes) = builder.to_vec(options)?;
-        Self::open_with_config(Cursor::new(bytes), config)
+        Self::open_bytes(bytes, config)
     }
 
     /// Build an in-memory (`NC_DISKLESS | NC_PERSIST`) Classic dataset that
@@ -276,13 +279,22 @@ impl ClassicFileEditor<Cursor<Vec<u8>>> {
     ) -> Result<Self> {
         let mut editor = Self::create_diskless(builder, options, config)?;
         editor.persist_path = Some(path.as_ref().to_path_buf());
+        editor.persist_fn = Some(|c, p| atomic_write_bytes(p, c.get_ref().as_slice()));
         Ok(editor)
     }
 
     /// Open existing Classic bytes in memory (`NC_DISKLESS`).
     pub fn open_bytes(bytes: Vec<u8>, config: ClassicEditorConfig) -> Result<Self> {
         config.validate()?;
-        Self::open_with_config(Cursor::new(bytes), config)
+        let mut editor = Self::open_with_config(Cursor::new(bytes), config)?;
+        editor.truncate_fn = Some(|c, len| {
+            let new_len = usize::try_from(len).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "size overflow")
+            })?;
+            c.get_mut().truncate(new_len);
+            Ok(())
+        });
+        Ok(editor)
     }
 
     /// Borrow the in-memory Classic file image.
@@ -332,6 +344,8 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
             file_len,
             sync_fn: None,
             reopen_fn: None,
+            truncate_fn: None,
+            persist_fn: None,
         })
     }
 
@@ -431,6 +445,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                 reason: "CDF-5 extended attribute types are not valid in CDF-1/2".into(),
             });
         }
+        let prev_header = self.header.clone();
         match var_name {
             None => {
                 if let Some(slot) = self
@@ -459,7 +474,13 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                 }
             }
         }
-        self.finish_metadata_edit()
+        match self.finish_metadata_edit() {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.header = prev_header;
+                Err(err)
+            }
+        }
     }
 
     /// Delete a global or variable attribute (`nc_del_att` / `delncattr`).
@@ -469,6 +490,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         var_name: Option<&str>,
         attr_name: &str,
     ) -> Result<(bool, Option<ClassicEditOutcome>)> {
+        let prev_header = self.header.clone();
         let removed = match var_name {
             None => {
                 let Some(pos) = self
@@ -501,8 +523,13 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         if !removed {
             return Ok((false, None));
         }
-        let outcome = self.finish_metadata_edit()?;
-        Ok((true, Some(outcome)))
+        match self.finish_metadata_edit() {
+            Ok(outcome) => Ok((true, Some(outcome))),
+            Err(err) => {
+                self.header = prev_header;
+                Err(err)
+            }
+        }
     }
 
     /// Rename a dimension (`nc_rename_dim`). Patches only the name bytes when
@@ -529,8 +556,15 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
             .ok_or_else(|| Error::InvalidDefinition(format!("dimension '{old_name}' not found")))?;
         let offset = self.header.dims[idx].name_offset;
         let padded_len = self.header.dims[idx].name_padded_len;
+        let prev_header = self.header.clone();
         self.header.dims[idx].name = new_name.to_string();
-        self.finish_rename_edit(offset, padded_len, new_name)
+        match self.finish_rename_edit(offset, padded_len, new_name) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.header = prev_header;
+                Err(err)
+            }
+        }
     }
 
     /// Rename a variable (`nc_rename_var`). Patches only the name bytes when
@@ -552,8 +586,15 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         let idx = self.find_var_index(old_name)?;
         let offset = self.header.vars[idx].name_offset;
         let padded_len = self.header.vars[idx].name_padded_len;
+        let prev_header = self.header.clone();
         self.header.vars[idx].name = new_name.to_string();
-        self.finish_rename_edit(offset, padded_len, new_name)
+        match self.finish_rename_edit(offset, padded_len, new_name) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.header = prev_header;
+                Err(err)
+            }
+        }
     }
 
     /// Rename a global (`var_name = None`) or variable (`var_name = Some(name)`)
@@ -568,6 +609,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         if old_name == new_name {
             return Ok(self.noop_outcome());
         }
+        let prev_header = self.header.clone();
         let (offset, padded_len) = match var_name {
             None => {
                 if self
@@ -618,7 +660,13 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                 self.header.var_attr_spans[vidx][aidx]
             }
         };
-        self.finish_rename_edit(offset, padded_len, new_name)
+        match self.finish_rename_edit(offset, padded_len, new_name) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.header = prev_header;
+                Err(err)
+            }
+        }
     }
 
     /// Append `count` new records along the Classic unlimited dimension,
@@ -739,10 +787,15 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
             self.dirty_header = false;
         }
         let sync_fn = self.sync_fn;
+        let persist_fn = self.persist_fn;
+        let persist_path = self.persist_path.clone();
         let sink = self.sink_mut()?;
         sink.flush()?;
         if let Some(sync_fn) = sync_fn {
             sync_fn(sink)?;
+        }
+        if let (Some(persist_fn), Some(target)) = (persist_fn, persist_path.as_deref()) {
+            persist_fn(sink, target)?;
         }
         Ok(())
     }
@@ -976,9 +1029,13 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                 copy_buf_bytes,
             )?;
             let bytes = staged.into_inner();
+            let truncate_fn = self.truncate_fn;
             let sink = self.sink_mut()?;
             sink.seek(SeekFrom::Start(0))?;
             sink.write_all(&bytes)?;
+            if let Some(tf) = truncate_fn {
+                tf(sink, bytes.len() as u64)?;
+            }
             self.file_len = bytes.len() as u64;
             written
         };
@@ -1167,7 +1224,7 @@ fn encode_parsed_header(header: &ParsedClassicHeader, format: NcFormat) -> Resul
             )?;
         }
     }
-    encode_attr_slice(
+    encode_classic_attr_iter(
         &mut out,
         format,
         header.global_attrs.iter().map(|a| &a.attr),
@@ -1180,70 +1237,19 @@ fn encode_parsed_header(header: &ParsedClassicHeader, format: NcFormat) -> Resul
         out.extend_from_slice(&NC_VARIABLE.to_be_bytes());
         write_count(&mut out, format, header.vars.len() as u64)?;
         for var in &header.vars {
-            write_name(&mut out, format, &var.name)?;
-            write_count(&mut out, format, var.dim_ids.len() as u64)?;
-            for &did in &var.dim_ids {
-                write_count(&mut out, format, did as u64)?;
-            }
-            encode_attr_slice(
+            encode_classic_var_entry(
                 &mut out,
                 format,
-                var.attributes.iter(),
-                var.attributes.len(),
+                &var.name,
+                var.dim_ids.iter().map(|&d| d as u64),
+                &var.attributes,
+                &var.dtype,
+                var.vsize,
+                var.begin,
             )?;
-            write_u32(
-                &mut out,
-                var.dtype.classic_type_code().ok_or_else(|| {
-                    Error::InvalidDefinition(format!(
-                        "{:?} is not valid in classic variables",
-                        var.dtype
-                    ))
-                })?,
-            );
-            let header_vsize = match format {
-                NcFormat::Classic | NcFormat::Offset64 if var.vsize > u64::from(u32::MAX) => {
-                    u64::from(u32::MAX)
-                }
-                _ => var.vsize,
-            };
-            write_count(&mut out, format, header_vsize)?;
-            match format {
-                NcFormat::Classic => write_u32(&mut out, require_cdf1_offset(var.begin, "begin")?),
-                NcFormat::Offset64 | NcFormat::Cdf5 => write_u64(&mut out, var.begin),
-                _ => unreachable!(),
-            }
         }
     }
     Ok(out)
-}
-
-fn encode_attr_slice<'a>(
-    out: &mut Vec<u8>,
-    format: NcFormat,
-    attrs: impl Iterator<Item = &'a NcAttribute>,
-    count: usize,
-) -> Result<()> {
-    if count == 0 {
-        out.extend_from_slice(&ABSENT.to_be_bytes());
-        write_count(out, format, 0)?;
-        return Ok(());
-    }
-    out.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
-    write_count(out, format, count as u64)?;
-    for attr in attrs {
-        write_name(out, format, &attr.name)?;
-        let (dtype, nelems, bytes) = encode_attr_value(&attr.value)?;
-        write_u32(
-            out,
-            dtype.classic_type_code().ok_or_else(|| {
-                Error::InvalidDefinition(format!("{dtype:?} is not valid in classic attributes"))
-            })?,
-        );
-        write_count(out, format, nelems)?;
-        out.extend_from_slice(&bytes);
-        pad_vec_to_4(out);
-    }
-    Ok(())
 }
 
 fn validate_classic_name(name: &str, context: &str) -> Result<()> {
@@ -1447,6 +1453,16 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
         for _ in 0..var_count {
             let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
             let ndims = cur.read_count()?;
+            let dim_id_width = match format {
+                NcFormat::Cdf5 => 8u64,
+                _ => 4u64,
+            };
+            let max_dims = ((cur.data.len().saturating_sub(cur.pos)) as u64) / dim_id_width;
+            if ndims > max_dims {
+                return Err(Error::InvalidDefinition(
+                    "classic variable ndims exceeds remaining header bytes".into(),
+                ));
+            }
             let mut dim_ids = Vec::with_capacity(ndims as usize);
             for _ in 0..ndims {
                 dim_ids.push(usize::try_from(cur.read_count()?).map_err(|_| {

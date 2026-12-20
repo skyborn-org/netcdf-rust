@@ -169,19 +169,19 @@ def _collect_dataset_payload(
         for name in (*obj.coords, *obj.data_vars):
             da = obj[name]
             vdims = tuple(str(d) for d in da.dims)
-            arr = _materialize_array(getattr(da, "data", da.values), np)
+            arr = _materialize_array(da.data if hasattr(da, "data") else da.values, np)
             _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
             vattrs = {str(k): v for k, v in getattr(da, "attrs", {}).items()}
             raw_vars.append((str(name), vdims, arr, vattrs))
-    elif hasattr(obj, "dims") and hasattr(obj, "values") and hasattr(obj, "coords"):
+    elif hasattr(obj, "dims") and (hasattr(obj, "data") or hasattr(obj, "values")) and hasattr(obj, "coords"):
         vname = str(obj.name or "value")
         vdims = tuple(str(d) for d in obj.dims)
-        arr = _materialize_array(getattr(obj, "data", obj.values), np)
+        arr = _materialize_array(obj.data if hasattr(obj, "data") else obj.values, np)
         _record_dim_sizes(dims_map, vdims, arr.shape, vname)
         for cname in obj.coords:
             coord = obj.coords[cname]
             cdims = tuple(str(d) for d in coord.dims)
-            carr = _materialize_array(getattr(coord, "data", coord.values), np)
+            carr = _materialize_array(coord.data if hasattr(coord, "data") else coord.values, np)
             _record_dim_sizes(dims_map, cdims, carr.shape, str(cname))
             cattrs = {str(k): v for k, v in getattr(coord, "attrs", {}).items()}
             raw_vars.append((str(cname), cdims, carr, cattrs))

@@ -3421,26 +3421,79 @@ fn encode_dimensions(out: &mut Vec<u8>, builder: &NcFileBuilder, format: NcForma
     Ok(())
 }
 
-fn encode_attributes(out: &mut Vec<u8>, format: NcFormat, attrs: &[NcAttribute]) -> Result<()> {
-    if attrs.is_empty() {
+pub(crate) fn encode_classic_attr_iter<'a>(
+    out: &mut Vec<u8>,
+    format: NcFormat,
+    attrs: impl Iterator<Item = &'a NcAttribute>,
+    count: usize,
+) -> Result<()> {
+    if count == 0 {
         out.extend_from_slice(&ABSENT.to_be_bytes());
         write_count(out, format, 0)?;
         return Ok(());
     }
     out.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
-    write_count(out, format, attrs.len() as u64)?;
+    write_count(out, format, count as u64)?;
     for attr in attrs {
         write_name(out, format, &attr.name)?;
-        let (dtype, count, bytes) = encode_attr_value(&attr.value)?;
+        let (dtype, nelems, bytes) = encode_attr_value(&attr.value)?;
         write_u32(
             out,
             dtype.classic_type_code().ok_or_else(|| {
                 Error::InvalidDefinition(format!("{dtype:?} is not valid in classic attributes"))
             })?,
         );
-        write_count(out, format, count)?;
+        write_count(out, format, nelems)?;
         out.extend_from_slice(&bytes);
         pad_vec_to_4(out);
+    }
+    Ok(())
+}
+
+fn encode_attributes(out: &mut Vec<u8>, format: NcFormat, attrs: &[NcAttribute]) -> Result<()> {
+    encode_classic_attr_iter(out, format, attrs.iter(), attrs.len())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single shared classic CDF variable header entry encoder used by builder and lifecycle editor"
+)]
+pub(crate) fn encode_classic_var_entry(
+    out: &mut Vec<u8>,
+    format: NcFormat,
+    name: &str,
+    dim_ids: impl Iterator<Item = u64> + ExactSizeIterator,
+    attrs: &[NcAttribute],
+    dtype: &NcType,
+    vsize: u64,
+    begin: u64,
+) -> Result<()> {
+    write_name(out, format, name)?;
+    write_count(out, format, dim_ids.len() as u64)?;
+    for dim_id in dim_ids {
+        write_count(out, format, dim_id)?;
+    }
+    encode_attributes(out, format, attrs)?;
+    write_u32(
+        out,
+        dtype.classic_type_code().ok_or_else(|| {
+            Error::InvalidDefinition(format!("{dtype:?} is not valid in classic variables"))
+        })?,
+    );
+    // CDF-1/2 store vsize as a 32-bit field; the spec reserves 2^32 - 1
+    // as the marker for sizes that exceed it (readers recompute from the
+    // dimensions anyway).
+    let header_vsize = match format {
+        NcFormat::Classic | NcFormat::Offset64 if vsize > u64::from(u32::MAX) => {
+            u64::from(u32::MAX)
+        }
+        _ => vsize,
+    };
+    write_count(out, format, header_vsize)?;
+    match format {
+        NcFormat::Classic => write_u32(out, require_cdf1_offset(begin, "CDF-1 begin")?),
+        NcFormat::Offset64 | NcFormat::Cdf5 => write_u64(out, begin),
+        _ => unreachable!("classic header only"),
     }
     Ok(())
 }
@@ -3459,36 +3512,16 @@ fn encode_variables(
     out.extend_from_slice(&NC_VARIABLE.to_be_bytes());
     write_count(out, format, planned.len() as u64)?;
     for var in planned {
-        write_name(out, format, &var.def.name)?;
-        write_count(out, format, var.def.dim_ids.len() as u64)?;
-        for dim_id in &var.def.dim_ids {
-            write_count(out, format, dim_id.0 as u64)?;
-        }
-        encode_attributes(out, format, &var.def.attributes)?;
-        write_u32(
+        encode_classic_var_entry(
             out,
-            var.def.dtype.classic_type_code().ok_or_else(|| {
-                Error::InvalidDefinition(format!(
-                    "{:?} is not valid in classic variables",
-                    var.def.dtype
-                ))
-            })?,
-        );
-        // CDF-1/2 store vsize as a 32-bit field; the spec reserves 2^32 - 1
-        // as the marker for sizes that exceed it (readers recompute from the
-        // dimensions anyway).
-        let header_vsize = match format {
-            NcFormat::Classic | NcFormat::Offset64 if var.header_vsize > u64::from(u32::MAX) => {
-                u64::from(u32::MAX)
-            }
-            _ => var.header_vsize,
-        };
-        write_count(out, format, header_vsize)?;
-        match format {
-            NcFormat::Classic => write_u32(out, require_cdf1_offset(var.begin, "CDF-1 begin")?),
-            NcFormat::Offset64 | NcFormat::Cdf5 => write_u64(out, var.begin),
-            _ => unreachable!("classic header only"),
-        }
+            format,
+            &var.def.name,
+            var.def.dim_ids.iter().map(|d| d.0 as u64),
+            &var.def.attributes,
+            &var.def.dtype,
+            var.header_vsize,
+            var.begin,
+        )?;
         let _ = builder;
     }
     Ok(())
