@@ -18,14 +18,18 @@ from netcdfrust.mfdatatree import datatree_to_netcdf
 netCDF4 = pytest.importorskip("netCDF4")
 
 try:
+    import h5py  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - optional runtime dependency
+    h5py = None
+
+try:
     import h5netcdf
 except ImportError:  # pragma: no cover - optional runtime dependency
     h5netcdf = None
 
-try:
-    import h5py  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - optional runtime dependency
-    h5py = None
+# h5netcdf.File() defaults to the h5py backend; skip optional cross-checks if absent.
+if h5netcdf is not None and h5py is None:
+    h5netcdf = None
 
 
 def _non_native_endian() -> str:
