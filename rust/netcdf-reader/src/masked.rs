@@ -239,9 +239,17 @@ impl ResolvedMaskParams {
         var: &NcVariable,
         mask_default_fill: bool,
     ) -> Result<Option<Self>> {
-        let sign = SignParams::from_variable(var);
         let has_packing =
             var.attribute("scale_factor").is_some() || var.attribute("add_offset").is_some();
+        Self::try_from_variable_for_packing(var, mask_default_fill, has_packing)
+    }
+
+    pub(crate) fn try_from_variable_for_packing(
+        var: &NcVariable,
+        mask_default_fill: bool,
+        has_packing: bool,
+    ) -> Result<Option<Self>> {
+        let sign = SignParams::from_variable(var);
 
         let fill_value = if let Some((_, raw)) = parse_scalar_mask_attr(var, "_FillValue")? {
             Some(normalize_stored_scalar(raw, &var.dtype, sign))
@@ -354,6 +362,30 @@ impl ResolvedMaskParams {
 
     pub(crate) fn has_unpacked_bounds(&self) -> bool {
         self.unpacked_valid_min.is_some() || self.unpacked_valid_max.is_some()
+    }
+
+    /// Return the exact `f64` value when masking consists solely of one finite
+    /// scalar `_FillValue` (no `missing_value` vector or `valid_*` bounds).
+    pub(crate) fn single_scalar_fill_f64(&self) -> Option<f64> {
+        if !self.missing_values.is_empty()
+            || self.packed_valid_min.is_some()
+            || self.packed_valid_max.is_some()
+            || self.unpacked_valid_min.is_some()
+            || self.unpacked_valid_max.is_some()
+        {
+            return None;
+        }
+        match self.fill_value? {
+            MaskScalar::Int(v) => {
+                // Exact only for integers representable without rounding in f64 (|v| <= 2^53).
+                const EXACT_INT_LIMIT: i128 = 1i128 << f64::MANTISSA_DIGITS;
+                (-EXACT_INT_LIMIT..=EXACT_INT_LIMIT)
+                    .contains(&v)
+                    .then_some(v as f64)
+            }
+            MaskScalar::Float(f) if f.is_finite() => Some(f),
+            MaskScalar::Float(_) => None,
+        }
     }
 
     pub(crate) fn masks_scalar(&self, value: MaskScalar) -> bool {
