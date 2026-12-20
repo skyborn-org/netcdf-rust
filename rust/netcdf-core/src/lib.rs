@@ -1,5 +1,7 @@
 //! Shared NetCDF data model used by reader and writer crates.
 
+pub mod byteswap;
+
 /// Errors produced by shared NetCDF model helpers.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

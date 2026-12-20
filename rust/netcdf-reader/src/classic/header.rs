@@ -129,36 +129,12 @@ impl<'a> Cursor<'a> {
         Ok(bytes)
     }
 
-    fn read_u16_be(&mut self) -> Result<u16> {
-        self.take::<2>().map(u16::from_be_bytes)
-    }
-
-    fn read_i16_be(&mut self) -> Result<i16> {
-        self.take::<2>().map(i16::from_be_bytes)
-    }
-
     fn read_u32_be(&mut self) -> Result<u32> {
         self.take::<4>().map(u32::from_be_bytes)
     }
 
-    fn read_i32_be(&mut self) -> Result<i32> {
-        self.take::<4>().map(i32::from_be_bytes)
-    }
-
     fn read_u64_be(&mut self) -> Result<u64> {
         self.take::<8>().map(u64::from_be_bytes)
-    }
-
-    fn read_i64_be(&mut self) -> Result<i64> {
-        self.take::<8>().map(i64::from_be_bytes)
-    }
-
-    fn read_f32_be(&mut self) -> Result<f32> {
-        self.take::<4>().map(f32::from_be_bytes)
-    }
-
-    fn read_f64_be(&mut self) -> Result<f64> {
-        self.take::<8>().map(f64::from_be_bytes)
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -384,86 +360,37 @@ fn read_attr_values(
         )));
     }
 
-    match typ {
-        NcType::Byte => {
+    let pad = padded.saturating_sub(raw_bytes);
+    macro_rules! read_bulk_attr {
+        ($ty:ty, $variant:ident) => {{
             let bytes = cur.read_bytes(raw_bytes)?;
-            let values: Vec<i8> = bytes.iter().map(|&b| i8::from_be_bytes([b])).collect();
-            cur.skip(padded.saturating_sub(raw_bytes))?;
-            Ok(NcAttrValue::Bytes(values))
-        }
+            let values = <$ty as super::data::NcReadType>::decode_bulk_be(bytes, nvalues)?;
+            if pad > 0 {
+                cur.skip(pad)?;
+            }
+            Ok(NcAttrValue::$variant(values))
+        }};
+    }
+
+    match typ {
+        NcType::Byte => read_bulk_attr!(i8, Bytes),
         NcType::Char => {
             let bytes = cur.read_bytes(raw_bytes)?;
             // Trim trailing null bytes on raw bytes and decode losslessly (UTF-8, else Latin-1).
             let trimmed = crate::text::trim_trailing_nuls(bytes);
             let decoded = crate::text::decode_bytes_lossless(trimmed, None);
-            cur.skip(padded.saturating_sub(raw_bytes))?;
+            cur.skip(pad)?;
             Ok(NcAttrValue::Chars(decoded))
         }
-        NcType::Short => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_i16_be()?);
-            }
-            let pad = padded.saturating_sub(raw_bytes);
-            cur.skip(pad)?;
-            Ok(NcAttrValue::Shorts(values))
-        }
-        NcType::Int => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_i32_be()?);
-            }
-            Ok(NcAttrValue::Ints(values))
-        }
-        NcType::Float => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_f32_be()?);
-            }
-            Ok(NcAttrValue::Floats(values))
-        }
-        NcType::Double => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_f64_be()?);
-            }
-            Ok(NcAttrValue::Doubles(values))
-        }
-        NcType::UByte => {
-            let bytes = cur.read_bytes(raw_bytes)?;
-            cur.skip(padded.saturating_sub(raw_bytes))?;
-            Ok(NcAttrValue::UBytes(bytes.to_vec()))
-        }
-        NcType::UShort => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_u16_be()?);
-            }
-            let pad = padded.saturating_sub(raw_bytes);
-            cur.skip(pad)?;
-            Ok(NcAttrValue::UShorts(values))
-        }
-        NcType::UInt => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_u32_be()?);
-            }
-            Ok(NcAttrValue::UInts(values))
-        }
-        NcType::Int64 => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_i64_be()?);
-            }
-            Ok(NcAttrValue::Int64s(values))
-        }
-        NcType::UInt64 => {
-            let mut values = Vec::with_capacity(nvalues);
-            for _ in 0..nvalues {
-                values.push(cur.read_u64_be()?);
-            }
-            Ok(NcAttrValue::UInt64s(values))
-        }
+        NcType::Short => read_bulk_attr!(i16, Shorts),
+        NcType::Int => read_bulk_attr!(i32, Ints),
+        NcType::Float => read_bulk_attr!(f32, Floats),
+        NcType::Double => read_bulk_attr!(f64, Doubles),
+        NcType::UByte => read_bulk_attr!(u8, UBytes),
+        NcType::UShort => read_bulk_attr!(u16, UShorts),
+        NcType::UInt => read_bulk_attr!(u32, UInts),
+        NcType::Int64 => read_bulk_attr!(i64, Int64s),
+        NcType::UInt64 => read_bulk_attr!(u64, UInt64s),
         NcType::String
         | NcType::Enum { .. }
         | NcType::Compound { .. }

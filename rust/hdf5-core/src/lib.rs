@@ -1,5 +1,10 @@
 //! Shared HDF5 format model used by reader and writer crates.
 
+pub mod fletcher32;
+pub mod shuffle;
+
+pub use fletcher32::fletcher32;
+
 use std::fmt;
 
 /// Errors produced by shared HDF5 model helpers.
@@ -74,47 +79,6 @@ pub fn jenkins_lookup3(data: &[u8]) -> u32 {
     }
 
     c
-}
-
-/// Fletcher-32 checksum used by the HDF5 filter pipeline.
-///
-/// Matches HDF5's `H5_checksum_fletcher32`: reads 16-bit big-endian words,
-/// accumulates in batches of 360, and reduces with `(x & 0xffff) + (x >> 16)`.
-pub fn fletcher32(data: &[u8]) -> u32 {
-    let mut sum1: u32 = 0;
-    let mut sum2: u32 = 0;
-    let total_words = data.len() / 2;
-
-    let mut offset = 0usize;
-    let mut remaining = total_words;
-
-    while remaining > 0 {
-        let batch = remaining.min(360);
-        remaining -= batch;
-
-        for _ in 0..batch {
-            let word = ((data[offset] as u32) << 8) | (data[offset + 1] as u32);
-            sum1 += word;
-            sum2 += sum1;
-            offset += 2;
-        }
-
-        sum1 = (sum1 & 0xffff) + (sum1 >> 16);
-        sum2 = (sum2 & 0xffff) + (sum2 >> 16);
-    }
-
-    // A trailing odd byte contributes as the high half of a final word.
-    if data.len() % 2 == 1 {
-        sum1 += (data[data.len() - 1] as u32) << 8;
-        sum2 += sum1;
-        sum1 = (sum1 & 0xffff) + (sum1 >> 16);
-        sum2 = (sum2 & 0xffff) + (sum2 >> 16);
-    }
-
-    sum1 = (sum1 & 0xffff) + (sum1 >> 16);
-    sum2 = (sum2 & 0xffff) + (sum2 >> 16);
-
-    (sum2 << 16) | sum1
 }
 
 #[inline]
