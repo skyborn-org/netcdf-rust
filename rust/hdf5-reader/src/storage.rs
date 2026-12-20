@@ -838,22 +838,33 @@ impl DirectInner {
         }
     }
 
-    fn reopen_if_configured(&self) -> io_guard::Result<()> {
+    fn open_direct_file(path: &Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
 
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+    }
+
+    /// Reopen the backing file without touching `self.is_direct`, avoiding
+    /// reentrancy/self-deadlocks when called while a caller holds `is_direct.read()`.
+    ///
+    /// Returns `Ok(true)` when `want_direct` was requested but `O_DIRECT` reopen
+    /// returned `EINVAL` and fell back to buffered `open_readonly_shared`.
+    fn reopen_with_mode(
+        &self,
+        want_direct: bool,
+        open_direct: &mut impl FnMut(&Path) -> std::io::Result<File>,
+    ) -> io_guard::Result<bool> {
         let DirectFileSlot::Reopenable { path, inner } = &self.file_slot else {
-            return Ok(());
+            return Ok(false);
         };
-        let want_direct = *self.is_direct.read();
-        let (reopened, opened_direct) = if want_direct {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)
-            {
-                Ok(f) => (Arc::new(f), true),
+        let (reopened, fell_back_to_buffered) = if want_direct {
+            match open_direct(path) {
+                Ok(f) => (Arc::new(f), false),
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                    (Arc::new(open_readonly_shared(path)?), false)
+                    (Arc::new(open_readonly_shared(path)?), true)
                 }
                 Err(err) => return Err(io_guard::GuardError::Io(err)),
             }
@@ -867,12 +878,9 @@ impl DirectInner {
         if self.cache_advice != CacheAdvice::Default {
             apply_file_open_advice(&reopened, self.cache_advice);
         }
-        if want_direct && !opened_direct {
-            *self.is_direct.write() = false;
-        }
         let old = std::mem::replace(&mut *inner.write(), (reopened, new_lock));
         drop(old);
-        Ok(())
+        Ok(fell_back_to_buffered)
     }
 
     fn clear_o_direct(file: &File) -> std::io::Result<()> {
@@ -939,7 +947,10 @@ impl DirectInner {
     fn read_buffered_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
         read_exact_at_with_policy(
             || self.file(),
-            || self.reopen_if_configured(),
+            || {
+                let _ = self.reopen_with_mode(false, &mut Self::open_direct_file)?;
+                Ok(())
+            },
             dst,
             offset,
             self.retry_policy,
@@ -951,6 +962,21 @@ impl DirectInner {
     }
 
     fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        self.read_range_into_impl(
+            offset,
+            dst,
+            |ptr, len, off| self.pread_once_raw(ptr, len, off),
+            Self::open_direct_file,
+        )
+    }
+
+    fn read_range_into_impl(
+        &self,
+        offset: u64,
+        dst: &mut [u8],
+        mut read_once: impl FnMut(*mut u8, usize, u64) -> std::io::Result<usize>,
+        mut open_direct: impl FnMut(&Path) -> std::io::Result<File>,
+    ) -> Result<()> {
         if let Err(err) = check_storage_range(self.len, offset, dst.len()) {
             let file = self.file();
             check_snapshot(&file, &self.snapshot, &self.path_display)?;
@@ -1001,17 +1027,37 @@ impl DirectInner {
                 .unwrap_or(usize::MAX)
                 .min(bounce_cap)
                 & !(self.block_size - 1);
+            let mut fell_back_to_buffered = false;
             let read_res = retry_io(
                 "O_DIRECT pread",
                 self.retry_policy,
-                || self.pread_once_raw(bounce_ptr, to_read, cur),
+                || read_once(bounce_ptr, to_read, cur),
                 || {
-                    self.reopen_if_configured().map_err(|err| match err {
-                        io_guard::GuardError::Io(io_err) => io_err,
-                        other => std::io::Error::other(other),
-                    })
+                    let want_direct = !fell_back_to_buffered;
+                    let need_fallback = self
+                        .reopen_with_mode(want_direct, &mut open_direct)
+                        .map_err(|err| match err {
+                            io_guard::GuardError::Io(io_err) => io_err,
+                            other => std::io::Error::other(other),
+                        })?;
+                    if need_fallback {
+                        fell_back_to_buffered = true;
+                    }
+                    Ok(())
                 },
             );
+            if fell_back_to_buffered {
+                drop(bounce);
+                drop(direct_guard);
+                self.disable_direct_and_fallback();
+                return match read_res {
+                    Ok(_) => self.read_buffered_exact(offset, dst),
+                    Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                        self.read_buffered_exact(offset, dst)
+                    }
+                    Err(err) => Err(Error::from(err)),
+                };
+            }
             let n = match read_res {
                 Ok(n) => n,
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
@@ -2056,24 +2102,19 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn direct_inner_reopen_replaces_fd_and_rejects_replaced_inode() {
-        use std::os::fd::AsRawFd;
-
+    fn test_direct_inner(target: &Path, is_direct: bool) -> (tempfile::TempDir, DirectInner) {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("direct.bin");
-        let replacement = dir.path().join("replacement.bin");
-        std::fs::write(&target, b"0123456789abcdef").unwrap();
-
-        let file = Arc::new(open_readonly_shared(&target).unwrap());
-        let meta = read_open_metadata(&file, Some(&target)).unwrap();
-        let display = target.to_string_lossy().into_owned();
+        let path = dir.path().join(target);
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        let file = Arc::new(open_readonly_shared(&path).unwrap());
+        let meta = read_open_metadata(&file, Some(&path)).unwrap();
+        let display = path.to_string_lossy().into_owned();
         let lease = global_registry()
             .acquire(meta.file_id, AccessMode::Read, display.clone())
             .unwrap();
         let inner = DirectInner {
             file_slot: DirectFileSlot::Reopenable {
-                path: target.clone(),
+                path,
                 inner: RwLock::new((file, None)),
             },
             len: meta.size,
@@ -2092,13 +2133,26 @@ mod tests {
             },
             strict_snapshot: false,
             cache_advice: CacheAdvice::Default,
-            is_direct: RwLock::new(false),
+            is_direct: RwLock::new(is_direct),
             bounce_pool: Mutex::new(Vec::new()),
             _access_lease: lease,
         };
+        (dir, inner)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_inner_reopen_replaces_fd_and_rejects_replaced_inode() {
+        use std::os::fd::AsRawFd;
+
+        let (dir, inner) = test_direct_inner(Path::new("direct.bin"), false);
+        let target = dir.path().join("direct.bin");
+        let replacement = dir.path().join("replacement.bin");
 
         let first = inner.file();
-        inner.reopen_if_configured().unwrap();
+        assert!(!inner
+            .reopen_with_mode(false, &mut DirectInner::open_direct_file)
+            .unwrap());
         let second = inner.file();
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(second.as_raw_fd() >= 0);
@@ -2109,10 +2163,82 @@ mod tests {
 
         std::fs::write(&replacement, b"replaced-inode-data").unwrap();
         std::fs::rename(&replacement, &target).unwrap();
-        let err = inner.reopen_if_configured().unwrap_err();
+        let err = inner
+            .reopen_with_mode(false, &mut DirectInner::open_direct_file)
+            .unwrap_err();
         assert!(matches!(
             err,
             io_guard::GuardError::FileModifiedExternally { .. }
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_inner_estale_reopen_einval_and_concurrent_fallback_do_not_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // (a) Single-thread ESTALE -> O_DIRECT reopen EINVAL -> buffered fallback.
+        let (_dir_a, inner_a) = test_direct_inner(Path::new("direct_a.bin"), true);
+        let calls_a = AtomicUsize::new(0);
+        let mut buf_a = [0u8; 8];
+        inner_a
+            .read_range_into_impl(
+                0,
+                &mut buf_a,
+                |ptr, len, off| {
+                    if calls_a.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(std::io::Error::from_raw_os_error(libc::ESTALE))
+                    } else {
+                        inner_a.pread_once_raw(ptr, len, off)
+                    }
+                },
+                |_path| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            )
+            .unwrap();
+        assert_eq!(&buf_a, b"01234567");
+        assert!(!*inner_a.is_direct.read());
+
+        // (b) Concurrent disable_direct_and_fallback() while ESTALE reopen runs
+        // must not trigger writer-fairness reader-reentrancy deadlock.
+        let (_dir_b, inner_b) = test_direct_inner(Path::new("direct_b.bin"), true);
+        let inner_b = Arc::new(inner_b);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&inner_b);
+        let writer = Arc::clone(&inner_b);
+        let t_read = std::thread::spawn(move || {
+            let calls = AtomicUsize::new(0);
+            let mut buf = [0u8; 8];
+            reader
+                .read_range_into_impl(
+                    0,
+                    &mut buf,
+                    |ptr, len, off| {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(std::io::Error::from_raw_os_error(libc::ESTALE))
+                        } else {
+                            reader.pread_once_raw(ptr, len, off)
+                        }
+                    },
+                    |path| {
+                        entered_tx.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        open_readonly_shared(path)
+                    },
+                )
+                .unwrap();
+            done_tx.send(buf).unwrap();
+        });
+        let t_fallback = std::thread::spawn(move || {
+            entered_rx.recv().unwrap();
+            writer.disable_direct_and_fallback();
+        });
+        let buf_b = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("concurrent ESTALE reopen and disable_direct_and_fallback deadlocked");
+        t_read.join().unwrap();
+        t_fallback.join().unwrap();
+        assert_eq!(&buf_b, b"01234567");
+        assert!(!*inner_b.is_direct.read());
     }
 }
