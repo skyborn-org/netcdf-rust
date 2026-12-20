@@ -58,18 +58,36 @@ def test_decode_cf_times_nanoseconds_months_years_and_errors() -> None:
 
     months_got = netcdfrust.decode_cf_times(
         [0.0, 1.0, 12.0],
-        "months since 2024-01-15 00:00:00",
+        "calendar_months since 2024-01-15 00:00:00",
         "proleptic_gregorian",
     )
     assert [t[:3] for t in months_got] == [(2024, 1, 15), (2024, 2, 15), (2025, 1, 15)]
 
     years_got = netcdfrust.decode_cf_times(
         [0.0, 2.0],
-        "years since 2020-03-01 00:00:00",
+        "calendar_years since 2020-03-01 00:00:00",
         "proleptic_gregorian",
     )
     assert [t[:3] for t in years_got] == [(2020, 3, 1), (2022, 3, 1)]
 
+    months_360 = netcdfrust.decode_cf_times(
+        [0.0, 1.0, 12.0],
+        "months since 2024-01-15 00:00:00",
+        "360_day",
+    )
+    assert [t[:3] for t in months_360] == [(2024, 1, 15), (2024, 2, 15), (2025, 1, 15)]
+
+    years_360 = netcdfrust.decode_cf_times(
+        [0.0, 2.0],
+        "years since 2020-03-01 00:00:00",
+        "360_day",
+    )
+    assert [t[:3] for t in years_360] == [(2020, 3, 1), (2022, 3, 1)]
+
+    with pytest.raises(ValueError, match="calendar_months"):
+        netcdfrust.decode_cf_times([0.0], "months since 2024-01-15 00:00:00", "proleptic_gregorian")
+    with pytest.raises(ValueError, match="calendar_years"):
+        netcdfrust.decode_cf_times([0.0], "years since 2020-03-01 00:00:00", "proleptic_gregorian")
     with pytest.raises(ValueError):
         netcdfrust.decode_cf_times([0.0], "days since 2020-01-01", "bogus_calendar")
     with pytest.raises(ValueError):

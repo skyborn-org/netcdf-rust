@@ -273,12 +273,16 @@ jobs:
 
       - name: Build release wheel & run full oracle parity tests
         shell: bash
+        env:
+          NETCDF_RUST_REQUIRE_ORACLE: "1"
         run: |
           set -euo pipefail
+          WRITER_DIR="$RUNNER_TEMP/writer-parity"
+          cargo run --release -p netcdf-writer --example emit_parity_fixtures -- "$WRITER_DIR"
           maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-          python -B -m pytest -p no:cacheprovider -v tests/
+          NETCDF_RUST_WRITER_PARITY_DIR="$WRITER_DIR" python -B -m pytest -p no:cacheprovider -v tests/
 
   hygiene-check:
     runs-on: ubuntu-24.04
@@ -361,8 +365,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          WRITER_DIR="$RUNNER_TEMP/writer-parity"
           python -m pip install --upgrade pip maturin numpy xarray netCDF4
+          cargo run --release -p netcdf-writer --example emit_parity_fixtures -- "$WRITER_DIR"
           maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-          python -B tools/check_regression.py --require-oracle
+          python -B tools/check_regression.py --require-oracle --writer-dir "$WRITER_DIR"
