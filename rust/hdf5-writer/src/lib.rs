@@ -30,12 +30,23 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 pub mod alignment;
 mod append;
 mod filters;
+mod free_space;
+mod links;
 pub mod quantize;
 mod streaming;
 
 pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentHint};
-pub use append::{ExistingAttribute, ExistingDatasetInfo, Hdf5Appender};
+pub use append::{
+    AppenderOptions, ExistingAttribute, ExistingDatasetInfo, Hdf5Appender,
+    SB_CONSISTENCY_SWMR_WRITE_ACCESS, SB_CONSISTENCY_WRITE_ACCESS,
+};
+pub use filters::{
+    CompressionBatchConfig, DEFAULT_BATCH_CHUNKS_PER_THREAD,
+    DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
+};
+pub use free_space::{FreeSpaceConfig, DEFAULT_FREE_SPACE_ALIGNMENT, DEFAULT_MIN_FRAGMENT_BYTES};
 pub use io_guard::{FileLockingMode, GuardError, WriterGuards};
+pub use links::{LinkBuilder, RegionReferenceTarget, RegionSelection};
 pub use quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
     QuantizeMode,
@@ -396,6 +407,8 @@ pub struct DatasetBuilder {
     raw_data: Option<Vec<u8>>,
     vlen_string_values: Option<Vec<String>>,
     vlen_sequence_values: Option<Vec<Vec<u8>>>,
+    object_reference_targets: Option<Vec<String>>,
+    region_reference_targets: Option<Vec<RegionReferenceTarget>>,
     attributes: Vec<AttributeBuilder>,
 }
 
@@ -422,6 +435,8 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: None,
+            object_reference_targets: None,
+            region_reference_targets: None,
             attributes: Vec::new(),
         }
     }
@@ -514,6 +529,8 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: Some(strings),
             vlen_sequence_values: None,
+            object_reference_targets: None,
+            region_reference_targets: None,
             attributes: Vec::new(),
         })
     }
@@ -565,6 +582,95 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: Some(values),
+            object_reference_targets: None,
+            region_reference_targets: None,
+            attributes: Vec::new(),
+        })
+    }
+
+    /// Build a dataset of 8-byte `H5R_OBJECT` references resolved from `targets`
+    /// (canonical dataset, group, committed datatype, or hard-link paths).
+    pub fn object_reference_data(
+        name: impl Into<String>,
+        shape: impl Into<Vec<u64>>,
+        targets: Vec<String>,
+    ) -> Result<Self> {
+        let name = name.into();
+        let shape = shape.into();
+        let expected = expected_element_count(&shape)?;
+        if targets.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{name}' object references"),
+                expected,
+                actual: targets.len(),
+            });
+        }
+        for target in &targets {
+            validate_name(target)?;
+        }
+        Ok(Self {
+            name,
+            datatype: Datatype::Reference {
+                ref_type: ReferenceType::Object,
+                size: 8,
+            },
+            committed_datatype: None,
+            shape,
+            max_shape: None,
+            layout: PlannedLayout::Contiguous,
+            filters: Vec::new(),
+            fill_value: None,
+            fill_time: None,
+            alloc_time: None,
+            raw_data: None,
+            vlen_string_values: None,
+            vlen_sequence_values: None,
+            object_reference_targets: Some(targets),
+            region_reference_targets: None,
+            attributes: Vec::new(),
+        })
+    }
+
+    /// Build a dataset of 12-byte `H5R_DATASET_REGION` references whose
+    /// serialized `H5S_SEL_VERSION_1` selections are emitted in the file's
+    /// global heap.
+    pub fn region_reference_data(
+        name: impl Into<String>,
+        shape: impl Into<Vec<u64>>,
+        targets: Vec<RegionReferenceTarget>,
+    ) -> Result<Self> {
+        let name = name.into();
+        let shape = shape.into();
+        let expected = expected_element_count(&shape)?;
+        if targets.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{name}' region references"),
+                expected,
+                actual: targets.len(),
+            });
+        }
+        for target in &targets {
+            target.validate()?;
+        }
+        Ok(Self {
+            name,
+            datatype: Datatype::Reference {
+                ref_type: ReferenceType::DatasetRegion,
+                size: 12,
+            },
+            committed_datatype: None,
+            shape,
+            max_shape: None,
+            layout: PlannedLayout::Contiguous,
+            filters: Vec::new(),
+            fill_value: None,
+            fill_time: None,
+            alloc_time: None,
+            raw_data: None,
+            vlen_string_values: None,
+            vlen_sequence_values: None,
+            object_reference_targets: None,
+            region_reference_targets: Some(targets),
             attributes: Vec::new(),
         })
     }
@@ -587,6 +693,8 @@ impl DatasetBuilder {
         self.raw_data = Some(bytes.into());
         self.vlen_string_values = None;
         self.vlen_sequence_values = None;
+        self.object_reference_targets = None;
+        self.region_reference_targets = None;
         self
     }
 
@@ -610,6 +718,8 @@ impl DatasetBuilder {
         self.raw_data = Some(bytes);
         self.vlen_string_values = None;
         self.vlen_sequence_values = None;
+        self.object_reference_targets = None;
+        self.region_reference_targets = None;
         Ok(self)
     }
 
@@ -732,6 +842,30 @@ impl DatasetBuilder {
                         value.len()
                     )));
                 }
+            }
+        }
+        if let Some(targets) = &self.object_reference_targets {
+            let expected = expected_element_count(&self.shape)?;
+            if targets.len() != expected {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' object reference shape must match target count",
+                    self.name
+                )));
+            }
+            for target in targets {
+                validate_name(target)?;
+            }
+        }
+        if let Some(targets) = &self.region_reference_targets {
+            let expected = expected_element_count(&self.shape)?;
+            if targets.len() != expected {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' region reference shape must match target count",
+                    self.name
+                )));
+            }
+            for target in targets {
+                target.validate()?;
             }
         }
         validate_attributes(&self.attributes)?;
@@ -1173,6 +1307,7 @@ impl GroupAttributeBuilder {
 pub struct Hdf5Builder {
     datasets: Vec<DatasetBuilder>,
     committed_datatypes: Vec<CommittedDatatypeBuilder>,
+    links: Vec<LinkBuilder>,
     attributes: Vec<AttributeBuilder>,
     group_attributes: Vec<GroupAttributeBuilder>,
     default_fill_time: FillTime,
@@ -1183,6 +1318,7 @@ impl Default for Hdf5Builder {
         Self {
             datasets: Vec::new(),
             committed_datatypes: Vec::new(),
+            links: Vec::new(),
             attributes: Vec::new(),
             group_attributes: Vec::new(),
             default_fill_time: FillTime::IfSet,
@@ -1210,6 +1346,12 @@ impl Hdf5Builder {
     /// Register a committed (named) datatype object linked in its parent group.
     pub fn committed_datatype(mut self, datatype: CommittedDatatypeBuilder) -> Self {
         self.committed_datatypes.push(datatype);
+        self
+    }
+
+    /// Register an explicit hard, soft, or external link entry.
+    pub fn link(mut self, link: LinkBuilder) -> Self {
+        self.links.push(link);
         self
     }
 
@@ -1291,6 +1433,103 @@ impl Hdf5Builder {
                 path = parent_path(group_path);
             }
         }
+        let mut explicit_link_paths = std::collections::BTreeSet::new();
+        for link in &self.links {
+            link.validate()?;
+            let lp = link.link_path();
+            if !explicit_link_paths.insert(lp) {
+                return Err(Error::InvalidDefinition(format!(
+                    "duplicate explicit link '{lp}'"
+                )));
+            }
+            if names.contains(lp) || committed_map.contains_key(lp) {
+                return Err(Error::InvalidDefinition(format!(
+                    "link '{lp}' conflicts with an existing HDF5 object at the same path"
+                )));
+            }
+            let mut parent = parent_path(lp);
+            while let Some(path) = parent {
+                group_paths.insert(path.to_string());
+                parent = parent_path(path);
+            }
+        }
+        for link in &self.links {
+            if group_paths.contains(link.link_path()) {
+                return Err(Error::InvalidDefinition(format!(
+                    "link '{}' conflicts with an implicit HDF5 group at the same path",
+                    link.link_path()
+                )));
+            }
+            if let LinkBuilder::Hard {
+                link_path,
+                target_path,
+            } = link
+            {
+                let target_is_group = group_paths.contains(target_path.as_str());
+                let target_exists = target_is_group
+                    || names.contains(target_path.as_str())
+                    || committed_map.contains_key(target_path.as_str());
+                if !target_exists {
+                    return Err(Error::InvalidDefinition(format!(
+                        "hard link '{link_path}' targets unknown HDF5 object '{target_path}'"
+                    )));
+                }
+                if target_is_group
+                    && (link_path == target_path
+                        || link_path
+                            .strip_prefix(target_path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/')))
+                {
+                    return Err(Error::InvalidDefinition(format!(
+                        "hard link '{link_path}' cannot create a cycle into ancestor group '{target_path}'"
+                    )));
+                }
+            }
+        }
+        // Check transitive cycles across group hard links.
+        let mut group_edges: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for gp in &group_paths {
+            if let Some(parent) = parent_path(gp) {
+                group_edges
+                    .entry(parent.to_string())
+                    .or_default()
+                    .push(gp.clone());
+            }
+        }
+        for link in &self.links {
+            if let LinkBuilder::Hard {
+                link_path,
+                target_path,
+            } = link
+            {
+                if group_paths.contains(target_path.as_str()) {
+                    let parent = parent_path(link_path).unwrap_or("");
+                    group_edges
+                        .entry(parent.to_string())
+                        .or_default()
+                        .push(target_path.clone());
+                }
+            }
+        }
+        for gp in &group_paths {
+            let mut stack = vec![gp.as_str()];
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(cur) = stack.pop() {
+                if let Some(children) = group_edges.get(cur) {
+                    for child in children {
+                        if child == gp {
+                            return Err(Error::InvalidDefinition(format!(
+                                "hard links form a cycle involving group '{gp}'"
+                            )));
+                        }
+                        if seen.insert(child.as_str()) {
+                            stack.push(child.as_str());
+                        }
+                    }
+                }
+            }
+        }
         for dataset in &self.datasets {
             if group_paths.contains(dataset.name.as_str()) {
                 return Err(Error::InvalidDefinition(format!(
@@ -1317,6 +1556,7 @@ impl Hdf5Builder {
         Ok(Hdf5WritePlan {
             datasets: self.datasets,
             committed_datatypes: self.committed_datatypes,
+            links: self.links,
             attributes: self.attributes,
             group_attributes: self.group_attributes,
             default_fill_time: self.default_fill_time,
@@ -1331,6 +1571,7 @@ impl Hdf5Builder {
 pub struct Hdf5WritePlan {
     datasets: Vec<DatasetBuilder>,
     committed_datatypes: Vec<CommittedDatatypeBuilder>,
+    links: Vec<LinkBuilder>,
     attributes: Vec<AttributeBuilder>,
     group_attributes: Vec<GroupAttributeBuilder>,
     default_fill_time: FillTime,
@@ -1343,6 +1584,10 @@ impl Hdf5WritePlan {
 
     pub fn committed_datatypes(&self) -> &[CommittedDatatypeBuilder] {
         &self.committed_datatypes
+    }
+
+    pub fn links(&self) -> &[LinkBuilder] {
+        &self.links
     }
 
     pub fn attributes(&self) -> &[AttributeBuilder] {
@@ -1361,6 +1606,7 @@ impl Hdf5WritePlan {
         Hdf5Builder {
             datasets: self.datasets.clone(),
             committed_datatypes: self.committed_datatypes.clone(),
+            links: self.links.clone(),
             attributes: self.attributes.clone(),
             group_attributes: self.group_attributes.clone(),
             default_fill_time: self.default_fill_time,
@@ -1555,6 +1801,7 @@ struct PlannedAttributes {
     groups: Vec<Vec<PlannedAttribute>>,
     datasets: Vec<Vec<PlannedAttribute>>,
     dataset_vlen_refs: Vec<Option<Vec<VLenHeapReference>>>,
+    dataset_region_refs: Vec<Option<Vec<u32>>>,
     heap_objects: Vec<GlobalHeapObjectPlan>,
 }
 
@@ -1563,6 +1810,9 @@ pub(crate) struct GroupHierarchy {
     pub(crate) paths: Vec<String>,
     pub(crate) root_links: Vec<PlannedLink>,
     pub(crate) group_links: Vec<Vec<PlannedLink>>,
+    pub(crate) group_ref_counts: Vec<u32>,
+    pub(crate) dataset_ref_counts: Vec<u32>,
+    pub(crate) datatype_ref_counts: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1576,6 +1826,8 @@ enum PlannedLinkTarget {
     Group(usize),
     Dataset(usize),
     Datatype(usize),
+    Soft(usize),
+    External(usize),
 }
 
 impl PlannedAttribute {
@@ -1625,8 +1877,12 @@ fn write_hdf5_plan<W: Write + Seek>(
     let active_alignment = options.alignment.filter(AlignmentHint::is_active);
 
     let mut prepared = prepare_datasets(plan, options)?;
-    let groups =
-        plan_group_hierarchy(&prepared, &plan.committed_datatypes, &plan.group_attributes)?;
+    let groups = plan_group_hierarchy(
+        &prepared,
+        &plan.committed_datatypes,
+        &plan.links,
+        &plan.group_attributes,
+    )?;
     let placeholder_group_addresses = vec![0; groups.paths.len()];
     let placeholder_datatype_addresses = vec![0; plan.committed_datatypes.len()];
     let placeholder_dataset_addresses = vec![0; prepared.len()];
@@ -1636,21 +1892,26 @@ fn write_hdf5_plan<W: Write + Seek>(
         .enumerate()
         .map(|(idx, cd)| (cd.name.as_str(), idx))
         .collect();
-    let placeholder_targets = placeholder_target_addresses(
+    let placeholder_targets = object_target_addresses_with_aliases(
         &prepared,
+        &placeholder_dataset_addresses,
         &plan.committed_datatypes,
+        &placeholder_datatype_addresses,
         &groups,
         &placeholder_group_addresses,
+        &plan.links,
     );
     let placeholder_attributes = plan_attributes(plan, &groups, &placeholder_targets)?;
-    let root_header_size = encode_group_header_from_plan_ordered(
+    let root_header_size = encode_group_header_from_plan_full(
         &groups.root_links,
         &placeholder_group_addresses,
         &placeholder_dataset_addresses,
         &placeholder_datatype_addresses,
+        &plan.links,
         &placeholder_attributes.root,
         HeapLayout::PLACEHOLDER,
         track_order,
+        1,
     )?
     .len();
     let mut next_address = align_u64(SUPERBLOCK_V2_SIZE as u64, 8);
@@ -1665,20 +1926,23 @@ fn write_hdf5_plan<W: Write + Seek>(
     );
 
     let mut group_addresses = Vec::with_capacity(groups.paths.len());
-    for (group_links, attributes) in groups
+    for ((group_links, attributes), &ref_count) in groups
         .group_links
         .iter()
         .zip(&placeholder_attributes.groups)
+        .zip(&groups.group_ref_counts)
     {
         group_addresses.push(next_address);
-        let placeholder = encode_group_header_from_plan_ordered(
+        let placeholder = encode_group_header_from_plan_full(
             group_links,
             &placeholder_group_addresses,
             &placeholder_dataset_addresses,
             &placeholder_datatype_addresses,
+            &plan.links,
             attributes,
             HeapLayout::PLACEHOLDER,
             track_order,
+            ref_count,
         )?;
         next_address = align_u64(
             checked_add_u64(
@@ -1692,8 +1956,12 @@ fn write_hdf5_plan<W: Write + Seek>(
 
     let mut committed_datatype_addresses = Vec::with_capacity(plan.committed_datatypes.len());
     let mut committed_datatype_emissions = Vec::with_capacity(plan.committed_datatypes.len());
-    for committed in &plan.committed_datatypes {
-        let header = encode_committed_datatype_header(&committed.datatype)?;
+    for (committed, &ref_count) in plan
+        .committed_datatypes
+        .iter()
+        .zip(&groups.datatype_ref_counts)
+    {
+        let header = encode_committed_datatype_header(&committed.datatype, ref_count)?;
         committed_datatype_addresses.push(next_address);
         next_address = align_u64(
             checked_add_u64(
@@ -1710,7 +1978,11 @@ fn write_hdf5_plan<W: Write + Seek>(
     }
 
     let mut header_addresses = Vec::with_capacity(prepared.len());
-    for (prepared_dataset, attributes) in prepared.iter().zip(&placeholder_attributes.datasets) {
+    for ((prepared_dataset, attributes), &ref_count) in prepared
+        .iter()
+        .zip(&placeholder_attributes.datasets)
+        .zip(&groups.dataset_ref_counts)
+    {
         header_addresses.push(next_address);
         let committed_addr = prepared_dataset
             .dataset
@@ -1725,6 +1997,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             committed_addr,
             HeapLayout::PLACEHOLDER,
             track_order,
+            ref_count,
         )?;
         next_address = align_u64(
             checked_add_u64(
@@ -1755,14 +2028,16 @@ fn write_hdf5_plan<W: Write + Seek>(
     let data_start_address =
         AlignmentHint::align_metadata_end(next_address, options.meta_block_size)?;
 
-    let target_addresses = target_addresses(
+    let target_addresses = object_target_addresses_with_aliases(
         &prepared,
         &header_addresses,
         &plan.committed_datatypes,
         &committed_datatype_addresses,
         &groups,
         &group_addresses,
+        &plan.links,
     );
+    resolve_object_reference_datasets(&mut prepared, &target_addresses)?;
     let planned_attributes = plan_attributes(plan, &groups, &target_addresses)?;
 
     let global_heap = encode_global_heap(&planned_attributes.heap_objects)?;
@@ -1780,31 +2055,36 @@ fn write_hdf5_plan<W: Write + Seek>(
     )?;
     let heap = global_heap.layout(heap_address);
 
-    let root_header = encode_group_header_from_plan_ordered(
+    let root_header = encode_group_header_from_plan_full(
         &groups.root_links,
         &group_addresses,
         &header_addresses,
         &committed_datatype_addresses,
+        &plan.links,
         &planned_attributes.root,
         heap,
         track_order,
+        1,
     )?;
 
     let mut group_emissions = Vec::with_capacity(groups.paths.len());
-    for ((group_links, attributes), header_address) in groups
+    for (((group_links, attributes), header_address), &ref_count) in groups
         .group_links
         .iter()
         .zip(&planned_attributes.groups)
         .zip(group_addresses.iter().copied())
+        .zip(&groups.group_ref_counts)
     {
-        let header = encode_group_header_from_plan_ordered(
+        let header = encode_group_header_from_plan_full(
             group_links,
             &group_addresses,
             &header_addresses,
             &committed_datatype_addresses,
+            &plan.links,
             attributes,
             heap,
             track_order,
+            ref_count,
         )?;
         group_emissions.push(GroupEmission {
             header_address,
@@ -1816,8 +2096,11 @@ fn write_hdf5_plan<W: Write + Seek>(
     // Consume `prepared` so each dataset's storage bytes move into the emission
     // instead of being cloned.
     for (
-        ((((prepared_dataset, attributes), header_address), data_address), chunk_index_address),
-        ds_chunk_addrs,
+        (
+            ((((prepared_dataset, attributes), header_address), data_address), chunk_index_address),
+            ds_chunk_addrs,
+        ),
+        &ref_count,
     ) in prepared
         .into_iter()
         .zip(&planned_attributes.datasets)
@@ -1825,6 +2108,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         .zip(data_addresses.iter().copied())
         .zip(chunk_index_addresses.iter().copied())
         .zip(chunk_addresses)
+        .zip(&groups.dataset_ref_counts)
     {
         // A chunked dataset's layout message points at its B-tree root, which
         // is the first node written at the index address.
@@ -1842,6 +2126,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             committed_addr,
             heap,
             track_order,
+            ref_count,
         )?;
         let (chunk_index, aligned_chunks) = if let (Some(chunk_index), Some(address)) =
             (&prepared_dataset.chunk_index, chunk_index_address)
@@ -2129,6 +2414,44 @@ fn prepare_datasets(
                 None,
                 element_size,
             )?
+        } else if let Some(targets) = &dataset.object_reference_targets {
+            if dataset.fill_value.is_some() {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' cannot combine object references with a fill value",
+                    dataset.name
+                )));
+            }
+            let raw_data = vec![0u8; targets.len().saturating_mul(8)];
+            prepare_raw_dataset_storage(
+                &raw_data,
+                &dataset.shape,
+                &dataset.layout,
+                &filters,
+                None,
+                element_size,
+            )?
+        } else if let Some(targets) = &dataset.region_reference_targets {
+            if dataset.fill_value.is_some() {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' cannot combine region references with a fill value",
+                    dataset.name
+                )));
+            }
+            if matches!(dataset.layout, PlannedLayout::Compact) {
+                return Err(Error::UnsupportedFeature(format!(
+                    "compact region-reference HDF5 datasets are not emitted yet: '{}'",
+                    dataset.name
+                )));
+            }
+            let raw_data = vec![0u8; targets.len().saturating_mul(12)];
+            prepare_raw_dataset_storage(
+                &raw_data,
+                &dataset.shape,
+                &dataset.layout,
+                &filters,
+                None,
+                element_size,
+            )?
         } else if let Some(raw_data) = dataset.raw_data.as_deref() {
             if raw_data.len() != expected {
                 return Err(Error::InvalidDefinition(format!(
@@ -2262,25 +2585,41 @@ fn stabilize_vlen_dataset_storage(
     )?;
     for _ in 0..STABILIZE_MAX_ITERATIONS {
         let mut region_grew = false;
-        for (((prepared_dataset, refs), reserve), c_reserve) in prepared
+        for ((((prepared_dataset, refs), region_refs), reserve), c_reserve) in prepared
             .iter_mut()
             .zip(&planned_attributes.dataset_vlen_refs)
+            .zip(&planned_attributes.dataset_region_refs)
             .zip(reserved.iter_mut())
             .zip(chunk_reserved.iter_mut())
         {
-            let Some(refs) = refs else {
+            let (raw_data, chunk_index) = if let Some(refs) = refs {
+                dataset_vlen_storage_data(
+                    prepared_dataset.dataset,
+                    refs,
+                    heap.layout(layout.heap_address),
+                    &prepared_dataset.filters,
+                )?
+            } else if let Some(region_objs) = region_refs {
+                let raw = links::encode_region_reference_entries(
+                    region_objs,
+                    heap.layout(layout.heap_address),
+                );
+                let element_size = datatype_element_size(&prepared_dataset.dataset.datatype)?;
+                prepare_raw_dataset_storage(
+                    &raw,
+                    &prepared_dataset.dataset.shape,
+                    &prepared_dataset.dataset.layout,
+                    &prepared_dataset.filters,
+                    None,
+                    element_size,
+                )?
+            } else {
                 continue;
             };
             let old_chunk_count = prepared_dataset
                 .chunk_index
                 .as_ref()
                 .map(|chunk_index| chunk_index.chunks.len());
-            let (raw_data, chunk_index) = dataset_vlen_storage_data(
-                prepared_dataset.dataset,
-                refs,
-                heap.layout(layout.heap_address),
-                &prepared_dataset.filters,
-            )?;
             let data_size = u64::try_from(raw_data.len()).map_err(|_| {
                 Error::InvalidDefinition(format!(
                     "dataset '{}' storage byte length exceeds u64 capacity",
@@ -2404,6 +2743,7 @@ fn compute_data_heap_layout(
 fn plan_group_hierarchy(
     prepared: &[PreparedDataset<'_>],
     committed_datatypes: &[CommittedDatatypeBuilder],
+    explicit_links: &[LinkBuilder],
     group_attributes: &[GroupAttributeBuilder],
 ) -> Result<GroupHierarchy> {
     let names: Vec<&str> = prepared.iter().map(|p| p.dataset.name.as_str()).collect();
@@ -2411,24 +2751,108 @@ fn plan_group_hierarchy(
         .iter()
         .map(|c| c.name.as_str())
         .collect();
-    plan_group_hierarchy_with_datatypes(&names, &dt_names, group_attributes)
+    let mut hierarchy =
+        plan_group_hierarchy_with_datatypes(&names, &dt_names, explicit_links, group_attributes)?;
+    let group_index_by_name: std::collections::BTreeMap<&str, usize> = hierarchy
+        .paths
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.as_str(), idx))
+        .collect();
+    let dataset_index_by_name: std::collections::BTreeMap<&str, usize> =
+        names.iter().enumerate().map(|(idx, &n)| (n, idx)).collect();
+    let datatype_index_by_name: std::collections::BTreeMap<&str, usize> = dt_names
+        .iter()
+        .enumerate()
+        .map(|(idx, &n)| (n, idx))
+        .collect();
+
+    let mut root_names: std::collections::BTreeSet<String> = hierarchy
+        .root_links
+        .iter()
+        .map(|l| l.name.clone())
+        .collect();
+    let mut group_names: Vec<std::collections::BTreeSet<String>> = hierarchy
+        .group_links
+        .iter()
+        .map(|links| links.iter().map(|l| l.name.clone()).collect())
+        .collect();
+
+    for (link_idx, link) in explicit_links.iter().enumerate() {
+        let target = match link {
+            LinkBuilder::Hard { target_path, .. } => {
+                if let Some(&g_idx) = group_index_by_name.get(target_path.as_str()) {
+                    hierarchy.group_ref_counts[g_idx] = hierarchy.group_ref_counts[g_idx]
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            Error::InvalidDefinition("group reference count overflow".into())
+                        })?;
+                    PlannedLinkTarget::Group(g_idx)
+                } else if let Some(&d_idx) = dataset_index_by_name.get(target_path.as_str()) {
+                    hierarchy.dataset_ref_counts[d_idx] = hierarchy.dataset_ref_counts[d_idx]
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            Error::InvalidDefinition("dataset reference count overflow".into())
+                        })?;
+                    PlannedLinkTarget::Dataset(d_idx)
+                } else if let Some(&t_idx) = datatype_index_by_name.get(target_path.as_str()) {
+                    hierarchy.datatype_ref_counts[t_idx] = hierarchy.datatype_ref_counts[t_idx]
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            Error::InvalidDefinition("datatype reference count overflow".into())
+                        })?;
+                    PlannedLinkTarget::Datatype(t_idx)
+                } else {
+                    return Err(Error::InvalidDefinition(format!(
+                        "hard link '{}' targets unknown HDF5 object '{target_path}'",
+                        link.link_path()
+                    )));
+                }
+            }
+            LinkBuilder::Soft { .. } => PlannedLinkTarget::Soft(link_idx),
+            LinkBuilder::External { .. } => PlannedLinkTarget::External(link_idx),
+        };
+        let planned = PlannedLink {
+            name: path_basename(link.link_path()).to_string(),
+            target,
+        };
+        if let Some(parent) = parent_path(link.link_path()) {
+            let parent_idx = group_index_by_name[parent];
+            push_group_link(
+                &mut hierarchy.group_links[parent_idx],
+                &mut group_names[parent_idx],
+                planned,
+            )?;
+        } else {
+            push_group_link(&mut hierarchy.root_links, &mut root_names, planned)?;
+        }
+    }
+    Ok(hierarchy)
 }
 
 pub(crate) fn plan_group_hierarchy_from_meta(
     dataset_names: &[&str],
     group_attributes: &[GroupAttributeBuilder],
 ) -> Result<GroupHierarchy> {
-    plan_group_hierarchy_with_datatypes(dataset_names, &[], group_attributes)
+    plan_group_hierarchy_with_datatypes(dataset_names, &[], &[], group_attributes)
 }
 
 fn plan_group_hierarchy_with_datatypes(
     dataset_names: &[&str],
     committed_type_names: &[&str],
+    explicit_links: &[LinkBuilder],
     group_attributes: &[GroupAttributeBuilder],
 ) -> Result<GroupHierarchy> {
     let mut group_paths = std::collections::BTreeSet::new();
     for &name in dataset_names.iter().chain(committed_type_names.iter()) {
         let mut parent = parent_path(name);
+        while let Some(path) = parent {
+            group_paths.insert(path.to_string());
+            parent = parent_path(path);
+        }
+    }
+    for link in explicit_links {
+        let mut parent = parent_path(link.link_path());
         while let Some(path) = parent {
             group_paths.insert(path.to_string());
             parent = parent_path(path);
@@ -2519,10 +2943,16 @@ fn plan_group_hierarchy_with_datatypes(
         }
     }
 
+    let group_ref_counts = vec![1u32; paths.len()];
+    let dataset_ref_counts = vec![1u32; dataset_names.len()];
+    let datatype_ref_counts = vec![1u32; committed_type_names.len()];
     Ok(GroupHierarchy {
         paths,
         root_links,
         group_links,
+        group_ref_counts,
+        dataset_ref_counts,
+        datatype_ref_counts,
     })
 }
 
@@ -2549,38 +2979,74 @@ pub(crate) fn path_basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-fn placeholder_target_addresses(
-    prepared: &[PreparedDataset<'_>],
-    committed_datatypes: &[CommittedDatatypeBuilder],
-    groups: &GroupHierarchy,
-    group_addresses: &[u64],
-) -> std::collections::BTreeMap<String, u64> {
-    object_target_addresses(
-        prepared,
-        &vec![0; prepared.len()],
-        committed_datatypes,
-        &vec![0; committed_datatypes.len()],
-        groups,
-        group_addresses,
-    )
-}
-
-fn target_addresses(
+fn object_target_addresses_with_aliases(
     prepared: &[PreparedDataset<'_>],
     header_addresses: &[u64],
     committed_datatypes: &[CommittedDatatypeBuilder],
     committed_datatype_addresses: &[u64],
     groups: &GroupHierarchy,
     group_addresses: &[u64],
+    explicit_links: &[LinkBuilder],
 ) -> std::collections::BTreeMap<String, u64> {
-    object_target_addresses(
+    let mut map = object_target_addresses(
         prepared,
         header_addresses,
         committed_datatypes,
         committed_datatype_addresses,
         groups,
         group_addresses,
-    )
+    );
+    for link in explicit_links {
+        if let LinkBuilder::Hard {
+            link_path,
+            target_path,
+        } = link
+        {
+            if let Some(&addr) = map.get(target_path.as_str()) {
+                map.entry(link_path.clone()).or_insert(addr);
+            }
+        }
+    }
+    map
+}
+
+fn resolve_object_reference_datasets(
+    prepared: &mut [PreparedDataset<'_>],
+    target_addresses: &std::collections::BTreeMap<String, u64>,
+) -> Result<()> {
+    for prepared_dataset in prepared.iter_mut() {
+        let Some(targets) = prepared_dataset.dataset.object_reference_targets.as_deref() else {
+            continue;
+        };
+        let mut raw = Vec::with_capacity(targets.len().saturating_mul(8));
+        for target in targets {
+            let addr = target_addresses.get(target.as_str()).ok_or_else(|| {
+                Error::InvalidDefinition(format!(
+                    "dataset '{}' object reference targets unknown HDF5 object '{target}'",
+                    prepared_dataset.dataset.name
+                ))
+            })?;
+            raw.extend_from_slice(&addr.to_le_bytes());
+        }
+        let element_size = datatype_element_size(&prepared_dataset.dataset.datatype)?;
+        let (storage_data, chunk_index) = prepare_raw_dataset_storage(
+            &raw,
+            &prepared_dataset.dataset.shape,
+            &prepared_dataset.dataset.layout,
+            &prepared_dataset.filters,
+            None,
+            element_size,
+        )?;
+        prepared_dataset.data_size = u64::try_from(storage_data.len()).map_err(|_| {
+            Error::InvalidDefinition(format!(
+                "dataset '{}' storage byte length exceeds u64 capacity",
+                prepared_dataset.dataset.name
+            ))
+        })?;
+        prepared_dataset.raw_data = storage_data;
+        prepared_dataset.chunk_index = chunk_index;
+    }
+    Ok(())
 }
 
 fn object_target_addresses(
@@ -2612,42 +3078,93 @@ fn object_target_addresses(
     target_addresses
 }
 
-fn resolve_planned_links(
-    links: &[PlannedLink],
+enum ResolvedPlannedLink<'a> {
+    Hard {
+        name: &'a str,
+        address: u64,
+    },
+    Soft {
+        name: &'a str,
+        target_path: &'a str,
+    },
+    External {
+        name: &'a str,
+        file_path: &'a str,
+        object_path: &'a str,
+    },
+}
+
+fn resolve_planned_links<'a>(
+    links: &'a [PlannedLink],
     group_addresses: &[u64],
     dataset_addresses: &[u64],
     datatype_addresses: &[u64],
-) -> Result<Vec<(String, u64)>> {
+    explicit_links: &'a [LinkBuilder],
+) -> Result<Vec<ResolvedPlannedLink<'a>>> {
     links
         .iter()
-        .map(|link| {
-            let address = match link.target {
-                PlannedLinkTarget::Group(index) => {
-                    *group_addresses.get(index).ok_or_else(|| {
-                        Error::InvalidDefinition(format!(
-                            "missing planned address for HDF5 group '{}'",
-                            link.name
-                        ))
-                    })?
-                }
-                PlannedLinkTarget::Dataset(index) => {
-                    *dataset_addresses.get(index).ok_or_else(|| {
-                        Error::InvalidDefinition(format!(
-                            "missing planned address for HDF5 dataset '{}'",
-                            link.name
-                        ))
-                    })?
-                }
-                PlannedLinkTarget::Datatype(index) => {
-                    *datatype_addresses.get(index).ok_or_else(|| {
-                        Error::InvalidDefinition(format!(
-                            "missing planned address for HDF5 committed datatype '{}'",
-                            link.name
-                        ))
-                    })?
-                }
-            };
-            Ok((link.name.clone(), address))
+        .map(|link| match link.target {
+            PlannedLinkTarget::Group(index) => {
+                let address = *group_addresses.get(index).ok_or_else(|| {
+                    Error::InvalidDefinition(format!(
+                        "missing planned address for HDF5 group '{}'",
+                        link.name
+                    ))
+                })?;
+                Ok(ResolvedPlannedLink::Hard {
+                    name: link.name.as_str(),
+                    address,
+                })
+            }
+            PlannedLinkTarget::Dataset(index) => {
+                let address = *dataset_addresses.get(index).ok_or_else(|| {
+                    Error::InvalidDefinition(format!(
+                        "missing planned address for HDF5 dataset '{}'",
+                        link.name
+                    ))
+                })?;
+                Ok(ResolvedPlannedLink::Hard {
+                    name: link.name.as_str(),
+                    address,
+                })
+            }
+            PlannedLinkTarget::Datatype(index) => {
+                let address = *datatype_addresses.get(index).ok_or_else(|| {
+                    Error::InvalidDefinition(format!(
+                        "missing planned address for HDF5 committed datatype '{}'",
+                        link.name
+                    ))
+                })?;
+                Ok(ResolvedPlannedLink::Hard {
+                    name: link.name.as_str(),
+                    address,
+                })
+            }
+            PlannedLinkTarget::Soft(index) => match explicit_links.get(index) {
+                Some(LinkBuilder::Soft { target_path, .. }) => Ok(ResolvedPlannedLink::Soft {
+                    name: link.name.as_str(),
+                    target_path: target_path.as_str(),
+                }),
+                _ => Err(Error::InvalidDefinition(format!(
+                    "missing planned soft link '{}'",
+                    link.name
+                ))),
+            },
+            PlannedLinkTarget::External(index) => match explicit_links.get(index) {
+                Some(LinkBuilder::External {
+                    file_path,
+                    object_path,
+                    ..
+                }) => Ok(ResolvedPlannedLink::External {
+                    name: link.name.as_str(),
+                    file_path: file_path.as_str(),
+                    object_path: object_path.as_str(),
+                }),
+                _ => Err(Error::InvalidDefinition(format!(
+                    "missing planned external link '{}'",
+                    link.name
+                ))),
+            },
         })
         .collect()
 }
@@ -2686,7 +3203,7 @@ pub(crate) fn btree_v1_chunk_node_size(rank: usize) -> Result<u64> {
 }
 
 /// Node count of each tree level, root level first.
-fn btree_v1_level_widths(num_chunks: usize) -> Vec<usize> {
+pub(crate) fn btree_v1_level_widths(num_chunks: usize) -> Vec<usize> {
     let mut widths = vec![num_chunks.div_ceil(BTREE_V1_CHUNK_NODE_CAPACITY).max(1)];
     while widths[0] > 1 {
         widths.insert(0, widths[0].div_ceil(BTREE_V1_CHUNK_NODE_CAPACITY));
@@ -2894,11 +3411,41 @@ fn plan_attributes(
         .iter()
         .map(|dataset| plan_dataset_vlen_values(dataset, &mut heap_objects))
         .collect::<Result<Vec<_>>>()?;
+    let dataset_region_refs = plan
+        .datasets
+        .iter()
+        .map(|dataset| {
+            let Some(targets) = dataset.region_reference_targets.as_deref() else {
+                return Ok(None);
+            };
+            let mut objs = Vec::with_capacity(targets.len());
+            for target in targets {
+                let target_addr =
+                    *target_addresses
+                        .get(target.dataset.as_str())
+                        .ok_or_else(|| {
+                            Error::InvalidDefinition(format!(
+                                "dataset '{}' region reference targets unknown HDF5 dataset '{}'",
+                                dataset.name, target.dataset
+                            ))
+                        })?;
+                let payload = links::encode_region_reference_object(target_addr, target)?;
+                let obj_id = next_heap_object(&heap_objects)?;
+                heap_objects.push(GlobalHeapObjectPlan {
+                    reference_count: 1,
+                    data: payload,
+                });
+                objs.push(obj_id);
+            }
+            Ok(Some(objs))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(PlannedAttributes {
         root,
         groups,
         datasets,
         dataset_vlen_refs,
+        dataset_region_refs,
         heap_objects,
     })
 }
@@ -3276,20 +3823,56 @@ pub(crate) fn encode_group_header_from_plan_ordered(
     heap: HeapLayout<'_>,
     track_creation_order: bool,
 ) -> Result<Vec<u8>> {
+    encode_group_header_from_plan_full(
+        links,
+        group_addresses,
+        dataset_addresses,
+        datatype_addresses,
+        &[],
+        attributes,
+        heap,
+        track_creation_order,
+        1,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared group object-header encoder supporting hard/soft/external links and reference counts"
+)]
+fn encode_group_header_from_plan_full(
+    links: &[PlannedLink],
+    group_addresses: &[u64],
+    dataset_addresses: &[u64],
+    datatype_addresses: &[u64],
+    explicit_links: &[LinkBuilder],
+    attributes: &[PlannedAttribute],
+    heap: HeapLayout<'_>,
+    track_creation_order: bool,
+    ref_count: u32,
+) -> Result<Vec<u8>> {
     let resolved_links = resolve_planned_links(
         links,
         group_addresses,
         dataset_addresses,
         datatype_addresses,
+        explicit_links,
     )?;
-    encode_group_header_from_links(&resolved_links, attributes, heap, track_creation_order)
+    encode_group_header_from_links(
+        &resolved_links,
+        attributes,
+        heap,
+        track_creation_order,
+        ref_count,
+    )
 }
 
 fn encode_group_header_from_links(
-    links: &[(String, u64)],
+    links: &[ResolvedPlannedLink<'_>],
     attributes: &[PlannedAttribute],
     heap: HeapLayout<'_>,
     track_creation_order: bool,
+    ref_count: u32,
 ) -> Result<Vec<u8>> {
     // New-style groups must carry a Link Info message so readers can resolve
     // the link storage style (libhdf5 rejects group headers without one).
@@ -3300,29 +3883,57 @@ fn encode_group_header_from_links(
         ),
         HeaderMessage::new(MSG_GROUP_INFO, encode_group_info_message()),
     ];
+    if ref_count > 1 {
+        messages.push(HeaderMessage::new(
+            links::MSG_REF_COUNT,
+            links::encode_ref_count_message(ref_count),
+        ));
+    }
     messages.extend(encode_attribute_header_messages(attributes, heap)?);
     let link_messages: Result<Vec<_>> = links
         .iter()
         .enumerate()
-        .map(|(idx, (name, address))| {
+        .map(|(idx, link)| {
             let co = track_creation_order.then_some(idx as u64);
-            Ok(HeaderMessage::new(
-                MSG_LINK,
-                encode_hard_link_message_with_order(name.as_str(), *address, co)?,
-            ))
+            let payload = match *link {
+                ResolvedPlannedLink::Hard { name, address } => {
+                    links::encode_hard_link_message_with_order(name, address, co)?
+                }
+                ResolvedPlannedLink::Soft { name, target_path } => {
+                    links::encode_soft_link_message_with_order(name, target_path, co)?
+                }
+                ResolvedPlannedLink::External {
+                    name,
+                    file_path,
+                    object_path,
+                } => links::encode_external_link_message_with_order(
+                    name,
+                    file_path,
+                    object_path,
+                    co,
+                )?,
+            };
+            Ok(HeaderMessage::new(MSG_LINK, payload))
         })
         .collect();
     messages.extend(link_messages?);
     encode_object_header_v2_with_order(&messages, track_creation_order)
 }
 
-fn encode_committed_datatype_header(datatype: &Datatype) -> Result<Vec<u8>> {
+fn encode_committed_datatype_header(datatype: &Datatype, ref_count: u32) -> Result<Vec<u8>> {
     let payload = encode_datatype_message(datatype)?;
-    encode_object_header_v2(&[HeaderMessage {
+    let mut messages = vec![HeaderMessage {
         type_id: MSG_DATATYPE,
         flags: MSG_FLAG_CONSTANT,
         payload,
-    }])
+    }];
+    if ref_count > 1 {
+        messages.push(HeaderMessage::new(
+            links::MSG_REF_COUNT,
+            links::encode_ref_count_message(ref_count),
+        ));
+    }
+    encode_object_header_v2(&messages)
 }
 
 fn encode_shared_datatype_message(committed_address: u64) -> HeaderMessage {
@@ -3370,6 +3981,7 @@ fn encode_dataset_header_ordered(
     committed_datatype_addr: Option<u64>,
     heap: HeapLayout<'_>,
     track_creation_order: bool,
+    ref_count: u32,
 ) -> Result<Vec<u8>> {
     let is_chunked = matches!(dataset.dataset.layout, PlannedLayout::Chunked { .. });
     let layout_address = if (dataset.data_size == 0 && !is_chunked)
@@ -3395,6 +4007,7 @@ fn encode_dataset_header_ordered(
         attributes,
         heap,
         track_creation_order,
+        ref_count,
     )
 }
 
@@ -3433,6 +4046,7 @@ pub(crate) fn encode_dataset_header_raw(
         attributes,
         heap,
         false,
+        1,
     )
 }
 
@@ -3472,12 +4086,13 @@ pub(crate) fn encode_dataset_header_raw_ordered(
         attributes,
         heap,
         track_creation_order,
+        1,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared dataset header encoder supporting inline or committed datatypes"
+    reason = "shared dataset header encoder supporting inline or committed datatypes and reference counts"
 )]
 fn encode_dataset_header_raw_with_committed(
     datatype: &Datatype,
@@ -3495,8 +4110,15 @@ fn encode_dataset_header_raw_with_committed(
     attributes: &[PlannedAttribute],
     heap: HeapLayout<'_>,
     track_creation_order: bool,
+    ref_count: u32,
 ) -> Result<Vec<u8>> {
     let mut messages = Vec::new();
+    if ref_count > 1 {
+        messages.push(HeaderMessage::new(
+            links::MSG_REF_COUNT,
+            links::encode_ref_count_message(ref_count),
+        ));
+    }
     messages.push(HeaderMessage::new(
         MSG_DATASPACE,
         encode_dataspace_message(shape, max_shape)?,
@@ -3613,29 +4235,7 @@ pub(crate) fn encode_object_header_v2_with_order(
     Ok(bytes)
 }
 
-pub(crate) fn encode_hard_link_message_with_order(
-    name: &str,
-    address: u64,
-    creation_order: Option<u64>,
-) -> Result<Vec<u8>> {
-    let name_bytes = name.as_bytes();
-    let (name_len_flag, name_len_width) = size_width_for(name_bytes.len() as u64)?;
-    let utf8_flag = if name.is_ascii() { 0 } else { 0x10 };
-    let co_flag = if creation_order.is_some() { 0x04 } else { 0 };
-    let mut bytes = Vec::new();
-    bytes.push(1);
-    bytes.push(name_len_flag | utf8_flag | co_flag);
-    if let Some(co) = creation_order {
-        bytes.extend_from_slice(&co.to_le_bytes());
-    }
-    if utf8_flag != 0 {
-        bytes.push(1);
-    }
-    write_uvar(name_bytes.len() as u64, name_len_width, &mut bytes);
-    bytes.extend_from_slice(name_bytes);
-    bytes.extend_from_slice(&address.to_le_bytes());
-    Ok(bytes)
-}
+pub(crate) use links::encode_hard_link_message_with_order;
 
 pub(crate) fn encode_attribute_message(
     attribute: &PlannedAttribute,
@@ -4884,7 +5484,7 @@ pub(crate) fn expected_data_len(shape: &[u64], element_size: usize) -> Result<us
     checked_mul_usize(elements, element_size, "dataset byte length")
 }
 
-fn size_width_for(value: u64) -> Result<(u8, usize)> {
+pub(crate) fn size_width_for(value: u64) -> Result<(u8, usize)> {
     if u8::try_from(value).is_ok() {
         Ok((0, 1))
     } else if u16::try_from(value).is_ok() {
@@ -4896,7 +5496,7 @@ fn size_width_for(value: u64) -> Result<(u8, usize)> {
     }
 }
 
-fn write_uvar(value: u64, width: usize, dst: &mut Vec<u8>) {
+pub(crate) fn write_uvar(value: u64, width: usize, dst: &mut Vec<u8>) {
     let bytes = value.to_le_bytes();
     dst.extend_from_slice(&bytes[..width]);
 }
