@@ -922,7 +922,8 @@ impl Storage for AsyncToSyncStorage {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use std::time::{Duration, Instant};
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::Duration;
 
     #[test]
     fn coalescer_merges_overlaps_and_small_gaps_and_respects_caps() {
@@ -952,6 +953,10 @@ mod tests {
     fn async_block_cache_deduplicates_concurrent_single_flight_and_coalesces() {
         let data: Arc<[u8]> = Arc::from((0u8..128).collect::<Vec<_>>());
         let calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let gate_target = Arc::new(AtomicUsize::new(1));
+        let rendezvous = Arc::new((StdMutex::new(0usize), Condvar::new()));
         let inner: DynAsyncStorage = Arc::new(AsyncRangeRequestStorage::new(
             data.len() as u64,
             CoalescePolicy {
@@ -962,15 +967,39 @@ mod tests {
             {
                 let data = Arc::clone(&data);
                 let calls = Arc::clone(&calls);
+                let in_flight = Arc::clone(&in_flight);
+                let peak_in_flight = Arc::clone(&peak_in_flight);
+                let gate_target = Arc::clone(&gate_target);
+                let rendezvous = Arc::clone(&rendezvous);
                 move |offset, len| {
                     let data = Arc::clone(&data);
                     let calls = Arc::clone(&calls);
+                    let in_flight = Arc::clone(&in_flight);
+                    let peak_in_flight = Arc::clone(&peak_in_flight);
+                    let gate_target = Arc::clone(&gate_target);
+                    let rendezvous = Arc::clone(&rendezvous);
                     Box::pin(async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         let res = spawn_async(move || {
-                            thread::sleep(Duration::from_millis(20));
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+                            let target = gate_target.load(Ordering::SeqCst);
+                            if target > 1 {
+                                let (lock, cv) = &*rendezvous;
+                                let mut arrived = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                *arrived += 1;
+                                cv.notify_all();
+                                let _ =
+                                    cv.wait_timeout_while(arrived, Duration::from_secs(2), |cnt| {
+                                        *cnt < target
+                                    });
+                            } else {
+                                thread::sleep(Duration::from_millis(20));
+                            }
                             let start = usize::try_from(offset).unwrap();
-                            data[start..start + len].to_vec()
+                            let slice = data[start..start + len].to_vec();
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                            slice
                         })
                         .await;
                         Ok(res)
@@ -987,15 +1016,21 @@ mod tests {
             assert_eq!(buf.as_ref(), &[4, 5, 6, 7, 8, 9, 10, 11]);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(peak_in_flight.load(Ordering::SeqCst), 1);
         assert_eq!(cache.stats().misses, 1);
 
-        // Distinct non-adjacent blocks fetched via read_ranges should execute concurrently.
-        let t0 = Instant::now();
+        // Distinct non-adjacent blocks fetched via read_ranges must rendezvous concurrently.
+        peak_in_flight.store(0, Ordering::SeqCst);
+        gate_target.store(2, Ordering::SeqCst);
         let multi = block_on(cache.read_ranges(&[(64, 4), (112, 4)])).unwrap();
-        let elapsed = t0.elapsed();
         assert_eq!(multi[0].as_ref(), &[64, 65, 66, 67]);
         assert_eq!(multi[1].as_ref(), &[112, 113, 114, 115]);
-        assert!(elapsed < Duration::from_millis(120));
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected >= 2 concurrent range fetches, got {}",
+            peak_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
