@@ -369,4 +369,50 @@ mod tests {
         let err = FamilyStorage::open_remaining(Path::new("."), "data_%02d.h5", first, 0, 4, None);
         assert!(matches!(err, Err(Error::InvalidData(_))));
     }
+
+    #[test]
+    fn exact_limit_family_does_not_fail_probing_terminating_member() {
+        let dir = tempfile::tempdir().unwrap();
+        for idx in 0..3 {
+            std::fs::write(dir.path().join(format!("fam_{idx:02}.h5")), [idx as u8; 8]).unwrap();
+        }
+        let limits = SecurityLimits::untrusted().with_max_external_file_opens(3);
+        let state = SecurityState::new();
+        let first = open_required_confined_file_with_security(
+            dir.path(),
+            "fam_00.h5",
+            "family member",
+            Some((&limits, &state)),
+        )
+        .unwrap();
+        let storage = FamilyStorage::open_remaining(
+            dir.path(),
+            "fam_%02d.h5",
+            first,
+            8,
+            3,
+            Some((&limits, &state)),
+        )
+        .unwrap();
+        assert_eq!(storage.member_count(), 3);
+
+        let tight = SecurityLimits::untrusted().with_max_external_file_opens(2);
+        let tight_state = SecurityState::new();
+        let first_tight = open_required_confined_file_with_security(
+            dir.path(),
+            "fam_00.h5",
+            "family member",
+            Some((&tight, &tight_state)),
+        )
+        .unwrap();
+        let err = FamilyStorage::open_remaining(
+            dir.path(),
+            "fam_%02d.h5",
+            first_tight,
+            8,
+            3,
+            Some((&tight, &tight_state)),
+        );
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
+    }
 }

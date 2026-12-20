@@ -536,3 +536,51 @@ fn resolve_confined_subfile_base(
         .ok_or_else(|| Error::InvalidData("subfiling subfile_dir is not valid UTF-8".into()))?;
     Ok((config_dir.to_path_buf(), Some(rel_str.to_string())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_subfiles_do_not_consume_external_file_open_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_name = "sample.h5.subfile_123.config";
+        let cfg_text = "\
+stripe_size=4\n\
+subfile_count=4\n\
+subfile_dir=.\n\
+s_0.subfile\n\
+s_1_missing.subfile\n\
+s_2.subfile\n\
+s_3_missing.subfile\n";
+        std::fs::write(dir.path().join(cfg_name), cfg_text).unwrap();
+        std::fs::write(dir.path().join("s_0.subfile"), b"abcd").unwrap();
+        std::fs::write(dir.path().join("s_2.subfile"), b"efgh").unwrap();
+
+        // 1 config + 2 existing subfiles = 3 opens; 2 sparse slots must consume 0.
+        let limits = SecurityLimits::untrusted().with_max_external_file_opens(3);
+        let state = SecurityState::new();
+        let storage = SubfilingStorage::open_inner(
+            dir.path(),
+            cfg_name,
+            None,
+            DEFAULT_MAX_SUBFILING_CONFIG_BYTES,
+            4,
+            Some((&limits, &state)),
+        )
+        .unwrap();
+        assert_eq!(storage.subfile_count(), 4);
+
+        let tight = SecurityLimits::untrusted().with_max_external_file_opens(2);
+        let tight_state = SecurityState::new();
+        let err = SubfilingStorage::open_inner(
+            dir.path(),
+            cfg_name,
+            None,
+            DEFAULT_MAX_SUBFILING_CONFIG_BYTES,
+            4,
+            Some((&tight, &tight_state)),
+        );
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
+    }
+}

@@ -394,6 +394,13 @@ impl Dataset {
         Ok(())
     }
 
+    fn record_external_file_open(&self) -> Result<()> {
+        self.context
+            .security_state
+            .try_record_external_file_open(&self.context.security_limits)
+            .map_err(Error::ResourceLimit)
+    }
+
     fn open_vds_source(&self, source_file: &str) -> Result<Option<Hdf5File>> {
         if source_file == "." {
             return Ok(Some(Hdf5File {
@@ -411,9 +418,13 @@ impl Dataset {
             }
             self.context
                 .security_state
-                .try_record_external_file_open(&self.context.security_limits)
+                .check_external_file_open(&self.context.security_limits)
                 .map_err(Error::ResourceLimit)?;
-            return resolver.resolve_external_link(source_file);
+            let Some(file) = resolver.resolve_external_link(source_file)? else {
+                return Ok(None);
+            };
+            self.record_external_file_open()?;
+            return Ok(Some(file));
         }
         if is_abs {
             if !path.is_absolute() || !path.exists() {
@@ -421,9 +432,10 @@ impl Dataset {
             }
             self.context
                 .security_state
-                .try_record_external_file_open(&self.context.security_limits)
+                .check_external_file_open(&self.context.security_limits)
                 .map_err(Error::ResourceLimit)?;
             let file = io_guard::open_file_with_retry(path, self.context.file_open_policy.retry)?;
+            self.record_external_file_open()?;
             return self
                 .context
                 .open_child_file_at_path(file, path, Path::new("."))
@@ -438,15 +450,12 @@ impl Dataset {
             return Ok(None);
         };
         let rel = crate::normalize_resolver_path(source_file, "virtual dataset source")?;
-        self.context
-            .security_state
-            .try_record_external_file_open(&self.context.security_limits)
-            .map_err(Error::ResourceLimit)?;
         let Some(file) =
             open_external_file_within_base(base_dir, &rel, "virtual dataset source", source_file)?
         else {
             return Ok(None);
         };
+        self.record_external_file_open()?;
         let target_path = base_dir.join(&rel);
         self.context
             .open_child_file_at_path(file, &target_path, base_dir)
@@ -729,29 +738,54 @@ mod tests {
     #[test]
     fn open_vds_source_enforces_external_file_open_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ctx = crate::FileContext::new_for_test(
-            Arc::new(crate::storage::BytesStorage::new(Vec::new())),
-            8,
-        );
-        let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
-        ctx_mut.base_dir = Some(dir.path().to_path_buf());
-        ctx_mut.security_limits =
-            hdf5_core::SecurityLimits::untrusted().with_max_external_file_opens(1);
-        let ds = Dataset::new_for_test(
-            ctx,
-            "v",
-            crate::messages::datatype::Datatype::FixedPoint {
-                size: 4,
-                signed: true,
-                byte_order: crate::error::ByteOrder::LittleEndian,
-            },
-            vec![4],
-            crate::messages::layout::DataLayout::Compact { data: Vec::new() },
-        );
+        let src_a = dir.path().join("src_a.h5");
+        let src_b = dir.path().join("src_b.h5");
+        std::fs::write(&src_a, b"not-hdf5").unwrap();
+        std::fs::write(&src_b, b"not-hdf5").unwrap();
+
+        let make_ds = |limits: hdf5_core::SecurityLimits| {
+            let mut ctx = crate::FileContext::new_for_test(
+                Arc::new(crate::storage::BytesStorage::new(Vec::new())),
+                8,
+            );
+            let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+            ctx_mut.base_dir = Some(dir.path().to_path_buf());
+            ctx_mut.security_limits = limits;
+            Dataset::new_for_test(
+                ctx,
+                "v",
+                crate::messages::datatype::Datatype::FixedPoint {
+                    size: 4,
+                    signed: true,
+                    byte_order: crate::error::ByteOrder::LittleEndian,
+                },
+                vec![4],
+                crate::messages::layout::DataLayout::Compact { data: Vec::new() },
+            )
+        };
+
+        let ds = make_ds(hdf5_core::SecurityLimits::untrusted().with_max_external_file_opens(1));
+        // Missing/sparse VDS sources must not consume external_file_opens quota.
         assert!(ds.open_vds_source("missing_a.h5").unwrap().is_none());
-        assert!(matches!(
-            ds.open_vds_source("missing_b.h5"),
+        assert!(ds.open_vds_source("missing_b.h5").unwrap().is_none());
+        // First real file consumes slot 1 (then fails superblock parsing on dummy bytes).
+        assert!(!matches!(
+            ds.open_vds_source("src_a.h5"),
             Err(Error::ResourceLimit(_))
         ));
+        // Second real file exceeds limit 1.
+        assert!(matches!(
+            ds.open_vds_source("src_b.h5"),
+            Err(Error::ResourceLimit(_))
+        ));
+
+        // Default limits permit more than 256 legitimate VDS source opens.
+        let default_ds = make_ds(hdf5_core::SecurityLimits::default());
+        for _ in 0..300 {
+            assert!(!matches!(
+                default_ds.open_vds_source("src_a.h5"),
+                Err(Error::ResourceLimit(_))
+            ));
+        }
     }
 }

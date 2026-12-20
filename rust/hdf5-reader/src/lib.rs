@@ -1036,11 +1036,14 @@ impl FileContext {
             return Ok(None);
         };
         self.security_state
-            .try_record_external_file_open(&self.security_limits)
+            .check_external_file_open(&self.security_limits)
             .map_err(Error::ResourceLimit)?;
         let Some(storage) = resolver.resolve_external_file(filename)? else {
             return Ok(None);
         };
+        self.security_state
+            .try_record_external_file_open(&self.security_limits)
+            .map_err(Error::ResourceLimit)?;
         self.external_file_cache
             .lock()
             .insert(filename.to_string(), storage.clone());
@@ -1137,9 +1140,6 @@ impl FileContext {
         let Some(resolver) = self.external_link_resolver.as_ref() else {
             return Ok(None);
         };
-        self.security_state
-            .try_record_external_file_open(&self.security_limits)
-            .map_err(Error::ResourceLimit)?;
         let Some(file) = (if let Some(base_dir) = resolver.filesystem_base_dir() {
             let relative_path = normalize_resolver_path(filename, "external link")?;
             let Some(opened) = open_external_file_within_base(
@@ -1151,10 +1151,22 @@ impl FileContext {
             else {
                 return Ok(None);
             };
+            self.security_state
+                .try_record_external_file_open(&self.security_limits)
+                .map_err(Error::ResourceLimit)?;
             let target_path = base_dir.join(&relative_path);
             Some(self.open_child_file_at_path(opened, &target_path, base_dir)?)
         } else {
-            resolver.resolve_external_link(filename)?
+            self.security_state
+                .check_external_file_open(&self.security_limits)
+                .map_err(Error::ResourceLimit)?;
+            let resolved = resolver.resolve_external_link(filename)?;
+            if resolved.is_some() {
+                self.security_state
+                    .try_record_external_file_open(&self.security_limits)
+                    .map_err(Error::ResourceLimit)?;
+            }
+            resolved
         }) else {
             return Ok(None);
         };

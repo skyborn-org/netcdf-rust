@@ -345,6 +345,27 @@ impl FractalHeap {
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
     ) -> Result<Vec<u8>> {
+        let limits = SecurityLimits::default();
+        let state = SecurityState::new();
+        self.get_object_with_security(
+            heap_id,
+            file_data,
+            offset_size,
+            length_size,
+            filter_registry,
+            Some((&limits, &state)),
+        )
+    }
+
+    pub(crate) fn get_object_with_security(
+        &self,
+        heap_id: &[u8],
+        file_data: &[u8],
+        offset_size: u8,
+        length_size: u8,
+        filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Vec<u8>> {
         match self.heap_id_kind(heap_id)? {
             HeapIdKind::Managed => self.get_managed_object_impl(
                 heap_id,
@@ -352,6 +373,7 @@ impl FractalHeap {
                 offset_size,
                 length_size,
                 filter_registry,
+                security,
             ),
             HeapIdKind::Huge => self.get_huge_object(
                 heap_id,
@@ -359,6 +381,7 @@ impl FractalHeap {
                 offset_size,
                 length_size,
                 filter_registry,
+                security,
             ),
             HeapIdKind::Tiny => self.decode_tiny_object(heap_id),
         }
@@ -525,6 +548,7 @@ impl FractalHeap {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         let (heap_offset, obj_length) = self.decode_managed_heap_id(heap_id)?;
 
@@ -533,7 +557,7 @@ impl FractalHeap {
         }
 
         let location = self.find_direct_block(heap_offset, file_data, offset_size, length_size)?;
-        let block = self.load_direct_block(file_data, location, filter_registry)?;
+        let block = self.load_direct_block(file_data, location, filter_registry, security)?;
         self.verify_direct_block_bytes(&block, offset_size)?;
         let offset_in_block = heap_offset
             .checked_sub(location.block_offset_in_heap)
@@ -632,6 +656,7 @@ impl FractalHeap {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         let location = self.resolve_huge_object_location(
             heap_id,
@@ -658,7 +683,7 @@ impl FractalHeap {
         let bytes = file_data
             .get(start..end)
             .ok_or(Error::OffsetOutOfBounds(location.address))?;
-        self.decode_huge_object_bytes(bytes, location, filter_registry, None)
+        self.decode_huge_object_bytes(bytes, location, filter_registry, security)
     }
 
     fn get_huge_object_storage(
@@ -715,6 +740,7 @@ impl FractalHeap {
         file_data: &[u8],
         location: DirectBlockLocation,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         let read_len = location.filtered_size.unwrap_or(location.block_size);
         let start = usize::try_from(location.address)
@@ -735,29 +761,7 @@ impl FractalHeap {
         let raw = file_data
             .get(start..end)
             .ok_or(Error::OffsetOutOfBounds(location.address))?;
-        let block = if location.filtered_size.is_some() {
-            self.apply_heap_filters(
-                raw,
-                location.filter_mask,
-                location.block_size,
-                "filtered fractal heap direct block",
-                filter_registry,
-                None,
-            )?
-        } else {
-            raw.to_vec()
-        };
-        let expected = usize::try_from(location.block_size).map_err(|_| {
-            Error::InvalidData("fractal heap direct block size exceeds platform usize".into())
-        })?;
-        if block.len() != expected {
-            return Err(Error::InvalidData(format!(
-                "fractal heap direct block has {} bytes, expected {} bytes",
-                block.len(),
-                expected
-            )));
-        }
-        Ok(block)
+        self.decode_direct_block_bytes(raw, location, filter_registry, security)
     }
 
     fn load_direct_block_storage(
@@ -773,9 +777,19 @@ impl FractalHeap {
             Error::InvalidData("fractal heap direct block size exceeds platform usize".into())
         })?;
         let bytes = storage.read_range(location.address, len)?;
+        self.decode_direct_block_bytes(bytes.as_ref(), location, filter_registry, security)
+    }
+
+    fn decode_direct_block_bytes(
+        &self,
+        raw: &[u8],
+        location: DirectBlockLocation,
+        filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Vec<u8>> {
         let block = if location.filtered_size.is_some() {
             self.apply_heap_filters(
-                bytes.as_ref(),
+                raw,
                 location.filter_mask,
                 location.block_size,
                 "filtered fractal heap direct block",
@@ -785,10 +799,10 @@ impl FractalHeap {
         } else {
             if let Some((limits, state)) = security {
                 state
-                    .try_reserve_alloc(bytes.len(), limits)
+                    .try_reserve_alloc(raw.len(), limits)
                     .map_err(Error::ResourceLimit)?;
             }
-            bytes.to_vec()
+            raw.to_vec()
         };
         let expected = usize::try_from(location.block_size).map_err(|_| {
             Error::InvalidData("fractal heap direct block size exceeds platform usize".into())
@@ -2764,5 +2778,34 @@ mod tests {
             Some((&alloc_limits, &alloc_state)),
         );
         assert!(matches!(err, Err(Error::ResourceLimit(_))));
+
+        // In-memory direct block and huge object paths must also honor security limits.
+        let loc = DirectBlockLocation {
+            address: 0,
+            block_size: plain.len() as u64,
+            block_offset_in_heap: 0,
+            filtered_size: Some(compressed.len() as u64),
+            filter_mask: 0,
+        };
+        let direct_state = SecurityState::new();
+        assert!(heap
+            .load_direct_block(&compressed, loc, None, Some((&ratio_limits, &direct_state)))
+            .is_err());
+        let huge_loc = HugeObjectLocation {
+            address: 0,
+            disk_length: compressed.len() as u64,
+            memory_length: Some(plain.len() as u64),
+            filter_mask: 0,
+        };
+        let huge_state = SecurityState::new();
+        assert!(matches!(
+            heap.decode_huge_object_bytes(
+                &compressed,
+                huge_loc,
+                None,
+                Some((&alloc_limits, &huge_state)),
+            ),
+            Err(Error::ResourceLimit(_))
+        ));
     }
 }

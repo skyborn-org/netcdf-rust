@@ -83,19 +83,24 @@ pub(crate) fn open_confined_file(
     Ok(Some(Arc::new(FileStorage::from_file(file)?)))
 }
 
-/// Open a confined relative path while counting the open against `security`.
+/// Open a confined relative path while counting actual opens against `security`.
+///
+/// Missing files return `Ok(None)` without consuming quota.
 pub(crate) fn open_confined_file_with_security(
     base_dir: &Path,
     filename: &str,
     description: &str,
     security: Option<(&SecurityLimits, &SecurityState)>,
 ) -> Result<Option<DynStorage>> {
+    let Some(storage) = open_confined_file(base_dir, filename, description)? else {
+        return Ok(None);
+    };
     if let Some((limits, state)) = security {
         state
             .try_record_external_file_open(limits)
             .map_err(Error::ResourceLimit)?;
     }
-    open_confined_file(base_dir, filename, description)
+    Ok(Some(storage))
 }
 
 /// Open a required confined relative path while counting the open against `security`.

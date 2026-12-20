@@ -3534,10 +3534,12 @@ impl Dataset {
         }
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
-        self.context
-            .security_state
-            .try_reserve_alloc(expected_len, &self.context.security_limits)
-            .map_err(Error::ResourceLimit)?;
+        if self.chunk_cache.capacity_bytes() == 0 {
+            self.context
+                .security_state
+                .try_reserve_alloc(expected_len, &self.context.security_limits)
+                .map_err(Error::ResourceLimit)?;
+        }
         if entries.len() == 1 {
             let res = self.with_exact_chunk_bytes(
                 &entries[0],
@@ -3601,10 +3603,12 @@ impl Dataset {
         }
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
-        self.context
-            .security_state
-            .try_reserve_alloc(expected_len, &self.context.security_limits)
-            .map_err(Error::ResourceLimit)?;
+        if self.chunk_cache.capacity_bytes() == 0 {
+            self.context
+                .security_state
+                .try_reserve_alloc(expected_len, &self.context.security_limits)
+                .map_err(Error::ResourceLimit)?;
+        }
         if entries.len() == 1 {
             let res = self.with_exact_chunk_bytes(
                 &entries[0],
@@ -4238,10 +4242,6 @@ impl Dataset {
         };
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
-        self.context
-            .security_state
-            .try_reserve_alloc(expected_len, &self.context.security_limits)
-            .map_err(Error::ResourceLimit)?;
 
         self.chunk_cache.get_or_insert_with(cache_key, || {
             let owned_raw;
@@ -7293,6 +7293,86 @@ mod tests {
         );
         assert!(matches!(
             chunked.decode_and_cache_raw_chunk(&[0u8; 32], &[0], 0, &[8], 4),
+            Err(Error::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn cached_chunk_alloc_budget_charges_once_per_miss_and_zero_on_hits() {
+        let mut backing = vec![0u8; 48];
+        for (idx, chunk) in backing.chunks_exact_mut(16).enumerate() {
+            chunk.fill((idx + 1) as u8);
+        }
+        let mut ctx = test_context_with_storage(Arc::new(BytesStorage::new(backing)), 8);
+        let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+        ctx_mut.security_limits = crate::SecurityLimits::untrusted().with_max_total_alloc_bytes(32);
+
+        let ds = Dataset::new_for_test(
+            ctx,
+            "cached_budget",
+            Datatype::FixedPoint {
+                size: 4,
+                signed: true,
+                byte_order: ByteOrder::LittleEndian,
+            },
+            vec![12],
+            DataLayout::Compact { data: Vec::new() },
+        );
+        let c0 = chunk_index::ChunkEntry {
+            address: 0,
+            size: 16,
+            filter_mask: 0,
+            offsets: vec![0],
+        };
+        let c1 = chunk_index::ChunkEntry {
+            address: 16,
+            size: 16,
+            filter_mask: 0,
+            offsets: vec![4],
+        };
+        let c2 = chunk_index::ChunkEntry {
+            address: 32,
+            size: 16,
+            filter_mask: 0,
+            offsets: vec![8],
+        };
+
+        // First miss on c0 charges 16 bytes; repeated reads hit cache and charge 0.
+        for _ in 0..4 {
+            let data = ds
+                .load_chunk_data_with_bytes(&c0, 0, &[4], 4, None)
+                .unwrap();
+            assert_eq!(data.len(), 16);
+        }
+        // visit_chunks on cached dataset must not pre-charge before consulting cache.
+        let mut seen = 0usize;
+        ds.visit_chunks(std::slice::from_ref(&c0), 0, &[4], 4, |_entry, bytes| {
+            seen += bytes.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 16);
+
+        // Second distinct chunk brings cumulative allocation to exactly 32 == limit.
+        ds.visit_chunks(std::slice::from_ref(&c1), 0, &[4], 4, |_entry, bytes| {
+            assert_eq!(bytes[0], 2);
+            Ok(())
+        })
+        .unwrap();
+        // Re-reading both cached chunks continues to succeed (0 extra bytes charged).
+        assert_eq!(
+            ds.load_chunk_data_with_bytes(&c0, 0, &[4], 4, None)
+                .unwrap()[0],
+            1
+        );
+        assert_eq!(
+            ds.load_chunk_data_with_bytes(&c1, 0, &[4], 4, None)
+                .unwrap()[0],
+            2
+        );
+        // Third distinct chunk exceeds the 32-byte budget.
+        assert!(matches!(
+            ds.load_chunk_data_with_bytes(&c2, 0, &[4], 4, None),
             Err(Error::ResourceLimit(_))
         ));
     }
