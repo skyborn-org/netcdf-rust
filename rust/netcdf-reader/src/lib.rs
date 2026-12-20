@@ -50,9 +50,10 @@ pub use hdf5_reader::storage::DynStorage;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
     BlockCacheStats, BlockCacheStorage, BytesStorage, ChunkCacheConfig, ChunkCacheStats,
-    ChunkManifest, DatasetChunk, DatasetChunkIterator, ExternalFileResolver, ExternalLinkResolver,
-    FileStorage, FilesystemExternalFileResolver, FilesystemExternalLinkResolver, ManifestLayout,
-    MmapStorage, RangeRequestStorage, Storage, StorageBuffer,
+    ChunkManifest, ChunkSlicePlan, Dataset, DatasetChunk, DatasetChunkIterator,
+    ExternalFileResolver, ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
+    FilesystemExternalLinkResolver, ManifestLayout, MmapStorage, RangeRequestStorage, Storage,
+    StorageBuffer, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
 };
 pub use types::*;
 pub use unpack::UnpackDtype;
@@ -1189,6 +1190,20 @@ impl NcFile {
         }
     }
 
+    /// Read a slice (hyperslab) of a variable directly into a caller-provided buffer.
+    pub fn read_variable_slice_into<T: NcReadable>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        dst: &mut [T],
+    ) -> Result<()> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_variable_slice_into::<T>(name, selection, dst),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => Ok(n.read_variable_slice_into::<T>(name, selection, dst)?),
+        }
+    }
+
     /// Read a slice (hyperslab) using chunk-level parallelism when available.
     ///
     /// For NetCDF-4 chunked datasets, overlapping chunks are decompressed in
@@ -1203,6 +1218,81 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_slice_parallel::<T>(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_slice_parallel::<T>(name, selection)?),
+        }
+    }
+
+    /// Read a slice directly into `dst` using chunk-level parallelism when available.
+    #[cfg(feature = "rayon")]
+    pub fn read_variable_slice_into_parallel<T: NcReadable>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        dst: &mut [T],
+    ) -> Result<()> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                c.read_variable_slice_into_parallel::<T>(name, selection, dst)
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => {
+                Ok(n.read_variable_slice_into_parallel::<T>(name, selection, dst)?)
+            }
+        }
+    }
+
+    /// Read a slice using the provided Rayon thread pool when available.
+    #[cfg(feature = "rayon")]
+    pub fn read_variable_slice_in_pool<T: NcReadable>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        pool: &ThreadPool,
+    ) -> Result<ArrayD<T>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                pool.install(|| c.read_variable_slice_parallel::<T>(name, selection))
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => Ok(n.read_variable_slice_in_pool::<T>(name, selection, pool)?),
+        }
+    }
+
+    /// Read a slice directly into `dst` using the provided Rayon thread pool.
+    #[cfg(feature = "rayon")]
+    pub fn read_variable_slice_into_in_pool<T: NcReadable>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        dst: &mut [T],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                pool.install(|| c.read_variable_slice_into_parallel::<T>(name, selection, dst))
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => {
+                Ok(n.read_variable_slice_into_in_pool::<T>(name, selection, dst, pool)?)
+            }
+        }
+    }
+
+    /// Export a precomputed offset-sorted coalesced chunk plan for a NetCDF-4
+    /// variable so callers can run flat cross-file work-stealing directly into
+    /// a single shared output allocation. Returns `Ok(None)` for classic files.
+    #[cfg(feature = "netcdf4")]
+    pub fn prepare_chunk_slice_plan<T: NcReadable>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        max_gap_bytes: u64,
+        max_span_bytes: u64,
+    ) -> Result<Option<(Dataset, ChunkSlicePlan)>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(None),
+            NcFileInner::Nc4(n) => {
+                n.prepare_chunk_slice_plan::<T>(name, selection, max_gap_bytes, max_span_bytes)
+            }
         }
     }
 
@@ -1403,7 +1493,15 @@ impl CfDecode {
     }
 }
 
-struct PreparedCfDecode {
+#[cfg(feature = "netcdf4")]
+#[derive(Clone, Copy)]
+pub(crate) enum FastScale {
+    None,
+    F32 { scale: f32, offset: f32 },
+    F64 { scale: f64, offset: f64 },
+}
+
+pub(crate) struct PreparedCfDecode {
     mode: CfDecode,
     sign: Option<unpack::SignParams>,
     mask: Option<masked::ResolvedMaskParams>,
@@ -1411,6 +1509,47 @@ struct PreparedCfDecode {
 }
 
 impl PreparedCfDecode {
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn flip_signedness(&self) -> bool {
+        self.sign.is_some()
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn single_fill_i128(&self) -> Option<Option<i128>> {
+        self.mask
+            .as_ref()
+            .map_or(Some(None), masked::ResolvedMaskParams::single_fill_i128)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn single_fill_f64(&self) -> Option<Option<f64>> {
+        self.mask
+            .as_ref()
+            .map_or(Some(None), masked::ResolvedMaskParams::single_fill_f64)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn fast_scale(&self) -> FastScale {
+        if self.mode == CfDecode::Mask {
+            return FastScale::None;
+        }
+        let Some(u) = self.unpack else {
+            return FastScale::None;
+        };
+        if u.scale_factor == 1.0 && u.add_offset == 0.0 {
+            return FastScale::None;
+        }
+        match u.preferred_dtype {
+            UnpackDtype::Float32 => FastScale::F32 {
+                scale: u.scale_factor as f32,
+                offset: u.add_offset as f32,
+            },
+            UnpackDtype::Float64 => FastScale::F64 {
+                scale: u.scale_factor,
+                offset: u.add_offset,
+            },
+        }
+    }
     fn from_variable(var: &NcVariable, mode: CfDecode, mask_default_fill: bool) -> Result<Self> {
         let sign = unpack::SignParams::from_variable(var);
         let mask = if mode != CfDecode::Unpack {
@@ -1435,7 +1574,7 @@ impl PreparedCfDecode {
         })
     }
 
-    fn decode_int_f64(&self, raw: i128) -> f64 {
+    pub(crate) fn decode_int_f64(&self, raw: i128) -> f64 {
         let val = self.sign.map_or(raw, |s| s.reinterpret_i128(raw));
         let (masked_out, unpacked) = self.check_int_mask(val);
         if masked_out {
@@ -1451,7 +1590,7 @@ impl PreparedCfDecode {
         }
     }
 
-    fn decode_int_f32(&self, raw: i128) -> f32 {
+    pub(crate) fn decode_int_f32(&self, raw: i128) -> f32 {
         let val = self.sign.map_or(raw, |s| s.reinterpret_i128(raw));
         let (masked_out, unpacked) = self.check_int_mask(val);
         if masked_out {
@@ -1485,7 +1624,7 @@ impl PreparedCfDecode {
         (false, None)
     }
 
-    fn decode_float_f64(&self, val: f64) -> f64 {
+    pub(crate) fn decode_float_f64(&self, val: f64) -> f64 {
         let (masked_out, unpacked) = self.check_float_mask(val);
         if masked_out {
             return f64::NAN;
@@ -1499,7 +1638,7 @@ impl PreparedCfDecode {
         }
     }
 
-    fn decode_float_f32(&self, val: f64) -> f32 {
+    pub(crate) fn decode_float_f32(&self, val: f64) -> f32 {
         let (masked_out, unpacked) = self.check_float_mask(val);
         if masked_out {
             return f32::NAN;
@@ -1639,6 +1778,54 @@ impl NcFile {
         )
     }
 
+    /// Read a slice with fused CF masking/unpacking directly into `dst` (`f64`).
+    pub fn read_variable_slice_decoded_into_f64(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mask: bool,
+        unpack_values: bool,
+        mask_default_fill: bool,
+        dst: &mut [f64],
+    ) -> Result<()> {
+        let mode = CfDecode::from_flags(mask, unpack_values)?;
+        self.read_slice_decoded_into_out(name, selection, mode, mask_default_fill, dst)
+    }
+
+    /// Read a slice with fused CF masking/unpacking directly into `dst` (`f32`).
+    pub fn read_variable_slice_decoded_into_f32(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mask: bool,
+        unpack_values: bool,
+        mask_default_fill: bool,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let mode = CfDecode::from_flags(mask, unpack_values)?;
+        self.read_slice_decoded_into_out(name, selection, mode, mask_default_fill, dst)
+    }
+
+    fn read_slice_decoded_into_out<Out: CfFloatOut>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mode: CfDecode,
+        mask_default_fill: bool,
+        dst: &mut [Out],
+    ) -> Result<()> {
+        let var = self.variable(name)?;
+        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
+        #[cfg(feature = "netcdf4")]
+        if let NcFileInner::Nc4(n) = &self.inner {
+            if n.try_read_variable_slice_decoded(name, selection, &prepared, dst, false)? {
+                return Ok(());
+            }
+        }
+        let arr = self.decode_native_slice_out::<Out>(name, &var.dtype, selection, &prepared)?;
+        copy_decoded_into_slice(&arr, dst)
+    }
+
     fn decode_variable_slice_f64(
         &self,
         name: &str,
@@ -1646,15 +1833,7 @@ impl NcFile {
         mode: CfDecode,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
-        decode_native_array!(
-            &var.dtype,
-            &prepared,
-            decode_int_f64,
-            decode_float_f64,
-            |T| self.read_variable_slice::<T>(name, selection)
-        )
+        self.decode_slice_out::<f64>(name, selection, mode, mask_default_fill)
     }
 
     fn decode_variable_slice_f32(
@@ -1664,16 +1843,194 @@ impl NcFile {
         mode: CfDecode,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f32>> {
+        self.decode_slice_out::<f32>(name, selection, mode, mask_default_fill)
+    }
+
+    fn decode_slice_out<Out: CfFloatOut>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mode: CfDecode,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<Out>> {
         let var = self.variable(name)?;
         let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
-        decode_native_array!(
-            &var.dtype,
-            &prepared,
-            decode_int_f32,
-            decode_float_f32,
-            |T| self.read_variable_slice::<T>(name, selection)
-        )
+        #[cfg(feature = "netcdf4")]
+        if let NcFileInner::Nc4(n) = &self.inner {
+            if let Some(arr) =
+                n.try_read_variable_slice_decoded_array::<Out>(name, selection, &prepared, false)?
+            {
+                return Ok(arr);
+            }
+        }
+        self.decode_native_slice_out::<Out>(name, &var.dtype, selection, &prepared)
     }
+
+    fn decode_native_slice_out<Out: CfFloatOut>(
+        &self,
+        name: &str,
+        dtype: &NcType,
+        selection: &NcSliceInfo,
+        prepared: &PreparedCfDecode,
+    ) -> Result<ArrayD<Out>> {
+        match dtype {
+            NcType::Byte => Ok(self
+                .read_variable_slice::<i8>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UByte => Ok(self
+                .read_variable_slice::<u8>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Short => Ok(self
+                .read_variable_slice::<i16>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UShort => Ok(self
+                .read_variable_slice::<u16>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Int => Ok(self
+                .read_variable_slice::<i32>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UInt => Ok(self
+                .read_variable_slice::<u32>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Int64 => Ok(self
+                .read_variable_slice::<i64>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UInt64 => Ok(self
+                .read_variable_slice::<u64>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Float => Ok(self
+                .read_variable_slice::<f32>(name, selection)?
+                .mapv(|v| Out::decode_float(prepared, f64::from(v)))),
+            NcType::Double => Ok(self
+                .read_variable_slice::<f64>(name, selection)?
+                .mapv(|v| Out::decode_float(prepared, v))),
+            other => Err(Error::TypeMismatch {
+                expected: "numeric type".to_string(),
+                actual: format!("{other:?}"),
+            }),
+        }
+    }
+}
+
+pub(crate) trait CfFloatOut: Copy + Send + Sync {
+    #[cfg(feature = "netcdf4")]
+    const NAN: Self;
+    #[cfg(feature = "netcdf4")]
+    fn from_f64(val: f64) -> Self;
+    #[cfg(feature = "netcdf4")]
+    fn from_f32_unpacked(val: f32) -> Self;
+    fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self;
+    fn decode_float(prepared: &PreparedCfDecode, val: f64) -> Self;
+}
+
+impl CfFloatOut for f64 {
+    #[cfg(feature = "netcdf4")]
+    const NAN: Self = f64::NAN;
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f64(val: f64) -> Self {
+        val
+    }
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f32_unpacked(val: f32) -> Self {
+        f64::from(val)
+    }
+    #[inline(always)]
+    fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self {
+        prepared.decode_int_f64(raw)
+    }
+    #[inline(always)]
+    fn decode_float(prepared: &PreparedCfDecode, val: f64) -> Self {
+        prepared.decode_float_f64(val)
+    }
+}
+
+impl CfFloatOut for f32 {
+    #[cfg(feature = "netcdf4")]
+    const NAN: Self = f32::NAN;
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f64(val: f64) -> Self {
+        val as f32
+    }
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f32_unpacked(val: f32) -> Self {
+        val
+    }
+    #[inline(always)]
+    fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self {
+        prepared.decode_int_f32(raw)
+    }
+    #[inline(always)]
+    fn decode_float(prepared: &PreparedCfDecode, val: f64) -> Self {
+        prepared.decode_float_f32(val)
+    }
+}
+
+fn copy_decoded_into_slice<T: Copy>(arr: &ArrayD<T>, dst: &mut [T]) -> Result<()> {
+    let values = arr
+        .as_slice_memory_order()
+        .ok_or_else(|| Error::InvalidData("decoded slice is not contiguous".into()))?;
+    if values.len() != dst.len() {
+        return Err(Error::InvalidData(format!(
+            "destination has {} elements, selection requires {}",
+            dst.len(),
+            values.len()
+        )));
+    }
+    dst.copy_from_slice(values);
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn storage_from_file(file: File, mode: NcStorageMode) -> Result<DynStorage> {
+    match mode {
+        NcStorageMode::Mmap => {
+            // SAFETY: caller opted into read-only memory mapping via `NcStorageMode::Mmap`;
+            // file must not be concurrently modified or truncated.
+            let mmap = unsafe { Mmap::map(&file)? };
+            Ok(Arc::new(MmapStorage::new(mmap)))
+        }
+        NcStorageMode::BlockCache => {
+            let inner: DynStorage = Arc::new(FileStorage::from_file(file)?);
+            Ok(Arc::new(BlockCacheStorage::with_defaults(inner)))
+        }
+        NcStorageMode::Auto | NcStorageMode::File => Ok(Arc::new(FileStorage::from_file(file)?)),
+    }
+}
+
+/// Return the active Rayon thread-pool width (`1` when compiled without `rayon`).
+#[inline]
+pub fn active_rayon_threads() -> usize {
+    #[cfg(feature = "rayon")]
+    {
+        rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        1
+    }
+}
+
+/// Run `f(idx)` for `0..count`, stealing across the active Rayon pool when
+/// `parallel` is true and `count > 1`.
+pub fn try_for_each_indexed<E, F>(count: usize, parallel: bool, f: F) -> std::result::Result<(), E>
+where
+    E: Send,
+    F: Fn(usize) -> std::result::Result<(), E> + Sync,
+{
+    #[cfg(feature = "rayon")]
+    if parallel && count > 1 {
+        use rayon::prelude::*;
+        return (0..count).into_par_iter().try_for_each(&f);
+    }
+    let _ = parallel;
+    for idx in 0..count {
+        f(idx)?;
+    }
+    Ok(())
 }
 
 /// Configuration options for opening a NetCDF file.
@@ -1964,7 +2321,8 @@ impl NcFile {
             NcFormat::Nc4 | NcFormat::Nc4Classic => {
                 #[cfg(feature = "netcdf4")]
                 {
-                    let nc4 = nc4::Nc4File::open_with_options(path, options)?;
+                    let storage = storage_from_file(file, options.storage_mode)?;
+                    let nc4 = nc4::Nc4File::from_storage_with_options(storage, options)?;
                     Ok(NcFile::from_nc4(nc4))
                 }
                 #[cfg(not(feature = "netcdf4"))]

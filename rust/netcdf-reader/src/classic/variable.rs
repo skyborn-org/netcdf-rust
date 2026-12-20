@@ -452,7 +452,7 @@ impl ClassicFile {
         check_selection_fits_file::<u8>(var, &resolved, self.storage.len())?;
         check_selection_budget::<u8>(var, &resolved, self.max_read_bytes)?;
 
-        self.read_resolved_slice_maybe_parallel::<u8>(var, &resolved)
+        self.read_resolved_slice_alloc::<u8>(var, &resolved, cfg!(feature = "rayon"))
     }
 
     /// Read raw byte slices from an `NC_CHAR` hyperslab, splitting along the trailing axis.
@@ -504,17 +504,26 @@ impl ClassicFile {
         check_selection_fits_file::<T>(var, &resolved, self.storage.len())?;
         check_selection_budget::<T>(var, &resolved, self.max_read_bytes)?;
 
-        if !var.is_record_var {
-            return read_non_record_variable_slice_direct(&self.storage, var, &resolved);
-        }
+        self.read_resolved_slice_alloc::<T>(var, &resolved, false)
+    }
 
-        read_record_variable_slice_direct(
-            &self.storage,
+    /// Read a slice (hyperslab) directly into a caller-provided typed buffer.
+    pub fn read_variable_slice_into<T: NcReadType>(
+        &self,
+        name: &str,
+        selection: &crate::types::NcSliceInfo,
+        dst: &mut [T],
+    ) -> Result<()> {
+        let var = self.find_typed_variable::<T>(name)?;
+        let resolved = resolve_classic_selection(
             var,
-            self.numrecs,
-            self.record_stride,
-            &resolved,
-        )
+            selection,
+            if var.is_record_var { self.numrecs } else { 0 },
+        )?;
+        check_selection_fits_file::<T>(var, &resolved, self.storage.len())?;
+        check_selection_budget::<T>(var, &resolved, self.max_read_bytes)?;
+        check_slice_dst_len(dst.len(), resolved.result_elements)?;
+        self.read_resolved_slice_into::<T, T>(var, &resolved, dst, false)
     }
 
     /// Read a variable slice using Rayon for large planned byte ranges.
@@ -533,7 +542,90 @@ impl ClassicFile {
         check_selection_fits_file::<T>(var, &resolved, self.storage.len())?;
         check_selection_budget::<T>(var, &resolved, self.max_read_bytes)?;
 
-        self.read_resolved_slice_maybe_parallel::<T>(var, &resolved)
+        self.read_resolved_slice_alloc::<T>(var, &resolved, true)
+    }
+
+    /// Read a variable slice directly into `dst` using Rayon for large planned byte ranges.
+    #[cfg(feature = "rayon")]
+    pub fn read_variable_slice_into_parallel<T: NcReadType>(
+        &self,
+        name: &str,
+        selection: &crate::types::NcSliceInfo,
+        dst: &mut [T],
+    ) -> Result<()> {
+        let var = self.find_typed_variable::<T>(name)?;
+        let resolved = resolve_classic_selection(
+            var,
+            selection,
+            if var.is_record_var { self.numrecs } else { 0 },
+        )?;
+        check_selection_fits_file::<T>(var, &resolved, self.storage.len())?;
+        check_selection_budget::<T>(var, &resolved, self.max_read_bytes)?;
+        check_slice_dst_len(dst.len(), resolved.result_elements)?;
+        self.read_resolved_slice_into::<T, T>(var, &resolved, dst, true)
+    }
+
+    fn read_resolved_slice_alloc<T: NcReadType>(
+        &self,
+        var: &NcVariable,
+        resolved: &ResolvedClassicSelection,
+        parallel: bool,
+    ) -> Result<ArrayD<T>> {
+        let mut values = data::try_uninit_vec::<T>(resolved.result_elements)?;
+        self.read_resolved_slice_into::<T, MaybeUninit<T>>(var, resolved, &mut values, parallel)?;
+        // SAFETY: `read_resolved_slice_into` initializes all `resolved.result_elements` slots.
+        let values = unsafe { data::assume_init_vec(values) };
+        debug_assert_eq!(values.len(), resolved.result_elements);
+        ArrayD::from_shape_vec(ndarray::IxDyn(&resolved.result_shape), values)
+            .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")))
+    }
+
+    fn read_resolved_slice_into<T: NcReadType, S: data::NcSlot<T> + Send>(
+        &self,
+        var: &NcVariable,
+        resolved: &ResolvedClassicSelection,
+        dst: &mut [S],
+        parallel: bool,
+    ) -> Result<()> {
+        if resolved.result_elements == 0 {
+            return Ok(());
+        }
+        if !var.is_record_var {
+            #[cfg(feature = "rayon")]
+            if parallel {
+                return read_non_record_variable_slice_into_parallel::<T, S>(
+                    &self.storage,
+                    var,
+                    resolved,
+                    dst,
+                );
+            }
+            #[cfg(not(feature = "rayon"))]
+            let _ = parallel;
+            return read_non_record_variable_slice_into::<T, S>(&self.storage, var, resolved, dst);
+        }
+
+        #[cfg(feature = "rayon")]
+        if parallel {
+            return read_record_variable_slice_into_parallel::<T, S>(
+                &self.storage,
+                var,
+                self.numrecs,
+                self.record_stride,
+                resolved,
+                dst,
+            );
+        }
+        #[cfg(not(feature = "rayon"))]
+        let _ = parallel;
+        read_record_variable_slice_into::<T, S>(
+            &self.storage,
+            var,
+            self.numrecs,
+            self.record_stride,
+            resolved,
+            dst,
+        )
     }
 
     /// Read a slice with automatic type promotion to f64.
@@ -574,41 +666,6 @@ impl ClassicFile {
         #[cfg(not(feature = "rayon"))]
         {
             self.read_variable_slice::<T>(name, selection)
-        }
-    }
-
-    fn read_resolved_slice_maybe_parallel<T: NcReadType>(
-        &self,
-        var: &NcVariable,
-        resolved: &ResolvedClassicSelection,
-    ) -> Result<ArrayD<T>> {
-        #[cfg(feature = "rayon")]
-        {
-            if !var.is_record_var {
-                read_non_record_variable_slice_parallel(&self.storage, var, resolved)
-            } else {
-                read_record_variable_slice_parallel(
-                    &self.storage,
-                    var,
-                    self.numrecs,
-                    self.record_stride,
-                    resolved,
-                )
-            }
-        }
-        #[cfg(not(feature = "rayon"))]
-        {
-            if !var.is_record_var {
-                read_non_record_variable_slice_direct(&self.storage, var, resolved)
-            } else {
-                read_record_variable_slice_direct(
-                    &self.storage,
-                    var,
-                    self.numrecs,
-                    self.record_stride,
-                    resolved,
-                )
-            }
         }
     }
 
@@ -899,44 +956,50 @@ fn check_selection_fits_file<T: NcReadType>(
     }
 }
 
-fn read_non_record_variable_slice_direct<T: NcReadType>(
-    storage: &ClassicStorage,
-    var: &NcVariable,
-    resolved: &ResolvedClassicSelection,
-) -> Result<ArrayD<T>> {
-    let shape = variable_shape_for_selection(var, 0);
-    build_array_from_contiguous_selection::<T>(storage, var.data_offset, &shape, resolved)
+fn check_slice_dst_len(actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        return Err(Error::InvalidData(format!(
+            "destination slice has {actual} elements, selection requires {expected}"
+        )));
+    }
+    Ok(())
 }
 
-#[cfg(feature = "rayon")]
-fn read_non_record_variable_slice_parallel<T: NcReadType>(
+fn read_non_record_variable_slice_into<T: NcReadType, S: data::NcSlot<T>>(
     storage: &ClassicStorage,
     var: &NcVariable,
     resolved: &ResolvedClassicSelection,
-) -> Result<ArrayD<T>> {
-    use ndarray::IxDyn;
-
+    dst: &mut [S],
+) -> Result<()> {
     let shape = variable_shape_for_selection(var, 0);
     let plan = build_contiguous_selection_plan::<T>(&shape, &resolved.dims)?;
     let spans = plan_contiguous_selection_spans(var.data_offset, &plan, resolved.result_elements)?;
-    let values = read_planned_spans_maybe_parallel::<T>(storage, &spans, resolved.result_elements)?;
-
-    ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), values)
-        .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")))
+    read_planned_spans_serial_into::<T, S>(storage, &spans, dst)
 }
 
-fn read_record_variable_slice_direct<T: NcReadType>(
+#[cfg(feature = "rayon")]
+fn read_non_record_variable_slice_into_parallel<T: NcReadType, S: data::NcSlot<T> + Send>(
+    storage: &ClassicStorage,
+    var: &NcVariable,
+    resolved: &ResolvedClassicSelection,
+    dst: &mut [S],
+) -> Result<()> {
+    let shape = variable_shape_for_selection(var, 0);
+    let plan = build_contiguous_selection_plan::<T>(&shape, &resolved.dims)?;
+    let spans = plan_contiguous_selection_spans(var.data_offset, &plan, resolved.result_elements)?;
+    read_planned_spans_maybe_parallel_into::<T, S>(storage, &spans, dst)
+}
+
+fn read_record_variable_slice_into<T: NcReadType, S: data::NcSlot<T>>(
     storage: &ClassicStorage,
     var: &NcVariable,
     numrecs: u64,
     record_stride: u64,
     resolved: &ResolvedClassicSelection,
-) -> Result<ArrayD<T>> {
-    use ndarray::IxDyn;
-
+    dst: &mut [S],
+) -> Result<()> {
     if resolved.result_elements == 0 {
-        return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), Vec::new())
-            .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")));
+        return Ok(());
     }
 
     let shape = variable_shape_for_selection(var, numrecs);
@@ -952,7 +1015,6 @@ fn read_record_variable_slice_direct<T: NcReadType>(
     let inner_dims = inner_dims_slice.to_vec();
     let inner_elements = selection_result_elements(&inner_dims)?;
     let inner_plan = build_contiguous_selection_plan::<T>(inner_shape, &inner_dims)?;
-    let mut values = data::try_uninit_vec::<T>(resolved.result_elements)?;
     let context = RecordSliceContext {
         storage,
         base_offset: var.data_offset,
@@ -963,35 +1025,28 @@ fn read_record_variable_slice_direct<T: NcReadType>(
 
     match record_dim {
         ResolvedClassicSelectionDim::Index(record) => {
-            read_records_slice_into::<T>(&context, *record, 1, 1, &mut values)?;
+            read_records_slice_into::<T, S>(&context, *record, 1, 1, dst)?;
         }
         ResolvedClassicSelectionDim::Slice {
             start, step, count, ..
         } => {
-            read_records_slice_into::<T>(&context, *start, *step, *count, &mut values)?;
+            read_records_slice_into::<T, S>(&context, *start, *step, *count, dst)?;
         }
     }
-
-    // SAFETY: `read_records_slice_into` initializes all `resolved.result_elements` slots.
-    let values = unsafe { data::assume_init_vec(values) };
-    debug_assert_eq!(values.len(), resolved.result_elements);
-    ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), values)
-        .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")))
+    Ok(())
 }
 
 #[cfg(feature = "rayon")]
-fn read_record_variable_slice_parallel<T: NcReadType>(
+fn read_record_variable_slice_into_parallel<T: NcReadType, S: data::NcSlot<T> + Send>(
     storage: &ClassicStorage,
     var: &NcVariable,
     numrecs: u64,
     record_stride: u64,
     resolved: &ResolvedClassicSelection,
-) -> Result<ArrayD<T>> {
-    use ndarray::IxDyn;
-
+    dst: &mut [S],
+) -> Result<()> {
     if resolved.result_elements == 0 {
-        return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), Vec::new())
-            .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")));
+        return Ok(());
     }
 
     let shape = variable_shape_for_selection(var, numrecs);
@@ -1040,11 +1095,10 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
                                 "classic record chunk element count exceeds usize".into(),
                             )
                         })?;
-                let mut values = data::try_uninit_vec::<T>(resolved.result_elements)?;
-                values
+                return dst
                     .par_chunks_mut(elements_per_chunk)
                     .enumerate()
-                    .try_for_each(|(chunk, dst)| {
+                    .try_for_each(|(chunk, chunk_dst)| {
                         let ordinal = chunk.checked_mul(records_per_chunk).ok_or_else(|| {
                             Error::InvalidData("classic record chunk offset exceeds usize".into())
                         })?;
@@ -1059,22 +1113,19 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
                                     "classic record slice coordinate exceeds u64".into(),
                                 )
                             })?;
-                        let records = dst.len().checked_div(inner_elements).ok_or_else(|| {
-                            Error::InvalidData("classic inner elements is zero".into())
-                        })?;
-                        data::read_strided_record_slabs_into::<T, MaybeUninit<T>>(
+                        let records =
+                            chunk_dst.len().checked_div(inner_elements).ok_or_else(|| {
+                                Error::InvalidData("classic inner elements is zero".into())
+                            })?;
+                        data::read_strided_record_slabs_into::<T, S>(
                             storage,
                             &range_plan,
                             first_record,
                             step,
                             records,
-                            dst,
+                            chunk_dst,
                         )
-                    })?;
-                // SAFETY: every disjoint chunk covering `values` succeeded and initialized all slots.
-                let values = unsafe { data::assume_init_vec(values) };
-                return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), values)
-                    .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")));
+                    });
             }
         }
     }
@@ -1121,17 +1172,15 @@ fn read_record_variable_slice_parallel<T: NcReadType>(
         }
     }
 
-    let values = read_planned_spans_maybe_parallel::<T>(storage, &spans, resolved.result_elements)?;
-    ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), values)
-        .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")))
+    read_planned_spans_maybe_parallel_into::<T, S>(storage, &spans, dst)
 }
 
-fn read_records_slice_into<T: NcReadType>(
+fn read_records_slice_into<T: NcReadType, S: data::NcSlot<T>>(
     context: &RecordSliceContext<'_>,
     start: u64,
     step: u64,
     count: usize,
-    dst: &mut [MaybeUninit<T>],
+    dst: &mut [S],
 ) -> Result<()> {
     if count == 0 || context.inner_elements == 0 {
         return Ok(());
@@ -1145,7 +1194,7 @@ fn read_records_slice_into<T: NcReadType>(
             elements_per_record: context.inner_elements,
             bytes_per_record: context.inner_plan.block_bytes,
         };
-        return data::read_strided_record_slabs_into::<T, MaybeUninit<T>>(
+        return data::read_strided_record_slabs_into::<T, S>(
             context.storage,
             &range_plan,
             start,
@@ -1191,7 +1240,7 @@ fn read_records_slice_into<T: NcReadType>(
                 let dst_end = dst_start.checked_add(span.elements).ok_or_else(|| {
                     Error::InvalidData("classic slice destination end exceeds usize".into())
                 })?;
-                T::decode_bulk_be_into_uninit(
+                S::decode_slice(
                     data::subslice(file_bytes, start_usize, end_usize)?,
                     data::subslice_mut(dst, dst_start, dst_end)?,
                 )?;
@@ -1221,7 +1270,7 @@ fn read_records_slice_into<T: NcReadType>(
             &mut spans,
         )?;
     }
-    read_planned_spans_coalesced_into::<T, MaybeUninit<T>>(context.storage, &spans, dst)
+    read_planned_spans_coalesced_into::<T, S>(context.storage, &spans, dst)
 }
 
 fn append_preplanned_record_spans(
@@ -1365,23 +1414,20 @@ fn selection_result_elements(dims: &[ResolvedClassicSelectionDim]) -> Result<usi
     Ok(elements)
 }
 
-fn build_array_from_contiguous_selection<T: NcReadType>(
+fn read_planned_spans_serial_into<T: NcReadType, S: data::NcSlot<T>>(
     storage: &ClassicStorage,
-    base_offset: u64,
-    shape: &[u64],
-    resolved: &ResolvedClassicSelection,
-) -> Result<ArrayD<T>> {
-    use ndarray::IxDyn;
+    spans: &[PlannedReadSpan],
+    dst: &mut [S],
+) -> Result<()> {
+    let total_elements = planned_spans_total_elements(spans)?;
+    if total_elements != dst.len() {
+        return Err(Error::InvalidData(format!(
+            "classic planned span element count {total_elements} does not match result size {}",
+            dst.len()
+        )));
+    }
 
-    let plan = build_contiguous_selection_plan::<T>(shape, &resolved.dims)?;
-    let values = read_contiguous_selection_values_with_plan::<T>(
-        storage,
-        base_offset,
-        &plan,
-        resolved.result_elements,
-    )?;
-    ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), values)
-        .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")))
+    read_planned_spans_coalesced_into::<T, S>(storage, spans, dst)
 }
 
 fn build_contiguous_selection_plan<T: NcReadType>(
@@ -1422,20 +1468,6 @@ fn build_contiguous_selection_plan<T: NcReadType>(
     })
 }
 
-fn read_contiguous_selection_values_with_plan<T: NcReadType>(
-    storage: &ClassicStorage,
-    base_offset: u64,
-    plan: &ContiguousSelectionPlan,
-    result_elements: usize,
-) -> Result<Vec<T>> {
-    if result_elements == 0 {
-        return Ok(Vec::new());
-    }
-
-    let spans = plan_contiguous_selection_spans(base_offset, plan, result_elements)?;
-    read_planned_spans_serial::<T>(storage, &spans, result_elements)
-}
-
 fn plan_contiguous_selection_spans(
     base_offset: u64,
     plan: &ContiguousSelectionPlan,
@@ -1449,26 +1481,6 @@ fn plan_contiguous_selection_spans(
     let context = BlockReadContext { base_offset, plan };
     plan_selected_blocks_recursive(0, 0, &context, &mut spans)?;
     Ok(spans)
-}
-
-fn read_planned_spans_serial<T: NcReadType>(
-    storage: &ClassicStorage,
-    spans: &[PlannedReadSpan],
-    result_elements: usize,
-) -> Result<Vec<T>> {
-    let total_elements = planned_spans_total_elements(spans)?;
-    if total_elements != result_elements {
-        return Err(Error::InvalidData(format!(
-            "classic planned span element count {total_elements} does not match result size {result_elements}"
-        )));
-    }
-
-    let mut values = data::try_uninit_vec::<T>(result_elements)?;
-    read_planned_spans_coalesced_into::<T, MaybeUninit<T>>(storage, spans, &mut values)?;
-    // SAFETY: `total_elements == result_elements` and coalesced read decodes every span into `values`.
-    let values = unsafe { data::assume_init_vec(values) };
-    debug_assert_eq!(values.len(), result_elements);
-    Ok(values)
 }
 
 fn planned_spans_total_elements(spans: &[PlannedReadSpan]) -> Result<usize> {
@@ -1602,36 +1614,33 @@ fn push_planned_span(spans: &mut Vec<PlannedReadSpan>, span: PlannedReadSpan) ->
 }
 
 #[cfg(feature = "rayon")]
-fn read_planned_spans_maybe_parallel<T: NcReadType>(
+fn read_planned_spans_maybe_parallel_into<T: NcReadType, S: data::NcSlot<T> + Send>(
     storage: &ClassicStorage,
     spans: &[PlannedReadSpan],
-    result_elements: usize,
-) -> Result<Vec<T>> {
+    dst: &mut [S],
+) -> Result<()> {
     let total_bytes = planned_spans_total_bytes(spans)?;
     let policy = storage.parallel_read_policy();
     if total_bytes < policy.min_bytes || spans.is_empty() {
-        return read_planned_spans_serial::<T>(storage, spans, result_elements);
+        return read_planned_spans_serial_into::<T, S>(storage, spans, dst);
     }
 
     let total_elements = planned_spans_total_elements(spans)?;
-    if total_elements != result_elements {
+    if total_elements != dst.len() {
         return Err(Error::InvalidData(format!(
-            "classic planned span element count {total_elements} does not match result size {result_elements}"
+            "classic planned span element count {total_elements} does not match result size {}",
+            dst.len()
         )));
     }
 
     let (chunks, elements_per_chunk) =
         split_planned_spans_for_parallel::<T>(spans, policy.target_chunk_bytes)?;
-    let mut values = data::try_uninit_vec::<T>(result_elements)?;
-    debug_assert_eq!(values.len().div_ceil(elements_per_chunk), chunks.len());
-    values
-        .par_chunks_mut(elements_per_chunk)
+    debug_assert_eq!(dst.len().div_ceil(elements_per_chunk), chunks.len());
+    dst.par_chunks_mut(elements_per_chunk)
         .zip(chunks.par_iter())
-        .try_for_each(|(dst, chunk)| {
-            read_planned_chunk_into::<T, MaybeUninit<T>>(storage, chunk, dst)
-        })?;
-    // SAFETY: every disjoint chunk covering `values` succeeded and initialized all slots.
-    Ok(unsafe { data::assume_init_vec(values) })
+        .try_for_each(|(chunk_dst, chunk)| {
+            read_planned_chunk_into::<T, S>(storage, chunk, chunk_dst)
+        })
 }
 
 #[cfg(feature = "rayon")]

@@ -137,15 +137,40 @@ class FileHandlePool:
 
     def _unpin_entry_locked(self, entry: _PoolEntry) -> None:
         for owner in list(entry.owners):
-            if owner._handle_key == entry.key:
-                owner._pinned_handle = None
-                owner._handle_key = None
+            with owner._handle_lock:
+                if owner._handle_key == entry.key:
+                    owner._pinned_handle = None
+                    owner._handle_key = None
         entry.owners.clear()
 
     def _evict_locked(self, limit: int) -> None:
         while len(self._handles) > limit:
             _k, evicted = self._handles.popitem(last=False)
             self._unpin_entry_locked(evicted)
+
+    @staticmethod
+    def _bind_owner_locked(
+        owner: NetcdfRustDataStore | None,
+        entry: _PoolEntry,
+        *,
+        bind_owner: bool,
+    ) -> tuple[NcFileHandle, _FileIdentity, _HandleKey]:
+        if owner is None:
+            return entry.handle, entry.identity, entry.key
+        if not bind_owner:
+            entry.owners.add(owner)
+            return entry.handle, entry.identity, entry.key
+        with owner._handle_lock:
+            if owner._closed:
+                raise RuntimeError("NetcdfRustDataStore is closed")
+            existing_handle = owner._pinned_handle
+            if existing_handle is not None:
+                return existing_handle, owner._file_identity or entry.identity, owner._handle_key or entry.key
+            owner._file_identity = entry.identity
+            owner._handle_key = entry.key
+            owner._pinned_handle = entry.handle
+            entry.owners.add(owner)
+            return entry.handle, entry.identity, entry.key
 
     def acquire_pinned(
         self,
@@ -158,6 +183,7 @@ class FileHandlePool:
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
         expected_identity: _FileIdentity | None = None,
+        bind_owner: bool = False,
     ) -> tuple[NcFileHandle, _FileIdentity, _HandleKey]:
         identity = _stat_identity(path)
         if expected_identity is not None and identity != expected_identity:
@@ -178,9 +204,7 @@ class FileHandlePool:
             entry = self._handles.get(key)
             if entry is not None:
                 self._handles.move_to_end(key)
-                if owner is not None:
-                    entry.owners.add(owner)
-                return entry.handle, entry.identity, key
+                return self._bind_owner_locked(owner, entry, bind_owner=bind_owner)
             # Evict down below capacity before opening so peak open fds stay bounded.
             self._evict_locked(max(0, self._max - 1))
 
@@ -196,9 +220,17 @@ class FileHandlePool:
             existing = self._handles.get(key)
             if existing is not None:
                 self._handles.move_to_end(key)
-                if owner is not None:
-                    existing.owners.add(owner)
-                return existing.handle, existing.identity, key
+                return self._bind_owner_locked(owner, existing, bind_owner=bind_owner)
+            if owner is not None and bind_owner:
+                with owner._handle_lock:
+                    if owner._closed:
+                        raise RuntimeError("NetcdfRustDataStore is closed")
+                    if owner._pinned_handle is not None:
+                        return (
+                            owner._pinned_handle,
+                            owner._file_identity or identity,
+                            owner._handle_key or key,
+                        )
             # Drop only unowned stale entries for the same path so active stores remain pinned.
             for stale_key in [
                 k for k, ent in self._handles.items() if k[0] == path and not ent.owners
@@ -206,10 +238,10 @@ class FileHandlePool:
                 self._handles.pop(stale_key, None)
             self._evict_locked(max(0, self._max - 1))
             entry = _PoolEntry(key, identity, handle)
-            if owner is not None:
-                entry.owners.add(owner)
-            self._handles[key] = entry
-        return handle, identity, key
+            bound = self._bind_owner_locked(owner, entry, bind_owner=bind_owner)
+            if owner is None or entry.owners:
+                self._handles[key] = entry
+            return bound
 
     def acquire(
         self,
@@ -574,6 +606,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._pool = pool
         self._file_identity = file_identity
         self._handle_key = handle_key
+        self._handle_lock = threading.Lock()
         self._pinned_handle = pinned_handle
         self._dims: list[Any] | None = None
         self._vars: list[Any] | None = None
@@ -598,11 +631,13 @@ class NetcdfRustDataStore(AbstractDataStore):
         state = dict(self.__dict__)
         state["_pinned_handle"] = None
         state["_handle_key"] = None
+        state["_handle_lock"] = None
         state["_pool"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        self._handle_lock = threading.Lock()
         if self._source_path is not None:
             self._pool = (
                 FileHandlePool(max_open_files=self._max_open_files)
@@ -613,8 +648,14 @@ class NetcdfRustDataStore(AbstractDataStore):
     def _reopen_handle(self) -> NcFileHandle:
         if self._source_path is None:
             raise RuntimeError("NetcdfRustDataStore is closed")
-        pool = self._pool if self._pool is not None else _POOL
-        handle, identity, handle_key = pool.acquire_pinned(
+        with self._handle_lock:
+            if self._closed:
+                raise RuntimeError("NetcdfRustDataStore is closed")
+            existing = self._pinned_handle
+            if existing is not None:
+                return existing
+            pool = self._pool if self._pool is not None else _POOL
+        handle, _identity, _handle_key = pool.acquire_pinned(
             self._source_path,
             owner=self,
             chunk_cache_bytes=self._chunk_cache_bytes,
@@ -623,16 +664,18 @@ class NetcdfRustDataStore(AbstractDataStore):
             max_read_bytes=self._max_read_bytes,
             num_threads=self._num_threads,
             expected_identity=self._file_identity,
+            bind_owner=True,
         )
-        self._file_identity = identity
-        self._handle_key = handle_key
-        self._pinned_handle = handle
+        with self._handle_lock:
+            if self._closed:
+                raise RuntimeError("NetcdfRustDataStore is closed")
         return handle
 
     def _require_handle(self) -> NcFileHandle:
-        if self._closed:
-            raise RuntimeError("NetcdfRustDataStore is closed")
-        handle = self._pinned_handle
+        with self._handle_lock:
+            if self._closed:
+                raise RuntimeError("NetcdfRustDataStore is closed")
+            handle = self._pinned_handle
         if handle is not None:
             return handle
         return self._reopen_handle()
@@ -740,12 +783,13 @@ class NetcdfRustDataStore(AbstractDataStore):
         return encoding
 
     def close(self) -> None:
-        self._closed = True
-        handle = self._pinned_handle
-        key = self._handle_key
-        pool = self._pool
-        self._pinned_handle = None
-        self._handle_key = None
+        with self._handle_lock:
+            self._closed = True
+            handle = self._pinned_handle
+            key = self._handle_key
+            pool = self._pool
+            self._pinned_handle = None
+            self._handle_key = None
         if self._source_path is not None and key is not None and pool is not None:
             pool.release(key, self)
         del handle
