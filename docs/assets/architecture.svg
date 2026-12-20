@@ -1,70 +1,119 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="420" viewBox="0 0 880 420" font-family="system-ui, -apple-system, sans-serif">
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="456" viewBox="0 0 900 456" role="img" aria-label="netcdf-rust zero-C architecture: 14 Rust crates and 21 Python package files">
+  <title>netcdf-rust Zero-C Architecture</title>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    <marker id="nc-arch-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#0F766E"/>
     </marker>
   </defs>
-  <rect width="100%" height="100%" fill="#f8fafc"/>
-  <text x="440" y="34" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">netcdf-rust Zero-C Architecture</text>
-  <text x="440" y="54" text-anchor="middle" font-size="12.5" fill="#475569">Pure-Rust NetCDF-3 (CDF-1/2/5) &amp; NetCDF-4 (HDF5) stack with no libnetcdf / libhdf5 linkage</text>
 
-  <!-- Layer 1: Python & CLI -->
-  <rect x="40" y="76" width="800" height="62" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
-  <text x="58" y="97" font-size="12" font-weight="700" fill="#0e7490">PYTHON &amp; CLI (LAZY IMPORTS)</text>
-  <rect x="58" y="104" width="142" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="129" y="121" text-anchor="middle" font-size="12" fill="#0f172a">xarray_plugin</text>
-  <rect x="214" y="104" width="132" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="280" y="121" text-anchor="middle" font-size="12" fill="#0f172a">dataset / mfdataset</text>
-  <rect x="360" y="104" width="120" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="420" y="121" text-anchor="middle" font-size="12" fill="#0f172a">ops (repack/val)</text>
-  <rect x="494" y="104" width="104" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="546" y="121" text-anchor="middle" font-size="12" fill="#0f172a">doctor / budget</text>
-  <rect x="612" y="104" width="100" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="662" y="121" text-anchor="middle" font-size="12" fill="#0f172a">netcdf-rust CLI</text>
-  <rect x="726" y="104" width="96" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="774" y="121" text-anchor="middle" font-size="12" fill="#0f172a">DLPack / CDL</text>
+  <!-- Architectural paper plate (Light) -->
+  <rect x="0.5" y="0.5" width="899" height="455" fill="#FAF9F7" stroke="#101014" stroke-opacity="0.16" stroke-width="1"/>
 
-  <!-- Arrow down -->
-  <line x1="440" y1="138" x2="440" y2="158" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <!-- Header -->
+  <text x="32" y="34" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="-0.015em" fill="#0F172A">netcdf-rust Zero-C Architecture</text>
+  <text x="868" y="33" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0F766E" font-weight="600">14 crates · 21 Python files · zero libnetcdf/libhdf5</text>
+  <line x1="32" y1="46" x2="868" y2="46" stroke="#101014" stroke-opacity="0.10" stroke-width="1"/>
 
-  <!-- Layer 2: PyO3 Bridge -->
-  <rect x="190" y="160" width="500" height="44" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
-  <text x="440" y="187" text-anchor="middle" font-size="13.5" font-weight="600" fill="#312e81">netcdf-rust-py (PyO3 cdylib · GIL-free · PEP 703 ready)</text>
+  <!-- LAYER 1: Python & CLI -->
+  <rect x="32" y="60" width="836" height="82" rx="8" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.3"/>
+  <text x="48" y="80" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.06em" fill="#0F766E">PYTHON PACKAGE &amp; CLI — src/netcdfrust/ (19 .py modules + .pyi stub + py.typed · lazy imports)</text>
 
-  <!-- Arrow down -->
-  <line x1="440" y1="204" x2="440" y2="224" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="48" y="90" width="126" height="38" rx="5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.7"/>
+  <text x="111" y="106" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A">xarray / DataTree</text>
+  <text x="111" y="120" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9" fill="#475569">xarray_plugin · mf*</text>
 
-  <!-- Layer 3: Operations & Engines -->
-  <rect x="40" y="226" width="800" height="84" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
-  <text x="58" y="247" font-size="12" font-weight="700" fill="#115e59">PURE-RUST FORMAT ENGINES &amp; OPERATIONS</text>
-  <rect x="58" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="130" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">netcdf-reader</text>
-  <text x="130" y="290" text-anchor="middle" font-size="10.5" fill="#475569">CDF-1/2/5 · NC4 · CF · diff</text>
-  <rect x="214" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="286" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">netcdf-writer</text>
-  <text x="286" y="290" text-anchor="middle" font-size="10.5" fill="#475569">Stream · Nc4Appender</text>
-  <rect x="370" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="442" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">hdf5-reader / writer</text>
-  <text x="442" y="290" text-anchor="middle" font-size="10.5" fill="#475569">B-tree · Heap · Codecs</text>
-  <rect x="526" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="598" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">netcdf-ops</text>
-  <text x="598" y="290" text-anchor="middle" font-size="10.5" fill="#475569">cat · rechunk · scan · recover</text>
-  <rect x="682" y="256" width="140" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="752" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">cdl · dap · nczarr</text>
-  <text x="752" y="290" text-anchor="middle" font-size="10.5" fill="#475569">CDL/NcML · HTTP · Zarr</text>
+  <rect x="184" y="90" width="122" height="38" rx="5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.7"/>
+  <text x="245" y="106" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A">netCDF4 Compat</text>
+  <text x="245" y="120" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9" fill="#475569">compat · dataset · write</text>
 
-  <!-- Arrow down -->
-  <line x1="440" y1="310" x2="440" y2="330" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="316" y="90" width="126" height="38" rx="5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.7"/>
+  <text x="379" y="106" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A">Arrow &amp; Tensor</text>
+  <text x="379" y="120" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9" fill="#475569">dataframe · dlpack</text>
 
-  <!-- Layer 4: Core Foundation -->
-  <rect x="40" y="332" width="800" height="66" rx="10" fill="#f1f5f9" stroke="#334155" stroke-width="1.5"/>
-  <text x="58" y="353" font-size="12" font-weight="700" fill="#334155">FOUNDATION, SAFETY &amp; RESOURCE GOVERNANCE</text>
-  <rect x="58" y="362" width="180" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="148" y="379" text-anchor="middle" font-size="12" fill="#0f172a">hdf5-core · SecurityLimits</text>
-  <rect x="252" y="362" width="180" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="342" y="379" text-anchor="middle" font-size="12" fill="#0f172a">netcdf-core · Data Model</text>
-  <rect x="446" y="362" width="180" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="536" y="379" text-anchor="middle" font-size="12" fill="#0f172a">netcdf-planner · RAM/NUMA</text>
-  <rect x="640" y="362" width="182" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="731" y="379" text-anchor="middle" font-size="12" fill="#0f172a">io-guard · Lock/Retry/Advice</text>
+  <rect x="452" y="90" width="128" height="38" rx="5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.7"/>
+  <text x="516" y="106" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A">Cloud &amp; Virtual</text>
+  <text x="516" y="120" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9" fill="#475569">remote · manifest · vz</text>
+
+  <rect x="590" y="90" width="130" height="38" rx="5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.7"/>
+  <text x="655" y="106" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A">Catalog &amp; Planner</text>
+  <text x="655" y="120" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9" fill="#475569">catalog · budget · session</text>
+
+  <rect x="730" y="90" width="122" height="38" rx="5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.7"/>
+  <text x="791" y="106" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="11" font-weight="600" fill="#0F172A">Ops, Doctor &amp; CLI</text>
+  <text x="791" y="120" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9" fill="#475569">cli · ops · diagnostics</text>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="450" y1="142" x2="450" y2="162" stroke="#0F766E" stroke-width="1.5" marker-end="url(#nc-arch-arrow)"/>
+
+  <!-- LAYER 2: PyO3 Bridge + Optional C ABI -->
+  <rect x="32" y="166" width="636" height="46" rx="7" fill="#0F766E"/>
+  <text x="350" y="186" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FFFFFF">netcdf-rust-py  (_netcdfrust_rs · PyO3 cdylib)</text>
+  <text x="350" y="202" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9.5" fill="#CCFBF1">GIL-releasing · Python 3.10–3.15 &amp; 3.14t free-threaded · Arrow C Stream + DLPack v1.0</text>
+
+  <rect x="684" y="166" width="184" height="46" rx="7" fill="#F1F5F9" stroke="#64748B" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="776" y="186" text-anchor="middle" font-family="'Inter', -apple-system, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">netcdf-c-abi (optional)</text>
+  <text x="776" y="201" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="9" fill="#64748B">standalone · excluded from wheels</text>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="350" y1="212" x2="350" y2="232" stroke="#0F766E" stroke-width="1.5" marker-end="url(#nc-arch-arrow)"/>
+
+  <!-- LAYER 3: Engines & Interop (8 crates) -->
+  <rect x="32" y="236" width="836" height="90" rx="8" fill="#FFFFFF" stroke="#0B5962" stroke-width="1.3"/>
+  <text x="48" y="256" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.06em" fill="#0B5962">PURE-RUST FORMAT ENGINES, OPERATIONS &amp; INTEROP (8 workspace crates)</text>
+
+  <!-- 8 crate cards across 798 px: 8*94 + 7*7 = 801 px (x=48..849) -->
+  <rect x="48" y="266" width="96" height="46" rx="5" fill="#ECFEFF" stroke="#0B5962" stroke-opacity="0.65"/>
+  <text x="96" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">netcdf-reader</text>
+  <text x="96" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">CDF-1/2/5 · NC4 · CF</text>
+
+  <rect x="150" y="266" width="96" height="46" rx="5" fill="#ECFEFF" stroke="#0B5962" stroke-opacity="0.65"/>
+  <text x="198" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">netcdf-writer</text>
+  <text x="198" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">Stream · Append</text>
+
+  <rect x="252" y="266" width="96" height="46" rx="5" fill="#F0FDFA" stroke="#0D9488" stroke-opacity="0.65"/>
+  <text x="300" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">hdf5-reader</text>
+  <text x="300" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">B-tree · VDS · VFDs</text>
+
+  <rect x="354" y="266" width="96" height="46" rx="5" fill="#F0FDFA" stroke="#0D9488" stroke-opacity="0.65"/>
+  <text x="402" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">hdf5-writer</text>
+  <text x="402" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">Paged · Codecs</text>
+
+  <rect x="456" y="266" width="96" height="46" rx="5" fill="#F8FAFC" stroke="#334155" stroke-opacity="0.55"/>
+  <text x="504" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">netcdf-ops</text>
+  <text x="504" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">cat · rechunk · heal</text>
+
+  <rect x="558" y="266" width="96" height="46" rx="5" fill="#F8FAFC" stroke="#334155" stroke-opacity="0.55"/>
+  <text x="606" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">netcdf-cdl</text>
+  <text x="606" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">CDL · NcML · JSON</text>
+
+  <rect x="660" y="266" width="94" height="46" rx="5" fill="#F8FAFC" stroke="#334155" stroke-opacity="0.55"/>
+  <text x="707" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">netcdf-dap</text>
+  <text x="707" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">DAP2 · DAP4 HTTP</text>
+
+  <rect x="760" y="266" width="92" height="46" rx="5" fill="#F8FAFC" stroke="#334155" stroke-opacity="0.55"/>
+  <text x="806" y="285" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="700" fill="#0F172A">netcdf-nczarr</text>
+  <text x="806" y="301" text-anchor="middle" font-family="'Inter', sans-serif" font-size="8.7" fill="#475569">NCZarr store</text>
+
+  <!-- Connector 3 -> 4 -->
+  <line x1="450" y1="326" x2="450" y2="346" stroke="#0F766E" stroke-width="1.5" marker-end="url(#nc-arch-arrow)"/>
+
+  <!-- LAYER 4: Foundation (4 crates) -->
+  <rect x="32" y="350" width="836" height="72" rx="8" fill="#F1F5F9" stroke="#334155" stroke-width="1.2"/>
+  <text x="48" y="370" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.06em" fill="#334155">FOUNDATION, CODECS, SECURITY &amp; RESOURCE GOVERNANCE (4 workspace crates)</text>
+
+  <rect x="48" y="379" width="194" height="31" rx="5" fill="#FFFFFF" stroke="#334155" stroke-opacity="0.6"/>
+  <text x="145" y="398" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="600" fill="#0F172A">hdf5-core · Codecs &amp; Limits</text>
+
+  <rect x="252" y="379" width="194" height="31" rx="5" fill="#FFFFFF" stroke="#334155" stroke-opacity="0.6"/>
+  <text x="349" y="398" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="600" fill="#0F172A">netcdf-core · Data Model</text>
+
+  <rect x="456" y="379" width="194" height="31" rx="5" fill="#FFFFFF" stroke="#334155" stroke-opacity="0.6"/>
+  <text x="553" y="398" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="600" fill="#0F172A">netcdf-planner · RAM / NUMA</text>
+
+  <rect x="660" y="379" width="192" height="31" rx="5" fill="#FFFFFF" stroke="#334155" stroke-opacity="0.6"/>
+  <text x="756" y="398" text-anchor="middle" font-family="'Geist Mono', ui-monospace, monospace" font-size="10" font-weight="600" fill="#0F172A">io-guard · Lock / Retry</text>
+
+  <!-- Quiet footer -->
+  <text x="450" y="442" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#475569">Pure Rust end-to-end · SecurityLimits enforced on untrusted inputs · Zero runtime linkage to libnetcdf, libhdf5, or C codec libraries</text>
 </svg>
