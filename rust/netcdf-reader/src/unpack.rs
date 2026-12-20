@@ -130,17 +130,11 @@ impl UnpackParams {
             return Ok(None);
         }
 
-        let var_is_narrow = matches!(
-            var.dtype,
-            NcType::Byte | NcType::UByte | NcType::Short | NcType::UShort | NcType::Float
+        let preferred_dtype = preferred_unpack_dtype(
+            &var.dtype,
+            scale.is_none_or(|(_, narrow)| narrow),
+            offset.is_none_or(|(_, narrow)| narrow),
         );
-        let scale_is_narrow = scale.is_none_or(|(_, narrow)| narrow);
-        let offset_is_narrow = offset.is_none_or(|(_, narrow)| narrow);
-        let preferred_dtype = if var_is_narrow && scale_is_narrow && offset_is_narrow {
-            UnpackDtype::Float32
-        } else {
-            UnpackDtype::Float64
-        };
 
         Ok(Some(UnpackParams {
             scale_factor: scale.map_or(1.0, |(v, _)| v),
@@ -198,44 +192,73 @@ impl UnpackParams {
     }
 }
 
-/// Parse a scalar numeric `scale_factor` or `add_offset` attribute.
-/// Returns `Ok(Some((value, is_narrow_for_f32)))` when present and valid.
-fn parse_scale_attr(var: &NcVariable, name: &str) -> Result<Option<(f64, bool)>> {
+/// Select CF/xarray unpack precision from variable and scale/offset narrowness.
+pub(crate) fn preferred_unpack_dtype(
+    var_dtype: &NcType,
+    scale_is_narrow: bool,
+    offset_is_narrow: bool,
+) -> UnpackDtype {
+    let var_is_narrow = matches!(
+        var_dtype,
+        NcType::Byte | NcType::UByte | NcType::Short | NcType::UShort | NcType::Float
+    );
+    if var_is_narrow && scale_is_narrow && offset_is_narrow {
+        UnpackDtype::Float32
+    } else {
+        UnpackDtype::Float64
+    }
+}
+
+/// Parse a numeric vector attribute used for scaling/calibration.
+/// Returns `Ok(Some((values, is_narrow_for_f32)))` when present and valid.
+pub(crate) fn parse_scale_vec_attr(
+    var: &NcVariable,
+    name: &str,
+) -> Result<Option<(Vec<f64>, bool)>> {
     let Some(attr) = var.attribute(name) else {
         return Ok(None);
     };
 
-    macro_rules! scalar {
-        ($vec:expr, $narrow:expr) => {{
-            if $vec.len() != 1 {
-                return Err(Error::InvalidData(format!(
-                    "attribute '{name}' on variable '{}' must have length 1, got {}",
-                    var.name,
-                    $vec.len()
-                )));
-            }
-            Ok(Some(($vec[0] as f64, $narrow)))
-        }};
+    macro_rules! numeric_vec {
+        ($vec:expr, $narrow:expr) => {
+            Ok(Some(($vec.iter().map(|&x| x as f64).collect(), $narrow)))
+        };
     }
 
     match &attr.value {
-        NcAttrValue::Bytes(v) => scalar!(v, true),
-        NcAttrValue::UBytes(v) => scalar!(v, true),
-        NcAttrValue::Shorts(v) => scalar!(v, true),
-        NcAttrValue::UShorts(v) => scalar!(v, true),
-        NcAttrValue::Floats(v) => scalar!(v, true),
-        NcAttrValue::Ints(v) => scalar!(v, false),
-        NcAttrValue::UInts(v) => scalar!(v, false),
-        NcAttrValue::Int64s(v) => scalar!(v, false),
-        NcAttrValue::UInt64s(v) => scalar!(v, false),
-        NcAttrValue::Doubles(v) => scalar!(v, false),
+        NcAttrValue::Bytes(v) => numeric_vec!(v, true),
+        NcAttrValue::UBytes(v) => numeric_vec!(v, true),
+        NcAttrValue::Shorts(v) => numeric_vec!(v, true),
+        NcAttrValue::UShorts(v) => numeric_vec!(v, true),
+        NcAttrValue::Floats(v) => numeric_vec!(v, true),
+        NcAttrValue::Ints(v) => numeric_vec!(v, false),
+        NcAttrValue::UInts(v) => numeric_vec!(v, false),
+        NcAttrValue::Int64s(v) => numeric_vec!(v, false),
+        NcAttrValue::UInt64s(v) => numeric_vec!(v, false),
+        NcAttrValue::Doubles(v) => numeric_vec!(v, false),
         NcAttrValue::Chars(_) | NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. } => {
             Err(Error::InvalidData(format!(
-                "attribute '{name}' on variable '{}' must be a numeric scalar, got non-numeric value",
+                "attribute '{name}' on variable '{}' must be numeric, got non-numeric value",
                 var.name
             )))
         }
     }
+}
+
+/// Parse a scalar numeric `scale_factor` or `add_offset` attribute.
+/// Returns `Ok(Some((value, is_narrow_for_f32)))` when present and valid.
+fn parse_scale_attr(var: &NcVariable, name: &str) -> Result<Option<(f64, bool)>> {
+    let Some((values, narrow)) = parse_scale_vec_attr(var, name)? else {
+        return Ok(None);
+    };
+    if values.len() != 1 {
+        return Err(Error::InvalidData(format!(
+            "attribute '{name}' on variable '{}' must have length 1, got {}",
+            var.name,
+            values.len()
+        )));
+    }
+    Ok(Some((values[0], narrow)))
 }
 
 #[cfg(test)]

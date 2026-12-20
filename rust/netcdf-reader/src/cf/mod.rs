@@ -25,7 +25,11 @@
 //!   `formula_terms` evaluation with dimension-order-independent broadcasting.
 //! - **Flag decoding** (`flags`): CF §3.5 exact-integer `flag_values`,
 //!   `flag_masks`, and `flag_meanings` decoding.
+//! - **Opt-in model & vendor adapters** (`adapters`): HDF-EOS5 `StructMetadata`,
+//!   WRF `MAP_PROJ`/stagger, satellite radiometric calibration vectors, and
+//!   MPAS/ICON/FVCOM/FESOM mesh connectivity adapters.
 
+pub mod adapters;
 pub mod axes;
 pub mod bounds;
 pub mod concat;
