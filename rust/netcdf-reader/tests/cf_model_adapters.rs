@@ -322,6 +322,11 @@ fn hdfeos5_gctp_projections_and_chunk_concatenation() {
     assert!(gctp_to_cf_crs(GctpProjection::Other(22), &[], None)
         .unwrap()
         .is_none());
+    assert!(gctp_to_cf_crs(GctpProjection::Geo, &[-1.0, 0.0], Some(12)).is_err());
+    assert!(gctp_to_cf_crs(GctpProjection::Geo, &[f64::NAN, 0.0], Some(12)).is_err());
+    assert!(gctp_to_cf_crs(GctpProjection::Geo, &[f64::INFINITY, 0.0], Some(12)).is_err());
+    assert!(gctp_to_cf_crs(GctpProjection::Geo, &[6_378_137.0, f64::INFINITY], None).is_err());
+    assert!(gctp_to_cf_crs(GctpProjection::Geo, &[6_378_137.0, 1.0], None).is_err());
     assert_close(
         gctp_dms_to_degrees(-105_030_018.0).unwrap(),
         -105.505,
@@ -741,6 +746,51 @@ fn calibration_per_band_parity_masking_and_validation() {
     assert_eq!(data_f32[[0, 0]], 10.0_f32 * 0.1_f32 + 1.0_f32);
     assert_eq!(data_f32[[0, 1]], 20.0_f32 * 0.2_f32 + 2.0_f32);
     assert!(data_f32[[1, 2]].is_nan());
+
+    // Contiguous band-major single-fill fast paths (f64, f32, identity, and non-f32-exact fill).
+    let fast_f64_var = make_var(
+        "FAST_F64",
+        vec![("band", 2), ("px", 3)],
+        NcType::Int,
+        vec![
+            f64_vec_attr("radiance_scales", vec![0.5, 1.0]),
+            f64_vec_attr("radiance_offsets", vec![2.0, 0.0]),
+            i32_attr("_FillValue", 65535),
+        ],
+    );
+    let fast_f64_cal = CalibrationParams::resolve(&fast_f64_var, CalibrationKind::Radiance)
+        .unwrap()
+        .unwrap();
+    let mut fast_f64 = ArrayD::from_shape_vec(
+        vec![2, 3],
+        vec![10.0_f64, 65535.0, f64::NAN, 4.0, 65535.0, -3.0],
+    )
+    .unwrap();
+    fast_f64_cal.apply_f64(&mut fast_f64, Some(0)).unwrap();
+    assert_eq!(fast_f64[[0, 0]], 7.0);
+    assert!(fast_f64[[0, 1]].is_nan());
+    assert!(fast_f64[[0, 2]].is_nan());
+    assert_eq!(fast_f64[[1, 0]], 4.0);
+    assert!(fast_f64[[1, 1]].is_nan());
+    assert_eq!(fast_f64[[1, 2]], -3.0);
+
+    let wide_fill_var = make_var(
+        "WIDE_FILL",
+        vec![("px", 2)],
+        NcType::Float,
+        vec![
+            f32_vec_attr("radiance_scales", vec![2.0]),
+            f32_vec_attr("radiance_offsets", vec![1.0]),
+            f64_attr("_FillValue", 1e20),
+        ],
+    );
+    let wide_fill_cal = CalibrationParams::resolve(&wide_fill_var, CalibrationKind::Radiance)
+        .unwrap()
+        .unwrap();
+    let mut wide_fill_data = ArrayD::from_shape_vec(vec![2], vec![1e20_f32, 3.0]).unwrap();
+    wide_fill_cal.apply_f32(&mut wide_fill_data, None).unwrap();
+    assert!(wide_fill_data[[0]].is_nan());
+    assert_eq!(wide_fill_data[[1]], 7.0);
 }
 
 #[test]

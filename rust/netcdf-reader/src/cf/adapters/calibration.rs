@@ -2,7 +2,7 @@
 //! 1-D per-band `radiance_scales`/`radiance_offsets` and
 //! `reflectance_scales`/`reflectance_offsets` attributes.
 
-use ndarray::{ArrayD, Axis};
+use ndarray::{ArrayD, ArrayViewMutD, Axis};
 
 use crate::error::{Error, Result};
 use crate::masked::ResolvedMaskParams;
@@ -208,22 +208,29 @@ impl CalibrationParams {
         let use_f32 = matches!(self.preferred_dtype, UnpackDtype::Float32);
         let sign = self.sign;
         let mask = self.mask.as_ref();
+        let single_fill = if sign.is_none() {
+            mask.and_then(ResolvedMaskParams::single_scalar_fill_f64)
+        } else {
+            None
+        };
 
         if let Some(ax) = resolved_axis {
             for (mut lane, (&scale, &offset)) in data
                 .axis_iter_mut(Axis(ax))
                 .zip(self.scales.iter().zip(self.offsets.iter()))
             {
-                apply_slice_f64(lane.iter_mut(), scale, offset, use_f32, sign, mask);
+                apply_lane_f64(&mut lane, scale, offset, use_f32, sign, mask, single_fill);
             }
         } else {
-            apply_slice_f64(
-                data.iter_mut(),
+            let mut view = data.view_mut();
+            apply_lane_f64(
+                &mut view,
                 self.scales[0],
                 self.offsets[0],
                 use_f32,
                 sign,
                 mask,
+                single_fill,
             );
         }
         Ok(())
@@ -235,29 +242,70 @@ impl CalibrationParams {
         let resolved_axis = self.validate_axis(data.shape(), band_axis)?;
         let sign = self.sign;
         let mask = self.mask.as_ref();
+        let single_fill_f32 = if sign.is_none() {
+            mask.and_then(ResolvedMaskParams::single_scalar_fill_f64)
+                .and_then(|f| {
+                    let narrow = f as f32;
+                    (f64::from(narrow) == f).then_some(narrow)
+                })
+        } else {
+            None
+        };
 
         if let Some(ax) = resolved_axis {
             for (mut lane, (&scale, &offset)) in data
                 .axis_iter_mut(Axis(ax))
                 .zip(self.scales.iter().zip(self.offsets.iter()))
             {
-                apply_slice_f32(lane.iter_mut(), scale as f32, offset as f32, sign, mask);
+                apply_lane_f32(
+                    &mut lane,
+                    scale as f32,
+                    offset as f32,
+                    sign,
+                    mask,
+                    single_fill_f32,
+                );
             }
         } else {
-            apply_slice_f32(
-                data.iter_mut(),
+            let mut view = data.view_mut();
+            apply_lane_f32(
+                &mut view,
                 self.scales[0] as f32,
                 self.offsets[0] as f32,
                 sign,
                 mask,
+                single_fill_f32,
             );
         }
         Ok(())
     }
 }
 
-fn apply_masked_f64<'a, const USE_F32: bool>(
-    iter: impl Iterator<Item = &'a mut f64>,
+fn for_each_slice_mut<T>(view: &mut ArrayViewMutD<'_, T>, mut on_slice: impl FnMut(&mut [T])) {
+    if let Some(slice) = view.as_slice_memory_order_mut() {
+        on_slice(slice);
+        return;
+    }
+    if view.ndim() >= 1 {
+        let last = view.ndim() - 1;
+        for mut row in view.lanes_mut(Axis(last)) {
+            if let Some(slice) = row.as_slice_mut() {
+                on_slice(slice);
+            } else {
+                for slot in row.iter_mut() {
+                    on_slice(std::slice::from_mut(slot));
+                }
+            }
+        }
+        return;
+    }
+    for slot in view.iter_mut() {
+        on_slice(std::slice::from_mut(slot));
+    }
+}
+
+fn apply_masked_f64<const USE_F32: bool>(
+    slice: &mut [f64],
     scale: f64,
     offset: f64,
     is_identity: bool,
@@ -267,7 +315,7 @@ fn apply_masked_f64<'a, const USE_F32: bool>(
 ) {
     let scale_f32 = scale as f32;
     let offset_f32 = offset as f32;
-    for slot in iter {
+    for slot in slice.iter_mut() {
         let mut v = *slot;
         if v.is_nan() {
             continue;
@@ -296,101 +344,174 @@ fn apply_masked_f64<'a, const USE_F32: bool>(
     }
 }
 
-fn apply_slice_f64<'a>(
-    iter: impl Iterator<Item = &'a mut f64>,
+fn apply_lane_f64(
+    lane: &mut ArrayViewMutD<'_, f64>,
     scale: f64,
     offset: f64,
     use_f32: bool,
     sign: Option<SignParams>,
     mask: Option<&ResolvedMaskParams>,
+    single_fill: Option<f64>,
 ) {
     let is_identity = scale == 1.0 && offset == 0.0;
-    let has_unpacked_bounds = mask.is_some_and(ResolvedMaskParams::has_unpacked_bounds);
     let scale_f32 = scale as f32;
     let offset_f32 = offset as f32;
 
-    match (use_f32, sign.is_none() && mask.is_none()) {
-        (false, true) => {
-            if !is_identity {
-                for slot in iter {
-                    *slot = (*slot) * scale + offset;
-                }
-            }
+    if sign.is_none() && mask.is_none() {
+        if is_identity {
+            return;
         }
-        (true, true) => {
-            if !is_identity {
-                for slot in iter {
+        if use_f32 {
+            for_each_slice_mut(lane, |slice| {
+                for slot in slice.iter_mut() {
                     *slot = f64::from((*slot as f32) * scale_f32 + offset_f32);
                 }
-            }
-        }
-        (false, false) => {
-            apply_masked_f64::<false>(
-                iter,
-                scale,
-                offset,
-                is_identity,
-                sign,
-                mask,
-                has_unpacked_bounds,
-            );
-        }
-        (true, false) => {
-            apply_masked_f64::<true>(
-                iter,
-                scale,
-                offset,
-                is_identity,
-                sign,
-                mask,
-                has_unpacked_bounds,
-            );
-        }
-    }
-}
-
-fn apply_slice_f32<'a>(
-    iter: impl Iterator<Item = &'a mut f32>,
-    scale: f32,
-    offset: f32,
-    sign: Option<SignParams>,
-    mask: Option<&ResolvedMaskParams>,
-) {
-    let is_identity = scale == 1.0 && offset == 0.0;
-    let has_unpacked_bounds = mask.is_some_and(ResolvedMaskParams::has_unpacked_bounds);
-    if sign.is_none() && mask.is_none() {
-        if !is_identity {
-            for slot in iter {
-                *slot = (*slot) * scale + offset;
-            }
+            });
+        } else {
+            for_each_slice_mut(lane, |slice| {
+                for slot in slice.iter_mut() {
+                    *slot = (*slot) * scale + offset;
+                }
+            });
         }
         return;
     }
 
-    for slot in iter {
-        let raw = *slot;
-        if raw.is_nan() {
-            continue;
+    if let Some(fill) = single_fill {
+        if is_identity {
+            for_each_slice_mut(lane, |slice| {
+                for slot in slice.iter_mut() {
+                    if *slot == fill {
+                        *slot = f64::NAN;
+                    }
+                }
+            });
+        } else if use_f32 {
+            for_each_slice_mut(lane, |slice| {
+                for slot in slice.iter_mut() {
+                    let v = *slot;
+                    *slot = if v == fill {
+                        f64::NAN
+                    } else {
+                        f64::from((v as f32) * scale_f32 + offset_f32)
+                    };
+                }
+            });
+        } else {
+            for_each_slice_mut(lane, |slice| {
+                for slot in slice.iter_mut() {
+                    let v = *slot;
+                    *slot = if v == fill {
+                        f64::NAN
+                    } else {
+                        v * scale + offset
+                    };
+                }
+            });
         }
-        let mut wide = f64::from(raw);
-        if let Some(s) = sign {
-            wide = s.reinterpret(wide);
+        return;
+    }
+
+    let has_unpacked_bounds = mask.is_some_and(ResolvedMaskParams::has_unpacked_bounds);
+    if use_f32 {
+        for_each_slice_mut(lane, |slice| {
+            apply_masked_f64::<true>(
+                slice,
+                scale,
+                offset,
+                is_identity,
+                sign,
+                mask,
+                has_unpacked_bounds,
+            );
+        });
+    } else {
+        for_each_slice_mut(lane, |slice| {
+            apply_masked_f64::<false>(
+                slice,
+                scale,
+                offset,
+                is_identity,
+                sign,
+                mask,
+                has_unpacked_bounds,
+            );
+        });
+    }
+}
+
+fn apply_lane_f32(
+    lane: &mut ArrayViewMutD<'_, f32>,
+    scale: f32,
+    offset: f32,
+    sign: Option<SignParams>,
+    mask: Option<&ResolvedMaskParams>,
+    single_fill: Option<f32>,
+) {
+    let is_identity = scale == 1.0 && offset == 0.0;
+    if sign.is_none() && mask.is_none() {
+        if is_identity {
+            return;
         }
-        if let Some(m) = mask {
-            if m.masks_f64(wide) {
-                *slot = f32::NAN;
+        for_each_slice_mut(lane, |slice| {
+            for slot in slice.iter_mut() {
+                *slot = (*slot) * scale + offset;
+            }
+        });
+        return;
+    }
+
+    if let Some(fill) = single_fill {
+        if is_identity {
+            for_each_slice_mut(lane, |slice| {
+                for slot in slice.iter_mut() {
+                    if *slot == fill {
+                        *slot = f32::NAN;
+                    }
+                }
+            });
+        } else {
+            for_each_slice_mut(lane, |slice| {
+                for slot in slice.iter_mut() {
+                    let v = *slot;
+                    *slot = if v == fill {
+                        f32::NAN
+                    } else {
+                        v * scale + offset
+                    };
+                }
+            });
+        }
+        return;
+    }
+
+    let has_unpacked_bounds = mask.is_some_and(ResolvedMaskParams::has_unpacked_bounds);
+    for_each_slice_mut(lane, |slice| {
+        for slot in slice.iter_mut() {
+            let raw = *slot;
+            if raw.is_nan() {
                 continue;
             }
+            let mut wide = f64::from(raw);
+            if let Some(s) = sign {
+                wide = s.reinterpret(wide);
+            }
+            if let Some(m) = mask {
+                if m.masks_f64(wide) {
+                    *slot = f32::NAN;
+                    continue;
+                }
+            }
+            let out = if is_identity {
+                wide as f32
+            } else {
+                (wide as f32) * scale + offset
+            };
+            if has_unpacked_bounds && mask.is_some_and(|m| m.masks_unpacked(f64::from(out))) {
+                *slot = f32::NAN;
+            } else {
+                *slot = out;
+            }
         }
-        let out = if is_identity {
-            wide as f32
-        } else {
-            (wide as f32) * scale + offset
-        };
-        if has_unpacked_bounds && mask.is_some_and(|m| m.masks_unpacked(f64::from(out))) {
-            *slot = f32::NAN;
-        } else {
-            *slot = out;
-        }
-    }
+    });
 }

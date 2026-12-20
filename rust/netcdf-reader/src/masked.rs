@@ -364,6 +364,30 @@ impl ResolvedMaskParams {
         self.unpacked_valid_min.is_some() || self.unpacked_valid_max.is_some()
     }
 
+    /// Return the exact `f64` value when masking consists solely of one finite
+    /// scalar `_FillValue` (no `missing_value` vector or `valid_*` bounds).
+    pub(crate) fn single_scalar_fill_f64(&self) -> Option<f64> {
+        if !self.missing_values.is_empty()
+            || self.packed_valid_min.is_some()
+            || self.packed_valid_max.is_some()
+            || self.unpacked_valid_min.is_some()
+            || self.unpacked_valid_max.is_some()
+        {
+            return None;
+        }
+        match self.fill_value? {
+            MaskScalar::Int(v) => {
+                // Exact only for integers representable without rounding in f64 (|v| <= 2^53).
+                const EXACT_INT_LIMIT: i128 = 1i128 << f64::MANTISSA_DIGITS;
+                (-EXACT_INT_LIMIT..=EXACT_INT_LIMIT)
+                    .contains(&v)
+                    .then_some(v as f64)
+            }
+            MaskScalar::Float(f) if f.is_finite() => Some(f),
+            MaskScalar::Float(_) => None,
+        }
+    }
+
     pub(crate) fn masks_scalar(&self, value: MaskScalar) -> bool {
         self.fill_value
             .is_some_and(|fill| cmp_mask_scalar(value, fill) == Some(Ordering::Equal))

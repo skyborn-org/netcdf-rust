@@ -845,6 +845,11 @@ fn push_gctp_spheroid_attrs(
 ) -> Result<()> {
     let p0 = param_at(params, 0);
     let p1 = param_at(params, 1);
+    if !p0.is_finite() || !p1.is_finite() || p0 < 0.0 {
+        return Err(Error::InvalidData(format!(
+            "invalid GCTP ellipsoid parameters ({p0}, {p1})"
+        )));
+    }
     if p0 > 0.0 {
         if p1 > 0.0 && p1 < 1.0 {
             let one_minus_e2 = 1.0 - p1;
@@ -855,14 +860,14 @@ fn push_gctp_spheroid_attrs(
             }
             attrs.push(f64_attr("semi_major_axis", p0));
             attrs.push(f64_attr("semi_minor_axis", p0 * one_minus_e2.sqrt()));
-        } else if p1 > 0.0 {
+        } else if p1 > 1.0 {
             attrs.push(f64_attr("semi_major_axis", p0));
             attrs.push(f64_attr("semi_minor_axis", p1));
         } else if p1 == 0.0 {
             attrs.push(f64_attr("earth_radius", p0));
         } else {
             return Err(Error::InvalidData(format!(
-                "invalid negative GCTP semi-minor axis {p1}"
+                "invalid GCTP semi-minor axis / eccentricity parameter {p1}"
             )));
         }
         return Ok(());
@@ -1382,8 +1387,7 @@ pub fn parse_hdfeos5_from_file(
         return Ok(None);
     };
 
-    let mut chunks = Vec::new();
-    let mut total_bytes = 0usize;
+    let mut combined = String::new();
     for idx in 0..limits.max_chunks {
         let var_name = format!("StructMetadata.{idx}");
         let Some(var) = group.variables.iter().find(|v| v.name == var_name) else {
@@ -1398,7 +1402,7 @@ pub fn parse_hdfeos5_from_file(
             Error::InvalidData(format!("'{full_path}' element count exceeds usize"))
         })?;
         if (var.dtype == NcType::Char || var.dtype == NcType::UByte)
-            && total_bytes.saturating_add(elem_count) > limits.max_bytes
+            && combined.len().saturating_add(elem_count) > limits.max_bytes
         {
             return Err(Error::InvalidData(format!(
                 "StructMetadata '{full_path}' exceeds max_bytes ({})",
@@ -1422,23 +1426,23 @@ pub fn parse_hdfeos5_from_file(
             }
         };
         let trimmed = chunk_str.trim_end_matches('\0');
-        total_bytes = total_bytes
+        let next_len = combined
+            .len()
             .checked_add(trimmed.len())
             .ok_or_else(|| Error::InvalidData("StructMetadata total size overflow".into()))?;
-        if total_bytes > limits.max_bytes {
+        if next_len > limits.max_bytes {
             return Err(Error::InvalidData(format!(
                 "concatenated StructMetadata exceeds max_bytes ({})",
                 limits.max_bytes
             )));
         }
-        chunks.push(trimmed.to_string());
+        combined.push_str(trimmed);
     }
 
-    if chunks.is_empty() {
+    if combined.is_empty() {
         return Ok(None);
     }
-    let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
-    parse_struct_metadata_chunks(&refs, limits).map(Some)
+    parse_struct_metadata(&combined, limits).map(Some)
 }
 
 fn utf8_trim_trailing_nul(mut bytes: Vec<u8>, label: &str) -> Result<String> {
