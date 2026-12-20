@@ -10,19 +10,34 @@
 //! - **Time decoding** (`time`): Parses CF time units (incl. CF-1.9, CDO, and
 //!   timedelta units), WRF character `Times`, and non-coordinate time variables.
 //! - **Bounds and metadata** (`bounds`): Resolves `bounds`, `climatology`,
-//!   `cell_methods`, `formula_terms`, and `ancillary_variables`.
+//!   `cell_methods`, `cell_measures`, `formula_terms`, and `ancillary_variables`.
 //! - **Unstructured & staggered grids** (`grids`): Parses UGRID `mesh_topology`
 //!   and SGRID `grid_topology` with exact integer connectivity decoding.
 //! - **Discrete sampling geometries** (`dsg`): Discovers and partitions CF
 //!   orthogonal, contiguous ragged, indexed ragged, and two-level DSG layouts.
+//! - **Multi-file time rebasing** (`concat`): Exact `i128` nanosecond unit/epoch
+//!   rebasing with lockstep `bounds` conversion and calendar/sequence checks.
+//! - **Coordinate subsampling** (`subsampling`): CF-1.10+ Appendix J tie-point
+//!   interpolation with slice-scoped bit-exact reconstruction.
+//! - **Simple geometries** (`geometries`): CF-1.8+ §7.5 point/line/polygon
+//!   storage with pure-Rust WKB and GeoJSON export.
+//! - **Parametric vertical coordinates** (`vertical`): CF Appendix D
+//!   `formula_terms` evaluation with dimension-order-independent broadcasting.
+//! - **Flag decoding** (`flags`): CF §3.5 exact-integer `flag_values`,
+//!   `flag_masks`, and `flag_meanings` decoding.
 
 pub mod axes;
 pub mod bounds;
+pub mod concat;
 pub mod crs;
 pub mod dsg;
+pub mod flags;
+pub mod geometries;
 pub mod grids;
 pub mod lint;
+pub mod subsampling;
 pub mod time;
+pub mod vertical;
 
 pub use axes::{
     discover_auxiliary_axes, discover_auxiliary_axes_in_tree, discover_coordinate_axes,
@@ -32,8 +47,16 @@ pub use axes::{
 pub use bounds::{
     find_ancillary_variables, find_ancillary_variables_in_tree, find_bounds_variable,
     find_bounds_variable_in_tree, find_climatology_variable, find_climatology_variable_in_tree,
-    parse_cell_methods, parse_formula_terms, resolve_formula_terms, resolve_formula_terms_in_tree,
-    CellBounds, CfCellMethod,
+    parse_cell_measures, parse_cell_methods, parse_external_variables, parse_formula_terms,
+    resolve_cell_measures, resolve_cell_measures_in_tree, resolve_formula_terms,
+    resolve_formula_terms_in_tree, CellBounds, CellMeasureResolution, CfCellMeasure, CfCellMethod,
+    ResolvedCellMeasure,
+};
+pub use concat::{
+    plan_time_rebase, read_time_slice_from_file, rebase_time_values, CalendarMismatchPolicy,
+    DtypePromotionPolicy, RebasedTimeSlice, TargetTimeDtype, TargetTimeUnit, TimeBoundsValues,
+    TimeCoordinateValues, TimeRebaseOptions, TimeRebasePlan, TimeSequenceDiagnostic,
+    TimeSliceInput,
 };
 pub use crs::{
     extract_all_crs, extract_all_crs_in_tree, extract_crs, extract_crs_in_tree,
@@ -48,11 +71,24 @@ pub use dsg::{
     partition_indexed_rows, read_dsg_instance, DsgFeatureType, DsgInstanceIndex, DsgLayout,
     DsgRole, DsgStorageLayout, DsgTwoLevelPartition,
 };
+pub use flags::{CfFlagEntry, CfFlagMetadata};
+pub use geometries::{
+    read_geometry, read_geometry_collection, CfGeometry, CfGeometryCollection, CfGeometrySchema,
+    CfGeometryType, CoordDim,
+};
 pub use grids::{
     discover_sgrid_topologies, discover_ugrid_topologies, discover_ugrid_variables,
     parse_sgrid_dimension_mappings, read_ugrid_connectivity, CsrConnectivity,
     SgridDimensionMapping, SgridPadding, SgridTopology, UgridConnectivity, UgridDataVarRef,
     UgridLocation, UgridTopology,
+};
+pub use subsampling::{
+    discover_subsampling_metadata, parse_tie_point_mapping, reconstruct_bilinear_2d_slice,
+    reconstruct_bilinear_latlon_slice, reconstruct_biquadratic_latlon_slice,
+    reconstruct_linear_1d_slice, reconstruct_quadratic_1d_slice,
+    reconstruct_quadratic_latlon_slice, validate_tie_point_indices, validate_tie_point_indices_raw,
+    BiQuadraticExpansion, InterpolationMethod, SubsamplingConfig, SubsamplingMetadata,
+    SubsamplingPrecision, TiePointMappingEntry,
 };
 pub use time::{
     decode_char_times, decode_day_as_format, decode_string_times,
@@ -65,9 +101,12 @@ pub use time::{
     CfTimeCoordinatesWithErrors, CfTimeKind, CfTimeOfDay, CfTimeRef, CfTimeUnit, CfTimeVariable,
     CfTimeVariablesWithErrors,
 };
+pub use vertical::{
+    compute_vertical_coordinate, evaluate_vertical_formula, NamedField, VerticalFormula,
+};
 
 use crate::error::{Error, Result};
-use crate::types::{NcAttrValue, NcGroup, NcType, NcVariable};
+use crate::types::{NcAttrValue, NcGroup, NcSliceInfo, NcType, NcVariable};
 use crate::NcFile;
 
 /// Exact integer array preserving on-disk integer dtype (never routed through `f64`).
@@ -130,53 +169,31 @@ impl RawIntegerArray {
 
 /// Read an integer variable without converting values through floating-point.
 pub fn read_raw_integer_array(file: &NcFile, name: &str) -> Result<RawIntegerArray> {
-    let var = file.variable(name)?;
-    match &var.dtype {
-        NcType::Byte => Ok(RawIntegerArray::I8(
-            file.read_variable::<i8>(name)?.into_iter().collect(),
-        )),
-        NcType::UByte => Ok(RawIntegerArray::U8(
-            file.read_variable::<u8>(name)?.into_iter().collect(),
-        )),
-        NcType::Short => Ok(RawIntegerArray::I16(
-            file.read_variable::<i16>(name)?.into_iter().collect(),
-        )),
-        NcType::UShort => Ok(RawIntegerArray::U16(
-            file.read_variable::<u16>(name)?.into_iter().collect(),
-        )),
-        NcType::Int => Ok(RawIntegerArray::I32(
-            file.read_variable::<i32>(name)?.into_iter().collect(),
-        )),
-        NcType::UInt => Ok(RawIntegerArray::U32(
-            file.read_variable::<u32>(name)?.into_iter().collect(),
-        )),
-        NcType::Int64 => Ok(RawIntegerArray::I64(
-            file.read_variable::<i64>(name)?.into_iter().collect(),
-        )),
-        NcType::UInt64 => Ok(RawIntegerArray::U64(
-            file.read_variable::<u64>(name)?.into_iter().collect(),
-        )),
-        other => Err(Error::TypeMismatch {
-            expected: "integer variable".to_string(),
-            actual: format!("{other:?}"),
-        }),
-    }
+    read_raw_integer_inner(file, name, None)
 }
 
 /// Extract an exact integer scalar attribute without converting through `f64`.
 pub(crate) fn integer_attr_i128(var: &NcVariable, name: &str) -> Result<Option<i128>> {
+    Ok(integer_attr_vec_i128(var, name)?.and_then(|(_, vals)| vals.into_iter().next()))
+}
+
+/// Extract an exact integer attribute vector and its [`NcType`] without routing through `f64`.
+pub(crate) fn integer_attr_vec_i128(
+    var: &NcVariable,
+    name: &str,
+) -> Result<Option<(NcType, Vec<i128>)>> {
     let Some(attr) = var.attribute(name) else {
         return Ok(None);
     };
-    let val = match &attr.value {
-        NcAttrValue::Bytes(v) => v.first().map(|&x| i128::from(x)),
-        NcAttrValue::UBytes(v) => v.first().map(|&x| i128::from(x)),
-        NcAttrValue::Shorts(v) => v.first().map(|&x| i128::from(x)),
-        NcAttrValue::UShorts(v) => v.first().map(|&x| i128::from(x)),
-        NcAttrValue::Ints(v) => v.first().map(|&x| i128::from(x)),
-        NcAttrValue::UInts(v) => v.first().map(|&x| i128::from(x)),
-        NcAttrValue::Int64s(v) => v.first().map(|&x| i128::from(x)),
-        NcAttrValue::UInt64s(v) => v.first().map(|&x| i128::from(x)),
+    let (dtype, vals) = match &attr.value {
+        NcAttrValue::Bytes(v) => (NcType::Byte, v.iter().map(|&x| i128::from(x)).collect()),
+        NcAttrValue::UBytes(v) => (NcType::UByte, v.iter().map(|&x| i128::from(x)).collect()),
+        NcAttrValue::Shorts(v) => (NcType::Short, v.iter().map(|&x| i128::from(x)).collect()),
+        NcAttrValue::UShorts(v) => (NcType::UShort, v.iter().map(|&x| i128::from(x)).collect()),
+        NcAttrValue::Ints(v) => (NcType::Int, v.iter().map(|&x| i128::from(x)).collect()),
+        NcAttrValue::UInts(v) => (NcType::UInt, v.iter().map(|&x| i128::from(x)).collect()),
+        NcAttrValue::Int64s(v) => (NcType::Int64, v.iter().map(|&x| i128::from(x)).collect()),
+        NcAttrValue::UInt64s(v) => (NcType::UInt64, v.iter().map(|&x| i128::from(x)).collect()),
         other => {
             return Err(Error::InvalidData(format!(
                 "attribute '{name}' on '{}' must be an integer, got {other:?}",
@@ -184,7 +201,107 @@ pub(crate) fn integer_attr_i128(var: &NcVariable, name: &str) -> Result<Option<i
             )));
         }
     };
-    Ok(val)
+    Ok(Some((dtype, vals)))
+}
+
+/// Resolve a variable name searching `var_path`'s group and each ancestor up to `root`.
+pub(crate) fn resolve_var_in_tree<'a>(
+    root: &'a NcGroup,
+    var_path: &str,
+    target: &str,
+) -> Option<&'a NcVariable> {
+    resolve_var_path_in_tree(root, var_path, target).map(|(_, var)| var)
+}
+
+/// Resolve a variable name and return both its full group-qualified path and descriptor.
+pub(crate) fn resolve_var_path_in_tree<'a>(
+    root: &'a NcGroup,
+    var_path: &str,
+    target: &str,
+) -> Option<(String, &'a NcVariable)> {
+    ancestor_group_paths(root, var_path)
+        .into_iter()
+        .find_map(|(group_path, group)| {
+            group.variables.iter().find(|v| v.name == target).map(|v| {
+                let full_path = if group_path.is_empty() {
+                    v.name.clone()
+                } else {
+                    format!("{group_path}/{}", v.name)
+                };
+                (full_path, v)
+            })
+        })
+}
+
+/// Read a hyperslab of an integer variable without converting through floating-point.
+pub fn read_raw_integer_slice(
+    file: &NcFile,
+    name: &str,
+    selection: &NcSliceInfo,
+) -> Result<RawIntegerArray> {
+    read_raw_integer_inner(file, name, Some(selection))
+}
+
+fn read_raw_integer_inner(
+    file: &NcFile,
+    name: &str,
+    selection: Option<&NcSliceInfo>,
+) -> Result<RawIntegerArray> {
+    let var = file.variable(name)?;
+    macro_rules! read_typed {
+        ($ty:ty, $variant:ident) => {{
+            let arr = match selection {
+                Some(sel) => file.read_variable_slice::<$ty>(name, sel)?,
+                None => file.read_variable::<$ty>(name)?,
+            };
+            Ok(RawIntegerArray::$variant(arr.into_iter().collect()))
+        }};
+    }
+    match &var.dtype {
+        NcType::Byte => read_typed!(i8, I8),
+        NcType::UByte => read_typed!(u8, U8),
+        NcType::Short => read_typed!(i16, I16),
+        NcType::UShort => read_typed!(u16, U16),
+        NcType::Int => read_typed!(i32, I32),
+        NcType::UInt => read_typed!(u32, U32),
+        NcType::Int64 => read_typed!(i64, I64),
+        NcType::UInt64 => read_typed!(u64, U64),
+        other => Err(Error::TypeMismatch {
+            expected: "integer variable".to_string(),
+            actual: format!("{other:?}"),
+        }),
+    }
+}
+
+/// Convert an exact integer array into non-negative `usize` counts or indices.
+pub(crate) fn raw_ints_to_non_negative_usize(
+    raw: &RawIntegerArray,
+    label: &str,
+) -> Result<Vec<usize>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let v = raw
+            .get_i128(i)
+            .ok_or_else(|| Error::InvalidData(format!("{label} entry {i} out of bounds")))?;
+        if v < 0 {
+            return Err(Error::InvalidData(format!(
+                "{label} entry {i} must be non-negative, got {v}"
+            )));
+        }
+        let n = usize::try_from(v).map_err(|_| {
+            Error::InvalidData(format!("{label} entry {i} value {v} exceeds usize"))
+        })?;
+        out.push(n);
+    }
+    Ok(out)
+}
+
+/// Compute the checked element count of a `usize` array shape.
+pub(crate) fn checked_shape_product(shape: &[usize], label: &str) -> Result<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidData(format!("{label} overflows usize")))
 }
 
 /// Split a whitespace-separated list of NetCDF variable names.
@@ -228,13 +345,16 @@ pub(crate) fn split_key_value_pairs(raw: &str, attr_name: &str) -> Result<Vec<(S
     Ok(pairs)
 }
 
-/// Groups from the variable's own group up to the root group (nearest first).
-pub(crate) fn ancestor_groups<'a>(root: &'a NcGroup, name: &str) -> Vec<&'a NcGroup> {
+/// Groups and their paths from the variable's own group up to the root group (nearest first).
+pub(crate) fn ancestor_group_paths<'a, 'b>(
+    root: &'a NcGroup,
+    name: &'b str,
+) -> Vec<(&'b str, &'a NcGroup)> {
     let mut path = parent_group_path(name);
     let mut groups = Vec::new();
     loop {
         if let Some(group) = root.group(path) {
-            groups.push(group);
+            groups.push((path, group));
         }
         if path.is_empty() {
             break;
@@ -245,6 +365,14 @@ pub(crate) fn ancestor_groups<'a>(root: &'a NcGroup, name: &str) -> Vec<&'a NcGr
             .unwrap_or("");
     }
     groups
+}
+
+/// Groups from the variable's own group up to the root group (nearest first).
+pub(crate) fn ancestor_groups<'a>(root: &'a NcGroup, name: &str) -> Vec<&'a NcGroup> {
+    ancestor_group_paths(root, name)
+        .into_iter()
+        .map(|(_, group)| group)
+        .collect()
 }
 
 fn parent_group_path(path: &str) -> &str {
@@ -298,6 +426,39 @@ impl NcFile {
     pub fn cf_variable_formula_terms(&self, name: &str) -> Result<Vec<(String, &NcVariable)>> {
         let variable = self.variable(name)?;
         resolve_formula_terms_in_tree(self.root_group()?, variable, name)
+    }
+
+    /// Resolve CF §7.2 `cell_measures` entries for `name`, walking ancestor groups.
+    pub fn cf_variable_cell_measures(&self, name: &str) -> Result<Vec<ResolvedCellMeasure<'_>>> {
+        let variable = self.variable(name)?;
+        resolve_cell_measures_in_tree(self.root_group()?, variable, name)
+    }
+
+    /// Parse and validate CF §3.5 flag metadata on `name`.
+    pub fn cf_variable_flags(&self, name: &str) -> Result<Option<CfFlagMetadata>> {
+        CfFlagMetadata::from_variable(self.variable(name)?)
+    }
+
+    /// Evaluate a CF Appendix D parametric vertical coordinate over `target_dims`.
+    pub fn cf_evaluate_vertical_coordinate(
+        &self,
+        name: &str,
+        target_dims: &[String],
+        dim_slices: Option<&std::collections::HashMap<String, std::ops::Range<usize>>>,
+    ) -> Result<ndarray::ArrayD<f64>> {
+        compute_vertical_coordinate(self, name, target_dims, dim_slices)
+    }
+
+    /// Discover a CF §7.5 simple geometry container attached to `name`.
+    pub fn cf_variable_geometry_schema(&self, name: &str) -> Result<Option<CfGeometrySchema>> {
+        let variable = self.variable(name)?;
+        CfGeometrySchema::discover_for_variable(self.root_group()?, variable, name)
+    }
+
+    /// Discover CF §8.3 subsampling metadata on `name`.
+    pub fn cf_variable_subsampling(&self, name: &str) -> Result<Option<SubsamplingMetadata>> {
+        let variable = self.variable(name)?;
+        discover_subsampling_metadata(self.root_group()?, variable, name)
     }
 
     /// Resolve CF `ancillary_variables` referenced by `name`.

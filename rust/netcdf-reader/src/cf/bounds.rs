@@ -212,12 +212,7 @@ fn tokenize_cell_methods(raw: &str) -> Result<Vec<String>> {
 
 /// Parse CF `formula_terms` attribute syntax: `"term1: var1 term2: var2 ..."`.
 pub fn parse_formula_terms(raw: &str) -> Result<Vec<(String, String)>> {
-    let mut pairs = Vec::new();
-    let tokens = super::split_key_value_pairs(raw, "formula_terms")?;
-    for (term, var_name) in tokens {
-        pairs.push((term, var_name));
-    }
-    Ok(pairs)
+    super::split_key_value_pairs(raw, "formula_terms")
 }
 
 /// Resolve CF `formula_terms` variable references for a parametric vertical coordinate.
@@ -307,6 +302,116 @@ pub fn find_ancillary_variables_in_tree<'a>(
                 .find_map(|group| group.variables.iter().find(|v| v.name == name))
         })
         .collect()
+}
+
+/// A parsed CF `cell_measures` entry (CF Conventions §7.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfCellMeasure {
+    /// Measure type such as `"area"` or `"volume"`.
+    pub measure: String,
+    /// Referenced variable name (e.g., `"areacella"`, `"volcello"`).
+    pub variable_name: String,
+}
+
+/// Resolution status of a CF `cell_measures` reference against a group tree
+/// and its `external_variables` declarations (CF Conventions §7.2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CellMeasureResolution<'a> {
+    /// Resolved to an in-file variable in the variable's group or an ancestor group.
+    InFile(&'a NcVariable),
+    /// Declared in `external_variables` on the root/ancestor group and not stored in this file.
+    External,
+    /// Neither present in-file nor listed in `external_variables`.
+    Missing,
+}
+
+/// A resolved CF `cell_measures` entry binding the parsed declaration to its target status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedCellMeasure<'a> {
+    pub entry: CfCellMeasure,
+    pub resolution: CellMeasureResolution<'a>,
+}
+
+/// Parse CF `cell_measures` attribute syntax (CF §7.2): `"area: areacella volume: volcello"`.
+pub fn parse_cell_measures(raw: &str) -> Result<Vec<CfCellMeasure>> {
+    let pairs = super::split_key_value_pairs(raw, "cell_measures")?;
+    Ok(pairs
+        .into_iter()
+        .map(|(measure, variable_name)| CfCellMeasure {
+            measure,
+            variable_name,
+        })
+        .collect())
+}
+
+/// Parse whitespace-separated CF `external_variables` attribute declarations (CF §2.6.3 / §7.2).
+pub fn parse_external_variables(group: &NcGroup) -> Vec<String> {
+    group
+        .attributes
+        .iter()
+        .find(|a| a.name == "external_variables")
+        .and_then(|a| a.value.as_string())
+        .map(|raw| super::split_whitespace_names(&raw))
+        .unwrap_or_default()
+}
+
+fn resolve_cell_measures_in_groups<'a>(
+    var: &NcVariable,
+    groups: &[&'a NcGroup],
+) -> Result<Vec<ResolvedCellMeasure<'a>>> {
+    let Some(raw) = var
+        .attribute("cell_measures")
+        .and_then(|a| a.value.as_string())
+    else {
+        return Ok(Vec::new());
+    };
+    let measures = parse_cell_measures(&raw)?;
+    let mut external: Vec<String> = Vec::new();
+    for group in groups {
+        for name in parse_external_variables(group) {
+            if !external.contains(&name) {
+                external.push(name);
+            }
+        }
+    }
+    Ok(measures
+        .into_iter()
+        .map(|entry| {
+            let found = groups.iter().find_map(|group| {
+                group
+                    .variables
+                    .iter()
+                    .find(|candidate| candidate.name == entry.variable_name)
+            });
+            let resolution = if let Some(v) = found {
+                CellMeasureResolution::InFile(v)
+            } else if external.iter().any(|name| name == &entry.variable_name) {
+                CellMeasureResolution::External
+            } else {
+                CellMeasureResolution::Missing
+            };
+            ResolvedCellMeasure { entry, resolution }
+        })
+        .collect())
+}
+
+/// Resolve CF `cell_measures` entries for a variable within a single group.
+pub fn resolve_cell_measures<'a>(
+    var: &NcVariable,
+    group: &'a NcGroup,
+) -> Result<Vec<ResolvedCellMeasure<'a>>> {
+    resolve_cell_measures_in_groups(var, &[group])
+}
+
+/// Resolve CF `cell_measures` for `var_path`, searching the variable's group and
+/// ancestor groups up to `root` (and checking `external_variables` across the same chain).
+pub fn resolve_cell_measures_in_tree<'a>(
+    root: &'a NcGroup,
+    var: &NcVariable,
+    var_path: &str,
+) -> Result<Vec<ResolvedCellMeasure<'a>>> {
+    let groups = super::ancestor_groups(root, var_path);
+    resolve_cell_measures_in_groups(var, &groups)
 }
 
 #[cfg(test)]
@@ -440,5 +545,54 @@ mod tests {
         assert!(find_bounds_variable(&coord_var, &root.groups[0]).is_none());
         let found = find_bounds_variable_in_tree(&root, &coord_var, "sub/lat").unwrap();
         assert_eq!(found.name, "lat_bnds");
+    }
+
+    #[test]
+    fn resolves_cell_measures_local_ancestor_external_and_missing() {
+        let make_simple = |name: &str, attrs: Vec<NcAttribute>| NcVariable {
+            name: name.into(),
+            dimensions: vec![],
+            dtype: NcType::Double,
+            attributes: attrs,
+            data_offset: 0,
+            _data_size: 0,
+            is_record_var: false,
+            record_size: 0,
+            chunk_shape: None,
+        };
+        let area = make_simple("areacella", vec![]);
+        let tas = make_simple(
+            "tas",
+            vec![NcAttribute {
+                name: "cell_measures".into(),
+                value: NcAttrValue::Chars(
+                    "area: areacella volume: volcello other: missing_v".into(),
+                ),
+            }],
+        );
+        let sub = NcGroup {
+            name: "sub".into(),
+            dimensions: vec![],
+            variables: vec![tas.clone()],
+            attributes: vec![],
+            groups: vec![],
+        };
+        let root = NcGroup {
+            name: "/".into(),
+            dimensions: vec![],
+            variables: vec![area],
+            attributes: vec![NcAttribute {
+                name: "external_variables".into(),
+                value: NcAttrValue::Chars("volcello".into()),
+            }],
+            groups: vec![sub],
+        };
+        let resolved = resolve_cell_measures_in_tree(&root, &tas, "sub/tas").unwrap();
+        assert_eq!(resolved.len(), 3);
+        assert!(
+            matches!(resolved[0].resolution, CellMeasureResolution::InFile(v) if v.name == "areacella")
+        );
+        assert_eq!(resolved[1].resolution, CellMeasureResolution::External);
+        assert_eq!(resolved[2].resolution, CellMeasureResolution::Missing);
     }
 }

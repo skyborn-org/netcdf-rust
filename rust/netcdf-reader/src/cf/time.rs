@@ -313,7 +313,7 @@ fn contains_since_keyword(units: &str) -> bool {
         .any(|tok| tok.eq_ignore_ascii_case("since"))
 }
 
-fn parse_variable_calendar(var: &NcVariable) -> Result<CfCalendar> {
+pub(crate) fn parse_variable_calendar(var: &NcVariable) -> Result<CfCalendar> {
     var.attribute("calendar")
         .and_then(|attr| attr.value.as_string())
         .map(|value| CfCalendar::parse(&value))
@@ -757,7 +757,7 @@ pub fn decode_timedeltas(values: &[f64], unit: CfTimeUnit) -> Result<Vec<i128>> 
     values.iter().map(|&v| decode_timedelta(v, unit)).collect()
 }
 
-fn fixed_unit_nanos(unit: CfTimeUnit) -> Result<i128> {
+pub(crate) fn fixed_unit_nanos(unit: CfTimeUnit) -> Result<i128> {
     match unit {
         CfTimeUnit::Nanoseconds => Ok(1),
         CfTimeUnit::Microseconds => Ok(NANOS_PER_MICRO),
@@ -778,18 +778,18 @@ fn fixed_unit_nanos(unit: CfTimeUnit) -> Result<i128> {
     }
 }
 
-const NANOS_PER_MICRO: i128 = 1_000;
-const NANOS_PER_MILLI: i128 = 1_000_000;
-const NANOS_PER_SECOND: i128 = 1_000_000_000;
-const NANOS_PER_MINUTE: i128 = 60 * NANOS_PER_SECOND;
-const NANOS_PER_HOUR: i128 = 60 * NANOS_PER_MINUTE;
-const NANOS_PER_DAY: i128 = 24 * NANOS_PER_HOUR;
+pub(crate) const NANOS_PER_MICRO: i128 = 1_000;
+pub(crate) const NANOS_PER_MILLI: i128 = 1_000_000;
+pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
+pub(crate) const NANOS_PER_MINUTE: i128 = 60 * NANOS_PER_SECOND;
+pub(crate) const NANOS_PER_HOUR: i128 = 60 * NANOS_PER_MINUTE;
+pub(crate) const NANOS_PER_DAY: i128 = 24 * NANOS_PER_HOUR;
 
 const COMMON_MONTH_LENGTHS: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const LEAP_MONTH_LENGTHS: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const DAY360_MONTH_LENGTHS: [u8; 12] = [30; 12];
 const STANDARD_LAST_JULIAN: (i32, u8, u8) = (1582, 10, 4);
-const STANDARD_FIRST_GREGORIAN: (i32, u8, u8) = (1582, 10, 15);
+pub(crate) const STANDARD_FIRST_GREGORIAN: (i32, u8, u8) = (1582, 10, 15);
 
 #[derive(Debug, Clone, Copy)]
 struct CalendarOffset {
@@ -1119,7 +1119,7 @@ fn calendar_months(
 
 /// Convert `value * scale` to exact rounded `i128` nanoseconds without losing
 /// low bits when `value * scale` exceeds IEEE-754 `f64`'s 53-bit significand.
-fn scaled_value_to_nanos(value: f64, scale: i128, context: &str) -> Result<i128> {
+pub(crate) fn scaled_value_to_nanos(value: f64, scale: i128, context: &str) -> Result<i128> {
     let whole = integer_to_i128(value.trunc(), context)?;
     let whole_nanos = whole
         .checked_mul(scale)
@@ -1213,7 +1213,7 @@ fn add_months(epoch: CfDateTime, months: i64) -> Result<CfDateTime> {
     )
 }
 
-fn add_nanoseconds(epoch: CfDateTime, nanoseconds: i128) -> Result<CfDateTime> {
+pub(crate) fn add_nanoseconds(epoch: CfDateTime, nanoseconds: i128) -> Result<CfDateTime> {
     let time_nanos = i128::from(epoch.hour) * NANOS_PER_HOUR
         + i128::from(epoch.minute) * NANOS_PER_MINUTE
         + i128::from(epoch.second) * NANOS_PER_SECOND
@@ -1247,7 +1247,12 @@ fn split_nanos_of_day(nanos: i128) -> (u8, u8, u8, u32) {
     (hour as u8, minute as u8, second as u8, nanosecond as u32)
 }
 
-fn day_number_from_date(calendar: CfCalendar, year: i32, month: u8, day: u8) -> Result<i128> {
+pub(crate) fn day_number_from_date(
+    calendar: CfCalendar,
+    year: i32,
+    month: u8,
+    day: u8,
+) -> Result<i128> {
     validate_date(calendar, year, month, day)?;
     if calendar == CfCalendar::Standard {
         return Ok(standard_day_number(year, month, day));
@@ -1452,7 +1457,7 @@ fn checked_i32(value: i128, context: &str) -> Result<i32> {
     i32::try_from(value).map_err(|_| Error::InvalidData(format!("{context} is out of range")))
 }
 
-fn compare_ymd(left: (i32, u8, u8), right: (i32, u8, u8)) -> std::cmp::Ordering {
+pub(crate) fn compare_ymd(left: (i32, u8, u8), right: (i32, u8, u8)) -> std::cmp::Ordering {
     left.0
         .cmp(&right.0)
         .then_with(|| left.1.cmp(&right.1))
