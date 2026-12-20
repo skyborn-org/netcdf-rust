@@ -569,6 +569,23 @@ where
     })
 }
 
+pub(crate) fn checked_shape_elems(shape: &[usize]) -> PyResult<usize> {
+    shape.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d)
+            .ok_or_else(|| PyValueError::new_err("output element count overflows usize"))
+    })
+}
+
+pub(crate) fn row_major_strides_checked(shape: &[usize]) -> PyResult<Vec<usize>> {
+    let mut strides = vec![1usize; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1]
+            .checked_mul(shape[i + 1])
+            .ok_or_else(|| PyValueError::new_err("output stride overflows usize"))?;
+    }
+    Ok(strides)
+}
+
 fn row_major_strides(shape: &[usize]) -> Vec<usize> {
     let mut strides = vec![1usize; shape.len()];
     for i in (0..shape.len().saturating_sub(1)).rev() {

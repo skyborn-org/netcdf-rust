@@ -11,6 +11,7 @@
 pub mod attributes;
 pub mod dimensions;
 pub mod groups;
+pub mod slice_into;
 pub mod types;
 pub mod variables;
 
@@ -739,7 +740,7 @@ impl Nc4File {
 }
 
 impl Nc4File {
-    fn dataset(&self, path: &str) -> Result<hdf5_reader::Dataset> {
+    pub(crate) fn dataset(&self, path: &str) -> Result<hdf5_reader::Dataset> {
         let normalized = normalize_dataset_path(path)?;
         let dataset = self.resolve_hdf5_dataset(normalized)?;
         if dataset
@@ -937,7 +938,7 @@ impl Nc4File {
     }
 }
 
-fn to_hdf5_slice_info(selection: &crate::types::NcSliceInfo) -> hdf5_reader::SliceInfo {
+pub(crate) fn to_hdf5_slice_info(selection: &crate::types::NcSliceInfo) -> hdf5_reader::SliceInfo {
     hdf5_reader::SliceInfo {
         selections: selection
             .selections

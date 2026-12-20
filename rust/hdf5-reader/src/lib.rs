@@ -28,6 +28,7 @@ pub mod datatype_api;
 pub mod group;
 pub mod manifest;
 pub mod reference;
+pub mod slice_plan;
 pub mod storage;
 
 // Filters
@@ -81,6 +82,9 @@ pub use manifest::{
     ZarrFilterMapping,
 };
 pub use messages::datatype::Datatype;
+pub use slice_plan::{
+    ChunkSlicePlan, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+};
 pub use storage::{
     BlockCacheStats, BlockCacheStorage, BytesStorage, FileStorage, MmapStorage,
     RangeRequestStorage, Storage, StorageBuffer, StorageMode,

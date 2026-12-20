@@ -384,6 +384,44 @@ impl ResolvedMaskParams {
             || self.unpacked_valid_max.is_some_and(|vmax| value > vmax)
     }
 
+    /// Return `Some(None)` for no active mask, `Some(Some(fill))` for a single
+    /// integer `_FillValue` mask with no secondary bounds, or `None` otherwise.
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn single_fill_i128(&self) -> Option<Option<i128>> {
+        if !self.missing_values.is_empty()
+            || self.packed_valid_min.is_some()
+            || self.packed_valid_max.is_some()
+            || self.unpacked_valid_min.is_some()
+            || self.unpacked_valid_max.is_some()
+        {
+            return None;
+        }
+        match self.fill_value {
+            None => Some(None),
+            Some(MaskScalar::Int(v)) => Some(Some(v)),
+            Some(MaskScalar::Float(_)) => None,
+        }
+    }
+
+    /// Return `Some(None)` for no active mask, `Some(Some(fill))` for a single
+    /// floating-point `_FillValue` mask with no secondary bounds, or `None` otherwise.
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn single_fill_f64(&self) -> Option<Option<f64>> {
+        if !self.missing_values.is_empty()
+            || self.packed_valid_min.is_some()
+            || self.packed_valid_max.is_some()
+            || self.unpacked_valid_min.is_some()
+            || self.unpacked_valid_max.is_some()
+        {
+            return None;
+        }
+        match self.fill_value {
+            None => Some(None),
+            Some(MaskScalar::Float(v)) => Some(Some(v)),
+            Some(MaskScalar::Int(_)) => None,
+        }
+    }
+
     fn to_public(&self) -> MaskParams {
         MaskParams {
             fill_value: self.fill_value.map(MaskScalar::as_f64_lossy),
