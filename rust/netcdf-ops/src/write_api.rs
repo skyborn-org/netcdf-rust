@@ -535,8 +535,15 @@ fn write_new_streaming_file(
         }
     }
     writer.finish()?;
-    std::fs::File::open(&tmp_path)?.sync_all()?;
-    std::fs::rename(&tmp_path, path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp_path)?
+        .sync_all()?;
+    netcdf_writer::replace_file_with_retry(
+        &tmp_path,
+        path,
+        netcdf_writer::AtomicReplacePolicy::default(),
+    )?;
     guard.committed = true;
     Ok(WriteDatasetReport {
         output_path: path.to_path_buf(),
