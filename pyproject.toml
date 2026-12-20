@@ -115,6 +115,7 @@ ignore = ["E501"]
 # The banned-api rules apply only to the import-light entry modules; modules
 # that legitimately need NumPy/xarray at import time are exempt.
 [tool.ruff.lint.per-file-ignores]
+"src/netcdfrust/compat.py" = ["TID251"]
 "src/netcdfrust/dataset.py" = ["TID251"]
 "src/netcdfrust/manifest.py" = ["TID251"]
 "src/netcdfrust/xarray_plugin.py" = ["TID251"]

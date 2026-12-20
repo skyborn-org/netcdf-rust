@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use hdf5_reader::Hdf5File;
 
 use crate::error::{Error, Result};
-use crate::types::{NcDimension, NcGroup};
+use crate::types::{NcDimension, NcGroup, NcVariableStorageMeta, PhonyDimsMode};
 
 use super::attributes;
 use super::dimensions;
@@ -245,26 +245,39 @@ pub(crate) fn build_root_group_from_scan(
     metadata_mode: crate::NcMetadataMode,
     strip_non_coord_prefix: bool,
     extents: &DimensionExtents,
-) -> Result<NcGroup> {
-    build_scanned_group_recursive(
+    phony_dims: Option<PhonyDimsMode>,
+) -> Result<(NcGroup, HashMap<String, NcVariableStorageMeta>)> {
+    let mut storage_by_path = HashMap::new();
+    let root = build_scanned_group_recursive(
         scan,
+        "",
         &[],
         &HashMap::new(),
         &HashMap::new(),
         metadata_mode,
         strip_non_coord_prefix,
         extents,
-    )
+        phony_dims,
+        &mut storage_by_path,
+    )?;
+    Ok((root, storage_by_path))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-pass tree builder carries inherited scopes, phony_dims policy, and storage metadata accumulator"
+)]
 fn build_scanned_group_recursive(
     scanned: &ScannedGroup,
+    group_prefix: &str,
     inherited_dimensions: &[NcDimension],
     inherited_dim_addr_map: &HashMap<u64, NcDimension>,
     inherited_dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
     strip_non_coord_prefix: bool,
     extents: &DimensionExtents,
+    phony_dims: Option<PhonyDimsMode>,
+    storage_by_path: &mut HashMap<String, NcVariableStorageMeta>,
 ) -> Result<NcGroup> {
     let index = dimensions::index_dimensions_with_extents(
         &scanned.datasets,
@@ -278,7 +291,7 @@ fn build_scanned_group_recursive(
     let mut visible_dim_id_map = inherited_dim_id_map.clone();
     visible_dim_id_map.extend(index.by_id);
 
-    let variables = variables::extract_variables_from_datasets_with_options(
+    let extracted = variables::extract_variables_and_storage(
         &scanned.datasets,
         &scanned.hdf5_group,
         &visible_dimensions,
@@ -286,26 +299,45 @@ fn build_scanned_group_recursive(
         &visible_dim_id_map,
         metadata_mode,
         strip_non_coord_prefix,
+        phony_dims,
     )?;
+    for (vname, meta) in extracted.storage_meta {
+        let key = if group_prefix.is_empty() {
+            vname
+        } else {
+            format!("{group_prefix}/{vname}")
+        };
+        storage_by_path.insert(key, meta);
+    }
+    let mut local_dimensions = index.dimensions;
+    local_dimensions.extend(extracted.phony_dimensions);
     let nc_attributes = attributes::extract_group_attributes(&scanned.hdf5_group, metadata_mode)?;
 
     let mut child_groups = Vec::with_capacity(scanned.children.len());
     for child in &scanned.children {
+        let child_prefix = if group_prefix.is_empty() {
+            child.name.clone()
+        } else {
+            format!("{group_prefix}/{}", child.name)
+        };
         child_groups.push(build_scanned_group_recursive(
             child,
+            &child_prefix,
             &visible_dimensions,
             &visible_dim_addr_map,
             &visible_dim_id_map,
             metadata_mode,
             strip_non_coord_prefix,
             extents,
+            phony_dims,
+            storage_by_path,
         )?);
     }
 
     Ok(NcGroup {
         name: scanned.name.clone(),
-        dimensions: index.dimensions,
-        variables,
+        dimensions: local_dimensions,
+        variables: extracted.variables,
         attributes: nc_attributes,
         groups: child_groups,
     })

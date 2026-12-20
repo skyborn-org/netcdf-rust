@@ -42,6 +42,35 @@ pub enum NcMetadataMode {
     Lossy,
 }
 
+/// Naming policy for synthesized dimensions on HDF5 datasets lacking `DIMENSION_LIST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhonyDimsMode {
+    /// Allocate `phony_dim_N` in dataset traversal order as needed.
+    Access,
+    /// Allocate `phony_dim_N` deterministically sorted by ascending dimension size per group.
+    Sort,
+}
+
+impl PhonyDimsMode {
+    /// Parse a phony-dimension policy string (`"access"` or `"sort"`).
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "access" => Ok(Self::Access),
+            "sort" => Ok(Self::Sort),
+            other => Err(Error::InvalidData(format!(
+                "unsupported phony_dims mode '{other}'; expected 'access' or 'sort'"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Access => "access",
+            Self::Sort => "sort",
+        }
+    }
+}
+
 /// File-backed storage strategy used when opening NetCDF files from disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NcStorageMode {

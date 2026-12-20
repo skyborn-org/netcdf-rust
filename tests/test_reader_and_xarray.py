@@ -75,7 +75,7 @@ def test_xarray_groups_and_scalars() -> None:
     groups_path = _fixture("netcdf4", "nc4_groups.nc")
     with netcdfrust.open(groups_path) as ds:
         assert len(ds.groups) >= 1
-        child = ds.groups[0]
+        child = next(iter(ds.groups))
     with xr.open_dataset(groups_path, engine="netcdf-rust", group=child) as sub_ds:
         assert len(sub_ds.variables) >= 1
 

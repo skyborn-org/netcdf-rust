@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use netcdf_core::{
     NcAttrValue, NcDimension, NcFormat, NcGroup, NcSliceInfo, NcSliceInfoElem, NcStorageMode,
-    NcType, NcValue, NcVariable,
+    NcType, NcValue, NcVariable, PhonyDimsMode,
 };
 use netcdf_reader::{
-    complex_compound_kind, ChunkManifest, ComplexKind, ConsistencyPolicy, FileLockingMode,
-    FilesystemExternalLinkResolver, GuardError, IoRetryPolicy, ManifestLayout, NcFile,
-    NcMetadataMode, NcOpenOptions, NcReadable,
+    complex_compound_kind, CfDecodedArray, ChunkManifest, ComplexKind, ConsistencyPolicy,
+    FileLockingMode, FilesystemExternalLinkResolver, GuardError, IoRetryPolicy, ManifestLayout,
+    NcByteOrder, NcFile, NcMetadataMode, NcOpenOptions, NcReadable, NcVariableStorageMeta,
 };
 use numpy::{IntoPyArray, PyArray1, PyArrayDescrMethods};
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyKeyError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyTuple};
@@ -23,7 +24,9 @@ mod cdl;
 mod cf;
 mod cf_lint;
 mod compare;
+mod compat_write;
 mod dlpack;
+mod filters;
 mod indexing;
 mod mf;
 mod ops;
@@ -666,6 +669,56 @@ where
     Ok(PyArray1::from_slice(py, values).into_any().unbind())
 }
 
+fn enum_values_to_py<'py>(
+    py: Python<'py>,
+    base: &NcType,
+    values: &[NcValue],
+) -> PyResult<Py<PyAny>> {
+    macro_rules! pack_enum {
+        ($ty:ty, $variant:ident) => {{
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                if let NcValue::Enum(ev) = v {
+                    if let netcdf_core::NcIntegerValue::$variant(x) = ev.value {
+                        out.push(x);
+                        continue;
+                    }
+                }
+                return Ok(PyList::new(
+                    py,
+                    values
+                        .iter()
+                        .map(|item| nc_value_to_py(py, item))
+                        .collect::<PyResult<Vec<_>>>()?,
+                )?
+                .into_any()
+                .unbind());
+            }
+            if out.is_empty() {
+                return Ok(PyArray1::<$ty>::from_slice(py, &[]).into_any().unbind());
+            }
+            slice_to_py_attr(py, &out)
+        }};
+    }
+    match base {
+        NcType::Byte => pack_enum!(i8, I8),
+        NcType::UByte => pack_enum!(u8, U8),
+        NcType::Short => pack_enum!(i16, I16),
+        NcType::UShort => pack_enum!(u16, U16),
+        NcType::Int => pack_enum!(i32, I32),
+        NcType::UInt => pack_enum!(u32, U32),
+        NcType::Int64 => pack_enum!(i64, I64),
+        NcType::UInt64 => pack_enum!(u64, U64),
+        _ => {
+            let items: Vec<Py<PyAny>> = values
+                .iter()
+                .map(|v| nc_value_to_py(py, v))
+                .collect::<PyResult<_>>()?;
+            Ok(PyList::new(py, items)?.into_any().unbind())
+        }
+    }
+}
+
 fn nc_attr_value_to_py<'py>(py: Python<'py>, val: &NcAttrValue) -> PyResult<Py<PyAny>> {
     match val {
         NcAttrValue::Chars(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
@@ -686,8 +739,18 @@ fn nc_attr_value_to_py<'py>(py: Python<'py>, val: &NcAttrValue) -> PyResult<Py<P
         NcAttrValue::UInt64s(v) => slice_to_py_attr(py, v),
         NcAttrValue::Floats(v) => slice_to_py_attr(py, v),
         NcAttrValue::Doubles(v) => slice_to_py_attr(py, v),
-        NcAttrValue::UserDefined { .. } => {
-            Ok(format!("{val:?}").into_pyobject(py)?.into_any().unbind())
+        NcAttrValue::UserDefined { dtype, values } => {
+            if let NcType::Enum { base, .. } = dtype {
+                return enum_values_to_py(py, base, values);
+            }
+            if values.len() == 1 {
+                return typed_value_to_py(py, &values[0], dtype);
+            }
+            let items: Vec<Py<PyAny>> = values
+                .iter()
+                .map(|v| typed_value_to_py(py, v, dtype))
+                .collect::<PyResult<_>>()?;
+            Ok(PyList::new(py, items)?.into_any().unbind())
         }
     }
 }
@@ -858,6 +921,180 @@ impl ManifestSummary {
     }
 }
 
+fn byte_order_str(order: Option<NcByteOrder>) -> Option<&'static str> {
+    order.map(|bo| match bo {
+        NcByteOrder::Little => "little",
+        NcByteOrder::Big => "big",
+    })
+}
+
+fn storage_meta_to_py_dict<'py>(
+    py: Python<'py>,
+    meta: &NcVariableStorageMeta,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("layout", meta.layout)?;
+    match &meta.chunks {
+        Some(chunks) => d.set_item("chunks", chunks)?,
+        None => d.set_item("chunks", py.None())?,
+    }
+    let filters = PyList::empty(py);
+    for f in &meta.filters {
+        let fd = PyDict::new(py);
+        fd.set_item("id", f.id)?;
+        fd.set_item("name", f.name)?;
+        fd.set_item("client_data", &f.client_data)?;
+        if f.id == 1 {
+            let level = f.client_data.first().copied().unwrap_or(0);
+            fd.set_item("level", level)?;
+        }
+        filters.append(fd)?;
+    }
+    d.set_item("filters", filters)?;
+    d.set_item("byte_order", byte_order_str(meta.byte_order))?;
+    d.set_item("no_fill", meta.no_fill)?;
+    Ok(d)
+}
+
+fn var_to_py_dict<'py>(
+    py: Python<'py>,
+    file: &NcFile,
+    group_path: &str,
+    var: &NcVariable,
+) -> PyResult<Bound<'py, PyDict>> {
+    let full_path = qualify_var_path(group_path, &var.name);
+    let storage = file
+        .variable_storage_meta(&full_path)
+        .map_err(nc_err_to_py)?;
+    let dim_names: Vec<&str> = var.dimensions.iter().map(|d| d.name.as_str()).collect();
+    let d = PyDict::new(py);
+    d.set_item("version", 2u8)?;
+    d.set_item("name", &var.name)?;
+    d.set_item("dims", dim_names)?;
+    d.set_item("shape", var.shape())?;
+    d.set_item("dtype", nc_type_str(&var.dtype))?;
+    d.set_item("attrs", attrs_to_py_dict(py, &var.attributes)?)?;
+    d.set_item("storage", storage_meta_to_py_dict(py, &storage)?)?;
+    Ok(d)
+}
+
+fn vars_to_py_list<'py>(
+    py: Python<'py>,
+    file: &NcFile,
+    group_path: &str,
+    vars: &[NcVariable],
+    schema_version: u8,
+) -> PyResult<Bound<'py, PyList>> {
+    match schema_version {
+        1 => {
+            let items: Vec<Bound<'py, PyTuple>> = vars
+                .iter()
+                .map(|v| var_to_py_tuple(py, v))
+                .collect::<PyResult<_>>()?;
+            PyList::new(py, items)
+        }
+        2 => {
+            let items: Vec<Bound<'py, PyDict>> = vars
+                .iter()
+                .map(|v| var_to_py_dict(py, file, group_path, v))
+                .collect::<PyResult<_>>()?;
+            PyList::new(py, items)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unsupported group_metadata schema_version {other}; expected 1 or 2"
+        ))),
+    }
+}
+
+/// Zero-copy owner pinning a read-only C-contiguous Python buffer (`bytes`,
+/// read-only `memoryview`, read-only `ndarray`) for the lifetime of `NcFile`.
+struct PyReadonlyBufferOwner {
+    raw: Box<pyo3::ffi::Py_buffer>,
+}
+
+// SAFETY: `PyObject_GetBuffer` with `PyBUF_CONTIG_RO` succeeds only on read-only,
+// C-contiguous buffers and increments the exporter's reference count / export
+// lock until `PyBuffer_Release` runs inside `Python::attach` on `Drop`.
+unsafe impl Send for PyReadonlyBufferOwner {}
+// SAFETY: Shared references only expose an immutable byte slice over memory
+// pinned read-only by the Python buffer export protocol.
+unsafe impl Sync for PyReadonlyBufferOwner {}
+
+impl AsRef<[u8]> for PyReadonlyBufferOwner {
+    fn as_ref(&self) -> &[u8] {
+        let len = usize::try_from(self.raw.len).unwrap_or(0);
+        if len == 0 || self.raw.buf.is_null() {
+            return &[];
+        }
+        // SAFETY: `PyObject_GetBuffer(..., PyBUF_CONTIG_RO)` succeeded and keeps
+        // `raw.buf` valid and immutable for `raw.len` bytes until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.raw.buf.cast::<u8>(), len) }
+    }
+}
+
+impl Drop for PyReadonlyBufferOwner {
+    fn drop(&mut self) {
+        Python::attach(|_py| {
+            // SAFETY: `self.raw` was initialized by a successful `PyObject_GetBuffer`
+            // call and has not yet been released.
+            unsafe {
+                pyo3::ffi::PyBuffer_Release(&mut *self.raw);
+            }
+        });
+    }
+}
+
+enum BytesOwner {
+    BorrowedPy(PyReadonlyBufferOwner),
+    Copied(Vec<u8>),
+}
+
+impl AsRef<[u8]> for BytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::BorrowedPy(b) => b.as_ref(),
+            Self::Copied(v) => v.as_slice(),
+        }
+    }
+}
+
+fn acquire_bytes_owner(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<BytesOwner> {
+    // SAFETY: `Py_buffer` is a plain C struct whose all-zero bit pattern is valid
+    // before `PyObject_GetBuffer` initializes it.
+    let mut raw = Box::new(unsafe { std::mem::zeroed::<pyo3::ffi::Py_buffer>() });
+    // SAFETY: `data` is a live Python object for the duration of this GIL/attached
+    // call, and `raw` points to a zeroed `Py_buffer` on the heap.
+    let rc = unsafe {
+        pyo3::ffi::PyObject_GetBuffer(data.as_ptr(), &mut *raw, pyo3::ffi::PyBUF_CONTIG_RO)
+    };
+    if rc == 0 {
+        if raw.readonly != 0 && raw.len >= 0 {
+            return Ok(BytesOwner::BorrowedPy(PyReadonlyBufferOwner { raw }));
+        }
+        // SAFETY: `PyObject_GetBuffer` returned 0, so we must release before falling back.
+        unsafe {
+            pyo3::ffi::PyBuffer_Release(&mut *raw);
+        }
+    } else {
+        // SAFETY: `PyObject_GetBuffer` failed with a Python exception (typically
+        // BufferError for writable bytearray); clear before trying the copy path.
+        unsafe {
+            pyo3::ffi::PyErr_Clear();
+        }
+    }
+    let buf = PyBuffer::<u8>::get(data)?;
+    Ok(BytesOwner::Copied(buf.to_vec(py)?))
+}
+
+fn parse_phony_dims(raw: Option<&str>) -> PyResult<Option<PhonyDimsMode>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => PhonyDimsMode::parse(s)
+            .map(Some)
+            .map_err(|e| PyValueError::new_err(e.to_string())),
+    }
+}
+
 pub(crate) fn make_open_options(
     chunk_cache_bytes: usize,
     chunk_cache_slots: usize,
@@ -925,17 +1162,14 @@ fn collect_group_paths(group: &NcGroup, current_path: &str, out: &mut Vec<String
 
 fn collect_groups_metadata<'py>(
     py: Python<'py>,
+    file: &NcFile,
     group: &NcGroup,
     current_path: &str,
+    schema_version: u8,
     out: &mut Vec<Bound<'py, PyTuple>>,
 ) -> PyResult<()> {
     let dims = dims_to_py_list(py, &group.dimensions)?;
-    let vars_vec: Vec<Bound<'py, PyTuple>> = group
-        .variables
-        .iter()
-        .map(|v| var_to_py_tuple(py, v))
-        .collect::<PyResult<_>>()?;
-    let vars = PyList::new(py, vars_vec)?;
+    let vars = vars_to_py_list(py, file, current_path, &group.variables, schema_version)?;
     let attrs = attrs_to_py_dict(py, &group.attributes)?;
     let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
     let children = PyList::new(py, child_names)?;
@@ -951,7 +1185,7 @@ fn collect_groups_metadata<'py>(
     )?);
     for child in &group.groups {
         let child_path = qualify_group_path(current_path, &child.name);
-        collect_groups_metadata(py, child, &child_path, out)?;
+        collect_groups_metadata(py, file, child, &child_path, schema_version, out)?;
     }
     Ok(())
 }
@@ -1226,10 +1460,12 @@ impl NcFileHandle {
         allow_external_files=false,
         allow_external_links=false,
         external_base_dir=None,
+        phony_dims=None,
+        filter_registry=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, safety caps, resolvers, and thread controls"
+        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, safety caps, resolvers, phony_dims, filter registry, and thread controls"
     )]
     fn open(
         py: Python<'_>,
@@ -1255,10 +1491,13 @@ impl NcFileHandle {
         allow_external_files: bool,
         allow_external_links: bool,
         external_base_dir: Option<&str>,
+        phony_dims: Option<&str>,
+        filter_registry: Option<&filters::FilterRegistry>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
+        let parsed_phony = parse_phony_dims(phony_dims)?;
         let path_owned = path.to_string();
         let base_opts = make_open_options(
             chunk_cache_bytes,
@@ -1287,6 +1526,10 @@ impl NcFileHandle {
             allow_external_links,
             external_base_dir,
         )?;
+        opts.phony_dims = parsed_phony;
+        if let Some(reg) = filter_registry {
+            opts.filter_registry = Some(reg.to_rust());
+        }
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
         if opts.external_link_resolver.is_none() {
@@ -1328,14 +1571,16 @@ impl NcFileHandle {
         allow_external_files=false,
         allow_external_links=false,
         external_base_dir=None,
+        phony_dims=None,
+        filter_registry=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors NcFileHandle::open cache, guard, safety cap, resolver, archive, and thread controls"
+        reason = "mirrors NcFileHandle::open cache, guard, safety cap, resolver, archive, phony_dims, filter registry, and thread controls"
     )]
     fn from_bytes(
         py: Python<'_>,
-        data: &[u8],
+        data: &Bound<'_, PyAny>,
         chunk_cache_bytes: usize,
         chunk_cache_slots: usize,
         lossy_metadata: bool,
@@ -1351,10 +1596,13 @@ impl NcFileHandle {
         allow_external_files: bool,
         allow_external_links: bool,
         external_base_dir: Option<&str>,
+        phony_dims: Option<&str>,
+        filter_registry: Option<&filters::FilterRegistry>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
-        let owned = data.to_vec();
+        let parsed_phony = parse_phony_dims(phony_dims)?;
+        let owner = acquire_bytes_owner(py, data)?;
         let base_opts = make_open_options(
             chunk_cache_bytes,
             chunk_cache_slots,
@@ -1374,10 +1622,14 @@ impl NcFileHandle {
             allow_external_links,
             external_base_dir,
         )?;
+        opts.phony_dims = parsed_phony;
+        if let Some(reg) = filter_registry {
+            opts.filter_registry = Some(reg.to_rust());
+        }
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
         let file = py
-            .detach(move || NcFile::from_owner(owned, opts))
+            .detach(move || NcFile::from_owner(owner, opts))
             .map_err(nc_err_to_py)?;
         Ok(Self {
             file: Arc::new(file),
@@ -1865,20 +2117,37 @@ impl NcFileHandle {
         Ok(out.unbind())
     }
 
-    #[pyo3(signature = (group_path=None))]
+    #[pyo3(signature = (name, group_path=None))]
+    fn variable_storage_meta<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyDict>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let meta = self
+            .file
+            .variable_storage_meta(&full_path)
+            .map_err(nc_err_to_py)?;
+        Ok(storage_meta_to_py_dict(py, &meta)?.unbind())
+    }
+
+    #[pyo3(signature = (group_path=None, schema_version=1))]
     fn group_metadata<'py>(
         &self,
         py: Python<'py>,
         group_path: Option<&str>,
+        schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
         let group = group_by_path_detached(py, &self.file, group_path)?;
         let dims = dims_to_py_list(py, &group.dimensions)?;
-        let vars_vec: Vec<Bound<'py, PyTuple>> = group
-            .variables
-            .iter()
-            .map(|v| var_to_py_tuple(py, v))
-            .collect::<PyResult<_>>()?;
-        let vars = PyList::new(py, vars_vec)?;
+        let vars = vars_to_py_list(
+            py,
+            &self.file,
+            group_path.unwrap_or(""),
+            &group.variables,
+            schema_version,
+        )?;
         let attrs = attrs_to_py_dict(py, &group.attributes)?;
         let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
         let children = PyList::new(py, child_names)?;
@@ -2118,11 +2387,72 @@ impl NcFileHandle {
         Ok(out)
     }
 
-    #[pyo3(signature = (group_path=None))]
+    #[pyo3(signature = (name, mask=true, unpack=true, mask_default_fill=true, group_path=None))]
+    fn read_variable_decoded<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        mask: bool,
+        unpack: bool,
+        mask_default_fill: bool,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let file_cloned = Arc::clone(&self.file);
+        let decoded = py
+            .detach(move || {
+                file_cloned.read_variable_decoded(&full_path, mask, unpack, mask_default_fill)
+            })
+            .map_err(nc_err_to_py)?;
+        match decoded {
+            CfDecodedArray::Float32(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
+            CfDecodedArray::Float64(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors NcFileHandle slice/decode options in the Python binding"
+    )]
+    #[pyo3(signature = (name, selections, mask=true, unpack=true, mask_default_fill=true, group_path=None))]
+    fn read_slice_decoded<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        selections: Vec<(bool, u64, u64, u64)>,
+        mask: bool,
+        unpack: bool,
+        mask_default_fill: bool,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let var = variable_detached(py, &self.file, &full_path)?;
+        let shape = var.shape();
+        let (slice_info, _out_shape) = parse_selections(selections, &shape, &full_path)?;
+        let file_cloned = Arc::clone(&self.file);
+        let decoded = py
+            .detach(move || {
+                file_cloned.read_variable_slice_decoded(
+                    &full_path,
+                    &slice_info,
+                    mask,
+                    unpack,
+                    mask_default_fill,
+                )
+            })
+            .map_err(nc_err_to_py)?;
+        match decoded {
+            CfDecodedArray::Float32(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
+            CfDecodedArray::Float64(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
+        }
+    }
+
+    #[pyo3(signature = (group_path=None, schema_version=1))]
     fn walk_groups_metadata<'py>(
         &self,
         py: Python<'py>,
         group_path: Option<&str>,
+        schema_version: u8,
     ) -> PyResult<Py<PyList>> {
         let group = group_by_path_detached(py, &self.file, group_path)?;
         let root_path = cf::normalize_group_arg(group_path);
@@ -2132,7 +2462,7 @@ impl NcFileHandle {
             format!("/{root_path}")
         };
         let mut out = Vec::new();
-        collect_groups_metadata(py, &group, &start, &mut out)?;
+        collect_groups_metadata(py, &self.file, &group, &start, schema_version, &mut out)?;
         Ok(PyList::new(py, out)?.unbind())
     }
 
@@ -2531,7 +2861,9 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cf::register(m)?;
     cf_lint::register(m)?;
     compare::register(m)?;
+    compat_write::register(m)?;
     dlpack::register(m)?;
+    filters::register(m)?;
     mf::register(m)?;
     ops::register(m)?;
     planner::register(m)?;
