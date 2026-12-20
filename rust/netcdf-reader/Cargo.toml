@@ -22,6 +22,8 @@ thiserror = { workspace = true }
 memmap2 = { workspace = true }
 hdf5-reader = { path = "../hdf5-reader", optional = true }
 rayon = { version = "1", optional = true }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+netcdf-nczarr = { path = "../netcdf-nczarr", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -32,11 +34,12 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 peak_alloc = "0.2"
 
 [features]
-default = ["netcdf4", "rayon"]
+default = ["netcdf4", "rayon", "archive"]
 netcdf4 = ["dep:hdf5-reader"]
 # Parallel reads for the classic backend do not require the HDF5 stack; when
 # `netcdf4` is also enabled, forward `rayon` to `hdf5-reader` as well.
 rayon = ["dep:rayon", "hdf5-reader?/rayon"]
+archive = ["netcdf4", "dep:netcdf-nczarr", "dep:flate2"]
 planner = ["dep:netcdf-planner", "hdf5-reader?/planner"]
 cf = []
 bench-memory-profile = []

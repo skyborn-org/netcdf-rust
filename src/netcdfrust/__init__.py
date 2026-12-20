@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         decode_cf_times,
         dump_cdl,
         lint_cf,
+        list_archive_members,
         plan_streaming_rechunk,
         plan_worker_pool,
         probe_system_memory,
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
         resource_budget,
         set_num_threads,
     )
+    from .catalog import NetcdfCatalog
     from .dataset import (
         NetcdfDataset,
         NetcdfVariable,
@@ -74,6 +76,7 @@ _LAZY: dict[str, str] = {
     "decode_cf_times": "._netcdfrust_rs",
     "dump_cdl": "._netcdfrust_rs",
     "lint_cf": "._netcdfrust_rs",
+    "list_archive_members": "._netcdfrust_rs",
     "plan_streaming_rechunk": "._netcdfrust_rs",
     "plan_worker_pool": "._netcdfrust_rs",
     "probe_system_memory": "._netcdfrust_rs",
@@ -83,6 +86,7 @@ _LAZY: dict[str, str] = {
     "get_resource_budget": ".budget",
     "resource_budget": ".budget",
     "set_num_threads": ".budget",
+    "NetcdfCatalog": ".catalog",
     "NetcdfDataset": ".dataset",
     "NetcdfVariable": ".dataset",
     "open": ".dataset",
@@ -112,6 +116,7 @@ __all__ = [
     "MfNcFileBackendArray",
     "MfNcStore",
     "NcFileHandle",
+    "NetcdfCatalog",
     "NetcdfDataset",
     "NetcdfRustBackendArray",
     "NetcdfRustBackendEntrypoint",
@@ -133,6 +138,7 @@ __all__ = [
     "get_num_threads",
     "get_resource_budget",
     "lint_cf",
+    "list_archive_members",
     "open",
     "open_dataset",
     "open_datatree",
