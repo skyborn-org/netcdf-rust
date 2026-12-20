@@ -772,6 +772,23 @@ struct DsgProducer {
     stats: Arc<Mutex<PushdownStats>>,
 }
 
+fn next_contiguous_sample_window(
+    sample_rows: &[(usize, u32)],
+    start: usize,
+    row_group_rows: usize,
+) -> usize {
+    let max_end = start.saturating_add(row_group_rows).min(sample_rows.len());
+    // Break window on gaps or duplicate sample indices so child lengths always match.
+    let mut end = start + 1;
+    while end < max_end {
+        if sample_rows[end].0 != sample_rows[end - 1].0.saturating_add(1) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 impl ArrowBatchProducer for DsgProducer {
     fn schema(&self) -> ArrowField {
         self.schema.clone()
@@ -782,15 +799,7 @@ impl ArrowBatchProducer for DsgProducer {
             return Ok(None);
         }
         let start = self.cursor;
-        let max_end = (start + self.row_group_rows).min(self.sample_rows.len());
-        // Break window on gaps or duplicate sample indices so child lengths always match.
-        let mut end = start + 1;
-        while end < max_end {
-            if self.sample_rows[end].0 != self.sample_rows[end - 1].0.saturating_add(1) {
-                break;
-            }
-            end += 1;
-        }
+        let end = next_contiguous_sample_window(&self.sample_rows, start, self.row_group_rows);
         self.cursor = end;
         let window = &self.sample_rows[start..end];
         let inst_ids: Vec<u32> = window.iter().map(|&(_, id)| id).collect();
@@ -1754,4 +1763,46 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArrowTableStream>()?;
     m.add_function(wrap_pyfunction!(open_arrow_stream, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsg_sample_window_splits_on_duplicates_and_gaps() {
+        let rows = vec![(0, 0), (0, 1), (1, 0), (3, 1), (4, 1)];
+        let mut windows = Vec::new();
+        let mut cursor = 0;
+        while cursor < rows.len() {
+            let end = next_contiguous_sample_window(&rows, cursor, 8);
+            let win = &rows[cursor..end];
+            assert_eq!(win[win.len() - 1].0 - win[0].0 + 1, win.len());
+            windows.push((cursor, end));
+            cursor = end;
+        }
+        assert_eq!(windows, vec![(0, 1), (1, 3), (3, 5)]);
+    }
+
+    #[test]
+    fn take_owned_array_rejects_negative_and_oob_offsets() {
+        let neg_off = OwnedArrowArray {
+            dtype: ArrowType::Utf8,
+            length: 1,
+            null_count: 0,
+            buffers: vec![
+                None,
+                Some(
+                    [(-1i32).to_le_bytes(), 1i32.to_le_bytes()]
+                        .concat()
+                        .into_boxed_slice(),
+                ),
+                Some(b"a".to_vec().into_boxed_slice()),
+            ],
+            children: Vec::new(),
+            dictionary: None,
+        };
+        assert!(take_owned_array(&neg_off, &[0]).is_err());
+        assert!(take_owned_array(&neg_off, &[5]).is_err());
+    }
 }

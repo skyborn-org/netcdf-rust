@@ -212,12 +212,15 @@ def test_cli_broken_pipe_exits_zero(tmp_path: Path) -> None:
     sample = tmp_path / "sample.nc"
     _write_sample_nc(sample)
     code = (
-        "import io, sys; from unittest.mock import patch; from netcdfrust import cli; "
-        "f = io.StringIO(); "
-        "def boom(_): raise BrokenPipeError(); "
-        "f.write = boom; "
-        "with patch.object(sys, 'stdout', f): "
-        f"    raise SystemExit(cli.main(['dump', {str(sample)!r}]))"
+        "import io, sys\n"
+        "from unittest.mock import patch\n"
+        "from netcdfrust import cli\n"
+        "f = io.StringIO()\n"
+        "def boom(_):\n"
+        "    raise BrokenPipeError()\n"
+        "f.write = boom\n"
+        "with patch.object(sys, 'stdout', f):\n"
+        f"    raise SystemExit(cli.main(['dump', {str(sample)!r}]))\n"
     )
     res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
     assert res.returncode == 0

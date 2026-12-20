@@ -546,15 +546,6 @@ class DlpackTensor:
         dl_device: tuple[int, int] | None = None,
         copy: bool | None = None,
     ) -> Any: ...
-    def variable_to_arrow(
-        self,
-        name: str,
-        group_path: str | None = None,
-        selections: list[tuple[bool, int, int, int]] | None = None,
-        mask_fill: bool = True,
-        scale_values: bool = True,
-        nan_as_null: bool = False,
-    ) -> ArrowArrayHolder: ...
     def __buffer__(self, flags: int) -> memoryview: ...
 
 def dlpack_abi_version() -> tuple[int, int]: ...
