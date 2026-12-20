@@ -374,7 +374,15 @@ impl<W: Write + Seek> Nc4Sink<W> {
     }
 
     /// Finalize B-tree indexes, headers, and superblock, returning the inner sink.
-    pub(crate) fn finish(self) -> Result<W> {
+    pub(crate) fn finish(mut self) -> Result<W> {
+        // Raw chunk and slab writes can expand unlimited datasets to chunk multiples;
+        // restore each variable's declared logical shape before sealing headers.
+        for (vidx, &id) in self.var_ids.iter().enumerate() {
+            let expected = self.var_shapes[vidx].as_slice();
+            if self.writer.current_shape(id)? != expected {
+                self.writer.set_dataset_shape(id, expected)?;
+            }
+        }
         Ok(self.writer.finish()?)
     }
 }

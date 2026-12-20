@@ -1108,6 +1108,7 @@ pub fn profile_netcdf_read(
             .chunk_cache_slots
             .unwrap_or(hdf5_reader::DEFAULT_CHUNK_CACHE_SLOTS),
         preemption: hdf5_reader::DEFAULT_CHUNK_CACHE_PREEMPTION,
+        ..ChunkCacheConfig::default()
     };
     let cache = ChunkCache::with_config(cache_cfg)?;
     let registry = FilterRegistry::new();

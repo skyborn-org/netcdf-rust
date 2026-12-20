@@ -12,6 +12,18 @@ use netcdf_writer::{NcFileBuilder, NcWriteFormat, NcWriteOptions};
 use tempfile::TempDir;
 
 fn write_nc4_monthly_file(path: &Path, month_idx: i32, nt: u64, ny: u64, nx: u64, chunk_t: u64) {
+    write_nc4_file_with_time_chunk(path, month_idx, nt, ny, nx, chunk_t, Some(nt));
+}
+
+fn write_nc4_file_with_time_chunk(
+    path: &Path,
+    month_idx: i32,
+    nt: u64,
+    ny: u64,
+    nx: u64,
+    chunk_t: u64,
+    time_chunk: Option<u64>,
+) {
     let mut b = NcFileBuilder::new();
     let t = b.add_unlimited_dimension("time").unwrap();
     let y = b.add_dimension("y", ny).unwrap();
@@ -20,6 +32,9 @@ fn write_nc4_monthly_file(path: &Path, month_idx: i32, nt: u64, ny: u64, nx: u64
     let yv = b.add_variable::<f64>("y", &[y]).unwrap();
     let xv = b.add_variable::<f64>("x", &[x]).unwrap();
     let var = b.add_variable::<f32>("tas", &[t, y, x]).unwrap();
+    if let Some(tc) = time_chunk {
+        b.set_variable_chunking(tv, vec![tc]).unwrap();
+    }
     b.set_variable_chunking(var, vec![chunk_t, ny, nx]).unwrap();
     b.set_variable_deflate(var, Some(4), true).unwrap();
     b.set_variable_fletcher32(var, true).unwrap();
@@ -378,4 +393,83 @@ fn big_endian_dataset_bypasses_raw_passthrough() {
         fletcher32: None,
     });
     assert!(convert_netcdf_kind(&dst, dir.path().join("bad_lvl.nc"), &bad_conv).is_err());
+}
+
+#[test]
+fn unaligned_unlimited_coord_preserves_logical_extent() {
+    let dir = TempDir::new().unwrap();
+    let mut inputs = Vec::new();
+    for m in 0..3 {
+        let p = dir.path().join(format!("unaligned_{m}.nc"));
+        // Leave `time` without explicit chunking so the writer picks its default 1-D unlimited chunk (512 f64 elements).
+        write_nc4_file_with_time_chunk(&p, m, 2, 4, 4, 2, None);
+        inputs.push(p);
+    }
+
+    let src_h5 = Hdf5File::open(&inputs[0]).unwrap();
+    let time_ds = src_h5.dataset("/time").unwrap();
+    assert_eq!(time_ds.chunk_shape(), Some(&[512][..]));
+
+    // ConcatMode::NewDim raw-copies `time` chunk [512]; output must stay at logical length 2.
+    let new_dim_out = dir.path().join("new_dim.nc");
+    let nd_rep = concat_netcdf(
+        &inputs,
+        &new_dim_out,
+        &ConcatOptions {
+            dim: "member".into(),
+            mode: ConcatMode::NewDim,
+            ..ConcatOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(nd_rep.raw_chunks_copied >= 3);
+    assert_eq!(nd_rep.chunks_recoded, 0);
+    let nd_nc = NcFile::open(&new_dim_out).unwrap();
+    assert_eq!(nd_nc.dimension("time").unwrap().size, 2);
+    assert_eq!(nd_nc.variable("time").unwrap().shape(), vec![2]);
+    assert_eq!(nd_nc.variable("tas").unwrap().shape(), vec![3, 2, 4, 4]);
+    let nd_time = nd_nc.read_variable::<f64>("time").unwrap();
+    assert_eq!(nd_time.as_slice().unwrap(), &[0.0, 1.0]);
+    let nd_tas = nd_nc.read_variable::<f32>("tas").unwrap();
+    assert_eq!(nd_tas[[0, 0, 0, 0]], 0.0);
+    assert_eq!(nd_tas[[1, 1, 2, 3]], 1000.0 + 123.0 * 0.25);
+    assert_eq!(nd_tas[[2, 1, 0, 1]], 2000.0 + 101.0 * 0.25);
+
+    // ConcatMode::Record must recode partial [512] `time` chunks once per file and preserve total length 6.
+    let rec_out = dir.path().join("record.nc");
+    let rec_rep = concat_netcdf(
+        &inputs,
+        &rec_out,
+        &ConcatOptions {
+            dim: "time".into(),
+            mode: ConcatMode::Record,
+            ..ConcatOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rec_rep.chunks_recoded, 3);
+    let rec_nc = NcFile::open(&rec_out).unwrap();
+    assert_eq!(rec_nc.dimension("time").unwrap().size, 6);
+    assert_eq!(rec_nc.variable("time").unwrap().shape(), vec![6]);
+    assert_eq!(rec_nc.variable("tas").unwrap().shape(), vec![6, 4, 4]);
+    let rec_time = rec_nc.read_variable::<f64>("time").unwrap();
+    assert_eq!(
+        rec_time.as_slice().unwrap(),
+        &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    );
+
+    // Same-layout NC4 raw copy must also trim trailing chunk slack back to logical length 2.
+    let copy_out = dir.path().join("copy.nc");
+    let copy_rep = convert_netcdf_kind(
+        &inputs[0],
+        &copy_out,
+        &ConvertOptions::new(NcWriteFormat::Nc4),
+    )
+    .unwrap();
+    assert!(copy_rep.raw_chunks_copied >= 2);
+    assert_eq!(copy_rep.chunks_recoded, 0);
+    let copy_nc = NcFile::open(&copy_out).unwrap();
+    assert_eq!(copy_nc.dimension("time").unwrap().size, 2);
+    assert_eq!(copy_nc.variable("time").unwrap().shape(), vec![2]);
+    assert_eq!(copy_nc.variable("tas").unwrap().shape(), vec![2, 4, 4]);
 }
