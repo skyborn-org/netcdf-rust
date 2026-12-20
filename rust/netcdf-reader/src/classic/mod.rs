@@ -159,6 +159,11 @@ impl ClassicFile {
         self.storage.filesystem_kind()
     }
 
+    /// Cached OS hint indicating whether the backing block device is rotational.
+    pub fn is_rotational_device(&self) -> Option<bool> {
+        self.storage.is_rotational_device()
+    }
+
     /// Resolved storage backend label (`"file"`, `"mmap"`, `"block_cache"`, `"bytes"`, ...).
     pub fn storage_kind(&self) -> &'static str {
         self.storage.storage_kind()

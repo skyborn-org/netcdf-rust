@@ -4,13 +4,28 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
 #[cfg(target_os = "linux")]
-use std::sync::OnceLock;
+use std::ptr::NonNull;
+use std::sync::Arc;
 
-use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards, PositionalReader};
+#[cfg(target_os = "linux")]
+use io_guard::snapshot::read_open_metadata;
+#[cfg(target_os = "linux")]
+use io_guard::{
+    acquire_advisory_lock, apply_file_open_advice, check_snapshot,
+    detect_device_is_rotational_for_dev, detect_filesystem_for_file, global_registry, page_size,
+    read_exact_at_with_policy, resolve_file_locking_mode, retry_io, AccessMode, AdvisoryLockGuard,
+    FileAccessLease, FileSnapshot, IoRetryPolicy,
+};
+use io_guard::{
+    advise_file_prefetch, advise_file_release, advise_mmap_prefetch, advise_mmap_release,
+    set_file_nocache, CacheAdvice, FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards,
+    PositionalReader,
+};
 use lru::LruCache;
 use memmap2::Mmap;
+#[cfg(target_os = "linux")]
+use parking_lot::RwLock;
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::{Error, Result};
@@ -197,6 +212,17 @@ pub trait Storage: Send + Sync {
         self.read_range_into(offset, init)
     }
 
+    /// Read multiple `(offset, dst)` ranges.
+    ///
+    /// Defaults to sequential [`Storage::read_range_into`] calls; file-backed
+    /// Unix implementations override this with batched `preadv` coalescing.
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        for (offset, dst) in ops.iter_mut() {
+            self.read_range_into(*offset, dst)?;
+        }
+        Ok(())
+    }
+
     /// Whether [`Storage::read_range`] returns a zero-copy view over already
     /// mapped or in-memory bytes without allocating a fresh buffer.
     fn is_zero_copy(&self) -> bool {
@@ -205,19 +231,24 @@ pub trait Storage: Send + Sync {
 
     /// Advisory hint that `offset..offset+len` will be read soon.
     ///
-    /// Implemented on Linux for [`MmapStorage`] (`MADV_WILLNEED`) and
-    /// [`FileStorage`] (`POSIX_FADV_WILLNEED`); compile-time no-op elsewhere.
+    /// Implemented on Linux (`MADV_WILLNEED` / `POSIX_FADV_WILLNEED`) and macOS
+    /// (`MADV_WILLNEED` / `fcntl(F_RDADVISE)`); compile-time no-op elsewhere.
     fn prefetch_range(&self, _offset: u64, _len: usize) {}
 
     /// Advisory hint that cached pages for `offset..offset+len` may be dropped.
     ///
-    /// Implemented on Linux for [`MmapStorage`] (`MADV_DONTNEED`) and
-    /// [`FileStorage`] (`POSIX_FADV_DONTNEED`); compile-time no-op elsewhere.
+    /// Implemented on Linux (`MADV_DONTNEED` / `POSIX_FADV_DONTNEED`) and macOS
+    /// (`MADV_FREE` for [`MmapStorage`]); compile-time no-op elsewhere.
     fn release_range(&self, _offset: u64, _len: usize) {}
 
     /// Classified filesystem backing this storage, if file-backed.
     fn filesystem_kind(&self) -> FilesystemKind {
         FilesystemKind::Unknown
+    }
+
+    /// Cached OS hint indicating whether the backing block device is rotational.
+    fn is_rotational_device(&self) -> Option<bool> {
+        None
     }
 
     /// Stable lowercase label identifying this storage backend.
@@ -272,6 +303,17 @@ impl Storage for OffsetStorage {
         self.inner.read_range_into_uninit(position, dst)
     }
 
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        let mut shifted: Vec<(u64, &mut [u8])> = Vec::with_capacity(ops.len());
+        for (offset, dst) in ops.iter_mut() {
+            let position = offset
+                .checked_add(self.base)
+                .ok_or(Error::OffsetOutOfBounds(*offset))?;
+            shifted.push((position, dst));
+        }
+        self.inner.read_ranges_into(&mut shifted)
+    }
+
     fn is_zero_copy(&self) -> bool {
         self.inner.is_zero_copy()
     }
@@ -290,6 +332,10 @@ impl Storage for OffsetStorage {
 
     fn filesystem_kind(&self) -> FilesystemKind {
         self.inner.filesystem_kind()
+    }
+
+    fn is_rotational_device(&self) -> Option<bool> {
+        self.inner.is_rotational_device()
     }
 
     fn storage_kind(&self) -> &'static str {
@@ -465,17 +511,11 @@ impl Storage for MmapStorage {
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
-        #[cfg(target_os = "linux")]
-        advise_mmap(&self.mmap, offset, len, libc::MADV_WILLNEED);
-        #[cfg(not(target_os = "linux"))]
-        let _ = (offset, len);
+        advise_mmap_prefetch(&self.mmap, offset, len);
     }
 
     fn release_range(&self, offset: u64, len: usize) {
-        #[cfg(target_os = "linux")]
-        advise_mmap(&self.mmap, offset, len, libc::MADV_DONTNEED);
-        #[cfg(not(target_os = "linux"))]
-        let _ = (offset, len);
+        advise_mmap_release(&self.mmap, offset, len);
     }
 
     fn filesystem_kind(&self) -> FilesystemKind {
@@ -512,6 +552,22 @@ impl FileStorage {
         })
     }
 
+    /// Open a file with explicit policy and opt-in macOS `fcntl(F_NOCACHE, 1)`
+    /// page-cache bypass.
+    pub fn open_with_nocache(path: impl AsRef<Path>, policy: FileOpenPolicy) -> Result<Self> {
+        let storage = Self::open_with_policy(path, policy)?;
+        storage.set_nocache(true)?;
+        Ok(storage)
+    }
+
+    /// Toggle macOS `fcntl(fd, F_NOCACHE, enable)` page-cache bypass on this file.
+    ///
+    /// Returns `Ok(())` as a no-op on non-macOS targets.
+    pub fn set_nocache(&self, enable: bool) -> Result<()> {
+        let file = self.reader.file();
+        set_file_nocache(file.as_ref(), enable).map_err(Error::from)
+    }
+
     pub fn from_file(file: File) -> Result<Self> {
         Self::from_file_with_policy(file, None, FileOpenPolicy::default())
     }
@@ -525,6 +581,11 @@ impl FileStorage {
         Ok(Self {
             reader: PositionalReader::from_file(file, path, policy)?,
         })
+    }
+
+    /// Active open-time cache advice configured for this file.
+    pub fn cache_advice(&self) -> CacheAdvice {
+        self.reader.cache_advice()
     }
 }
 
@@ -567,40 +628,34 @@ impl Storage for FileStorage {
         Ok(())
     }
 
-    fn prefetch_range(&self, offset: u64, len: usize) {
-        #[cfg(target_os = "linux")]
-        {
-            let file = self.reader.file();
-            advise_file(
-                file.as_ref(),
-                self.reader.len(),
-                offset,
-                len,
-                libc::POSIX_FADV_WILLNEED,
-            );
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        let total = self.reader.len();
+        for (offset, dst) in ops.iter() {
+            if let Err(err) = check_storage_range(total, *offset, dst.len()) {
+                self.reader.verify_snapshot_after_eof()?;
+                return Err(err);
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (offset, len);
+        self.reader.read_ranges_into(ops)?;
+        Ok(())
+    }
+
+    fn prefetch_range(&self, offset: u64, len: usize) {
+        let file = self.reader.file();
+        advise_file_prefetch(file.as_ref(), self.reader.len(), offset, len);
     }
 
     fn release_range(&self, offset: u64, len: usize) {
-        #[cfg(target_os = "linux")]
-        {
-            let file = self.reader.file();
-            advise_file(
-                file.as_ref(),
-                self.reader.len(),
-                offset,
-                len,
-                libc::POSIX_FADV_DONTNEED,
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (offset, len);
+        let file = self.reader.file();
+        advise_file_release(file.as_ref(), self.reader.len(), offset, len);
     }
 
     fn filesystem_kind(&self) -> FilesystemKind {
         self.reader.filesystem_kind()
+    }
+
+    fn is_rotational_device(&self) -> Option<bool> {
+        self.reader.is_rotational_device()
     }
 
     fn storage_kind(&self) -> &'static str {
@@ -612,74 +667,537 @@ impl Storage for FileStorage {
     }
 }
 
+/// Default reusable aligned bounce-buffer size for [`DirectFileStorage`]: 256 KiB.
+pub const DEFAULT_DIRECT_BOUNCE_BYTES: usize = 256 * 1024;
 #[cfg(target_os = "linux")]
-fn page_size() -> usize {
-    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
-    *PAGE_SIZE.get_or_init(|| {
-        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the OS page size.
-        let value = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        usize::try_from(value)
-            .ok()
-            .filter(|&v| v > 0)
-            .unwrap_or(4096)
-    })
+const MAX_DIRECT_BOUNCE_POOL: usize = 8;
+
+/// Compute a safe `O_DIRECT` logical block alignment from `st_blksize` and OS page size.
+pub fn normalize_logical_block_size(st_blksize: u64, os_page_size: usize) -> usize {
+    let page = os_page_size.max(512);
+    let raw = usize::try_from(st_blksize).ok().filter(|&v| v >= 512);
+    let block = match raw {
+        Some(v) if v.is_power_of_two() => v.min(64 * 1024),
+        Some(v) => v.next_power_of_two().min(64 * 1024),
+        None => page,
+    };
+    block.max(512)
 }
 
 #[cfg(target_os = "linux")]
-fn advise_mmap(mmap: &Mmap, offset: u64, len: usize, advice: libc::c_int) {
-    if len == 0 {
-        return;
-    }
-    let Ok(start) = usize::try_from(offset) else {
-        return;
-    };
-    let total = mmap.len();
-    if start >= total {
-        return;
-    }
-    let Some(end) = start.checked_add(len).map(|e| e.min(total)) else {
-        return;
-    };
-    let page = page_size();
-    let aligned_start = start & !(page.saturating_sub(1));
-    let aligned_len = end.saturating_sub(aligned_start);
-    if aligned_len == 0 {
-        return;
-    }
-    // SAFETY: `aligned_start` is page-aligned and `aligned_start + aligned_len <= mmap.len()`
-    // within a live read-only mapping; `madvise` hints are advisory and do not mutate memory.
-    unsafe {
-        let ptr = mmap
-            .as_ptr()
-            .add(aligned_start)
-            .cast_mut()
-            .cast::<libc::c_void>();
-        let _ = libc::madvise(ptr, aligned_len, advice);
+struct AlignedBuffer {
+    ptr: NonNull<u8>,
+    len: usize,
+    align: usize,
+}
+
+// SAFETY: `AlignedBuffer` uniquely owns its heap allocation and never aliases.
+#[cfg(target_os = "linux")]
+unsafe impl Send for AlignedBuffer {}
+// SAFETY: same unique-ownership invariant as `Send` above.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for AlignedBuffer {}
+
+#[cfg(target_os = "linux")]
+impl AlignedBuffer {
+    fn new(min_len: usize, align: usize) -> Result<Self> {
+        let align = align.max(1).next_power_of_two();
+        let rounded = min_len
+            .max(align)
+            .checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .ok_or_else(|| Error::ResourceLimit("aligned bounce buffer size overflow".into()))?;
+        let layout = std::alloc::Layout::from_size_align(rounded, align)
+            .map_err(|_| Error::ResourceLimit("invalid aligned bounce buffer layout".into()))?;
+        // SAFETY: `layout.size() >= align > 0` and `align` is a power of two.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            return Err(Error::ResourceLimit(format!(
+                "failed to allocate {rounded}-byte aligned bounce buffer"
+            )));
+        };
+        Ok(Self {
+            ptr,
+            len: rounded,
+            align,
+        })
     }
 }
 
 #[cfg(target_os = "linux")]
-fn advise_file(file: &File, total_len: u64, offset: u64, len: usize, advice: libc::c_int) {
-    use std::os::fd::AsRawFd;
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with this exact `(len, align)` layout in `new`.
+        unsafe {
+            let layout = std::alloc::Layout::from_size_align_unchecked(self.len, self.align);
+            std::alloc::dealloc(self.ptr.as_ptr(), layout);
+        }
+    }
+}
 
-    if len == 0 || offset >= total_len {
-        return;
+#[cfg(target_os = "linux")]
+struct DirectBounceGuard<'a> {
+    pool: &'a Mutex<Vec<AlignedBuffer>>,
+    buf: Option<AlignedBuffer>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectBounceGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let mut pool = self.pool.lock();
+            if pool.len() < MAX_DIRECT_BOUNCE_POOL {
+                pool.push(buf);
+            }
+        }
     }
-    let clamped_len = u64::try_from(len)
-        .unwrap_or(u64::MAX)
-        .min(total_len.saturating_sub(offset));
-    let (Ok(off), Ok(adv_len)) = (
-        libc::off_t::try_from(offset),
-        libc::off_t::try_from(clamped_len),
-    ) else {
-        return;
-    };
-    if adv_len == 0 {
-        return;
+}
+
+#[cfg(target_os = "linux")]
+struct DirectInner {
+    file: Arc<File>,
+    len: u64,
+    block_size: usize,
+    buf_align: usize,
+    bounce_bytes: usize,
+    path_display: String,
+    snapshot: FileSnapshot,
+    filesystem_kind: FilesystemKind,
+    is_rotational: Option<bool>,
+    locking_mode: FileLockingMode,
+    retry_policy: IoRetryPolicy,
+    strict_snapshot: bool,
+    is_direct: RwLock<bool>,
+    bounce_pool: Mutex<Vec<AlignedBuffer>>,
+    _access_lease: FileAccessLease,
+    _lock_guard: Option<AdvisoryLockGuard>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectInner {
+    fn clear_o_direct(file: &File) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let fd = file.as_raw_fd();
+        // SAFETY: `file` owns a live descriptor; `F_GETFL` takes no extra args.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let next = flags & !libc::O_DIRECT;
+        if next != flags {
+            // SAFETY: `fd` is live and `next` clears only `O_DIRECT`.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, next) };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
-    // SAFETY: `file` owns a live descriptor and `posix_fadvise` is purely advisory.
-    unsafe {
-        let _ = libc::posix_fadvise(file.as_raw_fd(), off, adv_len, advice);
+
+    fn disable_direct_and_fallback(&self) {
+        let mut guard = self.is_direct.write();
+        if *guard {
+            let _ = Self::clear_o_direct(&self.file);
+            *guard = false;
+        }
+    }
+
+    fn rent_bounce(&self) -> Result<DirectBounceGuard<'_>> {
+        let reused = self.bounce_pool.lock().pop();
+        let buf = match reused {
+            Some(b) => b,
+            None => AlignedBuffer::new(self.bounce_bytes, self.buf_align)?,
+        };
+        Ok(DirectBounceGuard {
+            pool: &self.bounce_pool,
+            buf: Some(buf),
+        })
+    }
+
+    fn pread_once_raw(&self, ptr: *mut u8, len: usize, offset: u64) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+
+        let off = libc::off_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        let capped = len.min(0x7fff_f000);
+        // SAFETY: `self.file` owns a live descriptor and `ptr` points to `capped` writable
+        // bytes aligned to `self.buf_align` for the duration of the syscall.
+        let rc = unsafe {
+            libc::pread(
+                self.file.as_raw_fd(),
+                ptr.cast::<libc::c_void>(),
+                capped,
+                off,
+            )
+        };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            usize::try_from(rc).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "pread byte count overflow")
+            })
+        }
+    }
+
+    fn read_buffered_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        read_exact_at_with_policy(
+            || Arc::clone(&self.file),
+            || Ok(()),
+            dst,
+            offset,
+            self.retry_policy,
+            Some(&self.snapshot),
+            self.strict_snapshot,
+            &self.path_display,
+        )
+        .map_err(Error::from)
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        if let Err(err) = check_storage_range(self.len, offset, dst.len()) {
+            check_snapshot(&self.file, &self.snapshot, &self.path_display)?;
+            return Err(err);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if self.strict_snapshot {
+            check_snapshot(&self.file, &self.snapshot, &self.path_display)?;
+        }
+
+        let direct_guard = self.is_direct.read();
+        if !*direct_guard {
+            drop(direct_guard);
+            return self.read_buffered_exact(offset, dst);
+        }
+
+        let end = offset + dst.len() as u64;
+        let block = self.block_size as u64;
+        let mask = block - 1;
+        let aligned_start = offset & !mask;
+        let aligned_end = end
+            .checked_add(mask)
+            .ok_or(Error::OffsetOutOfBounds(offset))?
+            & !mask;
+
+        let mut bounce = self.rent_bounce()?;
+        let bounce_ptr = bounce
+            .buf
+            .as_mut()
+            .ok_or_else(|| Error::InvalidData("missing bounce buffer".into()))?
+            .ptr
+            .as_ptr();
+        let bounce_cap = bounce.buf.as_ref().map_or(0, |b| b.len) & !(self.block_size - 1);
+        if bounce_cap < self.block_size {
+            drop(bounce);
+            drop(direct_guard);
+            self.disable_direct_and_fallback();
+            return self.read_buffered_exact(offset, dst);
+        }
+
+        let mut cur = aligned_start;
+        while cur < end {
+            let remaining_aligned = aligned_end.saturating_sub(cur);
+            let to_read = usize::try_from(remaining_aligned)
+                .unwrap_or(usize::MAX)
+                .min(bounce_cap)
+                & !(self.block_size - 1);
+            let read_res = retry_io(
+                "O_DIRECT pread",
+                self.retry_policy,
+                || self.pread_once_raw(bounce_ptr, to_read, cur),
+                || Ok(()),
+            );
+            let n = match read_res {
+                Ok(n) => n,
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    drop(bounce);
+                    drop(direct_guard);
+                    self.disable_direct_and_fallback();
+                    return self.read_buffered_exact(offset, dst);
+                }
+                Err(err) => return Err(Error::from(err)),
+            };
+            if n == 0 {
+                check_snapshot(&self.file, &self.snapshot, &self.path_display)?;
+                return Err(Error::UnexpectedEof {
+                    offset: cur,
+                    needed: end.saturating_sub(cur),
+                    available: 0,
+                });
+            }
+            if n > to_read {
+                return Err(Error::InvalidData(format!(
+                    "O_DIRECT pread returned {n} bytes for {to_read}-byte buffer"
+                )));
+            }
+            let chunk_end = cur.saturating_add(n as u64);
+            let copy_start = offset.max(cur);
+            let copy_end = end.min(chunk_end);
+            if copy_end > copy_start {
+                let src_off = usize::try_from(copy_start - cur)
+                    .map_err(|_| Error::OffsetOutOfBounds(copy_start))?;
+                let dst_off = usize::try_from(copy_start - offset)
+                    .map_err(|_| Error::OffsetOutOfBounds(copy_start))?;
+                let copy_len = usize::try_from(copy_end - copy_start)
+                    .map_err(|_| Error::OffsetOutOfBounds(copy_start))?;
+                // SAFETY: `pread` initialized `bounce_ptr[..n]`, `src_off + copy_len <= n`,
+                // and `dst_off + copy_len <= dst.len()`; bounce and `dst` never alias.
+                let src_slice =
+                    unsafe { std::slice::from_raw_parts(bounce_ptr.add(src_off), copy_len) };
+                dst[dst_off..dst_off + copy_len].copy_from_slice(src_slice);
+            }
+            if chunk_end >= end {
+                break;
+            }
+            if n % self.block_size != 0 {
+                check_snapshot(&self.file, &self.snapshot, &self.path_display)?;
+                let done_len = usize::try_from(chunk_end.saturating_sub(offset)).unwrap_or(0);
+                drop(bounce);
+                drop(direct_guard);
+                self.disable_direct_and_fallback();
+                return self.read_buffered_exact(
+                    offset.saturating_add(done_len as u64),
+                    &mut dst[done_len..],
+                );
+            }
+            cur = chunk_end;
+        }
+        Ok(())
+    }
+}
+
+enum DirectBackend {
+    #[cfg(target_os = "linux")]
+    Direct(DirectInner),
+    Buffered(FileStorage),
+}
+
+/// Opt-in page-cache-bypassing file storage.
+///
+/// On Linux this opens files with `O_DIRECT` and serves arbitrary unaligned
+/// offsets, lengths, and EOF-truncated tail blocks via reusable page-aligned
+/// bounce buffers, automatically falling back to buffered [`FileStorage`] when
+/// the filesystem rejects `O_DIRECT` with `EINVAL` (e.g. `tmpfs` or certain
+/// FUSE mounts). On macOS it opens [`FileStorage`] with `fcntl(F_NOCACHE, 1)`.
+/// Elsewhere it delegates cleanly to buffered [`FileStorage`].
+pub struct DirectFileStorage {
+    backend: DirectBackend,
+}
+
+impl DirectFileStorage {
+    /// Open `path` with default policy and [`DEFAULT_DIRECT_BOUNCE_BYTES`] bounce buffers.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_policy_and_bounce(
+            path,
+            FileOpenPolicy::default(),
+            DEFAULT_DIRECT_BOUNCE_BYTES,
+        )
+    }
+
+    /// Open `path` with explicit safety/retry policy and default bounce buffer size.
+    pub fn open_with_policy(path: impl AsRef<Path>, policy: FileOpenPolicy) -> Result<Self> {
+        Self::open_with_policy_and_bounce(path, policy, DEFAULT_DIRECT_BOUNCE_BYTES)
+    }
+
+    /// Open `path` with explicit policy and bounce buffer byte size.
+    pub fn open_with_policy_and_bounce(
+        path: impl AsRef<Path>,
+        policy: FileOpenPolicy,
+        bounce_bytes: usize,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+            let path_ref = path.as_ref();
+            let locking_mode = resolve_file_locking_mode(policy.locking, false)?;
+            let open_res = retry_io(
+                "O_DIRECT open",
+                policy.retry,
+                || {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECT)
+                        .open(path_ref)
+                },
+                || Ok(()),
+            );
+            let file = match open_res {
+                Ok(f) => f,
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    return Ok(Self {
+                        backend: DirectBackend::Buffered(FileStorage::open_with_policy(
+                            path_ref, policy,
+                        )?),
+                    });
+                }
+                Err(err) => return Err(Error::from(err)),
+            };
+            let meta = read_open_metadata(&file, Some(path_ref))?;
+            let st_blksize = file.metadata().map(|m| m.blksize()).unwrap_or(4096);
+            let os_page = page_size();
+            let block_size = normalize_logical_block_size(st_blksize, os_page);
+            let buf_align = os_page.max(block_size);
+            let eff_bounce = bounce_bytes.max(buf_align);
+            let filesystem_kind = detect_filesystem_for_file(&file, Some(path_ref));
+            let is_rotational = detect_device_is_rotational_for_dev(meta.snapshot.dev);
+            if policy.cache_advice != CacheAdvice::Default {
+                apply_file_open_advice(&file, policy.cache_advice);
+            }
+            let path_display = path_ref.to_string_lossy().into_owned();
+            let access_lease =
+                global_registry().acquire(meta.file_id, AccessMode::Read, path_display.clone())?;
+            let file = Arc::new(file);
+            let lock_guard = acquire_advisory_lock(Arc::clone(&file), locking_mode, false)?;
+            Ok(Self {
+                backend: DirectBackend::Direct(DirectInner {
+                    file,
+                    len: meta.size,
+                    block_size,
+                    buf_align,
+                    bounce_bytes: eff_bounce,
+                    path_display,
+                    snapshot: meta.snapshot,
+                    filesystem_kind,
+                    is_rotational,
+                    locking_mode,
+                    retry_policy: policy.retry,
+                    strict_snapshot: policy.strict_snapshot,
+                    is_direct: RwLock::new(true),
+                    bounce_pool: Mutex::new(Vec::new()),
+                    _access_lease: access_lease,
+                    _lock_guard: lock_guard,
+                }),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = bounce_bytes;
+            Ok(Self {
+                backend: DirectBackend::Buffered(FileStorage::open_with_nocache(path, policy)?),
+            })
+        }
+    }
+
+    /// Returns `true` while Linux `O_DIRECT` remains active (false after `EINVAL` fallback).
+    pub fn is_direct(&self) -> bool {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => *inner.is_direct.read(),
+            DirectBackend::Buffered(_) => false,
+        }
+    }
+
+    /// Effective logical alignment block size in bytes when `O_DIRECT` is active.
+    pub fn logical_block_size(&self) -> usize {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.block_size,
+            DirectBackend::Buffered(_) => 0,
+        }
+    }
+
+    /// Force transition from `O_DIRECT` to buffered reads on the open descriptor
+    /// (no-op when already buffered).
+    #[cfg(target_os = "linux")]
+    pub fn force_buffered_fallback(&self) {
+        if let DirectBackend::Direct(inner) = &self.backend {
+            inner.disable_direct_and_fallback();
+        }
+    }
+}
+
+impl Storage for DirectFileStorage {
+    fn len(&self) -> u64 {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.len,
+            DirectBackend::Buffered(file) => file.len(),
+        }
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => {
+                if let Err(err) = check_storage_range(inner.len, offset, len) {
+                    check_snapshot(&inner.file, &inner.snapshot, &inner.path_display)?;
+                    return Err(err);
+                }
+                let mut buf = vec![0u8; len];
+                inner.read_range_into(offset, &mut buf)?;
+                Ok(StorageBuffer::from_vec(buf))
+            }
+            DirectBackend::Buffered(file) => file.read_range(offset, len),
+        }
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.read_range_into(offset, dst),
+            DirectBackend::Buffered(file) => file.read_range_into(offset, dst),
+        }
+    }
+
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => {
+                for (offset, dst) in ops.iter_mut() {
+                    inner.read_range_into(*offset, dst)?;
+                }
+                Ok(())
+            }
+            DirectBackend::Buffered(file) => file.read_ranges_into(ops),
+        }
+    }
+
+    fn prefetch_range(&self, offset: u64, len: usize) {
+        if let DirectBackend::Buffered(file) = &self.backend {
+            file.prefetch_range(offset, len);
+        }
+    }
+
+    fn release_range(&self, offset: u64, len: usize) {
+        if let DirectBackend::Buffered(file) = &self.backend {
+            file.release_range(offset, len);
+        }
+    }
+
+    fn filesystem_kind(&self) -> FilesystemKind {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.filesystem_kind,
+            DirectBackend::Buffered(file) => file.filesystem_kind(),
+        }
+    }
+
+    fn is_rotational_device(&self) -> Option<bool> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.is_rotational,
+            DirectBackend::Buffered(file) => file.is_rotational_device(),
+        }
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        if self.is_direct() {
+            "direct"
+        } else {
+            "file"
+        }
+    }
+
+    fn file_locking_mode(&self) -> FileLockingMode {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.locking_mode,
+            DirectBackend::Buffered(file) => file.file_locking_mode(),
+        }
     }
 }
 
@@ -897,6 +1415,10 @@ impl Storage for BlockCacheStorage {
 
     fn filesystem_kind(&self) -> FilesystemKind {
         self.inner.filesystem_kind()
+    }
+
+    fn is_rotational_device(&self) -> Option<bool> {
+        self.inner.is_rotational_device()
     }
 
     fn storage_kind(&self) -> &'static str {

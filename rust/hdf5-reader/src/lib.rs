@@ -27,6 +27,7 @@ pub mod dataset;
 pub mod datatype_api;
 pub mod group;
 pub mod manifest;
+pub mod prefetch;
 pub mod reference;
 pub mod slice_plan;
 pub mod storage;
@@ -78,21 +79,23 @@ pub use datatype_api::{
 pub use error::ByteOrder;
 pub use filters::FilterRegistry;
 pub use io_guard::{
-    global_registry, AccessMode, ConsistencyPolicy, FileAccessLease, FileAccessRegistry, FileId,
-    FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind, GuardError, IoRetryPolicy,
-    ResolvedStorageKind,
+    global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
+    FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
+    GuardError, IoRetryPolicy, ResolvedStorageKind,
 };
 pub use manifest::{
     map_filters_to_zarr, ChunkManifest, ChunkSpan, ManifestChunk, ManifestLayout, ZarrCodec,
     ZarrFilterMapping,
 };
 pub use messages::datatype::Datatype;
+pub use prefetch::{run_bounded_prefetch_pipeline, BoundedByteQueue, QueuePermit};
 pub use slice_plan::{
-    ChunkSlicePlan, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    ChunkSlicePlan, PrefetchedSpan, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
 };
 pub use storage::{
-    BlockCacheStats, BlockCacheStorage, BytesStorage, FileStorage, MmapStorage,
-    RangeRequestStorage, Storage, StorageBuffer, StorageMode,
+    normalize_logical_block_size, BlockCacheStats, BlockCacheStorage, BytesStorage,
+    DirectFileStorage, FileStorage, MmapStorage, RangeRequestStorage, Storage, StorageBuffer,
+    StorageMode, DEFAULT_DIRECT_BOUNCE_BYTES,
 };
 
 /// Detect the byte offset of the HDF5 superblock signature (0, 512, 1024, ...)
@@ -135,6 +138,9 @@ pub fn open_storage_from_file(
             // SAFETY: caller explicitly opted into read-only memory mapping via
             // `StorageMode::Mmap`; file must not be concurrently mutated or truncated.
             let mmap = unsafe { Mmap::map(file_arc.as_ref())? };
+            if policy.cache_advice != CacheAdvice::Default {
+                io_guard::advise_mmap_open(&mmap, policy.cache_advice);
+            }
             Ok(Arc::new(MmapStorage::with_guards(mmap, guards)))
         }
         StorageMode::BlockCache => {
@@ -217,6 +223,8 @@ pub struct OpenOptions {
     /// Check snapshot metadata before every positional read rather than only on
     /// unexpected short reads / EOF.
     pub strict_snapshot: bool,
+    /// Opt-in OS page-cache access-pattern and streaming-eviction policy.
+    pub cache_advice: CacheAdvice,
 }
 
 impl Default for OpenOptions {
@@ -234,6 +242,7 @@ impl Default for OpenOptions {
             consistency_policy: ConsistencyPolicy::Ignore,
             retry_policy: IoRetryPolicy::default(),
             strict_snapshot: false,
+            cache_advice: CacheAdvice::Default,
         }
     }
 }
@@ -311,11 +320,18 @@ impl OpenOptions {
         self
     }
 
+    /// Set [`OpenOptions::cache_advice`].
+    pub fn with_cache_advice(mut self, cache_advice: CacheAdvice) -> Self {
+        self.cache_advice = cache_advice;
+        self
+    }
+
     fn file_open_policy(&self) -> FileOpenPolicy {
         FileOpenPolicy {
             locking: self.file_locking,
             retry: self.retry_policy,
             strict_snapshot: self.strict_snapshot,
+            cache_advice: self.cache_advice,
         }
     }
 }
@@ -674,6 +690,7 @@ pub(crate) struct FileContext {
     pub(crate) max_read_bytes: usize,
     pub(crate) max_object_header_bytes: usize,
     pub(crate) lazy_metadata: bool,
+    pub(crate) cache_advice: CacheAdvice,
     sohm_table: OnceLock<std::result::Result<Option<SharedMessageTableRef>, String>>,
     full_file_cache: OnceLock<StorageBuffer>,
 }
@@ -950,6 +967,7 @@ impl Hdf5File {
                 max_read_bytes: parent.max_read_bytes,
                 max_object_header_bytes: parent.max_object_header_bytes,
                 lazy_metadata: parent.lazy_metadata,
+                cache_advice: parent.cache_advice,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1019,6 +1037,7 @@ impl Hdf5File {
                 max_read_bytes: options.max_read_bytes,
                 max_object_header_bytes: options.max_object_header_bytes,
                 lazy_metadata,
+                cache_advice: options.cache_advice,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1184,6 +1203,11 @@ impl Hdf5File {
     /// Classified filesystem kind backing this file, if opened from disk.
     pub fn filesystem_kind(&self) -> FilesystemKind {
         self.context.storage.filesystem_kind()
+    }
+
+    /// Cached OS hint indicating whether the backing block device is rotational.
+    pub fn is_rotational_device(&self) -> Option<bool> {
+        self.context.storage.is_rotational_device()
     }
 
     /// Resolved storage backend label (`"file"`, `"mmap"`, `"block_cache"`, `"bytes"`, ...).

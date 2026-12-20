@@ -117,6 +117,7 @@ struct MfTelemetry {
     last_batch_window: usize,
     last_pool_threads: usize,
     peak_observed_rss_bytes: u64,
+    decoupled_pipeline_runs: u64,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -352,8 +353,16 @@ enum WaveJobKind {
 }
 
 enum FlatWorkItem {
-    Span { job_idx: usize, span_idx: usize },
-    Fallback { job_idx: usize },
+    Span {
+        file_idx: usize,
+        span_start: u64,
+        job_idx: usize,
+        span_idx: usize,
+    },
+    Fallback {
+        file_idx: usize,
+        job_idx: usize,
+    },
 }
 
 fn non_concat_reversed_out_axes(axes: &[AxisSelection], concat_axis: usize) -> Vec<usize> {
@@ -668,6 +677,7 @@ impl MfNcStore {
         let rev_non_concat = non_concat_reversed_out_axes(axes, concat_axis);
         let flat_threads = self.flat_threads.max(1);
         let parallel = flat_threads > 1;
+        let may_use_pipeline = self.plan.io_concurrency.is_some_and(|c| c < flat_threads);
         let (max_gap_bytes, max_span_bytes) =
             coalesce_bounds_for_session(&self.session, flat_threads);
 
@@ -748,10 +758,18 @@ impl MfNcStore {
                                     cov[out_pos] = true;
                                 }
                             }
-                            plan.prefetch_all(&dataset);
+                            if !may_use_pipeline {
+                                plan.prefetch_all(&dataset);
+                            }
                             let job_idx = jobs.len();
                             for span_idx in 0..plan.span_count() {
-                                work.push(FlatWorkItem::Span { job_idx, span_idx });
+                                let span_start = plan.span_bounds(span_idx).map_or(0, |(s, _)| s);
+                                work.push(FlatWorkItem::Span {
+                                    file_idx: *f_idx,
+                                    span_start,
+                                    job_idx,
+                                    span_idx,
+                                });
                             }
                             jobs.push(WaveJobKind::Chunked {
                                 dataset: Box::new(dataset),
@@ -773,7 +791,10 @@ impl MfNcStore {
                                 }
                             }
                             let job_idx = jobs.len();
-                            work.push(FlatWorkItem::Fallback { job_idx });
+                            work.push(FlatWorkItem::Fallback {
+                                file_idx: *f_idx,
+                                job_idx,
+                            });
                             jobs.push(WaveJobKind::FallbackDirect {
                                 file,
                                 sl_info: reg.sl_info,
@@ -800,7 +821,10 @@ impl MfNcStore {
                         }
                     }
                     let job_idx = jobs.len();
-                    work.push(FlatWorkItem::Fallback { job_idx });
+                    work.push(FlatWorkItem::Fallback {
+                        file_idx: *f_idx,
+                        job_idx,
+                    });
                     jobs.push(WaveJobKind::FallbackScatter {
                         file,
                         mapping: mapping.clone(),
@@ -819,6 +843,96 @@ impl MfNcStore {
                 };
 
                 let observed_pool_threads = AtomicUsize::new(1);
+                let mut ran_pipeline = false;
+                struct ChunkedDest<'a> {
+                    ptr: *mut u8,
+                    len: usize,
+                    strides: Option<&'a [usize]>,
+                    remap: Option<(usize, &'a [usize])>,
+                }
+                fn chunked_dest_raw(
+                    dest: &FileDest,
+                    out_buf: SendOutPtr,
+                    elem_bytes: usize,
+                ) -> ChunkedDest<'_> {
+                    match dest {
+                        FileDest::Direct {
+                            elem_offset,
+                            elem_len,
+                        } => {
+                            let boff = elem_offset * elem_bytes;
+                            let blen = elem_len * elem_bytes;
+                            ChunkedDest {
+                                // SAFETY: bounds checked by `out_elems` calculation.
+                                ptr: unsafe { out_buf.ptr.add(boff) },
+                                len: blen,
+                                strides: None,
+                                remap: None,
+                            }
+                        }
+                        FileDest::Mapped {
+                            axis,
+                            out_map,
+                            dst_strides,
+                        } => ChunkedDest {
+                            ptr: out_buf.ptr,
+                            len: out_buf.byte_len,
+                            strides: Some(dst_strides.as_slice()),
+                            remap: Some((*axis, out_map.as_slice())),
+                        },
+                    }
+                }
+                let run_fallback = |job: &WaveJobKind, out_buf: SendOutPtr| -> PyResult<()> {
+                    match job {
+                        WaveJobKind::FallbackDirect {
+                            file,
+                            sl_info,
+                            elem_offset,
+                            elem_len,
+                        } => {
+                            let boff = elem_offset * elem_bytes;
+                            // SAFETY: region was pre-initialized with `T::default()`
+                            // and is disjoint from every other job.
+                            let dst_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    out_buf.ptr.add(boff).cast::<T>(),
+                                    *elem_len,
+                                )
+                            };
+                            file.read_variable_slice_into::<T>(full_path, sl_info, dst_slice)
+                                .map_err(nc_err_to_py)
+                        }
+                        WaveJobKind::FallbackScatter {
+                            file,
+                            mapping,
+                            local_axes,
+                            local_shape,
+                        } => {
+                            let piece = Self::read_local_fallback::<T>(
+                                file,
+                                full_path,
+                                local_axes,
+                                local_shape,
+                            )?;
+                            // SAFETY: `mapping` writes strictly disjoint `out_pos` slots.
+                            unsafe {
+                                scatter_piece_into_out(
+                                    &piece,
+                                    out_buf,
+                                    out_shape,
+                                    &out_strides,
+                                    out_c_ax,
+                                    mapping,
+                                )
+                            }
+                        }
+                        WaveJobKind::Chunked { .. } => Ok(()),
+                    }
+                };
+                let pipeline_io = self
+                    .plan
+                    .io_concurrency
+                    .filter(|&c| c < flat_threads && work.len() > 1);
                 netcdf_planner::run_with_resolved(Some(flat_threads), || {
                     observed_pool_threads.store(
                         if parallel {
@@ -828,101 +942,107 @@ impl MfNcStore {
                         },
                         Ordering::Relaxed,
                     );
-                    netcdf_reader::try_for_each_indexed(work.len(), parallel, |idx| {
-                        let out_buf = out_ptr;
-                        match &work[idx] {
-                            FlatWorkItem::Span { job_idx, span_idx } => match &jobs[*job_idx] {
-                                WaveJobKind::Chunked {
+                    if let Some(io_conc) = pipeline_io {
+                        ran_pipeline = true;
+                        let mut order: Vec<usize> = (0..work.len()).collect();
+                        order.sort_unstable_by_key(|&idx| match work[idx] {
+                            FlatWorkItem::Span {
+                                file_idx,
+                                span_start,
+                                ..
+                            } => (file_idx, 0u8, span_start),
+                            FlatWorkItem::Fallback { file_idx, job_idx } => {
+                                (file_idx, 1u8, u64::try_from(job_idx).unwrap_or(0))
+                            }
+                        });
+                        netcdf_reader::run_bounded_prefetch_pipeline(
+                            order.len(),
+                            io_conc,
+                            flat_threads,
+                            self.plan.io_prefetch_bytes,
+                            |pos| {
+                                let out_buf = out_ptr;
+                                match work[order[pos]] {
+                                    FlatWorkItem::Span {
+                                        job_idx, span_idx, ..
+                                    } => match &jobs[job_idx] {
+                                        WaveJobKind::Chunked { dataset, plan, .. } => {
+                                            let prefetched =
+                                                plan.fetch_span(dataset, span_idx).map_err(
+                                                    |e| PyRuntimeError::new_err(e.to_string()),
+                                                )?;
+                                            let bytes = prefetched.total_bytes();
+                                            Ok(Some(((job_idx, prefetched), bytes)))
+                                        }
+                                        _ => Ok(None),
+                                    },
+                                    FlatWorkItem::Fallback { job_idx, .. } => {
+                                        run_fallback(&jobs[job_idx], out_buf)?;
+                                        Ok(None)
+                                    }
+                                }
+                            },
+                            |(job_idx, prefetched)| {
+                                let out_buf = out_ptr;
+                                if let WaveJobKind::Chunked {
                                     dataset,
                                     plan,
                                     dest,
-                                } => {
-                                    let (dst_ptr, dst_len, dst_strides, remap) = match dest {
-                                        FileDest::Direct {
-                                            elem_offset,
-                                            elem_len,
-                                        } => {
-                                            let boff = elem_offset * elem_bytes;
-                                            let blen = elem_len * elem_bytes;
-                                            // SAFETY: bounds checked by `out_elems` calculation.
-                                            (unsafe { out_buf.ptr.add(boff) }, blen, None, None)
-                                        }
-                                        FileDest::Mapped {
-                                            axis,
-                                            out_map,
-                                            dst_strides,
-                                        } => (
-                                            out_buf.ptr,
-                                            out_buf.byte_len,
-                                            Some(dst_strides.as_slice()),
-                                            Some((*axis, out_map.as_slice())),
-                                        ),
-                                    };
-                                    // SAFETY: `out_uninit` outlives the pool call and disjoint
+                                } = &jobs[job_idx]
+                                {
+                                    let target = chunked_dest_raw(dest, out_buf, elem_bytes);
+                                    // SAFETY: `out_uninit` outlives the pipeline and disjoint
                                     // file/chunk coordinates prevent concurrent aliasing.
                                     unsafe {
-                                        plan.execute_span_into_raw(
+                                        plan.decode_prefetched_span_into_raw(
                                             dataset,
-                                            *span_idx,
-                                            dst_ptr,
-                                            dst_len,
-                                            dst_strides,
-                                            remap,
+                                            prefetched,
+                                            target.ptr,
+                                            target.len,
+                                            target.strides,
+                                            target.remap,
                                         )
                                     }
-                                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                                 }
-                                _ => Ok(()),
+                                Ok(())
                             },
-                            FlatWorkItem::Fallback { job_idx } => match &jobs[*job_idx] {
-                                WaveJobKind::FallbackDirect {
-                                    file,
-                                    sl_info,
-                                    elem_offset,
-                                    elem_len,
-                                } => {
-                                    let boff = elem_offset * elem_bytes;
-                                    // SAFETY: region was pre-initialized with `T::default()`
-                                    // and is disjoint from every other job.
-                                    let dst_slice = unsafe {
-                                        std::slice::from_raw_parts_mut(
-                                            out_buf.ptr.add(boff).cast::<T>(),
-                                            *elem_len,
-                                        )
-                                    };
-                                    file.read_variable_slice_into::<T>(
-                                        full_path, sl_info, dst_slice,
-                                    )
-                                    .map_err(nc_err_to_py)
-                                }
-                                WaveJobKind::FallbackScatter {
-                                    file,
-                                    mapping,
-                                    local_axes,
-                                    local_shape,
-                                } => {
-                                    let piece = Self::read_local_fallback::<T>(
-                                        file,
-                                        full_path,
-                                        local_axes,
-                                        local_shape,
-                                    )?;
-                                    // SAFETY: `mapping` writes strictly disjoint `out_pos` slots.
-                                    unsafe {
-                                        scatter_piece_into_out(
-                                            &piece,
-                                            out_buf,
-                                            out_shape,
-                                            &out_strides,
-                                            out_c_ax,
-                                            mapping,
-                                        )
+                        )
+                    } else {
+                        netcdf_reader::try_for_each_indexed(work.len(), parallel, |idx| {
+                            let out_buf = out_ptr;
+                            match work[idx] {
+                                FlatWorkItem::Span {
+                                    job_idx, span_idx, ..
+                                } => match &jobs[job_idx] {
+                                    WaveJobKind::Chunked {
+                                        dataset,
+                                        plan,
+                                        dest,
+                                    } => {
+                                        let target = chunked_dest_raw(dest, out_buf, elem_bytes);
+                                        // SAFETY: `out_uninit` outlives the pool call and disjoint
+                                        // file/chunk coordinates prevent concurrent aliasing.
+                                        unsafe {
+                                            plan.execute_span_into_raw(
+                                                dataset,
+                                                span_idx,
+                                                target.ptr,
+                                                target.len,
+                                                target.strides,
+                                                target.remap,
+                                            )
+                                        }
+                                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
                                     }
+                                    _ => Ok(()),
+                                },
+                                FlatWorkItem::Fallback { job_idx, .. } => {
+                                    run_fallback(&jobs[job_idx], out_buf)
                                 }
-                                WaveJobKind::Chunked { .. } => Ok(()),
-                            },
-                        }
-                    })
+                            }
+                        })
+                    }
                 })?;
 
                 drop(jobs);
@@ -933,6 +1053,9 @@ impl MfNcStore {
                 tel.spans_executed = tel
                     .spans_executed
                     .saturating_add(u64::try_from(spans_in_wave).unwrap_or(0));
+                if ran_pipeline {
+                    tel.decoupled_pipeline_runs = tel.decoupled_pipeline_runs.saturating_add(1);
+                }
                 tel.last_batch_window = wave_len;
                 tel.last_pool_threads = observed_pool_threads.load(Ordering::Relaxed);
                 drop(tel);
@@ -1082,6 +1205,8 @@ impl MfNcStore {
         chunk_cache_preemption=None,
         outer_workers=None,
         scan_io_cap=None,
+        io_concurrency=None,
+        io_prefetch_bytes=None,
         rlimit_nofile=None,
         max_mem_bytes=None,
         ledger_dir=None,
@@ -1107,6 +1232,8 @@ impl MfNcStore {
         chunk_cache_preemption: Option<f64>,
         outer_workers: Option<usize>,
         scan_io_cap: Option<usize>,
+        io_concurrency: Option<usize>,
+        io_prefetch_bytes: Option<usize>,
         rlimit_nofile: Option<usize>,
         max_mem_bytes: Option<u128>,
         ledger_dir: Option<PathBuf>,
@@ -1119,6 +1246,16 @@ impl MfNcStore {
         }
         if max_open_files == Some(0) {
             return Err(PyValueError::new_err("max_open_files must be positive"));
+        }
+        if io_concurrency == Some(0) {
+            return Err(PyValueError::new_err(
+                "io_concurrency must be positive when set",
+            ));
+        }
+        if io_prefetch_bytes == Some(0) {
+            return Err(PyValueError::new_err(
+                "io_prefetch_bytes must be positive when set",
+            ));
         }
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
@@ -1137,6 +1274,8 @@ impl MfNcStore {
                     clamp_low_ram: false,
                     prefer_physical_cores: false,
                     prefetch_buffers: 1,
+                    io_concurrency,
+                    io_prefetch_bytes,
                     ledger_dir,
                     policy: parsed_policy,
                 };
@@ -1155,8 +1294,12 @@ impl MfNcStore {
             rlimit_nofile,
             outer_workers,
             scan_io_cap,
+            io_concurrency,
+            io_prefetch_bytes,
+            storage_fs_kind: None,
+            storage_is_rotational: None,
         };
-        let plan = resolved_session
+        let mut plan = resolved_session
             .plan_multifile(&mf_req)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
@@ -1172,6 +1315,11 @@ impl MfNcStore {
 
         // Single-pass metadata + chunk_manifest scan. Every descriptor is
         // dropped immediately when its scan finishes (open_file_count == 0).
+        let any_rotational = AtomicBool::new(false);
+        let any_non_rotational = AtomicBool::new(false);
+        let any_network = AtomicBool::new(false);
+        let any_fuse = AtomicBool::new(false);
+        let any_local = AtomicBool::new(false);
         let metas = py.detach(|| -> PyResult<_> {
             let next = AtomicUsize::new(0);
             let aborted = AtomicBool::new(false);
@@ -1190,9 +1338,26 @@ impl MfNcStore {
                         if idx >= paths.len() {
                             break;
                         }
-                        let opened = open_spec
-                            .open_file(&paths[idx])
-                            .and_then(|file| extract_group_meta(&file, grp_ref, collect_manifests));
+                        let opened = open_spec.open_file(&paths[idx]).and_then(|file| {
+                            match file.filesystem_kind() {
+                                netcdf_reader::FilesystemKind::Network => {
+                                    any_network.store(true, Ordering::Relaxed);
+                                }
+                                netcdf_reader::FilesystemKind::Fuse => {
+                                    any_fuse.store(true, Ordering::Relaxed);
+                                }
+                                netcdf_reader::FilesystemKind::Local => {
+                                    any_local.store(true, Ordering::Relaxed);
+                                }
+                                netcdf_reader::FilesystemKind::Unknown => {}
+                            }
+                            match file.is_rotational_device() {
+                                Some(true) => any_rotational.store(true, Ordering::Relaxed),
+                                Some(false) => any_non_rotational.store(true, Ordering::Relaxed),
+                                None => {}
+                            }
+                            extract_group_meta(&file, grp_ref, collect_manifests)
+                        });
                         match opened {
                             Ok(meta) => {
                                 let mut mg = lock_unpoisoned(&meta_slots[idx]);
@@ -1232,6 +1397,26 @@ impl MfNcStore {
             Some(requested) => requested.clamp(1, max_flat_threads),
             None => available_for_inner,
         };
+        if plan.io_concurrency.is_none() {
+            let fs_kind = if any_network.load(Ordering::Relaxed) {
+                netcdf_reader::FilesystemKind::Network
+            } else if any_fuse.load(Ordering::Relaxed) {
+                netcdf_reader::FilesystemKind::Fuse
+            } else if any_local.load(Ordering::Relaxed) {
+                netcdf_reader::FilesystemKind::Local
+            } else {
+                netcdf_reader::FilesystemKind::Unknown
+            };
+            let is_rotational = if any_rotational.load(Ordering::Relaxed) {
+                Some(true)
+            } else if any_non_rotational.load(Ordering::Relaxed) {
+                Some(false)
+            } else {
+                None
+            };
+            plan.io_concurrency =
+                resolved_session.resolve_auto_io_concurrency(fs_kind, is_rotational, flat_threads);
+        }
 
         let files_scanned = paths.len();
         let cache = HandleCache::new(files_scanned, plan.max_open_files);
@@ -1245,6 +1430,7 @@ impl MfNcStore {
             last_batch_window: plan.initial_batch_files,
             last_pool_threads: 0,
             peak_observed_rss_bytes: sess_tel.peak_observed_rss_bytes,
+            decoupled_pipeline_runs: 0,
         };
 
         Ok(Self {
@@ -1316,6 +1502,16 @@ impl MfNcStore {
     #[getter]
     fn flat_threads(&self) -> usize {
         self.flat_threads
+    }
+
+    #[getter]
+    fn io_concurrency(&self) -> Option<usize> {
+        self.plan.io_concurrency
+    }
+
+    #[getter]
+    fn io_prefetch_bytes(&self) -> usize {
+        self.plan.io_prefetch_bytes
     }
 
     #[getter]
@@ -1404,6 +1600,7 @@ impl MfNcStore {
         d.set_item("spans_executed", tel.spans_executed)?;
         d.set_item("flat_threads", self.flat_threads)?;
         d.set_item("last_pool_threads", tel.last_pool_threads)?;
+        d.set_item("decoupled_pipeline_runs", tel.decoupled_pipeline_runs)?;
         d.set_item("shrink_events", tel.shrink_events)?;
         d.set_item("coalesce_events", tel.coalesce_events)?;
         d.set_item("last_batch_window", tel.last_batch_window)?;

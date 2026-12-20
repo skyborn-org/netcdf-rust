@@ -2,6 +2,7 @@
 //! contiguous trailing-dimension direct scatter, and fused element-wise decode.
 
 use std::mem::MaybeUninit;
+use std::sync::Arc;
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -19,6 +20,7 @@ use crate::datatype_api::H5Type;
 use crate::error::{Error, Result};
 use crate::io::Cursor;
 use crate::messages::layout::ChunkIndexing;
+use crate::storage::StorageBuffer;
 
 pub use crate::dataset::{DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES};
 
@@ -101,6 +103,39 @@ impl<Out: Copy, F: Fn(&[u8], &mut [MaybeUninit<Out>])> ChunkEmitter for DecodedE
         let out_slice =
             unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<Out>>(), count) };
         (self.decode_run)(src, out_slice);
+    }
+}
+
+/// Raw compressed or cache-resident segment fetched ahead of parallel decode.
+pub(crate) enum PrefetchedSegment {
+    Contiguous {
+        start_addr: u64,
+        buf: StorageBuffer,
+        entry_indices: Vec<usize>,
+    },
+    Individual {
+        entry_idx: usize,
+        buf: StorageBuffer,
+    },
+    Cached {
+        entry_idx: usize,
+        data: Arc<Vec<u8>>,
+    },
+}
+
+/// Raw chunk span payload fetched on an I/O producer thread for parallel
+/// decompression and direct scatter on consumer workers.
+pub struct PrefetchedSpan {
+    pub(crate) segments: Vec<PrefetchedSegment>,
+    pub(crate) total_bytes: usize,
+    pub(crate) release_on_drop: Option<(u64, u64)>,
+}
+
+impl PrefetchedSpan {
+    /// Total raw compressed (or cached) bytes held by this prefetched span.
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -277,9 +312,83 @@ impl ChunkSlicePlan {
         let mut emitter = RawBytesEmitter {
             elem_size: self.elem_size,
         };
-        dataset.visit_coalesced_span(
+        let res = dataset.visit_coalesced_span(
             &self.overlapping,
             span,
+            self.dataset_addr,
+            &self.chunk_shape,
+            self.elem_size,
+            self.expected_chunk_len,
+            self.filter_output_limit,
+            &mut |entry, chunk_data| {
+                // SAFETY: caller upholds buffer lifetime and disjoint-write invariants;
+                // `scatter_chunk` validates all source and destination byte bounds.
+                unsafe {
+                    scatter_chunk(
+                        chunk_data,
+                        dst,
+                        entry,
+                        &self.chunk_shape,
+                        &self.dataset_shape,
+                        &self.resolved,
+                        &self.chunk_strides,
+                        target_strides,
+                        self.use_unit_stride_fast_path,
+                        remap,
+                        &mut emitter,
+                    )
+                }
+            },
+        );
+        if dataset.should_release_ranges() {
+            dataset.release_storage_range(span.start, span.end);
+        }
+        res
+    }
+
+    /// Fetch raw compressed bytes for `span_idx` without running decompression,
+    /// enabling bounded producer-consumer prefetch decoupling.
+    pub fn fetch_span(&self, dataset: &Dataset, span_idx: usize) -> Result<PrefetchedSpan> {
+        let span = self
+            .spans
+            .get(span_idx)
+            .ok_or_else(|| Error::InvalidData(format!("span index {span_idx} out of range")))?;
+        dataset.fetch_coalesced_span(
+            &self.overlapping,
+            span,
+            self.dataset_addr,
+            self.expected_chunk_len,
+        )
+    }
+
+    /// Decode and scatter a previously fetched [`PrefetchedSpan`] directly into
+    /// `[dst_ptr, dst_ptr + dst_byte_len)`.
+    ///
+    /// Releases raw buffers before invoking `release_range` under
+    /// [`crate::CacheAdvice::StreamEvict`].
+    ///
+    /// # Safety
+    /// Same lifetime and disjoint-write contract as [`Self::execute_span_into_raw`].
+    pub unsafe fn decode_prefetched_span_into_raw(
+        &self,
+        dataset: &Dataset,
+        prefetched: PrefetchedSpan,
+        dst_ptr: *mut u8,
+        dst_byte_len: usize,
+        dst_strides: Option<&[usize]>,
+        remap: Option<(usize, &[usize])>,
+    ) -> Result<()> {
+        let target_strides = dst_strides.unwrap_or(&self.result_strides);
+        let dst = SendMutPtr {
+            ptr: dst_ptr,
+            len: dst_byte_len,
+        };
+        let mut emitter = RawBytesEmitter {
+            elem_size: self.elem_size,
+        };
+        dataset.decode_prefetched_span(
+            &self.overlapping,
+            prefetched,
             self.dataset_addr,
             &self.chunk_shape,
             self.elem_size,
