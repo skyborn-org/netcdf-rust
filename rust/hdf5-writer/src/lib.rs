@@ -37,9 +37,11 @@ mod filters_packed;
 mod free_space;
 pub mod layout;
 pub mod layout_v4;
-mod links;
+pub mod links;
+pub mod onion;
 pub mod quantize;
 mod streaming;
+pub mod swmr;
 pub mod vds;
 
 pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentHint};
@@ -69,11 +71,13 @@ pub use layout::{
 };
 pub use layout_v4::{ChunkIndexFormat, ExtArrayParams};
 pub use links::{LinkBuilder, RegionReferenceTarget, RegionSelection};
+pub use onion::{OnionWriter, OnionWriterOptions};
 pub use quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
     QuantizeMode,
 };
 pub use streaming::{StreamingDatasetDef, StreamingDatasetId, StreamingHdf5Writer};
+pub use swmr::Hdf5SwmrWriter;
 pub use vds::{
     MissingSourcePolicy, VdsView, VirtualConcatSource, VirtualLayoutSpec, VirtualMapping,
     VirtualSelection,
@@ -437,11 +441,11 @@ pub enum AllocTime {
     Incremental,
 }
 
-/// Stored chunk location in a version-1 B-tree chunk index.
+/// Stored chunk location in a chunk index (64-bit size for HDF5 2.0 v4/v5 layouts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChunkLocation {
     pub(crate) address: u64,
-    pub(crate) size: u32,
+    pub(crate) size: u64,
     pub(crate) filter_mask: u32,
 }
 
@@ -2695,7 +2699,7 @@ fn write_hdf5_plan<W: Write + Seek>(
                 .chunk_index
                 .as_ref()
                 .and_then(|ci| ci.chunks.first())
-                .map_or((None, 0), |c| (Some(u64::from(c.size)), c.filter_mask))
+                .map_or((None, 0), |c| (Some(c.size), c.filter_mask))
         } else {
             (None, 0)
         };
@@ -2957,8 +2961,8 @@ struct PreparedChunkIndex {
 #[derive(Debug)]
 struct PreparedChunkIndexEntry {
     relative_address: u64,
-    /// Stored (post-filter) chunk byte length.
-    size: u32,
+    /// Stored (post-filter) chunk byte length (64-bit for HDF5 2.0 v4/v5 layouts).
+    size: u64,
     filter_mask: u32,
     /// Chunk grid coordinates (one per dataset dimension).
     scaled_offsets: Vec<u64>,
@@ -3220,7 +3224,7 @@ fn stabilize_vlen_dataset_storage(
     // and guaranteed non-overlapping even when one chunk grows while another shrinks.
     let mut reserved: Vec<usize> = prepared.iter().map(|p| p.raw_data.len()).collect();
     let per_chunk_placement = alignment.is_some() || file_space.is_page();
-    let mut chunk_reserved: Vec<Option<Vec<u32>>> = if per_chunk_placement {
+    let mut chunk_reserved: Vec<Option<Vec<u64>>> = if per_chunk_placement {
         prepared
             .iter()
             .map(|p| {
@@ -3342,7 +3346,7 @@ const STABILIZE_MAX_ITERATIONS: usize = 64;
 fn compute_data_heap_layout(
     prepared: &[PreparedDataset<'_>],
     reserved: &[usize],
-    chunk_reserved: &[Option<Vec<u32>>],
+    chunk_reserved: &[Option<Vec<u64>>],
     data_start_address: u64,
     heap: &[u8],
     alignment: Option<AlignmentHint>,
@@ -3375,7 +3379,7 @@ fn compute_data_heap_layout(
                     .unwrap_or(chunk.size);
                 let chunk_addr = file_space::align_and_place_allocation(
                     next_address,
-                    u64::from(slot_size),
+                    slot_size,
                     alignment,
                     page_size,
                 )?;
@@ -3384,7 +3388,7 @@ fn compute_data_heap_layout(
                 }
                 addrs.push(chunk_addr);
                 next_address = align_u64(
-                    checked_add_u64(chunk_addr, u64::from(slot_size), "aligned chunk end")?,
+                    checked_add_u64(chunk_addr, slot_size, "aligned chunk end")?,
                     8,
                 );
             }
@@ -3912,16 +3916,21 @@ fn btree_v1_chunk_index_size(chunk_index: &PreparedChunkIndex) -> Result<u64> {
 /// Encode a raw-data chunk key. Offsets are in elements; the trailing
 /// element-size dimension's offset is always 0.
 fn encode_btree_v1_chunk_key(
-    size: u32,
+    size: u64,
     filter_mask: u32,
     scaled_offsets: &[u64],
     chunk_shape: &[u64],
 ) -> Result<Vec<u8>> {
+    let size_u32 = u32::try_from(size).map_err(|_| {
+        Error::UnsupportedFeature(
+            "chunk byte length exceeds the 4-byte v1 B-tree chunk key field; use v4/v5 chunk indexing".into(),
+        )
+    })?;
     let mut key = Vec::with_capacity(checked_usize(
         btree_v1_chunk_key_size(chunk_shape.len())?,
         "v1 B-tree chunk key size",
     )?);
-    key.extend_from_slice(&size.to_le_bytes());
+    key.extend_from_slice(&size_u32.to_le_bytes());
     key.extend_from_slice(&filter_mask.to_le_bytes());
     for (&scaled, &chunk_dim) in scaled_offsets.iter().zip(chunk_shape) {
         let offset = checked_mul_u64(scaled, chunk_dim, "v1 B-tree chunk key offset")?;
@@ -6824,10 +6833,8 @@ pub(crate) fn encode_chunked_raw_abs(
             Error::InvalidDefinition("filtered chunk storage exceeds u64 capacity".into())
         })?;
         let address = checked_add_u64(base_address, rel, "chunk address")?;
-        let size = u32::try_from(encoded.len()).map_err(|_| {
-            Error::UnsupportedFeature(
-                "encoded chunk byte length exceeds the 4-byte chunk index size field".into(),
-            )
+        let size = u64::try_from(encoded.len()).map_err(|_| {
+            Error::InvalidDefinition("encoded chunk byte length exceeds u64 capacity".into())
         })?;
         storage.extend_from_slice(&encoded);
         entries.push((
@@ -6870,11 +6877,7 @@ fn unfiltered_chunk_index(
         Error::InvalidDefinition("datatype element size exceeds u64 capacity".into())
     })?;
     let chunk_bytes = checked_mul_u64(chunk_elements, element_size_u64, "chunk byte length")?;
-    let size = u32::try_from(chunk_bytes).map_err(|_| {
-        Error::UnsupportedFeature(
-            "chunk byte length exceeds the 4-byte chunk index size field".into(),
-        )
-    })?;
+    let size = chunk_bytes;
     let total_chunks = chunks_per_dim.iter().try_fold(1u64, |acc, &count| {
         checked_mul_u64(acc, count, "chunk count")
     })?;

@@ -356,8 +356,13 @@ fn read_entries(
                 .checked_sub(offset_size)
                 .and_then(|remaining| remaining.checked_sub(4))
                 .ok_or_else(|| Error::InvalidData("invalid fixed array entry size".into()))?;
+            if chunk_size_len == 0 || chunk_size_len > 8 {
+                return Err(Error::InvalidData(format!(
+                    "fixed array chunk-size field width {chunk_size_len} is out of range 1..=8"
+                )));
+            }
             // 1–8 bytes wide (sized to the chunk), not a "length" of the superblock size.
-            let cs = cursor.read_uvar(chunk_size_len as usize)?;
+            let cs = cursor.read_uvar(usize::from(chunk_size_len))?;
             let fm = cursor.read_u32_le()?;
             (cs, fm)
         } else {

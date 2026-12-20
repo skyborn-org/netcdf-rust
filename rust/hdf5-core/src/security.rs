@@ -22,6 +22,8 @@ pub const DEFAULT_MAX_EXTERNAL_FILE_OPENS: usize = 65_536;
 pub const DEFAULT_MAX_FILTER_EXPANSION_RATIO: u64 = 10_000;
 /// Default cumulative allocation ceiling for metadata/vlen/string decoding (unlimited).
 pub const DEFAULT_MAX_TOTAL_ALLOC_BYTES: usize = usize::MAX;
+/// Default per-chunk byte ceiling inside [`SecurityLimits`] (defers to reader `OpenOptions::max_chunk_bytes`).
+pub const DEFAULT_SECURITY_MAX_CHUNK_BYTES: u64 = u64::MAX;
 
 /// Strict defaults for multi-tenant or web-facing ingestion of untrusted files.
 pub const UNTRUSTED_MAX_GROUPS: usize = 1_024;
@@ -34,6 +36,8 @@ pub const UNTRUSTED_MAX_EXTERNAL_LINK_DEPTH: usize = 2;
 pub const UNTRUSTED_MAX_EXTERNAL_FILE_OPENS: usize = 8;
 pub const UNTRUSTED_MAX_FILTER_EXPANSION_RATIO: u64 = 64;
 pub const UNTRUSTED_MAX_TOTAL_ALLOC_BYTES: usize = 64 * 1024 * 1024;
+/// Strict per-chunk byte ceiling for untrusted files (64 MiB).
+pub const UNTRUSTED_MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Unified parser and decoder limits protecting against adversarial files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +64,9 @@ pub struct SecurityLimits {
     /// Cumulative byte budget across metadata/vlen/string/filter allocations per handle tree.
     /// A value of `usize::MAX` disables the cumulative ceiling.
     pub max_total_alloc_bytes: usize,
+    /// Maximum encoded or decoded single-chunk byte length permitted (64-bit for HDF5 2.0 `>4 GiB` chunks).
+    /// A value of `u64::MAX` defers to the caller/reader `max_chunk_bytes` limit.
+    pub max_chunk_bytes: u64,
 }
 
 impl Default for SecurityLimits {
@@ -75,6 +82,7 @@ impl Default for SecurityLimits {
             max_external_file_opens: DEFAULT_MAX_EXTERNAL_FILE_OPENS,
             max_filter_expansion_ratio: DEFAULT_MAX_FILTER_EXPANSION_RATIO,
             max_total_alloc_bytes: DEFAULT_MAX_TOTAL_ALLOC_BYTES,
+            max_chunk_bytes: DEFAULT_SECURITY_MAX_CHUNK_BYTES,
         }
     }
 }
@@ -93,6 +101,7 @@ impl SecurityLimits {
             max_external_file_opens: UNTRUSTED_MAX_EXTERNAL_FILE_OPENS,
             max_filter_expansion_ratio: UNTRUSTED_MAX_FILTER_EXPANSION_RATIO,
             max_total_alloc_bytes: UNTRUSTED_MAX_TOTAL_ALLOC_BYTES,
+            max_chunk_bytes: UNTRUSTED_MAX_CHUNK_BYTES,
         }
     }
 
@@ -154,6 +163,31 @@ impl SecurityLimits {
     pub const fn with_max_total_alloc_bytes(mut self, limit: usize) -> Self {
         self.max_total_alloc_bytes = limit;
         self
+    }
+
+    /// Set [`SecurityLimits::max_chunk_bytes`].
+    pub const fn with_max_chunk_bytes(mut self, limit: u64) -> Self {
+        self.max_chunk_bytes = limit;
+        self
+    }
+
+    /// Effective 64-bit single-chunk ceiling combining `max_chunk_bytes` and
+    /// `max_total_alloc_bytes` without truncating values above `u32::MAX`.
+    pub fn effective_max_chunk_bytes(&self) -> u64 {
+        let total_cap = u64::try_from(self.max_total_alloc_bytes).unwrap_or(u64::MAX);
+        self.max_chunk_bytes.min(total_cap)
+    }
+
+    /// Check whether a 64-bit chunk byte length satisfies [`SecurityLimits::max_chunk_bytes`]
+    /// and [`SecurityLimits::max_total_alloc_bytes`] before any allocation occurs.
+    pub fn check_chunk_bytes(&self, bytes: u64, context: &str) -> std::result::Result<(), String> {
+        let cap = self.effective_max_chunk_bytes();
+        if bytes > cap {
+            return Err(format!(
+                "{context}: chunk size {bytes} bytes exceeds security limit {cap} bytes"
+            ));
+        }
+        Ok(())
     }
 
     /// Check whether a single filter stage expansion exceeds `max_filter_expansion_ratio`.
@@ -302,6 +336,14 @@ mod tests {
         assert!(strict.max_external_file_opens < def.max_external_file_opens);
         assert!(strict.max_filter_expansion_ratio < def.max_filter_expansion_ratio);
         assert!(strict.max_total_alloc_bytes < def.max_total_alloc_bytes);
+        assert!(strict.max_chunk_bytes < def.max_chunk_bytes);
+        assert!(strict
+            .check_chunk_bytes(u64::from(u32::MAX) + 1, "large chunk")
+            .is_err());
+        assert!(SecurityLimits::default()
+            .with_max_chunk_bytes(8 * 1024 * 1024 * 1024)
+            .check_chunk_bytes(u64::from(u32::MAX) + 1, "large chunk")
+            .is_ok());
     }
 
     #[test]

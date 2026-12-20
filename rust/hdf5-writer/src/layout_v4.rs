@@ -2,19 +2,31 @@
 //! `SingleChunk` (1), `Implicit` (2), `FixedArray` (3), `ExtensibleArray` (4),
 //! and `BTreeV2` (5).
 
-use hdf5_core::jenkins_lookup3;
+use hdf5_core::{jenkins_lookup3, max_value_for_width};
 
 use crate::dense::{encode_btree_v2_tree, DEFAULT_BTREE_V2_NODE_SIZE};
 use crate::{align_u64, write_uvar, Error, Result, OFFSET_SIZE, UNDEFINED_ADDRESS};
 
 /// Resolved chunk entry consumed by v4/v5 chunk-index encoders.
-#[derive(Debug, Clone)]
-pub(crate) struct IndexedChunk {
-    pub(crate) address: u64,
-    pub(crate) size: u32,
-    pub(crate) filter_mask: u32,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedChunk {
+    pub address: u64,
+    /// Stored chunk byte length (64-bit for HDF5 2.0 `>4 GiB` chunks).
+    pub size: u64,
+    pub filter_mask: u32,
     /// Chunk grid coordinates along each dataset dimension.
-    pub(crate) scaled_offsets: Vec<u64>,
+    pub scaled_offsets: Vec<u64>,
+}
+
+/// Validate that `size` fits inside an HDF5 variable-width chunk-size field (`1..=8` bytes).
+pub fn validate_chunk_size_for_width(size: u64, chunk_size_len: u8) -> Result<()> {
+    let max_val = max_value_for_width(chunk_size_len).map_err(Error::InvalidDefinition)?;
+    if size > max_val {
+        return Err(Error::InvalidDefinition(format!(
+            "chunk size {size} exceeds {chunk_size_len}-byte field capacity ({max_val})"
+        )));
+    }
+    Ok(())
 }
 
 /// Default chunk-index layout format selector matching HDF5 v3, v4, and v5 specs.
@@ -132,7 +144,7 @@ pub(crate) fn effective_ext_params(
 }
 
 /// Encode a v4 or v5 chunked Data Layout message (`0x0008`).
-pub(crate) fn encode_chunked_layout_v4_v5(
+pub fn encode_chunked_layout_v4_v5(
     format: ChunkIndexFormat,
     chunk_shape: &[u64],
     index_address: u64,
@@ -189,11 +201,9 @@ pub(crate) fn encode_chunked_layout_v4_v5(
     match index_type {
         1 => {
             if is_filtered {
-                write_uvar(
-                    filtered_size.unwrap_or(0),
-                    usize::from(chunk_size_len),
-                    &mut out,
-                );
+                let fs = filtered_size.unwrap_or(0);
+                validate_chunk_size_for_width(fs, chunk_size_len)?;
+                write_uvar(fs, usize::from(chunk_size_len), &mut out);
                 out.extend_from_slice(&filter_mask.to_le_bytes());
             }
         }
@@ -220,7 +230,7 @@ pub(crate) fn encode_chunked_layout_v4_v5(
 }
 
 /// Encode a non-paged Fixed Array chunk index (`FAHD` + `FADB`).
-pub(crate) fn encode_fixed_array_index(
+pub fn encode_fixed_array_index(
     chunks: &[IndexedChunk],
     dataset_shape: &[u64],
     chunk_shape: &[u64],
@@ -284,8 +294,9 @@ pub(crate) fn encode_fixed_array_index(
                 (Some(c), false) => fadb.extend_from_slice(&c.address.to_le_bytes()),
                 (None, false) => fadb.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes()),
                 (Some(c), true) => {
+                    validate_chunk_size_for_width(c.size, chunk_size_len)?;
                     fadb.extend_from_slice(&c.address.to_le_bytes());
-                    write_uvar(u64::from(c.size), usize::from(chunk_size_len), &mut fadb);
+                    write_uvar(c.size, usize::from(chunk_size_len), &mut fadb);
                     fadb.extend_from_slice(&c.filter_mask.to_le_bytes());
                 }
                 (None, true) => {
@@ -306,7 +317,7 @@ pub(crate) fn encode_fixed_array_index(
 /// Currently emits inline entries when `num_entries <= idx_blk_elmts` and
 /// auto-sizes `idx_blk_elmts` cleanly (capped at 255) for single-unlimited
 /// chunk sets up to 255 chunks.
-pub(crate) fn encode_extensible_array_index(
+pub fn encode_extensible_array_index(
     chunks: &[IndexedChunk],
     dataset_shape: &[u64],
     chunk_shape: &[u64],
@@ -389,8 +400,9 @@ pub(crate) fn encode_extensible_array_index(
             (Some(c), false) => eaib.extend_from_slice(&c.address.to_le_bytes()),
             (None, false) => eaib.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes()),
             (Some(c), true) => {
+                validate_chunk_size_for_width(c.size, chunk_size_len)?;
                 eaib.extend_from_slice(&c.address.to_le_bytes());
-                write_uvar(u64::from(c.size), usize::from(chunk_size_len), &mut eaib);
+                write_uvar(c.size, usize::from(chunk_size_len), &mut eaib);
                 eaib.extend_from_slice(&c.filter_mask.to_le_bytes());
             }
             (None, true) => {
@@ -421,30 +433,32 @@ pub(crate) fn encode_extensible_array_index(
 }
 
 /// Encode a B-tree v2 chunk index (type 10 unfiltered / type 11 filtered).
-pub(crate) fn encode_btree_v2_chunk_index(
+pub fn encode_btree_v2_chunk_index(
     chunks: &[IndexedChunk],
     is_filtered: bool,
     chunk_size_len: u8,
     base_address: u64,
 ) -> Result<Vec<u8>> {
+    if is_filtered {
+        validate_chunk_size_for_width(0, chunk_size_len)?;
+    }
     let mut sorted: Vec<&IndexedChunk> = chunks.iter().collect();
     sorted.sort_by_key(|c| &c.scaled_offsets);
     let btree_type = if is_filtered { 11u8 } else { 10u8 };
-    let records: Vec<Vec<u8>> = sorted
-        .into_iter()
-        .map(|c| {
-            let mut rec = Vec::new();
-            rec.extend_from_slice(&c.address.to_le_bytes());
-            if is_filtered {
-                write_uvar(u64::from(c.size), usize::from(chunk_size_len), &mut rec);
-                rec.extend_from_slice(&c.filter_mask.to_le_bytes());
-            }
-            for &scaled in &c.scaled_offsets {
-                rec.extend_from_slice(&scaled.to_le_bytes());
-            }
-            rec
-        })
-        .collect();
+    let mut records = Vec::with_capacity(sorted.len());
+    for c in sorted {
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&c.address.to_le_bytes());
+        if is_filtered {
+            validate_chunk_size_for_width(c.size, chunk_size_len)?;
+            write_uvar(c.size, usize::from(chunk_size_len), &mut rec);
+            rec.extend_from_slice(&c.filter_mask.to_le_bytes());
+        }
+        for &scaled in &c.scaled_offsets {
+            rec.extend_from_slice(&scaled.to_le_bytes());
+        }
+        records.push(rec);
+    }
     let (_addr, bytes) = encode_btree_v2_tree(
         btree_type,
         &records,

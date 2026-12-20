@@ -32,9 +32,15 @@ pub use streaming::{StreamingNcSchema, StreamingNetcdfWriter};
 #[cfg(feature = "netcdf4")]
 mod append;
 #[cfg(feature = "netcdf4")]
+mod swmr;
+#[cfg(feature = "netcdf4")]
 mod vds;
 #[cfg(feature = "netcdf4")]
 pub use append::{AppendVarSlice, AppendVariableSpec, Nc4Appender};
+#[cfg(feature = "netcdf4")]
+pub use hdf5_writer::{Hdf5SwmrWriter, OnionWriter, OnionWriterOptions};
+#[cfg(feature = "netcdf4")]
+pub use swmr::{Nc4OnionWriter, Nc4SwmrWriter};
 #[cfg(feature = "netcdf4")]
 pub use vds::{VirtualSourceSpec, VirtualVariableOptions};
 

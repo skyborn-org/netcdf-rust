@@ -623,20 +623,58 @@ fn extract_attr_fill_value(
         })
 }
 
+pub(crate) fn check_encoded_chunk_budget(
+    raw_len_u64: u64,
+    max_chunk_bytes: usize,
+    security: &hdf5_core::SecurityLimits,
+    context: &str,
+) -> Result<usize> {
+    security
+        .check_chunk_bytes(raw_len_u64, context)
+        .map_err(Error::ResourceLimit)?;
+    let cap = u64::try_from(max_chunk_bytes).unwrap_or(u64::MAX);
+    if raw_len_u64 > cap {
+        return Err(Error::ResourceLimit(format!(
+            "{context}: encoded chunk of {raw_len_u64} bytes exceeds the {max_chunk_bytes} byte chunk limit"
+        )));
+    }
+    usize::try_from(raw_len_u64).map_err(|_| {
+        Error::ResourceLimit(format!(
+            "{context}: chunk of {raw_len_u64} bytes exceeds platform addressable size"
+        ))
+    })
+}
+
 pub(crate) fn check_chunk_budget(
     chunk_shape: &[u64],
     elem_size: usize,
     max_chunk_bytes: usize,
 ) -> Result<(usize, usize)> {
-    let expected_len = decoded_chunk_expected_len(chunk_shape, elem_size)?;
+    // Compute in u64 first so HDF5 2.0 >4 GiB chunks reject cleanly with
+    // ResourceLimit instead of overflowing usize on narrow platforms.
+    let expected_len_u64 = chunk_shape
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .and_then(|elems| elems.checked_mul(u64::try_from(elem_size).ok()?))
+        .ok_or_else(|| {
+            Error::ResourceLimit(
+                "decoded chunk byte length overflows u64 and exceeds chunk limit".into(),
+            )
+        })?;
+    let cap = u64::try_from(max_chunk_bytes).unwrap_or(u64::MAX);
     // Chunk dimensions come from the file and are not bounded by the
     // dataset extent, so a tiny dataset can declare a huge chunk. Refuse it
     // before the cache, the raw read or any filter allocates for it.
-    if expected_len > max_chunk_bytes {
+    if expected_len_u64 > cap {
         return Err(Error::ResourceLimit(format!(
-            "decoded chunk of {expected_len} bytes exceeds the {max_chunk_bytes} byte chunk limit"
+            "decoded chunk of {expected_len_u64} bytes exceeds the {max_chunk_bytes} byte chunk limit"
         )));
     }
+    let expected_len = usize::try_from(expected_len_u64).map_err(|_| {
+        Error::ResourceLimit(format!(
+            "decoded chunk of {expected_len_u64} bytes exceeds platform addressable size"
+        ))
+    })?;
     let filter_output_limit =
         checked_add_usize(expected_len, 1, "decoded chunk filter output limit")?;
     Ok((expected_len, filter_output_limit))
@@ -1525,12 +1563,16 @@ impl Dataset {
             return Ok(None);
         }
         let read_len = if entry.size > 0 {
-            checked_usize(entry.size, "raw chunk size")?
+            check_encoded_chunk_budget(
+                entry.size,
+                self.context.max_chunk_bytes,
+                &self.context.security_limits,
+                "raw chunk read",
+            )?
         } else {
-            let chunk_elems = chunk_shape.iter().try_fold(1usize, |acc, &d| {
-                checked_mul_usize(acc, checked_usize(d, "chunk extent")?, "chunk elements")
-            })?;
-            checked_mul_usize(chunk_elems, elem_size, "unfiltered chunk size")?
+            let (expected, _) =
+                check_chunk_budget(&chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+            expected
         };
         let bytes = self.context.read_range_with_limit(
             entry.address,
@@ -3916,7 +3958,12 @@ impl Dataset {
         expected_len: usize,
     ) -> Result<crate::storage::StorageBuffer> {
         let size = if entry.size > 0 {
-            checked_usize(entry.size, "encoded chunk size")?
+            check_encoded_chunk_budget(
+                entry.size,
+                self.context.max_chunk_bytes,
+                &self.context.security_limits,
+                "encoded chunk read",
+            )?
         } else {
             expected_len
         };

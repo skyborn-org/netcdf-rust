@@ -540,11 +540,13 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     let elem_u64 = u64::try_from(element_size)
                         .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
                     let cbytes_u64 = checked_mul_u64(chunk_elems, elem_u64, "chunk byte length")?;
-                    let _ = u32::try_from(cbytes_u64).map_err(|_| {
-                        Error::UnsupportedFeature(
-                            "chunk byte length exceeds the 4-byte chunk index size field".into(),
-                        )
-                    })?;
+                    if options.chunk_index_format == ChunkIndexFormat::V3BTree
+                        && u32::try_from(cbytes_u64).is_err()
+                    {
+                        return Err(Error::UnsupportedFeature(
+                            "chunk byte length exceeds the 4-byte v1 B-tree chunk index size field; use v4/v5 chunk indexing".into(),
+                        ));
+                    }
                     (
                         Some(chunk_shape.clone()),
                         checked_usize(cbytes_u64, "chunk byte length")?,
@@ -2127,7 +2129,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                                 ));
                             };
                             if is_filtered {
-                                single_filtered_size = Some(u64::from(loc.size));
+                                single_filtered_size = Some(loc.size);
                                 single_filter_mask = loc.filter_mask;
                             }
                             None
@@ -2269,18 +2271,21 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         filter_mask: u32,
         grow_shape: bool,
     ) -> Result<()> {
-        let size = u32::try_from(payload.len()).map_err(|_| {
-            Error::UnsupportedFeature(
-                "encoded chunk byte length exceeds the 4-byte chunk index size field".into(),
-            )
+        let size = u64::try_from(payload.len()).map_err(|_| {
+            Error::InvalidDefinition("encoded chunk byte length exceeds u64 capacity".into())
         })?;
+        if self.chunk_index_format == ChunkIndexFormat::V3BTree && u32::try_from(size).is_err() {
+            return Err(Error::UnsupportedFeature(
+                "encoded chunk byte length exceeds the 4-byte v1 B-tree chunk index size field; use v4/v5 chunk indexing".into(),
+            ));
+        }
         let existing = self.dataset(id)?.chunks.get(coords).copied();
         let target_address = match existing {
             Some(prev) if usize::try_from(prev.size).ok() >= Some(payload.len()) => prev.address,
             _ => {
                 let addr = file_space::align_and_place_allocation(
                     self.cursor,
-                    u64::from(size),
+                    size,
                     self.alignment,
                     self.file_space.page_size(),
                 )?;
