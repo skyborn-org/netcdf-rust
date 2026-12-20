@@ -11,7 +11,7 @@ import math
 import os
 import threading
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import Any, cast
 
 from .budget import active_max_mem
 
@@ -681,8 +681,423 @@ def open_mfdatatree(
     return dt
 
 
+def _normalize_group_key(path: str | None) -> str:
+    stripped = (path or "").strip("/")
+    return "/" if not stripped else f"/{stripped}"
+
+
+def _ancestor_group_keys(gpath: str) -> list[str]:
+    norm = _normalize_group_key(gpath)
+    if norm == "/":
+        return []
+    parts = norm.strip("/").split("/")
+    out: list[str] = []
+    for i in range(len(parts) - 1, 0, -1):
+        out.append("/" + "/".join(parts[:i]))
+    out.append("/")
+    return out
+
+
+def _resolve_node_var_encoding(
+    node_path: str,
+    full_gpath: str,
+    var_name: str,
+    var_encoding: dict[str, Any],
+    user_encoding: dict[str, Any] | None,
+) -> dict[str, Any]:
+    merged = dict(var_encoding)
+    if not user_encoding:
+        return merged
+    norm_keys = {_normalize_group_key(k): v for k, v in user_encoding.items() if isinstance(v, dict)}
+    for candidate in (node_path, full_gpath):
+        grp_enc = norm_keys.get(_normalize_group_key(candidate))
+        if grp_enc is not None and isinstance(grp_enc.get(var_name), dict):
+            merged.update(grp_enc[var_name])
+            return merged
+    # Also accept flat {var_name: {...}} for root nodes.
+    if _normalize_group_key(node_path) == "/" and isinstance(user_encoding.get(var_name), dict):
+        if not any(k in {"chunks", "chunksizes", "zlib", "complevel", "compression", "dtype", "_FillValue", "endian"} for k in user_encoding[var_name]):
+            return merged
+        merged.update(user_encoding[var_name])
+    return merged
+
+
+_STORAGE_ENC_KEYS = frozenset(
+    {
+        "chunks",
+        "chunksizes",
+        "zlib",
+        "complevel",
+        "shuffle",
+        "fletcher32",
+        "compression",
+        "blosc_shuffle",
+        "blocksize",
+        "endian",
+        "contiguous",
+        "significant_digits",
+        "least_significant_digit",
+        "quantize_mode",
+    }
+)
+
+
+def _extract_storage_spec(merged_enc: dict[str, Any]) -> dict[str, Any]:
+    contiguous = bool(merged_enc.get("contiguous", False))
+    chunks_raw = merged_enc.get("chunksizes")
+    if chunks_raw is None:
+        chunks_raw = merged_enc.get("chunks")
+    chunks = None if (contiguous or chunks_raw is None) else [int(c) for c in chunks_raw]
+    comp_raw = merged_enc.get("compression")
+    comp_norm = str(comp_raw).strip().lower() if comp_raw is not None else None
+    if comp_norm in {"", "none"}:
+        comp_norm = None
+    zlib = bool(merged_enc.get("zlib", False))
+    complevel_raw = merged_enc.get("complevel")
+    deflate_level: int | None = None
+    extra_comp: str | None = None
+    if zlib or comp_norm in {"zlib", "deflate"}:
+        deflate_level = int(complevel_raw) if complevel_raw is not None else 4
+    elif comp_norm is not None:
+        extra_comp = comp_norm
+    shuffle_raw = merged_enc.get("shuffle")
+    uses_h5_shuffle = (
+        deflate_level is not None
+        or bool(merged_enc.get("fletcher32", False))
+        or (
+            extra_comp is not None
+            and not extra_comp.startswith(("blosc", "bitshuffle", "szip"))
+        )
+    )
+    shuffle = bool(shuffle_raw) if shuffle_raw is not None else uses_h5_shuffle
+    if extra_comp is not None and extra_comp.startswith(("blosc", "bitshuffle", "szip")) and shuffle_raw is None:
+        shuffle = False
+    digits = merged_enc.get("significant_digits")
+    if digits is None:
+        digits = merged_enc.get("least_significant_digit")
+    endian_raw = merged_enc.get("endian")
+    endian = None if endian_raw in (None, "native") else str(endian_raw)
+    return {
+        "chunks": chunks,
+        "deflate_level": deflate_level,
+        "shuffle": shuffle,
+        "fletcher32": bool(merged_enc.get("fletcher32", False)),
+        "compression": extra_comp,
+        "complevel": int(complevel_raw) if (extra_comp is not None and complevel_raw is not None) else None,
+        "blosc_shuffle": int(merged_enc["blosc_shuffle"]) if merged_enc.get("blosc_shuffle") is not None else None,
+        "blocksize": int(merged_enc["blocksize"]) if merged_enc.get("blocksize") is not None else None,
+        "endian": endian,
+        "quantize_digits": int(digits) if digits is not None else None,
+        "quantize_mode": merged_enc.get("quantize_mode"),
+        "no_fill": merged_enc.get("_FillValue") is False,
+    }
+
+
+def _encode_dt_variable(
+    name: str,
+    var: Any,
+    merged_enc: dict[str, Any],
+    np_mod: Any,
+    xr_mod: Any,
+) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any]]:
+    from .compat import _encode_udt_payload, _normalize_write_dtype, _var_attr_tuples
+
+    storage = _extract_storage_spec(merged_enc)
+    cf_enc = {
+        k: v
+        for k, v in merged_enc.items()
+        if k not in _STORAGE_ENC_KEYS
+        and k not in {"source", "original_shape", "preferred_chunks"}
+    }
+    if cf_enc.get("_FillValue") is False:
+        cf_enc.pop("_FillValue", None)
+    var_to_encode = xr_mod.Variable(var.dims, var.values, dict(var.attrs), cf_enc)
+    encoded = xr_mod.conventions.encode_cf_variable(var_to_encode, name=name)
+    out_dims = tuple(str(d) for d in encoded.dims)
+    out_attrs = {str(k): v for k, v in encoded.attrs.items()}
+    arr = np_mod.asarray(encoded.values)
+
+    if arr.dtype.kind == "b":
+        arr = arr.astype(np_mod.int8)
+    if arr.dtype.kind == "U" or (arr.dtype == object and (arr.size == 0 or all(x is None or isinstance(x, str) for x in arr.ravel()))):
+        dtype_spec: str | dict[str, Any] = "string"
+        np_dtype = np_mod.dtype(object)
+        payload: Any = ["" if x is None else str(x) for x in arr.ravel()]
+    elif arr.dtype.kind == "S" and arr.dtype.itemsize > 1:
+        dtype_spec = "string"
+        np_dtype = np_mod.dtype(object)
+        payload = [x.decode("utf-8") if isinstance(x, (bytes, np_mod.bytes_)) else str(x) for x in arr.ravel()]
+    else:
+        dtype_spec, np_dtype = _normalize_write_dtype(arr.dtype)
+        payload = _encode_udt_payload(
+            arr,
+            dtype_spec,
+            np_dtype,
+            fill_value=out_attrs.get("_FillValue"),
+        )
+
+    fill_le: bytes | None = None
+    if "_FillValue" in out_attrs and isinstance(dtype_spec, str) and dtype_spec not in {"string", "S1"}:
+        fill_arr = np_mod.asarray(out_attrs["_FillValue"], dtype=np_dtype.newbyteorder("<"))
+        if fill_arr.size == 1:
+            fill_le = fill_arr.tobytes()
+    var_attr_tuples = _var_attr_tuples(out_attrs, dtype_spec, fill_le)
+    return out_dims, dtype_spec, payload, storage, fill_le, var_attr_tuples, arr, out_attrs
+
+
+def _write_datatree_append_mode(
+    dt: Any,
+    path_str: str,
+    *,
+    group: str | None,
+    encoding: dict[str, Any] | None,
+    unlimited_dims: Iterable[str] | dict[str, Iterable[str]] | None,
+    np_mod: Any,
+    xr_mod: Any,
+) -> None:
+    from .compat import Dataset as CompatDataset
+
+    with CompatDataset(path_str, "a") as nc:
+        for node in dt.subtree:
+            rel_gpath = _normalize_group_key(node.path)
+            full_gpath = _normalize_group_key(
+                f"{group.strip('/')}/{rel_gpath.strip('/')}" if group else rel_gpath
+            )
+            grp = nc if full_gpath == "/" else nc.createGroup(full_gpath)
+            ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
+            if isinstance(unlimited_dims, dict):
+                node_unlim = set(
+                    unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ()
+                )
+            else:
+                node_unlim = set(unlimited_dims or ())
+            node_unlim.update(ds.encoding.get("unlimited_dims", ()))
+            for ak, av in ds.attrs.items():
+                if str(ak) == "_NCProperties":
+                    continue
+                grp.setncattr(str(ak), av)
+            for dname, dsize in ds.sizes.items():
+                dn = str(dname)
+                if dn in grp.dimensions:
+                    continue
+                has_ancestor = False
+                cur = grp.parent
+                while cur is not None:
+                    if dn in cur.dimensions and len(cur.dimensions[dn]) == int(dsize) and dn not in ds.coords:
+                        has_ancestor = True
+                        break
+                    cur = cur.parent
+                if not has_ancestor:
+                    grp.createDimension(dn, None if dn in node_unlim else int(dsize))
+            for vname in (*ds.coords, *ds.data_vars):
+                vn = str(vname)
+                merged_enc = _resolve_node_var_encoding(
+                    rel_gpath, full_gpath, vn, dict(ds[vn].encoding), encoding
+                )
+                out_dims, dtype_spec, payload, storage, fill_le, _attr_tuples, raw_arr, out_attrs = _encode_dt_variable(
+                    vn, ds[vn].variable, merged_enc, np_mod, xr_mod
+                )
+                if vn in grp.variables:
+                    continue
+                for ax, dn in enumerate(out_dims):
+                    try:
+                        _ = grp._lookup_dimension(dn)
+                    except KeyError:
+                        grp.createDimension(dn, int(raw_arr.shape[ax]))
+                fv_arg: Any = False if storage["no_fill"] else None
+                if fill_le is not None:
+                    fv_arg = np_mod.frombuffer(fill_le, dtype=raw_arr.dtype.newbyteorder("<")).item()
+                kw: dict[str, Any] = {
+                    "zlib": storage["deflate_level"] is not None,
+                    "complevel": storage["deflate_level"] if storage["deflate_level"] is not None else (storage["complevel"] if storage["complevel"] is not None else 4),
+                    "shuffle": storage["shuffle"],
+                    "fletcher32": storage["fletcher32"],
+                    "chunksizes": storage["chunks"],
+                    "endian": storage["endian"] or "native",
+                    "significant_digits": storage["quantize_digits"],
+                    "quantize_mode": storage["quantize_mode"],
+                    "fill_value": fv_arg,
+                    "compression": storage["compression"],
+                }
+                if storage["blosc_shuffle"] is not None:
+                    kw["blosc_shuffle"] = storage["blosc_shuffle"]
+                if storage["blocksize"] is not None:
+                    kw["blocksize"] = storage["blocksize"]
+                nvar = grp.createVariable(vn, str if dtype_spec == "string" else raw_arr.dtype, out_dims, **kw)
+                for ak, av in out_attrs.items():
+                    if ak == "_FillValue":
+                        continue
+                    nvar.setncattr(ak, av)
+                if dtype_spec == "string":
+                    nvar[...] = np_mod.asarray(payload, dtype=object).reshape(raw_arr.shape)
+                else:
+                    nvar[...] = raw_arr
+
+
+def datatree_to_netcdf(
+    dt: Any,
+    path: str | os.PathLike[str] | Any | None = None,
+    *,
+    mode: str = "w",
+    format: str = "NETCDF4",
+    encoding: dict[str, Any] | None = None,
+    unlimited_dims: Iterable[str] | dict[str, Iterable[str]] | None = None,
+    group: str | None = None,
+) -> str | bytes | None:
+    """Write a hierarchical ``xarray.DataTree`` to a single multi-group NetCDF-4 file.
+
+    Preserves nested groups (including empty groups), ancestor-inherited shared
+    dimensions, group/variable attributes, CF time/mask/scale encoding, custom
+    compression filters, byte order, quantization, and ``_NCProperties``.
+    Supports filesystem paths, writable binary streams, and ``path=None``
+    (returning serialized ``bytes``).
+    """
+    import numpy as np  # noqa: TID251
+    import xarray as xr  # noqa: TID251
+
+    from ._netcdfrust_rs import write_nc_dataset_spec
+    from .compat import _attr_value_and_tag, _qualify_path
+
+    if mode not in {"w", "x", "a"}:
+        raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
+    is_stream = path is not None and not isinstance(path, (str, bytes, os.PathLike)) and callable(
+        getattr(path, "write", None)
+    )
+    path_str = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
+    if mode == "x" and path_str is not None and os.path.exists(path_str):
+        raise FileExistsError(f"File already exists: {path_str!r}")
+    if mode == "a" and path_str is not None and os.path.exists(path_str):
+        _write_datatree_append_mode(
+            dt,
+            path_str,
+            group=group,
+            encoding=encoding,
+            unlimited_dims=unlimited_dims,
+            np_mod=np,
+            xr_mod=xr,
+        )
+        return path_str
+
+    dims_out: list[tuple[str, int, bool]] = []
+    attrs_out: list[tuple[str, str | None, str | None, Any]] = []
+    vars_out: list[dict[str, Any]] = []
+    groups_out: list[str] = []
+    defined_dims: dict[str, dict[str, tuple[int, bool]]] = {}
+
+    for node in dt.subtree:
+        rel_gpath = _normalize_group_key(node.path)
+        full_gpath = _normalize_group_key(
+            f"{group.strip('/')}/{rel_gpath.strip('/')}" if group else rel_gpath
+        )
+        if full_gpath != "/":
+            groups_out.append(full_gpath)
+        local_dims = defined_dims.setdefault(full_gpath, {})
+        ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
+        if isinstance(unlimited_dims, dict):
+            node_unlim = set(
+                unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ()
+            )
+        else:
+            node_unlim = set(unlimited_dims or ())
+        node_unlim.update(ds.encoding.get("unlimited_dims", ()))
+
+        # Resolve dimensions (reuse matching ancestor dimensions unless shadowed).
+        dim_map: dict[str, str] = {}
+        for dname, dsize in ds.sizes.items():
+            dn = str(dname)
+            sz = int(dsize)
+            reused: str | None = None
+            if dn not in ds.coords:
+                for anc in _ancestor_group_keys(full_gpath):
+                    anc_info = defined_dims.get(anc, {}).get(dn)
+                    if anc_info is not None and anc_info[0] == sz:
+                        reused = _qualify_path(anc, dn)
+                        break
+            if reused is not None:
+                dim_map[dn] = reused
+            else:
+                is_unlim = dn in node_unlim
+                local_dims[dn] = (sz, is_unlim)
+                qname = _qualify_path(full_gpath, dn)
+                dims_out.append((qname, sz, is_unlim))
+                dim_map[dn] = qname
+
+        for ak, av in ds.attrs.items():
+            if str(ak) == "_NCProperties":
+                continue
+            at, aval = _attr_value_and_tag(av)
+            attrs_out.append((full_gpath, str(ak), at, aval))
+
+        for vname in (*ds.coords, *ds.data_vars):
+            vn = str(vname)
+            merged_enc = _resolve_node_var_encoding(
+                rel_gpath, full_gpath, vn, dict(ds[vn].encoding), encoding
+            )
+            out_dims, dtype_spec, payload, storage, fill_le, attr_tuples, raw_arr, _out_attrs = _encode_dt_variable(
+                vn, ds[vn].variable, merged_enc, np, xr
+            )
+            resolved_dim_paths: list[str] = []
+            for ax, dn in enumerate(out_dims):
+                if dn not in dim_map:
+                    found: str | None = None
+                    for anc in _ancestor_group_keys(full_gpath):
+                        if dn in defined_dims.get(anc, {}):
+                            found = _qualify_path(anc, dn)
+                            break
+                    if found is None:
+                        sz = int(raw_arr.shape[ax])
+                        local_dims[dn] = (sz, False)
+                        qname = _qualify_path(full_gpath, dn)
+                        dims_out.append((qname, sz, False))
+                        found = qname
+                    dim_map[dn] = found
+                resolved_dim_paths.append(dim_map[dn])
+            vars_out.append(
+                {
+                    "name": _qualify_path(full_gpath, vn),
+                    "dims": resolved_dim_paths,
+                    "dtype": dtype_spec,
+                    "data": payload,
+                    "chunks": storage["chunks"],
+                    "deflate_level": storage["deflate_level"],
+                    "shuffle": storage["shuffle"],
+                    "fletcher32": storage["fletcher32"],
+                    "no_fill": storage["no_fill"],
+                    "fill_value_le": fill_le,
+                    "quantize_digits": storage["quantize_digits"],
+                    "quantize_mode": storage["quantize_mode"],
+                    "compression": storage["compression"],
+                    "complevel": storage["complevel"],
+                    "blosc_shuffle": storage["blosc_shuffle"],
+                    "blocksize": storage["blocksize"],
+                    "endian": storage["endian"],
+                    "attrs": attr_tuples,
+                }
+            )
+
+    spec = {
+        "format": format,
+        "fill_mode": "fill",
+        "dims": dims_out,
+        "attrs": attrs_out,
+        "vars": vars_out,
+        "groups": groups_out,
+    }
+    if path is None or is_stream:
+        raw = bytes(write_nc_dataset_spec(None, spec, diskless_bytes=True))
+        if is_stream:
+            assert path is not None
+            cast(Any, path).write(raw)
+            return None
+        return raw
+    assert path_str is not None
+    write_nc_dataset_spec(path_str, spec, diskless_bytes=False)
+    return path_str
+
+
 __all__ = [
     "build_coalesced_dask_array",
+    "datatree_to_netcdf",
     "make_coalesced_dask_layer_class",
     "open_mfdatatree",
 ]

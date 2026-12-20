@@ -40,6 +40,11 @@ class Nc4Editor:
         quantize_digits: int | None = None,
         quantize_mode: str | None = None,
         attrs: list[tuple[str, str | None, Any]] | None = None,
+        compression: str | None = None,
+        complevel: int | None = None,
+        blosc_shuffle: int | None = None,
+        blocksize: int | None = None,
+        endian: str | None = None,
     ) -> None: ...
     def write_region(
         self,
@@ -49,6 +54,18 @@ class Nc4Editor:
         shape: list[int],
         raw_le_bytes: bytes,
     ) -> None: ...
+    def write_vlen_region(
+        self,
+        name: str,
+        dtype_spec: Any,
+        origin: list[int],
+        shape: list[int],
+        payloads: Any,
+    ) -> None: ...
+    def rename_dimension(self, old_name: str, new_name: str) -> None: ...
+    def rename_variable(self, old_path: str, new_path: str) -> None: ...
+    def rename_group(self, old_path: str, new_path: str) -> None: ...
+    def variable_dtype_spec(self, name: str) -> Any: ...
     def append_along_dim(
         self,
         dim_name: str,
