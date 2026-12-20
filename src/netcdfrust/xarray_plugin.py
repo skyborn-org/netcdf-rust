@@ -5,10 +5,11 @@ from __future__ import annotations
 import errno
 import io
 import os
+import sys
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,7 @@ from .dataset import (
     _validate_optional_non_negative_int,
     dtype_from_tag,
     normalize_basic_key,
+    normalize_phony_dims,
     open_handle,
     read_var_slice,
     read_var_vectorized,
@@ -35,14 +37,18 @@ from .session import (
     probe_rlimit_nofile,
 )
 
-_NETCDF_EXTENSIONS = frozenset({".nc", ".nc4", ".cdf"})
+_NETCDF_EXTENSIONS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
 _COMPRESSED_NETCDF_SUFFIXES = (
     ".nc.gz",
     ".nc4.gz",
     ".cdf.gz",
+    ".h5.gz",
+    ".hdf5.gz",
     ".nc.zst",
     ".nc4.zst",
     ".cdf.zst",
+    ".h5.zst",
+    ".hdf5.zst",
 )
 _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.zst", ".tzst", ".zip", ".tar")
 _CDF_MAGICS = (b"CDF\x01", b"CDF\x02", b"CDF\x05")
@@ -116,6 +122,7 @@ _HandleKey = tuple[
     bool,
     bool,
     bool,
+    str | None,
     str | None,
 ]
 
@@ -223,9 +230,11 @@ class FileHandlePool:
         allow_external_files: bool = False,
         allow_external_links: bool = False,
         external_base_dir: str | None = None,
+        phony_dims: str | None = None,
         expected_identity: _FileIdentity | None = None,
         bind_owner: bool = False,
     ) -> tuple[NcFileHandle, _FileIdentity, _HandleKey]:
+        eff_phony = normalize_phony_dims(phony_dims)
         identity = _stat_identity(path)
         if expected_identity is not None and identity != expected_identity:
             raise OSError(errno.ESTALE, f"file changed since open: {path!r}")
@@ -249,6 +258,7 @@ class FileHandlePool:
             allow_external_files,
             allow_external_links,
             external_base_dir,
+            eff_phony,
         )
         with self._lock:
             entry = self._handles.get(key)
@@ -274,6 +284,7 @@ class FileHandlePool:
             allow_external_files=allow_external_files,
             allow_external_links=allow_external_links,
             external_base_dir=external_base_dir,
+            phony_dims=eff_phony,
         )
         with self._lock:
             existing = self._handles.get(key)
@@ -311,6 +322,7 @@ class FileHandlePool:
         lossy_metadata: bool,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        phony_dims: str | None = None,
     ) -> NcFileHandle:
         handle, _identity, _key = self.acquire_pinned(
             path,
@@ -320,6 +332,7 @@ class FileHandlePool:
             lossy_metadata=lossy_metadata,
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
+            phony_dims=phony_dims,
         )
         return handle
 
@@ -366,6 +379,7 @@ _StoreParams = tuple[
     bool,
     int | None,
     int | None,
+    str | None,
     _FileIdentity | None,
 ]
 _LAZY_STORES: weakref.WeakValueDictionary[_StoreParams, NetcdfRustDataStore] = (
@@ -382,6 +396,7 @@ def _lazy_store(
     lossy_metadata: bool,
     max_read_bytes: int | None,
     num_threads: int | None,
+    phony_dims: str | None,
     file_identity: _FileIdentity | None,
 ) -> NetcdfRustDataStore:
     """Shared metadata-free store for unpickled worker tasks (no file is opened here)."""
@@ -393,6 +408,7 @@ def _lazy_store(
         lossy_metadata,
         max_read_bytes,
         num_threads,
+        phony_dims,
         file_identity,
     )
     with _LAZY_STORES_LOCK:
@@ -408,6 +424,7 @@ def _lazy_store(
                 max_read_bytes=max_read_bytes,
                 num_threads=num_threads,
                 max_open_files=None,
+                phony_dims=phony_dims,
                 pool=_POOL,
                 file_identity=file_identity,
                 handle_key=None,
@@ -424,6 +441,7 @@ _BackendArrayState = tuple[
     bool,
     int | None,
     int | None,
+    str | None,
     _FileIdentity | None,
     str,
     tuple[int, ...],
@@ -468,6 +486,7 @@ class NetcdfRustBackendArray(BackendArray):
             self.datastore._lossy_metadata,
             self.datastore._max_read_bytes,
             self.datastore._num_threads,
+            self.datastore._phony_dims,
             self.datastore._file_identity,
             self.var_name,
             self.shape,
@@ -483,6 +502,7 @@ class NetcdfRustBackendArray(BackendArray):
             lossy_metadata,
             max_read_bytes,
             num_threads,
+            phony_dims,
             file_identity,
             var_name,
             shape,
@@ -499,6 +519,7 @@ class NetcdfRustBackendArray(BackendArray):
             lossy_metadata,
             max_read_bytes,
             num_threads,
+            phony_dims,
             file_identity,
         )
         self.var_name = var_name
@@ -582,8 +603,10 @@ class NetcdfRustDataStore(AbstractDataStore):
         allow_external_files: bool = False,
         allow_external_links: bool = False,
         external_base_dir: str | os.PathLike[str] | None = None,
+        phony_dims: str | None = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
+        eff_phony = normalize_phony_dims(phony_dims)
         eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
             chunk_cache_bytes=chunk_cache_bytes,
             chunk_cache_slots=chunk_cache_slots,
@@ -635,6 +658,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                 allow_external_files=bool(allow_external_files),
                 allow_external_links=bool(allow_external_links),
                 external_base_dir=eff_ext_dir,
+                phony_dims=eff_phony,
             )
         else:
             if max_open_files is not None and max_open_files < 1:
@@ -657,6 +681,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                 allow_external_files=bool(allow_external_files),
                 allow_external_links=bool(allow_external_links),
                 external_base_dir=eff_ext_dir,
+                phony_dims=eff_phony,
             )
             if is_archive_spec:
                 source_path = None
@@ -672,6 +697,7 @@ class NetcdfRustDataStore(AbstractDataStore):
             max_read_bytes=eff_max_read,
             num_threads=eff_threads,
             max_open_files=max_open_files,
+            phony_dims=eff_phony,
             pool=pool,
             file_identity=identity,
             handle_key=handle_key,
@@ -690,6 +716,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         max_read_bytes: int | None,
         num_threads: int | None,
         max_open_files: int | None,
+        phony_dims: str | None,
         pool: FileHandlePool | None,
         file_identity: _FileIdentity | None,
         handle_key: _HandleKey | None,
@@ -703,6 +730,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._max_read_bytes = max_read_bytes
         self._num_threads = num_threads
         self._max_open_files = max_open_files
+        self._phony_dims = phony_dims
         self._pool = pool
         self._file_identity = file_identity
         self._handle_key = handle_key
@@ -711,13 +739,18 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._dims: list[Any] | None = None
         self._vars: list[Any] | None = None
         self._attrs: dict[str, Any] | None = None
+        self._is_classic: bool = False
         self._closed = False
 
     def _load_metadata(self, handle: NcFileHandle) -> None:
-        dims_list, vars_list, attrs, _children = handle.group_metadata(group_path=self._group_path)
+        dims_list, vars_list, attrs, _children = handle.group_metadata(
+            group_path=self._group_path,
+            schema_version=2,
+        )
         self._dims = dims_list
         self._vars = vars_list
         self._attrs = attrs
+        self._is_classic = handle.format in {"CLASSIC", "OFFSET64", "CDF5"}
 
     def _metadata(self) -> tuple[list[Any], list[Any], dict[str, Any]]:
         if self._dims is None or self._vars is None or self._attrs is None:
@@ -763,6 +796,7 @@ class NetcdfRustDataStore(AbstractDataStore):
             lossy_metadata=self._lossy_metadata,
             max_read_bytes=self._max_read_bytes,
             num_threads=self._num_threads,
+            phony_dims=self._phony_dims,
             expected_identity=self._file_identity,
             bind_owner=True,
         )
@@ -793,7 +827,12 @@ class NetcdfRustDataStore(AbstractDataStore):
         """Batch multiple variable/hyperslab reads on this store's open handle."""
         handle = self._require_handle()
         _dims, vars_list, _attrs = self._metadata()
-        shapes = {vname: tuple(int(s) for s in vshape) for vname, _vd, vshape, _vt, _va, *_ in vars_list}
+        shapes = {
+            (entry["name"] if isinstance(entry, Mapping) else entry[0]): tuple(
+                int(s) for s in (entry["shape"] if isinstance(entry, Mapping) else entry[2])
+            )
+            for entry in vars_list
+        }
         normalized: list[
             tuple[
                 str,
@@ -828,6 +867,88 @@ class NetcdfRustDataStore(AbstractDataStore):
             use_parallel_decode=use_parallel_decode,
         )
 
+    @staticmethod
+    def _apply_storage_encoding(
+        encoding: dict[str, Any],
+        dims: list[str],
+        shape_tuple: tuple[int, ...],
+        attrs: dict[str, Any],
+        storage: Mapping[str, Any],
+        *,
+        is_classic: bool = False,
+    ) -> None:
+        if is_classic:
+            return
+        layout = storage.get("layout")
+        raw_chunks = storage.get("chunks")
+        if layout == "chunked" and raw_chunks is not None:
+            chunks = tuple(int(c) for c in raw_chunks)
+            encoding["contiguous"] = False
+            encoding["chunksizes"] = chunks
+            if len(chunks) == len(shape_tuple) and all(c > 0 for c in chunks):
+                encoding["preferred_chunks"] = dict(zip(dims, chunks, strict=True))
+        else:
+            encoding["contiguous"] = True
+            encoding["chunksizes"] = None
+        byte_order = storage.get("byte_order")
+        if byte_order in {"little", "big"} and byte_order != sys.byteorder:
+            encoding["endian"] = byte_order
+        filters = storage.get("filters") or []
+        unknown_filters: list[dict[str, Any]] = []
+        encoding["zlib"] = False
+        encoding["szip"] = False
+        encoding["zstd"] = False
+        encoding["bzip2"] = False
+        encoding["blosc"] = False
+        encoding["shuffle"] = False
+        encoding["fletcher32"] = False
+        encoding["complevel"] = 0
+        for flt in filters:
+            fid = int(flt.get("id", 0))
+            cdata = [int(x) for x in (flt.get("client_data") or ())]
+            if fid == 1:
+                encoding["zlib"] = True
+                encoding["complevel"] = int(flt.get("level", cdata[0] if cdata else 4))
+            elif fid == 2:
+                encoding["shuffle"] = True
+            elif fid == 3:
+                encoding["fletcher32"] = True
+            elif fid == 4:
+                encoding["szip"] = True
+                if len(cdata) >= 2:
+                    encoding["szip_coding"] = cdata[0]
+                    encoding["szip_pixels_per_block"] = cdata[1]
+            elif fid == 307:
+                encoding["bzip2"] = True
+                if cdata:
+                    encoding["complevel"] = cdata[0]
+            elif fid == 32015:
+                encoding["zstd"] = True
+                if cdata:
+                    encoding["complevel"] = cdata[0]
+            elif fid == 32001:
+                encoding["blosc"] = True
+                if len(cdata) >= 6:
+                    encoding["blosc_clevel"] = cdata[4]
+                    encoding["blosc_shuffle"] = cdata[5]
+            else:
+                unknown_filters.append(dict(flt))
+        if unknown_filters:
+            encoding["netcdf_rust_filters"] = unknown_filters
+        for attr_key, mode_name in (
+            ("_QuantizeBitGroomNumberOfSignificantDigits", "bitgroom"),
+            ("_QuantizeGranularBitRoundNumberOfSignificantDigits", "granular_bitround"),
+            ("_QuantizeBitRoundNumberOfSignificantBits", "bitround"),
+        ):
+            if attr_key in attrs:
+                try:
+                    sig_digits = int(np.asarray(attrs[attr_key]).item())
+                except (TypeError, ValueError):
+                    continue
+                encoding["quantize_mode"] = mode_name
+                encoding["significant_digits"] = sig_digits
+                break
+
     def open_store_variable(
         self,
         name: str,
@@ -836,6 +957,8 @@ class NetcdfRustDataStore(AbstractDataStore):
         dtype_tag: str,
         attrs: dict[str, Any],
         chunk_shape: Iterable[int] | None = None,
+        *,
+        storage: Mapping[str, Any] | None = None,
     ) -> xr.Variable:
         shape_tuple = tuple(shape)
         backend_array = NetcdfRustBackendArray(
@@ -850,10 +973,21 @@ class NetcdfRustDataStore(AbstractDataStore):
             "original_shape": shape_tuple,
             "dtype": backend_array.dtype,
         }
-        if chunk_shape is not None:
+        if storage is not None:
+            self._apply_storage_encoding(
+                encoding,
+                dims,
+                shape_tuple,
+                attrs,
+                storage,
+                is_classic=self._is_classic,
+            )
+        elif chunk_shape is not None:
             chunks = tuple(int(c) for c in chunk_shape)
             if len(chunks) == len(shape_tuple) and all(c > 0 for c in chunks):
                 encoding["preferred_chunks"] = dict(zip(dims, chunks, strict=True))
+                encoding["chunksizes"] = chunks
+                encoding["contiguous"] = False
         if self._source_path is not None:
             encoding["source"] = self._source_path
         return xr.Variable(dims, data, dict(attrs), encoding)
@@ -871,6 +1005,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         max_read_bytes: int | None,
         num_threads: int | None,
         max_open_files: int | None,
+        phony_dims: str | None = None,
         file_identity: _FileIdentity | None,
         dims: list[Any],
         vars_list: list[Any],
@@ -887,6 +1022,7 @@ class NetcdfRustDataStore(AbstractDataStore):
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
             max_open_files=max_open_files,
+            phony_dims=phony_dims,
             pool=None,
             file_identity=file_identity,
             handle_key=None,
@@ -895,6 +1031,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         store._dims = dims
         store._vars = vars_list
         store._attrs = attrs
+        store._is_classic = handle.format in {"CLASSIC", "OFFSET64", "CDF5"}
         return store
 
     def get_variables(
@@ -903,11 +1040,33 @@ class NetcdfRustDataStore(AbstractDataStore):
     ) -> xr.core.utils.Frozen[Any, xr.Variable]:
         _dims, vars_list, _attrs = self._metadata()
         dropped = _normalize_drop_variables(drop_variables)
-        return xr.core.utils.FrozenDict(
-            (name, self.open_store_variable(name, dims, shape, dtype_tag, attrs, *extra))
-            for name, dims, shape, dtype_tag, attrs, *extra in vars_list
-            if name not in dropped
-        )
+        result: list[tuple[Any, xr.Variable]] = []
+        for entry in vars_list:
+            if isinstance(entry, Mapping):
+                name = entry["name"]
+                if name in dropped:
+                    continue
+                result.append(
+                    (
+                        name,
+                        self.open_store_variable(
+                            name,
+                            entry["dims"],
+                            entry["shape"],
+                            entry["dtype"],
+                            entry["attrs"],
+                            storage=entry.get("storage"),
+                        ),
+                    )
+                )
+            else:
+                name, dims, shape, dtype_tag, attrs, *extra = entry
+                if name in dropped:
+                    continue
+                result.append(
+                    (name, self.open_store_variable(name, dims, shape, dtype_tag, attrs, *extra))
+                )
+        return xr.core.utils.FrozenDict(result)
 
     def load_filtered(
         self,
@@ -946,7 +1105,7 @@ class NetcdfRustDataStore(AbstractDataStore):
 class NetcdfRustBackendEntrypoint(BackendEntrypoint):
     """Pure-Rust NetCDF-3/CDF-5 and NetCDF-4 (HDF5) ``xarray.backends.BackendEntrypoint``."""
 
-    description = "Open NetCDF files (.nc, .nc4, .cdf) in Xarray using netcdf-rust"
+    description = "Open NetCDF/HDF5 files (.nc, .nc4, .cdf, .h5, .hdf5, .he5) in Xarray using netcdf-rust"
     url = "https://github.com/skyborn-org/netcdf-rust"
     open_dataset_parameters = (
         "filename_or_obj",
@@ -976,6 +1135,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "allow_external_files",
         "allow_external_links",
         "external_base_dir",
+        "phony_dims",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -1131,6 +1291,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         allow_external_files: bool = False,
         allow_external_links: bool = False,
         external_base_dir: str | os.PathLike[str] | None = None,
+        phony_dims: str | None = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -1153,6 +1314,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             allow_external_files=allow_external_files,
             allow_external_links=allow_external_links,
             external_base_dir=external_base_dir,
+            phony_dims=phony_dims,
         )
         return self._decode_store(
             store,
@@ -1184,6 +1346,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         max_open_files: int | None = None,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        phony_dims: str | None = None,
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
@@ -1197,12 +1360,13 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             max_open_files=max_open_files,
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
+            phony_dims=phony_dims,
         )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         groups_dict: dict[str, xr.Dataset] = {}
         try:
             handle = root_store._require_handle()
-            tree_entries = handle.walk_groups_metadata(group_path=group)
+            tree_entries = handle.walk_groups_metadata(group_path=group, schema_version=2)
             for full_path, dims_list, vars_list, attrs, _children in tree_entries:
                 rel_group = None if full_path == "/" else full_path.lstrip("/")
                 group_store = NetcdfRustDataStore.from_handle(
@@ -1215,6 +1379,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                     max_read_bytes=root_store._max_read_bytes,
                     num_threads=root_store._num_threads,
                     max_open_files=root_store._max_open_files,
+                    phony_dims=root_store._phony_dims,
                     file_identity=root_store._file_identity,
                     dims=dims_list,
                     vars_list=vars_list,
@@ -1259,6 +1424,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         max_open_files: int | None = None,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        phony_dims: str | None = None,
     ) -> Any:
         from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
@@ -1279,6 +1445,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             max_open_files=max_open_files,
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
+            phony_dims=phony_dims,
         )
         return datatree_from_dict_with_io_cleanup(groups_dict)
 

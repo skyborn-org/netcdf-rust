@@ -58,8 +58,10 @@ pub use error::{Error, Result};
 pub use hdf5_reader::error as hdf5_error;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::filters::{
-    format_filter_id, registered_filter_name, supported_filters, FilterCapability,
+    format_filter_id, registered_filter_name, supported_filters, FilterCapability, FilterRegistry,
 };
+#[cfg(feature = "netcdf4")]
+pub use hdf5_reader::messages::filter_pipeline::FilterDescription;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::storage::DynStorage;
 #[cfg(feature = "netcdf4")]
@@ -1031,17 +1033,7 @@ impl NcFile {
                     .root_group()
                     .variable(name)
                     .ok_or_else(|| Error::VariableNotFound(name.to_string()))?;
-                let endianness = match var.dtype {
-                    NcType::Short
-                    | NcType::UShort
-                    | NcType::Int
-                    | NcType::UInt
-                    | NcType::Int64
-                    | NcType::UInt64
-                    | NcType::Float
-                    | NcType::Double => Some(NcByteOrder::Big),
-                    _ => None,
-                };
+                let endianness = classic_var_byte_order(&var.dtype);
                 Ok(NcVariableStorageInfo {
                     layout: NcStorageLayout::Contiguous,
                     chunk_shape: None,
@@ -1054,6 +1046,28 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.variable_storage_info(name),
+        }
+    }
+
+    /// Return complete cached storage and filter descriptors captured during
+    /// the initial metadata scan with zero extra file I/O.
+    pub fn variable_storage_meta(&self, name: &str) -> Result<NcVariableStorageMeta> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                let var = c
+                    .root_group()
+                    .variable(name)
+                    .ok_or_else(|| Error::VariableNotFound(name.to_string()))?;
+                Ok(NcVariableStorageMeta {
+                    layout: "contiguous",
+                    chunks: None,
+                    filters: Vec::new(),
+                    byte_order: classic_var_byte_order(&var.dtype),
+                    no_fill: false,
+                })
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.variable_storage_meta(name),
         }
     }
 
@@ -2268,6 +2282,8 @@ pub struct NcOpenOptions {
     pub evict_on_close: bool,
     /// NetCDF-4 metadata reconstruction policy. Default: strict.
     pub metadata_mode: NcMetadataMode,
+    /// Optional `h5netcdf`-style naming policy for datasets lacking `DIMENSION_LIST`.
+    pub phony_dims: Option<PhonyDimsMode>,
     /// Custom filter registry (NC4 only).
     #[cfg(feature = "netcdf4")]
     pub filter_registry: Option<hdf5_reader::FilterRegistry>,
@@ -2312,6 +2328,20 @@ pub struct NcOpenOptions {
     pub strict_snapshot: bool,
     /// Opt-in OS page-cache access-pattern and streaming-eviction policy.
     pub cache_advice: CacheAdvice,
+}
+
+fn classic_var_byte_order(dtype: &NcType) -> Option<NcByteOrder> {
+    match dtype {
+        NcType::Short
+        | NcType::UShort
+        | NcType::Int
+        | NcType::UInt
+        | NcType::Int64
+        | NcType::UInt64
+        | NcType::Float
+        | NcType::Double => Some(NcByteOrder::Big),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "netcdf4")]
@@ -2460,6 +2490,7 @@ impl Default for NcOpenOptions {
             max_metadata_cache_bytes: None,
             evict_on_close: false,
             metadata_mode: NcMetadataMode::Strict,
+            phony_dims: None,
             #[cfg(feature = "netcdf4")]
             filter_registry: None,
             #[cfg(feature = "netcdf4")]

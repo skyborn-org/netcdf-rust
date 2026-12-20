@@ -22,6 +22,37 @@ from .budget import active_max_mem, active_num_threads, get_resource_budget
 DEFAULT_CHUNK_CACHE_BYTES = 64 * 1024 * 1024
 _DEFAULT_READ_CAP_U64 = (1 << 64) - 1
 
+_DATA_MODEL_MAP: dict[str, str] = {
+    "CLASSIC": "NETCDF3_CLASSIC",
+    "OFFSET64": "NETCDF3_64BIT_OFFSET",
+    "CDF5": "NETCDF3_64BIT_DATA",
+    "NETCDF4": "NETCDF4",
+    "NETCDF4_CLASSIC": "NETCDF4_CLASSIC",
+}
+
+_VALID_PHONY_DIMS = frozenset({"sort", "access"})
+
+
+def data_model_from_format(fmt: str) -> str:
+    """Map internal Rust format tag to the canonical ``netCDF4`` ``data_model`` name."""
+    return _DATA_MODEL_MAP.get(fmt, fmt)
+
+
+def normalize_phony_dims(phony_dims: str | None) -> str | None:
+    """Validate and normalize ``phony_dims`` (``None``, ``"sort"``, or ``"access"``)."""
+    if phony_dims is None:
+        return None
+    if not isinstance(phony_dims, str):
+        raise ValueError(
+            f"phony_dims must be None, 'sort', or 'access'; got {type(phony_dims).__name__}"
+        )
+    norm = phony_dims.strip().lower()
+    if norm not in _VALID_PHONY_DIMS:
+        raise ValueError(
+            f"phony_dims must be None, 'sort', or 'access'; got {phony_dims!r}"
+        )
+    return norm
+
 _SUPPORTED_NUMPY_DTYPES = frozenset(
     {"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
 )
@@ -132,6 +163,8 @@ def open_handle(
     allow_external_files: bool = False,
     allow_external_links: bool = False,
     external_base_dir: str | os.PathLike[str] | None = None,
+    phony_dims: str | None = None,
+    filter_registry: Any = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``.
 
@@ -154,6 +187,7 @@ def open_handle(
     eff_max_hdr = _validate_optional_non_negative_int(max_object_header_bytes, "max_object_header_bytes")
     eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
     eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
+    eff_phony = normalize_phony_dims(phony_dims)
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
         from .remote import is_remote_url, open_remote
@@ -194,13 +228,14 @@ def open_handle(
             allow_external_files=bool(allow_external_files),
             allow_external_links=bool(allow_external_links),
             external_base_dir=eff_ext_dir,
+            phony_dims=eff_phony,
+            filter_registry=filter_registry,
         )
         return handle, path_str
     if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
-        raw = bytes(filename_or_obj)
         return (
             NcFileHandle.from_bytes(
-                raw,
+                filename_or_obj,
                 chunk_cache_bytes=eff_cache,
                 chunk_cache_slots=eff_slots,
                 lossy_metadata=eff_lossy,
@@ -216,6 +251,8 @@ def open_handle(
                 allow_external_files=bool(allow_external_files),
                 allow_external_links=bool(allow_external_links),
                 external_base_dir=eff_ext_dir,
+                phony_dims=eff_phony,
+                filter_registry=filter_registry,
             ),
             None,
         )
@@ -250,7 +287,7 @@ def open_handle(
             )
         return (
             NcFileHandle.from_bytes(
-                bytes(raw),
+                raw,
                 chunk_cache_bytes=eff_cache,
                 chunk_cache_slots=eff_slots,
                 lossy_metadata=eff_lossy,
@@ -266,6 +303,8 @@ def open_handle(
                 allow_external_files=bool(allow_external_files),
                 allow_external_links=bool(allow_external_links),
                 external_base_dir=eff_ext_dir,
+                phony_dims=eff_phony,
+                filter_registry=filter_registry,
             ),
             None,
         )
@@ -487,6 +526,36 @@ def read_var_vectorized(
     return out
 
 
+class NetcdfDimension:
+    """``netCDF4``-compatible dimension object exposing current extent and unlimited flag."""
+
+    def __init__(
+        self,
+        name: str,
+        size: int,
+        *,
+        is_unlimited: bool = False,
+        owner: Any = None,
+    ) -> None:
+        self.name = name
+        self.size = int(size)
+        self._is_unlimited = bool(is_unlimited)
+        self._owner = owner
+
+    def isunlimited(self) -> bool:
+        return self._is_unlimited
+
+    def group(self) -> Any:
+        return self._owner
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __repr__(self) -> str:
+        unlim = " (current)" if self._is_unlimited else ""
+        return f"<NetcdfDimension name={self.name!r}, size={self.size}{unlim}>"
+
+
 class NetcdfVariable:
     """Lightweight variable view on a ``NetcdfDataset``."""
 
@@ -530,6 +599,22 @@ class NetcdfVariable:
     def filters(self) -> list[dict[str, Any]]:
         """Return HDF5 filter descriptors configured on this variable."""
         return self._handle.variable_filters(self.name, group_path=self._group_path)
+
+    def chunking(self) -> str | list[int]:
+        """Return chunk sizes as ``list[int]`` or ``"contiguous"`` for non-chunked variables."""
+        if self.chunk_shape is None:
+            return "contiguous"
+        return [int(c) for c in self.chunk_shape]
+
+    def ncattrs(self) -> list[str]:
+        """Return attribute names defined on this variable."""
+        return list(self.attrs.keys())
+
+    def getncattr(self, name: str) -> Any:
+        """Return the value of variable attribute ``name``."""
+        if name not in self.attrs:
+            raise AttributeError(f"NetCDF: Attribute not found: {name!r}")
+        return self.attrs[name]
 
     def read(
         self,
@@ -690,6 +775,8 @@ class NetcdfDataset:
         allow_external_files: bool = False,
         allow_external_links: bool = False,
         external_base_dir: str | os.PathLike[str] | None = None,
+        phony_dims: str | None = None,
+        filter_registry: Any = None,
     ) -> None:
         if compound_mode not in {"dict", "structured"}:
             raise ValueError(
@@ -718,6 +805,8 @@ class NetcdfDataset:
             allow_external_files=allow_external_files,
             allow_external_links=allow_external_links,
             external_base_dir=external_base_dir,
+            phony_dims=phony_dims,
+            filter_registry=filter_registry,
         )
         self._init_from_handle(
             handle,
@@ -736,6 +825,7 @@ class NetcdfDataset:
         group: str | None = None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        parent: NetcdfDataset | None = None,
     ) -> NetcdfDataset:
         ds = cls.__new__(cls)
         ds._init_from_handle(
@@ -744,6 +834,7 @@ class NetcdfDataset:
             group=group,
             decode_complex=decode_complex,
             compound_mode=compound_mode,
+            parent=parent,
         )
         return ds
 
@@ -755,18 +846,35 @@ class NetcdfDataset:
         group: str | None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        parent: NetcdfDataset | None = None,
     ) -> None:
         self._handle: NcFileHandle | None = handle
         self._source_path = source_path
-        self._group_path = group
+        norm_group = (group or "").strip("/")
+        self._group_path: str | None = norm_group or None
+        self.path = f"/{norm_group}" if norm_group else "/"
+        self.parent: NetcdfDataset | None = parent
         self._remote_adapter: Any = None
-        dims_list, vars_list, attrs, child_groups = handle.group_metadata(group_path=group)
-        self.dimensions: dict[str, int | None] = {
-            name: (None if is_unlim else size) for name, size, is_unlim in dims_list
+        dims_list, vars_list, attrs, child_groups = handle.group_metadata(
+            group_path=self._group_path
+        )
+        self.dimensions: dict[str, NetcdfDimension] = {
+            name: NetcdfDimension(name, size, is_unlimited=bool(is_unlim), owner=self)
+            for name, size, is_unlim in dims_list
         }
         self._unlimited_dims: set[str] = {name for name, _, is_unlim in dims_list if is_unlim}
         self.attrs: dict[str, Any] = attrs
-        self.groups: tuple[str, ...] = tuple(child_groups)
+        self.groups: dict[str, NetcdfDataset] = {}
+        for child_name in child_groups:
+            child_path = f"{norm_group}/{child_name}" if norm_group else child_name
+            self.groups[child_name] = NetcdfDataset._from_handle(
+                handle,
+                source_path=source_path,
+                group=child_path,
+                decode_complex=decode_complex,
+                compound_mode=compound_mode,
+                parent=self,
+            )
         self._variables: dict[str, NetcdfVariable] = {}
         for vname, vdims, vshape, vdtype, vattrs, *vextra in vars_list:
             raw_chunks = vextra[0] if vextra else None
@@ -778,7 +886,7 @@ class NetcdfDataset:
                 tuple(vshape),
                 vdtype,
                 vattrs,
-                group_path=group,
+                group_path=self._group_path,
                 chunk_shape=chunk_tuple,
                 decode_complex=decode_complex,
                 compound_mode=compound_mode,
@@ -794,6 +902,35 @@ class NetcdfDataset:
     def filters(self) -> dict[str, list[dict[str, Any]]]:
         """Return HDF5 filter descriptors keyed by variable name."""
         return {name: var.filters() for name, var in self._variables.items()}
+
+    def ncattrs(self) -> list[str]:
+        """Return attribute names defined on this dataset or group."""
+        return list(self.attrs.keys())
+
+    def getncattr(self, name: str) -> Any:
+        """Return the value of dataset or group attribute ``name``."""
+        if name not in self.attrs:
+            raise AttributeError(f"NetCDF: Attribute not found: {name!r}")
+        return self.attrs[name]
+
+    def filepath(self) -> str:
+        """Return the filesystem path backing this dataset, or ``""`` for memory sources."""
+        return self._source_path or ""
+
+    def isopen(self) -> bool:
+        """Return ``True`` while the underlying handle remains open."""
+        return self._handle is not None
+
+    def sync(self) -> None:
+        """No-op for read-only ``NetcdfDataset`` handles."""
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+
+    @property
+    def data_model(self) -> str:
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return data_model_from_format(self._handle.format)
 
     @property
     def file_format(self) -> str:
@@ -936,13 +1073,37 @@ class NetcdfDataset:
             use_parallel_decode=use_parallel_decode,
         )
 
-    def __getitem__(self, key: str) -> NetcdfVariable:
-        return self._variables[key]
+    def __getitem__(self, key: str) -> Any:
+        if key in self._variables:
+            return self._variables[key]
+        if key in self.groups:
+            return self.groups[key]
+        parts = [p for p in key.strip("/").split("/") if p]
+        if len(parts) == 0 and key.startswith("/"):
+            return self
+        if len(parts) > 1 or key.startswith("/"):
+            cur: Any = self
+            if key.startswith("/"):
+                while cur.parent is not None:
+                    cur = cur.parent
+            for idx, part in enumerate(parts):
+                is_last = idx == len(parts) - 1
+                if is_last and part in cur._variables:
+                    return cur._variables[part]
+                if part in cur.groups:
+                    cur = cur.groups[part]
+                    continue
+                raise KeyError(key)
+            return cur
+        raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
-        return key in self._variables
+        return key in self._variables or key in self.groups
 
     def close(self) -> None:
+        for child in self.groups.values():
+            child.close()
+        self.groups.clear()
         self._handle = None
         self._variables.clear()
 
@@ -987,6 +1148,8 @@ def open(
     allow_external_files: bool = False,
     allow_external_links: bool = False,
     external_base_dir: str | os.PathLike[str] | None = None,
+    phony_dims: str | None = None,
+    filter_registry: Any = None,
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
 
@@ -1019,15 +1182,20 @@ def open(
         allow_external_files=allow_external_files,
         allow_external_links=allow_external_links,
         external_base_dir=external_base_dir,
+        phony_dims=phony_dims,
+        filter_registry=filter_registry,
     )
 
 
 __all__ = [
     "DEFAULT_CHUNK_CACHE_BYTES",
     "NetcdfDataset",
+    "NetcdfDimension",
     "NetcdfVariable",
+    "data_model_from_format",
     "dtype_from_tag",
     "filter_name",
+    "normalize_phony_dims",
     "open",
     "open_dataset",
     "open_datatree",

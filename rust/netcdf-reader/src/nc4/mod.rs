@@ -148,12 +148,14 @@ struct Nc4DatasetIndex {
     non_coord_paths: HashMap<String, String>,
     dim_only_scale_paths: HashSet<String>,
     unlimited_shapes: HashMap<String, Vec<u64>>,
+    storage_by_path: HashMap<String, crate::types::NcVariableStorageMeta>,
 }
 
 impl Nc4DatasetIndex {
     fn from_scan(
         non_coord_paths: HashMap<String, String>,
         dim_only_scale_paths: HashSet<String>,
+        storage_by_path: HashMap<String, crate::types::NcVariableStorageMeta>,
         root: &NcGroup,
     ) -> Self {
         let mut unlimited_shapes = HashMap::new();
@@ -162,6 +164,7 @@ impl Nc4DatasetIndex {
             non_coord_paths,
             dim_only_scale_paths,
             unlimited_shapes,
+            storage_by_path,
         }
     }
 }
@@ -191,6 +194,7 @@ fn collect_unlimited_shapes(group: &NcGroup, prefix: &str, out: &mut HashMap<Str
 pub struct Nc4File {
     pub(crate) hdf5: Hdf5File,
     metadata_mode: crate::NcMetadataMode,
+    phony_dims: Option<crate::types::PhonyDimsMode>,
     is_plain_hdf5: bool,
     pending_scan: Mutex<Option<groups::FileMetadataScan>>,
     metadata_tree: OnceLock<NcGroup>,
@@ -199,7 +203,11 @@ pub struct Nc4File {
 }
 
 impl Nc4File {
-    pub(crate) fn from_hdf5(hdf5: Hdf5File, metadata_mode: crate::NcMetadataMode) -> Result<Self> {
+    pub(crate) fn from_hdf5(
+        hdf5: Hdf5File,
+        metadata_mode: crate::NcMetadataMode,
+        phony_dims: Option<crate::types::PhonyDimsMode>,
+    ) -> Result<Self> {
         // NetCDF-4 files carry `_NCProperties` at root so we avoid any full-tree
         // scan during open. Only files lacking `_NCProperties` perform one
         // single-pass scan here, which is retained for `root_group()` so no
@@ -224,6 +232,7 @@ impl Nc4File {
         Ok(Nc4File {
             hdf5,
             metadata_mode,
+            phony_dims,
             is_plain_hdf5: plain_hdf5,
             pending_scan: Mutex::new(pending_scan),
             metadata_tree: OnceLock::new(),
@@ -240,9 +249,10 @@ impl Nc4File {
     /// Open a NetCDF-4 file from disk with custom options.
     pub fn open_with_options(path: &Path, options: crate::NcOpenOptions) -> Result<Self> {
         let metadata_mode = options.metadata_mode;
+        let phony_dims = options.phony_dims;
         let storage_mode = crate::to_hdf5_storage_mode(options.storage_mode);
         let hdf5 = Hdf5File::open_with_storage_mode(path, storage_mode, options.into())?;
-        Nc4File::from_hdf5(hdf5, metadata_mode)
+        Nc4File::from_hdf5(hdf5, metadata_mode, phony_dims)
     }
 
     /// Open a NetCDF-4 file by adopting an already-opened [`std::fs::File`] without reopening.
@@ -252,9 +262,10 @@ impl Nc4File {
         options: crate::NcOpenOptions,
     ) -> Result<Self> {
         let metadata_mode = options.metadata_mode;
+        let phony_dims = options.phony_dims;
         let storage_mode = crate::to_hdf5_storage_mode(options.storage_mode);
         let hdf5 = Hdf5File::open_from_file(file, path, storage_mode, options.into())?;
-        Nc4File::from_hdf5(hdf5, metadata_mode)
+        Nc4File::from_hdf5(hdf5, metadata_mode, phony_dims)
     }
 
     /// Classified filesystem kind backing this file, if opened from disk.
@@ -290,8 +301,9 @@ impl Nc4File {
     /// Open a NetCDF-4 file from in-memory bytes with custom options.
     pub fn from_bytes_with_options(data: &[u8], options: crate::NcOpenOptions) -> Result<Self> {
         let metadata_mode = options.metadata_mode;
+        let phony_dims = options.phony_dims;
         let hdf5 = Hdf5File::from_bytes_with_options(data, options.into())?;
-        Nc4File::from_hdf5(hdf5, metadata_mode)
+        Nc4File::from_hdf5(hdf5, metadata_mode, phony_dims)
     }
 
     /// Open a NetCDF-4 file from a custom random-access storage backend.
@@ -305,8 +317,9 @@ impl Nc4File {
         options: crate::NcOpenOptions,
     ) -> Result<Self> {
         let metadata_mode = options.metadata_mode;
+        let phony_dims = options.phony_dims;
         let hdf5 = Hdf5File::from_storage_with_options(storage, options.into())?;
-        Nc4File::from_hdf5(hdf5, metadata_mode)
+        Nc4File::from_hdf5(hdf5, metadata_mode, phony_dims)
     }
 
     /// The root group (populated from one single-pass HDF5 traversal).
@@ -323,19 +336,39 @@ impl Nc4File {
             Some(existing) => existing,
             None => groups::scan_file_metadata(&self.hdf5)?,
         };
-        let tree = groups::build_root_group_from_scan(
+        let (tree, storage_by_path) = groups::build_root_group_from_scan(
             &scan.root,
             self.metadata_mode,
             !self.is_plain_hdf5,
             &scan.extents,
+            self.phony_dims,
         )?;
-        let index =
-            Nc4DatasetIndex::from_scan(scan.non_coord_paths, scan.dim_only_scale_paths, &tree);
+        let index = Nc4DatasetIndex::from_scan(
+            scan.non_coord_paths,
+            scan.dim_only_scale_paths,
+            storage_by_path,
+            &tree,
+        );
         let _ = self.dataset_index.set(index);
         let _ = self.metadata_tree.set(tree);
         self.metadata_tree
             .get()
             .ok_or_else(|| Error::InvalidData("metadata tree was not initialized".to_string()))
+    }
+
+    /// Return cached metadata-only storage and filter descriptors captured
+    /// during the initial metadata scan with zero extra file I/O.
+    pub fn variable_storage_meta(&self, path: &str) -> Result<crate::types::NcVariableStorageMeta> {
+        let _ = self.root_group()?;
+        let normalized = normalize_dataset_path(path)?;
+        if let Some(meta) = self
+            .dataset_index
+            .get()
+            .and_then(|idx| idx.storage_by_path.get(normalized))
+        {
+            return Ok(meta.clone());
+        }
+        Err(Error::VariableNotFound(path.to_string()))
     }
 
     /// Check if this file uses the classic data model (`_nc3_strict`).

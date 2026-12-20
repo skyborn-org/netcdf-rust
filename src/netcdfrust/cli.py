@@ -676,8 +676,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
     with open_nc(args.path, group=args.group) as ds:
         print(f"Format: {ds.file_format}")
         print("Dimensions:")
-        for name, size in ds.dimensions.items():
-            label = "UNLIMITED" if size is None else str(size)
+        for name, dim in ds.dimensions.items():
+            label = f"UNLIMITED ({dim.size})" if dim.isunlimited() else str(dim.size)
             print(f"  {name}: {label}")
         print("Variables:")
         for name, var in ds.variables.items():

@@ -851,7 +851,7 @@ fn resolve_file_space(
     }
 }
 
-fn parse_nc_type_name(raw: &str) -> PyResult<NcType> {
+pub(crate) fn parse_nc_type_name(raw: &str) -> PyResult<NcType> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "i1" | "int8" | "byte" => Ok(NcType::Byte),
         "u1" | "uint8" | "ubyte" => Ok(NcType::UByte),

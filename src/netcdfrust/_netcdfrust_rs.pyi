@@ -4,6 +4,76 @@ from typing import Any, Literal, overload
 
 __version__: str
 
+class FilterRegistry:
+    def __init__(self, *, legacy_fletcher32_fallback: bool = False) -> None: ...
+    @property
+    def legacy_fletcher32_fallback(self) -> bool: ...
+    def with_legacy_fletcher32_fallback(self, enabled: bool) -> FilterRegistry: ...
+    def supported_filter_ids(self) -> list[int]: ...
+    def has_filter(self, id: int) -> bool: ...
+    @staticmethod
+    def filter_name(id: int) -> str | None: ...
+    def register(
+        self,
+        id: int,
+        callback: Callable[[dict[str, Any], bytes, int], bytes | bytearray | memoryview],
+    ) -> None: ...
+
+class Nc4Editor:
+    @staticmethod
+    def open(path: str) -> Nc4Editor: ...
+    def create_group(self, path: str) -> None: ...
+    def add_dimension(self, name: str, size: int, is_unlimited: bool = False) -> None: ...
+    def add_variable(
+        self,
+        name: str,
+        dim_names: list[str],
+        dtype_spec: Any,
+        *,
+        raw_le_bytes: bytes | None = None,
+        chunks: list[int] | None = None,
+        deflate_level: int | None = None,
+        shuffle: bool = False,
+        fletcher32: bool = False,
+        no_fill: bool = False,
+        fill_value_le: bytes | None = None,
+        attrs: list[tuple[str, str | None, Any]] | None = None,
+    ) -> None: ...
+    def write_region(
+        self,
+        name: str,
+        dtype_spec: Any,
+        origin: list[int],
+        shape: list[int],
+        raw_le_bytes: bytes,
+    ) -> None: ...
+    def append_along_dim(
+        self,
+        dim_name: str,
+        count: int,
+        entries: list[tuple[str, Any, bytes]],
+    ) -> None: ...
+    def set_attribute(
+        self,
+        path: str,
+        name: str,
+        value: Any,
+        dtype_tag: str | None = None,
+    ) -> None: ...
+    def delete_attribute(self, path: str, name: str) -> bool: ...
+    def dimension_names(self) -> list[str]: ...
+    def dimension_size(self, name: str) -> int: ...
+    def variable_names(self) -> list[str]: ...
+    def variable_shape(self, name: str) -> list[int]: ...
+    def close(self) -> None: ...
+
+def write_nc_dataset_spec(
+    path: str | None,
+    spec: Mapping[str, Any],
+    *,
+    diskless_bytes: bool = False,
+) -> Any: ...
+
 class NcFileHandle:
     @staticmethod
     def open(
@@ -29,10 +99,12 @@ class NcFileHandle:
         allow_external_files: bool = False,
         allow_external_links: bool = False,
         external_base_dir: str | None = None,
+        phony_dims: str | None = None,
+        filter_registry: FilterRegistry | None = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_bytes(
-        data: bytes,
+        data: Any,
         chunk_cache_bytes: int = 67108864,
         chunk_cache_slots: int = 521,
         lossy_metadata: bool = False,
@@ -48,6 +120,8 @@ class NcFileHandle:
         allow_external_files: bool = False,
         allow_external_links: bool = False,
         external_base_dir: str | None = None,
+        phony_dims: str | None = None,
+        filter_registry: FilterRegistry | None = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def open_http(
@@ -183,15 +257,38 @@ class NcFileHandle:
         name: str,
         group_path: str | None = None,
     ) -> list[dict[str, Any]]: ...
+    def variable_storage_meta(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> dict[str, Any]: ...
     def group_metadata(
         self,
         group_path: str | None = None,
+        schema_version: int = 1,
     ) -> tuple[
         list[tuple[str, int, bool]],
-        list[tuple[str, list[str], list[int], str, dict[str, Any], list[int] | None]],
+        list[Any],
         dict[str, Any],
         list[str],
     ]: ...
+    def read_variable_decoded(
+        self,
+        name: str,
+        mask: bool = True,
+        unpack: bool = True,
+        mask_default_fill: bool = True,
+        group_path: str | None = None,
+    ) -> Any: ...
+    def read_slice_decoded(
+        self,
+        name: str,
+        selections: list[tuple[bool, int, int, int]],
+        mask: bool = True,
+        unpack: bool = True,
+        mask_default_fill: bool = True,
+        group_path: str | None = None,
+    ) -> Any: ...
     def read_variable(
         self,
         name: str,
@@ -211,11 +308,12 @@ class NcFileHandle:
     def walk_groups_metadata(
         self,
         group_path: str | None = None,
+        schema_version: int = 1,
     ) -> list[
         tuple[
             str,
             list[tuple[str, int, bool]],
-            list[tuple[str, list[str], list[int], str, dict[str, Any], list[int] | None]],
+            list[Any],
             dict[str, Any],
             list[str],
         ]
