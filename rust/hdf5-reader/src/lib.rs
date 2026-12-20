@@ -135,6 +135,85 @@ pub fn detect_hdf5_magic_offset(path: impl AsRef<Path>) -> Result<u64> {
     detect_hdf5_user_block_offset(&storage)
 }
 
+fn open_swmr_storage(path: &Path) -> Result<DynStorage> {
+    struct SwmrFileStorage {
+        file: File,
+        #[cfg(not(unix))]
+        lock: parking_lot::Mutex<()>,
+    }
+
+    impl SwmrFileStorage {
+        fn check_bounds(&self, offset: u64, len: usize) -> Result<()> {
+            let needed = u64::try_from(len).unwrap_or(u64::MAX);
+            let available = self.len();
+            let end = offset
+                .checked_add(needed)
+                .ok_or(Error::OffsetOutOfBounds(offset))?;
+            if end > available {
+                return Err(Error::UnexpectedEof {
+                    offset,
+                    needed,
+                    available: available.saturating_sub(offset),
+                });
+            }
+            Ok(())
+        }
+
+        fn read_exact_checked(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                self.file.read_exact_at(dst, offset).map_err(Error::Io)
+            }
+            #[cfg(not(unix))]
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                let _guard = self.lock.lock();
+                let mut f = &self.file;
+                f.seek(SeekFrom::Start(offset))?;
+                f.read_exact(dst).map_err(Error::Io)
+            }
+        }
+    }
+
+    impl Storage for SwmrFileStorage {
+        fn len(&self) -> u64 {
+            self.file.metadata().map(|m| m.len()).unwrap_or(0)
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+            if len == 0 {
+                return Ok(StorageBuffer::from_vec(Vec::new()));
+            }
+            self.check_bounds(offset, len)?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len).map_err(|err| {
+                Error::ResourceLimit(format!(
+                    "SWMR read allocation failed for {len} bytes: {err}"
+                ))
+            })?;
+            buf.resize(len, 0);
+            self.read_exact_checked(offset, &mut buf)?;
+            Ok(StorageBuffer::from_vec(buf))
+        }
+
+        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            if dst.is_empty() {
+                return Ok(());
+            }
+            self.check_bounds(offset, dst.len())?;
+            self.read_exact_checked(offset, dst)
+        }
+    }
+
+    let file = File::open(path)?;
+    Ok(Arc::new(SwmrFileStorage {
+        file,
+        #[cfg(not(unix))]
+        lock: parking_lot::Mutex::new(()),
+    }))
+}
+
 fn open_storage_for_mode(
     path: &Path,
     storage_mode: StorageMode,
@@ -181,8 +260,11 @@ pub fn open_storage_from_file(
 /// 1-4 MiB). The bound applies before any buffer for the chunk is allocated,
 /// and each parallel decode worker can hold one such chunk.
 pub const DEFAULT_MAX_CHUNK_BYTES: usize = 256 * 1024 * 1024;
-/// Largest decoded chunk the HDF5 format permits (chunk sizes are 32-bit).
-pub const HDF5_MAX_CHUNK_BYTES: usize = u32::MAX as usize;
+/// Largest decoded chunk permitted by HDF5 2.0 (64-bit chunk lengths).
+///
+/// Actual per-chunk allocations remain gated by [`OpenOptions::max_chunk_bytes`]
+/// (default [`DEFAULT_MAX_CHUNK_BYTES`]) and [`SecurityLimits::max_chunk_bytes`].
+pub const HDF5_MAX_CHUNK_BYTES: usize = usize::MAX;
 
 /// Default largest decoded selection one dataset read will allocate:
 /// unlimited.
@@ -229,8 +311,8 @@ pub struct OpenOptions {
     pub external_link_resolver: Option<Arc<dyn ExternalLinkResolver>>,
     /// Largest decoded chunk (chunk dimensions times element size) a read
     /// may allocate. Larger chunks are refused with [`Error::ResourceLimit`]
-    /// before allocation. Default: [`DEFAULT_MAX_CHUNK_BYTES`]; values above
-    /// [`HDF5_MAX_CHUNK_BYTES`] are clamped to it.
+    /// before allocation. Default: [`DEFAULT_MAX_CHUNK_BYTES`]; also bounded
+    /// by [`SecurityLimits::max_chunk_bytes`] and [`SecurityLimits::max_total_alloc_bytes`].
     pub max_chunk_bytes: usize,
     /// Largest decoded selection (selected elements times the dataset's
     /// element size) one read call may allocate, for `read_array*`,
@@ -779,8 +861,74 @@ pub(crate) struct FileContext {
     pub(crate) allow_vds_absolute_paths: bool,
     pub(crate) security_limits: SecurityLimits,
     pub(crate) security_state: Arc<SecurityState>,
+    swmr_source: Option<Arc<SwmrSource>>,
     sohm_table: OnceLock<std::result::Result<Option<SharedMessageTableRef>, String>>,
     full_file_cache: OnceLock<StorageBuffer>,
+}
+
+#[derive(Clone)]
+struct SwmrSource {
+    path: PathBuf,
+    chunk_cache_bytes: usize,
+    chunk_cache_slots: usize,
+    chunk_cache_preemption: f64,
+    max_metadata_cache_bytes: Option<usize>,
+    evict_on_close: bool,
+    max_chunk_bytes: usize,
+    max_read_bytes: usize,
+    max_object_header_bytes: usize,
+    retry_policy: IoRetryPolicy,
+    strict_snapshot: bool,
+    cache_advice: CacheAdvice,
+    legacy_fletcher32_fallback: bool,
+    allow_vds_absolute_paths: bool,
+    security_limits: SecurityLimits,
+}
+
+impl SwmrSource {
+    fn from_options(path: PathBuf, options: &OpenOptions) -> Self {
+        Self {
+            path,
+            chunk_cache_bytes: options.chunk_cache_bytes,
+            chunk_cache_slots: options.chunk_cache_slots,
+            chunk_cache_preemption: options.chunk_cache_preemption,
+            max_metadata_cache_bytes: options.max_metadata_cache_bytes,
+            evict_on_close: options.evict_on_close,
+            max_chunk_bytes: options.max_chunk_bytes,
+            max_read_bytes: options.max_read_bytes,
+            max_object_header_bytes: options.max_object_header_bytes,
+            retry_policy: options.retry_policy,
+            strict_snapshot: options.strict_snapshot,
+            cache_advice: options.cache_advice,
+            legacy_fletcher32_fallback: options.legacy_fletcher32_fallback,
+            allow_vds_absolute_paths: options.allow_vds_absolute_paths,
+            security_limits: options.security_limits,
+        }
+    }
+
+    fn to_open_options(&self) -> OpenOptions {
+        OpenOptions {
+            chunk_cache_bytes: self.chunk_cache_bytes,
+            chunk_cache_slots: self.chunk_cache_slots,
+            chunk_cache_preemption: self.chunk_cache_preemption,
+            max_metadata_cache_bytes: self.max_metadata_cache_bytes,
+            evict_on_close: self.evict_on_close,
+            filter_registry: None,
+            external_file_resolver: None,
+            external_link_resolver: None,
+            max_chunk_bytes: self.max_chunk_bytes,
+            max_read_bytes: self.max_read_bytes,
+            max_object_header_bytes: self.max_object_header_bytes,
+            file_locking: Some(FileLockingMode::None),
+            consistency_policy: ConsistencyPolicy::Ignore,
+            retry_policy: self.retry_policy,
+            strict_snapshot: self.strict_snapshot,
+            cache_advice: self.cache_advice,
+            legacy_fletcher32_fallback: self.legacy_fletcher32_fallback,
+            allow_vds_absolute_paths: self.allow_vds_absolute_paths,
+            security_limits: self.security_limits,
+        }
+    }
 }
 
 impl FileContext {
@@ -1094,6 +1242,7 @@ impl FileContext {
             allow_vds_absolute_paths: false,
             security_limits: SecurityLimits::default(),
             security_state: Arc::new(SecurityState::new()),
+            swmr_source: None,
             sohm_table: OnceLock::new(),
             full_file_cache: OnceLock::new(),
         })
@@ -1235,6 +1384,7 @@ impl Hdf5File {
                 allow_vds_absolute_paths: parent.allow_vds_absolute_paths,
                 security_limits: parent.security_limits,
                 security_state: Arc::clone(&parent.security_state),
+                swmr_source: None,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1382,7 +1532,10 @@ impl Hdf5File {
                 external_link_resolver,
                 external_file_cache: parking_lot::Mutex::new(HashMap::new()),
                 external_link_cache: parking_lot::Mutex::new(HashMap::new()),
-                max_chunk_bytes: options.max_chunk_bytes.min(HDF5_MAX_CHUNK_BYTES),
+                max_chunk_bytes: options.max_chunk_bytes.min(HDF5_MAX_CHUNK_BYTES).min(
+                    usize::try_from(options.security_limits.effective_max_chunk_bytes())
+                        .unwrap_or(usize::MAX),
+                ),
                 max_read_bytes: options.max_read_bytes,
                 max_object_header_bytes: options.max_object_header_bytes,
                 lazy_metadata,
@@ -1393,6 +1546,7 @@ impl Hdf5File {
                 allow_vds_absolute_paths: options.allow_vds_absolute_paths,
                 security_limits: options.security_limits,
                 security_state,
+                swmr_source: None,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1447,6 +1601,112 @@ impl Hdf5File {
         if let Some(ctx) = Arc::get_mut(&mut self.context) {
             ctx.base_dir = Some(dir);
         }
+    }
+
+    /// Open an HDF5 file in lockless Single-Writer/Multiple-Reader (SWMR) mode
+    /// using default [`OpenOptions`].
+    pub fn open_swmr(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_swmr_with_options(path, OpenOptions::default())
+    }
+
+    /// Open an HDF5 file in lockless SWMR mode with custom [`OpenOptions`].
+    ///
+    /// Bypasses in-process exclusive writer leases and uses positional file
+    /// reads (never mmap or full-file snapshots) with bounded retries on
+    /// transient checksum/EOF races while an active writer commits. Call
+    /// [`Hdf5File::refresh`] to observe newly committed extents.
+    pub fn open_swmr_with_options(
+        path: impl AsRef<Path>,
+        mut options: OpenOptions,
+    ) -> Result<Self> {
+        options.consistency_policy = ConsistencyPolicy::Ignore;
+        options.file_locking = Some(FileLockingMode::None);
+        let preserved_registry = options.filter_registry.take().map(Arc::new);
+        let preserved_ext_files = options.external_file_resolver.take();
+        let preserved_ext_links = options.external_link_resolver.take();
+        let path_buf = path.as_ref().to_path_buf();
+        let source = Arc::new(SwmrSource::from_options(path_buf.clone(), &options));
+        let mut h5 = Self::open_swmr_attempt(
+            &source,
+            preserved_registry,
+            preserved_ext_files,
+            preserved_ext_links,
+        )?;
+        if let Some(ctx) = Arc::get_mut(&mut h5.context) {
+            ctx.swmr_source = Some(source);
+            ctx.base_dir = normalized_parent_dir(&path_buf);
+        }
+        Ok(h5)
+    }
+
+    fn open_swmr_attempt(
+        source: &SwmrSource,
+        preserved_registry: Option<Arc<FilterRegistry>>,
+        preserved_ext_files: Option<Arc<dyn ExternalFileResolver>>,
+        preserved_ext_links: Option<Arc<dyn ExternalLinkResolver>>,
+    ) -> Result<Self> {
+        const MAX_SWMR_RETRIES: usize = 16;
+        let mut attempt = 0usize;
+        loop {
+            let storage = open_swmr_storage(&source.path)?;
+            let state = Arc::new(SecurityState::new());
+            let opts = source.to_open_options();
+            match Self::from_storage_impl_with_state(storage, opts, false, state) {
+                Ok(mut h5) => {
+                    if let Some(ctx) = Arc::get_mut(&mut h5.context) {
+                        if let Some(reg) = preserved_registry {
+                            ctx.filter_registry = reg;
+                        }
+                        if preserved_ext_files.is_some() {
+                            ctx.external_file_resolver = preserved_ext_files;
+                        }
+                        if preserved_ext_links.is_some() {
+                            ctx.external_link_resolver = preserved_ext_links;
+                        }
+                    }
+                    return Ok(h5);
+                }
+                Err(
+                    Error::ChecksumMismatch { .. }
+                    | Error::UnexpectedEof { .. }
+                    | Error::OffsetOutOfBounds(_),
+                ) if attempt < MAX_SWMR_RETRIES => {
+                    attempt = attempt.saturating_add(1);
+                    let shift = u32::try_from(attempt.min(6)).unwrap_or(6);
+                    let micros = 50u64.saturating_mul(1u64.checked_shl(shift).unwrap_or(64));
+                    std::thread::sleep(std::time::Duration::from_micros(micros.min(5_000)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Returns `true` if this handle was opened via [`Hdf5File::open_swmr`] or
+    /// [`Hdf5File::open_swmr_with_options`].
+    pub fn is_swmr(&self) -> bool {
+        self.context.swmr_source.is_some()
+    }
+
+    /// Re-read the superblock and drop cached metadata/chunks so newly committed
+    /// extents from a concurrent SWMR writer become visible.
+    pub fn refresh(&mut self) -> Result<()> {
+        let Some(source) = self.context.swmr_source.clone() else {
+            return Err(Error::InvalidData(
+                "Hdf5File::refresh requires a handle opened via open_swmr".into(),
+            ));
+        };
+        let mut next = Self::open_swmr_attempt(
+            &source,
+            Some(Arc::clone(&self.context.filter_registry)),
+            self.context.external_file_resolver.clone(),
+            self.context.external_link_resolver.clone(),
+        )?;
+        if let Some(ctx) = Arc::get_mut(&mut next.context) {
+            ctx.base_dir = normalized_parent_dir(&source.path);
+            ctx.swmr_source = Some(source);
+        }
+        self.context = next.context;
+        Ok(())
     }
 
     /// Open an HDF5 file with default options.
@@ -2311,5 +2571,21 @@ mod tests {
         Arc::get_mut(&mut ctx).unwrap().max_read_bytes = 8;
         assert_eq!(ctx.read_range(0, 8).unwrap().len(), 8);
         assert!(matches!(ctx.read_range(0, 9), Err(Error::ResourceLimit(_))));
+    }
+
+    #[test]
+    fn swmr_storage_rejects_oob_read_range_without_allocating() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"0123456789abcdef").unwrap();
+        let storage = open_swmr_storage(tmp.path()).unwrap();
+        assert!(matches!(
+            storage.read_range(0, usize::MAX),
+            Err(Error::UnexpectedEof { .. })
+        ));
+        assert!(matches!(
+            storage.read_range(u64::MAX, 16),
+            Err(Error::OffsetOutOfBounds(_))
+        ));
+        assert_eq!(storage.read_range(0, 4).unwrap().as_ref(), b"0123");
     }
 }

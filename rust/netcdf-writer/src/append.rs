@@ -173,6 +173,13 @@ impl Nc4Appender<File> {
         let h5 = Hdf5Appender::open_file(file).map_err(hdf5_error_to_unsupported)?;
         Self::from_hdf5_appender(h5)
     }
+
+    /// Adopt an already-opened read-write [`File`] for SWMR writing without
+    /// acquiring an exclusive in-process `io-guard` lease.
+    pub fn open_file_swmr(file: File, options: hdf5_writer::AppenderOptions) -> Result<Self> {
+        let h5 = Hdf5Appender::open_file_swmr(file, options).map_err(hdf5_error_to_unsupported)?;
+        Self::from_hdf5_appender(h5)
+    }
 }
 
 impl Nc4Appender<Cursor<Vec<u8>>> {
@@ -411,6 +418,34 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.sync()
     }
 
+    pub(crate) fn promote_superblock_v2_to_v3(&mut self) -> Result<()> {
+        self.h5
+            .promote_superblock_v2_to_v3()
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    pub(crate) fn enter_swmr_write(&mut self) -> Result<()> {
+        self.h5
+            .enter_swmr_write()
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    pub(crate) fn is_swmr_active(&self) -> bool {
+        self.h5.is_swmr_active()
+    }
+
+    pub(crate) fn consistency_flags(&self) -> u8 {
+        self.h5.consistency_flags()
+    }
+
+    pub(crate) fn swmr_flush(&mut self) -> Result<()> {
+        self.h5.swmr_flush().map_err(hdf5_error_to_unsupported)
+    }
+
+    pub(crate) fn exit_swmr_write(&mut self) -> Result<()> {
+        self.h5.exit_swmr_write().map_err(hdf5_error_to_unsupported)
+    }
+
     fn resolve_attr_target(&self, path: Option<&str>) -> String {
         let Some(raw) = path else {
             return String::new();
@@ -480,7 +515,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.h5.file_locking_mode()
     }
 
-    fn from_hdf5_appender(mut h5: Hdf5Appender<F>) -> Result<Self> {
+    pub(crate) fn from_hdf5_appender(mut h5: Hdf5Appender<F>) -> Result<Self> {
         let paths = h5.dataset_paths();
         let mut dims: BTreeMap<String, DiscoveredDimension> = BTreeMap::new();
         let mut addr_to_dim_name: BTreeMap<u64, String> = BTreeMap::new();
