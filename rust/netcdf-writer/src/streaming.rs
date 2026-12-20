@@ -5,7 +5,11 @@
 //! variables in memory, and finalizes record counts / B-tree indexes / headers
 //! on [`StreamingNetcdfWriter::finish`].
 
+use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
+
+use io_guard::{FileLockingMode, WriterGuards};
 
 #[cfg(feature = "netcdf4")]
 use hdf5_writer::{
@@ -219,6 +223,7 @@ impl StreamingNcSchema {
 pub struct StreamingNetcdfWriter<W: Write + Seek> {
     format: NcFormat,
     backend: StreamingBackend<W>,
+    guards: Option<WriterGuards>,
 }
 
 enum StreamingBackend<W: Write + Seek> {
@@ -265,9 +270,42 @@ struct Nc4StreamingState<W: Write + Seek> {
     encode_scratch: Vec<u8>,
 }
 
+impl StreamingNetcdfWriter<File> {
+    /// Create/overwrite a NetCDF file at `path` only after acquiring an
+    /// exclusive in-process write lease, preventing truncation of any active
+    /// reader's file.
+    pub fn create_path(
+        path: impl AsRef<Path>,
+        schema: StreamingNcSchema,
+        options: NcWriteOptions,
+    ) -> Result<Self> {
+        Self::create_path_with_locking(path, schema, options, None)
+    }
+
+    /// Same as [`Self::create_path`] with an explicit advisory write-locking mode.
+    pub fn create_path_with_locking(
+        path: impl AsRef<Path>,
+        schema: StreamingNcSchema,
+        options: NcWriteOptions,
+        locking: Option<FileLockingMode>,
+    ) -> Result<Self> {
+        let (file, guards) = io_guard::open_writer_for_overwrite(path.as_ref(), locking)?;
+        Self::create_with_guards(file, schema, options, Some(guards))
+    }
+}
+
 impl<W: Write + Seek> StreamingNetcdfWriter<W> {
     /// Open a streaming NetCDF writer on `sink` for the declared `schema`.
     pub fn create(sink: W, schema: StreamingNcSchema, options: NcWriteOptions) -> Result<Self> {
+        Self::create_with_guards(sink, schema, options, None)
+    }
+
+    fn create_with_guards(
+        sink: W,
+        schema: StreamingNcSchema,
+        options: NcWriteOptions,
+        guards: Option<WriterGuards>,
+    ) -> Result<Self> {
         let format = select_streaming_format(&schema.inner, options)?;
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
@@ -275,6 +313,7 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
                 Ok(Self {
                     format,
                     backend: StreamingBackend::Classic(state),
+                    guards,
                 })
             }
             #[cfg(feature = "netcdf4")]
@@ -283,6 +322,7 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
                 Ok(Self {
                     format,
                     backend: StreamingBackend::Nc4(state),
+                    guards,
                 })
             }
             #[cfg(not(feature = "netcdf4"))]
@@ -290,6 +330,13 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
                 "NetCDF-4 streaming writing requires the netcdf4 feature".into(),
             )),
         }
+    }
+
+    /// Active advisory write-locking mode, if opened via [`Self::create_path`].
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        self.guards
+            .as_ref()
+            .map_or(FileLockingMode::None, |g| g.locking_mode)
     }
 
     pub fn format(&self) -> NcFormat {

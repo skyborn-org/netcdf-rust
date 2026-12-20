@@ -17,6 +17,11 @@ class NcFileHandle:
         chunk_cache_preemption: float | None = None,
         member: str | None = None,
         max_archive_bytes: int | None = None,
+        strict_snapshot: bool = False,
+        file_locking: str | None = None,
+        consistency_policy: str | None = None,
+        io_max_retries: int = 0,
+        retry_estale: bool = False,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_bytes(
@@ -44,6 +49,12 @@ class NcFileHandle:
         name: str,
         group_path: str | None = None,
     ) -> dict[str, Any] | None: ...
+    @property
+    def resolved_storage_mode(self) -> str: ...
+    @property
+    def filesystem_kind(self) -> str: ...
+    @property
+    def file_locking(self) -> str: ...
     def group_metadata(
         self,
         group_path: str | None = None,

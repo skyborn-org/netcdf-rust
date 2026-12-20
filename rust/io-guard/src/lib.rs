@@ -1,0 +1,67 @@
+//! Cross-platform filesystem classification, in-process reader/writer
+//! isolation, snapshot-drift checks, advisory file locking, SWMR consistency
+//! policies, and bounded transient I/O retry helpers.
+
+pub mod consistency;
+pub mod fs_detect;
+pub mod locking;
+pub mod reader;
+pub mod registry;
+pub mod retry;
+pub mod snapshot;
+
+pub use consistency::{
+    evaluate_consistency_policy, is_writer_in_progress, ConsistencyPolicy,
+    HDF5_CONSISTENCY_SWMR_WRITE, HDF5_CONSISTENCY_WRITE_ACCESS,
+};
+pub use fs_detect::{
+    classify_linux_fs_type, classify_macos_fs_name, classify_windows_drive_type,
+    detect_filesystem_for_file, resolve_auto_storage_kind, FilesystemKind, ResolvedStorageKind,
+};
+pub use locking::{
+    acquire_advisory_lock, parse_hdf5_file_locking_env, resolve_file_locking_mode,
+    AdvisoryLockGuard, FileLockingMode, LockSyscalls, HDF5_USE_FILE_LOCKING_ENV,
+};
+pub use reader::{guard_mmap_file, FileOpenPolicy, MmapGuards, PositionalReader};
+pub use registry::{
+    file_id_from_file, global_registry, guard_writer_file, open_write_without_truncate,
+    open_writer_for_append, open_writer_for_overwrite, AccessMode, FileAccessLease,
+    FileAccessRegistry, FileId, WriterGuards,
+};
+pub use retry::{
+    is_eagain_error, is_eintr_error, is_estale_error, open_file_with_retry,
+    read_exact_at_uninit_with_policy, read_exact_at_with_policy, retry_io, IoRetryPolicy,
+};
+pub use snapshot::{check_snapshot, FileSnapshot, OpenMetadata};
+
+/// Errors produced by `io-guard` safety, locking, and consistency checks.
+#[derive(Debug, thiserror::Error)]
+pub enum GuardError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("concurrent {requested} access conflicts with active {existing} handle on '{path}'")]
+    ConcurrentAccess {
+        path: String,
+        requested: AccessMode,
+        existing: &'static str,
+    },
+
+    #[error("file modified externally while open ('{path}'): {reason}")]
+    FileModifiedExternally { path: String, reason: String },
+
+    #[error("HDF5 SWMR write-in-progress flag is set (consistency_flags={flags:#x})")]
+    SwmrWriterInProgress { flags: u32 },
+
+    #[error("file locking ({mode:?}) failed: {source}")]
+    LockFailed {
+        mode: FileLockingMode,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid I/O policy: {0}")]
+    InvalidPolicy(String),
+}
+
+pub type Result<T> = std::result::Result<T, GuardError>;

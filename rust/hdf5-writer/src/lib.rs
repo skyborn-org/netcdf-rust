@@ -35,6 +35,7 @@ mod streaming;
 
 pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentHint};
 pub use append::{ExistingAttribute, ExistingDatasetInfo, Hdf5Appender};
+pub use io_guard::{FileLockingMode, GuardError, WriterGuards};
 pub use quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
     QuantizeMode,
@@ -146,6 +147,9 @@ pub enum Error {
 
     #[error("unsupported write feature: {0}")]
     UnsupportedFeature(String),
+
+    #[error(transparent)]
+    Guard(#[from] io_guard::GuardError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

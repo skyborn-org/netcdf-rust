@@ -107,6 +107,9 @@ pub enum Error {
     #[error("offset {0:#x} is out of bounds")]
     OffsetOutOfBounds(u64),
 
+    #[error(transparent)]
+    Guard(#[from] io_guard::GuardError),
+
     #[error("group not found: {0}")]
     GroupNotFound(String),
 

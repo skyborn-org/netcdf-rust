@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 hdf5-core = { path = "../hdf5-core" }
 netcdf-planner = { workspace = true, optional = true }
+io-guard = { path = "../io-guard" }
 ndarray = { workspace = true }
 thiserror = { workspace = true }
 memmap2 = { workspace = true }

@@ -15,6 +15,7 @@ categories = ["science", "parser-implementations"]
 workspace = true
 
 [dependencies]
+io-guard = { path = "../io-guard" }
 netcdf-core = { path = "../netcdf-core" }
 netcdf-planner = { workspace = true, optional = true }
 ndarray = { workspace = true }
