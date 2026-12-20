@@ -261,19 +261,23 @@ impl SeekableZstdStorage {
         Ok(arc)
     }
 
-    fn read_into_inner(&self, offset: u64, dst: &mut [u8]) -> h5_error::Result<()> {
-        let len =
-            u64::try_from(dst.len()).map_err(|_| h5_error::Error::OffsetOutOfBounds(offset))?;
+    fn check_read_bounds(&self, offset: u64, len: usize) -> h5_error::Result<()> {
+        let needed = u64::try_from(len).map_err(|_| h5_error::Error::OffsetOutOfBounds(offset))?;
         let end = offset
-            .checked_add(len)
+            .checked_add(needed)
             .ok_or(h5_error::Error::OffsetOutOfBounds(offset))?;
         if end > self.total_decomp_len {
             return Err(h5_error::Error::UnexpectedEof {
                 offset,
-                needed: len,
+                needed,
                 available: self.total_decomp_len.saturating_sub(offset),
             });
         }
+        Ok(())
+    }
+
+    fn read_into_inner(&self, offset: u64, dst: &mut [u8]) -> h5_error::Result<()> {
+        self.check_read_bounds(offset, dst.len())?;
         if dst.is_empty() {
             return Ok(());
         }
@@ -316,6 +320,7 @@ impl Storage for SeekableZstdStorage {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> h5_error::Result<StorageBuffer> {
+        self.check_read_bounds(offset, len)?;
         let mut buf = vec![0u8; len];
         self.read_into_inner(offset, &mut buf)?;
         Ok(StorageBuffer::from_vec(buf))

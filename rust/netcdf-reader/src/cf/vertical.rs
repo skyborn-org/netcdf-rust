@@ -144,7 +144,7 @@ impl BroadcastField<'_> {
             for (axis, &(t_axis, _)) in self.target_axes.iter().enumerate() {
                 scratch[axis] = target_idx[t_axis];
             }
-            self.data[IxDyn(scratch)]
+            self.data[IxDyn(&scratch[..self.target_axes.len()])]
         }
     }
 }
@@ -237,6 +237,16 @@ pub fn evaluate_vertical_formula(
     formula: VerticalFormula,
     terms: &HashMap<String, NamedField>,
     target_dims: &[String],
+) -> Result<ArrayD<f64>> {
+    evaluate_vertical_formula_with_k_offset(formula, terms, target_dims, 0, None)
+}
+
+fn evaluate_vertical_formula_with_k_offset(
+    formula: VerticalFormula,
+    terms: &HashMap<String, NamedField>,
+    target_dims: &[String],
+    k_start: usize,
+    full_k_len: Option<usize>,
 ) -> Result<ArrayD<f64>> {
     let shape = validate_target_shape(target_dims, terms)?;
     let total = checked_shape_product(&shape, "vertical coordinate output size")?;
@@ -394,14 +404,14 @@ pub fn evaluate_vertical_formula(
                 .ok_or_else(|| {
                     Error::InvalidData("ocean_double_sigma_coordinate 'k_c' is empty".into())
                 })?;
+            let k_limit = full_k_len.unwrap_or(shape[k_axis]);
             if !kc_val.is_finite()
                 || kc_val < 0.0
                 || kc_val.fract() != 0.0
-                || kc_val >= shape[k_axis] as f64
+                || kc_val >= k_limit as f64
             {
                 return Err(Error::InvalidData(format!(
-                    "ocean_double_sigma_coordinate 'k_c' must be an integer in 0..{}, got {kc_val}",
-                    shape[k_axis]
+                    "ocean_double_sigma_coordinate 'k_c' must be an integer in 0..{k_limit}, got {kc_val}"
                 )));
             }
             let kc = kc_val as usize;
@@ -418,7 +428,8 @@ pub fn evaluate_vertical_formula(
                             * (2.0 * a.get(i, sc) / (z1v - z2v) * (d - href.get(i, sc))).tanh()
                 };
                 let sig = sigma.get(i, sc);
-                if i[k_axis] <= kc {
+                let global_k = k_start.saturating_add(i[k_axis]);
+                if global_k <= kc {
                     sig * f
                 } else {
                     f + (sig - 1.0) * (d - f)
@@ -458,9 +469,9 @@ fn read_masked_term(
                 }
             })
             .collect();
-        file.read_variable_slice_masked(var_path, &NcSliceInfo { selections })?
+        file.read_variable_slice_unpacked_masked(var_path, &NcSliceInfo { selections })?
     } else {
-        file.read_variable_masked(var_path)?
+        file.read_variable_unpacked_masked(var_path)?
     };
     Ok(NamedField { dims, data })
 }
@@ -500,9 +511,19 @@ pub fn compute_vertical_coordinate(
         })?;
     let parsed = parse_formula_terms(&raw_terms)?;
     let mut terms = HashMap::with_capacity(parsed.len());
+    let mut k_start = 0usize;
+    let mut full_k_len = None;
     for (term, target) in parsed {
         if let Some((full_path, term_var)) = resolve_var_path_in_tree(root, coord_var_path, &target)
         {
+            if formula == VerticalFormula::OceanDoubleSigma && term == "sigma" {
+                if let Some(k_dim) = term_var.dimensions.first() {
+                    full_k_len = usize::try_from(k_dim.size).ok();
+                    k_start = dim_slices
+                        .and_then(|s| s.get(&k_dim.name))
+                        .map_or(0, |r| r.start);
+                }
+            }
             terms.insert(
                 term,
                 read_masked_term(file, &full_path, term_var, dim_slices)?,
@@ -514,7 +535,7 @@ pub fn compute_vertical_coordinate(
             "vertical coordinate '{coord_var_path}' has no resolvable 'formula_terms'"
         )));
     }
-    evaluate_vertical_formula(formula, &terms, target_dims)
+    evaluate_vertical_formula_with_k_offset(formula, &terms, target_dims, k_start, full_k_len)
 }
 
 #[cfg(test)]
@@ -751,5 +772,240 @@ mod tests {
         assert!(evaluate_vertical_formula(VerticalFormula::OceanDoubleSigma, &ods, &dims).is_err());
         ods.insert("k_c".into(), NamedField::scalar(1e30));
         assert!(evaluate_vertical_formula(VerticalFormula::OceanDoubleSigma, &ods, &dims).is_err());
+    }
+
+    #[test]
+    fn vertical_fortran_order_packed_terms_and_sliced_ocean_double_sigma() {
+        use ndarray::ShapeBuilder;
+
+        // 1. Non-standard-layout (Fortran-order) lower-rank NamedField must not panic.
+        let mut terms = HashMap::new();
+        terms.insert(
+            "a".into(),
+            NamedField::from_1d("lev", vec![0.1, 0.2]).unwrap(),
+        );
+        terms.insert(
+            "b".into(),
+            NamedField::from_1d("lev", vec![0.9, 0.5]).unwrap(),
+        );
+        terms.insert("p0".into(), NamedField::scalar(100_000.0));
+        let ps_std = ndarray::Array2::from_shape_vec(
+            (2, 3),
+            vec![
+                100_000.0, 101_000.0, 102_000.0, 95_000.0, 96_000.0, 97_000.0,
+            ],
+        )
+        .unwrap();
+        let mut ps_f = ndarray::Array2::zeros((2, 3).f());
+        ps_f.assign(&ps_std);
+        assert!(!ps_f.is_standard_layout());
+        terms.insert(
+            "ps".into(),
+            NamedField {
+                dims: vec!["lat".into(), "lon".into()],
+                data: ps_f.into_dyn(),
+            },
+        );
+        let dims = vec!["lev".into(), "lat".into(), "lon".into()];
+        let out_f = evaluate_vertical_formula(
+            VerticalFormula::AtmosphereHybridSigmaPressure,
+            &terms,
+            &dims,
+        )
+        .unwrap();
+        terms.insert(
+            "ps".into(),
+            NamedField {
+                dims: vec!["lat".into(), "lon".into()],
+                data: ps_std.into_dyn(),
+            },
+        );
+        let out_std = evaluate_vertical_formula(
+            VerticalFormula::AtmosphereHybridSigmaPressure,
+            &terms,
+            &dims,
+        )
+        .unwrap();
+        assert_eq!(out_f, out_std);
+
+        // Minimal CDF-1 builder for file-backed packed terms and OceanDoubleSigma slicing.
+        let pad4 = |b: &mut Vec<u8>| {
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+        };
+        let push_s = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+            pad4(b);
+        };
+        let push_txt = |b: &mut Vec<u8>, k: &str, v: &str| {
+            push_s(b, k);
+            b.extend_from_slice(&2u32.to_be_bytes());
+            b.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            b.extend_from_slice(v.as_bytes());
+            pad4(b);
+        };
+        let push_f64 = |b: &mut Vec<u8>, k: &str, v: f64| {
+            push_s(b, k);
+            b.extend_from_slice(&6u32.to_be_bytes());
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b.extend_from_slice(&v.to_be_bytes());
+        };
+
+        // 2. Packed i16 `ps` term must unpack scale_factor/add_offset.
+        let mut b = Vec::new();
+        b.extend_from_slice(b"CDF\x01");
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&10u32.to_be_bytes());
+        b.extend_from_slice(&2u32.to_be_bytes());
+        push_s(&mut b, "lev");
+        b.extend_from_slice(&1u32.to_be_bytes());
+        push_s(&mut b, "x");
+        b.extend_from_slice(&1u32.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&11u32.to_be_bytes());
+        b.extend_from_slice(&4u32.to_be_bytes());
+        let mut slots = Vec::new();
+        let mut write_var = |name: &str,
+                             dim_ids: &[u32],
+                             nc_type: u32,
+                             payload_len: usize,
+                             attrs: &dyn Fn(&mut Vec<u8>)| {
+            push_s(&mut b, name);
+            b.extend_from_slice(&(dim_ids.len() as u32).to_be_bytes());
+            for &d in dim_ids {
+                b.extend_from_slice(&d.to_be_bytes());
+            }
+            attrs(&mut b);
+            b.extend_from_slice(&nc_type.to_be_bytes());
+            let vsize = (payload_len + 3) & !3;
+            b.extend_from_slice(&(vsize as u32).to_be_bytes());
+            slots.push(b.len());
+            b.extend_from_slice(&0u32.to_be_bytes());
+        };
+        write_var("lev", &[0], 6, 8, &|b| {
+            b.extend_from_slice(&12u32.to_be_bytes());
+            b.extend_from_slice(&2u32.to_be_bytes());
+            push_txt(b, "standard_name", "atmosphere_sigma_coordinate");
+            push_txt(b, "formula_terms", "sigma: lev ps: ps ptop: ptop");
+        });
+        write_var("ps", &[1], 3, 2, &|b| {
+            b.extend_from_slice(&12u32.to_be_bytes());
+            b.extend_from_slice(&2u32.to_be_bytes());
+            push_f64(b, "scale_factor", 10.0);
+            push_f64(b, "add_offset", 100_000.0);
+        });
+        write_var("ptop", &[], 6, 8, &|b| {
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+        });
+        write_var("unused", &[1], 6, 8, &|b| {
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+        });
+        let payloads: Vec<Vec<u8>> = vec![
+            1.0f64.to_be_bytes().to_vec(),
+            {
+                let mut v = 100i16.to_be_bytes().to_vec();
+                v.extend_from_slice(&[0, 0]);
+                v
+            },
+            500.0f64.to_be_bytes().to_vec(),
+            0.0f64.to_be_bytes().to_vec(),
+        ];
+        for (slot, p) in slots.into_iter().zip(payloads) {
+            let off = b.len() as u32;
+            b[slot..slot + 4].copy_from_slice(&off.to_be_bytes());
+            b.extend_from_slice(&p);
+        }
+        let file = NcFile::from_bytes(&b).unwrap();
+        let p =
+            compute_vertical_coordinate(&file, "lev", &["lev".into(), "x".into()], None).unwrap();
+        approx(p[[0, 0]], 101_000.0);
+
+        // 3. Sliced OceanDoubleSigma must offset `k_c` by `k_start` and allow slices disjoint from `k_c`.
+        let mut o = Vec::new();
+        o.extend_from_slice(b"CDF\x01");
+        o.extend_from_slice(&0u32.to_be_bytes());
+        o.extend_from_slice(&10u32.to_be_bytes());
+        o.extend_from_slice(&2u32.to_be_bytes());
+        push_s(&mut o, "k");
+        o.extend_from_slice(&4u32.to_be_bytes());
+        push_s(&mut o, "x");
+        o.extend_from_slice(&1u32.to_be_bytes());
+        o.extend_from_slice(&0u32.to_be_bytes());
+        o.extend_from_slice(&0u32.to_be_bytes());
+        o.extend_from_slice(&11u32.to_be_bytes());
+        o.extend_from_slice(&7u32.to_be_bytes());
+        let mut oslots = Vec::new();
+        let mut write_ovar = |name: &str,
+                              dim_ids: &[u32],
+                              nc_type: u32,
+                              payload_len: usize,
+                              attrs: &dyn Fn(&mut Vec<u8>)| {
+            push_s(&mut o, name);
+            o.extend_from_slice(&(dim_ids.len() as u32).to_be_bytes());
+            for &d in dim_ids {
+                o.extend_from_slice(&d.to_be_bytes());
+            }
+            attrs(&mut o);
+            o.extend_from_slice(&nc_type.to_be_bytes());
+            let vsize = (payload_len + 3) & !3;
+            o.extend_from_slice(&(vsize as u32).to_be_bytes());
+            oslots.push(o.len());
+            o.extend_from_slice(&0u32.to_be_bytes());
+        };
+        write_ovar("k", &[0], 6, 32, &|b| {
+            b.extend_from_slice(&12u32.to_be_bytes());
+            b.extend_from_slice(&2u32.to_be_bytes());
+            push_txt(b, "standard_name", "ocean_double_sigma_coordinate");
+            push_txt(
+                b,
+                "formula_terms",
+                "sigma: k depth: depth z1: z1 z2: z2 a: a href: href k_c: k_c",
+            );
+        });
+        for name in ["depth", "z1", "z2", "a", "href", "k_c"] {
+            let dims_arg: &[u32] = if name == "depth" { &[1] } else { &[] };
+            write_ovar(name, dims_arg, 6, 8, &|b| {
+                b.extend_from_slice(&0u32.to_be_bytes());
+                b.extend_from_slice(&0u32.to_be_bytes());
+            });
+        }
+        let opayloads: Vec<Vec<u8>> = vec![
+            [0.25f64, 0.5, 1.25, 1.75]
+                .into_iter()
+                .flat_map(f64::to_be_bytes)
+                .collect(),
+            200.0f64.to_be_bytes().to_vec(),
+            100.0f64.to_be_bytes().to_vec(),
+            50.0f64.to_be_bytes().to_vec(),
+            1.0f64.to_be_bytes().to_vec(),
+            200.0f64.to_be_bytes().to_vec(),
+            2.0f64.to_be_bytes().to_vec(),
+        ];
+        for (slot, p) in oslots.into_iter().zip(opayloads) {
+            let off = o.len() as u32;
+            o[slot..slot + 4].copy_from_slice(&off.to_be_bytes());
+            o.extend_from_slice(&p);
+        }
+        let ofile = NcFile::from_bytes(&o).unwrap();
+        let full =
+            compute_vertical_coordinate(&ofile, "k", &["k".into(), "x".into()], None).unwrap();
+        let mut s_hi = HashMap::new();
+        s_hi.insert("k".into(), 3..4);
+        let sliced_hi =
+            compute_vertical_coordinate(&ofile, "k", &["k".into(), "x".into()], Some(&s_hi))
+                .unwrap();
+        approx(sliced_hi[[0, 0]], full[[3, 0]]);
+        let mut s_lo = HashMap::new();
+        s_lo.insert("k".into(), 0..2);
+        let sliced_lo =
+            compute_vertical_coordinate(&ofile, "k", &["k".into(), "x".into()], Some(&s_lo))
+                .unwrap();
+        approx(sliced_lo[[0, 0]], full[[0, 0]]);
+        approx(sliced_lo[[1, 0]], full[[1, 0]]);
     }
 }

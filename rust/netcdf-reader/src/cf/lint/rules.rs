@@ -1166,9 +1166,19 @@ fn check_fill_missing_range_pack(ctx: &mut LintCtx<'_>, group_path: &str, var: &
             None,
         );
     }
+    let sign = crate::unpack::SignParams::from_variable(var);
+    let has_packing =
+        var.attribute("scale_factor").is_some() || var.attribute("add_offset").is_some();
+    let normalize_bound = |attr_dtype: &NcType, raw: crate::masked::MaskScalar| {
+        if has_packing && crate::masked::is_wider_float_than(attr_dtype, &var.dtype) {
+            raw
+        } else {
+            crate::masked::normalize_stored_scalar(raw, &var.dtype, sign)
+        }
+    };
     if let Some(attr) = vr {
-        match attr.value.as_f64_vec() {
-            Some(vals) if vals.len() == 2 => {
+        match crate::masked::mask_scalars_from_attr_value(&attr.value) {
+            Some((attr_dtype, vals)) if vals.len() == 2 => {
                 if vals[0].is_nan() || vals[1].is_nan() {
                     ctx.emit(
                         "CF-RANGE-001",
@@ -1178,15 +1188,23 @@ fn check_fill_missing_range_pack(ctx: &mut LintCtx<'_>, group_path: &str, var: &
                         "'valid_range' must not contain NaN",
                         None,
                     );
-                } else if vals[0] > vals[1] {
-                    ctx.emit(
-                        "CF-RANGE-001",
-                        CfVersion::CF_1_0,
-                        Severity::Error,
-                        ctx.loc(group_path, Some(&var.name), Some("valid_range")),
-                        format!("'valid_range' is inverted: {} > {}", vals[0], vals[1]),
-                        None,
-                    );
+                } else {
+                    let lo = normalize_bound(&attr_dtype, vals[0]);
+                    let hi = normalize_bound(&attr_dtype, vals[1]);
+                    if crate::masked::cmp_mask_scalar(lo, hi) == Some(std::cmp::Ordering::Greater) {
+                        ctx.emit(
+                            "CF-RANGE-001",
+                            CfVersion::CF_1_0,
+                            Severity::Error,
+                            ctx.loc(group_path, Some(&var.name), Some("valid_range")),
+                            format!(
+                                "'valid_range' is inverted: {} > {}",
+                                lo.as_f64_lossy(),
+                                hi.as_f64_lossy()
+                            ),
+                            None,
+                        );
+                    }
                 }
             }
             _ => ctx.emit(
@@ -1199,36 +1217,52 @@ fn check_fill_missing_range_pack(ctx: &mut LintCtx<'_>, group_path: &str, var: &
             ),
         }
     }
-    let vmin_val = vmin.and_then(|x| x.value.as_f64());
-    let vmax_val = vmax.and_then(|x| x.value.as_f64());
-    if vmin_val.is_some_and(f64::is_nan) {
-        ctx.emit(
-            "CF-RANGE-001",
-            CfVersion::CF_1_0,
-            Severity::Error,
-            ctx.loc(group_path, Some(&var.name), Some("valid_min")),
-            "'valid_min' must not be NaN",
-            None,
-        );
-    }
-    if vmax_val.is_some_and(f64::is_nan) {
-        ctx.emit(
-            "CF-RANGE-001",
-            CfVersion::CF_1_0,
-            Severity::Error,
-            ctx.loc(group_path, Some(&var.name), Some("valid_max")),
-            "'valid_max' must not be NaN",
-            None,
-        );
-    }
+    let mut parse_scalar_bound = |name: &str, attr_opt: Option<&crate::types::NcAttribute>| {
+        let attr = attr_opt?;
+        match crate::masked::mask_scalars_from_attr_value(&attr.value) {
+            Some((attr_dtype, vals)) if vals.len() == 1 => {
+                let bound = normalize_bound(&attr_dtype, vals[0]);
+                if bound.is_nan() {
+                    ctx.emit(
+                        "CF-RANGE-001",
+                        CfVersion::CF_1_0,
+                        Severity::Error,
+                        ctx.loc(group_path, Some(&var.name), Some(name)),
+                        format!("'{name}' must not be NaN"),
+                        None,
+                    );
+                    None
+                } else {
+                    Some(bound)
+                }
+            }
+            _ => {
+                ctx.emit(
+                    "CF-RANGE-001",
+                    CfVersion::CF_1_0,
+                    Severity::Error,
+                    ctx.loc(group_path, Some(&var.name), Some(name)),
+                    format!("'{name}' must be a scalar numeric value"),
+                    None,
+                );
+                None
+            }
+        }
+    };
+    let vmin_val = parse_scalar_bound("valid_min", vmin);
+    let vmax_val = parse_scalar_bound("valid_max", vmax);
     if let (Some(a), Some(b)) = (vmin_val, vmax_val) {
-        if !a.is_nan() && !b.is_nan() && a > b {
+        if crate::masked::cmp_mask_scalar(a, b) == Some(std::cmp::Ordering::Greater) {
             ctx.emit(
                 "CF-RANGE-001",
                 CfVersion::CF_1_0,
                 Severity::Error,
                 ctx.loc(group_path, Some(&var.name), Some("valid_min")),
-                format!("'valid_min' ({a}) exceeds 'valid_max' ({b})"),
+                format!(
+                    "'valid_min' ({}) exceeds 'valid_max' ({})",
+                    a.as_f64_lossy(),
+                    b.as_f64_lossy()
+                ),
                 None,
             );
         }

@@ -492,3 +492,166 @@ fn force_dtype_compare_and_char_comparison() {
     assert_eq!(lbl.n_differing, 1);
     assert_eq!(lbl.worst_index, Some(vec![1]));
 }
+
+#[test]
+fn force_dtype_compare_64bit_fills_and_unsigned_slabs() {
+    const NC_FILL_DOUBLE: f64 = 9.969_209_968_386_869e36_f64;
+    const NC_FILL_INT64: i64 = -9223372036854775806;
+    const NC_FILL_UINT64: u64 = 18446744073709551614;
+
+    fn write_cdf5_var(
+        name: &str,
+        nc_type: u32,
+        attrs: &[(&str, u32, Vec<u8>)],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let pad = |b: &mut Vec<u8>| {
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+        };
+        let push_s = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+            pad(b);
+        };
+        buf.extend_from_slice(b"CDF\x05");
+        buf.extend_from_slice(&0u64.to_be_bytes()); // numrecs
+        buf.extend_from_slice(&10u32.to_be_bytes()); // NC_DIMENSION
+        buf.extend_from_slice(&1u64.to_be_bytes());
+        push_s(&mut buf, "x");
+        buf.extend_from_slice(&2u64.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes()); // gatt ABSENT
+        buf.extend_from_slice(&0u64.to_be_bytes());
+        buf.extend_from_slice(&11u32.to_be_bytes()); // NC_VARIABLE
+        buf.extend_from_slice(&1u64.to_be_bytes());
+        push_s(&mut buf, name);
+        buf.extend_from_slice(&1u64.to_be_bytes()); // rank 1
+        buf.extend_from_slice(&0u64.to_be_bytes()); // dim 0
+        if attrs.is_empty() {
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&0u64.to_be_bytes());
+        } else {
+            buf.extend_from_slice(&12u32.to_be_bytes());
+            buf.extend_from_slice(&(attrs.len() as u64).to_be_bytes());
+            for (k, ty, raw) in attrs {
+                push_s(&mut buf, k);
+                buf.extend_from_slice(&ty.to_be_bytes());
+                let elem_sz = match *ty {
+                    1 | 2 | 7 => 1u64,
+                    3 | 8 => 2,
+                    4 | 5 | 9 => 4,
+                    6 | 10 | 11 => 8,
+                    _ => unreachable!(),
+                };
+                buf.extend_from_slice(&(raw.len() as u64 / elem_sz).to_be_bytes());
+                buf.extend_from_slice(raw);
+                pad(&mut buf);
+            }
+        }
+        buf.extend_from_slice(&nc_type.to_be_bytes());
+        let vsize = ((payload.len() + 3) & !3) as u64;
+        buf.extend_from_slice(&vsize.to_be_bytes());
+        let begin_pos = buf.len();
+        buf.extend_from_slice(&0u64.to_be_bytes());
+        let off = buf.len() as u64;
+        buf[begin_pos..begin_pos + 8].copy_from_slice(&off.to_be_bytes());
+        buf.extend_from_slice(payload);
+        pad(&mut buf);
+        buf
+    }
+
+    let opts = DiffOptions {
+        compare_metadata: false,
+        force_dtype_compare: true,
+        ..DiffOptions::default()
+    };
+
+    // 1. Int64 [1, NC_FILL_INT64] vs Double [1.0, NC_FILL_DOUBLE]
+    let i64_bytes: Vec<u8> = [1i64, NC_FILL_INT64]
+        .into_iter()
+        .flat_map(i64::to_be_bytes)
+        .collect();
+    let f64_bytes: Vec<u8> = [1.0f64, NC_FILL_DOUBLE]
+        .into_iter()
+        .flat_map(f64::to_be_bytes)
+        .collect();
+    let l_i64 = NcFile::from_bytes(&write_cdf5_var("v", 10, &[], &i64_bytes)).unwrap();
+    let r_f64 = NcFile::from_bytes(&write_cdf5_var("v", 6, &[], &f64_bytes)).unwrap();
+    let rep_i64 = compare_files(&l_i64, &r_f64, &opts).unwrap();
+    assert_eq!(rep_i64.variable_diffs[0].n_fill_mismatch, 0);
+    assert_eq!(rep_i64.variable_diffs[0].n_differing, 0);
+
+    // 2. UInt64 [1, NC_FILL_UINT64] vs Double [1.0, NC_FILL_DOUBLE]
+    let u64_bytes: Vec<u8> = [1u64, NC_FILL_UINT64]
+        .into_iter()
+        .flat_map(u64::to_be_bytes)
+        .collect();
+    let l_u64 = NcFile::from_bytes(&write_cdf5_var("v", 11, &[], &u64_bytes)).unwrap();
+    let rep_u64 = compare_files(&l_u64, &r_f64, &opts).unwrap();
+    assert_eq!(rep_u64.variable_diffs[0].n_fill_mismatch, 0);
+    assert_eq!(rep_u64.variable_diffs[0].n_differing, 0);
+
+    // 3. Explicit non-f64-exact Int64 _FillValue.
+    let fill_exact = (1i64 << 54) + 1;
+    let non_fill = 1i64 << 54;
+    let exact_bytes: Vec<u8> = [non_fill, fill_exact]
+        .into_iter()
+        .flat_map(i64::to_be_bytes)
+        .collect();
+    let r_exact_bytes: Vec<u8> = [non_fill as f64, NC_FILL_DOUBLE]
+        .into_iter()
+        .flat_map(f64::to_be_bytes)
+        .collect();
+    let l_exact = NcFile::from_bytes(&write_cdf5_var(
+        "v",
+        10,
+        &[("_FillValue", 10, fill_exact.to_be_bytes().to_vec())],
+        &exact_bytes,
+    ))
+    .unwrap();
+    let r_exact = NcFile::from_bytes(&write_cdf5_var("v", 6, &[], &r_exact_bytes)).unwrap();
+    let rep_exact = compare_files(&l_exact, &r_exact, &opts).unwrap();
+    assert_eq!(rep_exact.variable_diffs[0].n_fill_mismatch, 0);
+    assert_eq!(rep_exact.variable_diffs[0].n_differing, 0);
+
+    // 4. _Unsigned = "true" Byte slab compared against Short and Float.
+    let l_uns = NcFile::from_bytes(&write_cdf5_var(
+        "v",
+        1, // NC_BYTE
+        &[
+            ("_Unsigned", 2, b"true".to_vec()),
+            ("_FillValue", 1, vec![(-1i8) as u8]),
+        ],
+        &[(-1i8) as u8, (-2i8) as u8],
+    ))
+    .unwrap();
+    let r_i16 = NcFile::from_bytes(&write_cdf5_var(
+        "v",
+        3, // NC_SHORT
+        &[("_FillValue", 3, 255i16.to_be_bytes().to_vec())],
+        &[255i16, 254]
+            .into_iter()
+            .flat_map(i16::to_be_bytes)
+            .collect::<Vec<_>>(),
+    ))
+    .unwrap();
+    let rep_uns_int = compare_files(&l_uns, &r_i16, &opts).unwrap();
+    assert_eq!(rep_uns_int.variable_diffs[0].n_fill_mismatch, 0);
+    assert_eq!(rep_uns_int.variable_diffs[0].n_differing, 0);
+
+    let r_f32 = NcFile::from_bytes(&write_cdf5_var(
+        "v",
+        5, // NC_FLOAT
+        &[("_FillValue", 5, 255.0f32.to_be_bytes().to_vec())],
+        &[255.0f32, 254.0]
+            .into_iter()
+            .flat_map(f32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    ))
+    .unwrap();
+    let rep_uns_flt = compare_files(&l_uns, &r_f32, &opts).unwrap();
+    assert_eq!(rep_uns_flt.variable_diffs[0].n_fill_mismatch, 0);
+    assert_eq!(rep_uns_flt.variable_diffs[0].n_differing, 0);
+}

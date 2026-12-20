@@ -6,12 +6,15 @@
 //! - Indexed ragged arrays (`instance_dimension`)
 //! - Two-level `timeSeriesProfile` / `trajectoryProfile` layouts
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
-use crate::types::{
-    NcAttrValue, NcDimension, NcGroup, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable,
+use crate::masked::{
+    cmp_mask_scalar, mask_scalars_from_attr_value, normalize_stored_scalar, MaskScalar,
 };
+use crate::types::{NcDimension, NcGroup, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable};
+use crate::unpack::SignParams;
 use crate::{NcFile, NcReadable};
 
 use super::{integer_attr_i128, read_raw_integer_array, RawIntegerArray};
@@ -115,16 +118,42 @@ pub enum DsgStorageLayout {
 /// Detected DSG metadata for a NetCDF group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DsgLayout {
+    pub group_path: String,
     pub feature_type: DsgFeatureType,
     pub id_variables: Vec<(DsgRole, String)>,
     pub storage: DsgStorageLayout,
 }
 
-fn dim_len(group: &NcGroup, name: &str) -> Result<usize> {
-    let dim: &NcDimension = group
-        .dimensions
-        .iter()
-        .find(|d| d.name == name)
+fn normalize_dsg_group_path(raw: &str) -> String {
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn qualify_dsg_path(group_path: &str, name: &str) -> String {
+    let trimmed_group = group_path.trim_matches('/');
+    if trimmed_group.is_empty() {
+        name.to_string()
+    } else {
+        format!("{trimmed_group}/{name}")
+    }
+}
+
+fn resolve_dsg_var_path(group_path: &str, var_name: &str) -> String {
+    if var_name.contains('/') {
+        var_name.to_string()
+    } else {
+        qualify_dsg_path(group_path, var_name)
+    }
+}
+
+fn dim_len_in_scope(root: &NcGroup, group_path: &str, name: &str) -> Result<usize> {
+    let scoped = qualify_dsg_path(group_path, name);
+    let dim: &NcDimension = root
+        .dimension_in_scope(&scoped)
         .ok_or_else(|| Error::DimensionNotFound(name.to_string()))?;
     usize::try_from(dim.size)
         .map_err(|_| Error::InvalidData(format!("DSG dimension '{name}' exceeds usize")))
@@ -249,6 +278,26 @@ pub fn compose_two_level_partitions(
 /// Detect the CF DSG layout of a group from `featureType`, `cf_role`, `sample_dimension`,
 /// and `instance_dimension` attributes.
 pub fn detect_dsg_layout(group: &NcGroup) -> Result<Option<DsgLayout>> {
+    let group_path = normalize_dsg_group_path(&group.name);
+    detect_dsg_layout_impl(group, group, &group_path, false)
+}
+
+/// Detect the CF DSG layout of `group_path` inside `root`, preserving the group path and
+/// inheriting dimensions from ancestor groups.
+pub(crate) fn detect_dsg_layout_at(root: &NcGroup, group_path: &str) -> Result<Option<DsgLayout>> {
+    let normalized = normalize_dsg_group_path(group_path);
+    let group = root
+        .group(&normalized)
+        .ok_or_else(|| Error::GroupNotFound(group_path.to_string()))?;
+    detect_dsg_layout_impl(root, group, &normalized, true)
+}
+
+fn detect_dsg_layout_impl(
+    scope_root: &NcGroup,
+    group: &NcGroup,
+    group_path: &str,
+    use_group_scope: bool,
+) -> Result<Option<DsgLayout>> {
     let Some(ft_raw) = group
         .attributes
         .iter()
@@ -258,6 +307,7 @@ pub fn detect_dsg_layout(group: &NcGroup) -> Result<Option<DsgLayout>> {
         return Ok(None);
     };
     let feature_type = DsgFeatureType::parse(&ft_raw)?;
+    let dim_scope = if use_group_scope { group_path } else { "/" };
 
     let mut id_variables = Vec::new();
     let mut ragged_layouts: Vec<DsgStorageLayout> = Vec::new();
@@ -277,14 +327,14 @@ pub fn detect_dsg_layout(group: &NcGroup) -> Result<Option<DsgLayout>> {
                 )));
             }
             let instance_dim = var.dimensions[0].name.clone();
-            let instance_len = dim_len(group, &instance_dim)?;
-            let sample_len = dim_len(group, &sample_dim)?;
+            let instance_len = dim_len_in_scope(scope_root, dim_scope, &instance_dim)?;
+            let sample_len = dim_len_in_scope(scope_root, dim_scope, &sample_dim)?;
             ragged_layouts.push(DsgStorageLayout::ContiguousRagged {
                 instance_dim,
                 instance_len,
                 sample_dim,
                 sample_len,
-                count_var: var.name.clone(),
+                count_var: qualify_dsg_path(group_path, &var.name),
             });
         } else if let Some(instance_dim) = attr_text(var, "instance_dimension") {
             if var.ndim() != 1 {
@@ -295,14 +345,14 @@ pub fn detect_dsg_layout(group: &NcGroup) -> Result<Option<DsgLayout>> {
                 )));
             }
             let sample_dim = var.dimensions[0].name.clone();
-            let instance_len = dim_len(group, &instance_dim)?;
-            let sample_len = dim_len(group, &sample_dim)?;
+            let instance_len = dim_len_in_scope(scope_root, dim_scope, &instance_dim)?;
+            let sample_len = dim_len_in_scope(scope_root, dim_scope, &sample_dim)?;
             ragged_layouts.push(DsgStorageLayout::IndexedRagged {
                 instance_dim,
                 instance_len,
                 sample_dim,
                 sample_len,
-                index_var: var.name.clone(),
+                index_var: qualify_dsg_path(group_path, &var.name),
             });
         }
     }
@@ -330,13 +380,16 @@ pub fn detect_dsg_layout(group: &NcGroup) -> Result<Option<DsgLayout>> {
         }
     } else if let Some(single) = ragged_layouts.into_iter().next() {
         single
-    } else if let Some(ortho) = infer_orthogonal_layout(group, &id_variables)? {
+    } else if let Some(ortho) =
+        infer_orthogonal_layout(scope_root, group, dim_scope, &id_variables)?
+    {
         ortho
     } else {
         return Ok(None);
     };
 
     Ok(Some(DsgLayout {
+        group_path: group_path.to_string(),
         feature_type,
         id_variables,
         storage,
@@ -362,7 +415,9 @@ fn layout_instance_dim(layout: &DsgStorageLayout) -> &str {
 }
 
 fn infer_orthogonal_layout(
+    scope_root: &NcGroup,
     group: &NcGroup,
+    dim_scope: &str,
     id_variables: &[(DsgRole, String)],
 ) -> Result<Option<DsgStorageLayout>> {
     let instance_dim = id_variables
@@ -383,8 +438,8 @@ fn infer_orthogonal_layout(
     };
     let element_dim = var.dimensions[1].name.clone();
     Ok(Some(DsgStorageLayout::Orthogonal {
-        instance_len: dim_len(group, &instance_dim)?,
-        element_len: dim_len(group, &element_dim)?,
+        instance_len: dim_len_in_scope(scope_root, dim_scope, &instance_dim)?,
+        element_len: dim_len_in_scope(scope_root, dim_scope, &element_dim)?,
         instance_dim,
         element_dim,
     }))
@@ -393,25 +448,32 @@ fn infer_orthogonal_layout(
 fn resolve_single_level_indices(
     file: &NcFile,
     storage: &DsgStorageLayout,
+    group_path: &str,
 ) -> Result<Vec<(usize, DsgInstanceIndex)>> {
     match storage {
         DsgStorageLayout::Orthogonal {
             instance_len,
             element_len,
             ..
-        } => Ok((0..*instance_len)
+        } => (0..*instance_len)
             .map(|i| {
-                let start = i * element_len;
-                (i, DsgInstanceIndex::Contiguous(start..start + element_len))
+                let start = i.checked_mul(*element_len).ok_or_else(|| {
+                    Error::InvalidData("DSG orthogonal observation start overflows usize".into())
+                })?;
+                let end = start.checked_add(*element_len).ok_or_else(|| {
+                    Error::InvalidData("DSG orthogonal observation end overflows usize".into())
+                })?;
+                Ok((i, DsgInstanceIndex::Contiguous(start..end)))
             })
-            .collect()),
+            .collect(),
         DsgStorageLayout::ContiguousRagged {
             sample_len,
             count_var,
             ..
         } => {
-            let var = file.variable(count_var)?;
-            let counts = read_raw_integer_array(file, count_var)?;
+            let var_path = resolve_dsg_var_path(group_path, count_var);
+            let var = file.variable(&var_path)?;
+            let counts = read_raw_integer_array(file, &var_path)?;
             let fill = integer_attr_i128(var, "_FillValue")?;
             let ranges = partition_contiguous_counts(&counts, fill, *sample_len)?;
             Ok(ranges
@@ -425,8 +487,9 @@ fn resolve_single_level_indices(
             index_var,
             ..
         } => {
-            let var = file.variable(index_var)?;
-            let indices = read_raw_integer_array(file, index_var)?;
+            let var_path = resolve_dsg_var_path(group_path, index_var);
+            let var = file.variable(&var_path)?;
+            let indices = read_raw_integer_array(file, &var_path)?;
             let fill = integer_attr_i128(var, "_FillValue")?;
             let rows = partition_indexed_rows(&indices, fill, *instance_len, *sample_len)?;
             Ok(rows
@@ -434,7 +497,9 @@ fn resolve_single_level_indices(
                 .map(|(i, v)| (i, DsgInstanceIndex::Indexed(v)))
                 .collect())
         }
-        DsgStorageLayout::TwoLevel { inner, .. } => resolve_single_level_indices(file, inner),
+        DsgStorageLayout::TwoLevel { inner, .. } => {
+            resolve_single_level_indices(file, inner, group_path)
+        }
     }
 }
 
@@ -443,7 +508,7 @@ pub fn dsg_instance_indices(
     file: &NcFile,
     layout: &DsgLayout,
 ) -> Result<Vec<(usize, DsgInstanceIndex)>> {
-    resolve_single_level_indices(file, &layout.storage)
+    resolve_single_level_indices(file, &layout.storage, &layout.group_path)
 }
 
 /// Resolve hierarchical outer -> inner -> observations indices for a two-level DSG layout.
@@ -453,8 +518,8 @@ pub fn dsg_two_level_indices(file: &NcFile, layout: &DsgLayout) -> Result<DsgTwo
             "DSG layout is not a two-level hierarchy".to_string(),
         ));
     };
-    let outer_parts = resolve_single_level_indices(file, outer)?;
-    let inner_parts = resolve_single_level_indices(file, inner)?;
+    let outer_parts = resolve_single_level_indices(file, outer, &layout.group_path)?;
+    let inner_parts = resolve_single_level_indices(file, inner, &layout.group_path)?;
     compose_two_level_partitions(&outer_parts, &inner_parts)
 }
 
@@ -474,37 +539,56 @@ pub fn dsg_incomplete_valid_lengths(file: &NcFile, coord_var_name: &str) -> Resu
     let cols = usize::try_from(var.dimensions[1].size)
         .map_err(|_| Error::InvalidData("DSG element dimension exceeds usize".into()))?;
 
-    let mut sentinels: Vec<f64> = Vec::new();
+    let sign = SignParams::from_variable(var);
+    let mut sentinels: Vec<MaskScalar> = Vec::new();
     for attr_name in ["_FillValue", "missing_value"] {
         if let Some(attr) = var.attribute(attr_name) {
-            match &attr.value {
-                NcAttrValue::Chars(_)
-                | NcAttrValue::Strings(_)
-                | NcAttrValue::UserDefined { .. } => {}
-                other => {
-                    if let Some(vals) = other.as_f64_vec() {
-                        sentinels.extend(vals);
-                    }
-                }
+            if let Some((_, vals)) = mask_scalars_from_attr_value(&attr.value) {
+                sentinels.extend(
+                    vals.into_iter()
+                        .map(|raw| normalize_stored_scalar(raw, &var.dtype, sign)),
+                );
             }
         }
     }
 
-    let data = file.read_variable_as_f64(coord_var_name)?;
+    let is_int_var = crate::masked::is_integer_dtype(&var.dtype);
     let mut lengths = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let mut valid = 0usize;
-        for c in 0..cols {
-            let v = data[[r, c]];
-            let is_missing = v.is_nan()
-                || sentinels
+    if is_int_var {
+        let raw_ints = read_raw_integer_array(file, coord_var_name)?;
+        for r in 0..rows {
+            let mut valid = 0usize;
+            for c in 0..cols {
+                let raw = raw_ints.get_i128(r * cols + c).ok_or_else(|| {
+                    Error::InvalidData("DSG coordinate index out of bounds".into())
+                })?;
+                let val = MaskScalar::Int(sign.map_or(raw, |s| s.reinterpret_i128(raw)));
+                let is_missing = sentinels
                     .iter()
-                    .any(|&s| (s.is_nan() && v.is_nan()) || v == s);
-            if !is_missing {
-                valid += 1;
+                    .any(|&s| cmp_mask_scalar(val, s) == Some(Ordering::Equal));
+                if !is_missing {
+                    valid += 1;
+                }
             }
+            lengths.push(valid);
         }
-        lengths.push(valid);
+    } else {
+        let data = file.read_variable_as_f64(coord_var_name)?;
+        for r in 0..rows {
+            let mut valid = 0usize;
+            for c in 0..cols {
+                let v = data[[r, c]];
+                let val = MaskScalar::Float(v);
+                let is_missing = v.is_nan()
+                    || sentinels
+                        .iter()
+                        .any(|&s| cmp_mask_scalar(val, s) == Some(Ordering::Equal));
+                if !is_missing {
+                    valid += 1;
+                }
+            }
+            lengths.push(valid);
+        }
     }
     Ok(lengths)
 }
@@ -520,6 +604,7 @@ pub fn read_dsg_instance<T: NcReadable>(
     layout: &DsgLayout,
     instance: usize,
 ) -> Result<Vec<T>> {
+    let var_path = resolve_dsg_var_path(&layout.group_path, var_name);
     match &layout.storage {
         DsgStorageLayout::Orthogonal { instance_len, .. } => {
             if instance >= *instance_len {
@@ -538,12 +623,12 @@ pub fn read_dsg_instance<T: NcReadable>(
                 ],
             };
             Ok(file
-                .read_variable_slice::<T>(var_name, &selection)?
+                .read_variable_slice::<T>(&var_path, &selection)?
                 .into_iter()
                 .collect())
         }
         other => {
-            let parts = resolve_single_level_indices(file, other)?;
+            let parts = resolve_single_level_indices(file, other, &layout.group_path)?;
             let (_, selection_idx) = parts.get(instance).ok_or_else(|| {
                 Error::InvalidData(format!(
                     "DSG instance {instance} out of range (instance count {})",
@@ -563,7 +648,7 @@ pub fn read_dsg_instance<T: NcReadable>(
                         }],
                     };
                     Ok(file
-                        .read_variable_slice::<T>(var_name, &slice)?
+                        .read_variable_slice::<T>(&var_path, &slice)?
                         .into_iter()
                         .collect())
                 }
@@ -588,11 +673,249 @@ pub fn read_dsg_instance<T: NcReadable>(
                                 step: 1,
                             }],
                         };
-                        out.extend(file.read_variable_slice::<T>(var_name, &slice)?);
+                        out.extend(file.read_variable_slice::<T>(&var_path, &slice)?);
                     }
                     Ok(out)
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classic::storage::ClassicStorage;
+    use crate::classic::ClassicFile;
+    use crate::types::{NcAttrValue, NcAttribute};
+    use crate::{NcFileInner, NcFormat};
+
+    fn make_classic_nc(root_group: NcGroup, bytes: Vec<u8>) -> NcFile {
+        NcFile {
+            inner: NcFileInner::Classic(ClassicFile {
+                format: NcFormat::Cdf5,
+                root_group,
+                storage: ClassicStorage::from_bytes(bytes),
+                numrecs: 0,
+                record_stride: 0,
+                max_read_bytes: usize::MAX,
+                attr_raw_bytes: std::collections::HashMap::new(),
+            }),
+            format: NcFormat::Cdf5,
+        }
+    }
+
+    fn var_with_offset(
+        name: &str,
+        dims: Vec<NcDimension>,
+        dtype: NcType,
+        attributes: Vec<NcAttribute>,
+        offset: u64,
+        byte_size: u64,
+    ) -> NcVariable {
+        NcVariable {
+            name: name.into(),
+            dimensions: dims,
+            dtype,
+            attributes,
+            data_offset: offset,
+            _data_size: byte_size,
+            is_record_var: false,
+            record_size: 0,
+            chunk_shape: None,
+        }
+    }
+
+    #[test]
+    fn dsg_subgroup_lookup_inherited_dims_and_orthogonal_overflow() {
+        let mut raw = Vec::new();
+        // Decoy root rowSize: [1, 3]
+        let root_rs_off = raw.len() as u64;
+        for v in [1i32, 3] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        // Subgroup stations/rowSize: [2, 2]
+        let sub_rs_off = raw.len() as u64;
+        for v in [2i32, 2] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        // Subgroup stations/temp: [10, 11, 20, 21]
+        let temp_off = raw.len() as u64;
+        for v in [10i32, 11, 20, 21] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let obs_dim = NcDimension {
+            name: "obs".into(),
+            size: 4,
+            is_unlimited: false,
+        };
+        let station_dim = NcDimension {
+            name: "station".into(),
+            size: 2,
+            is_unlimited: false,
+        };
+        let sub = NcGroup {
+            name: "stations".into(),
+            dimensions: vec![station_dim.clone()], // `obs` inherited from root
+            variables: vec![
+                var_with_offset(
+                    "rowSize",
+                    vec![station_dim],
+                    NcType::Int,
+                    vec![NcAttribute {
+                        name: "sample_dimension".into(),
+                        value: NcAttrValue::Chars("obs".into()),
+                    }],
+                    sub_rs_off,
+                    8,
+                ),
+                var_with_offset(
+                    "temp",
+                    vec![obs_dim.clone()],
+                    NcType::Int,
+                    vec![],
+                    temp_off,
+                    16,
+                ),
+            ],
+            attributes: vec![NcAttribute {
+                name: "featureType".into(),
+                value: NcAttrValue::Chars("timeSeries".into()),
+            }],
+            groups: vec![],
+        };
+        let root = NcGroup {
+            name: "/".into(),
+            dimensions: vec![
+                obs_dim,
+                NcDimension {
+                    name: "station".into(),
+                    size: 2,
+                    is_unlimited: false,
+                },
+            ],
+            variables: vec![var_with_offset(
+                "rowSize",
+                vec![NcDimension {
+                    name: "station".into(),
+                    size: 2,
+                    is_unlimited: false,
+                }],
+                NcType::Int,
+                vec![],
+                root_rs_off,
+                8,
+            )],
+            attributes: vec![],
+            groups: vec![sub],
+        };
+        let file = make_classic_nc(root, raw);
+        let layout = file.dsg_layout("/stations").unwrap().unwrap();
+        let parts = file.dsg_instance_indices(&layout).unwrap();
+        assert_eq!(
+            parts,
+            vec![
+                (0, DsgInstanceIndex::Contiguous(0..2)),
+                (1, DsgInstanceIndex::Contiguous(2..4)),
+            ]
+        );
+        assert_eq!(
+            file.read_dsg_instance::<i32>("temp", &layout, 1).unwrap(),
+            vec![20, 21]
+        );
+
+        // Orthogonal overflow must return Err instead of panicking.
+        let bad = DsgStorageLayout::Orthogonal {
+            instance_dim: "s".into(),
+            instance_len: 2,
+            element_dim: "t".into(),
+            element_len: usize::MAX,
+        };
+        assert!(resolve_single_level_indices(&file, &bad, "/").is_err());
+    }
+
+    #[test]
+    fn dsg_incomplete_exact_int64_uint64_and_unsigned_fills() {
+        let fill_i64 = 1i64 << 54;
+        let fill_u64 = 1u64 << 54;
+        let mut raw = Vec::new();
+        let off_i64 = raw.len() as u64;
+        for v in [fill_i64 + 1, fill_i64] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        let off_u64 = raw.len() as u64;
+        for v in [fill_u64 + 1, fill_u64] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        let off_i8 = raw.len() as u64;
+        raw.extend_from_slice(&[(-1i8) as u8, 10u8]);
+
+        let dims = vec![
+            NcDimension {
+                name: "s".into(),
+                size: 1,
+                is_unlimited: false,
+            },
+            NcDimension {
+                name: "t".into(),
+                size: 2,
+                is_unlimited: false,
+            },
+        ];
+        let root = NcGroup {
+            name: "/".into(),
+            dimensions: dims.clone(),
+            variables: vec![
+                var_with_offset(
+                    "v_i64",
+                    dims.clone(),
+                    NcType::Int64,
+                    vec![NcAttribute {
+                        name: "_FillValue".into(),
+                        value: NcAttrValue::Int64s(vec![fill_i64]),
+                    }],
+                    off_i64,
+                    16,
+                ),
+                var_with_offset(
+                    "v_u64",
+                    dims.clone(),
+                    NcType::UInt64,
+                    vec![NcAttribute {
+                        name: "_FillValue".into(),
+                        value: NcAttrValue::UInt64s(vec![fill_u64]),
+                    }],
+                    off_u64,
+                    16,
+                ),
+                var_with_offset(
+                    "v_u8_attr",
+                    dims,
+                    NcType::Byte,
+                    vec![
+                        NcAttribute {
+                            name: "_Unsigned".into(),
+                            value: NcAttrValue::Chars("true".into()),
+                        },
+                        NcAttribute {
+                            name: "missing_value".into(),
+                            value: NcAttrValue::UBytes(vec![255]),
+                        },
+                    ],
+                    off_i8,
+                    2,
+                ),
+            ],
+            attributes: vec![],
+            groups: vec![],
+        };
+        let file = make_classic_nc(root, raw);
+        assert_eq!(file.dsg_incomplete_valid_lengths("v_i64").unwrap(), vec![1]);
+        assert_eq!(file.dsg_incomplete_valid_lengths("v_u64").unwrap(), vec![1]);
+        assert_eq!(
+            file.dsg_incomplete_valid_lengths("v_u8_attr").unwrap(),
+            vec![1]
+        );
     }
 }

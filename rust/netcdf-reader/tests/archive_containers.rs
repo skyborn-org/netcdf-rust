@@ -309,6 +309,34 @@ fn zstd_and_seekable_zstd_random_access() {
 }
 
 #[test]
+fn seekable_zstd_rejects_oob_len_before_allocating() {
+    let payload = vec![42u8; 256];
+    let seek_bytes = build_seekable_zstd(&payload, 256, true);
+    let storage = Arc::new(BytesStorage::new(seek_bytes)) as DynStorage;
+    let opened = open_archive_storage(storage, None, None, Some("one_frame.nc.zst")).unwrap();
+
+    let err = match opened.read_range(0, usize::MAX / 2) {
+        Ok(_) => panic!("OOB len must fail before allocating"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, hdf5_reader::error::Error::UnexpectedEof { .. }),
+        "expected UnexpectedEof, got {err:?}"
+    );
+    let err_overflow = match opened.read_range(u64::MAX - 4, 8) {
+        Ok(_) => panic!("overflowing offset + len must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err_overflow,
+            hdf5_reader::error::Error::OffsetOutOfBounds(_)
+        ),
+        "expected OffsetOutOfBounds, got {err_overflow:?}"
+    );
+}
+
+#[test]
 fn zip_store_zero_copy_deflate_member_spec_and_security() {
     let tmp = tempfile::tempdir().unwrap();
     let raw_a = build_cdf1_fixture(1.0);
