@@ -20,7 +20,12 @@ from typing import Any
 
 from .write import _is_dask_array
 
-REMOTE_SCHEMES = frozenset({"http", "https", "s3", "gs", "gcs", "az", "abfs", "abfss"})
+REMOTE_SCHEMES = frozenset({"http", "https", "dap2", "dap4", "s3", "gs", "gcs", "az", "abfs", "abfss"})
+_DAP_SCHEMES = frozenset({"dap2", "dap4"})
+_DAP_SUFFIXES = (".dds", ".das", ".dods", ".dmr", ".dap", ".nc.html", ".nc4.html", ".cdf.html")
+_DAP_PATH_MARKERS = ("/thredds/dodsc/", "/opendap/", "/dods/", "/erddap/griddap/", "/erddap/tabledap/")
+_NCZARR_SUFFIXES = (".zarr", ".nczarr", ".zarr.zip", ".nczarr.zip")
+_NETCDF_FAST_EXTS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
 _SAFE_CROSS_ORIGIN_HEADERS = frozenset(
     {"accept", "accept-encoding", "accept-language", "cache-control", "pragma", "range"}
@@ -88,6 +93,184 @@ def is_remote_url(value: Any) -> bool:
         return False
     scheme = _url_scheme(value)
     return scheme is not None and scheme in REMOTE_SCHEMES
+
+
+def _fragment_mode_tokens(value: str) -> list[str]:
+    if "#" not in value:
+        return []
+    frag = value.split("#", 1)[1]
+    tokens: list[str] = []
+    for part in frag.split("&"):
+        part_l = part.strip().lower()
+        if not part_l:
+            continue
+        if part_l.startswith("mode="):
+            for tok in part_l[5:].split(","):
+                t = tok.strip()
+                if t:
+                    tokens.append(t)
+        else:
+            tokens.append(part_l)
+    return tokens
+
+
+def dap_version_hint(value: str) -> str | None:
+    """Return ``'dap2'``, ``'dap4'``, or ``None`` inferred from URL scheme/fragment."""
+    scheme = _url_scheme(value)
+    if scheme in _DAP_SCHEMES:
+        return scheme
+    tokens = _fragment_mode_tokens(value)
+    if "dap4" in tokens:
+        return "dap4"
+    if "dap2" in tokens:
+        return "dap2"
+    return None
+
+
+def is_nczarr_mode_uri(value: Any) -> bool:
+    """Return ``True`` if ``value`` declares ``#mode=nczarr`` or ``#mode=zarr``."""
+    if not isinstance(value, str):
+        return False
+    tokens = _fragment_mode_tokens(value)
+    return "nczarr" in tokens or "zarr" in tokens
+
+
+def is_dap_url(value: Any) -> bool:
+    """Return ``True`` if ``value`` targets a DAP2/DAP4 (OPeNDAP/THREDDS/ERDDAP) endpoint."""
+    if not isinstance(value, str):
+        return False
+    scheme = _url_scheme(value)
+    if scheme is None:
+        return False
+    if scheme in _DAP_SCHEMES:
+        return True
+    if scheme not in ("http", "https"):
+        return False
+    if is_nczarr_mode_uri(value):
+        return False
+    if dap_version_hint(value) is not None:
+        return True
+    no_frag = value.split("#", 1)[0]
+    if "?" in no_frag:
+        base, query = no_frag.split("?", 1)
+        if "dap4.ce=" in query.lower():
+            return True
+    else:
+        base = no_frag
+    base_l = base.lower()
+    return base_l.endswith(_DAP_SUFFIXES) or any(marker in base_l for marker in _DAP_PATH_MARKERS)
+
+
+def is_nczarr_uri_or_path(value: Any) -> bool:
+    """Return ``True`` if ``value`` is an NCZarr/Zarr v2/v3 URI, directory store, or ``.zip`` store."""
+    if not isinstance(value, (str, os.PathLike)):
+        return False
+    path_str = os.fspath(value)
+    if not isinstance(path_str, str) or not path_str:
+        return False
+    if is_nczarr_mode_uri(path_str):
+        return True
+    scheme = _url_scheme(path_str)
+    if scheme is not None and scheme != "file":
+        return False
+    if scheme == "file":
+        base = path_str.split("#", 1)[0]
+        target = base[len("file://") :]
+        lower = target.lower()
+        if lower.endswith(_NCZARR_SUFFIXES):
+            return True
+        path_check = target
+    else:
+        lower = path_str.lower()
+        if lower.endswith(_NCZARR_SUFFIXES):
+            return True
+        _, ext = os.path.splitext(lower)
+        if ext in _NETCDF_FAST_EXTS:
+            return False
+        path_check = path_str
+    if not os.path.exists(path_check):
+        return False
+    if os.path.isdir(path_check) or path_check.lower().endswith(".zip"):
+        from ._netcdfrust_rs import is_nczarr_store
+
+        return bool(is_nczarr_store(path_check))
+    return False
+
+
+def is_nczarr_write_target(value: Any) -> bool:
+    """Return ``True`` if an output path/URI should be written as an NCZarr/Zarr store."""
+    if not isinstance(value, (str, os.PathLike)):
+        return False
+    path_str = os.fspath(value)
+    if not isinstance(path_str, str):
+        return False
+    if is_nczarr_mode_uri(path_str):
+        return True
+    base = path_str.split("#", 1)[0].lower()
+    return base.endswith(_NCZARR_SUFFIXES)
+
+
+def open_dap(
+    url: str,
+    *,
+    config: RemoteRangeConfig | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+    version: str | None = None,
+    fetch_dap2_das: bool = True,
+    dap4_checksum: str = "verify",
+    send_dap4_checksum_param: bool = False,
+    max_read_bytes: int | None = None,
+) -> Any:
+    """Open a DAP2 or DAP4 endpoint via pure-Rust ``DapDatasetHandle``."""
+    from ._netcdfrust_rs import DapDatasetHandle
+
+    cfg = config or RemoteRangeConfig()
+    eff_cfg, _extra = _prepare_http_storage_options(cfg, storage_options)
+    headers_list = list(eff_cfg.headers.items()) if eff_cfg.headers else None
+    eff_ver = version if version is not None else dap_version_hint(url)
+    return DapDatasetHandle.open(
+        url,
+        version=eff_ver,
+        timeout_s=eff_cfg.read_timeout,
+        connect_timeout_s=eff_cfg.connect_timeout,
+        read_timeout_s=eff_cfg.read_timeout,
+        max_retries=eff_cfg.max_retries,
+        retry_base_backoff_s=eff_cfg.retry_base_backoff,
+        retry_max_backoff_s=eff_cfg.retry_max_backoff,
+        headers=headers_list,
+        follow_redirects=eff_cfg.follow_redirects,
+        max_redirects=eff_cfg.max_redirects,
+        fetch_dap2_das=fetch_dap2_das,
+        dap4_checksum=dap4_checksum,
+        send_dap4_checksum_param=send_dap4_checksum_param,
+        max_read_bytes=max_read_bytes,
+    )
+
+
+def open_nczarr(
+    uri_or_path: str | os.PathLike[str],
+    *,
+    try_consolidated: bool = True,
+    max_chunk_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
+    max_archive_bytes: int | None = None,
+    num_threads: int | None = None,
+    config: RemoteRangeConfig | None = None,
+) -> Any:
+    """Open a local or HTTP NCZarr v2 / Zarr v2 / Zarr v3 directory or ``.zip`` store."""
+    from ._netcdfrust_rs import NczarrDatasetHandle
+
+    raw = os.fspath(uri_or_path)
+    cfg = config or RemoteRangeConfig()
+    return NczarrDatasetHandle.open_uri(
+        raw,
+        try_consolidated=try_consolidated,
+        max_chunk_bytes=max_chunk_bytes,
+        max_metadata_bytes=max_metadata_cache_bytes,
+        max_zip_entry_bytes=max_archive_bytes,
+        num_threads=num_threads,
+        timeout_s=cfg.read_timeout,
+    )
 
 
 def is_range_reader_obj(value: Any) -> bool:
@@ -1021,6 +1204,22 @@ def open_remote(
         )
 
     if isinstance(source, str) and is_remote_url(source):
+        if is_nczarr_mode_uri(source):
+            return open_nczarr(
+                source,
+                config=cfg,
+                max_chunk_bytes=max_chunk_bytes,
+                max_metadata_cache_bytes=max_metadata_cache_bytes,
+                max_archive_bytes=max_archive_bytes,
+                num_threads=num_threads,
+            )
+        if is_dap_url(source):
+            return open_dap(
+                source,
+                config=cfg,
+                storage_options=storage_options,
+                max_read_bytes=max_read_bytes,
+            )
         scheme = _url_scheme(source)
         if scheme in ("http", "https"):
             cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
@@ -1256,9 +1455,16 @@ __all__ = [
     "REMOTE_SCHEMES",
     "RemoteRangeConfig",
     "_is_dask_array",
+    "dap_version_hint",
+    "is_dap_url",
+    "is_nczarr_mode_uri",
+    "is_nczarr_uri_or_path",
+    "is_nczarr_write_target",
     "is_range_reader_obj",
     "is_remote_url",
     "open_async",
+    "open_dap",
+    "open_nczarr",
     "open_remote",
     "to_virtual_references",
     "to_virtual_references_json",

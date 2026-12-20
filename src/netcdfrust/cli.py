@@ -846,12 +846,24 @@ def _cmd_ops(args: argparse.Namespace) -> int:
         print(rep["json"])
         return 0
     if args.command == "subset":
+        slabs = _parse_hyperslab_args(args.hyperslab)
+        if _is_virtual_target(args.input) or _is_nczarr_write_path(args.output):
+            rep = _transfer_virtual_dataset(
+                args.input,
+                args.output,
+                variables=_parse_csv(args.variables),
+                groups=_parse_csv(args.groups),
+                hyperslab=slabs,
+                dry_run=args.dry_run,
+            )
+            print(json.dumps(rep))
+            return 0
         rep = subset_netcdf(
             args.input,
             args.output,
             variables=_parse_csv(args.variables),
             groups=_parse_csv(args.groups),
-            hyperslab=_parse_hyperslab_args(args.hyperslab),
+            hyperslab=slabs,
             fix_unlimited=args.fix_unlimited or None,
             make_unlimited=args.make_unlimited or None,
             fix_all_unlimited=args.fix_all_unlimited,
@@ -1027,10 +1039,368 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return combined_code
 
 
+def _is_virtual_target(path: str) -> bool:
+    from .remote import is_dap_url, is_nczarr_uri_or_path
+
+    return is_dap_url(path) or is_nczarr_uri_or_path(path)
+
+
+def _is_nczarr_write_path(path: str) -> bool:
+    from .remote import is_nczarr_write_target
+
+    return is_nczarr_write_target(path)
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if hasattr(value, "tolist"):
+        return _json_safe(value.tolist())
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def _cdl_dtype_name(dtype_str: str) -> str:
+    return {
+        "int8": "byte",
+        "uint8": "ubyte",
+        "int16": "short",
+        "uint16": "ushort",
+        "int32": "int",
+        "uint32": "uint",
+        "int64": "int64",
+        "uint64": "uint64",
+        "float32": "float",
+        "float64": "double",
+        "bool": "ubyte",
+    }.get(dtype_str, dtype_str)
+
+
+def _format_cdl_scalar(value: Any) -> str:
+    if isinstance(value, bytes):
+        return json.dumps(value.decode("utf-8", errors="replace"))
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_format_cdl_scalar(v) for v in value)
+    if hasattr(value, "tolist") and not isinstance(value, (int, float)):
+        return _format_cdl_scalar(value.tolist())
+    return str(value)
+
+
+def _write_virtual_dataset(
+    output_path: str,
+    dims: list[tuple[str, int]],
+    var_records: list[dict[str, Any]],
+    global_attrs: dict[str, Any],
+    *,
+    kind: str | None = None,
+    chunks: list[int] | None = None,
+    deflate: int | None = None,
+    shuffle: bool = False,
+    fletcher32: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    plan = {
+        "output": output_path,
+        "format": kind or ("nczarr_v2" if _is_nczarr_write_path(output_path) else "NETCDF4"),
+        "dimensions": {name: size for name, size in dims},
+        "variables": [r["name"] for r in var_records],
+        "dry_run": bool(dry_run),
+    }
+    if dry_run:
+        return plan
+
+    import numpy as np  # noqa: TID251
+
+    if _is_nczarr_write_path(output_path):
+        from ._netcdfrust_rs import NczarrWriterHandle
+
+        zfmt = (kind or "nczarr_v2").strip().lower()
+        writer = NczarrWriterHandle.create(output_path, format=zfmt, consolidate=True)
+        for dname, dsize in dims:
+            writer.define_dimension("", dname, int(dsize), is_unlimited=False)
+        for ak, av in global_attrs.items():
+            writer.set_group_attribute("", ak, _json_safe(av))
+        for rec in var_records:
+            arr = np.asarray(rec["array"])
+            le_dt = arr.dtype.newbyteorder("<")
+            arr_le = arr.astype(le_dt, copy=False) if arr.ndim == 0 else np.ascontiguousarray(arr, dtype=le_dt)
+            codecs: list[dict[str, Any]] = []
+            if deflate is not None and deflate > 0:
+                codec_name = (
+                    "gzip" if zfmt in ("zarr_v3", "zarrv3", "zarr3", "v3", "zarr") else "zlib"
+                )
+                codecs.append({"name": codec_name, "level": int(deflate)})
+            var_chunks = None
+            if chunks is not None and len(chunks) == arr.ndim:
+                var_chunks = [max(1, min(int(c), int(s))) for c, s in zip(chunks, arr.shape, strict=True)]
+            elif arr.ndim > 0:
+                var_chunks = [max(1, int(s)) for s in arr.shape]
+            clean_attrs = {k: _json_safe(v) for k, v in rec["attrs"].items()}
+            fill_bytes: bytes | None = None
+            if "_FillValue" in rec["attrs"]:
+                try:
+                    fill_bytes = np.asarray(rec["attrs"]["_FillValue"], dtype=le_dt).tobytes()
+                except (TypeError, ValueError):
+                    fill_bytes = None
+            writer.define_variable(
+                "",
+                rec["name"],
+                arr_le.dtype.str,
+                list(rec["dims"]),
+                chunk_shape=var_chunks,
+                fill_value=fill_bytes,
+                codecs=codecs or None,
+                is_scalar=arr.ndim == 0,
+                attrs=clean_attrs,
+            )
+            writer.write_variable(rec["name"], arr_le.tobytes())
+        writer.finish()
+        return plan
+
+    from .write import to_netcdf
+
+    payload: dict[str, Any] = {
+        "dims": {name: int(size) for name, size in dims},
+        "vars": {},
+        "attrs": {k: _json_safe(v) for k, v in global_attrs.items()},
+    }
+    enc_map: dict[str, dict[str, Any]] = {}
+    for rec in var_records:
+        arr = np.asarray(rec["array"])
+        if arr.dtype == np.bool_:
+            arr = arr.astype(np.uint8)
+        payload["vars"][rec["name"]] = (
+            tuple(rec["dims"]),
+            arr,
+            dict(rec["attrs"]),
+        )
+        var_enc: dict[str, Any] = {}
+        if chunks is not None and len(chunks) == arr.ndim:
+            var_enc["chunksizes"] = tuple(
+                max(1, min(int(c), int(s))) for c, s in zip(chunks, arr.shape, strict=True)
+            )
+        if deflate is not None:
+            var_enc["zlib"] = deflate > 0
+            var_enc["complevel"] = int(deflate)
+        if shuffle:
+            var_enc["shuffle"] = True
+        if fletcher32:
+            var_enc["fletcher32"] = True
+        if var_enc:
+            enc_map[rec["name"]] = var_enc
+    res = to_netcdf(
+        payload,
+        output_path,
+        format=kind or "NETCDF4",
+        encoding=enc_map or None,
+    )
+    plan["result"] = _json_safe(res)
+    return plan
+
+
+def _transfer_virtual_dataset(
+    input_path: str,
+    output_path: str,
+    *,
+    variables: list[str] | None = None,
+    groups: list[str] | None = None,
+    hyperslab: dict[str, tuple[int | None, int | None, int | None]] | None = None,
+    kind: str | None = None,
+    chunks: list[int] | None = None,
+    deflate: int | None = None,
+    shuffle: bool = False,
+    fletcher32: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    from .dataset import open as open_nc
+
+    group_arg = groups[0] if groups else None
+    with open_nc(input_path, group=group_arg) as ds:
+        if variables is not None:
+            selected = list(variables)
+            for name in list(selected):
+                if name not in ds.variables:
+                    raise KeyError(f"variable {name!r} not found")
+                for dname in ds.variables[name].dimensions:
+                    if dname in ds.variables and dname not in selected:
+                        selected.append(dname)
+        else:
+            selected = list(ds.variables.keys())
+
+        dim_sizes: dict[str, int] = {name: int(dim.size) for name, dim in ds.dimensions.items()}
+        var_records: list[dict[str, Any]] = []
+        used_dims: list[str] = []
+        for name in selected:
+            var = ds.variables[name]
+            for dname in var.dimensions:
+                if dname not in used_dims:
+                    used_dims.append(dname)
+            if dry_run:
+                var_records.append({"name": name, "dims": list(var.dimensions), "attrs": dict(var.attrs)})
+                continue
+            if hyperslab:
+                key_parts: list[slice] = []
+                for dname in var.dimensions:
+                    if dname in hyperslab:
+                        st, sp, stride = hyperslab[dname]
+                        key_parts.append(slice(st, sp, stride))
+                    else:
+                        key_parts.append(slice(None))
+                key: Any = tuple(key_parts) if var.ndim > 0 else ()
+                data = var[key]
+            else:
+                data = var.read()
+            for dname, extent in zip(var.dimensions, data.shape, strict=True):
+                dim_sizes[dname] = int(extent)
+            var_records.append(
+                {
+                    "name": name,
+                    "dims": list(var.dimensions),
+                    "array": data,
+                    "attrs": dict(var.attrs),
+                }
+            )
+        dims_list = [(dname, dim_sizes[dname]) for dname in used_dims]
+        return _write_virtual_dataset(
+            output_path,
+            dims_list,
+            var_records,
+            dict(ds.attrs),
+            kind=kind,
+            chunks=chunks,
+            deflate=deflate,
+            shuffle=shuffle,
+            fletcher32=fletcher32,
+            dry_run=dry_run,
+        )
+
+
+def _dump_virtual_dataset(args: argparse.Namespace) -> int:
+    from xml.sax.saxutils import escape, quoteattr
+
+    from .dataset import open as open_nc
+
+    requested_groups = _parse_csv(args.groups)
+    requested_vars = _parse_csv(args.variables)
+    group_arg = requested_groups[0] if requested_groups else None
+    header_only = bool(args.header_only)
+    coord_only = bool(args.coord_data_only or args.iso_times_coords)
+
+    with open_nc(args.path, group=group_arg) as ds:
+        fmt = ds.file_format
+        if args.kind:
+            _emit_output(f"{fmt}\n", args.output, end="")
+            return 0
+        dims = {name: int(dim.size) for name, dim in ds.dimensions.items()}
+        global_attrs = dict(ds.attrs)
+        if requested_vars is not None:
+            names = [n for n in requested_vars if n in ds.variables]
+            missing = [n for n in requested_vars if n not in ds.variables]
+            if missing:
+                raise KeyError(f"variable(s) not found: {', '.join(missing)}")
+        else:
+            names = list(ds.variables.keys())
+        vars_meta: list[dict[str, Any]] = []
+        for name in names:
+            var = ds.variables[name]
+            is_coord = len(var.dimensions) == 1 and var.dimensions[0] == name
+            include_data = (not header_only) and (not coord_only or is_coord)
+            entry: dict[str, Any] = {
+                "name": name,
+                "dimensions": list(var.dimensions),
+                "shape": [int(s) for s in var.shape],
+                "dtype": str(var.dtype),
+                "attrs": {k: _json_safe(v) for k, v in var.attrs.items()},
+            }
+            if include_data:
+                entry["data"] = _json_safe(var.read())
+            vars_meta.append(entry)
+
+    if args.json:
+        payload = {
+            "path": args.path,
+            "format": fmt,
+            "dimensions": dims,
+            "attributes": {k: _json_safe(v) for k, v in global_attrs.items()},
+            "variables": vars_meta,
+        }
+        _emit_output(json.dumps(payload, indent=2), args.output)
+        return 0
+
+    if args.ncml:
+        lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f'<netcdf xmlns="http://www.unidata.ucar.edu/namespaces/netcdf/ncml-2.2" location={quoteattr(args.path)}>',
+        ]
+        for dname, dsize in dims.items():
+            lines.append(f'  <dimension name={quoteattr(dname)} length="{dsize}" />')
+        for ak, av in global_attrs.items():
+            lines.append(f'  <attribute name={quoteattr(ak)} value={quoteattr(str(_json_safe(av)))} />')
+        for entry in vars_meta:
+            shape_str = " ".join(entry["dimensions"])
+            lines.append(
+                f'  <variable name={quoteattr(entry["name"])} shape={quoteattr(shape_str)} '
+                f'type={quoteattr(_cdl_dtype_name(entry["dtype"]))}>'
+            )
+            for ak, av in entry["attrs"].items():
+                lines.append(f'    <attribute name={quoteattr(ak)} value={quoteattr(str(av))} />')
+            if "data" in entry:
+                lines.append(f'    <values>{escape(_format_cdl_scalar(entry["data"]))}</values>')
+            lines.append("  </variable>")
+        lines.append("</netcdf>")
+        _emit_output("\n".join(lines) + "\n", args.output, end="")
+        return 0
+
+    base_name = args.path.split("#", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "dataset"
+    lines = [f"netcdf {base_name} {{", "dimensions:"]
+    for dname, dsize in dims.items():
+        lines.append(f"\t{dname} = {dsize} ;")
+    lines.append("variables:")
+    for entry in vars_meta:
+        dim_list = ", ".join(entry["dimensions"])
+        lines.append(f"\t{_cdl_dtype_name(entry['dtype'])} {entry['name']}({dim_list}) ;")
+        for ak, av in entry["attrs"].items():
+            lines.append(f"\t\t{entry['name']}:{ak} = {_format_cdl_scalar(av)} ;")
+    if global_attrs:
+        lines.append("\n// global attributes:")
+        for ak, av in global_attrs.items():
+            lines.append(f"\t\t:{ak} = {_format_cdl_scalar(av)} ;")
+    if not header_only:
+        lines.append("data:")
+        for entry in vars_meta:
+            if "data" in entry:
+                lines.append(f" {entry['name']} = {_format_cdl_scalar(entry['data'])} ;")
+    lines.append("}")
+    _emit_output("\n".join(lines) + "\n", args.output, end="")
+    return 0
+
+
 def _cmd_copy(args: argparse.Namespace) -> int:
     from ._netcdfrust_rs import convert_netcdf_kind, rechunk_netcdf
 
     chunks = _parse_chunk_spec(args.chunks)
+    if _is_virtual_target(args.input) or _is_nczarr_write_path(args.output):
+        rep = _transfer_virtual_dataset(
+            args.input,
+            args.output,
+            kind=args.kind,
+            chunks=chunks,
+            deflate=args.deflate,
+            shuffle=bool(args.shuffle),
+            fletcher32=bool(args.fletcher32),
+            dry_run=args.dry_run,
+        )
+        _emit_output(json.dumps(rep), None)
+        return 0
     if args.kind is not None:
         rep = convert_netcdf_kind(
             args.input,
@@ -1115,6 +1485,8 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     if mode_flags > 1:
         print("error: -k, -x, and --json are mutually exclusive", file=sys.stderr)
         return 2
+    if _is_virtual_target(args.path):
+        return _dump_virtual_dataset(args)
     output_format = "kind" if args.kind else "ncml" if args.ncml else "json" if args.json else "cdl"
     try:
         precision = _parse_precision(args.precision)
