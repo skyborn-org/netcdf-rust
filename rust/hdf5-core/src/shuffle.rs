@@ -171,28 +171,29 @@ fn unshuffle_2(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize, swap: bool) {
     let Some([p0, p1]) = split_planes::<2>(src, n, swap) else {
         return;
     };
-    let mut done = 0usize;
     #[cfg(target_arch = "x86_64")]
-    {
+    let done = {
+        let mut d = 0usize;
         if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime.
-            done = unsafe { unshuffle_2_avx2(p0, p1, dst, n) };
+            d = unsafe { unshuffle_2_avx2(p0, p1, dst, n) };
         }
-        let rem = n.saturating_sub(done);
+        let rem = n.saturating_sub(d);
         if rem >= 16 {
-            let td = dst.get_mut(done.saturating_mul(2)..).unwrap_or(&mut []);
-            done = done.saturating_add(unshuffle_2_sse2(
-                p0.get(done..).unwrap_or(&[]),
-                p1.get(done..).unwrap_or(&[]),
+            let td = dst.get_mut(d.saturating_mul(2)..).unwrap_or(&mut []);
+            d = d.saturating_add(unshuffle_2_sse2(
+                p0.get(d..).unwrap_or(&[]),
+                p1.get(d..).unwrap_or(&[]),
                 td,
                 rem,
             ));
         }
-    }
+        d
+    };
     #[cfg(target_arch = "aarch64")]
-    {
-        done = unshuffle_2_neon(p0, p1, dst, n);
-    }
+    let done = unshuffle_2_neon(p0, p1, dst, n);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0usize;
 
     let tail_dst = dst.get_mut(done.saturating_mul(2)..).unwrap_or(&mut []);
     let t0 = p0.get(done..).unwrap_or(&[]);
@@ -209,29 +210,30 @@ fn unshuffle_4(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize, swap: bool) {
     let Some([p0, p1, p2, p3]) = split_planes::<4>(src, n, swap) else {
         return;
     };
-    let mut done = 0usize;
     #[cfg(target_arch = "x86_64")]
-    {
+    let done = {
+        let mut d = 0usize;
         if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime.
-            done = unsafe { unshuffle_4_avx2([p0, p1, p2, p3], dst, n) };
+            d = unsafe { unshuffle_4_avx2([p0, p1, p2, p3], dst, n) };
         }
-        let rem = n.saturating_sub(done);
+        let rem = n.saturating_sub(d);
         if rem >= 16 {
             let tail_p = [
-                p0.get(done..).unwrap_or(&[]),
-                p1.get(done..).unwrap_or(&[]),
-                p2.get(done..).unwrap_or(&[]),
-                p3.get(done..).unwrap_or(&[]),
+                p0.get(d..).unwrap_or(&[]),
+                p1.get(d..).unwrap_or(&[]),
+                p2.get(d..).unwrap_or(&[]),
+                p3.get(d..).unwrap_or(&[]),
             ];
-            let td = dst.get_mut(done.saturating_mul(4)..).unwrap_or(&mut []);
-            done = done.saturating_add(unshuffle_4_sse2(tail_p, td, rem));
+            let td = dst.get_mut(d.saturating_mul(4)..).unwrap_or(&mut []);
+            d = d.saturating_add(unshuffle_4_sse2(tail_p, td, rem));
         }
-    }
+        d
+    };
     #[cfg(target_arch = "aarch64")]
-    {
-        done = unshuffle_4_neon([p0, p1, p2, p3], dst, n);
-    }
+    let done = unshuffle_4_neon([p0, p1, p2, p3], dst, n);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0usize;
 
     let tail_dst = dst.get_mut(done.saturating_mul(4)..).unwrap_or(&mut []);
     for ((((out, &b0), &b1), &b2), &b3) in tail_dst
@@ -254,24 +256,25 @@ fn unshuffle_8(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize, swap: bool) {
     let Some(planes) = split_planes::<8>(src, n, swap) else {
         return;
     };
-    let mut done = 0usize;
     #[cfg(target_arch = "x86_64")]
-    {
+    let done = {
+        let mut d = 0usize;
         if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime.
-            done = unsafe { unshuffle_8_avx2(planes, dst, n) };
+            d = unsafe { unshuffle_8_avx2(planes, dst, n) };
         }
-        let rem = n.saturating_sub(done);
+        let rem = n.saturating_sub(d);
         if rem >= 16 {
-            let tail_p = planes.map(|p| p.get(done..).unwrap_or(&[]));
-            let td = dst.get_mut(done.saturating_mul(8)..).unwrap_or(&mut []);
-            done = done.saturating_add(unshuffle_8_sse2(tail_p, td, rem));
+            let tail_p = planes.map(|p| p.get(d..).unwrap_or(&[]));
+            let td = dst.get_mut(d.saturating_mul(8)..).unwrap_or(&mut []);
+            d = d.saturating_add(unshuffle_8_sse2(tail_p, td, rem));
         }
-    }
+        d
+    };
     #[cfg(target_arch = "aarch64")]
-    {
-        done = unshuffle_8_neon(planes, dst, n);
-    }
+    let done = unshuffle_8_neon(planes, dst, n);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0usize;
 
     let tail_dst = dst.get_mut(done.saturating_mul(8)..).unwrap_or(&mut []);
     for (elem_idx, out) in tail_dst.chunks_exact_mut(8).enumerate() {
@@ -309,27 +312,28 @@ fn shuffle_2(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize) {
     let Some([p0, p1]) = split_planes_mut::<2>(dst, n) else {
         return;
     };
-    let mut done = 0usize;
     #[cfg(target_arch = "x86_64")]
-    {
+    let done = {
+        let mut d = 0usize;
         if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime.
-            done = unsafe { shuffle_2_avx2(src, p0, p1, n) };
+            d = unsafe { shuffle_2_avx2(src, p0, p1, n) };
         }
-        let rem = n.saturating_sub(done);
+        let rem = n.saturating_sub(d);
         if rem >= 16 {
-            done = done.saturating_add(shuffle_2_sse2(
-                src.get(done.saturating_mul(2)..).unwrap_or(&[]),
-                p0.get_mut(done..).unwrap_or(&mut []),
-                p1.get_mut(done..).unwrap_or(&mut []),
+            d = d.saturating_add(shuffle_2_sse2(
+                src.get(d.saturating_mul(2)..).unwrap_or(&[]),
+                p0.get_mut(d..).unwrap_or(&mut []),
+                p1.get_mut(d..).unwrap_or(&mut []),
                 rem,
             ));
         }
-    }
+        d
+    };
     #[cfg(target_arch = "aarch64")]
-    {
-        done = shuffle_2_neon(src, p0, p1, n);
-    }
+    let done = shuffle_2_neon(src, p0, p1, n);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0usize;
 
     let tail_src = src.get(done.saturating_mul(2)..).unwrap_or(&[]);
     for ((elem, o0), o1) in tail_src
@@ -348,31 +352,32 @@ fn shuffle_4(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize) {
     let Some([p0, p1, p2, p3]) = split_planes_mut::<4>(dst, n) else {
         return;
     };
-    let mut done = 0usize;
     #[cfg(target_arch = "x86_64")]
-    {
+    let done = {
+        let mut d = 0usize;
         if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime.
-            done = unsafe { shuffle_4_avx2(src, [p0, p1, p2, p3], n) };
+            d = unsafe { shuffle_4_avx2(src, [p0, p1, p2, p3], n) };
         }
-        let rem = n.saturating_sub(done);
+        let rem = n.saturating_sub(d);
         if rem >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
             let tp = [
-                p0.get_mut(done..).unwrap_or(&mut []),
-                p1.get_mut(done..).unwrap_or(&mut []),
-                p2.get_mut(done..).unwrap_or(&mut []),
-                p3.get_mut(done..).unwrap_or(&mut []),
+                p0.get_mut(d..).unwrap_or(&mut []),
+                p1.get_mut(d..).unwrap_or(&mut []),
+                p2.get_mut(d..).unwrap_or(&mut []),
+                p3.get_mut(d..).unwrap_or(&mut []),
             ];
             // SAFETY: SSSE3 availability verified at runtime.
-            done = done.saturating_add(unsafe {
-                shuffle_4_ssse3(src.get(done.saturating_mul(4)..).unwrap_or(&[]), tp, rem)
+            d = d.saturating_add(unsafe {
+                shuffle_4_ssse3(src.get(d.saturating_mul(4)..).unwrap_or(&[]), tp, rem)
             });
         }
-    }
+        d
+    };
     #[cfg(target_arch = "aarch64")]
-    {
-        done = shuffle_4_neon(src, [p0, p1, p2, p3], n);
-    }
+    let done = shuffle_4_neon(src, [p0, p1, p2, p3], n);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0usize;
 
     let tail_src = src.get(done.saturating_mul(4)..).unwrap_or(&[]);
     for ((((elem, o0), o1), o2), o3) in tail_src
@@ -395,30 +400,31 @@ fn shuffle_8(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize) {
     let Some(mut planes) = split_planes_mut::<8>(dst, n) else {
         return;
     };
-    let mut done = 0usize;
     #[cfg(target_arch = "x86_64")]
-    {
+    let done = {
+        let mut d = 0usize;
         if n >= 16 && std::arch::is_x86_feature_detected!("avx2") {
             let view = planes.each_mut().map(|p| &mut **p);
             // SAFETY: AVX2 availability verified at runtime.
-            done = unsafe { shuffle_8_avx2(src, view, n) };
+            d = unsafe { shuffle_8_avx2(src, view, n) };
         }
-        let rem = n.saturating_sub(done);
+        let rem = n.saturating_sub(d);
         if rem >= 8 && std::arch::is_x86_feature_detected!("ssse3") {
-            let tp = planes
-                .each_mut()
-                .map(|p| p.get_mut(done..).unwrap_or(&mut []));
+            let tp = planes.each_mut().map(|p| p.get_mut(d..).unwrap_or(&mut []));
             // SAFETY: SSSE3 availability verified at runtime.
-            done = done.saturating_add(unsafe {
-                shuffle_8_ssse3(src.get(done.saturating_mul(8)..).unwrap_or(&[]), tp, rem)
+            d = d.saturating_add(unsafe {
+                shuffle_8_ssse3(src.get(d.saturating_mul(8)..).unwrap_or(&[]), tp, rem)
             });
         }
-    }
+        d
+    };
     #[cfg(target_arch = "aarch64")]
-    {
+    let done = {
         let view = planes.each_mut().map(|p| &mut **p);
-        done = shuffle_8_neon(src, view, n);
-    }
+        shuffle_8_neon(src, view, n)
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0usize;
 
     let tail_src = src.get(done.saturating_mul(8)..).unwrap_or(&[]);
     let [p0, p1, p2, p3, p4, p5, p6, p7] = planes;

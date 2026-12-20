@@ -235,10 +235,9 @@ fn copy_swap_generic_uninit(
 /// (in-place) or the two ranges must not overlap.
 #[inline]
 unsafe fn swap_raw_dispatched(src: *const u8, dst: *mut u8, len: usize, elem_size: usize) {
-    let mut offset = 0usize;
-
     #[cfg(target_arch = "x86_64")]
-    {
+    let offset = {
+        let mut off = 0usize;
         if len >= 16 {
             let mask = match elem_size {
                 2 => &MASK_2,
@@ -247,24 +246,26 @@ unsafe fn swap_raw_dispatched(src: *const u8, dst: *mut u8, len: usize, elem_siz
             };
             if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: caller guarantees valid `len` bytes and AVX2 was verified.
-                offset = unsafe { swap_raw_avx2(src, dst, len, mask) };
+                off = unsafe { swap_raw_avx2(src, dst, len, mask) };
             }
-            let rem = len.saturating_sub(offset);
+            let rem = len.saturating_sub(off);
             if rem >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
                 // SAFETY: caller guarantees valid remaining bytes and SSSE3 was verified.
-                let done = unsafe { swap_raw_ssse3(src.add(offset), dst.add(offset), rem, mask) };
-                offset = offset.saturating_add(done);
+                let done = unsafe { swap_raw_ssse3(src.add(off), dst.add(off), rem, mask) };
+                off = off.saturating_add(done);
             }
         }
-    }
-
+        off
+    };
     #[cfg(target_arch = "aarch64")]
-    {
-        if len >= 16 {
-            // SAFETY: NEON is mandatory on aarch64 and caller guarantees valid `len` bytes.
-            offset = unsafe { swap_raw_neon(src, dst, len, elem_size) };
-        }
-    }
+    let offset = if len >= 16 {
+        // SAFETY: NEON is mandatory on aarch64 and caller guarantees valid `len` bytes.
+        unsafe { swap_raw_neon(src, dst, len, elem_size) }
+    } else {
+        0usize
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let offset = 0usize;
 
     // SAFETY: `offset <= len`, both `offset` and `len` are multiples of `elem_size`,
     // and caller guarantees valid read/write ranges with identical or disjoint pointers.
