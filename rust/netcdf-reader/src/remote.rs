@@ -11,8 +11,11 @@ use hdf5_reader::storage_async::{
 };
 use hdf5_reader::{BlockCacheStorage, Storage, StorageBuffer};
 use netcdf_dap::limits::DapLimits;
+use netcdf_dap::signing::{
+    is_object_store_uri, resolve_object_store_uri, ObjectStoreConfig, SigningTransport,
+};
 use netcdf_dap::transport::{
-    parse_content_length_value, parse_content_range_header, DapRequest, DapTransport,
+    parse_content_length_value, parse_content_range_header, DapRequest, DapResponse, DapTransport,
     HttpClientConfig, StdHttpTransport,
 };
 use netcdf_dap::url::ParsedUrl;
@@ -152,6 +155,66 @@ fn check_identity_encoding(resp: &netcdf_dap::transport::DapResponse, url: &str)
     Ok(())
 }
 
+fn validate_206_response(
+    resp: &DapResponse,
+    url: &str,
+    offset: u64,
+    len: usize,
+    expected_total: Option<u64>,
+) -> Result<Option<u64>> {
+    check_identity_encoding(resp, url)?;
+    let needed = u64::try_from(len).map_err(|_| Error::UnexpectedEof {
+        offset,
+        needed: u64::MAX,
+        available: 0,
+    })?;
+    let end_inclusive = offset
+        .checked_add(needed)
+        .and_then(|end| end.checked_sub(1))
+        .ok_or_else(|| Error::InvalidData(format!("invalid byte range for '{url}'")))?;
+    let cr = resp.header("content-range").ok_or_else(|| {
+        Error::InvalidData(format!(
+            "HTTP 206 response for '{url}' is missing Content-Range header for requested {offset}-{end_inclusive}"
+        ))
+    })?;
+    let (span_opt, total_opt) = parse_content_range_header(cr).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "HTTP 206 response for '{url}' had invalid Content-Range '{cr}'"
+        ))
+    })?;
+    let (start, end) = span_opt.ok_or_else(|| {
+        Error::InvalidData(format!(
+            "HTTP 206 response for '{url}' had unsatisfied Content-Range '{cr}'"
+        ))
+    })?;
+    if start != offset || end != end_inclusive {
+        return Err(Error::InvalidData(format!(
+            "HTTP 206 Content-Range '{cr}' did not match requested {offset}-{end_inclusive}"
+        )));
+    }
+    if let Some(total) = total_opt {
+        if let Some(exp) = expected_total {
+            if total != exp {
+                return Err(Error::InvalidData(format!(
+                    "remote resource length changed ({exp} -> {total}) for '{url}'"
+                )));
+            }
+        } else if total <= end_inclusive {
+            return Err(Error::InvalidData(format!(
+                "HTTP 206 Content-Range '{cr}' total length does not cover {offset}-{end_inclusive}"
+            )));
+        }
+    }
+    if resp.body.len() != len {
+        return Err(Error::UnexpectedEof {
+            offset,
+            needed,
+            available: resp.body.len() as u64,
+        });
+    }
+    Ok(total_opt)
+}
+
 fn probe_remote_len(
     url: &str,
     transport: &dyn DapTransport,
@@ -192,21 +255,10 @@ fn probe_remote_len(
         .fetch_add(resp.body.len() as u64, Ordering::Relaxed);
     match resp.status {
         206 => {
-            check_identity_encoding(&resp, url)?;
-            let content_range = resp.header("content-range").ok_or_else(|| {
-                Error::InvalidData(format!(
-                    "HTTP 206 probe for '{url}' missing Content-Range header"
-                ))
-            })?;
-            let (_span, total_opt) =
-                parse_content_range_header(content_range).ok_or_else(|| {
-                    Error::InvalidData(format!(
-                        "HTTP 206 probe for '{url}' has invalid Content-Range '{content_range}'"
-                    ))
-                })?;
+            let total_opt = validate_206_response(&resp, url, 0, 1, None)?;
             total_opt.ok_or_else(|| {
                 Error::InvalidData(format!(
-                    "HTTP 206 probe for '{url}' omitted total length in Content-Range '{content_range}'"
+                    "HTTP 206 probe for '{url}' omitted total length in Content-Range"
                 ))
             })
         }
@@ -250,22 +302,62 @@ pub struct HttpRangeStorage {
 }
 
 impl HttpRangeStorage {
-    /// Open an `http://` URL using [`StdHttpTransport`], probing length via `HEAD`
-    /// (falling back to `GET Range: bytes=0-0`).
+    /// Open an `http://`, `https://` (when [`HttpClientConfig::tls_connector`] is set),
+    /// or cloud object-store URI (`s3://`, `gs://`, `gcs://`, `az://`, `abfs://`, `abfss://`)
+    /// using [`StdHttpTransport`], probing length via `HEAD` (falling back to `GET Range: bytes=0-0`).
     ///
-    /// Unsupported schemes such as `https://`, `s3://`, or `gs://` return
-    /// [`Error::UnsupportedFeature`] so callers can plug in a TLS-capable
-    /// [`DapTransport`] or the Python `obstore`/`fsspec`/`urllib` bridge.
+    /// `https://` without a configured `tls_connector` returns
+    /// [`Error::UnsupportedFeature`] so callers can plug in a `rustls` connector,
+    /// custom [`DapTransport`], or the Python `obstore`/`fsspec`/pooled-HTTPS bridge.
     pub fn open(url: &str, config: HttpRangeConfig) -> Result<Self> {
+        if is_object_store_uri(url) {
+            return Self::open_object_store(url, config, ObjectStoreConfig::default());
+        }
         let parsed = ParsedUrl::parse_raw_http(url).map_err(map_dap_err)?;
-        if parsed.scheme != "http" {
+        if parsed.scheme == "https" && config.http.tls_connector.is_none() {
+            return Err(Error::UnsupportedFeature(
+                "https:// requires HttpClientConfig::tls_connector (e.g. a rustls TlsConnector), a custom DapTransport, or the Python remote bridge".to_string(),
+            ));
+        }
+        if parsed.scheme != "http" && parsed.scheme != "https" {
             return Err(Error::UnsupportedFeature(format!(
-                "pure-Rust HttpRangeStorage supports direct http:// only; scheme '{}' requires a custom DapTransport or the Python remote bridge",
+                "pure-Rust HttpRangeStorage supports http://, https:// (with TlsConnector), and object-store URIs; scheme '{}' requires a custom DapTransport or the Python remote bridge",
                 parsed.scheme
             )));
         }
         let transport: Arc<dyn DapTransport> = Arc::new(StdHttpTransport::new(config.http.clone()));
         Self::open_with_transport(url, transport, config)
+    }
+
+    /// Open an `s3://`, `gs://`, `gcs://`, `az://`, `abfs://`, or `abfss://` object
+    /// using pure-Rust request signing over [`StdHttpTransport`].
+    pub fn open_object_store(
+        uri: &str,
+        config: HttpRangeConfig,
+        store_config: ObjectStoreConfig,
+    ) -> Result<Self> {
+        let resolved = resolve_object_store_uri(uri, &store_config).map_err(map_dap_err)?;
+        if resolved.parsed.scheme == "https" && config.http.tls_connector.is_none() {
+            return Err(Error::UnsupportedFeature(format!(
+                "object-store URI '{uri}' resolved to https:// which requires HttpClientConfig::tls_connector (e.g. a rustls TlsConnector)"
+            )));
+        }
+        let http = StdHttpTransport::new(config.http.clone());
+        let signed: Arc<dyn DapTransport> = Arc::new(SigningTransport::new(http, resolved.clone()));
+        Self::open_with_transport(&resolved.url, signed, config)
+    }
+
+    /// Open an object-store URI over a caller-provided [`DapTransport`] (e.g. mock or custom TLS).
+    pub fn open_object_store_with_transport(
+        uri: &str,
+        transport: Arc<dyn DapTransport>,
+        config: HttpRangeConfig,
+        store_config: ObjectStoreConfig,
+    ) -> Result<Self> {
+        let resolved = resolve_object_store_uri(uri, &store_config).map_err(map_dap_err)?;
+        let signed: Arc<dyn DapTransport> =
+            Arc::new(SigningTransport::new(transport, resolved.clone()));
+        Self::open_with_transport(&resolved.url, signed, config)
     }
 
     /// Open a remote URL using a caller-provided [`DapTransport`] (e.g. TLS or mock).
@@ -351,45 +443,7 @@ impl HttpRangeStorage {
 
         match resp.status {
             206 => {
-                check_identity_encoding(&resp, &self.url)?;
-                let cr = resp.header("content-range").ok_or_else(|| {
-                    Error::InvalidData(format!(
-                        "HTTP 206 response for '{}' is missing Content-Range header for requested {offset}-{end_inclusive}",
-                        self.url
-                    ))
-                })?;
-                let (span_opt, total_opt) = parse_content_range_header(cr).ok_or_else(|| {
-                    Error::InvalidData(format!(
-                        "HTTP 206 response for '{}' had invalid Content-Range '{cr}'",
-                        self.url
-                    ))
-                })?;
-                let (start, end) = span_opt.ok_or_else(|| {
-                    Error::InvalidData(format!(
-                        "HTTP 206 response for '{}' had unsatisfied Content-Range '{cr}'",
-                        self.url
-                    ))
-                })?;
-                if start != offset || end != end_inclusive {
-                    return Err(Error::InvalidData(format!(
-                        "HTTP 206 Content-Range '{cr}' did not match requested {offset}-{end_inclusive}"
-                    )));
-                }
-                if let Some(total) = total_opt {
-                    if total != self.len {
-                        return Err(Error::InvalidData(format!(
-                            "remote resource length changed ({} -> {total}) for '{}'",
-                            self.len, self.url
-                        )));
-                    }
-                }
-                if resp.body.len() != len {
-                    return Err(Error::UnexpectedEof {
-                        offset,
-                        needed,
-                        available: resp.body.len() as u64,
-                    });
-                }
+                let _ = validate_206_response(&resp, &self.url, offset, len, Some(self.len))?;
                 Ok(resp.body)
             }
             200 => {
@@ -661,7 +715,12 @@ impl NcFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netcdf_dap::DapResponse;
+    use netcdf_dap::signing::{AzureAuth, S3Credentials};
+    use netcdf_dap::tls::{TlsConnector, TlsStream};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
 
     struct StaticResponseTransport {
         status: u16,
@@ -682,6 +741,169 @@ mod tests {
                 body: self.body.clone(),
             })
         }
+    }
+
+    struct PassThroughTlsStream(TcpStream);
+
+    impl Read for PassThroughTlsStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for PassThroughTlsStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl TlsStream for PassThroughTlsStream {
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            self.0.set_read_timeout(timeout)
+        }
+
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+            self.0.set_write_timeout(timeout)
+        }
+    }
+
+    struct LoopbackTlsConnector {
+        handshakes: AtomicUsize,
+        last_sni: Mutex<Option<String>>,
+    }
+
+    impl TlsConnector for LoopbackTlsConnector {
+        fn connect(
+            &self,
+            server_name: &str,
+            stream: TcpStream,
+        ) -> netcdf_dap::Result<Box<dyn TlsStream>> {
+            self.handshakes.fetch_add(1, Ordering::SeqCst);
+            *self.last_sni.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(server_name.to_string());
+            Ok(Box::new(PassThroughTlsStream(stream)))
+        }
+    }
+
+    fn spawn_keep_alive_range_server(
+        payload: Vec<u8>,
+        delay: Duration,
+    ) -> (
+        u16,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = listener.set_nonblocking(true);
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let inf_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_seen);
+        let handle = thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let data = payload.clone();
+                        let inf = Arc::clone(&inf_srv);
+                        let mx = Arc::clone(&max_srv);
+                        conns.push(thread::spawn(move || {
+                            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                            loop {
+                                let mut buf = Vec::with_capacity(512);
+                                let mut tmp = [0u8; 512];
+                                let ok = loop {
+                                    match sock.read(&mut tmp) {
+                                        Ok(0) => break false,
+                                        Ok(n) => {
+                                            buf.extend_from_slice(&tmp[..n]);
+                                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                                break true;
+                                            }
+                                        }
+                                        Err(_) => break false,
+                                    }
+                                };
+                                if !ok {
+                                    break;
+                                }
+                                let txt = String::from_utf8_lossy(&buf);
+                                let first = txt.lines().next().unwrap_or("");
+                                let is_head = first.starts_with("HEAD ");
+                                let range_hdr = txt.lines().find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("range")
+                                        .then(|| v.trim().to_string())
+                                });
+                                if is_head {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                        data.len()
+                                    );
+                                    if sock.write_all(resp.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                                mx.fetch_max(cur, Ordering::SeqCst);
+                                if !delay.is_zero() {
+                                    thread::sleep(delay);
+                                }
+                                let resp = if let Some(rh) = range_hdr
+                                    .and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                                {
+                                    let (a, b) = rh.split_once('-').unwrap_or(("0", "0"));
+                                    let start = a.parse::<usize>().unwrap_or(0);
+                                    let end = b
+                                        .parse::<usize>()
+                                        .unwrap_or(0)
+                                        .min(data.len().saturating_sub(1));
+                                    let body = &data[start..=end];
+                                    let mut out = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                        data.len(),
+                                        body.len()
+                                    )
+                                    .into_bytes();
+                                    out.extend_from_slice(body);
+                                    out
+                                } else {
+                                    let mut out = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                        data.len()
+                                    )
+                                    .into_bytes();
+                                    out.extend_from_slice(&data);
+                                    out
+                                };
+                                inf.fetch_sub(1, Ordering::SeqCst);
+                                if sock.write_all(&resp).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+        (port, stop, max_seen, handle)
     }
 
     #[test]
@@ -720,6 +942,40 @@ mod tests {
             Err(Error::InvalidData(_))
         ));
 
+        let wrong_span = Arc::new(StaticResponseTransport {
+            status: 206,
+            headers: vec![("Content-Range".into(), "bytes 1-4/8".into())],
+            body: vec![1, 2, 3, 4],
+        });
+        let storage = HttpRangeStorage::with_known_len(
+            "http://example.invalid/a.nc",
+            8,
+            wrong_span,
+            HttpRangeConfig::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            storage.fetch_exact_range(0, 4),
+            Err(Error::InvalidData(_))
+        ));
+
+        let changed_total = Arc::new(StaticResponseTransport {
+            status: 206,
+            headers: vec![("Content-Range".into(), "bytes 0-3/12".into())],
+            body: vec![1, 2, 3, 4],
+        });
+        let storage = HttpRangeStorage::with_known_len(
+            "http://example.invalid/a.nc",
+            8,
+            changed_total,
+            HttpRangeConfig::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            storage.fetch_exact_range(0, 4),
+            Err(Error::InvalidData(_))
+        ));
+
         let valid = Arc::new(StaticResponseTransport {
             status: 206,
             headers: vec![("Content-Range".into(), "bytes 0-3/8".into())],
@@ -733,5 +989,185 @@ mod tests {
         )
         .unwrap();
         assert_eq!(storage.fetch_exact_range(0, 4).unwrap(), vec![1, 2, 3, 4]);
+
+        // Probe must reject mismatched Content-Range span on bytes=0-0.
+        let bad_probe = Arc::new(StaticResponseTransport {
+            status: 206,
+            headers: vec![("Content-Range".into(), "bytes 2-2/8".into())],
+            body: vec![42],
+        });
+        let cfg = HttpRangeConfig::default();
+        assert!(probe_remote_len(
+            "http://example.invalid/a.nc",
+            bad_probe.as_ref(),
+            &cfg,
+            &AtomicRemoteStats::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn https_tls_connector_and_concurrent_keep_alive_ranges() {
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let (port, stop, max_seen, handle) =
+            spawn_keep_alive_range_server(payload.clone(), Duration::from_millis(15));
+        let connector = Arc::new(LoopbackTlsConnector {
+            handshakes: AtomicUsize::new(0),
+            last_sni: Mutex::new(None),
+        });
+        let mut cfg = HttpRangeConfig::default();
+        cfg.http.tls_connector = Some(Arc::clone(&connector) as Arc<dyn TlsConnector>);
+        cfg.coalesce = CoalescePolicy {
+            max_gap_bytes: 0,
+            max_coalesced_bytes: 128,
+            max_concurrency: 4,
+        };
+        let storage =
+            HttpRangeStorage::open(&format!("https://127.0.0.1:{port}/data.nc"), cfg).unwrap();
+        let ranges: Vec<(u64, usize)> = (0..8).map(|i| ((i * 512) as u64, 64)).collect();
+        let first = storage.read_ranges_concurrent(&ranges).unwrap();
+        let second = storage.read_ranges_concurrent(&ranges).unwrap();
+        for (i, buf) in first.iter().zip(second.iter()).enumerate() {
+            let start = i * 512;
+            assert_eq!(buf.0.as_ref(), &payload[start..start + 64]);
+            assert_eq!(buf.1.as_ref(), &payload[start..start + 64]);
+        }
+        assert!(max_seen.load(Ordering::SeqCst) >= 2);
+        assert!(connector.handshakes.load(Ordering::SeqCst) <= 4);
+        assert_eq!(
+            connector
+                .last_sni
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref(),
+            Some("127.0.0.1")
+        );
+        drop(storage);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn object_store_signing_over_range_storage() {
+        struct CaptureAuthTransport {
+            auths: Mutex<Vec<String>>,
+            total: u64,
+        }
+        impl DapTransport for CaptureAuthTransport {
+            fn execute(
+                &self,
+                req: &DapRequest,
+                _limits: &DapLimits,
+            ) -> netcdf_dap::Result<DapResponse> {
+                if let Some((_, v)) = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                {
+                    self.auths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(v.clone());
+                }
+                if req.method == netcdf_dap::HttpMethod::Head {
+                    return Ok(DapResponse {
+                        status: 200,
+                        reason: "OK".into(),
+                        headers: vec![("Content-Length".into(), self.total.to_string())],
+                        body: vec![],
+                    });
+                }
+                Ok(DapResponse {
+                    status: 206,
+                    reason: "Partial Content".into(),
+                    headers: vec![("Content-Range".into(), format!("bytes 0-3/{}", self.total))],
+                    body: vec![10, 20, 30, 40],
+                })
+            }
+        }
+
+        // S3 SigV4
+        let cap_s3 = Arc::new(CaptureAuthTransport {
+            auths: Mutex::new(Vec::new()),
+            total: 16,
+        });
+        let mut s3_cfg = ObjectStoreConfig::default();
+        s3_cfg.s3.endpoint = Some("http://127.0.0.1:9000".into());
+        s3_cfg.s3.path_style = true;
+        s3_cfg.s3.credentials = Some(S3Credentials {
+            access_key_id: "AKIDEXAMPLE".into(),
+            secret_access_key: "SECRETEXAMPLE".into(),
+            session_token: Some("TOK".into()),
+        });
+        let s3_store = HttpRangeStorage::open_object_store_with_transport(
+            "s3://bucket/a.nc",
+            cap_s3.clone(),
+            HttpRangeConfig::default(),
+            s3_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            s3_store.fetch_exact_range(0, 4).unwrap(),
+            vec![10, 20, 30, 40]
+        );
+        assert!(cap_s3
+            .auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|a| a.starts_with("AWS4-HMAC-SHA256 ")));
+
+        // GCS Bearer
+        let cap_gs = Arc::new(CaptureAuthTransport {
+            auths: Mutex::new(Vec::new()),
+            total: 16,
+        });
+        let mut gs_cfg = ObjectStoreConfig::default();
+        gs_cfg.gcs.bearer_token = Some("ya29.mock".into());
+        let gs_store = HttpRangeStorage::open_object_store_with_transport(
+            "gs://bucket/a.nc",
+            cap_gs.clone(),
+            HttpRangeConfig::default(),
+            gs_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            gs_store.fetch_exact_range(0, 4).unwrap(),
+            vec![10, 20, 30, 40]
+        );
+        assert!(cap_gs
+            .auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|a| a == "Bearer ya29.mock"));
+
+        // Azure SharedKey
+        let cap_az = Arc::new(CaptureAuthTransport {
+            auths: Mutex::new(Vec::new()),
+            total: 16,
+        });
+        let mut az_cfg = ObjectStoreConfig::default();
+        az_cfg.azure.auth = AzureAuth::SharedKey {
+            account_name: "acct".into(),
+            account_key_b64: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".into(),
+        };
+        let az_store = HttpRangeStorage::open_object_store_with_transport(
+            "az://cont/a.nc",
+            cap_az.clone(),
+            HttpRangeConfig::default(),
+            az_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            az_store.fetch_exact_range(0, 4).unwrap(),
+            vec![10, 20, 30, 40]
+        );
+        assert!(cap_az
+            .auths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .all(|a| a.starts_with("SharedKey acct:")));
     }
 }
