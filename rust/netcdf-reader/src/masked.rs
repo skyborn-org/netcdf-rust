@@ -239,9 +239,17 @@ impl ResolvedMaskParams {
         var: &NcVariable,
         mask_default_fill: bool,
     ) -> Result<Option<Self>> {
-        let sign = SignParams::from_variable(var);
         let has_packing =
             var.attribute("scale_factor").is_some() || var.attribute("add_offset").is_some();
+        Self::try_from_variable_for_packing(var, mask_default_fill, has_packing)
+    }
+
+    pub(crate) fn try_from_variable_for_packing(
+        var: &NcVariable,
+        mask_default_fill: bool,
+        has_packing: bool,
+    ) -> Result<Option<Self>> {
+        let sign = SignParams::from_variable(var);
 
         let fill_value = if let Some((_, raw)) = parse_scalar_mask_attr(var, "_FillValue")? {
             Some(normalize_stored_scalar(raw, &var.dtype, sign))
