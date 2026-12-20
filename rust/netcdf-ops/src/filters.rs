@@ -40,8 +40,9 @@ pub fn parse_compression_spec(
         .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
     let shuffle_code = match shuffle {
         BloscShuffle::NoShuffle => 0u32,
-        BloscShuffle::Shuffle | BloscShuffle::Auto => 1u32,
+        BloscShuffle::Shuffle => 1u32,
         BloscShuffle::BitShuffle => 2u32,
+        BloscShuffle::Auto => u32::from(elem_size > 1),
     };
 
     let make_blosc = |id: u16, cname: BloscCname| -> FilterDescription {
@@ -389,4 +390,21 @@ pub fn write_netcdf_with_encoding(
         builder.write_seek(writer, opts)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blosc_auto_shuffle_maps_cleanly_by_elem_size() {
+        let f_u8 = parse_compression_spec("blosc_zstd", Some(5), Some(-1), None, 1).unwrap();
+        assert_eq!(f_u8[0].client_data[5], 0);
+
+        let f_zero = parse_compression_spec("blosc2_zstd", Some(5), Some(-1), None, 0).unwrap();
+        assert_eq!(f_zero[0].client_data[5], 0);
+
+        let f_f32 = parse_compression_spec("blosc2_zstd", Some(5), Some(-1), None, 4).unwrap();
+        assert_eq!(f_f32[0].client_data[5], 1);
+    }
 }
