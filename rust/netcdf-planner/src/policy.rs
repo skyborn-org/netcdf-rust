@@ -24,6 +24,10 @@ const DEFAULT_AUTO_FLOOR_BYTES: u64 = 16 * MIB;
 const DEFAULT_OPEN_READ_FRACTION: f64 = 0.50;
 const DEFAULT_OPEN_CHUNK_FRACTION: f64 = 0.25;
 const DEFAULT_OPEN_HEADER_FRACTION: f64 = 0.125;
+const DEFAULT_SCAN_IO_WORKERS: usize = 8;
+const DEFAULT_MAX_OPEN_FILES: usize = 256;
+const DEFAULT_MF_TARGET_CHUNK_BYTES: u64 = 16 * MIB;
+const DEFAULT_WRITE_BATCH_BYTES: u64 = 32 * MIB;
 
 /// Tunable policy thresholds and byte ceilings for chunk planning, worker-pool
 /// sizing, and closed-loop RSS governance.
@@ -47,6 +51,10 @@ pub struct PlannerPolicy {
     pub open_read_fraction: f64,
     pub open_chunk_fraction: f64,
     pub open_header_fraction: f64,
+    pub default_scan_io_workers: usize,
+    pub default_max_open_files: usize,
+    pub mf_target_chunk_bytes: u64,
+    pub default_write_batch_bytes: u64,
 }
 
 impl Default for PlannerPolicy {
@@ -70,6 +78,10 @@ impl Default for PlannerPolicy {
             open_read_fraction: DEFAULT_OPEN_READ_FRACTION,
             open_chunk_fraction: DEFAULT_OPEN_CHUNK_FRACTION,
             open_header_fraction: DEFAULT_OPEN_HEADER_FRACTION,
+            default_scan_io_workers: DEFAULT_SCAN_IO_WORKERS,
+            default_max_open_files: DEFAULT_MAX_OPEN_FILES,
+            mf_target_chunk_bytes: DEFAULT_MF_TARGET_CHUNK_BYTES,
+            default_write_batch_bytes: DEFAULT_WRITE_BATCH_BYTES,
         }
     }
 }
@@ -104,6 +116,18 @@ impl PlannerPolicy {
             ("worker_min_budget_bytes", self.worker_min_budget_bytes),
             ("knee_cap_per_cpu_bytes", self.knee_cap_per_cpu_bytes),
             ("knee_cap_min_bytes", self.knee_cap_min_bytes),
+            ("mf_target_chunk_bytes", self.mf_target_chunk_bytes),
+            ("default_write_batch_bytes", self.default_write_batch_bytes),
+        ] {
+            if val == 0 {
+                return Err(PlannerError::InvalidArgument(format!(
+                    "PlannerPolicy.{name} must be >= 1"
+                )));
+            }
+        }
+        for (name, val) in [
+            ("default_scan_io_workers", self.default_scan_io_workers),
+            ("default_max_open_files", self.default_max_open_files),
         ] {
             if val == 0 {
                 return Err(PlannerError::InvalidArgument(format!(

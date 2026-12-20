@@ -64,6 +64,14 @@ _BYTES_FIELDS: frozenset[str] = frozenset(
         "knee_cap_per_cpu_bytes",
         "knee_cap_min_bytes",
         "knee_cap_max_bytes",
+        "mf_target_chunk_bytes",
+        "default_write_batch_bytes",
+    }
+)
+_INT_FIELDS: frozenset[str] = frozenset(
+    {
+        "default_scan_io_workers",
+        "default_max_open_files",
     }
 )
 
@@ -175,6 +183,10 @@ class PlannerPolicy:
     open_read_fraction: float = 0.50
     open_chunk_fraction: float = 0.25
     open_header_fraction: float = 0.125
+    default_scan_io_workers: int = 8
+    default_max_open_files: int = 256
+    mf_target_chunk_bytes: int = 16 * 1024**2
+    default_write_batch_bytes: int = 32 * 1024**2
 
     def __post_init__(self) -> None:
         for field_name in _RATIO_FIELDS:
@@ -189,7 +201,15 @@ class PlannerPolicy:
         _parse_nonneg_int(self.low_ram_ceiling_bytes, "PlannerPolicy.low_ram_ceiling_bytes")
         _parse_nonneg_int(self.ultra_low_ram_ceiling_bytes, "PlannerPolicy.ultra_low_ram_ceiling_bytes")
         _parse_nonneg_int(self.auto_floor_bytes, "PlannerPolicy.auto_floor_bytes")
-        for field_name in ("worker_min_budget_bytes", "knee_cap_per_cpu_bytes", "knee_cap_min_bytes"):
+        for field_name in (
+            "worker_min_budget_bytes",
+            "knee_cap_per_cpu_bytes",
+            "knee_cap_min_bytes",
+            "default_scan_io_workers",
+            "default_max_open_files",
+            "mf_target_chunk_bytes",
+            "default_write_batch_bytes",
+        ):
             _parse_positive_int(getattr(self, field_name), f"PlannerPolicy.{field_name}")
         _parse_positive_int(self.knee_cap_max_bytes, "PlannerPolicy.knee_cap_max_bytes")
         if self.knee_cap_bytes is not None:
@@ -230,6 +250,8 @@ def coerce_planner_policy(
                 resolved[key] = getattr(_DEFAULT_PLANNER_POLICY, key)
             elif key in _BYTES_FIELDS:
                 resolved[key] = parse_memory_size_bytes(raw_val, name=f"PlannerPolicy.{key}")
+            elif key in _INT_FIELDS:
+                resolved[key] = _parse_positive_int(raw_val, f"PlannerPolicy.{key}")
             else:
                 if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Real):
                     raise ValueError(f"PlannerPolicy.{key} must be a real number, got {raw_val!r}")

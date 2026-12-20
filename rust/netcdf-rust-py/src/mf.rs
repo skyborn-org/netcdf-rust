@@ -1,14 +1,20 @@
-//! Parallel pure-Rust multi-file metadata scanner and cross-file virtual slice reader (`MfNcStore`).
+//! Parallel pure-Rust multi-file metadata scanner and cross-file virtual
+//! slice reader (`MfNcStore`) governed by `netcdf_planner::PlannedSession`.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ndarray::{ArrayD, IxDyn};
-use netcdf_core::{NcAttribute, NcDimension, NcFormat, NcType, NcVariable};
+use netcdf_core::{NcAttribute, NcDimension, NcFormat, NcStorageMode, NcType, NcVariable};
+use netcdf_planner::{
+    AutoStreamMode, MultiFilePlan, MultiFileRequest, PlannedSession as RsPlannedSession,
+    ResourceBudget as RsResourceBudget,
+};
 use netcdf_reader::{NcFile, NcReadable};
 use numpy::IntoPyArray;
-use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
@@ -17,9 +23,11 @@ use crate::indexing::{
     basic_slice_info, build_axis_plan, iterate_buckets_outer, parse_outer_axes,
     read_outer_with_reader, reverse_axis_in_place, AxisSelection,
 };
+use crate::planner::{multifile_plan_to_dict, policy_from_py_opt, PlannedSession};
 use crate::{
-    attrs_to_py_dict, dims_to_py_list, empty_object_array_py, format_str, group_by_path,
-    make_open_options, nc_err_to_py, qualify_var_path, validate_num_threads, var_to_py_tuple,
+    apply_cache_preemption, attrs_to_py_dict, dims_to_py_list, empty_object_array_py, format_str,
+    group_by_path, make_open_options, nc_err_to_py, parse_storage_mode, qualify_var_path,
+    storage_mode_str, validate_num_threads, validate_preemption, var_to_py_tuple, ManifestSummary,
 };
 
 struct FileMetadata {
@@ -28,6 +36,7 @@ struct FileMetadata {
     variables: Vec<NcVariable>,
     attributes: Vec<NcAttribute>,
     children: Vec<String>,
+    manifests: BTreeMap<String, ManifestSummary>,
 }
 
 struct HandleCache {
@@ -43,6 +52,16 @@ impl HandleCache {
             lru: VecDeque::with_capacity(cap.min(n_files)),
             cap: cap.max(1),
         }
+    }
+
+    fn live_count(&self) -> usize {
+        self.lru.len()
+    }
+
+    fn clear(&mut self, n_files: usize) {
+        self.lru.clear();
+        self.slots.clear();
+        self.slots.resize_with(n_files, || None);
     }
 
     fn touch(&mut self, idx: usize) {
@@ -74,14 +93,24 @@ impl HandleCache {
     }
 }
 
-fn default_open_cap(n_files: usize) -> usize {
-    const DEFAULT_MAX_CACHED_HANDLES: usize = 256;
-    n_files.clamp(1, DEFAULT_MAX_CACHED_HANDLES)
+struct MfState {
+    paths: Vec<String>,
+    metas: Vec<FileMetadata>,
+    cache: HandleCache,
 }
 
-fn effective_workers(num_threads: Option<usize>, n_tasks: usize) -> usize {
-    let base = num_threads.unwrap_or_else(netcdf_planner::active_rayon_threads);
-    base.max(1).min(n_tasks.max(1))
+#[derive(Debug, Clone, Default)]
+struct MfTelemetry {
+    files_scanned: usize,
+    waves_executed: u64,
+    shrink_events: u64,
+    coalesce_events: u64,
+    last_batch_window: usize,
+    peak_observed_rss_bytes: u64,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn prefix_starts(lens: &[usize]) -> PyResult<Vec<usize>> {
@@ -96,14 +125,32 @@ fn prefix_starts(lens: &[usize]) -> PyResult<Vec<usize>> {
     Ok(starts)
 }
 
-fn extract_group_meta(file: &NcFile, group_path: Option<&str>) -> PyResult<FileMetadata> {
+fn extract_group_meta(
+    file: &NcFile,
+    group_path: Option<&str>,
+    collect_manifests: bool,
+) -> PyResult<FileMetadata> {
     let group = group_by_path(file, group_path)?;
+    let prefix = group_path.unwrap_or("").trim_matches('/');
+    let mut manifests = BTreeMap::new();
+    if collect_manifests {
+        for var in &group.variables {
+            let full_path = qualify_var_path(prefix, &var.name);
+            let summary = match file.chunk_manifest(&full_path) {
+                Ok(Some(manifest)) => ManifestSummary::from_hdf5(&manifest),
+                Ok(None) => ManifestSummary::from_classic_var(var),
+                Err(_) => ManifestSummary::from_classic_var(var),
+            };
+            manifests.insert(var.name.clone(), summary);
+        }
+    }
     Ok(FileMetadata {
         format: file.format(),
         dimensions: group.dimensions.clone(),
         variables: group.variables.clone(),
         attributes: group.attributes.clone(),
         children: group.groups.iter().map(|g| g.name.clone()).collect(),
+        manifests,
     })
 }
 
@@ -191,64 +238,107 @@ fn out_concat_position(axes: &[AxisSelection], concat_axis: usize) -> Option<usi
     }
 }
 
+fn validate_permutation(order: &[usize], expected: usize) -> PyResult<()> {
+    if order.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "order length {} does not match file count {expected}",
+            order.len()
+        )));
+    }
+    let mut seen = vec![false; expected];
+    for &idx in order {
+        if idx >= expected {
+            return Err(PyValueError::new_err(format!(
+                "order index {idx} out of bounds for {expected} files"
+            )));
+        }
+        if seen[idx] {
+            return Err(PyValueError::new_err(format!(
+                "duplicate index {idx} in reorder permutation"
+            )));
+        }
+        seen[idx] = true;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct OpenSpec {
     chunk_cache_bytes: usize,
     chunk_cache_slots: usize,
     lossy_metadata: bool,
     max_read_bytes: Option<usize>,
+    storage_mode: NcStorageMode,
+    chunk_cache_preemption: Option<f64>,
 }
 
 impl OpenSpec {
-    fn to_options(self) -> netcdf_reader::NcOpenOptions {
-        make_open_options(
+    fn open_file(self, path: &str) -> PyResult<NcFile> {
+        let opts = make_open_options(
             self.chunk_cache_bytes,
             self.chunk_cache_slots,
             self.lossy_metadata,
             self.max_read_bytes,
-        )
+            self.storage_mode,
+        );
+        let file = NcFile::open_with_options(path, opts).map_err(nc_err_to_py)?;
+        apply_cache_preemption(
+            &file,
+            self.chunk_cache_bytes,
+            self.chunk_cache_slots,
+            self.chunk_cache_preemption,
+        )?;
+        Ok(file)
     }
 }
 
 type ConcatPiece<T> = (Vec<(usize, usize)>, ArrayD<T>);
 
-/// Parallel pure-Rust multi-file NetCDF metadata scanner and virtual cross-file reader.
+fn estimate_single_file_bytes(out_shape: &[usize], elem_bytes: usize, touched_len: usize) -> u128 {
+    let total_elems = out_shape.iter().fold(1u128, |acc, &d| {
+        acc.saturating_mul(u128::try_from(d).unwrap_or(u128::MAX))
+    });
+    let total_bytes = total_elems.saturating_mul(u128::try_from(elem_bytes.max(1)).unwrap_or(1));
+    (total_bytes / u128::try_from(touched_len.max(1)).unwrap_or(1)).max(1)
+}
+
+/// Parallel pure-Rust multi-file NetCDF metadata scanner and virtual cross-file
+/// reader governed by `PlannedSession`.
 #[pyclass(frozen, module = "netcdfrust._netcdfrust_rs")]
 struct MfNcStore {
-    paths: Vec<String>,
     group_path: Option<String>,
     open_spec: OpenSpec,
-    num_threads: Option<usize>,
-    metas: Vec<FileMetadata>,
-    cache: Mutex<HandleCache>,
+    session: Arc<RsPlannedSession>,
+    plan: MultiFilePlan,
+    state: Mutex<MfState>,
+    telemetry: Mutex<MfTelemetry>,
+    handles_opened_after_scan: AtomicU64,
 }
 
 impl MfNcStore {
     fn open_or_get(&self, idx: usize) -> PyResult<Arc<NcFile>> {
-        {
-            let mut guard = self
-                .cache
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("MfNcStore handle cache poisoned"))?;
-            if let Some(h) = guard.get(idx) {
+        let path = {
+            let mut guard = lock_unpoisoned(&self.state);
+            if idx >= guard.paths.len() {
+                return Err(PyIndexError::new_err(format!(
+                    "file index {idx} out of range for {} files",
+                    guard.paths.len()
+                )));
+            }
+            if let Some(h) = guard.cache.get(idx) {
                 return Ok(h);
             }
+            guard.paths[idx].clone()
+        };
+        let file = Arc::new(self.open_spec.open_file(&path)?);
+        self.handles_opened_after_scan
+            .fetch_add(1, Ordering::Relaxed);
+        let mut guard = lock_unpoisoned(&self.state);
+        if idx < guard.cache.slots.len() && guard.paths.get(idx).map(String::as_str) == Some(&path)
+        {
+            guard.cache.insert(idx, Arc::clone(&file));
         }
-        let file = Arc::new(
-            NcFile::open_with_options(&self.paths[idx], self.open_spec.to_options())
-                .map_err(nc_err_to_py)?,
-        );
-        let mut guard = self
-            .cache
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("MfNcStore handle cache poisoned"))?;
-        guard.insert(idx, Arc::clone(&file));
         Ok(file)
-    }
-
-    fn effective_threads(&self) -> Option<usize> {
-        self.num_threads
-            .or_else(netcdf_planner::current_scoped_threads)
     }
 
     fn read_concat_typed<'py, T>(
@@ -271,86 +361,110 @@ impl MfNcStore {
         let touched = map_file_range(&global_vals, &file_starts, file_lens);
         let out_c_ax = out_concat_position(axes, concat_axis);
         let drop_concat = out_c_ax.is_none();
-        let workers = effective_workers(self.effective_threads(), touched.len());
+        let inner_threads = self.plan.inner_rayon_threads.max(1);
+        let per_file_ws =
+            estimate_single_file_bytes(out_shape, std::mem::size_of::<T>(), touched.len());
+        let governor = self
+            .session
+            .batch_governor(touched.len().max(1), per_file_ws, true)
+            .ok();
+        let max_wave_cap = self.plan.max_open_files.min(touched.len().max(1)).max(1);
+        let mut cur_wave = self.plan.initial_batch_files.clamp(1, max_wave_cap);
 
         let pieces: Vec<ConcatPiece<T>> = py.detach(|| -> PyResult<_> {
-            let next = AtomicUsize::new(0);
-            let aborted = AtomicBool::new(false);
-            let slots: Vec<Mutex<Option<ConcatPiece<T>>>> =
-                (0..touched.len()).map(|_| Mutex::new(None)).collect();
-            let first_err: Mutex<Option<PyErr>> = Mutex::new(None);
+            let mut collected = Vec::with_capacity(touched.len());
+            let mut offset = 0usize;
+            while offset < touched.len() {
+                let wave_len = cur_wave.min(touched.len() - offset).max(1);
+                let wave = &touched[offset..offset + wave_len];
+                let workers = self.plan.file_workers.min(wave.len()).max(1);
+                let next = AtomicUsize::new(0);
+                let aborted = AtomicBool::new(false);
+                let slots: Vec<Mutex<Option<ConcatPiece<T>>>> =
+                    (0..wave.len()).map(|_| Mutex::new(None)).collect();
+                let first_err: Mutex<Option<PyErr>> = Mutex::new(None);
 
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| loop {
-                        if aborted.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let pos = next.fetch_add(1, Ordering::Relaxed);
-                        if pos >= touched.len() {
-                            break;
-                        }
-                        let (f_idx, ref mapping) = touched[pos];
-                        let res = (|| -> PyResult<ArrayD<T>> {
-                            let file = self.open_or_get(f_idx)?;
-                            let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
-                            let (local_axes, local_shape) =
-                                build_local_axes(axes, concat_axis, &local_vals, drop_concat);
-                            let var = file.variable(full_path).map_err(nc_err_to_py)?;
-                            let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
-                            if let Some((sl_info, rev)) = basic_slice_info(&local_axes) {
-                                let mut arr = file
-                                    .read_variable_slice::<T>(full_path, &sl_info)
-                                    .map_err(nc_err_to_py)?;
-                                for r in rev {
-                                    reverse_axis_in_place(&mut arr, r);
-                                }
-                                return Ok(arr);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| loop {
+                            if aborted.load(Ordering::Relaxed) {
+                                break;
                             }
-                            let plans = local_axes
-                                .iter()
-                                .enumerate()
-                                .map(|(i, sel)| {
-                                    let chunk_len = chunk_shape
-                                        .as_deref()
-                                        .and_then(|cs| cs.get(i))
-                                        .and_then(|&c| usize::try_from(c).ok());
-                                    build_axis_plan(sel, chunk_len)
-                                })
-                                .collect::<PyResult<Vec<_>>>()?;
-                            let mut local_out = ArrayD::<T>::default(IxDyn(&local_shape));
-                            iterate_buckets_outer(&plans, &mut local_out, &|sl| {
-                                file.read_variable_slice::<T>(full_path, sl)
-                            })?;
-                            Ok(local_out)
-                        })();
-                        match res {
-                            Ok(arr) => {
-                                if let Ok(mut g) = slots[pos].lock() {
+                            let pos = next.fetch_add(1, Ordering::Relaxed);
+                            if pos >= wave.len() {
+                                break;
+                            }
+                            let (f_idx, ref mapping) = wave[pos];
+                            let res = self.read_one_concat_piece::<T>(
+                                f_idx,
+                                full_path,
+                                concat_axis,
+                                axes,
+                                mapping,
+                                drop_concat,
+                                inner_threads,
+                            );
+                            match res {
+                                Ok(arr) => {
+                                    let mut g = lock_unpoisoned(&slots[pos]);
                                     *g = Some((mapping.clone(), arr));
                                 }
-                            }
-                            Err(e) => {
-                                aborted.store(true, Ordering::Relaxed);
-                                if let Ok(mut eg) = first_err.lock() {
+                                Err(e) => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    let mut eg = lock_unpoisoned(&first_err);
                                     if eg.is_none() {
                                         *eg = Some(e);
                                     }
+                                    break;
                                 }
-                                break;
+                            }
+                        });
+                    }
+                });
+
+                if let Some(err) = first_err.into_inner().ok().flatten() {
+                    return Err(err);
+                }
+                for slot in slots {
+                    if let Some(pair) = slot.into_inner().ok().flatten() {
+                        collected.push(pair);
+                    }
+                }
+                offset = offset.saturating_add(wave_len);
+
+                let mut tel = lock_unpoisoned(&self.telemetry);
+                tel.waves_executed = tel.waves_executed.saturating_add(1);
+                tel.last_batch_window = wave_len;
+                drop(tel);
+
+                if offset < touched.len() {
+                    if let Some(ref gov) = governor {
+                        let est_ws = u128::try_from(wave_len)
+                            .unwrap_or(u128::MAX)
+                            .saturating_mul(per_file_ws);
+                        let wave_u64 = u64::try_from(wave_len).unwrap_or(u64::MAX);
+                        if let Ok(adj) = self.session.step_governor_live(gov, &[wave_u64], est_ws) {
+                            let mut tel = lock_unpoisoned(&self.telemetry);
+                            let sess_tel = self.session.telemetry();
+                            tel.peak_observed_rss_bytes = tel
+                                .peak_observed_rss_bytes
+                                .max(sess_tel.peak_observed_rss_bytes);
+                            match adj.action {
+                                netcdf_planner::BatchAction::Shrink => {
+                                    tel.shrink_events = tel.shrink_events.saturating_add(1);
+                                }
+                                netcdf_planner::BatchAction::Coalesce => {
+                                    tel.coalesce_events = tel.coalesce_events.saturating_add(1);
+                                }
+                                netcdf_planner::BatchAction::Hold => {}
+                            }
+                            drop(tel);
+                            if let Some(&next_w) = adj.next_batch.first() {
+                                let next_usize = usize::try_from(next_w).unwrap_or(max_wave_cap);
+                                cur_wave = next_usize.clamp(1, max_wave_cap);
                             }
                         }
-                    });
-                }
-            });
-
-            if let Some(err) = first_err.into_inner().ok().flatten() {
-                return Err(err);
-            }
-            let mut collected = Vec::with_capacity(touched.len());
-            for slot in slots {
-                if let Some(pair) = slot.into_inner().ok().flatten() {
-                    collected.push(pair);
+                    }
                 }
             }
             Ok(collected)
@@ -374,6 +488,75 @@ impl MfNcStore {
                 .ok_or_else(|| PyRuntimeError::new_err("no file matched concat index"))
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes parsed slice coordinates and scoped thread bound directly"
+    )]
+    fn read_one_concat_piece<T: NcReadable + Clone + Default + Send + Sync>(
+        &self,
+        f_idx: usize,
+        full_path: &str,
+        concat_axis: usize,
+        axes: &[AxisSelection],
+        mapping: &[(usize, usize)],
+        drop_concat: bool,
+        inner_threads: usize,
+    ) -> PyResult<ArrayD<T>> {
+        let file = self.open_or_get(f_idx)?;
+        let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
+        let (local_axes, local_shape) =
+            build_local_axes(axes, concat_axis, &local_vals, drop_concat);
+        let var = file.variable(full_path).map_err(nc_err_to_py)?;
+        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        netcdf_planner::run_with_resolved(Some(inner_threads), || {
+            if let Some((sl_info, rev)) = basic_slice_info(&local_axes) {
+                let mut arr = file
+                    .read_variable_slice::<T>(full_path, &sl_info)
+                    .map_err(nc_err_to_py)?;
+                for r in rev {
+                    reverse_axis_in_place(&mut arr, r);
+                }
+                return Ok(arr);
+            }
+            let plans = local_axes
+                .iter()
+                .enumerate()
+                .map(|(i, sel)| {
+                    let chunk_len = chunk_shape
+                        .as_deref()
+                        .and_then(|cs| cs.get(i))
+                        .and_then(|&c| usize::try_from(c).ok());
+                    build_axis_plan(sel, chunk_len)
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let mut local_out = ArrayD::<T>::default(IxDyn(&local_shape));
+            iterate_buckets_outer(&plans, &mut local_out, &|sl| {
+                file.read_variable_slice::<T>(full_path, sl)
+            })?;
+            Ok(local_out)
+        })
+    }
+
+    fn read_single_typed<'py, T>(
+        &self,
+        py: Python<'py>,
+        file: &Arc<NcFile>,
+        full_path: &str,
+        chunk_shape: Option<&[u64]>,
+        axes: &[AxisSelection],
+        out_shape: &[usize],
+    ) -> PyResult<Py<PyAny>>
+    where
+        T: NcReadable + Clone + Default + Send + Sync + numpy::Element,
+    {
+        let arr = read_outer_with_reader(py, axes, out_shape, chunk_shape, |sl| {
+            netcdf_planner::run_with_resolved(Some(self.plan.inner_rayon_threads.max(1)), || {
+                file.read_variable_slice::<T>(full_path, sl)
+            })
+        })?;
+        Ok(arr.into_pyarray(py).into_any().unbind())
+    }
 }
 
 #[pymethods]
@@ -388,10 +571,20 @@ impl MfNcStore {
         max_open_files=None,
         max_read_bytes=None,
         num_threads=None,
+        storage_mode="auto",
+        chunk_cache_preemption=None,
+        outer_workers=None,
+        scan_io_cap=None,
+        rlimit_nofile=None,
+        max_mem_bytes=None,
+        ledger_dir=None,
+        policy=None,
+        session=None,
+        collect_manifests=true,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors NcFileHandle::open options plus multi-file handle cap"
+        reason = "exposes unified multi-file planner contracts directly to Python"
     )]
     fn open(
         py: Python<'_>,
@@ -403,6 +596,16 @@ impl MfNcStore {
         max_open_files: Option<usize>,
         max_read_bytes: Option<usize>,
         num_threads: Option<usize>,
+        storage_mode: &str,
+        chunk_cache_preemption: Option<f64>,
+        outer_workers: Option<usize>,
+        scan_io_cap: Option<usize>,
+        rlimit_nofile: Option<usize>,
+        max_mem_bytes: Option<u128>,
+        ledger_dir: Option<PathBuf>,
+        policy: Option<&Bound<'_, PyAny>>,
+        session: Option<PyRef<'_, PlannedSession>>,
+        collect_manifests: bool,
     ) -> PyResult<Self> {
         if paths.is_empty() {
             return Err(PyValueError::new_err("paths must be non-empty"));
@@ -411,30 +614,67 @@ impl MfNcStore {
             return Err(PyValueError::new_err("max_open_files must be positive"));
         }
         let checked_threads = validate_num_threads(num_threads)?;
-        let open_spec = OpenSpec {
+        let mode = parse_storage_mode(storage_mode)?;
+        let w0 = validate_preemption(chunk_cache_preemption)?;
+        let resolved_session = match session {
+            Some(sess) => sess.inner_arc(),
+            None => {
+                let parsed_policy = policy_from_py_opt(policy)?;
+                let budget = RsResourceBudget {
+                    max_mem_bytes,
+                    num_threads: checked_threads.or_else(netcdf_planner::current_scoped_threads),
+                    num_workers: None,
+                    auto_stream: AutoStreamMode::Auto,
+                    shared_mmap_bytes: 0,
+                    extra_private_bytes: 0,
+                    clamp_low_ram: false,
+                    prefer_physical_cores: false,
+                    prefetch_buffers: 1,
+                    ledger_dir,
+                    policy: parsed_policy,
+                };
+                Arc::new(
+                    RsPlannedSession::new(budget)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?,
+                )
+            }
+        };
+
+        let mf_req = MultiFileRequest {
+            file_count: paths.len(),
             chunk_cache_bytes,
             chunk_cache_slots,
+            max_open_files,
+            rlimit_nofile,
+            outer_workers,
+            scan_io_cap,
+        };
+        let plan = resolved_session
+            .plan_multifile(&mf_req)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+        let open_spec = OpenSpec {
+            chunk_cache_bytes: plan.per_file_chunk_cache_bytes,
+            chunk_cache_slots: plan.per_file_chunk_cache_slots,
             lossy_metadata,
             max_read_bytes,
+            storage_mode: mode,
+            chunk_cache_preemption: w0,
         };
-        let cache_cap = max_open_files.unwrap_or_else(|| default_open_cap(paths.len()));
-        let workers = effective_workers(
-            checked_threads.or_else(netcdf_planner::current_scoped_threads),
-            paths.len(),
-        );
+        let scan_workers = plan.scan_workers.max(1);
 
-        let (metas, cache) = py.detach(|| -> PyResult<_> {
+        // Single-pass metadata + chunk_manifest scan. Every descriptor is
+        // dropped immediately when its scan finishes (open_file_count == 0).
+        let metas = py.detach(|| -> PyResult<_> {
             let next = AtomicUsize::new(0);
             let aborted = AtomicBool::new(false);
             let meta_slots: Vec<Mutex<Option<FileMetadata>>> =
-                (0..paths.len()).map(|_| Mutex::new(None)).collect();
-            let handle_slots: Vec<Mutex<Option<Arc<NcFile>>>> =
                 (0..paths.len()).map(|_| Mutex::new(None)).collect();
             let first_err: Mutex<Option<PyErr>> = Mutex::new(None);
             let grp_ref = group_path.as_deref();
 
             std::thread::scope(|scope| {
-                for _ in 0..workers {
+                for _ in 0..scan_workers {
                     scope.spawn(|| loop {
                         if aborted.load(Ordering::Relaxed) {
                             break;
@@ -443,29 +683,19 @@ impl MfNcStore {
                         if idx >= paths.len() {
                             break;
                         }
-                        let opened = NcFile::open_with_options(&paths[idx], open_spec.to_options())
-                            .map_err(nc_err_to_py)
-                            .and_then(|file| {
-                                let meta = extract_group_meta(&file, grp_ref)?;
-                                Ok((file, meta))
-                            });
+                        let opened = open_spec
+                            .open_file(&paths[idx])
+                            .and_then(|file| extract_group_meta(&file, grp_ref, collect_manifests));
                         match opened {
-                            Ok((file, meta)) => {
-                                if let Ok(mut mg) = meta_slots[idx].lock() {
-                                    *mg = Some(meta);
-                                }
-                                if idx < cache_cap {
-                                    if let Ok(mut hg) = handle_slots[idx].lock() {
-                                        *hg = Some(Arc::new(file));
-                                    }
-                                }
+                            Ok(meta) => {
+                                let mut mg = lock_unpoisoned(&meta_slots[idx]);
+                                *mg = Some(meta);
                             }
                             Err(err) => {
                                 aborted.store(true, Ordering::Relaxed);
-                                if let Ok(mut eg) = first_err.lock() {
-                                    if eg.is_none() {
-                                        *eg = Some(err);
-                                    }
+                                let mut eg = lock_unpoisoned(&first_err);
+                                if eg.is_none() {
+                                    *eg = Some(err);
                                 }
                                 break;
                             }
@@ -486,33 +716,44 @@ impl MfNcStore {
                         .ok_or_else(|| PyRuntimeError::new_err("missing scanned file metadata"))?,
                 );
             }
-            let mut cache = HandleCache::new(paths.len(), cache_cap);
-            for (idx, slot) in handle_slots.into_iter().enumerate() {
-                if let Some(h) = slot.into_inner().ok().flatten() {
-                    cache.insert(idx, h);
-                }
-            }
-            Ok((metas, cache))
+            Ok(metas)
         })?;
 
+        let files_scanned = paths.len();
+        let cache = HandleCache::new(files_scanned, plan.max_open_files);
+        let sess_tel = resolved_session.telemetry();
+        let telemetry = MfTelemetry {
+            files_scanned,
+            waves_executed: 0,
+            shrink_events: 0,
+            coalesce_events: 0,
+            last_batch_window: plan.initial_batch_files,
+            peak_observed_rss_bytes: sess_tel.peak_observed_rss_bytes,
+        };
+
         Ok(Self {
-            paths,
             group_path,
             open_spec,
-            num_threads: checked_threads,
-            metas,
-            cache: Mutex::new(cache),
+            session: resolved_session,
+            plan,
+            state: Mutex::new(MfState {
+                paths,
+                metas,
+                cache,
+            }),
+            telemetry: Mutex::new(telemetry),
+            handles_opened_after_scan: AtomicU64::new(0),
         })
     }
 
     #[getter]
     fn paths(&self) -> Vec<String> {
-        self.paths.clone()
+        lock_unpoisoned(&self.state).paths.clone()
     }
 
     #[getter]
     fn num_files(&self) -> usize {
-        self.paths.len()
+        lock_unpoisoned(&self.state).paths.len()
     }
 
     #[getter]
@@ -520,11 +761,77 @@ impl MfNcStore {
         self.group_path.clone()
     }
 
-    /// Return scanned metadata for every file in input order:
+    #[getter]
+    fn open_file_count(&self) -> usize {
+        lock_unpoisoned(&self.state).cache.live_count()
+    }
+
+    #[getter]
+    fn max_open_files(&self) -> usize {
+        self.plan.max_open_files
+    }
+
+    #[getter]
+    fn per_file_chunk_cache_bytes(&self) -> usize {
+        self.plan.per_file_chunk_cache_bytes
+    }
+
+    #[getter]
+    fn total_chunk_cache_bytes(&self) -> usize {
+        self.plan.total_chunk_cache_bytes
+    }
+
+    #[getter]
+    fn scan_workers(&self) -> usize {
+        self.plan.scan_workers
+    }
+
+    #[getter]
+    fn file_workers(&self) -> usize {
+        self.plan.file_workers
+    }
+
+    #[getter]
+    fn inner_rayon_threads(&self) -> usize {
+        self.plan.inner_rayon_threads
+    }
+
+    #[getter]
+    fn storage_mode(&self) -> &'static str {
+        storage_mode_str(self.open_spec.storage_mode)
+    }
+
+    /// Permute scanned files and metadata in memory without re-opening or re-statting.
+    fn reorder(&self, order: Vec<usize>) -> PyResult<()> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let n = guard.paths.len();
+        validate_permutation(&order, n)?;
+        let old_paths = std::mem::take(&mut guard.paths);
+        let old_metas = std::mem::take(&mut guard.metas);
+        let mut path_opts: Vec<Option<String>> = old_paths.into_iter().map(Some).collect();
+        let mut meta_opts: Vec<Option<FileMetadata>> = old_metas.into_iter().map(Some).collect();
+        guard.paths.reserve(n);
+        guard.metas.reserve(n);
+        for idx in order {
+            let p = path_opts[idx]
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing path"))?;
+            let m = meta_opts[idx]
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing meta"))?;
+            guard.paths.push(p);
+            guard.metas.push(m);
+        }
+        guard.cache.clear(n);
+        Ok(())
+    }
+
+    /// Return scanned metadata for every file in current order:
     /// `(path, format, dims, vars, attrs, child_groups)`.
     fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Py<PyList>> {
-        let mut out = Vec::with_capacity(self.metas.len());
-        for (path, meta) in self.paths.iter().zip(self.metas.iter()) {
+        let guard = lock_unpoisoned(&self.state);
+        let mut out = Vec::with_capacity(guard.metas.len());
+        for (path, meta) in guard.paths.iter().zip(guard.metas.iter()) {
             let dims = dims_to_py_list(py, &meta.dimensions)?;
             let vars_vec: Vec<Bound<'py, PyTuple>> = meta
                 .variables
@@ -549,10 +856,49 @@ impl MfNcStore {
         Ok(PyList::new(py, out)?.unbind())
     }
 
+    /// Return single-pass `chunk_manifest` summaries collected per file without payload reads.
+    fn chunk_manifests<'py>(&self, py: Python<'py>) -> PyResult<Py<PyList>> {
+        let guard = lock_unpoisoned(&self.state);
+        let mut out = Vec::with_capacity(guard.metas.len());
+        for meta in &guard.metas {
+            let d = PyDict::new(py);
+            for (name, summary) in &meta.manifests {
+                d.set_item(name, summary.to_py_dict(py)?)?;
+            }
+            out.push(d);
+        }
+        Ok(PyList::new(py, out)?.unbind())
+    }
+
+    /// Return active planner decisions and runtime multi-file telemetry.
+    fn plan_summary<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let plan_obj = multifile_plan_to_dict(py, &self.plan)?;
+        let d = plan_obj.bind(py);
+        let open_count = lock_unpoisoned(&self.state).cache.live_count();
+        let tel = lock_unpoisoned(&self.telemetry).clone();
+        d.set_item("open_file_count", open_count)?;
+        d.set_item("files_scanned", tel.files_scanned)?;
+        d.set_item("waves_executed", tel.waves_executed)?;
+        d.set_item("shrink_events", tel.shrink_events)?;
+        d.set_item("coalesce_events", tel.coalesce_events)?;
+        d.set_item("last_batch_window", tel.last_batch_window)?;
+        d.set_item("peak_observed_rss_bytes", tel.peak_observed_rss_bytes)?;
+        d.set_item(
+            "handles_opened_after_scan",
+            self.handles_opened_after_scan.load(Ordering::Relaxed),
+        )?;
+        d.set_item(
+            "storage_mode",
+            storage_mode_str(self.open_spec.storage_mode),
+        )?;
+        Ok(plan_obj)
+    }
+
     /// Return discovered CF time coordinate metadata dicts for each file.
     fn cf_time_coordinates<'py>(&self, py: Python<'py>) -> PyResult<Py<PyList>> {
-        let mut out = Vec::with_capacity(self.metas.len());
-        for meta in &self.metas {
+        let guard = lock_unpoisoned(&self.state);
+        let mut out = Vec::with_capacity(guard.metas.len());
+        for meta in &guard.metas {
             let mut file_times = Vec::new();
             for v in &meta.variables {
                 if let Some(dim) = v.coordinate_dimension() {
@@ -576,6 +922,79 @@ impl MfNcStore {
         Ok(PyList::new(py, out)?.unbind())
     }
 
+    /// Read an outer/basic slice of a variable from a single file index via
+    /// the bounded LRU handle pool (zero duplicate store open or `os.stat`).
+    #[pyo3(signature = (file_idx, name, axes))]
+    fn read_file_slice<'py>(
+        &self,
+        py: Python<'py>,
+        file_idx: usize,
+        name: &str,
+        axes: Vec<Bound<'py, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let full_path = qualify_var_path(self.group_path.as_deref().unwrap_or(""), name);
+        let file = self.open_or_get(file_idx)?;
+        let var = file.variable(&full_path).map_err(nc_err_to_py)?;
+        let shape = var.shape();
+        let dtype = var.dtype.clone();
+        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        let (parsed_axes, out_shape) = parse_outer_axes(axes, &shape, &full_path)?;
+
+        macro_rules! dispatch_single {
+            ($ty:ty) => {
+                self.read_single_typed::<$ty>(
+                    py,
+                    &file,
+                    &full_path,
+                    chunk_shape.as_deref(),
+                    &parsed_axes,
+                    &out_shape,
+                )
+            };
+        }
+
+        match dtype {
+            NcType::Byte => dispatch_single!(i8),
+            NcType::UByte => dispatch_single!(u8),
+            NcType::Short => dispatch_single!(i16),
+            NcType::UShort => dispatch_single!(u16),
+            NcType::Int => dispatch_single!(i32),
+            NcType::UInt => dispatch_single!(u32),
+            NcType::Int64 => dispatch_single!(i64),
+            NcType::UInt64 => dispatch_single!(u64),
+            NcType::Float => dispatch_single!(f32),
+            NcType::Double => dispatch_single!(f64),
+            NcType::Char => {
+                let arr = read_outer_with_reader(
+                    py,
+                    &parsed_axes,
+                    &out_shape,
+                    chunk_shape.as_deref(),
+                    |sl| file.read_char_slice(&full_path, sl),
+                )?;
+                Ok(arr.into_pyarray(py).into_any().unbind())
+            }
+            NcType::String
+            | NcType::Enum { .. }
+            | NcType::Compound { .. }
+            | NcType::Opaque { .. }
+            | NcType::Array { .. }
+            | NcType::VLen { .. } => crate::indexing::read_outer_object(
+                py,
+                crate::indexing::VarReadTarget {
+                    file: &file,
+                    full_path,
+                    shape: &shape,
+                    chunk_shape: chunk_shape.as_deref(),
+                    threads: Some(self.plan.inner_rayon_threads.max(1)),
+                },
+                &dtype,
+                &parsed_axes,
+                &out_shape,
+            ),
+        }
+    }
+
     /// Dispatch a cross-file outer/basic slice directly across overlapping files in Rust.
     #[pyo3(signature = (name, concat_axis, file_lengths, axes))]
     fn read_concat_slice<'py>(
@@ -586,17 +1005,20 @@ impl MfNcStore {
         file_lengths: Vec<usize>,
         axes: Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        if file_lengths.len() != self.paths.len() {
-            return Err(PyValueError::new_err(
-                "file_lengths length must match number of files",
-            ));
-        }
-        let first_var = self.metas[0]
-            .variables
-            .iter()
-            .find(|v| v.name == name)
-            .ok_or_else(|| PyKeyError::new_err(format!("variable '{name}' not found")))?;
-        let base_shape = first_var.shape();
+        let (base_shape, dtype) = {
+            let guard = lock_unpoisoned(&self.state);
+            if file_lengths.len() != guard.paths.len() {
+                return Err(PyValueError::new_err(
+                    "file_lengths length must match number of files",
+                ));
+            }
+            let first_var = guard.metas[0]
+                .variables
+                .iter()
+                .find(|v| v.name == name)
+                .ok_or_else(|| PyKeyError::new_err(format!("variable '{name}' not found")))?;
+            (first_var.shape(), first_var.dtype.clone())
+        };
         if concat_axis >= base_shape.len() {
             return Err(PyValueError::new_err(format!(
                 "concat_axis {concat_axis} out of range for rank {}",
@@ -612,7 +1034,6 @@ impl MfNcStore {
 
         let full_path = qualify_var_path(self.group_path.as_deref().unwrap_or(""), name);
         let (parsed_axes, out_shape) = parse_outer_axes(axes, &virtual_shape, &full_path)?;
-        let dtype = first_var.dtype.clone();
 
         macro_rules! dispatch {
             ($ty:ty) => {{
@@ -720,7 +1141,7 @@ impl MfNcStore {
                             full_path: full_path.clone(),
                             shape: &lshape,
                             chunk_shape: None,
-                            threads: self.effective_threads(),
+                            threads: Some(self.plan.inner_rayon_threads.max(1)),
                         },
                         &dtype,
                         &local_axes,

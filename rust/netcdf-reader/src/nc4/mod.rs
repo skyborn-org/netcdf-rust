@@ -334,6 +334,34 @@ impl Nc4File {
         self.hdf5.chunk_cache_stats()
     }
 
+    /// Return the active file-level chunk-cache configuration.
+    pub fn chunk_cache_config(&self) -> hdf5_reader::ChunkCacheConfig {
+        self.hdf5.chunk_cache_config()
+    }
+
+    /// Reconfigure the file-level chunk cache (`nc_set_chunk_cache` equivalent).
+    pub fn set_chunk_cache(
+        &self,
+        max_bytes: usize,
+        max_slots: usize,
+        preemption: f64,
+    ) -> Result<()> {
+        Ok(self
+            .hdf5
+            .set_chunk_cache(max_bytes, max_slots, preemption)?)
+    }
+
+    /// Extract a metadata-only [`hdf5_reader::ChunkManifest`] for `path` without reading payload bytes.
+    pub fn chunk_manifest(&self, path: &str) -> Result<hdf5_reader::ChunkManifest> {
+        let normalized = format!("/{}", path.trim_matches('/'));
+        Ok(self.hdf5.chunk_manifest(&normalized)?)
+    }
+
+    /// Extract metadata-only [`hdf5_reader::ChunkManifest`] entries for every dataset in the file.
+    pub fn chunk_manifests(&self) -> Result<Vec<(String, hdf5_reader::ChunkManifest)>> {
+        Ok(self.hdf5.chunk_manifests()?)
+    }
+
     /// Read a string variable as a single string.
     pub fn read_variable_as_string(&self, path: &str) -> Result<String> {
         let mut strings = self.read_variable_as_strings(path)?;

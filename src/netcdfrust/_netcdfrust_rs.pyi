@@ -13,6 +13,8 @@ class NcFileHandle:
         lossy_metadata: bool = False,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_bytes(
@@ -22,6 +24,7 @@ class NcFileHandle:
         lossy_metadata: bool = False,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        chunk_cache_preemption: float | None = None,
     ) -> NcFileHandle: ...
     @property
     def format(self) -> str: ...
@@ -29,6 +32,14 @@ class NcFileHandle:
     def max_read_bytes(self) -> int | None: ...
     @property
     def num_threads(self) -> int | None: ...
+    @property
+    def storage_mode(self) -> str: ...
+    def chunk_cache_config(self) -> dict[str, Any] | None: ...
+    def chunk_manifest(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> dict[str, Any] | None: ...
     def group_metadata(
         self,
         group_path: str | None = None,
@@ -130,6 +141,16 @@ class MfNcStore:
         max_open_files: int | None = None,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        outer_workers: int | None = None,
+        scan_io_cap: int | None = None,
+        rlimit_nofile: int | None = None,
+        max_mem_bytes: int | None = None,
+        ledger_dir: str | os.PathLike[str] | None = None,
+        policy: Mapping[str, Any] | Any | None = None,
+        session: PlannedSession | None = None,
+        collect_manifests: bool = True,
     ) -> MfNcStore: ...
     @property
     def paths(self) -> list[str]: ...
@@ -137,6 +158,23 @@ class MfNcStore:
     def num_files(self) -> int: ...
     @property
     def group_path(self) -> str | None: ...
+    @property
+    def open_file_count(self) -> int: ...
+    @property
+    def max_open_files(self) -> int: ...
+    @property
+    def per_file_chunk_cache_bytes(self) -> int: ...
+    @property
+    def total_chunk_cache_bytes(self) -> int: ...
+    @property
+    def scan_workers(self) -> int: ...
+    @property
+    def file_workers(self) -> int: ...
+    @property
+    def inner_rayon_threads(self) -> int: ...
+    @property
+    def storage_mode(self) -> str: ...
+    def reorder(self, order: list[int]) -> None: ...
     def metadata(
         self,
     ) -> list[
@@ -149,7 +187,15 @@ class MfNcStore:
             list[str],
         ]
     ]: ...
+    def chunk_manifests(self) -> list[dict[str, dict[str, Any]]]: ...
+    def plan_summary(self) -> dict[str, Any]: ...
     def cf_time_coordinates(self) -> list[list[dict[str, Any]]]: ...
+    def read_file_slice(
+        self,
+        file_idx: int,
+        name: str,
+        axes: list[tuple[Any, ...]],
+    ) -> Any: ...
     def read_concat_slice(
         self,
         name: str,
@@ -308,6 +354,94 @@ class CooperativeHostLease:
         exc: Any = None,
         tb: Any = None,
     ) -> bool: ...
+
+class PlannedSession:
+    def __init__(
+        self,
+        max_mem_bytes: int | None = None,
+        num_threads: int | None = None,
+        num_workers: int | None = None,
+        auto_stream: str = "auto",
+        shared_mmap_bytes: int = 0,
+        extra_private_bytes: int = 0,
+        clamp_low_ram: bool = False,
+        prefer_physical_cores: bool = False,
+        prefetch_buffers: int = 1,
+        ledger_dir: str | os.PathLike[str] | None = None,
+        policy: Mapping[str, Any] | Any | None = None,
+        available_bytes_override: int | None = None,
+        total_bytes_override: int | None = None,
+        process_rss_bytes_override: int | None = None,
+        alloc_cpus_override: int | None = None,
+        physical_cpus_override: int | None = None,
+    ) -> None: ...
+    @property
+    def budget_cpus(self) -> int: ...
+    @property
+    def budget_bytes(self) -> int: ...
+    @property
+    def max_mem_bytes(self) -> int | None: ...
+    @property
+    def num_threads(self) -> int | None: ...
+    @property
+    def num_workers(self) -> int | None: ...
+    @property
+    def auto_stream(self) -> str: ...
+    def open_limits(
+        self,
+        default_read_cap: int = ...,
+        default_chunk_cap: int = 268435456,
+        default_header_cap: int = 67108864,
+    ) -> dict[str, int]: ...
+    def plan_worker_pool(
+        self,
+        task_count: int | None = None,
+        per_worker_base_bytes: int = 0,
+        per_task_bytes: int = 0,
+        min_worker_budget_bytes: int | None = None,
+        max_workers: int | None = None,
+        threads_per_worker: int | None = None,
+    ) -> dict[str, Any]: ...
+    def plan_streaming_rechunk(
+        self,
+        shape: list[int],
+        itemsize: int,
+        source_chunks: list[int] | None = None,
+        target_chunks: list[int] | None = None,
+        concurrent_vars: int = 1,
+        unlimited_axis: int | None = None,
+        explicit_window: list[int] | None = None,
+        auto_stream: str | None = None,
+    ) -> dict[str, Any]: ...
+    def plan_multifile(
+        self,
+        file_count: int,
+        chunk_cache_bytes: int = 67108864,
+        chunk_cache_slots: int = 521,
+        max_open_files: int | None = None,
+        rlimit_nofile: int | None = None,
+        outer_workers: int | None = None,
+        scan_io_cap: int | None = None,
+    ) -> dict[str, Any]: ...
+    def plan_mf_chunks(
+        self,
+        virtual_shape: list[int],
+        base_chunks: list[int],
+        itemsize: int,
+        concat_axis: int,
+        max_chunk_bytes: int | None = None,
+    ) -> list[int]: ...
+    def bounded_write_batch_bytes(self) -> int: ...
+    def bounded_write_batch_chunks(self, chunk_bytes: int) -> int: ...
+    def acquire_lease(
+        self,
+        reserved_bytes: int,
+        reserved_cpus: int = 1,
+        ledger_dir: str | os.PathLike[str] | None = None,
+    ) -> str: ...
+    def release_lease(self) -> None: ...
+    def refresh_state(self) -> None: ...
+    def telemetry(self) -> dict[str, Any]: ...
 
 class ProgressReporter:
     def __init__(

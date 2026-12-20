@@ -16,13 +16,21 @@ import xarray as xr
 from xarray.backends.common import AbstractDataStore, BackendArray, BackendEntrypoint
 
 from ._netcdfrust_rs import NcFileHandle
+from .budget import active_max_mem, get_active_resource_budget
 from .dataset import (
     DEFAULT_CHUNK_CACHE_BYTES,
+    _normalize_storage_and_preemption,
     dtype_from_tag,
     open_handle,
     read_var_slice,
     read_var_vectorized,
     resolve_open_options,
+)
+from .session import (
+    PlannedSession,
+    detect_outer_dask_workers,
+    get_active_session,
+    probe_rlimit_nofile,
 )
 
 _NETCDF_EXTENSIONS = frozenset({".nc", ".nc4", ".cdf"})
@@ -1086,22 +1094,90 @@ def _detect_concat_dim(
     )
 
 
+class MfNcFileBackendArray(BackendArray):
+    """Virtual ``BackendArray`` reading a single-file variable via ``MfNcStore``'s
+    bounded LRU handle pool (avoiding duplicate store opens and extra ``os.stat``)."""
+
+    def __init__(
+        self,
+        store: Any,
+        file_idx: int,
+        var_name: str,
+        shape: tuple[int, ...],
+        dtype_tag: str,
+        *,
+        open_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self._store = store
+        self.file_idx = file_idx
+        self.var_name = var_name
+        self.shape = shape
+        self.dtype_tag = dtype_tag
+        self.dtype = dtype_from_tag(dtype_tag)
+        self._open_kwargs = dict(open_kwargs) if open_kwargs is not None else {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "paths": self._store.paths,
+            "group_path": self._store.group_path,
+            "open_kwargs": self._open_kwargs,
+            "file_idx": self.file_idx,
+            "var_name": self.var_name,
+            "shape": self.shape,
+            "dtype_tag": self.dtype_tag,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        from ._netcdfrust_rs import MfNcStore
+
+        self._open_kwargs = state["open_kwargs"]
+        self._store = MfNcStore.open(
+            state["paths"],
+            group_path=state["group_path"],
+            **self._open_kwargs,
+        )
+        self.file_idx = state["file_idx"]
+        self.var_name = state["var_name"]
+        self.shape = state["shape"]
+        self.dtype_tag = state["dtype_tag"]
+        self.dtype = dtype_from_tag(state["dtype_tag"])
+
+    def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
+        if isinstance(key, (xr.core.indexing.BasicIndexer, xr.core.indexing.OuterIndexer)):
+            return self._read_outer(key.tuple)
+        return xr.core.indexing.explicit_indexing_adapter(
+            key,
+            self.shape,
+            xr.core.indexing.IndexingSupport.OUTER,
+            self._read_outer,
+        )
+
+    def _read_outer(self, key: tuple[Any, ...]) -> np.ndarray:
+        from .dataset import encode_outer_axes
+
+        axes = encode_outer_axes(key, self.shape)
+        out = np.asarray(self._store.read_file_slice(self.file_idx, self.var_name, axes))
+        if self.dtype_tag == "S1":
+            out = out.view("S1")
+        return out
+
+
 def _sort_files_by_coord(
     paths: list[str],
     metas: list[Any],
     store: Any,
     concat_dim: str,
-) -> tuple[list[str], list[Any]]:
+) -> list[int] | None:
     from ._netcdfrust_rs import decode_cf_times
 
     if len(paths) <= 1:
-        return paths, metas
+        return None
 
     file_lengths: list[int] = []
     for meta in metas:
         dims_map = {name: int(size) for name, size, _unlim in meta[2]}
         if concat_dim not in dims_map or dims_map[concat_dim] == 0:
-            return paths, metas
+            return None
         file_lengths.append(dims_map[concat_dim])
 
     keys: list[tuple[int, Any, int]] = []
@@ -1109,10 +1185,10 @@ def _sort_files_by_coord(
     for idx, meta in enumerate(metas):
         vars_map = {v[0]: v for v in meta[3]}
         if concat_dim not in vars_map:
-            return paths, metas
+            return None
         vname, vdims, vshape, _vdtype, vattrs, *_extra = vars_map[concat_dim]
         if list(vdims) != [concat_dim] or len(vshape) != 1 or int(vshape[0]) == 0:
-            return paths, metas
+            return None
         raw0 = np.asarray(
             store.read_concat_slice(vname, 0, file_lengths, [("i", offset)])
         ).item()
@@ -1126,11 +1202,11 @@ def _sort_files_by_coord(
             keys.append((1, float(raw0), idx))
 
     if len({k[0] for k in keys}) != 1:
-        return paths, metas
+        return None
     order = [idx for _kind, _val, idx in sorted(keys, key=lambda item: item[1])]
     if order == list(range(len(paths))):
-        return paths, metas
-    return [paths[i] for i in order], [metas[i] for i in order]
+        return None
+    return order
 
 
 def _validate_and_collect_lengths(
@@ -1174,7 +1250,7 @@ def open_mfdataset(
     drop_variables: str | Iterable[str] | None = None,
     use_cftime: bool | None = None,
     decode_timedelta: bool | None = None,
-    chunks: int | dict[str, Any] | None = None,
+    chunks: int | str | dict[str, Any] | None = None,
     parallel: bool = True,
     max_open_files: int | None = None,
     chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
@@ -1182,8 +1258,17 @@ def open_mfdataset(
     lossy_metadata: bool = False,
     max_read_bytes: int | None = None,
     num_threads: int | None = None,
+    storage_mode: str = "auto",
+    chunk_cache_preemption: float | None = None,
+    session: PlannedSession | None = None,
+    outer_workers: int | None = None,
+    scan_io_cap: int | None = None,
+    rlimit_nofile: int | None = None,
+    consolidate_chunks: bool | None = None,
+    target_chunk_bytes: int | float | str | None = None,
+    collect_manifests: bool = True,
 ) -> xr.Dataset:
-    """Open multiple NetCDF files via Rust parallel scanning and a virtual BackendArray."""
+    """Open multiple NetCDF files via single-pass Rust scanning and ``PlannedSession``."""
     from ._netcdfrust_rs import MfNcStore
 
     path_list = _resolve_mf_paths(paths)
@@ -1194,6 +1279,14 @@ def open_mfdataset(
         max_read_bytes=max_read_bytes,
         num_threads=(1 if not parallel else num_threads),
     )
+    eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
+    eff_max_mem = active_max_mem()
+    active_budget = get_active_resource_budget()
+    active_sess = session if session is not None else get_active_session()
+    eff_outer = outer_workers if outer_workers is not None else detect_outer_dask_workers()
+    eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
+
+    # Plain picklable kwargs for unpickling MfNcBackendArray / MfNcFileBackendArray.
     open_kwargs: dict[str, Any] = {
         "chunk_cache_bytes": eff_cache,
         "chunk_cache_slots": eff_slots,
@@ -1201,27 +1294,62 @@ def open_mfdataset(
         "max_open_files": max_open_files,
         "max_read_bytes": eff_max_read,
         "num_threads": eff_threads,
+        "storage_mode": eff_mode,
+        "chunk_cache_preemption": eff_w0,
+        "outer_workers": eff_outer,
+        "scan_io_cap": scan_io_cap,
+        "rlimit_nofile": eff_rlimit,
+        "max_mem_bytes": eff_max_mem,
+        "collect_manifests": collect_manifests,
     }
-    store = MfNcStore.open(path_list, group_path=group, **open_kwargs)
+    store = MfNcStore.open(
+        path_list,
+        group_path=group,
+        session=(active_sess.raw if active_sess is not None else None),
+        **open_kwargs,
+    )
     metas = store.metadata()
     resolved_dim = _detect_concat_dim(metas, store, concat_dim, combine)
     if combine == "by_coords":
-        sorted_paths, sorted_metas = _sort_files_by_coord(path_list, metas, store, resolved_dim)
-        if sorted_paths != path_list:
-            path_list = sorted_paths
-            store = MfNcStore.open(path_list, group_path=group, **open_kwargs)
-            metas = sorted_metas
+        order = _sort_files_by_coord(path_list, metas, store, resolved_dim)
+        if order is not None:
+            # Permute in memory without re-opening or re-statting any file.
+            store.reorder(order)
+            path_list = [path_list[i] for i in order]
+            metas = [metas[i] for i in order]
 
     file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
     total_concat = sum(file_lengths)
     dropped = _normalize_drop_variables(drop_variables)
 
-    first_store: NetcdfRustDataStore | None = None
+    should_consolidate = (consolidate_chunks is True) or (
+        consolidate_chunks is not False
+        and (
+            target_chunk_bytes is not None
+            or chunks == "auto"
+            or active_sess is not None
+            or active_budget is not None
+        )
+    )
+    chunk_planner: PlannedSession | None = None
+    if should_consolidate:
+        chunk_planner = (
+            active_sess
+            if active_sess is not None
+            else PlannedSession(
+                active_budget,
+                max_mem=eff_max_mem,
+                num_threads=eff_threads,
+            )
+        )
+
     vars_dict: dict[Any, xr.Variable] = {}
     raw_attrs = dict(metas[0][4])
+    uniform_file_len = file_lengths[0] if len(set(file_lengths)) == 1 and file_lengths[0] > 0 else 1
     for vname, vdims, vshape, vdtype, vattrs, *vextra in metas[0][3]:
         if vname in dropped:
             continue
+        raw_chunks = vextra[0] if vextra else None
         if resolved_dim in vdims:
             concat_axis = list(vdims).index(resolved_dim)
             virtual_shape = tuple(
@@ -1241,27 +1369,54 @@ def open_mfdataset(
                 "original_shape": virtual_shape,
                 "dtype": backend_arr.dtype,
             }
-            raw_chunks = vextra[0] if vextra else None
             if raw_chunks is not None and len(raw_chunks) == len(virtual_shape):
                 chunks_t = tuple(int(c) for c in raw_chunks)
                 if all(c > 0 for c in chunks_t):
-                    encoding["preferred_chunks"] = dict(zip(vdims, chunks_t, strict=True))
+                    if chunk_planner is not None:
+                        planned_chunks = chunk_planner.plan_mf_chunks(
+                            virtual_shape,
+                            chunks_t,
+                            max(1, backend_arr.dtype.itemsize),
+                            concat_axis,
+                            max_chunk_bytes=target_chunk_bytes,
+                        )
+                        encoding["preferred_chunks"] = dict(zip(vdims, planned_chunks, strict=True))
+                    else:
+                        encoding["preferred_chunks"] = dict(zip(vdims, chunks_t, strict=True))
+            elif chunk_planner is not None and all(d > 0 for d in virtual_shape):
+                base_c = tuple(
+                    uniform_file_len if i == concat_axis else int(s)
+                    for i, s in enumerate(vshape)
+                )
+                planned_chunks = chunk_planner.plan_mf_chunks(
+                    virtual_shape,
+                    base_c,
+                    max(1, backend_arr.dtype.itemsize),
+                    concat_axis,
+                    max_chunk_bytes=target_chunk_bytes,
+                )
+                encoding["preferred_chunks"] = dict(zip(vdims, planned_chunks, strict=True))
             vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), encoding)
         else:
-            if first_store is None:
-                first_store = NetcdfRustDataStore(
-                    path_list[0],
-                    group=group,
-                    chunk_cache_bytes=eff_cache,
-                    chunk_cache_slots=eff_slots,
-                    lossy_metadata=eff_lossy,
-                    max_open_files=max_open_files,
-                    max_read_bytes=eff_max_read,
-                    num_threads=eff_threads,
-                )
-            vars_dict[vname] = first_store.open_store_variable(
-                vname, vdims, vshape, vdtype, vattrs, *vextra
+            shape_t = tuple(int(s) for s in vshape)
+            file_arr = MfNcFileBackendArray(
+                store,
+                0,
+                vname,
+                shape_t,
+                vdtype,
+                open_kwargs=open_kwargs,
             )
+            inv_data: Any = xr.core.indexing.LazilyIndexedArray(file_arr)
+            inv_encoding: dict[str, Any] = {
+                "original_shape": shape_t,
+                "dtype": file_arr.dtype,
+            }
+            if raw_chunks is not None and len(raw_chunks) == len(shape_t):
+                inv_chunks = tuple(int(c) for c in raw_chunks)
+                if all(c > 0 for c in inv_chunks):
+                    inv_encoding["preferred_chunks"] = dict(zip(vdims, inv_chunks, strict=True))
+            vars_dict[vname] = xr.Variable(vdims, inv_data, dict(vattrs), inv_encoding)
 
     decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
         vars_dict,
@@ -1276,8 +1431,17 @@ def open_mfdataset(
     )
     ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
     ds = ds.set_coords(coord_names.intersection(decoded_vars))
-    if first_store is not None:
-        ds.set_close(first_store.close)
-    if chunks is not None:
+    if chunks == "auto" or (isinstance(chunks, dict) and not chunks):
+        # Apply each variable's preferred_chunks directly so xarray preserves
+        # 1:1 on-disk spatial alignment across all supported xarray versions.
+        applied_any = False
+        for var_name in list(ds.data_vars):
+            pref = ds[var_name].encoding.get("preferred_chunks")
+            if isinstance(pref, dict) and pref:
+                ds[var_name] = ds[var_name].chunk(pref)
+                applied_any = True
+        if not applied_any:
+            ds = ds.chunk({})
+    elif chunks is not None:
         ds = ds.chunk(chunks)
     return ds

@@ -17,10 +17,12 @@ workspace = true
 [features]
 default = ["rayon"]
 rayon = ["dep:rayon"]
+planner = ["dep:netcdf-planner"]
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hdf5-core = { path = "../hdf5-core" }
+netcdf-planner = { workspace = true, optional = true }
 rayon = { version = "1", optional = true }
 thiserror = { workspace = true }
 
