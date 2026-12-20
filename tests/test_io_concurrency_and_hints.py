@@ -90,7 +90,11 @@ def test_policy_budget_and_session_validation_and_precedence() -> None:
 def test_mf_decoupled_pipeline_bit_exact_parity_and_pickle(tmp_path: Path) -> None:
     paths, expected = _write_chunked_mf_files(tmp_path, n_files=4)
 
-    fast = MfNcStore.open(paths, num_threads=4)
+    fast = MfNcStore.open(
+        paths,
+        num_threads=4,
+        policy=PlannerPolicy(auto_detect_storage_io=False),
+    )
     assert fast.io_concurrency is None
     fast_arr = np.asarray(
         fast.read_concat_slice(
