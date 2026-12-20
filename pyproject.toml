@@ -75,6 +75,7 @@ exclude = [
     "docs/**",
     "tools/**",
     "fuzz/**",
+    "rust/netcdf-c-abi/**",
     "tests/**",
     "testdata/**",
     "target/**",

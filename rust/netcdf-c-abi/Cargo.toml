@@ -1,0 +1,59 @@
+[package]
+name = "netcdf-c-abi"
+description = "Optional minimal libnetcdf-compatible C-ABI library backed by pure-Rust netcdf-reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["netcdf", "c-abi", "ffi", "scientific-data"]
+categories = ["science", "api-bindings"]
+
+[lib]
+name = "netcdf_c_abi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+# Standalone crate: excluded from the root workspace so default Rust builds and
+# Python wheels pay zero compile-time, dependency, or binary-size cost.
+[workspace]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/skyborn-org/netcdf-rust"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(test)"] }
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+netcdf-core = { path = "../netcdf-core" }
+netcdf-reader = { path = "../netcdf-reader", default-features = false }
+
+[dev-dependencies]
+netcdf-writer = { path = "../netcdf-writer" }
+
+[features]
+default = ["netcdf4"]
+netcdf4 = ["netcdf-reader/netcdf4"]
+rayon = ["netcdf-reader/rayon"]
+
+[profile.fast-test]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = true
+lto = false
+codegen-units = 256
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
