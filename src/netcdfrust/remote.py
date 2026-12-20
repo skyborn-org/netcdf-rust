@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -17,6 +19,11 @@ from typing import Any
 
 REMOTE_SCHEMES = frozenset({"http", "https", "s3", "gs", "gcs", "az", "abfs", "abfss"})
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
+_SAFE_CROSS_ORIGIN_HEADERS = frozenset(
+    {"accept", "accept-encoding", "accept-language", "cache-control", "pragma", "range"}
+)
+_MAX_ERROR_BODY_BYTES = 4096
+_DEFAULT_MAX_REDIRECTS = 5
 _DEFAULT_BLOCK_SIZE = 1024 * 1024
 _DEFAULT_MAX_BLOCKS = 128
 _DEFAULT_MAX_CONCURRENCY = 8
@@ -40,15 +47,26 @@ class RemoteRangeConfig:
     retry_base_backoff: float = 0.1
     retry_max_backoff: float = 5.0
     follow_redirects: bool = True
+    max_redirects: int = _DEFAULT_MAX_REDIRECTS
     headers: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         if self.block_size < 1 or self.max_blocks < 1 or self.max_concurrency < 1:
             raise ValueError("block_size, max_blocks, and max_concurrency must be >= 1")
-        if self.connect_timeout <= 0 or self.read_timeout <= 0:
-            raise ValueError("connect_timeout and read_timeout must be > 0")
+        if self.max_coalesce_gap < 0 or self.max_coalesce_bytes < 1:
+            raise ValueError("max_coalesce_gap must be >= 0 and max_coalesce_bytes must be >= 1")
+        if not math.isfinite(self.connect_timeout) or self.connect_timeout <= 0:
+            raise ValueError("connect_timeout must be a finite value > 0")
+        if not math.isfinite(self.read_timeout) or self.read_timeout <= 0:
+            raise ValueError("read_timeout must be a finite value > 0")
         if self.max_retries < 0:
             raise ValueError("max_retries must be >= 0")
+        if not math.isfinite(self.retry_base_backoff) or self.retry_base_backoff < 0:
+            raise ValueError("retry_base_backoff must be a finite value >= 0")
+        if not math.isfinite(self.retry_max_backoff) or self.retry_max_backoff < self.retry_base_backoff:
+            raise ValueError("retry_max_backoff must be finite and >= retry_base_backoff")
+        if self.max_redirects < 0:
+            raise ValueError("max_redirects must be >= 0")
 
 
 def _url_scheme(value: str) -> str | None:
@@ -137,8 +155,36 @@ def _validate_exact_length(data: Any, offset: int, expected: int) -> bytes:
     return raw
 
 
+def _url_origin(url: str) -> tuple[str, str, int]:
+    import urllib.parse
+
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _check_identity_encoding(headers: Any, url: str) -> None:
+    if headers is None:
+        return
+    enc = headers.get("Content-Encoding")
+    if enc is not None:
+        trimmed = enc.strip()
+        if trimmed and trimmed.lower() != "identity":
+            raise OSError(
+                f"unsupported Content-Encoding {trimmed!r} for byte-range resource {url!r}; "
+                "expected 'identity'"
+            )
+
+
 class _UrllibRangeSource:
-    """Lazy stdlib ``urllib.request`` byte-range backend (zero external TLS dependencies)."""
+    """Lazy stdlib ``urllib.request`` byte-range backend (zero external TLS dependencies).
+
+    Note: stdlib ``urllib.request`` accepts a single socket timeout, so
+    ``config.read_timeout`` applies to both connect and read phases here
+    (``config.connect_timeout`` is enforced separately on the pure-Rust ``http://`` path).
+    """
 
     def __init__(self, url: str, config: RemoteRangeConfig) -> None:
         self.url = url
@@ -148,7 +194,81 @@ class _UrllibRangeSource:
         self.bytes_fetched = 0
         self.total_len = self._probe_len()
 
-    def _request_once(self, method: str, extra_headers: Mapping[str, str] | None = None) -> tuple[int, Any, bytes]:
+    def _build_opener(self) -> Any:
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        initial_origin = _url_origin(self.url)
+        follow = self.config.follow_redirects
+        max_redirects = self.config.max_redirects
+
+        class _RangeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def __init__(self) -> None:
+                super().__init__()
+                self._hops = 0
+
+            def http_error_308(
+                self,
+                req: urllib.request.Request,
+                fp: Any,
+                code: int,
+                msg: str,
+                headers: Any,
+            ) -> Any:
+                return self.http_error_307(req, fp, code, msg, headers)
+
+            def redirect_request(
+                self,
+                req: urllib.request.Request,
+                fp: Any,
+                code: int,
+                msg: str,
+                headers: Any,
+                newurl: str,
+            ) -> urllib.request.Request | None:
+                if not follow:
+                    return None
+                self._hops += 1
+                if self._hops > max_redirects:
+                    raise urllib.error.HTTPError(
+                        newurl,
+                        code,
+                        f"exceeded max redirects ({max_redirects})",
+                        headers,
+                        fp,
+                    )
+                target_url = urllib.parse.urljoin(req.full_url, newurl)
+                target_scheme = _url_scheme(target_url)
+                if target_scheme not in ("http", "https"):
+                    raise urllib.error.URLError(
+                        f"disallowed redirect scheme {target_scheme!r}"
+                    )
+                new_req = super().redirect_request(req, fp, code, msg, headers, target_url)
+                if new_req is None:
+                    return None
+                if _url_origin(target_url) != initial_origin:
+                    new_req.headers = {
+                        k: v
+                        for k, v in new_req.headers.items()
+                        if k.lower() in _SAFE_CROSS_ORIGIN_HEADERS
+                    }
+                    new_req.unredirected_hdrs = {
+                        k: v
+                        for k, v in new_req.unredirected_hdrs.items()
+                        if k.lower() in _SAFE_CROSS_ORIGIN_HEADERS
+                    }
+                return new_req
+
+        return urllib.request.build_opener(_RangeRedirectHandler())
+
+    def _request_once(
+        self,
+        method: str,
+        extra_headers: Mapping[str, str] | None = None,
+        *,
+        max_body_bytes: int,
+    ) -> tuple[int, Any, bytes]:
         import urllib.error
         import urllib.request
 
@@ -158,19 +278,26 @@ class _UrllibRangeSource:
         if extra_headers:
             hdrs.update(extra_headers)
         req = urllib.request.Request(self.url, headers=hdrs, method=method)
+        opener = self._build_opener()
         try:
-            with urllib.request.urlopen(req, timeout=self.config.read_timeout) as resp:
+            with opener.open(req, timeout=self.config.read_timeout) as resp:
                 status = int(getattr(resp, "status", resp.getcode()))
-                body = b"" if method == "HEAD" else resp.read()
+                body = b"" if method == "HEAD" else resp.read(max_body_bytes)
                 return status, resp.headers, body
         except urllib.error.HTTPError as err:
             try:
-                body = b"" if method == "HEAD" else err.read()
+                body = b"" if method == "HEAD" else err.read(_MAX_ERROR_BODY_BYTES)
                 return int(err.code), err.headers, body
             finally:
                 err.close()
 
-    def _execute(self, method: str, extra_headers: Mapping[str, str] | None = None) -> tuple[int, Any, bytes]:
+    def _execute(
+        self,
+        method: str,
+        extra_headers: Mapping[str, str] | None = None,
+        *,
+        max_body_bytes: int,
+    ) -> tuple[int, Any, bytes]:
         import urllib.error
 
         attempt = 0
@@ -178,7 +305,9 @@ class _UrllibRangeSource:
             with self._lock:
                 self.requests += 1
             try:
-                status, headers, body = self._request_once(method, extra_headers)
+                status, headers, body = self._request_once(
+                    method, extra_headers, max_body_bytes=max_body_bytes
+                )
             except (urllib.error.URLError, TimeoutError, ConnectionResetError):
                 if attempt >= self.config.max_retries:
                     raise
@@ -197,18 +326,20 @@ class _UrllibRangeSource:
             return status, headers, body
 
     def _probe_len(self) -> int:
-        status, headers, _body = self._execute("HEAD")
+        status, headers, _body = self._execute("HEAD", max_body_bytes=0)
         if 200 <= status < 300 and headers is not None:
+            _check_identity_encoding(headers, self.url)
             cl = headers.get("Content-Length")
             if cl is not None and cl.strip().isdigit():
                 return int(cl.strip())
         elif status not in (400, 403, 405, 501):
             raise OSError(f"HEAD {self.url!r} failed with HTTP {status}")
 
-        status, headers, body = self._execute("GET", {"Range": "bytes=0-0"})
+        status, headers, body = self._execute("GET", {"Range": "bytes=0-0"}, max_body_bytes=2)
         with self._lock:
             self.bytes_fetched += len(body)
         if status == 206 and headers is not None:
+            _check_identity_encoding(headers, self.url)
             parsed = _parse_content_range(headers.get("Content-Range", ""))
             if parsed is None or parsed[1] is None:
                 raise OSError(f"HTTP 206 probe for {self.url!r} missing valid total Content-Range")
@@ -217,8 +348,10 @@ class _UrllibRangeSource:
             parsed = _parse_content_range(headers.get("Content-Range", ""))
             if parsed is not None and parsed[1] == 0:
                 return 0
-        if status == 200 and len(body) <= 1:
-            return len(body)
+        if status == 200:
+            _check_identity_encoding(headers, self.url)
+            if len(body) <= 1:
+                return len(body)
         raise OSError(f"remote range probe for {self.url!r} failed (HTTP {status}, {len(body)} bytes)")
 
     def read_range(self, offset: int, length: int) -> bytes:
@@ -227,10 +360,15 @@ class _UrllibRangeSource:
         if length == 0:
             return b""
         end_incl = offset + length - 1
-        status, headers, body = self._execute("GET", {"Range": f"bytes={offset}-{end_incl}"})
+        status, headers, body = self._execute(
+            "GET",
+            {"Range": f"bytes={offset}-{end_incl}"},
+            max_body_bytes=length + 1,
+        )
         with self._lock:
             self.bytes_fetched += len(body)
         if status == 206:
+            _check_identity_encoding(headers, self.url)
             if headers is not None and headers.get("Content-Range") is not None:
                 parsed = _parse_content_range(headers.get("Content-Range", ""))
                 if parsed is None:
@@ -245,8 +383,10 @@ class _UrllibRangeSource:
                         f"remote length changed for {self.url!r}: expected {self.total_len}, got {total}"
                     )
             return _validate_exact_length(body, offset, length)
-        if status == 200 and offset == 0 and len(body) == length:
-            return body
+        if status == 200:
+            _check_identity_encoding(headers, self.url)
+            if offset == 0 and len(body) == length:
+                return body
         raise OSError(
             f"HTTP range GET {offset}-{end_incl} for {self.url!r} failed (HTTP {status}, {len(body)} bytes)"
         )
@@ -340,6 +480,14 @@ def _plan_coalesced_groups(
     )
 
 
+@dataclasses.dataclass
+class _InFlightSlot:
+    event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    status: str = "pending"
+    data: bytes = b""
+    error: BaseException | None = None
+
+
 class AsyncRangeAdapter:
     """Async single-flight coalesced byte-range adapter for ``obstore``, ``fsspec``,
     HTTP(S) URLs, or custom async/sync range readers.
@@ -358,7 +506,7 @@ class AsyncRangeAdapter:
         self._fetch_ranges = fetch_ranges
         self.config = config or RemoteRangeConfig()
         self._cache: OrderedDict[int, bytes] = OrderedDict()
-        self._in_flight: dict[int, asyncio.Future[bytes]] = {}
+        self._in_flight: dict[int, _InFlightSlot] = {}
         self._hits = 0
         self._misses = 0
         self._remote_requests = 0
@@ -433,50 +581,66 @@ class AsyncRangeAdapter:
         return [b if b is not None else b"" for b in results]
 
     async def _ensure_blocks(self, block_indices: Sequence[int]) -> dict[int, bytes]:
-        loop = asyncio.get_running_loop()
         resolved: dict[int, bytes] = {}
-        waiters: dict[int, asyncio.Future[bytes]] = {}
-        leaders: list[tuple[int, asyncio.Future[bytes]]] = []
+        remaining = list(dict.fromkeys(block_indices))
+        while remaining:
+            waiters: dict[int, _InFlightSlot] = {}
+            leaders: list[tuple[int, _InFlightSlot]] = []
 
-        for idx in dict.fromkeys(block_indices):
-            cached = self._cache.get(idx)
-            if cached is not None:
-                self._cache.move_to_end(idx)
-                self._hits += 1
-                resolved[idx] = cached
-                continue
-            inflight = self._in_flight.get(idx)
-            if inflight is not None:
-                waiters[idx] = inflight
-                continue
-            self._misses += 1
-            fut: asyncio.Future[bytes] = loop.create_future()
-            self._in_flight[idx] = fut
-            leaders.append((idx, fut))
+            for idx in remaining:
+                cached = self._cache.get(idx)
+                if cached is not None:
+                    self._cache.move_to_end(idx)
+                    self._hits += 1
+                    resolved[idx] = cached
+                    continue
+                inflight = self._in_flight.get(idx)
+                if inflight is not None:
+                    waiters[idx] = inflight
+                    continue
+                self._misses += 1
+                slot = _InFlightSlot()
+                self._in_flight[idx] = slot
+                leaders.append((idx, slot))
 
-        if leaders:
-            spans = [self._block_span(idx) for idx, _fut in leaders]
-            try:
-                buffers = await self._fetch_block_batch(spans)
-            except BaseException as exc:
-                for idx, fut in leaders:
-                    if self._in_flight.get(idx) is fut:
+            if leaders:
+                spans = [self._block_span(idx) for idx, _slot in leaders]
+                try:
+                    buffers = await self._fetch_block_batch(spans)
+                except BaseException as exc:
+                    is_cancel = isinstance(exc, asyncio.CancelledError)
+                    for idx, slot in leaders:
+                        if self._in_flight.get(idx) is slot:
+                            self._in_flight.pop(idx, None)
+                        slot.status = "cancelled" if is_cancel else "err"
+                        slot.error = None if is_cancel else exc
+                        slot.event.set()
+                    raise
+                for (idx, slot), data in zip(leaders, buffers, strict=True):
+                    self._insert_cache(idx, data)
+                    if self._in_flight.get(idx) is slot:
                         self._in_flight.pop(idx, None)
-                    if not fut.done():
-                        fut.set_exception(exc)
-                raise
-            for (idx, fut), data in zip(leaders, buffers, strict=True):
-                self._insert_cache(idx, data)
-                if self._in_flight.get(idx) is fut:
-                    self._in_flight.pop(idx, None)
-                if not fut.done():
-                    fut.set_result(data)
-                resolved[idx] = data
+                    slot.data = data
+                    slot.status = "ok"
+                    slot.event.set()
+                    resolved[idx] = data
 
-        if waiters:
-            waited_vals = await asyncio.gather(*waiters.values())
-            for idx, data in zip(waiters.keys(), waited_vals, strict=True):
-                resolved[idx] = data
+            if waiters:
+                await asyncio.gather(*(slot.event.wait() for slot in waiters.values()))
+                still_needed: list[int] = []
+                for idx, slot in waiters.items():
+                    if slot.status == "ok":
+                        resolved[idx] = slot.data
+                    elif slot.status == "err":
+                        if slot.error is None:
+                            raise RuntimeError(f"in-flight block {idx} failed without an error")
+                        raise slot.error
+                    else:
+                        # Leader was cancelled; re-claim on the next iteration.
+                        still_needed.append(idx)
+                remaining = still_needed
+            else:
+                remaining = []
 
         return resolved
 
@@ -580,7 +744,7 @@ class AsyncRangeAdapter:
 
             async def _fetch_custom(off: int, ln: int) -> bytes:
                 res = source.read_range(off, ln)
-                if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                if inspect.isawaitable(res):
                     return await res
                 return res
 
@@ -758,6 +922,8 @@ def open_remote(
                 connect_timeout_s=cfg.connect_timeout,
                 read_timeout_s=cfg.read_timeout,
                 max_retries=cfg.max_retries,
+                retry_base_backoff_s=cfg.retry_base_backoff,
+                retry_max_backoff_s=cfg.retry_max_backoff,
                 headers=headers_list,
                 follow_redirects=cfg.follow_redirects,
                 member=member,

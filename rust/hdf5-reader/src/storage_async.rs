@@ -256,7 +256,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 struct SpawnState<T> {
-    ready: Option<T>,
+    ready: Option<std::thread::Result<T>>,
     waker: Option<Waker>,
 }
 
@@ -270,8 +270,11 @@ impl<T> Future for SpawnedFuture<T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut state = self.state.lock();
-        if let Some(val) = state.ready.take() {
-            return Poll::Ready(val);
+        if let Some(res) = state.ready.take() {
+            return match res {
+                Ok(val) => Poll::Ready(val),
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
         }
         state.waker = Some(cx.waker().clone());
         Poll::Pending
@@ -279,6 +282,9 @@ impl<T> Future for SpawnedFuture<T> {
 }
 
 /// Run a blocking closure on a dedicated OS thread and wake the awaiting future on completion.
+///
+/// Worker panics are captured and resumed inside [`SpawnedFuture::poll`] so awaiting
+/// tasks never deadlock.
 pub fn spawn_async<T, F>(work: F) -> SpawnedFuture<T>
 where
     T: Send + 'static,
@@ -290,7 +296,7 @@ where
     }));
     let worker_state = Arc::clone(&state);
     thread::spawn(move || {
-        let result = work();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         let waker = {
             let mut guard = worker_state.lock();
             guard.ready = Some(result);
@@ -466,36 +472,10 @@ impl AsyncInFlightCell {
         }
     }
 
-    fn resolve_ok(&self, block: Arc<[u8]>) {
+    fn resolve(&self, next: AsyncCellState) {
         let wakers = {
             let mut guard = self.state.lock();
-            match std::mem::replace(&mut *guard, AsyncCellState::Ready(block)) {
-                AsyncCellState::Pending(w) => w,
-                _ => Vec::new(),
-            }
-        };
-        for w in wakers {
-            w.wake();
-        }
-    }
-
-    fn resolve_err(&self, message: String) {
-        let wakers = {
-            let mut guard = self.state.lock();
-            match std::mem::replace(&mut *guard, AsyncCellState::Failed(message)) {
-                AsyncCellState::Pending(w) => w,
-                _ => Vec::new(),
-            }
-        };
-        for w in wakers {
-            w.wake();
-        }
-    }
-
-    fn cancel(&self) {
-        let wakers = {
-            let mut guard = self.state.lock();
-            match std::mem::replace(&mut *guard, AsyncCellState::Cancelled) {
+            match std::mem::replace(&mut *guard, next) {
                 AsyncCellState::Pending(w) => w,
                 _ => Vec::new(),
             }
@@ -563,7 +543,7 @@ impl Drop for LeaderGuard<'_> {
                 state.in_flight.remove(&self.block_index);
             }
             drop(state);
-            self.cell.cancel();
+            self.cell.resolve(AsyncCellState::Cancelled);
         }
     }
 }
@@ -579,7 +559,7 @@ impl LeaderGuard<'_> {
         state.in_flight.remove(&self.block_index);
         drop(state);
         self.completed = true;
-        self.cell.resolve_ok(block);
+        self.cell.resolve(AsyncCellState::Ready(block));
     }
 
     fn finish_err(mut self, message: String) {
@@ -587,7 +567,7 @@ impl LeaderGuard<'_> {
         state.in_flight.remove(&self.block_index);
         drop(state);
         self.completed = true;
-        self.cell.resolve_err(message);
+        self.cell.resolve(AsyncCellState::Failed(message));
     }
 }
 
@@ -1029,5 +1009,32 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, Error::UnexpectedEof { .. }));
+    }
+
+    #[test]
+    fn spawn_async_propagates_worker_panic_without_deadlock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on(spawn_async(|| -> u8 {
+                    thread::sleep(Duration::from_millis(10));
+                    panic!("worker failure");
+                }))
+            }));
+            let _ = tx.send(outcome);
+        });
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("spawn_async must wake caller on worker panic");
+        let payload = outcome.expect_err("worker panic must propagate to caller");
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            msg.contains("worker failure"),
+            "unexpected panic payload: {msg}"
+        );
     }
 }

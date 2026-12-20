@@ -333,3 +333,247 @@ def test_unsupported_remote_scheme_raises_actionable_error() -> None:
     )
     res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+def test_urllib_range_source_redirects_bounds_and_encoding() -> None:
+    from netcdfrust.remote import _UrllibRangeSource
+
+    payload = b"0123456789abcdef" * 8
+    seen_target_headers: list[dict[str, str]] = []
+
+    class TargetHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_HEAD(self) -> None:
+            seen_target_headers.append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            seen_target_headers.append({k.lower(): v for k, v in self.headers.items()})
+            rng = self.headers.get("Range")
+            if rng == "bytes=0-7":
+                chunk = payload[:8]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 0-7/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = int(target_srv.server_address[1])
+    target_thread = threading.Thread(target=target_srv.serve_forever, daemon=True)
+    target_thread.start()
+
+    class OriginHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _redirect(self, loc: str, code: int = 302) -> None:
+            self.send_response(code)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            if self.path == "/redir":
+                self._redirect(f"http://127.0.0.1:{target_port}/data.nc")
+            elif self.path == "/redir-ftp":
+                self._redirect("ftp://example.invalid/file.nc")
+            elif self.path == "/redir-308":
+                self._redirect(f"http://127.0.0.1:{target_port}/data.nc", code=308)
+            elif self.path == "/gzip-head":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            elif self.path == "/huge-probe":
+                self.send_response(405)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path == "/redir":
+                self._redirect(f"http://127.0.0.1:{target_port}/data.nc")
+                return
+            if self.path == "/huge-probe":
+                big = b"x" * (2 * 1024 * 1024)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(big)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(big)
+                except OSError:
+                    pass
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+    origin_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
+    origin_port = int(origin_srv.server_address[1])
+    origin_thread = threading.Thread(target=origin_srv.serve_forever, daemon=True)
+    origin_thread.start()
+
+    try:
+        base = f"http://127.0.0.1:{origin_port}"
+        # follow_redirects=False refuses 302 instead of following to target.
+        with pytest.raises(OSError):
+            _UrllibRangeSource(f"{base}/redir", RemoteRangeConfig(follow_redirects=False, max_retries=0))
+        assert not seen_target_headers
+
+        # Cross-origin 302 strips custom credentials while preserving safe headers and Range.
+        cfg = RemoteRangeConfig(
+            follow_redirects=True,
+            max_retries=0,
+            headers={"X-API-Key": "secret-token", "Accept": "application/octet-stream"},
+        )
+        src = _UrllibRangeSource(f"{base}/redir", cfg)
+        assert src.total_len == len(payload)
+        assert src.read_range(0, 8) == payload[:8]
+        assert len(seen_target_headers) == 2
+        for hdrs in seen_target_headers:
+            assert "x-api-key" not in hdrs
+            assert hdrs.get("accept") == "application/octet-stream"
+        assert seen_target_headers[1].get("range") == "bytes=0-7"
+
+        # 308 follows redirect cleanly with same cross-origin stripping.
+        src308 = _UrllibRangeSource(f"{base}/redir-308", cfg)
+        assert src308.total_len == len(payload)
+
+        # Non-HTTP(S) redirect schemes are rejected.
+        with pytest.raises(OSError):
+            _UrllibRangeSource(f"{base}/redir-ftp", RemoteRangeConfig(max_retries=0))
+
+        # Non-identity Content-Encoding is rejected.
+        with pytest.raises(OSError, match="Content-Encoding"):
+            _UrllibRangeSource(f"{base}/gzip-head", RemoteRangeConfig(max_retries=0))
+
+        # Oversized HTTP 200 ignoring Range: bytes=0-0 aborts cleanly with bounded read (2 bytes).
+        with pytest.raises(OSError, match="2 bytes"):
+            _UrllibRangeSource(f"{base}/huge-probe", RemoteRangeConfig(max_retries=0))
+    finally:
+        origin_srv.shutdown()
+        origin_srv.server_close()
+        origin_thread.join(timeout=5)
+        target_srv.shutdown()
+        target_srv.server_close()
+        target_thread.join(timeout=5)
+
+
+def test_async_range_adapter_leader_cancel_and_solo_error_safety() -> None:
+    data = bytes(range(64))
+
+    async def _run() -> None:
+        loop_errors: list[dict[str, Any]] = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(ctx))
+
+        attempts = 0
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def _flaky_cancel(off: int, ln: int) -> bytes:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                first_started.set()
+                await release_first.wait()
+            else:
+                await asyncio.sleep(0.01)
+            return data[off : off + ln]
+
+        adapter = AsyncRangeAdapter(
+            len(data),
+            fetch_range=_flaky_cancel,
+            config=RemoteRangeConfig(block_size=16, max_blocks=8),
+        )
+        leader = asyncio.create_task(adapter.read_range(0, 8))
+        await first_started.wait()
+        waiter = asyncio.create_task(adapter.read_range(2, 6))
+        await asyncio.sleep(0.01)
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+        assert await waiter == data[2:8]
+        assert attempts == 2
+
+        # Solo leader failure must propagate cleanly with zero unretrieved-future warnings.
+        async def _boom(_off: int, _ln: int) -> bytes:
+            await asyncio.sleep(0.005)
+            raise OSError("backend down")
+
+        err_adapter = AsyncRangeAdapter(
+            len(data),
+            fetch_range=_boom,
+            config=RemoteRangeConfig(block_size=16, max_blocks=8),
+        )
+        with pytest.raises(OSError, match="backend down"):
+            await err_adapter.read_range(0, 8)
+        await asyncio.sleep(0.01)
+        assert not loop_errors, f"unexpected loop exceptions: {loop_errors}"
+
+    asyncio.run(_run())
+
+
+def test_remote_range_config_validation_and_backoff_forwarding() -> None:
+    with pytest.raises(ValueError, match="retry_base_backoff"):
+        RemoteRangeConfig(retry_base_backoff=-0.01)
+    with pytest.raises(ValueError, match="retry_max_backoff"):
+        RemoteRangeConfig(retry_base_backoff=0.5, retry_max_backoff=0.1)
+    with pytest.raises(ValueError, match="read_timeout"):
+        RemoteRangeConfig(read_timeout=float("nan"))
+    with pytest.raises(ValueError, match="connect_timeout"):
+        RemoteRangeConfig(connect_timeout=float("inf"))
+    with pytest.raises(ValueError, match="max_coalesce_gap"):
+        RemoteRangeConfig(max_coalesce_gap=-1)
+    with pytest.raises(ValueError, match="max_redirects"):
+        RemoteRangeConfig(max_redirects=-1)
+
+    path = _fixture("testdata/netcdf4/nc4_basic.nc")
+    payload = path.read_bytes()
+    with _RangeServer(payload, fail_statuses=[429, 503]) as srv:
+        with pytest.raises(ValueError, match="retry_max_backoff_s"):
+            NcFileHandle.open_http(
+                srv.url(path.name),
+                retry_base_backoff_s=0.5,
+                retry_max_backoff_s=0.1,
+            )
+        t0 = time.monotonic()
+        handle = open_remote(
+            srv.url(path.name),
+            config=RemoteRangeConfig(
+                block_size=512,
+                max_blocks=16,
+                max_retries=2,
+                retry_base_backoff=0.0,
+                retry_max_backoff=0.0,
+            ),
+        )
+        elapsed = time.monotonic() - t0
+        assert handle.format == "NETCDF4"
+        assert elapsed < 2.0

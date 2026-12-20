@@ -52,6 +52,8 @@ class NcFileHandle:
         connect_timeout_s: float = 10.0,
         read_timeout_s: float = 30.0,
         max_retries: int = 3,
+        retry_base_backoff_s: float = 0.1,
+        retry_max_backoff_s: float = 5.0,
         headers: list[tuple[str, str]] | None = None,
         follow_redirects: bool = True,
         member: str | None = None,

@@ -11,6 +11,7 @@ pub mod variable;
 
 use std::fs::File;
 use std::path::Path;
+#[cfg(not(target_os = "windows"))]
 use std::sync::Arc;
 
 use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards};

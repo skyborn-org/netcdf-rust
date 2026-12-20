@@ -100,9 +100,14 @@ pub fn normalize_windows_path_utf16(units: &[u16], threshold_utf16: usize) -> Ve
     if units.len() >= 3 && is_ascii_alpha(units[0]) && units[1] == COLON && is_sep(units[2]) {
         let rest = normalize_segments_utf16(&units[3..]);
         let norm_len = 3usize.saturating_add(rest.len());
-        if norm_len > threshold_utf16 {
-            let mut out = Vec::with_capacity(EXT_PREFIX.len() + norm_len);
-            out.extend_from_slice(EXT_PREFIX);
+        if units.len() > threshold_utf16 || norm_len > threshold_utf16 {
+            let prefix = if norm_len > threshold_utf16 {
+                EXT_PREFIX
+            } else {
+                &[]
+            };
+            let mut out = Vec::with_capacity(prefix.len() + norm_len);
+            out.extend_from_slice(prefix);
             out.push(units[0]);
             out.push(COLON);
             out.push(BS);
@@ -148,9 +153,14 @@ pub fn normalize_windows_path_utf16(units: &[u16], threshold_utf16: usize) -> Ve
             .saturating_add(1)
             .saturating_add(share.len())
             .saturating_add(if rest.is_empty() { 0 } else { 1 + rest.len() });
-        if unc_body_len > threshold_utf16 {
+        if units.len() > threshold_utf16 || unc_body_len > threshold_utf16 {
             let mut out = Vec::with_capacity(EXT_UNC_PREFIX.len() + unc_body_len);
-            out.extend_from_slice(EXT_UNC_PREFIX);
+            if unc_body_len > threshold_utf16 {
+                out.extend_from_slice(EXT_UNC_PREFIX);
+            } else {
+                out.push(BS);
+                out.push(BS);
+            }
             out.extend_from_slice(server);
             out.push(BS);
             out.extend_from_slice(share);
@@ -483,6 +493,16 @@ mod tests {
         assert_eq!(
             norm_unc,
             format!(r"\\?\UNC\srv\sh\dir\{}\data.nc", "g".repeat(250))
+        );
+
+        let collapsed_below = format!(r"C:\{}\..\short.nc", "a".repeat(260));
+        assert!(collapsed_below.encode_utf16().count() > WINDOWS_EXTENDED_PATH_THRESHOLD_UTF16);
+        assert_eq!(
+            from_u16(&normalize_windows_path_utf16(
+                &to_u16(&collapsed_below),
+                WINDOWS_EXTENDED_PATH_THRESHOLD_UTF16,
+            )),
+            r"C:\short.nc"
         );
     }
 

@@ -140,6 +140,18 @@ fn map_h5_err(err: hdf5_reader::error::Error) -> Error {
     Error::from(err)
 }
 
+fn check_identity_encoding(resp: &netcdf_dap::transport::DapResponse, url: &str) -> Result<()> {
+    if let Some(enc) = resp.header("content-encoding") {
+        let trimmed = enc.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+            return Err(Error::InvalidData(format!(
+                "unsupported Content-Encoding '{trimmed}' for byte-range resource '{url}'; expected 'identity'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn probe_remote_len(
     url: &str,
     transport: &dyn DapTransport,
@@ -153,6 +165,7 @@ fn probe_remote_len(
         .execute(&head_req, &config.limits)
         .map_err(map_dap_err)?;
     if head_resp.is_success() {
+        check_identity_encoding(&head_resp, url)?;
         if let Some(len) = head_resp
             .header("content-length")
             .and_then(parse_content_length_value)
@@ -179,6 +192,7 @@ fn probe_remote_len(
         .fetch_add(resp.body.len() as u64, Ordering::Relaxed);
     match resp.status {
         206 => {
+            check_identity_encoding(&resp, url)?;
             let content_range = resp.header("content-range").ok_or_else(|| {
                 Error::InvalidData(format!(
                     "HTTP 206 probe for '{url}' missing Content-Range header"
@@ -207,6 +221,7 @@ fn probe_remote_len(
             )))
         }
         200 => {
+            check_identity_encoding(&resp, url)?;
             if resp.body.len() <= 1 {
                 Ok(resp.body.len() as u64)
             } else {
@@ -336,6 +351,7 @@ impl HttpRangeStorage {
 
         match resp.status {
             206 => {
+                check_identity_encoding(&resp, &self.url)?;
                 if let Some(cr) = resp.header("content-range") {
                     let (span_opt, total_opt) =
                         parse_content_range_header(cr).ok_or_else(|| {
@@ -370,6 +386,7 @@ impl HttpRangeStorage {
                 Ok(resp.body)
             }
             200 => {
+                check_identity_encoding(&resp, &self.url)?;
                 if offset == 0 && resp.body.len() == len {
                     Ok(resp.body)
                 } else {
