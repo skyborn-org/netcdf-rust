@@ -15,7 +15,9 @@ use hdf5_reader::messages::datatype::{Datatype, VarLenKind};
 
 use super::types::hdf5_to_nc_type;
 use crate::error::{Error, Result};
-use crate::types::{NcAttrValue, NcAttribute};
+use crate::types::{
+    NcAttrMeta, NcAttrValue, NcAttribute, NcStringCharset, NcStringPadding, NcType,
+};
 use crate::user_defined::{read_attribute_values, ValueSource};
 
 /// Internal attribute names that should be hidden from the NetCDF user API.
@@ -34,6 +36,47 @@ const INTERNAL_ATTRIBUTES: &[&str] = &[
 /// that should not be exposed to users.
 pub fn is_internal_attribute(name: &str) -> bool {
     INTERNAL_ATTRIBUTES.contains(&name)
+}
+
+fn map_h5_encoding(encoding: hdf5_reader::StringEncoding) -> NcStringCharset {
+    match encoding {
+        hdf5_reader::StringEncoding::Ascii => NcStringCharset::Ascii,
+        hdf5_reader::StringEncoding::Utf8 => NcStringCharset::Utf8,
+    }
+}
+
+fn map_h5_padding(padding: hdf5_reader::StringPadding) -> NcStringPadding {
+    match padding {
+        hdf5_reader::StringPadding::NullTerminate => NcStringPadding::NullTerminate,
+        hdf5_reader::StringPadding::NullPad => NcStringPadding::NullPad,
+        hdf5_reader::StringPadding::SpacePad => NcStringPadding::SpacePad,
+    }
+}
+
+type AttrsWithMeta = (Vec<NcAttribute>, Vec<(String, NcAttrMeta)>);
+
+/// Extract user-visible attributes and their encoding metadata from an HDF5 group.
+pub fn extract_group_attributes_with_meta(
+    group: &Group,
+    metadata_mode: crate::NcMetadataMode,
+) -> Result<AttrsWithMeta> {
+    collect_visible_attributes_with_meta(
+        &group.attributes()?,
+        metadata_mode,
+        ValueSource::Group(group),
+    )
+}
+
+/// Extract user-visible attributes and their encoding metadata from an HDF5 dataset.
+pub fn extract_variable_attributes_with_meta(
+    dataset: &hdf5_reader::Dataset,
+    metadata_mode: crate::NcMetadataMode,
+) -> Result<AttrsWithMeta> {
+    collect_visible_attributes_with_meta(
+        &dataset.attributes(),
+        metadata_mode,
+        ValueSource::Dataset(dataset),
+    )
 }
 
 /// Extract user-visible attributes from an HDF5 group, filtering out
@@ -67,16 +110,28 @@ fn collect_visible_attributes(
     metadata_mode: crate::NcMetadataMode,
     source: ValueSource<'_>,
 ) -> Result<Vec<NcAttribute>> {
+    Ok(collect_visible_attributes_with_meta(attrs, metadata_mode, source)?.0)
+}
+
+fn collect_visible_attributes_with_meta(
+    attrs: &[hdf5_reader::Attribute],
+    metadata_mode: crate::NcMetadataMode,
+    source: ValueSource<'_>,
+) -> Result<AttrsWithMeta> {
     let mut nc_attrs = Vec::new();
+    let mut metas = Vec::new();
     for attr in attrs {
         if is_internal_attribute(&attr.name) {
             continue;
         }
-        if let Some(nc_attr) = convert_attribute(attr, metadata_mode, source)? {
+        if let Some((nc_attr, meta)) = convert_attribute_with_meta(attr, metadata_mode, source)? {
+            if meta != NcAttrMeta::default() {
+                metas.push((nc_attr.name.clone(), meta));
+            }
             nc_attrs.push(nc_attr);
         }
     }
-    Ok(nc_attrs)
+    Ok((nc_attrs, metas))
 }
 
 pub fn convert_visible_attribute(
@@ -86,23 +141,27 @@ pub fn convert_visible_attribute(
     if is_internal_attribute(&attr.name) {
         return Ok(None);
     }
-    convert_attribute(attr, metadata_mode, ValueSource::None)
+    Ok(convert_attribute_with_meta(attr, metadata_mode, ValueSource::None)?.map(|(a, _)| a))
 }
 
-/// Convert an HDF5 attribute to a NetCDF attribute.
-fn convert_attribute(
+/// Convert an HDF5 attribute to a NetCDF attribute alongside its on-disk encoding metadata.
+fn convert_attribute_with_meta(
     attr: &hdf5_reader::Attribute,
     metadata_mode: crate::NcMetadataMode,
     source: ValueSource<'_>,
-) -> Result<Option<NcAttribute>> {
-    let Some(value) = convert_attribute_value_with_source(attr, metadata_mode, source)? else {
+) -> Result<Option<(NcAttribute, NcAttrMeta)>> {
+    let Some((value, meta)) = convert_attribute_value_with_meta(attr, metadata_mode, source)?
+    else {
         return Ok(None);
     };
 
-    Ok(Some(NcAttribute {
-        name: attr.name.clone(),
-        value,
-    }))
+    Ok(Some((
+        NcAttribute {
+            name: attr.name.clone(),
+            value,
+        },
+        meta,
+    )))
 }
 
 /// Convert an HDF5 attribute's value to an NcAttrValue.
@@ -114,14 +173,23 @@ fn convert_attribute_value(
     attr: &hdf5_reader::Attribute,
     metadata_mode: crate::NcMetadataMode,
 ) -> Result<Option<NcAttrValue>> {
-    convert_attribute_value_with_source(attr, metadata_mode, ValueSource::None)
+    Ok(convert_attribute_value_with_meta(attr, metadata_mode, ValueSource::None)?.map(|(v, _)| v))
 }
 
+#[cfg(test)]
 fn convert_attribute_value_with_source(
     attr: &hdf5_reader::Attribute,
     metadata_mode: crate::NcMetadataMode,
     source: ValueSource<'_>,
 ) -> Result<Option<NcAttrValue>> {
+    Ok(convert_attribute_value_with_meta(attr, metadata_mode, source)?.map(|(v, _)| v))
+}
+
+fn convert_attribute_value_with_meta(
+    attr: &hdf5_reader::Attribute,
+    metadata_mode: crate::NcMetadataMode,
+    source: ValueSource<'_>,
+) -> Result<Option<(NcAttrValue, NcAttrMeta)>> {
     let strict = metadata_mode == crate::NcMetadataMode::Strict;
 
     let unsupported = || {
@@ -132,7 +200,7 @@ fn convert_attribute_value_with_source(
     };
 
     let read_attr = |result: hdf5_reader::error::Result<NcAttrValue>| match result {
-        Ok(value) => Ok(Some(value)),
+        Ok(value) => Ok(Some((value, NcAttrMeta::default()))),
         Err(err) if strict => Err(Error::InvalidData(format!(
             "attribute '{}' could not be decoded: {err}",
             attr.name
@@ -164,12 +232,34 @@ fn convert_attribute_value_with_source(
             padding,
             encoding,
         } => {
+            let is_vlen = matches!(size, hdf5_reader::StringSize::Variable);
+            let is_scalar = attr.shape.is_empty();
             let decoded = read_string_attribute_lossless(attr, source, size, *padding, *encoding);
+            let raw_bytes = if !is_vlen && attr.raw_data.contains(&0) {
+                Some(attr.raw_data.clone())
+            } else {
+                None
+            };
+            let meta = NcAttrMeta {
+                raw_type: Some(if is_vlen {
+                    NcType::String
+                } else {
+                    NcType::Char
+                }),
+                is_scalar: Some(is_scalar),
+                charset: Some(map_h5_encoding(*encoding)),
+                padding: Some(map_h5_padding(*padding)),
+                raw_bytes,
+            };
             match decoded {
-                Ok(values) if attr.shape.is_empty() => Ok(Some(NcAttrValue::Chars(
-                    values.into_iter().next().unwrap_or_default(),
+                // Variable-length strings are always `NC_STRING` (`NcAttrValue::Strings`),
+                // even when scalar (`shape == []`), keeping them distinct from `NC_CHAR`.
+                Ok(values) if is_vlen => Ok(Some((NcAttrValue::Strings(values), meta))),
+                Ok(values) if is_scalar => Ok(Some((
+                    NcAttrValue::Chars(values.into_iter().next().unwrap_or_default()),
+                    meta,
                 ))),
-                Ok(values) => Ok(Some(NcAttrValue::Strings(values))),
+                Ok(values) => Ok(Some((NcAttrValue::Strings(values), meta))),
                 Err(err) if strict => Err(Error::InvalidData(format!(
                     "attribute '{}' could not be decoded: {err}",
                     attr.name
@@ -183,13 +273,18 @@ fn convert_attribute_value_with_source(
             padding,
             encoding,
         } if base.is_vlen_string_base() => {
+            let is_scalar = attr.shape.is_empty();
             let decoded =
                 read_vlen_string_attribute_lossless(attr, source, *padding, *encoding, true);
+            let meta = NcAttrMeta {
+                raw_type: Some(NcType::String),
+                is_scalar: Some(is_scalar),
+                charset: Some(map_h5_encoding(*encoding)),
+                padding: Some(map_h5_padding(*padding)),
+                raw_bytes: None,
+            };
             match decoded {
-                Ok(values) if attr.shape.is_empty() => Ok(Some(NcAttrValue::Chars(
-                    values.into_iter().next().unwrap_or_default(),
-                ))),
-                Ok(values) => Ok(Some(NcAttrValue::Strings(values))),
+                Ok(values) => Ok(Some((NcAttrValue::Strings(values), meta))),
                 Err(err) if strict => Err(Error::InvalidData(format!(
                     "attribute '{}' could not be decoded: {err}",
                     attr.name
@@ -202,12 +297,17 @@ fn convert_attribute_value_with_source(
                 datatype: (**base).clone(),
                 ..attr.clone()
             };
-            convert_attribute_value_with_source(&integers, metadata_mode, source)
+            convert_attribute_value_with_meta(&integers, metadata_mode, source)
         }
         datatype if hdf5_to_nc_type(datatype).is_ok() => {
             let dtype = hdf5_to_nc_type(datatype)?;
             read_attribute_values(source, attr)
-                .map(|values| Some(NcAttrValue::UserDefined { dtype, values }))
+                .map(|values| {
+                    Some((
+                        NcAttrValue::UserDefined { dtype, values },
+                        NcAttrMeta::default(),
+                    ))
+                })
                 .or_else(|err| if strict { Err(err) } else { Ok(None) })
         }
         _ if strict => Err(unsupported()),

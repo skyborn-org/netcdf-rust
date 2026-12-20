@@ -84,6 +84,9 @@ pub struct ClassicHeader {
     pub global_attributes: Vec<NcAttribute>,
     pub variables: Vec<NcVariable>,
     pub numrecs: u64,
+    /// Exact raw bytes for `NC_CHAR` attributes that contained trailing or embedded NULs.
+    /// Keyed by `(variable_name, attr_name)` with `""` for global attributes.
+    pub attr_raw_bytes: std::collections::HashMap<(String, String), Vec<u8>>,
 }
 
 /// A cursor for reading big-endian data from a byte slice.
@@ -224,11 +227,13 @@ pub fn parse_header(data: &[u8], format: NcFormat) -> Result<ClassicHeader> {
     // dim_list
     let mut dimensions = parse_dim_list(&mut cur, format)?;
 
+    let mut attr_raw_bytes = std::collections::HashMap::new();
+
     // att_list (global attributes)
-    let global_attributes = parse_att_list(&mut cur, format)?;
+    let global_attributes = parse_att_list_with_raw(&mut cur, format, "", &mut attr_raw_bytes)?;
 
     // var_list
-    let mut variables = parse_var_list(&mut cur, format, &dimensions)?;
+    let mut variables = parse_var_list(&mut cur, format, &dimensions, &mut attr_raw_bytes)?;
 
     if numrecs > 0 {
         apply_unlimited_dimension_size(&mut dimensions, &mut variables, numrecs);
@@ -239,6 +244,7 @@ pub fn parse_header(data: &[u8], format: NcFormat) -> Result<ClassicHeader> {
         global_attributes,
         variables,
         numrecs,
+        attr_raw_bytes,
     })
 }
 
@@ -307,7 +313,12 @@ fn parse_dim_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcDimens
 }
 
 /// Parse an attribute list (used for both global and variable attributes).
-fn parse_att_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcAttribute>> {
+fn parse_att_list_with_raw(
+    cur: &mut Cursor<'_>,
+    format: NcFormat,
+    owner: &str,
+    raw_map: &mut std::collections::HashMap<(String, String), Vec<u8>>,
+) -> Result<Vec<NcAttribute>> {
     let tag = cur.read_u32_be()?;
 
     if tag == ABSENT {
@@ -329,7 +340,10 @@ fn parse_att_list(cur: &mut Cursor<'_>, format: NcFormat) -> Result<Vec<NcAttrib
         let name = cur.read_name(format)?;
         let nc_type = cur.read_u32_be()?;
         let nvalues = checked_usize_from_u64(cur.read_count(format)?, "attribute value count")?;
-        let value = read_attr_values(cur, nc_type, nvalues, format)?;
+        let (value, raw_char) = read_attr_values(cur, nc_type, nvalues, format)?;
+        if let Some(raw) = raw_char {
+            raw_map.insert((owner.to_string(), name.clone()), raw);
+        }
 
         attrs.push(NcAttribute { name, value });
     }
@@ -344,7 +358,7 @@ fn read_attr_values(
     nc_type: u32,
     nvalues: usize,
     format: NcFormat,
-) -> Result<NcAttrValue> {
+) -> Result<(NcAttrValue, Option<Vec<u8>>)> {
     let typ = nc_type_from_code_for_format(nc_type, format)?;
     let elem_size = typ.size()?;
     let raw_bytes = nvalues.checked_mul(elem_size).ok_or_else(|| {
@@ -368,7 +382,7 @@ fn read_attr_values(
             if pad > 0 {
                 cur.skip(pad)?;
             }
-            Ok(NcAttrValue::$variant(values))
+            Ok((NcAttrValue::$variant(values), None))
         }};
     }
 
@@ -376,11 +390,16 @@ fn read_attr_values(
         NcType::Byte => read_bulk_attr!(i8, Bytes),
         NcType::Char => {
             let bytes = cur.read_bytes(raw_bytes)?;
+            let raw_char = if bytes.contains(&0) {
+                Some(bytes.to_vec())
+            } else {
+                None
+            };
             // Trim trailing null bytes on raw bytes and decode losslessly (UTF-8, else Latin-1).
             let trimmed = crate::text::trim_trailing_nuls(bytes);
             let decoded = crate::text::decode_bytes_lossless(trimmed, None);
             cur.skip(pad)?;
-            Ok(NcAttrValue::Chars(decoded))
+            Ok((NcAttrValue::Chars(decoded), raw_char))
         }
         NcType::Short => read_bulk_attr!(i16, Shorts),
         NcType::Int => read_bulk_attr!(i32, Ints),
@@ -408,6 +427,7 @@ fn parse_var_list(
     cur: &mut Cursor<'_>,
     format: NcFormat,
     dims: &[NcDimension],
+    raw_map: &mut std::collections::HashMap<(String, String), Vec<u8>>,
 ) -> Result<Vec<NcVariable>> {
     let tag = cur.read_u32_be()?;
 
@@ -464,7 +484,7 @@ fn parse_var_list(
         }
 
         // Variable attributes.
-        let attributes = parse_att_list(cur, format)?;
+        let attributes = parse_att_list_with_raw(cur, format, &name, raw_map)?;
 
         // nc_type (always 4 bytes).
         let nc_type_code = cur.read_u32_be()?;

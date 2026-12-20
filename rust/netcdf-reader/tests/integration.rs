@@ -697,14 +697,41 @@ fn nc4_vlen_string_attributes_with_a_fixed_string_base_are_read() {
     };
     let globals = file.global_attributes().unwrap();
     assert_eq!(
-        text(globals, "history"),
-        netcdf_reader::NcAttrValue::Chars("edited by rust-hdf5".into())
+        text(globals, "title"),
+        netcdf_reader::NcAttrValue::Chars("string attribute fixture".into())
     );
+    assert_eq!(
+        text(globals, "history"),
+        netcdf_reader::NcAttrValue::Strings(vec!["edited by rust-hdf5".into()])
+    );
+    assert_eq!(
+        text(globals, "history").as_string().as_deref(),
+        Some("edited by rust-hdf5")
+    );
+    let title_meta = file.global_attribute_meta("title").unwrap().unwrap();
+    assert_eq!(title_meta.raw_type, Some(netcdf_reader::NcType::Char));
+    let history_meta = file.global_attribute_meta("history").unwrap().unwrap();
+    assert_eq!(history_meta.raw_type, Some(netcdf_reader::NcType::String));
+    assert_eq!(history_meta.is_scalar, Some(true));
     let temp = file.variable("temp").unwrap();
     assert_eq!(
-        text(temp.attributes(), "comment"),
-        netcdf_reader::NcAttrValue::Chars("written by rust-hdf5".into())
+        text(temp.attributes(), "units"),
+        netcdf_reader::NcAttrValue::Chars("K".into())
     );
+    assert_eq!(
+        text(temp.attributes(), "comment"),
+        netcdf_reader::NcAttrValue::Strings(vec!["written by rust-hdf5".into()])
+    );
+    assert_eq!(
+        text(temp.attributes(), "comment").as_string().as_deref(),
+        Some("written by rust-hdf5")
+    );
+    let comment_meta = file
+        .variable_attribute_meta("temp", "comment")
+        .unwrap()
+        .unwrap();
+    assert_eq!(comment_meta.raw_type, Some(netcdf_reader::NcType::String));
+    assert_eq!(comment_meta.is_scalar, Some(true));
 }
 
 /// Plain HDF5 files (h5py, no NetCDF-4 markers) open through `NcFile::open` like netCDF-C

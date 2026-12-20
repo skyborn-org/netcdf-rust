@@ -40,6 +40,7 @@ pub mod filters;
 
 // Utilities
 pub mod cache;
+pub mod header_cache;
 pub use hdf5_core::float16;
 
 use std::collections::HashMap;
@@ -55,7 +56,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
-// parking_lot::Mutex used via fully-qualified paths in HeaderCache and constructors.
+// Chunk, header, and dataset metadata caches.
 
 use error::{Error, Result};
 use global_heap::{GlobalHeapCache, GlobalHeapCollection};
@@ -82,6 +83,7 @@ pub use datatype_api::{
 };
 pub use error::ByteOrder;
 pub use filters::FilterRegistry;
+pub use header_cache::{HeaderCache, HeaderCacheStats, HeaderLease};
 pub use io_guard::{
     global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
     FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
@@ -209,6 +211,14 @@ pub struct OpenOptions {
     pub chunk_cache_bytes: usize,
     /// Maximum number of chunk cache slots. Default: 521.
     pub chunk_cache_slots: usize,
+    /// Preemption weight `rdcc_w0` in `[0.0, 1.0]`. Default:
+    /// [`DEFAULT_CHUNK_CACHE_PREEMPTION`].
+    pub chunk_cache_preemption: f64,
+    /// Optional byte ceiling for the parsed object-header LRU cache (`None` = unbounded).
+    pub max_metadata_cache_bytes: Option<usize>,
+    /// Evict cached object headers once their last `Group`/`Dataset` handle closes
+    /// (`H5Pset_evict_on_close` semantics). Default: `false`.
+    pub evict_on_close: bool,
     /// Custom filter registry. If `None`, the default built-in filters are used.
     pub filter_registry: Option<FilterRegistry>,
     /// Resolver for HDF5 external raw data files. If `None`, external raw data
@@ -259,6 +269,9 @@ impl Default for OpenOptions {
         OpenOptions {
             chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
             chunk_cache_slots: DEFAULT_CHUNK_CACHE_SLOTS,
+            chunk_cache_preemption: DEFAULT_CHUNK_CACHE_PREEMPTION,
+            max_metadata_cache_bytes: None,
+            evict_on_close: false,
             filter_registry: None,
             external_file_resolver: None,
             external_link_resolver: None,
@@ -286,6 +299,24 @@ impl OpenOptions {
     /// Set [`OpenOptions::chunk_cache_slots`].
     pub fn with_chunk_cache_slots(mut self, chunk_cache_slots: usize) -> Self {
         self.chunk_cache_slots = chunk_cache_slots;
+        self
+    }
+
+    /// Set [`OpenOptions::chunk_cache_preemption`].
+    pub fn with_chunk_cache_preemption(mut self, preemption: f64) -> Self {
+        self.chunk_cache_preemption = preemption;
+        self
+    }
+
+    /// Set [`OpenOptions::max_metadata_cache_bytes`].
+    pub fn with_max_metadata_cache_bytes(mut self, max_bytes: Option<usize>) -> Self {
+        self.max_metadata_cache_bytes = max_bytes;
+        self
+    }
+
+    /// Set [`OpenOptions::evict_on_close`].
+    pub fn with_evict_on_close(mut self, evict_on_close: bool) -> Self {
+        self.evict_on_close = evict_on_close;
         self
     }
 
@@ -701,9 +732,6 @@ impl ExternalLinkResolver for FilesystemExternalLinkResolver {
     }
 }
 
-/// Cache for parsed object headers, keyed by file address.
-pub type HeaderCache = Arc<parking_lot::Mutex<HashMap<u64, Arc<ObjectHeader>>>>;
-
 /// An opened HDF5 file.
 ///
 /// This is the main entry point for reading HDF5 files. Storage is random-
@@ -719,6 +747,7 @@ pub(crate) struct FileContext {
     pub(crate) superblock: Superblock,
     pub(crate) driver_info: Option<DriverInfoBlock>,
     pub(crate) chunk_cache: Arc<ChunkCache>,
+    pub(crate) var_chunk_caches: parking_lot::Mutex<HashMap<u64, Arc<ChunkCache>>>,
     pub(crate) header_cache: HeaderCache,
     pub(crate) old_groups: parking_lot::Mutex<HashMap<u64, Arc<group::OldGroupEntries>>>,
     pub(crate) global_heaps: parking_lot::Mutex<GlobalHeapCache>,
@@ -773,6 +802,14 @@ impl FileContext {
         self.storage.read_range(offset, len)
     }
 
+    pub(crate) fn chunk_cache_for_dataset(&self, data_address: u64) -> Arc<ChunkCache> {
+        self.var_chunk_caches
+            .lock()
+            .get(&data_address)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&self.chunk_cache))
+    }
+
     pub(crate) fn full_file_data(&self) -> Result<StorageBuffer> {
         if let Some(buffer) = self.full_file_cache.get() {
             return Ok(buffer.clone());
@@ -802,11 +839,8 @@ impl FileContext {
     }
 
     pub(crate) fn get_or_parse_header(&self, addr: u64) -> Result<Arc<ObjectHeader>> {
-        {
-            let cache = self.header_cache.lock();
-            if let Some(hdr) = cache.get(&addr) {
-                return Ok(Arc::clone(hdr));
-            }
+        if let Some(hdr) = self.header_cache.get(addr) {
+            return Ok(hdr);
         }
 
         let mut hdr = ObjectHeader::parse_at_storage_with_limit(
@@ -824,8 +858,7 @@ impl FileContext {
             |heap_id, message_type| self.resolve_sohm_message(heap_id, message_type),
         )?;
         let arc = Arc::new(hdr);
-        let mut cache = self.header_cache.lock();
-        cache.insert(addr, Arc::clone(&arc));
+        self.header_cache.insert(addr, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -1025,7 +1058,11 @@ impl Hdf5File {
                 superblock,
                 driver_info,
                 chunk_cache,
-                header_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+                var_chunk_caches: parking_lot::Mutex::new(HashMap::new()),
+                header_cache: HeaderCache::new(
+                    parent.header_cache.max_bytes(),
+                    parent.header_cache.evict_on_close(),
+                ),
                 old_groups: Default::default(),
                 global_heaps: Default::default(),
                 dataset_path_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -1135,10 +1172,14 @@ impl Hdf5File {
                 ));
             }
         }
-        let cache = Arc::new(ChunkCache::new(
-            options.chunk_cache_bytes,
-            options.chunk_cache_slots,
-        ));
+        let cache = Arc::new(ChunkCache::with_config(ChunkCacheConfig {
+            max_bytes: options.chunk_cache_bytes,
+            max_slots: options.chunk_cache_slots,
+            preemption: options.chunk_cache_preemption,
+            ..ChunkCacheConfig::default()
+        })?);
+        let header_cache =
+            HeaderCache::new(options.max_metadata_cache_bytes, options.evict_on_close);
         let mut registry = options.filter_registry.unwrap_or_default();
         if options.legacy_fletcher32_fallback {
             registry = registry.with_legacy_fletcher32_fallback(true);
@@ -1152,7 +1193,8 @@ impl Hdf5File {
                 superblock,
                 driver_info,
                 chunk_cache: cache,
-                header_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+                var_chunk_caches: parking_lot::Mutex::new(HashMap::new()),
+                header_cache,
                 old_groups: Default::default(),
                 global_heaps: Default::default(),
                 dataset_path_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -1462,6 +1504,13 @@ impl Hdf5File {
         self.context.chunk_cache.config()
     }
 
+    /// Return `(max_bytes, max_slots, preemption)` for the file-level chunk cache
+    /// (`nc_get_chunk_cache` parity).
+    pub fn get_chunk_cache(&self) -> (usize, usize, f64) {
+        let cfg = self.context.chunk_cache.config();
+        (cfg.max_bytes, cfg.max_slots, cfg.preemption)
+    }
+
     /// Reconfigure the file-level chunk cache (`nc_set_chunk_cache` equivalent).
     pub fn set_chunk_cache(
         &self,
@@ -1472,6 +1521,75 @@ impl Hdf5File {
         self.context
             .chunk_cache
             .reconfigure(max_bytes, max_slots, preemption)
+    }
+
+    /// Install or reconfigure a persistent per-dataset chunk cache
+    /// (`nc_set_var_chunk_cache` parity). Subsequent opens via `self.dataset(path)`
+    /// reuse this cache instead of the file-level default.
+    pub fn set_var_chunk_cache(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        max_slots: usize,
+        preemption: f64,
+    ) -> Result<()> {
+        let ds = self.dataset(path)?;
+        let mut caches = self.context.var_chunk_caches.lock();
+        if let Some(existing) = caches.get(&ds.data_address) {
+            return existing.reconfigure(max_bytes, max_slots, preemption);
+        }
+        let cache = Arc::new(ChunkCache::with_config(ChunkCacheConfig {
+            max_bytes,
+            max_slots,
+            preemption,
+            ..ChunkCacheConfig::default()
+        })?);
+        caches.insert(ds.data_address, cache);
+        Ok(())
+    }
+
+    /// Return the active chunk-cache configuration for `path` (`nc_get_var_chunk_cache` parity).
+    pub fn get_var_chunk_cache(&self, path: &str) -> Result<ChunkCacheConfig> {
+        Ok(self.dataset(path)?.chunk_cache_config())
+    }
+
+    /// Return chunk-cache statistics for `path`.
+    pub fn var_chunk_cache_stats(&self, path: &str) -> Result<ChunkCacheStats> {
+        Ok(self.dataset(path)?.chunk_cache_stats())
+    }
+
+    /// Auto-size and install a persistent per-dataset chunk cache tuned for reading
+    /// along `fastest_axis` within `budget_bytes`.
+    pub fn auto_size_var_chunk_cache(
+        &self,
+        path: &str,
+        fastest_axis: usize,
+        budget_bytes: usize,
+        policy: ChunkCacheAutoPolicy,
+    ) -> Result<ChunkCacheConfig> {
+        let mut ds = self.dataset(path)?;
+        let cfg = ds.auto_size_chunk_cache(fastest_axis, budget_bytes, policy)?;
+        self.context
+            .var_chunk_caches
+            .lock()
+            .insert(ds.data_address, Arc::clone(&ds.chunk_cache));
+        Ok(cfg)
+    }
+
+    /// Return statistics for the parsed object-header LRU cache.
+    pub fn header_cache_stats(&self) -> HeaderCacheStats {
+        self.context.header_cache.stats()
+    }
+
+    /// Read multiple `(offset, dst)` ranges from the underlying storage backend,
+    /// using batched `preadv` when supported.
+    pub fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        self.context.storage.read_ranges_into(ops)
+    }
+
+    /// Total byte length of the storage relative to the superblock base address.
+    pub fn storage_len(&self) -> u64 {
+        self.context.storage.len()
     }
 
     /// Extract a metadata-only [`ChunkManifest`] for the dataset at `path`

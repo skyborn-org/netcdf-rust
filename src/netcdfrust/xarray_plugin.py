@@ -20,7 +20,9 @@ from .budget import active_max_mem, get_active_resource_budget
 from .dataset import (
     DEFAULT_CHUNK_CACHE_BYTES,
     _normalize_storage_and_preemption,
+    _validate_optional_non_negative_int,
     dtype_from_tag,
+    normalize_basic_key,
     open_handle,
     read_var_slice,
     read_var_vectorized,
@@ -70,6 +72,16 @@ def _is_supported_magic(head: bytes) -> bool:
     return _is_netcdf_magic(head) or _is_archive_magic(head)
 
 
+def _has_hdf5_user_block_magic(total_len: int, read_at: Any) -> bool:
+    """Mirror ``netcdf_reader::detect_hdf5_user_block`` across 512, 1024, 2048, ..."""
+    offset = 512
+    while offset + 8 <= total_len:
+        if read_at(offset) == _HDF5_MAGIC:
+            return True
+        offset *= 2
+    return False
+
+
 def _default_max_open_files() -> int:
     """Cap open handles well below ``RLIMIT_NOFILE`` (leaving room for Dask/Python itself)."""
     cap = 256
@@ -85,7 +97,27 @@ def _default_max_open_files() -> int:
 
 
 _FileIdentity = tuple[int, int, int, int]
-_HandleKey = tuple[str, int, int, int, int, int, int, bool, int | None, int | None]
+_HandleKey = tuple[
+    str,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    bool,
+    int | None,
+    int | None,
+    str,
+    float | None,
+    int | None,
+    int | None,
+    int | None,
+    bool,
+    bool,
+    bool,
+    str | None,
+]
 
 
 def _stat_identity(path: str) -> _FileIdentity:
@@ -182,6 +214,15 @@ class FileHandlePool:
         lossy_metadata: bool,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
         expected_identity: _FileIdentity | None = None,
         bind_owner: bool = False,
     ) -> tuple[NcFileHandle, _FileIdentity, _HandleKey]:
@@ -199,6 +240,15 @@ class FileHandlePool:
             lossy_metadata,
             max_read_bytes,
             num_threads,
+            storage_mode,
+            chunk_cache_preemption,
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            evict_on_close,
+            allow_external_files,
+            allow_external_links,
+            external_base_dir,
         )
         with self._lock:
             entry = self._handles.get(key)
@@ -215,6 +265,15 @@ class FileHandlePool:
             lossy_metadata=lossy_metadata,
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
         )
         with self._lock:
             existing = self._handles.get(key)
@@ -514,6 +573,15 @@ class NetcdfRustDataStore(AbstractDataStore):
         num_threads: int | None = None,
         member: str | None = None,
         max_archive_bytes: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
         eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
@@ -523,6 +591,11 @@ class NetcdfRustDataStore(AbstractDataStore):
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
         )
+        eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
+        eff_max_chunk = _validate_optional_non_negative_int(max_chunk_bytes, "max_chunk_bytes")
+        eff_max_hdr = _validate_optional_non_negative_int(max_object_header_bytes, "max_object_header_bytes")
+        eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
+        eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
         source_path: str | None
         pool: FileHandlePool | None
         identity: _FileIdentity | None
@@ -553,6 +626,15 @@ class NetcdfRustDataStore(AbstractDataStore):
                 lossy_metadata=eff_lossy,
                 max_read_bytes=eff_max_read,
                 num_threads=eff_threads,
+                storage_mode=eff_mode,
+                chunk_cache_preemption=eff_w0,
+                max_chunk_bytes=eff_max_chunk,
+                max_object_header_bytes=eff_max_hdr,
+                max_metadata_cache_bytes=eff_max_meta,
+                evict_on_close=bool(evict_on_close),
+                allow_external_files=bool(allow_external_files),
+                allow_external_links=bool(allow_external_links),
+                external_base_dir=eff_ext_dir,
             )
         else:
             if max_open_files is not None and max_open_files < 1:
@@ -564,8 +646,17 @@ class NetcdfRustDataStore(AbstractDataStore):
                 lossy_metadata=eff_lossy,
                 max_read_bytes=eff_max_read,
                 num_threads=eff_threads,
+                storage_mode=eff_mode,
+                chunk_cache_preemption=eff_w0,
                 member=member,
                 max_archive_bytes=max_archive_bytes,
+                max_chunk_bytes=eff_max_chunk,
+                max_object_header_bytes=eff_max_hdr,
+                max_metadata_cache_bytes=eff_max_meta,
+                evict_on_close=bool(evict_on_close),
+                allow_external_files=bool(allow_external_files),
+                allow_external_links=bool(allow_external_links),
+                external_base_dir=eff_ext_dir,
             )
             if is_archive_spec:
                 source_path = None
@@ -688,6 +779,54 @@ class NetcdfRustDataStore(AbstractDataStore):
         if handle is not None:
             return handle
         return self._reopen_handle()
+
+    def read_many(
+        self,
+        requests: list[tuple[str, Any]] | list[str],
+        *,
+        on_error: str = "raise",
+        max_gap_bytes: int = 65536,
+        max_coalesced_bytes: int | None = None,
+        max_memory_bytes: int | None = None,
+        use_parallel_decode: bool = True,
+    ) -> list[Any]:
+        """Batch multiple variable/hyperslab reads on this store's open handle."""
+        handle = self._require_handle()
+        _dims, vars_list, _attrs = self._metadata()
+        shapes = {vname: tuple(int(s) for s in vshape) for vname, _vd, vshape, _vt, _va, *_ in vars_list}
+        normalized: list[
+            tuple[
+                str,
+                list[tuple[bool, int, int, int]] | None,
+                list[int],
+                list[tuple[list[tuple[bool, int, int, int]], list[int]]] | None,
+            ]
+        ] = []
+        for req in requests:
+            if isinstance(req, str):
+                normalized.append((req, None, [], None))
+                continue
+            name, key = req
+            if name not in shapes or key is None:
+                normalized.append((name, None, [], None))
+            elif isinstance(key, list):
+                subs = [
+                    (sels, list(flips))
+                    for sels, flips, _ in (normalize_basic_key(sk, shapes[name]) for sk in key)
+                ]
+                normalized.append((name, None, [], subs))
+            else:
+                sels, flips, _ = normalize_basic_key(key, shapes[name])
+                normalized.append((name, sels, list(flips), None))
+        return handle.read_many(
+            normalized,
+            group_path=self._group_path,
+            on_error=on_error,
+            max_gap_bytes=max_gap_bytes,
+            max_coalesced_bytes=max_coalesced_bytes,
+            max_memory_bytes=max_memory_bytes,
+            use_parallel_decode=use_parallel_decode,
+        )
 
     def open_store_variable(
         self,
@@ -828,20 +967,41 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "num_threads",
         "member",
         "max_archive_bytes",
+        "storage_mode",
+        "chunk_cache_preemption",
+        "max_chunk_bytes",
+        "max_object_header_bytes",
+        "max_metadata_cache_bytes",
+        "evict_on_close",
+        "allow_external_files",
+        "allow_external_links",
+        "external_base_dir",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
         if isinstance(filename_or_obj, (bytes, bytearray)):
-            return _is_supported_magic(bytes(filename_or_obj[:264]))
+            if _is_supported_magic(bytes(filename_or_obj[:264])):
+                return True
+            return _has_hdf5_user_block_magic(
+                len(filename_or_obj), lambda off: bytes(filename_or_obj[off : off + 8])
+            )
         if isinstance(filename_or_obj, memoryview):
             with filename_or_obj[:264] as head:
-                return _is_supported_magic(head.tobytes())
+                if _is_supported_magic(head.tobytes()):
+                    return True
+            return _has_hdf5_user_block_magic(
+                filename_or_obj.nbytes, lambda off: filename_or_obj[off : off + 8].tobytes()
+            )
         if isinstance(filename_or_obj, io.BytesIO):
             if filename_or_obj.closed:
                 return False
             pos = filename_or_obj.tell()
             with filename_or_obj.getbuffer() as view:
-                return _is_supported_magic(view[pos : pos + 264].tobytes())
+                if _is_supported_magic(view[pos : pos + 264].tobytes()):
+                    return True
+                return _has_hdf5_user_block_magic(
+                    len(view) - pos, lambda off: view[pos + off : pos + off + 8].tobytes()
+                )
         if callable(getattr(filename_or_obj, "read_range", None)):
             return any(hasattr(filename_or_obj, attr) for attr in ("total_len", "size", "length", "__len__"))
         if callable(getattr(filename_or_obj, "read", None)):
@@ -851,8 +1011,19 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                 try:
                     pos = filename_or_obj.tell()
                     head = filename_or_obj.read(264)
+                    if _is_supported_magic(bytes(head)):
+                        filename_or_obj.seek(pos)
+                        return True
+                    filename_or_obj.seek(0, io.SEEK_END)
+                    total_len = filename_or_obj.tell() - pos
+
+                    def _read_stream_at(off: int) -> bytes:
+                        filename_or_obj.seek(pos + off)
+                        return bytes(filename_or_obj.read(8))
+
+                    matched = _has_hdf5_user_block_magic(total_len, _read_stream_at)
                     filename_or_obj.seek(pos)
-                    return _is_supported_magic(bytes(head))
+                    return matched
                 except Exception:
                     return False
             return False
@@ -885,7 +1056,16 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                 return False
         try:
             with open(path_str, "rb") as f:
-                return _is_supported_magic(f.read(264))
+                if _is_supported_magic(f.read(264)):
+                    return True
+                f.seek(0, io.SEEK_END)
+                total_len = f.tell()
+
+                def _read_file_at(off: int) -> bytes:
+                    f.seek(off)
+                    return f.read(8)
+
+                return _has_hdf5_user_block_magic(total_len, _read_file_at)
         except OSError:
             return False
 
@@ -942,6 +1122,15 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         num_threads: int | None = None,
         member: str | None = None,
         max_archive_bytes: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | os.PathLike[str] | None = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -955,6 +1144,15 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             num_threads=num_threads,
             member=member,
             max_archive_bytes=max_archive_bytes,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
         )
         return self._decode_store(
             store,

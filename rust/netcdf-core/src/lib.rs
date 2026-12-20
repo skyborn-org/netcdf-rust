@@ -398,6 +398,36 @@ impl NcAttrValue {
     }
 }
 
+/// On-disk character set recorded for a text attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcStringCharset {
+    Ascii,
+    Utf8,
+}
+
+/// On-disk padding rule recorded for a fixed- or variable-length string attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcStringPadding {
+    NullTerminate,
+    NullPad,
+    SpacePad,
+}
+
+/// Optional on-disk encoding provenance retained for lossless text-attribute round-trips.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NcAttrMeta {
+    /// Original NetCDF datatype (`NcType::Char` vs `NcType::String`).
+    pub raw_type: Option<NcType>,
+    /// Whether the on-disk attribute used a scalar (rank-0) dataspace.
+    pub is_scalar: Option<bool>,
+    /// Original HDF5 string charset (`Ascii` or `Utf8`), if known.
+    pub charset: Option<NcStringCharset>,
+    /// Original HDF5 string padding rule, if known.
+    pub padding: Option<NcStringPadding>,
+    /// Exact raw bytes when an `NC_CHAR` attribute contained trailing or embedded NUL bytes.
+    pub raw_bytes: Option<Vec<u8>>,
+}
+
 /// A NetCDF attribute.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NcAttribute {

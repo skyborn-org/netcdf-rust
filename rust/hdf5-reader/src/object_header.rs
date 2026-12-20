@@ -141,6 +141,53 @@ pub struct ObjectHeader {
 }
 
 impl ObjectHeader {
+    /// Conservative estimate of heap bytes retained by this parsed header.
+    pub fn approx_heap_bytes(&self) -> usize {
+        use crate::messages::HdfMessage;
+
+        let mut total = std::mem::size_of::<Self>().saturating_add(
+            self.messages
+                .capacity()
+                .saturating_mul(std::mem::size_of::<HdfMessage>()),
+        );
+        for msg in &self.messages {
+            let extra = match msg {
+                HdfMessage::Attribute(attr) => attr
+                    .name
+                    .capacity()
+                    .saturating_add(attr.raw_data.capacity())
+                    .saturating_add(attr.dataspace.dims.capacity().saturating_mul(8)),
+                HdfMessage::FillValue(fv) => fv.value.as_ref().map_or(0, Vec::capacity),
+                HdfMessage::Link(link) => link.name.capacity().saturating_add(64),
+                HdfMessage::Comment(s) => s.capacity(),
+                HdfMessage::Unknown { data, .. } => data.capacity(),
+                HdfMessage::FilterPipeline(fp) => fp
+                    .filters
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<
+                        crate::messages::filter_pipeline::FilterDescription,
+                    >())
+                    .saturating_add(fp.filters.iter().fold(0usize, |acc, f| {
+                        acc.saturating_add(f.name.as_ref().map_or(0, String::capacity))
+                            .saturating_add(f.client_data.capacity().saturating_mul(4))
+                    })),
+                HdfMessage::Dataspace(ds) => ds.dims.capacity().saturating_mul(8).saturating_add(
+                    ds.max_dims
+                        .as_ref()
+                        .map_or(0, |m| m.capacity().saturating_mul(8)),
+                ),
+                HdfMessage::ExternalFiles(ef) => {
+                    ef.slots.capacity().saturating_mul(std::mem::size_of::<
+                        crate::messages::external_files::ExternalFileSlot,
+                    >())
+                }
+                _ => 0,
+            };
+            total = total.saturating_add(extra);
+        }
+        total
+    }
+
     /// Parse an object header at the given absolute file address.
     ///
     /// `data` is the entire file mapped into memory, `address` is the byte

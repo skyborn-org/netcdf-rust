@@ -81,12 +81,18 @@ use hdf5_writer::{
     WriteOptions as H5WriteOptions, UNLIMITED as H5_UNLIMITED,
 };
 
+#[cfg(feature = "netcdf4")]
+pub use hdf5_writer::{
+    default_promoted_chunk_shape, promote_dataset_layout, LayoutPromotionConfig,
+    LayoutPromotionInput, LayoutPromotionPolicy, DEFAULT_COMPACT_MAX_BYTES,
+    DEFAULT_PROMOTION_CHUNK_TARGET_BYTES, DEFAULT_PROMOTION_UNLIM_1D_BYTES,
+};
 pub use io_guard::{FileLockingMode, GuardError, WriterGuards};
 pub use netcdf_core::{
-    NcAttrValue, NcAttribute, NcCompoundField, NcDimension, NcEnumMember, NcFormat, NcGroup,
-    NcIntegerValue, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable, NC_FILL_BYTE, NC_FILL_CHAR,
-    NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE,
-    NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
+    NcAttrMeta, NcAttrValue, NcAttribute, NcCompoundField, NcDimension, NcEnumMember, NcFormat,
+    NcGroup, NcIntegerValue, NcSliceInfo, NcSliceInfoElem, NcStringCharset, NcStringPadding,
+    NcType, NcVariable, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT,
+    NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
 };
 
 const ABSENT: u32 = 0x0000_0000;
@@ -3513,8 +3519,53 @@ fn convert_classic_be_data_to_hdf5_le(dtype: &NcType, data: &[u8]) -> Result<Vec
 
 #[cfg(feature = "netcdf4")]
 pub fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
+    nc_attr_to_hdf5_with_meta(attribute, None)
+}
+
+/// Convert a NetCDF attribute to an HDF5 attribute builder while preserving
+/// optional [`NcAttrMeta`] provenance (`NC_STRING` scalar vs 1-element array,
+/// charset, padding, and raw NUL-containing `NC_CHAR` bytes).
+#[cfg(feature = "netcdf4")]
+pub fn nc_attr_to_hdf5_with_meta(
+    attribute: &NcAttribute,
+    meta: Option<&NcAttrMeta>,
+) -> Result<H5AttributeBuilder> {
     match &attribute.value {
         NcAttrValue::Chars(value) => {
+            let forced_encoding = meta.and_then(|m| m.charset).map(|c| match c {
+                NcStringCharset::Ascii => H5StringEncoding::Ascii,
+                NcStringCharset::Utf8 => H5StringEncoding::Utf8,
+            });
+            let padding =
+                meta.and_then(|m| m.padding)
+                    .map_or(H5StringPadding::NullPad, |p| match p {
+                        NcStringPadding::NullTerminate => H5StringPadding::NullTerminate,
+                        NcStringPadding::NullPad => H5StringPadding::NullPad,
+                        NcStringPadding::SpacePad => H5StringPadding::SpacePad,
+                    });
+            if let Some(raw_bytes) = meta.and_then(|m| m.raw_bytes.as_deref()) {
+                let size = u32::try_from(raw_bytes.len().max(1)).map_err(|_| {
+                    Error::InvalidDefinition(format!(
+                        "attribute '{}' text is too long",
+                        attribute.name
+                    ))
+                })?;
+                let payload = if raw_bytes.is_empty() {
+                    &[0u8][..]
+                } else {
+                    raw_bytes
+                };
+                return Ok(H5AttributeBuilder::new(
+                    &attribute.name,
+                    H5Datatype::String {
+                        size: H5StringSize::Fixed(size),
+                        encoding: forced_encoding.unwrap_or(H5StringEncoding::Ascii),
+                        padding,
+                    },
+                    Vec::new(),
+                    payload,
+                ));
+            }
             let bytes = value.as_bytes();
             if bytes.contains(&0) {
                 return Err(Error::InvalidDefinition(format!(
@@ -3525,22 +3576,23 @@ pub fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
             if bytes.is_empty() {
                 return Ok(H5AttributeBuilder::null_fixed_string(
                     &attribute.name,
-                    H5StringEncoding::Ascii,
+                    forced_encoding.unwrap_or(H5StringEncoding::Ascii),
                 ));
             }
             let size = u32::try_from(bytes.len().max(1)).map_err(|_| {
                 Error::InvalidDefinition(format!("attribute '{}' text is too long", attribute.name))
             })?;
+            let encoding = forced_encoding.unwrap_or(if value.is_ascii() {
+                H5StringEncoding::Ascii
+            } else {
+                H5StringEncoding::Utf8
+            });
             Ok(H5AttributeBuilder::new(
                 &attribute.name,
                 H5Datatype::String {
                     size: H5StringSize::Fixed(size),
-                    encoding: if value.is_ascii() {
-                        H5StringEncoding::Ascii
-                    } else {
-                        H5StringEncoding::Utf8
-                    },
-                    padding: H5StringPadding::NullPad,
+                    encoding,
+                    padding,
                 },
                 Vec::new(),
                 bytes,
@@ -3556,8 +3608,32 @@ pub fn nc_attr_to_hdf5(attribute: &NcAttribute) -> Result<H5AttributeBuilder> {
         NcAttrValue::UInt64s(values) => hdf5_numeric_attr(&attribute.name, NcType::UInt64, values),
         NcAttrValue::Floats(values) => hdf5_numeric_attr(&attribute.name, NcType::Float, values),
         NcAttrValue::Doubles(values) => hdf5_numeric_attr(&attribute.name, NcType::Double, values),
-        NcAttrValue::Strings(values) => H5AttributeBuilder::vlen_strings(&attribute.name, values)
-            .map_err(hdf5_error_to_unsupported),
+        NcAttrValue::Strings(values) => {
+            if meta.and_then(|m| m.is_scalar) == Some(true) && values.len() == 1 {
+                let forced_encoding = meta.and_then(|m| m.charset).map(|c| match c {
+                    NcStringCharset::Ascii => H5StringEncoding::Ascii,
+                    NcStringCharset::Utf8 => H5StringEncoding::Utf8,
+                });
+                let padding = meta.and_then(|m| m.padding).map_or(
+                    H5StringPadding::NullTerminate,
+                    |p| match p {
+                        NcStringPadding::NullTerminate => H5StringPadding::NullTerminate,
+                        NcStringPadding::NullPad => H5StringPadding::NullPad,
+                        NcStringPadding::SpacePad => H5StringPadding::SpacePad,
+                    },
+                );
+                H5AttributeBuilder::vlen_string_scalar(
+                    &attribute.name,
+                    &values[0],
+                    forced_encoding,
+                    padding,
+                )
+                .map_err(hdf5_error_to_unsupported)
+            } else {
+                H5AttributeBuilder::vlen_strings(&attribute.name, values)
+                    .map_err(hdf5_error_to_unsupported)
+            }
+        }
         NcAttrValue::UserDefined { .. } => Err(Error::UnsupportedFeature(
             "writing decoded user-defined attributes is not supported".into(),
         )),

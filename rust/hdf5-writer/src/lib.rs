@@ -34,6 +34,7 @@ mod filters;
 mod filters_ccsds;
 mod filters_packed;
 mod free_space;
+pub mod layout;
 mod links;
 pub mod quantize;
 mod streaming;
@@ -54,6 +55,11 @@ pub use filters::{
 };
 pub use free_space::{FreeSpaceConfig, DEFAULT_FREE_SPACE_ALIGNMENT, DEFAULT_MIN_FRAGMENT_BYTES};
 pub use io_guard::{FileLockingMode, GuardError, WriterGuards};
+pub use layout::{
+    default_promoted_chunk_shape, promote_dataset_layout, LayoutPromotionConfig,
+    LayoutPromotionInput, LayoutPromotionPolicy, DEFAULT_COMPACT_MAX_BYTES,
+    DEFAULT_PROMOTION_CHUNK_TARGET_BYTES, DEFAULT_PROMOTION_UNLIM_1D_BYTES,
+};
 pub use links::{LinkBuilder, RegionReferenceTarget, RegionSelection};
 pub use quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
@@ -718,6 +724,27 @@ impl DatasetBuilder {
         self
     }
 
+    /// Resolve this dataset's layout under `policy` and `config` (`StrictLayout`
+    /// rejects incompatible definitions; `AutoPromote` promotes
+    /// `Compact -> Contiguous -> Chunked`).
+    pub fn apply_layout_promotion(
+        mut self,
+        policy: LayoutPromotionPolicy,
+        config: LayoutPromotionConfig,
+    ) -> Result<Self> {
+        let input = LayoutPromotionInput {
+            name: &self.name,
+            requested: self.layout.clone(),
+            datatype: &self.datatype,
+            shape: &self.shape,
+            max_shape: self.max_shape.as_deref(),
+            has_filters: !self.filters.is_empty(),
+            object_header_exhausted: false,
+        };
+        self.layout = promote_dataset_layout(&input, policy, config)?;
+        Ok(self)
+    }
+
     /// Reference a committed (named) datatype registered on [`Hdf5Builder`]
     /// instead of encoding the datatype inline inside the dataset header.
     pub fn committed_datatype(mut self, path: impl Into<String>) -> Self {
@@ -1095,8 +1122,35 @@ impl AttributeBuilder {
         let element_count = u64::try_from(values.len()).map_err(|_| {
             Error::InvalidDefinition("string attribute element count exceeds u64 capacity".into())
         })?;
+        Self::vlen_strings_with_shape(
+            name,
+            values,
+            vec![element_count],
+            None,
+            StringPadding::NullTerminate,
+        )
+    }
+
+    /// Build a scalar (rank-0) variable-length string attribute preserving exact
+    /// HDF5 charset and padding metadata.
+    pub fn vlen_string_scalar(
+        name: impl Into<String>,
+        value: &str,
+        encoding: Option<StringEncoding>,
+        padding: StringPadding,
+    ) -> Result<Self> {
+        Self::vlen_strings_with_shape(name, &[value], Vec::new(), encoding, padding)
+    }
+
+    fn vlen_strings_with_shape<S: AsRef<str>>(
+        name: impl Into<String>,
+        values: &[S],
+        shape: Vec<u64>,
+        forced_encoding: Option<StringEncoding>,
+        padding: StringPadding,
+    ) -> Result<Self> {
         let mut strings = Vec::with_capacity(values.len());
-        let mut encoding = StringEncoding::Ascii;
+        let mut encoding = forced_encoding.unwrap_or(StringEncoding::Ascii);
         for value in values {
             let value = value.as_ref();
             if value.as_bytes().contains(&0) {
@@ -1120,9 +1174,9 @@ impl AttributeBuilder {
                 }),
                 kind: VarLenKind::String,
                 encoding,
-                padding: StringPadding::NullTerminate,
+                padding,
             },
-            shape: vec![element_count],
+            shape,
             raw_data: Vec::new(),
             vlen_object_reference_targets: None,
             vlen_string_values: Some(strings),
@@ -1207,7 +1261,9 @@ impl AttributeBuilder {
             )));
         }
         if let Some(values) = &self.vlen_string_values {
-            if self.shape != [values.len() as u64] {
+            let valid_shape =
+                self.shape == [values.len() as u64] || (self.shape.is_empty() && values.len() == 1);
+            if !valid_shape {
                 return Err(Error::InvalidDefinition(format!(
                     "attribute '{}' vlen string shape must match value count",
                     self.name

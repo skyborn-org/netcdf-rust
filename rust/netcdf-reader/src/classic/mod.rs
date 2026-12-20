@@ -31,6 +31,7 @@ pub struct ClassicFile {
     pub(crate) numrecs: u64,
     pub(crate) record_stride: u64,
     pub(crate) max_read_bytes: usize,
+    pub(crate) attr_raw_bytes: std::collections::HashMap<(String, String), Vec<u8>>,
 }
 
 impl ClassicFile {
@@ -137,6 +138,7 @@ impl ClassicFile {
         storage: ClassicStorage,
         format: NcFormat,
     ) -> Result<Self> {
+        let attr_raw_bytes = header.attr_raw_bytes.clone();
         let (root_group, numrecs, record_stride) =
             finalize_header(header, storage.len(), is_streaming)?;
         Ok(ClassicFile {
@@ -146,6 +148,7 @@ impl ClassicFile {
             numrecs,
             record_stride,
             max_read_bytes: usize::MAX,
+            attr_raw_bytes,
         })
     }
 
@@ -188,6 +191,51 @@ impl ClassicFile {
     /// Active advisory file-locking mode for this classic file handle.
     pub fn file_locking_mode(&self) -> FileLockingMode {
         self.storage.file_locking_mode()
+    }
+
+    pub(crate) fn attr_meta_for(
+        &self,
+        owner: &str,
+        attr_name: &str,
+    ) -> Option<crate::types::NcAttrMeta> {
+        let attr = if owner.is_empty() {
+            self.root_group
+                .attributes
+                .iter()
+                .find(|a| a.name == attr_name)?
+        } else {
+            let var = self.root_group.variables.iter().find(|v| v.name == owner)?;
+            var.attributes.iter().find(|a| a.name == attr_name)?
+        };
+        if !matches!(attr.value, crate::types::NcAttrValue::Chars(_)) {
+            return None;
+        }
+        let raw_bytes = self
+            .attr_raw_bytes
+            .get(&(owner.to_string(), attr_name.to_string()))
+            .cloned();
+        Some(crate::types::NcAttrMeta {
+            raw_type: Some(crate::types::NcType::Char),
+            is_scalar: Some(true),
+            charset: None,
+            padding: None,
+            raw_bytes,
+        })
+    }
+
+    pub(crate) fn global_attribute_meta(
+        &self,
+        attr_name: &str,
+    ) -> Option<crate::types::NcAttrMeta> {
+        self.attr_meta_for("", attr_name)
+    }
+
+    pub(crate) fn variable_attribute_meta(
+        &self,
+        var_name: &str,
+        attr_name: &str,
+    ) -> Option<crate::types::NcAttrMeta> {
+        self.attr_meta_for(var_name, attr_name)
     }
 }
 

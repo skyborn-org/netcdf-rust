@@ -189,7 +189,7 @@ fn collect_unlimited_shapes(group: &NcGroup, prefix: &str, out: &mut HashMap<Str
 
 /// An opened NetCDF-4 file (backed by HDF5).
 pub struct Nc4File {
-    hdf5: Hdf5File,
+    pub(crate) hdf5: Hdf5File,
     metadata_mode: crate::NcMetadataMode,
     is_plain_hdf5: bool,
     pending_scan: Mutex<Option<groups::FileMetadataScan>>,
@@ -445,6 +445,11 @@ impl Nc4File {
         self.hdf5.chunk_cache_config()
     }
 
+    /// Return `(max_bytes, max_slots, preemption)` for the file-level chunk cache.
+    pub fn get_chunk_cache(&self) -> (usize, usize, f64) {
+        self.hdf5.get_chunk_cache()
+    }
+
     /// Reconfigure the file-level chunk cache (`nc_set_chunk_cache` equivalent).
     pub fn set_chunk_cache(
         &self,
@@ -455,6 +460,87 @@ impl Nc4File {
         Ok(self
             .hdf5
             .set_chunk_cache(max_bytes, max_slots, preemption)?)
+    }
+
+    /// Install or reconfigure a persistent per-variable chunk cache.
+    pub fn set_var_chunk_cache(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        max_slots: usize,
+        preemption: f64,
+    ) -> Result<()> {
+        let normalized = format!("/{}", path.trim_matches('/'));
+        Ok(self
+            .hdf5
+            .set_var_chunk_cache(&normalized, max_bytes, max_slots, preemption)?)
+    }
+
+    /// Return the active chunk-cache configuration for `path`.
+    pub fn get_var_chunk_cache(&self, path: &str) -> Result<hdf5_reader::ChunkCacheConfig> {
+        let normalized = format!("/{}", path.trim_matches('/'));
+        Ok(self.hdf5.get_var_chunk_cache(&normalized)?)
+    }
+
+    /// Return chunk-cache statistics for `path`.
+    pub fn var_chunk_cache_stats(&self, path: &str) -> Result<hdf5_reader::ChunkCacheStats> {
+        let normalized = format!("/{}", path.trim_matches('/'));
+        Ok(self.hdf5.var_chunk_cache_stats(&normalized)?)
+    }
+
+    /// Auto-size and install a per-variable chunk cache tuned for `fastest_axis`.
+    pub fn auto_size_var_chunk_cache(
+        &self,
+        path: &str,
+        fastest_axis: usize,
+        budget_bytes: usize,
+        policy: hdf5_reader::ChunkCacheAutoPolicy,
+    ) -> Result<hdf5_reader::ChunkCacheConfig> {
+        let normalized = format!("/{}", path.trim_matches('/'));
+        Ok(self
+            .hdf5
+            .auto_size_var_chunk_cache(&normalized, fastest_axis, budget_bytes, policy)?)
+    }
+
+    /// Return statistics for the parsed object-header LRU cache.
+    pub fn header_cache_stats(&self) -> hdf5_reader::HeaderCacheStats {
+        self.hdf5.header_cache_stats()
+    }
+
+    /// Return encoding provenance metadata for a group or global attribute.
+    pub fn group_attribute_meta(
+        &self,
+        group_path: &str,
+        attr_name: &str,
+    ) -> Result<Option<crate::types::NcAttrMeta>> {
+        let trimmed = group_path.trim_matches('/');
+        let group = if trimmed.is_empty() {
+            self.hdf5.root_group()?
+        } else {
+            self.hdf5.group(&format!("/{trimmed}"))?
+        };
+        let (_, metas) =
+            attributes::extract_group_attributes_with_meta(&group, self.metadata_mode)?;
+        Ok(metas
+            .into_iter()
+            .find(|(n, _)| n == attr_name)
+            .map(|(_, m)| m))
+    }
+
+    /// Return encoding provenance metadata for a variable attribute.
+    pub fn variable_attribute_meta(
+        &self,
+        var_path: &str,
+        attr_name: &str,
+    ) -> Result<Option<crate::types::NcAttrMeta>> {
+        let normalized = normalize_dataset_path(var_path)?;
+        let ds = self.resolve_hdf5_dataset(normalized)?;
+        let (_, metas) =
+            attributes::extract_variable_attributes_with_meta(&ds, self.metadata_mode)?;
+        Ok(metas
+            .into_iter()
+            .find(|(n, _)| n == attr_name)
+            .map(|(_, m)| m))
     }
 
     /// Extract a metadata-only [`hdf5_reader::ChunkManifest`] for `path` without reading payload bytes.

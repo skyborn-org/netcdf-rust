@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     )
     from .catalog import NetcdfCatalog
     from .dlpack import read_dlpack, read_tensor, to_dlpack_capsule
+    from .manifest import NetcdfRustParser, chunk_manifest, to_kerchunk_refs
     from .time_decode import decode_cf_datetime, decode_wrf_times
     from .dataset import (
         NetcdfDataset,
@@ -140,6 +141,9 @@ _LAZY: dict[str, str] = {
     "read_dlpack": ".dlpack",
     "read_tensor": ".dlpack",
     "to_dlpack_capsule": ".dlpack",
+    "NetcdfRustParser": ".manifest",
+    "chunk_manifest": ".manifest",
+    "to_kerchunk_refs": ".manifest",
     "ResourceBudget": ".budget",
     "get_num_threads": ".budget",
     "get_resource_budget": ".budget",
@@ -186,6 +190,7 @@ __all__ = [
     "NetcdfRustBackendArray",
     "NetcdfRustBackendEntrypoint",
     "NetcdfRustDataStore",
+    "NetcdfRustParser",
     "NetcdfVariable",
     "PlannedSession",
     "ProgressReporter",
@@ -197,6 +202,7 @@ __all__ = [
     "adjust_vertical_chunk_levels",
     "aggregate_netcdf",
     "classify_cf_time_units",
+    "chunk_manifest",
     "clear_file_cache",
     "compare_netcdf",
     "compile_cdl",
@@ -246,6 +252,7 @@ __all__ = [
     "subset_netcdf",
     "supported_filters",
     "to_dlpack_capsule",
+    "to_kerchunk_refs",
     "to_netcdf",
     "trace_io",
     "transpose_netcdf",

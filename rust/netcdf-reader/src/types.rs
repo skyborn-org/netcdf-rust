@@ -1,9 +1,9 @@
 //! NetCDF data model re-exported from `netcdf-core`.
 
 pub use netcdf_core::{
-    NcAttrValue, NcAttribute, NcCompoundField, NcDimension, NcEnumMember, NcFormat, NcGroup,
-    NcIntegerValue, NcMetadataMode, NcSliceInfo, NcSliceInfoElem, NcStorageMode, NcType,
-    NcVariable,
+    NcAttrMeta, NcAttrValue, NcAttribute, NcCompoundField, NcDimension, NcEnumMember, NcFormat,
+    NcGroup, NcIntegerValue, NcMetadataMode, NcSliceInfo, NcSliceInfoElem, NcStorageMode,
+    NcStringCharset, NcStringPadding, NcType, NcVariable,
 };
 
 /// On-disk byte order for numeric storage metadata.

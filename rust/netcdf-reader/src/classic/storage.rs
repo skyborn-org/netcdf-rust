@@ -338,6 +338,31 @@ impl ClassicStorage {
         }
     }
 
+    /// Read multiple `(offset, dst)` ranges, using batched `preadv` on Unix
+    /// file storage or delegating to `Storage::read_ranges_into` on range storage.
+    pub(crate) fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        for (offset, dst) in ops.iter() {
+            self.check_range(*offset, dst.len())?;
+        }
+        match &self.backing {
+            ClassicStorageBacking::File(reader) => {
+                reader.read_ranges_into(ops)?;
+                Ok(())
+            }
+            #[cfg(feature = "netcdf4")]
+            ClassicStorageBacking::Range(storage) => {
+                storage.read_ranges_into(ops)?;
+                Ok(())
+            }
+            ClassicStorageBacking::Bytes(_) | ClassicStorageBacking::Mmap { .. } => {
+                for (offset, dst) in ops.iter_mut() {
+                    self.read_range_into(*offset, dst)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Read `dst.len()` bytes starting at `offset` into an uninitialized buffer,
     /// avoiding both full-array zero-fill and full-size temporary buffers.
     pub(crate) fn read_range_into_uninit(
