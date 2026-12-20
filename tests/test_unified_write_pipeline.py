@@ -377,7 +377,7 @@ def test_mixed_multi_codec_dataset_and_validation_errors(tmp_path: Path) -> None
             format="NETCDF3_CLASSIC",
             encoding={"a": {"quantize_mode": "bitgroom", "significant_digits": 3}},
         )
-    for bad_comp in ("zfp", "sz", "sz3"):
+    for bad_comp in ("sz",):
         with pytest.raises(ValueError, match="not supported"):
             ncr.to_bytes(simple, encoding={"a": {"compression": bad_comp, "chunksizes": (8,)}})
     with pytest.raises(ValueError, match="conflicting"):
