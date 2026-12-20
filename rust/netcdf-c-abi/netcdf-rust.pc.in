@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: netcdf-rust
+Description: Minimal libnetcdf-compatible read-only C-ABI library backed by netcdf-reader
+Version: @VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lnetcdf_c_abi
+Libs.private: -lpthread -ldl -lm

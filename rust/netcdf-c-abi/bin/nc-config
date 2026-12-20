@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+CRATE_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+PREFIX="${NETCDF_RUST_PREFIX:-$CRATE_DIR}"
+INCLUDEDIR="${NETCDF_RUST_INCLUDEDIR:-$PREFIX/include}"
+LIBDIR="${NETCDF_RUST_LIBDIR:-$PREFIX/lib}"
+VERSION="0.1.0"
+
+if [ $# -eq 0 ]; then
+    set -- --all
+fi
+
+for arg in "$@"; do
+    case "$arg" in
+        --version)
+            printf 'netCDF %s (netcdf-rust C-ABI)\n' "$VERSION"
+            ;;
+        --prefix)
+            printf '%s\n' "$PREFIX"
+            ;;
+        --includedir)
+            printf '%s\n' "$INCLUDEDIR"
+            ;;
+        --libdir)
+            printf '%s\n' "$LIBDIR"
+            ;;
+        --cflags)
+            printf '%s\n' "-I$INCLUDEDIR"
+            ;;
+        --libs)
+            printf '%s\n' "-L$LIBDIR -lnetcdf_c_abi"
+            ;;
+        --cc)
+            printf '%s\n' "${CC:-cc}"
+            ;;
+        --has-nc2)
+            printf 'no\n'
+            ;;
+        --has-nc4|--has-hdf5|--has-cdf5)
+            printf 'yes\n'
+            ;;
+        --has-hdf4|--has-dap|--has-dap2|--has-dap4|--has-parallel|--has-pnetcdf)
+            printf 'no\n'
+            ;;
+        --all)
+            printf '  --cc        -> %s\n' "${CC:-cc}"
+            printf '  --cflags    -> -I%s\n' "$INCLUDEDIR"
+            printf '  --libs      -> -L%s -lnetcdf_c_abi\n' "$LIBDIR"
+            printf '  --version   -> netCDF %s (netcdf-rust C-ABI)\n' "$VERSION"
+            printf '  --has-nc4   -> yes\n'
+            printf '  --has-cdf5  -> yes\n'
+            ;;
+        --help|-h)
+            printf 'Usage: nc-config [--prefix|--includedir|--libdir|--cflags|--libs|--cc|--version|--has-nc4|--has-cdf5|--all]\n'
+            ;;
+        *)
+            printf 'nc-config: unknown option: %s\n' "$arg" >&2
+            exit 1
+            ;;
+    esac
+done
