@@ -1512,15 +1512,18 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                         msg_payload[8],
                         msg_payload[9],
                     ]);
-                    msg_payload[2..10].copy_from_slice(&cur.saturating_add(1).to_le_bytes());
+                    let next = cur.checked_add(1).ok_or_else(|| {
+                        Error::InvalidDefinition("group creation order index overflow".into())
+                    })?;
+                    msg_payload[2..10].copy_from_slice(&next.to_le_bytes());
                 }
-                HeaderMessage {
+                Ok(HeaderMessage {
                     type_id: m.type_id,
                     flags: m.flags,
                     payload: msg_payload,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         messages.push(HeaderMessage::new(type_id, payload));
         let new_header =
             crate::encode_object_header_v2_with_order(&messages, group.header.track_order)?;

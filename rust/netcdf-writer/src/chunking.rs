@@ -38,14 +38,19 @@ pub enum NcoChunkPolicy {
     /// Chunk the trailing 3 dimensions (`g3d`), leading axes set to 1.
     G3d,
     /// Balanced proportional scaling across non-unlimited axes (`xpl`).
+    /// Currently delegates to `nc4_find_default_chunksizes2`.
     Xpl,
     /// Strip policy: unlimited axes set to 1, fixed axes sized to fit target (`xst`).
+    /// Currently delegates to `nc4_find_default_chunksizes2`.
     Xst,
     /// Record-1D policy: 1-D unlimited uses `unlim_1d_bytes`; N-D uses 1 on unlimited axes (`r1d`).
+    /// Currently delegates to `nc4_find_default_chunksizes2`.
     R1d,
     /// Prefer contiguous storage for unfiltered fixed variables (`uck`).
+    /// Currently delegates to `nc4_find_default_chunksizes2`.
     Uck,
-    /// Explicit NCO chunk map family (`rd1`, `rew`, `nco`, `xst`).
+    /// Explicit NCO chunk map family (`rd1` selects the trailing axis;
+    /// `rew`/`nco`/`xst` currently delegate to `nc4_find_default_chunksizes2`).
     Map(NcoChunkMap),
 }
 
@@ -205,14 +210,14 @@ pub fn choose_chunk_shape(
         }
     }
 
-    if let Some(max_chunks) = config.max_chunk_count {
-        let count = expected_chunk_count(shape, &chunks);
-        if count > max_chunks {
-            return Err(Error::InvalidDefinition(format!(
-                "planned chunk count {count} exceeds configured limit {max_chunks}"
-            )));
-        }
-    }
+    check_max_chunk_count(
+        if let Some(_max_chunks) = config.max_chunk_count {
+            expected_chunk_count(shape, &chunks)
+        } else {
+            0
+        },
+        config.max_chunk_count,
+    )?;
     Ok(chunks)
 }
 
@@ -232,19 +237,13 @@ pub fn plan_storage(
     config: &ChunkingConfig,
 ) -> Result<ChunkPlanSummary> {
     let any_unlimited = is_unlimited.iter().any(|&u| u);
-    let total_elems = shape
-        .iter()
-        .copied()
-        .fold(1u64, |acc, d| acc.saturating_mul(d));
-    let total_bytes = total_elems.saturating_mul(element_size.max(1) as u64);
+    let elem = element_size.max(1) as u64;
+    let total_bytes = shape_bytes(shape, elem);
 
     if let Some(cs) = explicit_chunks {
-        let chunk_bytes = cs
-            .iter()
-            .copied()
-            .fold(1u64, |acc, d| acc.saturating_mul(d))
-            .saturating_mul(element_size.max(1) as u64);
+        let chunk_bytes = shape_bytes(cs, elem);
         let count = expected_chunk_count(shape, cs);
+        check_max_chunk_count(count, config.max_chunk_count)?;
         return Ok(ChunkPlanSummary {
             storage: StorageClass::Chunked(cs.to_vec()),
             policy: config.policy,
@@ -277,11 +276,7 @@ pub fn plan_storage(
     }
 
     let chunks = choose_chunk_shape(shape, is_unlimited, dim_names, element_size, config)?;
-    let chunk_bytes = chunks
-        .iter()
-        .copied()
-        .fold(1u64, |acc, d| acc.saturating_mul(d))
-        .saturating_mul(element_size.max(1) as u64);
+    let chunk_bytes = shape_bytes(&chunks, elem);
     let count = expected_chunk_count(shape, &chunks);
     Ok(ChunkPlanSummary {
         storage: StorageClass::Chunked(chunks),
@@ -430,6 +425,25 @@ fn trailing_spatial_chunks(
     let mut out = vec![1u64; split_start];
     out.extend(tail);
     out
+}
+
+fn shape_bytes(shape: &[u64], element_size: u64) -> u64 {
+    shape
+        .iter()
+        .copied()
+        .fold(1u64, |acc, d| acc.saturating_mul(d))
+        .saturating_mul(element_size)
+}
+
+fn check_max_chunk_count(count: u64, max_chunk_count: Option<u64>) -> Result<()> {
+    if let Some(max_chunks) = max_chunk_count {
+        if count > max_chunks {
+            return Err(Error::InvalidDefinition(format!(
+                "planned chunk count {count} exceeds configured limit {max_chunks}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn expected_chunk_count(shape: &[u64], chunk_shape: &[u64]) -> u64 {

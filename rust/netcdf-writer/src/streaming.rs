@@ -246,6 +246,7 @@ struct ClassicStreamingState<W: Write + Seek> {
 #[cfg(feature = "netcdf4")]
 struct QuantizedStreamVar {
     config: QuantizeConfig,
+    chunk_shape: Option<Vec<u64>>,
     exempt_f32: Vec<u32>,
     exempt_f64: Vec<u64>,
 }
@@ -443,12 +444,10 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        if let Some(qstate) = n.var_quantize.get(var.0).and_then(|q| q.as_ref()) {
+        if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
             let mut buf = std::mem::take(&mut n.encode_scratch);
-            buf.clear();
-            buf.extend_from_slice(native_le_bytes);
-            let res =
-                apply_stream_quantize(&n.var_dtypes[var.0], qstate, &mut buf, 0).and_then(|()| {
+            let res = quantize_chunk_into(n, var.0, chunk_coords, native_le_bytes, &mut buf)
+                .and_then(|()| {
                     n.writer
                         .write_chunk(ds_id, chunk_coords, &buf)
                         .map_err(hdf5_error_to_unsupported)
@@ -479,9 +478,16 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        n.writer
-            .write_chunks(ds_id, chunks)
-            .map_err(hdf5_error_to_unsupported)?;
+        if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+            let quantized = quantize_chunk_batch(n, var.0, chunks)?;
+            n.writer
+                .write_chunks(ds_id, &quantized)
+                .map_err(hdf5_error_to_unsupported)?;
+        } else {
+            n.writer
+                .write_chunks(ds_id, chunks)
+                .map_err(hdf5_error_to_unsupported)?;
+        }
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)
     }
 
@@ -504,10 +510,27 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let batches = n
-            .writer
-            .write_chunks_bounded(ds_id, chunks, max_batch_bytes)
-            .map_err(hdf5_error_to_unsupported)?;
+        let batches = if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+            if chunks.is_empty() {
+                0
+            } else {
+                let chunk_bytes = chunks[0].1.len().max(1);
+                let per_batch = (max_batch_bytes / chunk_bytes).max(1);
+                let mut count = 0usize;
+                for slice in chunks.chunks(per_batch) {
+                    let quantized = quantize_chunk_batch(n, var.0, slice)?;
+                    n.writer
+                        .write_chunks(ds_id, &quantized)
+                        .map_err(hdf5_error_to_unsupported)?;
+                    count += 1;
+                }
+                count
+            }
+        } else {
+            n.writer
+                .write_chunks_bounded(ds_id, chunks, max_batch_bytes)
+                .map_err(hdf5_error_to_unsupported)?
+        };
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
         Ok(batches)
     }
@@ -530,10 +553,16 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let batches = n
-            .writer
-            .write_chunks_with_session(ds_id, chunks, session)
-            .map_err(hdf5_error_to_unsupported)?;
+        let batches = if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+            let quantized = quantize_chunk_batch(n, var.0, chunks)?;
+            n.writer
+                .write_chunks_with_session(ds_id, &quantized, session)
+                .map_err(hdf5_error_to_unsupported)?
+        } else {
+            n.writer
+                .write_chunks_with_session(ds_id, chunks, session)
+                .map_err(hdf5_error_to_unsupported)?
+        };
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
         Ok(batches)
     }
@@ -1331,7 +1360,7 @@ fn init_nc4_stream<W: Write + Seek>(
             def = def.max_shape(ms);
         }
         let is_chunked = chunk_shape.is_some();
-        if let Some(cs) = chunk_shape {
+        if let Some(cs) = chunk_shape.clone() {
             def = def.chunked(cs);
         }
         for filter in streaming_nc4_filters(variable) {
@@ -1367,6 +1396,19 @@ fn init_nc4_stream<W: Write + Seek>(
             }
         }
         let qstate = if let Some(ref q) = variable.storage.quantize {
+            q.validate(crate::quantize_float_type(&variable.dtype)?)
+                .map_err(hdf5_error_to_unsupported)?;
+            if q.mode == QuantizeMode::BitGroom
+                && variable
+                    .dim_ids
+                    .iter()
+                    .skip(1)
+                    .any(|d| builder.dimensions[d.0].is_unlimited)
+            {
+                return Err(Error::UnsupportedFeature(
+                    "streaming BitGroom does not support non-leading unlimited dimensions".into(),
+                ));
+            }
             for attr in quantize_metadata_attrs(variable, q)? {
                 def = def.attribute(attr);
             }
@@ -1404,6 +1446,7 @@ fn init_nc4_stream<W: Write + Seek>(
             }
             Some(QuantizedStreamVar {
                 config: q.clone(),
+                chunk_shape,
                 exempt_f32: collect_exempt_bits_f32(variable),
                 exempt_f64: collect_exempt_bits_f64(variable),
             })
@@ -1539,23 +1582,29 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
     }
     let ds_id = state.var_ids[var.0];
     let elem_size = dtype.size()?;
+    let rank = state.var_dims[var.0].len();
     let mut owned_bytes = None;
     let qstate = state.var_quantize.get(var.0).and_then(|q| q.as_ref());
-    let bytes: &[u8] = if qstate.is_some() {
+    let bytes: &[u8] = if let Some(q) = qstate {
         let mut buf = std::mem::take(&mut state.encode_scratch);
         buf.clear();
         T::write_slice_le(values, &mut buf);
-        if let Some(q) = qstate {
-            quantize_stream_slab(
-                dtype,
-                q,
-                &mut buf,
-                elem_size,
-                &state.var_dims[var.0],
-                &state.dim_extents,
-                origin,
-                shape,
-            )?;
+        let qres =
+            validate_stream_slab_bounds(origin, shape, rank, elem_size, buf.len()).and_then(|()| {
+                quantize_stream_slab(
+                    dtype,
+                    q,
+                    &mut buf,
+                    elem_size,
+                    &state.var_dims[var.0],
+                    &state.dim_extents,
+                    origin,
+                    shape,
+                )
+            });
+        if let Err(err) = qres {
+            state.encode_scratch = buf;
+            return Err(err);
         }
         owned_bytes = Some(buf);
         owned_bytes.as_deref().unwrap_or(&[])
@@ -1648,6 +1697,96 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
 }
 
 #[cfg(feature = "netcdf4")]
+fn validate_stream_slab_bounds(
+    origin: &[u64],
+    shape: &[u64],
+    rank: usize,
+    elem_size: usize,
+    byte_len: usize,
+) -> Result<()> {
+    if origin.len() != rank || shape.len() != rank {
+        return Err(Error::InvalidDefinition(format!(
+            "slab origin/shape rank mismatch: expected {rank}, got origin={} shape={}",
+            origin.len(),
+            shape.len()
+        )));
+    }
+    let expected_elems = checked_shape_elements(shape, "slab element count")?;
+    let elem_u64 = u64::try_from(elem_size)
+        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+    let expected_bytes = checked_mul_u64(expected_elems, elem_u64, "slab byte size")?;
+    let expected_usize = require_usize(expected_bytes, "slab byte size")?;
+    if byte_len != expected_usize {
+        return Err(Error::DataLengthMismatch {
+            expected: require_usize(expected_elems, "slab element count")?,
+            actual: byte_len / elem_size.max(1),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn quantize_chunk_into<W: Write + Seek>(
+    state: &Nc4StreamingState<W>,
+    var_idx: usize,
+    chunk_coords: &[u64],
+    raw_bytes: &[u8],
+    out_buf: &mut Vec<u8>,
+) -> Result<()> {
+    let qstate = state
+        .var_quantize
+        .get(var_idx)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| {
+            Error::InvalidDefinition("missing quantization state for variable".into())
+        })?;
+    let chunk_shape = qstate.chunk_shape.as_deref().ok_or_else(|| {
+        Error::InvalidDefinition("chunk write requires a chunked variable".into())
+    })?;
+    let dtype = &state.var_dtypes[var_idx];
+    let elem_size = dtype.size()?;
+    let rank = chunk_shape.len();
+    if chunk_coords.len() != rank {
+        return Err(Error::InvalidDefinition(format!(
+            "chunk coordinate rank mismatch: expected {rank}, got {}",
+            chunk_coords.len()
+        )));
+    }
+    validate_stream_slab_bounds(chunk_coords, chunk_shape, rank, elem_size, raw_bytes.len())?;
+    let mut origin = Vec::with_capacity(rank);
+    for (&coord, &csize) in chunk_coords.iter().zip(chunk_shape) {
+        origin.push(checked_mul_u64(coord, csize, "chunk element origin")?);
+    }
+    out_buf.clear();
+    out_buf.extend_from_slice(raw_bytes);
+    quantize_stream_slab(
+        dtype,
+        qstate,
+        out_buf,
+        elem_size,
+        &state.var_dims[var_idx],
+        &state.dim_extents,
+        &origin,
+        chunk_shape,
+    )
+}
+
+#[cfg(feature = "netcdf4")]
+fn quantize_chunk_batch<W: Write + Seek>(
+    state: &Nc4StreamingState<W>,
+    var_idx: usize,
+    chunks: &[(Vec<u64>, Vec<u8>)],
+) -> Result<Vec<(Vec<u64>, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(chunks.len());
+    for (coords, raw) in chunks {
+        let mut qbuf = Vec::with_capacity(raw.len());
+        quantize_chunk_into(state, var_idx, coords, raw, &mut qbuf)?;
+        out.push((coords.clone(), qbuf));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "netcdf4")]
 #[expect(
     clippy::too_many_arguments,
     reason = "row-major BitGroom parity offset depends on slab origin, shape, and full dataset extents"
@@ -1677,8 +1816,10 @@ fn quantize_stream_slab(
         .collect();
     let dst_strides = row_major_strides(&full_shape, "quantize full stride")?;
     let row_elems = slab_shape[rank - 1];
+    let elem_u64 = u64::try_from(elem_size)
+        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
     let row_bytes = require_usize(
-        checked_mul_u64(row_elems, elem_size as u64, "quantize row bytes")?,
+        checked_mul_u64(row_elems, elem_u64, "quantize row bytes")?,
         "quantize row bytes",
     )?;
     let outer = require_usize(
@@ -1689,19 +1830,26 @@ fn quantize_stream_slab(
     for row_idx in 0..outer {
         let mut elem_off = origin[rank - 1];
         for d in 0..rank - 1 {
-            elem_off = elem_off.wrapping_add(
-                origin[d]
-                    .wrapping_add(coords[d])
-                    .wrapping_mul(dst_strides[d]),
-            );
+            elem_off = checked_add(
+                elem_off,
+                checked_mul_u64(
+                    checked_add(origin[d], coords[d], "quantize coord")?,
+                    dst_strides[d],
+                    "quantize stride offset",
+                )?,
+                "quantize element offset",
+            )?;
         }
-        let start = row_idx * row_bytes;
-        apply_stream_quantize(
-            dtype,
-            qstate,
-            &mut le_bytes[start..start + row_bytes],
-            elem_off,
-        )?;
+        let start = row_idx
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::InvalidDefinition("quantize row byte offset overflow".into()))?;
+        let end = start
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::InvalidDefinition("quantize row byte end overflow".into()))?;
+        let row_slice = le_bytes.get_mut(start..end).ok_or_else(|| {
+            Error::InvalidDefinition("quantize row slice exceeds input buffer".into())
+        })?;
+        apply_stream_quantize(dtype, qstate, row_slice, elem_off)?;
         if row_idx + 1 < outer {
             for d in (0..rank - 1).rev() {
                 coords[d] += 1;

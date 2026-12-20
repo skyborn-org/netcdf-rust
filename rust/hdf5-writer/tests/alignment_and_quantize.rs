@@ -6,8 +6,8 @@ use hdf5_writer::quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeMode,
 };
 use hdf5_writer::{
-    AlignmentHint, DatasetBuilder, Hdf5Appender, Hdf5Builder, Hdf5Writer, StreamingDatasetDef,
-    StreamingHdf5Writer, WriteOptions,
+    AlignmentHint, DatasetBuilder, FilterDescription, Hdf5Appender, Hdf5Builder, Hdf5Writer,
+    StreamingDatasetDef, StreamingHdf5Writer, WriteOptions, FILTER_DEFLATE,
 };
 
 #[test]
@@ -218,4 +218,200 @@ fn quantization_preserves_specials_exempt_values_and_parallel_determinism() {
         quantize_f64_le_in_place(slice, &cfg64, (ci * 1000) as u64, &[]).unwrap();
     }
     assert_eq!(full, chunked);
+
+    // Finite maximum magnitudes must clamp cleanly instead of overflowing to +/-Inf.
+    for (val, expected_sign) in [(f32::MAX, 1.0_f32), (-f32::MAX, -1.0_f32)] {
+        let mut buf = val.to_le_bytes().to_vec();
+        quantize_f32_le_in_place(
+            &mut buf,
+            &QuantizeConfig::new(QuantizeMode::BitRound, 8),
+            0,
+            &[],
+        )
+        .unwrap();
+        let got = f32::from_le_bytes(buf.try_into().unwrap());
+        assert!(got.is_finite());
+        assert_eq!(got.signum(), expected_sign);
+    }
+    for (val, expected_sign) in [(f64::MAX, 1.0_f64), (-f64::MAX, -1.0_f64)] {
+        let mut buf = val.to_le_bytes().to_vec();
+        quantize_f64_le_in_place(
+            &mut buf,
+            &QuantizeConfig::new(QuantizeMode::BitRound, 12),
+            0,
+            &[],
+        )
+        .unwrap();
+        let got = f64::from_le_bytes(buf.try_into().unwrap());
+        assert!(got.is_finite());
+        assert_eq!(got.signum(), expected_sign);
+    }
+
+    // Invalid CF container names must be rejected during validation.
+    for bad_name in ["", " ", ".", "..", "sub/qi", "qi ", "qi\0x"] {
+        let cfg = QuantizeConfig::new(QuantizeMode::BitRound, 8)
+            .with_cf_metadata(true)
+            .with_cf_container_name(bad_name);
+        assert!(
+            cfg.validate(hdf5_writer::quantize::QuantizeFloatType::F32)
+                .is_err(),
+            "expected invalid cf_container_name {bad_name:?} to fail"
+        );
+    }
+}
+
+#[test]
+fn aligned_compressed_vlen_dataset_stabilizes_without_overlap() {
+    let strings: Vec<String> = (0..128)
+        .map(|i| format!("record-{i:04}-payload-{}", "x".repeat(i % 17)))
+        .collect();
+    let plan = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::vlen_string_data("labels", vec![128], &strings)
+                .unwrap()
+                .chunked(vec![16])
+                .filter(FilterDescription {
+                    id: FILTER_DEFLATE,
+                    name: None,
+                    client_data: vec![6],
+                }),
+        )
+        .into_plan()
+        .unwrap();
+    let align = 4096u64;
+    let opts = WriteOptions::default()
+        .with_alignment(Some(AlignmentHint::new(16, align).unwrap()))
+        .with_meta_block_size(Some(4096));
+    let bytes = Hdf5Writer::new(Cursor::new(Vec::new()), opts)
+        .finish(plan)
+        .unwrap()
+        .into_inner();
+    let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+    let manifest = h5.chunk_manifest("labels").unwrap();
+    assert_eq!(manifest.chunks.len(), 8);
+    let mut prev_end = 0u64;
+    for chunk in &manifest.chunks {
+        assert_eq!(chunk.offset % align, 0);
+        assert!(chunk.offset >= prev_end);
+        prev_end = chunk.offset + chunk.length;
+    }
+    let decoded = h5.dataset("labels").unwrap().read_strings().unwrap();
+    assert_eq!(decoded, strings);
+}
+
+#[test]
+fn table_granular_bitround_matches_libm_reference_across_decades_and_subnormals() {
+    let f64_vals = [
+        5e-324_f64,
+        1e-323,
+        1e-320,
+        1e-310,
+        1e-308,
+        1e-100,
+        1e-6,
+        0.001,
+        0.01,
+        0.1,
+        0.999_999_999_999,
+        1.0,
+        1.000_000_000_001,
+        1.3125,
+        9.999_999,
+        10.0,
+        100.0,
+        1000.0,
+        12_345.678_901_234_5,
+        1e6,
+        1e10,
+        1e100,
+        -10.0,
+        -0.1,
+        -1e-308,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+    ];
+    for nsd in [1u8, 2, 3, 5, 7, 10, 14, 15] {
+        let cfg = QuantizeConfig::new(QuantizeMode::GranularBitRound, nsd);
+        let mut buf: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        quantize_f64_le_in_place(&mut buf, &cfg, 0, &[]).unwrap();
+        for (idx, (&orig, chunk)) in f64_vals.iter().zip(buf.chunks_exact(8)).enumerate() {
+            let got = u64::from_le_bytes(chunk.try_into().unwrap());
+            let bits = orig.to_bits();
+            let av = orig.abs();
+            let eb = av.log2().floor();
+            let ed = if av > 1.0 {
+                av.log10().ceil() - 1.0
+            } else {
+                av.log10().floor()
+            };
+            let kp = (((f64::from(nsd) - ed - 1.0) * std::f64::consts::LOG2_10 + eb).ceil() as i32)
+                .clamp(0, 52) as u32;
+            let clear = 52 - kp;
+            let expected = if clear == 0 {
+                bits
+            } else {
+                let mask = (1u64 << clear) - 1;
+                let r = bits.wrapping_add(1u64 << (clear - 1)) & !mask;
+                if (r & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 {
+                    (bits & 0x8000_0000_0000_0000) | 0x7fef_ffff_ffff_ffff
+                } else {
+                    r
+                }
+            };
+            assert_eq!(
+                got, expected,
+                "f64 GBR mismatch at nsd={nsd} idx={idx} val={orig:e}: got={got:#x} exp={expected:#x}"
+            );
+        }
+    }
+    let f32_vals = [
+        f32::from_bits(1),
+        1e-43_f32,
+        1e-40,
+        1.175_494_4e-38,
+        0.001,
+        0.01,
+        0.1,
+        1.0,
+        1.3125,
+        10.0,
+        100.0,
+        12_345.678,
+        1e6,
+        f32::MAX,
+    ];
+    for nsd in [1u8, 2, 3, 4, 5, 6, 7] {
+        let cfg = QuantizeConfig::new(QuantizeMode::GranularBitRound, nsd);
+        let mut buf: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        quantize_f32_le_in_place(&mut buf, &cfg, 0, &[]).unwrap();
+        for (idx, (&orig, chunk)) in f32_vals.iter().zip(buf.chunks_exact(4)).enumerate() {
+            let got = u32::from_le_bytes(chunk.try_into().unwrap());
+            let bits = orig.to_bits();
+            let av = f64::from(orig.abs());
+            let eb = av.log2().floor();
+            let ed = if av > 1.0 {
+                av.log10().ceil() - 1.0
+            } else {
+                av.log10().floor()
+            };
+            let kp = (((f64::from(nsd) - ed - 1.0) * std::f64::consts::LOG2_10 + eb).ceil() as i32)
+                .clamp(0, 23) as u32;
+            let clear = 23 - kp;
+            let expected = if clear == 0 {
+                bits
+            } else {
+                let mask = (1u32 << clear) - 1;
+                let r = bits.wrapping_add(1u32 << (clear - 1)) & !mask;
+                if (r & 0x7f80_0000) == 0x7f80_0000 {
+                    (bits & 0x8000_0000) | 0x7f7f_ffff
+                } else {
+                    r
+                }
+            };
+            assert_eq!(
+                got, expected,
+                "f32 GBR mismatch at nsd={nsd} idx={idx} val={orig:e}: got={got:#x} exp={expected:#x}"
+            );
+        }
+    }
 }

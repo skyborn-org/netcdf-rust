@@ -2231,23 +2231,38 @@ fn stabilize_vlen_dataset_storage(
     heap: &EncodedGlobalHeap,
     alignment: Option<AlignmentHint>,
 ) -> Result<DataHeapLayout> {
-    // Dataset regions only ever grow: a compressed VLen dataset whose size
-    // oscillates with the (address-dependent) heap references keeps the
-    // largest region seen, so the iteration is monotone and terminates.
+    // Dataset regions and aligned per-chunk slots only ever grow: a compressed
+    // VLen dataset whose size oscillates with the (address-dependent) heap
+    // references keeps the largest region/chunk seen, so iteration is monotone
+    // and guaranteed non-overlapping even when one chunk grows while another shrinks.
     let mut reserved: Vec<usize> = prepared.iter().map(|p| p.raw_data.len()).collect();
+    let mut chunk_reserved: Vec<Option<Vec<u32>>> = if alignment.is_some() {
+        prepared
+            .iter()
+            .map(|p| {
+                p.chunk_index
+                    .as_ref()
+                    .map(|ci| ci.chunks.iter().map(|c| c.size).collect())
+            })
+            .collect()
+    } else {
+        vec![None; prepared.len()]
+    };
     let mut layout = compute_data_heap_layout(
         prepared,
         &reserved,
+        &chunk_reserved,
         data_start_address,
         &heap.bytes,
         alignment,
     )?;
     for _ in 0..STABILIZE_MAX_ITERATIONS {
         let mut region_grew = false;
-        for ((prepared_dataset, refs), reserve) in prepared
+        for (((prepared_dataset, refs), reserve), c_reserve) in prepared
             .iter_mut()
             .zip(&planned_attributes.dataset_vlen_refs)
             .zip(reserved.iter_mut())
+            .zip(chunk_reserved.iter_mut())
         {
             let Some(refs) = refs else {
                 continue;
@@ -2277,6 +2292,14 @@ fn stabilize_vlen_dataset_storage(
                     prepared_dataset.dataset.name
                 )));
             }
+            if let (Some(slots), Some(ci)) = (c_reserve.as_mut(), chunk_index.as_ref()) {
+                for (slot, chunk) in slots.iter_mut().zip(&ci.chunks) {
+                    if chunk.size > *slot {
+                        *slot = chunk.size;
+                        region_grew = true;
+                    }
+                }
+            }
             prepared_dataset.raw_data = raw_data;
             prepared_dataset.data_size = data_size;
             prepared_dataset.chunk_index = chunk_index;
@@ -2292,6 +2315,7 @@ fn stabilize_vlen_dataset_storage(
         layout = compute_data_heap_layout(
             prepared,
             &reserved,
+            &chunk_reserved,
             data_start_address,
             &heap.bytes,
             alignment,
@@ -2310,6 +2334,7 @@ const STABILIZE_MAX_ITERATIONS: usize = 64;
 fn compute_data_heap_layout(
     prepared: &[PreparedDataset<'_>],
     reserved: &[usize],
+    chunk_reserved: &[Option<Vec<u32>>],
     data_start_address: u64,
     heap: &[u8],
     alignment: Option<AlignmentHint>,
@@ -2317,7 +2342,9 @@ fn compute_data_heap_layout(
     let mut next_address = data_start_address;
     let mut data_addresses = Vec::with_capacity(prepared.len());
     let mut chunk_addresses = Vec::with_capacity(prepared.len());
-    for (prepared_dataset, &region_len) in prepared.iter().zip(reserved) {
+    for ((prepared_dataset, &region_len), c_reserve) in
+        prepared.iter().zip(reserved).zip(chunk_reserved)
+    {
         if matches!(prepared_dataset.dataset.layout, PlannedLayout::Compact) {
             data_addresses.push(next_address);
             chunk_addresses.push(None);
@@ -2327,13 +2354,17 @@ fn compute_data_heap_layout(
             let mut addrs = Vec::with_capacity(chunk_index.chunks.len());
             let mut ds_addr = next_address;
             for (idx, chunk) in chunk_index.chunks.iter().enumerate() {
-                let chunk_addr = hint.align_address(next_address, u64::from(chunk.size))?;
+                let slot_size = c_reserve
+                    .as_deref()
+                    .and_then(|s| s.get(idx).copied())
+                    .unwrap_or(chunk.size);
+                let chunk_addr = hint.align_address(next_address, u64::from(slot_size))?;
                 if idx == 0 {
                     ds_addr = chunk_addr;
                 }
                 addrs.push(chunk_addr);
                 next_address = align_u64(
-                    checked_add_u64(chunk_addr, u64::from(chunk.size), "aligned chunk end")?,
+                    checked_add_u64(chunk_addr, u64::from(slot_size), "aligned chunk end")?,
                     8,
                 );
             }

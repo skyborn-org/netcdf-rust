@@ -699,4 +699,143 @@ fn nc4_alignment_hints_align_chunks_and_distinct_cf_containers_do_not_collide() 
     clash.write_variable_native(cv1, &[1.0_f32; 4]).unwrap();
     clash.write_variable_native(cv2, &[2.0_f32; 4]).unwrap();
     assert!(clash.to_vec(nc4_opts()).is_err());
+
+    // Invalid CF container name with path separator must fail cleanly.
+    let mut bad_cf = NcFileBuilder::new();
+    let bn = bad_cf.add_dimension("n", 4).unwrap();
+    let bv = bad_cf.add_variable_path::<f32>("grp/temp", &[bn]).unwrap();
+    let bad_cfg = QuantizeConfig::new(QuantizeMode::BitRound, 10)
+        .with_cf_metadata(true)
+        .with_cf_container_name("sub/qi");
+    assert!(bad_cf.set_variable_quantize(bv, bad_cfg).is_err());
+
+    // Explicit chunk overrides must still enforce max_chunk_count.
+    let limited = ChunkingConfig {
+        max_chunk_count: Some(2),
+        ..Default::default()
+    };
+    assert!(netcdf_writer::chunking::plan_storage(
+        &[10],
+        &[false],
+        &["x"],
+        4,
+        false,
+        Some(&[2]),
+        false,
+        &limited,
+    )
+    .is_err());
+}
+
+#[test]
+fn streaming_quantized_chunks_and_slabs_match_monolithic_and_validate_bounds() {
+    let values: Vec<f32> = (0..10).map(|i| 10.5 + (i as f32) * 1.123_456_7).collect();
+    let qcfg = QuantizeConfig::new(QuantizeMode::BitGroom, 3);
+
+    // Monolithic reference.
+    let mut mono = NcFileBuilder::new();
+    let mx = mono.add_dimension("x", 10).unwrap();
+    let mv = mono.add_variable::<f32>("v", &[mx]).unwrap();
+    mono.set_variable_chunking(mv, [5]).unwrap();
+    mono.set_variable_quantize(mv, qcfg.clone()).unwrap();
+    mono.write_variable_native(mv, &values).unwrap();
+    let (_, mono_bytes) = mono.to_vec(nc4_opts()).unwrap();
+    let expected: Vec<f32> = NcFile::from_bytes(&mono_bytes)
+        .unwrap()
+        .read_variable::<f32>("v")
+        .unwrap()
+        .as_slice_memory_order()
+        .unwrap()
+        .to_vec();
+
+    let chunk_bytes =
+        |slice: &[f32]| -> Vec<u8> { slice.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let chunks = vec![
+        (vec![0u64], chunk_bytes(&values[0..5])),
+        (vec![1u64], chunk_bytes(&values[5..10])),
+    ];
+
+    // 1. Single-chunk API (odd-sized chunk parity at offset 5).
+    let make_schema = || {
+        let mut s = StreamingNcSchema::new();
+        let x = s.add_dimension("x", 10).unwrap();
+        let v = s.add_variable::<f32>("v", &[x]).unwrap();
+        s.set_variable_chunking(v, [5]).unwrap();
+        s.set_variable_quantize(v, qcfg.clone()).unwrap();
+        (s, v)
+    };
+    let (s1, v1) = make_schema();
+    let mut w1 = StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s1, nc4_opts()).unwrap();
+    w1.write_chunk_bytes(v1, &chunks[0].0, &chunks[0].1)
+        .unwrap();
+    w1.write_chunk_bytes(v1, &chunks[1].0, &chunks[1].1)
+        .unwrap();
+    let b1 = w1.finish().unwrap().into_inner();
+    let g1: Vec<f32> = NcFile::from_bytes(&b1)
+        .unwrap()
+        .read_variable::<f32>("v")
+        .unwrap()
+        .as_slice_memory_order()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        g1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+
+    // 2. Batch API (`write_chunks_bytes`).
+    let (s2, v2) = make_schema();
+    let mut w2 = StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s2, nc4_opts()).unwrap();
+    w2.write_chunks_bytes(v2, &chunks).unwrap();
+    let b2 = w2.finish().unwrap().into_inner();
+    let g2: Vec<f32> = NcFile::from_bytes(&b2)
+        .unwrap()
+        .read_variable::<f32>("v")
+        .unwrap()
+        .as_slice_memory_order()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        g2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+
+    // 3. Bounded batch API (`write_chunks_bytes_bounded`).
+    let (s3, v3) = make_schema();
+    let mut w3 = StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s3, nc4_opts()).unwrap();
+    let flushed = w3.write_chunks_bytes_bounded(v3, &chunks, 20).unwrap();
+    assert_eq!(flushed, 2);
+    let b3 = w3.finish().unwrap().into_inner();
+    let g3: Vec<f32> = NcFile::from_bytes(&b3)
+        .unwrap()
+        .read_variable::<f32>("v")
+        .unwrap()
+        .as_slice_memory_order()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        g3.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+
+    // 4. Short slice / rank mismatch on quantized 2-D slab returns Err instead of panicking.
+    let mut s4 = StreamingNcSchema::new();
+    let y4 = s4.add_dimension("y", 2).unwrap();
+    let x4 = s4.add_dimension("x", 3).unwrap();
+    let v4 = s4.add_variable::<f32>("v", &[y4, x4]).unwrap();
+    s4.set_variable_quantize(v4, qcfg.clone()).unwrap();
+    let mut w4 = StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s4, nc4_opts()).unwrap();
+    assert!(w4.write_slab(v4, &[0, 0], &[2, 2], &[1.0_f32]).is_err());
+    assert!(w4.write_slab(v4, &[0], &[2, 2], &[1.0_f32; 4]).is_err());
+    w4.write_variable(v4, &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0])
+        .unwrap();
+    let _ = w4.finish().unwrap();
+
+    // 5. Non-leading unlimited BitGroom must be rejected explicitly on streaming create.
+    let mut s5 = StreamingNcSchema::new();
+    let y5 = s5.add_dimension("y", 2).unwrap();
+    let x5 = s5.add_unlimited_dimension("x").unwrap();
+    let v5 = s5.add_variable::<f32>("v", &[y5, x5]).unwrap();
+    s5.set_variable_quantize(v5, qcfg).unwrap();
+    assert!(StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s5, nc4_opts()).is_err());
 }

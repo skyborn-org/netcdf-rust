@@ -1794,11 +1794,7 @@ impl NcFileBuilder {
         // Reserve all existing group, dimension, and variable HDF5 paths so
         // generated committed datatype or CF quantization container names never collide.
         let mut reserved_paths = std::collections::BTreeSet::<String>::new();
-        let var_h5_paths: Vec<String> = self
-            .variables
-            .iter()
-            .map(|v| self.nc4_hdf5_dataset_path(v))
-            .collect::<Result<Vec<_>>>()?;
+        let var_h5_paths = plan_nc4_var_h5_paths(self)?;
         for dim in &self.dimensions {
             insert_reserved_path_ancestors(&mut reserved_paths, &dim.name);
         }
@@ -5141,6 +5137,10 @@ pub(crate) fn plan_cf_quant_container(
 ) -> Result<(Option<CfQuantContainerSpec>, Vec<H5AttributeBuilder>)> {
     if !config.write_cf_metadata {
         return Ok((None, Vec::new()));
+    }
+    if let Some(name) = &config.cf_container_name {
+        hdf5_writer::quantize::validate_cf_container_leaf_name(name)
+            .map_err(hdf5_error_to_unsupported)?;
     }
     let parent = parent_group_path(&variable.name).unwrap_or("").to_string();
     let algo = config.mode.cf_algorithm_name().to_string();

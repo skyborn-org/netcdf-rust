@@ -644,17 +644,11 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 target_refs,
             ));
             if h5_path != var_key {
-                let coords: Vec<i32> = resolved_dims
+                let dim_ids: Vec<crate::DimensionId> = resolved_dims
                     .iter()
-                    .map(|d| i32::try_from(self.dims[d].dim_id))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|_| {
-                        Error::InvalidDefinition("dimension id exceeds i32 capacity".into())
-                    })?;
-                def = def.attribute(
-                    H5AttributeBuilder::vector("_Netcdf4Coordinates", &coords)
-                        .map_err(hdf5_error_to_unsupported)?,
-                );
+                    .map(|d| crate::DimensionId(self.dims[d].dim_id as usize))
+                    .collect();
+                def = def.attribute(crate::nc4_coordinates_attribute(&dim_ids)?);
             }
         }
         for attr in &spec.attributes {

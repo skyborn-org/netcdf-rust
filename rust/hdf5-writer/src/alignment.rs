@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use crate::{align_u64, Error, Result};
+use crate::{Error, Result};
 
 /// Minimum-size threshold and byte alignment boundary for HDF5 allocations.
 ///
@@ -76,7 +76,7 @@ impl AlignmentHint {
                 .checked_add(block - rem)
                 .ok_or_else(|| Error::InvalidDefinition("metadata block address overflow".into()))?
         };
-        Ok(align_u64(next, 8))
+        Ok(next)
     }
 }
 
@@ -156,12 +156,13 @@ fn is_striped_linux_mount(path: &Path) -> bool {
         let Some(_dev) = fields.next() else {
             continue;
         };
-        let Some(mount_point) = fields.next() else {
+        let Some(raw_mount_point) = fields.next() else {
             continue;
         };
         let Some(fstype) = fields.next() else {
             continue;
         };
+        let mount_point = unescape_mount_field(raw_mount_point);
         if (canon_str == mount_point
             || canon_str.starts_with(&format!("{}/", mount_point.trim_end_matches('/')))
             || mount_point == "/")
@@ -172,4 +173,32 @@ fn is_striped_linux_mount(path: &Path) -> bool {
         }
     }
     matches!(best_fstype, "lustre" | "gpfs" | "mmfs")
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mount_field(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            if let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
+                if let Ok(code) = u8::from_str_radix(oct, 8) {
+                    out.push(char::from(code));
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
