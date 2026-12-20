@@ -7,6 +7,7 @@ import os
 import pathlib
 import pickle
 import sys
+import threading
 import time
 
 import netCDF4
@@ -167,3 +168,80 @@ def test_dask_compute_makes_zero_os_stat_calls_after_open(
         result = ds["temp"].compute().values
         assert stat_calls == [], f"unexpected os.stat calls during Dask compute: {stat_calls}"
         np.testing.assert_array_equal(result, expected)
+
+
+def test_concurrent_reopen_and_close_never_pins_closed_store(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "race.nc"
+    _write_nc4_layout_a(path, chunksizes=(3, 2))
+    store = xarray_plugin.NetcdfRustDataStore(path)
+    netcdfrust.clear_file_cache()
+    assert store._pinned_handle is None
+
+    # Deterministic interleaving: close() finishes while acquire_pinned() is in flight.
+    entered_acquire = threading.Event()
+    allow_return = threading.Event()
+    real_acquire = xarray_plugin._POOL.acquire_pinned
+
+    def paused_acquire(*args: object, **kwargs: object) -> object:
+        result = real_acquire(*args, **kwargs)  # type: ignore[arg-type]
+        entered_acquire.set()
+        assert allow_return.wait(timeout=5.0)
+        return result
+
+    monkeypatch.setattr(xarray_plugin._POOL, "acquire_pinned", paused_acquire)
+    errors: list[BaseException] = []
+
+    def reopen_worker() -> None:
+        try:
+            store._require_handle()
+        except BaseException as exc:
+            errors.append(exc)
+
+    reopen_thread = threading.Thread(target=reopen_worker)
+    reopen_thread.start()
+    assert entered_acquire.wait(timeout=5.0)
+
+    store.close()
+    allow_return.set()
+    reopen_thread.join(timeout=5.0)
+
+    assert not reopen_thread.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
+    assert "closed" in str(errors[0])
+    assert store._closed is True
+    assert store._pinned_handle is None
+    assert store._handle_key is None
+    assert len(xarray_plugin._POOL) == 0
+
+    # Stress check without artificial pause across repeated reopen/close races.
+    monkeypatch.setattr(xarray_plugin._POOL, "acquire_pinned", real_acquire)
+    for _ in range(25):
+        s = xarray_plugin.NetcdfRustDataStore(path)
+        netcdfrust.clear_file_cache()
+        barrier = threading.Barrier(2)
+
+        def call_reopen(target: xarray_plugin.NetcdfRustDataStore = s, b: threading.Barrier = barrier) -> None:
+            b.wait()
+            try:
+                target._require_handle()
+            except RuntimeError:
+                pass
+
+        def call_close(target: xarray_plugin.NetcdfRustDataStore = s, b: threading.Barrier = barrier) -> None:
+            b.wait()
+            target.close()
+
+        t1 = threading.Thread(target=call_reopen)
+        t2 = threading.Thread(target=call_close)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert s._closed is True
+        assert s._pinned_handle is None
+        assert s._handle_key is None
+        assert len(xarray_plugin._POOL) == 0

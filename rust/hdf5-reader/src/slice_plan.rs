@@ -1,0 +1,1125 @@
+//! Zero-copy hyperslab slice planning, offset-sorted coalesced span execution,
+//! contiguous trailing-dimension direct scatter, and fused element-wise decode.
+
+use std::mem::MaybeUninit;
+
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
+
+use crate::chunk_index::ChunkEntry;
+#[cfg(feature = "rayon")]
+use crate::dataset::visit_chunks_parallel_pub;
+use crate::dataset::{
+    check_chunk_budget, checked_add_usize, checked_mul_usize, checked_product_usize, checked_usize,
+    coalesce_chunk_reads, dataset_shape, normalize_selection, selection_covers_full_dataset,
+    unit_stride_chunk_overlap_plan, visit_chunks_pub, CoalescedSpan, Dataset,
+    PreparedChunkSliceRead, ResolvedSelection, SliceInfo,
+};
+use crate::datatype_api::H5Type;
+use crate::error::{Error, Result};
+use crate::io::Cursor;
+
+pub use crate::dataset::{DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES};
+
+#[cfg(feature = "rayon")]
+const FILL_PAR_MIN_ELEMS: usize = 65_536;
+#[cfg(feature = "rayon")]
+const FILL_PAR_CHUNK_ELEMS: usize = 16_384;
+
+/// Raw writable buffer pointer passed across disjoint parallel span tasks.
+#[derive(Clone, Copy)]
+struct SendMutPtr {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: `SendMutPtr` exposes no safe dereference. Callers guarantee the buffer
+// outlives every task and concurrent tasks write strictly disjoint byte ranges.
+unsafe impl Send for SendMutPtr {}
+// SAFETY: same disjoint-write and lifetime contract as `Send` above.
+unsafe impl Sync for SendMutPtr {}
+
+/// Destination sink written directly from each decoded chunk buffer.
+trait ChunkEmitter {
+    fn src_elem_size(&self) -> usize;
+    fn dst_elem_size(&self) -> usize;
+
+    /// # Safety
+    /// `src` must have at least `count * src_elem_size()` readable bytes and `dst`
+    /// must point to at least `count * dst_elem_size()` writable bytes, disjoint
+    /// from `src`.
+    unsafe fn emit_run(&mut self, src: &[u8], dst: *mut u8, count: usize);
+}
+
+struct RawBytesEmitter {
+    elem_size: usize,
+}
+
+impl ChunkEmitter for RawBytesEmitter {
+    #[inline(always)]
+    fn src_elem_size(&self) -> usize {
+        self.elem_size
+    }
+
+    #[inline(always)]
+    fn dst_elem_size(&self) -> usize {
+        self.elem_size
+    }
+
+    #[inline(always)]
+    unsafe fn emit_run(&mut self, src: &[u8], dst: *mut u8, count: usize) {
+        let bytes = count * self.elem_size;
+        // SAFETY: caller verified `src.len() >= bytes` and `dst` has `bytes` writable disjoint bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, bytes);
+        }
+    }
+}
+
+struct DecodedEmitter<Out, F> {
+    src_elem_size: usize,
+    decode: F,
+    _marker: std::marker::PhantomData<Out>,
+}
+
+impl<Out: Copy, F: Fn(&[u8]) -> Out> ChunkEmitter for DecodedEmitter<Out, F> {
+    #[inline(always)]
+    fn src_elem_size(&self) -> usize {
+        self.src_elem_size
+    }
+
+    #[inline(always)]
+    fn dst_elem_size(&self) -> usize {
+        std::mem::size_of::<Out>()
+    }
+
+    #[inline(always)]
+    unsafe fn emit_run(&mut self, src: &[u8], dst: *mut u8, count: usize) {
+        let step = self.src_elem_size;
+        let out_ptr = dst.cast::<Out>();
+        for i in 0..count {
+            let start = i * step;
+            let val = (self.decode)(&src[start..start + step]);
+            // SAFETY: caller guarantees `dst` holds `count` aligned writable slots of `Out`.
+            unsafe {
+                out_ptr.add(i).write(val);
+            }
+        }
+    }
+}
+
+/// Precomputed offset-sorted, coalesced chunk read plan for one hyperslab selection.
+///
+/// Enables flat cross-file work-stealing and single-allocation direct scatter into
+/// caller-owned buffers without intermediate per-file arrays.
+pub struct ChunkSlicePlan {
+    dataset_addr: u64,
+    chunk_shape: Vec<u64>,
+    dataset_shape: Vec<u64>,
+    overlapping: Vec<ChunkEntry>,
+    spans: Vec<CoalescedSpan>,
+    resolved: ResolvedSelection,
+    result_strides: Vec<usize>,
+    chunk_strides: Vec<usize>,
+    elem_size: usize,
+    expected_chunk_len: usize,
+    filter_output_limit: usize,
+    use_unit_stride_fast_path: bool,
+    fully_covered_unit_stride: bool,
+    fill_bytes: Option<Vec<u8>>,
+}
+
+impl ChunkSlicePlan {
+    /// True when every selected element is guaranteed written by a present chunk
+    /// along a unit-stride selection, allowing callers to skip pre-filling gaps.
+    #[inline]
+    pub fn is_fully_covered(&self) -> bool {
+        self.fully_covered_unit_stride
+    }
+
+    /// Number of offset-sorted coalesced physical read spans.
+    #[inline]
+    pub fn span_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Byte range `(start, end)` of coalesced span `span_idx`.
+    #[inline]
+    pub fn span_bounds(&self, span_idx: usize) -> Option<(u64, u64)> {
+        self.spans.get(span_idx).map(|s| (s.start, s.end))
+    }
+
+    /// Number of logical elements produced by the planned selection.
+    #[inline]
+    pub fn result_elements(&self) -> usize {
+        self.resolved.result_elements
+    }
+
+    /// Output shape of the planned selection.
+    #[inline]
+    pub fn result_shape(&self) -> &[usize] {
+        &self.resolved.result_shape
+    }
+
+    /// Raw element byte width on disk.
+    #[inline]
+    pub fn elem_size(&self) -> usize {
+        self.elem_size
+    }
+
+    /// Raw HDF5 fill-value bytes, if the dataset declares one.
+    #[inline]
+    pub fn fill_bytes(&self) -> Option<&[u8]> {
+        self.fill_bytes.as_deref()
+    }
+
+    /// Issue advisory prefetch hints for every coalesced span.
+    pub fn prefetch_all(&self, dataset: &Dataset) {
+        for span in &self.spans {
+            dataset.prefetch_storage_range(span.start, span.end);
+        }
+    }
+
+    /// Fill an uninitialized typed slice with this dataset's exact fill value (or zero bytes).
+    pub fn fill_uninit_slice<T: H5Type + Copy + Send + Sync>(
+        &self,
+        dst: &mut [MaybeUninit<T>],
+        parallel: bool,
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let width = std::mem::size_of::<T>();
+        if let Some(fill) = self.fill_bytes.as_deref().filter(|f| f.len() == width) {
+            let mut proto = MaybeUninit::<T>::uninit();
+            // SAFETY: `fill.len() == size_of::<T>()` and `T` is native-copy-compatible
+            // (enforced when building `ChunkSlicePlan`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    fill.as_ptr(),
+                    proto.as_mut_ptr().cast::<u8>(),
+                    width,
+                );
+            }
+            // SAFETY: `proto` was initialized with `size_of::<T>()` valid raw bytes.
+            let fill_val = unsafe { proto.assume_init() };
+            fill_slice_uninit(dst, fill_val, parallel);
+            return Ok(());
+        }
+        fill_zero_uninit(dst, parallel);
+        Ok(())
+    }
+
+    /// Fill an initialized typed slice with this dataset's exact fill value (or zero bytes).
+    pub fn fill_slice<T: H5Type>(&self, dst: &mut [T], parallel: bool) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let width = std::mem::size_of::<T>();
+        let byte_len = checked_mul_usize(dst.len(), width, "fill slice byte length")?;
+        // SAFETY: `ChunkSlicePlan` is only constructed for native-copy-compatible `T`
+        // whose representation is plain bytes with no drop invariants.
+        let dst_bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
+        if let Some(fill) = self
+            .fill_bytes
+            .as_deref()
+            .filter(|f| !f.is_empty() && byte_len % f.len() == 0)
+        {
+            fill_bytes_with_pattern(dst_bytes, fill, parallel);
+            return Ok(());
+        }
+        fill_bytes_with_pattern(dst_bytes, &[0u8], parallel);
+        Ok(())
+    }
+
+    /// Decode and scatter all chunks belonging to `span_idx` directly into
+    /// `[dst_ptr, dst_ptr + dst_byte_len)`.
+    ///
+    /// When `dst_strides` is `None`, the plan's own contiguous row-major strides
+    /// are used. When `remap` is `Some((axis, map))`, local output index `i`
+    /// along `axis` is redirected to `map[i]` in the destination buffer.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `[dst_ptr, dst_ptr + dst_byte_len)` stays
+    /// alive and writable for the entire call, and that concurrent span executions
+    /// write to strictly disjoint byte ranges.
+    pub unsafe fn execute_span_into_raw(
+        &self,
+        dataset: &Dataset,
+        span_idx: usize,
+        dst_ptr: *mut u8,
+        dst_byte_len: usize,
+        dst_strides: Option<&[usize]>,
+        remap: Option<(usize, &[usize])>,
+    ) -> Result<()> {
+        let span = self
+            .spans
+            .get(span_idx)
+            .ok_or_else(|| Error::InvalidData(format!("span index {span_idx} out of range")))?;
+        let target_strides = dst_strides.unwrap_or(&self.result_strides);
+        let dst = SendMutPtr {
+            ptr: dst_ptr,
+            len: dst_byte_len,
+        };
+        let mut emitter = RawBytesEmitter {
+            elem_size: self.elem_size,
+        };
+        dataset.visit_coalesced_span(
+            &self.overlapping,
+            span,
+            self.dataset_addr,
+            &self.chunk_shape,
+            self.elem_size,
+            self.expected_chunk_len,
+            self.filter_output_limit,
+            &mut |entry, chunk_data| {
+                // SAFETY: caller upholds buffer lifetime and disjoint-write invariants;
+                // `scatter_chunk` validates all source and destination byte bounds.
+                unsafe {
+                    scatter_chunk(
+                        chunk_data,
+                        dst,
+                        entry,
+                        &self.chunk_shape,
+                        &self.dataset_shape,
+                        &self.resolved,
+                        &self.chunk_strides,
+                        target_strides,
+                        self.use_unit_stride_fast_path,
+                        remap,
+                        &mut emitter,
+                    )
+                }
+            },
+        )
+    }
+}
+
+fn fill_slice_uninit<T: Copy + Send + Sync>(dst: &mut [MaybeUninit<T>], value: T, parallel: bool) {
+    #[cfg(feature = "rayon")]
+    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS {
+        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS)
+            .for_each(|chunk| chunk.fill(MaybeUninit::new(value)));
+        return;
+    }
+    let _ = parallel;
+    dst.fill(MaybeUninit::new(value));
+}
+
+fn fill_zero_uninit<T: Send>(dst: &mut [MaybeUninit<T>], parallel: bool) {
+    #[cfg(feature = "rayon")]
+    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS {
+        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS).for_each(|chunk| {
+            // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<T>`.
+            unsafe {
+                std::ptr::write_bytes(chunk.as_mut_ptr(), 0, chunk.len());
+            }
+        });
+        return;
+    }
+    let _ = parallel;
+    // SAFETY: `dst` is a valid exclusive slice of `MaybeUninit<T>`.
+    unsafe {
+        std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
+    }
+}
+
+fn fill_bytes_with_pattern(dst: &mut [u8], pattern: &[u8], parallel: bool) {
+    let plen = pattern.len();
+    if plen == 1 {
+        let byte = pattern[0];
+        #[cfg(feature = "rayon")]
+        if parallel && dst.len() >= FILL_PAR_MIN_ELEMS * 4 {
+            dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS * 4)
+                .for_each(|chunk| chunk.fill(byte));
+            return;
+        }
+        let _ = parallel;
+        dst.fill(byte);
+        return;
+    }
+    #[cfg(feature = "rayon")]
+    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS * plen {
+        let chunk_bytes = FILL_PAR_CHUNK_ELEMS * plen;
+        dst.par_chunks_mut(chunk_bytes).for_each(|chunk| {
+            for slot in chunk.chunks_exact_mut(plen) {
+                slot.copy_from_slice(pattern);
+            }
+        });
+        return;
+    }
+    let _ = parallel;
+    for slot in dst.chunks_exact_mut(plen) {
+        slot.copy_from_slice(pattern);
+    }
+}
+
+fn fill_slice_init<T: Copy + Send + Sync>(dst: &mut [T], value: T, parallel: bool) {
+    #[cfg(feature = "rayon")]
+    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS {
+        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS)
+            .for_each(|chunk| chunk.fill(value));
+        return;
+    }
+    let _ = parallel;
+    dst.fill(value);
+}
+
+#[inline]
+fn compute_collapse_start(
+    overlap_counts: &[usize],
+    chunk_local_start: &[usize],
+    result_start: &[usize],
+    chunk_shape: &[u64],
+    chunk_strides: &[usize],
+    dst_strides: &[usize],
+    remap_axis: Option<usize>,
+) -> usize {
+    let ndim = overlap_counts.len();
+    let mut k = ndim.saturating_sub(1);
+    while k > 0 {
+        if remap_axis == Some(k) || remap_axis == Some(k - 1) {
+            break;
+        }
+        let ok = chunk_local_start[k] == 0
+            && result_start[k] == 0
+            && usize::try_from(chunk_shape[k]).ok() == Some(overlap_counts[k])
+            && chunk_strides[k - 1] == dst_strides[k - 1];
+        if !ok {
+            break;
+        }
+        k -= 1;
+    }
+    k
+}
+
+#[inline]
+fn increment_odometer(idx: &mut [usize], bounds: &[usize]) {
+    for d in (0..idx.len()).rev() {
+        idx[d] += 1;
+        if idx[d] < bounds[d] {
+            break;
+        }
+        idx[d] = 0;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal zero-copy scatter kernel"
+)]
+unsafe fn scatter_chunk<E: ChunkEmitter>(
+    chunk_data: &[u8],
+    dst: SendMutPtr,
+    entry: &ChunkEntry,
+    chunk_shape: &[u64],
+    dataset_shape: &[u64],
+    resolved: &ResolvedSelection,
+    chunk_strides: &[usize],
+    dst_strides: &[usize],
+    use_unit_stride: bool,
+    remap: Option<(usize, &[usize])>,
+    emitter: &mut E,
+) -> Result<()> {
+    let ndim = dataset_shape.len();
+    let src_esz = emitter.src_elem_size();
+    let dst_esz = emitter.dst_elem_size();
+
+    if ndim == 0 {
+        if chunk_data.len() < src_esz || dst.len < dst_esz {
+            return Err(Error::InvalidData(
+                "scalar chunk scatter out of bounds".into(),
+            ));
+        }
+        // SAFETY: source and destination lengths were just validated.
+        unsafe {
+            emitter.emit_run(&chunk_data[..src_esz], dst.ptr, 1);
+        }
+        return Ok(());
+    }
+
+    let remap_axis = remap.map(|(ax, _)| ax);
+    let can_block_copy = use_unit_stride && remap_axis != Some(ndim - 1);
+
+    if can_block_copy {
+        let (overlap_counts, chunk_local_start, result_start) =
+            unit_stride_chunk_overlap_plan(&entry.offsets, chunk_shape, dataset_shape, resolved)?;
+        if overlap_counts.is_empty() {
+            return Ok(());
+        }
+        let collapse_from = compute_collapse_start(
+            &overlap_counts,
+            &chunk_local_start,
+            &result_start,
+            chunk_shape,
+            chunk_strides,
+            dst_strides,
+            remap_axis,
+        );
+        let block_elems = checked_mul_usize(
+            overlap_counts[collapse_from],
+            chunk_strides[collapse_from],
+            "coalesced scatter block elements",
+        )?;
+        if block_elems == 0 {
+            return Ok(());
+        }
+        let src_block_bytes = checked_mul_usize(block_elems, src_esz, "scatter src block bytes")?;
+        let dst_block_bytes = checked_mul_usize(block_elems, dst_esz, "scatter dst block bytes")?;
+
+        let mut chunk_origin = 0usize;
+        let mut dst_origin = 0usize;
+        for d in collapse_from..ndim {
+            chunk_origin = checked_add_usize(
+                chunk_origin,
+                checked_mul_usize(chunk_local_start[d], chunk_strides[d], "scatter src origin")?,
+                "scatter src origin",
+            )?;
+            dst_origin = checked_add_usize(
+                dst_origin,
+                checked_mul_usize(result_start[d], dst_strides[d], "scatter dst origin")?,
+                "scatter dst origin",
+            )?;
+        }
+
+        if collapse_from == 0 {
+            let src_start = checked_mul_usize(chunk_origin, src_esz, "scatter src offset")?;
+            let dst_start = checked_mul_usize(dst_origin, dst_esz, "scatter dst offset")?;
+            let src_end = checked_add_usize(src_start, src_block_bytes, "scatter src end")?;
+            let dst_end = checked_add_usize(dst_start, dst_block_bytes, "scatter dst end")?;
+            if src_end > chunk_data.len() || dst_end > dst.len {
+                return Err(Error::InvalidData(
+                    "contiguous chunk scatter out of bounds".into(),
+                ));
+            }
+            // SAFETY: both byte ranges were verified above and are disjoint.
+            unsafe {
+                emitter.emit_run(
+                    &chunk_data[src_start..src_end],
+                    dst.ptr.add(dst_start),
+                    block_elems,
+                );
+            }
+            return Ok(());
+        }
+
+        let outer_counts = &overlap_counts[..collapse_from];
+        let total_blocks = checked_product_usize(outer_counts, "scatter outer block count")?;
+        let mut outer_idx = vec![0usize; collapse_from];
+        for _ in 0..total_blocks {
+            let mut chunk_pos = chunk_origin;
+            let mut dst_pos = dst_origin;
+            for d in 0..collapse_from {
+                let c_local = chunk_local_start[d] + outer_idx[d];
+                let r_local = result_start[d] + outer_idx[d];
+                let r_mapped = match remap {
+                    Some((ax, map)) if ax == d => *map
+                        .get(r_local)
+                        .ok_or_else(|| Error::InvalidData("remap index out of bounds".into()))?,
+                    _ => r_local,
+                };
+                chunk_pos = checked_add_usize(
+                    chunk_pos,
+                    checked_mul_usize(c_local, chunk_strides[d], "scatter src block")?,
+                    "scatter src block",
+                )?;
+                dst_pos = checked_add_usize(
+                    dst_pos,
+                    checked_mul_usize(r_mapped, dst_strides[d], "scatter dst block")?,
+                    "scatter dst block",
+                )?;
+            }
+            let src_start = checked_mul_usize(chunk_pos, src_esz, "scatter src offset")?;
+            let dst_start = checked_mul_usize(dst_pos, dst_esz, "scatter dst offset")?;
+            let src_end = checked_add_usize(src_start, src_block_bytes, "scatter src end")?;
+            let dst_end = checked_add_usize(dst_start, dst_block_bytes, "scatter dst end")?;
+            if src_end > chunk_data.len() || dst_end > dst.len {
+                return Err(Error::InvalidData(
+                    "unit-stride chunk scatter out of bounds".into(),
+                ));
+            }
+            // SAFETY: both byte ranges were verified above and are disjoint.
+            unsafe {
+                emitter.emit_run(
+                    &chunk_data[src_start..src_end],
+                    dst.ptr.add(dst_start),
+                    block_elems,
+                );
+            }
+            increment_odometer(&mut outer_idx, outer_counts);
+        }
+        return Ok(());
+    }
+
+    // Strided or trailing-axis-remapped fallback: direct element-wise scatter.
+    let mut axes = Vec::with_capacity(ndim);
+    for d in 0..ndim {
+        let c_start = entry.offsets[d];
+        let c_end = (c_start + chunk_shape[d]).min(dataset_shape[d]);
+        let dim = &resolved.dims[d];
+        let first = if dim.start >= c_start {
+            dim.start
+        } else {
+            let skip = (c_start - dim.start).div_ceil(dim.step);
+            dim.start + skip * dim.step
+        };
+        let mut pairs = Vec::new();
+        let mut sel_idx = first;
+        while sel_idx < dim.end && sel_idx < c_end {
+            let c_local = checked_usize(sel_idx - c_start, "chunk-local index")?;
+            let r_local = checked_usize((sel_idx - dim.start) / dim.step, "result index")?;
+            let r_mapped = match remap {
+                Some((ax, map)) if ax == d => *map
+                    .get(r_local)
+                    .ok_or_else(|| Error::InvalidData("remap index out of bounds".into()))?,
+                _ => r_local,
+            };
+            pairs.push((c_local, r_mapped));
+            sel_idx += dim.step;
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        axes.push(pairs);
+    }
+
+    let counts: Vec<usize> = axes.iter().map(Vec::len).collect();
+    let total = checked_product_usize(&counts, "strided scatter element count")?;
+    let mut counters = vec![0usize; ndim];
+    for _ in 0..total {
+        let mut c_flat = 0usize;
+        let mut d_flat = 0usize;
+        for d in 0..ndim {
+            let (cl, rm) = axes[d][counters[d]];
+            c_flat = checked_add_usize(
+                c_flat,
+                checked_mul_usize(cl, chunk_strides[d], "strided src")?,
+                "strided src",
+            )?;
+            d_flat = checked_add_usize(
+                d_flat,
+                checked_mul_usize(rm, dst_strides[d], "strided dst")?,
+                "strided dst",
+            )?;
+        }
+        let src_start = checked_mul_usize(c_flat, src_esz, "strided src offset")?;
+        let dst_start = checked_mul_usize(d_flat, dst_esz, "strided dst offset")?;
+        let src_end = checked_add_usize(src_start, src_esz, "strided src end")?;
+        let dst_end = checked_add_usize(dst_start, dst_esz, "strided dst end")?;
+        if src_end > chunk_data.len() || dst_end > dst.len {
+            return Err(Error::InvalidData(
+                "strided chunk scatter out of bounds".into(),
+            ));
+        }
+        // SAFETY: source and destination element bounds were checked above.
+        unsafe {
+            emitter.emit_run(&chunk_data[src_start..src_end], dst.ptr.add(dst_start), 1);
+        }
+        increment_odometer(&mut counters, &counts);
+    }
+    Ok(())
+}
+
+impl Dataset {
+    /// Build an offset-sorted, coalesced chunk execution plan for zero-copy
+    /// direct scatter into caller-owned buffers.
+    ///
+    /// Returns `Ok(None)` when the dataset is non-chunked, requires datatype
+    /// conversion, has no allocated chunk index, or selects zero elements.
+    pub fn prepare_chunk_slice_plan<T: H5Type>(
+        &self,
+        selection: &SliceInfo,
+        max_gap_bytes: u64,
+        max_span_bytes: u64,
+    ) -> Result<Option<ChunkSlicePlan>> {
+        let shape = dataset_shape(self);
+        let resolved = normalize_selection(selection, shape)?;
+        self.check_read_budget(resolved.result_elements as u64)?;
+        if resolved.result_elements == 0 {
+            return Ok(None);
+        }
+        let Some((index_address, chunk_dims, chunk_indexing)) = self.chunk_layout_info() else {
+            return Ok(None);
+        };
+        if Cursor::is_undefined_offset(index_address, self.offset_size()) {
+            return Ok(None);
+        }
+        let elem_size = self.raw_element_size()?;
+        if !self.can_copy_native::<T>(elem_size) {
+            return Ok(None);
+        }
+        let PreparedChunkSliceRead {
+            chunk_shape,
+            overlapping,
+            result_total_bytes: _,
+            result_strides,
+            chunk_strides,
+            use_unit_stride_fast_path,
+            fully_covered_unit_stride,
+        } = self.prepare_chunk_slice_read(
+            index_address,
+            chunk_dims,
+            chunk_indexing,
+            elem_size,
+            &resolved,
+        )?;
+        let (expected_chunk_len, filter_output_limit) =
+            check_chunk_budget(&chunk_shape, elem_size, self.max_chunk_bytes())?;
+        let spans = coalesce_chunk_reads(&overlapping, max_gap_bytes, max_span_bytes);
+        let fill_bytes = self.fill_value().and_then(|fv| fv.value.clone());
+        Ok(Some(ChunkSlicePlan {
+            dataset_addr: index_address,
+            chunk_shape,
+            dataset_shape: shape.to_vec(),
+            overlapping,
+            spans,
+            resolved,
+            result_strides,
+            chunk_strides,
+            elem_size,
+            expected_chunk_len,
+            filter_output_limit,
+            use_unit_stride_fast_path,
+            fully_covered_unit_stride,
+            fill_bytes,
+        }))
+    }
+
+    /// Read a hyperslab directly into a caller-owned typed slice.
+    pub fn read_slice_into<T: H5Type>(&self, selection: &SliceInfo, dst: &mut [T]) -> Result<()> {
+        self.read_slice_into_impl(selection, dst, false)
+    }
+
+    /// Read a hyperslab directly into `dst`, decoding overlapping chunks in parallel via Rayon.
+    #[cfg(feature = "rayon")]
+    pub fn read_slice_into_parallel<T: H5Type>(
+        &self,
+        selection: &SliceInfo,
+        dst: &mut [T],
+    ) -> Result<()> {
+        self.read_slice_into_impl(selection, dst, true)
+    }
+
+    /// Read a hyperslab directly into `dst` inside the provided Rayon thread pool.
+    #[cfg(feature = "rayon")]
+    pub fn read_slice_into_in_pool<T: H5Type>(
+        &self,
+        selection: &SliceInfo,
+        dst: &mut [T],
+        pool: &rayon::ThreadPool,
+    ) -> Result<()> {
+        pool.install(|| self.read_slice_into_impl(selection, dst, true))
+    }
+
+    /// Read a hyperslab inside the provided Rayon thread pool.
+    #[cfg(feature = "rayon")]
+    pub fn read_slice_in_pool<T: H5Type>(
+        &self,
+        selection: &SliceInfo,
+        pool: &rayon::ThreadPool,
+    ) -> Result<ndarray::ArrayD<T>> {
+        pool.install(|| self.read_slice_parallel::<T>(selection))
+    }
+
+    fn read_slice_into_impl<T: H5Type>(
+        &self,
+        selection: &SliceInfo,
+        dst: &mut [T],
+        parallel: bool,
+    ) -> Result<()> {
+        let shape = dataset_shape(self);
+        let resolved = normalize_selection(selection, shape)?;
+        self.check_read_budget(resolved.result_elements as u64)?;
+        if dst.len() != resolved.result_elements {
+            return Err(Error::InvalidData(format!(
+                "destination has {} elements, selection requires {}",
+                dst.len(),
+                resolved.result_elements
+            )));
+        }
+        if resolved.result_elements == 0 {
+            return Ok(());
+        }
+
+        let elem_size = self.raw_element_size()?;
+        if !self.is_chunked_layout()
+            && self.can_copy_native::<T>(elem_size)
+            && selection_covers_full_dataset(&resolved, shape)
+        {
+            let byte_len = checked_mul_usize(dst.len(), elem_size, "slice destination bytes")?;
+            // SAFETY: `dst` is a live exclusive slice and `T` is native-copy-compatible.
+            let dst_bytes =
+                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
+            return self.read_raw_bytes_into_slice(dst_bytes);
+        }
+
+        if let Some(plan) = self.prepare_chunk_slice_plan::<T>(
+            selection,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+        )? {
+            if !plan.is_fully_covered() {
+                plan.fill_slice(dst, parallel)?;
+            }
+            let byte_len = checked_mul_usize(dst.len(), elem_size, "slice destination bytes")?;
+            let dst_ptr = SendMutPtr {
+                ptr: dst.as_mut_ptr().cast::<u8>(),
+                len: byte_len,
+            };
+            plan.prefetch_all(self);
+            #[cfg(feature = "rayon")]
+            if parallel && plan.span_count() > 1 {
+                return (0..plan.span_count()).into_par_iter().try_for_each(|idx| {
+                    let target = dst_ptr;
+                    // SAFETY: `dst` outlives `par_iter` and spans write disjoint chunk coordinates.
+                    unsafe {
+                        plan.execute_span_into_raw(self, idx, target.ptr, target.len, None, None)
+                    }
+                });
+            }
+            let _ = parallel;
+            for idx in 0..plan.span_count() {
+                // SAFETY: `dst` is exclusively borrowed and spans write disjoint regions.
+                unsafe {
+                    plan.execute_span_into_raw(self, idx, dst_ptr.ptr, dst_ptr.len, None, None)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let arr = if parallel {
+            #[cfg(feature = "rayon")]
+            {
+                self.read_slice_parallel::<T>(selection)?
+            }
+            #[cfg(not(feature = "rayon"))]
+            {
+                self.read_slice::<T>(selection)?
+            }
+        } else {
+            self.read_slice::<T>(selection)?
+        };
+        let values = arr
+            .as_slice_memory_order()
+            .ok_or_else(|| Error::InvalidData("decoded slice is not contiguous".into()))?;
+        dst.clone_from_slice(values);
+        Ok(())
+    }
+
+    /// Fused single-pass hyperslab decode directly from chunk buffers into `dst`.
+    ///
+    /// Returns `Ok(true)` when the fused chunked path handled the read, or
+    /// `Ok(false)` when the caller should fall back to standard typed decoding
+    /// (e.g., non-chunked or N-bit packed layouts).
+    pub fn try_read_slice_decoded_into<Out, F>(
+        &self,
+        selection: &SliceInfo,
+        dst: &mut [Out],
+        expected_raw_elem_size: usize,
+        fill_decoded: Out,
+        decode: F,
+        parallel: bool,
+    ) -> Result<bool>
+    where
+        Out: Copy + Send + Sync,
+        F: Fn(&[u8]) -> Out + Sync,
+    {
+        if self.has_bit_layout() {
+            return Ok(false);
+        }
+        let Some((index_address, chunk_dims, chunk_indexing)) = self.chunk_layout_info() else {
+            return Ok(false);
+        };
+        let shape = dataset_shape(self);
+        let resolved = normalize_selection(selection, shape)?;
+        self.check_read_budget(resolved.result_elements as u64)?;
+        if dst.len() != resolved.result_elements {
+            return Err(Error::InvalidData(format!(
+                "destination has {} elements, selection requires {}",
+                dst.len(),
+                resolved.result_elements
+            )));
+        }
+        if resolved.result_elements == 0 {
+            return Ok(true);
+        }
+        let elem_size = self.raw_element_size()?;
+        if elem_size != expected_raw_elem_size {
+            return Err(Error::InvalidData(format!(
+                "raw element width {elem_size} does not match expected {expected_raw_elem_size}"
+            )));
+        }
+        if Cursor::is_undefined_offset(index_address, self.offset_size()) {
+            fill_slice_init(dst, fill_decoded, parallel);
+            return Ok(true);
+        }
+        let PreparedChunkSliceRead {
+            chunk_shape,
+            overlapping,
+            result_total_bytes: _,
+            result_strides,
+            chunk_strides,
+            use_unit_stride_fast_path,
+            fully_covered_unit_stride,
+        } = self.prepare_chunk_slice_read(
+            index_address,
+            chunk_dims,
+            chunk_indexing,
+            elem_size,
+            &resolved,
+        )?;
+        if !fully_covered_unit_stride {
+            fill_slice_init(dst, fill_decoded, parallel);
+        }
+        let dst_byte_len =
+            checked_mul_usize(dst.len(), std::mem::size_of::<Out>(), "decoded dst bytes")?;
+        let dst_ptr = SendMutPtr {
+            ptr: dst.as_mut_ptr().cast::<u8>(),
+            len: dst_byte_len,
+        };
+        #[cfg(feature = "rayon")]
+        if parallel && overlapping.len() > 1 {
+            visit_chunks_parallel_pub(
+                self,
+                &overlapping,
+                index_address,
+                &chunk_shape,
+                elem_size,
+                |entry, chunk_data| {
+                    let mut emitter = DecodedEmitter {
+                        src_elem_size: elem_size,
+                        decode: &decode,
+                        _marker: std::marker::PhantomData::<Out>,
+                    };
+                    // SAFETY: `dst` is alive for the parallel call and chunk output regions are disjoint.
+                    unsafe {
+                        scatter_chunk(
+                            chunk_data,
+                            dst_ptr,
+                            entry,
+                            &chunk_shape,
+                            shape,
+                            &resolved,
+                            &chunk_strides,
+                            &result_strides,
+                            use_unit_stride_fast_path,
+                            None,
+                            &mut emitter,
+                        )
+                    }
+                },
+            )?;
+            return Ok(true);
+        }
+        let _ = parallel;
+        let mut emitter = DecodedEmitter {
+            src_elem_size: elem_size,
+            decode: &decode,
+            _marker: std::marker::PhantomData::<Out>,
+        };
+        visit_chunks_pub(
+            self,
+            &overlapping,
+            index_address,
+            &chunk_shape,
+            elem_size,
+            |entry, chunk_data| {
+                // SAFETY: `dst` is exclusively borrowed and chunk output regions are disjoint.
+                unsafe {
+                    scatter_chunk(
+                        chunk_data,
+                        dst_ptr,
+                        entry,
+                        &chunk_shape,
+                        shape,
+                        &resolved,
+                        &chunk_strides,
+                        &result_strides,
+                        use_unit_stride_fast_path,
+                        None,
+                        &mut emitter,
+                    )
+                }
+            },
+        )?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::ResolvedSelectionDim;
+
+    #[test]
+    fn trailing_collapse_handles_full_cropped_non_aligned_and_remapped() {
+        // Full (1, 32, 192, 288) chunk into (10, 32, 192, 288) destination collapses to dim 0.
+        let chunk_shape = [1u64, 32, 192, 288];
+        let chunk_strides = [32 * 192 * 288, 192 * 288, 288, 1];
+        let dst_strides = chunk_strides;
+        assert_eq!(
+            compute_collapse_start(
+                &[1, 32, 192, 288],
+                &[0, 0, 0, 0],
+                &[3, 0, 0, 0],
+                &chunk_shape,
+                &chunk_strides,
+                &dst_strides,
+                None,
+            ),
+            0
+        );
+
+        // Cropped dim 1 (16 of 32) still collapses dims 2..4 into one contiguous slab at dim 1.
+        assert_eq!(
+            compute_collapse_start(
+                &[1, 16, 192, 288],
+                &[0, 4, 0, 0],
+                &[1, 0, 0, 0],
+                &chunk_shape,
+                &chunk_strides,
+                &[16 * 192 * 288, 192 * 288, 288, 1],
+                None,
+            ),
+            1
+        );
+
+        // Non-aligned crop on innermost dim stays at row-by-row copy (dim 3).
+        assert_eq!(
+            compute_collapse_start(
+                &[1, 32, 192, 100],
+                &[0, 0, 0, 0],
+                &[0, 0, 0, 0],
+                &chunk_shape,
+                &chunk_strides,
+                &[32 * 192 * 100, 192 * 100, 100, 1],
+                None,
+            ),
+            3
+        );
+
+        // Remapping axis 0 prevents collapsing dim 0, while preserving full dims 1..4 plane copy.
+        assert_eq!(
+            compute_collapse_start(
+                &[1, 32, 192, 288],
+                &[0, 0, 0, 0],
+                &[0, 0, 0, 0],
+                &chunk_shape,
+                &chunk_strides,
+                &dst_strides,
+                Some(0),
+            ),
+            1
+        );
+
+        // Remapping axis 1 prevents collapsing across dim 1, preserving (lat, lon) plane copy.
+        assert_eq!(
+            compute_collapse_start(
+                &[1, 32, 192, 288],
+                &[0, 0, 0, 0],
+                &[0, 0, 0, 0],
+                &chunk_shape,
+                &chunk_strides,
+                &dst_strides,
+                Some(1),
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn scatter_chunk_supports_direct_remapped_strided_and_fused_decode() {
+        // 2D chunk of i16 LE values: shape [2, 4]
+        let mut raw = Vec::new();
+        for v in 0i16..8i16 {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let entry = ChunkEntry {
+            address: 0,
+            size: raw.len() as u64,
+            filter_mask: 0,
+            offsets: vec![0, 0],
+        };
+        let resolved = ResolvedSelection {
+            dims: vec![
+                ResolvedSelectionDim {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                    count: 2,
+                },
+                ResolvedSelectionDim {
+                    start: 0,
+                    end: 4,
+                    step: 1,
+                    count: 4,
+                },
+            ],
+            result_shape: vec![2, 4],
+            result_elements: 8,
+        };
+
+        // Trailing-axis remap reverses row elements element-by-element cleanly.
+        let mut out_raw = vec![0u8; 16];
+        let remap = [3usize, 2, 1, 0];
+        let mut raw_emitter = RawBytesEmitter { elem_size: 2 };
+        // SAFETY: `out_raw` is exclusively owned, properly sized (16 bytes), and disjoint from `raw`.
+        unsafe {
+            scatter_chunk(
+                &raw,
+                SendMutPtr {
+                    ptr: out_raw.as_mut_ptr(),
+                    len: out_raw.len(),
+                },
+                &entry,
+                &[2, 4],
+                &[2, 4],
+                &resolved,
+                &[4, 1],
+                &[4, 1],
+                true,
+                Some((1, &remap)),
+                &mut raw_emitter,
+            )
+            .unwrap();
+        }
+        let decoded: Vec<i16> = out_raw
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(decoded, vec![3, 2, 1, 0, 7, 6, 5, 4]);
+
+        // Fused decode scales directly into f32 with zero intermediate buffer.
+        let mut out_f32 = vec![0.0f32; 8];
+        let mut dec_emitter = DecodedEmitter {
+            src_elem_size: 2,
+            decode: |b: &[u8]| f32::from(i16::from_le_bytes([b[0], b[1]])) * 0.5 + 10.0,
+            _marker: std::marker::PhantomData::<f32>,
+        };
+        // SAFETY: `out_f32` is exclusively owned, 8 aligned `f32` slots, and disjoint from `raw`.
+        unsafe {
+            scatter_chunk(
+                &raw,
+                SendMutPtr {
+                    ptr: out_f32.as_mut_ptr().cast::<u8>(),
+                    len: out_f32.len() * std::mem::size_of::<f32>(),
+                },
+                &entry,
+                &[2, 4],
+                &[2, 4],
+                &resolved,
+                &[4, 1],
+                &[4, 1],
+                true,
+                None,
+                &mut dec_emitter,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            out_f32,
+            vec![10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5]
+        );
+    }
+}

@@ -111,9 +111,10 @@ class FileHandlePool:
 
     def _unpin_entry_locked(self, entry: _PoolEntry) -> None:
         for owner in list(entry.owners):
-            if owner._handle_key == entry.key:
-                owner._pinned_handle = None
-                owner._handle_key = None
+            with owner._handle_lock:
+                if owner._handle_key == entry.key:
+                    owner._pinned_handle = None
+                    owner._handle_key = None
         entry.owners.clear()
 
     def _evict_locked(self, limit: int) -> None:
@@ -531,6 +532,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._pool = pool
         self._file_identity = file_identity
         self._handle_key = handle_key
+        self._handle_lock = threading.Lock()
         self._pinned_handle = pinned_handle
         self._dims: list[Any] | None = None
         self._vars: list[Any] | None = None
@@ -555,11 +557,13 @@ class NetcdfRustDataStore(AbstractDataStore):
         state = dict(self.__dict__)
         state["_pinned_handle"] = None
         state["_handle_key"] = None
+        state["_handle_lock"] = None
         state["_pool"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        self._handle_lock = threading.Lock()
         if self._source_path is not None:
             self._pool = (
                 FileHandlePool(max_open_files=self._max_open_files)
@@ -570,7 +574,13 @@ class NetcdfRustDataStore(AbstractDataStore):
     def _reopen_handle(self) -> NcFileHandle:
         if self._source_path is None:
             raise RuntimeError("NetcdfRustDataStore is closed")
-        pool = self._pool if self._pool is not None else _POOL
+        with self._handle_lock:
+            if self._closed:
+                raise RuntimeError("NetcdfRustDataStore is closed")
+            existing = self._pinned_handle
+            if existing is not None:
+                return existing
+            pool = self._pool if self._pool is not None else _POOL
         handle, identity, handle_key = pool.acquire_pinned(
             self._source_path,
             owner=self,
@@ -581,15 +591,26 @@ class NetcdfRustDataStore(AbstractDataStore):
             num_threads=self._num_threads,
             expected_identity=self._file_identity,
         )
-        self._file_identity = identity
-        self._handle_key = handle_key
-        self._pinned_handle = handle
+        should_release = False
+        with self._handle_lock:
+            if self._closed:
+                should_release = True
+            elif self._pinned_handle is not None:
+                return self._pinned_handle
+            else:
+                self._file_identity = identity
+                self._handle_key = handle_key
+                self._pinned_handle = handle
+        if should_release:
+            pool.release(handle_key, self)
+            raise RuntimeError("NetcdfRustDataStore is closed")
         return handle
 
     def _require_handle(self) -> NcFileHandle:
-        if self._closed:
-            raise RuntimeError("NetcdfRustDataStore is closed")
-        handle = self._pinned_handle
+        with self._handle_lock:
+            if self._closed:
+                raise RuntimeError("NetcdfRustDataStore is closed")
+            handle = self._pinned_handle
         if handle is not None:
             return handle
         return self._reopen_handle()
@@ -697,12 +718,13 @@ class NetcdfRustDataStore(AbstractDataStore):
         return encoding
 
     def close(self) -> None:
-        self._closed = True
-        handle = self._pinned_handle
-        key = self._handle_key
-        pool = self._pool
-        self._pinned_handle = None
-        self._handle_key = None
+        with self._handle_lock:
+            self._closed = True
+            handle = self._pinned_handle
+            key = self._handle_key
+            pool = self._pool
+            self._pinned_handle = None
+            self._handle_key = None
         if self._source_path is not None and key is not None and pool is not None:
             pool.release(key, self)
         del handle

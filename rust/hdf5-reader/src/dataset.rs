@@ -28,20 +28,20 @@ enum FullChunkReadStart<T> {
     Ready(FullChunkReadPlan),
 }
 
-struct PreparedChunkSliceRead {
-    chunk_shape: Vec<u64>,
-    overlapping: Vec<chunk_index::ChunkEntry>,
-    result_total_bytes: usize,
-    result_strides: Vec<usize>,
-    chunk_strides: Vec<usize>,
-    use_unit_stride_fast_path: bool,
-    fully_covered_unit_stride: bool,
+pub(crate) struct PreparedChunkSliceRead {
+    pub(crate) chunk_shape: Vec<u64>,
+    pub(crate) overlapping: Vec<chunk_index::ChunkEntry>,
+    pub(crate) result_total_bytes: usize,
+    pub(crate) result_strides: Vec<usize>,
+    pub(crate) chunk_strides: Vec<usize>,
+    pub(crate) use_unit_stride_fast_path: bool,
+    pub(crate) fully_covered_unit_stride: bool,
 }
 
 /// Default maximum gap between adjacent physical chunk offsets to coalesce into one read (64 KiB).
-pub(crate) const DEFAULT_COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 /// Default maximum span length for a single coalesced physical chunk read (4 MiB).
-pub(crate) const DEFAULT_COALESCE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_COALESCE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A contiguous physical byte range covering one or more chunk entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,11 +276,11 @@ pub enum SliceInfoElem {
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedSelectionDim {
-    start: u64,
-    end: u64,
-    step: u64,
-    count: usize,
+pub(crate) struct ResolvedSelectionDim {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) step: u64,
+    pub(crate) count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -301,18 +301,18 @@ impl ResolvedSelectionDim {
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedSelection {
-    dims: Vec<ResolvedSelectionDim>,
-    result_shape: Vec<usize>,
-    result_elements: usize,
+pub(crate) struct ResolvedSelection {
+    pub(crate) dims: Vec<ResolvedSelectionDim>,
+    pub(crate) result_shape: Vec<usize>,
+    pub(crate) result_elements: usize,
 }
 
 impl ResolvedSelection {
-    fn result_dims_with_collapsed(&self) -> Vec<usize> {
+    pub(crate) fn result_dims_with_collapsed(&self) -> Vec<usize> {
         self.dims.iter().map(|dim| dim.count).collect()
     }
 
-    fn is_unit_stride(&self) -> bool {
+    pub(crate) fn is_unit_stride(&self) -> bool {
         self.dims.iter().all(|dim| dim.step == 1)
     }
 }
@@ -333,7 +333,7 @@ impl SliceInfo {
     }
 }
 
-fn checked_usize(value: u64, context: &str) -> Result<usize> {
+pub(crate) fn checked_usize(value: u64, context: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         Error::InvalidData(format!(
             "{context} value {value} exceeds platform usize capacity"
@@ -341,12 +341,12 @@ fn checked_usize(value: u64, context: &str) -> Result<usize> {
     })
 }
 
-fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
+pub(crate) fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
     lhs.checked_mul(rhs)
         .ok_or_else(|| Error::InvalidData(format!("{context} exceeds platform usize capacity")))
 }
 
-fn checked_add_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
+pub(crate) fn checked_add_usize(lhs: usize, rhs: usize, context: &str) -> Result<usize> {
     lhs.checked_add(rhs)
         .ok_or_else(|| Error::InvalidData(format!("{context} exceeds platform usize capacity")))
 }
@@ -623,7 +623,7 @@ fn extract_attr_fill_value(
         })
 }
 
-fn check_chunk_budget(
+pub(crate) fn check_chunk_budget(
     chunk_shape: &[u64],
     elem_size: usize,
     max_chunk_bytes: usize,
@@ -714,7 +714,10 @@ unsafe fn assume_init_vec<T>(mut buffer: Vec<MaybeUninit<T>>) -> Vec<T> {
     unsafe { Vec::from_raw_parts(ptr, len, capacity) }
 }
 
-fn normalize_selection(selection: &SliceInfo, shape: &[u64]) -> Result<ResolvedSelection> {
+pub(crate) fn normalize_selection(
+    selection: &SliceInfo,
+    shape: &[u64],
+) -> Result<ResolvedSelection> {
     if selection.selections.len() != shape.len() {
         return Err(Error::InvalidData(format!(
             "slice has {} dimensions but dataset has {}",
@@ -796,7 +799,7 @@ fn selection_dim_is_full_unit(dim: &ResolvedSelectionDim, dim_size: u64) -> bool
         && u64::try_from(dim.count).ok() == Some(dim_size)
 }
 
-fn selection_covers_full_dataset(resolved: &ResolvedSelection, shape: &[u64]) -> bool {
+pub(crate) fn selection_covers_full_dataset(resolved: &ResolvedSelection, shape: &[u64]) -> bool {
     resolved.result_shape.len() == shape.len()
         && resolved
             .dims
@@ -1167,7 +1170,7 @@ impl Dataset {
         self.dataspace.dims.len()
     }
 
-    fn offset_size(&self) -> u8 {
+    pub(crate) fn offset_size(&self) -> u8 {
         self.context.superblock.offset_size
     }
 
@@ -1801,7 +1804,7 @@ impl Dataset {
 
     /// Refuse a read of `elements` elements whose decoded bytes exceed the
     /// file's read limit, before anything is allocated for it.
-    fn check_read_budget(&self, elements: u64) -> Result<()> {
+    pub(crate) fn check_read_budget(&self, elements: u64) -> Result<()> {
         let limit = self.context.max_read_bytes;
         if limit == usize::MAX {
             return Ok(());
@@ -2356,7 +2359,7 @@ impl Dataset {
         })
     }
 
-    fn prepare_chunk_slice_read(
+    pub(crate) fn prepare_chunk_slice_read(
         &self,
         index_address: u64,
         chunk_dims: &[u32],
@@ -2434,7 +2437,7 @@ impl Dataset {
     }
 
     #[inline]
-    fn can_copy_native<T: H5Type>(&self, elem_size: usize) -> bool {
+    pub(crate) fn can_copy_native<T: H5Type>(&self, elem_size: usize) -> bool {
         self.bit_layout.is_none()
             && T::native_copy_compatible(&self.datatype)
             && std::mem::size_of::<T>() == elem_size
@@ -3563,7 +3566,7 @@ impl Dataset {
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal coalesced span helper")]
-    fn visit_coalesced_span<F>(
+    pub(crate) fn visit_coalesced_span<F>(
         &self,
         entries: &[chunk_index::ChunkEntry],
         span: &CoalescedSpan,
@@ -4752,7 +4755,43 @@ impl Dataset {
         slice_array(&full, selection, &self.dataspace.dims)
     }
 
-    fn decode_buffer_with_shape<T: H5Type>(
+    pub(crate) fn read_raw_bytes_into_slice(&self, dst: &mut [u8]) -> Result<()> {
+        self.read_raw_bytes_into_inner(dst)
+    }
+
+    pub(crate) fn is_chunked_layout(&self) -> bool {
+        matches!(self.layout, DataLayout::Chunked { .. })
+    }
+
+    pub(crate) fn has_bit_layout(&self) -> bool {
+        self.bit_layout.is_some()
+    }
+
+    pub(crate) fn chunk_layout_info(&self) -> Option<(u64, &[u32], Option<&ChunkIndexing>)> {
+        match &self.layout {
+            DataLayout::Chunked {
+                address,
+                dims,
+                chunk_indexing,
+                ..
+            } => Some((*address, dims.as_slice(), chunk_indexing.as_ref())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn max_chunk_bytes(&self) -> usize {
+        self.context.max_chunk_bytes
+    }
+
+    pub(crate) fn prefetch_storage_range(&self, start: u64, end: u64) {
+        if let Ok(len) = usize::try_from(end.saturating_sub(start)) {
+            if len > 0 {
+                self.context.storage.prefetch_range(start, len);
+            }
+        }
+    }
+
+    pub(crate) fn decode_buffer_with_shape<T: H5Type>(
         &self,
         raw: &[u8],
         n: usize,
@@ -4853,7 +4892,7 @@ impl Dataset {
         try_zeroed_bytes(total_bytes)
     }
 
-    fn fill_output_buffer(&self, buf: &mut [u8]) {
+    pub(crate) fn fill_output_buffer(&self, buf: &mut [u8]) {
         if let Some(fill_bytes) = self.tiling_fill_bytes(buf.len()) {
             for chunk in buf.chunks_exact_mut(fill_bytes.len()) {
                 chunk.copy_from_slice(fill_bytes);
@@ -4889,6 +4928,39 @@ impl Dataset {
         let count = checked_usize(self.num_elements()?, "dataset element count")?;
         convert_datatype_to_native_endian(&self.datatype, self.vlen_reference_size(), bytes, count)
     }
+}
+
+pub(crate) fn dataset_shape(dataset: &Dataset) -> &[u64] {
+    &dataset.dataspace.dims
+}
+
+#[cfg(feature = "rayon")]
+pub(crate) fn visit_chunks_parallel_pub<F>(
+    dataset: &Dataset,
+    entries: &[chunk_index::ChunkEntry],
+    dataset_addr: u64,
+    chunk_shape: &[u64],
+    elem_size: usize,
+    on_chunk: F,
+) -> Result<()>
+where
+    F: Fn(&chunk_index::ChunkEntry, &[u8]) -> Result<()> + Sync,
+{
+    dataset.visit_chunks_parallel(entries, dataset_addr, chunk_shape, elem_size, on_chunk)
+}
+
+pub(crate) fn visit_chunks_pub<F>(
+    dataset: &Dataset,
+    entries: &[chunk_index::ChunkEntry],
+    dataset_addr: u64,
+    chunk_shape: &[u64],
+    elem_size: usize,
+    on_chunk: F,
+) -> Result<()>
+where
+    F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
+{
+    dataset.visit_chunks(entries, dataset_addr, chunk_shape, elem_size, on_chunk)
 }
 
 fn native_byte_order() -> ByteOrder {
@@ -5272,7 +5344,7 @@ unsafe fn copy_chunk_to_flat_with_strides_ptr(
     Ok(())
 }
 
-fn checked_product_usize(values: &[usize], context: &str) -> Result<usize> {
+pub(crate) fn checked_product_usize(values: &[usize], context: &str) -> Result<usize> {
     let mut product = 1usize;
     for &value in values {
         product = checked_mul_usize(product, value, context)?;
@@ -5280,7 +5352,7 @@ fn checked_product_usize(values: &[usize], context: &str) -> Result<usize> {
     Ok(product)
 }
 
-fn unit_stride_chunk_overlap_plan(
+pub(crate) fn unit_stride_chunk_overlap_plan(
     chunk_offsets: &[u64],
     chunk_shape: &[u64],
     dataset_shape: &[u64],
