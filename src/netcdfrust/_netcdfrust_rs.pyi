@@ -1088,7 +1088,19 @@ def write_netcdf_dataset(
     cloud_optimized: bool = False,
     file_space_page_size: int | None = None,
     max_mem_bytes: int | None = None,
+    atomic: bool = True,
 ) -> dict[str, Any]: ...
+
+def write_netcdf_bytes(
+    dims: list[tuple[str, int]],
+    vars: list[dict[str, Any]],
+    *,
+    format: str = "NETCDF4",
+    unlimited_dims: list[str] | None = None,
+    global_attrs: dict[str, Any] | None = None,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+) -> tuple[str, bytes]: ...
 def supported_filters() -> list[dict[str, Any]]: ...
 def filter_name(id: int) -> str | None: ...
 def write_netcdf_with_encoding(

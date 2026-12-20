@@ -79,6 +79,8 @@ _PRIMITIVE_ZARR_DTYPES = frozenset(
 
 
 def _zarr_dtype_string(dtype_tag: str, byte_order: str | None) -> str:
+    if dtype_tag.startswith("|V") and dtype_tag[2:].isdigit():
+        return dtype_tag
     if dtype_tag not in _PRIMITIVE_ZARR_DTYPES:
         raise ValueError(f"Unsupported Zarr v2 dtype for Kerchunk export: {dtype_tag!r}")
     if dtype_tag in ("i1", "u1", "S1"):
@@ -87,6 +89,50 @@ def _zarr_dtype_string(dtype_tag: str, byte_order: str | None) -> str:
         return "|O"
     prefix = byte_order if byte_order in ("<", ">") else "<"
     return f"{prefix}{dtype_tag}"
+
+
+def _json_safe_attr_value(value: Any) -> Any:
+    if isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if np.isnan(value):
+            return "NaN"
+        if np.isposinf(value):
+            return "Infinity"
+        if np.isneginf(value):
+            return "-Infinity"
+        return value
+    if isinstance(value, np.generic):
+        return _json_safe_attr_value(value.item())
+    if isinstance(value, np.ndarray):
+        items = [_json_safe_attr_value(x) for x in value.tolist()]
+        return [x for x in items if x is not None]
+    if isinstance(value, (list, tuple)):
+        items = [_json_safe_attr_value(x) for x in value]
+        return [x for x in items if x is not None]
+    return None
+
+
+def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    from ._netcdfrust_rs import NcFileHandle
+
+    handle = NcFileHandle.open(file_path)
+    _dims, vars_meta, raw_global, _children = handle.group_metadata()
+    global_attrs = {
+        str(k): val
+        for k, raw in raw_global.items()
+        if (val := _json_safe_attr_value(raw)) is not None
+    }
+    var_attrs: dict[str, dict[str, Any]] = {}
+    for entry in vars_meta:
+        vname = str(entry[0])
+        vraw = entry[4]
+        var_attrs[vname] = {
+            str(k): val
+            for k, raw in vraw.items()
+            if (val := _json_safe_attr_value(raw)) is not None
+        }
+    return global_attrs, var_attrs
 
 
 def _fill_value_for_json(manifest: dict[str, Any]) -> Any:
@@ -113,6 +159,8 @@ def to_kerchunk_refs(
     *,
     parallel: bool = True,
     max_open_files: int | None = None,
+    url: str | None = None,
+    include_attrs: bool = False,
 ) -> dict[str, Any]:
     """Build a Kerchunk v1 reference dictionary without reading payload bytes.
 
@@ -120,6 +168,8 @@ def to_kerchunk_refs(
     CDF-1/2/5 fixed contiguous and interleaved record variables.
     """
     is_single = isinstance(path_or_paths, (str, os.PathLike))
+    if url is not None and not is_single:
+        raise ValueError("url override is only supported when exporting a single file")
     manifests_raw = chunk_manifest(
         path_or_paths,
         variables=variables,
@@ -137,8 +187,14 @@ def to_kerchunk_refs(
     multiple_files = len(per_file) > 1
     for file_idx, (file_path, var_map) in enumerate(per_file.items()):
         file_prefix = f"file_{file_idx}/" if multiple_files else ""
+        ref_target = url if (url is not None and is_single) else file_path
         if multiple_files:
             refs[f"{file_prefix}.zgroup"] = json.dumps({"zarr_format": 2})
+        global_attrs: dict[str, Any] = {}
+        var_attrs_map: dict[str, dict[str, Any]] = {}
+        if include_attrs:
+            global_attrs, var_attrs_map = _read_metadata_attrs(file_path)
+            refs[f"{file_prefix}.zattrs"] = json.dumps(global_attrs)
         for var_name, m in var_map.items():
             codecs_err = m.get("zarr_codecs_error")
             if codecs_err is not None:
@@ -163,7 +219,9 @@ def to_kerchunk_refs(
             var_key = f"{file_prefix}{var_name}"
             refs[f"{var_key}/.zarray"] = json.dumps(zarray)
             dim_names = [str(d) for d in m.get("dimensions", ())]
-            refs[f"{var_key}/.zattrs"] = json.dumps({"_ARRAY_DIMENSIONS": dim_names})
+            zattrs_obj = dict(var_attrs_map.get(var_name, {})) if include_attrs else {}
+            zattrs_obj["_ARRAY_DIMENSIONS"] = dim_names
+            refs[f"{var_key}/.zattrs"] = json.dumps(zattrs_obj)
 
             inline_data = m.get("inline_data")
             if inline_data is not None:
@@ -179,7 +237,7 @@ def to_kerchunk_refs(
             for i in range(int(m["chunk_count"])):
                 coord = coords[i]
                 key_suffix = ".".join(str(int(c)) for c in coord) if coord else "0"
-                refs[f"{var_key}/{key_suffix}"] = [file_path, int(offsets[i]), int(lengths[i])]
+                refs[f"{var_key}/{key_suffix}"] = [ref_target, int(offsets[i]), int(lengths[i])]
 
     return {"version": 1, "refs": refs}
 

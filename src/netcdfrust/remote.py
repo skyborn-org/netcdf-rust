@@ -10,12 +10,15 @@ import asyncio
 import dataclasses
 import inspect
 import math
+import os
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+
+from .write import _is_dask_array
 
 REMOTE_SCHEMES = frozenset({"http", "https", "s3", "gs", "gcs", "az", "abfs", "abfss"})
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
@@ -1065,3 +1068,48 @@ async def open_async(
     )
     ds._remote_adapter = adapter
     return ds
+
+
+def to_virtual_references(
+    path: str | os.PathLike[str],
+    *,
+    url: str | None = None,
+    format: str = "kerchunk",
+) -> dict[str, Any]:
+    """Export zero-payload-read Kerchunk v1 / VirtualiZarr byte-range references."""
+    from .manifest import to_kerchunk_refs
+
+    fmt = format.strip().lower()
+    if fmt not in {"kerchunk", "kerchunk-v1", "virtualizarr"}:
+        raise ValueError(
+            f"unsupported virtual reference format {format!r}; expected 'kerchunk' or 'virtualizarr'"
+        )
+    return to_kerchunk_refs(path, url=url, include_attrs=True)
+
+
+def to_virtual_references_json(
+    path: str | os.PathLike[str],
+    *,
+    url: str | None = None,
+    format: str = "kerchunk",
+    indent: int | None = None,
+) -> str:
+    """Export zero-payload-read Kerchunk v1 / VirtualiZarr references as JSON text."""
+    import json
+
+    refs = to_virtual_references(path, url=url, format=format)
+    return json.dumps(refs, indent=indent)
+
+
+__all__ = [
+    "AsyncRangeAdapter",
+    "REMOTE_SCHEMES",
+    "RemoteRangeConfig",
+    "_is_dask_array",
+    "is_range_reader_obj",
+    "is_remote_url",
+    "open_async",
+    "open_remote",
+    "to_virtual_references",
+    "to_virtual_references_json",
+]

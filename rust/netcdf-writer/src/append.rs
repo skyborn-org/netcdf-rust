@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Seek, Write};
-use std::path::Path;
+use std::io::{Cursor, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 
 use hdf5_writer::{
     AttributeBuilder as H5AttributeBuilder, Datatype as H5Datatype, ExistingDatasetInfo,
@@ -170,7 +170,282 @@ impl Nc4Appender<File> {
     }
 }
 
+impl Nc4Appender<Cursor<Vec<u8>>> {
+    /// Build a pure in-memory (`NC_DISKLESS`) NetCDF-4 dataset with zero disk I/O.
+    pub fn create_diskless(
+        builder: &crate::NcFileBuilder,
+        format: crate::NcFormat,
+    ) -> Result<Self> {
+        let opts = match format {
+            crate::NcFormat::Nc4 => crate::NcWriteOptions {
+                format: crate::NcWriteFormat::Nc4,
+            },
+            crate::NcFormat::Nc4Classic => crate::NcWriteOptions {
+                format: crate::NcWriteFormat::Nc4Classic,
+            },
+            other => {
+                return Err(Error::InvalidDefinition(format!(
+                    "Nc4Appender diskless mode requires Nc4 or Nc4Classic, got {other:?}"
+                )))
+            }
+        };
+        let (_fmt, bytes) = builder.to_vec(opts)?;
+        Self::open(Cursor::new(bytes))
+    }
+
+    /// Open existing NetCDF-4 bytes in memory (`NC_DISKLESS`).
+    pub fn open_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::open(Cursor::new(bytes))
+    }
+
+    /// Atomically persist the current in-memory NetCDF-4 buffer to `path`.
+    pub fn persist_to(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let target: PathBuf = path.as_ref().to_path_buf();
+        let bytes = self.snapshot_bytes()?;
+        crate::classic_lifecycle::atomic_write_bytes(&target, &bytes)
+    }
+
+    /// Snapshot the current in-memory NetCDF-4 file bytes without consuming self.
+    pub fn snapshot_bytes(&mut self) -> Result<Vec<u8>> {
+        self.h5.sync().map_err(hdf5_error_to_unsupported)?;
+        let buf_len = self.h5.current_eof();
+        let mut out = vec![
+            0u8;
+            usize::try_from(buf_len).map_err(|_| {
+                Error::InvalidDefinition("in-memory NetCDF-4 buffer exceeds usize".into())
+            })?
+        ];
+        self.h5
+            .read_raw_range(0, &mut out)
+            .map_err(hdf5_error_to_unsupported)?;
+        Ok(out)
+    }
+
+    /// Flush all changes, optionally persist to `persist_path`, and return bytes.
+    pub fn finish_diskless(self, persist_path: Option<&Path>) -> Result<Vec<u8>> {
+        let cursor = self.finish()?;
+        let bytes = cursor.into_inner();
+        if let Some(target) = persist_path {
+            crate::classic_lifecycle::atomic_write_bytes(target, &bytes)?;
+        }
+        Ok(bytes)
+    }
+}
+
 impl<F: Read + Write + Seek> Nc4Appender<F> {
+    /// Set or replace an attribute on a variable or group (`path = None` targets root `'/'`).
+    pub fn set_attribute(&mut self, path: Option<&str>, attr: &NcAttribute) -> Result<()> {
+        let target = self.resolve_attr_target(path);
+        let h5_attr = nc_attr_to_hdf5(attr)?;
+        self.h5
+            .set_attribute(&target, &h5_attr)
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Delete an attribute from a variable or group (`path = None` targets root `'/'`).
+    /// Frees the HDF5 header message slot (`MSG_NIL`) for reuse by subsequent attributes.
+    pub fn delete_attribute(&mut self, path: Option<&str>, name: &str) -> Result<bool> {
+        let target = self.resolve_attr_target(path);
+        self.h5
+            .delete_attribute(&target, name)
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Rename an attribute on a variable or group (`path = None` targets root `'/'`)
+    /// without moving data chunks.
+    pub fn rename_attribute(
+        &mut self,
+        path: Option<&str>,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        let target = self.resolve_attr_target(path);
+        self.h5
+            .rename_attribute(&target, old_name, new_name)
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Rename a NetCDF-4 group (or move it under another existing group) in place.
+    pub fn rename_group(&mut self, old_path: &str, new_path: &str) -> Result<()> {
+        let old_key = validate_path_name(old_path.to_string(), "group")?;
+        let new_key = validate_path_name(new_path.to_string(), "group")?;
+        self.h5
+            .rename_link(&old_key, &new_key)
+            .map_err(hdf5_error_to_unsupported)?;
+        let prefix = format!("{old_key}/");
+        self.rekey_group_maps(&old_key, &new_key, &prefix);
+        Ok(())
+    }
+
+    /// Rename a NetCDF-4 variable (in place when link length fits; zero chunk rewrites).
+    pub fn rename_variable(&mut self, old_path: &str, new_path: &str) -> Result<()> {
+        let old_key = validate_path_name(old_path.to_string(), "variable")?;
+        let new_key = validate_path_name(new_path.to_string(), "variable")?;
+        if old_key == new_key {
+            return Ok(());
+        }
+        if self.var_dims.contains_key(&new_key) {
+            return Err(Error::InvalidDefinition(format!(
+                "variable '{new_key}' already exists"
+            )));
+        }
+        let old_h5 =
+            self.var_h5_paths.get(&old_key).cloned().ok_or_else(|| {
+                Error::InvalidDefinition(format!("variable '{old_key}' not found"))
+            })?;
+        let is_coord = self
+            .dims
+            .get(&old_key)
+            .is_some_and(|d| d.is_coordinate_var && d.scale_path == old_h5);
+        let new_parent = parent_group_path(&new_key);
+        let new_leaf = path_leaf_name(&new_key);
+        let collides_with_hidden_scale = self.dims.values().any(|d| {
+            !d.is_coordinate_var
+                && parent_group_path(&d.scale_path) == new_parent
+                && path_leaf_name(&d.scale_path) == new_leaf
+        });
+        let new_h5 = if collides_with_hidden_scale {
+            match new_parent {
+                Some(parent) => format!("{parent}/{NON_COORD_PREPEND}{new_leaf}"),
+                None => format!("{NON_COORD_PREPEND}{new_leaf}"),
+            }
+        } else {
+            new_key.clone()
+        };
+        self.h5
+            .rename_link(&old_h5, &new_h5)
+            .map_err(hdf5_error_to_unsupported)?;
+        if is_coord {
+            if let Some(dim) = self.dims.get_mut(&old_key) {
+                dim.scale_path.clone_from(&new_h5);
+                dim.is_coordinate_var = false;
+            }
+        }
+        if let Some(dnames) = self.var_dims.remove(&old_key) {
+            self.var_dims.insert(new_key.clone(), dnames);
+        }
+        self.var_h5_paths.remove(&old_key);
+        self.var_h5_paths.insert(new_key, new_h5);
+        Ok(())
+    }
+
+    /// Rename a NetCDF-4 dimension (and its coordinate variable if bound to the
+    /// same scale object) in place without rewriting variable chunks.
+    pub fn rename_dimension(&mut self, old_name: &str, new_name: &str) -> Result<()> {
+        let old_key = validate_path_name(old_name.to_string(), "dimension")?;
+        let new_key = validate_path_name(new_name.to_string(), "dimension")?;
+        if old_key == new_key {
+            return Ok(());
+        }
+        if self.dims.contains_key(&new_key) {
+            return Err(Error::InvalidDefinition(format!(
+                "dimension '{new_key}' already exists"
+            )));
+        }
+        let mut dim =
+            self.dims.get(&old_key).cloned().ok_or_else(|| {
+                Error::InvalidDefinition(format!("dimension '{old_key}' not found"))
+            })?;
+        let old_scale = dim.scale_path.clone();
+        self.h5
+            .rename_link(&old_scale, &new_key)
+            .map_err(hdf5_error_to_unsupported)?;
+        let is_coord = dim.is_coordinate_var;
+        if is_coord {
+            let name_attr = H5AttributeBuilder::fixed_string("NAME", path_leaf_name(&new_key));
+            self.h5
+                .set_attribute(&new_key, &name_attr)
+                .map_err(hdf5_error_to_unsupported)?;
+        }
+        self.dims.remove(&old_key);
+        dim.name.clone_from(&new_key);
+        dim.scale_path.clone_from(&new_key);
+        self.dims.insert(new_key.clone(), dim);
+        for dnames in self.var_dims.values_mut() {
+            for d in dnames.iter_mut() {
+                if d == &old_key {
+                    d.clone_from(&new_key);
+                }
+            }
+        }
+        if is_coord {
+            if let Some(dnames) = self.var_dims.remove(&old_key) {
+                self.var_dims.insert(new_key.clone(), dnames);
+            }
+            if self.var_h5_paths.remove(&old_key).is_some() {
+                self.var_h5_paths.insert(new_key.clone(), new_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush EOF and buffered metadata updates to storage (`nc_sync` equivalent).
+    pub fn sync(&mut self) -> Result<()> {
+        self.h5.sync().map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Alias for [`sync`](Self::sync).
+    pub fn flush(&mut self) -> Result<()> {
+        self.sync()
+    }
+
+    fn resolve_attr_target(&self, path: Option<&str>) -> String {
+        let Some(raw) = path else {
+            return String::new();
+        };
+        let key = raw.trim_matches('/');
+        if key.is_empty() {
+            return String::new();
+        }
+        self.h5_path_for(key).to_string()
+    }
+
+    fn rekey_group_maps(&mut self, old_key: &str, new_key: &str, prefix: &str) {
+        let remap = |k: &str| -> Option<String> {
+            if k == old_key {
+                Some(new_key.to_string())
+            } else {
+                k.strip_prefix(prefix)
+                    .map(|rest| format!("{new_key}/{rest}"))
+            }
+        };
+        let dim_keys: Vec<String> = self.dims.keys().cloned().collect();
+        for k in dim_keys {
+            if let Some(nk) = remap(&k) {
+                if let Some(mut d) = self.dims.remove(&k) {
+                    d.name.clone_from(&nk);
+                    if let Some(ns) = remap(&d.scale_path) {
+                        d.scale_path = ns;
+                    }
+                    self.dims.insert(nk, d);
+                }
+            }
+        }
+        let var_keys: Vec<String> = self.var_dims.keys().cloned().collect();
+        for k in var_keys {
+            if let Some(nk) = remap(&k) {
+                if let Some(mut dnames) = self.var_dims.remove(&k) {
+                    for d in &mut dnames {
+                        if let Some(nd) = remap(d) {
+                            *d = nd;
+                        }
+                    }
+                    self.var_dims.insert(nk.clone(), dnames);
+                }
+                if let Some(old_h5) = self.var_h5_paths.remove(&k) {
+                    let new_h5 = remap(&old_h5).unwrap_or(old_h5);
+                    self.var_h5_paths.insert(nk, new_h5);
+                }
+            }
+        }
+        for dnames in self.var_dims.values_mut() {
+            for d in dnames.iter_mut() {
+                if let Some(nd) = remap(d) {
+                    *d = nd;
+                }
+            }
+        }
+    }
     /// Open an existing NetCDF-4 stream/file for incremental updates without
     /// reading existing chunk payloads.
     pub fn open(file: F) -> Result<Self> {

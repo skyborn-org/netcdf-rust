@@ -130,6 +130,7 @@ fn write_dataset_paged_append_dim_and_region_preserve_existing_chunks() {
         fletcher32: false,
         fill_value_le: Some((-999.0_f32).to_le_bytes().to_vec()),
         attributes: Vec::new(),
+        packing: None,
     }];
 
     let wopts = WriteDatasetOptions {
@@ -177,6 +178,7 @@ fn write_dataset_paged_append_dim_and_region_preserve_existing_chunks() {
         fletcher32: false,
         fill_value_le: None,
         attributes: Vec::new(),
+        packing: None,
     }];
     let aopts = WriteDatasetOptions {
         mode: WriteDatasetMode::Append,
@@ -222,6 +224,7 @@ fn write_dataset_paged_append_dim_and_region_preserve_existing_chunks() {
         fletcher32: false,
         fill_value_le: None,
         attributes: Vec::new(),
+        packing: None,
     }];
     let ropts = WriteDatasetOptions {
         mode: WriteDatasetMode::Append,
@@ -285,6 +288,7 @@ fn write_dataset_rejects_invalid_append_and_region_combinations() {
         fletcher32: false,
         fill_value_le: None,
         attributes: Vec::new(),
+        packing: None,
     }];
     assert!(write_dataset(
         &path,
@@ -307,6 +311,7 @@ fn write_dataset_rejects_invalid_append_and_region_combinations() {
         fletcher32: false,
         fill_value_le: None,
         attributes: Vec::new(),
+        packing: None,
     }];
     assert!(write_dataset(
         &path,
@@ -337,6 +342,7 @@ fn write_dataset_rejects_invalid_append_and_region_combinations() {
         fletcher32: false,
         fill_value_le: None,
         attributes: Vec::new(),
+        packing: None,
     }];
     let reg_path = dir.path().join("region_check.nc");
     write_dataset(

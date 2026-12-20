@@ -572,6 +572,26 @@ impl Nc4File {
             .collect())
     }
 
+    /// Return all named (committed) HDF5 datatypes registered directly in `group_path`
+    /// (`""` or `"/"` for root).
+    pub fn group_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
+        let trimmed = group_path.trim_matches('/');
+        let mut grp = self.hdf5.root_group()?;
+        if !trimmed.is_empty() {
+            for component in trimmed.split('/').filter(|p| !p.is_empty()) {
+                grp = grp.group(component)?;
+            }
+        }
+        let committed = grp.committed_datatypes()?;
+        let mut out = Vec::with_capacity(committed.len());
+        for (name, h5_dt) in committed {
+            if let Ok(nc_dt) = types::hdf5_to_nc_type(&h5_dt) {
+                out.push((name, nc_dt));
+            }
+        }
+        Ok(out)
+    }
+
     /// Return metadata-only storage and filter properties for a NetCDF-4 variable
     /// without enumerating chunk B-tree entries.
     pub fn variable_storage_info(&self, path: &str) -> Result<crate::types::NcVariableStorageInfo> {
