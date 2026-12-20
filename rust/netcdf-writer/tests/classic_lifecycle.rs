@@ -488,3 +488,201 @@ fn classic_editor_rejects_invalid_names_and_huge_attr_count() {
         "corrupt oversized attribute count must fail cleanly without OOM"
     );
 }
+
+fn assert_concurrent_read_and_write_blocked(
+    path: &std::path::Path,
+    locking: io_guard::FileLockingMode,
+) {
+    assert!(
+        matches!(
+            NcFile::open(path),
+            Err(netcdf_reader::Error::Guard(
+                io_guard::GuardError::ConcurrentAccess {
+                    requested: io_guard::AccessMode::Read,
+                    existing: "writer",
+                    ..
+                }
+            ))
+        ),
+        "expected ConcurrentAccess when opening reader on rewritten file"
+    );
+    assert!(
+        matches!(
+            ClassicFileEditor::open_path_with_locking(
+                path,
+                locking,
+                ClassicEditorConfig::default()
+            ),
+            Err(netcdf_writer::Error::Guard(
+                io_guard::GuardError::ConcurrentAccess {
+                    requested: io_guard::AccessMode::Write,
+                    existing: "writer",
+                    ..
+                }
+            ))
+        ),
+        "expected ConcurrentAccess when opening second writer on rewritten file"
+    );
+}
+
+fn trigger_streaming_rewrite(editor: &mut ClassicFileEditor<std::fs::File>) {
+    let out = editor
+        .set_attribute(
+            None,
+            NcAttribute {
+                name: "long_history".into(),
+                value: NcAttrValue::Chars("R".repeat(2048)),
+            },
+        )
+        .unwrap();
+    assert!(
+        !out.in_place,
+        "expected out-of-place streaming rewrite when header slack is exceeded"
+    );
+}
+
+#[test]
+fn classic_streaming_rewrite_rotates_lease_to_new_inode() {
+    use io_guard::{file_id_from_file, global_registry, AccessMode, FileLockingMode, GuardError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = build_classic_with_hints(NcWriteFormat::Classic, LayoutHints::default(), 2);
+    let path = dir.path().join("rewrite_lease.nc");
+    std::fs::write(&path, &bytes).unwrap();
+
+    // On Unix, keep an unguarded raw fd pinned to the original inode so no
+    // parallel test can recycle `old_id` while this test inspects the registry.
+    #[cfg(unix)]
+    let _pin_old = std::fs::File::open(&path).unwrap();
+    let old_id = file_id_from_file(&std::fs::File::open(&path).unwrap(), Some(&path)).unwrap();
+
+    let mut editor = ClassicFileEditor::open_path_with_locking(
+        &path,
+        FileLockingMode::None,
+        ClassicEditorConfig::default(),
+    )
+    .unwrap();
+    trigger_streaming_rewrite(&mut editor);
+
+    let new_id = file_id_from_file(&std::fs::File::open(&path).unwrap(), Some(&path)).unwrap();
+    assert_ne!(
+        new_id, old_id,
+        "streaming rewrite must replace target with a new inode"
+    );
+
+    // Old unlinked inode lease must already be released.
+    let old_probe = global_registry()
+        .acquire(old_id, AccessMode::Write, "old-inode")
+        .expect("old unlinked inode lease must be released before replace");
+    drop(old_probe);
+
+    // New inode must hold the exclusive writer lease and block concurrent opens.
+    assert!(matches!(
+        global_registry().acquire(new_id.clone(), AccessMode::Read, "new-inode"),
+        Err(GuardError::ConcurrentAccess {
+            requested: AccessMode::Read,
+            existing: "writer",
+            ..
+        })
+    ));
+    assert_concurrent_read_and_write_blocked(&path, FileLockingMode::None);
+
+    // Unrelated sibling file opens cleanly with no stale lease collision.
+    let other = dir.path().join("other.nc");
+    std::fs::write(&other, &bytes).unwrap();
+    let other_ed = ClassicFileEditor::open_path_with_locking(
+        &other,
+        FileLockingMode::None,
+        ClassicEditorConfig::default(),
+    )
+    .unwrap();
+    drop(other_ed.finish().unwrap());
+
+    drop(editor.finish().unwrap());
+
+    // Closing the editor releases the replacement inode lease cleanly.
+    let after_finish = global_registry()
+        .acquire(new_id, AccessMode::Write, "new-inode-after-finish")
+        .expect("new inode lease must be released when editor finishes");
+    drop(after_finish);
+}
+
+#[test]
+fn classic_streaming_rewrite_preserves_advisory_locking() {
+    use io_guard::locking::{is_lock_contention, try_lock_file_nb, unlock_file};
+    use io_guard::{file_id_from_file, global_registry, AccessMode, FileLockingMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = build_classic_with_hints(NcWriteFormat::Classic, LayoutHints::default(), 2);
+
+    fn open_rw(path: &std::path::Path) -> std::fs::File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    }
+
+    for mode in [
+        FileLockingMode::AdvisoryExclusive,
+        FileLockingMode::BestEffort,
+    ] {
+        let path = dir.path().join(format!("locked_{}.nc", mode.as_str()));
+        std::fs::write(&path, &bytes).unwrap();
+
+        #[cfg(unix)]
+        let pin_old = open_rw(&path);
+        let old_id = file_id_from_file(&std::fs::File::open(&path).unwrap(), Some(&path)).unwrap();
+
+        let mut editor =
+            ClassicFileEditor::open_path_with_locking(&path, mode, ClassicEditorConfig::default())
+                .unwrap();
+
+        let probe_before = open_rw(&path);
+        let err_before = try_lock_file_nb(&probe_before, true).unwrap_err();
+        assert!(
+            is_lock_contention(&err_before),
+            "{mode:?}: expected lock contention before rewrite, got {err_before:?}"
+        );
+        drop(probe_before);
+
+        trigger_streaming_rewrite(&mut editor);
+
+        let new_id = file_id_from_file(&std::fs::File::open(&path).unwrap(), Some(&path)).unwrap();
+        assert_ne!(new_id, old_id, "{mode:?}: expected replacement inode");
+
+        // Old inode lease and advisory lock must both have been released.
+        let old_probe = global_registry()
+            .acquire(old_id, AccessMode::Write, "old-locked-inode")
+            .expect("old inode lease must be released after rewrite");
+        drop(old_probe);
+        #[cfg(unix)]
+        {
+            try_lock_file_nb(&pin_old, true)
+                .expect("old inode advisory lock must be released on rewrite");
+            unlock_file(&pin_old);
+        }
+
+        // Replaced inode must carry both the registry lease and advisory lock.
+        assert_concurrent_read_and_write_blocked(&path, mode);
+        let probe_after_rewrite = open_rw(&path);
+        let err_after = try_lock_file_nb(&probe_after_rewrite, true).unwrap_err();
+        assert!(
+            is_lock_contention(&err_after),
+            "{mode:?}: expected lock contention on rewritten inode, got {err_after:?}"
+        );
+        drop(probe_after_rewrite);
+
+        drop(editor.finish().unwrap());
+
+        // Finishing releases both the lock and the registry lease.
+        let probe_after_finish = open_rw(&path);
+        try_lock_file_nb(&probe_after_finish, true)
+            .expect("advisory lock must be released after finish");
+        unlock_file(&probe_after_finish);
+        let lease_after_finish = global_registry()
+            .acquire(new_id, AccessMode::Write, "new-locked-inode-after-finish")
+            .expect("new inode lease must be released after finish");
+        drop(lease_after_finish);
+    }
+}
