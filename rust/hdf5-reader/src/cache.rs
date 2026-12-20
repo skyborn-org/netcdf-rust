@@ -208,6 +208,9 @@ pub struct ChunkCache {
     shard_count: usize,
     sharded_min_bytes: usize,
     sharded_min_slots: usize,
+    /// Read-only mirror of `config.max_bytes` on the hit path so sharded lookups
+    /// avoid taking `config.read()` RMWs on a shared cache line.
+    max_bytes_fast: AtomicUsize,
     config: RwLock<ActiveCacheConfig>,
     seq: AtomicU64,
     current_bytes: AtomicUsize,
@@ -412,6 +415,7 @@ impl ChunkCache {
             shard_count: config.shard_count,
             sharded_min_bytes: config.sharded_min_bytes,
             sharded_min_slots: config.sharded_min_slots,
+            max_bytes_fast: AtomicUsize::new(config.max_bytes),
             config: RwLock::new(ActiveCacheConfig {
                 max_bytes: config.max_bytes,
                 max_slots: slots.get(),
@@ -580,6 +584,7 @@ impl ChunkCache {
         };
         let mut cfg = self.config.write();
         *cfg = next;
+        self.max_bytes_fast.store(max_bytes, Ordering::Release);
         if max_bytes == 0 {
             for shard in &*self.shards {
                 let mut state = shard.lock();
@@ -619,7 +624,7 @@ impl ChunkCache {
     /// Configured byte capacity. A cache of zero bytes keeps no chunks: every
     /// load runs directly, without in-flight bookkeeping.
     pub fn capacity_bytes(&self) -> usize {
-        self.config.read().max_bytes
+        self.max_bytes_fast.load(Ordering::Acquire)
     }
 
     /// Configured slot capacity.
@@ -771,20 +776,17 @@ impl ChunkCache {
     where
         F: FnOnce() -> Result<Vec<u8>>,
     {
-        if self.capacity_bytes() == 0 {
+        if self.max_bytes_fast.load(Ordering::Acquire) == 0 {
             return load().map(Arc::new);
         }
         let shard_idx = self.shard_index(&key);
         loop {
             let in_flight = {
-                // Keep lock order consistent: `config` read guard before shard mutex.
-                let cfg = self.config.read();
-                if cfg.max_bytes == 0 {
-                    drop(cfg);
+                let mut state = self.shards[shard_idx].lock();
+                if self.max_bytes_fast.load(Ordering::Acquire) == 0 {
+                    drop(state);
                     return load().map(Arc::new);
                 }
-                let mut state = self.shards[shard_idx].lock();
-                drop(cfg);
                 let next_seq = self.next_seq();
                 if let Some(data) = state.lookup_hit(&key, next_seq) {
                     return Ok(data);
