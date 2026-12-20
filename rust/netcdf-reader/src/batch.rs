@@ -820,10 +820,10 @@ enum ClassicDirectBuf {
     Double(Vec<f64>),
 }
 
-fn alloc_zeroed_checked(bytes: usize, budget: usize, label: &str) -> Result<Vec<u8>> {
-    if bytes > budget {
+fn alloc_zeroed_checked(bytes: usize, max_read_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    if bytes > max_read_bytes {
         return Err(Error::InvalidData(format!(
-            "{label} ({bytes} bytes) exceeds budget ({budget} bytes)"
+            "{label} ({bytes} bytes) exceeds max_read_bytes ({max_read_bytes})"
         )));
     }
     let mut buf = Vec::new();
@@ -838,7 +838,6 @@ fn reserve_batch_output_bytes(
     elem_size: usize,
     reserved_out_bytes: &mut usize,
     max_read_bytes: usize,
-    max_memory_bytes: usize,
 ) -> Result<usize> {
     let out_bytes = total_elems
         .checked_mul(elem_size)
@@ -851,9 +850,9 @@ fn reserve_batch_output_bytes(
     let next_reserved = reserved_out_bytes
         .checked_add(out_bytes)
         .ok_or_else(|| Error::InvalidData("batch cumulative output size overflows usize".into()))?;
-    if next_reserved > max_memory_bytes {
+    if next_reserved > max_read_bytes {
         return Err(Error::InvalidData(format!(
-            "batch cumulative output ({next_reserved} bytes) exceeds max_memory_bytes ({max_memory_bytes})"
+            "batch cumulative output ({next_reserved} bytes) exceeds max_read_bytes ({max_read_bytes})"
         )));
     }
     *reserved_out_bytes = next_reserved;
@@ -1019,7 +1018,6 @@ fn execute_classic_batch(
             elem_size,
             &mut reserved_out_bytes,
             classic.max_read_bytes,
-            policy.max_memory_bytes,
         )?;
         let direct_buf = if is_direct {
             ClassicDirectBuf::new(&var.dtype, total_elems)?
@@ -1029,7 +1027,7 @@ fn execute_classic_batch(
         let out_buf = if direct_buf.is_some() {
             Vec::new()
         } else {
-            alloc_zeroed_checked(out_bytes, policy.max_memory_bytes, "classic batch output")?
+            alloc_zeroed_checked(out_bytes, classic.max_read_bytes, "classic batch output")?
         };
         let slot_elems = slot_elems.unwrap_or(0);
 
@@ -1399,10 +1397,10 @@ fn execute_nc4_batch(
             elem_size,
             &mut reserved_out_bytes,
             nc4.hdf5.max_read_bytes(),
-            policy.max_memory_bytes,
         )?;
         nc4.hdf5.try_reserve_alloc(out_bytes)?;
-        let mut out_buf = alloc_zeroed_checked(out_bytes, policy.max_memory_bytes, "batch output")?;
+        let mut out_buf =
+            alloc_zeroed_checked(out_bytes, nc4.hdf5.max_read_bytes(), "batch output")?;
         let mut chunk_indices = Vec::new();
         let mut sparse_hit = false;
 
@@ -1735,17 +1733,14 @@ mod tests {
 
     #[test]
     fn output_budget_and_classic_size_overflow_fail_explicitly() {
-        let classic_err = reserve_batch_output_bytes(4, 8, &mut 0, usize::MAX, 16);
-        assert!(matches!(classic_err, Err(Error::InvalidData(_))));
-        let read_cap_err = reserve_batch_output_bytes(4, 8, &mut 0, 16, usize::MAX);
+        let read_cap_err = reserve_batch_output_bytes(4, 8, &mut 0, 16);
         assert!(matches!(read_cap_err, Err(Error::InvalidData(_))));
+        let overflow_err = reserve_batch_output_bytes(usize::MAX / 2 + 1, 4, &mut 0, usize::MAX);
+        assert!(matches!(overflow_err, Err(Error::InvalidData(_))));
         let mut used = 0;
-        assert_eq!(
-            reserve_batch_output_bytes(2, 4, &mut used, 64, 12).unwrap(),
-            8
-        );
+        assert_eq!(reserve_batch_output_bytes(2, 4, &mut used, 12).unwrap(), 8);
         assert!(matches!(
-            reserve_batch_output_bytes(2, 4, &mut used, 64, 12),
+            reserve_batch_output_bytes(2, 4, &mut used, 12),
             Err(Error::InvalidData(_))
         ));
 
@@ -1774,13 +1769,30 @@ mod tests {
         bytes[off_pos..off_pos + 4].copy_from_slice(&base.to_be_bytes());
         bytes.resize(bytes.len() + 16, 0);
 
+        // BatchPolicy::max_memory_bytes bounds raw wave scratch, not caller-requested output.
         let classic = NcFile::from_bytes(&bytes).unwrap();
-        let tight = BatchPolicy {
-            max_memory_bytes: 8,
+        let small_wave = BatchPolicy {
+            max_memory_bytes: 4,
             ..BatchPolicy::default()
         };
+        assert_eq!(
+            classic
+                .read_batch(&[ReadRequest::full("v")], small_wave)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // OpenOptions::max_read_bytes enforces the output byte cap.
+        let mut capped =
+            crate::classic::ClassicFile::from_bytes(&bytes, crate::NcFormat::Classic).unwrap();
+        capped.max_read_bytes = 8;
+        let capped_file = NcFile {
+            inner: NcFileInner::Classic(capped),
+            format: crate::NcFormat::Classic,
+        };
         assert!(matches!(
-            classic.read_batch(&[ReadRequest::full("v")], tight),
+            capped_file.read_batch(&[ReadRequest::full("v")], BatchPolicy::default()),
             Err(Error::InvalidData(_))
         ));
 

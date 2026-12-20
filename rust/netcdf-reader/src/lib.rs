@@ -103,6 +103,7 @@ pub use user_defined::{
     NcArrayValue, NcCompoundFieldView, NcCompoundValueField, NcEnumValue, NcValue, NcValueView,
 };
 
+#[cfg(feature = "archive")]
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
