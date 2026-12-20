@@ -22,13 +22,13 @@ planner = ["dep:netcdf-planner"]
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hdf5-core = { path = "../hdf5-core" }
+hdf5-reader = { path = "../hdf5-reader", default-features = false }
 netcdf-planner = { workspace = true, optional = true }
 io-guard = { path = "../io-guard" }
 rayon = { version = "1", optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-hdf5-reader = { path = "../hdf5-reader" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"
 tempfile = "3"

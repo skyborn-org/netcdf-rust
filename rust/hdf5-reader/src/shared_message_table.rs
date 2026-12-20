@@ -158,7 +158,7 @@ impl SharedMessageTable {
 
     /// Resolve a SOHM heap ID into the concrete object-header message (and any
     /// non-default top-level datatype bit layout).
-    pub(crate) fn resolve_heap_message(
+    pub(crate) fn resolve_heap_payload(
         &self,
         heap_id: &[u8],
         message_type: u16,
@@ -166,7 +166,7 @@ impl SharedMessageTable {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
-    ) -> Result<Option<(HdfMessage, Option<BitLayout>)>> {
+    ) -> Result<Option<Vec<u8>>> {
         let preferred_indexes: Vec<&SharedMessageIndex> = self
             .indexes
             .iter()
@@ -192,18 +192,41 @@ impl SharedMessageTable {
                 length_size,
                 filter_registry,
             )?;
-            let mut cursor = Cursor::new(&payload);
-            let parsed = parse_message_with_bit_layout(
-                message_type,
-                payload.len(),
-                &mut cursor,
-                offset_size,
-                length_size,
-            )?;
-            return Ok(Some(parsed));
+            return Ok(Some(payload));
         }
 
         Ok(None)
+    }
+
+    pub(crate) fn resolve_heap_message(
+        &self,
+        heap_id: &[u8],
+        message_type: u16,
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+        filter_registry: Option<&FilterRegistry>,
+    ) -> Result<Option<(HdfMessage, Option<BitLayout>)>> {
+        let Some(payload) = self.resolve_heap_payload(
+            heap_id,
+            message_type,
+            storage,
+            offset_size,
+            length_size,
+            filter_registry,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut cursor = Cursor::new(&payload);
+        let parsed = parse_message_with_bit_layout(
+            message_type,
+            payload.len(),
+            &mut cursor,
+            offset_size,
+            length_size,
+        )?;
+        Ok(Some(parsed))
     }
 
     /// Check whether any cached SOHM index records the given object-header

@@ -8,7 +8,9 @@ use hdf5_writer::{
     FILTER_SHUFFLE,
 };
 
-fn build_f32_chunks(n_chunks: usize, chunk_elems: usize) -> (Vec<(Vec<u64>, Vec<u8>)>, Vec<f32>) {
+type ChunkFixture = (Vec<(Vec<u64>, Vec<u8>)>, Vec<f32>);
+
+fn build_f32_chunks(n_chunks: usize, chunk_elems: usize) -> ChunkFixture {
     let mut chunks = Vec::with_capacity(n_chunks);
     let mut expected = Vec::with_capacity(n_chunks * chunk_elems);
     for c in 0..n_chunks {

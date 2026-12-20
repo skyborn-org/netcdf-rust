@@ -8,10 +8,84 @@ use hdf5_core::{fletcher32, FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32
 
 use crate::{Error, Result};
 
-/// Minimum total uncompressed chunk workload (in bytes) before dispatching
-/// chunk encoding across the Rayon thread pool.
-#[cfg(feature = "rayon")]
-pub(crate) const PARALLEL_WORKLOAD_THRESHOLD_BYTES: u64 = 64 * 1024;
+/// Default minimum total uncompressed chunk workload (in bytes) before
+/// dispatching chunk encoding across the Rayon thread pool.
+pub const DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES: u64 = 64 * 1024;
+
+/// Default number of chunks per active worker thread in each bounded
+/// compression window.
+pub const DEFAULT_BATCH_CHUNKS_PER_THREAD: usize = 2;
+
+/// Configuration governing bounded-window parallel chunk compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionBatchConfig {
+    /// Explicit upper bound on chunks encoded per batch window. When `None`,
+    /// the window defaults to `(chunks_per_thread * active_threads).max(1)`.
+    pub max_batch_chunks: Option<usize>,
+    /// Optional upper bound on uncompressed payload bytes per batch window.
+    /// Always encodes at least one chunk per window.
+    pub max_batch_bytes: Option<usize>,
+    /// Multiplier applied to the active thread count when `max_batch_chunks`
+    /// is `None`.
+    pub chunks_per_thread: usize,
+    /// Minimum estimated uncompressed bytes in a batch window before using
+    /// Rayon parallelism.
+    pub parallel_workload_threshold_bytes: u64,
+}
+
+impl Default for CompressionBatchConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_chunks: None,
+            max_batch_bytes: None,
+            chunks_per_thread: DEFAULT_BATCH_CHUNKS_PER_THREAD,
+            parallel_workload_threshold_bytes: DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
+        }
+    }
+}
+
+impl CompressionBatchConfig {
+    /// Validate batch window parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.chunks_per_thread == 0 {
+            return Err(Error::InvalidDefinition(
+                "compression batch chunks_per_thread must be >= 1".into(),
+            ));
+        }
+        if matches!(self.max_batch_chunks, Some(0)) {
+            return Err(Error::InvalidDefinition(
+                "compression batch max_batch_chunks must be >= 1".into(),
+            ));
+        }
+        if matches!(self.max_batch_bytes, Some(0)) {
+            return Err(Error::InvalidDefinition(
+                "compression batch max_batch_bytes must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve the effective number of chunks encoded in one window for a
+    /// dataset whose uncompressed chunk size is `chunk_bytes`.
+    pub fn resolve_batch_size(&self, chunk_bytes: usize) -> Result<usize> {
+        self.validate()?;
+        let mut limit = match self.max_batch_chunks {
+            Some(explicit) => explicit,
+            None => {
+                #[cfg(feature = "rayon")]
+                let threads = rayon::current_num_threads().max(1);
+                #[cfg(not(feature = "rayon"))]
+                let threads = 1usize;
+                threads.saturating_mul(self.chunks_per_thread).max(1)
+            }
+        };
+        if let Some(byte_budget) = self.max_batch_bytes {
+            let by_bytes = byte_budget.checked_div(chunk_bytes).unwrap_or(1).max(1);
+            limit = limit.min(by_bytes);
+        }
+        Ok(limit.max(1))
+    }
+}
 
 /// Reusable per-worker buffers and zlib compressor states so hot-path chunk
 /// encoding avoids per-chunk heap allocation and deflate window resets.
@@ -73,20 +147,6 @@ impl FilterScratch {
             &mut self.encoders,
             out,
         )
-    }
-
-    /// Encode `input` through `filters` into a freshly sized `Vec<u8>`.
-    ///
-    /// Intermediate stages reuse `self`'s scratch buffers and zlib state.
-    pub(crate) fn apply_filters(
-        &mut self,
-        input: &[u8],
-        filters: &[FilterDescription],
-        element_size: usize,
-    ) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.apply_filters_into(input, filters, element_size, &mut out)?;
-        Ok(out)
     }
 }
 
@@ -313,11 +373,86 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut Vec<u8>, element_size: usize)
     hdf5_core::shuffle::unshuffle_into(src, element_size, dst);
 }
 
+fn encode_chunk_window<F>(
+    start: usize,
+    end: usize,
+    chunk_bytes: usize,
+    parallel_threshold_bytes: u64,
+    producer: &F,
+) -> Result<Vec<Vec<u8>>>
+where
+    F: Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync,
+{
+    let count = end.saturating_sub(start);
+    let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+    let chunk_bytes_u64 = u64::try_from(chunk_bytes).unwrap_or(u64::MAX);
+    let total_work = count_u64.saturating_mul(chunk_bytes_u64);
+    #[cfg(feature = "rayon")]
+    if count > 1 && total_work >= parallel_threshold_bytes {
+        use rayon::prelude::*;
+        return (start..end)
+            .into_par_iter()
+            .map_init(FilterScratch::default, |scratch, idx| {
+                producer(scratch, idx)
+            })
+            .collect::<Result<Vec<_>>>();
+    }
+
+    let _ = (total_work, parallel_threshold_bytes);
+    let mut scratch = FilterScratch::default();
+    let mut results = Vec::with_capacity(count);
+    for idx in start..end {
+        results.push(producer(&mut scratch, idx)?);
+    }
+    Ok(results)
+}
+
+/// Encode `count` independent chunks produced by `producer(scratch, index)` in
+/// bounded windows governed by `config`, delivering each completed window to
+/// `sink(batch_start_index, encoded_chunks)` and dropping it before encoding
+/// the next window.
+///
+/// Preserves exact input order deterministically across both sequential and
+/// Rayon execution. Returns the number of flushed windows.
+pub(crate) fn encode_chunks_batched<F, S>(
+    count: usize,
+    chunk_bytes: usize,
+    config: &CompressionBatchConfig,
+    producer: F,
+    mut sink: S,
+) -> Result<usize>
+where
+    F: Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync,
+    S: FnMut(usize, Vec<Vec<u8>>) -> Result<()>,
+{
+    config.validate()?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let batch_size = config.resolve_batch_size(chunk_bytes)?;
+    let mut start = 0usize;
+    let mut batches = 0usize;
+    while start < count {
+        let end = start.saturating_add(batch_size).min(count);
+        let encoded = encode_chunk_window(
+            start,
+            end,
+            chunk_bytes,
+            config.parallel_workload_threshold_bytes,
+            &producer,
+        )?;
+        sink(start, encoded)?;
+        start = end;
+        batches = batches.saturating_add(1);
+    }
+    Ok(batches)
+}
+
 /// Encode `count` independent chunks produced by `producer(scratch, index)`.
 ///
 /// Runs across Rayon worker threads (each with its own reusable
 /// [`FilterScratch`]) when `rayon` is enabled, `count > 1`, and the total
-/// estimated byte workload exceeds [`PARALLEL_WORKLOAD_THRESHOLD_BYTES`].
+/// estimated byte workload exceeds [`DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES`].
 /// Preserves exact input order deterministically.
 pub(crate) fn encode_chunks_indexed<F>(
     count: usize,
@@ -327,44 +462,11 @@ pub(crate) fn encode_chunks_indexed<F>(
 where
     F: Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync,
 {
-    let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
-    let chunk_bytes_u64 = u64::try_from(chunk_bytes).unwrap_or(u64::MAX);
-    let total_work = count_u64.saturating_mul(chunk_bytes_u64);
-    #[cfg(feature = "rayon")]
-    if count > 1 && total_work >= PARALLEL_WORKLOAD_THRESHOLD_BYTES {
-        use rayon::prelude::*;
-        return (0..count)
-            .into_par_iter()
-            .map_init(FilterScratch::default, |scratch, idx| {
-                producer(scratch, idx)
-            })
-            .collect::<Result<Vec<_>>>();
-    }
-
-    let _ = total_work;
-    let mut scratch = FilterScratch::default();
-    let mut results = Vec::with_capacity(count);
-    for idx in 0..count {
-        results.push(producer(&mut scratch, idx)?);
-    }
-    Ok(results)
-}
-
-/// Encode a slice of raw chunk byte slices in parallel (preserving order).
-pub(crate) fn encode_chunk_slice(
-    raw_chunks: &[&[u8]],
-    filters: &[FilterDescription],
-    element_size: usize,
-    chunk_bytes: usize,
-) -> Result<Vec<Vec<u8>>> {
-    encode_chunks_indexed(raw_chunks.len(), chunk_bytes, |scratch, idx| {
-        let raw = raw_chunks[idx];
-        if raw.len() != chunk_bytes {
-            return Err(Error::InvalidDefinition(format!(
-                "chunk byte length mismatch: expected {chunk_bytes}, got {}",
-                raw.len()
-            )));
-        }
-        scratch.apply_filters(raw, filters, element_size)
-    })
+    encode_chunk_window(
+        0,
+        count,
+        chunk_bytes,
+        DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
+        &producer,
+    )
 }

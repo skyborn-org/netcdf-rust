@@ -14,7 +14,7 @@ use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
 use io_guard::{FileLockingMode, WriterGuards};
 
 use crate::alignment::AlignmentHint;
-use crate::filters::encode_chunks_indexed;
+use crate::filters::{encode_chunks_batched, CompressionBatchConfig};
 use crate::{
     align_u64, checked_add_u64, checked_mul_u64, checked_mul_usize, checked_usize, copy_chunk_rows,
     datatype_element_size, datatype_numeric_order, encode_btree_v1_chunk_index_abs,
@@ -215,6 +215,7 @@ pub struct StreamingHdf5Writer<W: Write + Seek> {
     alignment: Option<AlignmentHint>,
     track_creation_order: bool,
     guards: Option<WriterGuards>,
+    batch_config: CompressionBatchConfig,
 }
 
 impl StreamingHdf5Writer<File> {
@@ -748,6 +749,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             alignment: active_alignment,
             track_creation_order: track_order,
             guards,
+            batch_config: CompressionBatchConfig::default(),
         })
     }
 
@@ -756,6 +758,25 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         self.guards
             .as_ref()
             .map_or(FileLockingMode::None, |g| g.locking_mode)
+    }
+
+    /// Configure the bounded-window compression batch settings used by
+    /// `write_chunk_refs`, `write_slab`, and `flush_pending`.
+    pub fn with_batch_config(mut self, config: CompressionBatchConfig) -> Result<Self> {
+        self.set_batch_config(config)?;
+        Ok(self)
+    }
+
+    /// Update the bounded-window compression batch settings in place.
+    pub fn set_batch_config(&mut self, config: CompressionBatchConfig) -> Result<()> {
+        config.validate()?;
+        self.batch_config = config;
+        Ok(())
+    }
+
+    /// Active bounded-window compression batch configuration.
+    pub fn batch_config(&self) -> CompressionBatchConfig {
+        self.batch_config
     }
 
     pub fn dataset_id(&self, name: &str) -> Option<StreamingDatasetId> {
@@ -914,25 +935,30 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             }
         }
 
-        let encoded = if filters.is_empty() {
-            None
-        } else {
-            let raw_slices: Vec<&[u8]> = chunks.iter().map(|&(_, raw)| raw).collect();
-            Some(crate::filters::encode_chunk_slice(
-                &raw_slices,
-                &filters,
-                element_size,
-                chunk_bytes,
-            )?)
-        };
-
-        for (idx, &(coords, raw)) in chunks.iter().enumerate() {
-            let payload: &[u8] = match &encoded {
-                Some(enc) => &enc[idx],
-                None => raw,
-            };
-            self.write_encoded_chunk(id, coords, payload, 0, true)?;
+        if filters.is_empty() {
+            for &(coords, raw) in chunks {
+                self.write_encoded_chunk(id, coords, raw, 0, true)?;
+            }
+            return Ok(());
         }
+
+        let batch_config = self.batch_config;
+        let _ = encode_chunks_batched(
+            chunks.len(),
+            chunk_bytes,
+            &batch_config,
+            |scratch, idx| {
+                let mut out = Vec::new();
+                scratch.apply_filters_into(chunks[idx].1, &filters, element_size, &mut out)?;
+                Ok(out)
+            },
+            |start, encoded| {
+                for (rel, payload) in encoded.into_iter().enumerate() {
+                    self.write_encoded_chunk(id, chunks[start + rel].0, &payload, 0, true)?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -964,27 +990,75 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let chunk_bytes = {
+        let (chunk_shape, chunk_bytes, element_size, filters, max_shape, base_shape, name) = {
             let state = self.dataset(id)?;
-            if state.chunk_shape.is_none() {
+            let Some(chunk_shape) = state.chunk_shape.clone() else {
                 return Err(Error::InvalidDefinition(format!(
                     "dataset '{}' is not chunked",
                     state.def.name
                 )));
-            }
-            state.chunk_bytes
+            };
+            (
+                chunk_shape,
+                state.chunk_bytes,
+                state.element_size,
+                state.filters.clone(),
+                state.def.max_shape.clone(),
+                state.def.shape.clone(),
+                state.def.name.clone(),
+            )
         };
         let per_batch = if chunk_bytes == 0 || max_batch_bytes == 0 {
             1
         } else {
             (max_batch_bytes / chunk_bytes).max(1)
         };
-        let mut batches = 0usize;
-        for slice in chunks.chunks(per_batch) {
-            self.write_chunk_refs(id, slice)?;
-            batches = batches.saturating_add(1);
+        if filters.is_empty() {
+            let mut batches = 0usize;
+            for slice in chunks.chunks(per_batch) {
+                self.write_chunk_refs(id, slice)?;
+                batches = batches.saturating_add(1);
+            }
+            return Ok(batches);
         }
-        Ok(batches)
+        for &(coords, raw) in chunks {
+            validate_chunk_coords(
+                &name,
+                coords,
+                &chunk_shape,
+                &base_shape,
+                max_shape.as_deref(),
+            )?;
+            if raw.len() != chunk_bytes {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{name}' chunk byte length mismatch: expected {chunk_bytes}, got {}",
+                    raw.len()
+                )));
+            }
+        }
+        let batch_config = CompressionBatchConfig {
+            max_batch_chunks: Some(
+                per_batch.min(self.batch_config.max_batch_chunks.unwrap_or(usize::MAX)),
+            ),
+            max_batch_bytes: Some(max_batch_bytes.max(1)),
+            ..self.batch_config
+        };
+        encode_chunks_batched(
+            chunks.len(),
+            chunk_bytes,
+            &batch_config,
+            |scratch, idx| {
+                let mut out = Vec::new();
+                scratch.apply_filters_into(chunks[idx].1, &filters, element_size, &mut out)?;
+                Ok(out)
+            },
+            |start, encoded| {
+                for (rel, payload) in encoded.into_iter().enumerate() {
+                    self.write_encoded_chunk(id, chunks[start + rel].0, &payload, 0, true)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Compress and stream owned chunks in closed-loop bounded batches governed
@@ -1047,13 +1121,20 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             let encoded = if filters.is_empty() {
                 None
             } else {
-                let raw_slices: Vec<&[u8]> = slice.iter().map(|(_, raw)| raw.as_slice()).collect();
                 Some(session.execute(None, || {
-                    crate::filters::encode_chunk_slice(
-                        &raw_slices,
-                        &filters,
-                        element_size,
+                    crate::filters::encode_chunks_indexed(
+                        slice.len(),
                         chunk_bytes,
+                        |scratch, idx| {
+                            let mut out = Vec::new();
+                            scratch.apply_filters_into(
+                                &slice[idx].1,
+                                &filters,
+                                element_size,
+                                &mut out,
+                            )?;
+                            Ok(out)
+                        },
                     )
                 })?)
             };
@@ -1431,43 +1512,9 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             }
         }
 
-        // Phase 2: encode all full-cover chunks before mutating state or sink.
-        let encoded_full = if full_coords.is_empty() {
-            Vec::new()
-        } else {
-            encode_chunks_indexed(full_coords.len(), chunk_bytes, |scratch, idx| {
-                let (src_elem, dst_elem, ref counts) = full_scratch_check[idx];
-                let chunk_is_full = counts.iter().zip(&chunk_shape).all(|(&c, &cd)| c == cd);
-                if scratch.raw_chunk.len() != chunk_bytes {
-                    scratch.raw_chunk.resize(chunk_bytes, 0);
-                }
-                if !chunk_is_full {
-                    fill_slice_in_place(
-                        &mut scratch.raw_chunk,
-                        fill_value.as_deref(),
-                        element_size,
-                    );
-                }
-                copy_chunk_rows(
-                    raw_bytes,
-                    &mut scratch.raw_chunk,
-                    element_size,
-                    &slab_strides,
-                    &chunk_strides,
-                    counts,
-                    0,
-                    src_elem,
-                    dst_elem,
-                    0,
-                )?;
-                let mut out = Vec::new();
-                scratch.apply_raw_chunk_into(&filters, element_size, &mut out)?;
-                Ok(out)
-            })?
-        };
-
-        // Phase 3: apply validated partial-chunk merges, batch-encode completed
-        // partial chunks, emit encoded full chunks, and grow unlimited dims.
+        // Phase 2: apply validated partial-chunk merges, batch-encode completed
+        // partial chunks, and stream full-cover chunks in bounded compression
+        // windows so peak writer memory stays proportional to the batch window.
         let mut completed_partials: Vec<(Vec<u64>, Vec<u8>)> = Vec::new();
         for touch in partial_touches {
             let state = self.dataset_mut(id)?;
@@ -1524,8 +1571,54 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         }
         self.emit_batched_chunks(id, completed_partials, &filters, element_size, chunk_bytes)?;
 
-        for (coords, payload) in full_coords.into_iter().zip(encoded_full) {
-            self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
+        if !full_coords.is_empty() {
+            let batch_config = self.batch_config;
+            let _ = encode_chunks_batched(
+                full_coords.len(),
+                chunk_bytes,
+                &batch_config,
+                |scratch, idx| {
+                    let (src_elem, dst_elem, ref counts) = full_scratch_check[idx];
+                    let chunk_is_full = counts.iter().zip(&chunk_shape).all(|(&c, &cd)| c == cd);
+                    if scratch.raw_chunk.len() != chunk_bytes {
+                        scratch.raw_chunk.resize(chunk_bytes, 0);
+                    }
+                    if !chunk_is_full {
+                        fill_slice_in_place(
+                            &mut scratch.raw_chunk,
+                            fill_value.as_deref(),
+                            element_size,
+                        );
+                    }
+                    copy_chunk_rows(
+                        raw_bytes,
+                        &mut scratch.raw_chunk,
+                        element_size,
+                        &slab_strides,
+                        &chunk_strides,
+                        counts,
+                        0,
+                        src_elem,
+                        dst_elem,
+                        0,
+                    )?;
+                    let mut out = Vec::new();
+                    scratch.apply_raw_chunk_into(&filters, element_size, &mut out)?;
+                    Ok(out)
+                },
+                |start, encoded| {
+                    for (rel, payload) in encoded.into_iter().enumerate() {
+                        self.write_encoded_chunk(
+                            id,
+                            &full_coords[start + rel],
+                            &payload,
+                            0,
+                            false,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
 
         let state = self.dataset_mut(id)?;
@@ -1560,19 +1653,28 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             }
             return Ok(());
         }
-        let encoded = encode_chunks_indexed(chunks.len(), chunk_bytes, |scratch, idx| {
-            let mut out = Vec::new();
-            scratch.apply_filters_into(&chunks[idx].1, filters, element_size, &mut out)?;
-            Ok(out)
-        })?;
-        for ((coords, _), payload) in chunks.into_iter().zip(encoded) {
-            self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
-        }
+        let batch_config = self.batch_config;
+        let _ = encode_chunks_batched(
+            chunks.len(),
+            chunk_bytes,
+            &batch_config,
+            |scratch, idx| {
+                let mut out = Vec::new();
+                scratch.apply_filters_into(&chunks[idx].1, filters, element_size, &mut out)?;
+                Ok(out)
+            },
+            |start, encoded| {
+                for (rel, payload) in encoded.into_iter().enumerate() {
+                    self.write_encoded_chunk(id, &chunks[start + rel].0, &payload, 0, false)?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
     /// Flush all buffered partial chunks straight to the sink, batch-encoding
-    /// each dataset's pending chunks through `encode_chunks_indexed`.
+    /// each dataset's pending chunks through `encode_chunks_batched`.
     pub fn flush_pending(&mut self) -> Result<()> {
         type PendingFlushBatch = (
             StreamingDatasetId,
