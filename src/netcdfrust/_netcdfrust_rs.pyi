@@ -96,6 +96,11 @@ class NcFileHandle:
     def filesystem_kind(self) -> str: ...
     @property
     def file_locking(self) -> str: ...
+    def variable_filters(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> list[dict[str, Any]]: ...
     def group_metadata(
         self,
         group_path: str | None = None,
@@ -109,12 +114,16 @@ class NcFileHandle:
         self,
         name: str,
         group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
     ) -> Any: ...
     def read_slice(
         self,
         name: str,
         selections: list[tuple[bool, int, int, int]],
         group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
     ) -> Any: ...
     def group_paths(self, group_path: str | None = None) -> list[str]: ...
     def walk_groups_metadata(
@@ -998,3 +1007,13 @@ def write_netcdf_dataset(
     file_space_page_size: int | None = None,
     max_mem_bytes: int | None = None,
 ) -> dict[str, Any]: ...
+def supported_filters() -> list[dict[str, Any]]: ...
+def filter_name(id: int) -> str | None: ...
+def write_netcdf_with_encoding(
+    path: str,
+    dims: list[tuple[str, int, bool]],
+    variables: list[dict[str, Any]],
+    *,
+    global_attrs: dict[str, Any] | None = None,
+    format: str = "NETCDF4",
+) -> None: ...

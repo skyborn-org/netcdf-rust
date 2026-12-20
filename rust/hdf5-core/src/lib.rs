@@ -1,15 +1,31 @@
 //! Shared HDF5 format model used by reader and writer crates.
 
+pub mod bitshuffle;
+pub mod blosc;
+pub mod bzip2;
+pub mod codec;
 pub mod fletcher32;
+pub mod float16;
+pub mod lz4_frame;
 pub mod shuffle;
 pub mod vds;
+pub mod xxh64;
+pub mod zstd;
 
+pub use codec::{
+    format_filter_id, registered_filter_name, CodecError, CodecResult, FilterCapability,
+    FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FCIDECOMP,
+    FILTER_FLETCHER32, FILTER_JPEG, FILTER_LZ4, FILTER_LZF, FILTER_LZO, FILTER_MAFISC, FILTER_NBIT,
+    FILTER_NDZIP, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SNAPPY, FILTER_SPERR, FILTER_SZ,
+    FILTER_SZ3, FILTER_SZIP, FILTER_VBZ, FILTER_ZFP, FILTER_ZSTD,
+};
 pub use fletcher32::fletcher32;
 pub use vds::{
     decode_virtual_mappings, encode_virtual_layout_message, encode_virtual_mappings,
     expand_vds_block_template, has_printf_block_token, MissingSourcePolicy, VdsView,
     VirtualMapping, VirtualSelection, VDS_LAYOUT_CLASS, VDS_LAYOUT_VERSION,
 };
+pub use xxh64::xxh64;
 
 use std::fmt;
 
@@ -196,10 +212,16 @@ pub struct EnumMember {
 /// HDF5 reference type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferenceType {
-    /// Object reference.
+    /// Legacy object reference (`H5R_OBJECT` / v0-v1).
     Object,
-    /// Dataset region reference.
+    /// Legacy dataset region reference (`H5R_DATASET_REGION` / v0-v1).
     DatasetRegion,
+    /// HDF5 1.12+ object reference (`H5R_OBJECT2`).
+    Object2,
+    /// HDF5 1.12+ dataset region reference (`H5R_DATASET_REGION2`).
+    DatasetRegion2,
+    /// HDF5 1.12+ attribute reference (`H5R_ATTR`).
+    Attribute,
 }
 
 /// Describes the element type of a dataset or attribute.
@@ -212,6 +234,15 @@ pub enum Datatype {
     },
     FloatingPoint {
         size: u8,
+        byte_order: ByteOrder,
+    },
+    /// Brain floating-point 16-bit layout `(2, 0, 16, 7, 8, 0, 7, 127)`.
+    BFloat16 {
+        byte_order: ByteOrder,
+    },
+    /// Native HDF5 2.0 `H5T_COMPLEX` (class 11) with matching real/imag float components.
+    Complex {
+        component_size: u8,
         byte_order: ByteOrder,
     },
     String {
@@ -354,6 +385,7 @@ pub enum DataLayout {
         element_size: u32,
         chunk_indexing: Option<ChunkIndexing>,
     },
+    /// Virtual dataset (v4 layout class 3) pointing at its mapping table in a global heap.
     Virtual {
         heap_address: u64,
         heap_index: u32,
@@ -381,15 +413,6 @@ pub struct FillValueMessage {
     pub fill_time: FillTime,
     pub value: Option<Vec<u8>>,
 }
-
-/// Standard HDF5 filter IDs.
-pub const FILTER_DEFLATE: u16 = 1;
-pub const FILTER_SHUFFLE: u16 = 2;
-pub const FILTER_FLETCHER32: u16 = 3;
-pub const FILTER_SZIP: u16 = 4;
-pub const FILTER_NBIT: u16 = 5;
-pub const FILTER_SCALEOFFSET: u16 = 6;
-pub const FILTER_LZ4: u16 = 32004;
 
 /// A single filter in a filter pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]

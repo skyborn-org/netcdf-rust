@@ -1,3 +1,6 @@
+pub mod bitshuffle;
+pub mod blosc;
+pub mod bzip2;
 pub mod deflate;
 pub mod fletcher32;
 #[cfg(feature = "lz4")]
@@ -6,26 +9,23 @@ pub mod nbit;
 pub mod scaleoffset;
 pub mod shuffle;
 pub mod szip;
+pub mod zstd;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 use crate::messages::filter_pipeline::FilterDescription;
+pub use hdf5_core::{
+    format_filter_id, registered_filter_name, FilterCapability, FILTER_BITSHUFFLE, FILTER_BLOSC,
+    FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZ4, FILTER_NBIT,
+    FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
+    FILTER_ZSTD,
+};
 
 thread_local! {
     static FILTER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
-
-/// Standard HDF5 filter IDs.
-pub const FILTER_DEFLATE: u16 = 1;
-pub const FILTER_SHUFFLE: u16 = 2;
-pub const FILTER_FLETCHER32: u16 = 3;
-pub const FILTER_SZIP: u16 = 4;
-pub const FILTER_NBIT: u16 = 5;
-pub const FILTER_SCALEOFFSET: u16 = 6;
-/// HDF5 registered LZ4 filter.
-pub const FILTER_LZ4: u16 = 32004;
 
 /// A user-supplied filter function.
 ///
@@ -40,8 +40,9 @@ enum FilterImplementation {
 
 /// A registry of filter implementations.
 ///
-/// Comes pre-loaded with deflate, shuffle, and fletcher32. Users can register
-/// additional filters (e.g., Blosc, LZ4, ZFP) before reading datasets.
+/// Comes pre-loaded with deflate, shuffle, fletcher32, szip, nbit, scaleoffset,
+/// zstd, bzip2, blosc, blosc2, bitshuffle, and (with `lz4` feature) lz4. Users
+/// can register additional filters (e.g., ZFP, SZ3) before reading datasets.
 pub struct FilterRegistry {
     filters: HashMap<u16, FilterImplementation>,
     legacy_fletcher32_fallback: bool,
@@ -60,6 +61,11 @@ impl FilterRegistry {
         registry.register_builtin(FILTER_SZIP);
         registry.register_builtin(FILTER_NBIT);
         registry.register_builtin(FILTER_SCALEOFFSET);
+        registry.register_builtin(FILTER_BZIP2);
+        registry.register_builtin(FILTER_BLOSC);
+        registry.register_builtin(FILTER_BLOSC2);
+        registry.register_builtin(FILTER_BITSHUFFLE);
+        registry.register_builtin(FILTER_ZSTD);
         #[cfg(feature = "lz4")]
         registry.register_builtin(FILTER_LZ4);
         registry
@@ -74,6 +80,18 @@ impl FilterRegistry {
     /// Returns whether legacy HDF5 `< 1.6.3` Fletcher-32 fallback is enabled.
     pub fn legacy_fletcher32_fallback(&self) -> bool {
         self.legacy_fletcher32_fallback
+    }
+
+    /// Sorted list of all filter IDs currently registered in this registry.
+    pub fn supported_filter_ids(&self) -> Vec<u16> {
+        let mut ids: Vec<u16> = self.filters.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Look up the HDF Group registered name for a filter ID.
+    pub fn filter_name(id: u16) -> Option<&'static str> {
+        registered_filter_name(id)
     }
 
     fn register_builtin(&mut self, id: u16) {
@@ -115,7 +133,7 @@ impl FilterRegistry {
                 self.legacy_fletcher32_fallback,
             ),
             Some(FilterImplementation::Custom(f)) => f(filter, data, element_size),
-            None => Err(Error::UnsupportedFilter(format!("filter id {}", filter.id))),
+            None => Err(Error::UnsupportedFilter(format_filter_id(filter.id))),
         }
     }
 }
@@ -513,9 +531,15 @@ fn apply_builtin_filter_with_options(
         FILTER_SZIP => szip::decompress_with_limit(data, &filter.client_data, limit),
         FILTER_NBIT => nbit::decompress_with_limit(data, &filter.client_data, limit),
         FILTER_SCALEOFFSET => scaleoffset::decompress_with_limit(data, &filter.client_data, limit),
+        FILTER_BZIP2 => bzip2::decompress_with_limit(data, limit),
+        FILTER_BLOSC | FILTER_BLOSC2 => blosc::decompress_with_limit(data, limit),
+        FILTER_BITSHUFFLE => {
+            bitshuffle::decompress_with_limit(data, &filter.client_data, element_size, limit)
+        }
+        FILTER_ZSTD => zstd::decompress_with_limit(data, limit),
         #[cfg(feature = "lz4")]
         FILTER_LZ4 => lz4::decompress_with_limit(data, limit),
-        id => Err(Error::UnsupportedFilter(format!("filter id {}", id))),
+        id => Err(Error::UnsupportedFilter(format_filter_id(id))),
     }
 }
 
@@ -557,6 +581,11 @@ fn encoded_size_bound(id: u16, n: usize) -> Option<usize> {
         FILTER_SHUFFLE | FILTER_NBIT => n,
         _ => return None,
     })
+}
+
+/// Built-in reader filter capabilities exposed for diagnostics and tooling.
+pub fn supported_filters() -> Vec<FilterCapability> {
+    hdf5_core::codec::builtin_filter_capabilities(cfg!(feature = "lz4"))
 }
 
 #[cfg(test)]

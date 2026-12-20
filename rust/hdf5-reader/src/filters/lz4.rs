@@ -42,92 +42,17 @@ pub fn decompress_with_limit(data: &[u8], max_output_len: usize) -> Result<Vec<u
 }
 
 fn decompress_inner(data: &[u8], max_output_len: Option<usize>) -> Result<Vec<u8>> {
-    if data.len() < 8 {
-        return Err(Error::DecompressionError(
-            "LZ4: input too short for header".into(),
-        ));
-    }
-
-    let declared_orig_size = data
-        .first_chunk::<8>()
-        .map(|h| u64::from_be_bytes(*h))
-        .ok_or_else(|| Error::DecompressionError("LZ4: input too short for header".into()))?;
-    let orig_size = usize::try_from(declared_orig_size).map_err(|_| {
-        Error::DecompressionError(format!(
-            "LZ4: declared output size {declared_orig_size} exceeds platform usize capacity"
-        ))
-    })?;
-    if let Some(max_output_len) = max_output_len {
-        if orig_size > max_output_len {
-            return Err(Error::DecompressionError(format!(
-                "LZ4: declared output size {orig_size} exceeds limit {max_output_len}"
-            )));
-        }
-    }
-
-    // The output grows as blocks are decoded; reserve no more than LZ4 can expand to
-    // (~255:1), so a corrupted size field cannot abort the process.
-    let mut output = Vec::new();
-    let capacity = orig_size.min(data.len().saturating_mul(LZ4_MAX_EXPANSION));
-    output.try_reserve_exact(capacity).map_err(|_| {
-        Error::DecompressionError(format!("LZ4: cannot allocate {capacity} output bytes"))
-    })?;
-    let mut rest = data.get(8..).unwrap_or_default();
-
-    while !rest.is_empty() && output.len() < orig_size {
-        let (header, body) = rest
-            .split_first_chunk::<8>()
-            .ok_or_else(|| Error::DecompressionError("LZ4: truncated block header".into()))?;
-        let [b0, b1, b2, b3, c0, c1, c2, c3] = *header;
-        let orig_block_size = to_usize(u32::from_be_bytes([b0, b1, b2, b3]))?;
-        let compressed_size = to_usize(u32::from_be_bytes([c0, c1, c2, c3]))?;
-
-        let block_end = output
-            .len()
-            .checked_add(orig_block_size)
-            .ok_or_else(|| Error::DecompressionError("LZ4: block output size overflowed".into()))?;
-        if block_end > orig_size {
-            return Err(Error::DecompressionError(
-                "LZ4: block output exceeds declared output size".into(),
+    hdf5_core::lz4_frame::decompress_framed(data, max_output_len, |block, orig_block_size| {
+        let decompressed = lz4_flex::decompress(block, orig_block_size)
+            .map_err(|e| hdf5_core::codec::CodecError::Invalid(format!("LZ4: {e}")))?;
+        if decompressed.is_empty() {
+            return Err(hdf5_core::codec::CodecError::Invalid(
+                "LZ4: block decoded to no output".into(),
             ));
         }
-        if orig_block_size == 0 && compressed_size == 0 {
-            return Err(Error::DecompressionError(
-                "LZ4: empty block makes no progress".into(),
-            ));
-        }
-
-        let block = body
-            .get(..compressed_size)
-            .ok_or_else(|| Error::DecompressionError("LZ4: truncated block data".into()))?;
-        if compressed_size == orig_block_size {
-            // Stored uncompressed
-            output.extend_from_slice(block);
-        } else {
-            let decompressed = lz4_flex::decompress(block, orig_block_size)
-                .map_err(|e| Error::DecompressionError(format!("LZ4: {}", e)))?;
-            if decompressed.is_empty() {
-                return Err(Error::DecompressionError(
-                    "LZ4: block decoded to no output".into(),
-                ));
-            }
-            output.extend_from_slice(&decompressed);
-        }
-        rest = body.get(compressed_size..).unwrap_or_default();
-    }
-
-    if output.len() != orig_size {
-        return Err(Error::DecompressionError(format!(
-            "LZ4: decoded {} bytes, header declares {orig_size}",
-            output.len()
-        )));
-    }
-    Ok(output)
-}
-
-fn to_usize(v: u32) -> Result<usize> {
-    usize::try_from(v)
-        .map_err(|_| Error::DecompressionError("LZ4: block size exceeds platform usize".into()))
+        Ok(decompressed)
+    })
+    .map_err(|e| Error::DecompressionError(e.to_string()))
 }
 
 #[cfg(test)]

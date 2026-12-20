@@ -31,6 +31,8 @@ pub mod alignment;
 mod append;
 pub mod file_space;
 mod filters;
+mod filters_ccsds;
+mod filters_packed;
 mod free_space;
 mod links;
 pub mod quantize;
@@ -47,7 +49,7 @@ pub use file_space::{
     MIN_FILE_SPACE_PAGE_SIZE,
 };
 pub use filters::{
-    CompressionBatchConfig, DEFAULT_BATCH_CHUNKS_PER_THREAD,
+    supported_filters, CompressionBatchConfig, DEFAULT_BATCH_CHUNKS_PER_THREAD,
     DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
 };
 pub use free_space::{FreeSpaceConfig, DEFAULT_FREE_SPACE_ALIGNMENT, DEFAULT_MIN_FRAGMENT_BYTES};
@@ -64,11 +66,13 @@ pub use vds::{
 };
 
 pub use hdf5_core::{
-    fletcher32, jenkins_lookup3, ByteOrder, ChunkIndexing, CompoundField, DataLayout,
-    DataspaceMessage, DataspaceType, Datatype, EnumMember, FillTime, FillValueMessage,
-    FilterDescription, FilterPipelineMessage, ReferenceType, StringEncoding, StringPadding,
-    StringSize, VarLenKind, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZ4, FILTER_NBIT,
-    FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZIP, UNLIMITED,
+    fletcher32, format_filter_id, jenkins_lookup3, registered_filter_name, ByteOrder,
+    ChunkIndexing, CompoundField, DataLayout, DataspaceMessage, DataspaceType, Datatype,
+    EnumMember, FillTime, FillValueMessage, FilterCapability, FilterDescription,
+    FilterPipelineMessage, ReferenceType, StringEncoding, StringPadding, StringSize, VarLenKind,
+    FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE,
+    FILTER_FLETCHER32, FILTER_LZ4, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ,
+    FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD, UNLIMITED,
 };
 
 pub(crate) const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -85,6 +89,7 @@ const MSG_DATA_LAYOUT: u8 = 0x08;
 const MSG_GROUP_INFO: u8 = 0x0a;
 const MSG_FILTER_PIPELINE: u8 = 0x0b;
 const MSG_ATTRIBUTE: u8 = 0x0c;
+const MSG_CONTINUATION: u8 = 0x10;
 pub(crate) const MSG_ATTRIBUTE_INFO: u8 = 0x15;
 
 /// HDF5 object header message flags (`H5O_MSG_FLAG_*`).
@@ -2155,7 +2160,7 @@ fn write_hdf5_plan<W: Write + Seek>(
     )?;
     let heap = global_heap.layout(heap_address);
 
-    let root_header = encode_group_header_from_plan_full(
+    let mut root_header = encode_group_header_from_plan_full(
         &groups.root_links,
         &group_addresses,
         &header_addresses,
@@ -2166,6 +2171,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         track_order,
         1,
     )?;
+    patch_ohdr_continuation_address(&mut root_header, root_address);
 
     let mut group_emissions = Vec::with_capacity(groups.paths.len());
     for (((group_links, attributes), header_address), &ref_count) in groups
@@ -2175,7 +2181,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         .zip(group_addresses.iter().copied())
         .zip(&groups.group_ref_counts)
     {
-        let header = encode_group_header_from_plan_full(
+        let mut header = encode_group_header_from_plan_full(
             group_links,
             &group_addresses,
             &header_addresses,
@@ -2186,6 +2192,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             track_order,
             ref_count,
         )?;
+        patch_ohdr_continuation_address(&mut header, header_address);
         group_emissions.push(GroupEmission {
             header_address,
             header,
@@ -2223,7 +2230,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             .as_deref()
             .and_then(|name| committed_index_by_name.get(name))
             .map(|&idx| committed_datatype_addresses[idx]);
-        let header = encode_dataset_header_ordered(
+        let mut header = encode_dataset_header_ordered(
             &prepared_dataset,
             attributes,
             layout_address,
@@ -2233,6 +2240,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             track_order,
             ref_count,
         )?;
+        patch_ohdr_continuation_address(&mut header, header_address);
         let (chunk_index, aligned_chunks) = if let (Some(chunk_index), Some(address)) =
             (&prepared_dataset.chunk_index, chunk_index_address)
         {
@@ -4403,17 +4411,19 @@ pub(crate) fn encode_object_header_v2_with_order(
     messages: &[HeaderMessage],
     track_attr_creation_order: bool,
 ) -> Result<Vec<u8>> {
-    let mut message_bytes = Vec::new();
+    let mut encoded_msgs: Vec<Vec<u8>> = Vec::with_capacity(messages.len());
+    let mut total_len = 0usize;
     let mut attr_order: u16 = 0;
     for message in messages {
         if message.payload.len() > u16::MAX as usize {
             return Err(Error::UnsupportedFeature(
-                "object header continuation messages are not emitted yet".into(),
+                "single HDF5 object header message payload exceeds u16::MAX (65535 bytes)".into(),
             ));
         }
-        message_bytes.push(message.type_id);
-        message_bytes.extend_from_slice(&(message.payload.len() as u16).to_le_bytes());
-        message_bytes.push(message.flags);
+        let mut entry = Vec::with_capacity(6 + message.payload.len());
+        entry.push(message.type_id);
+        entry.extend_from_slice(&(message.payload.len() as u16).to_le_bytes());
+        entry.push(message.flags);
         if track_attr_creation_order {
             let co = if message.type_id == MSG_ATTRIBUTE {
                 let current = attr_order;
@@ -4426,22 +4436,103 @@ pub(crate) fn encode_object_header_v2_with_order(
             } else {
                 0
             };
-            message_bytes.extend_from_slice(&co.to_le_bytes());
+            entry.extend_from_slice(&co.to_le_bytes());
         }
-        message_bytes.extend_from_slice(&message.payload);
+        entry.extend_from_slice(&message.payload);
+        total_len = total_len.saturating_add(entry.len());
+        encoded_msgs.push(entry);
     }
 
-    let (size_flag, size_width) = size_width_for(message_bytes.len() as u64)?;
-    let flags = size_flag | if track_attr_creation_order { 0x04 } else { 0 };
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"OHDR");
-    bytes.push(2);
-    bytes.push(flags);
-    write_uvar(message_bytes.len() as u64, size_width, &mut bytes);
-    bytes.extend_from_slice(&message_bytes);
-    let checksum = jenkins_lookup3(&bytes);
-    bytes.extend_from_slice(&checksum.to_le_bytes());
-    Ok(bytes)
+    let flags_base = if track_attr_creation_order { 0x04 } else { 0 };
+    if u16::try_from(total_len).is_ok() {
+        let (size_flag, size_width) = size_width_for(total_len as u64)?;
+        let mut bytes = Vec::with_capacity(12 + total_len);
+        bytes.extend_from_slice(b"OHDR");
+        bytes.push(2);
+        bytes.push(size_flag | flags_base);
+        write_uvar(total_len as u64, size_width, &mut bytes);
+        for entry in &encoded_msgs {
+            bytes.extend_from_slice(entry);
+        }
+        let checksum = jenkins_lookup3(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        return Ok(bytes);
+    }
+
+    // Overflow (> 64 KiB): pack initial messages + MSG_CONTINUATION (0x10) into
+    // chunk0 (`OHDR`) and all remaining messages into an immediately following
+    // `OCHK` continuation block (supports sizes > 64 KiB via 64-bit length).
+    let cont_entry_len = if track_attr_creation_order {
+        6 + 16
+    } else {
+        4 + 16
+    };
+    let chunk0_limit = (u16::MAX as usize) - cont_entry_len;
+    let mut split_idx = 0usize;
+    let mut chunk0_msg_len = 0usize;
+    while split_idx < encoded_msgs.len()
+        && chunk0_msg_len + encoded_msgs[split_idx].len() <= chunk0_limit
+    {
+        chunk0_msg_len += encoded_msgs[split_idx].len();
+        split_idx += 1;
+    }
+
+    let mut ochk = Vec::from(&b"OCHK"[..]);
+    for entry in &encoded_msgs[split_idx..] {
+        ochk.extend_from_slice(entry);
+    }
+    let ochk_ck = jenkins_lookup3(&ochk);
+    ochk.extend_from_slice(&ochk_ck.to_le_bytes());
+
+    let chunk0_body_len = chunk0_msg_len + cont_entry_len;
+    let (size_flag, size_width) = size_width_for(chunk0_body_len as u64)?;
+    let mut ohdr = Vec::with_capacity(12 + chunk0_body_len + ochk.len());
+    ohdr.extend_from_slice(b"OHDR");
+    ohdr.push(2);
+    ohdr.push(size_flag | flags_base);
+    write_uvar(chunk0_body_len as u64, size_width, &mut ohdr);
+    for entry in &encoded_msgs[..split_idx] {
+        ohdr.extend_from_slice(entry);
+    }
+    ohdr.push(MSG_CONTINUATION);
+    ohdr.extend_from_slice(&16u16.to_le_bytes());
+    ohdr.push(0);
+    if track_attr_creation_order {
+        ohdr.extend_from_slice(&0u16.to_le_bytes());
+    }
+    // Placeholder offset patched once the header's file address is finalized.
+    ohdr.extend_from_slice(&0u64.to_le_bytes());
+    ohdr.extend_from_slice(&(ochk.len() as u64).to_le_bytes());
+    let ohdr_ck = jenkins_lookup3(&ohdr);
+    ohdr.extend_from_slice(&ohdr_ck.to_le_bytes());
+    ohdr.extend_from_slice(&ochk);
+    Ok(ohdr)
+}
+
+/// Patch the continuation offset inside a multi-chunk `OHDR` + `OCHK` buffer
+/// produced by [`encode_object_header_v2_with_order`] once its file address is known.
+fn patch_ohdr_continuation_address(header: &mut [u8], header_address: u64) {
+    if header.len() < 8 || &header[..4] != b"OHDR" || header[4] != 2 {
+        return;
+    }
+    let flags = header[5];
+    let size_width = 1usize << (flags & 0x03);
+    let prefix_end = 6 + size_width;
+    if header.len() < prefix_end + 4 {
+        return;
+    }
+    let mut chunk0_bytes = [0u8; 8];
+    chunk0_bytes[..size_width].copy_from_slice(&header[6..prefix_end]);
+    let chunk0_size = u64::from_le_bytes(chunk0_bytes) as usize;
+    let ohdr_len = prefix_end.saturating_add(chunk0_size).saturating_add(4);
+    if ohdr_len >= header.len() || header.get(ohdr_len..ohdr_len + 4) != Some(b"OCHK") {
+        return;
+    }
+    let cont_payload_start = prefix_end + chunk0_size - 16;
+    let ochk_addr = header_address.saturating_add(ohdr_len as u64);
+    header[cont_payload_start..cont_payload_start + 8].copy_from_slice(&ochk_addr.to_le_bytes());
+    let checksum = jenkins_lookup3(&header[..ohdr_len - 4]);
+    header[ohdr_len - 4..ohdr_len].copy_from_slice(&checksum.to_le_bytes());
 }
 
 pub(crate) use links::encode_hard_link_message_with_order;
@@ -4528,6 +4619,7 @@ fn encode_datatype_message(datatype: &Datatype) -> Result<Vec<u8>> {
         }
         Datatype::FloatingPoint { size, byte_order } => {
             let (exp_location, exp_size, mantissa_size, exp_bias, sign_location) = match *size {
+                2 => (10u8, 5u8, 10u8, 15u32, 15u32),
                 4 => (23u8, 8u8, 23u8, 127u32, 31u32),
                 8 => (52u8, 11u8, 52u8, 1023u32, 63u32),
                 other => {
@@ -4550,6 +4642,39 @@ fn encode_datatype_message(datatype: &Datatype) -> Result<Vec<u8>> {
             bytes.push(0);
             bytes.push(mantissa_size);
             bytes.extend_from_slice(&exp_bias.to_le_bytes());
+            Ok(bytes)
+        }
+        Datatype::BFloat16 { byte_order } => {
+            let flags = byte_order_flag(*byte_order) | 0x20 | (15u32 << 8);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&class_word(1, 1, flags).to_le_bytes());
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+            bytes.push(7); // exp_location
+            bytes.push(8); // exp_size
+            bytes.push(0); // mant_location
+            bytes.push(7); // mant_size
+            bytes.extend_from_slice(&127u32.to_le_bytes());
+            Ok(bytes)
+        }
+        Datatype::Complex {
+            component_size,
+            byte_order,
+        } => {
+            if !matches!(*component_size, 2 | 4 | 8) {
+                return Err(Error::UnsupportedFeature(format!(
+                    "unsupported H5T_COMPLEX component size {component_size}"
+                )));
+            }
+            let base = encode_datatype_message(&Datatype::FloatingPoint {
+                size: *component_size,
+                byte_order: *byte_order,
+            })?;
+            let mut bytes = Vec::with_capacity(8 + base.len());
+            bytes.extend_from_slice(&class_word(11, 5, 0).to_le_bytes());
+            bytes.extend_from_slice(&(u32::from(*component_size) * 2).to_le_bytes());
+            bytes.extend_from_slice(&base);
             Ok(bytes)
         }
         Datatype::String {
@@ -4579,12 +4704,15 @@ fn encode_datatype_message(datatype: &Datatype) -> Result<Vec<u8>> {
             }),
         },
         Datatype::Reference { ref_type, size } => {
-            let flags = match ref_type {
-                hdf5_core::ReferenceType::Object => 0,
-                hdf5_core::ReferenceType::DatasetRegion => 1,
+            let (version, flags) = match ref_type {
+                hdf5_core::ReferenceType::Object => (1u8, 0u32),
+                hdf5_core::ReferenceType::DatasetRegion => (1u8, 1u32),
+                hdf5_core::ReferenceType::Object2 => (4u8, 2u32),
+                hdf5_core::ReferenceType::DatasetRegion2 => (4u8, 3u32),
+                hdf5_core::ReferenceType::Attribute => (4u8, 4u32),
             };
             let mut bytes = Vec::new();
-            bytes.extend_from_slice(&class_word(7, 1, flags).to_le_bytes());
+            bytes.extend_from_slice(&class_word(7, version, flags).to_le_bytes());
             bytes.extend_from_slice(&u32::from(*size).to_le_bytes());
             Ok(bytes)
         }
@@ -4993,6 +5121,8 @@ pub(crate) fn datatype_element_size(datatype: &Datatype) -> Result<usize> {
         | Datatype::FloatingPoint { size, .. }
         | Datatype::Bitfield { size, .. }
         | Datatype::Reference { size, .. } => Ok(*size as usize),
+        Datatype::BFloat16 { .. } => Ok(2),
+        Datatype::Complex { component_size, .. } => Ok(usize::from(*component_size) * 2),
         Datatype::String {
             size: StringSize::Fixed(size),
             ..
@@ -5056,6 +5186,8 @@ fn validate_vlen_sequence_base(datatype: &Datatype) -> Result<()> {
         }
         Datatype::FixedPoint { .. }
         | Datatype::FloatingPoint { .. }
+        | Datatype::BFloat16 { .. }
+        | Datatype::Complex { .. }
         | Datatype::Bitfield { .. }
         | Datatype::Reference { .. }
         | Datatype::String {
@@ -5152,9 +5284,95 @@ pub(crate) fn validate_writer_filters_raw(
                 }
                 filters.push(filter.clone());
             }
+            FILTER_ZSTD => {
+                if filter.client_data.len() > 1 {
+                    return Err(Error::InvalidDefinition(
+                        "Zstd filter accepts zero or one compression level value".into(),
+                    ));
+                }
+                let cd = if filter.client_data.is_empty() {
+                    vec![3]
+                } else {
+                    filter.client_data.clone()
+                };
+                filters.push(FilterDescription {
+                    id: FILTER_ZSTD,
+                    name: filter.name.clone().or_else(|| Some("zstd".into())),
+                    client_data: cd,
+                });
+            }
+            FILTER_BZIP2 => {
+                let level = filter.client_data.first().copied().unwrap_or(9);
+                if !(1..=9).contains(&level) {
+                    return Err(Error::InvalidDefinition(
+                        "BZip2 filter requires block size level in 1..=9".into(),
+                    ));
+                }
+                filters.push(FilterDescription {
+                    id: FILTER_BZIP2,
+                    name: filter.name.clone().or_else(|| Some("bzip2".into())),
+                    client_data: vec![level],
+                });
+            }
+            #[cfg(feature = "lz4")]
+            FILTER_LZ4 => {
+                filters.push(FilterDescription {
+                    id: FILTER_LZ4,
+                    name: filter.name.clone().or_else(|| Some("lz4".into())),
+                    client_data: filter.client_data.clone(),
+                });
+            }
+            FILTER_BLOSC | FILTER_BLOSC2 => {
+                let _ = filters::parse_blosc_cd_values(&filter.client_data, element_size)?;
+                let mut cd = filter.client_data.clone();
+                if cd.len() < 7 {
+                    cd.resize(7, 0);
+                }
+                if cd[2] == 0 {
+                    cd[2] = element_size as u32;
+                }
+                filters.push(FilterDescription {
+                    id: filter.id,
+                    name: filter
+                        .name
+                        .clone()
+                        .or_else(|| registered_filter_name(filter.id).map(str::to_string)),
+                    client_data: cd,
+                });
+            }
+            FILTER_BITSHUFFLE => {
+                let (_, _, _) =
+                    hdf5_core::bitshuffle::parse_client_data(&filter.client_data, element_size)
+                        .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+                let mut cd = filter.client_data.clone();
+                if cd.len() < 5 {
+                    cd.resize(5, 0);
+                }
+                if cd[2] == 0 {
+                    cd[2] = element_size as u32;
+                }
+                filters.push(FilterDescription {
+                    id: FILTER_BITSHUFFLE,
+                    name: filter.name.clone().or_else(|| Some("bitshuffle".into())),
+                    client_data: cd,
+                });
+            }
+            FILTER_SZIP => {
+                filters_ccsds::validate_params(&filter.client_data)?;
+                filters.push(filter.clone());
+            }
+            FILTER_NBIT => {
+                filters_packed::validate_nbit(&filter.client_data)?;
+                filters.push(filter.clone());
+            }
+            FILTER_SCALEOFFSET => {
+                filters_packed::validate_scaleoffset(&filter.client_data)?;
+                filters.push(filter.clone());
+            }
             other => {
                 return Err(Error::UnsupportedFeature(format!(
-                    "HDF5 filter id {other} is not implemented for writing"
+                    "{} is not implemented for writing",
+                    format_filter_id(other)
                 )));
             }
         }

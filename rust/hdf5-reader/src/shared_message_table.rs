@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::filters::FilterRegistry;
 use crate::fractal_heap::FractalHeap;
 use crate::io::Cursor;
-use crate::messages::datatype::BitLayout;
+use crate::messages::datatype::BitLayoutTree;
 use crate::messages::{parse_message_with_bit_layout, HdfMessage};
 use crate::object_header::{select_shared_message_at_index, ObjectHeader};
 use crate::storage::Storage;
@@ -206,7 +206,7 @@ impl SharedMessageTable {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
-    ) -> Result<Option<(HdfMessage, Option<BitLayout>)>> {
+    ) -> Result<Option<(HdfMessage, Option<BitLayoutTree>)>> {
         let Some(payload) = self.resolve_heap_payload(
             heap_id,
             message_type,
@@ -293,7 +293,7 @@ impl SharedMessageTable {
         offset_size: u8,
         length_size: u8,
         max_header_bytes: usize,
-    ) -> Result<Option<(HdfMessage, Option<BitLayout>)>> {
+    ) -> Result<Option<(HdfMessage, Option<BitLayoutTree>)>> {
         let target_header = ObjectHeader::parse_at_storage_with_limit(
             storage,
             object_header_address,
@@ -302,7 +302,7 @@ impl SharedMessageTable {
             max_header_bytes,
         )?;
         let bit_layout = if message_type == crate::messages::MSG_DATATYPE {
-            target_header.datatype_bit_layout
+            target_header.datatype_bit_layout.clone()
         } else {
             None
         };

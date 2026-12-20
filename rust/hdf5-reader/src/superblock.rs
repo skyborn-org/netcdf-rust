@@ -378,6 +378,11 @@ impl Superblock {
             .and_then(|e| e.local_heap_address())
     }
 
+    /// Structured view of superblock `consistency_flags` (HDF5 1.10+ SWMR & write status).
+    pub fn consistency_status(&self) -> ConsistencyStatus {
+        ConsistencyStatus::from_raw(self.version, self.consistency_flags)
+    }
+
     /// Returns `true` if this v0/v1 superblock points to a Driver Information Block.
     pub fn has_driver_info(&self) -> bool {
         self.version <= 1
@@ -540,6 +545,41 @@ fn parse_multi_driver_info(payload: &[u8]) -> Result<DriverInfo> {
         member_map,
         members,
     })
+}
+
+/// Decoded HDF5 superblock `consistency_flags` (`H5F_SUPER_WRITE_ACCESS` / `H5F_SUPER_SWMR_WRITE_ACCESS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsistencyStatus {
+    pub raw: u32,
+    pub marked_open_for_write: bool,
+    pub swmr_writing: bool,
+}
+
+impl ConsistencyStatus {
+    /// Superblock v2/v3 consistency flag bits per the HDF5 specification.
+    pub const FLAG_WRITE_ACCESS: u32 = 0x01;
+    pub const FLAG_SWMR_WRITE_ACCESS: u32 = 0x04;
+
+    pub fn from_raw(superblock_version: u8, raw: u32) -> Self {
+        if superblock_version >= 2 {
+            Self {
+                raw,
+                marked_open_for_write: (raw & Self::FLAG_WRITE_ACCESS) != 0,
+                swmr_writing: (raw & Self::FLAG_SWMR_WRITE_ACCESS) != 0,
+            }
+        } else {
+            Self {
+                raw,
+                marked_open_for_write: raw != 0,
+                swmr_writing: false,
+            }
+        }
+    }
+
+    /// True when the file metadata indicates an active or uncleanly closed writer.
+    pub fn is_potentially_inconsistent(self) -> bool {
+        self.marked_open_for_write || self.swmr_writing
+    }
 }
 
 /// Search for the HDF5 magic bytes. Per spec, the superblock can appear at

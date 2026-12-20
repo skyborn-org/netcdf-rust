@@ -31,6 +31,34 @@ use hdf5_reader::ByteOrder;
 use crate::error::{Error, Result};
 use crate::types::{NcCompoundField, NcEnumMember, NcIntegerValue, NcType};
 
+/// Recognized standard 2-field `{ r, i }` complex floating-point compound layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComplexKind {
+    C64,
+    C128,
+}
+
+/// Detect whether an `NcType` represents a standard `h5py`/`netCDF4`/HDF5 2.0
+/// complex floating-point pair (`Compound` with fields `("r", f32|f64)` and
+/// `("i", f32|f64)` at contiguous offsets `0` and `4|8`).
+pub fn complex_compound_kind(dtype: &NcType) -> Option<ComplexKind> {
+    let NcType::Compound { size, fields } = dtype else {
+        return None;
+    };
+    if fields.len() != 2 {
+        return None;
+    }
+    let (r, i) = (&fields[0], &fields[1]);
+    if r.name != "r" || i.name != "i" {
+        return None;
+    }
+    match (*size, r.offset, i.offset, &r.dtype, &i.dtype) {
+        (8, 0, 4, NcType::Float, NcType::Float) => Some(ComplexKind::C64),
+        (16, 0, 8, NcType::Double, NcType::Double) => Some(ComplexKind::C128),
+        _ => None,
+    }
+}
+
 /// Map an HDF5 datatype to a NetCDF type.
 pub fn hdf5_to_nc_type(dtype: &Datatype) -> Result<NcType> {
     match dtype {
@@ -49,13 +77,63 @@ pub fn hdf5_to_nc_type(dtype: &Datatype) -> Result<NcType> {
             ))),
         },
         Datatype::FloatingPoint { size, .. } => match size {
-            4 => Ok(NcType::Float),
+            2 | 4 => Ok(NcType::Float),
             8 => Ok(NcType::Double),
             _ => Err(Error::InvalidData(format!(
                 "unsupported HDF5 float size {} for NetCDF-4",
                 size
             ))),
         },
+        Datatype::BFloat16 { .. } => Ok(NcType::Float),
+        Datatype::Complex { component_size, .. } => match component_size {
+            2 | 4 => Ok(NcType::Compound {
+                size: 8,
+                fields: vec![
+                    NcCompoundField {
+                        name: "r".to_string(),
+                        offset: 0,
+                        dtype: NcType::Float,
+                    },
+                    NcCompoundField {
+                        name: "i".to_string(),
+                        offset: 4,
+                        dtype: NcType::Float,
+                    },
+                ],
+            }),
+            8 => Ok(NcType::Compound {
+                size: 16,
+                fields: vec![
+                    NcCompoundField {
+                        name: "r".to_string(),
+                        offset: 0,
+                        dtype: NcType::Double,
+                    },
+                    NcCompoundField {
+                        name: "i".to_string(),
+                        offset: 8,
+                        dtype: NcType::Double,
+                    },
+                ],
+            }),
+            other => Err(Error::InvalidData(format!(
+                "unsupported HDF5 complex component size {other}"
+            ))),
+        },
+        Datatype::Bitfield { size, .. } => match size {
+            1 => Ok(NcType::UByte),
+            2 => Ok(NcType::UShort),
+            4 => Ok(NcType::UInt),
+            8 => Ok(NcType::UInt64),
+            other => Ok(NcType::Opaque {
+                size: u32::from(*other),
+                tag: "HDF5_BITFIELD".to_string(),
+            }),
+        },
+        Datatype::Reference { size, .. } => Ok(NcType::Opaque {
+            size: u32::from(*size),
+            tag: "HDF5_REF".to_string(),
+        }),
         Datatype::String {
             size: StringSize::Fixed(1),
             ..
@@ -109,10 +187,6 @@ pub fn hdf5_to_nc_type(dtype: &Datatype) -> Result<NcType> {
                 base: Box::new(base_nc),
             })
         }
-        _ => Err(Error::InvalidData(format!(
-            "HDF5 datatype {:?} has no NetCDF-4 equivalent",
-            dtype
-        ))),
     }
 }
 

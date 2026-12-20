@@ -383,13 +383,13 @@ mod tests {
     #[test]
     fn strict_mode_rejects_attribute_types_netcdf4_does_not_have() {
         let attr = Attribute {
-            name: "bitfield_attr".to_string(),
-            datatype: Datatype::Bitfield {
-                size: 4,
+            name: "fp128_attr".to_string(),
+            datatype: Datatype::FloatingPoint {
+                size: 16,
                 byte_order: ByteOrder::LittleEndian,
             },
             shape: vec![1],
-            raw_data: vec![0, 0, 0, 0],
+            raw_data: vec![0; 16],
             decoded_strings: None,
         };
 

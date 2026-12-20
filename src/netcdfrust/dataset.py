@@ -9,7 +9,14 @@ from typing import Any
 
 import numpy as np
 
-from ._netcdfrust_rs import NcFileHandle, clamp_open_limits, probe_system_memory
+from ._netcdfrust_rs import (
+    NcFileHandle,
+    clamp_open_limits,
+    filter_name,
+    probe_system_memory,
+    supported_filters,
+)
+from .write import to_netcdf
 from .budget import active_max_mem, active_num_threads, get_resource_budget
 
 DEFAULT_CHUNK_CACHE_BYTES = 64 * 1024 * 1024
@@ -453,6 +460,9 @@ class NetcdfVariable:
         attributes: dict[str, Any],
         group_path: str | None = None,
         chunk_shape: tuple[int, ...] | None = None,
+        *,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
     ) -> None:
         self._handle = handle
         self.name = name
@@ -463,6 +473,8 @@ class NetcdfVariable:
         self.attrs = attributes
         self._group_path = group_path
         self.chunk_shape = chunk_shape
+        self._decode_complex = decode_complex
+        self._compound_mode = compound_mode
 
     @property
     def ndim(self) -> int:
@@ -475,7 +487,53 @@ class NetcdfVariable:
             total *= dim
         return total
 
+    def filters(self) -> list[dict[str, Any]]:
+        """Return HDF5 filter descriptors configured on this variable."""
+        return self._handle.variable_filters(self.name, group_path=self._group_path)
+
+    def read(
+        self,
+        *,
+        decode_complex: bool | None = None,
+        compound_mode: str | None = None,
+    ) -> np.ndarray:
+        """Read the full variable with optional complex and compound decoding modes."""
+        dc = self._decode_complex if decode_complex is None else decode_complex
+        cm = self._compound_mode if compound_mode is None else compound_mode
+        out = np.asarray(
+            self._handle.read_variable(
+                self.name,
+                group_path=self._group_path,
+                decode_complex=dc,
+                compound_mode=cm,
+            )
+        )
+        if self._dtype_tag == "S1":
+            out = out.view("S1")
+        return out
+
     def __getitem__(self, key: Any) -> np.ndarray:
+        if self._dtype_tag == "object":
+            is_full = (
+                key is Ellipsis
+                or (isinstance(key, slice) and key == slice(None))
+                or (isinstance(key, tuple) and key == (slice(None),) * len(self.shape))
+            )
+            if is_full or len(self.shape) == 0:
+                return self.read()
+            sels, flip_axes, _ = normalize_basic_key(key, self.shape)
+            out = np.asarray(
+                self._handle.read_slice(
+                    self.name,
+                    sels,
+                    group_path=self._group_path,
+                    decode_complex=self._decode_complex,
+                    compound_mode=self._compound_mode,
+                )
+            )
+            for ax in flip_axes:
+                out = np.flip(out, axis=ax)
+            return out
         return read_var_slice(
             self._handle,
             self.name,
@@ -525,7 +583,13 @@ class NetcdfDataset:
         consistency_policy: str | None = None,
         io_max_retries: int = 0,
         retry_estale: bool = False,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
     ) -> None:
+        if compound_mode not in {"dict", "structured"}:
+            raise ValueError(
+                f"compound_mode must be 'dict' or 'structured', got {compound_mode!r}"
+            )
         handle, source_path = open_handle(
             filename_or_obj,
             chunk_cache_bytes=chunk_cache_bytes,
@@ -543,7 +607,13 @@ class NetcdfDataset:
             io_max_retries=io_max_retries,
             retry_estale=retry_estale,
         )
-        self._init_from_handle(handle, source_path=source_path, group=group)
+        self._init_from_handle(
+            handle,
+            source_path=source_path,
+            group=group,
+            decode_complex=decode_complex,
+            compound_mode=compound_mode,
+        )
 
     @classmethod
     def _from_handle(
@@ -552,9 +622,17 @@ class NetcdfDataset:
         *,
         source_path: str | None,
         group: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
     ) -> NetcdfDataset:
         ds = cls.__new__(cls)
-        ds._init_from_handle(handle, source_path=source_path, group=group)
+        ds._init_from_handle(
+            handle,
+            source_path=source_path,
+            group=group,
+            decode_complex=decode_complex,
+            compound_mode=compound_mode,
+        )
         return ds
 
     def _init_from_handle(
@@ -563,6 +641,8 @@ class NetcdfDataset:
         *,
         source_path: str | None,
         group: str | None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
     ) -> None:
         self._handle: NcFileHandle | None = handle
         self._source_path = source_path
@@ -588,6 +668,8 @@ class NetcdfDataset:
                 vattrs,
                 group_path=group,
                 chunk_shape=chunk_tuple,
+                decode_complex=decode_complex,
+                compound_mode=compound_mode,
             )
         self.variables = _VariableMapping(self._variables)
 
@@ -596,6 +678,10 @@ class NetcdfDataset:
         import asyncio
 
         return await asyncio.to_thread(lambda: self._variables[name][key])
+
+    def filters(self) -> dict[str, list[dict[str, Any]]]:
+        """Return HDF5 filter descriptors keyed by variable name."""
+        return {name: var.filters() for name, var in self._variables.items()}
 
     @property
     def file_format(self) -> str:
@@ -673,6 +759,8 @@ def open(
     consistency_policy: str | None = None,
     io_max_retries: int = 0,
     retry_estale: bool = False,
+    decode_complex: bool = True,
+    compound_mode: str = "dict",
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
 
@@ -696,7 +784,25 @@ def open(
         consistency_policy=consistency_policy,
         io_max_retries=io_max_retries,
         retry_estale=retry_estale,
+        decode_complex=decode_complex,
+        compound_mode=compound_mode,
     )
+
+
+__all__ = [
+    "DEFAULT_CHUNK_CACHE_BYTES",
+    "NetcdfDataset",
+    "NetcdfVariable",
+    "dtype_from_tag",
+    "filter_name",
+    "open",
+    "open_dataset",
+    "open_datatree",
+    "open_groups_as_dict",
+    "open_handle",
+    "supported_filters",
+    "to_netcdf",
+]
 
 
 def open_dataset(filename_or_obj: Any, **kwargs: Any) -> Any:

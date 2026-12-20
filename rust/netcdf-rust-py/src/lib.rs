@@ -7,13 +7,14 @@ use netcdf_core::{
     NcType, NcValue, NcVariable,
 };
 use netcdf_reader::{
-    ChunkManifest, ConsistencyPolicy, FileLockingMode, GuardError, IoRetryPolicy, ManifestLayout,
-    NcFile, NcMetadataMode, NcOpenOptions, NcReadable,
+    complex_compound_kind, ChunkManifest, ComplexKind, ConsistencyPolicy, FileLockingMode,
+    FilesystemExternalLinkResolver, GuardError, IoRetryPolicy, ManifestLayout, NcFile,
+    NcMetadataMode, NcOpenOptions, NcReadable,
 };
 use numpy::{IntoPyArray, PyArray1, PyArrayDescrMethods};
 use pyo3::exceptions::{PyKeyError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyTuple};
 
 mod archive;
 mod catalog;
@@ -277,6 +278,326 @@ fn read_strings_py<'py>(
     let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&expected_shape), strings)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
+}
+
+/// Build a NumPy structured dtype descriptor (`{"names", "formats", "offsets", "itemsize"}`)
+/// for a fixed-width `NcType` tree, returning `None` when any leaf is variable-length.
+fn nc_type_to_numpy_descr<'py>(py: Python<'py>, dtype: &NcType) -> PyResult<Option<Py<PyAny>>> {
+    let descr: Py<PyAny> = match dtype {
+        NcType::Byte => "i1".into_pyobject(py)?.into_any().unbind(),
+        NcType::UByte => "u1".into_pyobject(py)?.into_any().unbind(),
+        NcType::Char => "|S1".into_pyobject(py)?.into_any().unbind(),
+        NcType::Short => "=i2".into_pyobject(py)?.into_any().unbind(),
+        NcType::UShort => "=u2".into_pyobject(py)?.into_any().unbind(),
+        NcType::Int => "=i4".into_pyobject(py)?.into_any().unbind(),
+        NcType::UInt => "=u4".into_pyobject(py)?.into_any().unbind(),
+        NcType::Int64 => "=i8".into_pyobject(py)?.into_any().unbind(),
+        NcType::UInt64 => "=u8".into_pyobject(py)?.into_any().unbind(),
+        NcType::Float => "=f4".into_pyobject(py)?.into_any().unbind(),
+        NcType::Double => "=f8".into_pyobject(py)?.into_any().unbind(),
+        NcType::Enum { base, .. } => return nc_type_to_numpy_descr(py, base),
+        NcType::Opaque { size, .. } => format!("|V{size}").into_pyobject(py)?.into_any().unbind(),
+        NcType::Array { base, dims } => {
+            let Some(inner) = nc_type_to_numpy_descr(py, base)? else {
+                return Ok(None);
+            };
+            let shape_dims: Vec<usize> = match dims.iter().map(|&d| usize::try_from(d)).collect() {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            PyTuple::new(
+                py,
+                [
+                    inner.into_bound(py),
+                    PyTuple::new(py, shape_dims)?.into_any(),
+                ],
+            )?
+            .into_any()
+            .unbind()
+        }
+        NcType::Compound { size, fields } => {
+            let names = PyList::empty(py);
+            let formats = PyList::empty(py);
+            let offsets = PyList::empty(py);
+            for field in fields {
+                let Some(fmt) = nc_type_to_numpy_descr(py, &field.dtype)? else {
+                    return Ok(None);
+                };
+                names.append(&field.name)?;
+                formats.append(fmt)?;
+                offsets.append(field.offset)?;
+            }
+            let d = PyDict::new(py);
+            d.set_item("names", names)?;
+            d.set_item("formats", formats)?;
+            d.set_item("offsets", offsets)?;
+            d.set_item("itemsize", *size)?;
+            d.into_any().unbind()
+        }
+        NcType::String | NcType::VLen { .. } => return Ok(None),
+    };
+    Ok(Some(descr))
+}
+
+fn bytes_to_numpy_array<'py>(
+    py: Python<'py>,
+    raw: &[u8],
+    dtype_descr: Py<PyAny>,
+    out_shape: &[usize],
+) -> PyResult<Py<PyAny>> {
+    let np = py.import("numpy")?;
+    let dt = np.call_method1("dtype", (dtype_descr,))?;
+    let buf = PyByteArray::new(py, raw);
+    let flat = np.call_method1("frombuffer", (buf, dt))?;
+    let shaped = flat.call_method1("reshape", (PyTuple::new(py, out_shape)?,))?;
+    Ok(shaped.into_any().unbind())
+}
+
+fn pack_nc_value_native(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> Option<()> {
+    match (dtype, val) {
+        (NcType::Byte, NcValue::Byte(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::UByte, NcValue::UByte(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::Char, NcValue::Char(v)) => dst.copy_from_slice(&[*v]),
+        (NcType::Short, NcValue::Short(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::UShort, NcValue::UShort(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::Int, NcValue::Int(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::UInt, NcValue::UInt(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::Int64, NcValue::Int64(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::UInt64, NcValue::UInt64(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::Float, NcValue::Float(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::Double, NcValue::Double(v)) => dst.copy_from_slice(&v.to_ne_bytes()),
+        (NcType::Enum { base, .. }, NcValue::Enum(ev)) => {
+            let int_bytes = match ev.value {
+                netcdf_core::NcIntegerValue::I8(v) => v.to_ne_bytes().to_vec(),
+                netcdf_core::NcIntegerValue::U8(v) => v.to_ne_bytes().to_vec(),
+                netcdf_core::NcIntegerValue::I16(v) => v.to_ne_bytes().to_vec(),
+                netcdf_core::NcIntegerValue::U16(v) => v.to_ne_bytes().to_vec(),
+                netcdf_core::NcIntegerValue::I32(v) => v.to_ne_bytes().to_vec(),
+                netcdf_core::NcIntegerValue::U32(v) => v.to_ne_bytes().to_vec(),
+                netcdf_core::NcIntegerValue::I64(v) => v.to_ne_bytes().to_vec(),
+                netcdf_core::NcIntegerValue::U64(v) => v.to_ne_bytes().to_vec(),
+            };
+            if int_bytes.len() != base.size().ok()? || dst.len() != int_bytes.len() {
+                return None;
+            }
+            dst.copy_from_slice(&int_bytes);
+        }
+        (NcType::Opaque { size, .. }, NcValue::Opaque(b)) if b.len() == *size as usize => {
+            dst.copy_from_slice(b);
+        }
+        (NcType::Array { base, dims }, NcValue::Array(arr)) => {
+            if arr.dims != *dims {
+                return None;
+            }
+            let expected = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))?;
+            if arr.values.len() != expected {
+                return None;
+            }
+            let esz = base.size().ok()?;
+            for (i, item) in arr.values.iter().enumerate() {
+                let start = i.checked_mul(esz)?;
+                let end = start.checked_add(esz)?;
+                pack_nc_value_native(base, item, dst.get_mut(start..end)?)?;
+            }
+        }
+        (NcType::Compound { size, fields }, NcValue::Compound(vals)) => {
+            if vals.len() != fields.len() {
+                return None;
+            }
+            let rec_size = usize::try_from(*size).ok()?;
+            for sf in fields {
+                let vf = vals.iter().find(|entry| entry.name == sf.name)?;
+                let start = usize::try_from(sf.offset).ok()?;
+                let fsz = sf.dtype.size().ok()?;
+                let end = start.checked_add(fsz)?;
+                if end > rec_size || end > dst.len() {
+                    return None;
+                }
+                pack_nc_value_native(&sf.dtype, &vf.value, dst.get_mut(start..end)?)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn read_complex_py<'py>(
+    py: Python<'py>,
+    file: &Arc<NcFile>,
+    full_path: String,
+    kind: ComplexKind,
+    sel: Option<&NcSliceInfo>,
+    out_shape: &[usize],
+    threads: Option<usize>,
+) -> PyResult<Py<PyAny>> {
+    let (tag, elem_bytes) = match kind {
+        ComplexKind::C64 => ("=c8", 8usize),
+        ComplexKind::C128 => ("=c16", 16usize),
+    };
+    let total_elems: usize = out_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| PyValueError::new_err("array element count overflows usize"))?;
+    let expected_bytes = total_elems
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| PyValueError::new_err("array byte length overflows usize"))?;
+    let dtype_descr = tag.into_pyobject(py)?.into_any().unbind();
+    if total_elems == 0 {
+        return bytes_to_numpy_array(py, &[], dtype_descr, out_shape);
+    }
+    if sel.is_none() {
+        let file_cloned = Arc::clone(file);
+        let path_owned = full_path.clone();
+        let raw = py
+            .detach(move || file_cloned.read_variable_native_bytes(&path_owned))
+            .map_err(nc_err_to_py)?;
+        if raw.len() == expected_bytes {
+            return bytes_to_numpy_array(py, &raw, dtype_descr, out_shape);
+        }
+    }
+    // Slice reads and widened fp16 complex variables decode through NcValue.
+    let file_cloned = Arc::clone(file);
+    let sel_owned = sel.cloned();
+    let values = py
+        .detach(move || {
+            netcdf_planner::run_with_threads(threads, move || match sel_owned.as_ref() {
+                Some(slice_info) => {
+                    file_cloned.read_variable_user_defined_slice(&full_path, slice_info)
+                }
+                None => file_cloned.read_variable_user_defined(&full_path),
+            })
+        })
+        .map_err(nc_err_to_py)?;
+    if values.len() != total_elems {
+        return Err(PyValueError::new_err(format!(
+            "complex element count mismatch: expected {total_elems}, got {}",
+            values.len()
+        )));
+    }
+    let mut raw = Vec::with_capacity(expected_bytes);
+    for v in values.iter() {
+        let NcValue::Compound(fields) = v else {
+            return Err(PyValueError::new_err(
+                "expected complex {r, i} compound element",
+            ));
+        };
+        if fields.len() != 2 {
+            return Err(PyValueError::new_err("expected 2 fields in complex value"));
+        }
+        match kind {
+            ComplexKind::C64 => {
+                let (NcValue::Float(re), NcValue::Float(im)) = (&fields[0].value, &fields[1].value)
+                else {
+                    return Err(PyValueError::new_err(
+                        "expected f32 pair in complex64 value",
+                    ));
+                };
+                raw.extend_from_slice(&re.to_ne_bytes());
+                raw.extend_from_slice(&im.to_ne_bytes());
+            }
+            ComplexKind::C128 => {
+                let (NcValue::Double(re), NcValue::Double(im)) =
+                    (&fields[0].value, &fields[1].value)
+                else {
+                    return Err(PyValueError::new_err(
+                        "expected f64 pair in complex128 value",
+                    ));
+                };
+                raw.extend_from_slice(&re.to_ne_bytes());
+                raw.extend_from_slice(&im.to_ne_bytes());
+            }
+        }
+    }
+    bytes_to_numpy_array(py, &raw, dtype_descr, out_shape)
+}
+
+fn read_structured_or_dict_py<'py>(
+    py: Python<'py>,
+    file: &Arc<NcFile>,
+    full_path: String,
+    dtype: &NcType,
+    sel: Option<&NcSliceInfo>,
+    out_shape: &[usize],
+    threads: Option<usize>,
+    decode_complex: bool,
+    compound_mode: &str,
+) -> PyResult<Py<PyAny>> {
+    if !matches!(compound_mode, "dict" | "structured") {
+        return Err(PyValueError::new_err(format!(
+            "unsupported compound_mode '{compound_mode}'; expected 'dict' or 'structured'"
+        )));
+    }
+    if decode_complex {
+        if let Some(kind) = complex_compound_kind(dtype) {
+            return read_complex_py(py, file, full_path, kind, sel, out_shape, threads);
+        }
+    }
+    if compound_mode == "structured" && matches!(dtype, NcType::Compound { .. }) {
+        if let Some(descr) = nc_type_to_numpy_descr(py, dtype)? {
+            let itemsize = dtype.size().map_err(nc_err_to_py_core)?;
+            let total_elems: usize = out_shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| PyValueError::new_err("array element count overflows usize"))?;
+            let expected_bytes = total_elems
+                .checked_mul(itemsize)
+                .ok_or_else(|| PyValueError::new_err("array byte length overflows usize"))?;
+            if total_elems == 0 {
+                return bytes_to_numpy_array(py, &[], descr, out_shape);
+            }
+            if sel.is_none() {
+                let file_cloned = Arc::clone(file);
+                let path_owned = full_path.clone();
+                let raw = py
+                    .detach(move || file_cloned.read_variable_native_bytes(&path_owned))
+                    .map_err(nc_err_to_py)?;
+                if raw.len() == expected_bytes {
+                    return bytes_to_numpy_array(py, &raw, descr, out_shape);
+                }
+            } else {
+                let file_cloned = Arc::clone(file);
+                let path_owned = full_path.clone();
+                let sel_owned = sel.cloned();
+                let values = py
+                    .detach(move || {
+                        netcdf_planner::run_with_threads(threads, move || {
+                            match sel_owned.as_ref() {
+                                Some(slice_info) => file_cloned
+                                    .read_variable_user_defined_slice(&path_owned, slice_info),
+                                None => file_cloned.read_variable_user_defined(&path_owned),
+                            }
+                        })
+                    })
+                    .map_err(nc_err_to_py)?;
+                if values.len() != total_elems {
+                    return Err(PyValueError::new_err(format!(
+                        "compound element count mismatch: expected {total_elems}, got {}",
+                        values.len()
+                    )));
+                }
+                let mut raw = vec![0u8; expected_bytes];
+                let mut ok = true;
+                for (i, v) in values.iter().enumerate() {
+                    let start = i * itemsize;
+                    let end = start + itemsize;
+                    if pack_nc_value_native(dtype, v, &mut raw[start..end]).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return bytes_to_numpy_array(py, &raw, descr, out_shape);
+                }
+            }
+        }
+    }
+    read_user_defined_py(py, file, full_path, dtype, sel, out_shape, threads)
+}
+
+fn nc_err_to_py_core(err: netcdf_core::Error) -> PyErr {
+    PyValueError::new_err(err.to_string())
 }
 
 /// Selection-aware read of enum/compound/opaque/array/vlen variables into an object ndarray.
@@ -886,6 +1207,14 @@ impl NcFileHandle {
         )?;
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
+        if opts.external_link_resolver.is_none() {
+            let parent = std::path::Path::new(&path_owned)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            opts.external_link_resolver =
+                Some(Arc::new(FilesystemExternalLinkResolver::new(parent)));
+        }
         let file = py
             .detach(move || NcFile::open_with_options(path_owned, opts))
             .map_err(nc_err_to_py)?;
@@ -1167,6 +1496,29 @@ impl NcFileHandle {
         Ok(Some(summary.to_py_dict(py)?.unbind()))
     }
 
+    #[pyo3(signature = (name, group_path=None))]
+    fn variable_filters<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyList>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let filters = self
+            .file
+            .variable_filters(&full_path)
+            .map_err(nc_err_to_py)?;
+        let out = PyList::empty(py);
+        for (id, cname, client_data) in filters {
+            let d = PyDict::new(py);
+            d.set_item("id", id)?;
+            d.set_item("name", cname)?;
+            d.set_item("client_data", client_data)?;
+            out.append(d)?;
+        }
+        Ok(out.unbind())
+    }
+
     #[pyo3(signature = (group_path=None))]
     fn group_metadata<'py>(
         &self,
@@ -1196,12 +1548,14 @@ impl NcFileHandle {
         .unbind())
     }
 
-    #[pyo3(signature = (name, group_path=None))]
+    #[pyo3(signature = (name, group_path=None, decode_complex=true, compound_mode="dict"))]
     fn read_variable<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         group_path: Option<&str>,
+        decode_complex: bool,
+        compound_mode: &str,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let var = variable_detached(py, &self.file, &full_path)?;
@@ -1254,18 +1608,30 @@ impl NcFileHandle {
                     .map(|&d| usize::try_from(d))
                     .collect::<Result<_, _>>()
                     .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
-                read_user_defined_py(py, &self.file, full_path, &dtype, None, &out_shape, threads)
+                read_structured_or_dict_py(
+                    py,
+                    &self.file,
+                    full_path,
+                    &dtype,
+                    None,
+                    &out_shape,
+                    threads,
+                    decode_complex,
+                    compound_mode,
+                )
             }
         }
     }
 
-    #[pyo3(signature = (name, selections, group_path=None))]
+    #[pyo3(signature = (name, selections, group_path=None, decode_complex=true, compound_mode="dict"))]
     fn read_slice<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         selections: Vec<(bool, u64, u64, u64)>,
         group_path: Option<&str>,
+        decode_complex: bool,
+        compound_mode: &str,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let var = variable_detached(py, &self.file, &full_path)?;
@@ -1378,7 +1744,7 @@ impl NcFileHandle {
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
-            | NcType::VLen { .. } => read_user_defined_py(
+            | NcType::VLen { .. } => read_structured_or_dict_py(
                 py,
                 &self.file,
                 full_path,
@@ -1386,6 +1752,8 @@ impl NcFileHandle {
                 Some(&slice_info),
                 &out_shape,
                 threads,
+                decode_complex,
+                compound_mode,
             ),
         }
     }

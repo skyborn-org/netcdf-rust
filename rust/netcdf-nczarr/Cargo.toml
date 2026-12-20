@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hdf5-core = { path = "../hdf5-core" }
 lz4_flex = { workspace = true }
 netcdf-core = { workspace = true }
 netcdf-planner = { workspace = true }

@@ -1,15 +1,53 @@
-//! HDF5 object reference resolution.
+//! HDF5 object, dataset-region, and attribute reference decoding (v0/v1 and 1.12+ v2).
 //!
-//! Object references in HDF5 are `offset_size`-byte addresses pointing to
-//! object headers. This module provides utilities for reading and resolving
-//! these references.
+//! Legacy references:
+//! - `H5R_OBJECT` (`offset_size` bytes): file address of target object header.
+//! - `H5R_DATASET_REGION` (12 bytes for 8-byte offsets): global heap ID (`addr`, `index`)
+//!   pointing at `[object_addr: offset_size][serialized H5S selection]`.
+//!
+//! HDF5 1.12+ references (`H5T_STD_REF`):
+//! - Blob header byte `flags` (`0x08` = local file), target object address, and
+//!   optional serialized `H5S` selection (`H5R_DATASET_REGION2`) or attribute name
+//!   (`H5R_ATTR`).
 
 use crate::error::{Error, Result};
 use crate::io::Cursor;
 
-/// Read a single object reference (an address) from raw bytes.
-///
-/// Returns the file address of the referenced object header.
+/// Decoded HDF5 dataspace selection embedded in region references and VDS mappings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegionSelection {
+    None,
+    All,
+    Hyperslab {
+        rank: usize,
+        starts: Vec<u64>,
+        strides: Vec<u64>,
+        counts: Vec<u64>,
+        blocks: Vec<u64>,
+    },
+    Points {
+        rank: usize,
+        points: Vec<Vec<u64>>,
+    },
+}
+
+/// Decoded HDF5 reference target (legacy or 1.12+ `H5T_STD_REF`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedReference {
+    Object {
+        address: u64,
+    },
+    DatasetRegion {
+        address: u64,
+        selection: RegionSelection,
+    },
+    Attribute {
+        address: u64,
+        name: String,
+    },
+}
+
+/// Read a single legacy object reference (an address) from raw bytes.
 pub fn resolve_object_reference(ref_bytes: &[u8], offset_size: u8) -> Result<u64> {
     if ref_bytes.len() < offset_size as usize {
         return Err(Error::InvalidData(format!(
@@ -22,9 +60,7 @@ pub fn resolve_object_reference(ref_bytes: &[u8], offset_size: u8) -> Result<u64
     cursor.read_offset(offset_size)
 }
 
-/// Read an array of object references from raw bytes.
-///
-/// Each reference is `offset_size` bytes. Returns a vector of file addresses.
+/// Read an array of legacy object references from raw bytes.
 pub fn read_object_references(raw_data: &[u8], offset_size: u8) -> Result<Vec<u64>> {
     let ref_size = offset_size as usize;
     if ref_size == 0 {
@@ -40,6 +76,174 @@ pub fn read_object_references(raw_data: &[u8], offset_size: u8) -> Result<Vec<u6
     Ok(refs)
 }
 
+/// Parse a legacy `H5R_DATASET_REGION` heap ID (`(heap_collection_address, object_index)`).
+pub fn parse_region_heap_id(ref_bytes: &[u8], offset_size: u8) -> Result<(u64, u32)> {
+    let needed = usize::from(offset_size) + 4;
+    if ref_bytes.len() < needed {
+        return Err(Error::InvalidData(format!(
+            "dataset region reference too short: need {needed} bytes, have {}",
+            ref_bytes.len()
+        )));
+    }
+    let mut cursor = Cursor::new(ref_bytes);
+    let heap_addr = cursor.read_offset(offset_size)?;
+    let obj_idx = cursor.read_u32_le()?;
+    Ok((heap_addr, obj_idx))
+}
+
+/// Decode a legacy `H5R_DATASET_REGION` global-heap payload (`[obj_addr][H5S selection]`).
+pub fn decode_region_heap_payload(payload: &[u8], offset_size: u8) -> Result<DecodedReference> {
+    let mut cursor = Cursor::new(payload);
+    let address = cursor.read_offset(offset_size)?;
+    let selection = parse_selection_bytes(&mut cursor)?;
+    Ok(DecodedReference::DatasetRegion { address, selection })
+}
+
+/// Decode an HDF5 1.12+ `H5T_STD_REF` blob (`H5R_OBJECT2`, `H5R_DATASET_REGION2`, `H5R_ATTR`)
+/// given its reference kind code (`0`/`2`=object, `1`/`3`=region, `4`=attr).
+pub fn decode_reference_v2_blob(
+    blob: &[u8],
+    ref_kind: u8,
+    offset_size: u8,
+) -> Result<DecodedReference> {
+    let mut cursor = Cursor::new(blob);
+    let flags = cursor.read_u8()?;
+    let _is_native_local = (flags & 0x08) != 0;
+    let address = cursor.read_offset(offset_size)?;
+    match ref_kind {
+        2 | 0 => Ok(DecodedReference::Object { address }),
+        3 | 1 => {
+            // HDF5 1.12+ H5R_DATASET_REGION2: [flags][addr][sel_len: u32][optional rank/header][H5S_SEL_*].
+            if cursor.remaining() >= 4 {
+                let sel_len = u64::from(cursor.read_u32_le()?);
+                let rem = cursor.remaining();
+                if sel_len <= rem && rem.saturating_sub(sel_len) == 4 {
+                    let _rank_or_hdr = cursor.read_u32_le()?;
+                }
+                let take = usize::try_from(sel_len.min(cursor.remaining())).map_err(|_| {
+                    Error::InvalidData("region selection length exceeds usize".into())
+                })?;
+                let sel_bytes = cursor.read_bytes(take)?;
+                let mut sel_cursor = Cursor::new(sel_bytes);
+                let selection = parse_selection_bytes(&mut sel_cursor)?;
+                return Ok(DecodedReference::DatasetRegion { address, selection });
+            }
+            let selection = parse_selection_bytes(&mut cursor)?;
+            Ok(DecodedReference::DatasetRegion { address, selection })
+        }
+        4 => {
+            // HDF5 1.12+ H5R_ATTR: [flags][addr][name_len: u16 LE][utf8 bytes (no NUL)].
+            let name_len = usize::from(cursor.read_u16_le()?);
+            let name_bytes = cursor.read_bytes(name_len)?;
+            let name = String::from_utf8_lossy(name_bytes)
+                .trim_end_matches('\0')
+                .to_string();
+            Ok(DecodedReference::Attribute { address, name })
+        }
+        other => Err(Error::UnsupportedEncoding(format!(
+            "unsupported HDF5 1.12+ reference kind {other}"
+        ))),
+    }
+}
+
+/// Parse an HDF5 serialized `H5S_SEL_*` dataspace selection payload (used by
+/// dataset region references and HDF5 Virtual Dataset mapping blocks).
+pub fn parse_selection_bytes(cursor: &mut Cursor<'_>) -> Result<RegionSelection> {
+    let sel_type = cursor.read_u32_le()?;
+    match sel_type {
+        0 => Ok(RegionSelection::None),
+        3 => {
+            // H5S_SEL_ALL: type (4) + version (4) + reserved (4) + length (4).
+            if cursor.remaining() >= 12 {
+                let _version = cursor.read_u32_le()?;
+                let _reserved = cursor.read_u32_le()?;
+                let _len = cursor.read_u32_le()?;
+            }
+            Ok(RegionSelection::All)
+        }
+        2 => {
+            // H5S_SEL_HYPERSLABS: type u32, version u32, then version-specific body.
+            let sel_version = cursor.read_u32_le()?;
+            if sel_version == 1 {
+                let _reserved = cursor.read_u32_le()?;
+                let _total_len = cursor.read_u32_le()?;
+                let rank = cursor.read_u32_le()? as usize;
+                let num_blocks = cursor.read_u32_le()? as usize;
+                let mut starts = vec![0u64; rank];
+                let mut blocks = vec![0u64; rank];
+                if num_blocks > 0 {
+                    for slot in &mut starts {
+                        *slot = u64::from(cursor.read_u32_le()?);
+                    }
+                    let mut ends = vec![0u64; rank];
+                    for slot in &mut ends {
+                        *slot = u64::from(cursor.read_u32_le()?);
+                    }
+                    for r in 0..rank {
+                        blocks[r] = ends[r].saturating_sub(starts[r]).saturating_add(1);
+                    }
+                }
+                return Ok(RegionSelection::Hyperslab {
+                    rank,
+                    starts,
+                    strides: vec![1u64; rank],
+                    counts: vec![1u64; rank],
+                    blocks,
+                });
+            }
+            // Regular hyperslab encoding (v3+): flags (u8), coord_width (u8), rank (u32).
+            let enc_flags = cursor.read_u8()?;
+            let elem_bytes = cursor.read_u8()? as usize;
+            let coord_width = match elem_bytes {
+                1 | 2 | 4 | 8 => elem_bytes,
+                _ => {
+                    return Err(Error::InvalidData(format!(
+                        "unsupported hyperslab coordinate width {elem_bytes}"
+                    )));
+                }
+            };
+            let _ = enc_flags;
+            let rank = cursor.read_u32_le()? as usize;
+            let mut starts = Vec::with_capacity(rank);
+            let mut strides = Vec::with_capacity(rank);
+            let mut counts = Vec::with_capacity(rank);
+            let mut blocks = Vec::with_capacity(rank);
+            for _ in 0..rank {
+                starts.push(cursor.read_uvar(coord_width)?);
+                strides.push(cursor.read_uvar(coord_width)?);
+                counts.push(cursor.read_uvar(coord_width)?);
+                blocks.push(cursor.read_uvar(coord_width)?);
+            }
+            Ok(RegionSelection::Hyperslab {
+                rank,
+                starts,
+                strides,
+                counts,
+                blocks,
+            })
+        }
+        1 => {
+            // H5S_SEL_POINTS: version u32, rank u32, num_points u32, coords...
+            let sel_version = cursor.read_u32_le()?;
+            let rank = cursor.read_u32_le()? as usize;
+            let num_points = cursor.read_u32_le()? as usize;
+            let coord_width = if sel_version >= 2 { 8 } else { 4 };
+            let mut points = Vec::with_capacity(num_points);
+            for _ in 0..num_points {
+                let mut pt = Vec::with_capacity(rank);
+                for _ in 0..rank {
+                    pt.push(cursor.read_uvar(coord_width)?);
+                }
+                points.push(pt);
+            }
+            Ok(RegionSelection::Points { rank, points })
+        }
+        other => Err(Error::InvalidData(format!(
+            "unsupported HDF5 dataspace selection type {other}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,16 +252,14 @@ mod tests {
     fn resolve_object_reference_8byte() {
         let addr: u64 = 0x1234_5678_9ABC_DEF0;
         let bytes = addr.to_le_bytes();
-        let result = resolve_object_reference(&bytes, 8).unwrap();
-        assert_eq!(result, addr);
+        assert_eq!(resolve_object_reference(&bytes, 8).unwrap(), addr);
     }
 
     #[test]
     fn resolve_object_reference_4byte() {
         let addr: u32 = 0x1234_5678;
         let bytes = addr.to_le_bytes();
-        let result = resolve_object_reference(&bytes, 4).unwrap();
-        assert_eq!(result, addr as u64);
+        assert_eq!(resolve_object_reference(&bytes, 4).unwrap(), addr as u64);
     }
 
     #[test]
@@ -66,25 +268,86 @@ mod tests {
         data.extend_from_slice(&0x1000u64.to_le_bytes());
         data.extend_from_slice(&0x2000u64.to_le_bytes());
         data.extend_from_slice(&0x3000u64.to_le_bytes());
-
-        let refs = read_object_references(&data, 8).unwrap();
-        assert_eq!(refs, vec![0x1000, 0x2000, 0x3000]);
+        assert_eq!(
+            read_object_references(&data, 8).unwrap(),
+            vec![0x1000, 0x2000, 0x3000]
+        );
     }
 
     #[test]
-    fn read_object_references_4byte() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&0xAAAAu32.to_le_bytes());
-        data.extend_from_slice(&0xBBBBu32.to_le_bytes());
+    fn decodes_libhdf5_region_v1_heap_payload() {
+        // Captured verbatim from libhdf5 1.14.6 GCOL object 1 for arr[1:3, 1:3].
+        let hex = "5f01000000000000020000000300000001020200000001000100010002000100010001000200";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let decoded = decode_region_heap_payload(&bytes, 8).unwrap();
+        assert_eq!(
+            decoded,
+            DecodedReference::DatasetRegion {
+                address: 0x015f,
+                selection: RegionSelection::Hyperslab {
+                    rank: 2,
+                    starts: vec![1, 1],
+                    strides: vec![1, 1],
+                    counts: vec![1, 1],
+                    blocks: vec![2, 2],
+                },
+            }
+        );
+    }
 
-        let refs = read_object_references(&data, 4).unwrap();
-        assert_eq!(refs, vec![0xAAAA, 0xBBBB]);
+    #[test]
+    fn decodes_libhdf5_attr_v2_blob() {
+        // Captured verbatim from libhdf5 1.14.6 GCOL object 2 for attribute "tag" on /arr.
+        let blob = [
+            0x08, 0x20, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, b't', b'a', b'g',
+        ];
+        let decoded = decode_reference_v2_blob(&blob, 4, 8).unwrap();
+        assert_eq!(
+            decoded,
+            DecodedReference::Attribute {
+                address: 0x0320,
+                name: "tag".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_libhdf5_region_v2_blob() {
+        // Captured verbatim from libhdf5 1.14.6 GCOL object 1 for arr[1:3, 1:3].
+        let hex = concat!(
+            "08200300000000000028000000",
+            "02000000",
+            "02000000010000000000000018000000020000000100000001000000010000000200000002000000"
+        );
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let decoded = decode_reference_v2_blob(&bytes, 3, 8).unwrap();
+        assert_eq!(
+            decoded,
+            DecodedReference::DatasetRegion {
+                address: 0x0320,
+                selection: RegionSelection::Hyperslab {
+                    rank: 2,
+                    starts: vec![1, 1],
+                    strides: vec![1, 1],
+                    counts: vec![1, 1],
+                    blocks: vec![2, 2],
+                },
+            }
+        );
     }
 
     #[test]
     fn too_short_reference() {
         let data = [0x01, 0x02];
-        let err = resolve_object_reference(&data, 8).unwrap_err();
-        assert!(matches!(err, Error::InvalidData(_)));
+        assert!(matches!(
+            resolve_object_reference(&data, 8).unwrap_err(),
+            Error::InvalidData(_)
+        ));
     }
 }

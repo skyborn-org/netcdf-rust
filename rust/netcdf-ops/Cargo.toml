@@ -32,7 +32,7 @@ rayon = [
     "netcdf-reader/rayon",
     "netcdf-writer/rayon",
 ]
-lz4 = ["hdf5-reader/lz4"]
+lz4 = ["hdf5-reader/lz4", "hdf5-writer/lz4"]
 
 [dev-dependencies]
 tempfile = "3"
