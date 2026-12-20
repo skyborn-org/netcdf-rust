@@ -356,7 +356,6 @@ fn probe_tar_or_single_storage(
     max_bytes: usize,
     stream_name: &str,
     stream_method: &str,
-    is_zero_copy: bool,
 ) -> Result<DynStorage> {
     if storage.len() >= 512 {
         let head = storage.read_range(0, 512)?;
@@ -372,15 +371,11 @@ fn probe_tar_or_single_storage(
             )));
         }
     }
-    let _ = is_zero_copy;
     Ok(storage)
 }
 
-fn list_gzip_or_tar_members(
-    storage: &DynStorage,
-    max_bytes: usize,
-    stream_name: &str,
-) -> Result<Vec<ArchiveMemberInfo>> {
+/// Read a bounded gzip input and detect whether its decompressed payload starts with a TAR header.
+fn read_gzip_and_probe_tar(storage: &DynStorage, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
     let raw = read_storage_bounded(
         storage,
         max_bytes.saturating_mul(2).saturating_add(1024 * 1024),
@@ -389,7 +384,17 @@ fn list_gzip_or_tar_members(
     let mut probe_dec = MultiGzDecoder::new(raw.as_slice());
     let mut head = [0u8; 512];
     let n = read_up_to(&mut probe_dec, &mut head)?;
-    if n == 512 && tar::is_tar_header_bytes(&head) {
+    let is_tar = n == 512 && tar::is_tar_header_bytes(&head);
+    Ok((raw, is_tar))
+}
+
+fn list_gzip_or_tar_members(
+    storage: &DynStorage,
+    max_bytes: usize,
+    stream_name: &str,
+) -> Result<Vec<ArchiveMemberInfo>> {
+    let (raw, is_tar) = read_gzip_and_probe_tar(storage, max_bytes)?;
+    if is_tar {
         let mut dec = MultiGzDecoder::new(raw.as_slice());
         return tar::list_tar_stream_members(&mut dec, max_bytes);
     }
@@ -409,15 +414,8 @@ fn open_gzip_or_tar_storage(
     max_bytes: usize,
     stream_name: &str,
 ) -> Result<DynStorage> {
-    let raw = read_storage_bounded(
-        storage,
-        max_bytes.saturating_mul(2).saturating_add(1024 * 1024),
-        "gzip",
-    )?;
-    let mut probe_dec = MultiGzDecoder::new(raw.as_slice());
-    let mut head = [0u8; 512];
-    let n = read_up_to(&mut probe_dec, &mut head)?;
-    if n == 512 && tar::is_tar_header_bytes(&head) {
+    let (raw, is_tar) = read_gzip_and_probe_tar(storage, max_bytes)?;
+    if is_tar {
         let mut dec = MultiGzDecoder::new(raw.as_slice());
         return tar::open_tar_stream_member_storage(&mut dec, member, max_bytes);
     }
@@ -475,10 +473,10 @@ fn open_zstd_or_tar_storage(
 ) -> Result<DynStorage> {
     let data = decompress_zstd_stream(storage, max_bytes)?;
     let inner: DynStorage = Arc::new(BytesStorage::new(data));
-    probe_tar_or_single_storage(inner, member, max_bytes, stream_name, "zstd", false)
+    probe_tar_or_single_storage(inner, member, max_bytes, stream_name, "zstd")
 }
 
-fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> Result<usize> {
+pub(crate) fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> Result<usize> {
     let mut filled = 0usize;
     while filled < dst.len() {
         let n = reader.read(&mut dst[filled..]).map_err(Error::Io)?;
@@ -598,7 +596,6 @@ pub fn open_archive_storage(
                 max_bytes,
                 &stream_name,
                 "zstd-seekable",
-                true,
             )
         }
     }

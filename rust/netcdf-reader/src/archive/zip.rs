@@ -63,30 +63,38 @@ fn entry_data_offset(storage: &DynStorage, entry: &ZipEntryInfo) -> Result<u64> 
     .map_err(zip_err)
 }
 
+fn entry_to_member_info(
+    name: String,
+    entry: &ZipEntryInfo,
+    data_offset: Option<u64>,
+) -> ArchiveMemberInfo {
+    let is_store = entry.method == ZIP_METHOD_STORE;
+    let method = match entry.method {
+        ZIP_METHOD_STORE => "store".to_string(),
+        ZIP_METHOD_DEFLATE => "deflate".to_string(),
+        other => format!("zip-method-{other}"),
+    };
+    ArchiveMemberInfo {
+        name,
+        size: Some(entry.uncompressed_size),
+        compressed_size: Some(entry.compressed_size),
+        method,
+        data_offset,
+        is_zero_copy: is_store,
+    }
+}
+
 /// List all validated non-directory members in a ZIP32/ZIP64 archive.
 pub fn list_zip_members(storage: &DynStorage, max_bytes: usize) -> Result<Vec<ArchiveMemberInfo>> {
     let entries = parse_entries(storage, max_bytes)?;
     let mut out = Vec::with_capacity(entries.len());
     for (name, entry) in entries {
-        let is_store = entry.method == ZIP_METHOD_STORE;
-        let method = match entry.method {
-            ZIP_METHOD_STORE => "store".to_string(),
-            ZIP_METHOD_DEFLATE => "deflate".to_string(),
-            other => format!("zip-method-{other}"),
-        };
-        let data_offset = if is_store {
+        let data_offset = if entry.method == ZIP_METHOD_STORE {
             Some(entry_data_offset(storage, &entry)?)
         } else {
             None
         };
-        out.push(ArchiveMemberInfo {
-            name,
-            size: Some(entry.uncompressed_size),
-            compressed_size: Some(entry.compressed_size),
-            method,
-            data_offset,
-            is_zero_copy: is_store,
-        });
+        out.push(entry_to_member_info(name, &entry, data_offset));
     }
     Ok(out)
 }
@@ -100,18 +108,7 @@ pub fn open_zip_member_storage(
     let entries = parse_entries(storage, max_bytes)?;
     let infos: Vec<ArchiveMemberInfo> = entries
         .iter()
-        .map(|(name, entry)| ArchiveMemberInfo {
-            name: name.clone(),
-            size: Some(entry.uncompressed_size),
-            compressed_size: Some(entry.compressed_size),
-            method: if entry.method == ZIP_METHOD_STORE {
-                "store".to_string()
-            } else {
-                "deflate".to_string()
-            },
-            data_offset: None,
-            is_zero_copy: entry.method == ZIP_METHOD_STORE,
-        })
+        .map(|(name, entry)| entry_to_member_info(name.clone(), entry, None))
         .collect();
     let selected = select_archive_member(&infos, member)?;
     let entry = entries

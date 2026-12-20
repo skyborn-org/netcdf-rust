@@ -258,6 +258,15 @@ def _parse_precision(raw: str | None) -> tuple[int, int] | None:
     raise ValueError("precision must be '<f>' or '<f>,<d>'")
 
 
+def _add_catalog_scan_args(parser: argparse.ArgumentParser, attr_help: str) -> None:
+    parser.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
+    parser.add_argument("--attr", action="append", default=None, metavar="KEY", help=attr_help)
+    parser.add_argument("--threads", type=int, default=None, help="Scanner worker thread count.")
+    parser.add_argument("--no-archives", action="store_true", help="Skip compressed/archive containers.")
+    parser.add_argument("--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+
 def _add_catalog_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     cat_parser = sub.add_parser("catalog", help="Manage persistent SQLite NetCDF metadata catalogs.")
     cat_sub = cat_parser.add_subparsers(dest="catalog_command", required=True)
@@ -265,24 +274,14 @@ def _add_catalog_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     b = cat_sub.add_parser("build", help="Scan paths in parallel and build a SQLite catalog.")
     b.add_argument("db", help="Explicit SQLite catalog database path.")
     b.add_argument("paths", nargs="+", help="Files, directories, or glob patterns to index.")
-    b.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
-    b.add_argument("--attr", action="append", default=None, metavar="KEY", help="Global attr to capture (repeatable; '*' for all).")
-    b.add_argument("--threads", type=int, default=None, help="Scanner worker thread count.")
-    b.add_argument("--no-archives", action="store_true", help="Skip compressed/archive containers.")
-    b.add_argument("--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting.")
     b.add_argument("--append", action="store_true", help="Keep existing rows instead of replacing the catalog.")
-    b.add_argument("--json", action="store_true", help="Emit JSON output.")
+    _add_catalog_scan_args(b, "Global attr to capture (repeatable; '*' for all).")
 
     u = cat_sub.add_parser("update", help="Incrementally update an existing SQLite catalog.")
     u.add_argument("db", help="Explicit SQLite catalog database path.")
     u.add_argument("paths", nargs="*", help="Optional paths/globs (defaults to stored catalog roots).")
-    u.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
-    u.add_argument("--attr", action="append", default=None, metavar="KEY", help="Override captured global attributes.")
-    u.add_argument("--threads", type=int, default=None, help="Scanner worker thread count.")
-    u.add_argument("--no-archives", action="store_true", help="Skip compressed/archive containers.")
-    u.add_argument("--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting.")
     u.add_argument("--no-prune", action="store_true", help="Retain entries whose files are no longer seen.")
-    u.add_argument("--json", action="store_true", help="Emit JSON output.")
+    _add_catalog_scan_args(u, "Override captured global attributes.")
 
     q = cat_sub.add_parser("query", help="Query a SQLite catalog with SQL pushdown filters.")
     q.add_argument("db", help="Explicit SQLite catalog database path.")

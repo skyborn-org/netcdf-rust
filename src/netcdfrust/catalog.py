@@ -340,6 +340,31 @@ class NetcdfCatalog:
             max_archive_bytes=max_archive_bytes,
         )
 
+    def _finalize_scan(
+        self,
+        scan: dict[str, Any],
+        *,
+        stored_roots: list[str],
+        attrs: Sequence[str] | None,
+        removed: int,
+        t0: float,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        self._upsert_records(scan["records"], now)
+        self._set_meta("roots", json.dumps(stored_roots))
+        self._set_meta("attr_keys", json.dumps(list(attrs) if attrs is not None else None))
+        self._set_meta("updated_at", now)
+        total_files = int(self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+        return {
+            "db_path": self._db_path,
+            "scanned": len(scan["records"]),
+            "skipped": int(scan["skipped"]),
+            "removed": removed,
+            "errors": scan["errors"],
+            "total_files": total_files,
+            "elapsed_s": round(time.monotonic() - t0, 6),
+        }
+
     def build(
         self,
         paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
@@ -366,7 +391,6 @@ class NetcdfCatalog:
             skip_unchanged=None,
             max_archive_bytes=max_archive_bytes,
         )
-        now = _utc_now_iso()
         with self._conn:
             if replace:
                 self._conn.execute("DELETE FROM files")
@@ -375,20 +399,7 @@ class NetcdfCatalog:
                 prev_raw = self._get_meta("roots")
                 prev_roots: list[str] = json.loads(prev_raw) if prev_raw else []
                 stored_roots = sorted(set(prev_roots) | set(root_list))
-            self._upsert_records(scan["records"], now)
-            self._set_meta("roots", json.dumps(stored_roots))
-            self._set_meta("attr_keys", json.dumps(list(attrs) if attrs is not None else None))
-            self._set_meta("updated_at", now)
-        total_files = int(self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
-        return {
-            "db_path": self._db_path,
-            "scanned": len(scan["records"]),
-            "skipped": int(scan["skipped"]),
-            "removed": 0,
-            "errors": scan["errors"],
-            "total_files": total_files,
-            "elapsed_s": round(time.monotonic() - t0, 6),
-        }
+            return self._finalize_scan(scan, stored_roots=stored_roots, attrs=attrs, removed=0, t0=t0)
 
     def update(
         self,
@@ -435,29 +446,15 @@ class NetcdfCatalog:
             skip_unchanged=existing,
             max_archive_bytes=max_archive_bytes,
         )
-        now = _utc_now_iso()
         removed = 0
         with self._conn:
-            self._upsert_records(scan["records"], now)
             if prune:
                 seen = set(scan["seen_paths"])
                 stale = [p for p in existing if p not in seen]
                 if stale:
                     self._conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in stale])
                     removed = len(stale)
-            self._set_meta("roots", json.dumps(root_list))
-            self._set_meta("attr_keys", json.dumps(list(eff_attrs) if eff_attrs is not None else None))
-            self._set_meta("updated_at", now)
-        total_files = int(self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
-        return {
-            "db_path": self._db_path,
-            "scanned": len(scan["records"]),
-            "skipped": int(scan["skipped"]),
-            "removed": removed,
-            "errors": scan["errors"],
-            "total_files": total_files,
-            "elapsed_s": round(time.monotonic() - t0, 6),
-        }
+            return self._finalize_scan(scan, stored_roots=root_list, attrs=eff_attrs, removed=removed, t0=t0)
 
     def query(
         self,

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use netcdf_core::{NcAttrValue, NcFormat, NcGroup, NcType};
+use netcdf_core::{NcAttrValue, NcGroup, NcType};
 #[cfg(feature = "cf")]
 use netcdf_core::{NcSliceInfo, NcSliceInfoElem};
 
@@ -32,10 +32,6 @@ pub const DEFAULT_CATALOG_ATTRS: &[&str] = &[
 ];
 
 const NETCDF_FILE_EXTS: &[&str] = &[".nc", ".nc4", ".cdf"];
-const ARCHIVE_FILE_EXTS: &[&str] = &[
-    ".nc.gz", ".nc4.gz", ".cdf.gz", ".nc.zst", ".nc4.zst", ".cdf.zst", ".tar.gz", ".tgz",
-    ".tar.zst", ".tzst", ".zip", ".tar",
-];
 #[cfg(feature = "cf")]
 const MAX_COORD_BBOX_ELEMENTS: u64 = 1_000_000;
 
@@ -135,16 +131,6 @@ impl Default for CatalogOptions {
     }
 }
 
-fn format_name(fmt: NcFormat) -> &'static str {
-    match fmt {
-        NcFormat::Classic => "CLASSIC",
-        NcFormat::Offset64 => "OFFSET64",
-        NcFormat::Cdf5 => "CDF5",
-        NcFormat::Nc4 => "NETCDF4",
-        NcFormat::Nc4Classic => "NETCDF4_CLASSIC",
-    }
-}
-
 fn dtype_label(dtype: &NcType) -> String {
     match dtype {
         NcType::Byte => "i1".into(),
@@ -225,79 +211,12 @@ fn is_candidate_file(path: &Path, include_archives: bool) -> bool {
     if NETCDF_FILE_EXTS.iter().any(|ext| lower.ends_with(ext)) {
         return true;
     }
-    include_archives && ARCHIVE_FILE_EXTS.iter().any(|ext| lower.ends_with(ext))
-}
-
-fn match_char_class(pat: &[u8], ch: u8) -> Option<usize> {
-    if pat.first() != Some(&b'[') {
-        return None;
+    #[cfg(feature = "archive")]
+    if include_archives {
+        return crate::archive::is_archive_extension(&lower);
     }
-    let mut i = 1usize;
-    let negated = pat.get(i).is_some_and(|&b| b == b'!' || b == b'^');
-    if negated {
-        i += 1;
-    }
-    let mut matched = false;
-    while i < pat.len() {
-        if pat[i] == b']' && i > usize::from(negated) + 1 {
-            return if matched != negated {
-                Some(i + 1)
-            } else {
-                None
-            };
-        }
-        if pat.get(i + 1) == Some(&b'-') && i + 2 < pat.len() && pat[i + 2] != b']' {
-            if (pat[i]..=pat[i + 2]).contains(&ch) {
-                matched = true;
-            }
-            i += 3;
-        } else {
-            if pat[i] == ch {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    None
-}
-
-fn glob_match_segment(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'[' {
-            if let Some(consumed) = match_char_class(&p[pi..], t[ti]) {
-                pi += consumed;
-                ti += 1;
-            } else if let Some(sp) = star_p {
-                pi = sp + 1;
-                star_t += 1;
-                ti = star_t;
-            } else {
-                return false;
-            }
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_p = Some(pi);
-            pi += 1;
-            star_t = ti;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
+    let _ = include_archives;
+    false
 }
 
 fn collect_dir_files(
@@ -392,7 +311,7 @@ fn walk_glob(dir: &Path, segs: &[String], out: &mut BTreeSet<PathBuf>) -> Result
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !glob_match_segment(head, name_str) {
+        if !crate::diff::schema::glob_match(head, name_str) {
             continue;
         }
         let path = entry.path();
@@ -687,7 +606,7 @@ fn scan_one_file(path: &Path, options: &CatalogOptions) -> Result<FileScanOutcom
         path: path_str,
         mtime_ns,
         size,
-        format: format_name(file.format()).to_string(),
+        format: crate::diff::format_label(file.format()).to_string(),
         groups,
         dimensions,
         variables,

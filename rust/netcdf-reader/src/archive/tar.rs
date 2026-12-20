@@ -10,8 +10,8 @@ use std::sync::Arc;
 use hdf5_reader::storage::{BytesStorage, DynStorage};
 
 use super::{
-    is_netcdf_member_name, select_archive_member, validate_member_name, ArchiveMemberInfo,
-    SubRangeStorage, DEFAULT_MAX_ARCHIVE_ENTRIES,
+    is_netcdf_member_name, read_up_to, select_archive_member, validate_member_name,
+    ArchiveMemberInfo, SubRangeStorage, DEFAULT_MAX_ARCHIVE_ENTRIES,
 };
 use crate::error::{Error, Result};
 
@@ -386,18 +386,14 @@ pub fn open_tar_member_storage(
 }
 
 fn read_block_or_eof<R: Read>(reader: &mut R, block: &mut [u8; TAR_BLOCK_SIZE]) -> Result<bool> {
-    let mut filled = 0usize;
-    while filled < TAR_BLOCK_SIZE {
-        let n = reader.read(&mut block[filled..]).map_err(Error::Io)?;
-        if n == 0 {
-            if filled == 0 {
-                return Ok(false);
-            }
-            return Err(Error::InvalidData("truncated TAR header block".into()));
-        }
-        filled += n;
+    let filled = read_up_to(reader, block)?;
+    if filled == 0 {
+        Ok(false)
+    } else if filled < TAR_BLOCK_SIZE {
+        Err(Error::InvalidData("truncated TAR header block".into()))
+    } else {
+        Ok(true)
     }
-    Ok(true)
 }
 
 fn skip_stream_bytes<R: Read>(
@@ -442,10 +438,11 @@ fn read_stream_exact_bounded<R: Read>(
             "compressed TAR stream exceeded safety limit ({max_total} bytes)"
         )));
     }
-    let len = usize::try_from(size)
-        .map_err(|_| Error::InvalidData("TAR member size exceeds platform usize".into()))?;
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).map_err(Error::Io)?;
+    let mut buf = Vec::new();
+    reader.take(size).read_to_end(&mut buf).map_err(Error::Io)?;
+    if buf.len() as u64 != size {
+        return Err(Error::InvalidData("truncated TAR entry payload".into()));
+    }
     *total_read = next;
     Ok(buf)
 }
