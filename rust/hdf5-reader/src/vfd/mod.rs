@@ -19,10 +19,12 @@ pub mod subfiling;
 use std::path::Path;
 use std::sync::Arc;
 
+use hdf5_core::{SecurityLimits, SecurityState};
+
 use crate::error::{Error, Result};
 use crate::io::usize_to_u64;
 use crate::storage::{DynStorage, FileStorage, Storage, StorageBuffer};
-use crate::{normalize_resolver_path, open_external_file_within_base};
+use crate::{normalize_resolver_path, open_external_file_within_base, Hdf5File, OpenOptions};
 
 pub use family::FamilyStorage;
 pub use multi::{MultiStorage, MultiStorageMember, SplitStorage};
@@ -81,14 +83,39 @@ pub(crate) fn open_confined_file(
     Ok(Some(Arc::new(FileStorage::from_file(file)?)))
 }
 
-/// Open a confined relative path and fail with [`Error::InvalidData`] if missing.
-pub(crate) fn open_required_confined_file(
+/// Open a confined relative path while counting the open against `security`.
+pub(crate) fn open_confined_file_with_security(
     base_dir: &Path,
     filename: &str,
     description: &str,
+    security: Option<(&SecurityLimits, &SecurityState)>,
+) -> Result<Option<DynStorage>> {
+    if let Some((limits, state)) = security {
+        state
+            .try_record_external_file_open(limits)
+            .map_err(Error::ResourceLimit)?;
+    }
+    open_confined_file(base_dir, filename, description)
+}
+
+/// Open a required confined relative path while counting the open against `security`.
+pub(crate) fn open_required_confined_file_with_security(
+    base_dir: &Path,
+    filename: &str,
+    description: &str,
+    security: Option<(&SecurityLimits, &SecurityState)>,
 ) -> Result<DynStorage> {
-    open_confined_file(base_dir, filename, description)?
+    open_confined_file_with_security(base_dir, filename, description, security)?
         .ok_or_else(|| Error::InvalidData(format!("{description} file not found: {filename}")))
+}
+
+/// Wrap an opened VFD storage in [`Hdf5File`] sharing `security_state`.
+pub(crate) fn open_vfd_hdf5_with_state(
+    storage: DynStorage,
+    options: OpenOptions,
+    security_state: Arc<SecurityState>,
+) -> Result<Hdf5File> {
+    Hdf5File::from_storage_with_options_and_state(storage, options, security_state)
 }
 
 /// Split a full path into `(parent_dir, file_name_utf8)`.

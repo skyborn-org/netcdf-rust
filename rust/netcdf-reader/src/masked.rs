@@ -366,6 +366,7 @@ impl ResolvedMaskParams {
 
     /// Return the exact `f64` value when masking consists solely of one finite
     /// scalar `_FillValue` (no `missing_value` vector or `valid_*` bounds).
+    #[cfg(feature = "cf")]
     pub(crate) fn single_scalar_fill_f64(&self) -> Option<f64> {
         if !self.missing_values.is_empty()
             || self.packed_valid_min.is_some()

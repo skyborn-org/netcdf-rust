@@ -571,6 +571,12 @@ impl LeaderGuard<'_> {
     }
 }
 
+type ClaimedBlocks<'a> = (
+    BTreeMap<u64, Arc<[u8]>>,
+    Vec<(u64, Arc<AsyncInFlightCell>)>,
+    Vec<LeaderGuard<'a>>,
+);
+
 /// Non-blocking single-flight async LRU block cache over any [`AsyncStorage`].
 ///
 /// Concurrent misses for the same block suspend via `Waker` (never blocking
@@ -613,14 +619,7 @@ impl AsyncBlockCacheStorage {
             .stats(self.block_size.get(), self.max_blocks.get())
     }
 
-    fn claim_blocks(
-        &self,
-        needed: &BTreeSet<u64>,
-    ) -> (
-        BTreeMap<u64, Arc<[u8]>>,
-        Vec<(u64, Arc<AsyncInFlightCell>)>,
-        Vec<LeaderGuard<'_>>,
-    ) {
+    fn claim_blocks(&self, needed: &BTreeSet<u64>) -> ClaimedBlocks<'_> {
         let mut ready = BTreeMap::new();
         let mut waiters = Vec::new();
         let mut leaders = Vec::new();
@@ -693,7 +692,7 @@ impl AsyncBlockCacheStorage {
                             return Err(Error::InvalidData(msg));
                         }
                         for ((guard, (off, expected)), buf) in
-                            leaders.into_iter().zip(spans.into_iter()).zip(buffers)
+                            leaders.into_iter().zip(spans).zip(buffers)
                         {
                             if buf.len() != expected {
                                 let err = Error::UnexpectedEof {

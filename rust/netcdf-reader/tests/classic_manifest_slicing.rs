@@ -4,6 +4,10 @@
 use netcdf_core::{NcAttrValue, NcAttribute, NcDimension, NcType, NcVariable};
 use netcdf_reader::{NcByteOrder, NcChunkManifest, NcManifestLayout};
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder for classic manifest slicing cases"
+)]
 fn make_var(
     name: &str,
     dims: Vec<(&str, u64, bool)>,

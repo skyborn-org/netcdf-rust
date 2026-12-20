@@ -820,22 +820,74 @@ enum ClassicDirectBuf {
     Double(Vec<f64>),
 }
 
+fn alloc_zeroed_checked(bytes: usize, budget: usize, label: &str) -> Result<Vec<u8>> {
+    if bytes > budget {
+        return Err(Error::InvalidData(format!(
+            "{label} ({bytes} bytes) exceeds budget ({budget} bytes)"
+        )));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes)
+        .map_err(|_| Error::InvalidData(format!("failed to allocate {bytes} bytes for {label}")))?;
+    buf.resize(bytes, 0);
+    Ok(buf)
+}
+
+fn reserve_batch_output_bytes(
+    total_elems: usize,
+    elem_size: usize,
+    reserved_out_bytes: &mut usize,
+    max_read_bytes: usize,
+    max_memory_bytes: usize,
+) -> Result<usize> {
+    let out_bytes = total_elems
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::InvalidData("batch output byte count overflows usize".into()))?;
+    if out_bytes > max_read_bytes {
+        return Err(Error::InvalidData(format!(
+            "batch output ({out_bytes} bytes) exceeds max_read_bytes ({max_read_bytes})"
+        )));
+    }
+    let next_reserved = reserved_out_bytes
+        .checked_add(out_bytes)
+        .ok_or_else(|| Error::InvalidData("batch cumulative output size overflows usize".into()))?;
+    if next_reserved > max_memory_bytes {
+        return Err(Error::InvalidData(format!(
+            "batch cumulative output ({next_reserved} bytes) exceeds max_memory_bytes ({max_memory_bytes})"
+        )));
+    }
+    *reserved_out_bytes = next_reserved;
+    Ok(out_bytes)
+}
+
 impl ClassicDirectBuf {
-    fn new(dtype: &NcType, total_elems: usize) -> Option<Self> {
-        Some(match dtype {
-            NcType::Byte => Self::Byte(vec![0; total_elems]),
-            NcType::UByte => Self::UByte(vec![0; total_elems]),
-            NcType::Char => Self::Char(vec![0; total_elems]),
-            NcType::Short => Self::Short(vec![0; total_elems]),
-            NcType::UShort => Self::UShort(vec![0; total_elems]),
-            NcType::Int => Self::Int(vec![0; total_elems]),
-            NcType::UInt => Self::UInt(vec![0; total_elems]),
-            NcType::Int64 => Self::Int64(vec![0; total_elems]),
-            NcType::UInt64 => Self::UInt64(vec![0; total_elems]),
-            NcType::Float => Self::Float(vec![0.0; total_elems]),
-            NcType::Double => Self::Double(vec![0.0; total_elems]),
-            _ => return None,
-        })
+    fn new(dtype: &NcType, total_elems: usize) -> Result<Option<Self>> {
+        macro_rules! alloc_vec {
+            ($variant:ident, $init:expr) => {{
+                let mut v = Vec::new();
+                v.try_reserve_exact(total_elems).map_err(|_| {
+                    Error::InvalidData(format!(
+                        "failed to allocate {total_elems} elements for classic batch output"
+                    ))
+                })?;
+                v.resize(total_elems, $init);
+                Self::$variant(v)
+            }};
+        }
+        Ok(Some(match dtype {
+            NcType::Byte => alloc_vec!(Byte, 0),
+            NcType::UByte => alloc_vec!(UByte, 0),
+            NcType::Char => alloc_vec!(Char, 0),
+            NcType::Short => alloc_vec!(Short, 0),
+            NcType::UShort => alloc_vec!(UShort, 0),
+            NcType::Int => alloc_vec!(Int, 0),
+            NcType::UInt => alloc_vec!(UInt, 0),
+            NcType::Int64 => alloc_vec!(Int64, 0),
+            NcType::UInt64 => alloc_vec!(UInt64, 0),
+            NcType::Float => alloc_vec!(Float, 0.0),
+            NcType::Double => alloc_vec!(Double, 0.0),
+            _ => return Ok(None),
+        }))
     }
 
     fn write_be_at(&mut self, elem_offset: usize, count: usize, raw: &[u8]) {
@@ -927,6 +979,7 @@ fn execute_classic_batch(
     let mut states = Vec::with_capacity(leaves.len());
     let mut spans: Vec<ClassicSpanItem> = Vec::new();
     let mut ranges: Vec<(u64, usize)> = Vec::new();
+    let mut reserved_out_bytes = 0usize;
     let record_stride = classic.record_stride;
     let numrecs = classic.numrecs;
 
@@ -961,18 +1014,22 @@ fn execute_classic_batch(
         let is_direct = total_elems == 0
             || (slot_elems.is_some()
                 && axes_are_full_contiguous(&axes, &shape, var.is_record_var && !shape.is_empty()));
+        let out_bytes = reserve_batch_output_bytes(
+            total_elems,
+            elem_size,
+            &mut reserved_out_bytes,
+            classic.max_read_bytes,
+            policy.max_memory_bytes,
+        )?;
         let direct_buf = if is_direct {
-            ClassicDirectBuf::new(&var.dtype, total_elems)
+            ClassicDirectBuf::new(&var.dtype, total_elems)?
         } else {
             None
         };
         let out_buf = if direct_buf.is_some() {
             Vec::new()
         } else {
-            let out_bytes = total_elems.checked_mul(elem_size).ok_or_else(|| {
-                Error::InvalidData("batch output byte count overflows usize".into())
-            })?;
-            vec![0u8; out_bytes]
+            alloc_zeroed_checked(out_bytes, policy.max_memory_bytes, "classic batch output")?
         };
         let slot_elems = slot_elems.unwrap_or(0);
 
@@ -981,14 +1038,18 @@ fn execute_classic_batch(
                 let len = usize::try_from(var._data_size).map_err(|_| {
                     Error::InvalidData("classic variable size exceeds usize".into())
                 })?;
-                if len > 0 {
-                    spans.push(ClassicSpanItem {
-                        leaf_idx,
-                        rec_origin: 0,
-                        dst_slot: 0,
-                    });
-                    ranges.push((var.data_offset, len));
+                if len == 0 {
+                    return Err(Error::InvalidData(format!(
+                        "classic fixed variable '{}' byte size overflowed or is zero for {total_elems} elements",
+                        var.name
+                    )));
                 }
+                spans.push(ClassicSpanItem {
+                    leaf_idx,
+                    rec_origin: 0,
+                    dst_slot: 0,
+                });
+                ranges.push((var.data_offset, len));
             } else if let Some(ax0) = axes.first() {
                 let rec_len = usize::try_from(var.record_size)
                     .map_err(|_| Error::InvalidData("classic record size exceeds usize".into()))?;
@@ -1195,9 +1256,12 @@ fn insert_unique_leaf_chunk_coord<'a>(
 }
 
 #[cfg(feature = "netcdf4")]
+type UncachedChunkRanges = (Vec<usize>, Vec<(u64, usize)>);
+
+#[cfg(feature = "netcdf4")]
 fn collect_uncached_chunk_ranges(
     entries: &[(bool, u64, usize, &[u64])],
-) -> Result<(Vec<usize>, Vec<(u64, usize)>)> {
+) -> Result<UncachedChunkRanges> {
     let mut fetch_chunk_ids = Vec::new();
     let mut fetch_ranges = Vec::new();
     for (idx, &(is_cached, file_offset, stored_len, chunk_offsets)) in entries.iter().enumerate() {
@@ -1254,6 +1318,7 @@ fn execute_nc4_batch(
     let mut unique_map: HashMap<UniqueChunkKey, usize> = HashMap::new();
     let mut unique_chunks: Vec<UniqueChunkPlan> = Vec::new();
     let mut leaf_plans: Vec<LeafPlan> = Vec::with_capacity(leaves.len());
+    let mut reserved_out_bytes = 0usize;
 
     for leaf in leaves {
         let var = file.variable(&leaf.variable)?;
@@ -1329,10 +1394,15 @@ fn execute_nc4_batch(
         let (axes, out_shape) =
             resolve_axes(&manifest.dataset_shape, &leaf.selection, leaf.is_full)?;
         let total_elems = checked_product_usize(&out_shape)?;
-        let out_bytes = total_elems
-            .checked_mul(elem_size)
-            .ok_or_else(|| Error::InvalidData("batch output byte count overflows usize".into()))?;
-        let mut out_buf = vec![0u8; out_bytes];
+        let out_bytes = reserve_batch_output_bytes(
+            total_elems,
+            elem_size,
+            &mut reserved_out_bytes,
+            nc4.hdf5.max_read_bytes(),
+            policy.max_memory_bytes,
+        )?;
+        nc4.hdf5.try_reserve_alloc(out_bytes)?;
+        let mut out_buf = alloc_zeroed_checked(out_bytes, policy.max_memory_bytes, "batch output")?;
         let mut chunk_indices = Vec::new();
         let mut sparse_hit = false;
 
@@ -1661,5 +1731,69 @@ mod tests {
                 .unwrap();
         assert_eq!(ids, vec![1]);
         assert_eq!(ranges, vec![(2048, 64)]);
+    }
+
+    #[test]
+    fn output_budget_and_classic_size_overflow_fail_explicitly() {
+        let classic_err = reserve_batch_output_bytes(4, 8, &mut 0, usize::MAX, 16);
+        assert!(matches!(classic_err, Err(Error::InvalidData(_))));
+        let read_cap_err = reserve_batch_output_bytes(4, 8, &mut 0, 16, usize::MAX);
+        assert!(matches!(read_cap_err, Err(Error::InvalidData(_))));
+        let mut used = 0;
+        assert_eq!(
+            reserve_batch_output_bytes(2, 4, &mut used, 64, 12).unwrap(),
+            8
+        );
+        assert!(matches!(
+            reserve_batch_output_bytes(2, 4, &mut used, 64, 12),
+            Err(Error::InvalidData(_))
+        ));
+
+        // Build a minimal classic CDF-1 file with a fixed variable and test budget + _data_size=0.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"CDF\x01");
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&10u32.to_be_bytes()); // NC_DIMENSION
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(b"x\0\0\0");
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes()); // ABSENT attrs
+        bytes.extend_from_slice(&11u32.to_be_bytes()); // NC_VARIABLE
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(b"v\0\0\0");
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // 1 dim
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // dimid 0
+        bytes.extend_from_slice(&0u64.to_be_bytes()); // ABSENT var attrs
+        bytes.extend_from_slice(&5u32.to_be_bytes()); // NC_FLOAT
+        bytes.extend_from_slice(&16u32.to_be_bytes());
+        let off_pos = bytes.len();
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        let base = bytes.len() as u32;
+        bytes[off_pos..off_pos + 4].copy_from_slice(&base.to_be_bytes());
+        bytes.resize(bytes.len() + 16, 0);
+
+        let classic = NcFile::from_bytes(&bytes).unwrap();
+        let tight = BatchPolicy {
+            max_memory_bytes: 8,
+            ..BatchPolicy::default()
+        };
+        assert!(matches!(
+            classic.read_batch(&[ReadRequest::full("v")], tight),
+            Err(Error::InvalidData(_))
+        ));
+
+        let mut overflowed =
+            crate::classic::ClassicFile::from_bytes(&bytes, crate::NcFormat::Classic).unwrap();
+        overflowed.root_group.variables[0]._data_size = 0;
+        let overflow_file = NcFile {
+            inner: NcFileInner::Classic(overflowed),
+            format: crate::NcFormat::Classic,
+        };
+        assert!(matches!(
+            overflow_file.read_batch(&[ReadRequest::full("v")], BatchPolicy::default()),
+            Err(Error::InvalidData(_))
+        ));
     }
 }

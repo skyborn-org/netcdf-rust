@@ -270,8 +270,28 @@ fn validate_part_geometry(
                 )));
             }
             let last = end - 1;
-            let closed_xy = x[start] == x[last] && y[start] == y[last];
-            let closed_z = z.is_none_or(|zs| zs[start] == zs[last]);
+            let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) =
+                (x.get(start), x.get(last), y.get(start), y.get(last))
+            else {
+                return Err(Error::InvalidData(format!(
+                    "polygon ring {part_idx} vertex range {start}..{end} out of bounds for x/y lengths ({}, {})",
+                    x.len(),
+                    y.len()
+                )));
+            };
+            let closed_xy = x0 == x1 && y0 == y1;
+            let closed_z = match z {
+                Some(zs) => {
+                    let (Some(&z0), Some(&z1)) = (zs.get(start), zs.get(last)) else {
+                        return Err(Error::InvalidData(format!(
+                            "polygon ring {part_idx} vertex range {start}..{end} out of bounds for z length {}",
+                            zs.len()
+                        )));
+                    };
+                    z0 == z1
+                }
+                None => true,
+            };
             if !closed_xy || !closed_z {
                 return Err(Error::InvalidData(format!(
                     "polygon ring {part_idx} is not closed (first vertex != last vertex)"
@@ -561,22 +581,39 @@ pub fn read_geometry_collection(
     )
 }
 
+fn validate_node_coord_var(file: &NcFile, name: &str, expected_len: Option<u64>) -> Result<u64> {
+    let var = file.variable(name)?;
+    if var.ndim() != 1 {
+        return Err(Error::InvalidData(format!(
+            "geometry node coordinate '{}' must be 1-D, got rank {}",
+            var.name,
+            var.ndim()
+        )));
+    }
+    let len = var.dimensions[0].size;
+    if let Some(expected) = expected_len {
+        if len != expected {
+            return Err(Error::InvalidData(format!(
+                "geometry node coordinate '{}' length {len} does not match expected length {expected}",
+                var.name
+            )));
+        }
+    }
+    Ok(len)
+}
+
 /// Read a single geometry instance via bounding-slice I/O without loading all vertices.
 pub fn read_geometry(
     file: &NcFile,
     schema: &CfGeometrySchema,
     instance: usize,
 ) -> Result<CfGeometry> {
-    let x_var = file.variable(&schema.node_coordinates[0])?;
-    if x_var.ndim() != 1 {
-        return Err(Error::InvalidData(format!(
-            "geometry node coordinate '{}' must be 1-D, got rank {}",
-            x_var.name,
-            x_var.ndim()
-        )));
+    let x_len = validate_node_coord_var(file, &schema.node_coordinates[0], None)?;
+    let _ = validate_node_coord_var(file, &schema.node_coordinates[1], Some(x_len))?;
+    if let Some(z_name) = schema.node_coordinates.get(2) {
+        let _ = validate_node_coord_var(file, z_name, Some(x_len))?;
     }
-    let total_nodes =
-        crate::types::checked_usize_from_u64(x_var.dimensions[0].size, "geometry node count")?;
+    let total_nodes = crate::types::checked_usize_from_u64(x_len, "geometry node count")?;
     let (node_count, part_node_count, interior_ring) = read_geometry_topology(file, schema)?;
     let (inst_offsets, part_offsets, is_hole) = build_offsets(
         schema.geometry_type,
@@ -602,6 +639,11 @@ pub fn read_geometry(
         }],
     };
     let (x, y, z) = read_node_coords(file, schema, Some(&slice))?;
+    if y.len() != x.len() || z.as_ref().is_some_and(|zs| zs.len() != x.len()) {
+        return Err(Error::InvalidData(format!(
+            "geometry node coordinate lengths mismatch for instance {instance}"
+        )));
+    }
     let local_offsets: Vec<usize> = part_offsets[p0..=p1].iter().map(|&o| o - n0).collect();
     for p in 0..(p1 - p0) {
         validate_part_geometry(
@@ -1098,5 +1140,97 @@ mod tests {
             &[oy, oy, oy + 10.0, oy + 10.0, oy],
         );
         assert!((area - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn read_geometry_rejects_mismatched_y_and_z_coordinates() {
+        let mut bytes = Vec::new();
+        // Minimal CDF-1 file with x(5), y(3), and z(2, 2).
+        bytes.extend_from_slice(b"CDF\x01");
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // numrecs
+                                                      // Dimensions (tag 10 = NC_DIMENSION)
+        bytes.extend_from_slice(&10u32.to_be_bytes());
+        bytes.extend_from_slice(&3u32.to_be_bytes());
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+            let pad = (4 - (s.len() % 4)) % 4;
+            buf.resize(buf.len() + pad, 0);
+        };
+        write_str(&mut bytes, "dx");
+        bytes.extend_from_slice(&5u32.to_be_bytes());
+        write_str(&mut bytes, "dy");
+        bytes.extend_from_slice(&3u32.to_be_bytes());
+        write_str(&mut bytes, "dz");
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        // Global attrs: absent
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        // Variables (tag 11 = NC_VARIABLE)
+        bytes.extend_from_slice(&11u32.to_be_bytes());
+        bytes.extend_from_slice(&3u32.to_be_bytes());
+        let mut data_off = 0u32;
+        let header_placeholder_x: usize;
+        let header_placeholder_y: usize;
+        let header_placeholder_z: usize;
+        write_str(&mut bytes, "x");
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&6u32.to_be_bytes()); // NC_DOUBLE
+        bytes.extend_from_slice(&40u32.to_be_bytes());
+        header_placeholder_x = bytes.len();
+        bytes.extend_from_slice(&data_off.to_be_bytes());
+        data_off += 40;
+
+        write_str(&mut bytes, "y");
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&6u32.to_be_bytes());
+        bytes.extend_from_slice(&24u32.to_be_bytes());
+        header_placeholder_y = bytes.len();
+        bytes.extend_from_slice(&data_off.to_be_bytes());
+        data_off += 24;
+
+        write_str(&mut bytes, "z");
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&6u32.to_be_bytes());
+        bytes.extend_from_slice(&32u32.to_be_bytes());
+        header_placeholder_z = bytes.len();
+        bytes.extend_from_slice(&data_off.to_be_bytes());
+
+        let base = bytes.len() as u32;
+        bytes[header_placeholder_x..header_placeholder_x + 4].copy_from_slice(&base.to_be_bytes());
+        bytes[header_placeholder_y..header_placeholder_y + 4]
+            .copy_from_slice(&(base + 40).to_be_bytes());
+        bytes[header_placeholder_z..header_placeholder_z + 4]
+            .copy_from_slice(&(base + 64).to_be_bytes());
+        bytes.resize(bytes.len() + 96, 0);
+
+        let file = NcFile::from_bytes(&bytes).unwrap();
+        let bad_len = CfGeometrySchema {
+            container_name: "g".into(),
+            geometry_type: CfGeometryType::Polygon,
+            node_coordinates: vec!["x".into(), "y".into()],
+            node_count: None,
+            part_node_count: None,
+            interior_ring: None,
+            grid_mapping: None,
+        };
+        assert!(read_geometry(&file, &bad_len, 0).is_err());
+
+        let bad_rank = CfGeometrySchema {
+            container_name: "g".into(),
+            geometry_type: CfGeometryType::Polygon,
+            node_coordinates: vec!["x".into(), "x".into(), "z".into()],
+            node_count: None,
+            part_node_count: None,
+            interior_ring: None,
+            grid_mapping: None,
+        };
+        assert!(read_geometry(&file, &bad_rank, 0).is_err());
     }
 }

@@ -22,6 +22,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use hdf5_core::{SecurityLimits, SecurityState};
+
 use crate::checksum::jenkins_lookup3;
 use crate::error::{Error, Result};
 use crate::filters::{self, FilterRegistry};
@@ -128,6 +130,7 @@ impl FractalHeapDirectBlockCache {
         storage: &dyn Storage,
         offset_size: u8,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Arc<Vec<u8>>> {
         let key = (
             location.address,
@@ -139,8 +142,13 @@ impl FractalHeapDirectBlockCache {
             return Ok(block.clone());
         }
 
-        let block =
-            heap.load_direct_block_storage(location, storage, offset_size, filter_registry)?;
+        let block = heap.load_direct_block_storage(
+            location,
+            storage,
+            offset_size,
+            filter_registry,
+            security,
+        )?;
         heap.verify_direct_block_bytes(&block, offset_size)?;
         let block = Arc::new(block);
         self.blocks.insert(key, block.clone());
@@ -377,14 +385,34 @@ impl FractalHeap {
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
     ) -> Result<Vec<u8>> {
+        self.get_object_storage_with_security(
+            heap_id,
+            storage,
+            offset_size,
+            length_size,
+            filter_registry,
+            None,
+        )
+    }
+
+    pub(crate) fn get_object_storage_with_security(
+        &self,
+        heap_id: &[u8],
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+        filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Vec<u8>> {
         let mut cache = FractalHeapDirectBlockCache::default();
-        self.get_object_storage_cached_with_registry(
+        self.get_object_storage_cached_with_security(
             heap_id,
             storage,
             offset_size,
             length_size,
             &mut cache,
             filter_registry,
+            security,
         )
     }
 
@@ -419,6 +447,31 @@ impl FractalHeap {
         direct_block_cache: &mut FractalHeapDirectBlockCache,
         filter_registry: Option<&FilterRegistry>,
     ) -> Result<Vec<u8>> {
+        self.get_object_storage_cached_with_security(
+            heap_id,
+            storage,
+            offset_size,
+            length_size,
+            direct_block_cache,
+            filter_registry,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threading optional SecurityLimits/SecurityState into heap decoding"
+    )]
+    pub(crate) fn get_object_storage_cached_with_security(
+        &self,
+        heap_id: &[u8],
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+        direct_block_cache: &mut FractalHeapDirectBlockCache,
+        filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Vec<u8>> {
         match self.heap_id_kind(heap_id)? {
             HeapIdKind::Managed => self.get_managed_object_storage_cached_impl(
                 heap_id,
@@ -427,6 +480,7 @@ impl FractalHeap {
                 length_size,
                 direct_block_cache,
                 filter_registry,
+                security,
             ),
             HeapIdKind::Huge => self.get_huge_object_storage(
                 heap_id,
@@ -434,6 +488,7 @@ impl FractalHeap {
                 offset_size,
                 length_size,
                 filter_registry,
+                security,
             ),
             HeapIdKind::Tiny => self.decode_tiny_object(heap_id),
         }
@@ -511,6 +566,10 @@ impl FractalHeap {
             .ok_or(Error::OffsetOutOfBounds(location.address))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threading optional SecurityLimits/SecurityState into direct block cache"
+    )]
     fn get_managed_object_storage_cached_impl(
         &self,
         heap_id: &[u8],
@@ -519,6 +578,7 @@ impl FractalHeap {
         length_size: u8,
         direct_block_cache: &mut FractalHeapDirectBlockCache,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         let (heap_offset, obj_length) = self.decode_managed_heap_id(heap_id)?;
         if obj_length == 0 {
@@ -533,6 +593,7 @@ impl FractalHeap {
             storage,
             offset_size,
             filter_registry,
+            security,
         )?;
         let offset_in_block = heap_offset
             .checked_sub(location.block_offset_in_heap)
@@ -597,7 +658,7 @@ impl FractalHeap {
         let bytes = file_data
             .get(start..end)
             .ok_or(Error::OffsetOutOfBounds(location.address))?;
-        self.decode_huge_object_bytes(bytes, location, filter_registry)
+        self.decode_huge_object_bytes(bytes, location, filter_registry, None)
     }
 
     fn get_huge_object_storage(
@@ -607,6 +668,7 @@ impl FractalHeap {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         let location = self.resolve_huge_object_location(
             heap_id,
@@ -619,7 +681,7 @@ impl FractalHeap {
             Error::InvalidData("huge fractal heap object exceeds platform usize capacity".into())
         })?;
         let bytes = storage.read_range(location.address, len)?;
-        self.decode_huge_object_bytes(bytes.as_ref(), location, filter_registry)
+        self.decode_huge_object_bytes(bytes.as_ref(), location, filter_registry, security)
     }
 
     fn decode_huge_object_bytes(
@@ -627,6 +689,7 @@ impl FractalHeap {
         bytes: &[u8],
         location: HugeObjectLocation,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         if let Some(memory_length) = location.memory_length {
             self.apply_heap_filters(
@@ -635,8 +698,14 @@ impl FractalHeap {
                 memory_length,
                 "filtered fractal heap huge object",
                 filter_registry,
+                security,
             )
         } else {
+            if let Some((limits, state)) = security {
+                state
+                    .try_reserve_alloc(bytes.len(), limits)
+                    .map_err(Error::ResourceLimit)?;
+            }
             Ok(bytes.to_vec())
         }
     }
@@ -673,6 +742,7 @@ impl FractalHeap {
                 location.block_size,
                 "filtered fractal heap direct block",
                 filter_registry,
+                None,
             )?
         } else {
             raw.to_vec()
@@ -696,6 +766,7 @@ impl FractalHeap {
         storage: &dyn Storage,
         _offset_size: u8,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         let read_len = location.filtered_size.unwrap_or(location.block_size);
         let len = usize::try_from(read_len).map_err(|_| {
@@ -709,8 +780,14 @@ impl FractalHeap {
                 location.block_size,
                 "filtered fractal heap direct block",
                 filter_registry,
+                security,
             )?
         } else {
+            if let Some((limits, state)) = security {
+                state
+                    .try_reserve_alloc(bytes.len(), limits)
+                    .map_err(Error::ResourceLimit)?;
+            }
             bytes.to_vec()
         };
         let expected = usize::try_from(location.block_size).map_err(|_| {
@@ -733,23 +810,32 @@ impl FractalHeap {
         expected_len: u64,
         context: &str,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Vec<u8>> {
         let pipeline = self.filter_pipeline()?;
         let expected = usize::try_from(expected_len).map_err(|_| {
             Error::InvalidData(format!("{context} size exceeds platform usize capacity"))
         })?;
+        if let Some((limits, state)) = security {
+            state
+                .try_reserve_alloc(expected, limits)
+                .map_err(Error::ResourceLimit)?;
+        }
         let filter_output_limit = expected.checked_add(1).ok_or_else(|| {
             Error::InvalidData(format!(
                 "{context} filter output limit exceeds platform usize capacity"
             ))
         })?;
-        let decoded = filters::apply_pipeline_with_limit(
+        let mut decoded = Vec::new();
+        filters::apply_pipeline_into_with_security(
             bytes,
             &pipeline.filters,
             filter_mask,
             1,
             filter_registry,
             Some(filter_output_limit),
+            security.map(|(limits, _)| limits),
+            &mut decoded,
         )?;
         if decoded.len() != expected {
             return Err(Error::InvalidData(format!(
@@ -2606,5 +2692,77 @@ mod tests {
                 payload_l2
             );
         }
+    }
+
+    #[test]
+    fn apply_heap_filters_enforces_security_limits() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let plain = vec![0u8; 4096];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&plain).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        // Build a minimal v1 filter pipeline message containing deflate (id = 1).
+        let mut pipeline = Vec::new();
+        pipeline.push(2); // version
+        pipeline.push(1); // 1 filter
+        pipeline.extend_from_slice(&1u16.to_le_bytes()); // FILTER_DEFLATE
+        pipeline.extend_from_slice(&0u16.to_le_bytes()); // flags
+        pipeline.extend_from_slice(&0u16.to_le_bytes()); // num_client_data
+
+        let heap = FractalHeap {
+            heap_id_len: 8,
+            io_filters_len: pipeline.len() as u16,
+            flags: 0,
+            max_managed_object_size: 4096,
+            next_huge_id: 0,
+            btree_huge_objects_address: u64::MAX,
+            free_space_managed_address: u64::MAX,
+            managed_space_amount: 0,
+            managed_alloc_amount: 0,
+            managed_iter_offset: 0,
+            managed_objects_count: 0,
+            huge_objects_size: 0,
+            huge_objects_count: 0,
+            tiny_objects_size: 0,
+            tiny_objects_count: 0,
+            table_width: 4,
+            starting_block_size: 4096,
+            max_direct_block_size: 4096,
+            max_heap_size: 32,
+            starting_row_root_indirect: 0,
+            root_block_address: u64::MAX,
+            current_rows_in_root_indirect: 0,
+            io_filter_size: None,
+            io_filter_mask: None,
+            io_filter_info: pipeline,
+        };
+
+        let ratio_limits = SecurityLimits::untrusted().with_max_filter_expansion_ratio(4);
+        let state = SecurityState::new();
+        let err = heap.apply_heap_filters(
+            &compressed,
+            0,
+            plain.len() as u64,
+            "test filtered block",
+            None,
+            Some((&ratio_limits, &state)),
+        );
+        assert!(err.is_err());
+
+        let alloc_limits = SecurityLimits::untrusted().with_max_total_alloc_bytes(1024);
+        let alloc_state = SecurityState::new();
+        let err = heap.apply_heap_filters(
+            &compressed,
+            0,
+            plain.len() as u64,
+            "test filtered block",
+            None,
+            Some((&alloc_limits, &alloc_state)),
+        );
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
     }
 }

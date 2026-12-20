@@ -14,13 +14,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hdf5_core::{SecurityLimits, SecurityState};
 use parking_lot::Mutex;
 
 use crate::error::{Error, Result};
 use crate::io::usize_to_u64;
 use crate::storage::{DynStorage, Storage, StorageBuffer};
 use crate::vfd::{
-    check_virtual_range, open_confined_file, open_required_confined_file, read_or_zero_fill,
+    check_virtual_range, open_confined_file, open_confined_file_with_security,
+    open_required_confined_file_with_security, open_vfd_hdf5_with_state, read_or_zero_fill,
     read_range_via_into, split_parent_and_name,
 };
 use crate::{normalize_resolver_path, Hdf5File, OpenOptions};
@@ -190,6 +192,7 @@ impl SubfilingStorage {
             None,
             DEFAULT_MAX_SUBFILING_CONFIG_BYTES,
             DEFAULT_MAX_SUBFILING_COUNT,
+            None,
         )
     }
 
@@ -206,13 +209,28 @@ impl SubfilingStorage {
             Some(subfile_dir.as_ref()),
             DEFAULT_MAX_SUBFILING_CONFIG_BYTES,
             DEFAULT_MAX_SUBFILING_COUNT,
+            None,
         )
     }
 
     /// Open an [`Hdf5File`] over a Subfiling `.config` path, propagating `options`.
     pub fn open_hdf5(config_path: impl AsRef<Path>, options: OpenOptions) -> Result<Hdf5File> {
-        let storage = Self::open(config_path)?;
-        Hdf5File::from_storage_with_options(Arc::new(storage), options)
+        let (dir, name) = split_parent_and_name(config_path.as_ref(), "subfiling config")?;
+        let state = Arc::new(SecurityState::new());
+        let max_config_bytes = DEFAULT_MAX_SUBFILING_CONFIG_BYTES
+            .min(options.max_read_bytes)
+            .min(options.security_limits.max_total_alloc_bytes);
+        let max_subfiles =
+            DEFAULT_MAX_SUBFILING_COUNT.min(options.security_limits.max_external_file_opens);
+        let storage = Self::open_inner(
+            dir,
+            name,
+            None,
+            max_config_bytes,
+            max_subfiles,
+            Some((&options.security_limits, &state)),
+        )?;
+        open_vfd_hdf5_with_state(Arc::new(storage), options, state)
     }
 
     /// Construct a `SubfilingStorage` from pre-opened (possibly sparse `None`)
@@ -263,9 +281,14 @@ impl SubfilingStorage {
         explicit_subfile_dir: Option<&Path>,
         max_config_bytes: usize,
         max_subfiles: usize,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Self> {
-        let config_storage =
-            open_required_confined_file(config_dir, config_name, "subfiling config")?;
+        let config_storage = open_required_confined_file_with_security(
+            config_dir,
+            config_name,
+            "subfiling config",
+            security,
+        )?;
         let config_len = usize::try_from(config_storage.len()).map_err(|_| {
             Error::ResourceLimit("subfiling config file exceeds platform usize".into())
         })?;
@@ -273,6 +296,11 @@ impl SubfilingStorage {
             return Err(Error::ResourceLimit(format!(
                 "subfiling config size {config_len} exceeds limit {max_config_bytes}"
             )));
+        }
+        if let Some((limits, state)) = security {
+            state
+                .try_reserve_alloc(config_len, limits)
+                .map_err(Error::ResourceLimit)?;
         }
         let bytes = config_storage.read_range(0, config_len)?;
         let text = std::str::from_utf8(bytes.as_ref())
@@ -300,7 +328,12 @@ impl SubfilingStorage {
             // Probe via confined open so every path component (including relative
             // `subfile_dir`) is verified against symlinks and traversal without
             // keeping all file descriptors open eagerly.
-            let opened = open_confined_file(&effective_base, &rel_name, "subfiling member")?;
+            let opened = open_confined_file_with_security(
+                &effective_base,
+                &rel_name,
+                "subfiling member",
+                security,
+            )?;
             let len = opened.as_ref().map_or(0, |s| s.len());
             logical_eof = logical_eof.max(subfile_logical_end(
                 usize_to_u64(idx),

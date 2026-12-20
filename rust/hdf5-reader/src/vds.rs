@@ -17,7 +17,7 @@ use ndarray::{ArrayD, IxDyn};
 use crate::dataset::{row_major_strides, Dataset, SliceInfo, SliceInfoElem};
 use crate::datatype_api::H5Type;
 use crate::error::{Error, Result};
-use crate::{open_external_file_within_base, FileStorage, Hdf5File, OpenOptions};
+use crate::{open_external_file_within_base, Hdf5File};
 
 const MAX_VDS_DEPTH: usize = 8;
 
@@ -230,10 +230,7 @@ impl Dataset {
                 } = &mapping.virtual_selection
                 {
                     let mut block_idx = 0u64;
-                    loop {
-                        let Some(offset) = block_idx.checked_mul(stride[unlim_axis]) else {
-                            break;
-                        };
+                    while let Some(offset) = block_idx.checked_mul(stride[unlim_axis]) {
                         let Some(v_start) = start[unlim_axis].checked_add(offset) else {
                             break;
                         };
@@ -348,22 +345,11 @@ impl Dataset {
         // Fast path: single contiguous block copy when both selections are single full-inner blocks.
         if v_count.iter().all(|&c| c == 1) && s_count.iter().all(|&c| c == 1) && v_block == s_block
         {
-            let mut copy_shape = Vec::with_capacity(rank);
-            for d in 0..rank {
-                let v_rem = vshape[d].saturating_sub(v_start[d]);
-                let s_rem = sshape[d].saturating_sub(s_start[d]);
-                copy_shape.push(v_block[d].min(v_rem).min(s_rem));
-            }
-            if !copy_shape.contains(&0) {
+            validate_single_block_bounds(&v_start, &v_block, vshape, "virtual")?;
+            validate_single_block_bounds(&s_start, &s_block, sshape, "source")?;
+            if !v_block.contains(&0) {
                 copy_strided_block(
-                    &src_bytes,
-                    &s_start,
-                    &s_strides,
-                    dst,
-                    &v_start,
-                    v_strides,
-                    &copy_shape,
-                    elem_size,
+                    &src_bytes, &s_start, &s_strides, dst, &v_start, v_strides, &v_block, elem_size,
                 )?;
             }
             return Ok(());
@@ -420,14 +406,28 @@ impl Dataset {
             return Ok(None);
         }
         if let Some(resolver) = self.context.external_link_resolver.as_ref() {
+            if resolver.filesystem_base_dir().is_some() {
+                return self.context.resolve_external_link_file(source_file);
+            }
+            self.context
+                .security_state
+                .try_record_external_file_open(&self.context.security_limits)
+                .map_err(Error::ResourceLimit)?;
             return resolver.resolve_external_link(source_file);
         }
         if is_abs {
             if !path.is_absolute() || !path.exists() {
                 return Ok(None);
             }
-            let opts = OpenOptions::default().with_allow_vds_absolute_paths(true);
-            return Hdf5File::open_with_options(path, opts).map(Some);
+            self.context
+                .security_state
+                .try_record_external_file_open(&self.context.security_limits)
+                .map_err(Error::ResourceLimit)?;
+            let file = io_guard::open_file_with_retry(path, self.context.file_open_policy.retry)?;
+            return self
+                .context
+                .open_child_file_at_path(file, path, Path::new("."))
+                .map(Some);
         }
         if hdf5_core::vds::has_parent_dir_traversal(source_file) {
             return Err(Error::InvalidData(format!(
@@ -438,28 +438,19 @@ impl Dataset {
             return Ok(None);
         };
         let rel = crate::normalize_resolver_path(source_file, "virtual dataset source")?;
+        self.context
+            .security_state
+            .try_record_external_file_open(&self.context.security_limits)
+            .map_err(Error::ResourceLimit)?;
         let Some(file) =
             open_external_file_within_base(base_dir, &rel, "virtual dataset source", source_file)?
         else {
             return Ok(None);
         };
-        let storage = Arc::new(FileStorage::from_file(file)?);
-        let target_parent = base_dir
-            .join(&rel)
-            .parent()
-            .map(|p| {
-                if p.as_os_str().is_empty() {
-                    base_dir.to_path_buf()
-                } else {
-                    p.to_path_buf()
-                }
-            })
-            .unwrap_or_else(|| base_dir.to_path_buf());
-        let opts = OpenOptions::default()
-            .with_allow_vds_absolute_paths(self.context.allow_vds_absolute_paths);
-        let mut h5 = Hdf5File::from_storage_with_options(storage, opts)?;
-        h5.set_base_dir(target_parent);
-        Ok(Some(h5))
+        let target_path = base_dir.join(&rel);
+        self.context
+            .open_child_file_at_path(file, &target_path, base_dir)
+            .map(Some)
     }
 }
 
@@ -483,10 +474,9 @@ fn fill_raw_buffer(dst: &mut [u8], fill_value: Option<&[u8]>, elem_size: usize) 
     Ok(())
 }
 
-fn expand_selection(
-    sel: &VirtualSelection,
-    shape: &[u64],
-) -> Result<(Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>)> {
+type ExpandedSelection = (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>);
+
+fn expand_selection(sel: &VirtualSelection, shape: &[u64]) -> Result<ExpandedSelection> {
     match sel {
         VirtualSelection::All => Ok((
             vec![0; shape.len()],
@@ -690,4 +680,78 @@ fn linear_index(coords: &[u64], strides: &[usize]) -> Result<usize> {
             .ok_or_else(|| Error::InvalidData("VDS linear index overflow".into()))?;
     }
     Ok(acc)
+}
+
+fn validate_single_block_bounds(
+    start: &[u64],
+    block: &[u64],
+    shape: &[u64],
+    side: &str,
+) -> Result<()> {
+    for d in 0..shape.len() {
+        if block[d] == 0 {
+            continue;
+        }
+        let end = start[d].checked_add(block[d]).ok_or_else(|| {
+            Error::InvalidData(format!("VDS {side} hyperslab overflow on axis {d}"))
+        })?;
+        if end > shape[d] {
+            return Err(Error::InvalidData(format!(
+                "VDS hyperslab index {} out of bounds for axis {d} length {}",
+                end.saturating_sub(1),
+                shape[d]
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_and_slow_hyperslab_paths_both_reject_out_of_bounds() {
+        let fast = validate_single_block_bounds(&[2], &[4], &[5], "source");
+        let slow = collect_hyperslab_coords(&[2], &[1], &[1], &[4], &[5], 16);
+        assert!(matches!(fast, Err(Error::InvalidData(_))));
+        assert!(matches!(slow, Err(Error::InvalidData(_))));
+
+        assert!(validate_single_block_bounds(&[1], &[4], &[5], "source").is_ok());
+        assert_eq!(
+            collect_hyperslab_coords(&[1], &[1], &[1], &[4], &[5], 16)
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn open_vds_source_enforces_external_file_open_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::FileContext::new_for_test(
+            Arc::new(crate::storage::BytesStorage::new(Vec::new())),
+            8,
+        );
+        let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+        ctx_mut.base_dir = Some(dir.path().to_path_buf());
+        ctx_mut.security_limits =
+            hdf5_core::SecurityLimits::untrusted().with_max_external_file_opens(1);
+        let ds = Dataset::new_for_test(
+            ctx,
+            "v",
+            crate::messages::datatype::Datatype::FixedPoint {
+                size: 4,
+                signed: true,
+                byte_order: crate::error::ByteOrder::LittleEndian,
+            },
+            vec![4],
+            crate::messages::layout::DataLayout::Compact { data: Vec::new() },
+        );
+        assert!(ds.open_vds_source("missing_a.h5").unwrap().is_none());
+        assert!(matches!(
+            ds.open_vds_source("missing_b.h5"),
+            Err(Error::ResourceLimit(_))
+        ));
+    }
 }
