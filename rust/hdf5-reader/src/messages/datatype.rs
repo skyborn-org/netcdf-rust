@@ -42,13 +42,22 @@ impl BitLayout {
     }
 }
 
+/// Recursive non-default bit-field layout attached to an atomic datatype or
+/// composite (`Compound`, `Array`, `Enum`) datatype tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BitLayoutTree {
+    Atomic(BitLayout),
+    Array { elem: Box<BitLayoutTree> },
+    Compound { members: Vec<(u32, BitLayoutTree)> },
+    Enum { elem: Box<BitLayoutTree> },
+}
+
 fn validate_bit_layout(
     class: &str,
     byte_size: u8,
     bit_offset: u16,
     bit_precision: u16,
-    depth: usize,
-) -> Result<Option<BitLayout>> {
+) -> Result<Option<BitLayoutTree>> {
     let total_bits = u16::from(byte_size) * 8;
     if bit_precision == 0
         || u32::from(bit_offset) + u32::from(bit_precision) > u32::from(total_bits)
@@ -64,26 +73,96 @@ fn validate_bit_layout(
     if layout.is_default(byte_size) {
         return Ok(None);
     }
-    if depth > 0 {
-        return Err(Error::UnsupportedEncoding(format!(
-            "non-default bit layout (offset={bit_offset}, precision={bit_precision}) on nested {class} datatype is not supported"
-        )));
-    }
     if !matches!(byte_size, 1 | 2 | 4 | 8) {
         return Err(Error::UnsupportedEncoding(format!(
             "non-default bit layout (offset={bit_offset}, precision={bit_precision}) on {byte_size}-byte {class} datatype is not supported"
         )));
     }
-    Ok(Some(layout))
+    Ok(Some(BitLayoutTree::Atomic(layout)))
 }
 
-/// Apply a non-default `BitLayout` (right-shift, mask, and two's-complement
-/// sign extension for signed fixed-point values) in place to raw elements.
-///
-/// When `output_native_endian` is `true`, each decoded word is written back in
-/// host byte order; otherwise it is written back in the datatype's byte order
-/// so downstream endian-aware decoders do not double-swap.
-pub(crate) fn apply_bit_layout_to_buffer(
+/// Apply a recursive [`BitLayoutTree`] to raw element bytes (handling nested
+/// `Compound`, `Array`, and `Enum` members while preserving member byte order
+/// and byte offset).
+pub(crate) fn apply_bit_layout_tree_to_buffer(
+    dtype: &Datatype,
+    tree: &BitLayoutTree,
+    bytes: &mut [u8],
+    output_native_endian: bool,
+) -> Result<()> {
+    match (dtype, tree) {
+        (
+            Datatype::FixedPoint { .. } | Datatype::Bitfield { .. },
+            BitLayoutTree::Atomic(layout),
+        ) => apply_atomic_bit_layout(dtype, *layout, bytes, output_native_endian),
+        (Datatype::Enum { base, .. }, BitLayoutTree::Enum { elem }) => {
+            apply_bit_layout_tree_to_buffer(base, elem, bytes, output_native_endian)
+        }
+        (Datatype::Array { base, dims }, BitLayoutTree::Array { elem }) => {
+            let elem_count = dims.iter().try_fold(1usize, |acc, &d| {
+                let d_usize = usize::try_from(d)
+                    .map_err(|_| Error::InvalidData("array dim exceeds usize".into()))?;
+                acc.checked_mul(d_usize)
+                    .ok_or_else(|| Error::InvalidData("array element count overflow".into()))
+            })?;
+            let base_size = crate::datatype_api::dtype_element_size(base)?;
+            let array_bytes = elem_count
+                .checked_mul(base_size)
+                .ok_or_else(|| Error::InvalidData("array byte size overflow".into()))?;
+            if array_bytes == 0 || bytes.len() % array_bytes != 0 {
+                return Err(Error::InvalidData(format!(
+                    "bit-layout buffer length {} incompatible with {array_bytes}-byte array",
+                    bytes.len()
+                )));
+            }
+            for arr_slot in bytes.chunks_exact_mut(array_bytes) {
+                for item in arr_slot.chunks_exact_mut(base_size) {
+                    apply_bit_layout_tree_to_buffer(base, elem, item, output_native_endian)?;
+                }
+            }
+            Ok(())
+        }
+        (Datatype::Compound { size, fields }, BitLayoutTree::Compound { members }) => {
+            let rec_size = usize::try_from(*size)
+                .map_err(|_| Error::InvalidData("compound size exceeds usize".into()))?;
+            if rec_size == 0 || bytes.len() % rec_size != 0 {
+                return Err(Error::InvalidData(format!(
+                    "bit-layout buffer length {} incompatible with {rec_size}-byte compound",
+                    bytes.len()
+                )));
+            }
+            for rec in bytes.chunks_exact_mut(rec_size) {
+                for (member_offset, sub_tree) in members {
+                    let Some(field) = fields.iter().find(|f| f.byte_offset == *member_offset)
+                    else {
+                        continue;
+                    };
+                    let start = usize::try_from(*member_offset)
+                        .map_err(|_| Error::InvalidData("compound offset exceeds usize".into()))?;
+                    let field_len = crate::datatype_api::dtype_element_size(&field.datatype)?;
+                    let end = start
+                        .checked_add(field_len)
+                        .ok_or_else(|| Error::InvalidData("compound member end overflow".into()))?;
+                    let slice = rec.get_mut(start..end).ok_or_else(|| {
+                        Error::InvalidData("compound bit-layout member out of bounds".into())
+                    })?;
+                    apply_bit_layout_tree_to_buffer(
+                        &field.datatype,
+                        sub_tree,
+                        slice,
+                        output_native_endian,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        (other, _) => Err(Error::UnsupportedEncoding(format!(
+            "bit layout tree cannot be applied to datatype {other:?}"
+        ))),
+    }
+}
+
+fn apply_atomic_bit_layout(
     dtype: &Datatype,
     layout: BitLayout,
     bytes: &mut [u8],
@@ -169,11 +248,11 @@ pub fn parse(cursor: &mut Cursor<'_>, msg_size: usize) -> Result<DatatypeMessage
     Ok(msg)
 }
 
-/// Parse a datatype message and also return any non-default top-level bit layout.
+/// Parse a datatype message and also return any non-default bit-layout tree.
 pub(crate) fn parse_with_bit_layout(
     cursor: &mut Cursor<'_>,
     msg_size: usize,
-) -> Result<(DatatypeMessage, Option<BitLayout>)> {
+) -> Result<(DatatypeMessage, Option<BitLayoutTree>)> {
     let start = cursor.position();
     let (dt, size, bit_layout) = parse_datatype_description_at_depth(cursor, 0)?;
 
@@ -204,7 +283,7 @@ pub fn parse_datatype_description(cursor: &mut Cursor<'_>) -> Result<(Datatype, 
 fn parse_datatype_description_at_depth(
     cursor: &mut Cursor<'_>,
     depth: usize,
-) -> Result<(Datatype, u32, Option<BitLayout>)> {
+) -> Result<(Datatype, u32, Option<BitLayoutTree>)> {
     if depth > MAX_DATATYPE_NESTING_DEPTH {
         return Err(Error::InvalidData(format!(
             "datatype nesting exceeds {MAX_DATATYPE_NESTING_DEPTH} levels"
@@ -217,20 +296,18 @@ fn parse_datatype_description_at_depth(
     let size = cursor.read_u32_le()?;
 
     let (dt, bit_layout) = match class {
-        0 => parse_fixed_point(cursor, class_flags, size, depth)?,
+        0 => parse_fixed_point(cursor, class_flags, size)?,
         1 => (parse_floating_point(cursor, class_flags, size)?, None),
         2 => (parse_time(cursor, size)?, None),
         3 => (parse_string(class_flags, size)?, None),
-        4 => parse_bitfield(cursor, class_flags, size, depth)?,
+        4 => parse_bitfield(cursor, class_flags, size)?,
         5 => (parse_opaque(cursor, class_flags, size)?, None),
-        6 => (
-            parse_compound(cursor, class_flags, size, version, depth)?,
-            None,
-        ),
-        7 => (parse_reference(class_flags, size)?, None),
-        8 => (parse_enum(cursor, class_flags, size, version, depth)?, None),
+        6 => parse_compound(cursor, class_flags, size, version, depth)?,
+        7 => (parse_reference(class_flags, version, size)?, None),
+        8 => parse_enum(cursor, class_flags, size, version, depth)?,
         9 => (parse_varlen(cursor, class_flags, size, depth)?, None),
-        10 => (parse_array(cursor, size, version, depth)?, None),
+        10 => parse_array(cursor, size, version, depth)?,
+        11 => (parse_complex(cursor, class_flags, size, depth)?, None),
         c => return Err(Error::UnsupportedDatatypeClass(c)),
     };
 
@@ -265,8 +342,7 @@ fn parse_fixed_point(
     cursor: &mut Cursor<'_>,
     flags: u32,
     size: u32,
-    depth: usize,
-) -> Result<(Datatype, Option<BitLayout>)> {
+) -> Result<(Datatype, Option<BitLayoutTree>)> {
     // Bit 0 of class flags: byte order (0 = LE, 1 = BE)
     let byte_order = if (flags & 0x01) != 0 {
         ByteOrder::BigEndian
@@ -280,8 +356,7 @@ fn parse_fixed_point(
     let bit_offset = cursor.read_u16_le()?;
     let bit_precision = cursor.read_u16_le()?;
     let byte_size = small_size("fixed-point", size)?;
-    let bit_layout =
-        validate_bit_layout("fixed-point", byte_size, bit_offset, bit_precision, depth)?;
+    let bit_layout = validate_bit_layout("fixed-point", byte_size, bit_offset, bit_precision)?;
 
     Ok((
         Datatype::FixedPoint {
@@ -331,17 +406,21 @@ fn parse_floating_point(cursor: &mut Cursor<'_>, flags: u32, size: u32) -> Resul
     let exp_bias = cursor.read_u32_le()?;
 
     let byte_size = small_size("floating-point", size)?;
+    let layout_tuple = (
+        byte_size,
+        bit_offset,
+        bit_precision,
+        exp_location,
+        exp_size,
+        mant_location,
+        mant_size,
+        exp_bias,
+    );
+    if layout_tuple == (2, 0, 16, 7, 8, 0, 7, 127) {
+        return Ok(Datatype::BFloat16 { byte_order });
+    }
     let is_standard_ieee = matches!(
-        (
-            byte_size,
-            bit_offset,
-            bit_precision,
-            exp_location,
-            exp_size,
-            mant_location,
-            mant_size,
-            exp_bias,
-        ),
+        layout_tuple,
         (2, 0, 16, 10, 5, 0, 10, 15)
             | (4, 0, 32, 23, 8, 0, 23, 127)
             | (8, 0, 64, 52, 11, 0, 52, 1023)
@@ -410,8 +489,7 @@ fn parse_bitfield(
     cursor: &mut Cursor<'_>,
     flags: u32,
     size: u32,
-    depth: usize,
-) -> Result<(Datatype, Option<BitLayout>)> {
+) -> Result<(Datatype, Option<BitLayoutTree>)> {
     let byte_order = if (flags & 0x01) != 0 {
         ByteOrder::BigEndian
     } else {
@@ -422,7 +500,7 @@ fn parse_bitfield(
     let bit_offset = cursor.read_u16_le()?;
     let bit_precision = cursor.read_u16_le()?;
     let byte_size = small_size("bitfield", size)?;
-    let bit_layout = validate_bit_layout("bitfield", byte_size, bit_offset, bit_precision, depth)?;
+    let bit_layout = validate_bit_layout("bitfield", byte_size, bit_offset, bit_precision)?;
 
     Ok((
         Datatype::Bitfield {
@@ -470,13 +548,14 @@ fn parse_compound(
     size: u32,
     version: u8,
     depth: usize,
-) -> Result<Datatype> {
+) -> Result<(Datatype, Option<BitLayoutTree>)> {
     let size = nonzero_size("compound", size)?;
     // Lower 16 bits of class flags = number of members
     let n_members = (flags & 0xFFFF) as usize;
     let byte_offset_size = compound_member_offset_size(size);
 
     let mut fields = Vec::with_capacity(n_members);
+    let mut bit_members = Vec::new();
 
     for _ in 0..n_members {
         let name_start = cursor.position();
@@ -512,7 +591,11 @@ fn parse_compound(
             cursor.skip(16)?; // 4 dimension sizes (each u32)
         }
 
-        let (member_dt, _member_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+        let (member_dt, _member_size, member_bits) =
+            parse_datatype_description_at_depth(cursor, depth + 1)?;
+        if let Some(tree) = member_bits {
+            bit_members.push((byte_offset, tree));
+        }
 
         fields.push(CompoundField {
             name,
@@ -521,7 +604,14 @@ fn parse_compound(
         });
     }
 
-    Ok(Datatype::Compound { size, fields })
+    let layout = if bit_members.is_empty() {
+        None
+    } else {
+        Some(BitLayoutTree::Compound {
+            members: bit_members,
+        })
+    };
+    Ok((Datatype::Compound { size, fields }, layout))
 }
 
 fn compound_member_offset_size(size: u32) -> usize {
@@ -537,15 +627,18 @@ fn compound_member_offset_size(size: u32) -> usize {
 // Class 7: Reference
 // ---------------------------------------------------------------------------
 
-fn parse_reference(flags: u32, size: u32) -> Result<Datatype> {
-    // Bit 0-3: reference type (0 = object, 1 = dataset region)
-    let ref_type = match flags & 0x0F {
-        0 => ReferenceType::Object,
-        1 => ReferenceType::DatasetRegion,
+fn parse_reference(flags: u32, version: u8, size: u32) -> Result<Datatype> {
+    // Bit 0-3: reference type.
+    // v0-v3: 0 = H5R_OBJECT, 1 = H5R_DATASET_REGION.
+    // v4+ (HDF5 1.12+ H5T_STD_REF): 2 = unified/H5R_OBJECT2, 3 = H5R_DATASET_REGION2, 4 = H5R_ATTR.
+    let ref_type = match (version >= 4, flags & 0x0F) {
+        (_, 0) => ReferenceType::Object,
+        (_, 1) => ReferenceType::DatasetRegion,
+        (true, 2) => ReferenceType::Object2,
+        (true, 3) => ReferenceType::DatasetRegion2,
+        (true, 4) => ReferenceType::Attribute,
         _ => ReferenceType::Object,
     };
-
-    // No property bytes for reference class.
 
     Ok(Datatype::Reference {
         ref_type,
@@ -563,11 +656,11 @@ fn parse_enum(
     size: u32,
     version: u8,
     depth: usize,
-) -> Result<Datatype> {
+) -> Result<(Datatype, Option<BitLayoutTree>)> {
     let n_members = (flags & 0xFFFF) as usize;
 
     // Base type
-    let (base_dt, _base_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, _base_size, base_bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
 
     // Member names (null-terminated)
     let mut names = Vec::with_capacity(n_members);
@@ -591,10 +684,16 @@ fn parse_enum(
         members.push(EnumMember { name, value });
     }
 
-    Ok(Datatype::Enum {
-        base: Box::new(base_dt),
-        members,
-    })
+    let layout = base_bits.map(|elem| BitLayoutTree::Enum {
+        elem: Box::new(elem),
+    });
+    Ok((
+        Datatype::Enum {
+            base: Box::new(base_dt),
+            members,
+        },
+        layout,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +713,13 @@ fn parse_varlen(cursor: &mut Cursor<'_>, flags: u32, _size: u32, depth: usize) -
     let encoding = string_encoding_from_bits((flags >> 8) & 0x0F);
 
     // Base type follows
-    let (base_dt, _base_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, _base_size, base_bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    if base_bits.is_some() {
+        return Err(Error::UnsupportedEncoding(
+            "non-default bit layout inside variable-length base datatype is not yet supported"
+                .into(),
+        ));
+    }
 
     Ok(Datatype::VarLen {
         base: Box::new(base_dt),
@@ -645,7 +750,12 @@ fn string_encoding_from_bits(bits: u32) -> StringEncoding {
 // Class 10: Array
 // ---------------------------------------------------------------------------
 
-fn parse_array(cursor: &mut Cursor<'_>, _size: u32, version: u8, depth: usize) -> Result<Datatype> {
+fn parse_array(
+    cursor: &mut Cursor<'_>,
+    _size: u32,
+    version: u8,
+    depth: usize,
+) -> Result<(Datatype, Option<BitLayoutTree>)> {
     let rank = cursor.read_u8()? as usize;
 
     if version < 3 {
@@ -672,11 +782,51 @@ fn parse_array(cursor: &mut Cursor<'_>, _size: u32, version: u8, depth: usize) -
     }
 
     // Base type
-    let (base_dt, _base_size, _) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, _base_size, base_bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let layout = base_bits.map(|elem| BitLayoutTree::Array {
+        elem: Box::new(elem),
+    });
 
-    Ok(Datatype::Array {
-        base: Box::new(base_dt),
-        dims,
+    Ok((
+        Datatype::Array {
+            base: Box::new(base_dt),
+            dims,
+        },
+        layout,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Class 11: Complex (HDF5 2.0 H5T_COMPLEX)
+// ---------------------------------------------------------------------------
+
+fn parse_complex(
+    cursor: &mut Cursor<'_>,
+    _flags: u32,
+    size: u32,
+    depth: usize,
+) -> Result<Datatype> {
+    let total_size = nonzero_size("complex", size)?;
+    let (base_dt, base_size, _bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (component_size, byte_order) = match base_dt {
+        Datatype::FloatingPoint {
+            size: s,
+            byte_order,
+        } if matches!(s, 2 | 4 | 8) => (s, byte_order),
+        other => {
+            return Err(Error::UnsupportedEncoding(format!(
+                "H5T_COMPLEX requires 2-, 4-, or 8-byte IEEE floating-point base, got {other:?}"
+            )));
+        }
+    };
+    if base_size != u32::from(component_size) || total_size != base_size.saturating_mul(2) {
+        return Err(Error::InvalidData(format!(
+            "H5T_COMPLEX size {total_size} does not match 2 * component size {component_size}"
+        )));
+    }
+    Ok(Datatype::Complex {
+        component_size,
+        byte_order,
     })
 }
 
@@ -1328,14 +1478,15 @@ mod tests {
         let (msg, layout) = parse_with_bit_layout(&mut Cursor::new(&data), data.len()).unwrap();
         assert_eq!(
             layout,
-            Some(BitLayout {
+            Some(BitLayoutTree::Atomic(BitLayout {
                 bit_offset: 4,
                 bit_precision: 12
-            })
+            }))
         );
         let raw_words: [u32; 8] = [0x0, 0x10, 0x20, 0x640, 0x4000, 0x7ff0, 0xfff0, 0x70];
         let mut bytes: Vec<u8> = raw_words.iter().flat_map(|v| v.to_le_bytes()).collect();
-        apply_bit_layout_to_buffer(&msg.datatype, layout.unwrap(), &mut bytes, true).unwrap();
+        apply_bit_layout_tree_to_buffer(&msg.datatype, layout.as_ref().unwrap(), &mut bytes, true)
+            .unwrap();
         let decoded: Vec<u32> = bytes
             .chunks_exact(4)
             .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
@@ -1348,8 +1499,13 @@ mod tests {
             parse_with_bit_layout(&mut Cursor::new(&be_data), be_data.len()).unwrap();
         let be_words: [u32; 8] = [0x0, 0x10, 0xfff0, 0x8000, 0x7ff0, 0xf9c0, 0x640, 0xff90];
         let mut be_bytes: Vec<u8> = be_words.iter().flat_map(|v| v.to_be_bytes()).collect();
-        apply_bit_layout_to_buffer(&be_msg.datatype, be_layout.unwrap(), &mut be_bytes, false)
-            .unwrap();
+        apply_bit_layout_tree_to_buffer(
+            &be_msg.datatype,
+            be_layout.as_ref().unwrap(),
+            &mut be_bytes,
+            false,
+        )
+        .unwrap();
         let decoded_signed: Vec<i32> = be_bytes
             .chunks_exact(4)
             .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
@@ -1361,8 +1517,13 @@ mod tests {
         let (bf_msg, bf_layout) =
             parse_with_bit_layout(&mut Cursor::new(&bf_data), bf_data.len()).unwrap();
         let mut bf_bytes = 0xFFFF_FFF0u32.to_le_bytes().to_vec();
-        apply_bit_layout_to_buffer(&bf_msg.datatype, bf_layout.unwrap(), &mut bf_bytes, true)
-            .unwrap();
+        apply_bit_layout_tree_to_buffer(
+            &bf_msg.datatype,
+            bf_layout.as_ref().unwrap(),
+            &mut bf_bytes,
+            true,
+        )
+        .unwrap();
         assert_eq!(u32::from_ne_bytes(bf_bytes.try_into().unwrap()), 0x0FFF);
 
         // Out-of-bounds bit layout is rejected as InvalidData.
@@ -1375,15 +1536,62 @@ mod tests {
             Err(Error::InvalidData(_))
         ));
 
-        // Nested non-default bit layout is rejected as UnsupportedEncoding.
+        // Nested non-default bit layout inside Array is preserved and decoded.
         let mut arr = Vec::new();
         arr.extend_from_slice(&class_word(10, 3, 0).to_le_bytes());
         arr.extend_from_slice(&8u32.to_le_bytes());
         arr.push(1);
         arr.extend_from_slice(&2u32.to_le_bytes());
         arr.extend_from_slice(&data);
+        let (arr_msg, arr_tree) = parse_with_bit_layout(&mut Cursor::new(&arr), arr.len()).unwrap();
+        let arr_tree = arr_tree.expect("array should carry nested bit layout");
+        let mut arr_bytes: Vec<u8> = [0x0050u32, 0xFFF0u32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        apply_bit_layout_tree_to_buffer(&arr_msg.datatype, &arr_tree, &mut arr_bytes, true)
+            .unwrap();
+        let arr_decoded: Vec<u32> = arr_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(arr_decoded, vec![5, 4095]);
+
+        // Nested non-default bit layout inside Compound is preserved and decoded.
+        let mut cmp = Vec::new();
+        cmp.extend_from_slice(&class_word(6, 3, 1).to_le_bytes());
+        cmp.extend_from_slice(&4u32.to_le_bytes());
+        cmp.extend_from_slice(b"val\0");
+        cmp.push(0); // 1-byte member offset for total size 4
+        cmp.extend_from_slice(&data);
+        let (cmp_msg, cmp_tree) = parse_with_bit_layout(&mut Cursor::new(&cmp), cmp.len()).unwrap();
+        let cmp_tree = cmp_tree.expect("compound should carry nested bit layout");
+        let mut cmp_bytes = 0x1230u32.to_le_bytes().to_vec();
+        apply_bit_layout_tree_to_buffer(&cmp_msg.datatype, &cmp_tree, &mut cmp_bytes, true)
+            .unwrap();
+        assert_eq!(u32::from_ne_bytes(cmp_bytes.try_into().unwrap()), 0x123);
+
+        // Nested non-default bit layout inside Enum is preserved and decoded.
+        let mut enm = Vec::new();
+        enm.extend_from_slice(&class_word(8, 3, 1).to_le_bytes());
+        enm.extend_from_slice(&4u32.to_le_bytes());
+        enm.extend_from_slice(&data);
+        enm.extend_from_slice(b"ONE\0");
+        enm.extend_from_slice(&0x10u32.to_le_bytes());
+        let (enm_msg, enm_tree) = parse_with_bit_layout(&mut Cursor::new(&enm), enm.len()).unwrap();
+        let enm_tree = enm_tree.expect("enum should carry nested bit layout");
+        let mut enm_bytes = 0x0010u32.to_le_bytes().to_vec();
+        apply_bit_layout_tree_to_buffer(&enm_msg.datatype, &enm_tree, &mut enm_bytes, true)
+            .unwrap();
+        assert_eq!(u32::from_ne_bytes(enm_bytes.try_into().unwrap()), 1);
+
+        // Nested non-default bit layout inside VarLen remains unsupported.
+        let mut vl = Vec::new();
+        vl.extend_from_slice(&class_word(9, 1, 0).to_le_bytes());
+        vl.extend_from_slice(&16u32.to_le_bytes());
+        vl.extend_from_slice(&data);
         assert!(matches!(
-            parse(&mut Cursor::new(&arr), arr.len()),
+            parse(&mut Cursor::new(&vl), vl.len()),
             Err(Error::UnsupportedEncoding(_))
         ));
     }
@@ -1433,6 +1641,87 @@ mod tests {
                 (bo, bp, el, es, ml, ms, bias)
             );
         }
+    }
+
+    #[test]
+    fn parses_bfloat16_complex_and_v4_references() {
+        // bfloat16 little-endian and big-endian.
+        let mut bf_props = Vec::new();
+        bf_props.extend_from_slice(&0u16.to_le_bytes());
+        bf_props.extend_from_slice(&16u16.to_le_bytes());
+        bf_props.extend_from_slice(&[7, 8, 0, 7]);
+        bf_props.extend_from_slice(&127u32.to_le_bytes());
+        let bf_le = datatype_with_size(1, 0x20, 2, &bf_props);
+        let parsed = parse(&mut Cursor::new(&bf_le), bf_le.len()).unwrap();
+        assert_eq!(
+            parsed.datatype,
+            Datatype::BFloat16 {
+                byte_order: ByteOrder::LittleEndian
+            }
+        );
+        let bf_be = datatype_with_size(1, 0x21, 2, &bf_props);
+        let parsed_be = parse(&mut Cursor::new(&bf_be), bf_be.len()).unwrap();
+        assert_eq!(
+            parsed_be.datatype,
+            Datatype::BFloat16 {
+                byte_order: ByteOrder::BigEndian
+            }
+        );
+
+        // HDF5 2.0 H5T_COMPLEX (class 11) with f32 components.
+        let mut f32_props = Vec::new();
+        f32_props.extend_from_slice(&0u16.to_le_bytes());
+        f32_props.extend_from_slice(&32u16.to_le_bytes());
+        f32_props.extend_from_slice(&[23, 8, 0, 23]);
+        f32_props.extend_from_slice(&127u32.to_le_bytes());
+        let f32_dt = datatype_with_size(1, 0x20, 4, &f32_props);
+        let mut cplx = Vec::new();
+        cplx.extend_from_slice(&class_word(11, 5, 0).to_le_bytes());
+        cplx.extend_from_slice(&8u32.to_le_bytes());
+        cplx.extend_from_slice(&f32_dt);
+        let parsed_cplx = parse(&mut Cursor::new(&cplx), cplx.len()).unwrap();
+        assert_eq!(
+            parsed_cplx.datatype,
+            Datatype::Complex {
+                component_size: 4,
+                byte_order: ByteOrder::LittleEndian
+            }
+        );
+
+        // v4+ ReferenceType variants (Object2=2, DatasetRegion2=3, Attribute=4).
+        for (rtype, expected) in [
+            (2u32, ReferenceType::Object2),
+            (3, ReferenceType::DatasetRegion2),
+            (4, ReferenceType::Attribute),
+        ] {
+            let mut ref_dt = Vec::new();
+            ref_dt.extend_from_slice(&class_word(7, 4, rtype).to_le_bytes());
+            ref_dt.extend_from_slice(&64u32.to_le_bytes());
+            let parsed_ref = parse(&mut Cursor::new(&ref_dt), ref_dt.len()).unwrap();
+            assert_eq!(
+                parsed_ref.datatype,
+                Datatype::Reference {
+                    ref_type: expected,
+                    size: 64
+                }
+            );
+        }
+
+        // IEEE binary16 (_Float16) little-endian.
+        let mut f16_props = Vec::new();
+        f16_props.extend_from_slice(&0u16.to_le_bytes());
+        f16_props.extend_from_slice(&16u16.to_le_bytes());
+        f16_props.extend_from_slice(&[10, 5, 0, 10]);
+        f16_props.extend_from_slice(&15u32.to_le_bytes());
+        let f16_le = datatype_with_size(1, 0x20, 2, &f16_props);
+        let parsed_f16 = parse(&mut Cursor::new(&f16_le), f16_le.len()).unwrap();
+        assert_eq!(
+            parsed_f16.datatype,
+            Datatype::FloatingPoint {
+                size: 2,
+                byte_order: ByteOrder::LittleEndian
+            }
+        );
     }
 
     #[test]

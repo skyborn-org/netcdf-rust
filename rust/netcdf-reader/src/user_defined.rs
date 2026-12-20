@@ -96,7 +96,7 @@ impl<'a> NcValueView<'a> {
         }
     }
 
-    /// Decode this value as `f32`.
+    /// Decode this value as `f32` (widening IEEE `binary16` and `bfloat16` bit-exactly).
     pub fn f32(&self) -> Result<f32> {
         match self.dtype {
             Datatype::FloatingPoint {
@@ -106,6 +106,15 @@ impl<'a> NcValueView<'a> {
                 self.bytes,
                 *byte_order,
             )?)),
+            Datatype::FloatingPoint {
+                size: 2,
+                byte_order,
+            } => Ok(hdf5_reader::float16::f16_bits_to_f32(u16::from_ne_bytes(
+                read_ordered_bytes::<2>(self.bytes, *byte_order)?,
+            ))),
+            Datatype::BFloat16 { byte_order } => Ok(hdf5_reader::float16::bf16_bits_to_f32(
+                u16::from_ne_bytes(read_ordered_bytes::<2>(self.bytes, *byte_order)?),
+            )),
             other => Err(Error::TypeMismatch {
                 expected: "f32".to_string(),
                 actual: format!("{other:?}"),
@@ -481,6 +490,85 @@ fn decode_value(source: ValueSource<'_>, dtype: &Datatype, bytes: &[u8]) -> Resu
             *byte_order,
         )?),
         Datatype::FloatingPoint {
+            size: 2,
+            byte_order,
+        } => Ok(NcValue::Float(hdf5_reader::float16::f16_bits_to_f32(
+            u16::from_ne_bytes(read_ordered_bytes::<2>(bytes, *byte_order)?),
+        ))),
+        Datatype::BFloat16 { byte_order } => {
+            Ok(NcValue::Float(hdf5_reader::float16::bf16_bits_to_f32(
+                u16::from_ne_bytes(read_ordered_bytes::<2>(bytes, *byte_order)?),
+            )))
+        }
+        Datatype::Complex {
+            component_size: 2,
+            byte_order,
+        } => {
+            let re = hdf5_reader::float16::f16_bits_to_f32(u16::from_ne_bytes(
+                read_ordered_bytes::<2>(bytes, *byte_order)?,
+            ));
+            let im = hdf5_reader::float16::f16_bits_to_f32(u16::from_ne_bytes(
+                read_ordered_bytes::<2>(&bytes[2..], *byte_order)?,
+            ));
+            Ok(NcValue::Compound(vec![
+                NcCompoundValueField {
+                    name: "r".to_string(),
+                    value: NcValue::Float(re),
+                },
+                NcCompoundValueField {
+                    name: "i".to_string(),
+                    value: NcValue::Float(im),
+                },
+            ]))
+        }
+        Datatype::Complex {
+            component_size: 4,
+            byte_order,
+        } => {
+            let re = f32::from_ne_bytes(read_ordered_bytes::<4>(bytes, *byte_order)?);
+            let im = f32::from_ne_bytes(read_ordered_bytes::<4>(&bytes[4..], *byte_order)?);
+            Ok(NcValue::Compound(vec![
+                NcCompoundValueField {
+                    name: "r".to_string(),
+                    value: NcValue::Float(re),
+                },
+                NcCompoundValueField {
+                    name: "i".to_string(),
+                    value: NcValue::Float(im),
+                },
+            ]))
+        }
+        Datatype::Complex {
+            component_size: 8,
+            byte_order,
+        } => {
+            let re = f64::from_ne_bytes(read_ordered_bytes::<8>(bytes, *byte_order)?);
+            let im = f64::from_ne_bytes(read_ordered_bytes::<8>(&bytes[8..], *byte_order)?);
+            Ok(NcValue::Compound(vec![
+                NcCompoundValueField {
+                    name: "r".to_string(),
+                    value: NcValue::Double(re),
+                },
+                NcCompoundValueField {
+                    name: "i".to_string(),
+                    value: NcValue::Double(im),
+                },
+            ]))
+        }
+        Datatype::Bitfield { size, byte_order } if matches!(size, 1 | 2 | 4 | 8) => {
+            integer_to_value(crate::nc4::types::decode_fixed_point_integer(
+                bytes,
+                *size,
+                false,
+                *byte_order,
+            )?)
+        }
+        Datatype::Bitfield { size, .. } | Datatype::Reference { size, .. } => {
+            let len = usize::from(*size);
+            require_len(bytes, len, "bitfield/reference value")?;
+            Ok(NcValue::Opaque(bytes[..len].to_vec()))
+        }
+        Datatype::FloatingPoint {
             size: 4,
             byte_order,
         } => Ok(NcValue::Float(f32::from_ne_bytes(read_ordered_bytes::<4>(
@@ -638,6 +726,8 @@ fn value_size(source: ValueSource<'_>, dtype: &Datatype) -> Result<usize> {
         | Datatype::FloatingPoint { size, .. }
         | Datatype::Bitfield { size, .. }
         | Datatype::Reference { size, .. } => Ok(*size as usize),
+        Datatype::BFloat16 { .. } => Ok(2),
+        Datatype::Complex { component_size, .. } => Ok(usize::from(*component_size) * 2),
         Datatype::String {
             size: StringSize::Fixed(len),
             ..

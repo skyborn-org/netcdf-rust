@@ -60,16 +60,25 @@ pub(crate) const NC_PROPERTIES_VALUE: &str = concat!(
 );
 
 #[cfg(feature = "netcdf4")]
+pub use hdf5_writer::{
+    format_filter_id, registered_filter_name, supported_filters, FilterCapability,
+    FilterDescription as H5FilterDescription, FILTER_BITSHUFFLE as H5_FILTER_BITSHUFFLE,
+    FILTER_BLOSC as H5_FILTER_BLOSC, FILTER_BLOSC2 as H5_FILTER_BLOSC2,
+    FILTER_BZIP2 as H5_FILTER_BZIP2, FILTER_DEFLATE as H5_FILTER_DEFLATE,
+    FILTER_FLETCHER32 as H5_FILTER_FLETCHER32, FILTER_LZ4 as H5_FILTER_LZ4,
+    FILTER_NBIT as H5_FILTER_NBIT, FILTER_SCALEOFFSET as H5_FILTER_SCALEOFFSET,
+    FILTER_SHUFFLE as H5_FILTER_SHUFFLE, FILTER_SZ as H5_FILTER_SZ, FILTER_SZ3 as H5_FILTER_SZ3,
+    FILTER_SZIP as H5_FILTER_SZIP, FILTER_ZFP as H5_FILTER_ZFP, FILTER_ZSTD as H5_FILTER_ZSTD,
+};
+#[cfg(feature = "netcdf4")]
 use hdf5_writer::{
     AttributeBuilder as H5AttributeBuilder, ByteOrder as H5ByteOrder,
     CommittedDatatypeBuilder as H5CommittedDatatypeBuilder, CompoundField as H5CompoundField,
     DatasetBuilder as H5DatasetBuilder, Datatype as H5Datatype, EnumMember as H5EnumMember,
-    FillTime as H5FillTime, FilterDescription as H5FilterDescription, Hdf5Builder,
-    Hdf5Writer as H5FileWriter, ReferenceType as H5ReferenceType,
-    StringEncoding as H5StringEncoding, StringPadding as H5StringPadding,
-    StringSize as H5StringSize, VarLenKind as H5VarLenKind, WriteOptions as H5WriteOptions,
-    FILTER_DEFLATE as H5_FILTER_DEFLATE, FILTER_FLETCHER32 as H5_FILTER_FLETCHER32,
-    FILTER_SHUFFLE as H5_FILTER_SHUFFLE, UNLIMITED as H5_UNLIMITED,
+    FillTime as H5FillTime, Hdf5Builder, Hdf5Writer as H5FileWriter,
+    ReferenceType as H5ReferenceType, StringEncoding as H5StringEncoding,
+    StringPadding as H5StringPadding, StringSize as H5StringSize, VarLenKind as H5VarLenKind,
+    WriteOptions as H5WriteOptions, UNLIMITED as H5_UNLIMITED,
 };
 
 pub use io_guard::{FileLockingMode, GuardError, WriterGuards};
@@ -453,6 +462,8 @@ struct VariableStorageDef {
     shuffle: bool,
     deflate_level: Option<u8>,
     fletcher32: bool,
+    #[cfg(feature = "netcdf4")]
+    extra_filters: Vec<H5FilterDescription>,
     fill_mode: Option<NcFillMode>,
     fill_time: Option<NcFillTime>,
     #[cfg(feature = "netcdf4")]
@@ -461,7 +472,11 @@ struct VariableStorageDef {
 
 impl VariableStorageDef {
     fn has_filters(&self) -> bool {
-        self.shuffle || self.deflate_level.is_some() || self.fletcher32
+        #[cfg(feature = "netcdf4")]
+        let has_extra = !self.extra_filters.is_empty();
+        #[cfg(not(feature = "netcdf4"))]
+        let has_extra = false;
+        self.shuffle || self.deflate_level.is_some() || self.fletcher32 || has_extra
     }
 
     fn has_nc4_options(&self) -> bool {
@@ -749,6 +764,59 @@ impl NcFileBuilder {
         reject_scalar_filtered_variable(variable)?;
         variable.storage.fletcher32 = enabled;
         Ok(())
+    }
+
+    /// Attach an arbitrary HDF5 filter (e.g., Zstd, LZ4, BZip2, Blosc, Blosc2,
+    /// Bitshuffle, SZIP, N-Bit, ScaleOffset) to a NetCDF-4 variable. Fails early
+    /// with [`Error::UnsupportedFeature`] for unwritable filters.
+    #[cfg(feature = "netcdf4")]
+    pub fn add_variable_filter(
+        &mut self,
+        variable: VariableId,
+        filter: H5FilterDescription,
+    ) -> Result<()> {
+        let supported = supported_filters();
+        if !supported.iter().any(|c| c.id == filter.id && c.can_write) {
+            return Err(Error::UnsupportedFeature(format!(
+                "{} is not supported for writing",
+                format_filter_id(filter.id)
+            )));
+        }
+        let variable = self.variable_mut(variable)?;
+        reject_scalar_filtered_variable(variable)?;
+        variable.storage.extra_filters.push(filter);
+        Ok(())
+    }
+
+    /// Write typed `NcType::Compound` records using [`netcdf_core::NcValue::Compound`],
+    /// validating every field name, offset, size, and nested value before encoding.
+    pub fn write_compound_variable(
+        &mut self,
+        variable: VariableId,
+        records: &[netcdf_core::NcValue],
+    ) -> Result<()> {
+        let dtype = {
+            let var = self.variable(variable)?;
+            if !matches!(var.dtype, NcType::Compound { .. }) {
+                return Err(Error::TypeMismatch {
+                    expected: "Compound".into(),
+                    actual: format!("{:?}", var.dtype),
+                });
+            }
+            validate_fixed_width_user_defined_type(&var.dtype)?;
+            var.dtype.clone()
+        };
+        let record_size = dtype.size()?;
+        let mut encoded =
+            Vec::with_capacity(records.len().checked_mul(record_size).ok_or_else(|| {
+                Error::InvalidDefinition("compound variable byte size overflow".into())
+            })?);
+        for rec in records {
+            let mut slot = vec![0u8; record_size];
+            encode_typed_nc_value(&dtype, rec, &mut slot)?;
+            encoded.extend_from_slice(&slot);
+        }
+        self.write_user_defined_variable_bytes(variable, &encoded)
     }
 
     /// Configure file-level Classic / NetCDF-4 alignment layout hints.
@@ -4865,7 +4933,120 @@ fn nc4_variable_filters(variable: &VariableDef) -> Vec<H5FilterDescription> {
             client_data: Vec::new(),
         });
     }
+    filters.extend(variable.storage.extra_filters.iter().cloned());
     filters
+}
+
+fn encode_typed_nc_value(
+    dtype: &NcType,
+    value: &netcdf_core::NcValue,
+    out: &mut [u8],
+) -> Result<()> {
+    use netcdf_core::NcValue;
+    match (dtype, value) {
+        (NcType::Byte, NcValue::Byte(v)) => out[0] = *v as u8,
+        (NcType::UByte, NcValue::UByte(v)) | (NcType::Char, NcValue::Char(v)) => out[0] = *v,
+        (NcType::Short, NcValue::Short(v)) => out[..2].copy_from_slice(&v.to_le_bytes()),
+        (NcType::UShort, NcValue::UShort(v)) => out[..2].copy_from_slice(&v.to_le_bytes()),
+        (NcType::Int, NcValue::Int(v)) => out[..4].copy_from_slice(&v.to_le_bytes()),
+        (NcType::UInt, NcValue::UInt(v)) => out[..4].copy_from_slice(&v.to_le_bytes()),
+        (NcType::Int64, NcValue::Int64(v)) => out[..8].copy_from_slice(&v.to_le_bytes()),
+        (NcType::UInt64, NcValue::UInt64(v)) => out[..8].copy_from_slice(&v.to_le_bytes()),
+        (NcType::Float, NcValue::Float(v)) => out[..4].copy_from_slice(&v.to_le_bytes()),
+        (NcType::Double, NcValue::Double(v)) => out[..8].copy_from_slice(&v.to_le_bytes()),
+        (NcType::Opaque { size, .. }, NcValue::Opaque(bytes)) => {
+            if bytes.len() != *size as usize {
+                return Err(Error::DataLengthMismatch {
+                    expected: *size as usize,
+                    actual: bytes.len(),
+                });
+            }
+            out[..bytes.len()].copy_from_slice(bytes);
+        }
+        (NcType::Enum { base, .. }, NcValue::Enum(ev)) => {
+            let encoded = nc_enum_value_to_le_bytes(base, ev.value)?;
+            out[..encoded.len()].copy_from_slice(&encoded);
+        }
+        (NcType::Array { base, dims }, NcValue::Array(arr)) => {
+            if arr.dims != *dims {
+                return Err(Error::InvalidDefinition(format!(
+                    "compound array dims mismatch: expected {dims:?}, got {:?}",
+                    arr.dims
+                )));
+            }
+            let expected_elems = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| {
+                    let d_usize = usize::try_from(d).ok()?;
+                    acc.checked_mul(d_usize)
+                })
+                .ok_or_else(|| {
+                    Error::InvalidDefinition("compound array element count overflow".into())
+                })?;
+            if arr.values.len() != expected_elems {
+                return Err(Error::DataLengthMismatch {
+                    expected: expected_elems,
+                    actual: arr.values.len(),
+                });
+            }
+            let elem_size = base.size()?;
+            for (i, item) in arr.values.iter().enumerate() {
+                let start = i.checked_mul(elem_size).ok_or_else(|| {
+                    Error::InvalidDefinition("compound array offset overflow".into())
+                })?;
+                let end = start.checked_add(elem_size).ok_or_else(|| {
+                    Error::InvalidDefinition("compound array end overflow".into())
+                })?;
+                let out_len = out.len();
+                let dst = out
+                    .get_mut(start..end)
+                    .ok_or_else(|| Error::DataLengthMismatch {
+                        expected: end,
+                        actual: out_len,
+                    })?;
+                encode_typed_nc_value(base, item, dst)?;
+            }
+        }
+        (NcType::Compound { size, fields }, NcValue::Compound(vals)) => {
+            if vals.len() != fields.len() {
+                return Err(Error::InvalidDefinition(format!(
+                    "compound field count mismatch: expected {}, got {}",
+                    fields.len(),
+                    vals.len()
+                )));
+            }
+            let rec_size = *size as usize;
+            for f in fields {
+                let Some(v) = vals.iter().find(|entry| entry.name == f.name) else {
+                    return Err(Error::InvalidDefinition(format!(
+                        "missing compound field '{}'",
+                        f.name
+                    )));
+                };
+                let start = usize::try_from(f.offset).map_err(|_| {
+                    Error::InvalidDefinition("compound field offset overflow".into())
+                })?;
+                let len = f.dtype.size()?;
+                let end = start.checked_add(len).ok_or_else(|| {
+                    Error::InvalidDefinition("compound field end overflow".into())
+                })?;
+                if end > rec_size || end > out.len() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "compound field '{}' exceeds record size {rec_size}",
+                        f.name
+                    )));
+                }
+                encode_typed_nc_value(&f.dtype, &v.value, &mut out[start..end])?;
+            }
+        }
+        (expected, actual) => {
+            return Err(Error::TypeMismatch {
+                expected: format!("{expected:?}"),
+                actual: format!("{actual:?}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_supported_user_defined_type(dtype: &NcType) -> Result<()> {
@@ -5597,5 +5778,26 @@ mod endian_encoding_tests {
         check_slice::<u64>(&[0, 1, 0x0123_4567_89AB_CDEF, u64::MAX]);
         check_slice::<f32>(&[-1.5, 0.0, 3.25, f32::INFINITY]);
         check_slice::<f64>(&[-1.5, 0.0, std::f64::consts::PI, f64::NEG_INFINITY]);
+    }
+
+    #[test]
+    fn encode_typed_nc_value_rejects_short_array_payload() {
+        let arr_type = netcdf_core::NcType::Array {
+            base: Box::new(netcdf_core::NcType::Int),
+            dims: vec![2, 2],
+        };
+        let short_val = netcdf_core::NcValue::Array(netcdf_core::NcArrayValue {
+            dims: vec![2, 2],
+            values: vec![netcdf_core::NcValue::Int(1), netcdf_core::NcValue::Int(2)],
+        });
+        let mut out = [0u8; 16];
+        let err = super::encode_typed_nc_value(&arr_type, &short_val, &mut out).unwrap_err();
+        assert!(matches!(
+            err,
+            super::Error::DataLengthMismatch {
+                expected: 4,
+                actual: 2
+            }
+        ));
     }
 }

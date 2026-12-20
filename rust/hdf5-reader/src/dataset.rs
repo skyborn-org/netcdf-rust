@@ -866,7 +866,7 @@ pub struct Dataset {
     storage_dims: Option<Vec<u64>>,
     chunk_shape: Option<Vec<u64>>,
     pub(crate) datatype: Datatype,
-    bit_layout: Option<crate::messages::datatype::BitLayout>,
+    bit_layout: Option<crate::messages::datatype::BitLayoutTree>,
     pub(crate) layout: DataLayout,
     pub(crate) fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
     header_fill_time: FillTime,
@@ -958,7 +958,7 @@ pub(crate) struct DatasetTemplate {
     storage_dims: Option<Vec<u64>>,
     chunk_shape: Option<Vec<u64>>,
     datatype: Datatype,
-    bit_layout: Option<crate::messages::datatype::BitLayout>,
+    bit_layout: Option<crate::messages::datatype::BitLayoutTree>,
     layout: DataLayout,
     fill_value: Arc<OnceLock<Option<FillValueMessage>>>,
     header_fill_time: FillTime,
@@ -984,7 +984,7 @@ impl Dataset {
             storage_dims: template.storage_dims.clone(),
             chunk_shape: template.chunk_shape.clone(),
             datatype: template.datatype.clone(),
-            bit_layout: template.bit_layout,
+            bit_layout: template.bit_layout.clone(),
             layout: template.layout.clone(),
             fill_value: template.fill_value.clone(),
             header_fill_time: template.header_fill_time,
@@ -1007,7 +1007,7 @@ impl Dataset {
             storage_dims: self.storage_dims.clone(),
             chunk_shape: self.chunk_shape.clone(),
             datatype: self.datatype.clone(),
-            bit_layout: self.bit_layout,
+            bit_layout: self.bit_layout.clone(),
             layout: self.layout.clone(),
             fill_value: self.fill_value.clone(),
             header_fill_time: self.header_fill_time,
@@ -1093,7 +1093,7 @@ impl Dataset {
             storage_dims: None,
             chunk_shape,
             datatype: dt,
-            bit_layout: header.datatype_bit_layout,
+            bit_layout: header.datatype_bit_layout.clone(),
             layout,
             fill_value: fill_value_cell,
             header_fill_time,
@@ -5049,9 +5049,9 @@ impl Dataset {
         }
 
         let unpacked;
-        let raw = if let Some(layout) = self.bit_layout {
+        let raw = if let Some(layout) = &self.bit_layout {
             let mut copy = raw.to_vec();
-            crate::messages::datatype::apply_bit_layout_to_buffer(
+            crate::messages::datatype::apply_bit_layout_tree_to_buffer(
                 &self.datatype,
                 layout,
                 &mut copy,
@@ -5154,8 +5154,8 @@ impl Dataset {
     }
 
     fn decode_native_bytes(&self, bytes: &mut [u8]) -> Result<()> {
-        if let Some(layout) = self.bit_layout {
-            return crate::messages::datatype::apply_bit_layout_to_buffer(
+        if let Some(layout) = &self.bit_layout {
+            return crate::messages::datatype::apply_bit_layout_tree_to_buffer(
                 &self.datatype,
                 layout,
                 bytes,
@@ -5225,6 +5225,19 @@ fn convert_datatype_to_native_endian(
         | Datatype::FloatingPoint { size, byte_order }
         | Datatype::Bitfield { size, byte_order } => {
             swap_elements_to_native(bytes, count, *size as usize, *byte_order)
+        }
+        Datatype::BFloat16 { byte_order } => swap_elements_to_native(bytes, count, 2, *byte_order),
+        Datatype::Complex {
+            component_size,
+            byte_order,
+        } => {
+            let total_components = checked_mul_usize(count, 2, "complex component count")?;
+            swap_elements_to_native(
+                bytes,
+                total_components,
+                usize::from(*component_size),
+                *byte_order,
+            )
         }
         Datatype::Enum { base, .. } => {
             convert_datatype_to_native_endian(base, vlen_reference_size, bytes, count)
@@ -5394,6 +5407,8 @@ fn raw_element_size_for_datatype(dtype: &Datatype, vlen_reference_size: usize) -
         | Datatype::FloatingPoint { size, .. }
         | Datatype::Bitfield { size, .. }
         | Datatype::Reference { size, .. } => Ok(*size as usize),
+        Datatype::BFloat16 { .. } => Ok(2),
+        Datatype::Complex { component_size, .. } => Ok(usize::from(*component_size) * 2),
         Datatype::String {
             size: StringSize::Fixed(len),
             ..

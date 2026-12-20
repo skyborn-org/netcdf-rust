@@ -6,8 +6,9 @@
 use crate::error::{Error, Result};
 use crate::io::Cursor;
 
-use super::dataspace::{self, DataspaceMessage};
-use super::datatype::{self, Datatype};
+use super::dataspace::{self, DataspaceMessage, DataspaceType};
+use super::datatype::{self, BitLayoutTree, Datatype, DatatypeMessage};
+use super::shared::{self, SharedMessage};
 
 /// Parsed attribute message.
 #[derive(Debug, Clone)]
@@ -20,6 +21,65 @@ pub struct AttributeMessage {
     pub dataspace: DataspaceMessage,
     /// Raw attribute data (un-decoded bytes).
     pub raw_data: Vec<u8>,
+    /// Deferred shared datatype reference (attribute v2/v3 `flags & 0x01`).
+    pub(crate) pending_shared_datatype: Option<SharedMessage>,
+    /// Deferred shared dataspace reference (attribute v2/v3 `flags & 0x02`).
+    pub(crate) pending_shared_dataspace: Option<SharedMessage>,
+    /// Non-default datatype bit-layout tree pending deferred resolution.
+    pub(crate) pending_bit_layout: Option<BitLayoutTree>,
+    /// Expected datatype byte size when datatype is inline and dataspace is shared.
+    pub(crate) inline_dtype_size: Option<u32>,
+}
+
+impl AttributeMessage {
+    /// True when either datatype or dataspace requires object-header/SOHM resolution.
+    pub(crate) fn has_pending_shared(&self) -> bool {
+        self.pending_shared_datatype.is_some() || self.pending_shared_dataspace.is_some()
+    }
+
+    /// Finalize raw-data validation and bit-layout extraction after resolving any
+    /// shared datatype and/or dataspace references.
+    pub(crate) fn finalize_shared(
+        &mut self,
+        resolved_dt: Option<(DatatypeMessage, Option<BitLayoutTree>)>,
+        resolved_ds: Option<DataspaceMessage>,
+    ) -> Result<()> {
+        let dtype_size = if let Some((dt_msg, bit_layout)) = resolved_dt {
+            self.datatype = dt_msg.datatype;
+            self.pending_bit_layout = bit_layout;
+            dt_msg.size
+        } else {
+            self.inline_dtype_size.ok_or_else(|| {
+                Error::InvalidData(format!(
+                    "attribute '{}' missing resolved datatype size",
+                    self.name
+                ))
+            })?
+        };
+        if let Some(ds_msg) = resolved_ds {
+            self.dataspace = ds_msg;
+        }
+        let expected_len = attribute_raw_data_size(&self.dataspace, dtype_size)?;
+        if self.raw_data.len() < expected_len {
+            return Err(Error::InvalidData(format!(
+                "shared attribute '{}' raw data truncated: need {expected_len} bytes, have {}",
+                self.name,
+                self.raw_data.len()
+            )));
+        }
+        self.raw_data.truncate(expected_len);
+        if let Some(tree) = self.pending_bit_layout.take() {
+            datatype::apply_bit_layout_tree_to_buffer(
+                &self.datatype,
+                &tree,
+                &mut self.raw_data,
+                false,
+            )?;
+        }
+        self.pending_shared_datatype = None;
+        self.pending_shared_dataspace = None;
+        Ok(())
+    }
 }
 
 /// Parse an attribute message.
@@ -84,6 +144,10 @@ fn parse_v1(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
         datatype: dt_msg.datatype,
         dataspace: ds_msg,
         raw_data,
+        pending_shared_datatype: None,
+        pending_shared_dataspace: None,
+        pending_bit_layout: None,
+        inline_dtype_size: None,
     })
 }
 
@@ -93,28 +157,16 @@ fn parse_v2(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
     let name_size = cursor.read_u16_le()? as usize;
     let datatype_size = cursor.read_u16_le()? as usize;
     let dataspace_size = cursor.read_u16_le()? as usize;
-
-    // Name — NOT padded in v2
     let name = cursor.read_fixed_string(name_size)?;
-
-    // Datatype
-    let dt_start = cursor.position();
-    let (dt_msg, bit_layout) = datatype::parse_with_bit_layout(cursor, datatype_size)?;
-    if let Some(raw) = super::raw_bytes(cursor, dt_start, datatype_size) {
-        super::record_attribute_datatype(&name, raw);
-    }
-
-    // Dataspace
-    let ds_msg = dataspace::parse(cursor, offset_size, length_size, dataspace_size)?;
-
-    let raw_data = read_attribute_raw_data(cursor, &ds_msg, &dt_msg, bit_layout)?;
-
-    Ok(AttributeMessage {
+    parse_v2_v3_body(
+        cursor,
+        flags,
         name,
-        datatype: dt_msg.datatype,
-        dataspace: ds_msg,
-        raw_data,
-    })
+        datatype_size,
+        dataspace_size,
+        offset_size,
+        length_size,
+    )
 }
 
 fn parse_v3(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result<AttributeMessage> {
@@ -124,27 +176,109 @@ fn parse_v3(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result
     let dataspace_size = cursor.read_u16_le()? as usize;
     let _name_encoding = cursor.read_u8()?;
     check_flags(flags, 3)?;
-
-    // Name — NOT padded in v3
     let name = cursor.read_fixed_string(name_size)?;
+    parse_v2_v3_body(
+        cursor,
+        flags,
+        name,
+        datatype_size,
+        dataspace_size,
+        offset_size,
+        length_size,
+    )
+}
 
-    // Datatype
-    let dt_start = cursor.position();
-    let (dt_msg, bit_layout) = datatype::parse_with_bit_layout(cursor, datatype_size)?;
-    if let Some(raw) = super::raw_bytes(cursor, dt_start, datatype_size) {
-        super::record_attribute_datatype(&name, raw);
+fn parse_v2_v3_body(
+    cursor: &mut Cursor<'_>,
+    flags: u8,
+    name: String,
+    datatype_size: usize,
+    dataspace_size: usize,
+    offset_size: u8,
+    length_size: u8,
+) -> Result<AttributeMessage> {
+    let shared_dt = (flags & 0x01) != 0;
+    let shared_ds = (flags & 0x02) != 0;
+
+    let (dt_msg, bit_layout, pending_shared_datatype) = if shared_dt {
+        let sm = shared::parse(
+            cursor,
+            super::MSG_DATATYPE,
+            offset_size,
+            length_size,
+            datatype_size,
+        )?;
+        (None, None, Some(sm))
+    } else {
+        let dt_start = cursor.position();
+        let (dt_msg, bit_layout) = datatype::parse_with_bit_layout(cursor, datatype_size)?;
+        if let Some(raw) = super::raw_bytes(cursor, dt_start, datatype_size) {
+            super::record_attribute_datatype(&name, raw);
+        }
+        (Some(dt_msg), bit_layout, None)
+    };
+
+    let (ds_msg, pending_shared_dataspace) = if shared_ds {
+        let sm = shared::parse(
+            cursor,
+            super::MSG_DATASPACE,
+            offset_size,
+            length_size,
+            dataspace_size,
+        )?;
+        (None, Some(sm))
+    } else {
+        (
+            Some(dataspace::parse(
+                cursor,
+                offset_size,
+                length_size,
+                dataspace_size,
+            )?),
+            None,
+        )
+    };
+
+    if let (Some(dt_msg), Some(ds_msg)) = (&dt_msg, &ds_msg) {
+        let raw_data = read_attribute_raw_data(cursor, ds_msg, dt_msg, bit_layout)?;
+        return Ok(AttributeMessage {
+            name,
+            datatype: dt_msg.datatype.clone(),
+            dataspace: ds_msg.clone(),
+            raw_data,
+            pending_shared_datatype: None,
+            pending_shared_dataspace: None,
+            pending_bit_layout: None,
+            inline_dtype_size: None,
+        });
     }
 
-    // Dataspace
-    let ds_msg = dataspace::parse(cursor, offset_size, length_size, dataspace_size)?;
-
-    let raw_data = read_attribute_raw_data(cursor, &ds_msg, &dt_msg, bit_layout)?;
-
+    let remaining = cursor.remaining() as usize;
+    let raw_data = if remaining > 0 {
+        cursor.read_bytes(remaining)?.to_vec()
+    } else {
+        Vec::new()
+    };
+    let inline_dtype_size = dt_msg.as_ref().map(|m| m.size);
+    let placeholder_dt = dt_msg.map(|m| m.datatype).unwrap_or(Datatype::Opaque {
+        size: 1,
+        tag: "HDF5_SHARED_PENDING".into(),
+    });
+    let placeholder_ds = ds_msg.unwrap_or(DataspaceMessage {
+        rank: 0,
+        dims: Vec::new(),
+        max_dims: None,
+        dataspace_type: DataspaceType::Null,
+    });
     Ok(AttributeMessage {
         name,
-        datatype: dt_msg.datatype,
-        dataspace: ds_msg,
+        datatype: placeholder_dt,
+        dataspace: placeholder_ds,
         raw_data,
+        pending_shared_datatype,
+        pending_shared_dataspace,
+        pending_bit_layout: bit_layout,
+        inline_dtype_size,
     })
 }
 
@@ -152,7 +286,7 @@ fn read_attribute_raw_data(
     cursor: &mut Cursor<'_>,
     ds_msg: &DataspaceMessage,
     dt_msg: &datatype::DatatypeMessage,
-    bit_layout: Option<datatype::BitLayout>,
+    bit_layout: Option<BitLayoutTree>,
 ) -> Result<Vec<u8>> {
     let data_size = attribute_raw_data_size(ds_msg, dt_msg.size)?;
     let mut raw_data = if data_size > 0 {
@@ -160,10 +294,10 @@ fn read_attribute_raw_data(
     } else {
         vec![]
     };
-    if let Some(layout) = bit_layout {
+    if let Some(tree) = bit_layout {
         // Preserve the datatype's byte order so Attribute::read_scalar/read_1d
         // does not double-swap big-endian values.
-        datatype::apply_bit_layout_to_buffer(&dt_msg.datatype, layout, &mut raw_data, false)?;
+        datatype::apply_bit_layout_tree_to_buffer(&dt_msg.datatype, &tree, &mut raw_data, false)?;
     }
     Ok(raw_data)
 }
@@ -174,11 +308,6 @@ fn check_flags(flags: u8, version: u8) -> Result<()> {
     if flags & !0x03 != 0 {
         return Err(Error::InvalidData(format!(
             "reserved flags {flags:#04x} in attribute v{version}"
-        )));
-    }
-    if flags != 0 {
-        return Err(Error::UnsupportedEncoding(format!(
-            "shared datatype/dataspace in attribute v{version} is not supported"
         )));
     }
     Ok(())
@@ -253,11 +382,34 @@ mod tests {
                     "v{version}: {err}"
                 );
             }
-            // Shared datatype or dataspace: the inline fields are not there.
+            // Shared datatype or dataspace (flags 0x01..=0x03) parse cleanly and defer resolution.
             for flags in [0x01, 0x02, 0x03] {
-                let data = attr(version, flags);
-                let err = parse(&mut Cursor::new(&data), 8, 8, data.len()).unwrap_err();
-                assert!(err.to_string().contains("shared"), "v{version}: {err}");
+                let mut data = vec![version, flags];
+                data.extend_from_slice(&4u16.to_le_bytes());
+                let dt_bytes = if (flags & 0x01) != 0 {
+                    vec![3, 1, 1, 2, 3, 4, 5, 6, 7, 8]
+                } else {
+                    u32_le_datatype()
+                };
+                let ds_bytes = if (flags & 0x02) != 0 {
+                    vec![3, 2, 0, 0x10, 0, 0, 0, 0, 0, 0]
+                } else {
+                    scalar_dataspace()
+                };
+                data.extend_from_slice(&(dt_bytes.len() as u16).to_le_bytes());
+                data.extend_from_slice(&(ds_bytes.len() as u16).to_le_bytes());
+                if version == 3 {
+                    data.push(0x00);
+                }
+                data.extend_from_slice(b"abc\0");
+                data.extend_from_slice(&dt_bytes);
+                data.extend_from_slice(&ds_bytes);
+                data.extend_from_slice(&99u32.to_le_bytes());
+                let msg = parse(&mut Cursor::new(&data), 8, 8, data.len()).unwrap();
+                assert!(msg.has_pending_shared(), "v{version} flags={flags:#x}");
+                assert_eq!(msg.pending_shared_datatype.is_some(), (flags & 0x01) != 0);
+                assert_eq!(msg.pending_shared_dataspace.is_some(), (flags & 0x02) != 0);
+                assert_eq!(msg.raw_data, 99u32.to_le_bytes());
             }
         }
     }
@@ -352,11 +504,29 @@ mod tests {
     }
 
     #[test]
-    fn shared_v3_attribute_encodings_are_unsupported_not_corrupt() {
+    fn shared_v3_attribute_encodings_defer_resolution_cleanly() {
         for flags in [1, 2, 3] {
-            let data = v3_attr(flags);
-            let err = parse(&mut Cursor::new(&data), 8, 8, data.len()).unwrap_err();
-            assert!(matches!(err, Error::UnsupportedEncoding(_)), "{err}");
+            let mut data = vec![0x03, flags];
+            data.extend_from_slice(&4u16.to_le_bytes());
+            let dt_bytes = if (flags & 0x01) != 0 {
+                vec![3, 2, 0x40, 0x10, 0, 0, 0, 0, 0, 0]
+            } else {
+                u32_le_datatype()
+            };
+            let ds_bytes = if (flags & 0x02) != 0 {
+                vec![3, 1, 8, 7, 6, 5, 4, 3, 2, 1]
+            } else {
+                scalar_dataspace()
+            };
+            data.extend_from_slice(&(dt_bytes.len() as u16).to_le_bytes());
+            data.extend_from_slice(&(ds_bytes.len() as u16).to_le_bytes());
+            data.push(0x00);
+            data.extend_from_slice(b"abc\0");
+            data.extend_from_slice(&dt_bytes);
+            data.extend_from_slice(&ds_bytes);
+            data.extend_from_slice(&99u32.to_le_bytes());
+            let msg = parse(&mut Cursor::new(&data), 8, 8, data.len()).unwrap();
+            assert!(msg.has_pending_shared());
         }
     }
 

@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use netcdf_core::{NcAttrValue, NcAttribute, NcType};
+use netcdf_ops::filters::{
+    filter_name as rs_filter_name, supported_filters as rs_supported_filters,
+    write_netcdf_with_encoding as rs_write_netcdf, VariableWriteSpec,
+};
 use netcdf_ops::ops::{
     concat_netcdf as rs_concat, convert_netcdf_kind as rs_convert, subset_netcdf as rs_subset,
     ConcatMode, ConcatOptions, ConvertOptions, SlabSpec, SubsetOptions, VarOverride,
@@ -32,6 +36,178 @@ use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+
+fn extract_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
+    if let Ok(s) = obj.extract::<String>() {
+        return Ok(NcAttrValue::Chars(s));
+    }
+    if let Ok(v) = obj.extract::<Vec<String>>() {
+        return Ok(NcAttrValue::Strings(v));
+    }
+    if let Ok(b) = obj.extract::<bool>() {
+        return Ok(NcAttrValue::Bytes(vec![i8::from(b)]));
+    }
+    if let Ok(v) = obj.extract::<i64>() {
+        return Ok(NcAttrValue::Int64s(vec![v]));
+    }
+    if let Ok(v) = obj.extract::<f64>() {
+        return Ok(NcAttrValue::Doubles(vec![v]));
+    }
+    if let Ok(v) = obj.extract::<Vec<i64>>() {
+        return Ok(NcAttrValue::Int64s(v));
+    }
+    if let Ok(v) = obj.extract::<Vec<f64>>() {
+        return Ok(NcAttrValue::Doubles(v));
+    }
+    Err(PyValueError::new_err(format!(
+        "unsupported attribute value: {obj}"
+    )))
+}
+
+fn extract_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>> {
+    let Some(dict) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(dict.len());
+    for (k, v) in dict.iter() {
+        out.push(NcAttribute {
+            name: k.extract()?,
+            value: extract_attr_value(&v)?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_simple_dtype(tag: &str) -> PyResult<NcType> {
+    match tag.trim() {
+        "i1" | "int8" => Ok(NcType::Byte),
+        "u1" | "uint8" => Ok(NcType::UByte),
+        "S1" | "c" | "char" => Ok(NcType::Char),
+        "i2" | "int16" => Ok(NcType::Short),
+        "u2" | "uint16" => Ok(NcType::UShort),
+        "i4" | "int32" => Ok(NcType::Int),
+        "u4" | "uint32" => Ok(NcType::UInt),
+        "i8" | "int64" => Ok(NcType::Int64),
+        "u8" | "uint64" => Ok(NcType::UInt64),
+        "f4" | "float32" => Ok(NcType::Float),
+        "f8" | "float64" => Ok(NcType::Double),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported write dtype '{other}'"
+        ))),
+    }
+}
+
+#[pyfunction]
+fn supported_filters<'py>(py: Python<'py>) -> PyResult<Py<PyList>> {
+    let list = PyList::empty(py);
+    for cap in rs_supported_filters() {
+        let d = PyDict::new(py);
+        d.set_item("id", cap.id)?;
+        d.set_item("name", cap.name)?;
+        d.set_item("can_read", cap.can_read)?;
+        d.set_item("can_write", cap.can_write)?;
+        list.append(d)?;
+    }
+    Ok(list.unbind())
+}
+
+#[pyfunction]
+fn filter_name(id: u16) -> Option<&'static str> {
+    rs_filter_name(id)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, dims, variables, *, global_attrs=None, format="NETCDF4"))]
+fn write_netcdf_with_encoding(
+    py: Python<'_>,
+    path: &str,
+    dims: Vec<(String, u64, bool)>,
+    variables: Vec<Bound<'_, PyDict>>,
+    global_attrs: Option<Bound<'_, PyDict>>,
+    format: &str,
+) -> PyResult<()> {
+    let fmt = common_parse_format(format).map_err(ops_err_to_py)?;
+    let g_attrs = extract_attrs(global_attrs)?;
+    let mut specs = Vec::with_capacity(variables.len());
+    for vd in variables {
+        let name: String = vd
+            .get_item("name")?
+            .ok_or_else(|| PyValueError::new_err("variable spec missing 'name'"))?
+            .extract()?;
+        let vdims: Vec<String> = vd
+            .get_item("dims")?
+            .ok_or_else(|| PyValueError::new_err("variable spec missing 'dims'"))?
+            .extract()?;
+        let dtype_tag: String = vd
+            .get_item("dtype")?
+            .ok_or_else(|| PyValueError::new_err("variable spec missing 'dtype'"))?
+            .extract()?;
+        let dtype = parse_simple_dtype(&dtype_tag)?;
+        let data_obj = vd
+            .get_item("data")?
+            .ok_or_else(|| PyValueError::new_err("variable spec missing 'data'"))?;
+        let data_le: Vec<u8> = data_obj.extract()?;
+        let chunks: Option<Vec<u64>> = vd
+            .get_item("chunks")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let compression: Option<String> = vd
+            .get_item("compression")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let complevel: Option<u32> = vd
+            .get_item("complevel")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let shuffle: Option<bool> = vd
+            .get_item("shuffle")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let blosc_shuffle: Option<i64> = vd
+            .get_item("blosc_shuffle")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let blocksize: Option<u32> = vd
+            .get_item("blocksize")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let fletcher32: Option<bool> = vd
+            .get_item("fletcher32")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let v_attrs = match vd.get_item("attrs")? {
+            Some(o) if !o.is_none() => extract_attrs(Some(o.cast::<PyDict>()?.clone()))?,
+            _ => Vec::new(),
+        };
+        specs.push(VariableWriteSpec {
+            name,
+            dims: vdims,
+            dtype,
+            data_le,
+            chunks,
+            compression,
+            complevel,
+            shuffle,
+            blosc_shuffle,
+            blocksize,
+            fletcher32,
+            attrs: v_attrs,
+        });
+    }
+    let out_path = PathBuf::from(path);
+    py.detach(move || rs_write_netcdf(&out_path, &dims, &specs, &g_attrs, fmt))
+        .map_err(|err| match &err {
+            OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
+            _ => ops_err_to_py(err),
+        })
+}
 
 fn ops_err_to_py(err: OpsError) -> PyErr {
     match &err {
@@ -713,10 +889,10 @@ fn extract_py_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>
             }
         } else if let Ok(f) = v.extract::<f64>() {
             NcAttrValue::Doubles(vec![f])
-        } else if let Ok(vs) = v.extract::<Vec<f64>>() {
-            NcAttrValue::Doubles(vs)
         } else if let Ok(vs) = v.extract::<Vec<i64>>() {
             NcAttrValue::Int64s(vs)
+        } else if let Ok(vs) = v.extract::<Vec<f64>>() {
+            NcAttrValue::Doubles(vs)
         } else {
             return Err(PyValueError::new_err(format!(
                 "unsupported attribute value type for '{name}'"
@@ -1014,5 +1190,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(create_virtual_variable, m)?)?;
     m.add_function(wrap_pyfunction!(aggregate_netcdf, m)?)?;
     m.add_function(wrap_pyfunction!(write_netcdf_dataset, m)?)?;
+    m.add_function(wrap_pyfunction!(supported_filters, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_name, m)?)?;
+    m.add_function(wrap_pyfunction!(write_netcdf_with_encoding, m)?)?;
     Ok(())
 }

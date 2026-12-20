@@ -126,7 +126,7 @@ fn decompress_inner(
 
     if params.class == CLASS_FLOAT && params.scale_type == SCALE_FLOAT_ESCALE {
         return Err(Error::UnsupportedFilter(
-            "scaleoffset float E-scale (unimplemented in upstream HDF5 H5Zscaleoffset.c)".into(),
+            "scaleoffset float E-scale (explicitly unimplemented in upstream HDFGroup/hdf5 src/H5Zscaleoffset.c:1207-1209)".into(),
         ));
     }
 
@@ -389,7 +389,7 @@ fn postprocess_floats(
 ) -> Result<()> {
     if params.scale_type != SCALE_FLOAT_DSCALE {
         return Err(Error::UnsupportedFilter(
-            "scaleoffset float E-scale (unimplemented in upstream HDF5 H5Zscaleoffset.c)".into(),
+            "scaleoffset float E-scale (explicitly unimplemented in upstream HDFGroup/hdf5 src/H5Zscaleoffset.c:1207-1209)".into(),
         ));
     }
 

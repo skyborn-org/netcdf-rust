@@ -4,7 +4,15 @@
 use std::io::{Read, Write};
 
 use flate2::{write::ZlibEncoder, Compression};
-use hdf5_core::{fletcher32, FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE};
+use hdf5_core::blosc::{self as core_blosc, BloscCname, BloscCodecs, BloscShuffle};
+use hdf5_core::codec::{format_filter_id, CodecError, CodecResult, FilterCapability};
+#[cfg(feature = "lz4")]
+use hdf5_core::FILTER_LZ4;
+use hdf5_core::{
+    fletcher32, FilterDescription, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2,
+    FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE,
+    FILTER_SZIP, FILTER_ZSTD,
+};
 
 use crate::{Error, Result};
 
@@ -234,8 +242,90 @@ fn apply_one_filter(
             fletcher32_into(src, dst);
             Ok(())
         }
+        FILTER_ZSTD => {
+            let encoded = hdf5_core::zstd::compress(src, false)
+                .map_err(|e| Error::InvalidDefinition(format!("Zstd encode failed: {e}")))?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_BZIP2 => {
+            let level = filter.client_data.first().copied().unwrap_or(9);
+            let encoded = hdf5_core::bzip2::compress(src, level)
+                .map_err(|e| Error::InvalidDefinition(format!("BZip2 encode failed: {e}")))?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        #[cfg(feature = "lz4")]
+        FILTER_LZ4 => {
+            let block_size = filter.client_data.first().copied().unwrap_or(0) as usize;
+            let encoded = hdf5_core::lz4_frame::compress_framed(src, block_size, |blk| {
+                lz4_flex::compress(blk)
+            })
+            .map_err(|e| Error::InvalidDefinition(format!("LZ4 encode failed: {e}")))?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_BLOSC | FILTER_BLOSC2 => {
+            let (cname, clevel, shuffle, typesize, blocksize) =
+                parse_blosc_cd_values(&filter.client_data, element_size)?;
+            let codecs = writer_blosc_codecs();
+            let encoded = if filter.id == FILTER_BLOSC2 {
+                core_blosc::compress_blosc2(
+                    src, cname, clevel, shuffle, typesize, blocksize, &codecs,
+                )
+            } else {
+                core_blosc::compress(src, cname, clevel, shuffle, typesize, blocksize, &codecs)
+            }
+            .map_err(map_codec_err)?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_BITSHUFFLE => {
+            #[cfg(feature = "lz4")]
+            let lz4_cb = hdf5_core::bitshuffle::Lz4BlockCodec {
+                decompress: &lz4_decompress_block,
+                compress: &lz4_compress_block,
+            };
+            #[cfg(feature = "lz4")]
+            let lz4_opt = Some(&lz4_cb);
+            #[cfg(not(feature = "lz4"))]
+            let lz4_opt = None;
+            let encoded = hdf5_core::bitshuffle::compress_filter(
+                src,
+                &filter.client_data,
+                element_size,
+                lz4_opt,
+            )
+            .map_err(map_codec_err)?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_SZIP => {
+            let encoded = crate::filters_ccsds::compress(src, &filter.client_data)?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_NBIT => {
+            let encoded = crate::filters_packed::compress_nbit(src, &filter.client_data)?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_SCALEOFFSET => {
+            let encoded = crate::filters_packed::compress_scaleoffset(src, &filter.client_data)?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
         other => Err(Error::UnsupportedFeature(format!(
-            "HDF5 filter id {other} is not implemented for writing"
+            "{} is not implemented for writing",
+            format_filter_id(other)
         ))),
     }
 }
@@ -288,9 +378,47 @@ pub(crate) fn reverse_write_filters(
                 unshuffle_into(&current, &mut out, width);
                 out
             }
+            FILTER_ZSTD => {
+                hdf5_core::zstd::decompress(&current, expected_len).map_err(map_codec_err)?
+            }
+            FILTER_BZIP2 => {
+                hdf5_core::bzip2::decompress(&current, expected_len).map_err(map_codec_err)?
+            }
+            #[cfg(feature = "lz4")]
+            FILTER_LZ4 => {
+                hdf5_core::lz4_frame::decompress_framed(&current, Some(expected_len), |blk, sz| {
+                    lz4_flex::decompress(blk, sz)
+                        .map_err(|e| CodecError::Invalid(format!("LZ4: {e}")))
+                })
+                .map_err(map_codec_err)?
+            }
+            FILTER_BLOSC | FILTER_BLOSC2 => {
+                core_blosc::decompress(&current, expected_len, &writer_blosc_codecs())
+                    .map_err(map_codec_err)?
+            }
+            FILTER_BITSHUFFLE => {
+                #[cfg(feature = "lz4")]
+                let lz4_cb = hdf5_core::bitshuffle::Lz4BlockCodec {
+                    decompress: &lz4_decompress_block,
+                    compress: &lz4_compress_block,
+                };
+                #[cfg(feature = "lz4")]
+                let lz4_opt = Some(&lz4_cb);
+                #[cfg(not(feature = "lz4"))]
+                let lz4_opt = None;
+                hdf5_core::bitshuffle::decompress_filter(
+                    &current,
+                    &filter.client_data,
+                    element_size,
+                    expected_len,
+                    lz4_opt,
+                )
+                .map_err(map_codec_err)?
+            }
             other => {
                 return Err(Error::UnsupportedFeature(format!(
-                    "HDF5 filter id {other} is not implemented for region updates"
+                    "{} is not implemented for region updates",
+                    format_filter_id(other)
                 )));
             }
         };
@@ -469,4 +597,88 @@ where
         DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
         &producer,
     )
+}
+
+fn map_codec_err(err: CodecError) -> Error {
+    match err {
+        CodecError::Unsupported(msg) => Error::UnsupportedFeature(msg),
+        CodecError::Invalid(msg) => Error::InvalidDefinition(msg),
+        CodecError::ChecksumMismatch { expected, actual } => Error::InvalidDefinition(format!(
+            "checksum mismatch: expected {expected:#010x}, got {actual:#010x}"
+        )),
+    }
+}
+
+#[cfg(feature = "lz4")]
+fn lz4_decompress_block(payload: &[u8], expected_len: usize) -> CodecResult<Vec<u8>> {
+    lz4_flex::block::decompress(payload, expected_len)
+        .map_err(|e| CodecError::Invalid(format!("LZ4 block decode error: {e}")))
+}
+
+#[cfg(feature = "lz4")]
+fn lz4_compress_block(payload: &[u8]) -> Vec<u8> {
+    lz4_flex::block::compress(payload)
+}
+
+fn zlib_decompress_block(payload: &[u8], expected_len: usize) -> CodecResult<Vec<u8>> {
+    let mut dec = flate2::read::ZlibDecoder::new(payload);
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_len.min(payload.len().saturating_mul(1024)))
+        .map_err(|_| CodecError::Invalid("Blosc zlib output reservation failed".into()))?;
+    dec.by_ref()
+        .take((expected_len as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| CodecError::Invalid(format!("Blosc zlib decode error: {e}")))?;
+    Ok(out)
+}
+
+fn zlib_compress_block(payload: &[u8], clevel: u32) -> CodecResult<Vec<u8>> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(clevel.min(9)));
+    enc.write_all(payload)
+        .map_err(|e| CodecError::Invalid(format!("Blosc zlib encode error: {e}")))?;
+    enc.finish()
+        .map_err(|e| CodecError::Invalid(format!("Blosc zlib finish error: {e}")))
+}
+
+fn writer_blosc_codecs<'a>() -> BloscCodecs<'a> {
+    #[cfg(feature = "lz4")]
+    {
+        BloscCodecs {
+            lz4_decompress: Some(&lz4_decompress_block),
+            lz4_compress: Some(&lz4_compress_block),
+            zlib_decompress: Some(&zlib_decompress_block),
+            zlib_compress: Some(&zlib_compress_block),
+        }
+    }
+    #[cfg(not(feature = "lz4"))]
+    {
+        BloscCodecs {
+            lz4_decompress: None,
+            lz4_compress: None,
+            zlib_decompress: Some(&zlib_decompress_block),
+            zlib_compress: Some(&zlib_compress_block),
+        }
+    }
+}
+
+/// Parse HDF5 Blosc/Blosc2 `cd_values = [ver, ver_lz, typesize, nbytes, clevel, shuffle, compcode]`.
+pub(crate) fn parse_blosc_cd_values(
+    cd: &[u32],
+    fallback_element_size: usize,
+) -> Result<(BloscCname, u32, BloscShuffle, usize, usize)> {
+    let typesize = match cd.get(2).copied() {
+        Some(ts) if ts > 0 => ts as usize,
+        _ => fallback_element_size.max(1),
+    };
+    let clevel = cd.get(4).copied().unwrap_or(5).min(9);
+    let shuffle = BloscShuffle::from_v2_int(i64::from(cd.get(5).copied().unwrap_or(1)))
+        .map_err(map_codec_err)?;
+    let compcode = cd.get(6).copied().unwrap_or(5); // default zstd when unspecified
+    let cname = BloscCname::from_hdf5_compcode(compcode).map_err(map_codec_err)?;
+    Ok((cname, clevel, shuffle, typesize, 0))
+}
+
+/// Built-in writer filter capabilities exposed for preflight validation and diagnostics.
+pub fn supported_filters() -> Vec<FilterCapability> {
+    hdf5_core::codec::builtin_filter_capabilities(cfg!(feature = "lz4"))
 }

@@ -234,7 +234,7 @@ pub(crate) fn parse_message_with_bit_layout(
     cursor: &mut Cursor<'_>,
     offset_size: u8,
     length_size: u8,
-) -> Result<(HdfMessage, Option<datatype::BitLayout>)> {
+) -> Result<(HdfMessage, Option<datatype::BitLayoutTree>)> {
     // Short-circuit for NIL (padding) messages.
     if type_id == MSG_NIL {
         if msg_size > 0 {

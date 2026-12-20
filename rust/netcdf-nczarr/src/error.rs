@@ -37,5 +37,17 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
+impl From<hdf5_core::codec::CodecError> for Error {
+    fn from(err: hdf5_core::codec::CodecError) -> Self {
+        match err {
+            hdf5_core::codec::CodecError::ChecksumMismatch { expected, actual } => {
+                Self::ChecksumMismatch { expected, actual }
+            }
+            hdf5_core::codec::CodecError::Invalid(msg)
+            | hdf5_core::codec::CodecError::Unsupported(msg) => Self::Codec(msg),
+        }
+    }
+}
+
 /// Convenience result alias for `netcdf-nczarr`.
 pub type Result<T> = std::result::Result<T, Error>;

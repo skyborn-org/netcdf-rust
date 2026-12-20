@@ -51,6 +51,10 @@ pub use error::{Error, Result};
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::error as hdf5_error;
 #[cfg(feature = "netcdf4")]
+pub use hdf5_reader::filters::{
+    format_filter_id, registered_filter_name, supported_filters, FilterCapability,
+};
+#[cfg(feature = "netcdf4")]
 pub use hdf5_reader::storage::DynStorage;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
@@ -69,6 +73,8 @@ pub use io_guard::{
     FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
     GuardError, IoRetryPolicy, ResolvedStorageKind,
 };
+#[cfg(feature = "netcdf4")]
+pub use nc4::types::{complex_compound_kind, ComplexKind};
 #[cfg(feature = "remote")]
 pub use netcdf_dap::transport::{AuthConfig, HttpClientConfig, RetryPolicy};
 #[cfg(feature = "remote")]
@@ -754,6 +760,19 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => Ok(None),
             NcFileInner::Nc4(n) => n.chunk_manifest(name).map(Some),
+        }
+    }
+
+    /// Return HDF5 filter descriptors configured on `name` paired with canonical
+    /// registered names when known. Returns empty for Classic files.
+    #[cfg(feature = "netcdf4")]
+    pub fn variable_filters(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(u16, Option<&'static str>, Vec<u32>)>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(Vec::new()),
+            NcFileInner::Nc4(n) => n.variable_filters(name),
         }
     }
 

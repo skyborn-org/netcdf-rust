@@ -30,7 +30,7 @@ use std::collections::VecDeque;
 use crate::checksum::jenkins_lookup3;
 use crate::error::{Error, Result};
 use crate::io::{u64_to_usize, usize_to_u64, Cursor};
-use crate::messages::datatype::BitLayout;
+use crate::messages::datatype::BitLayoutTree;
 use crate::messages::shared::SharedMessage;
 use crate::messages::{parse_message_with_bit_layout, HdfMessage};
 use crate::storage::Storage;
@@ -137,7 +137,7 @@ pub struct ObjectHeader {
     /// "times stored" flag is set).
     pub modification_time: Option<u32>,
     /// Non-default top-level bit layout for the object's datatype message, if any.
-    pub(crate) datatype_bit_layout: Option<BitLayout>,
+    pub(crate) datatype_bit_layout: Option<BitLayoutTree>,
 }
 
 impl ObjectHeader {
@@ -220,7 +220,7 @@ impl ObjectHeader {
                             self.messages = std::mem::take(&mut resolved);
                         })?;
                     let target_bit_layout = if message_type == crate::messages::MSG_DATATYPE {
-                        target_header.datatype_bit_layout
+                        target_header.datatype_bit_layout.clone()
                     } else {
                         None
                     };
@@ -259,7 +259,7 @@ impl ObjectHeader {
         mut resolve_sohm: F,
     ) -> Result<()>
     where
-        F: FnMut(&[u8], u16) -> Result<Option<(HdfMessage, Option<BitLayout>)>>,
+        F: FnMut(&[u8], u16) -> Result<Option<(HdfMessage, Option<BitLayoutTree>)>>,
     {
         let old_messages = std::mem::take(&mut self.messages);
         let mut resolved = Vec::with_capacity(old_messages.len());
@@ -280,7 +280,7 @@ impl ObjectHeader {
                         self.messages = std::mem::take(&mut resolved);
                     })?;
                     let target_bit_layout = if message_type == crate::messages::MSG_DATATYPE {
-                        target_header.datatype_bit_layout
+                        target_header.datatype_bit_layout.clone()
                     } else {
                         None
                     };
@@ -312,11 +312,114 @@ impl ObjectHeader {
                         )));
                     }
                 }
+                HdfMessage::Attribute(mut attr) if attr.has_pending_shared() => {
+                    let resolved_dt = if let Some(sm) = attr.pending_shared_datatype.take() {
+                        match Self::resolve_one_shared_storage(
+                            sm,
+                            storage,
+                            offset_size,
+                            length_size,
+                            max_header_bytes,
+                            &mut resolve_sohm,
+                        ) {
+                            Ok((HdfMessage::Datatype(dt_msg), bl)) => Some((dt_msg, bl)),
+                            Ok(other) => {
+                                self.messages = resolved;
+                                return Err(Error::InvalidData(format!(
+                                    "shared attribute '{}' datatype resolved to unexpected message {other:?}",
+                                    attr.name
+                                )));
+                            }
+                            Err(err) => {
+                                self.messages = resolved;
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let resolved_ds = if let Some(sm) = attr.pending_shared_dataspace.take() {
+                        match Self::resolve_one_shared_storage(
+                            sm,
+                            storage,
+                            offset_size,
+                            length_size,
+                            max_header_bytes,
+                            &mut resolve_sohm,
+                        ) {
+                            Ok((HdfMessage::Dataspace(ds_msg), _)) => Some(ds_msg),
+                            Ok(other) => {
+                                self.messages = resolved;
+                                return Err(Error::InvalidData(format!(
+                                    "shared attribute '{}' dataspace resolved to unexpected message {other:?}",
+                                    attr.name
+                                )));
+                            }
+                            Err(err) => {
+                                self.messages = resolved;
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Err(err) = attr.finalize_shared(resolved_dt, resolved_ds) {
+                        self.messages = resolved;
+                        return Err(err);
+                    }
+                    resolved.push(HdfMessage::Attribute(attr));
+                }
                 other => resolved.push(other),
             }
         }
         self.messages = resolved;
         Ok(())
+    }
+
+    fn resolve_one_shared_storage<F>(
+        shared: SharedMessage,
+        storage: &dyn Storage,
+        offset_size: u8,
+        length_size: u8,
+        max_header_bytes: usize,
+        resolve_sohm: &mut F,
+    ) -> Result<(HdfMessage, Option<BitLayoutTree>)>
+    where
+        F: FnMut(&[u8], u16) -> Result<Option<(HdfMessage, Option<BitLayoutTree>)>>,
+    {
+        match shared {
+            SharedMessage::SharedInOhdr {
+                message_type,
+                address,
+            } => {
+                let target_header = Self::parse_at_storage_with_limit(
+                    storage,
+                    address,
+                    offset_size,
+                    length_size,
+                    max_header_bytes,
+                )?;
+                let target_bit_layout = if message_type == crate::messages::MSG_DATATYPE {
+                    target_header.datatype_bit_layout.clone()
+                } else {
+                    None
+                };
+                let Some(target_msg) = select_shared_message(target_header, message_type) else {
+                    return Err(Error::InvalidData(format!(
+                        "shared object header at {address:#x} contains no message of type {message_type:#x}"
+                    )));
+                };
+                Ok((target_msg, target_bit_layout))
+            }
+            SharedMessage::SharedInSohm {
+                message_type,
+                heap_id,
+            } => resolve_sohm(&heap_id, message_type)?.ok_or_else(|| {
+                Error::Other(format!(
+                    "SOHM entry for message type {message_type:#x} not found"
+                ))
+            }),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -354,7 +457,7 @@ impl ObjectHeader {
 
         let mut messages: Vec<HdfMessage> = Vec::with_capacity(usize::from(num_messages));
         let mut continuations: VecDeque<(u64, u64)> = VecDeque::new();
-        let mut datatype_bit_layout: Option<BitLayout> = None;
+        let mut datatype_bit_layout: Option<BitLayoutTree> = None;
 
         Self::read_v1_messages(
             base,
@@ -423,7 +526,7 @@ impl ObjectHeader {
         let first_chunk = storage.read_range(address, first_chunk_len)?;
         let mut messages = Vec::with_capacity(usize::from(num_messages));
         let mut continuations = VecDeque::new();
-        let mut datatype_bit_layout: Option<BitLayout> = None;
+        let mut datatype_bit_layout: Option<BitLayoutTree> = None;
         Self::read_v1_messages_from_slice(
             checked_slice(first_chunk.as_ref(), 16, first_chunk_len)?,
             offset_size,
@@ -473,7 +576,7 @@ impl ObjectHeader {
         length_size: u8,
         messages: &mut Vec<HdfMessage>,
         continuations: &mut VecDeque<(u64, u64)>,
-        datatype_bit_layout: &mut Option<BitLayout>,
+        datatype_bit_layout: &mut Option<BitLayoutTree>,
     ) -> Result<()> {
         let mut cursor = base.at_offset(start)?;
 
@@ -630,7 +733,7 @@ impl ObjectHeader {
 
         let mut messages: Vec<HdfMessage> = Vec::new();
         let mut continuations: VecDeque<(u64, u64)> = VecDeque::new();
-        let mut datatype_bit_layout: Option<BitLayout> = None;
+        let mut datatype_bit_layout: Option<BitLayoutTree> = None;
 
         Self::read_v2_messages(
             base,
@@ -756,7 +859,7 @@ impl ObjectHeader {
 
         let mut messages = Vec::new();
         let mut continuations = VecDeque::new();
-        let mut datatype_bit_layout: Option<BitLayout> = None;
+        let mut datatype_bit_layout: Option<BitLayoutTree> = None;
         Self::read_v2_messages_from_slice(
             checked_slice(chunk.as_ref(), messages_start, chunk0_end)?,
             offset_size,
@@ -809,7 +912,7 @@ impl ObjectHeader {
         length_size: u8,
         messages: &mut Vec<HdfMessage>,
         continuations: &mut VecDeque<(u64, u64)>,
-        datatype_bit_layout: &mut Option<BitLayout>,
+        datatype_bit_layout: &mut Option<BitLayoutTree>,
     ) -> Result<()> {
         let msg_data_size = msg_data.len();
         let is_shared = (msg_flags & 0x02) != 0;
@@ -861,7 +964,7 @@ impl ObjectHeader {
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
         continuations: &mut VecDeque<(u64, u64)>,
-        datatype_bit_layout: &mut Option<BitLayout>,
+        datatype_bit_layout: &mut Option<BitLayoutTree>,
     ) -> Result<()> {
         let mut cursor = base.at_offset(start)?;
 
@@ -927,7 +1030,7 @@ impl ObjectHeader {
         length_size: u8,
         messages: &mut Vec<HdfMessage>,
         continuations: &mut VecDeque<(u64, u64)>,
-        datatype_bit_layout: &mut Option<BitLayout>,
+        datatype_bit_layout: &mut Option<BitLayoutTree>,
     ) -> Result<()> {
         let mut cursor = Cursor::new(data);
         while cursor.remaining() >= 8 {
@@ -971,7 +1074,7 @@ impl ObjectHeader {
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
         continuations: &mut VecDeque<(u64, u64)>,
-        datatype_bit_layout: &mut Option<BitLayout>,
+        datatype_bit_layout: &mut Option<BitLayoutTree>,
     ) -> Result<()> {
         let mut cursor = Cursor::new(data);
         let min_envelope: u64 = if creation_order_tracked { 6 } else { 4 };
@@ -1035,7 +1138,7 @@ impl ObjectHeader {
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
         continuations: &mut VecDeque<(u64, u64)>,
-        datatype_bit_layout: &mut Option<BitLayout>,
+        datatype_bit_layout: &mut Option<BitLayoutTree>,
     ) -> Result<()> {
         let cont_length = checked_usize(cont_length, "v2 object header continuation length")?;
         let chunk = storage.read_range(cont_offset, cont_length)?;
@@ -1084,7 +1187,7 @@ impl ObjectHeader {
         creation_order_tracked: bool,
         messages: &mut Vec<HdfMessage>,
         continuations: &mut VecDeque<(u64, u64)>,
-        datatype_bit_layout: &mut Option<BitLayout>,
+        datatype_bit_layout: &mut Option<BitLayoutTree>,
     ) -> Result<()> {
         let mut cursor = base.at_offset(cont_offset)?;
 
