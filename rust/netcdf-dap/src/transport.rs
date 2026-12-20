@@ -3,12 +3,15 @@
 
 use crate::error::{Error, Result};
 use crate::limits::DapLimits;
+use crate::tls::{TlsConnector, TlsStream};
 use crate::url::ParsedUrl;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// HTTP method used by DAP and range-request operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,8 +272,41 @@ impl RetryPolicy {
     }
 }
 
+/// Configuration for per-origin HTTP/1.1 keep-alive connection pooling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionPoolConfig {
+    /// Whether idle HTTP/1.1 connections are retained and reused across requests.
+    pub enabled: bool,
+    /// Maximum idle connections cached per `(scheme, host, port)` origin.
+    pub max_idle_per_origin: usize,
+    /// Maximum total idle connections retained across all origins.
+    pub max_idle_total: usize,
+    /// Evict pooled connections idle longer than this duration.
+    pub idle_timeout: Duration,
+}
+
+impl Default for ConnectionPoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_idle_per_origin: 8,
+            max_idle_total: 32,
+            idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+impl ConnectionPoolConfig {
+    fn is_active(&self) -> bool {
+        self.enabled
+            && self.max_idle_per_origin > 0
+            && self.max_idle_total > 0
+            && !self.idle_timeout.is_zero()
+    }
+}
+
 /// Configuration for [`StdHttpTransport`] (strictly direct-only; never reads proxy env vars).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClientConfig {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
@@ -280,6 +316,30 @@ pub struct HttpClientConfig {
     pub retry: RetryPolicy,
     pub follow_redirects: bool,
     pub use_cookies: bool,
+    /// Optional pluggable TLS connector enabling direct `https://` without OpenSSL.
+    pub tls_connector: Option<Arc<dyn TlsConnector>>,
+    /// Per-origin HTTP/1.1 keep-alive connection pooling settings.
+    pub pool: ConnectionPoolConfig,
+}
+
+impl fmt::Debug for HttpClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClientConfig")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("user_agent", &self.user_agent)
+            .field("auth", &self.auth)
+            .field("extra_headers", &self.extra_headers)
+            .field("retry", &self.retry)
+            .field("follow_redirects", &self.follow_redirects)
+            .field("use_cookies", &self.use_cookies)
+            .field(
+                "tls_connector",
+                &self.tls_connector.as_ref().map(|_| "<TlsConnector>"),
+            )
+            .field("pool", &self.pool)
+            .finish()
+    }
 }
 
 impl Default for HttpClientConfig {
@@ -293,6 +353,8 @@ impl Default for HttpClientConfig {
             retry: RetryPolicy::default(),
             follow_redirects: true,
             use_cookies: true,
+            tls_connector: None,
+            pool: ConnectionPoolConfig::default(),
         }
     }
 }
@@ -397,14 +459,161 @@ impl CookieJar {
     }
 }
 
-/// Direct-only blocking HTTP/1.1 client built solely on `std::net::TcpStream`.
+type OriginKey = (String, String, u16);
+
+enum TransportStream {
+    Plain(TcpStream),
+    Tls(Box<dyn TlsStream>),
+}
+
+impl TransportStream {
+    fn set_timeouts(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => {
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))
+            }
+            Self::Tls(s) => {
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))
+            }
+        }
+    }
+
+    fn close_gracefully(&mut self) {
+        if let Self::Tls(s) = self {
+            let _ = s.close_notify();
+        }
+    }
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+struct PooledConn {
+    stream: TransportStream,
+    idle_since: Instant,
+}
+
+#[derive(Default)]
+struct PoolState {
+    by_origin: HashMap<OriginKey, VecDeque<PooledConn>>,
+    total_idle: usize,
+    reused_count: u64,
+    opened_count: u64,
+}
+
+impl PoolState {
+    fn evict_expired(&mut self, idle_timeout: Duration, now: Instant) {
+        let mut removed = 0usize;
+        self.by_origin.retain(|_, queue| {
+            queue.retain(|conn| {
+                let keep = now.saturating_duration_since(conn.idle_since) < idle_timeout;
+                if !keep {
+                    removed += 1;
+                }
+                keep
+            });
+            !queue.is_empty()
+        });
+        self.total_idle = self.total_idle.saturating_sub(removed);
+    }
+
+    fn checkout(&mut self, key: &OriginKey, idle_timeout: Duration) -> Option<TransportStream> {
+        let now = Instant::now();
+        let queue = self.by_origin.get_mut(key)?;
+        while let Some(mut conn) = queue.pop_back() {
+            self.total_idle = self.total_idle.saturating_sub(1);
+            if now.saturating_duration_since(conn.idle_since) < idle_timeout {
+                self.reused_count = self.reused_count.saturating_add(1);
+                if queue.is_empty() {
+                    self.by_origin.remove(key);
+                }
+                return Some(conn.stream);
+            }
+            conn.stream.close_gracefully();
+        }
+        self.by_origin.remove(key);
+        None
+    }
+
+    fn checkin(&mut self, key: OriginKey, mut stream: TransportStream, cfg: &ConnectionPoolConfig) {
+        let now = Instant::now();
+        self.evict_expired(cfg.idle_timeout, now);
+        if self.total_idle >= cfg.max_idle_total {
+            // Evict the oldest idle entry from any origin to preserve the global cap.
+            let oldest_key = self
+                .by_origin
+                .iter()
+                .filter_map(|(k, q)| q.front().map(|c| (k.clone(), c.idle_since)))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k);
+            if let Some(evict_key) = oldest_key {
+                if let Some(q) = self.by_origin.get_mut(&evict_key) {
+                    if let Some(mut evicted) = q.pop_front() {
+                        evicted.stream.close_gracefully();
+                        self.total_idle = self.total_idle.saturating_sub(1);
+                    }
+                    if q.is_empty() {
+                        self.by_origin.remove(&evict_key);
+                    }
+                }
+            }
+        }
+        if self.total_idle >= cfg.max_idle_total {
+            stream.close_gracefully();
+            return;
+        }
+        let queue = self.by_origin.entry(key).or_default();
+        while queue.len() >= cfg.max_idle_per_origin {
+            if let Some(mut evicted) = queue.pop_front() {
+                evicted.stream.close_gracefully();
+                self.total_idle = self.total_idle.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        queue.push_back(PooledConn {
+            stream,
+            idle_since: now,
+        });
+        self.total_idle = self.total_idle.saturating_add(1);
+    }
+}
+
+/// Direct-only blocking HTTP/1.1 client built on `std::net::TcpStream` with an
+/// optional pluggable [`TlsConnector`] for `https://` and bounded per-origin
+/// keep-alive connection pooling.
 ///
 /// Does not read `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`. Plain `http://` is
-/// supported natively; `https://` returns [`Error::Unsupported`] so callers can
-/// plug in a TLS-capable [`DapTransport`].
+/// supported natively; `https://` requires [`HttpClientConfig::tls_connector`]
+/// (returning [`Error::Unsupported`] when unset).
 pub struct StdHttpTransport {
     config: HttpClientConfig,
     cookies: CookieJar,
+    pool: Mutex<PoolState>,
 }
 
 impl StdHttpTransport {
@@ -412,22 +621,39 @@ impl StdHttpTransport {
         Self {
             config,
             cookies: CookieJar::default(),
+            pool: Mutex::new(PoolState::default()),
         }
     }
 
-    fn execute_once(
-        &self,
-        url: &ParsedUrl,
-        request: &DapRequest,
-        limits: &DapLimits,
-        include_auth: bool,
-    ) -> Result<DapResponse> {
-        if url.scheme != "http" {
-            return Err(Error::Unsupported(format!(
-                "StdHttpTransport supports direct http:// only; scheme '{}' requires a custom TLS DapTransport",
-                url.scheme
-            )));
-        }
+    /// Number of idle keep-alive connections currently cached in the pool.
+    pub fn pool_idle_count(&self) -> usize {
+        self.pool.lock().map(|g| g.total_idle).unwrap_or(0)
+    }
+
+    /// Cumulative number of requests dispatched over reused pooled connections.
+    pub fn pool_reused_count(&self) -> u64 {
+        self.pool.lock().map(|g| g.reused_count).unwrap_or(0)
+    }
+
+    /// Cumulative number of newly opened TCP/TLS connections.
+    pub fn pool_opened_count(&self) -> u64 {
+        self.pool.lock().map(|g| g.opened_count).unwrap_or(0)
+    }
+
+    fn connect_stream(&self, url: &ParsedUrl, io_timeout: Duration) -> Result<TransportStream> {
+        let tls_opt = match url.scheme.as_str() {
+            "http" => None,
+            "https" => Some(self.config.tls_connector.as_ref().ok_or_else(|| {
+                Error::Unsupported(
+                    "https:// requires HttpClientConfig::tls_connector (e.g. a rustls TlsConnector) or a custom DapTransport".to_string(),
+                )
+            })?),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "StdHttpTransport supports http:// and https:// (with TlsConnector) only; scheme '{other}' is unsupported"
+                )));
+            }
+        };
 
         let addr = (url.host.as_str(), url.port)
             .to_socket_addrs()
@@ -435,43 +661,90 @@ impl StdHttpTransport {
             .next()
             .ok_or_else(|| Error::InvalidUrl(format!("could not resolve host '{}'", url.host)))?;
 
-        let mut stream = TcpStream::connect_timeout(&addr, self.config.connect_timeout)?;
-        let io_timeout = if request.timeout.is_zero() {
-            self.config.read_timeout
-        } else {
-            request.timeout
-        };
-        stream.set_read_timeout(Some(io_timeout))?;
-        stream.set_write_timeout(Some(io_timeout))?;
+        let tcp = TcpStream::connect_timeout(&addr, self.config.connect_timeout)?;
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(io_timeout))?;
+        tcp.set_write_timeout(Some(io_timeout))?;
 
+        let stream = match tls_opt {
+            None => TransportStream::Plain(tcp),
+            Some(connector) => {
+                let tls_stream = connector.connect(&url.host, tcp)?;
+                let wrapped = TransportStream::Tls(tls_stream);
+                wrapped.set_timeouts(io_timeout)?;
+                wrapped
+            }
+        };
+        if let Ok(mut guard) = self.pool.lock() {
+            guard.opened_count = guard.opened_count.saturating_add(1);
+        }
+        Ok(stream)
+    }
+
+    fn build_request_bytes(
+        &self,
+        url: &ParsedUrl,
+        request: &DapRequest,
+        include_auth: bool,
+        keep_alive: bool,
+    ) -> Result<(Vec<u8>, bool)> {
+        let mut req_keep_alive = keep_alive;
+        let conn_val = if keep_alive { "keep-alive" } else { "close" };
         let mut headers = vec![
             ("Host".to_string(), url.host_header()),
             ("User-Agent".to_string(), self.config.user_agent.clone()),
             ("Accept".to_string(), "*/*".to_string()),
-            ("Connection".to_string(), "close".to_string()),
+            ("Connection".to_string(), conn_val.to_string()),
         ];
+
+        let mut push_dedup = |k: &str, v: &str| {
+            if k.eq_ignore_ascii_case("host") {
+                return;
+            }
+            if k.eq_ignore_ascii_case("connection") {
+                if v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                {
+                    req_keep_alive = false;
+                    upsert_header(&mut headers, "Connection", "close");
+                } else {
+                    upsert_header(&mut headers, "Connection", conn_val);
+                }
+                return;
+            }
+            upsert_header(&mut headers, k, v);
+        };
 
         if include_auth {
             if let Some(auth) = &self.config.auth {
-                headers.push(auth.to_header()?);
+                let (ak, av) = auth.to_header()?;
+                push_dedup(&ak, &av);
             }
             for (k, v) in &self.config.extra_headers {
-                headers.push((k.clone(), v.clone()));
+                push_dedup(k, v);
             }
             for (k, v) in &request.headers {
-                headers.push((k.clone(), v.clone()));
+                push_dedup(k, v);
             }
         } else {
             // On cross-origin redirects, forward only safe non-credential headers.
             for (k, v) in &request.headers {
                 if is_safe_cross_origin_header(k) {
-                    headers.push((k.clone(), v.clone()));
+                    push_dedup(k, v);
                 }
             }
         }
-        if self.config.use_cookies {
+        if include_auth && self.config.use_cookies {
             if let Some(cookie_val) = self.cookies.cookie_header(url) {
-                headers.push(("Cookie".to_string(), cookie_val));
+                if let Some((_, existing)) = headers
+                    .iter_mut()
+                    .find(|(hk, _)| hk.eq_ignore_ascii_case("cookie"))
+                {
+                    existing.push_str("; ");
+                    existing.push_str(&cookie_val);
+                } else {
+                    headers.push(("Cookie".to_string(), cookie_val));
+                }
             }
         }
 
@@ -488,11 +761,84 @@ impl StdHttpTransport {
             raw_req.push_str("\r\n");
         }
         raw_req.push_str("\r\n");
+        Ok((raw_req.into_bytes(), req_keep_alive))
+    }
 
-        stream.write_all(raw_req.as_bytes())?;
-        stream.flush()?;
+    fn execute_once(
+        &self,
+        url: &ParsedUrl,
+        request: &DapRequest,
+        limits: &DapLimits,
+        include_auth: bool,
+    ) -> Result<DapResponse> {
+        let io_timeout = if request.timeout.is_zero() {
+            self.config.read_timeout
+        } else {
+            request.timeout
+        };
+        let pool_active = self.config.pool.is_active();
+        let (raw_req, keep_alive) =
+            self.build_request_bytes(url, request, include_auth, pool_active)?;
+        let origin_key: OriginKey = (url.scheme.clone(), url.host.to_ascii_lowercase(), url.port);
 
-        read_http_response(&mut stream, limits, request.method == HttpMethod::Head)
+        let mut retried_stale = false;
+        loop {
+            let pooled = if pool_active && !retried_stale {
+                self.pool
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.checkout(&origin_key, self.config.pool.idle_timeout))
+            } else {
+                None
+            };
+            let reused = pooled.is_some();
+            let mut stream = match pooled {
+                Some(mut s) => {
+                    if let Err(err) = s.set_timeouts(io_timeout) {
+                        s.close_gracefully();
+                        if !retried_stale {
+                            retried_stale = true;
+                            continue;
+                        }
+                        return Err(Error::Io(err));
+                    }
+                    s
+                }
+                None => self.connect_stream(url, io_timeout)?,
+            };
+
+            let write_res = stream.write_all(&raw_req).and_then(|()| stream.flush());
+            if let Err(err) = write_res {
+                stream.close_gracefully();
+                if reused && !retried_stale && is_stale_io_error(&err) {
+                    retried_stale = true;
+                    continue;
+                }
+                return Err(Error::Io(err));
+            }
+
+            match read_http_response_inner(&mut stream, limits, request.method == HttpMethod::Head)
+            {
+                Ok((resp, reusable)) => {
+                    if keep_alive && reusable {
+                        if let Ok(mut guard) = self.pool.lock() {
+                            guard.checkin(origin_key, stream, &self.config.pool);
+                        }
+                    } else {
+                        stream.close_gracefully();
+                    }
+                    return Ok(resp);
+                }
+                Err((err, stale)) => {
+                    stream.close_gracefully();
+                    if reused && !retried_stale && stale {
+                        retried_stale = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
     }
 
     fn execute_with_redirects(
@@ -637,7 +983,18 @@ where
     }
 }
 
-fn validate_header_pair(name: &str, value: &str) -> Result<()> {
+fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        *existing = value.to_string();
+    } else {
+        headers.push((name.to_string(), value.to_string()));
+    }
+}
+
+pub(crate) fn validate_header_pair(name: &str, value: &str) -> Result<()> {
     if name.is_empty()
         || name.contains('\r')
         || name.contains('\n')
@@ -702,11 +1059,40 @@ pub fn parse_content_length_value(value: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-fn read_http_response(
+fn is_stale_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn response_allows_keep_alive(version: &str, headers: &[(String, String)]) -> bool {
+    let mut saw_keep_alive = false;
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        for tok in v.split(',') {
+            let t = tok.trim();
+            if t.eq_ignore_ascii_case("close") {
+                return false;
+            }
+            if t.eq_ignore_ascii_case("keep-alive") {
+                saw_keep_alive = true;
+            }
+        }
+    }
+    version == "HTTP/1.1" || saw_keep_alive
+}
+
+fn read_http_response_inner(
     stream: &mut impl Read,
     limits: &DapLimits,
     skip_body: bool,
-) -> Result<DapResponse> {
+) -> std::result::Result<(DapResponse, bool), (Error, bool)> {
     let mut buf = Vec::with_capacity(4096);
     let mut temp = [0u8; 4096];
     let mut scan_from = 0usize;
@@ -715,19 +1101,27 @@ fn read_http_response(
             break pos;
         }
         if buf.len() >= limits.max_header_bytes {
-            return Err(Error::LimitExceeded {
-                label: "max_header_bytes",
-                actual: u64::try_from(buf.len()).unwrap_or(u64::MAX),
-                limit: u64::try_from(limits.max_header_bytes).unwrap_or(u64::MAX),
-            });
+            return Err((
+                Error::LimitExceeded {
+                    label: "max_header_bytes",
+                    actual: u64::try_from(buf.len()).unwrap_or(u64::MAX),
+                    limit: u64::try_from(limits.max_header_bytes).unwrap_or(u64::MAX),
+                },
+                false,
+            ));
         }
         let remain = limits.max_header_bytes.saturating_sub(buf.len());
         let to_read = temp.len().min(remain);
         let slice = temp.get_mut(..to_read).unwrap_or(&mut []);
-        let n = stream.read(slice)?;
+        let n = stream.read(slice).map_err(|err| {
+            let stale = buf.is_empty() && is_stale_io_error(&err);
+            (Error::Io(err), stale)
+        })?;
         if n == 0 {
-            return Err(Error::InvalidPayload(
-                "HTTP connection closed before end of headers".to_string(),
+            let stale = buf.is_empty();
+            return Err((
+                Error::InvalidPayload("HTTP connection closed before end of headers".to_string()),
+                stale,
             ));
         }
         scan_from = buf.len().saturating_sub(3);
@@ -737,25 +1131,36 @@ fn read_http_response(
 
     let header_bytes = buf.get(..header_end).unwrap_or(&[]);
     let body_prefix = buf.get(header_end + 4..).unwrap_or(&[]);
-    let header_text = std::str::from_utf8(header_bytes)
-        .map_err(|_| Error::InvalidPayload("HTTP headers are not valid UTF-8".to_string()))?;
+    let header_text = std::str::from_utf8(header_bytes).map_err(|_| {
+        (
+            Error::InvalidPayload("HTTP headers are not valid UTF-8".to_string()),
+            false,
+        )
+    })?;
 
     let mut lines = header_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| Error::InvalidPayload("missing HTTP status line".to_string()))?;
+    let status_line = lines.next().ok_or_else(|| {
+        (
+            Error::InvalidPayload("missing HTTP status line".to_string()),
+            false,
+        )
+    })?;
     let mut status_parts = status_line.splitn(3, ' ');
     let version = status_parts.next().unwrap_or("");
     if !version.starts_with("HTTP/1.") {
-        return Err(Error::InvalidPayload(format!(
-            "unsupported HTTP response version '{version}'"
-        )));
+        return Err((
+            Error::InvalidPayload(format!("unsupported HTTP response version '{version}'")),
+            false,
+        ));
     }
     let status = status_parts
         .next()
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| {
-            Error::InvalidPayload(format!("invalid HTTP status line '{status_line}'"))
+            (
+                Error::InvalidPayload(format!("invalid HTTP status line '{status_line}'")),
+                false,
+            )
         })?;
     let reason = status_parts.next().unwrap_or("").to_string();
 
@@ -765,22 +1170,28 @@ fn read_http_response(
             continue;
         }
         if headers.len() >= limits.max_headers {
-            return Err(Error::LimitExceeded {
-                label: "max_headers",
-                actual: u64::try_from(headers.len() + 1).unwrap_or(u64::MAX),
-                limit: u64::try_from(limits.max_headers).unwrap_or(u64::MAX),
-            });
+            return Err((
+                Error::LimitExceeded {
+                    label: "max_headers",
+                    actual: u64::try_from(headers.len() + 1).unwrap_or(u64::MAX),
+                    limit: u64::try_from(limits.max_headers).unwrap_or(u64::MAX),
+                },
+                false,
+            ));
         }
-        let (k, v) = line
-            .split_once(':')
-            .ok_or_else(|| Error::InvalidPayload(format!("malformed HTTP header '{line}'")))?;
+        let (k, v) = line.split_once(':').ok_or_else(|| {
+            (
+                Error::InvalidPayload(format!("malformed HTTP header '{line}'")),
+                false,
+            )
+        })?;
         headers.push((k.trim().to_string(), v.trim().to_string()));
     }
 
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
-    let content_length = parse_content_length(&headers)?;
+    let content_length = parse_content_length(&headers).map_err(|e| (e, false))?;
 
     let mut reader = PrefixedReader {
         prefix: body_prefix,
@@ -788,23 +1199,32 @@ fn read_http_response(
         inner: stream,
     };
 
-    let body = if skip_body || matches!(status, 204 | 304) {
-        Vec::new()
+    let (body, framed_clean) = if skip_body || matches!(status, 204 | 304) {
+        (Vec::new(), body_prefix.is_empty())
     } else if is_chunked {
-        read_chunked_body(&mut reader, limits, headers.len())?
+        let data = read_chunked_body(&mut reader, limits, headers.len()).map_err(|e| (e, false))?;
+        (data, !reader.has_unconsumed_prefix())
     } else if let Some(len) = content_length {
-        limits.check_response_bytes(len)?;
-        read_exact_bounded(&mut reader, len)?
+        limits.check_response_bytes(len).map_err(|e| (e, false))?;
+        let data = read_exact_bounded(&mut reader, len).map_err(|e| (e, false))?;
+        (data, !reader.has_unconsumed_prefix())
     } else {
-        read_to_end_bounded(&mut reader, limits)?
+        let data = read_to_end_bounded(&mut reader, limits).map_err(|e| (e, false))?;
+        (data, false)
     };
 
-    Ok(DapResponse {
-        status,
-        reason,
-        headers,
-        body,
-    })
+    let has_dual_framing = is_chunked && content_length.is_some();
+    let reusable =
+        !has_dual_framing && framed_clean && response_allows_keep_alive(version, &headers);
+    Ok((
+        DapResponse {
+            status,
+            reason,
+            headers,
+            body,
+        },
+        reusable,
+    ))
 }
 
 fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
@@ -873,6 +1293,12 @@ struct PrefixedReader<'a, R> {
     prefix: &'a [u8],
     offset: usize,
     inner: &'a mut R,
+}
+
+impl<R> PrefixedReader<'_, R> {
+    fn has_unconsumed_prefix(&self) -> bool {
+        self.offset < self.prefix.len()
+    }
 }
 
 impl<R: Read> Read for PrefixedReader<'_, R> {
@@ -1003,7 +1429,7 @@ fn read_chunked_body(
     Ok(out)
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -1031,4 +1457,273 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PassThroughTls(TcpStream);
+
+    impl Read for PassThroughTls {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for PassThroughTls {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl TlsStream for PassThroughTls {
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(timeout)
+        }
+
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.0.set_write_timeout(timeout)
+        }
+    }
+
+    struct MockTlsConnector {
+        calls: AtomicUsize,
+    }
+
+    impl TlsConnector for MockTlsConnector {
+        fn connect(&self, _server_name: &str, stream: TcpStream) -> Result<Box<dyn TlsStream>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(PassThroughTls(stream)))
+        }
+    }
+
+    #[test]
+    fn keep_alive_pool_reuses_and_recovers_from_stale_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            // Conn 1: serve two keep-alive requests, then close.
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
+            for body in [b"one", b"two"] {
+                let mut buf = [0u8; 1024];
+                let _ = s1.read(&mut buf).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    body.len(),
+                    String::from_utf8_lossy(body)
+                );
+                s1.write_all(resp.as_bytes()).unwrap();
+            }
+            drop(s1);
+            // Conn 2: client hits stale EOF on s1 and retries transparently.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s2.read(&mut buf).unwrap();
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nthree")
+                .unwrap();
+        });
+
+        let connector = Arc::new(MockTlsConnector {
+            calls: AtomicUsize::new(0),
+        });
+        let cfg = HttpClientConfig {
+            tls_connector: Some(connector.clone()),
+            retry: RetryPolicy {
+                max_retries: 0,
+                ..RetryPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        let transport = StdHttpTransport::new(cfg);
+        let url = format!("https://127.0.0.1:{port}/item");
+        let limits = DapLimits::default();
+        let r1 = transport
+            .execute(&DapRequest::get(&url, Duration::from_secs(2)), &limits)
+            .unwrap();
+        let r2 = transport
+            .execute(&DapRequest::get(&url, Duration::from_secs(2)), &limits)
+            .unwrap();
+        let r3 = transport
+            .execute(&DapRequest::get(&url, Duration::from_secs(2)), &limits)
+            .unwrap();
+        assert_eq!(r1.body, b"one");
+        assert_eq!(r2.body, b"two");
+        assert_eq!(r3.body, b"three");
+        assert_eq!(connector.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.pool_opened_count(), 2);
+        assert!(transport.pool_reused_count() >= 1);
+        assert_eq!(transport.pool_idle_count(), 0);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_cookies_and_cloud_auth_headers() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+
+        let t1 = thread::spawn(move || {
+            let (mut s, _) = origin.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).unwrap();
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nSet-Cookie: sid=secret; Path=/\r\nLocation: http://127.0.0.1:{target_port}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+        let t2 = thread::spawn(move || {
+            let (mut s, _) = target.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            for forbidden in [
+                "authorization:",
+                "cookie:",
+                "x-amz-security-token:",
+                "x-ms-date:",
+            ] {
+                assert!(
+                    !req.contains(forbidden),
+                    "leaked header {forbidden} across origins"
+                );
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+
+        let transport = StdHttpTransport::new(HttpClientConfig {
+            auth: Some(AuthConfig::Bearer("tok".into())),
+            ..HttpClientConfig::default()
+        });
+        let req = DapRequest::get(
+            format!("http://127.0.0.1:{origin_port}/start"),
+            Duration::from_secs(2),
+        )
+        .with_header("x-amz-security-token", "sts-tok")
+        .with_header("x-ms-date", "Fri, 24 May 2013 00:00:00 GMT")
+        .with_header("Cookie", "pre=val");
+        let resp = transport.execute(&req, &DapLimits::default()).unwrap();
+        assert_eq!(resp.status, 200);
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn pool_handles_dual_framing_stale_set_timeout_and_header_dedup() {
+        // 1) Dual Transfer-Encoding: chunked + Content-Length forces reusable=false.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert_eq!(req.matches("\nhost:").count(), 1);
+            assert_eq!(req.matches("\nconnection:").count(), 1);
+            assert!(req.contains("\nconnection: close\r\n"));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        });
+        let transport = StdHttpTransport::default();
+        let req = DapRequest::get(
+            format!("http://127.0.0.1:{port}/df"),
+            Duration::from_secs(2),
+        )
+        .with_header("Host", "spoof.invalid")
+        .with_header("connection", "close");
+        let resp = transport.execute(&req, &DapLimits::default()).unwrap();
+        assert_eq!(resp.body, b"ok");
+        assert_eq!(transport.pool_idle_count(), 0);
+        srv.join().unwrap();
+
+        // 2) Stale set_read_timeout failure on pooled TLS stream evicts and reconnects.
+        struct FailSecondTimeoutTls {
+            inner: TcpStream,
+            set_calls: AtomicUsize,
+        }
+        impl Read for FailSecondTimeoutTls {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Write for FailSecondTimeoutTls {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl TlsStream for FailSecondTimeoutTls {
+            fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+                if self.set_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "stale"));
+                }
+                self.inner.set_read_timeout(timeout)
+            }
+            fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+                self.inner.set_write_timeout(timeout)
+            }
+        }
+        struct FlakyTimeoutConnector(AtomicUsize);
+        impl TlsConnector for FlakyTimeoutConnector {
+            fn connect(&self, _server_name: &str, stream: TcpStream) -> Result<Box<dyn TlsStream>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(FailSecondTimeoutTls {
+                    inner: stream,
+                    set_calls: AtomicUsize::new(0),
+                }))
+            }
+        }
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener2.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).unwrap();
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                )
+                .unwrap();
+            }
+        });
+        let conn = Arc::new(FlakyTimeoutConnector(AtomicUsize::new(0)));
+        let t2 = StdHttpTransport::new(HttpClientConfig {
+            tls_connector: Some(conn.clone()),
+            retry: RetryPolicy {
+                max_retries: 0,
+                ..RetryPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        });
+        let url2 = format!("https://127.0.0.1:{port2}/item");
+        let limits = DapLimits::default();
+        assert_eq!(
+            t2.execute(&DapRequest::get(&url2, Duration::from_secs(2)), &limits)
+                .unwrap()
+                .body,
+            b"ok"
+        );
+        assert_eq!(
+            t2.execute(&DapRequest::get(&url2, Duration::from_secs(2)), &limits)
+                .unwrap()
+                .body,
+            b"ok"
+        );
+        assert_eq!(conn.0.load(Ordering::SeqCst), 2);
+        srv2.join().unwrap();
+    }
 }
