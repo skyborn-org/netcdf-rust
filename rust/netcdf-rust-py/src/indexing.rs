@@ -574,11 +574,11 @@ pub(crate) fn row_major_strides_checked(shape: &[usize]) -> PyResult<Vec<usize>>
 }
 
 fn bucket_worker_count(total: usize, threads: Option<usize>) -> usize {
-    if total <= 1 || threads == Some(1) {
+    let eff = threads.or_else(netcdf_planner::current_scoped_threads);
+    if total <= 1 || eff == Some(1) {
         return 1;
     }
-    threads
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+    eff.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
         .clamp(1, 8)
         .min(total)
 }
@@ -686,9 +686,12 @@ struct OuterBucketJob {
 pub(crate) fn iterate_buckets_outer<T: ScatterScalar + Send>(
     plans: &[AxisPlan],
     out: &mut ArrayD<T>,
+    threads: Option<usize>,
     read_slab: &(impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Sync),
 ) -> PyResult<()> {
-    iterate_buckets_outer_with_threads(plans, out, None, &|sel, _| read_slab(sel))
+    iterate_buckets_outer_with_threads(plans, out, threads, &|sel, t| {
+        netcdf_planner::run_with_resolved(t, || read_slab(sel))
+    })
 }
 
 fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
@@ -795,17 +798,18 @@ pub(crate) fn read_outer_with_reader<'py, T>(
     axes: &[AxisSelection],
     out_shape: &[usize],
     chunk_shape: Option<&[u64]>,
+    threads: Option<usize>,
     read_slab: impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
 ) -> PyResult<ArrayD<T>>
 where
     T: ScatterScalar + Default + Send,
 {
-    read_outer_with_threads(py, axes, out_shape, chunk_shape, None, |sel, _| {
-        read_slab(sel)
+    read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, |sel, t| {
+        netcdf_planner::run_with_resolved(t, || read_slab(sel))
     })
 }
 
-fn read_outer_with_threads<'py, T>(
+pub(crate) fn read_outer_with_threads<'py, T>(
     py: Python<'py>,
     axes: &[AxisSelection],
     out_shape: &[usize],

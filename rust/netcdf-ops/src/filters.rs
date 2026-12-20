@@ -290,6 +290,20 @@ pub fn write_netcdf_with_encoding(
     global_attrs: &[NcAttribute],
     format: NcWriteFormat,
 ) -> Result<()> {
+    write_netcdf_with_encoding_mode(path, dims, vars, global_attrs, format, true)
+}
+
+/// Write a NetCDF file with per-variable chunking and compression filters,
+/// choosing atomic temp-file replacement (`atomic = true`) or in-place write
+/// (`atomic = false`).
+pub fn write_netcdf_with_encoding_mode(
+    path: &Path,
+    dims: &[(String, u64, bool)],
+    vars: &[VariableWriteSpec],
+    global_attrs: &[NcAttribute],
+    format: NcWriteFormat,
+    atomic: bool,
+) -> Result<()> {
     let mut builder = NcFileBuilder::new();
     let mut dim_map: BTreeMap<String, DimensionId> = BTreeMap::new();
     for (name, size, is_unlimited) in dims {
@@ -386,10 +400,21 @@ pub fn write_netcdf_with_encoding(
         write_builder_var_bytes_le(&mut builder, var_id, &spec.dtype, &spec.data_le)?;
     }
     let opts = NcWriteOptions { format };
-    atomic_write_file(path, |writer| {
-        builder.write_seek(writer, opts)?;
+    if atomic {
+        atomic_write_file(path, |writer| {
+            builder.write_seek(writer, opts)?;
+            Ok(())
+        })
+    } else {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        builder.write_seek(&mut writer, opts)?;
+        std::io::Write::flush(&mut writer)?;
         Ok(())
-    })
+    }
 }
 
 #[cfg(test)]

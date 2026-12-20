@@ -507,6 +507,7 @@ def open_mfdatatree(
 
     from ._netcdfrust_rs import MfNcStore
     from .dataset import _normalize_storage_and_preemption, resolve_open_options
+    from .session import get_active_session
     from .xarray_plugin import (
         _detect_concat_dim,
         _normalize_drop_variables,
@@ -517,12 +518,14 @@ def open_mfdatatree(
     if combine not in ("by_coords", "nested"):
         raise ValueError(f"unsupported combine mode {combine!r}; expected 'by_coords' or 'nested'")
     path_list = _resolve_mf_paths(paths)
+    active_sess = get_active_session()
     eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
         chunk_cache_bytes=chunk_cache_bytes,
         chunk_cache_slots=chunk_cache_slots,
         lossy_metadata=lossy_metadata,
         max_read_bytes=max_read_bytes,
         num_threads=(1 if not parallel else num_threads),
+        session=active_sess,
     )
     eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
     open_kwargs: dict[str, Any] = {
@@ -536,7 +539,12 @@ def open_mfdatatree(
         "chunk_cache_preemption": eff_w0,
         "collect_manifests": False,
     }
-    store = MfNcStore.open(path_list, group_path=None, **open_kwargs)
+    store = MfNcStore.open(
+        path_list,
+        group_path=None,
+        session=(active_sess.raw if active_sess is not None else None),
+        **open_kwargs,
+    )
     tree = store.discover_tree_metadata(
         group_filter=list(group_filter) if group_filter is not None else None,
         policy=group_policy,

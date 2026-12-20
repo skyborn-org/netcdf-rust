@@ -1058,7 +1058,7 @@ fn acquire_bytes_owner(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Byte
     Ok(BytesOwner::Copied(buf.to_vec(py)?))
 }
 
-fn parse_phony_dims(raw: Option<&str>) -> PyResult<Option<PhonyDimsMode>> {
+pub(crate) fn parse_phony_dims(raw: Option<&str>) -> PyResult<Option<PhonyDimsMode>> {
     match raw {
         None => Ok(None),
         Some(s) => PhonyDimsMode::parse(s)
@@ -1355,7 +1355,7 @@ fn apply_io_options(
     clippy::too_many_arguments,
     reason = "applies safety caps, bounded header cache, and safe opt-in filesystem resolvers"
 )]
-fn apply_safety_and_resolver_options(
+pub(crate) fn apply_safety_and_resolver_options(
     mut opts: NcOpenOptions,
     source_path: Option<&str>,
     preemption: Option<f64>,
@@ -1634,12 +1634,22 @@ impl NcFileHandle {
         retry_max_backoff_s=5.0,
         headers=None,
         follow_redirects=true,
+        max_redirects=None,
         member=None,
         max_archive_bytes=None,
+        max_chunk_bytes=None,
+        max_object_header_bytes=None,
+        max_metadata_cache_bytes=None,
+        evict_on_close=false,
+        allow_external_files=false,
+        allow_external_links=false,
+        external_base_dir=None,
+        phony_dims=None,
+        filter_registry=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "exposes HTTP transport, retry, coalescing, block cache, and NetCDF open controls"
+        reason = "exposes HTTP transport, retry, coalescing, block cache, safety caps, resolvers, and NetCDF open controls"
     )]
     fn open_http(
         py: Python<'_>,
@@ -1662,9 +1672,30 @@ impl NcFileHandle {
         retry_max_backoff_s: f64,
         headers: Option<Vec<(String, String)>>,
         follow_redirects: bool,
+        max_redirects: Option<usize>,
         member: Option<&str>,
         max_archive_bytes: Option<usize>,
+        max_chunk_bytes: Option<usize>,
+        max_object_header_bytes: Option<usize>,
+        max_metadata_cache_bytes: Option<usize>,
+        evict_on_close: bool,
+        allow_external_files: bool,
+        allow_external_links: bool,
+        external_base_dir: Option<&str>,
+        phony_dims: Option<&str>,
+        filter_registry: Option<&filters::FilterRegistry>,
     ) -> PyResult<Self> {
+        let safety = remote::RemoteOpenSafety {
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            evict_on_close,
+            allow_external_files,
+            allow_external_links,
+            external_base_dir,
+            phony_dims,
+            filter_registry,
+        };
         remote::open_http_impl(
             py,
             url,
@@ -1686,8 +1717,10 @@ impl NcFileHandle {
             retry_max_backoff_s,
             headers,
             follow_redirects,
+            max_redirects,
             member,
             max_archive_bytes,
+            safety,
         )
     }
 
@@ -1705,6 +1738,15 @@ impl NcFileHandle {
         max_blocks=netcdf_reader::DEFAULT_REMOTE_MAX_BLOCKS,
         member=None,
         max_archive_bytes=None,
+        max_chunk_bytes=None,
+        max_object_header_bytes=None,
+        max_metadata_cache_bytes=None,
+        evict_on_close=false,
+        allow_external_files=false,
+        allow_external_links=false,
+        external_base_dir=None,
+        phony_dims=None,
+        filter_registry=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1724,7 +1766,27 @@ impl NcFileHandle {
         max_blocks: usize,
         member: Option<&str>,
         max_archive_bytes: Option<usize>,
+        max_chunk_bytes: Option<usize>,
+        max_object_header_bytes: Option<usize>,
+        max_metadata_cache_bytes: Option<usize>,
+        evict_on_close: bool,
+        allow_external_files: bool,
+        allow_external_links: bool,
+        external_base_dir: Option<&str>,
+        phony_dims: Option<&str>,
+        filter_registry: Option<&filters::FilterRegistry>,
     ) -> PyResult<Self> {
+        let safety = remote::RemoteOpenSafety {
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            evict_on_close,
+            allow_external_files,
+            allow_external_links,
+            external_base_dir,
+            phony_dims,
+            filter_registry,
+        };
         remote::from_range_reader_impl(
             py,
             total_len,
@@ -1739,6 +1801,7 @@ impl NcFileHandle {
             max_blocks,
             member,
             max_archive_bytes,
+            safety,
         )
     }
 

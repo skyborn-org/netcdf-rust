@@ -21,11 +21,12 @@ from .budget import active_max_mem, get_active_resource_budget
 from .dataset import (
     DEFAULT_CHUNK_CACHE_BYTES,
     _normalize_storage_and_preemption,
+    _open_handle_resolved,
+    _resolve_open_options_with_limits,
     _validate_optional_non_negative_int,
     dtype_from_tag,
     normalize_basic_key,
     normalize_phony_dims,
-    open_handle,
     read_var_slice,
     read_var_vectorized,
     resolve_open_options,
@@ -706,16 +707,22 @@ class NetcdfRustDataStore(AbstractDataStore):
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
         eff_phony = normalize_phony_dims(phony_dims)
-        eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
-            chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots,
-            lossy_metadata=lossy_metadata,
-            max_read_bytes=max_read_bytes,
-            num_threads=num_threads,
+        eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads, lim_chunk, lim_hdr = (
+            _resolve_open_options_with_limits(
+                chunk_cache_bytes=chunk_cache_bytes,
+                chunk_cache_slots=chunk_cache_slots,
+                lossy_metadata=lossy_metadata,
+                max_read_bytes=max_read_bytes,
+                num_threads=num_threads,
+            )
         )
         eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
         eff_max_chunk = _validate_optional_non_negative_int(max_chunk_bytes, "max_chunk_bytes")
         eff_max_hdr = _validate_optional_non_negative_int(max_object_header_bytes, "max_object_header_bytes")
+        if lim_chunk is not None:
+            eff_max_chunk = lim_chunk if eff_max_chunk is None else min(eff_max_chunk, lim_chunk)
+        if lim_hdr is not None:
+            eff_max_hdr = lim_hdr if eff_max_hdr is None else min(eff_max_hdr, lim_hdr)
         eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
         eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
         source_path: str | None
@@ -762,25 +769,25 @@ class NetcdfRustDataStore(AbstractDataStore):
         else:
             if max_open_files is not None and max_open_files < 1:
                 raise ValueError("max_open_files must be >= 1")
-            handle, source_path = open_handle(
+            handle, source_path = _open_handle_resolved(
                 filename_or_obj,
-                chunk_cache_bytes=eff_cache,
-                chunk_cache_slots=eff_slots,
-                lossy_metadata=eff_lossy,
-                max_read_bytes=eff_max_read,
-                num_threads=eff_threads,
-                storage_mode=eff_mode,
-                chunk_cache_preemption=eff_w0,
+                eff_cache=eff_cache,
+                eff_slots=eff_slots,
+                eff_lossy=eff_lossy,
+                eff_max_read=eff_max_read,
+                eff_threads=eff_threads,
+                eff_mode=eff_mode,
+                eff_w0=eff_w0,
                 member=member,
                 max_archive_bytes=max_archive_bytes,
-                max_chunk_bytes=eff_max_chunk,
-                max_object_header_bytes=eff_max_hdr,
-                max_metadata_cache_bytes=eff_max_meta,
+                eff_max_chunk=eff_max_chunk,
+                eff_max_hdr=eff_max_hdr,
+                eff_max_meta=eff_max_meta,
                 evict_on_close=bool(evict_on_close),
                 allow_external_files=bool(allow_external_files),
                 allow_external_links=bool(allow_external_links),
-                external_base_dir=eff_ext_dir,
-                phony_dims=eff_phony,
+                eff_ext_dir=eff_ext_dir,
+                eff_phony=eff_phony,
             )
             if is_archive_spec:
                 source_path = None
@@ -1920,17 +1927,18 @@ def open_mfdataset(
     from ._netcdfrust_rs import MfNcStore
 
     path_list = _resolve_mf_paths(paths)
+    active_sess = session if session is not None else get_active_session()
     eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
         chunk_cache_bytes=chunk_cache_bytes,
         chunk_cache_slots=chunk_cache_slots,
         lossy_metadata=lossy_metadata,
         max_read_bytes=max_read_bytes,
         num_threads=(1 if not parallel else num_threads),
+        session=active_sess,
     )
     eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
     eff_max_mem = active_max_mem()
     active_budget = get_active_resource_budget()
-    active_sess = session if session is not None else get_active_session()
     eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
     eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
 

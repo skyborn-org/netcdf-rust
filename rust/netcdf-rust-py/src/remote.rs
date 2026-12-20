@@ -15,8 +15,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::{
-    apply_cache_preemption, make_open_options, nc_err_to_py, validate_num_threads,
-    validate_preemption, NcFileHandle,
+    apply_cache_preemption, apply_safety_and_resolver_options, filters::FilterRegistry,
+    make_open_options, nc_err_to_py, parse_phony_dims, validate_num_threads, validate_preemption,
+    NcFileHandle,
 };
 
 fn validate_duration(name: &str, seconds: f64, allow_zero: bool) -> PyResult<Duration> {
@@ -39,9 +40,22 @@ fn validate_duration(name: &str, seconds: f64, allow_zero: bool) -> PyResult<Dur
     Ok(Duration::from_secs_f64(seconds))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RemoteOpenSafety<'a> {
+    pub(crate) max_chunk_bytes: Option<usize>,
+    pub(crate) max_object_header_bytes: Option<usize>,
+    pub(crate) max_metadata_cache_bytes: Option<usize>,
+    pub(crate) evict_on_close: bool,
+    pub(crate) allow_external_files: bool,
+    pub(crate) allow_external_links: bool,
+    pub(crate) external_base_dir: Option<&'a str>,
+    pub(crate) phony_dims: Option<&'a str>,
+    pub(crate) filter_registry: Option<&'a FilterRegistry>,
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "shares BlockCache opening, preemption, and handle construction across remote entries"
+    reason = "shares BlockCache opening, preemption, safety caps, resolvers, and handle construction across remote entries"
 )]
 fn finalize_range_handle<F>(
     py: Python<'_>,
@@ -53,6 +67,7 @@ fn finalize_range_handle<F>(
     chunk_cache_preemption: Option<f64>,
     member: Option<&str>,
     max_archive_bytes: Option<usize>,
+    safety: RemoteOpenSafety<'_>,
     opener: F,
 ) -> PyResult<NcFileHandle>
 where
@@ -64,13 +79,30 @@ where
             Option<Arc<netcdf_reader::HttpRangeStorage>>,
         )> + Send,
 {
-    let mut opts = make_open_options(
+    let parsed_phony = parse_phony_dims(safety.phony_dims)?;
+    let base_opts = make_open_options(
         chunk_cache_bytes,
         chunk_cache_slots,
         lossy_metadata,
         max_read_bytes,
         NcStorageMode::BlockCache,
     );
+    let mut opts = apply_safety_and_resolver_options(
+        base_opts,
+        None,
+        chunk_cache_preemption,
+        safety.max_chunk_bytes,
+        safety.max_object_header_bytes,
+        safety.max_metadata_cache_bytes,
+        safety.evict_on_close,
+        safety.allow_external_files,
+        safety.allow_external_links,
+        safety.external_base_dir,
+    )?;
+    opts.phony_dims = parsed_phony;
+    if let Some(reg) = safety.filter_registry {
+        opts.filter_registry = Some(reg.to_rust());
+    }
     opts.archive_member = member.map(str::to_string);
     opts.max_archive_bytes = max_archive_bytes;
     let (file, cache, http) = py.detach(move || opener(opts)).map_err(nc_err_to_py)?;
@@ -147,8 +179,10 @@ pub(crate) fn open_http_impl(
     retry_max_backoff_s: f64,
     headers: Option<Vec<(String, String)>>,
     follow_redirects: bool,
+    max_redirects: Option<usize>,
     member: Option<&str>,
     max_archive_bytes: Option<usize>,
+    safety: RemoteOpenSafety<'_>,
 ) -> PyResult<NcFileHandle> {
     let checked_threads = validate_num_threads(num_threads)?;
     let w0 = validate_preemption(chunk_cache_preemption)?;
@@ -176,6 +210,9 @@ pub(crate) fn open_http_impl(
         max_backoff: retry_max_backoff,
     };
     cfg.http.follow_redirects = follow_redirects;
+    if let Some(limit) = max_redirects {
+        cfg.limits.max_redirects = limit;
+    }
     if let Some(hdrs) = headers {
         cfg.http.extra_headers = hdrs;
     }
@@ -200,6 +237,7 @@ pub(crate) fn open_http_impl(
         w0,
         member,
         max_archive_bytes,
+        safety,
         move |opts| {
             let (file, cache, http) = NcFile::open_http_with_handles(&url_owned, cfg, opts)?;
             Ok((file, cache, Some(http)))
@@ -225,6 +263,7 @@ pub(crate) fn from_range_reader_impl(
     max_blocks: usize,
     member: Option<&str>,
     max_archive_bytes: Option<usize>,
+    safety: RemoteOpenSafety<'_>,
 ) -> PyResult<NcFileHandle> {
     if !reader.bind(py).is_callable() {
         return Err(PyTypeError::new_err(
@@ -278,6 +317,7 @@ pub(crate) fn from_range_reader_impl(
         w0,
         member,
         max_archive_bytes,
+        safety,
         move |opts| {
             let file = NcFile::from_storage_with_options(cache_dyn, opts)?;
             Ok((file, cache, None))

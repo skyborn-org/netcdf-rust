@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use ndarray::{ArrayD, IxDyn};
 use netcdf_core::{
@@ -31,7 +31,8 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use crate::cf::calendar_str;
 use crate::indexing::{
     basic_slice_info, build_axis_plan, checked_shape_elems, iterate_buckets_outer,
-    parse_outer_axes, read_outer_with_reader, row_major_strides_checked, AxisSelection,
+    parse_outer_axes, read_outer_with_reader, read_outer_with_threads, row_major_strides_checked,
+    AxisSelection,
 };
 use crate::planner::{multifile_plan_to_dict, policy_from_py_opt, PlannedSession};
 use crate::{
@@ -49,8 +50,103 @@ struct FileMetadata {
     manifests: BTreeMap<String, ManifestSummary>,
 }
 
+struct FdState {
+    live: usize,
+    peak: usize,
+    release_epoch: u64,
+}
+
+struct FdTracker {
+    cap: usize,
+    state: Mutex<FdState>,
+    cv: Condvar,
+}
+
+impl FdTracker {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            cap: cap.max(1),
+            state: Mutex::new(FdState {
+                live: 0,
+                peak: 0,
+                release_epoch: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn release_slot(&self) {
+        let mut st = lock_unpoisoned(&self.state);
+        st.live = st.live.saturating_sub(1);
+        st.release_epoch = st.release_epoch.wrapping_add(1);
+        self.cv.notify_all();
+    }
+}
+
+struct FdReservation {
+    tracker: Arc<FdTracker>,
+}
+
+impl Drop for FdReservation {
+    fn drop(&mut self) {
+        self.tracker.release_slot();
+    }
+}
+
+struct TrackedNcFile {
+    file: Arc<NcFile>,
+    // Declaration order guarantees `file` closes before `_slot` releases the FD slot.
+    _slot: FdReservation,
+}
+
+impl std::ops::Deref for TrackedNcFile {
+    type Target = NcFile;
+    fn deref(&self) -> &NcFile {
+        &self.file
+    }
+}
+
+struct LeasedNcFile {
+    inner: std::mem::ManuallyDrop<Arc<TrackedNcFile>>,
+}
+
+impl LeasedNcFile {
+    fn new(arc: Arc<TrackedNcFile>) -> Self {
+        Self {
+            inner: std::mem::ManuallyDrop::new(arc),
+        }
+    }
+
+    fn file_arc(&self) -> &Arc<NcFile> {
+        &self.inner.file
+    }
+}
+
+impl std::ops::Deref for LeasedNcFile {
+    type Target = NcFile;
+    fn deref(&self) -> &NcFile {
+        &self.inner.file
+    }
+}
+
+impl Drop for LeasedNcFile {
+    fn drop(&mut self) {
+        let tracker = Arc::clone(&self.inner._slot.tracker);
+        let maybe_evictable = Arc::strong_count(&self.inner) <= 2;
+        // SAFETY: `self.inner` is dropped exactly once here before notifying waiters.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.inner);
+        }
+        if maybe_evictable {
+            let mut st = lock_unpoisoned(&tracker.state);
+            st.release_epoch = st.release_epoch.wrapping_add(1);
+            tracker.cv.notify_all();
+        }
+    }
+}
+
 struct HandleCache {
-    slots: Vec<Option<Arc<NcFile>>>,
+    slots: Vec<Option<Arc<TrackedNcFile>>>,
     lru: VecDeque<usize>,
     cap: usize,
     peak_live: usize,
@@ -66,18 +162,17 @@ impl HandleCache {
         }
     }
 
-    fn live_count(&self) -> usize {
-        self.lru.len()
-    }
-
-    fn peak_live_count(&self) -> usize {
-        self.peak_live
-    }
-
-    fn clear(&mut self, n_files: usize) {
+    fn clear(&mut self, n_files: usize) -> Vec<Arc<TrackedNcFile>> {
+        let mut dropped = Vec::with_capacity(self.lru.len());
         self.lru.clear();
+        for slot in &mut self.slots {
+            if let Some(h) = slot.take() {
+                dropped.push(h);
+            }
+        }
         self.slots.clear();
         self.slots.resize_with(n_files, || None);
+        dropped
     }
 
     fn touch(&mut self, idx: usize) {
@@ -87,25 +182,38 @@ impl HandleCache {
         self.lru.push_back(idx);
     }
 
-    fn insert(&mut self, idx: usize, file: Arc<NcFile>) {
-        if self.slots[idx].is_some() {
-            self.slots[idx] = Some(file);
+    fn evict_one_unleased(&mut self) -> Option<Arc<TrackedNcFile>> {
+        let pos = self.lru.iter().position(|&slot_idx| {
+            self.slots[slot_idx]
+                .as_ref()
+                .is_some_and(|h| Arc::strong_count(h) == 1)
+        })?;
+        let slot_idx = self.lru.remove(pos)?;
+        self.slots[slot_idx].take()
+    }
+
+    fn insert(&mut self, idx: usize, file: Arc<TrackedNcFile>) -> Vec<Arc<TrackedNcFile>> {
+        let mut dropped = Vec::new();
+        if let Some(old) = self.slots[idx].replace(file) {
+            dropped.push(old);
             self.touch(idx);
-            return;
+            return dropped;
         }
         while self.lru.len() >= self.cap {
-            if let Some(evict) = self.lru.pop_front() {
-                self.slots[evict] = None;
+            if let Some(ev) = self.evict_one_unleased() {
+                dropped.push(ev);
+            } else {
+                break;
             }
         }
-        self.slots[idx] = Some(file);
         self.lru.push_back(idx);
         if self.lru.len() > self.peak_live {
             self.peak_live = self.lru.len();
         }
+        dropped
     }
 
-    fn get(&mut self, idx: usize) -> Option<Arc<NcFile>> {
+    fn get(&mut self, idx: usize) -> Option<Arc<TrackedNcFile>> {
         let found = self.slots[idx].clone()?;
         self.touch(idx);
         Some(found)
@@ -116,6 +224,7 @@ struct MfState {
     paths: Vec<String>,
     metas: Vec<FileMetadata>,
     cache: HandleCache,
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -348,15 +457,16 @@ enum WaveJobKind {
         dataset: Box<Dataset>,
         plan: Box<ChunkSlicePlan>,
         dest: FileDest,
+        _lease: LeasedNcFile,
     },
     FallbackDirect {
-        file: Arc<NcFile>,
+        file: LeasedNcFile,
         sl_info: NcSliceInfo,
         elem_offset: usize,
         elem_len: usize,
     },
     FallbackScatter {
-        file: Arc<NcFile>,
+        file: LeasedNcFile,
         mapping: Vec<(usize, usize)>,
         local_axes: Vec<AxisSelection>,
         local_shape: Vec<usize>,
@@ -530,14 +640,16 @@ struct MfNcStore {
     session: Arc<RsPlannedSession>,
     plan: MultiFilePlan,
     flat_threads: usize,
+    tracker: Arc<FdTracker>,
+    wave_mu: Mutex<()>,
     state: Mutex<MfState>,
     telemetry: Mutex<MfTelemetry>,
     handles_opened_after_scan: AtomicU64,
 }
 
 impl MfNcStore {
-    fn open_or_get(&self, idx: usize) -> PyResult<Arc<NcFile>> {
-        let path = {
+    fn open_or_get(&self, idx: usize) -> PyResult<LeasedNcFile> {
+        let (path, gen) = {
             let mut guard = lock_unpoisoned(&self.state);
             if idx >= guard.paths.len() {
                 return Err(PyIndexError::new_err(format!(
@@ -546,19 +658,61 @@ impl MfNcStore {
                 )));
             }
             if let Some(h) = guard.cache.get(idx) {
-                return Ok(h);
+                return Ok(LeasedNcFile::new(h));
             }
-            guard.paths[idx].clone()
+            (guard.paths[idx].clone(), guard.generation)
         };
-        let file = Arc::new(self.open_spec.open_file(&path)?);
+        let reservation = loop {
+            let epoch = lock_unpoisoned(&self.tracker.state).release_epoch;
+            let evicted = {
+                let mut guard = lock_unpoisoned(&self.state);
+                if guard.generation == gen {
+                    if let Some(h) = guard.cache.get(idx) {
+                        return Ok(LeasedNcFile::new(h));
+                    }
+                }
+                guard.cache.evict_one_unleased()
+            };
+            let evicted_none = evicted.is_none();
+            drop(evicted);
+            let mut st = lock_unpoisoned(&self.tracker.state);
+            if st.live < self.tracker.cap {
+                st.live += 1;
+                if st.live > st.peak {
+                    st.peak = st.live;
+                }
+                break FdReservation {
+                    tracker: Arc::clone(&self.tracker),
+                };
+            }
+            if evicted_none && st.release_epoch == epoch {
+                drop(self.tracker.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+            }
+        };
+        let nc_file = self.open_spec.open_file(&path)?;
+        let tracked = Arc::new(TrackedNcFile {
+            file: Arc::new(nc_file),
+            _slot: reservation,
+        });
         self.handles_opened_after_scan
             .fetch_add(1, Ordering::Relaxed);
-        let mut guard = lock_unpoisoned(&self.state);
-        if idx < guard.cache.slots.len() && guard.paths.get(idx).map(String::as_str) == Some(&path)
-        {
-            guard.cache.insert(idx, Arc::clone(&file));
-        }
-        Ok(file)
+        let evicted_on_insert = {
+            let mut guard = lock_unpoisoned(&self.state);
+            if guard.generation == gen
+                && idx < guard.cache.slots.len()
+                && guard.paths.get(idx).map(String::as_str) == Some(&path)
+            {
+                guard.cache.insert(idx, Arc::clone(&tracked))
+            } else {
+                Vec::new()
+            }
+        };
+        drop(evicted_on_insert);
+        Ok(LeasedNcFile::new(tracked))
+    }
+
+    fn open_or_get_detached(&self, py: Python<'_>, idx: usize) -> PyResult<LeasedNcFile> {
+        py.detach(|| self.open_or_get(idx))
     }
 
     fn read_file_slice_in_group<'py>(
@@ -570,7 +724,7 @@ impl MfNcStore {
         axes: Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let file = self.open_or_get(file_idx)?;
+        let file = self.open_or_get_detached(py, file_idx)?;
         let var = file.variable(&full_path).map_err(nc_err_to_py)?;
         let shape = var.shape();
         let dtype = var.dtype.clone();
@@ -607,6 +761,7 @@ impl MfNcStore {
                     &parsed_axes,
                     &out_shape,
                     chunk_shape.as_deref(),
+                    Some(self.flat_threads.max(1)),
                     |sl| file.read_char_slice(&full_path, sl),
                 )?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
@@ -619,7 +774,7 @@ impl MfNcStore {
             | NcType::VLen { .. } => crate::indexing::read_outer_object(
                 py,
                 crate::indexing::VarReadTarget {
-                    file: &file,
+                    file: file.file_arc(),
                     full_path,
                     shape: &shape,
                     chunk_shape: chunk_shape.as_deref(),
@@ -650,16 +805,20 @@ impl MfNcStore {
         let mut out = ArrayD::<u8>::default(IxDyn(out_shape));
         for (pos, mapping) in touched {
             let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
-            let file = self.open_or_get(f_idx)?;
+            let file = self.open_or_get_detached(py, f_idx)?;
             let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
             let (local_axes, local_shape) =
                 build_local_axes(parsed_axes, concat_axis, &local_vals, out_c_ax.is_none());
             let var = file.variable(full_path).map_err(nc_err_to_py)?;
             let cs = var.chunk_shape().map(|c| c.to_vec());
-            let piece =
-                read_outer_with_reader(py, &local_axes, &local_shape, cs.as_deref(), |sl| {
-                    file.read_char_slice(full_path, sl)
-                })?;
+            let piece = read_outer_with_reader(
+                py,
+                &local_axes,
+                &local_shape,
+                cs.as_deref(),
+                Some(self.flat_threads.max(1)),
+                |sl| file.read_char_slice(full_path, sl),
+            )?;
             if let Some(c_ax) = out_c_ax {
                 for (p_i, &(o_i, _)) in mapping.iter().enumerate() {
                     out.index_axis_mut(ndarray::Axis(c_ax), o_i)
@@ -693,7 +852,7 @@ impl MfNcStore {
         let mut out_items: Vec<Option<Py<PyAny>>> = (0..total_out).map(|_| None).collect();
         for (pos, mapping) in touched {
             let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
-            let file = self.open_or_get(f_idx)?;
+            let file = self.open_or_get_detached(py, f_idx)?;
             let var = file.variable(full_path).map_err(nc_err_to_py)?;
             let lshape = var.shape();
             let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
@@ -702,7 +861,7 @@ impl MfNcStore {
             let piece_obj = crate::indexing::read_outer_object(
                 py,
                 crate::indexing::VarReadTarget {
-                    file: &file,
+                    file: file.file_arc(),
                     full_path: full_path.to_string(),
                     shape: &lshape,
                     chunk_shape: None,
@@ -796,6 +955,7 @@ impl MfNcStore {
             let mut covered_concat = out_c_ax.map(|c_ax| vec![false; out_shape[c_ax]]);
             let mut offset = 0usize;
             while offset < touched.len() {
+                let _wave_guard = lock_unpoisoned(&self.wave_mu);
                 let wave_len = cur_wave.min(touched.len() - offset).max(1);
                 let wave = &touched[offset..offset + wave_len];
                 let mut jobs: Vec<WaveJobKind> = Vec::with_capacity(wave.len());
@@ -869,6 +1029,7 @@ impl MfNcStore {
                                 dataset: Box::new(dataset),
                                 plan: Box::new(plan),
                                 dest: reg.dest,
+                                _lease: file,
                             });
                             continue;
                         }
@@ -1084,6 +1245,7 @@ impl MfNcStore {
                                     dataset,
                                     plan,
                                     dest,
+                                    ..
                                 } = &jobs[job_idx]
                                 {
                                     let target = chunked_dest_raw(dest, out_buf, elem_bytes);
@@ -1115,6 +1277,7 @@ impl MfNcStore {
                                         dataset,
                                         plan,
                                         dest,
+                                        ..
                                     } => {
                                         let target = chunked_dest_raw(dest, out_buf, elem_bytes);
                                         // SAFETY: `out_uninit` outlives the pool call and disjoint
@@ -1142,6 +1305,7 @@ impl MfNcStore {
                 })?;
 
                 drop(jobs);
+                drop(_wave_guard);
                 offset = offset.saturating_add(wave_len);
 
                 let mut tel = lock_unpoisoned(&self.telemetry);
@@ -1253,7 +1417,7 @@ impl MfNcStore {
             })
             .collect::<PyResult<Vec<_>>>()?;
         let mut local_out = ArrayD::<T>::default(IxDyn(local_shape));
-        iterate_buckets_outer(&plans, &mut local_out, &|sl| {
+        iterate_buckets_outer(&plans, &mut local_out, Some(1), &|sl| {
             file.read_variable_slice::<T>(full_path, sl)
         })?;
         Ok(local_out)
@@ -1262,7 +1426,7 @@ impl MfNcStore {
     fn read_single_typed<'py, T>(
         &self,
         py: Python<'py>,
-        file: &Arc<NcFile>,
+        file: &LeasedNcFile,
         full_path: &str,
         chunk_shape: Option<&[u64]>,
         axes: &[AxisSelection],
@@ -1272,15 +1436,17 @@ impl MfNcStore {
         T: NcReadable + ScatterScalar + Default + Send + Sync + numpy::Element,
     {
         let threads = self.flat_threads.max(1);
-        let arr = read_outer_with_reader(py, axes, out_shape, chunk_shape, |sl| {
-            netcdf_planner::run_with_resolved(Some(threads), || {
-                if threads > 1 {
-                    file.read_variable_slice_parallel::<T>(full_path, sl)
-                } else {
-                    file.read_variable_slice::<T>(full_path, sl)
-                }
-            })
-        })?;
+        let arr =
+            read_outer_with_threads(py, axes, out_shape, chunk_shape, Some(threads), |sl, t| {
+                let eff_t = t.unwrap_or(1);
+                netcdf_planner::run_with_resolved(Some(eff_t), || {
+                    if eff_t > 1 {
+                        file.read_variable_slice_parallel::<T>(full_path, sl)
+                    } else {
+                        file.read_variable_slice::<T>(full_path, sl)
+                    }
+                })
+            })?;
         Ok(arr.into_pyarray(py).into_any().unbind())
     }
 }
@@ -1398,6 +1564,7 @@ impl MfNcStore {
         let mut plan = resolved_session
             .plan_multifile(&mf_req)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        plan.scan_workers = plan.scan_workers.min(plan.max_open_files).max(1);
 
         let open_spec = OpenSpec {
             chunk_cache_bytes: plan.per_file_chunk_cache_bytes,
@@ -1407,7 +1574,7 @@ impl MfNcStore {
             storage_mode: mode,
             chunk_cache_preemption: w0,
         };
-        let scan_workers = plan.scan_workers.max(1);
+        let scan_workers = plan.scan_workers;
 
         // Single-pass metadata + chunk_manifest scan. Every descriptor is
         // dropped immediately when its scan finishes (open_file_count == 0).
@@ -1515,6 +1682,7 @@ impl MfNcStore {
         }
 
         let files_scanned = paths.len();
+        let tracker = FdTracker::new(plan.max_open_files);
         let cache = HandleCache::new(files_scanned, plan.max_open_files);
         let sess_tel = resolved_session.telemetry();
         let telemetry = MfTelemetry {
@@ -1535,10 +1703,13 @@ impl MfNcStore {
             session: resolved_session,
             plan,
             flat_threads,
+            tracker,
+            wave_mu: Mutex::new(()),
             state: Mutex::new(MfState {
                 paths,
                 metas,
                 cache,
+                generation: 0,
             }),
             telemetry: Mutex::new(telemetry),
             handles_opened_after_scan: AtomicU64::new(0),
@@ -1562,11 +1733,11 @@ impl MfNcStore {
 
     #[getter]
     fn open_file_count(&self) -> usize {
-        lock_unpoisoned(&self.state).cache.live_count()
+        lock_unpoisoned(&self.tracker.state).live
     }
 
     fn peak_open_file_count(&self) -> usize {
-        lock_unpoisoned(&self.state).cache.peak_live_count()
+        lock_unpoisoned(&self.tracker.state).peak
     }
 
     #[getter]
@@ -1621,26 +1792,31 @@ impl MfNcStore {
 
     /// Permute scanned files and metadata in memory without re-opening or re-statting.
     fn reorder(&self, order: Vec<usize>) -> PyResult<()> {
-        let mut guard = lock_unpoisoned(&self.state);
-        let n = guard.paths.len();
-        validate_permutation(&order, n)?;
-        let old_paths = std::mem::take(&mut guard.paths);
-        let old_metas = std::mem::take(&mut guard.metas);
-        let mut path_opts: Vec<Option<String>> = old_paths.into_iter().map(Some).collect();
-        let mut meta_opts: Vec<Option<FileMetadata>> = old_metas.into_iter().map(Some).collect();
-        guard.paths.reserve(n);
-        guard.metas.reserve(n);
-        for idx in order {
-            let p = path_opts[idx]
-                .take()
-                .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing path"))?;
-            let m = meta_opts[idx]
-                .take()
-                .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing meta"))?;
-            guard.paths.push(p);
-            guard.metas.push(m);
-        }
-        guard.cache.clear(n);
+        let dropped = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let n = guard.paths.len();
+            validate_permutation(&order, n)?;
+            let old_paths = std::mem::take(&mut guard.paths);
+            let old_metas = std::mem::take(&mut guard.metas);
+            let mut path_opts: Vec<Option<String>> = old_paths.into_iter().map(Some).collect();
+            let mut meta_opts: Vec<Option<FileMetadata>> =
+                old_metas.into_iter().map(Some).collect();
+            guard.paths.reserve(n);
+            guard.metas.reserve(n);
+            for idx in order {
+                let p = path_opts[idx]
+                    .take()
+                    .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing path"))?;
+                let m = meta_opts[idx]
+                    .take()
+                    .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing meta"))?;
+                guard.paths.push(p);
+                guard.metas.push(m);
+            }
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.cache.clear(n)
+        };
+        drop(dropped);
         Ok(())
     }
 
@@ -1692,7 +1868,7 @@ impl MfNcStore {
     fn plan_summary<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
         let plan_obj = multifile_plan_to_dict(py, &self.plan)?;
         let d = plan_obj.bind(py);
-        let open_count = lock_unpoisoned(&self.state).cache.live_count();
+        let open_count = lock_unpoisoned(&self.tracker.state).live;
         let tel = lock_unpoisoned(&self.telemetry).clone();
         d.set_item("open_file_count", open_count)?;
         d.set_item("files_scanned", tel.files_scanned)?;
@@ -1796,10 +1972,10 @@ impl MfNcStore {
         max_memory_bytes: Option<usize>,
         use_parallel_decode: bool,
     ) -> PyResult<Py<PyList>> {
-        let file = self.open_or_get(file_idx)?;
+        let file = self.open_or_get_detached(py, file_idx)?;
         crate::batch_manifest::read_many_impl(
             py,
-            &file,
+            file.file_arc(),
             requests,
             group_path,
             on_error,
@@ -1827,7 +2003,7 @@ impl MfNcStore {
         let paths = lock_unpoisoned(&self.state).paths.clone();
         let open_spec = self.open_spec;
         let window = self.plan.max_open_files.max(1);
-        let workers_cap = self.plan.scan_workers.max(1);
+        let workers_cap = self.plan.scan_workers.min(window).max(1);
         let filters: Option<Vec<String>> = group_filter.map(|items| {
             items
                 .into_iter()
@@ -2034,10 +2210,11 @@ impl MfNcStore {
             ));
         }
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let first_file = self.open_or_get(file_indices[0])?;
-        let first_var = first_file.variable(&full_path).map_err(nc_err_to_py)?;
-        let base_shape = first_var.shape();
-        let dtype = first_var.dtype.clone();
+        let (base_shape, dtype) = {
+            let first_file = self.open_or_get_detached(py, file_indices[0])?;
+            let first_var = first_file.variable(&full_path).map_err(nc_err_to_py)?;
+            (first_var.shape(), first_var.dtype.clone())
+        };
         if concat_axis >= base_shape.len() {
             return Err(PyValueError::new_err(format!(
                 "concat_axis {concat_axis} out of range for rank {}",
@@ -2106,7 +2283,7 @@ impl MfNcStore {
                 let mut out = ArrayD::<$ty>::default(IxDyn(&out_shape));
                 for (pos, mapping) in touched {
                     let f_idx = file_indices[pos];
-                    let file = self.open_or_get(f_idx)?;
+                    let file = self.open_or_get_detached(py, f_idx)?;
                     let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
                     let (local_axes, local_shape) = build_local_axes(
                         &parsed_axes,
@@ -2121,6 +2298,7 @@ impl MfNcStore {
                         &local_axes,
                         &local_shape,
                         cs.as_deref(),
+                        Some(self.flat_threads.max(1)),
                         |sl| file.read_variable_slice::<$ty>(&full_path, sl),
                     )?;
                     if let Some(c_ax) = out_c_ax {

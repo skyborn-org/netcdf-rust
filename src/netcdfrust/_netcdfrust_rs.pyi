@@ -202,8 +202,18 @@ class NcFileHandle:
         retry_max_backoff_s: float = 5.0,
         headers: list[tuple[str, str]] | None = None,
         follow_redirects: bool = True,
+        max_redirects: int | None = None,
         member: str | None = None,
         max_archive_bytes: int | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
+        phony_dims: str | None = None,
+        filter_registry: Any = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_range_reader(
@@ -219,6 +229,15 @@ class NcFileHandle:
         max_blocks: int = 128,
         member: str | None = None,
         max_archive_bytes: int | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
+        phony_dims: str | None = None,
+        filter_registry: Any = None,
     ) -> NcFileHandle: ...
     def cache_stats(self) -> dict[str, int] | None: ...
     def remote_io_stats(self) -> dict[str, int] | None: ...
@@ -1308,6 +1327,7 @@ def write_netcdf_with_encoding(
     *,
     global_attrs: dict[str, Any] | None = None,
     format: str = "NETCDF4",
+    atomic: bool = True,
 ) -> None: ...
 def extract_chunk_manifests(
     paths: list[str],

@@ -627,6 +627,10 @@ def _attr_value_and_tag(value: Any) -> tuple[str | None, Any]:
             return "f8", []
         if all(isinstance(x, str) for x in value):
             return "strings", list(value)
+        if all(isinstance(x, int) and not isinstance(x, bool) for x in value):
+            if all(-(1 << 31) <= x < (1 << 31) for x in value):
+                return "i4", [int(x) for x in value]
+            return "i8", [int(x) for x in value]
         arr = np.asarray(value)
         return _attr_value_and_tag(arr)
     raise TypeError(f"Unsupported NetCDF attribute value type: {type(value).__name__!r}")

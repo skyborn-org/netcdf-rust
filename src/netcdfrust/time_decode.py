@@ -19,16 +19,9 @@ from ._netcdfrust_rs import (
     decode_cf_times,
 )
 
+from .dlpack import _resolve_handle_and_group
+
 TimeUnit = Literal["s", "ms", "us", "ns", "auto"]
-
-
-def _resolve_handle(source: Any) -> Any:
-    handle = getattr(source, "_handle", None)
-    if handle is not None:
-        return handle
-    if hasattr(source, "decode_wrf_times"):
-        return source
-    raise TypeError(f"Expected NcFileHandle or NetcdfDataset, got {type(source).__name__!r}")
 
 
 def _load_cftime() -> Any:
@@ -97,10 +90,12 @@ def decode_wrf_times(
     allow_rounding: bool = False,
 ) -> Any:
     """Decode a WRF rank-2 ``NC_CHAR`` timestamp variable (e.g. ``Times(Time, DateStrLen)``)."""
-    handle = _resolve_handle(source)
+    handle, eff_group = _resolve_handle_and_group(
+        source, group, required_attrs=("decode_wrf_times",)
+    )
     return handle.decode_wrf_times(
         var_name,
-        group_path=group,
+        group_path=eff_group,
         time_unit=time_unit,
         allow_rounding=allow_rounding,
     )
