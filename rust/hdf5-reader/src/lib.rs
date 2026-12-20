@@ -791,6 +791,20 @@ impl FileContext {
         Ok((hdr, capture.finish()))
     }
 
+    fn resolve_sohm_payload(&self, heap_id: &[u8], message_type: u16) -> Result<Option<Vec<u8>>> {
+        let Some(table) = self.sohm_table()? else {
+            return Ok(None);
+        };
+        table.resolve_heap_payload(
+            heap_id,
+            message_type,
+            self.storage.as_ref(),
+            self.superblock.offset_size,
+            self.superblock.length_size,
+            Some(self.filter_registry.as_ref()),
+        )
+    }
+
     fn resolve_sohm_message(
         &self,
         heap_id: &[u8],
@@ -1257,6 +1271,29 @@ impl Hdf5File {
     /// Uses the internal cache to avoid re-parsing the same header.
     pub fn get_or_parse_header(&self, addr: u64) -> Result<Arc<ObjectHeader>> {
         self.context.get_or_parse_header(addr)
+    }
+
+    /// Resolve a shared object-header message stored in the file's SOHM table.
+    pub fn resolve_sohm_message(
+        &self,
+        heap_id: &[u8],
+        message_type: u16,
+    ) -> Result<Option<HdfMessage>> {
+        Ok(self
+            .context
+            .resolve_sohm_message(heap_id, message_type)?
+            .map(|(msg, _)| msg))
+    }
+
+    /// Resolve raw payload bytes of a shared object-header message stored in
+    /// the file's SOHM table (for attributes whose embedded datatype or
+    /// dataspace is itself shared).
+    pub fn resolve_sohm_payload(
+        &self,
+        heap_id: &[u8],
+        message_type: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        self.context.resolve_sohm_payload(heap_id, message_type)
     }
 
     /// Get the root group of the file.

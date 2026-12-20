@@ -1,50 +1,116 @@
-//! Incremental HDF5 v2/v3 file updater for appending along unlimited
-//! dimensions, applying chunk-scoped region updates, and adding datasets
-//! without rewriting untouched chunk payloads.
+//! Incremental HDF5 updater supporting superblock v2/v3 mutations, read-only
+//! superblock v0/v1 metadata inspection, bounded-batch compression, coalescing
+//! free-space reuse, superblock v3 consistency flags, OCHK continuation edits,
+//! attribute CRUD, and `hdf5-reader` parser reuse for v1/v2 metadata, SOHM, and
+//! layout v4/v5 chunk indexes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use hdf5_core::{
-    jenkins_lookup3, ByteOrder, CompoundField, Datatype, EnumMember, FillTime, FilterDescription,
-    ReferenceType, StringEncoding, StringPadding, StringSize, VarLenKind, UNLIMITED,
+    jenkins_lookup3, ChunkIndexing, DataLayout, DataspaceType, Datatype, FillTime,
+    FilterDescription, ReferenceType, UNLIMITED,
 };
+use hdf5_reader::io::Cursor as HdfCursor;
+use hdf5_reader::messages::{
+    attribute as reader_attr, dataspace as reader_ds, datatype as reader_dt,
+    fill_value as reader_fv, filter_pipeline as reader_fp, layout as reader_layout,
+    link as reader_link, shared as reader_shared,
+};
+use hdf5_reader::storage::{BytesStorage, DynStorage, RangeRequestStorage};
+use hdf5_reader::superblock::Superblock;
+use hdf5_reader::{Hdf5File, OpenOptions as ReaderOpenOptions};
 use io_guard::{FileLockingMode, WriterGuards};
 
-use crate::filters::{encode_chunk_slice, encode_chunks_indexed, reverse_write_filters};
+use crate::filters::{encode_chunks_batched, reverse_write_filters, CompressionBatchConfig};
+use crate::free_space::{FreeSpaceConfig, FreeSpaceList};
 use crate::streaming::{fill_slice_in_place, make_fill_buffer, StreamingDatasetDef};
 use crate::{
-    align_u64, checked_add_u64, checked_mul_u64, checked_usize, compound_member_offset_size,
-    copy_chunk_rows, datatype_element_size, encode_attribute_message,
-    encode_btree_v1_chunk_index_abs, encode_dataset_header_raw, encode_global_heap,
-    encode_superblock_with_version, expected_data_len, increment_row_major_index, pad_sink_to,
-    parent_path, path_basename, plan_attribute_list, row_major_strides,
-    validate_writer_filters_raw, AllocTime, AttributeBuilder, ChunkLocation, HeaderMessage,
-    HeapLayout, PlannedLayout, MSG_ATTRIBUTE_INFO, MSG_FLAG_SHARED, SUPERBLOCK_V2_SIZE,
-    UNDEFINED_ADDRESS,
+    align_u64, checked_add_u64, checked_mul_u64, checked_usize, copy_chunk_rows,
+    datatype_element_size, encode_attribute_message, encode_btree_v1_chunk_index_abs,
+    encode_dataset_header_raw, encode_global_heap, encode_superblock_with_version,
+    expected_data_len, increment_row_major_index, pad_sink_to, parent_path, path_basename,
+    plan_attribute_list, row_major_strides, validate_writer_filters_raw, AllocTime,
+    AttributeBuilder, ChunkLocation, HeaderMessage, HeapLayout, PlannedLayout, MSG_ATTRIBUTE_INFO,
+    MSG_FLAG_SHARED, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
+const MSG_NIL: u8 = 0x00;
 const MSG_DATASPACE: u8 = 0x01;
 const MSG_LINK_INFO: u8 = 0x02;
 const MSG_DATATYPE: u8 = 0x03;
+const MSG_FILL_VALUE_OLD: u8 = 0x04;
 const MSG_FILL_VALUE: u8 = 0x05;
 const MSG_LINK: u8 = 0x06;
 const MSG_DATA_LAYOUT: u8 = 0x08;
 const MSG_FILTER_PIPELINE: u8 = 0x0b;
 const MSG_ATTRIBUTE: u8 = 0x0c;
 const MSG_CONTINUATION: u8 = 0x10;
+const MSG_SHARED_MSG_TABLE: u8 = 0x17;
+
+/// Superblock v3 status flag marking active write access (`H5F_SUPER_WRITE_ACCESS`).
+pub const SB_CONSISTENCY_WRITE_ACCESS: u8 = 0x01;
+
+/// Superblock v3 status flag marking SWMR write access (`H5F_SUPER_SWMR_WRITE_ACCESS`).
+pub const SB_CONSISTENCY_SWMR_WRITE_ACCESS: u8 = 0x02;
+
+const SB_CONSISTENCY_DIRTY_MASK: u8 =
+    SB_CONSISTENCY_WRITE_ACCESS | SB_CONSISTENCY_SWMR_WRITE_ACCESS;
+
+/// Default maximum file byte size snapshotted into memory when a generic
+/// non-`File` sink needs `hdf5-reader` storage access for superblock v0/v1,
+/// SOHM, or layout v4/v5 index discovery.
+pub const DEFAULT_MAX_READER_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default v1 B-tree indexed-storage `K` parameter for superblock v2/v3 files.
 const BTREE_V1_DEFAULT_K: usize = 32;
 const BTREE_V1_MAX_CHILDREN: usize = BTREE_V1_DEFAULT_K * 2;
 const MAX_HEADER_CHUNKS: usize = 256;
 const MAX_BTREE_NODES: usize = 1_000_000;
-const MAX_DATATYPE_DEPTH: usize = 16;
+const MAX_SUPERBLOCK_PROBE_BYTES: usize = 256;
 
-/// Parsed metadata for an existing attribute stored inside an `OHDR`.
+/// Configuration options for [`Hdf5Appender`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppenderOptions {
+    /// Permit opening files whose superblock consistency flags have bit `0x01`
+    /// or `0x02` set (for inspection or recovery).
+    pub allow_dirty_consistency_flags: bool,
+    /// Toggle superblock v3 `consistency_flags` bit `0x01` around mutations,
+    /// clearing it after metadata updates succeed.
+    pub toggle_consistency_flags: bool,
+    /// Flush (and call `sync_all` when opened via
+    /// [`Hdf5Appender::open_file_with_options`]) around consistency-flag
+    /// transitions.
+    pub sync_on_mutation: bool,
+    /// Bounded-window chunk compression settings for `write_slab`.
+    pub batch_config: CompressionBatchConfig,
+    /// Coalescing free-space interval reuse settings.
+    pub free_space: FreeSpaceConfig,
+    /// Maximum byte size snapshotted in memory if a generic `Read + Write + Seek`
+    /// stream requires `hdf5-reader` storage access (v0/v1, SOHM, or v4/v5
+    /// indexed layouts). Ignored when opened via `open_file_with_options` or
+    /// `open_with_storage`.
+    pub max_reader_snapshot_bytes: u64,
+}
+
+impl Default for AppenderOptions {
+    fn default() -> Self {
+        Self {
+            allow_dirty_consistency_flags: false,
+            toggle_consistency_flags: true,
+            sync_on_mutation: false,
+            batch_config: CompressionBatchConfig::default(),
+            free_space: FreeSpaceConfig::default(),
+            max_reader_snapshot_bytes: DEFAULT_MAX_READER_SNAPSHOT_BYTES,
+        }
+    }
+}
+
+/// Parsed metadata for an existing attribute stored inside an `OHDR` or SOHM.
 #[derive(Debug, Clone)]
 pub struct ExistingAttribute {
     pub name: String,
@@ -97,28 +163,19 @@ struct ParsedMessage {
     flags: u8,
     creation_order: Option<u16>,
     payload: Vec<u8>,
-    /// Index into `ParsedHeader::chunks`.
     chunk_index: usize,
-    /// File offset of the start of the message header.
     msg_offset: u64,
-    /// Total byte length of the message header + payload.
     msg_total_len: usize,
-    /// File offset of `payload[0]`.
     payload_offset: u64,
 }
 
 #[derive(Debug, Clone)]
 struct ParsedHeaderChunk {
-    /// Start address of the `OHDR` or `OCHK` block (checksum input starts here).
     address: u64,
-    /// Byte length from `address` up to (excluding) the trailing 4-byte checksum.
     header_body_len: usize,
-    /// File offset where message bytes begin inside this chunk.
     body_start: u64,
-    /// Byte length of the message region inside this chunk.
     body_len: usize,
     is_ochk: bool,
-    /// For `OCHK` chunks, the parent `MSG_CONTINUATION` payload offset pointing here.
     parent_cont_payload_offset: Option<u64>,
 }
 
@@ -134,7 +191,6 @@ struct ParsedHeader {
 struct ParsedLink {
     name: String,
     target_address: u64,
-    /// File offset of the 8-byte `target_address` field inside the group's `OHDR`.
     target_address_offset: u64,
 }
 
@@ -142,35 +198,192 @@ struct ParsedLink {
 struct ParsedGroup {
     address: u64,
     links: Vec<ParsedLink>,
-    header: ParsedHeader,
+    attributes: Vec<ExistingAttribute>,
+    header: Option<ParsedHeader>,
+}
+
+#[derive(Debug, Clone)]
+enum LayoutKind {
+    Compact,
+    Contiguous {
+        address: u64,
+    },
+    V3BTree {
+        btree_address: u64,
+        btree_address_offset: u64,
+    },
+    V4SingleChunk {
+        address: u64,
+        address_offset: u64,
+        filtered_size_offset: Option<u64>,
+        filter_mask_offset: Option<u64>,
+        chunk_size_len: u8,
+        filtered_size: u64,
+        filter_mask: u32,
+    },
+    V4Implicit {
+        base_address: u64,
+    },
+    V4FixedArray {
+        address: u64,
+        chunk_size_len: u8,
+    },
+    V4ExtensibleArray,
+    V4BTreeV2,
+    ReadOnly,
 }
 
 #[derive(Debug, Clone)]
 struct ParsedDatasetLayout {
     chunk_shape: Option<Vec<u64>>,
-    btree_address: u64,
-    btree_address_offset: Option<u64>,
-    contiguous_address: u64,
-    is_compact: bool,
-    dataspace_shape_offset: u64,
+    kind: LayoutKind,
+    dataspace_shape_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 struct DatasetEntry {
     info: ExistingDatasetInfo,
     layout: ParsedDatasetLayout,
-    header: ParsedHeader,
+    header: Option<ParsedHeader>,
 }
 
-/// Incremental updater over an existing HDF5 superblock v2/v3 file.
+struct ReaderState<F: Read + Seek> {
+    reader: Option<Hdf5File>,
+    storage: Option<DynStorage>,
+    max_snapshot_bytes: u64,
+    reopen_storage: Option<fn(&F) -> Result<DynStorage>>,
+}
+
+impl<F: Read + Seek> ReaderState<F> {
+    fn invalidate(&mut self) {
+        self.reader = None;
+        self.storage = None;
+    }
+
+    fn ensure_storage(&mut self, file: &mut F, file_len: u64) -> Result<DynStorage> {
+        if let Some(st) = self.storage.as_ref() {
+            return Ok(st.clone());
+        }
+        let st = ensure_reader_storage(
+            file,
+            file_len,
+            None,
+            self.max_snapshot_bytes,
+            self.reopen_storage,
+        )?;
+        self.storage = Some(st.clone());
+        Ok(st)
+    }
+
+    fn ensure_loaded(&mut self, file: &mut F, file_len: u64) -> Result<()> {
+        if self.reader.is_none() {
+            let st = self.ensure_storage(file, file_len)?;
+            let r = Hdf5File::from_storage_lazy(st, ReaderOpenOptions::default())
+                .map_err(reader_err)?;
+            self.reader = Some(r);
+        }
+        Ok(())
+    }
+
+    fn ensure_for_header(
+        &mut self,
+        file: &mut F,
+        file_len: u64,
+        header: &ParsedHeader,
+    ) -> Result<()> {
+        if header
+            .messages
+            .iter()
+            .any(|m| (m.flags & MSG_FLAG_SHARED) != 0)
+        {
+            self.ensure_loaded(file, file_len)?;
+        }
+        Ok(())
+    }
+}
+
+enum AttributeUpsertPlan {
+    InPlace {
+        msg_offset: u64,
+        msg_total_len: usize,
+        chunk_index: usize,
+        creation_order: Option<u16>,
+        rem: usize,
+    },
+    ReplaceSoloOchk {
+        chunk_address: u64,
+        chunk_old_span: u64,
+        parent_cont_payload_offset: u64,
+        creation_order: Option<u16>,
+    },
+    NewOchk {
+        target_chunk_index: usize,
+        kept_prefix_raw: Vec<u8>,
+        evicted_prefix: Vec<RawHeaderMessage>,
+        creation_order: Option<u16>,
+        extra_nil_prev: Option<(u64, usize, usize)>,
+        next_attr_info_ci: Option<(u64, u16)>,
+    },
+}
+
+/// Build an unleased positional reader over a cloned handle of the appender's
+/// own file so `Hdf5Appender` never self-conflicts with its exclusive
+/// `io-guard` writer lease while keeping external cross-handle isolation intact.
+fn clone_file_storage(file: &File) -> Result<DynStorage> {
+    let len = file.metadata()?.len();
+    let reader_file = file.try_clone()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        Ok(Arc::new(RangeRequestStorage::new(
+            len,
+            move |offset, count| {
+                let mut buf = vec![0u8; count];
+                reader_file.read_exact_at(&mut buf, offset)?;
+                Ok(buf)
+            },
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let guarded = std::sync::Mutex::new(reader_file);
+        Ok(Arc::new(RangeRequestStorage::new(
+            len,
+            move |offset, count| {
+                let mut f = guarded.lock().map_err(|_| {
+                    hdf5_reader::error::Error::Io(std::io::Error::other(
+                        "appender reader lock poisoned",
+                    ))
+                })?;
+                let saved = f.stream_position()?;
+                let mut buf = vec![0u8; count];
+                let res = f
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| f.read_exact(&mut buf));
+                let _ = f.seek(SeekFrom::Start(saved));
+                res?;
+                Ok(buf)
+            },
+        )))
+    }
+}
+
+/// Incremental updater over an existing HDF5 superblock v2/v3 file (with
+/// read-only metadata discovery for superblock v0/v1 files).
 pub struct Hdf5Appender<F: Read + Write + Seek> {
     file: F,
     sb: ParsedSuperblock,
     groups: BTreeMap<String, ParsedGroup>,
     datasets: BTreeMap<String, DatasetEntry>,
-    /// File offset cursor for new allocations (always >= `sb.eof_address`).
     eof: u64,
     guards: Option<WriterGuards>,
+    options: AppenderOptions,
+    free_space: FreeSpaceList,
+    session_allocs: BTreeMap<u64, u64>,
+    sync_fn: Option<fn(&mut F) -> std::io::Result<()>>,
+    read_only_reason: Option<String>,
+    mutation_failed: bool,
+    reader_state: ReaderState<F>,
 }
 
 impl Hdf5Appender<File> {
@@ -179,7 +392,7 @@ impl Hdf5Appender<File> {
     /// `HDF5_USE_FILE_LOCKING` (defaults to lockless `None`).
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
         let (file, guards) = io_guard::open_writer_for_append(path.as_ref(), None)?;
-        Self::open_with_guards(file, Some(guards))
+        Self::open_file_guarded(file, AppenderOptions::default(), Some(guards))
     }
 
     /// Open an existing HDF5 v2/v3 file path with an explicit advisory lock mode.
@@ -188,7 +401,7 @@ impl Hdf5Appender<File> {
         locking: FileLockingMode,
     ) -> Result<Self> {
         let (file, guards) = io_guard::open_writer_for_append(path.as_ref(), Some(locking))?;
-        Self::open_with_guards(file, Some(guards))
+        Self::open_file_guarded(file, AppenderOptions::default(), Some(guards))
     }
 
     /// Adopt an already-opened read-write [`File`] with exclusive in-process isolation.
@@ -203,24 +416,114 @@ impl Hdf5Appender<File> {
         locking: Option<FileLockingMode>,
     ) -> Result<Self> {
         let guards = io_guard::guard_writer_file(&file, path, locking)?;
-        Self::open_with_guards(file, Some(guards))
+        Self::open_file_guarded(file, AppenderOptions::default(), Some(guards))
+    }
+
+    /// Open an `std::fs::File` with custom [`AppenderOptions`], using lazy
+    /// unleased positional `RangeRequestStorage` reads (zero full-file
+    /// snapshot, no reader-lease self-conflict) and wiring `File::sync_all`
+    /// for [`AppenderOptions::sync_on_mutation`].
+    pub fn open_file_with_options(file: File, options: AppenderOptions) -> Result<Self> {
+        Self::open_file_guarded(file, options, None)
+    }
+
+    fn open_file_guarded(
+        file: File,
+        options: AppenderOptions,
+        guards: Option<WriterGuards>,
+    ) -> Result<Self> {
+        let storage = clone_file_storage(&file)?;
+        let mut app = Self::open_internal(
+            file,
+            Some(storage),
+            options,
+            guards,
+            Some(clone_file_storage),
+        )?;
+        app.sync_fn = Some(|f| f.sync_all());
+        Ok(app)
     }
 }
 
 impl<F: Read + Write + Seek> Hdf5Appender<F> {
-    /// Open and index the metadata tree of an existing HDF5 v2/v3 file.
-    /// Raw chunk payloads are never read on open.
+    /// Open and index the metadata tree of an existing HDF5 file using default
+    /// [`AppenderOptions`]. Raw chunk payloads are never read on open.
     pub fn open(file: F) -> Result<Self> {
-        Self::open_with_guards(file, None)
+        Self::open_with_options(file, AppenderOptions::default())
     }
 
-    fn open_with_guards(mut file: F, guards: Option<WriterGuards>) -> Result<Self> {
+    /// Open an HDF5 stream with custom [`AppenderOptions`].
+    pub fn open_with_options(file: F, options: AppenderOptions) -> Result<Self> {
+        Self::open_internal(file, None, options, None, None)
+    }
+
+    /// Open an HDF5 stream alongside an explicit `hdf5-reader` storage handle
+    /// for zero-snapshot v0/v1, SOHM, and layout v4/v5 metadata inspection.
+    pub fn open_with_storage(
+        file: F,
+        storage: DynStorage,
+        options: AppenderOptions,
+    ) -> Result<Self> {
+        Self::open_internal(file, Some(storage), options, None, None)
+    }
+
+    fn open_internal(
+        mut file: F,
+        provided_storage: Option<DynStorage>,
+        options: AppenderOptions,
+        guards: Option<WriterGuards>,
+        reopen_storage: Option<fn(&F) -> Result<DynStorage>>,
+    ) -> Result<Self> {
+        options.batch_config.validate()?;
+        let free_space = FreeSpaceList::new(options.free_space)?;
         let actual_len = file.seek(SeekFrom::End(0))?;
-        let sb = read_superblock(&mut file, actual_len)?;
+        let sb = read_superblock(&mut file, actual_len, options.allow_dirty_consistency_flags)?;
+        let mut reader_state = ReaderState {
+            reader: None,
+            storage: provided_storage,
+            max_snapshot_bytes: options.max_reader_snapshot_bytes,
+            reopen_storage,
+        };
+
+        if sb.version < 2 {
+            reader_state.ensure_loaded(&mut file, actual_len)?;
+            let reader = reader_state
+                .reader
+                .as_ref()
+                .ok_or_else(|| Error::InvalidDefinition("reader unavailable".into()))?;
+            let mut groups = BTreeMap::new();
+            let mut datasets = BTreeMap::new();
+            index_via_reader(reader, &mut groups, &mut datasets)?;
+            let eof = sb.eof_address.max(actual_len);
+            let version = reader.superblock().version;
+            return Ok(Self {
+                file,
+                sb,
+                groups,
+                datasets,
+                eof,
+                guards,
+                options,
+                free_space,
+                session_allocs: BTreeMap::new(),
+                sync_fn: None,
+                read_only_reason: Some(format!(
+                    "incremental mutation requires HDF5 superblock v2 or v3 (opened v{version} file for read-only metadata inspection)",
+                )),
+                mutation_failed: false,
+                reader_state,
+            });
+        }
+
         let eof = sb.eof_address.max(actual_len);
+        if superblock_has_sohm(&mut file, actual_len, sb.extension_addr)? {
+            reader_state.ensure_loaded(&mut file, actual_len)?;
+        }
+
         let mut groups = BTreeMap::new();
         let mut datasets = BTreeMap::new();
         let mut visited = BTreeSet::new();
+        let mut read_only_reason = None;
         walk_group(
             &mut file,
             actual_len,
@@ -229,6 +532,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             &mut visited,
             &mut groups,
             &mut datasets,
+            &mut reader_state,
+            &mut read_only_reason,
         )?;
         Ok(Self {
             file,
@@ -237,6 +542,13 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             datasets,
             eof,
             guards,
+            options,
+            free_space,
+            session_allocs: BTreeMap::new(),
+            sync_fn: None,
+            read_only_reason,
+            mutation_failed: false,
+            reader_state,
         })
     }
 
@@ -265,8 +577,40 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.groups.keys().cloned().collect()
     }
 
+    pub fn group_attributes(&self, path: &str) -> Option<&[ExistingAttribute]> {
+        let key = normalize_path(path);
+        self.groups.get(&key).map(|g| g.attributes.as_slice())
+    }
+
     pub fn current_eof(&self) -> u64 {
         self.eof
+    }
+
+    pub fn free_space_bytes(&self) -> u64 {
+        self.free_space.free_bytes()
+    }
+
+    pub fn free_space_block_count(&self) -> usize {
+        self.free_space.block_count()
+    }
+
+    pub fn consistency_flags(&self) -> u8 {
+        self.sb.consistency_flags
+    }
+
+    pub fn superblock_version(&self) -> u8 {
+        self.sb.version
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_reason.is_some()
+    }
+
+    /// Update the bounded-window compression batch settings for subsequent writes.
+    pub fn set_batch_config(&mut self, config: CompressionBatchConfig) -> Result<()> {
+        config.validate()?;
+        self.options.batch_config = config;
+        Ok(())
     }
 
     /// Read raw bytes from a global heap object referenced by an attribute
@@ -283,11 +627,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "invalid global heap collection header".into(),
             ));
         }
-        let collection_size = u64::from_le_bytes(
-            hdr[8..16]
-                .try_into()
-                .map_err(|_| Error::InvalidDefinition("truncated global heap size".into()))?,
-        );
+        let collection_size = read_u64_le(&hdr[8..16])?;
         let body_len = collection_size
             .checked_sub(16)
             .ok_or_else(|| Error::InvalidDefinition("global heap collection too small".into()))?;
@@ -300,16 +640,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let mut pos = 0usize;
         while pos + 16 <= body.len() {
             let idx = u16::from_le_bytes([body[pos], body[pos + 1]]);
-            let obj_len_u64 = u64::from_le_bytes([
-                body[pos + 8],
-                body[pos + 9],
-                body[pos + 10],
-                body[pos + 11],
-                body[pos + 12],
-                body[pos + 13],
-                body[pos + 14],
-                body[pos + 15],
-            ]);
+            let obj_len_u64 = read_u64_le(&body[pos + 8..pos + 16])?;
             let obj_len = checked_usize(obj_len_u64, "global heap object length")?;
             pos += 16;
             if idx == 0 {
@@ -340,7 +671,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     /// Write an N-D hyperslab (`origin`, `slab_shape`) into an existing chunked
     /// or contiguous dataset, optionally extending unlimited dimensions.
     ///
-    /// Untouched chunks on disk are never read, decompressed, or rewritten.
+    /// Pre-validates header patchability and layout constraints before mutating
+    /// any file bytes, `self.eof`, or superblock consistency flags.
     pub fn write_slab(
         &mut self,
         path: &str,
@@ -348,6 +680,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         slab_shape: &[u64],
         raw_bytes: &[u8],
     ) -> Result<()> {
+        self.ensure_writable()?;
         let key = normalize_path(path);
         let entry = self
             .datasets
@@ -373,9 +706,24 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             return Ok(());
         }
 
+        // Pre-validate header chunk locations before any disk mutation.
+        let header = entry.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "dataset '{key}' uses a read-only object header and cannot be modified in place"
+            ))
+        })?;
         let Some(chunk_shape) = entry.layout.chunk_shape.clone() else {
-            return self.write_contiguous_slab(&entry, origin, slab_shape, raw_bytes);
+            return self.with_mutation_guard(|this| {
+                this.write_contiguous_slab(&entry, origin, slab_shape, raw_bytes)
+            });
         };
+
+        let shape_offset = entry.layout.dataspace_shape_offset.ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "dataset '{key}' has no patchable dataspace shape field"
+            ))
+        })?;
+        let _ = find_header_chunk_index(header, shape_offset)?;
 
         let mut slab_end = Vec::with_capacity(rank);
         let mut new_shape = entry.info.shape.clone();
@@ -400,18 +748,6 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             chunk_counts.push(c_last - c_start + 1);
         }
 
-        let file_len = self.file.seek(SeekFrom::End(0))?;
-        let mut chunk_map = if entry.layout.btree_address == UNDEFINED_ADDRESS {
-            BTreeMap::new()
-        } else {
-            read_btree_v1_chunks(
-                &mut self.file,
-                file_len,
-                entry.layout.btree_address,
-                &chunk_shape,
-            )?
-        };
-
         let chunk_elems = chunk_shape.iter().try_fold(1u64, |acc, &d| {
             checked_mul_u64(acc, d, "chunk element count")
         })?;
@@ -421,229 +757,966 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             checked_mul_u64(chunk_elems, elem_u64, "chunk byte length")?,
             "chunk byte length",
         )?;
-        let slab_strides = row_major_strides(slab_shape, "slab stride")?;
-        let chunk_strides = row_major_strides(&chunk_shape, "chunk stride")?;
-        let total_touched = checked_usize(
-            chunk_counts
-                .iter()
-                .try_fold(1u64, |acc, &c| checked_mul_u64(acc, c, "slab chunk count"))?,
-            "slab chunk count",
-        )?;
 
-        // Classify touched chunks into full-overwrite (no read needed) vs
-        // partial-update (read only that single existing chunk if present).
-        let mut full_jobs: Vec<(Vec<u64>, u64, u64, Vec<u64>)> = Vec::new();
-        let mut partial_results: Vec<(Vec<u64>, Vec<u8>)> = Vec::new();
-        let mut rel = vec![0u64; rank];
-
-        for _ in 0..total_touched {
-            let mut coords = Vec::with_capacity(rank);
-            let mut counts = Vec::with_capacity(rank);
-            let mut src_elem = 0u64;
-            let mut dst_elem = 0u64;
-            let mut covers_all = true;
-
-            for d in 0..rank {
-                let c_idx = first_chunk[d] + rel[d];
-                coords.push(c_idx);
-                let c_base = checked_mul_u64(c_idx, chunk_shape[d], "chunk base")?;
-                let c_end = checked_add_u64(c_base, chunk_shape[d], "chunk end")?;
-                let ov_start = origin[d].max(c_base);
-                let ov_end = slab_end[d].min(c_end);
-                let count = ov_end - ov_start;
-                let s_off = ov_start - origin[d];
-                let d_off = ov_start - c_base;
-                src_elem = checked_add_u64(
-                    src_elem,
-                    checked_mul_u64(s_off, slab_strides[d], "slab src offset")?,
-                    "slab src offset",
-                )?;
-                dst_elem = checked_add_u64(
-                    dst_elem,
-                    checked_mul_u64(d_off, chunk_strides[d], "chunk dst offset")?,
-                    "chunk dst offset",
-                )?;
-                counts.push(count);
-                let valid_dim = if entry.info.is_unlimited_dim(d) {
-                    chunk_shape[d]
-                } else {
-                    entry.info.shape[d]
-                        .saturating_sub(c_base)
-                        .min(chunk_shape[d])
-                };
-                if d_off != 0 || count != valid_dim {
-                    covers_all = false;
+        let layout_kind = entry.layout.kind.clone();
+        match &layout_kind {
+            LayoutKind::V3BTree {
+                btree_address_offset,
+                ..
+            } => {
+                let _ = find_header_chunk_index(header, *btree_address_offset)?;
+            }
+            LayoutKind::V4SingleChunk {
+                address_offset,
+                filtered_size_offset,
+                filter_mask_offset,
+                ..
+            } => {
+                let _ = find_header_chunk_index(header, *address_offset)?;
+                if let Some(off) = filtered_size_offset {
+                    let _ = find_header_chunk_index(header, *off)?;
+                }
+                if let Some(off) = filter_mask_offset {
+                    let _ = find_header_chunk_index(header, *off)?;
+                }
+                for d in 0..rank {
+                    if slab_end[d] > chunk_shape[d] {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "dataset '{key}' uses v4 SingleChunk layout and cannot extend past chunk dimension {d} ({})",
+                            chunk_shape[d]
+                        )));
+                    }
                 }
             }
-
-            if covers_all || !chunk_map.contains_key(&coords) {
-                full_jobs.push((coords, src_elem, dst_elem, counts));
-            } else {
-                let existing = chunk_map[&coords];
-                let stored_len = checked_usize(u64::from(existing.size), "existing chunk size")?;
-                let stored = read_exact_at(&mut self.file, file_len, existing.address, stored_len)?;
-                let mut decoded = reverse_write_filters(
-                    &stored,
-                    &entry.info.filters,
-                    existing.filter_mask,
-                    entry.info.element_size,
-                    chunk_bytes,
-                )?;
-                if decoded.len() != chunk_bytes {
+            LayoutKind::V4Implicit { base_address } => {
+                if *base_address == UNDEFINED_ADDRESS {
                     return Err(Error::InvalidDefinition(format!(
-                        "decoded chunk size mismatch in dataset '{key}': expected {chunk_bytes} bytes, got {}",
-                        decoded.len()
+                        "implicit chunked dataset '{key}' has no allocated storage"
                     )));
                 }
-                copy_chunk_rows(
-                    raw_bytes,
-                    &mut decoded,
-                    entry.info.element_size,
-                    &slab_strides,
-                    &chunk_strides,
-                    &counts,
-                    0,
-                    src_elem,
-                    dst_elem,
-                    0,
-                )?;
-                partial_results.push((coords, decoded));
+                if !entry.info.filters.is_empty() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "implicit chunked dataset '{key}' cannot use filters"
+                    )));
+                }
+                let allocated_chunks: Vec<u64> = entry
+                    .info
+                    .shape
+                    .iter()
+                    .zip(&chunk_shape)
+                    .map(|(&s, &c)| s.div_ceil(c))
+                    .collect();
+                for d in 0..rank {
+                    let needed = slab_end[d].div_ceil(chunk_shape[d]);
+                    if needed > allocated_chunks[d] {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "dataset '{key}' uses v4 Implicit layout and cannot allocate new chunks along dimension {d}"
+                        )));
+                    }
+                }
             }
-            increment_row_major_index(&mut rel, &chunk_counts);
+            LayoutKind::V4FixedArray { .. }
+            | LayoutKind::V4ExtensibleArray
+            | LayoutKind::V4BTreeV2 => {}
+            LayoutKind::Compact | LayoutKind::Contiguous { .. } | LayoutKind::ReadOnly => {
+                return Err(Error::UnsupportedFeature(format!(
+                    "dataset '{key}' layout cannot be updated via chunked write_slab"
+                )));
+            }
         }
 
-        // Encode all full/new chunks in parallel with Rayon.
-        let mut new_encoded: Vec<(Vec<u64>, Vec<u8>)> =
-            Vec::with_capacity(full_jobs.len() + partial_results.len());
-        if !full_jobs.is_empty() {
-            let encoded = encode_chunks_indexed(full_jobs.len(), chunk_bytes, |scratch, idx| {
-                let (_, src_elem, dst_elem, ref counts) = full_jobs[idx];
-                let is_full = counts.iter().zip(&chunk_shape).all(|(&c, &cd)| c == cd);
-                if scratch.raw_chunk.len() != chunk_bytes {
-                    scratch.raw_chunk.resize(chunk_bytes, 0);
-                }
-                if !is_full {
-                    fill_slice_in_place(
-                        &mut scratch.raw_chunk,
-                        entry.info.fill_value.as_deref(),
-                        entry.info.element_size,
-                    );
-                }
-                copy_chunk_rows(
-                    raw_bytes,
-                    &mut scratch.raw_chunk,
-                    entry.info.element_size,
-                    &slab_strides,
-                    &chunk_strides,
-                    counts,
-                    0,
-                    src_elem,
-                    dst_elem,
-                    0,
-                )?;
-                let mut out = Vec::new();
-                scratch.apply_raw_chunk_into(
-                    &entry.info.filters,
-                    entry.info.element_size,
-                    &mut out,
-                )?;
-                Ok(out)
-            })?;
-            for ((coords, _, _, _), payload) in full_jobs.into_iter().zip(encoded) {
-                new_encoded.push((coords, payload));
+        // Pre-check that filters are supported for partial reads/writes before
+        // modifying disk or consistency flags.
+        let file_len = self.file.seek(SeekFrom::End(0))?;
+        let plan = SlabPlan {
+            key: &key,
+            entry: &entry,
+            header,
+            chunk_shape: &chunk_shape,
+            chunk_bytes,
+            origin,
+            slab_shape,
+            slab_end: &slab_end,
+            new_shape: &new_shape,
+            first_chunk: &first_chunk,
+            chunk_counts: &chunk_counts,
+            raw_bytes,
+            shape_offset,
+            file_len,
+        };
+
+        match layout_kind {
+            LayoutKind::V3BTree {
+                btree_address,
+                btree_address_offset,
+            } => self.write_slab_v3_btree(&plan, btree_address, btree_address_offset),
+            LayoutKind::V4SingleChunk {
+                address,
+                address_offset,
+                filtered_size_offset,
+                filter_mask_offset,
+                chunk_size_len,
+                filtered_size,
+                filter_mask,
+            } => self.write_slab_v4_single_chunk(
+                &plan,
+                address,
+                address_offset,
+                filtered_size_offset,
+                filter_mask_offset,
+                chunk_size_len,
+                filtered_size,
+                filter_mask,
+            ),
+            LayoutKind::V4Implicit { base_address } => {
+                self.write_slab_v4_implicit(&plan, base_address)
+            }
+            LayoutKind::V4FixedArray {
+                address,
+                chunk_size_len,
+            } => self.write_slab_v4_fixed_array(&plan, address, chunk_size_len),
+            LayoutKind::V4ExtensibleArray | LayoutKind::V4BTreeV2 => {
+                self.write_slab_v4_in_place_indexed(&plan)
+            }
+            LayoutKind::Compact | LayoutKind::Contiguous { .. } | LayoutKind::ReadOnly => {
+                unreachable!("validated above")
             }
         }
-        if !partial_results.is_empty() {
-            let refs: Vec<&[u8]> = partial_results.iter().map(|(_, b)| b.as_slice()).collect();
-            let encoded = encode_chunk_slice(
-                &refs,
-                &entry.info.filters,
-                entry.info.element_size,
-                chunk_bytes,
+    }
+
+    fn write_slab_v3_btree(
+        &mut self,
+        plan: &SlabPlan<'_>,
+        btree_address: u64,
+        btree_address_offset: u64,
+    ) -> Result<()> {
+        let (mut chunk_map, old_btree_nodes) = if btree_address == UNDEFINED_ADDRESS {
+            (BTreeMap::new(), Vec::new())
+        } else {
+            read_btree_v1_chunks(
+                &mut self.file,
+                plan.file_len,
+                btree_address,
+                plan.chunk_shape,
+            )?
+        };
+        let (full_jobs, partial_jobs) = classify_slab_chunks(plan, &chunk_map)?;
+
+        let mut pending_frees: Vec<(u64, u64)> = Vec::new();
+        let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
+        let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
+        let batch_config = self.options.batch_config;
+
+        self.with_mutation_guard(|this| {
+            // Stream full-overwrite chunks in bounded compression windows.
+            if !full_jobs.is_empty() {
+                let _ = encode_chunks_batched(
+                    full_jobs.len(),
+                    plan.chunk_bytes,
+                    &batch_config,
+                    |scratch, idx| {
+                        encode_full_job(
+                            scratch,
+                            &full_jobs[idx],
+                            plan.entry,
+                            plan.chunk_shape,
+                            plan.chunk_bytes,
+                            plan.raw_bytes,
+                            &slab_strides,
+                            &chunk_strides,
+                        )
+                    },
+                    |start, encoded| {
+                        for (rel, payload) in encoded.into_iter().enumerate() {
+                            let coords = full_jobs[start + rel].coords.clone();
+                            let prev = chunk_map.get(&coords).copied();
+                            let loc = this.write_chunk_payload(
+                                &plan.entry.info.filters,
+                                prev,
+                                &payload,
+                                &mut pending_frees,
+                            )?;
+                            chunk_map.insert(coords, loc);
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+
+            // Stream partial-update chunks in bounded windows so decoded bytes
+            // never exceed the configured batch window.
+            this.apply_partial_jobs_batched(
+                plan,
+                &partial_jobs,
+                &slab_strides,
+                &chunk_strides,
+                &mut chunk_map,
+                &mut pending_frees,
             )?;
-            for ((coords, _), payload) in partial_results.into_iter().zip(encoded) {
-                new_encoded.push((coords, payload));
+
+            // Allocate and write updated v1 B-tree index (disjoint from old nodes).
+            let btree_entries: Vec<(Vec<u64>, ChunkLocation)> = chunk_map.into_iter().collect();
+            let node_size = crate::btree_v1_chunk_node_size(plan.chunk_shape.len())?;
+            let est_nodes: usize = crate::btree_v1_level_widths(btree_entries.len())
+                .into_iter()
+                .sum();
+            let est_len = checked_mul_u64(
+                u64::try_from(est_nodes).unwrap_or(0),
+                node_size,
+                "B-tree byte length",
+            )?;
+            let btree_addr = this.alloc_space(est_len)?;
+            let btree_bytes =
+                encode_btree_v1_chunk_index_abs(plan.chunk_shape, &btree_entries, btree_addr)?;
+            debug_assert_eq!(u64::try_from(btree_bytes.len()).unwrap_or(0), est_len);
+            this.file.seek(SeekFrom::Start(btree_addr))?;
+            this.file.write_all(&btree_bytes)?;
+
+            this.patch_dataset_shape_and_btree(
+                plan.key,
+                plan.new_shape,
+                btree_address_offset,
+                btree_addr,
+            )?;
+
+            // Defer freeing superseded chunks and B-tree nodes until after the
+            // header pointer patch commits successfully.
+            for (addr, len) in old_btree_nodes {
+                this.free_span(addr, len);
+            }
+            for (addr, len) in pending_frees {
+                this.free_span(addr, len);
+            }
+
+            let ds_addr = plan.entry.info.address;
+            for ds in this.datasets.values_mut() {
+                if ds.info.address == ds_addr {
+                    ds.info.shape = plan.new_shape.to_vec();
+                    if let LayoutKind::V3BTree {
+                        btree_address: ref mut b,
+                        ..
+                    } = ds.layout.kind
+                    {
+                        *b = btree_addr;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-chunk v4 metadata fields come directly from LayoutKind::V4SingleChunk"
+    )]
+    fn write_slab_v4_single_chunk(
+        &mut self,
+        plan: &SlabPlan<'_>,
+        existing_addr: u64,
+        address_offset: u64,
+        filtered_size_offset: Option<u64>,
+        filter_mask_offset: Option<u64>,
+        chunk_size_len: u8,
+        filtered_size: u64,
+        filter_mask: u32,
+    ) -> Result<()> {
+        let mut chunk_map = BTreeMap::new();
+        let zero_coords = vec![0u64; plan.chunk_shape.len()];
+        if existing_addr != UNDEFINED_ADDRESS {
+            let stored_len = if filtered_size_offset.is_some() {
+                u32::try_from(filtered_size).map_err(|_| {
+                    Error::InvalidDefinition("single chunk filtered size exceeds u32".into())
+                })?
+            } else {
+                u32::try_from(plan.chunk_bytes)
+                    .map_err(|_| Error::InvalidDefinition("single chunk size exceeds u32".into()))?
+            };
+            chunk_map.insert(
+                zero_coords.clone(),
+                ChunkLocation {
+                    address: existing_addr,
+                    size: stored_len,
+                    filter_mask,
+                },
+            );
+        }
+        let (full_jobs, partial_jobs) = classify_slab_chunks(plan, &chunk_map)?;
+        let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
+        let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
+        let mut pending_frees = Vec::new();
+        let mut scratch = crate::filters::FilterScratch::default();
+
+        let payload = if let Some(job) = full_jobs.first() {
+            encode_full_job(
+                &mut scratch,
+                job,
+                plan.entry,
+                plan.chunk_shape,
+                plan.chunk_bytes,
+                plan.raw_bytes,
+                &slab_strides,
+                &chunk_strides,
+            )?
+        } else if let Some(job) = partial_jobs.first() {
+            self.decode_merge_encode_partial(
+                &mut scratch,
+                plan,
+                job,
+                &slab_strides,
+                &chunk_strides,
+            )?
+        } else {
+            return Ok(());
+        };
+        if filtered_size_offset.is_some() {
+            let max_val = if chunk_size_len >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (u32::from(chunk_size_len) * 8)) - 1
+            };
+            if u64::try_from(payload.len()).unwrap_or(u64::MAX) > max_val {
+                return Err(Error::UnsupportedFeature(format!(
+                    "filtered single chunk size {} exceeds {chunk_size_len}-byte layout field",
+                    payload.len()
+                )));
             }
         }
 
-        // Write touched chunks (overwrite unfiltered same-size chunks in place;
-        // append new/filtered chunks at EOF so existing chunks stay untouched).
-        let mut cursor = align_u64(self.eof, 8);
-        for (coords, payload) in new_encoded {
-            let size = u32::try_from(payload.len()).map_err(|_| {
-                Error::UnsupportedFeature(
-                    "encoded chunk byte length exceeds the 4-byte chunk index size field".into(),
-                )
-            })?;
-            let existing_loc = chunk_map.get(&coords).copied();
-            let target_addr = match existing_loc {
-                Some(prev)
-                    if entry.info.filters.is_empty()
-                        && usize::try_from(prev.size).ok() == Some(payload.len()) =>
-                {
-                    prev.address
+        self.with_mutation_guard(|this| {
+            let prev = chunk_map.get(&zero_coords).copied();
+            let loc = this.write_chunk_payload(
+                &plan.entry.info.filters,
+                prev,
+                &payload,
+                &mut pending_frees,
+            )?;
+            this.file.seek(SeekFrom::Start(plan.shape_offset))?;
+            for &dim in plan.new_shape {
+                this.file.write_all(&dim.to_le_bytes())?;
+            }
+            this.file.seek(SeekFrom::Start(address_offset))?;
+            this.file.write_all(&loc.address.to_le_bytes())?;
+            let mut touched_chunks = BTreeSet::new();
+            touched_chunks.insert(find_header_chunk_index(plan.header, plan.shape_offset)?);
+            touched_chunks.insert(find_header_chunk_index(plan.header, address_offset)?);
+            if let Some(fs_off) = filtered_size_offset {
+                let width = usize::from(chunk_size_len);
+                let size_bytes = u64::from(loc.size).to_le_bytes();
+                this.file.seek(SeekFrom::Start(fs_off))?;
+                this.file.write_all(&size_bytes[..width])?;
+                touched_chunks.insert(find_header_chunk_index(plan.header, fs_off)?);
+            }
+            if let Some(fm_off) = filter_mask_offset {
+                this.file.seek(SeekFrom::Start(fm_off))?;
+                this.file.write_all(&loc.filter_mask.to_le_bytes())?;
+                touched_chunks.insert(find_header_chunk_index(plan.header, fm_off)?);
+            }
+            for idx in touched_chunks {
+                this.recompute_chunk_checksum(&plan.header.chunks[idx])?;
+            }
+            for (addr, len) in pending_frees {
+                this.free_span(addr, len);
+            }
+            let ds_addr = plan.entry.info.address;
+            for ds in this.datasets.values_mut() {
+                if ds.info.address == ds_addr {
+                    ds.info.shape = plan.new_shape.to_vec();
+                    if let LayoutKind::V4SingleChunk {
+                        address: ref mut a,
+                        filtered_size: ref mut fs,
+                        filter_mask: ref mut fm,
+                        ..
+                    } = ds.layout.kind
+                    {
+                        *a = loc.address;
+                        *fs = u64::from(loc.size);
+                        *fm = loc.filter_mask;
+                    }
                 }
-                _ => {
-                    let addr = cursor;
-                    cursor = checked_add_u64(
-                        cursor,
-                        u64::try_from(payload.len()).map_err(|_| {
-                            Error::InvalidDefinition("chunk length overflow".into())
-                        })?,
-                        "appended chunk end",
-                    )?;
-                    addr
-                }
-            };
-            self.file.seek(SeekFrom::Start(target_addr))?;
-            self.file.write_all(&payload)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_slab_v4_implicit(&mut self, plan: &SlabPlan<'_>, base_address: u64) -> Result<()> {
+        let grid_dims: Vec<u64> = plan
+            .entry
+            .info
+            .max_shape
+            .as_deref()
+            .unwrap_or(&plan.entry.info.shape)
+            .iter()
+            .zip(plan.chunk_shape)
+            .map(|(&s, &c)| s.div_ceil(c))
+            .collect();
+        let grid_strides = row_major_strides(&grid_dims, "implicit chunk grid stride")?;
+        let mut chunk_map = BTreeMap::new();
+        let rank = plan.chunk_shape.len();
+        let mut rel = vec![0u64; rank];
+        let total_touched = checked_usize(
+            plan.chunk_counts.iter().try_fold(1u64, |acc, &c| {
+                checked_mul_u64(acc, c, "implicit chunk count")
+            })?,
+            "implicit chunk count",
+        )?;
+        for _ in 0..total_touched {
+            let coords: Vec<u64> = (0..rank).map(|d| plan.first_chunk[d] + rel[d]).collect();
+            let linear = coords
+                .iter()
+                .zip(&grid_strides)
+                .try_fold(0u64, |acc, (&c, &s)| {
+                    checked_add_u64(acc, checked_mul_u64(c, s, "implicit idx")?, "implicit idx")
+                })?;
+            let addr = checked_add_u64(
+                base_address,
+                checked_mul_u64(
+                    linear,
+                    u64::try_from(plan.chunk_bytes).unwrap_or(0),
+                    "implicit offset",
+                )?,
+                "implicit addr",
+            )?;
             chunk_map.insert(
                 coords,
                 ChunkLocation {
-                    address: target_addr,
-                    size,
+                    address: addr,
+                    size: u32::try_from(plan.chunk_bytes).map_err(|_| {
+                        Error::InvalidDefinition("implicit chunk size exceeds u32".into())
+                    })?,
                     filter_mask: 0,
+                },
+            );
+            increment_row_major_index(&mut rel, plan.chunk_counts);
+        }
+
+        let (full_jobs, partial_jobs) = classify_slab_chunks(plan, &chunk_map)?;
+        let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
+        let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
+        self.with_mutation_guard(|this| {
+            let mut scratch = crate::filters::FilterScratch::default();
+            for job in &full_jobs {
+                let payload = encode_full_job(
+                    &mut scratch,
+                    job,
+                    plan.entry,
+                    plan.chunk_shape,
+                    plan.chunk_bytes,
+                    plan.raw_bytes,
+                    &slab_strides,
+                    &chunk_strides,
+                )?;
+                let loc = chunk_map[&job.coords];
+                this.file.seek(SeekFrom::Start(loc.address))?;
+                this.file.write_all(&payload)?;
+            }
+            for job in &partial_jobs {
+                let payload = this.decode_merge_encode_partial(
+                    &mut scratch,
+                    plan,
+                    job,
+                    &slab_strides,
+                    &chunk_strides,
+                )?;
+                this.file.seek(SeekFrom::Start(job.existing.address))?;
+                this.file.write_all(&payload)?;
+            }
+            if plan.new_shape != plan.entry.info.shape.as_slice() {
+                this.file.seek(SeekFrom::Start(plan.shape_offset))?;
+                for &dim in plan.new_shape {
+                    this.file.write_all(&dim.to_le_bytes())?;
+                }
+                this.recompute_chunk_checksum_for_offset(plan.header, plan.shape_offset)?;
+                let ds_addr = plan.entry.info.address;
+                for ds in this.datasets.values_mut() {
+                    if ds.info.address == ds_addr {
+                        ds.info.shape = plan.new_shape.to_vec();
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn write_slab_v4_fixed_array(
+        &mut self,
+        plan: &SlabPlan<'_>,
+        fahd_addr: u64,
+        chunk_size_len: u8,
+    ) -> Result<()> {
+        let header_len = 4 + 1 + 1 + 1 + 1 + 8 + 8 + 4;
+        let fahd = read_exact_at(&mut self.file, plan.file_len, fahd_addr, header_len)?;
+        if &fahd[..4] != b"FAHD" || fahd[4] != 0 {
+            return Err(Error::InvalidDefinition("invalid FAHD header".into()));
+        }
+        let stored_sum = read_u32_le(&fahd[header_len - 4..])?;
+        if jenkins_lookup3(&fahd[..header_len - 4]) != stored_sum {
+            return Err(Error::InvalidDefinition("FAHD checksum mismatch".into()));
+        }
+        let client_id = fahd[5];
+        let entry_size = usize::from(fahd[6]);
+        let page_bits = fahd[7];
+        let num_entries = checked_usize(read_u64_le(&fahd[8..16])?, "FAHD entry count")?;
+        let dblk_addr = read_u64_le(&fahd[16..24])?;
+        if dblk_addr == UNDEFINED_ADDRESS {
+            return Err(Error::UnsupportedFeature(format!(
+                "dataset '{}' Fixed Array data block is unallocated",
+                plan.key
+            )));
+        }
+        let entries_per_page = 1usize
+            .checked_shl(u32::from(page_bits))
+            .unwrap_or(usize::MAX);
+        if num_entries > entries_per_page {
+            return self.write_slab_v4_in_place_indexed(plan);
+        }
+        let dblk_hdr_len = 4 + 1 + 1 + 8;
+        let dblk_body_len = checked_add_u64(
+            u64::try_from(dblk_hdr_len).unwrap_or(0),
+            checked_mul_u64(
+                u64::try_from(num_entries).unwrap_or(0),
+                u64::try_from(entry_size).unwrap_or(0),
+                "FADB entries",
+            )?,
+            "FADB body",
+        )?;
+        let dblk_total = checked_usize(
+            checked_add_u64(dblk_body_len, 4, "FADB total")?,
+            "FADB total",
+        )?;
+        let mut dblk = read_exact_at(&mut self.file, plan.file_len, dblk_addr, dblk_total)?;
+        if &dblk[..4] != b"FADB" || dblk[4] != 0 {
+            return Err(Error::InvalidDefinition("invalid FADB block".into()));
+        }
+        let dblk_chk_pos = dblk_total - 4;
+        if jenkins_lookup3(&dblk[..dblk_chk_pos]) != read_u32_le(&dblk[dblk_chk_pos..])? {
+            return Err(Error::InvalidDefinition("FADB checksum mismatch".into()));
+        }
+        let is_filtered = client_id == 1;
+        let size_width = if is_filtered {
+            let w = entry_size.checked_sub(12).ok_or_else(|| {
+                Error::InvalidDefinition(format!(
+                    "filtered FADB entry_size {entry_size} is shorter than 12 bytes"
+                ))
+            })?;
+            if w == 0 || w > 8 {
+                return Err(Error::InvalidDefinition(format!(
+                    "filtered FADB chunk size width {w} is out of range"
+                )));
+            }
+            w
+        } else {
+            0
+        };
+        let _ = chunk_size_len;
+        let grid_dims: Vec<u64> = plan
+            .entry
+            .info
+            .max_shape
+            .as_deref()
+            .unwrap_or(&plan.entry.info.shape)
+            .iter()
+            .zip(plan.chunk_shape)
+            .map(|(&s, &c)| s.div_ceil(c))
+            .collect();
+        let grid_strides = row_major_strides(&grid_dims, "fixed array grid stride")?;
+        let mut chunk_map = BTreeMap::new();
+        for linear in 0..num_entries {
+            let off = dblk_hdr_len + linear * entry_size;
+            let addr = read_u64_le(&dblk[off..off + 8])?;
+            if addr == UNDEFINED_ADDRESS {
+                continue;
+            }
+            let (size, filter_mask) = if is_filtered {
+                let sz = read_uvar_le(&dblk[off + 8..off + 8 + size_width])?;
+                let fm = read_u32_le(&dblk[off + 8 + size_width..off + 12 + size_width])?;
+                let size_u32 = u32::try_from(sz).map_err(|_| {
+                    Error::InvalidDefinition(format!(
+                        "filtered FADB chunk size {sz} exceeds u32::MAX"
+                    ))
+                })?;
+                (size_u32, fm)
+            } else {
+                (u32::try_from(plan.chunk_bytes).unwrap_or(0), 0)
+            };
+            let coords = unlinearize(u64::try_from(linear).unwrap_or(0), &grid_strides);
+            chunk_map.insert(
+                coords,
+                ChunkLocation {
+                    address: addr,
+                    size,
+                    filter_mask,
                 },
             );
         }
 
-        // Append updated v1 B-tree index at EOF (leaving old chunk data untouched).
-        let btree_addr = align_u64(cursor, 8);
-        let btree_entries: Vec<(Vec<u64>, ChunkLocation)> = chunk_map.into_iter().collect();
-        let btree_bytes =
-            encode_btree_v1_chunk_index_abs(&chunk_shape, &btree_entries, btree_addr)?;
-        self.file.seek(SeekFrom::Start(btree_addr))?;
-        self.file.write_all(&btree_bytes)?;
-        let new_eof = align_u64(
-            checked_add_u64(
-                btree_addr,
-                u64::try_from(btree_bytes.len())
-                    .map_err(|_| Error::InvalidDefinition("B-tree length overflow".into()))?,
-                "B-tree end",
-            )?,
-            8,
-        );
-
-        // Patch dataset dataspace dims + btree_address in-place (fixed 8-byte fields).
-        let btree_offset = entry.layout.btree_address_offset.ok_or_else(|| {
-            Error::InvalidDefinition(format!("dataset '{key}' has no patchable B-tree address"))
-        })?;
-        self.patch_dataset_shape_and_btree(&key, &new_shape, btree_offset, btree_addr)?;
-
-        let ds_addr = entry.info.address;
-        for ds in self.datasets.values_mut() {
-            if ds.info.address == ds_addr {
-                ds.info.shape = new_shape.clone();
-                ds.layout.btree_address = btree_addr;
+        let (full_jobs, partial_jobs) = classify_slab_chunks(plan, &chunk_map)?;
+        // Validate every touched coordinate fits in the Fixed Array before mutating disk.
+        for coords in full_jobs
+            .iter()
+            .map(|j| &j.coords)
+            .chain(partial_jobs.iter().map(|j| &j.coords))
+        {
+            let linear = linearize(coords, &grid_strides)?;
+            if usize::try_from(linear).unwrap_or(usize::MAX) >= num_entries {
+                return Err(Error::UnsupportedFeature(format!(
+                    "dataset '{}' Fixed Array index {linear} exceeds capacity {num_entries}",
+                    plan.key
+                )));
             }
         }
-        self.update_eof(new_eof)
+
+        let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
+        let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
+        let mut pending_frees = Vec::new();
+        let batch_config = self.options.batch_config;
+
+        self.with_mutation_guard(|this| {
+            let mut updated: Vec<(Vec<u64>, ChunkLocation)> = Vec::new();
+            if !full_jobs.is_empty() {
+                let _ = encode_chunks_batched(
+                    full_jobs.len(),
+                    plan.chunk_bytes,
+                    &batch_config,
+                    |scratch, idx| {
+                        encode_full_job(
+                            scratch,
+                            &full_jobs[idx],
+                            plan.entry,
+                            plan.chunk_shape,
+                            plan.chunk_bytes,
+                            plan.raw_bytes,
+                            &slab_strides,
+                            &chunk_strides,
+                        )
+                    },
+                    |start, encoded| {
+                        for (rel, payload) in encoded.into_iter().enumerate() {
+                            let coords = full_jobs[start + rel].coords.clone();
+                            let prev = chunk_map.get(&coords).copied();
+                            let loc = this.write_chunk_payload(
+                                &plan.entry.info.filters,
+                                prev,
+                                &payload,
+                                &mut pending_frees,
+                            )?;
+                            updated.push((coords, loc));
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            this.apply_partial_jobs_batched(
+                plan,
+                &partial_jobs,
+                &slab_strides,
+                &chunk_strides,
+                &mut chunk_map,
+                &mut pending_frees,
+            )?;
+            for job in &partial_jobs {
+                if let Some(&loc) = chunk_map.get(&job.coords) {
+                    updated.push((job.coords.clone(), loc));
+                }
+            }
+
+            for (coords, loc) in updated {
+                let linear = usize::try_from(linearize(&coords, &grid_strides)?).unwrap_or(0);
+                let off = dblk_hdr_len + linear * entry_size;
+                dblk[off..off + 8].copy_from_slice(&loc.address.to_le_bytes());
+                if is_filtered {
+                    let max_val = if size_width >= 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (size_width * 8)) - 1
+                    };
+                    if u64::from(loc.size) > max_val {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "filtered chunk size {} exceeds {size_width}-byte FADB field",
+                            loc.size
+                        )));
+                    }
+                    let sz_bytes = u64::from(loc.size).to_le_bytes();
+                    dblk[off + 8..off + 8 + size_width].copy_from_slice(&sz_bytes[..size_width]);
+                    dblk[off + 8 + size_width..off + 12 + size_width]
+                        .copy_from_slice(&loc.filter_mask.to_le_bytes());
+                }
+            }
+            let new_sum = jenkins_lookup3(&dblk[..dblk_chk_pos]);
+            dblk[dblk_chk_pos..].copy_from_slice(&new_sum.to_le_bytes());
+            this.file.seek(SeekFrom::Start(dblk_addr))?;
+            this.file.write_all(&dblk)?;
+
+            if plan.new_shape != plan.entry.info.shape.as_slice() {
+                this.file.seek(SeekFrom::Start(plan.shape_offset))?;
+                for &dim in plan.new_shape {
+                    this.file.write_all(&dim.to_le_bytes())?;
+                }
+                this.recompute_chunk_checksum_for_offset(plan.header, plan.shape_offset)?;
+                let ds_addr = plan.entry.info.address;
+                for ds in this.datasets.values_mut() {
+                    if ds.info.address == ds_addr {
+                        ds.info.shape = plan.new_shape.to_vec();
+                    }
+                }
+            }
+            for (addr, len) in pending_frees {
+                this.free_span(addr, len);
+            }
+            Ok(())
+        })
+    }
+
+    fn write_slab_v4_in_place_indexed(&mut self, plan: &SlabPlan<'_>) -> Result<()> {
+        let storage = self
+            .reader_state
+            .ensure_storage(&mut self.file, plan.file_len)?;
+        let reader = Hdf5File::from_storage_lazy(storage, ReaderOpenOptions::default())
+            .map_err(reader_err)?;
+        let manifest = reader.chunk_manifest(plan.key).map_err(reader_err)?;
+        let mut chunk_map = BTreeMap::new();
+        for ch in manifest.chunks {
+            chunk_map.insert(
+                ch.chunk_coords,
+                ChunkLocation {
+                    address: ch.offset,
+                    size: u32::try_from(ch.length).map_err(|_| {
+                        Error::InvalidDefinition("indexed chunk length exceeds u32".into())
+                    })?,
+                    filter_mask: ch.filter_mask,
+                },
+            );
+        }
+        let (full_jobs, partial_jobs) = classify_slab_chunks(plan, &chunk_map)?;
+        let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
+        let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
+
+        // Encode all chunks in bounded windows first and verify every touched
+        // chunk already exists with matching byte length before overwriting.
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut scratch = crate::filters::FilterScratch::default();
+        for job in &full_jobs {
+            let Some(&prev) = chunk_map.get(&job.coords) else {
+                return Err(Error::UnsupportedFeature(format!(
+                    "allocating new chunks in dataset '{}' v4 chunk index is not yet supported",
+                    plan.key
+                )));
+            };
+            let payload = encode_full_job(
+                &mut scratch,
+                job,
+                plan.entry,
+                plan.chunk_shape,
+                plan.chunk_bytes,
+                plan.raw_bytes,
+                &slab_strides,
+                &chunk_strides,
+            )?;
+            if u64::try_from(payload.len()).ok() != Some(u64::from(prev.size)) {
+                return Err(Error::UnsupportedFeature(format!(
+                    "resizing filtered chunk in dataset '{}' v4 chunk index is not yet supported",
+                    plan.key
+                )));
+            }
+            writes.push((prev.address, payload));
+        }
+        for job in &partial_jobs {
+            let payload = self.decode_merge_encode_partial(
+                &mut scratch,
+                plan,
+                job,
+                &slab_strides,
+                &chunk_strides,
+            )?;
+            if u64::try_from(payload.len()).ok() != Some(u64::from(job.existing.size)) {
+                return Err(Error::UnsupportedFeature(format!(
+                    "resizing filtered chunk in dataset '{}' v4 chunk index is not yet supported",
+                    plan.key
+                )));
+            }
+            writes.push((job.existing.address, payload));
+        }
+
+        self.with_mutation_guard(|this| {
+            for (addr, payload) in writes {
+                this.file.seek(SeekFrom::Start(addr))?;
+                this.file.write_all(&payload)?;
+            }
+            if plan.new_shape != plan.entry.info.shape.as_slice() {
+                this.file.seek(SeekFrom::Start(plan.shape_offset))?;
+                for &dim in plan.new_shape {
+                    this.file.write_all(&dim.to_le_bytes())?;
+                }
+                this.recompute_chunk_checksum_for_offset(plan.header, plan.shape_offset)?;
+                let ds_addr = plan.entry.info.address;
+                for ds in this.datasets.values_mut() {
+                    if ds.info.address == ds_addr {
+                        ds.info.shape = plan.new_shape.to_vec();
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn apply_partial_jobs_batched(
+        &mut self,
+        plan: &SlabPlan<'_>,
+        partial_jobs: &[PartialJob],
+        slab_strides: &[u64],
+        chunk_strides: &[u64],
+        chunk_map: &mut BTreeMap<Vec<u64>, ChunkLocation>,
+        pending_frees: &mut Vec<(u64, u64)>,
+    ) -> Result<()> {
+        if partial_jobs.is_empty() {
+            return Ok(());
+        }
+        let batch_config = self.options.batch_config;
+        let window = batch_config.resolve_batch_size(plan.chunk_bytes)?;
+        for slice in partial_jobs.chunks(window) {
+            let mut decoded_batch = Vec::with_capacity(slice.len());
+            for job in slice {
+                let decoded = self.decode_merge_partial(plan, job, slab_strides, chunk_strides)?;
+                decoded_batch.push((job.coords.clone(), decoded));
+            }
+            let _ = encode_chunks_batched(
+                decoded_batch.len(),
+                plan.chunk_bytes,
+                &batch_config,
+                |scratch, idx| {
+                    let mut out = Vec::new();
+                    scratch.apply_filters_into(
+                        &decoded_batch[idx].1,
+                        &plan.entry.info.filters,
+                        plan.entry.info.element_size,
+                        &mut out,
+                    )?;
+                    Ok(out)
+                },
+                |start, encoded| {
+                    for (rel, payload) in encoded.into_iter().enumerate() {
+                        let coords = decoded_batch[start + rel].0.clone();
+                        let prev = chunk_map.get(&coords).copied();
+                        let loc = self.write_chunk_payload(
+                            &plan.entry.info.filters,
+                            prev,
+                            &payload,
+                            pending_frees,
+                        )?;
+                        chunk_map.insert(coords, loc);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn decode_merge_partial(
+        &mut self,
+        plan: &SlabPlan<'_>,
+        job: &PartialJob,
+        slab_strides: &[u64],
+        chunk_strides: &[u64],
+    ) -> Result<Vec<u8>> {
+        let stored_len = checked_usize(u64::from(job.existing.size), "existing chunk size")?;
+        let stored = read_exact_at(
+            &mut self.file,
+            plan.file_len,
+            job.existing.address,
+            stored_len,
+        )?;
+        let mut decoded = reverse_write_filters(
+            &stored,
+            &plan.entry.info.filters,
+            job.existing.filter_mask,
+            plan.entry.info.element_size,
+            plan.chunk_bytes,
+        )?;
+        if decoded.len() != plan.chunk_bytes {
+            return Err(Error::InvalidDefinition(format!(
+                "decoded chunk size mismatch in dataset '{}': expected {} bytes, got {}",
+                plan.key,
+                plan.chunk_bytes,
+                decoded.len()
+            )));
+        }
+        copy_chunk_rows(
+            plan.raw_bytes,
+            &mut decoded,
+            plan.entry.info.element_size,
+            slab_strides,
+            chunk_strides,
+            &job.counts,
+            0,
+            job.src_elem,
+            job.dst_elem,
+            0,
+        )?;
+        Ok(decoded)
+    }
+
+    fn decode_merge_encode_partial(
+        &mut self,
+        scratch: &mut crate::filters::FilterScratch,
+        plan: &SlabPlan<'_>,
+        job: &PartialJob,
+        slab_strides: &[u64],
+        chunk_strides: &[u64],
+    ) -> Result<Vec<u8>> {
+        let decoded = self.decode_merge_partial(plan, job, slab_strides, chunk_strides)?;
+        let mut out = Vec::new();
+        scratch.apply_filters_into(
+            &decoded,
+            &plan.entry.info.filters,
+            plan.entry.info.element_size,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    fn write_chunk_payload(
+        &mut self,
+        filters: &[FilterDescription],
+        prev: Option<ChunkLocation>,
+        payload: &[u8],
+        pending_frees: &mut Vec<(u64, u64)>,
+    ) -> Result<ChunkLocation> {
+        let size = u32::try_from(payload.len()).map_err(|_| {
+            Error::UnsupportedFeature(
+                "encoded chunk byte length exceeds the 4-byte chunk index size field".into(),
+            )
+        })?;
+        let target_addr = match prev {
+            Some(p)
+                if filters.is_empty() && usize::try_from(p.size).ok() == Some(payload.len()) =>
+            {
+                p.address
+            }
+            Some(p) => {
+                let len = u64::try_from(payload.len())
+                    .map_err(|_| Error::InvalidDefinition("chunk length overflow".into()))?;
+                pending_frees.push((p.address, u64::from(p.size)));
+                self.alloc_space(len)?
+            }
+            None => {
+                let len = u64::try_from(payload.len())
+                    .map_err(|_| Error::InvalidDefinition("chunk length overflow".into()))?;
+                self.alloc_space(len)?
+            }
+        };
+        self.file.seek(SeekFrom::Start(target_addr))?;
+        self.file.write_all(payload)?;
+        Ok(ChunkLocation {
+            address: target_addr,
+            size,
+            filter_mask: 0,
+        })
     }
 
     /// Extend a dataset's logical dataspace shape along unlimited dimensions
-    /// without allocating or rewriting chunks (used to synchronize sibling
-    /// unlimited variables when another variable extends the shared dimension).
+    /// without allocating or rewriting chunks.
     pub fn extend_dataset_shape(&mut self, path: &str, new_shape: &[u64]) -> Result<()> {
+        self.ensure_writable()?;
         let key = normalize_path(path);
         let entry = self
             .datasets
@@ -672,35 +1745,49 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         if new_shape == entry.info.shape.as_slice() {
             return Ok(());
         }
-        let shape_offset = entry.layout.dataspace_shape_offset;
-        self.file.seek(SeekFrom::Start(shape_offset))?;
-        for &dim in new_shape {
-            self.file.write_all(&dim.to_le_bytes())?;
-        }
-        self.recompute_chunk_checksum_for_offset(&entry.header, shape_offset)?;
-        let ds_addr = entry.info.address;
-        for ds in self.datasets.values_mut() {
-            if ds.info.address == ds_addr {
-                ds.info.shape = new_shape.to_vec();
-                for msg in &mut ds.header.messages {
-                    if msg.type_id == MSG_DATASPACE && shape_offset >= msg.payload_offset {
-                        if let Ok(base) = usize::try_from(shape_offset - msg.payload_offset) {
-                            for (i, &dim) in new_shape.iter().enumerate() {
-                                let pos = base + i * 8;
-                                if pos + 8 <= msg.payload.len() {
-                                    msg.payload[pos..pos + 8].copy_from_slice(&dim.to_le_bytes());
+        let header = entry.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!("dataset '{key}' uses a read-only object header"))
+        })?;
+        let shape_offset = entry.layout.dataspace_shape_offset.ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "dataset '{key}' has no patchable dataspace shape field"
+            ))
+        })?;
+        let _ = find_header_chunk_index(header, shape_offset)?;
+
+        self.with_mutation_guard(|this| {
+            this.file.seek(SeekFrom::Start(shape_offset))?;
+            for &dim in new_shape {
+                this.file.write_all(&dim.to_le_bytes())?;
+            }
+            this.recompute_chunk_checksum_for_offset(header, shape_offset)?;
+            let ds_addr = entry.info.address;
+            for ds in this.datasets.values_mut() {
+                if ds.info.address == ds_addr {
+                    ds.info.shape = new_shape.to_vec();
+                    if let Some(ref mut hdr) = ds.header {
+                        for msg in &mut hdr.messages {
+                            if msg.type_id == MSG_DATASPACE && shape_offset >= msg.payload_offset {
+                                if let Ok(base) = usize::try_from(shape_offset - msg.payload_offset)
+                                {
+                                    for (i, &dim) in new_shape.iter().enumerate() {
+                                        let pos = base + i * 8;
+                                        if pos + 8 <= msg.payload.len() {
+                                            msg.payload[pos..pos + 8]
+                                                .copy_from_slice(&dim.to_le_bytes());
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// Extend a 1-D unlimited dataset (such as a hidden NetCDF-4 dimension
-    /// scale) by appending zero-filled elements without rewriting existing chunks.
+    /// Extend a 1-D unlimited dataset by appending fill-valued elements.
     pub fn extend_unlimited_zeros(&mut self, path: &str, new_len: u64) -> Result<()> {
         let key = normalize_path(path);
         let entry = self
@@ -726,17 +1813,15 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.write_slab(&key, &[old_len], &[new_len - old_len], &zeros)
     }
 
-    /// Add a brand-new dataset (with optional `raw_data` or empty for lazy
-    /// `no_fill`) to an existing root or nested group, without moving or
-    /// rewriting existing datasets' chunks.
-    ///
-    /// Returns the object header address of the newly created dataset.
+    /// Add a brand-new dataset to an existing root or nested group without
+    /// moving or rewriting existing datasets' chunks.
     pub fn add_dataset(
         &mut self,
         def: &StreamingDatasetDef,
         raw_data: Option<&[u8]>,
         target_addresses: &BTreeMap<String, u64>,
     ) -> Result<u64> {
+        self.ensure_writable()?;
         def.validate()?;
         let key = normalize_path(&def.name);
         if self.datasets.contains_key(&key) || self.groups.contains_key(&key) {
@@ -753,124 +1838,204 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             PlannedLayout::Contiguous => AllocTime::Late,
             PlannedLayout::Chunked { .. } => AllocTime::Incremental,
         });
-
-        // Ensure parent groups exist (create any missing intermediate groups at EOF).
-        if let Some(parent) = parent_path(&key) {
-            self.ensure_group_path(parent)?;
+        if matches!(def.layout, PlannedLayout::Compact) {
+            return Err(Error::UnsupportedFeature(
+                "appending compact datasets is not supported".into(),
+            ));
         }
 
-        let mut cursor = align_u64(self.eof, 8);
+        self.with_mutation_guard(|this| {
+            if let Some(parent) = parent_path(&key) {
+                this.ensure_group_path(parent)?;
+            }
 
-        // Emit raw data / chunks / B-tree at EOF.
-        let materialize_early_fill = raw_data.is_none()
-            && alloc_time == AllocTime::Early
-            && fill_time == FillTime::Always
-            && !def.shape.contains(&0);
-        let early_fill_buf = if materialize_early_fill {
-            let expected = expected_data_len(&def.shape, element_size)?;
-            Some(make_fill_buffer(
-                expected,
-                def.fill_value.as_deref(),
-                element_size,
-            ))
-        } else {
-            None
-        };
-        let effective_raw = raw_data.or(early_fill_buf.as_deref());
-        let (layout_address, contiguous_size, _chunk_shape) = match &def.layout {
-            PlannedLayout::Contiguous => {
+            let materialize_early_fill = raw_data.is_none()
+                && alloc_time == AllocTime::Early
+                && fill_time == FillTime::Always
+                && !def.shape.contains(&0);
+            let early_fill_buf = if materialize_early_fill {
                 let expected = expected_data_len(&def.shape, element_size)?;
-                let size_u64 = u64::try_from(expected)
-                    .map_err(|_| Error::InvalidDefinition("contiguous size overflow".into()))?;
-                let addr = match effective_raw {
-                    Some(bytes) => {
-                        if bytes.len() != expected {
-                            return Err(Error::DataLengthMismatch {
-                                context: format!("dataset '{key}'"),
-                                expected,
-                                actual: bytes.len(),
-                            });
+                Some(make_fill_buffer(
+                    expected,
+                    def.fill_value.as_deref(),
+                    element_size,
+                ))
+            } else {
+                None
+            };
+            let effective_raw = raw_data.or(early_fill_buf.as_deref());
+            let (layout_address, contiguous_size) = match &def.layout {
+                PlannedLayout::Contiguous => {
+                    let expected = expected_data_len(&def.shape, element_size)?;
+                    let size_u64 = u64::try_from(expected)
+                        .map_err(|_| Error::InvalidDefinition("contiguous size overflow".into()))?;
+                    let addr = match effective_raw {
+                        Some(bytes) => {
+                            if bytes.len() != expected {
+                                return Err(Error::DataLengthMismatch {
+                                    context: format!("dataset '{key}'"),
+                                    expected,
+                                    actual: bytes.len(),
+                                });
+                            }
+                            if bytes.is_empty() {
+                                UNDEFINED_ADDRESS
+                            } else {
+                                let addr = this.alloc_space(size_u64)?;
+                                this.file.seek(SeekFrom::Start(addr))?;
+                                this.file.write_all(bytes)?;
+                                addr
+                            }
                         }
-                        if bytes.is_empty() {
+                        None if def.fill_value.is_some() || fill_time == FillTime::Never => {
                             UNDEFINED_ADDRESS
-                        } else {
-                            let addr = cursor;
-                            self.file.seek(SeekFrom::Start(addr))?;
-                            self.file.write_all(bytes)?;
-                            cursor = align_u64(checked_add_u64(addr, size_u64, "data end")?, 8);
-                            addr
                         }
-                    }
-                    None if def.fill_value.is_some() || fill_time == FillTime::Never => {
-                        UNDEFINED_ADDRESS
-                    }
-                    None => {
-                        return Err(Error::InvalidDefinition(format!(
-                            "dataset '{key}' has no raw data"
-                        )));
-                    }
-                };
-                (addr, size_u64, None)
-            }
-            PlannedLayout::Chunked { chunk_shape } => {
-                let addr = match effective_raw {
-                    Some(bytes) if !def.shape.contains(&0) => {
-                        let expected = expected_data_len(&def.shape, element_size)?;
-                        if bytes.len() != expected {
-                            return Err(Error::DataLengthMismatch {
-                                context: format!("dataset '{key}'"),
-                                expected,
-                                actual: bytes.len(),
-                            });
+                        None => {
+                            return Err(Error::InvalidDefinition(format!(
+                                "dataset '{key}' has no raw data"
+                            )));
                         }
-                        let (chunks_bytes, entries) = crate::encode_chunked_raw_abs(
-                            bytes,
-                            &def.shape,
-                            chunk_shape,
-                            element_size,
-                            &filters,
-                            def.fill_value.as_deref(),
-                            cursor,
-                        )?;
-                        let data_end = checked_add_u64(
-                            cursor,
-                            u64::try_from(chunks_bytes.len()).map_err(|_| {
-                                Error::InvalidDefinition("chunk bytes overflow".into())
-                            })?,
-                            "chunk data end",
-                        )?;
-                        self.file.seek(SeekFrom::Start(cursor))?;
-                        self.file.write_all(&chunks_bytes)?;
-                        let btree_addr = align_u64(data_end, 8);
-                        let btree_bytes =
-                            encode_btree_v1_chunk_index_abs(chunk_shape, &entries, btree_addr)?;
-                        self.file.seek(SeekFrom::Start(btree_addr))?;
-                        self.file.write_all(&btree_bytes)?;
-                        cursor = align_u64(
-                            checked_add_u64(
-                                btree_addr,
-                                u64::try_from(btree_bytes.len()).map_err(|_| {
-                                    Error::InvalidDefinition("B-tree overflow".into())
+                    };
+                    (addr, size_u64)
+                }
+                PlannedLayout::Chunked { chunk_shape } => {
+                    let addr = match effective_raw {
+                        Some(bytes) if !def.shape.contains(&0) => {
+                            let expected = expected_data_len(&def.shape, element_size)?;
+                            if bytes.len() != expected {
+                                return Err(Error::DataLengthMismatch {
+                                    context: format!("dataset '{key}'"),
+                                    expected,
+                                    actual: bytes.len(),
+                                });
+                            }
+                            let chunk_cursor = align_u64(this.eof, 8);
+                            let (chunks_bytes, entries) = crate::encode_chunked_raw_abs(
+                                bytes,
+                                &def.shape,
+                                chunk_shape,
+                                element_size,
+                                &filters,
+                                def.fill_value.as_deref(),
+                                chunk_cursor,
+                            )?;
+                            let data_end = checked_add_u64(
+                                chunk_cursor,
+                                u64::try_from(chunks_bytes.len()).map_err(|_| {
+                                    Error::InvalidDefinition("chunk bytes overflow".into())
                                 })?,
-                                "B-tree end",
-                            )?,
-                            8,
-                        );
-                        btree_addr
-                    }
-                    _ => UNDEFINED_ADDRESS,
-                };
-                (addr, 0u64, Some(chunk_shape.clone()))
-            }
-            PlannedLayout::Compact => {
-                return Err(Error::UnsupportedFeature(
-                    "appending compact datasets is not supported".into(),
-                ));
-            }
-        };
+                                "chunk data end",
+                            )?;
+                            this.file.seek(SeekFrom::Start(chunk_cursor))?;
+                            this.file.write_all(&chunks_bytes)?;
+                            let btree_addr = align_u64(data_end, 8);
+                            let btree_bytes =
+                                encode_btree_v1_chunk_index_abs(chunk_shape, &entries, btree_addr)?;
+                            this.file.seek(SeekFrom::Start(btree_addr))?;
+                            this.file.write_all(&btree_bytes)?;
+                            this.eof = align_u64(
+                                checked_add_u64(
+                                    btree_addr,
+                                    u64::try_from(btree_bytes.len()).map_err(|_| {
+                                        Error::InvalidDefinition("B-tree overflow".into())
+                                    })?,
+                                    "B-tree end",
+                                )?,
+                                8,
+                            );
+                            btree_addr
+                        }
+                        _ => UNDEFINED_ADDRESS,
+                    };
+                    (addr, 0u64)
+                }
+                PlannedLayout::Compact => unreachable!("checked above"),
+            };
 
-        // Plan attributes + fresh global heap collection at EOF (never mutates existing heaps).
-        let mut targets = target_addresses.clone();
+            let mut targets = target_addresses.clone();
+            for (p, entry) in &this.datasets {
+                targets.entry(p.clone()).or_insert(entry.info.address);
+            }
+            for (p, g) in &this.groups {
+                targets.entry(p.clone()).or_insert(g.address);
+            }
+            let mut heap_objects = Vec::new();
+            let planned_attrs =
+                plan_attribute_list(def.attributes.iter(), &targets, &mut heap_objects)?;
+            let global_heap = encode_global_heap(&heap_objects)?;
+            let heap_addr = if global_heap.bytes.is_empty() {
+                0
+            } else {
+                let len = u64::try_from(global_heap.bytes.len())
+                    .map_err(|_| Error::InvalidDefinition("global heap overflow".into()))?;
+                let addr = this.alloc_space(len)?;
+                this.file.seek(SeekFrom::Start(addr))?;
+                this.file.write_all(&global_heap.bytes)?;
+                addr
+            };
+            let heap = global_heap.layout(heap_addr);
+
+            let header_bytes = encode_dataset_header_raw(
+                &def.datatype,
+                &def.shape,
+                def.max_shape.as_deref(),
+                &def.layout,
+                &filters,
+                def.fill_value.as_deref(),
+                fill_time,
+                alloc_time,
+                contiguous_size,
+                &[],
+                layout_address,
+                &planned_attrs,
+                heap,
+            )?;
+            let hdr_len = u64::try_from(header_bytes.len())
+                .map_err(|_| Error::InvalidDefinition("dataset header overflow".into()))?;
+            let dataset_addr = this.alloc_space(hdr_len)?;
+            this.file.seek(SeekFrom::Start(dataset_addr))?;
+            this.file.write_all(&header_bytes)?;
+
+            let parent_key = parent_path(&key).unwrap_or("").to_string();
+            let link_name = path_basename(&key).to_string();
+            let link_payload =
+                this.encode_group_link_message(&parent_key, &link_name, dataset_addr)?;
+            this.append_group_message(&parent_key, MSG_LINK, link_payload)?;
+
+            this.reader_state.invalidate();
+            let file_len = this.file.seek(SeekFrom::End(0))?.max(this.eof);
+            let mut dummy_groups = BTreeMap::new();
+            let mut dummy_datasets = BTreeMap::new();
+            let mut active_stack = BTreeSet::new();
+            let mut ro_reason = None;
+            walk_object(
+                &mut this.file,
+                file_len,
+                &key,
+                dataset_addr,
+                &mut active_stack,
+                &mut dummy_groups,
+                &mut dummy_datasets,
+                &mut this.reader_state,
+                &mut ro_reason,
+            )?;
+            if let Some(entry) = dummy_datasets.remove(&key) {
+                this.datasets.insert(key, entry);
+            }
+            Ok(dataset_addr)
+        })
+    }
+
+    /// Add or replace an attribute on an existing dataset or group (pass `""`
+    /// or `"/"` for the root group), preserving existing `OCHK` continuation
+    /// blocks and keeping the object's base `OHDR` address fixed.
+    pub fn set_attribute(&mut self, path: &str, attr: &AttributeBuilder) -> Result<()> {
+        self.ensure_writable()?;
+        attr.validate()?;
+        let key = normalize_path(path);
+        let (is_dataset, obj_addr, header) = self.lookup_editable_header(&key)?;
+
+        let mut targets = BTreeMap::new();
         for (p, entry) in &self.datasets {
             targets.entry(p.clone()).or_insert(entry.info.address);
         }
@@ -878,151 +2043,127 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             targets.entry(p.clone()).or_insert(g.address);
         }
         let mut heap_objects = Vec::new();
-        let planned_attrs =
-            plan_attribute_list(def.attributes.iter(), &targets, &mut heap_objects)?;
+        let planned = plan_attribute_list(std::iter::once(attr), &targets, &mut heap_objects)?;
         let global_heap = encode_global_heap(&heap_objects)?;
-        let heap_addr = if global_heap.bytes.is_empty() {
-            0
-        } else {
-            let addr = cursor;
-            self.file.seek(SeekFrom::Start(addr))?;
-            self.file.write_all(&global_heap.bytes)?;
-            cursor = align_u64(
-                checked_add_u64(
-                    addr,
-                    u64::try_from(global_heap.bytes.len())
-                        .map_err(|_| Error::InvalidDefinition("global heap overflow".into()))?,
-                    "global heap end",
-                )?,
-                8,
-            );
-            addr
-        };
-        let heap = global_heap.layout(heap_addr);
+        let target_name = attr.name().to_string();
+        let preview_payload = encode_attribute_message(&planned[0], HeapLayout::PLACEHOLDER)?;
+        let upsert_plan =
+            self.plan_attribute_upsert(&header, &target_name, &preview_payload, &key)?;
 
-        let header_bytes = encode_dataset_header_raw(
-            &def.datatype,
-            &def.shape,
-            def.max_shape.as_deref(),
-            &def.layout,
-            &filters,
-            def.fill_value.as_deref(),
-            fill_time,
-            alloc_time,
-            contiguous_size,
-            &[],
-            layout_address,
-            &planned_attrs,
-            heap,
-        )?;
-        let dataset_addr = cursor;
-        self.file.seek(SeekFrom::Start(dataset_addr))?;
-        self.file.write_all(&header_bytes)?;
-        cursor = align_u64(
-            checked_add_u64(
-                dataset_addr,
-                u64::try_from(header_bytes.len())
-                    .map_err(|_| Error::InvalidDefinition("dataset header overflow".into()))?,
-                "dataset header end",
-            )?,
-            8,
-        );
-        self.eof = cursor;
+        self.with_mutation_guard(|this| {
+            let heap_addr = if global_heap.bytes.is_empty() {
+                0
+            } else {
+                let len = u64::try_from(global_heap.bytes.len())
+                    .map_err(|_| Error::InvalidDefinition("global heap overflow".into()))?;
+                let addr = this.alloc_space(len)?;
+                this.file.seek(SeekFrom::Start(addr))?;
+                this.file.write_all(&global_heap.bytes)?;
+                addr
+            };
+            let attr_payload =
+                encode_attribute_message(&planned[0], global_heap.layout(heap_addr))?;
+            this.apply_attribute_upsert(&header, upsert_plan, attr_payload)?;
+            this.reader_state.invalidate();
+            if is_dataset {
+                this.refresh_dataset_by_address(&key, obj_addr)?;
+            } else {
+                this.refresh_group(&key, obj_addr)?;
+            }
+            Ok(())
+        })
+    }
 
-        // Relocate parent group header with the new hard link appended.
-        let parent_key = parent_path(&key).unwrap_or("").to_string();
-        let link_name = path_basename(&key).to_string();
-        let link_payload = self.encode_group_link_message(&parent_key, &link_name, dataset_addr)?;
-        self.append_group_message(&parent_key, MSG_LINK, link_payload)?;
+    /// Delete an attribute from an existing dataset or group by overwriting its
+    /// header message with a same-sized `MSG_NIL` record and recomputing only
+    /// the affected `OHDR`/`OCHK` checksum. Returns `true` if deleted.
+    pub fn delete_attribute(&mut self, path: &str, name: &str) -> Result<bool> {
+        self.ensure_writable()?;
+        let key = normalize_path(path);
+        let (is_dataset, obj_addr, header) = self.lookup_editable_header(&key)?;
+        reject_dense_attributes(&header, &key)?;
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+        self.reader_state
+            .ensure_for_header(&mut self.file, file_len, &header)?;
 
-        // Re-index the newly written dataset header for subsequent operations.
-        self.update_eof(self.eof)?;
-        let file_len = self.eof;
-        let mut dummy_groups = BTreeMap::new();
-        let mut dummy_datasets = BTreeMap::new();
-        let mut active_stack = BTreeSet::new();
-        walk_object(
-            &mut self.file,
-            file_len,
-            &key,
-            dataset_addr,
-            &mut active_stack,
-            &mut dummy_groups,
-            &mut dummy_datasets,
-        )?;
-        if let Some(entry) = dummy_datasets.remove(&key) {
-            self.datasets.insert(key, entry);
+        let mut match_msg: Option<&ParsedMessage> = None;
+        for msg in &header.messages {
+            if msg.type_id != MSG_ATTRIBUTE {
+                continue;
+            }
+            let parsed = parse_attribute_payload(&msg.payload, &mut self.reader_state.reader)?;
+            if parsed.name == name {
+                if (msg.flags & MSG_FLAG_SHARED) != 0 {
+                    return Err(Error::UnsupportedFeature(format!(
+                        "deleting shared attribute '{name}' in object header '{key}' is not supported"
+                    )));
+                }
+                match_msg = Some(msg);
+                break;
+            }
         }
+        let Some(target) = match_msg.cloned() else {
+            return Ok(false);
+        };
+        let hdr_len = if header.track_order { 6usize } else { 4usize };
+        let payload_len = target.msg_total_len.checked_sub(hdr_len).ok_or_else(|| {
+            Error::InvalidDefinition("attribute message shorter than header".into())
+        })?;
 
-        Ok(dataset_addr)
+        self.with_mutation_guard(|this| {
+            let mut nil_msg = Vec::with_capacity(target.msg_total_len);
+            push_raw_header_message(
+                &mut nil_msg,
+                &RawHeaderMessage {
+                    type_id: MSG_NIL,
+                    flags: 0,
+                    creation_order: header.track_order.then_some(0),
+                    payload: vec![0u8; payload_len],
+                },
+                header.track_order,
+            )?;
+            this.file.seek(SeekFrom::Start(target.msg_offset))?;
+            this.file.write_all(&nil_msg)?;
+            this.recompute_chunk_checksum(&header.chunks[target.chunk_index])?;
+            this.reader_state.invalidate();
+            if is_dataset {
+                this.refresh_dataset_by_address(&key, obj_addr)?;
+            } else {
+                this.refresh_group(&key, obj_addr)?;
+            }
+            Ok(true)
+        })
     }
 
     /// Append `(target_address, dim_index)` to a dimension scale's
-    /// `REFERENCE_LIST` attribute by updating the scale header in place via an
-    /// `OCHK` continuation block, keeping the scale's base `OHDR` address
-    /// stable so every existing `DIMENSION_LIST` and hard link stays valid.
+    /// `REFERENCE_LIST` attribute in place via an `OCHK` continuation block,
+    /// keeping the scale's base `OHDR` address fixed.
     pub fn append_reference_list_entry(
         &mut self,
         scale_path: &str,
         target_address: u64,
         dim_index: u32,
     ) -> Result<()> {
+        self.ensure_writable()?;
         let key = normalize_path(scale_path);
         let entry = self
             .datasets
             .get(&key)
             .ok_or_else(|| Error::InvalidDefinition(format!("dimension scale '{key}' not found")))?
             .clone();
-
-        // Reject dense attribute storage (MSG_ATTRIBUTE_INFO with defined fractal heap).
-        let mut attr_info_max_ci_offset: Option<(u64, u16)> = None;
-        for msg in &entry.header.messages {
-            if msg.type_id == MSG_ATTRIBUTE_INFO {
-                let p = &msg.payload;
-                if p.len() < 18 || p[0] != 0 {
-                    return Err(Error::UnsupportedFeature(
-                        "unsupported MSG_ATTRIBUTE_INFO in dimension scale header".into(),
-                    ));
-                }
-                let flags = p[1];
-                let fheap_off = if (flags & 0x01) != 0 { 10usize } else { 2usize };
-                if fheap_off + 8 > p.len() {
-                    return Err(Error::InvalidDefinition(
-                        "truncated MSG_ATTRIBUTE_INFO fractal heap address".into(),
-                    ));
-                }
-                let fheap = u64::from_le_bytes([
-                    p[fheap_off],
-                    p[fheap_off + 1],
-                    p[fheap_off + 2],
-                    p[fheap_off + 3],
-                    p[fheap_off + 4],
-                    p[fheap_off + 5],
-                    p[fheap_off + 6],
-                    p[fheap_off + 7],
-                ]);
-                if fheap != UNDEFINED_ADDRESS {
-                    return Err(Error::UnsupportedFeature(
-                        "dense attribute storage (MSG_ATTRIBUTE_INFO) is not supported by append_reference_list_entry".into(),
-                    ));
-                }
-                if (flags & 0x01) != 0 {
-                    let max_ci = u16::from_le_bytes([p[2], p[3]]);
-                    attr_info_max_ci_offset = Some((
-                        checked_add_u64(msg.payload_offset, 2, "max_ci offset")?,
-                        max_ci,
-                    ));
-                }
-            }
-        }
+        let header = entry.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "dimension scale '{key}' uses a read-only object header"
+            ))
+        })?;
+        reject_dense_attributes(header, &key)?;
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+        self.reader_state
+            .ensure_for_header(&mut self.file, file_len, header)?;
 
         let mut entries: Vec<(u64, u32)> = Vec::new();
-        let mut existing_ref_msg: Option<&ParsedMessage> = None;
-        let mut max_creation_order: Option<u16> = None;
-        for msg in &entry.header.messages {
-            if let Some(co) = msg.creation_order {
-                max_creation_order = Some(max_creation_order.map_or(co, |m| m.max(co)));
-            }
+        let mut saw_ref_list = false;
+        for msg in &header.messages {
             if msg.type_id != MSG_ATTRIBUTE {
                 continue;
             }
@@ -1032,28 +2173,24 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                         .into(),
                 ));
             }
-            let attr = parse_attribute_message(&msg.payload)?;
+            let attr = parse_attribute_payload(&msg.payload, &mut self.reader_state.reader)?;
             if attr.name == "REFERENCE_LIST" {
-                if existing_ref_msg.is_some() {
+                if saw_ref_list {
                     return Err(Error::InvalidDefinition(
                         "duplicate REFERENCE_LIST attribute in dimension scale header".into(),
                     ));
                 }
                 validate_reference_list_layout(&attr.datatype, &attr.raw_data)?;
                 for chunk in attr.raw_data.chunks_exact(16) {
-                    let addr = u64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]);
-                    let dim = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                    let addr = read_u64_le(&chunk[..8])?;
+                    let dim = read_u32_le(&chunk[8..12])?;
                     entries.push((addr, dim));
                 }
-                existing_ref_msg = Some(msg);
+                saw_ref_list = true;
             }
         }
         entries.push((target_address, dim_index));
 
-        // Encode updated inline REFERENCE_LIST attribute.
         let mut raw = Vec::with_capacity(entries.len() * 16);
         for (addr, dim) in &entries {
             let start = raw.len();
@@ -1074,12 +2211,72 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             &mut dummy_heap,
         )?;
         let attr_payload = encode_attribute_message(&planned[0], HeapLayout::PLACEHOLDER)?;
-        let track_order = entry.header.track_order;
+        let upsert_plan =
+            self.plan_attribute_upsert(header, "REFERENCE_LIST", &attr_payload, &key)?;
+
+        self.with_mutation_guard(|this| {
+            this.apply_attribute_upsert(header, upsert_plan, attr_payload)?;
+            this.reader_state.invalidate();
+            this.refresh_dataset_by_address(&key, entry.info.address)?;
+            Ok(())
+        })
+    }
+
+    fn lookup_editable_header(&self, key: &str) -> Result<(bool, u64, ParsedHeader)> {
+        if let Some(ds) = self.datasets.get(key) {
+            let hdr = ds.header.clone().ok_or_else(|| {
+                Error::UnsupportedFeature(format!("dataset '{key}' uses a read-only object header"))
+            })?;
+            return Ok((true, ds.info.address, hdr));
+        }
+        if let Some(g) = self.groups.get(key) {
+            let hdr = g.header.clone().ok_or_else(|| {
+                Error::UnsupportedFeature(format!("group '{key}' uses a read-only object header"))
+            })?;
+            return Ok((false, g.address, hdr));
+        }
+        Err(Error::InvalidDefinition(format!(
+            "HDF5 object '{key}' not found"
+        )))
+    }
+
+    fn plan_attribute_upsert(
+        &mut self,
+        header: &ParsedHeader,
+        attr_name: &str,
+        attr_payload: &[u8],
+        key: &str,
+    ) -> Result<AttributeUpsertPlan> {
+        let attr_info_max_ci_offset = reject_dense_attributes(header, key)?;
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+        self.reader_state
+            .ensure_for_header(&mut self.file, file_len, header)?;
+        let mut existing_msg: Option<&ParsedMessage> = None;
+        let mut max_creation_order: Option<u16> = None;
+        for msg in &header.messages {
+            if let Some(co) = msg.creation_order {
+                max_creation_order = Some(max_creation_order.map_or(co, |m| m.max(co)));
+            }
+            if msg.type_id != MSG_ATTRIBUTE || (msg.flags & MSG_FLAG_SHARED) != 0 {
+                continue;
+            }
+            let attr = parse_attribute_payload(&msg.payload, &mut self.reader_state.reader)?;
+            if attr.name == attr_name {
+                if existing_msg.is_some() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "duplicate '{attr_name}' attribute in object header '{key}'"
+                    )));
+                }
+                existing_msg = Some(msg);
+            }
+        }
+
+        let track_order = header.track_order;
         let hdr_len = if track_order { 6usize } else { 4usize };
         let cont_msg_len = hdr_len + 16;
-
+        let new_total_len = hdr_len + attr_payload.len();
         let new_attr_co = if track_order {
-            if let Some(prev) = existing_ref_msg.and_then(|m| m.creation_order) {
+            if let Some(prev) = existing_msg.and_then(|m| m.creation_order) {
                 Some(prev)
             } else if let Some((_, max_ci)) = attr_info_max_ci_offset {
                 Some(max_ci)
@@ -1090,88 +2287,76 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             None
         };
 
-        let file_len = self.file.seek(SeekFrom::End(0))?;
+        // Validate message payload fits in a v2 header message size field (u16).
+        let _ = u16::try_from(attr_payload.len())
+            .map_err(|_| Error::InvalidDefinition("attribute message exceeds 64 KiB".into()))?;
 
-        // Choose which chunk to modify and which message(s) to move into the new OCHK.
-        // Fast path: if the existing REFERENCE_LIST sits alone in an OCHK chunk,
-        // redirect the parent MSG_CONTINUATION directly to the new OCHK so chain
-        // depth stays bounded at 1.
-        if let Some(ref_msg) = existing_ref_msg {
-            let ci = ref_msg.chunk_index;
-            let chunk = &entry.header.chunks[ci];
-            let chunk_non_nil_count = entry
-                .header
-                .messages
-                .iter()
-                .filter(|m| m.chunk_index == ci && m.type_id != 0)
-                .count();
-            if chunk.is_ochk && chunk_non_nil_count == 1 {
-                if let Some(parent_cont_off) = chunk.parent_cont_payload_offset {
-                    let ochk = encode_ochk_block(
-                        &[RawHeaderMessage {
-                            type_id: MSG_ATTRIBUTE,
-                            flags: 0,
-                            creation_order: new_attr_co,
-                            payload: attr_payload,
-                        }],
-                        track_order,
-                    )?;
-                    let ochk_addr = align_u64(self.eof, 8);
-                    self.file.seek(SeekFrom::Start(ochk_addr))?;
-                    self.file.write_all(&ochk)?;
-                    let new_eof = align_u64(
-                        checked_add_u64(
-                            ochk_addr,
-                            u64::try_from(ochk.len()).map_err(|_| {
-                                Error::InvalidDefinition("OCHK block overflow".into())
-                            })?,
-                            "OCHK block end",
-                        )?,
-                        8,
-                    );
-                    let mut cont_payload = [0u8; 16];
-                    cont_payload[..8].copy_from_slice(&ochk_addr.to_le_bytes());
-                    cont_payload[8..16].copy_from_slice(&(ochk.len() as u64).to_le_bytes());
-                    self.file.seek(SeekFrom::Start(parent_cont_off))?;
-                    self.file.write_all(&cont_payload)?;
-                    self.recompute_chunk_checksum_for_offset(&entry.header, parent_cont_off)?;
-                    self.update_eof(new_eof)?;
-                    self.refresh_dataset_by_address(&key, entry.info.address)?;
-                    return Ok(());
+        // Fast path 1: overwrite existing message slot in place (+ optional MSG_NIL).
+        if let Some(prev) = existing_msg {
+            if prev.msg_total_len >= new_total_len {
+                let rem = prev.msg_total_len - new_total_len;
+                if rem == 0 || rem >= hdr_len {
+                    return Ok(AttributeUpsertPlan::InPlace {
+                        msg_offset: prev.msg_offset,
+                        msg_total_len: prev.msg_total_len,
+                        chunk_index: prev.chunk_index,
+                        creation_order: new_attr_co,
+                        rem,
+                    });
                 }
             }
         }
 
-        // General path: evict either the existing REFERENCE_LIST message or the
-        // largest non-continuation attribute message into a new OCHK block along
-        // with the updated REFERENCE_LIST, leaving a MSG_CONTINUATION (+ optional
-        // MSG_NIL) in the exact same fixed-size chunk slot.
+        // Fast path 2: existing attribute sits alone in an OCHK chunk — swap OCHK
+        // and free the old block so continuation depth stays bounded at 1.
+        if let Some(prev) = existing_msg {
+            let ci = prev.chunk_index;
+            let chunk = &header.chunks[ci];
+            let non_nil = header
+                .messages
+                .iter()
+                .filter(|m| m.chunk_index == ci && m.type_id != MSG_NIL)
+                .count();
+            if chunk.is_ochk && non_nil == 1 {
+                if let Some(parent_cont_off) = chunk.parent_cont_payload_offset {
+                    return Ok(AttributeUpsertPlan::ReplaceSoloOchk {
+                        chunk_address: chunk.address,
+                        chunk_old_span: u64::try_from(chunk.header_body_len + 4).unwrap_or(0),
+                        parent_cont_payload_offset: parent_cont_off,
+                        creation_order: new_attr_co,
+                    });
+                }
+            }
+        }
+
+        // General path: evict existing attribute (or largest message) into a new
+        // OCHK block alongside the new attribute message, validated before any write.
         let mut target_chunk_idx = None;
         let mut evict_offsets: BTreeSet<u64> = BTreeSet::new();
 
-        if let Some(ref_msg) = existing_ref_msg {
-            let ci = ref_msg.chunk_index;
-            let mut freed = ref_msg.msg_total_len;
-            evict_offsets.insert(ref_msg.msg_offset);
-            let mut needed_extra =
+        if let Some(prev) = existing_msg {
+            let ci = prev.chunk_index;
+            let mut freed = prev.msg_total_len;
+            evict_offsets.insert(prev.msg_offset);
+            let mut need_more =
                 freed < cont_msg_len || (freed > cont_msg_len && freed - cont_msg_len < hdr_len);
-            if needed_extra {
-                for m in &entry.header.messages {
+            if need_more {
+                for m in &header.messages {
                     if m.chunk_index == ci
                         && !evict_offsets.contains(&m.msg_offset)
                         && m.type_id != MSG_CONTINUATION
                     {
                         evict_offsets.insert(m.msg_offset);
                         freed += m.msg_total_len;
-                        needed_extra = freed < cont_msg_len
+                        need_more = freed < cont_msg_len
                             || (freed > cont_msg_len && freed - cont_msg_len < hdr_len);
-                        if !needed_extra {
+                        if !need_more {
                             break;
                         }
                     }
                 }
             }
-            if !needed_extra {
+            if !need_more {
                 target_chunk_idx = Some(ci);
             } else {
                 evict_offsets.clear();
@@ -1179,10 +2364,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         }
 
         if target_chunk_idx.is_none() {
-            // Pick the largest single attribute (prefer) or non-continuation message
-            // that leaves room for MSG_CONTINUATION (and valid MSG_NIL/exact fit).
-            let mut candidates: Vec<&ParsedMessage> = entry
-                .header
+            let mut candidates: Vec<&ParsedMessage> = header
                 .messages
                 .iter()
                 .filter(|m| m.type_id == MSG_ATTRIBUTE && m.msg_total_len >= cont_msg_len)
@@ -1197,27 +2379,45 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 }
             }
         }
+        if target_chunk_idx.is_none() {
+            // Fall back to evicting any non-continuation message that makes room.
+            let mut candidates: Vec<&ParsedMessage> = header
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.type_id != MSG_CONTINUATION
+                        && m.type_id != MSG_NIL
+                        && m.msg_total_len >= cont_msg_len
+                })
+                .collect();
+            candidates.sort_by_key(|m| std::cmp::Reverse(m.msg_total_len));
+            for cand in candidates {
+                let rem = cand.msg_total_len - cont_msg_len;
+                if rem == 0 || rem >= hdr_len {
+                    target_chunk_idx = Some(cand.chunk_index);
+                    evict_offsets.insert(cand.msg_offset);
+                    break;
+                }
+            }
+        }
 
         let Some(ci) = target_chunk_idx else {
             return Err(Error::UnsupportedFeature(format!(
-                "dimension scale '{key}' header has no message large enough to host an OCHK continuation"
+                "object '{key}' header has no message large enough to host an OCHK continuation"
             )));
         };
 
-        let chunk = &entry.header.chunks[ci];
+        let chunk = &header.chunks[ci];
         let chunk_raw = read_exact_at(&mut self.file, file_len, chunk.body_start, chunk.body_len)?;
-        let mut kept_raw = Vec::with_capacity(chunk.body_len);
-        let mut evicted_raw: Vec<RawHeaderMessage> = Vec::new();
+        let mut kept_prefix_raw = Vec::with_capacity(chunk.body_len);
+        let mut evicted_prefix: Vec<RawHeaderMessage> = Vec::new();
         let mut pos = 0usize;
         while pos + hdr_len <= chunk_raw.len() {
             let type_id = chunk_raw[pos];
             let size = usize::from(u16::from_le_bytes([chunk_raw[pos + 1], chunk_raw[pos + 2]]));
             let flags = chunk_raw[pos + 3];
-            let co = if track_order {
-                Some(u16::from_le_bytes([chunk_raw[pos + 4], chunk_raw[pos + 5]]))
-            } else {
-                None
-            };
+            let co =
+                track_order.then(|| u16::from_le_bytes([chunk_raw[pos + 4], chunk_raw[pos + 5]]));
             let total = hdr_len + size;
             if pos + total > chunk_raw.len() {
                 break;
@@ -1227,101 +2427,229 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 u64::try_from(pos).unwrap_or(0),
                 "message offset",
             )?;
+            let is_prev_attr = existing_msg.is_some_and(|rm| rm.msg_offset == msg_abs);
             if evict_offsets.contains(&msg_abs) {
-                if existing_ref_msg.is_none_or(|rm| rm.msg_offset != msg_abs) {
-                    evicted_raw.push(RawHeaderMessage {
+                if !is_prev_attr {
+                    evicted_prefix.push(RawHeaderMessage {
                         type_id,
                         flags,
                         creation_order: co,
                         payload: chunk_raw[pos + hdr_len..pos + total].to_vec(),
                     });
                 }
-            } else {
-                kept_raw.extend_from_slice(&chunk_raw[pos..pos + total]);
+            } else if !is_prev_attr {
+                // Drop replaced attribute in the target chunk so old and new
+                // messages can never coexist when fallback evicted a sibling slot.
+                kept_prefix_raw.extend_from_slice(&chunk_raw[pos..pos + total]);
             }
             pos += total;
         }
-        evicted_raw.push(RawHeaderMessage {
-            type_id: MSG_ATTRIBUTE,
-            flags: 0,
-            creation_order: new_attr_co,
-            payload: attr_payload,
-        });
-
-        let ochk = encode_ochk_block(&evicted_raw, track_order)?;
-        let ochk_addr = align_u64(self.eof, 8);
-        self.file.seek(SeekFrom::Start(ochk_addr))?;
-        self.file.write_all(&ochk)?;
-        let new_eof = align_u64(
-            checked_add_u64(
-                ochk_addr,
-                u64::try_from(ochk.len())
-                    .map_err(|_| Error::InvalidDefinition("OCHK block overflow".into()))?,
-                "OCHK block end",
-            )?,
-            8,
-        );
-
-        let mut cont_payload = [0u8; 16];
-        cont_payload[..8].copy_from_slice(&ochk_addr.to_le_bytes());
-        cont_payload[8..16].copy_from_slice(&(ochk.len() as u64).to_le_bytes());
-        push_raw_header_message(
-            &mut kept_raw,
-            &RawHeaderMessage {
-                type_id: MSG_CONTINUATION,
-                flags: 0,
-                creation_order: track_order.then_some(0),
-                payload: cont_payload.to_vec(),
-            },
-            track_order,
-        )?;
-        if kept_raw.len() > chunk.body_len {
+        if kept_prefix_raw.len() + cont_msg_len > chunk.body_len {
             return Err(Error::InvalidDefinition(
                 "in-place OCHK continuation rewrite exceeded chunk capacity".into(),
             ));
         }
-        let rem = chunk.body_len - kept_raw.len();
-        if rem >= hdr_len {
-            push_raw_header_message(
-                &mut kept_raw,
-                &RawHeaderMessage {
-                    type_id: 0,
-                    flags: 0,
-                    creation_order: track_order.then_some(0),
-                    payload: vec![0u8; rem - hdr_len],
-                },
-                track_order,
-            )?;
-        } else {
-            kept_raw.resize(chunk.body_len, 0);
-        }
-        self.file.seek(SeekFrom::Start(chunk.body_start))?;
-        self.file.write_all(&kept_raw)?;
-        self.recompute_chunk_checksum_for_offset(&entry.header, chunk.body_start)?;
 
-        if existing_ref_msg.is_none() {
+        let extra_nil_prev = if let Some(prev) = existing_msg {
+            if prev.chunk_index != ci {
+                if prev.msg_total_len < hdr_len {
+                    return Err(Error::InvalidDefinition(
+                        "attribute message shorter than header".into(),
+                    ));
+                }
+                Some((prev.msg_offset, prev.msg_total_len, prev.chunk_index))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let next_attr_info_ci = if existing_msg.is_none() {
             if let Some((max_ci_off, max_ci)) = attr_info_max_ci_offset {
                 let next_ci = max_ci.checked_add(1).ok_or_else(|| {
                     Error::InvalidDefinition(
                         "MSG_ATTRIBUTE_INFO maximum creation index overflow".into(),
                     )
                 })?;
-                self.file.seek(SeekFrom::Start(max_ci_off))?;
-                self.file.write_all(&next_ci.to_le_bytes())?;
-                self.recompute_chunk_checksum_for_offset(&entry.header, max_ci_off)?;
+                Some((max_ci_off, next_ci))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(AttributeUpsertPlan::NewOchk {
+            target_chunk_index: ci,
+            kept_prefix_raw,
+            evicted_prefix,
+            creation_order: new_attr_co,
+            extra_nil_prev,
+            next_attr_info_ci,
+        })
+    }
+
+    fn apply_attribute_upsert(
+        &mut self,
+        header: &ParsedHeader,
+        plan: AttributeUpsertPlan,
+        attr_payload: Vec<u8>,
+    ) -> Result<()> {
+        let track_order = header.track_order;
+        let hdr_len = if track_order { 6usize } else { 4usize };
+        match plan {
+            AttributeUpsertPlan::InPlace {
+                msg_offset,
+                msg_total_len,
+                chunk_index,
+                creation_order,
+                rem,
+            } => {
+                let mut buf = Vec::with_capacity(msg_total_len);
+                push_raw_header_message(
+                    &mut buf,
+                    &RawHeaderMessage {
+                        type_id: MSG_ATTRIBUTE,
+                        flags: 0,
+                        creation_order,
+                        payload: attr_payload,
+                    },
+                    track_order,
+                )?;
+                if rem >= hdr_len {
+                    push_raw_header_message(
+                        &mut buf,
+                        &RawHeaderMessage {
+                            type_id: MSG_NIL,
+                            flags: 0,
+                            creation_order: track_order.then_some(0),
+                            payload: vec![0u8; rem - hdr_len],
+                        },
+                        track_order,
+                    )?;
+                }
+                self.file.seek(SeekFrom::Start(msg_offset))?;
+                self.file.write_all(&buf)?;
+                self.recompute_chunk_checksum(&header.chunks[chunk_index])
+            }
+            AttributeUpsertPlan::ReplaceSoloOchk {
+                chunk_address,
+                chunk_old_span,
+                parent_cont_payload_offset,
+                creation_order,
+            } => {
+                let ochk = encode_ochk_block(
+                    &[RawHeaderMessage {
+                        type_id: MSG_ATTRIBUTE,
+                        flags: 0,
+                        creation_order,
+                        payload: attr_payload,
+                    }],
+                    track_order,
+                )?;
+                let ochk_len = u64::try_from(ochk.len())
+                    .map_err(|_| Error::InvalidDefinition("OCHK block overflow".into()))?;
+                let ochk_addr = self.alloc_space(ochk_len)?;
+                self.file.seek(SeekFrom::Start(ochk_addr))?;
+                self.file.write_all(&ochk)?;
+                let mut cont_payload = [0u8; 16];
+                cont_payload[..8].copy_from_slice(&ochk_addr.to_le_bytes());
+                cont_payload[8..16].copy_from_slice(&ochk_len.to_le_bytes());
+                self.file
+                    .seek(SeekFrom::Start(parent_cont_payload_offset))?;
+                self.file.write_all(&cont_payload)?;
+                self.recompute_chunk_checksum_for_offset(header, parent_cont_payload_offset)?;
+                self.free_span(chunk_address, chunk_old_span);
+                Ok(())
+            }
+            AttributeUpsertPlan::NewOchk {
+                target_chunk_index,
+                mut kept_prefix_raw,
+                mut evicted_prefix,
+                creation_order,
+                extra_nil_prev,
+                next_attr_info_ci,
+            } => {
+                let chunk = &header.chunks[target_chunk_index];
+                evicted_prefix.push(RawHeaderMessage {
+                    type_id: MSG_ATTRIBUTE,
+                    flags: 0,
+                    creation_order,
+                    payload: attr_payload,
+                });
+                let ochk = encode_ochk_block(&evicted_prefix, track_order)?;
+                let ochk_len = u64::try_from(ochk.len())
+                    .map_err(|_| Error::InvalidDefinition("OCHK block overflow".into()))?;
+                let ochk_addr = self.alloc_space(ochk_len)?;
+                self.file.seek(SeekFrom::Start(ochk_addr))?;
+                self.file.write_all(&ochk)?;
+
+                let mut cont_payload = [0u8; 16];
+                cont_payload[..8].copy_from_slice(&ochk_addr.to_le_bytes());
+                cont_payload[8..16].copy_from_slice(&ochk_len.to_le_bytes());
+                push_raw_header_message(
+                    &mut kept_prefix_raw,
+                    &RawHeaderMessage {
+                        type_id: MSG_CONTINUATION,
+                        flags: 0,
+                        creation_order: track_order.then_some(0),
+                        payload: cont_payload.to_vec(),
+                    },
+                    track_order,
+                )?;
+                let rem = chunk.body_len - kept_prefix_raw.len();
+                if rem >= hdr_len {
+                    push_raw_header_message(
+                        &mut kept_prefix_raw,
+                        &RawHeaderMessage {
+                            type_id: MSG_NIL,
+                            flags: 0,
+                            creation_order: track_order.then_some(0),
+                            payload: vec![0u8; rem - hdr_len],
+                        },
+                        track_order,
+                    )?;
+                } else {
+                    kept_prefix_raw.resize(chunk.body_len, 0);
+                }
+                self.file.seek(SeekFrom::Start(chunk.body_start))?;
+                self.file.write_all(&kept_prefix_raw)?;
+                self.recompute_chunk_checksum(chunk)?;
+
+                if let Some((prev_off, prev_len, prev_ci)) = extra_nil_prev {
+                    let mut nil_msg = Vec::with_capacity(prev_len);
+                    push_raw_header_message(
+                        &mut nil_msg,
+                        &RawHeaderMessage {
+                            type_id: MSG_NIL,
+                            flags: 0,
+                            creation_order: track_order.then_some(0),
+                            payload: vec![0u8; prev_len - hdr_len],
+                        },
+                        track_order,
+                    )?;
+                    self.file.seek(SeekFrom::Start(prev_off))?;
+                    self.file.write_all(&nil_msg)?;
+                    self.recompute_chunk_checksum(&header.chunks[prev_ci])?;
+                }
+
+                if let Some((max_ci_off, next_ci)) = next_attr_info_ci {
+                    self.file.seek(SeekFrom::Start(max_ci_off))?;
+                    self.file.write_all(&next_ci.to_le_bytes())?;
+                    self.recompute_chunk_checksum_for_offset(header, max_ci_off)?;
+                }
+                Ok(())
             }
         }
-
-        self.update_eof(new_eof)?;
-        self.refresh_dataset_by_address(&key, entry.info.address)?;
-        Ok(())
     }
 
     fn refresh_dataset_by_address(&mut self, primary_key: &str, address: u64) -> Result<()> {
-        let file_len = self.file.seek(SeekFrom::End(0))?;
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
         let mut dummy_groups = BTreeMap::new();
         let mut dummy_datasets = BTreeMap::new();
         let mut active_stack = BTreeSet::new();
+        let mut ro_reason = None;
         walk_object(
             &mut self.file,
             file_len,
@@ -1330,6 +2658,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             &mut active_stack,
             &mut dummy_groups,
             &mut dummy_datasets,
+            &mut self.reader_state,
+            &mut ro_reason,
         )?;
         if let Some(updated) = dummy_datasets.remove(primary_key) {
             let matching_keys: Vec<String> = self
@@ -1347,11 +2677,106 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         Ok(())
     }
 
+    fn refresh_group(&mut self, group_key: &str, address: u64) -> Result<()> {
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+        let mut visited = BTreeSet::new();
+        let header = parse_object_header(&mut self.file, file_len, address, &mut visited)?;
+        let links = extract_links(&header)?;
+        let attributes = extract_attributes_with_sohm(
+            &mut self.file,
+            file_len,
+            &header,
+            &mut self.reader_state,
+            group_key,
+        )?;
+        self.groups.insert(
+            group_key.to_string(),
+            ParsedGroup {
+                address,
+                links,
+                attributes,
+                header: Some(header),
+            },
+        );
+        Ok(())
+    }
+
     /// Flush all changes and return the underlying file/sink.
     pub fn finish(mut self) -> Result<F> {
-        self.update_eof(self.eof)?;
-        self.file.flush()?;
+        if self.read_only_reason.is_none() {
+            if self.options.toggle_consistency_flags
+                && self.sb.version == 3
+                && !self.mutation_failed
+            {
+                self.sb.consistency_flags &= !SB_CONSISTENCY_WRITE_ACCESS;
+            }
+            self.update_eof(self.eof)?;
+            self.flush_or_sync()?;
+        }
         Ok(self.file)
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if let Some(reason) = &self.read_only_reason {
+            return Err(Error::UnsupportedFeature(reason.clone()));
+        }
+        Ok(())
+    }
+
+    fn alloc_space(&mut self, size: u64) -> Result<u64> {
+        let (addr, reserved) = self.free_space.alloc(size, &mut self.eof)?;
+        if self.free_space.is_enabled() && reserved > 0 {
+            self.session_allocs.insert(addr, reserved);
+        }
+        Ok(addr)
+    }
+
+    fn free_span(&mut self, addr: u64, fallback_len: u64) {
+        let len = self.session_allocs.remove(&addr).unwrap_or(fallback_len);
+        self.free_space.free(addr, len);
+    }
+
+    fn with_mutation_guard<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let toggle = self.options.toggle_consistency_flags && self.sb.version == 3;
+        if toggle {
+            self.sb.consistency_flags |= SB_CONSISTENCY_WRITE_ACCESS;
+            self.write_superblock()?;
+            self.flush_or_sync()?;
+        }
+        let res = op(self);
+        self.reader_state.invalidate();
+        match res {
+            Ok(val) => {
+                if toggle && !self.mutation_failed {
+                    self.sb.consistency_flags &= !SB_CONSISTENCY_WRITE_ACCESS;
+                }
+                if let Err(err) = self.update_eof(self.eof) {
+                    self.mutation_failed = true;
+                    return Err(err);
+                }
+                if toggle {
+                    if let Err(err) = self.flush_or_sync() {
+                        self.mutation_failed = true;
+                        return Err(err);
+                    }
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                self.mutation_failed = true;
+                Err(err)
+            }
+        }
+    }
+
+    fn flush_or_sync(&mut self) -> Result<()> {
+        self.file.flush()?;
+        if self.options.sync_on_mutation {
+            if let Some(sync_fn) = self.sync_fn {
+                sync_fn(&mut self.file)?;
+            }
+        }
+        Ok(())
     }
 
     fn write_contiguous_slab(
@@ -1361,13 +2786,22 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         slab_shape: &[u64],
         raw_bytes: &[u8],
     ) -> Result<()> {
-        if entry.layout.is_compact {
-            return Err(Error::UnsupportedFeature(format!(
-                "incremental append cannot modify compact dataset '{}'",
-                entry.info.path
-            )));
-        }
-        if entry.layout.contiguous_address == UNDEFINED_ADDRESS {
+        let contiguous_address = match entry.layout.kind {
+            LayoutKind::Compact => {
+                return Err(Error::UnsupportedFeature(format!(
+                    "incremental append cannot modify compact dataset '{}'",
+                    entry.info.path
+                )));
+            }
+            LayoutKind::Contiguous { address } => address,
+            _ => {
+                return Err(Error::UnsupportedFeature(format!(
+                    "dataset '{}' is not contiguous",
+                    entry.info.path
+                )));
+            }
+        };
+        if contiguous_address == UNDEFINED_ADDRESS {
             return Err(Error::InvalidDefinition(format!(
                 "contiguous dataset '{}' has no allocated storage",
                 entry.info.path
@@ -1375,8 +2809,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         }
         let rank = entry.info.shape.len();
         if rank == 0 {
-            self.file
-                .seek(SeekFrom::Start(entry.layout.contiguous_address))?;
+            self.file.seek(SeekFrom::Start(contiguous_address))?;
             self.file.write_all(raw_bytes)?;
             return Ok(());
         }
@@ -1392,8 +2825,6 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let dst_strides = row_major_strides(&entry.info.shape, "dataset stride")?;
         let src_strides = row_major_strides(slab_shape, "slab stride")?;
         let elem = entry.info.element_size;
-
-        // Fast path when the slab occupies a contiguous slice of the last dimensions.
         let row_bytes = checked_usize(
             checked_mul_u64(
                 slab_shape[rank - 1],
@@ -1430,7 +2861,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "src byte",
             )?;
             let dst_addr = checked_add_u64(
-                entry.layout.contiguous_address,
+                contiguous_address,
                 checked_mul_u64(dst_elem, u64::try_from(elem).unwrap_or(0), "dst byte")?,
                 "dst addr",
             )?;
@@ -1456,7 +2887,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 let parent_track_order = self
                     .groups
                     .get(&current)
-                    .is_some_and(|g| g.header.track_order);
+                    .and_then(|g| g.header.as_ref())
+                    .is_some_and(|h| h.track_order);
                 let link_info_msg =
                     crate::encode_link_info_message_with_order(parent_track_order, 0);
                 let messages = vec![
@@ -1465,31 +2897,28 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 ];
                 let header =
                     crate::encode_object_header_v2_with_order(&messages, parent_track_order)?;
-                let addr = align_u64(self.eof, 8);
+                let hdr_len = u64::try_from(header.len())
+                    .map_err(|_| Error::InvalidDefinition("group header overflow".into()))?;
+                let addr = self.alloc_space(hdr_len)?;
                 self.file.seek(SeekFrom::Start(addr))?;
                 self.file.write_all(&header)?;
-                self.eof = align_u64(
-                    checked_add_u64(
-                        addr,
-                        u64::try_from(header.len()).map_err(|_| {
-                            Error::InvalidDefinition("group header overflow".into())
-                        })?,
-                        "group header end",
-                    )?,
-                    8,
-                );
                 let link_payload = self.encode_group_link_message(&current, component, addr)?;
                 self.append_group_message(&current, MSG_LINK, link_payload)?;
                 let mut visited = BTreeSet::new();
                 let mut dummy_ds = BTreeMap::new();
+                let mut ro_reason = None;
+                let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+                self.reader_state.invalidate();
                 walk_group(
                     &mut self.file,
-                    self.eof,
+                    file_len,
                     &next,
                     addr,
                     &mut visited,
                     &mut self.groups,
                     &mut dummy_ds,
+                    &mut self.reader_state,
+                    &mut ro_reason,
                 )?;
             }
             current = next;
@@ -1503,29 +2932,23 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         link_name: &str,
         target_addr: u64,
     ) -> Result<Vec<u8>> {
-        let next_co = self.groups.get(group_key).and_then(|group| {
-            group
-                .header
-                .messages
-                .iter()
-                .find(|m| m.type_id == MSG_LINK_INFO)
-                .and_then(|m| {
-                    if m.payload.len() >= 10 && m.payload[0] == 0 && (m.payload[1] & 0x01) != 0 {
-                        Some(u64::from_le_bytes([
-                            m.payload[2],
-                            m.payload[3],
-                            m.payload[4],
-                            m.payload[5],
-                            m.payload[6],
-                            m.payload[7],
-                            m.payload[8],
-                            m.payload[9],
-                        ]))
-                    } else {
-                        None
-                    }
-                })
-        });
+        let next_co = self
+            .groups
+            .get(group_key)
+            .and_then(|group| group.header.as_ref())
+            .and_then(|hdr| {
+                hdr.messages
+                    .iter()
+                    .find(|m| m.type_id == MSG_LINK_INFO)
+                    .and_then(|m| {
+                        if m.payload.len() >= 10 && m.payload[0] == 0 && (m.payload[1] & 0x01) != 0
+                        {
+                            read_u64_le(&m.payload[2..10]).ok()
+                        } else {
+                            None
+                        }
+                    })
+            });
         crate::encode_hard_link_message_with_order(link_name, target_addr, next_co)
     }
 
@@ -1540,8 +2963,12 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             .get(group_key)
             .ok_or_else(|| Error::InvalidDefinition(format!("group '{group_key}' not found")))?
             .clone();
-        let mut messages: Vec<HeaderMessage> = group
-            .header
+        let old_header = group.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "group '{group_key}' uses a read-only object header"
+            ))
+        })?;
+        let mut messages: Vec<HeaderMessage> = old_header
             .messages
             .iter()
             .map(|m| {
@@ -1552,16 +2979,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     && msg_payload[0] == 0
                     && (msg_payload[1] & 0x01) != 0
                 {
-                    let cur = u64::from_le_bytes([
-                        msg_payload[2],
-                        msg_payload[3],
-                        msg_payload[4],
-                        msg_payload[5],
-                        msg_payload[6],
-                        msg_payload[7],
-                        msg_payload[8],
-                        msg_payload[9],
-                    ]);
+                    let cur = read_u64_le(&msg_payload[2..10])?;
                     let next = cur.checked_add(1).ok_or_else(|| {
                         Error::InvalidDefinition("group creation order index overflow".into())
                     })?;
@@ -1576,19 +2994,12 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             .collect::<Result<Vec<_>>>()?;
         messages.push(HeaderMessage::new(type_id, payload));
         let new_header =
-            crate::encode_object_header_v2_with_order(&messages, group.header.track_order)?;
-        let new_addr = align_u64(self.eof, 8);
+            crate::encode_object_header_v2_with_order(&messages, old_header.track_order)?;
+        let new_len = u64::try_from(new_header.len())
+            .map_err(|_| Error::InvalidDefinition("group header overflow".into()))?;
+        let new_addr = self.alloc_space(new_len)?;
         self.file.seek(SeekFrom::Start(new_addr))?;
         self.file.write_all(&new_header)?;
-        self.eof = align_u64(
-            checked_add_u64(
-                new_addr,
-                u64::try_from(new_header.len())
-                    .map_err(|_| Error::InvalidDefinition("group header overflow".into()))?,
-                "group header end",
-            )?,
-            8,
-        );
 
         if group_key.is_empty() {
             self.sb.root_address = new_addr;
@@ -1598,16 +3009,31 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             self.patch_group_link_target(&parent_key, &leaf, new_addr)?;
         }
 
-        // Re-parse the updated group header so subsequent appends stay consistent.
+        // Free superseded group OHDR/OCHK blocks after redirecting parent pointer.
+        for chunk in &old_header.chunks {
+            let len = u64::try_from(chunk.header_body_len + 4).unwrap_or(0);
+            self.free_span(chunk.address, len);
+        }
+
         let mut visited = BTreeSet::new();
-        let parsed = parse_object_header(&mut self.file, self.eof, new_addr, &mut visited)?;
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+        let parsed = parse_object_header(&mut self.file, file_len, new_addr, &mut visited)?;
         let links = extract_links(&parsed)?;
+        self.reader_state.invalidate();
+        let attributes = extract_attributes_with_sohm(
+            &mut self.file,
+            file_len,
+            &parsed,
+            &mut self.reader_state,
+            group_key,
+        )?;
         self.groups.insert(
             group_key.to_string(),
             ParsedGroup {
                 address: new_addr,
                 links,
-                header: parsed,
+                attributes,
+                header: Some(parsed),
             },
         );
         Ok(())
@@ -1626,6 +3052,11 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 Error::InvalidDefinition(format!("parent group '{parent_key}' not found"))
             })?
             .clone();
+        let hdr = group.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "parent group '{parent_key}' uses a read-only object header"
+            ))
+        })?;
         let link = group
             .links
             .iter()
@@ -1638,17 +3069,18 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let offset = link.target_address_offset;
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.write_all(&new_addr.to_le_bytes())?;
-        self.recompute_chunk_checksum_for_offset(&group.header, offset)?;
+        self.recompute_chunk_checksum_for_offset(hdr, offset)?;
         if let Some(g) = self.groups.get_mut(parent_key) {
             if let Some(entry) = g.links.iter_mut().find(|l| l.name == link_name) {
                 entry.target_address = new_addr;
             }
-            for msg in &mut g.header.messages {
-                if msg.type_id == MSG_LINK && offset >= msg.payload_offset {
-                    let rel = usize::try_from(offset - msg.payload_offset).ok();
-                    if let Some(pos) = rel {
-                        if pos + 8 <= msg.payload.len() {
-                            msg.payload[pos..pos + 8].copy_from_slice(&new_addr.to_le_bytes());
+            if let Some(ref mut gh) = g.header {
+                for msg in &mut gh.messages {
+                    if msg.type_id == MSG_LINK && offset >= msg.payload_offset {
+                        if let Ok(pos) = usize::try_from(offset - msg.payload_offset) {
+                            if pos + 8 <= msg.payload.len() {
+                                msg.payload[pos..pos + 8].copy_from_slice(&new_addr.to_le_bytes());
+                            }
                         }
                     }
                 }
@@ -1669,39 +3101,48 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             .get(key)
             .ok_or_else(|| Error::InvalidDefinition(format!("dataset '{key}' not found")))?
             .clone();
-        let shape_offset = entry.layout.dataspace_shape_offset;
+        let hdr = entry.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!("dataset '{key}' uses a read-only object header"))
+        })?;
+        let shape_offset = entry.layout.dataspace_shape_offset.ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "dataset '{key}' has no patchable dataspace shape field"
+            ))
+        })?;
         self.file.seek(SeekFrom::Start(shape_offset))?;
         for &dim in new_shape {
             self.file.write_all(&dim.to_le_bytes())?;
         }
         self.file.seek(SeekFrom::Start(btree_offset))?;
         self.file.write_all(&btree_addr.to_le_bytes())?;
-        let shape_chunk = find_header_chunk_index(&entry.header, shape_offset)?;
-        let btree_chunk = find_header_chunk_index(&entry.header, btree_offset)?;
-        self.recompute_chunk_checksum(&entry.header.chunks[shape_chunk])?;
+        let shape_chunk = find_header_chunk_index(hdr, shape_offset)?;
+        let btree_chunk = find_header_chunk_index(hdr, btree_offset)?;
+        self.recompute_chunk_checksum(&hdr.chunks[shape_chunk])?;
         if btree_chunk != shape_chunk {
-            self.recompute_chunk_checksum(&entry.header.chunks[btree_chunk])?;
+            self.recompute_chunk_checksum(&hdr.chunks[btree_chunk])?;
         }
-        // Keep cached message payloads synchronized with on-disk patches.
         let ds_addr = entry.info.address;
         for ds in self.datasets.values_mut() {
             if ds.info.address != ds_addr {
                 continue;
             }
-            for msg in &mut ds.header.messages {
-                if msg.type_id == MSG_DATASPACE && shape_offset >= msg.payload_offset {
-                    if let Ok(base) = usize::try_from(shape_offset - msg.payload_offset) {
-                        for (i, &dim) in new_shape.iter().enumerate() {
-                            let pos = base + i * 8;
-                            if pos + 8 <= msg.payload.len() {
-                                msg.payload[pos..pos + 8].copy_from_slice(&dim.to_le_bytes());
+            if let Some(ref mut dsh) = ds.header {
+                for msg in &mut dsh.messages {
+                    if msg.type_id == MSG_DATASPACE && shape_offset >= msg.payload_offset {
+                        if let Ok(base) = usize::try_from(shape_offset - msg.payload_offset) {
+                            for (i, &dim) in new_shape.iter().enumerate() {
+                                let pos = base + i * 8;
+                                if pos + 8 <= msg.payload.len() {
+                                    msg.payload[pos..pos + 8].copy_from_slice(&dim.to_le_bytes());
+                                }
                             }
                         }
-                    }
-                } else if msg.type_id == MSG_DATA_LAYOUT && btree_offset >= msg.payload_offset {
-                    if let Ok(pos) = usize::try_from(btree_offset - msg.payload_offset) {
-                        if pos + 8 <= msg.payload.len() {
-                            msg.payload[pos..pos + 8].copy_from_slice(&btree_addr.to_le_bytes());
+                    } else if msg.type_id == MSG_DATA_LAYOUT && btree_offset >= msg.payload_offset {
+                        if let Ok(pos) = usize::try_from(btree_offset - msg.payload_offset) {
+                            if pos + 8 <= msg.payload.len() {
+                                msg.payload[pos..pos + 8]
+                                    .copy_from_slice(&btree_addr.to_le_bytes());
+                            }
                         }
                     }
                 }
@@ -1720,7 +3161,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     }
 
     fn recompute_chunk_checksum(&mut self, chunk: &ParsedHeaderChunk) -> Result<()> {
-        let file_len = self.file.seek(SeekFrom::End(0))?;
+        let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
         let body = read_exact_at(
             &mut self.file,
             file_len,
@@ -1738,15 +3179,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         Ok(())
     }
 
-    fn update_eof(&mut self, new_eof: u64) -> Result<()> {
-        let physical_len = self.file.seek(SeekFrom::End(0))?;
-        let target_eof = align_u64(new_eof.max(self.eof).max(physical_len), 8);
-        if physical_len < target_eof {
-            self.file.seek(SeekFrom::Start(physical_len))?;
-            let _ = pad_sink_to(&mut self.file, physical_len, target_eof)?;
-        }
-        self.eof = target_eof;
-        self.sb.eof_address = self.eof;
+    fn write_superblock(&mut self) -> Result<()> {
         let sb_bytes = encode_superblock_with_version(
             self.sb.version,
             self.sb.consistency_flags,
@@ -1758,10 +3191,230 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.file.write_all(&sb_bytes)?;
         Ok(())
     }
+
+    fn update_eof(&mut self, new_eof: u64) -> Result<()> {
+        let physical_len = self.file.seek(SeekFrom::End(0))?;
+        let target_eof = align_u64(new_eof.max(self.eof).max(physical_len), 8);
+        if physical_len < target_eof {
+            self.file.seek(SeekFrom::Start(physical_len))?;
+            let _ = pad_sink_to(&mut self.file, physical_len, target_eof)?;
+        }
+        self.eof = target_eof;
+        self.sb.eof_address = self.eof;
+        self.write_superblock()
+    }
+}
+
+struct SlabPlan<'a> {
+    key: &'a str,
+    entry: &'a DatasetEntry,
+    header: &'a ParsedHeader,
+    chunk_shape: &'a [u64],
+    chunk_bytes: usize,
+    origin: &'a [u64],
+    slab_shape: &'a [u64],
+    slab_end: &'a [u64],
+    new_shape: &'a [u64],
+    first_chunk: &'a [u64],
+    chunk_counts: &'a [u64],
+    raw_bytes: &'a [u8],
+    shape_offset: u64,
+    file_len: u64,
+}
+
+struct FullJob {
+    coords: Vec<u64>,
+    src_elem: u64,
+    dst_elem: u64,
+    counts: Vec<u64>,
+}
+
+struct PartialJob {
+    coords: Vec<u64>,
+    existing: ChunkLocation,
+    src_elem: u64,
+    dst_elem: u64,
+    counts: Vec<u64>,
+}
+
+fn classify_slab_chunks(
+    plan: &SlabPlan<'_>,
+    chunk_map: &BTreeMap<Vec<u64>, ChunkLocation>,
+) -> Result<(Vec<FullJob>, Vec<PartialJob>)> {
+    let rank = plan.chunk_shape.len();
+    let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
+    let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
+    let total_touched = checked_usize(
+        plan.chunk_counts
+            .iter()
+            .try_fold(1u64, |acc, &c| checked_mul_u64(acc, c, "slab chunk count"))?,
+        "slab chunk count",
+    )?;
+    let mut full_jobs = Vec::new();
+    let mut partial_jobs = Vec::new();
+    let mut rel = vec![0u64; rank];
+
+    for _ in 0..total_touched {
+        let mut coords = Vec::with_capacity(rank);
+        let mut counts = Vec::with_capacity(rank);
+        let mut src_elem = 0u64;
+        let mut dst_elem = 0u64;
+        let mut covers_all = true;
+
+        for d in 0..rank {
+            let c_idx = plan.first_chunk[d] + rel[d];
+            coords.push(c_idx);
+            let c_base = checked_mul_u64(c_idx, plan.chunk_shape[d], "chunk base")?;
+            let c_end = checked_add_u64(c_base, plan.chunk_shape[d], "chunk end")?;
+            let ov_start = plan.origin[d].max(c_base);
+            let ov_end = plan.slab_end[d].min(c_end);
+            let count = ov_end - ov_start;
+            let s_off = ov_start - plan.origin[d];
+            let d_off = ov_start - c_base;
+            src_elem = checked_add_u64(
+                src_elem,
+                checked_mul_u64(s_off, slab_strides[d], "slab src offset")?,
+                "slab src offset",
+            )?;
+            dst_elem = checked_add_u64(
+                dst_elem,
+                checked_mul_u64(d_off, chunk_strides[d], "chunk dst offset")?,
+                "chunk dst offset",
+            )?;
+            counts.push(count);
+            let valid_dim = if plan.entry.info.is_unlimited_dim(d) {
+                plan.chunk_shape[d]
+            } else {
+                plan.entry.info.shape[d]
+                    .saturating_sub(c_base)
+                    .min(plan.chunk_shape[d])
+            };
+            if d_off != 0 || count != valid_dim {
+                covers_all = false;
+            }
+        }
+
+        if let Some(&existing) = chunk_map.get(&coords) {
+            if covers_all {
+                full_jobs.push(FullJob {
+                    coords,
+                    src_elem,
+                    dst_elem,
+                    counts,
+                });
+            } else {
+                partial_jobs.push(PartialJob {
+                    coords,
+                    existing,
+                    src_elem,
+                    dst_elem,
+                    counts,
+                });
+            }
+        } else {
+            full_jobs.push(FullJob {
+                coords,
+                src_elem,
+                dst_elem,
+                counts,
+            });
+        }
+        increment_row_major_index(&mut rel, plan.chunk_counts);
+    }
+    Ok((full_jobs, partial_jobs))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single helper encoding one full/new chunk inside batched Rayon closures"
+)]
+fn encode_full_job(
+    scratch: &mut crate::filters::FilterScratch,
+    job: &FullJob,
+    entry: &DatasetEntry,
+    chunk_shape: &[u64],
+    chunk_bytes: usize,
+    raw_bytes: &[u8],
+    slab_strides: &[u64],
+    chunk_strides: &[u64],
+) -> Result<Vec<u8>> {
+    let is_full = job.counts.iter().zip(chunk_shape).all(|(&c, &cd)| c == cd);
+    if scratch.raw_chunk.len() != chunk_bytes {
+        scratch.raw_chunk.resize(chunk_bytes, 0);
+    }
+    if !is_full {
+        fill_slice_in_place(
+            &mut scratch.raw_chunk,
+            entry.info.fill_value.as_deref(),
+            entry.info.element_size,
+        );
+    }
+    copy_chunk_rows(
+        raw_bytes,
+        &mut scratch.raw_chunk,
+        entry.info.element_size,
+        slab_strides,
+        chunk_strides,
+        &job.counts,
+        0,
+        job.src_elem,
+        job.dst_elem,
+        0,
+    )?;
+    let mut out = Vec::new();
+    scratch.apply_raw_chunk_into(&entry.info.filters, entry.info.element_size, &mut out)?;
+    Ok(out)
+}
+
+fn linearize(coords: &[u64], strides: &[u64]) -> Result<u64> {
+    coords.iter().zip(strides).try_fold(0u64, |acc, (&c, &s)| {
+        checked_add_u64(acc, checked_mul_u64(c, s, "linear idx")?, "linear idx")
+    })
+}
+
+fn unlinearize(mut idx: u64, strides: &[u64]) -> Vec<u64> {
+    let mut coords = Vec::with_capacity(strides.len());
+    for &s in strides {
+        let q = idx.checked_div(s).unwrap_or(0);
+        idx = idx.checked_rem(s).unwrap_or(0);
+        coords.push(q);
+    }
+    coords
+}
+
+fn reader_err(err: hdf5_reader::error::Error) -> Error {
+    Error::InvalidDefinition(err.to_string())
 }
 
 fn normalize_path(path: &str) -> String {
     path.trim_matches('/').to_string()
+}
+
+fn read_u32_le(bytes: &[u8]) -> Result<u32> {
+    let arr: [u8; 4] = bytes
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::InvalidDefinition("truncated u32 field".into()))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = bytes
+        .get(..8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::InvalidDefinition("truncated u64 field".into()))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn read_uvar_le(bytes: &[u8]) -> Result<u64> {
+    let mut padded = [0u8; 8];
+    if bytes.len() > 8 {
+        return Err(Error::InvalidDefinition(
+            "variable-width integer exceeds u64".into(),
+        ));
+    }
+    padded[..bytes.len()].copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(padded))
 }
 
 fn read_exact_at<F: Read + Seek>(
@@ -1784,61 +3437,222 @@ fn read_exact_at<F: Read + Seek>(
     Ok(buf)
 }
 
-fn read_superblock<F: Read + Seek>(file: &mut F, file_len: u64) -> Result<ParsedSuperblock> {
-    if file_len < u64::try_from(SUPERBLOCK_V2_SIZE).unwrap_or(48) {
-        return Err(Error::InvalidDefinition(
-            "file is shorter than HDF5 superblock v2/v3".into(),
-        ));
+fn ensure_reader_storage<F: Read + Seek>(
+    file: &mut F,
+    file_len: u64,
+    existing: Option<DynStorage>,
+    max_snapshot_bytes: u64,
+    reopen_storage: Option<fn(&F) -> Result<DynStorage>>,
+) -> Result<DynStorage> {
+    if let Some(st) = existing {
+        return Ok(st);
     }
-    let sb = read_exact_at(file, file_len, 0, SUPERBLOCK_V2_SIZE)?;
-    if sb[..8] != crate::HDF5_MAGIC {
-        return Err(Error::InvalidDefinition(
-            "missing HDF5 file signature".into(),
-        ));
+    if let Some(reopen) = reopen_storage {
+        return reopen(file);
     }
-    let version = sb[8];
-    if version != 2 && version != 3 {
+    if file_len > max_snapshot_bytes {
         return Err(Error::UnsupportedFeature(format!(
-            "incremental append requires HDF5 superblock v2 or v3, got v{version}"
+            "file size {file_len} exceeds snapshot limit {max_snapshot_bytes}; use Hdf5Appender::open_file_with_options or open_with_storage"
         )));
     }
-    if sb[9] != 8 || sb[10] != 8 {
-        return Err(Error::UnsupportedFeature(
-            "incremental append requires 8-byte HDF5 offsets and lengths".into(),
-        ));
-    }
-    let consistency_flags = sb[11];
-    let base_addr = u64::from_le_bytes([
-        sb[12], sb[13], sb[14], sb[15], sb[16], sb[17], sb[18], sb[19],
-    ]);
-    if base_addr != 0 {
-        return Err(Error::UnsupportedFeature(
-            "incremental append requires base address 0".into(),
-        ));
-    }
-    let extension_addr = u64::from_le_bytes([
-        sb[20], sb[21], sb[22], sb[23], sb[24], sb[25], sb[26], sb[27],
-    ]);
-    let eof_address = u64::from_le_bytes([
-        sb[28], sb[29], sb[30], sb[31], sb[32], sb[33], sb[34], sb[35],
-    ]);
-    let root_address = u64::from_le_bytes([
-        sb[36], sb[37], sb[38], sb[39], sb[40], sb[41], sb[42], sb[43],
-    ]);
-    let expected_sum = u32::from_le_bytes([sb[44], sb[45], sb[46], sb[47]]);
-    let actual_sum = jenkins_lookup3(&sb[..44]);
-    if actual_sum != expected_sum {
+    let bytes = read_exact_at(file, file_len, 0, checked_usize(file_len, "file snapshot")?)?;
+    Ok(Arc::new(BytesStorage::new(bytes)))
+}
+
+fn read_superblock<F: Read + Seek>(
+    file: &mut F,
+    file_len: u64,
+    allow_dirty_flags: bool,
+) -> Result<ParsedSuperblock> {
+    let probe_len = usize::try_from(file_len.min(MAX_SUPERBLOCK_PROBE_BYTES as u64)).unwrap_or(0);
+    if probe_len < 16 {
         return Err(Error::InvalidDefinition(
-            "HDF5 superblock checksum mismatch".into(),
+            "file is shorter than HDF5 superblock".into(),
         ));
+    }
+    let buf = read_exact_at(file, file_len, 0, probe_len)?;
+    let parsed = Superblock::parse(&mut HdfCursor::new(&buf)).map_err(|e| match e {
+        hdf5_reader::error::Error::UnsupportedSuperblockVersion(v) => {
+            Error::UnsupportedFeature(format!("unsupported HDF5 superblock version v{v}"))
+        }
+        other => Error::InvalidDefinition(other.to_string()),
+    })?;
+    let consistency_flags = u8::try_from(parsed.consistency_flags & 0xff).unwrap_or(0);
+    if parsed.version >= 2
+        && (consistency_flags & SB_CONSISTENCY_DIRTY_MASK) != 0
+        && !allow_dirty_flags
+    {
+        return Err(Error::InvalidDefinition(format!(
+            "HDF5 superblock consistency flags {consistency_flags:#04x} indicate an active writer or unclean close"
+        )));
+    }
+    if parsed.version >= 2 {
+        if parsed.offset_size != 8 || parsed.length_size != 8 {
+            return Err(Error::UnsupportedFeature(
+                "incremental append requires 8-byte HDF5 offsets and lengths".into(),
+            ));
+        }
+        if parsed.base_address != 0 {
+            return Err(Error::UnsupportedFeature(
+                "incremental append requires base address 0".into(),
+            ));
+        }
+        if file_len < u64::try_from(SUPERBLOCK_V2_SIZE).unwrap_or(48) {
+            return Err(Error::InvalidDefinition(
+                "file is shorter than HDF5 superblock v2/v3".into(),
+            ));
+        }
     }
     Ok(ParsedSuperblock {
-        version,
+        version: parsed.version,
         consistency_flags,
-        extension_addr,
-        eof_address,
-        root_address,
+        extension_addr: parsed.extension_address.unwrap_or(UNDEFINED_ADDRESS),
+        eof_address: parsed.eof_address,
+        root_address: parsed
+            .root_object_header_address
+            .unwrap_or(UNDEFINED_ADDRESS),
     })
+}
+
+fn superblock_has_sohm<F: Read + Seek>(
+    file: &mut F,
+    file_len: u64,
+    extension_addr: u64,
+) -> Result<bool> {
+    if extension_addr == UNDEFINED_ADDRESS {
+        return Ok(false);
+    }
+    let mut visited = BTreeSet::new();
+    let hdr = parse_object_header(file, file_len, extension_addr, &mut visited)?;
+    Ok(hdr
+        .messages
+        .iter()
+        .any(|m| m.type_id == MSG_SHARED_MSG_TABLE))
+}
+
+fn index_via_reader(
+    reader: &Hdf5File,
+    groups: &mut BTreeMap<String, ParsedGroup>,
+    datasets: &mut BTreeMap<String, DatasetEntry>,
+) -> Result<()> {
+    let root = reader.root_group().map_err(reader_err)?;
+    let mut stack = vec![(String::new(), root)];
+    let mut visited_groups = BTreeSet::new();
+    while let Some((path, group)) = stack.pop() {
+        let g_addr = group.address();
+        if !visited_groups.insert(g_addr) {
+            continue;
+        }
+        let g_attrs = convert_raw_attributes(group.raw_attributes().map_err(reader_err)?);
+        let (child_groups, child_datasets) = group.members().map_err(reader_err)?;
+        groups.insert(
+            path.clone(),
+            ParsedGroup {
+                address: g_addr,
+                links: Vec::new(),
+                attributes: g_attrs,
+                header: None,
+            },
+        );
+        for ds in child_datasets {
+            let ds_path = if path.is_empty() {
+                ds.name().to_string()
+            } else {
+                format!("{path}/{}", ds.name())
+            };
+            let dt = ds.dtype().clone();
+            let element_size = datatype_element_size(&dt)?;
+            let fill_val = ds.fill_value().and_then(|f| f.value.clone());
+            let fill_time = ds.fill_time();
+            let attrs = convert_raw_attributes(ds.raw_attributes().map_err(reader_err)?);
+            datasets.insert(
+                ds_path.clone(),
+                DatasetEntry {
+                    info: ExistingDatasetInfo {
+                        path: ds_path,
+                        address: ds.address(),
+                        datatype: dt,
+                        element_size,
+                        shape: ds.shape().to_vec(),
+                        max_shape: ds.max_dims().map(|m| m.to_vec()),
+                        chunk_shape: ds.chunk_shape().map(|c| c.to_vec()),
+                        filters: ds.filters().to_vec(),
+                        fill_value: fill_val,
+                        fill_time,
+                        attributes: attrs,
+                    },
+                    layout: ParsedDatasetLayout {
+                        chunk_shape: ds.chunk_shape().map(|c| c.to_vec()),
+                        kind: LayoutKind::ReadOnly,
+                        dataspace_shape_offset: None,
+                    },
+                    header: None,
+                },
+            );
+        }
+        for child in child_groups {
+            let child_path = if path.is_empty() {
+                child.name().to_string()
+            } else {
+                format!("{path}/{}", child.name())
+            };
+            stack.push((child_path, child));
+        }
+    }
+    Ok(())
+}
+
+fn convert_raw_attributes(raw: Vec<hdf5_reader::RawAttribute>) -> Vec<ExistingAttribute> {
+    raw.into_iter()
+        .map(|a| {
+            let (msg, _) = a.into_parts();
+            let shape = match msg.dataspace.dataspace_type {
+                DataspaceType::Scalar | DataspaceType::Null => Vec::new(),
+                DataspaceType::Simple => msg.dataspace.dims,
+            };
+            ExistingAttribute {
+                name: msg.name,
+                datatype: msg.datatype,
+                shape,
+                raw_data: msg.raw_data,
+            }
+        })
+        .collect()
+}
+
+fn reject_dense_attributes(header: &ParsedHeader, key: &str) -> Result<Option<(u64, u16)>> {
+    let mut attr_info_max_ci_offset = None;
+    for msg in &header.messages {
+        if msg.type_id == MSG_ATTRIBUTE_INFO {
+            let p = &msg.payload;
+            if p.len() < 18 || p[0] != 0 {
+                return Err(Error::UnsupportedFeature(format!(
+                    "unsupported MSG_ATTRIBUTE_INFO in object header '{key}'"
+                )));
+            }
+            let flags = p[1];
+            let fheap_off = if (flags & 0x01) != 0 { 10usize } else { 2usize };
+            if fheap_off + 8 > p.len() {
+                return Err(Error::InvalidDefinition(
+                    "truncated MSG_ATTRIBUTE_INFO fractal heap address".into(),
+                ));
+            }
+            let fheap = read_u64_le(&p[fheap_off..fheap_off + 8])?;
+            if fheap != UNDEFINED_ADDRESS {
+                return Err(Error::UnsupportedFeature(format!(
+                    "dense attribute storage (MSG_ATTRIBUTE_INFO) is not supported on '{key}'"
+                )));
+            }
+            if (flags & 0x01) != 0 {
+                let max_ci = u16::from_le_bytes([p[2], p[3]]);
+                attr_info_max_ci_offset = Some((
+                    checked_add_u64(msg.payload_offset, 2, "max_ci offset")?,
+                    max_ci,
+                ));
+            }
+        }
+    }
+    Ok(attr_info_max_ci_offset)
 }
 
 fn parse_object_header<F: Read + Seek>(
@@ -1897,7 +3711,7 @@ fn parse_object_header<F: Read + Seek>(
         )?,
         4,
     )?;
-    let expected_sum = u32::from_le_bytes([sum_bytes[0], sum_bytes[1], sum_bytes[2], sum_bytes[3]]);
+    let expected_sum = read_u32_le(&sum_bytes)?;
     let full_body = read_exact_at(file, file_len, address, body_len)?;
     if jenkins_lookup3(&full_body) != expected_sum {
         return Err(Error::InvalidDefinition(format!(
@@ -1949,13 +3763,7 @@ fn parse_object_header<F: Read + Seek>(
             return Err(Error::InvalidDefinition("invalid OCHK signature".into()));
         }
         let chk_pos = cont_len - 4;
-        let exp = u32::from_le_bytes([
-            cont[chk_pos],
-            cont[chk_pos + 1],
-            cont[chk_pos + 2],
-            cont[chk_pos + 3],
-        ]);
-        if jenkins_lookup3(&cont[..chk_pos]) != exp {
+        if jenkins_lookup3(&cont[..chk_pos]) != read_u32_le(&cont[chk_pos..])? {
             return Err(Error::InvalidDefinition("OCHK checksum mismatch".into()));
         }
         let body_start = checked_add_u64(cont_addr, 4, "OCHK messages")?;
@@ -2006,8 +3814,7 @@ fn push_raw_header_message(
     dst.extend_from_slice(&size.to_le_bytes());
     dst.push(msg.flags);
     if track_order {
-        let co = msg.creation_order.unwrap_or(0);
-        dst.extend_from_slice(&co.to_le_bytes());
+        dst.extend_from_slice(&msg.creation_order.unwrap_or(0).to_le_bytes());
     }
     dst.extend_from_slice(&msg.payload);
     Ok(())
@@ -2069,7 +3876,7 @@ fn validate_reference_list_layout(datatype: &Datatype, raw_data: &[u8]) -> Resul
                 Datatype::FixedPoint {
                     size: 4,
                     signed: false,
-                    byte_order: ByteOrder::LittleEndian,
+                    byte_order: hdf5_core::ByteOrder::LittleEndian,
                 }
             )
     });
@@ -2102,11 +3909,8 @@ fn parse_header_messages(
         let type_id = block[pos];
         let size = usize::from(u16::from_le_bytes([block[pos + 1], block[pos + 2]]));
         let flags = block[pos + 3];
-        let creation_order = if track_order {
-            Some(u16::from_le_bytes([block[pos + 4], block[pos + 5]]))
-        } else {
-            None
-        };
+        let creation_order =
+            track_order.then(|| u16::from_le_bytes([block[pos + 4], block[pos + 5]]));
         let payload_start = pos + hdr_len;
         let payload_end = payload_start
             .checked_add(size)
@@ -2128,22 +3932,12 @@ fn parse_header_messages(
                     "truncated continuation message".into(),
                 ));
             }
-            let addr = u64::from_le_bytes([
-                payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
-                payload[7],
-            ]);
-            let len = u64::from_le_bytes([
-                payload[8],
-                payload[9],
-                payload[10],
-                payload[11],
-                payload[12],
-                payload[13],
-                payload[14],
-                payload[15],
-            ]);
-            continuations.push((addr, len, payload_offset));
-        } else if type_id != 0 {
+            continuations.push((
+                read_u64_le(&payload[..8])?,
+                read_u64_le(&payload[8..16])?,
+                payload_offset,
+            ));
+        } else if type_id != MSG_NIL {
             let msg_offset = checked_add_u64(
                 base_offset,
                 u64::try_from(pos).unwrap_or(0),
@@ -2165,6 +3959,10 @@ fn parse_header_messages(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive graph walk carrying file handle, caches, and optional lazy hdf5-reader"
+)]
 fn walk_group<F: Read + Seek>(
     file: &mut F,
     file_len: u64,
@@ -2173,6 +3971,8 @@ fn walk_group<F: Read + Seek>(
     active_stack: &mut BTreeSet<u64>,
     groups: &mut BTreeMap<String, ParsedGroup>,
     datasets: &mut BTreeMap<String, DatasetEntry>,
+    reader_state: &mut ReaderState<F>,
+    read_only_reason: &mut Option<String>,
 ) -> Result<()> {
     if !active_stack.insert(address) {
         return Err(Error::InvalidDefinition(
@@ -2181,7 +3981,19 @@ fn walk_group<F: Read + Seek>(
     }
     let res = (|| -> Result<()> {
         let mut header_visited = BTreeSet::new();
-        let header = parse_object_header(file, file_len, address, &mut header_visited)?;
+        let header = match parse_object_header(file, file_len, address, &mut header_visited) {
+            Ok(h) => h,
+            Err(Error::UnsupportedFeature(msg)) => {
+                reader_state.ensure_loaded(file, file_len)?;
+                if let Some(r) = reader_state.reader.as_ref() {
+                    index_via_reader(r, groups, datasets)?;
+                    *read_only_reason = Some(msg);
+                    return Ok(());
+                }
+                return Err(Error::UnsupportedFeature(msg));
+            }
+            Err(err) => return Err(err),
+        };
         for msg in &header.messages {
             if msg.type_id == MSG_LINK_INFO {
                 if (msg.flags & MSG_FLAG_SHARED) != 0 {
@@ -2193,16 +4005,7 @@ fn walk_group<F: Read + Seek>(
                     let flags = msg.payload[1];
                     let off = if (flags & 0x01) != 0 { 10usize } else { 2usize };
                     if off + 8 <= msg.payload.len() {
-                        let fheap = u64::from_le_bytes([
-                            msg.payload[off],
-                            msg.payload[off + 1],
-                            msg.payload[off + 2],
-                            msg.payload[off + 3],
-                            msg.payload[off + 4],
-                            msg.payload[off + 5],
-                            msg.payload[off + 6],
-                            msg.payload[off + 7],
-                        ]);
+                        let fheap = read_u64_le(&msg.payload[off..off + 8])?;
                         if fheap != UNDEFINED_ADDRESS {
                             return Err(Error::UnsupportedFeature(
                                 "incremental append requires compact group link storage".into(),
@@ -2213,12 +4016,14 @@ fn walk_group<F: Read + Seek>(
             }
         }
         let links = extract_links(&header)?;
+        let attributes = extract_attributes_with_sohm(file, file_len, &header, reader_state, path)?;
         groups.insert(
             path.to_string(),
             ParsedGroup {
                 address,
                 links: links.clone(),
-                header,
+                attributes,
+                header: Some(header),
             },
         );
         for link in links {
@@ -2235,6 +4040,8 @@ fn walk_group<F: Read + Seek>(
                 active_stack,
                 groups,
                 datasets,
+                reader_state,
+                read_only_reason,
             )?;
         }
         Ok(())
@@ -2243,6 +4050,10 @@ fn walk_group<F: Read + Seek>(
     res
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive object walk carrying file handle, caches, and optional lazy hdf5-reader"
+)]
 fn walk_object<F: Read + Seek>(
     file: &mut F,
     file_len: u64,
@@ -2251,6 +4062,8 @@ fn walk_object<F: Read + Seek>(
     active_stack: &mut BTreeSet<u64>,
     groups: &mut BTreeMap<String, ParsedGroup>,
     datasets: &mut BTreeMap<String, DatasetEntry>,
+    reader_state: &mut ReaderState<F>,
+    read_only_reason: &mut Option<String>,
 ) -> Result<()> {
     if active_stack.contains(&address) {
         return Err(Error::InvalidDefinition(
@@ -2262,11 +4075,10 @@ fn walk_object<F: Read + Seek>(
     let has_dataspace = header.messages.iter().any(|m| m.type_id == MSG_DATASPACE);
     let has_datatype = header.messages.iter().any(|m| m.type_id == MSG_DATATYPE);
     if has_dataspace && has_datatype {
-        let entry = build_dataset_entry(file, file_len, path, header)?;
+        let entry = build_dataset_entry(file, file_len, path, header, reader_state)?;
         datasets.insert(path.to_string(), entry);
         Ok(())
     } else if has_datatype {
-        // Committed (named) datatype object; do not recurse as a group.
         Ok(())
     } else {
         walk_group(
@@ -2277,6 +4089,8 @@ fn walk_object<F: Read + Seek>(
             active_stack,
             groups,
             datasets,
+            reader_state,
+            read_only_reason,
         )
     }
 }
@@ -2292,129 +4106,225 @@ fn extract_links(header: &ParsedHeader) -> Result<Vec<ParsedLink>> {
                 "shared link messages are not supported by incremental append".into(),
             ));
         }
-        let p = &msg.payload;
-        if p.len() < 2 || p[0] != 1 {
-            return Err(Error::UnsupportedFeature(
-                "unsupported HDF5 link message version".into(),
-            ));
+        let parsed = reader_link::parse(&mut HdfCursor::new(&msg.payload), 8, 8, msg.payload.len())
+            .map_err(reader_err)?;
+        if let hdf5_core::LinkTarget::Hard { address } = parsed.target {
+            let addr_rel =
+                msg.payload.len().checked_sub(8).ok_or_else(|| {
+                    Error::InvalidDefinition("truncated hard link address".into())
+                })?;
+            let target_address_offset = checked_add_u64(
+                msg.payload_offset,
+                u64::try_from(addr_rel).unwrap_or(0),
+                "link target offset",
+            )?;
+            links.push(ParsedLink {
+                name: parsed.name,
+                target_address: address,
+                target_address_offset,
+            });
         }
-        let flags = p[1];
-        let mut pos = 2usize;
-        let link_type = if (flags & 0x08) != 0 {
-            if pos >= p.len() {
-                return Err(Error::InvalidDefinition("truncated link type".into()));
-            }
-            let t = p[pos];
-            pos += 1;
-            t
-        } else {
-            0
-        };
-        if link_type != 0 {
-            continue;
-        }
-        if (flags & 0x04) != 0 {
-            pos = pos.saturating_add(8);
-        }
-        if (flags & 0x10) != 0 {
-            pos = pos.saturating_add(1);
-        }
-        let len_width = 1usize << usize::from(flags & 0x03);
-        if pos + len_width > p.len() {
-            return Err(Error::InvalidDefinition(
-                "truncated link name length".into(),
-            ));
-        }
-        let name_len = checked_usize(read_uvar_le(&p[pos..pos + len_width])?, "link name length")?;
-        pos += len_width;
-        if pos + name_len + 8 > p.len() {
-            return Err(Error::InvalidDefinition("truncated link entry".into()));
-        }
-        let name = std::str::from_utf8(&p[pos..pos + name_len])
-            .map_err(|_| Error::InvalidDefinition("link name is not valid UTF-8".into()))?
-            .to_string();
-        pos += name_len;
-        let target_address = u64::from_le_bytes([
-            p[pos],
-            p[pos + 1],
-            p[pos + 2],
-            p[pos + 3],
-            p[pos + 4],
-            p[pos + 5],
-            p[pos + 6],
-            p[pos + 7],
-        ]);
-        let target_address_offset = checked_add_u64(
-            msg.payload_offset,
-            u64::try_from(pos).unwrap_or(0),
-            "link target offset",
-        )?;
-        links.push(ParsedLink {
-            name,
-            target_address,
-            target_address_offset,
-        });
     }
     Ok(links)
 }
 
-fn resolve_shared_datatype_payload<F: Read + Seek>(
+fn extract_attributes(
+    header: &ParsedHeader,
+    reader: &mut Option<Hdf5File>,
+) -> Result<Vec<ExistingAttribute>> {
+    let mut attrs = Vec::new();
+    for msg in &header.messages {
+        if msg.type_id != MSG_ATTRIBUTE {
+            continue;
+        }
+        if (msg.flags & MSG_FLAG_SHARED) != 0 {
+            continue;
+        }
+        attrs.push(parse_attribute_payload(&msg.payload, reader)?);
+    }
+    Ok(attrs)
+}
+
+fn extract_attributes_with_sohm<F: Read + Seek>(
     file: &mut F,
     file_len: u64,
+    header: &ParsedHeader,
+    reader_state: &mut ReaderState<F>,
+    path: &str,
+) -> Result<Vec<ExistingAttribute>> {
+    let has_shared = header
+        .messages
+        .iter()
+        .any(|m| m.type_id == MSG_ATTRIBUTE && (m.flags & MSG_FLAG_SHARED) != 0);
+    if has_shared {
+        reader_state.ensure_loaded(file, file_len)?;
+        if let Some(r) = reader_state.reader.as_ref() {
+            let group_path = if path.is_empty() { "/" } else { path };
+            let g = r.group(group_path).map_err(reader_err)?;
+            return Ok(convert_raw_attributes(
+                g.raw_attributes().map_err(reader_err)?,
+            ));
+        }
+    }
+    extract_attributes(header, &mut reader_state.reader)
+}
+
+fn parse_attribute_payload(
     payload: &[u8],
-) -> Result<Vec<u8>> {
-    if payload.len() < 10 {
+    reader: &mut Option<Hdf5File>,
+) -> Result<ExistingAttribute> {
+    if payload.len() < 2 {
         return Err(Error::InvalidDefinition(
-            "truncated shared datatype message".into(),
+            "truncated attribute message".into(),
         ));
     }
     let version = payload[0];
-    let shared_type = payload[1];
-    let addr = match (version, shared_type) {
-        (1, _) => {
-            if payload.len() < 16 {
-                return Err(Error::InvalidDefinition(
-                    "truncated v1 shared datatype message".into(),
-                ));
-            }
-            u64::from_le_bytes([
-                payload[8],
-                payload[9],
-                payload[10],
-                payload[11],
-                payload[12],
-                payload[13],
-                payload[14],
-                payload[15],
-            ])
-        }
-        (2, 0 | 2) | (3, 2) => u64::from_le_bytes([
-            payload[2], payload[3], payload[4], payload[5], payload[6], payload[7], payload[8],
-            payload[9],
-        ]),
-        _ => {
-            return Err(Error::UnsupportedFeature(format!(
-                "shared datatype message v{version} type {shared_type} is not supported by incremental append"
-            )));
-        }
-    };
-    let mut visited = BTreeSet::new();
-    let target_hdr = parse_object_header(file, file_len, addr, &mut visited)?;
-    let dt_msg = target_hdr
-        .messages
-        .iter()
-        .find(|m| m.type_id == MSG_DATATYPE)
-        .ok_or_else(|| {
-            Error::InvalidDefinition(format!(
-                "committed datatype header at {addr:#x} missing datatype message"
-            ))
-        })?;
-    if (dt_msg.flags & MSG_FLAG_SHARED) != 0 {
-        return Err(Error::UnsupportedFeature(
-            "nested shared datatype references are not supported by incremental append".into(),
+    let flags = payload[1];
+    // Delegate standard v1/v2/v3 attributes directly to hdf5-reader.
+    if version == 1 || (flags & 0x03) == 0 {
+        let parsed = reader_attr::parse(&mut HdfCursor::new(payload), 8, 8, payload.len())
+            .map_err(reader_err)?;
+        let shape = match parsed.dataspace.dataspace_type {
+            DataspaceType::Scalar | DataspaceType::Null => Vec::new(),
+            DataspaceType::Simple => parsed.dataspace.dims,
+        };
+        return Ok(ExistingAttribute {
+            name: parsed.name,
+            datatype: parsed.datatype,
+            shape,
+            raw_data: parsed.raw_data,
+        });
+    }
+    // Shared datatype (bit 0) and/or shared dataspace (bit 1) in attribute v2/v3.
+    let hdr_len = if version == 3 { 9usize } else { 8usize };
+    if payload.len() < hdr_len {
+        return Err(Error::InvalidDefinition(
+            "truncated shared attribute header".into(),
         ));
     }
-    Ok(dt_msg.payload.clone())
+    let name_size = usize::from(u16::from_le_bytes([payload[2], payload[3]]));
+    let dt_size = usize::from(u16::from_le_bytes([payload[4], payload[5]]));
+    let ds_size = usize::from(u16::from_le_bytes([payload[6], payload[7]]));
+    let mut pos = hdr_len;
+    if pos + name_size + dt_size + ds_size > payload.len() {
+        return Err(Error::InvalidDefinition(
+            "truncated shared attribute message".into(),
+        ));
+    }
+    let name = std::str::from_utf8(&payload[pos..pos + name_size])
+        .map_err(|_| Error::InvalidDefinition("invalid attribute name UTF-8".into()))?
+        .trim_end_matches('\0')
+        .to_string();
+    pos += name_size;
+    let dt_slice = &payload[pos..pos + dt_size];
+    pos += dt_size;
+    let ds_slice = &payload[pos..pos + ds_size];
+    pos += ds_size;
+
+    let datatype = if (flags & 0x01) != 0 {
+        resolve_shared_datatype_via_reader(dt_slice, reader)?
+    } else {
+        reader_dt::parse(&mut HdfCursor::new(dt_slice), dt_slice.len())
+            .map_err(reader_err)?
+            .datatype
+    };
+    let shape = if (flags & 0x02) != 0 {
+        resolve_shared_dataspace_via_reader(ds_slice, reader)?
+    } else {
+        let ds_msg = reader_ds::parse(&mut HdfCursor::new(ds_slice), 8, 8, ds_slice.len())
+            .map_err(reader_err)?;
+        match ds_msg.dataspace_type {
+            DataspaceType::Scalar | DataspaceType::Null => Vec::new(),
+            DataspaceType::Simple => ds_msg.dims,
+        }
+    };
+    Ok(ExistingAttribute {
+        name,
+        datatype,
+        shape,
+        raw_data: payload[pos..].to_vec(),
+    })
+}
+
+fn resolve_shared_hdf_message(
+    payload: &[u8],
+    msg_type: u8,
+    reader: &Option<Hdf5File>,
+) -> Result<hdf5_reader::messages::HdfMessage> {
+    let r = reader.as_ref().ok_or_else(|| {
+        Error::UnsupportedFeature(format!(
+            "shared message type {msg_type:#x} requires reader context"
+        ))
+    })?;
+    let shared = reader_shared::parse(
+        &mut HdfCursor::new(payload),
+        u16::from(msg_type),
+        8,
+        8,
+        payload.len(),
+    )
+    .map_err(reader_err)?;
+    match shared {
+        reader_shared::SharedMessage::SharedInOhdr { address, .. } => {
+            let hdr = r.get_or_parse_header(address).map_err(reader_err)?;
+            hdr.messages
+                .iter()
+                .find(|m| message_type_matches(m, msg_type))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::InvalidDefinition(format!(
+                        "shared object header at {address:#x} missing message type {msg_type:#x}"
+                    ))
+                })
+        }
+        reader_shared::SharedMessage::SharedInSohm { heap_id, .. } => r
+            .resolve_sohm_message(&heap_id, u16::from(msg_type))
+            .map_err(reader_err)?
+            .ok_or_else(|| {
+                Error::InvalidDefinition(format!(
+                    "SOHM shared message type {msg_type:#x} could not be resolved"
+                ))
+            }),
+    }
+}
+
+fn message_type_matches(msg: &hdf5_reader::messages::HdfMessage, msg_type: u8) -> bool {
+    match msg_type {
+        MSG_DATASPACE => matches!(msg, hdf5_reader::messages::HdfMessage::Dataspace(_)),
+        MSG_DATATYPE => matches!(msg, hdf5_reader::messages::HdfMessage::Datatype(_)),
+        MSG_FILL_VALUE => matches!(msg, hdf5_reader::messages::HdfMessage::FillValue(_)),
+        MSG_FILTER_PIPELINE => {
+            matches!(msg, hdf5_reader::messages::HdfMessage::FilterPipeline(_))
+        }
+        _ => false,
+    }
+}
+
+fn resolve_shared_datatype_via_reader(
+    dt_slice: &[u8],
+    reader: &mut Option<Hdf5File>,
+) -> Result<Datatype> {
+    match resolve_shared_hdf_message(dt_slice, MSG_DATATYPE, reader)? {
+        hdf5_reader::messages::HdfMessage::Datatype(d) => Ok(d.datatype),
+        _ => Err(Error::InvalidDefinition(
+            "resolved shared datatype message had unexpected type".into(),
+        )),
+    }
+}
+
+fn resolve_shared_dataspace_via_reader(
+    ds_slice: &[u8],
+    reader: &mut Option<Hdf5File>,
+) -> Result<Vec<u64>> {
+    match resolve_shared_hdf_message(ds_slice, MSG_DATASPACE, reader)? {
+        hdf5_reader::messages::HdfMessage::Dataspace(ds) => Ok(match ds.dataspace_type {
+            DataspaceType::Scalar | DataspaceType::Null => Vec::new(),
+            DataspaceType::Simple => ds.dims,
+        }),
+        _ => Err(Error::InvalidDefinition(
+            "resolved shared dataspace message had unexpected type".into(),
+        )),
+    }
 }
 
 fn build_dataset_entry<F: Read + Seek>(
@@ -2422,65 +4332,114 @@ fn build_dataset_entry<F: Read + Seek>(
     file_len: u64,
     path: &str,
     header: ParsedHeader,
+    reader_state: &mut ReaderState<F>,
 ) -> Result<DatasetEntry> {
+    reader_state.ensure_for_header(file, file_len, &header)?;
+    let reader = &mut reader_state.reader;
+
     let ds_msg = header
         .messages
         .iter()
         .find(|m| m.type_id == MSG_DATASPACE)
         .ok_or_else(|| Error::InvalidDefinition("dataset missing dataspace message".into()))?;
-    if (ds_msg.flags & MSG_FLAG_SHARED) != 0 {
-        return Err(Error::UnsupportedFeature(
-            "shared dataspace messages are not supported by incremental append".into(),
-        ));
-    }
-    let (shape, max_shape, shape_rel_off) = parse_dataspace_v2(&ds_msg.payload)?;
-    let dataspace_shape_offset = checked_add_u64(
-        ds_msg.payload_offset,
-        u64::try_from(shape_rel_off).unwrap_or(0),
-        "dataspace shape offset",
-    )?;
+    let (shape, max_shape, dataspace_shape_offset) = if (ds_msg.flags & MSG_FLAG_SHARED) != 0 {
+        match resolve_shared_hdf_message(&ds_msg.payload, MSG_DATASPACE, reader)? {
+            hdf5_reader::messages::HdfMessage::Dataspace(d) => (d.dims, d.max_dims, None),
+            _ => {
+                return Err(Error::InvalidDefinition(
+                    "resolved shared dataspace had unexpected type".into(),
+                ));
+            }
+        }
+    } else {
+        let parsed = reader_ds::parse(
+            &mut HdfCursor::new(&ds_msg.payload),
+            8,
+            8,
+            ds_msg.payload.len(),
+        )
+        .map_err(reader_err)?;
+        let rel_off = match ds_msg.payload.first().copied() {
+            Some(1) => 8u64,
+            Some(2) => 4u64,
+            _ => 0u64,
+        };
+        let off = checked_add_u64(ds_msg.payload_offset, rel_off, "dataspace shape offset")?;
+        (parsed.dims, parsed.max_dims, Some(off))
+    };
 
     let dt_msg = header
         .messages
         .iter()
         .find(|m| m.type_id == MSG_DATATYPE)
         .ok_or_else(|| Error::InvalidDefinition("dataset missing datatype message".into()))?;
-    let dt_payload = if (dt_msg.flags & MSG_FLAG_SHARED) != 0 {
-        resolve_shared_datatype_payload(file, file_len, &dt_msg.payload)?
+    let datatype = if (dt_msg.flags & MSG_FLAG_SHARED) != 0 {
+        resolve_shared_datatype_via_reader(&dt_msg.payload, reader)?
     } else {
-        dt_msg.payload.clone()
+        reader_dt::parse(&mut HdfCursor::new(&dt_msg.payload), dt_msg.payload.len())
+            .map_err(reader_err)?
+            .datatype
     };
-    let (datatype, _) = parse_datatype_message(&dt_payload, 0)?;
     let element_size = datatype_element_size(&datatype)?;
 
-    let (fill_value, fill_time) = match header.messages.iter().find(|m| m.type_id == MSG_FILL_VALUE)
-    {
-        Some(fv_msg) => {
+    let (fill_value, fill_time) =
+        if let Some(fv_msg) = header.messages.iter().find(|m| m.type_id == MSG_FILL_VALUE) {
             if (fv_msg.flags & MSG_FLAG_SHARED) != 0 {
-                return Err(Error::UnsupportedFeature(
-                    "shared fill-value messages are not supported by incremental append".into(),
-                ));
+                match resolve_shared_hdf_message(&fv_msg.payload, MSG_FILL_VALUE, reader)? {
+                    hdf5_reader::messages::HdfMessage::FillValue(f) => (f.value, f.fill_time),
+                    _ => (None, FillTime::IfSet),
+                }
+            } else {
+                let parsed = reader_fv::parse_new(
+                    &mut HdfCursor::new(&fv_msg.payload),
+                    8,
+                    8,
+                    fv_msg.payload.len(),
+                )
+                .map_err(reader_err)?;
+                (parsed.value, parsed.fill_time)
             }
-            parse_fill_value_message(&fv_msg.payload)?
-        }
-        None => (None, FillTime::IfSet),
-    };
-    let filters = match header
+        } else if let Some(old_fv) = header
+            .messages
+            .iter()
+            .find(|m| m.type_id == MSG_FILL_VALUE_OLD)
+        {
+            let parsed = reader_fv::parse_old(
+                &mut HdfCursor::new(&old_fv.payload),
+                8,
+                8,
+                old_fv.payload.len(),
+            )
+            .map_err(reader_err)?;
+            (parsed.value, parsed.fill_time)
+        } else {
+            (None, FillTime::IfSet)
+        };
+
+    let filters = if let Some(fp_msg) = header
         .messages
         .iter()
         .find(|m| m.type_id == MSG_FILTER_PIPELINE)
     {
-        Some(fp_msg) => {
-            if (fp_msg.flags & MSG_FLAG_SHARED) != 0 {
-                return Err(Error::UnsupportedFeature(
-                    "shared filter-pipeline messages are not supported by incremental append"
-                        .into(),
-                ));
+        if (fp_msg.flags & MSG_FLAG_SHARED) != 0 {
+            match resolve_shared_hdf_message(&fp_msg.payload, MSG_FILTER_PIPELINE, reader)? {
+                hdf5_reader::messages::HdfMessage::FilterPipeline(fp) => fp.filters,
+                _ => Vec::new(),
             }
-            parse_filter_pipeline_message(&fp_msg.payload)?
+        } else {
+            reader_fp::parse(
+                &mut HdfCursor::new(&fp_msg.payload),
+                8,
+                8,
+                fp_msg.payload.len(),
+            )
+            .map_err(reader_err)?
+            .filters
         }
-        None => Vec::new(),
+    } else {
+        Vec::new()
     };
+
     let layout_msg = header
         .messages
         .iter()
@@ -2491,20 +4450,59 @@ fn build_dataset_entry<F: Read + Seek>(
             "shared data-layout messages are not supported by incremental append".into(),
         ));
     }
-    let layout = parse_layout_v3(layout_msg, dataspace_shape_offset)?;
+    let layout = parse_layout_with_offsets(layout_msg, shape.len(), dataspace_shape_offset)?;
 
-    let mut attributes = Vec::new();
-    for msg in &header.messages {
-        if msg.type_id == MSG_ATTRIBUTE {
-            if (msg.flags & MSG_FLAG_SHARED) != 0 {
-                return Err(Error::UnsupportedFeature(
-                    "shared attribute messages (SOHM) are not supported by incremental append"
-                        .into(),
-                ));
+    let has_shared_attr = header
+        .messages
+        .iter()
+        .any(|m| m.type_id == MSG_ATTRIBUTE && (m.flags & MSG_FLAG_SHARED) != 0);
+    let attributes = if has_shared_attr {
+        let mut attrs = Vec::new();
+        for msg in &header.messages {
+            if msg.type_id != MSG_ATTRIBUTE {
+                continue;
             }
-            attributes.push(parse_attribute_message(&msg.payload)?);
+            if (msg.flags & MSG_FLAG_SHARED) != 0 {
+                let shared = reader_shared::parse(
+                    &mut HdfCursor::new(&msg.payload),
+                    u16::from(MSG_ATTRIBUTE),
+                    8,
+                    8,
+                    msg.payload.len(),
+                )
+                .map_err(reader_err)?;
+                match (shared, reader.as_ref()) {
+                    (reader_shared::SharedMessage::SharedInSohm { heap_id, .. }, Some(r)) => {
+                        if let Some(raw_payload) = r
+                            .resolve_sohm_payload(&heap_id, u16::from(MSG_ATTRIBUTE))
+                            .map_err(reader_err)?
+                        {
+                            attrs.push(parse_attribute_payload(&raw_payload, reader)?);
+                        }
+                    }
+                    _ => {
+                        let r = reader.as_ref().ok_or_else(|| {
+                            Error::UnsupportedFeature(
+                                "shared attribute requires reader context".into(),
+                            )
+                        })?;
+                        attrs = convert_raw_attributes(
+                            r.dataset(path)
+                                .map_err(reader_err)?
+                                .raw_attributes()
+                                .map_err(reader_err)?,
+                        );
+                        break;
+                    }
+                }
+            } else {
+                attrs.push(parse_attribute_payload(&msg.payload, reader)?);
+            }
         }
-    }
+        attrs
+    } else {
+        extract_attributes(&header, reader)?
+    };
 
     Ok(DatasetEntry {
         info: ExistingDatasetInfo {
@@ -2521,634 +4519,184 @@ fn build_dataset_entry<F: Read + Seek>(
             attributes,
         },
         layout,
-        header,
+        header: Some(header),
     })
 }
 
-fn parse_dataspace_v2(payload: &[u8]) -> Result<(Vec<u64>, Option<Vec<u64>>, usize)> {
-    if payload.len() < 4 || payload[0] != 2 {
-        return Err(Error::UnsupportedFeature(
-            "incremental append requires v2 dataspace messages".into(),
-        ));
-    }
-    let rank = usize::from(payload[1]);
-    let has_max = (payload[2] & 0x01) != 0;
-    let mut pos = 4usize;
-    let shape_off = pos;
-    let mut shape = Vec::with_capacity(rank);
-    for _ in 0..rank {
-        if pos + 8 > payload.len() {
-            return Err(Error::InvalidDefinition(
-                "truncated dataspace dimension".into(),
-            ));
-        }
-        shape.push(u64::from_le_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-            payload[pos + 4],
-            payload[pos + 5],
-            payload[pos + 6],
-            payload[pos + 7],
-        ]));
-        pos += 8;
-    }
-    let max_shape = if has_max {
-        let mut ms = Vec::with_capacity(rank);
-        for _ in 0..rank {
-            if pos + 8 > payload.len() {
-                return Err(Error::InvalidDefinition(
-                    "truncated dataspace max dimension".into(),
-                ));
-            }
-            ms.push(u64::from_le_bytes([
-                payload[pos],
-                payload[pos + 1],
-                payload[pos + 2],
-                payload[pos + 3],
-                payload[pos + 4],
-                payload[pos + 5],
-                payload[pos + 6],
-                payload[pos + 7],
-            ]));
-            pos += 8;
-        }
-        Some(ms)
-    } else {
-        None
-    };
-    Ok((shape, max_shape, shape_off))
-}
-
-fn parse_fill_value_message(payload: &[u8]) -> Result<(Option<Vec<u8>>, FillTime)> {
-    if payload.len() < 2 {
-        return Ok((None, FillTime::IfSet));
-    }
-    let version = payload[0];
-    if version == 3 {
-        let flags = payload[1];
-        let fill_time = match (flags >> 2) & 0x03 {
-            0 => FillTime::Always,
-            1 => FillTime::Never,
-            2 => FillTime::IfSet,
-            _ => FillTime::IfSet,
-        };
-        if (flags & 0x10) != 0 || (flags & 0x20) == 0 {
-            return Ok((None, fill_time));
-        }
-        if payload.len() < 6 {
-            return Err(Error::InvalidDefinition("truncated fill value size".into()));
-        }
-        let size = checked_usize(
-            u64::from(u32::from_le_bytes([
-                payload[2], payload[3], payload[4], payload[5],
-            ])),
-            "fill value size",
-        )?;
-        if 6 + size > payload.len() {
-            return Err(Error::InvalidDefinition(
-                "truncated fill value bytes".into(),
-            ));
-        }
-        Ok((Some(payload[6..6 + size].to_vec()), fill_time))
-    } else if version == 2 && payload.len() >= 4 {
-        let fill_time = match payload[2] {
-            0 => FillTime::Always,
-            1 => FillTime::Never,
-            2 => FillTime::IfSet,
-            _ => FillTime::IfSet,
-        };
-        if payload[3] == 0 {
-            return Ok((None, fill_time));
-        }
-        if payload.len() < 8 {
-            return Err(Error::InvalidDefinition("truncated v2 fill value".into()));
-        }
-        let size = checked_usize(
-            u64::from(u32::from_le_bytes([
-                payload[4], payload[5], payload[6], payload[7],
-            ])),
-            "fill value size",
-        )?;
-        if 8 + size > payload.len() {
-            return Err(Error::InvalidDefinition(
-                "truncated v2 fill value bytes".into(),
-            ));
-        }
-        Ok((Some(payload[8..8 + size].to_vec()), fill_time))
-    } else {
-        Ok((None, FillTime::IfSet))
-    }
-}
-
-fn parse_filter_pipeline_message(payload: &[u8]) -> Result<Vec<FilterDescription>> {
-    if payload.len() < 2 || payload[0] != 2 {
-        return Err(Error::UnsupportedFeature(
-            "incremental append requires v2 filter pipeline messages".into(),
-        ));
-    }
-    let n = usize::from(payload[1]);
-    let mut pos = 2usize;
-    let mut filters = Vec::with_capacity(n);
-    for _ in 0..n {
-        if pos + 6 > payload.len() {
-            return Err(Error::InvalidDefinition("truncated filter entry".into()));
-        }
-        let id = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
-        pos += 2;
-        let name_len = if id >= 256 {
-            let nl = usize::from(u16::from_le_bytes([payload[pos], payload[pos + 1]]));
-            pos += 2;
-            nl
-        } else {
-            0
-        };
-        if pos + 4 > payload.len() {
-            return Err(Error::InvalidDefinition("truncated filter header".into()));
-        }
-        pos += 2; // flags
-        let client_count = usize::from(u16::from_le_bytes([payload[pos], payload[pos + 1]]));
-        pos += 2;
-        let name = if name_len > 0 {
-            if pos + name_len > payload.len() {
-                return Err(Error::InvalidDefinition("truncated filter name".into()));
-            }
-            let s = std::str::from_utf8(&payload[pos..pos + name_len])
-                .map_err(|_| Error::InvalidDefinition("invalid filter name UTF-8".into()))?
-                .trim_end_matches('\0')
-                .to_string();
-            pos += name_len;
-            Some(s)
-        } else {
-            None
-        };
-        let mut client_data = Vec::with_capacity(client_count);
-        for _ in 0..client_count {
-            if pos + 4 > payload.len() {
-                return Err(Error::InvalidDefinition(
-                    "truncated filter client data".into(),
-                ));
-            }
-            client_data.push(u32::from_le_bytes([
-                payload[pos],
-                payload[pos + 1],
-                payload[pos + 2],
-                payload[pos + 3],
-            ]));
-            pos += 4;
-        }
-        filters.push(FilterDescription {
-            id,
-            name,
-            client_data,
-        });
-    }
-    Ok(filters)
-}
-
-fn parse_layout_v3(
+fn parse_layout_with_offsets(
     msg: &ParsedMessage,
-    dataspace_shape_offset: u64,
+    dataset_rank: usize,
+    dataspace_shape_offset: Option<u64>,
 ) -> Result<ParsedDatasetLayout> {
     let p = &msg.payload;
-    if p.len() < 2 || p[0] != 3 {
-        return Err(Error::UnsupportedFeature(
-            "incremental append requires v3 data layout messages".into(),
-        ));
-    }
-    match p[1] {
-        0 => {
-            if p.len() < 4 {
-                return Err(Error::InvalidDefinition(
-                    "truncated compact layout message".into(),
-                ));
-            }
-            let size = usize::from(u16::from_le_bytes([p[2], p[3]]));
-            if 4 + size > p.len() {
-                return Err(Error::InvalidDefinition(
-                    "compact layout data exceeds message bounds".into(),
-                ));
-            }
-            Ok(ParsedDatasetLayout {
-                chunk_shape: None,
-                btree_address: UNDEFINED_ADDRESS,
-                btree_address_offset: None,
-                contiguous_address: UNDEFINED_ADDRESS,
-                is_compact: true,
-                dataspace_shape_offset,
-            })
-        }
-        1 => {
-            if p.len() < 18 {
-                return Err(Error::InvalidDefinition(
-                    "truncated contiguous layout".into(),
-                ));
-            }
-            let addr = u64::from_le_bytes([p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]]);
-            let _size =
-                u64::from_le_bytes([p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17]]);
-            Ok(ParsedDatasetLayout {
-                chunk_shape: None,
-                btree_address: UNDEFINED_ADDRESS,
-                btree_address_offset: None,
-                contiguous_address: addr,
-                is_compact: false,
-                dataspace_shape_offset,
-            })
-        }
-        2 => {
-            if p.len() < 11 {
-                return Err(Error::InvalidDefinition("truncated chunked layout".into()));
-            }
-            let ndims = usize::from(p[2]);
-            if ndims == 0 {
-                return Err(Error::InvalidDefinition(
-                    "invalid zero-dim chunk layout".into(),
-                ));
-            }
-            let btree_address =
-                u64::from_le_bytes([p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]]);
-            let btree_address_offset = checked_add_u64(msg.payload_offset, 3, "btree offset")?;
-            let rank = ndims - 1;
-            let mut pos = 11usize;
-            let mut chunk_shape = Vec::with_capacity(rank);
-            for _ in 0..rank {
-                if pos + 4 > p.len() {
-                    return Err(Error::InvalidDefinition("truncated chunk dim".into()));
-                }
-                let dim = u64::from(u32::from_le_bytes([
-                    p[pos],
-                    p[pos + 1],
-                    p[pos + 2],
-                    p[pos + 3],
-                ]));
-                if dim == 0 {
-                    return Err(Error::InvalidDefinition(
-                        "chunk layout dimension must be non-zero".into(),
-                    ));
-                }
-                chunk_shape.push(dim);
-                pos += 4;
-            }
-            Ok(ParsedDatasetLayout {
-                chunk_shape: Some(chunk_shape),
-                btree_address,
-                btree_address_offset: Some(btree_address_offset),
-                contiguous_address: UNDEFINED_ADDRESS,
-                is_compact: false,
-                dataspace_shape_offset,
-            })
-        }
-        other => Err(Error::UnsupportedFeature(format!(
-            "incremental append does not support HDF5 layout class {other}"
-        ))),
-    }
-}
+    let parsed = reader_layout::parse(&mut HdfCursor::new(p), 8, 8, p.len())
+        .map_err(reader_err)?
+        .layout;
+    let version = p.first().copied().unwrap_or(0);
 
-fn parse_attribute_message(payload: &[u8]) -> Result<ExistingAttribute> {
-    if payload.len() < 9 || payload[0] != 3 {
-        return Err(Error::UnsupportedFeature(
-            "unsupported attribute message version".into(),
-        ));
-    }
-    if (payload[1] & 0x03) != 0 {
-        return Err(Error::UnsupportedFeature(
-            "attribute messages with shared datatype or dataspace are not supported".into(),
-        ));
-    }
-    let name_size = usize::from(u16::from_le_bytes([payload[2], payload[3]]));
-    let dt_size = usize::from(u16::from_le_bytes([payload[4], payload[5]]));
-    let ds_size = usize::from(u16::from_le_bytes([payload[6], payload[7]]));
-    let mut pos = 9usize;
-    if pos + name_size + dt_size + ds_size > payload.len() {
-        return Err(Error::InvalidDefinition(
-            "truncated attribute message".into(),
-        ));
-    }
-    let name = std::str::from_utf8(&payload[pos..pos + name_size])
-        .map_err(|_| Error::InvalidDefinition("invalid attribute name UTF-8".into()))?
-        .trim_end_matches('\0')
-        .to_string();
-    pos += name_size;
-    let (datatype, _) = parse_datatype_message(&payload[pos..pos + dt_size], 0)?;
-    pos += dt_size;
-    let ds_bytes = &payload[pos..pos + ds_size];
-    let shape = if ds_bytes.len() >= 4 && ds_bytes[0] == 2 {
-        match ds_bytes[3] {
-            0 | 2 => Vec::new(),
-            _ => parse_dataspace_v2(ds_bytes)?.0,
-        }
-    } else {
-        Vec::new()
-    };
-    pos += ds_size;
-    Ok(ExistingAttribute {
-        name,
-        datatype,
-        shape,
-        raw_data: payload[pos..].to_vec(),
-    })
-}
-
-fn parse_datatype_message(data: &[u8], depth: usize) -> Result<(Datatype, usize)> {
-    if depth > MAX_DATATYPE_DEPTH {
-        return Err(Error::InvalidDefinition("datatype nesting too deep".into()));
-    }
-    if data.len() < 8 {
-        return Err(Error::InvalidDefinition(
-            "truncated datatype message".into(),
-        ));
-    }
-    let word = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let class = u8::try_from(word & 0x0f)
-        .map_err(|_| Error::InvalidDefinition("datatype class overflow".into()))?;
-    let version = u8::try_from((word >> 4) & 0x0f)
-        .map_err(|_| Error::InvalidDefinition("datatype version overflow".into()))?;
-    let flags = word >> 8;
-    let size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let order = if (flags & 0x01) == 0 {
-        ByteOrder::LittleEndian
-    } else {
-        ByteOrder::BigEndian
-    };
-
-    match class {
-        0 => Ok((
-            Datatype::FixedPoint {
-                size: u8::try_from(size)
-                    .map_err(|_| Error::InvalidDefinition("fixed-point size overflow".into()))?,
-                signed: (flags & 0x08) != 0,
-                byte_order: order,
-            },
-            12.min(data.len()),
-        )),
-        1 => Ok((
-            Datatype::FloatingPoint {
-                size: u8::try_from(size)
-                    .map_err(|_| Error::InvalidDefinition("floating-point size overflow".into()))?,
-                byte_order: order,
-            },
-            20.min(data.len()),
-        )),
-        3 => {
-            let padding = match flags & 0x0f {
-                0 => StringPadding::NullTerminate,
-                1 => StringPadding::NullPad,
-                _ => StringPadding::SpacePad,
-            };
-            let encoding = if ((flags >> 4) & 0x0f) == 0 {
-                StringEncoding::Ascii
-            } else {
-                StringEncoding::Utf8
-            };
-            Ok((
-                Datatype::String {
-                    size: StringSize::Fixed(size),
-                    encoding,
-                    padding,
-                },
-                8,
-            ))
-        }
-        4 => Ok((
-            Datatype::Bitfield {
-                size: u8::try_from(size)
-                    .map_err(|_| Error::InvalidDefinition("bitfield size overflow".into()))?,
-                byte_order: order,
-            },
-            12.min(data.len()),
-        )),
-        5 => {
-            let tag_len = usize::try_from(flags & 0xff).unwrap_or(0);
-            let tag = if tag_len > 0 && 8 + tag_len <= data.len() {
-                std::str::from_utf8(&data[8..8 + tag_len])
-                    .unwrap_or("")
-                    .trim_end_matches('\0')
-                    .to_string()
-            } else {
-                String::new()
-            };
-            let consumed =
-                8 + usize::try_from(align_u64(u64::try_from(tag_len).unwrap_or(0), 8)).unwrap_or(0);
-            Ok((Datatype::Opaque { size, tag }, consumed.min(data.len())))
-        }
-        6 => {
-            let n_fields = usize::try_from(flags & 0xffff).unwrap_or(0);
-            let mut pos = 8usize;
-            let mut fields = Vec::with_capacity(n_fields);
-            for _ in 0..n_fields {
-                if pos >= data.len() {
-                    return Err(Error::InvalidDefinition(
-                        "truncated compound member definition".into(),
-                    ));
-                }
-                let Some(rel_nul) = data[pos..].iter().position(|&b| b == 0) else {
-                    return Err(Error::InvalidDefinition(
-                        "unterminated compound member name".into(),
-                    ));
-                };
-                let name = std::str::from_utf8(&data[pos..pos + rel_nul])
-                    .map_err(|_| Error::InvalidDefinition("invalid compound field UTF-8".into()))?
-                    .to_string();
-                let name_total = rel_nul + 1;
-                pos += if version == 3 {
-                    name_total
-                } else {
-                    usize::try_from(align_u64(u64::try_from(name_total).unwrap_or(0), 8))
-                        .unwrap_or(name_total)
-                };
-                let off_width = if version == 3 {
-                    compound_member_offset_size(size)
-                } else {
-                    4
-                };
-                if pos + off_width > data.len() {
-                    return Err(Error::InvalidDefinition(
-                        "truncated compound member offset".into(),
-                    ));
-                }
-                let byte_offset = u32::try_from(read_uvar_le(&data[pos..pos + off_width])?)
-                    .map_err(|_| {
-                        Error::InvalidDefinition("compound member offset overflow".into())
-                    })?;
-                pos += off_width;
-                if version == 1 {
-                    // v1 compound member carries rank(1) + reserved(3) + perm(4) + dims(16).
-                    if pos + 24 > data.len() {
-                        return Err(Error::InvalidDefinition(
-                            "truncated v1 compound member layout".into(),
-                        ));
-                    }
-                    pos += 24;
-                } else if version != 2 && version != 3 {
-                    return Err(Error::UnsupportedFeature(format!(
-                        "unsupported compound datatype version {version}"
-                    )));
-                }
-                let (field_dt, consumed) = parse_datatype_message(&data[pos..], depth + 1)?;
-                pos += consumed;
-                fields.push(CompoundField {
-                    name,
-                    byte_offset,
-                    datatype: field_dt,
-                });
+    match parsed {
+        DataLayout::Compact { .. } => Ok(ParsedDatasetLayout {
+            chunk_shape: None,
+            kind: LayoutKind::Compact,
+            dataspace_shape_offset,
+        }),
+        DataLayout::Contiguous { address, .. } => Ok(ParsedDatasetLayout {
+            chunk_shape: None,
+            kind: LayoutKind::Contiguous { address },
+            dataspace_shape_offset,
+        }),
+        DataLayout::Chunked {
+            address,
+            dims,
+            chunk_indexing,
+            ..
+        } => {
+            let mut chunk_shape: Vec<u64> = dims.into_iter().map(u64::from).collect();
+            // Layout v4/v5 includes the trailing element-size entry in `dims`.
+            if version >= 4 && chunk_shape.len() == dataset_rank.saturating_add(1) {
+                let _ = chunk_shape.pop();
             }
-            Ok((Datatype::Compound { size, fields }, pos))
-        }
-        7 => Ok((
-            Datatype::Reference {
-                ref_type: if (flags & 0x0f) == 1 {
-                    ReferenceType::DatasetRegion
-                } else {
-                    ReferenceType::Object
-                },
-                size: u8::try_from(size).unwrap_or(8),
-            },
-            8,
-        )),
-        8 => {
-            let n_members = usize::try_from(flags & 0xffff).unwrap_or(0);
-            let (base, consumed) = parse_datatype_message(&data[8..], depth + 1)?;
-            let mut pos = 8 + consumed;
-            let mut names = Vec::with_capacity(n_members);
-            for _ in 0..n_members {
-                if pos >= data.len() {
-                    return Err(Error::InvalidDefinition(
-                        "truncated enum member name".into(),
-                    ));
-                }
-                let Some(rel_nul) = data[pos..].iter().position(|&b| b == 0) else {
-                    return Err(Error::InvalidDefinition(
-                        "unterminated enum member name".into(),
-                    ));
-                };
-                let name = std::str::from_utf8(&data[pos..pos + rel_nul])
-                    .map_err(|_| Error::InvalidDefinition("invalid enum member UTF-8".into()))?
-                    .to_string();
-                let name_total = rel_nul + 1;
-                pos += if version == 3 {
-                    name_total
-                } else {
-                    usize::try_from(align_u64(u64::try_from(name_total).unwrap_or(0), 8))
-                        .unwrap_or(name_total)
-                };
-                names.push(name);
-            }
-            let val_size = checked_usize(u64::from(size), "enum value size")?;
-            let mut members = Vec::with_capacity(n_members);
-            for name in names {
-                if pos + val_size > data.len() {
-                    return Err(Error::InvalidDefinition(
-                        "truncated enum member value".into(),
-                    ));
-                }
-                members.push(EnumMember {
-                    name,
-                    value: data[pos..pos + val_size].to_vec(),
-                });
-                pos += val_size;
-            }
-            Ok((
-                Datatype::Enum {
-                    base: Box::new(base),
-                    members,
-                },
-                pos,
-            ))
-        }
-        9 => {
-            let kind = match flags & 0x0f {
-                0 => VarLenKind::Sequence,
-                1 => VarLenKind::String,
-                other => VarLenKind::Unknown(u8::try_from(other).unwrap_or(0)),
-            };
-            let padding = match (flags >> 4) & 0x0f {
-                0 => StringPadding::NullTerminate,
-                1 => StringPadding::NullPad,
-                _ => StringPadding::SpacePad,
-            };
-            let encoding = if ((flags >> 8) & 0x0f) == 0 {
-                StringEncoding::Ascii
-            } else {
-                StringEncoding::Utf8
-            };
-            let (base, consumed) = parse_datatype_message(&data[8..], depth + 1)?;
-            Ok((
-                Datatype::VarLen {
-                    base: Box::new(base),
-                    kind,
-                    encoding,
-                    padding,
-                },
-                8 + consumed,
-            ))
-        }
-        10 => {
-            if data.len() < 9 {
-                return Err(Error::InvalidDefinition(
-                    "truncated array datatype header".into(),
-                ));
-            }
-            let rank = usize::from(data[8]);
-            let mut pos = if version == 2 { 12usize } else { 9usize };
-            if version != 2 && version != 3 {
-                return Err(Error::UnsupportedFeature(format!(
-                    "unsupported array datatype version {version}"
+            if chunk_shape.len() != dataset_rank {
+                return Err(Error::InvalidDefinition(format!(
+                    "chunk layout rank {} does not match dataset rank {dataset_rank}",
+                    chunk_shape.len()
                 )));
             }
-            let mut dims = Vec::with_capacity(rank);
-            for _ in 0..rank {
-                if pos + 4 > data.len() {
-                    return Err(Error::InvalidDefinition(
-                        "truncated array datatype dimension".into(),
-                    ));
-                }
-                dims.push(u64::from(u32::from_le_bytes([
-                    data[pos],
-                    data[pos + 1],
-                    data[pos + 2],
-                    data[pos + 3],
-                ])));
-                pos += 4;
+            if chunk_shape.contains(&0) {
+                return Err(Error::InvalidDefinition(
+                    "chunk layout dimension must be non-zero".into(),
+                ));
             }
-            if version == 2 {
-                // Skip legacy permutation indices.
-                let perm_bytes = rank.saturating_mul(4);
-                if pos + perm_bytes > data.len() {
-                    return Err(Error::InvalidDefinition(
-                        "truncated v2 array permutation indices".into(),
-                    ));
-                }
-                pos += perm_bytes;
-            }
-            let (base, consumed) = parse_datatype_message(&data[pos..], depth + 1)?;
-            Ok((
-                Datatype::Array {
-                    base: Box::new(base),
-                    dims,
+            let kind = match version {
+                3 => LayoutKind::V3BTree {
+                    btree_address: address,
+                    btree_address_offset: checked_add_u64(msg.payload_offset, 3, "btree offset")?,
                 },
-                pos + consumed,
-            ))
+                4 | 5 => match chunk_indexing {
+                    Some(ChunkIndexing::SingleChunk {
+                        filtered_size,
+                        filters,
+                    }) => {
+                        let flags = p.get(2).copied().unwrap_or(0);
+                        let chunk_size_len = 8u8;
+                        let (addr_off, fs_off, fm_off) = locate_v4_single_chunk_fields(
+                            p,
+                            msg.payload_offset,
+                            flags,
+                            chunk_size_len,
+                        )?;
+                        LayoutKind::V4SingleChunk {
+                            address,
+                            address_offset: addr_off,
+                            filtered_size_offset: fs_off,
+                            filter_mask_offset: fm_off,
+                            chunk_size_len,
+                            filtered_size,
+                            filter_mask: filters,
+                        }
+                    }
+                    Some(ChunkIndexing::Implicit) => LayoutKind::V4Implicit {
+                        base_address: address,
+                    },
+                    Some(ChunkIndexing::FixedArray { chunk_size_len, .. }) => {
+                        LayoutKind::V4FixedArray {
+                            address,
+                            chunk_size_len,
+                        }
+                    }
+                    Some(ChunkIndexing::ExtensibleArray { .. }) => LayoutKind::V4ExtensibleArray,
+                    Some(ChunkIndexing::BTreeV2) => LayoutKind::V4BTreeV2,
+                    None => LayoutKind::ReadOnly,
+                },
+                _ => LayoutKind::ReadOnly,
+            };
+            Ok(ParsedDatasetLayout {
+                chunk_shape: Some(chunk_shape),
+                kind,
+                dataspace_shape_offset,
+            })
         }
-        _ => Err(Error::UnsupportedFeature(format!(
-            "datatype class {class} is not supported by incremental append inspector"
-        ))),
     }
 }
+
+fn locate_v4_single_chunk_fields(
+    payload: &[u8],
+    payload_offset: u64,
+    flags: u8,
+    chunk_size_len: u8,
+) -> Result<(u64, Option<u64>, Option<u64>)> {
+    // Layout v4/v5 SingleChunk tail:
+    //   address(8) sits immediately after (flags, ndims, dim_size_enc, dims, index_type=1, [filtered_size, filter_mask]).
+    // Because the header ends at `address` (or `address + filtered_size + filter_mask`),
+    // locate from the start matching `hdf5-reader`'s dim width encoding.
+    let ndims = usize::from(
+        *payload
+            .get(3)
+            .ok_or_else(|| Error::InvalidDefinition("truncated v4 layout ndims".into()))?,
+    );
+    let dim_enc = usize::from(
+        *payload
+            .get(4)
+            .ok_or_else(|| Error::InvalidDefinition("truncated v4 layout dim_size_enc".into()))?,
+    );
+    let filtered = (flags & 0x02) != 0;
+    let tail_len = if filtered {
+        usize::from(chunk_size_len) + 4 + 8
+    } else {
+        8
+    };
+    for dim_bytes in [dim_enc, dim_enc.saturating_add(1)] {
+        let Some(idx_type_pos) = 5usize.checked_add(ndims.saturating_mul(dim_bytes)) else {
+            continue;
+        };
+        if payload.get(idx_type_pos) == Some(&1u8) && idx_type_pos + 1 + tail_len == payload.len() {
+            let mut pos = idx_type_pos + 1;
+            let (fs_off, fm_off) = if filtered {
+                let fs = checked_add_u64(
+                    payload_offset,
+                    u64::try_from(pos).unwrap_or(0),
+                    "single chunk filtered_size offset",
+                )?;
+                pos += usize::from(chunk_size_len);
+                let fm = checked_add_u64(
+                    payload_offset,
+                    u64::try_from(pos).unwrap_or(0),
+                    "single chunk filter_mask offset",
+                )?;
+                pos += 4;
+                (Some(fs), Some(fm))
+            } else {
+                (None, None)
+            };
+            let addr_off = checked_add_u64(
+                payload_offset,
+                u64::try_from(pos).unwrap_or(0),
+                "single chunk address offset",
+            )?;
+            return Ok((addr_off, fs_off, fm_off));
+        }
+    }
+    Err(Error::InvalidDefinition(
+        "could not locate v4 SingleChunk address field".into(),
+    ))
+}
+
+type BTreeV1IndexResult = (BTreeMap<Vec<u64>, ChunkLocation>, Vec<(u64, u64)>);
 
 fn read_btree_v1_chunks<F: Read + Seek>(
     file: &mut F,
     file_len: u64,
     root_addr: u64,
     chunk_shape: &[u64],
-) -> Result<BTreeMap<Vec<u64>, ChunkLocation>> {
+) -> Result<BTreeV1IndexResult> {
     let rank = chunk_shape.len();
     let key_size = checked_usize(crate::btree_v1_chunk_key_size(rank)?, "btree key size")?;
-    let node_size = checked_usize(crate::btree_v1_chunk_node_size(rank)?, "btree node size")?;
+    let node_size_u64 = crate::btree_v1_chunk_node_size(rank)?;
+    let node_size = checked_usize(node_size_u64, "btree node size")?;
     let mut visited = BTreeSet::new();
     let mut stack = vec![root_addr];
     let mut chunks = BTreeMap::new();
+    let mut nodes = Vec::new();
     let mut nodes_seen = 0usize;
 
     while let Some(addr) = stack.pop() {
@@ -3172,6 +4720,7 @@ fn read_btree_v1_chunks<F: Read + Seek>(
                 "invalid v1 B-tree chunk node at {addr:#x}"
             )));
         }
+        nodes.push((addr, node_size_u64));
         let level = buf[5];
         let entries_used = usize::from(u16::from_le_bytes([buf[6], buf[7]]));
         if entries_used > BTREE_V1_MAX_CHILDREN {
@@ -3185,10 +4734,8 @@ fn read_btree_v1_chunks<F: Read + Seek>(
             if key_end + 8 > buf.len() {
                 return Err(Error::InvalidDefinition("truncated v1 B-tree entry".into()));
             }
-            let chunk_bytes =
-                u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
-            let filter_mask =
-                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+            let chunk_bytes = read_u32_le(&buf[pos..pos + 4])?;
+            let filter_mask = read_u32_le(&buf[pos + 4..pos + 8])?;
             let mut scaled = Vec::with_capacity(rank);
             for (d, &chunk_dim) in chunk_shape.iter().enumerate().take(rank) {
                 if chunk_dim == 0 {
@@ -3197,16 +4744,7 @@ fn read_btree_v1_chunks<F: Read + Seek>(
                     ));
                 }
                 let off_pos = pos + 8 + d * 8;
-                let elem_off = u64::from_le_bytes([
-                    buf[off_pos],
-                    buf[off_pos + 1],
-                    buf[off_pos + 2],
-                    buf[off_pos + 3],
-                    buf[off_pos + 4],
-                    buf[off_pos + 5],
-                    buf[off_pos + 6],
-                    buf[off_pos + 7],
-                ]);
+                let elem_off = read_u64_le(&buf[off_pos..off_pos + 8])?;
                 if elem_off % chunk_dim != 0 {
                     return Err(Error::InvalidDefinition(format!(
                         "v1 B-tree chunk offset {elem_off} is not aligned to chunk dimension {chunk_dim}"
@@ -3214,16 +4752,7 @@ fn read_btree_v1_chunks<F: Read + Seek>(
                 }
                 scaled.push(elem_off / chunk_dim);
             }
-            let child_addr = u64::from_le_bytes([
-                buf[key_end],
-                buf[key_end + 1],
-                buf[key_end + 2],
-                buf[key_end + 3],
-                buf[key_end + 4],
-                buf[key_end + 5],
-                buf[key_end + 6],
-                buf[key_end + 7],
-            ]);
+            let child_addr = read_u64_le(&buf[key_end..key_end + 8])?;
             pos = key_end + 8;
             if level == 0 {
                 chunks.insert(
@@ -3239,16 +4768,125 @@ fn read_btree_v1_chunks<F: Read + Seek>(
             }
         }
     }
-    Ok(chunks)
+    Ok((chunks, nodes))
 }
 
-fn read_uvar_le(bytes: &[u8]) -> Result<u64> {
-    let mut padded = [0u8; 8];
-    if bytes.len() > 8 {
-        return Err(Error::InvalidDefinition(
-            "variable-width integer exceeds u64".into(),
-        ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn mutation_invalidates_cached_reader_storage() {
+        let plan = crate::Hdf5Builder::new()
+            .attribute(AttributeBuilder::fixed_string("note", "v0_initial_value"))
+            .dataset(
+                crate::DatasetBuilder::typed_data("x", vec![4], &[1_i32, 2, 3, 4])
+                    .unwrap()
+                    .max_shape(vec![UNLIMITED])
+                    .chunked(vec![2]),
+            )
+            .into_plan()
+            .unwrap();
+        let bytes = crate::Hdf5Writer::new(Cursor::new(Vec::new()), crate::WriteOptions::default())
+            .finish(plan)
+            .unwrap()
+            .into_inner();
+        let initial_len = bytes.len() as u64;
+        let stale: DynStorage = Arc::new(BytesStorage::new(bytes.clone()));
+        let mut app =
+            Hdf5Appender::open_with_storage(Cursor::new(bytes), stale, AppenderOptions::default())
+                .unwrap();
+        assert_eq!(
+            app.reader_state.storage.as_ref().map(|s| s.len()),
+            Some(initial_len)
+        );
+        app.set_attribute(
+            "/",
+            &AttributeBuilder::fixed_string(
+                "note",
+                "v1_expanded_attribute_forcing_ochk_beyond_initial_eof",
+            ),
+        )
+        .unwrap();
+        assert!(
+            app.reader_state.storage.is_none() && app.reader_state.reader.is_none(),
+            "mutation must drop stale reader snapshot"
+        );
+        let new_eof = app.current_eof();
+        assert!(new_eof > initial_len);
+        let refreshed = app
+            .reader_state
+            .ensure_storage(&mut app.file, new_eof)
+            .unwrap();
+        assert!(refreshed.len() >= new_eof);
     }
-    padded[..bytes.len()].copy_from_slice(bytes);
-    Ok(u64::from_le_bytes(padded))
+
+    #[test]
+    fn open_path_and_open_file_keep_writer_lease_without_self_conflict() {
+        let plan = crate::Hdf5Builder::new()
+            .attribute(AttributeBuilder::fixed_string("note", "initial"))
+            .dataset(
+                crate::DatasetBuilder::typed_data("x", vec![4], &[1_i32, 2, 3, 4])
+                    .unwrap()
+                    .max_shape(vec![UNLIMITED])
+                    .chunked(vec![2]),
+            )
+            .into_plan()
+            .unwrap();
+        let bytes = crate::Hdf5Writer::new(Cursor::new(Vec::new()), crate::WriteOptions::default())
+            .finish(plan)
+            .unwrap()
+            .into_inner();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &bytes).unwrap();
+
+        // open_path must succeed (no self-conflict) while blocking an external reader.
+        let mut app = Hdf5Appender::open_path(tmp.path()).unwrap();
+        assert!(
+            Hdf5File::open(tmp.path()).is_err(),
+            "external reader must still be blocked while Hdf5Appender holds writer lease"
+        );
+        app.set_attribute(
+            "/",
+            &AttributeBuilder::fixed_string("note", "updated_via_open_path_with_ochk_block"),
+        )
+        .unwrap();
+        app.write_slab(
+            "x",
+            &[4],
+            &[2],
+            &[5_i32.to_le_bytes(), 6_i32.to_le_bytes()].concat(),
+        )
+        .unwrap();
+        drop(app.finish().unwrap());
+
+        // open_file must likewise avoid self-conflict on the adopted fd.
+        let rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tmp.path())
+            .unwrap();
+        let mut fapp = Hdf5Appender::open_file(rw).unwrap();
+        fapp.write_slab(
+            "x",
+            &[6],
+            &[2],
+            &[7_i32.to_le_bytes(), 8_i32.to_le_bytes()].concat(),
+        )
+        .unwrap();
+        drop(fapp.finish().unwrap());
+
+        let reader = Hdf5File::open(tmp.path()).unwrap();
+        assert_eq!(
+            reader
+                .dataset("/x")
+                .unwrap()
+                .read_array::<i32>()
+                .unwrap()
+                .as_slice()
+                .unwrap(),
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        );
+    }
 }
