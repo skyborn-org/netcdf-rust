@@ -524,6 +524,55 @@ fn encoded_size_bound(id: u16, n: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+pub(super) struct BitWriter {
+    data: Vec<u8>,
+    bits_left: u8,
+}
+
+#[cfg(test)]
+impl BitWriter {
+    pub(super) fn new() -> Self {
+        Self {
+            data: vec![0],
+            bits_left: 8,
+        }
+    }
+
+    pub(super) fn write_bits(&mut self, value: u8, count: usize) {
+        if count == 0 {
+            return;
+        }
+
+        let mut remaining = count;
+        while remaining > 0 {
+            let take = remaining.min(self.bits_left as usize);
+            let shift = remaining - take;
+            let mask = if take >= 8 {
+                u8::MAX
+            } else {
+                (1u8 << take) - 1
+            };
+            let chunk = (value >> shift) & mask;
+            let idx = self.data.len() - 1;
+            self.data[idx] |= chunk << (self.bits_left as usize - take);
+            self.bits_left -= take as u8;
+            remaining -= take;
+            if self.bits_left == 0 {
+                self.data.push(0);
+                self.bits_left = 8;
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Vec<u8> {
+        if self.bits_left == 8 {
+            self.data.pop();
+        }
+        self.data
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use flate2::write::ZlibEncoder;

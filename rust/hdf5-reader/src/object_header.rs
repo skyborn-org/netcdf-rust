@@ -796,6 +796,57 @@ impl ObjectHeader {
         })
     }
 
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracks message output, FIFO continuation queue, and top-level bit layout"
+    )]
+    fn parse_and_push_message(
+        msg_type: u16,
+        msg_flags: u8,
+        msg_data: &[u8],
+        offset_size: u8,
+        length_size: u8,
+        messages: &mut Vec<HdfMessage>,
+        continuations: &mut VecDeque<(u64, u64)>,
+        datatype_bit_layout: &mut Option<BitLayout>,
+    ) -> Result<()> {
+        let msg_data_size = msg_data.len();
+        let is_shared = (msg_flags & 0x02) != 0;
+        if is_shared {
+            let shared_msg = crate::messages::shared::parse(
+                &mut Cursor::new(msg_data),
+                msg_type,
+                offset_size,
+                length_size,
+                msg_data_size,
+            )?;
+            messages.push(HdfMessage::Shared(shared_msg));
+        } else if msg_type == MSG_TYPE_CONTINUATION {
+            let cont = crate::messages::continuation::parse(
+                &mut Cursor::new(msg_data),
+                offset_size,
+                length_size,
+                msg_data_size,
+            )?;
+            continuations.push_back((cont.offset, cont.length));
+            messages.push(HdfMessage::ObjectHeaderContinuation);
+        } else {
+            let (parsed, bit_layout) = parse_message_with_bit_layout(
+                msg_type,
+                msg_data_size,
+                &mut Cursor::new(msg_data),
+                offset_size,
+                length_size,
+            )?;
+            if bit_layout.is_some() {
+                *datatype_bit_layout = bit_layout;
+            }
+            messages.push(parsed);
+        }
+        Ok(())
+    }
+
     /// Read v2 messages from `start..end`.
     #[expect(
         clippy::too_many_arguments,
@@ -855,39 +906,16 @@ impl ObjectHeader {
             }
 
             let msg_data = cursor.read_bytes(msg_data_size)?;
-            let is_shared = (msg_flags & 0x02) != 0;
-
-            if is_shared {
-                let shared_msg = crate::messages::shared::parse(
-                    &mut Cursor::new(msg_data),
-                    msg_type,
-                    offset_size,
-                    length_size,
-                    msg_data_size,
-                )?;
-                messages.push(HdfMessage::Shared(shared_msg));
-            } else if msg_type == MSG_TYPE_CONTINUATION {
-                let cont = crate::messages::continuation::parse(
-                    &mut Cursor::new(msg_data),
-                    offset_size,
-                    length_size,
-                    msg_data_size,
-                )?;
-                continuations.push_back((cont.offset, cont.length));
-                messages.push(HdfMessage::ObjectHeaderContinuation);
-            } else {
-                let (parsed, bit_layout) = parse_message_with_bit_layout(
-                    msg_type,
-                    msg_data.len(),
-                    &mut Cursor::new(msg_data),
-                    offset_size,
-                    length_size,
-                )?;
-                if bit_layout.is_some() {
-                    *datatype_bit_layout = bit_layout;
-                }
-                messages.push(parsed);
-            }
+            Self::parse_and_push_message(
+                msg_type,
+                msg_flags,
+                msg_data,
+                offset_size,
+                length_size,
+                messages,
+                continuations,
+                datatype_bit_layout,
+            )?;
         }
 
         Ok(())
@@ -922,38 +950,16 @@ impl ObjectHeader {
             }
 
             let msg_data = cursor.read_bytes(msg_data_size)?;
-            let is_shared = (msg_flags & 0x02) != 0;
-            if is_shared {
-                let shared_msg = crate::messages::shared::parse(
-                    &mut Cursor::new(msg_data),
-                    msg_type,
-                    offset_size,
-                    length_size,
-                    msg_data_size,
-                )?;
-                messages.push(HdfMessage::Shared(shared_msg));
-            } else if msg_type == MSG_TYPE_CONTINUATION {
-                let cont = crate::messages::continuation::parse(
-                    &mut Cursor::new(msg_data),
-                    offset_size,
-                    length_size,
-                    msg_data_size,
-                )?;
-                continuations.push_back((cont.offset, cont.length));
-                messages.push(HdfMessage::ObjectHeaderContinuation);
-            } else {
-                let (parsed, bit_layout) = parse_message_with_bit_layout(
-                    msg_type,
-                    msg_data.len(),
-                    &mut Cursor::new(msg_data),
-                    offset_size,
-                    length_size,
-                )?;
-                if bit_layout.is_some() {
-                    *datatype_bit_layout = bit_layout;
-                }
-                messages.push(parsed);
-            }
+            Self::parse_and_push_message(
+                msg_type,
+                msg_flags,
+                msg_data,
+                offset_size,
+                length_size,
+                messages,
+                continuations,
+                datatype_bit_layout,
+            )?;
         }
         Ok(())
     }
@@ -1001,38 +1007,16 @@ impl ObjectHeader {
             }
 
             let msg_data = cursor.read_bytes(msg_data_size)?;
-            let is_shared = (msg_flags & 0x02) != 0;
-            if is_shared {
-                let shared_msg = crate::messages::shared::parse(
-                    &mut Cursor::new(msg_data),
-                    msg_type,
-                    offset_size,
-                    length_size,
-                    msg_data_size,
-                )?;
-                messages.push(HdfMessage::Shared(shared_msg));
-            } else if msg_type == MSG_TYPE_CONTINUATION {
-                let cont = crate::messages::continuation::parse(
-                    &mut Cursor::new(msg_data),
-                    offset_size,
-                    length_size,
-                    msg_data_size,
-                )?;
-                continuations.push_back((cont.offset, cont.length));
-                messages.push(HdfMessage::ObjectHeaderContinuation);
-            } else {
-                let (parsed, bit_layout) = parse_message_with_bit_layout(
-                    msg_type,
-                    msg_data.len(),
-                    &mut Cursor::new(msg_data),
-                    offset_size,
-                    length_size,
-                )?;
-                if bit_layout.is_some() {
-                    *datatype_bit_layout = bit_layout;
-                }
-                messages.push(parsed);
-            }
+            Self::parse_and_push_message(
+                msg_type,
+                msg_flags,
+                msg_data,
+                offset_size,
+                length_size,
+                messages,
+                continuations,
+                datatype_bit_layout,
+            )?;
         }
 
         Ok(())

@@ -19,8 +19,11 @@
     )
 )]
 
+#[cfg(test)]
 use crate::checksum::jenkins_lookup3;
-use crate::chunk_index::{ChunkEntry, ChunkSet};
+use crate::chunk_index::{
+    advance_chunk_indices, span, verify_checksum, verify_trailing_checksum, ChunkEntry, ChunkSet,
+};
 use crate::error::{Error, Result};
 use crate::io::Cursor;
 use crate::storage::Storage;
@@ -103,43 +106,6 @@ struct FaRawEntry {
     address: u64,
     chunk_size: u64,
     filter_mask: u32,
-}
-
-/// Bytes `[from, to)` of `data`, or an end-of-file error.
-fn span(data: &[u8], from: u64, to: u64) -> Result<&[u8]> {
-    let eof = || Error::UnexpectedEof {
-        offset: from,
-        needed: to.saturating_sub(from),
-        available: u64::try_from(data.len())
-            .unwrap_or(u64::MAX)
-            .saturating_sub(from),
-    };
-    let from_idx = usize::try_from(from).map_err(|_| eof())?;
-    let to_idx = usize::try_from(to).map_err(|_| eof())?;
-    data.get(from_idx..to_idx).ok_or_else(eof)
-}
-
-fn verify_checksum(covered: &[u8], stored: u32) -> Result<()> {
-    let computed = jenkins_lookup3(covered);
-    if stored != computed {
-        return Err(Error::ChecksumMismatch {
-            expected: stored,
-            actual: computed,
-        });
-    }
-    Ok(())
-}
-
-/// Verify a block whose last four bytes are the checksum of all the others.
-fn verify_trailing_checksum(block: &[u8]) -> Result<()> {
-    let split = block.len().checked_sub(4).ok_or_else(|| {
-        Error::InvalidData("fixed array block is shorter than its checksum".into())
-    })?;
-    let (covered, tail) = block.split_at(split);
-    let stored = <[u8; 4]>::try_from(tail)
-        .map(u32::from_le_bytes)
-        .map_err(|_| Error::InvalidData("fixed array block checksum is truncated".into()))?;
-    verify_checksum(covered, stored)
 }
 
 fn size_error(what: &str) -> Error {
@@ -477,28 +443,7 @@ fn linear_target_offsets(
         let linear_idx = usize::try_from(linear_idx).map_err(|_| size_error("chunk index"))?;
         targets.push((linear_idx, offsets));
 
-        let mut advanced = false;
-        for dim in (0..ndim).rev() {
-            let can_advance = matches!(
-                (chunk_indices.get(dim), last_chunk.get(dim)),
-                (Some(current), Some(last)) if current < last
-            );
-            if !can_advance {
-                continue;
-            }
-            if let Some(current) = chunk_indices.get_mut(dim) {
-                *current = current.saturating_add(1);
-            }
-            let next = dim.saturating_add(1);
-            if let (Some(dst), Some(src)) = (chunk_indices.get_mut(next..), first_chunk.get(next..))
-            {
-                dst.copy_from_slice(src);
-            }
-            advanced = true;
-            break;
-        }
-
-        if !advanced {
+        if !advance_chunk_indices(&mut chunk_indices, &first_chunk, &last_chunk) {
             break;
         }
     }
@@ -589,7 +534,7 @@ fn collect_fixed_array_chunk_entries_at(
             header.data_block_address,
             geometry.block_len(block_header_len)?,
         )?;
-        verify_trailing_checksum(&block)?;
+        verify_trailing_checksum(&block, "fixed array block")?;
         for (linear_idx, offsets) in targets {
             geometry.check_index(linear_idx)?;
             let within = add(
@@ -604,7 +549,7 @@ fn collect_fixed_array_chunk_entries_at(
 
     let head_len = add(block_header_len, geometry.bitmap_bytes(), "page bitmap")?;
     let head = read(header.data_block_address, add(head_len, 4, "page bitmap")?)?;
-    verify_trailing_checksum(&head)?;
+    verify_trailing_checksum(&head, "fixed array block")?;
     let page_bitmap = head
         .get(block_header_len..head_len)
         .ok_or_else(|| Error::InvalidData("fixed array page bitmap is truncated".into()))?;
@@ -627,7 +572,7 @@ fn collect_fixed_array_chunk_entries_at(
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
                 let page = read(page_start, page_len)?;
-                verify_trailing_checksum(&page)?;
+                verify_trailing_checksum(&page, "fixed array block")?;
                 entry.insert(page)
             }
         };

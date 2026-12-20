@@ -840,8 +840,173 @@ fn parse_leaf_node(
     Ok(())
 }
 
+struct ParsedInternalNode {
+    node_records: Vec<BTreeV2Record>,
+    child_addresses: Vec<u64>,
+    child_nrecords: Vec<u64>,
+}
+
+struct InternalNodeLayout<'a> {
+    header: &'a BTreeV2Header,
+    offset_size: u8,
+    length_size: u8,
+    ndims: Option<u32>,
+    chunk_dims: &'a [u32],
+    num_records: u64,
+    depth: u16,
+    heap_id_len: usize,
+}
+
+struct InternalNodeQuery<'a> {
+    header: &'a BTreeV2Header,
+    offset_size: u8,
+    chunk_dims: &'a [u32],
+    chunks: ChunkQuery<'a>,
+    link_name_hash: Option<u32>,
+    depth: u16,
+}
+
+fn parse_internal_node_contents(
+    cursor: &mut Cursor<'_>,
+    layout: &InternalNodeLayout<'_>,
+) -> Result<ParsedInternalNode> {
+    let start = cursor.position();
+
+    let sig = cursor.read_bytes(4)?;
+    if sig != BTIN_SIGNATURE {
+        return Err(Error::InvalidBTreeV2Signature {
+            context: "internal node",
+        });
+    }
+
+    let version = cursor.read_u8()?;
+    if version != 0 {
+        return Err(Error::UnsupportedBTreeVersion(version));
+    }
+
+    let node_type = cursor.read_u8()?;
+    if node_type != layout.header.btree_type {
+        return Err(Error::InvalidData(format!(
+            "B-tree v2 internal node type mismatch: header says {}, node says {}",
+            layout.header.btree_type, node_type
+        )));
+    }
+
+    let (nrec_bytes, total_nrec_bytes) =
+        child_count_sizes(layout.header, layout.offset_size, layout.depth);
+
+    // Per the HDF5 spec the layout is:
+    // record[0], record[1], ..., record[n-1],
+    // child_ptr[0], nrec[0], total[0], ..., child_ptr[n], nrec[n], total[n]
+    let mut node_records = Vec::with_capacity(bounded_capacity(layout.num_records, cursor));
+    for _ in 0..layout.num_records {
+        let record = parse_record(
+            cursor,
+            layout.header.btree_type,
+            layout.header.record_size,
+            layout.offset_size,
+            layout.length_size,
+            layout.ndims,
+            layout.chunk_dims,
+            layout.heap_id_len,
+        )?;
+        node_records.push(record);
+    }
+
+    // Read child node pointers (num_records + 1 of them).
+    let num_children = child_pointer_count(layout.num_records)?;
+    // A "total records" field is present for each child when depth > 1.
+    let has_total_records = layout.depth > 1;
+
+    let mut child_addresses = Vec::with_capacity(bounded_capacity(num_children as u64, cursor));
+    let mut child_nrecords: Vec<u64> =
+        Vec::with_capacity(bounded_capacity(num_children as u64, cursor));
+
+    for _ in 0..num_children {
+        child_addresses.push(cursor.read_offset(layout.offset_size)?);
+        child_nrecords.push(cursor.read_uvar(nrec_bytes)?);
+        if has_total_records {
+            cursor.read_uvar(total_nrec_bytes)?;
+        }
+    }
+
+    let compact_end = cursor.position();
+    verify_node_checksum(
+        cursor,
+        start,
+        layout.header.node_size,
+        compact_end,
+        "internal node",
+    )?;
+
+    Ok(ParsedInternalNode {
+        node_records,
+        child_addresses,
+        child_nrecords,
+    })
+}
+
+fn visit_internal_node_children(
+    parsed: &ParsedInternalNode,
+    query: &InternalNodeQuery<'_>,
+    records: &mut Vec<BTreeV2Record>,
+    mut visit_child: impl FnMut(u64, u64, u16, &mut Vec<BTreeV2Record>) -> Result<()>,
+) -> Result<()> {
+    // HDF5's v2 B-tree iterator visits child[i], then record[i], then the
+    // final child. Internal-node records are real records, not only separators.
+    let child_depth = query.depth.saturating_sub(1);
+    for (i, ((record, &child_addr), &child_nrec)) in parsed
+        .node_records
+        .iter()
+        .zip(&parsed.child_addresses)
+        .zip(&parsed.child_nrecords)
+        .enumerate()
+    {
+        if !Cursor::is_undefined_offset(child_addr, query.offset_size)
+            && child_may_match_link_name_hash(&parsed.node_records, i, query.link_name_hash)
+            && child_may_match_chunks(&parsed.node_records, i, query.chunk_dims, query.chunks)
+        {
+            visit_child(child_addr, child_nrec, child_depth, records)?;
+        }
+
+        if record_matches_query(record, query.chunk_dims, query.chunks, query.link_name_hash) {
+            push_btree_v2_record(records, record.clone(), query.header.total_records)?;
+        }
+    }
+
+    let final_child_index = parsed.node_records.len();
+    let (Some(&final_child_addr), Some(&final_child_nrec)) = (
+        parsed.child_addresses.get(final_child_index),
+        parsed.child_nrecords.get(final_child_index),
+    ) else {
+        return Err(Error::InvalidData(
+            "B-tree v2 internal node is missing its final child pointer".into(),
+        ));
+    };
+    if !Cursor::is_undefined_offset(final_child_addr, query.offset_size)
+        && child_may_match_link_name_hash(
+            &parsed.node_records,
+            final_child_index,
+            query.link_name_hash,
+        )
+        && child_may_match_chunks(
+            &parsed.node_records,
+            final_child_index,
+            query.chunk_dims,
+            query.chunks,
+        )
+    {
+        visit_child(final_child_addr, final_child_nrec, child_depth, records)?;
+    }
+
+    Ok(())
+}
+
 /// Parse an internal node, collecting child addresses and recursing.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive B-tree v2 traversal state"
+)]
 fn parse_internal_node(
     data: &[u8],
     address: u64,
@@ -868,99 +1033,32 @@ fn parse_internal_node(
     let mut cursor = Cursor::new(data);
     cursor.set_position(address);
 
-    let start = cursor.position();
-
-    let sig = cursor.read_bytes(4)?;
-    if sig != BTIN_SIGNATURE {
-        return Err(Error::InvalidBTreeV2Signature {
-            context: "internal node",
-        });
-    }
-
-    let version = cursor.read_u8()?;
-    if version != 0 {
-        return Err(Error::UnsupportedBTreeVersion(version));
-    }
-
-    let node_type = cursor.read_u8()?;
-    if node_type != header.btree_type {
-        return Err(Error::InvalidData(format!(
-            "B-tree v2 internal node type mismatch: header says {}, node says {}",
-            header.btree_type, node_type
-        )));
-    }
-
-    let (nrec_bytes, total_nrec_bytes) = child_count_sizes(header, offset_size, depth);
-
-    // Read records and child pointers interleaved:
-    // child[0], record[0], child[1], record[1], ..., record[n-1], child[n]
-    // Plus total_records counts for each child.
-    //
-    // Actually per the HDF5 spec the layout is:
-    // record[0], record[1], ..., record[n-1],
-    // child_ptr[0], nrec[0], total[0], child_ptr[1], nrec[1], total[1], ..., child_ptr[n], nrec[n], total[n]
-    //
-    // Records first, then child pointers with their metadata.
-
-    // Read all records.
-    let mut node_records = Vec::with_capacity(bounded_capacity(num_records, &cursor));
-    for _ in 0..num_records {
-        let record = parse_record(
-            &mut cursor,
-            header.btree_type,
-            header.record_size,
+    let parsed = parse_internal_node_contents(
+        &mut cursor,
+        &InternalNodeLayout {
+            header,
             offset_size,
             length_size,
             ndims,
             chunk_dims,
+            num_records,
+            depth,
             heap_id_len,
-        )?;
-        node_records.push(record);
-    }
-
-    // Read child node pointers (num_records + 1 of them).
-    let num_children = child_pointer_count(num_records)?;
-
-    // Whether to include a "total records" field for each child.
-    // This is present when depth > 1.
-    let has_total_records = depth > 1;
-
-    let mut child_addresses = Vec::with_capacity(bounded_capacity(num_children as u64, &cursor));
-    let mut child_nrecords: Vec<u64> =
-        Vec::with_capacity(bounded_capacity(num_children as u64, &cursor));
-
-    for _ in 0..num_children {
-        let child_addr = cursor.read_offset(offset_size)?;
-        child_addresses.push(child_addr);
-        child_nrecords.push(cursor.read_uvar(nrec_bytes)?);
-        if has_total_records {
-            // Skip total records count
-            cursor.read_uvar(total_nrec_bytes)?;
-        }
-    }
-
-    let compact_end = cursor.position();
-    verify_node_checksum(
-        &mut cursor,
-        start,
-        header.node_size,
-        compact_end,
-        "internal node",
+        },
     )?;
 
-    // HDF5's v2 B-tree iterator visits child[i], then record[i], then the
-    // final child. Internal-node records are real records, not only separators.
-    let child_depth = depth.saturating_sub(1);
-    for (i, ((record, &child_addr), &child_nrec)) in node_records
-        .iter()
-        .zip(&child_addresses)
-        .zip(&child_nrecords)
-        .enumerate()
-    {
-        if !Cursor::is_undefined_offset(child_addr, offset_size)
-            && child_may_match_link_name_hash(&node_records, i, link_name_hash)
-            && child_may_match_chunks(&node_records, i, chunk_dims, chunks)
-        {
+    visit_internal_node_children(
+        &parsed,
+        &InternalNodeQuery {
+            header,
+            offset_size,
+            chunk_dims,
+            chunks,
+            link_name_hash,
+            depth,
+        },
+        records,
+        |child_addr, child_nrec, child_depth, records| {
             if child_depth == 0 {
                 enter_btree_v2_node(visited, child_addr, header.node_size)?;
                 let mut child_cursor = Cursor::new(data);
@@ -977,7 +1075,7 @@ fn parse_internal_node(
                     child_nrec,
                     heap_id_len,
                     records,
-                )?;
+                )
             } else {
                 parse_internal_node(
                     data,
@@ -994,66 +1092,10 @@ fn parse_internal_node(
                     heap_id_len,
                     visited,
                     records,
-                )?;
+                )
             }
-        }
-
-        if record_matches_query(record, chunk_dims, chunks, link_name_hash) {
-            push_btree_v2_record(records, record.clone(), header.total_records)?;
-        }
-    }
-
-    let final_child_index = node_records.len();
-    let (Some(&final_child_addr), Some(&final_child_nrec)) = (
-        child_addresses.get(final_child_index),
-        child_nrecords.get(final_child_index),
-    ) else {
-        return Err(Error::InvalidData(
-            "B-tree v2 internal node is missing its final child pointer".into(),
-        ));
-    };
-    if !Cursor::is_undefined_offset(final_child_addr, offset_size)
-        && child_may_match_link_name_hash(&node_records, final_child_index, link_name_hash)
-        && child_may_match_chunks(&node_records, final_child_index, chunk_dims, chunks)
-    {
-        if child_depth == 0 {
-            enter_btree_v2_node(visited, final_child_addr, header.node_size)?;
-            let mut child_cursor = Cursor::new(data);
-            child_cursor.set_position(final_child_addr);
-            parse_leaf_node(
-                &mut child_cursor,
-                header,
-                offset_size,
-                length_size,
-                ndims,
-                chunk_dims,
-                chunks,
-                link_name_hash,
-                final_child_nrec,
-                heap_id_len,
-                records,
-            )?;
-        } else {
-            parse_internal_node(
-                data,
-                final_child_addr,
-                header,
-                offset_size,
-                length_size,
-                ndims,
-                chunk_dims,
-                chunks,
-                link_name_hash,
-                final_child_nrec,
-                child_depth,
-                heap_id_len,
-                visited,
-                records,
-            )?;
-        }
-    }
-
-    Ok(())
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,79 +1412,32 @@ fn parse_internal_node_storage(
     })?;
     let node_bytes = storage.read_range(address, node_len)?;
     let mut cursor = Cursor::new(node_bytes.as_ref());
-    let start = cursor.position();
-
-    let sig = cursor.read_bytes(4)?;
-    if sig != BTIN_SIGNATURE {
-        return Err(Error::InvalidBTreeV2Signature {
-            context: "internal node",
-        });
-    }
-
-    let version = cursor.read_u8()?;
-    if version != 0 {
-        return Err(Error::UnsupportedBTreeVersion(version));
-    }
-
-    let node_type = cursor.read_u8()?;
-    if node_type != header.btree_type {
-        return Err(Error::InvalidData(format!(
-            "B-tree v2 internal node type mismatch: header says {}, node says {}",
-            header.btree_type, node_type
-        )));
-    }
-
-    let (nrec_bytes, total_nrec_bytes) = child_count_sizes(header, offset_size, depth);
-
-    let mut node_records = Vec::with_capacity(bounded_capacity(num_records, &cursor));
-    for _ in 0..num_records {
-        let record = parse_record(
-            &mut cursor,
-            header.btree_type,
-            header.record_size,
+    let parsed = parse_internal_node_contents(
+        &mut cursor,
+        &InternalNodeLayout {
+            header,
             offset_size,
             length_size,
             ndims,
             chunk_dims,
+            num_records,
+            depth,
             heap_id_len,
-        )?;
-        node_records.push(record);
-    }
-
-    let num_children = child_pointer_count(num_records)?;
-    let has_total_records = depth > 1;
-
-    let mut child_addresses = Vec::with_capacity(bounded_capacity(num_children as u64, &cursor));
-    let mut child_nrecords: Vec<u64> =
-        Vec::with_capacity(bounded_capacity(num_children as u64, &cursor));
-    for _ in 0..num_children {
-        child_addresses.push(cursor.read_offset(offset_size)?);
-        child_nrecords.push(cursor.read_uvar(nrec_bytes)?);
-        if has_total_records {
-            cursor.read_uvar(total_nrec_bytes)?;
-        }
-    }
-
-    let compact_end = cursor.position();
-    verify_node_checksum(
-        &mut cursor,
-        start,
-        header.node_size,
-        compact_end,
-        "internal node",
+        },
     )?;
 
-    let child_depth = depth.saturating_sub(1);
-    for (i, ((record, &child_addr), &child_nrec)) in node_records
-        .iter()
-        .zip(&child_addresses)
-        .zip(&child_nrecords)
-        .enumerate()
-    {
-        if !Cursor::is_undefined_offset(child_addr, offset_size)
-            && child_may_match_link_name_hash(&node_records, i, link_name_hash)
-            && child_may_match_chunks(&node_records, i, chunk_dims, chunks)
-        {
+    visit_internal_node_children(
+        &parsed,
+        &InternalNodeQuery {
+            header,
+            offset_size,
+            chunk_dims,
+            chunks,
+            link_name_hash,
+            depth,
+        },
+        records,
+        |child_addr, child_nrec, child_depth, records| {
             if child_depth == 0 {
                 enter_btree_v2_node(visited, child_addr, header.node_size)?;
                 parse_leaf_node_storage(
@@ -1458,7 +1453,7 @@ fn parse_internal_node_storage(
                     child_nrec,
                     heap_id_len,
                     records,
-                )?;
+                )
             } else {
                 parse_internal_node_storage(
                     storage,
@@ -1475,65 +1470,10 @@ fn parse_internal_node_storage(
                     heap_id_len,
                     visited,
                     records,
-                )?;
+                )
             }
-        }
-
-        if record_matches_query(record, chunk_dims, chunks, link_name_hash) {
-            push_btree_v2_record(records, record.clone(), header.total_records)?;
-        }
-    }
-
-    let final_child_index = node_records.len();
-    let (Some(&final_child_addr), Some(&final_child_nrec)) = (
-        child_addresses.get(final_child_index),
-        child_nrecords.get(final_child_index),
-    ) else {
-        return Err(Error::InvalidData(
-            "B-tree v2 internal node is missing its final child pointer".into(),
-        ));
-    };
-    if !Cursor::is_undefined_offset(final_child_addr, offset_size)
-        && child_may_match_link_name_hash(&node_records, final_child_index, link_name_hash)
-        && child_may_match_chunks(&node_records, final_child_index, chunk_dims, chunks)
-    {
-        if child_depth == 0 {
-            enter_btree_v2_node(visited, final_child_addr, header.node_size)?;
-            parse_leaf_node_storage(
-                storage,
-                final_child_addr,
-                header,
-                offset_size,
-                length_size,
-                ndims,
-                chunk_dims,
-                chunks,
-                link_name_hash,
-                final_child_nrec,
-                heap_id_len,
-                records,
-            )?;
-        } else {
-            parse_internal_node_storage(
-                storage,
-                final_child_addr,
-                header,
-                offset_size,
-                length_size,
-                ndims,
-                chunk_dims,
-                chunks,
-                link_name_hash,
-                final_child_nrec,
-                child_depth,
-                heap_id_len,
-                visited,
-                records,
-            )?;
-        }
-    }
-
-    Ok(())
+        },
+    )
 }
 
 /// Compute the heap ID length from the record size and tree type.
