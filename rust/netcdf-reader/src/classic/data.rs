@@ -18,6 +18,9 @@
     )
 )]
 
+use std::any::TypeId;
+use std::mem::MaybeUninit;
+
 use ndarray::{ArrayD, IxDyn};
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -26,6 +29,201 @@ use crate::error::{Error, Result};
 use crate::types::{NcType, NcVariable};
 
 use super::storage::ClassicStorage;
+
+/// Compile-time-folded check verifying `T` is one of the built-in numeric
+/// classic types (no padding, no `Drop`, every bit pattern valid).
+#[inline]
+fn is_builtin_numeric<T: 'static>() -> bool {
+    let id = TypeId::of::<T>();
+    id == TypeId::of::<i8>()
+        || id == TypeId::of::<u8>()
+        || id == TypeId::of::<i16>()
+        || id == TypeId::of::<u16>()
+        || id == TypeId::of::<i32>()
+        || id == TypeId::of::<u32>()
+        || id == TypeId::of::<i64>()
+        || id == TypeId::of::<u64>()
+        || id == TypeId::of::<f32>()
+        || id == TypeId::of::<f64>()
+}
+
+/// Fallibly allocate `len` uninitialized slots without zero-filling.
+pub(super) fn try_uninit_vec<T>(len: usize) -> Result<Vec<MaybeUninit<T>>> {
+    let mut buffer: Vec<MaybeUninit<T>> = Vec::new();
+    buffer.try_reserve_exact(len).map_err(|_| {
+        Error::InvalidData(format!(
+            "cannot allocate {len} elements of {} bytes for classic read",
+            std::mem::size_of::<T>()
+        ))
+    })?;
+    // SAFETY: capacity for `len` slots is reserved and `MaybeUninit` needs no initialization.
+    unsafe { buffer.set_len(len) };
+    Ok(buffer)
+}
+
+/// Convert an allocation of initialized `MaybeUninit<T>` values without copying.
+///
+/// # Safety
+///
+/// Every element of `buffer` must have been initialized.
+pub(super) unsafe fn assume_init_vec<T>(mut buffer: Vec<MaybeUninit<T>>) -> Vec<T> {
+    let ptr = buffer.as_mut_ptr().cast::<T>();
+    let len = buffer.len();
+    let capacity = buffer.capacity();
+    std::mem::forget(buffer);
+    // SAFETY: caller guarantees all `len` elements are initialized, and `T` and
+    // `MaybeUninit<T>` share identical layout and alignment.
+    unsafe { Vec::from_raw_parts(ptr, len, capacity) }
+}
+
+/// Ensure `raw` holds at least `count * elem_size` bytes and return that exact prefix.
+#[inline]
+fn validate_decode_slice<'a>(
+    raw: &'a [u8],
+    count: usize,
+    elem_size: usize,
+    type_name: &str,
+) -> Result<&'a [u8]> {
+    let total_bytes = count.checked_mul(elem_size).ok_or_else(|| {
+        Error::InvalidData("classic decode byte count exceeds platform usize".to_string())
+    })?;
+    if raw.len() < total_bytes {
+        return Err(Error::InvalidData(format!(
+            "need {total_bytes} bytes for {count} elements of {type_name}, got {}",
+            raw.len()
+        )));
+    }
+    raw.get(..total_bytes).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "need {total_bytes} bytes for {count} elements of {type_name}, got {}",
+            raw.len()
+        ))
+    })
+}
+
+/// Read `dst.len()` elements starting at `offset` directly into initialized `dst`.
+pub(super) fn read_and_decode_range_into<T: NcReadType>(
+    storage: &ClassicStorage,
+    offset: u64,
+    dst: &mut [T],
+) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let byte_len = variable_data_bytes::<T>("classic read", dst.len())?;
+    if let Some(file_bytes) = storage.as_bytes() {
+        let start = crate::types::checked_usize_from_u64(offset, "classic byte offset")?;
+        let end = start
+            .checked_add(byte_len)
+            .ok_or_else(|| Error::InvalidData("classic byte range exceeds usize".to_string()))?;
+        return T::decode_bulk_be_into(subslice(file_bytes, start, end)?, dst);
+    }
+    if is_builtin_numeric::<T>() {
+        // SAFETY: `is_builtin_numeric::<T>()` guarantees `T` is a plain numeric
+        // primitive (no padding, no Drop, every bit pattern valid).
+        let raw_dst =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
+        storage.read_range_into(offset, raw_dst)?;
+        if T::element_size() > 1 {
+            netcdf_core::byteswap::be_to_native_in_place(raw_dst, T::element_size());
+        }
+        return Ok(());
+    }
+    let data = storage.read_range(offset, byte_len)?;
+    T::decode_bulk_be_into(data.as_ref(), dst)
+}
+
+/// Read `dst.len()` elements starting at `offset` directly into uninitialized `dst`.
+///
+/// Guarantees every slot in `dst` is initialized on `Ok(())`.
+pub(super) fn read_and_decode_range_into_uninit<T: NcReadType>(
+    storage: &ClassicStorage,
+    offset: u64,
+    dst: &mut [MaybeUninit<T>],
+) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let byte_len = variable_data_bytes::<T>("classic read", dst.len())?;
+    if let Some(file_bytes) = storage.as_bytes() {
+        let start = crate::types::checked_usize_from_u64(offset, "classic byte offset")?;
+        let end = start
+            .checked_add(byte_len)
+            .ok_or_else(|| Error::InvalidData("classic byte range exceeds usize".to_string()))?;
+        return T::decode_bulk_be_into_uninit(subslice(file_bytes, start, end)?, dst);
+    }
+    if is_builtin_numeric::<T>() {
+        // SAFETY: `is_builtin_numeric::<T>()` guarantees `T` is a plain numeric
+        // primitive (no padding, all bit patterns valid), and `MaybeUninit<T>`
+        // matches `T`'s size and alignment.
+        let uninit_bytes = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), byte_len)
+        };
+        storage.read_range_into_uninit(offset, uninit_bytes)?;
+        if T::element_size() > 1 {
+            // SAFETY: `read_range_into_uninit` filled all `byte_len` bytes on `Ok(())`.
+            let init_bytes =
+                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
+            netcdf_core::byteswap::be_to_native_in_place(init_bytes, T::element_size());
+        }
+        return Ok(());
+    }
+    let data = storage.read_range(offset, byte_len)?;
+    T::decode_bulk_be_into_uninit(data.as_ref(), dst)
+}
+
+/// Destination slot abstraction sharing slab/span readers across `&mut [T]` and
+/// `&mut [MaybeUninit<T>]` without duplicating I/O or coalescing logic.
+pub(super) trait NcSlot<T: NcReadType>: Sized {
+    fn decode_slice(raw: &[u8], dst: &mut [Self]) -> Result<()>;
+    fn read_range(storage: &ClassicStorage, offset: u64, dst: &mut [Self]) -> Result<()>;
+}
+
+impl<T: NcReadType> NcSlot<T> for T {
+    fn decode_slice(raw: &[u8], dst: &mut [Self]) -> Result<()> {
+        T::decode_bulk_be_into(raw, dst)
+    }
+
+    fn read_range(storage: &ClassicStorage, offset: u64, dst: &mut [Self]) -> Result<()> {
+        read_and_decode_range_into(storage, offset, dst)
+    }
+}
+
+impl<T: NcReadType> NcSlot<T> for MaybeUninit<T> {
+    fn decode_slice(raw: &[u8], dst: &mut [Self]) -> Result<()> {
+        T::decode_bulk_be_into_uninit(raw, dst)
+    }
+
+    fn read_range(storage: &ClassicStorage, offset: u64, dst: &mut [Self]) -> Result<()> {
+        read_and_decode_range_into_uninit(storage, offset, dst)
+    }
+}
+
+/// Read `len` bytes at `offset` into reusable `scratch` without zero-fill and
+/// return the initialized byte slice.
+pub(super) fn read_window_into_scratch<'a>(
+    storage: &ClassicStorage,
+    offset: u64,
+    len: usize,
+    scratch: &'a mut Vec<MaybeUninit<u8>>,
+) -> Result<&'a [u8]> {
+    if scratch.len() < len {
+        let extra = len.saturating_sub(scratch.len());
+        scratch.try_reserve(extra).map_err(|_| {
+            Error::InvalidData(format!(
+                "cannot allocate {len} bytes for classic coalesced window"
+            ))
+        })?;
+        // SAFETY: capacity is reserved for `len` slots and `MaybeUninit` needs no initialization.
+        unsafe { scratch.set_len(len) };
+    }
+    let dst = scratch.get_mut(..len).ok_or_else(|| {
+        Error::InvalidData("classic coalesced window buffer too small".to_string())
+    })?;
+    storage.read_range_into_uninit(offset, dst)?;
+    // SAFETY: `read_range_into_uninit` filled all `len` bytes on `Ok(())`.
+    Ok(unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len) })
+}
 
 /// Trait for types that can be read from classic NetCDF data.
 pub trait NcReadType: Clone + Default + Send + 'static {
@@ -69,20 +267,22 @@ pub trait NcReadType: Clone + Default + Send + 'static {
     /// caller-provided destination buffer.
     fn decode_bulk_be_into(raw: &[u8], dst: &mut [Self]) -> Result<()> {
         let elem_size = Self::element_size();
-        let needed = dst.len().checked_mul(elem_size).ok_or_else(|| {
-            Error::InvalidData("classic decode byte count exceeds platform usize".to_string())
-        })?;
-        if raw.len() < needed {
-            return Err(Error::InvalidData(format!(
-                "need {} bytes for {} elements, got {}",
-                needed,
-                dst.len(),
-                raw.len()
-            )));
-        }
-        let bytes = raw.get(..needed).unwrap_or_default();
+        let bytes =
+            validate_decode_slice(raw, dst.len(), elem_size, std::any::type_name::<Self>())?;
         for (out, chunk) in dst.iter_mut().zip(bytes.chunks_exact(elem_size.max(1))) {
             *out = Self::from_be_bytes(chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Bulk decode elements from a contiguous big-endian byte slice into an
+    /// uninitialized destination buffer, initializing every slot on `Ok(())`.
+    fn decode_bulk_be_into_uninit(raw: &[u8], dst: &mut [MaybeUninit<Self>]) -> Result<()> {
+        let elem_size = Self::element_size();
+        let bytes =
+            validate_decode_slice(raw, dst.len(), elem_size, std::any::type_name::<Self>())?;
+        for (out, chunk) in dst.iter_mut().zip(bytes.chunks_exact(elem_size.max(1))) {
+            out.write(Self::from_be_bytes(chunk)?);
         }
         Ok(())
     }
@@ -96,14 +296,6 @@ macro_rules! impl_nc_read_type {
             }
 
             fn from_be_bytes(bytes: &[u8]) -> Result<Self> {
-                if bytes.len() < $size {
-                    return Err(Error::InvalidData(format!(
-                        "need {} bytes for {}, got {}",
-                        $size,
-                        stringify!($ty),
-                        bytes.len()
-                    )));
-                }
                 let arr = bytes
                     .get(..$size)
                     .and_then(|head| <[u8; $size]>::try_from(head).ok())
@@ -123,89 +315,62 @@ macro_rules! impl_nc_read_type {
             }
 
             fn decode_bulk_be(raw: &[u8], count: usize) -> Result<Vec<Self>> {
-                let total_bytes = count.checked_mul($size).ok_or_else(|| {
-                    Error::InvalidData(
-                        "classic decode byte count exceeds platform usize".to_string(),
-                    )
-                })?;
-                if raw.len() < total_bytes {
-                    return Err(Error::InvalidData(format!(
-                        "need {} bytes for {} elements of {}, got {}",
-                        total_bytes,
-                        count,
-                        stringify!($ty),
-                        raw.len()
-                    )));
-                }
-                let bytes = raw.get(..total_bytes).unwrap_or_default();
-                #[cfg(target_endian = "big")]
-                {
-                    let mut values = Vec::<$ty>::with_capacity(count);
-                    // SAFETY: `values` has capacity for `count` elements,
-                    // `raw` contains exactly `count * size_of::<$ty>()` bytes,
-                    // and numeric types admit every bit pattern.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            values.as_mut_ptr() as *mut u8,
-                            total_bytes,
-                        );
-                        values.set_len(count);
-                    }
-                    Ok(values)
-                }
-                #[cfg(target_endian = "little")]
-                {
-                    // LE host reading BE data: chunks_exact + byte-swap.
-                    Ok(bytes
-                        .chunks_exact($size)
-                        .map(|chunk| {
-                            let mut arr = [0u8; $size];
-                            arr.copy_from_slice(chunk);
-                            <$ty>::from_be_bytes(arr)
-                        })
-                        .collect())
-                }
+                let _ = validate_decode_slice(raw, count, $size, stringify!($ty))?;
+                let mut values = try_uninit_vec::<$ty>(count)?;
+                Self::decode_bulk_be_into_uninit(raw, &mut values)?;
+                // SAFETY: `decode_bulk_be_into_uninit` initialized all `count` slots.
+                Ok(unsafe { assume_init_vec(values) })
             }
 
             fn decode_bulk_be_into(raw: &[u8], dst: &mut [Self]) -> Result<()> {
-                let total_bytes = dst.len().checked_mul($size).ok_or_else(|| {
-                    Error::InvalidData(
-                        "classic decode byte count exceeds platform usize".to_string(),
-                    )
-                })?;
-                if raw.len() < total_bytes {
-                    return Err(Error::InvalidData(format!(
-                        "need {} bytes for {} elements of {}, got {}",
-                        total_bytes,
-                        dst.len(),
-                        stringify!($ty),
-                        raw.len()
-                    )));
+                let bytes = validate_decode_slice(raw, dst.len(), $size, stringify!($ty))?;
+                let total_bytes = bytes.len();
+                if total_bytes == 0 {
+                    return Ok(());
                 }
-                let bytes = raw.get(..total_bytes).unwrap_or_default();
-                #[cfg(target_endian = "big")]
-                {
-                    // SAFETY: `values` has capacity for `count` bytes and
-                    // `bytes` contains exactly `count` initialized bytes.
+                // SAFETY: `$ty` is a plain numeric primitive with no padding and
+                // `dst` holds `total_bytes` writable bytes.
+                let dst_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), total_bytes)
+                };
+                if $size == 1 {
+                    dst_bytes.copy_from_slice(bytes);
+                } else {
+                    netcdf_core::byteswap::copy_be_to_native(bytes, dst_bytes, $size);
+                }
+                Ok(())
+            }
+
+            fn decode_bulk_be_into_uninit(raw: &[u8], dst: &mut [MaybeUninit<Self>]) -> Result<()> {
+                let bytes = validate_decode_slice(raw, dst.len(), $size, stringify!($ty))?;
+                let total_bytes = bytes.len();
+                if total_bytes == 0 {
+                    return Ok(());
+                }
+                // SAFETY: `$ty` is a plain numeric primitive with no padding and
+                // `MaybeUninit<$ty>` matches its size and alignment.
+                let dst_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        dst.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                        total_bytes,
+                    )
+                };
+                if $size == 1 {
+                    // SAFETY: `bytes` has `total_bytes` readable bytes and `dst_bytes`
+                    // has `total_bytes` non-overlapping writable bytes.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             bytes.as_ptr(),
-                            dst.as_mut_ptr() as *mut u8,
+                            dst_bytes.as_mut_ptr().cast::<u8>(),
                             total_bytes,
                         );
                     }
-                    Ok(())
+                } else {
+                    let written =
+                        netcdf_core::byteswap::copy_be_to_native_uninit(bytes, dst_bytes, $size);
+                    debug_assert_eq!(written, total_bytes);
                 }
-                #[cfg(target_endian = "little")]
-                {
-                    for (out, chunk) in dst.iter_mut().zip(bytes.chunks_exact($size)) {
-                        let mut arr = [0u8; $size];
-                        arr.copy_from_slice(chunk);
-                        *out = <$ty>::from_be_bytes(arr);
-                    }
-                    Ok(())
-                }
+                Ok(())
             }
         }
     };
@@ -322,8 +487,10 @@ pub(crate) fn read_non_record_variable_from_storage<T: NcReadType>(
         max_read_bytes,
         &format!("variable '{}'", var.name),
     )?;
-    let data = storage.read_range(var.data_offset, total_bytes)?;
-    let values = T::decode_bulk_be(data.as_ref(), total_elements)?;
+    let mut values = try_uninit_vec::<T>(total_elements)?;
+    read_and_decode_range_into_uninit::<T>(storage, var.data_offset, &mut values)?;
+    // SAFETY: `read_and_decode_range_into_uninit` initialized all `total_elements` slots.
+    let values = unsafe { assume_init_vec(values) };
     let shape = checked_variable_shape(var)?;
 
     ArrayD::from_shape_vec(IxDyn(&shape), values)
@@ -456,9 +623,7 @@ pub(crate) fn read_non_record_variable_into_from_storage<T: NcReadType>(
         )));
     }
 
-    let total_bytes = variable_data_bytes::<T>(var.name.as_str(), total_elements)?;
-    let data = storage.read_range(var.data_offset, total_bytes)?;
-    T::decode_bulk_be_into(data.as_ref(), dst)
+    read_and_decode_range_into::<T>(storage, var.data_offset, dst)
 }
 
 /// Read the entire data for a record variable into an ndarray.
@@ -510,8 +675,16 @@ pub fn read_record_variable<T: NcReadType>(
         file_data.len() as u64,
     )?;
 
-    let mut values = vec![T::default(); total_elements];
-    read_record_variable_into(file_data, var, numrecs, record_stride, &mut values)?;
+    let mut values = try_uninit_vec::<T>(total_elements)?;
+    read_record_variable_into_slots::<T, MaybeUninit<T>>(
+        file_data,
+        var,
+        numrecs,
+        record_stride,
+        &mut values,
+    )?;
+    // SAFETY: `read_record_variable_into_slots` initialized all `total_elements` slots.
+    let values = unsafe { assume_init_vec(values) };
 
     ArrayD::from_shape_vec(IxDyn(&shape), values)
         .map_err(|e| Error::InvalidData(format!("failed to create array: {}", e)))
@@ -599,8 +772,16 @@ pub(crate) fn read_record_variable_from_storage<T: NcReadType>(
     let plan =
         prepare_record_variable_read::<T>(storage, var, numrecs, record_stride, max_read_bytes)?;
 
-    let mut values = vec![T::default(); plan.total_elements];
-    read_record_variable_into_from_storage(storage, var, numrecs, record_stride, &mut values)?;
+    let mut values = try_uninit_vec::<T>(plan.total_elements)?;
+    read_record_variable_into_slots_from_storage::<T, MaybeUninit<T>>(
+        storage,
+        var,
+        numrecs,
+        record_stride,
+        &mut values,
+    )?;
+    // SAFETY: `read_record_variable_into_slots_from_storage` initialized all slots.
+    let values = unsafe { assume_init_vec(values) };
 
     ArrayD::from_shape_vec(IxDyn(&plan.shape), values)
         .map_err(|e| Error::InvalidData(format!("failed to create array: {}", e)))
@@ -632,8 +813,16 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
     } = prepare_record_variable_read::<T>(storage, var, numrecs, record_stride, max_read_bytes)?;
     let policy = storage.parallel_read_policy();
     if logical_bytes < policy.min_bytes || numrecs_usize <= 1 {
-        let mut values = vec![T::default(); total_elements];
-        read_record_variable_into_from_storage(storage, var, numrecs, record_stride, &mut values)?;
+        let mut values = try_uninit_vec::<T>(total_elements)?;
+        read_record_variable_into_slots_from_storage::<T, MaybeUninit<T>>(
+            storage,
+            var,
+            numrecs,
+            record_stride,
+            &mut values,
+        )?;
+        // SAFETY: `read_record_variable_into_slots_from_storage` initialized all slots.
+        let values = unsafe { assume_init_vec(values) };
         return ArrayD::from_shape_vec(IxDyn(&shape), values)
             .map_err(|e| Error::InvalidData(format!("failed to create array: {}", e)));
     }
@@ -650,7 +839,7 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
                 "classic record chunk element count exceeds platform usize".to_string(),
             )
         })?;
-    let mut values = vec![T::default(); total_elements];
+    let mut values = try_uninit_vec::<T>(total_elements)?;
     let chunk_plan = RecordChunkReadPlan {
         var,
         record_stride,
@@ -667,8 +856,16 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
             let records = dst.len().checked_div(elements_per_record).ok_or_else(|| {
                 Error::InvalidData("classic record elements per record is zero".to_string())
             })?;
-            read_record_chunk_into::<T>(storage, &chunk_plan, first_record as u64, records, dst)
+            read_record_chunk_into::<T, MaybeUninit<T>>(
+                storage,
+                &chunk_plan,
+                first_record as u64,
+                records,
+                dst,
+            )
         })?;
+    // SAFETY: every disjoint chunk covering `values` succeeded and initialized all slots.
+    let values = unsafe { assume_init_vec(values) };
 
     ArrayD::from_shape_vec(IxDyn(&shape), values)
         .map_err(|e| Error::InvalidData(format!("failed to create array: {}", e)))
@@ -681,6 +878,16 @@ pub fn read_record_variable_into<T: NcReadType>(
     numrecs: u64,
     record_stride: u64,
     dst: &mut [T],
+) -> Result<()> {
+    read_record_variable_into_slots::<T, T>(file_data, var, numrecs, record_stride, dst)
+}
+
+fn read_record_variable_into_slots<T: NcReadType, S: NcSlot<T>>(
+    file_data: &[u8],
+    var: &NcVariable,
+    numrecs: u64,
+    record_stride: u64,
+    dst: &mut [S],
 ) -> Result<()> {
     if !var.is_record_var {
         return Err(Error::InvalidData(
@@ -763,7 +970,7 @@ pub fn read_record_variable_into<T: NcReadType>(
                 var.name
             ))
         })?;
-        T::decode_bulk_be_into(
+        S::decode_slice(
             subslice(file_data, rec_offset, rec_end)?,
             subslice_mut(dst, dst_start, dst_end)?,
         )?;
@@ -779,6 +986,16 @@ pub(crate) fn read_record_variable_into_from_storage<T: NcReadType>(
     numrecs: u64,
     record_stride: u64,
     dst: &mut [T],
+) -> Result<()> {
+    read_record_variable_into_slots_from_storage::<T, T>(storage, var, numrecs, record_stride, dst)
+}
+
+fn read_record_variable_into_slots_from_storage<T: NcReadType, S: NcSlot<T>>(
+    storage: &ClassicStorage,
+    var: &NcVariable,
+    numrecs: u64,
+    record_stride: u64,
+    dst: &mut [S],
 ) -> Result<()> {
     if !var.is_record_var {
         return Err(Error::InvalidData(
@@ -818,7 +1035,7 @@ pub(crate) fn read_record_variable_into_from_storage<T: NcReadType>(
         elements_per_record,
         bytes_per_record,
     };
-    read_strided_record_slabs_into::<T>(storage, &plan, 0, 1, numrecs_usize, dst)
+    read_strided_record_slabs_into::<T, S>(storage, &plan, 0, 1, numrecs_usize, dst)
 }
 
 pub(super) struct RecordRangeReadPlan {
@@ -833,13 +1050,13 @@ pub(super) struct RecordRangeReadPlan {
 /// Uses direct slice decoding for in-memory/mmap storage (zero per-record `Arc`
 /// clones or temporary allocations) and coalesces nearby slabs into bounded
 /// range windows on positional storage.
-pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
+pub(super) fn read_strided_record_slabs_into<T: NcReadType, S: NcSlot<T>>(
     storage: &ClassicStorage,
     plan: &RecordRangeReadPlan,
     first_record: u64,
     record_step: u64,
     records: usize,
-    dst: &mut [T],
+    dst: &mut [S],
 ) -> Result<()> {
     if records == 0 || plan.elements_per_record == 0 {
         return Ok(());
@@ -871,13 +1088,9 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
         )
         .ok_or_else(|| Error::InvalidData("classic record byte offset exceeds u64".into()))?;
 
-    // Fast path 1: contiguous packed records (single read + single bulk decode).
+    // Fast path 1: contiguous packed records (single direct read + in-place swap).
     if eff_stride == plan.bytes_per_record as u64 {
-        let total_bytes = records.checked_mul(plan.bytes_per_record).ok_or_else(|| {
-            Error::InvalidData("classic record contiguous byte count exceeds usize".into())
-        })?;
-        let data = storage.read_range(first_offset, total_bytes)?;
-        return T::decode_bulk_be_into(data.as_ref(), dst);
+        return S::read_range(storage, first_offset, dst);
     }
 
     // Fast path 2: in-memory or mmap backing borrows the file slice directly.
@@ -909,7 +1122,7 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
                 .ok_or_else(|| {
                     Error::InvalidData("classic record destination range exceeds usize".into())
                 })?;
-            T::decode_bulk_be_into(
+            S::decode_slice(
                 subslice(file_bytes, rec_start, rec_end)?,
                 subslice_mut(dst, dst_start, dst_end)?,
             )?;
@@ -917,7 +1130,7 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
         return Ok(());
     }
 
-    // Fast path 3: positional storage coalescing nearby record slabs into bounded windows.
+    // Fast path 3: positional storage coalescing nearby record slabs into a reusable window.
     let gap = eff_stride.saturating_sub(plan.bytes_per_record as u64);
     let can_coalesce = gap <= COALESCE_MAX_GAP_BYTES
         && plan.bytes_per_record <= COALESCE_MAX_WINDOW_BYTES
@@ -929,6 +1142,7 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
         let batch_cap = (max_extra.checked_div(eff_stride_usize).unwrap_or(0))
             .saturating_add(1)
             .max(1);
+        let mut scratch: Vec<MaybeUninit<u8>> = Vec::new();
         let mut ordinal = 0usize;
         while ordinal < records {
             let batch = records.saturating_sub(ordinal).min(batch_cap);
@@ -939,14 +1153,28 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
                 .ok_or_else(|| {
                     Error::InvalidData("classic coalesced window offset exceeds u64".into())
                 })?;
+            if batch == 1 {
+                let dst_start = ordinal
+                    .checked_mul(plan.elements_per_record)
+                    .ok_or_else(|| {
+                        Error::InvalidData("classic destination offset exceeds usize".into())
+                    })?;
+                let dst_end = dst_start
+                    .checked_add(plan.elements_per_record)
+                    .ok_or_else(|| {
+                        Error::InvalidData("classic destination range exceeds usize".into())
+                    })?;
+                S::read_range(storage, win_start, subslice_mut(dst, dst_start, dst_end)?)?;
+                ordinal = ordinal.saturating_add(1);
+                continue;
+            }
             let win_bytes = (batch.saturating_sub(1))
                 .checked_mul(eff_stride_usize)
                 .and_then(|span| span.checked_add(plan.bytes_per_record))
                 .ok_or_else(|| {
                     Error::InvalidData("classic coalesced window size exceeds usize".into())
                 })?;
-            let buf = storage.read_range(win_start, win_bytes)?;
-            let raw = buf.as_ref();
+            let raw = read_window_into_scratch(storage, win_start, win_bytes, &mut scratch)?;
             for inner in 0..batch {
                 let rel_start = inner.checked_mul(eff_stride_usize).ok_or_else(|| {
                     Error::InvalidData("classic coalesced record offset exceeds usize".into())
@@ -969,7 +1197,7 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
                     .ok_or_else(|| {
                         Error::InvalidData("classic destination range exceeds usize".into())
                     })?;
-                T::decode_bulk_be_into(
+                S::decode_slice(
                     subslice(raw, rel_start, rel_end)?,
                     subslice_mut(dst, dst_start, dst_end)?,
                 )?;
@@ -979,14 +1207,13 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
         return Ok(());
     }
 
-    // Fallback: sparse large-stride records read individually.
+    // Fallback: sparse large-stride records read directly into destination slots.
     for ordinal in 0..records {
         let rec_offset = first_offset
             .checked_add((ordinal as u64).checked_mul(eff_stride).ok_or_else(|| {
                 Error::InvalidData("classic record byte offset exceeds u64".into())
             })?)
             .ok_or_else(|| Error::InvalidData("classic record byte offset exceeds u64".into()))?;
-        let rec_slice = storage.read_range(rec_offset, plan.bytes_per_record)?;
         let dst_start = ordinal
             .checked_mul(plan.elements_per_record)
             .ok_or_else(|| {
@@ -997,7 +1224,7 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType>(
             .ok_or_else(|| {
                 Error::InvalidData("classic record destination range exceeds usize".into())
             })?;
-        T::decode_bulk_be_into(rec_slice.as_ref(), subslice_mut(dst, dst_start, dst_end)?)?;
+        S::read_range(storage, rec_offset, subslice_mut(dst, dst_start, dst_end)?)?;
     }
 
     Ok(())
@@ -1160,7 +1387,7 @@ pub(crate) fn read_contiguous_range_parallel<T: NcReadType>(
         .checked_div(elem_size)
         .unwrap_or(1)
         .max(1);
-    let mut values = vec![T::default(); total_elements];
+    let mut values = try_uninit_vec::<T>(total_elements)?;
     values
         .par_chunks_mut(elements_per_chunk)
         .enumerate()
@@ -1178,12 +1405,10 @@ pub(crate) fn read_contiguous_range_parallel<T: NcReadType>(
             let offset = base_offset.checked_add(byte_offset).ok_or_else(|| {
                 Error::InvalidData("classic parallel byte offset exceeds u64".to_string())
             })?;
-            let bytes = variable_data_bytes::<T>("parallel chunk", dst.len())?;
-            let data = storage.read_range(offset, bytes)?;
-            T::decode_bulk_be_into(data.as_ref(), dst)
+            read_and_decode_range_into_uninit::<T>(storage, offset, dst)
         })?;
-
-    Ok(values)
+    // SAFETY: every disjoint chunk covering `values` succeeded and initialized all slots.
+    Ok(unsafe { assume_init_vec(values) })
 }
 
 #[cfg(feature = "rayon")]
@@ -1195,12 +1420,12 @@ struct RecordChunkReadPlan<'a> {
 }
 
 #[cfg(feature = "rayon")]
-fn read_record_chunk_into<T: NcReadType>(
+fn read_record_chunk_into<T: NcReadType, S: NcSlot<T>>(
     storage: &ClassicStorage,
     plan: &RecordChunkReadPlan<'_>,
     first_record: u64,
     records: usize,
-    dst: &mut [T],
+    dst: &mut [S],
 ) -> Result<()> {
     if records == 0 {
         return Ok(());
@@ -1229,7 +1454,7 @@ fn read_record_chunk_into<T: NcReadType>(
         elements_per_record: plan.elements_per_record,
         bytes_per_record: plan.bytes_per_record,
     };
-    read_strided_record_slabs_into::<T>(storage, &range_plan, first_record, 1, records, dst)
+    read_strided_record_slabs_into::<T, S>(storage, &range_plan, first_record, 1, records, dst)
 }
 
 #[cfg(test)]

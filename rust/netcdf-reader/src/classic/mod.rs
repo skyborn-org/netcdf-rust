@@ -26,6 +26,7 @@ pub struct ClassicFile {
     pub(crate) root_group: NcGroup,
     pub(crate) storage: ClassicStorage,
     pub(crate) numrecs: u64,
+    pub(crate) record_stride: u64,
     pub(crate) max_read_bytes: usize,
 }
 
@@ -94,12 +95,14 @@ impl ClassicFile {
         storage: ClassicStorage,
         format: NcFormat,
     ) -> Result<Self> {
-        let (root_group, numrecs) = finalize_header(header, storage.len(), is_streaming)?;
+        let (root_group, numrecs, record_stride) =
+            finalize_header(header, storage.len(), is_streaming)?;
         Ok(ClassicFile {
             format,
             root_group,
             storage,
             numrecs,
+            record_stride,
             max_read_bytes: usize::MAX,
         })
     }
@@ -130,19 +133,21 @@ fn finalize_header(
     mut header: header::ClassicHeader,
     storage_len: u64,
     is_streaming: bool,
-) -> Result<(NcGroup, u64)> {
+) -> Result<(NcGroup, u64, u64)> {
     reject_unsupported_classic_features(&header)?;
 
-    if is_streaming {
-        header.numrecs = infer_streaming_numrecs(&header, storage_len)?;
+    let record_stride = if is_streaming {
+        let (numrecs, stride) = infer_streaming_numrecs(&header, storage_len)?;
+        header.numrecs = numrecs;
         header::apply_unlimited_dimension_size(
             &mut header.dimensions,
             &mut header.variables,
             header.numrecs,
         );
+        stride
     } else {
-        validate_record_extent(&header, storage_len)?;
-    }
+        validate_record_extent(&header, storage_len)?
+    };
 
     let numrecs = header.numrecs;
     let root_group = NcGroup {
@@ -153,11 +158,12 @@ fn finalize_header(
         groups: Vec::new(), // Classic format has no sub-groups.
     };
 
-    Ok((root_group, numrecs))
+    Ok((root_group, numrecs, record_stride))
 }
 
 /// Reject headers whose declared record count cannot fit in the file, so a
 /// tiny crafted header cannot drive huge record-buffer allocations later.
+/// Returns the computed record stride for caching on `ClassicFile`.
 fn validate_record_extent(header: &header::ClassicHeader, storage_len: u64) -> Result<u64> {
     let Some(record_data_start) = header
         .variables
@@ -184,10 +190,10 @@ fn validate_record_extent(header: &header::ClassicHeader, storage_len: u64) -> R
             header.numrecs
         )));
     }
-    Ok(record_bytes)
+    Ok(record_stride)
 }
 
-fn infer_streaming_numrecs(header: &header::ClassicHeader, storage_len: u64) -> Result<u64> {
+fn infer_streaming_numrecs(header: &header::ClassicHeader, storage_len: u64) -> Result<(u64, u64)> {
     let Some(record_data_start) = header
         .variables
         .iter()
@@ -195,15 +201,18 @@ fn infer_streaming_numrecs(header: &header::ClassicHeader, storage_len: u64) -> 
         .map(|var| var.data_offset)
         .min()
     else {
-        return Ok(0);
+        return Ok((0, 0));
     };
 
     let record_stride = data::compute_record_stride(&header.variables)?;
     if record_stride == 0 || storage_len <= record_data_start {
-        return Ok(0);
+        return Ok((0, record_stride));
     }
 
-    Ok((storage_len - record_data_start) / record_stride)
+    Ok((
+        (storage_len - record_data_start) / record_stride,
+        record_stride,
+    ))
 }
 
 fn reject_unsupported_classic_features(header: &header::ClassicHeader) -> Result<()> {
