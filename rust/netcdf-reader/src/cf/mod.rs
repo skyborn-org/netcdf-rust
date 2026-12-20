@@ -95,15 +95,19 @@ pub use subsampling::{
     SubsamplingPrecision, TiePointMappingEntry,
 };
 pub use time::{
-    decode_char_times, decode_day_as_format, decode_string_times,
-    decode_time_coordinate_values_exact, decode_time_exact, decode_timedelta, decode_timedeltas,
-    decode_times_exact, discover_forecast_time_pair, discover_time_coordinates,
-    discover_time_coordinates_with_errors, discover_time_variables,
+    decode_char_times, decode_datetimes_to_epoch, decode_day_as_format,
+    decode_day_as_format_i128_to_epoch, decode_day_as_format_to_epoch, decode_day_as_formats,
+    decode_day_as_formats_i128, decode_string_times, decode_time_coordinate_values_exact,
+    decode_time_exact, decode_timedelta, decode_timedeltas, decode_timedeltas_i128_to_epoch,
+    decode_timedeltas_to_epoch, decode_times_exact, decode_times_i128_exact,
+    decode_times_i128_to_epoch, decode_times_to_epoch, discover_forecast_time_pair,
+    discover_time_coordinates, discover_time_coordinates_with_errors, discover_time_variables,
     discover_variable_time_coordinate, is_char_time_variable, parse_datetime_string,
     parse_time_kind, parse_time_units, parse_time_units_legacy, time_kind_from_variable,
     time_ref_from_variable, CfCalendar, CfDate, CfDateTime, CfTimeCoordinate,
     CfTimeCoordinatesWithErrors, CfTimeKind, CfTimeOfDay, CfTimeRef, CfTimeUnit, CfTimeVariable,
-    CfTimeVariablesWithErrors,
+    CfTimeVariablesWithErrors, EpochDecodeOutcome, EpochFallback, EpochFallbackReason,
+    EpochTimeUnit, EpochTimeUnitRequest,
 };
 pub use vertical::{
     compute_vertical_coordinate, evaluate_vertical_formula, NamedField, VerticalFormula,

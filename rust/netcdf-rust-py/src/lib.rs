@@ -21,6 +21,7 @@ mod cdl;
 mod cf;
 mod cf_lint;
 mod compare;
+mod dlpack;
 mod indexing;
 mod mf;
 mod ops;
@@ -1485,15 +1486,138 @@ impl NcFileHandle {
         cf::variable_time_coordinate(py, &self.file, &full_path)
     }
 
-    #[pyo3(signature = (name, group_path=None))]
+    #[pyo3(signature = (group_path=None))]
+    fn cf_time_variables<'py>(
+        &self,
+        py: Python<'py>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyTuple>> {
+        cf::time_variables(py, &self.file, group_path)
+    }
+
+    #[pyo3(signature = (name, group_path=None, time_unit=None, allow_rounding=false))]
     fn decode_cf_time_variable<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         group_path: Option<&str>,
+        time_unit: Option<&str>,
+        allow_rounding: bool,
     ) -> PyResult<Py<PyTuple>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        cf::decode_time_variable(py, &self.file, full_path, self.effective_threads())
+        cf::decode_time_variable(
+            py,
+            &self.file,
+            full_path,
+            self.effective_threads(),
+            time_unit,
+            allow_rounding,
+        )
+    }
+
+    #[pyo3(signature = (name, group_path=None, time_unit="ns", allow_rounding=false))]
+    fn decode_cf_time_variable_checked<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+        time_unit: &str,
+        allow_rounding: bool,
+    ) -> PyResult<Py<PyTuple>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        cf::decode_time_variable_checked(
+            py,
+            &self.file,
+            full_path,
+            self.effective_threads(),
+            time_unit,
+            allow_rounding,
+        )
+    }
+
+    #[pyo3(signature = (name, group_path=None, time_unit=None, allow_rounding=false))]
+    fn decode_wrf_times<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+        time_unit: Option<&str>,
+        allow_rounding: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        cf::decode_wrf_times(py, &self.file, full_path, time_unit, allow_rounding)
+    }
+
+    #[pyo3(signature = (name, group_path=None, selections=None, order="C", read_only=false))]
+    fn read_tensor(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        group_path: Option<&str>,
+        selections: Option<Vec<(bool, u64, u64, u64)>>,
+        order: &str,
+        read_only: bool,
+    ) -> PyResult<dlpack::DlpackTensor> {
+        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
+        dlpack::read_tensor(
+            py,
+            &self.file,
+            full_path,
+            parsed,
+            order,
+            read_only,
+            self.effective_threads(),
+        )
+    }
+
+    #[pyo3(signature = (name, group_path=None, selections=None, order="C", read_only=false, max_version=None, copy=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors DLPack v1.0 export options together with optional hyperslab selection"
+    )]
+    fn read_dlpack<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+        selections: Option<Vec<(bool, u64, u64, u64)>>,
+        order: &str,
+        read_only: bool,
+        max_version: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
+        dlpack::read_dlpack(
+            py,
+            &self.file,
+            full_path,
+            parsed,
+            order,
+            read_only,
+            max_version,
+            copy,
+            self.effective_threads(),
+        )
+    }
+}
+
+type OptionalSelection = Option<(NcSliceInfo, Vec<usize>)>;
+
+impl NcFileHandle {
+    fn resolve_optional_selections(
+        &self,
+        name: &str,
+        group_path: Option<&str>,
+        selections: Option<Vec<(bool, u64, u64, u64)>>,
+    ) -> PyResult<(String, OptionalSelection)> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let parsed = if let Some(sels) = selections {
+            let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+            Some(parse_selections(sels, &var.shape(), &full_path)?)
+        } else {
+            None
+        };
+        Ok((full_path, parsed))
     }
 }
 
@@ -1507,6 +1631,7 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cf::register(m)?;
     cf_lint::register(m)?;
     compare::register(m)?;
+    dlpack::register(m)?;
     mf::register(m)?;
     ops::register(m)?;
     planner::register(m)?;
