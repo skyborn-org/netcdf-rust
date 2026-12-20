@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
+use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards, PositionalReader};
 use lru::LruCache;
 use memmap2::Mmap;
 use parking_lot::{Condvar, Mutex};
@@ -213,6 +214,21 @@ pub trait Storage: Send + Sync {
     /// Implemented on Linux for [`MmapStorage`] (`MADV_DONTNEED`) and
     /// [`FileStorage`] (`POSIX_FADV_DONTNEED`); compile-time no-op elsewhere.
     fn release_range(&self, _offset: u64, _len: usize) {}
+
+    /// Classified filesystem backing this storage, if file-backed.
+    fn filesystem_kind(&self) -> FilesystemKind {
+        FilesystemKind::Unknown
+    }
+
+    /// Stable lowercase label identifying this storage backend.
+    fn storage_kind(&self) -> &'static str {
+        "custom"
+    }
+
+    /// Active advisory file-locking mode, if applicable.
+    fn file_locking_mode(&self) -> FileLockingMode {
+        FileLockingMode::None
+    }
 }
 
 pub type DynStorage = Arc<dyn Storage>;
@@ -270,6 +286,18 @@ impl Storage for OffsetStorage {
         if let Some(position) = offset.checked_add(self.base) {
             self.inner.release_range(position, len);
         }
+    }
+
+    fn filesystem_kind(&self) -> FilesystemKind {
+        self.inner.filesystem_kind()
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        self.inner.storage_kind()
+    }
+
+    fn file_locking_mode(&self) -> FileLockingMode {
+        self.inner.file_locking_mode()
     }
 }
 
@@ -383,17 +411,31 @@ impl Storage for BytesStorage {
     fn is_zero_copy(&self) -> bool {
         true
     }
+
+    fn storage_kind(&self) -> &'static str {
+        "bytes"
+    }
 }
 
 /// In-memory storage backed by a read-only memory map.
 pub struct MmapStorage {
     mmap: Arc<Mmap>,
+    guards: Option<MmapGuards>,
 }
 
 impl MmapStorage {
     pub fn new(mmap: Mmap) -> Self {
         Self {
             mmap: Arc::new(mmap),
+            guards: None,
+        }
+    }
+
+    /// Wrap a read-only memory map with process-local access and optional lock guards.
+    pub fn with_guards(mmap: Mmap, guards: MmapGuards) -> Self {
+        Self {
+            mmap: Arc::new(mmap),
+            guards: Some(guards),
         }
     }
 }
@@ -435,83 +477,138 @@ impl Storage for MmapStorage {
         #[cfg(not(target_os = "linux"))]
         let _ = (offset, len);
     }
+
+    fn filesystem_kind(&self) -> FilesystemKind {
+        self.guards
+            .as_ref()
+            .map_or(FilesystemKind::Unknown, |g| g.filesystem_kind)
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        "mmap"
+    }
+
+    fn file_locking_mode(&self) -> FileLockingMode {
+        self.guards
+            .as_ref()
+            .map_or(FileLockingMode::None, |g| g.locking_mode)
+    }
 }
 
 /// File-backed storage that serves explicit byte ranges via positional reads.
 pub struct FileStorage {
-    file: Arc<File>,
-    len: u64,
+    reader: PositionalReader,
 }
 
 impl FileStorage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
-        Self::from_file(file)
+        Self::open_with_policy(path, FileOpenPolicy::default())
+    }
+
+    /// Open a file using explicit locking, retry, and snapshot-drift policies.
+    pub fn open_with_policy(path: impl AsRef<Path>, policy: FileOpenPolicy) -> Result<Self> {
+        Ok(Self {
+            reader: PositionalReader::open(path.as_ref(), policy)?,
+        })
     }
 
     pub fn from_file(file: File) -> Result<Self> {
-        let len = file.metadata()?.len();
+        Self::from_file_with_policy(file, None, FileOpenPolicy::default())
+    }
+
+    /// Adopt an already-opened [`File`] using explicit safety and HPC I/O policies.
+    pub fn from_file_with_policy(
+        file: File,
+        path: Option<&Path>,
+        policy: FileOpenPolicy,
+    ) -> Result<Self> {
         Ok(Self {
-            file: Arc::new(file),
-            len,
+            reader: PositionalReader::from_file(file, path, policy)?,
         })
     }
 }
 
 impl Storage for FileStorage {
     fn len(&self) -> u64 {
-        self.len
+        self.reader.len()
     }
 
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
-        check_storage_range(self.len, offset, len)?;
+        if let Err(err) = check_storage_range(self.reader.len(), offset, len) {
+            self.reader.verify_snapshot_after_eof()?;
+            return Err(err);
+        }
         let mut buf = vec![0u8; len];
-        read_exact_at(self.file.as_ref(), &mut buf, offset)?;
+        self.reader.read_exact_at(offset, &mut buf)?;
         Ok(StorageBuffer::from_vec(buf))
     }
 
     fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-        check_storage_range(self.len, offset, dst.len())?;
+        if let Err(err) = check_storage_range(self.reader.len(), offset, dst.len()) {
+            self.reader.verify_snapshot_after_eof()?;
+            return Err(err);
+        }
         if dst.is_empty() {
             return Ok(());
         }
-        read_exact_at(self.file.as_ref(), dst, offset)?;
+        self.reader.read_exact_at(offset, dst)?;
         Ok(())
     }
 
     fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
-        check_storage_range(self.len, offset, dst.len())?;
+        if let Err(err) = check_storage_range(self.reader.len(), offset, dst.len()) {
+            self.reader.verify_snapshot_after_eof()?;
+            return Err(err);
+        }
         if dst.is_empty() {
             return Ok(());
         }
-        read_exact_at_uninit(self.file.as_ref(), dst, offset)?;
+        self.reader.read_exact_at_uninit(offset, dst)?;
         Ok(())
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
         #[cfg(target_os = "linux")]
-        advise_file(
-            self.file.as_ref(),
-            self.len,
-            offset,
-            len,
-            libc::POSIX_FADV_WILLNEED,
-        );
+        {
+            let file = self.reader.file();
+            advise_file(
+                file.as_ref(),
+                self.reader.len(),
+                offset,
+                len,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         let _ = (offset, len);
     }
 
     fn release_range(&self, offset: u64, len: usize) {
         #[cfg(target_os = "linux")]
-        advise_file(
-            self.file.as_ref(),
-            self.len,
-            offset,
-            len,
-            libc::POSIX_FADV_DONTNEED,
-        );
+        {
+            let file = self.reader.file();
+            advise_file(
+                file.as_ref(),
+                self.reader.len(),
+                offset,
+                len,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         let _ = (offset, len);
+    }
+
+    fn filesystem_kind(&self) -> FilesystemKind {
+        self.reader.filesystem_kind()
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        "file"
+    }
+
+    fn file_locking_mode(&self) -> FileLockingMode {
+        self.reader.file_locking_mode()
     }
 }
 
@@ -626,6 +723,10 @@ impl Storage for RangeRequestStorage {
             });
         }
         Ok(StorageBuffer::from_vec(bytes))
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        "range_request"
     }
 }
 
@@ -794,6 +895,18 @@ impl Storage for BlockCacheStorage {
         self.inner.release_range(offset, len);
     }
 
+    fn filesystem_kind(&self) -> FilesystemKind {
+        self.inner.filesystem_kind()
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        "block_cache"
+    }
+
+    fn file_locking_mode(&self) -> FileLockingMode {
+        self.inner.file_locking_mode()
+    }
+
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
         let end = check_storage_range(self.len(), offset, len)?;
         if len == 0 {
@@ -937,105 +1050,6 @@ fn copy_slice_to_uninit(src: &[u8], offset: u64, dst: &mut [MaybeUninit<u8>]) ->
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn read_exact_at_uninit(
-    file: &File,
-    mut buf: &mut [MaybeUninit<u8>],
-    mut offset: u64,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let fd = file.as_raw_fd();
-    while !buf.is_empty() {
-        let off = libc::off_t::try_from(offset).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
-        })?;
-        // SAFETY: `fd` is a valid open file descriptor owned by `file`, and `buf`
-        // points to `buf.len()` writable bytes (possibly uninitialized). `pread`
-        // only writes bytes in `0..n` on success without reading uninitialized memory.
-        let rc =
-            unsafe { libc::pread(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), off) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        let n = rc as usize;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            ));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn read_exact_at_uninit(
-    file: &File,
-    buf: &mut [MaybeUninit<u8>],
-    offset: u64,
-) -> std::io::Result<()> {
-    buf.fill(MaybeUninit::new(0));
-    // SAFETY: all bytes were just initialized to zero.
-    let init = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len()) };
-    read_exact_at(file, init, offset)
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-
-    while !buf.is_empty() {
-        let n = file.read_at(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            ));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-
-    while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            ));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
-/// Fallback for targets without a positional file-read syscall (in
-/// practice `wasm32-unknown-unknown` and similar no-OS targets).
-/// `FileStorage` is never instantiated there because there is no
-/// `std::fs::File`-backed flow; this stub keeps the crate linkable
-/// when only `BytesStorage` / `MmapStorage` are used.
-#[cfg(not(any(unix, windows)))]
-fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "FileStorage is unavailable on this target; use BytesStorage or Hdf5File::from_bytes",
-    ))
 }
 
 #[cfg(test)]

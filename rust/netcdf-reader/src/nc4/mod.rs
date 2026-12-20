@@ -245,6 +245,33 @@ impl Nc4File {
         Nc4File::from_hdf5(hdf5, metadata_mode)
     }
 
+    /// Open a NetCDF-4 file by adopting an already-opened [`std::fs::File`] without reopening.
+    pub fn open_from_file(
+        file: std::fs::File,
+        path: Option<&Path>,
+        options: crate::NcOpenOptions,
+    ) -> Result<Self> {
+        let metadata_mode = options.metadata_mode;
+        let storage_mode = crate::to_hdf5_storage_mode(options.storage_mode);
+        let hdf5 = Hdf5File::open_from_file(file, path, storage_mode, options.into())?;
+        Nc4File::from_hdf5(hdf5, metadata_mode)
+    }
+
+    /// Classified filesystem kind backing this file, if opened from disk.
+    pub fn filesystem_kind(&self) -> io_guard::FilesystemKind {
+        self.hdf5.filesystem_kind()
+    }
+
+    /// Resolved storage backend label (`"file"`, `"mmap"`, `"block_cache"`, `"bytes"`, ...).
+    pub fn storage_kind(&self) -> &'static str {
+        self.hdf5.storage_kind()
+    }
+
+    /// Active advisory file-locking mode for this file handle.
+    pub fn file_locking_mode(&self) -> io_guard::FileLockingMode {
+        self.hdf5.file_locking_mode()
+    }
+
     /// Open a NetCDF-4 file from in-memory bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Self::from_bytes_with_options(data, crate::NcOpenOptions::default())

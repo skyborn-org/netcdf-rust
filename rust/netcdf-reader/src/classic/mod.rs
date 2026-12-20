@@ -11,7 +11,9 @@ pub mod variable;
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
+use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards};
 use memmap2::Mmap;
 
 use crate::error::{Error, Result};
@@ -33,10 +35,24 @@ pub struct ClassicFile {
 impl ClassicFile {
     /// Open a classic NetCDF file from disk using memory-mapping.
     pub fn open(path: &Path, format: NcFormat) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = Arc::new(File::open(path)?);
+        let guards =
+            io_guard::guard_mmap_file(Arc::clone(&file), Some(path), FileOpenPolicy::default())?;
         // SAFETY: read-only mapping; caller must not modify the file concurrently.
-        let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_mmap(mmap, format)
+        let mmap = unsafe { Mmap::map(file.as_ref())? };
+        Self::from_mmap_with_guards(mmap, guards, format)
+    }
+
+    /// Open a classic NetCDF file from an existing memory map with access/lock guards.
+    pub fn from_mmap_with_guards(mmap: Mmap, guards: MmapGuards, format: NcFormat) -> Result<Self> {
+        let is_streaming = header::has_streaming_numrecs(&mmap, format);
+        let header = header::parse_header(&mmap, format)?;
+        Self::from_parsed(
+            header,
+            is_streaming,
+            ClassicStorage::from_mmap_with_guards(mmap, guards),
+            format,
+        )
     }
 
     /// Open a classic NetCDF file from in-memory bytes.
@@ -72,8 +88,18 @@ impl ClassicFile {
     }
 
     /// Open a classic NetCDF file from an already-opened file handle using positional reads.
-    pub fn from_file(file: File, len: u64, format: NcFormat) -> Result<Self> {
-        let storage = ClassicStorage::from_file(file, len);
+    pub fn from_file(file: File, _len: u64, format: NcFormat) -> Result<Self> {
+        Self::from_file_with_policy(file, None, format, FileOpenPolicy::default())
+    }
+
+    /// Open a classic NetCDF file from an already-opened file handle with explicit I/O policies.
+    pub fn from_file_with_policy(
+        file: File,
+        path: Option<&Path>,
+        format: NcFormat,
+        policy: FileOpenPolicy,
+    ) -> Result<Self> {
+        let storage = ClassicStorage::from_file_with_policy(file, path, policy)?;
         let (header, is_streaming) = parse_header_from_storage(&storage, format)?;
         Self::from_parsed(header, is_streaming, storage, format)
     }
@@ -126,6 +152,21 @@ impl ClassicFile {
     /// Number of records in the unlimited dimension.
     pub fn numrecs(&self) -> u64 {
         self.numrecs
+    }
+
+    /// Classified filesystem backing this classic file, if opened from disk.
+    pub fn filesystem_kind(&self) -> FilesystemKind {
+        self.storage.filesystem_kind()
+    }
+
+    /// Resolved storage backend label (`"file"`, `"mmap"`, `"block_cache"`, `"bytes"`, ...).
+    pub fn storage_kind(&self) -> &'static str {
+        self.storage.storage_kind()
+    }
+
+    /// Active advisory file-locking mode for this classic file handle.
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        self.storage.file_locking_mode()
     }
 }
 

@@ -6,9 +6,12 @@
 //! and patches dataset headers plus the superblock on [`StreamingHdf5Writer::finish`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 
 use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
+use io_guard::{FileLockingMode, WriterGuards};
 
 use crate::alignment::AlignmentHint;
 use crate::filters::encode_chunks_indexed;
@@ -211,16 +214,76 @@ pub struct StreamingHdf5Writer<W: Write + Seek> {
     name_to_id: BTreeMap<String, StreamingDatasetId>,
     alignment: Option<AlignmentHint>,
     track_creation_order: bool,
+    guards: Option<WriterGuards>,
+}
+
+impl StreamingHdf5Writer<File> {
+    /// Create/overwrite an HDF5 file at `path` only after acquiring an exclusive
+    /// in-process write lease, preventing truncation of any active reader's file.
+    pub fn create_path(
+        path: impl AsRef<Path>,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        options: WriteOptions,
+    ) -> Result<Self> {
+        Self::create_path_with_locking(
+            path,
+            datasets,
+            root_attributes,
+            group_attributes,
+            options,
+            None,
+        )
+    }
+
+    /// Same as [`Self::create_path`] with an explicit advisory write-locking mode.
+    pub fn create_path_with_locking(
+        path: impl AsRef<Path>,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        options: WriteOptions,
+        locking: Option<FileLockingMode>,
+    ) -> Result<Self> {
+        let (file, guards) = io_guard::open_writer_for_overwrite(path.as_ref(), locking)?;
+        Self::create_with_guards(
+            file,
+            datasets,
+            root_attributes,
+            group_attributes,
+            options,
+            Some(guards),
+        )
+    }
 }
 
 impl<W: Write + Seek> StreamingHdf5Writer<W> {
     /// Initialize a streaming HDF5 file on `sink` with the given schema.
     pub fn create(
+        sink: W,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        options: WriteOptions,
+    ) -> Result<Self> {
+        Self::create_with_guards(
+            sink,
+            datasets,
+            root_attributes,
+            group_attributes,
+            options,
+            None,
+        )
+    }
+
+    fn create_with_guards(
         mut sink: W,
         datasets: Vec<StreamingDatasetDef>,
         root_attributes: Vec<AttributeBuilder>,
         group_attributes: Vec<GroupAttributeBuilder>,
         options: WriteOptions,
+        guards: Option<WriterGuards>,
     ) -> Result<Self> {
         if options.variant != Hdf5Variant::Modern {
             return Err(Error::UnsupportedFeature(format!(
@@ -684,7 +747,15 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             name_to_id,
             alignment: active_alignment,
             track_creation_order: track_order,
+            guards,
         })
+    }
+
+    /// Active advisory write-locking mode, if opened via [`Self::create_path`].
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        self.guards
+            .as_ref()
+            .map_or(FileLockingMode::None, |g| g.locking_mode)
     }
 
     pub fn dataset_id(&self, name: &str) -> Option<StreamingDatasetId> {

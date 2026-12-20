@@ -52,8 +52,13 @@ pub use hdf5_reader::{
     BlockCacheStats, BlockCacheStorage, BytesStorage, ChunkCacheConfig, ChunkCacheStats,
     ChunkManifest, ChunkSlicePlan, Dataset, DatasetChunk, DatasetChunkIterator,
     ExternalFileResolver, ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
-    FilesystemExternalLinkResolver, ManifestLayout, MmapStorage, RangeRequestStorage, Storage,
+    FilesystemExternalLinkResolver, ManifestLayout, RangeRequestStorage, Storage,
     StorageBuffer, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+};
+pub use io_guard::{
+    global_registry, AccessMode, ConsistencyPolicy, FileAccessLease, FileAccessRegistry, FileId,
+    FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind, GuardError, IoRetryPolicy,
+    ResolvedStorageKind,
 };
 pub use types::*;
 pub use unpack::UnpackDtype;
@@ -65,7 +70,6 @@ pub use user_defined::{
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-#[cfg(feature = "netcdf4")]
 use std::sync::Arc;
 
 use memmap2::Mmap;
@@ -1984,23 +1988,6 @@ fn copy_decoded_into_slice<T: Copy>(arr: &ArrayD<T>, dst: &mut [T]) -> Result<()
     Ok(())
 }
 
-#[cfg(feature = "netcdf4")]
-fn storage_from_file(file: File, mode: NcStorageMode) -> Result<DynStorage> {
-    match mode {
-        NcStorageMode::Mmap => {
-            // SAFETY: caller opted into read-only memory mapping via `NcStorageMode::Mmap`;
-            // file must not be concurrently modified or truncated.
-            let mmap = unsafe { Mmap::map(&file)? };
-            Ok(Arc::new(MmapStorage::new(mmap)))
-        }
-        NcStorageMode::BlockCache => {
-            let inner: DynStorage = Arc::new(FileStorage::from_file(file)?);
-            Ok(Arc::new(BlockCacheStorage::with_defaults(inner)))
-        }
-        NcStorageMode::Auto | NcStorageMode::File => Ok(Arc::new(FileStorage::from_file(file)?)),
-    }
-}
-
 /// Return the active Rayon thread-pool width (`1` when compiled without `rayon`).
 #[inline]
 pub fn active_rayon_threads() -> usize {
@@ -2073,6 +2060,16 @@ pub struct NcOpenOptions {
     /// Optional maximum decompressed byte budget for compressed/archive containers.
     #[cfg(feature = "archive")]
     pub max_archive_bytes: Option<usize>,
+    /// Advisory file-locking mode for disk opens. `None` checks
+    /// `HDF5_USE_FILE_LOCKING` and defaults to lockless [`FileLockingMode::None`].
+    pub file_locking: Option<FileLockingMode>,
+    /// Policy when an HDF5 superblock signals a writer in progress (NC4 only).
+    pub consistency_policy: ConsistencyPolicy,
+    /// Bounded retry policy for transient `EINTR` / `EAGAIN` / optional `ESTALE`.
+    pub retry_policy: IoRetryPolicy,
+    /// Check snapshot metadata before every positional read rather than only on
+    /// unexpected short reads / EOF.
+    pub strict_snapshot: bool,
 }
 
 #[cfg(feature = "netcdf4")]
@@ -2097,6 +2094,10 @@ impl From<NcOpenOptions> for hdf5_reader::OpenOptions {
             max_chunk_bytes: options.max_chunk_bytes,
             max_read_bytes: options.max_read_bytes,
             max_object_header_bytes: options.max_object_header_bytes,
+            file_locking: options.file_locking,
+            consistency_policy: options.consistency_policy,
+            retry_policy: options.retry_policy,
+            strict_snapshot: options.strict_snapshot,
         }
     }
 }
@@ -2106,6 +2107,38 @@ impl NcOpenOptions {
     pub fn with_storage_mode(mut self, storage_mode: NcStorageMode) -> Self {
         self.storage_mode = storage_mode;
         self
+    }
+
+    /// Set [`NcOpenOptions::file_locking`].
+    pub fn with_file_locking(mut self, locking: FileLockingMode) -> Self {
+        self.file_locking = Some(locking);
+        self
+    }
+
+    /// Set [`NcOpenOptions::consistency_policy`].
+    pub fn with_consistency_policy(mut self, policy: ConsistencyPolicy) -> Self {
+        self.consistency_policy = policy;
+        self
+    }
+
+    /// Set [`NcOpenOptions::retry_policy`].
+    pub fn with_retry_policy(mut self, retry_policy: IoRetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Set [`NcOpenOptions::strict_snapshot`].
+    pub fn with_strict_snapshot(mut self, strict_snapshot: bool) -> Self {
+        self.strict_snapshot = strict_snapshot;
+        self
+    }
+
+    fn file_open_policy(&self) -> FileOpenPolicy {
+        FileOpenPolicy {
+            locking: self.file_locking,
+            retry: self.retry_policy,
+            strict_snapshot: self.strict_snapshot,
+        }
     }
 
     /// Set [`NcOpenOptions::max_read_bytes`].
@@ -2185,11 +2218,42 @@ impl Default for NcOpenOptions {
             archive_member: None,
             #[cfg(feature = "archive")]
             max_archive_bytes: None,
+            file_locking: None,
+            consistency_policy: ConsistencyPolicy::Ignore,
+            retry_policy: IoRetryPolicy::default(),
+            strict_snapshot: false,
         }
     }
 }
 
 impl NcFile {
+    /// Classified filesystem kind backing this file, if opened from disk.
+    pub fn filesystem_kind(&self) -> FilesystemKind {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.filesystem_kind(),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.filesystem_kind(),
+        }
+    }
+
+    /// Resolved storage backend label (`"file"`, `"mmap"`, `"block_cache"`, `"bytes"`, ...).
+    pub fn storage_kind(&self) -> &'static str {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.storage_kind(),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.storage_kind(),
+        }
+    }
+
+    /// Active advisory file-locking mode for this file handle.
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.file_locking_mode(),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.file_locking_mode(),
+        }
+    }
+
     /// Open a NetCDF file with an explicit storage mode and options.
     pub fn open_with_storage_mode(
         path: impl AsRef<Path>,
@@ -2253,7 +2317,8 @@ impl NcFile {
         let path = resolved_path.as_path();
         #[cfg(not(feature = "archive"))]
         let path = path_ref;
-        let mut file = File::open(path)?;
+        let file_policy = options.file_open_policy();
+        let mut file = io_guard::open_file_with_retry(path, options.retry_policy)?;
         let (magic, n) = read_magic_prefix(&mut file)?;
         let len = file.metadata()?.len();
         #[cfg(feature = "archive")]
@@ -2290,26 +2355,46 @@ impl NcFile {
                 // Reuse the already-opened file handle across every storage mode (single open).
                 let classic = match options.storage_mode {
                     NcStorageMode::Mmap => {
+                        let file_arc = Arc::new(file);
+                        let guards = io_guard::guard_mmap_file(
+                            Arc::clone(&file_arc),
+                            Some(path),
+                            file_policy,
+                        )?;
                         // SAFETY: caller opted into read-only memory mapping via `NcStorageMode::Mmap`;
                         // file must not be concurrently modified or truncated.
-                        let mmap = unsafe { Mmap::map(&file)? };
-                        classic::ClassicFile::from_mmap(mmap, format)?
+                        let mmap = unsafe { Mmap::map(file_arc.as_ref())? };
+                        classic::ClassicFile::from_mmap_with_guards(mmap, guards, format)?
                     }
                     NcStorageMode::BlockCache => {
                         #[cfg(feature = "netcdf4")]
                         {
-                            let inner: DynStorage = Arc::new(FileStorage::from_file(file)?);
+                            let inner: DynStorage = Arc::new(FileStorage::from_file_with_policy(
+                                file,
+                                Some(path),
+                                file_policy,
+                            )?);
                             let cached: DynStorage =
                                 Arc::new(BlockCacheStorage::with_defaults(inner));
                             classic::ClassicFile::from_storage(cached, format)?
                         }
                         #[cfg(not(feature = "netcdf4"))]
                         {
-                            classic::ClassicFile::from_file(file, len, format)?
+                            classic::ClassicFile::from_file_with_policy(
+                                file,
+                                Some(path),
+                                format,
+                                file_policy,
+                            )?
                         }
                     }
                     NcStorageMode::Auto | NcStorageMode::File => {
-                        classic::ClassicFile::from_file(file, len, format)?
+                        classic::ClassicFile::from_file_with_policy(
+                            file,
+                            Some(path),
+                            format,
+                            file_policy,
+                        )?
                     }
                 }
                 .with_max_read_bytes(options.max_read_bytes);
@@ -2321,8 +2406,7 @@ impl NcFile {
             NcFormat::Nc4 | NcFormat::Nc4Classic => {
                 #[cfg(feature = "netcdf4")]
                 {
-                    let storage = storage_from_file(file, options.storage_mode)?;
-                    let nc4 = nc4::Nc4File::from_storage_with_options(storage, options)?;
+                    let nc4 = nc4::Nc4File::open_from_file(file, Some(path), options)?;
                     Ok(NcFile::from_nc4(nc4))
                 }
                 #[cfg(not(feature = "netcdf4"))]

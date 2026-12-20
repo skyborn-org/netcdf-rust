@@ -1,0 +1,472 @@
+//! Bounded exponential backoff retries for transient parallel-filesystem errors.
+
+use std::fs::File;
+use std::io;
+use std::mem::MaybeUninit;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::snapshot::{check_snapshot, FileSnapshot};
+use crate::{GuardError, Result};
+
+/// Safety ceiling on consecutive `EINTR` retries so fault-injecting tests or
+/// signal storms cannot loop indefinitely.
+const MAX_EINTR_RETRIES: usize = 64;
+
+/// Policy governing retries of transient `EINTR`, `EAGAIN`, and `ESTALE` I/O errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoRetryPolicy {
+    /// Maximum retries for `EAGAIN`/`EWOULDBLOCK` and (when enabled) `ESTALE`.
+    /// Default is `0` (opt-in); `EINTR` is always retried regardless.
+    pub max_retries: usize,
+    /// Initial backoff delay before the first retry.
+    pub initial_backoff: Duration,
+    /// Upper bound on backoff delay between retries.
+    pub max_backoff: Duration,
+    /// Whether NFS stale file handles (`ESTALE`) should be retried.
+    pub retry_estale: bool,
+}
+
+impl Default for IoRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 0,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(200),
+            retry_estale: false,
+        }
+    }
+}
+
+impl IoRetryPolicy {
+    /// Compute the bounded exponential backoff delay for zero-based `attempt`.
+    pub fn backoff_for_attempt(self, attempt: usize) -> Duration {
+        let shift = u32::try_from(attempt.min(31)).unwrap_or(31);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff)
+    }
+}
+
+/// Returns `true` when `err` represents `EINTR` / interrupted syscall.
+pub fn is_eintr_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Interrupted {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EINTR)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when `err` represents transient `EAGAIN` / `EWOULDBLOCK`.
+pub fn is_eagain_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(err.raw_os_error(), Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when `err` represents a stale NFS file handle (`ESTALE`).
+pub fn is_estale_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ESTALE)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn contextual_io_error(label: &str, attempts: usize, err: io::Error) -> io::Error {
+    let kind = err.kind();
+    let code = err.raw_os_error();
+    let detail = match code {
+        Some(c) => format!("{label} failed after {attempts} attempt(s) (os error {c}): {err}"),
+        None => format!("{label} failed after {attempts} attempt(s): {err}"),
+    };
+    io::Error::new(kind, detail)
+}
+
+/// Execute `op` with bounded retry/backoff on transient `EINTR`, `EAGAIN`, and `ESTALE`.
+pub fn retry_io<T, F, R>(label: &str, policy: IoRetryPolicy, op: F, on_estale: R) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+    R: FnMut() -> io::Result<()>,
+{
+    retry_io_with_sleep(label, policy, op, on_estale, std::thread::sleep)
+}
+
+/// Same as [`retry_io`] with an injectable sleeper for deterministic tests.
+pub fn retry_io_with_sleep<T, F, R, S>(
+    label: &str,
+    policy: IoRetryPolicy,
+    mut op: F,
+    mut on_estale: R,
+    mut sleep_fn: S,
+) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+    R: FnMut() -> io::Result<()>,
+    S: FnMut(Duration),
+{
+    let eintr_limit = policy.max_retries.max(MAX_EINTR_RETRIES);
+    let mut eintr_count = 0usize;
+    let mut transient_count = 0usize;
+    let mut attempts = 0usize;
+    loop {
+        attempts = attempts.saturating_add(1);
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_eintr_error(&err) => {
+                if eintr_count >= eintr_limit {
+                    return Err(contextual_io_error(label, attempts, err));
+                }
+                eintr_count = eintr_count.saturating_add(1);
+            }
+            Err(err) if is_eagain_error(&err) => {
+                if transient_count >= policy.max_retries {
+                    return Err(contextual_io_error(label, attempts, err));
+                }
+                sleep_fn(policy.backoff_for_attempt(transient_count));
+                transient_count = transient_count.saturating_add(1);
+            }
+            Err(err) if policy.retry_estale && is_estale_error(&err) => {
+                if transient_count >= policy.max_retries {
+                    return Err(contextual_io_error(label, attempts, err));
+                }
+                sleep_fn(policy.backoff_for_attempt(transient_count));
+                transient_count = transient_count.saturating_add(1);
+                if let Err(reopen_err) = on_estale() {
+                    if transient_count >= policy.max_retries
+                        || (!is_eintr_error(&reopen_err)
+                            && !is_eagain_error(&reopen_err)
+                            && !is_estale_error(&reopen_err))
+                    {
+                        return Err(contextual_io_error(label, attempts, reopen_err));
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Open a read-only file with transient `EINTR` / `EAGAIN` / optional `ESTALE` retry.
+pub fn open_file_with_retry(path: &Path, policy: IoRetryPolicy) -> io::Result<File> {
+    retry_io("file open", policy, || File::open(path), || Ok(()))
+}
+
+/// Perform a single positional read chunk without advancing the file cursor.
+#[cfg(unix)]
+fn read_at_once(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(dst, offset)
+}
+
+#[cfg(target_os = "windows")]
+fn read_at_once(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(dst, offset)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn read_at_once(_file: &File, _dst: &mut [u8], _offset: u64) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positional file reads are unavailable on this target",
+    ))
+}
+
+#[cfg(unix)]
+fn read_at_once_uninit(file: &File, dst: &mut [MaybeUninit<u8>], offset: u64) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    let off = libc::off_t::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+    // SAFETY: `file` owns a live descriptor and `dst` points to `dst.len()` writable
+    // bytes (possibly uninitialized). `pread` only writes `0..n` on success without
+    // reading uninitialized memory.
+    let rc = unsafe {
+        libc::pread(
+            file.as_raw_fd(),
+            dst.as_mut_ptr().cast::<libc::c_void>(),
+            dst.len(),
+            off,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        usize::try_from(rc)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pread byte count overflow"))
+    }
+}
+
+/// Fill `dst` from `offset` using stateless positional reads (`pread` / `seek_read`),
+/// retrying transient errors according to `policy` and checking `expected_snapshot`
+/// whenever an unexpected EOF is encountered (and before reading when `strict_snapshot`
+/// is enabled).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared positional read core used by both initialized and uninitialized wrappers"
+)]
+pub fn read_exact_at_with_policy<FGet, FReopen>(
+    get_file: FGet,
+    reopen: FReopen,
+    dst: &mut [u8],
+    offset: u64,
+    policy: IoRetryPolicy,
+    expected_snapshot: Option<&FileSnapshot>,
+    strict_snapshot: bool,
+    path_display: &str,
+) -> Result<()>
+where
+    FGet: Fn() -> std::sync::Arc<File>,
+    FReopen: FnMut() -> io::Result<()>,
+{
+    read_loop_with_policy(
+        get_file,
+        reopen,
+        dst,
+        offset,
+        policy,
+        expected_snapshot,
+        strict_snapshot,
+        path_display,
+        read_at_once,
+    )
+}
+
+/// Same as [`read_exact_at_with_policy`] writing directly into uninitialized memory
+/// on Unix (`pread`) without a prior zero-fill.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors read_exact_at_with_policy for zero-fill-free Unix pread"
+)]
+pub fn read_exact_at_uninit_with_policy<FGet, FReopen>(
+    get_file: FGet,
+    reopen: FReopen,
+    dst: &mut [MaybeUninit<u8>],
+    offset: u64,
+    policy: IoRetryPolicy,
+    expected_snapshot: Option<&FileSnapshot>,
+    strict_snapshot: bool,
+    path_display: &str,
+) -> Result<()>
+where
+    FGet: Fn() -> std::sync::Arc<File>,
+    FReopen: FnMut() -> io::Result<()>,
+{
+    #[cfg(unix)]
+    {
+        read_loop_with_policy(
+            get_file,
+            reopen,
+            dst,
+            offset,
+            policy,
+            expected_snapshot,
+            strict_snapshot,
+            path_display,
+            read_at_once_uninit,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        dst.fill(MaybeUninit::new(0));
+        // SAFETY: every element of `dst` was just initialized to zero.
+        let init =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len()) };
+        read_exact_at_with_policy(
+            get_file,
+            reopen,
+            init,
+            offset,
+            policy,
+            expected_snapshot,
+            strict_snapshot,
+            path_display,
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic retry and snapshot-drift loop over initialized or uninitialized slices"
+)]
+fn read_loop_with_policy<T, FGet, FReopen, FRead>(
+    get_file: FGet,
+    mut reopen: FReopen,
+    mut dst: &mut [T],
+    mut offset: u64,
+    policy: IoRetryPolicy,
+    expected_snapshot: Option<&FileSnapshot>,
+    strict_snapshot: bool,
+    path_display: &str,
+    mut read_once: FRead,
+) -> Result<()>
+where
+    FGet: Fn() -> std::sync::Arc<File>,
+    FReopen: FnMut() -> io::Result<()>,
+    FRead: FnMut(&File, &mut [T], u64) -> io::Result<usize>,
+{
+    if strict_snapshot {
+        if let Some(expected) = expected_snapshot {
+            let file = get_file();
+            check_snapshot(&file, expected, path_display)?;
+        }
+    }
+
+    while !dst.is_empty() {
+        let n = retry_io(
+            "positional read",
+            policy,
+            || {
+                let file = get_file();
+                read_once(&file, dst, offset)
+            },
+            &mut reopen,
+        )?;
+        if n == 0 {
+            if let Some(expected) = expected_snapshot {
+                let file = get_file();
+                check_snapshot(&file, expected, path_display)?;
+            }
+            return Err(GuardError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            )));
+        }
+        offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn retry_recovers_from_eintr_eagain_and_estale() {
+        let calls = AtomicUsize::new(0);
+        let reopens = AtomicUsize::new(0);
+        let mut sleeps = Vec::new();
+        let policy = IoRetryPolicy {
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(2),
+            max_backoff: Duration::from_millis(5),
+            retry_estale: true,
+        };
+        let result = retry_io_with_sleep(
+            "test read",
+            policy,
+            || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")),
+                    1 => Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN")),
+                    2 => {
+                        #[cfg(unix)]
+                        {
+                            Err(io::Error::from_raw_os_error(libc::ESTALE))
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            Err(io::Error::new(io::ErrorKind::WouldBlock, "retryable"))
+                        }
+                    }
+                    _ => Ok(42usize),
+                }
+            },
+            || {
+                reopens.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+
+        assert_eq!(result, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(sleeps.len(), 2);
+        assert_eq!(sleeps[0], Duration::from_millis(2));
+        assert_eq!(sleeps[1], Duration::from_millis(4));
+        #[cfg(unix)]
+        assert_eq!(reopens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retry_exhaustion_returns_contextual_error() {
+        let policy = IoRetryPolicy {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(10),
+            retry_estale: true,
+        };
+        let mut sleeps = Vec::new();
+        let err = retry_io_with_sleep(
+            "chunk read",
+            policy,
+            || -> io::Result<()> { Err(io::Error::new(io::ErrorKind::WouldBlock, "busy")) },
+            || Ok(()),
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(1), Duration::from_millis(2)]
+        );
+        assert!(err
+            .to_string()
+            .contains("chunk read failed after 3 attempt(s)"));
+    }
+
+    #[test]
+    fn truncation_triggers_snapshot_drift_error() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"0123456789abcdef").unwrap();
+        let file = std::sync::Arc::new(File::open(tmp.path()).unwrap());
+        let snap = FileSnapshot::from_file(&file).unwrap();
+
+        // External truncation in place.
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path())
+            .unwrap();
+        writer.set_len(4).unwrap();
+        drop(writer);
+
+        let mut buf = [0u8; 8];
+        let err = read_exact_at_with_policy(
+            || std::sync::Arc::clone(&file),
+            || Ok(()),
+            &mut buf,
+            4,
+            IoRetryPolicy::default(),
+            Some(&snap),
+            false,
+            "truncated.nc",
+        )
+        .unwrap_err();
+        assert!(matches!(err, GuardError::FileModifiedExternally { .. }));
+    }
+}

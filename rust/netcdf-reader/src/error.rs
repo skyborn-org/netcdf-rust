@@ -42,10 +42,23 @@ pub enum Error {
 
     #[error("HDF5 error: {0}")]
     #[cfg(feature = "netcdf4")]
-    Hdf5(#[from] hdf5_reader::error::Error),
+    Hdf5(hdf5_reader::error::Error),
+
+    #[error(transparent)]
+    Guard(#[from] io_guard::GuardError),
 
     #[error("NetCDF-4 support not enabled (enable 'netcdf4' feature)")]
     Nc4NotEnabled,
+}
+
+#[cfg(feature = "netcdf4")]
+impl From<hdf5_reader::error::Error> for Error {
+    fn from(err: hdf5_reader::error::Error) -> Self {
+        match err {
+            hdf5_reader::error::Error::Guard(guard) => Error::Guard(guard),
+            other => Error::Hdf5(other),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -1,0 +1,263 @@
+//! Guarded positional file reader unifying single-syscall open metadata,
+//! filesystem classification, process-local access leases, optional advisory
+//! locks, snapshot-drift checks, and transient I/O retries.
+
+use std::fs::File;
+use std::io;
+use std::mem::MaybeUninit;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use crate::fs_detect::{detect_filesystem_for_file, FilesystemKind};
+use crate::locking::{
+    acquire_advisory_lock, resolve_file_locking_mode, AdvisoryLockGuard, FileLockingMode,
+};
+use crate::registry::{global_registry, AccessMode, FileAccessLease};
+use crate::retry::{
+    open_file_with_retry, read_exact_at_uninit_with_policy, read_exact_at_with_policy,
+    IoRetryPolicy,
+};
+use crate::snapshot::{check_snapshot, read_open_metadata, FileSnapshot};
+use crate::Result;
+
+/// Options controlling guarded read-only file opens.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileOpenPolicy {
+    /// Explicit advisory locking mode (`None` falls back to `HDF5_USE_FILE_LOCKING`,
+    /// defaulting to lockless [`FileLockingMode::None`]).
+    pub locking: Option<FileLockingMode>,
+    /// Bounded retry policy for transient `EINTR`, `EAGAIN`, and optional `ESTALE`.
+    pub retry: IoRetryPolicy,
+    /// When `true`, verify file snapshot metadata before every positional read
+    /// rather than only on unexpected short reads / EOF.
+    pub strict_snapshot: bool,
+}
+
+enum FileSlot {
+    Immutable {
+        file: Arc<File>,
+        _lock_guard: Option<AdvisoryLockGuard>,
+    },
+    Reopenable {
+        path: PathBuf,
+        locking: FileLockingMode,
+        retry: IoRetryPolicy,
+        inner: RwLock<(Arc<File>, Option<AdvisoryLockGuard>)>,
+    },
+}
+
+/// Shared guarded handle backing stateless positional reads (`pread` / `seek_read`).
+pub struct PositionalReader {
+    slot: FileSlot,
+    len: u64,
+    path_display: String,
+    snapshot: FileSnapshot,
+    filesystem_kind: FilesystemKind,
+    locking_mode: FileLockingMode,
+    retry_policy: IoRetryPolicy,
+    strict_snapshot: bool,
+    _access_lease: FileAccessLease,
+}
+
+impl PositionalReader {
+    /// Open `path` read-only with a single `open`, single `fstat`, and single `fstatfs`.
+    pub fn open(path: &Path, policy: FileOpenPolicy) -> Result<Self> {
+        let locking_mode = resolve_file_locking_mode(policy.locking, false)?;
+        let file = open_file_with_retry(path, policy.retry)?;
+        Self::build(file, Some(path), policy, locking_mode)
+    }
+
+    /// Adopt an already-opened read-only [`File`] without reopening it.
+    pub fn from_file(file: File, path: Option<&Path>, policy: FileOpenPolicy) -> Result<Self> {
+        let locking_mode = resolve_file_locking_mode(policy.locking, false)?;
+        Self::build(file, path, policy, locking_mode)
+    }
+
+    fn build(
+        file: File,
+        path: Option<&Path>,
+        policy: FileOpenPolicy,
+        locking_mode: FileLockingMode,
+    ) -> Result<Self> {
+        let meta = read_open_metadata(&file, path)?;
+        let filesystem_kind = detect_filesystem_for_file(&file, path);
+        let path_display = path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<fd>".to_string());
+        let access_lease =
+            global_registry().acquire(meta.file_id, AccessMode::Read, path_display.clone())?;
+        let file = Arc::new(file);
+        let lock_guard = acquire_advisory_lock(Arc::clone(&file), locking_mode, false)?;
+        let slot = if policy.retry.retry_estale {
+            if let Some(p) = path {
+                FileSlot::Reopenable {
+                    path: p.to_path_buf(),
+                    locking: locking_mode,
+                    retry: policy.retry,
+                    inner: RwLock::new((file, lock_guard)),
+                }
+            } else {
+                FileSlot::Immutable {
+                    file,
+                    _lock_guard: lock_guard,
+                }
+            }
+        } else {
+            FileSlot::Immutable {
+                file,
+                _lock_guard: lock_guard,
+            }
+        };
+        Ok(Self {
+            slot,
+            len: meta.size,
+            path_display,
+            snapshot: meta.snapshot,
+            filesystem_kind,
+            locking_mode,
+            retry_policy: policy.retry,
+            strict_snapshot: policy.strict_snapshot,
+            _access_lease: access_lease,
+        })
+    }
+
+    /// Byte length captured at open time.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Returns `true` when the opened file has length 0.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Classified filesystem kind detected from the open handle.
+    pub fn filesystem_kind(&self) -> FilesystemKind {
+        self.filesystem_kind
+    }
+
+    /// Resolved advisory locking mode active for this handle.
+    pub fn file_locking_mode(&self) -> FileLockingMode {
+        self.locking_mode
+    }
+
+    /// File snapshot recorded at open time.
+    pub fn snapshot(&self) -> FileSnapshot {
+        self.snapshot
+    }
+
+    /// Display path (or `"<fd>"` if adopted without a path).
+    pub fn path_display(&self) -> &str {
+        &self.path_display
+    }
+
+    /// Return a cloned `Arc<File>` handle for OS advisories or memory mapping.
+    pub fn file(&self) -> Arc<File> {
+        match &self.slot {
+            FileSlot::Immutable { file, .. } => Arc::clone(file),
+            FileSlot::Reopenable { inner, .. } => {
+                let guard = inner.read().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&guard.0)
+            }
+        }
+    }
+
+    /// Verify that the underlying file still matches the open-time snapshot.
+    pub fn check_snapshot(&self) -> Result<()> {
+        let file = self.file();
+        check_snapshot(&file, &self.snapshot, &self.path_display)
+    }
+
+    /// Fill `dst` from `offset` using positional reads with retry and snapshot-drift checks.
+    pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        read_exact_at_with_policy(
+            || self.file(),
+            || self.reopen_if_configured(),
+            dst,
+            offset,
+            self.retry_policy,
+            Some(&self.snapshot),
+            self.strict_snapshot,
+            &self.path_display,
+        )
+    }
+
+    /// Fill uninitialized `dst` from `offset` using zero-fill-free Unix `pread`
+    /// with retry and snapshot-drift checks.
+    pub fn read_exact_at_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        read_exact_at_uninit_with_policy(
+            || self.file(),
+            || self.reopen_if_configured(),
+            dst,
+            offset,
+            self.retry_policy,
+            Some(&self.snapshot),
+            self.strict_snapshot,
+            &self.path_display,
+        )
+    }
+
+    /// Verify snapshot metadata after a bounds check failure so external
+    /// truncation is reported as [`crate::GuardError::FileModifiedExternally`].
+    pub fn verify_snapshot_after_eof(&self) -> Result<()> {
+        self.check_snapshot()
+    }
+
+    fn reopen_if_configured(&self) -> io::Result<()> {
+        let FileSlot::Reopenable {
+            path,
+            locking,
+            retry,
+            inner,
+        } = &self.slot
+        else {
+            return Ok(());
+        };
+        let reopened = Arc::new(open_file_with_retry(path, *retry)?);
+        let new_lock = acquire_advisory_lock(Arc::clone(&reopened), *locking, false)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let old = {
+            let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, (reopened, new_lock))
+        };
+        drop(old);
+        Ok(())
+    }
+}
+
+/// Guards held by an explicit read-only memory map backed by a disk file.
+pub struct MmapGuards {
+    pub filesystem_kind: FilesystemKind,
+    pub locking_mode: FileLockingMode,
+    pub _access_lease: FileAccessLease,
+    pub _lock_guard: Option<AdvisoryLockGuard>,
+}
+
+/// Acquire the read lease, filesystem kind, and optional advisory lock for a
+/// disk-backed memory map without reopening `file`.
+pub fn guard_mmap_file(
+    file: Arc<File>,
+    path: Option<&Path>,
+    policy: FileOpenPolicy,
+) -> Result<MmapGuards> {
+    let locking_mode = resolve_file_locking_mode(policy.locking, false)?;
+    let meta = read_open_metadata(&file, path)?;
+    let filesystem_kind = detect_filesystem_for_file(&file, path);
+    let display = path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<fd>".to_string());
+    let access_lease = global_registry().acquire(meta.file_id, AccessMode::Read, display)?;
+    let lock_guard = acquire_advisory_lock(file, locking_mode, false)?;
+    Ok(MmapGuards {
+        filesystem_kind,
+        locking_mode,
+        _access_lease: access_lease,
+        _lock_guard: lock_guard,
+    })
+}

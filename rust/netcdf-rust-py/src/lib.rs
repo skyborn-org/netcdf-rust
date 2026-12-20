@@ -7,10 +7,11 @@ use netcdf_core::{
     NcType, NcValue, NcVariable,
 };
 use netcdf_reader::{
-    ChunkManifest, ManifestLayout, NcFile, NcMetadataMode, NcOpenOptions, NcReadable,
+    ChunkManifest, ConsistencyPolicy, FileLockingMode, GuardError, IoRetryPolicy, ManifestLayout,
+    NcFile, NcMetadataMode, NcOpenOptions, NcReadable,
 };
 use numpy::{IntoPyArray, PyArray1, PyArrayDescrMethods};
-use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
@@ -35,6 +36,14 @@ pub(crate) fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
         | netcdf_reader::Error::InvalidMagic
         | netcdf_reader::Error::UnsupportedVersion(_)
         | netcdf_reader::Error::UnsupportedFeature(_) => PyValueError::new_err(err.to_string()),
+        netcdf_reader::Error::Guard(GuardError::InvalidPolicy(_)) => {
+            PyValueError::new_err(err.to_string())
+        }
+        netcdf_reader::Error::Guard(
+            GuardError::FileModifiedExternally { .. }
+            | GuardError::LockFailed { .. }
+            | GuardError::Io(_),
+        ) => PyOSError::new_err(err.to_string()),
         _ => PyRuntimeError::new_err(err.to_string()),
     }
 }
@@ -755,6 +764,31 @@ impl NcFileHandle {
     }
 }
 
+fn apply_io_options(
+    mut opts: NcOpenOptions,
+    strict_snapshot: bool,
+    file_locking: Option<&str>,
+    consistency_policy: Option<&str>,
+    io_max_retries: usize,
+    retry_estale: bool,
+) -> PyResult<NcOpenOptions> {
+    if let Some(raw) = file_locking {
+        opts.file_locking =
+            Some(FileLockingMode::parse(raw).map_err(|e| PyValueError::new_err(e.to_string()))?);
+    }
+    if let Some(raw) = consistency_policy {
+        opts.consistency_policy =
+            ConsistencyPolicy::parse(raw).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    }
+    opts.strict_snapshot = strict_snapshot;
+    opts.retry_policy = IoRetryPolicy {
+        max_retries: io_max_retries,
+        retry_estale,
+        ..IoRetryPolicy::default()
+    };
+    Ok(opts)
+}
+
 #[pymethods]
 impl NcFileHandle {
     #[staticmethod]
@@ -769,10 +803,15 @@ impl NcFileHandle {
         chunk_cache_preemption=None,
         member=None,
         max_archive_bytes=None,
+        strict_snapshot=false,
+        file_locking=None,
+        consistency_policy=None,
+        io_max_retries=0,
+        retry_estale=false,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "exposes reader cache, storage mode, guard, archive, and thread controls directly"
+        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, and thread controls"
     )]
     fn open(
         py: Python<'_>,
@@ -786,18 +825,31 @@ impl NcFileHandle {
         chunk_cache_preemption: Option<f64>,
         member: Option<&str>,
         max_archive_bytes: Option<usize>,
+        strict_snapshot: bool,
+        file_locking: Option<&str>,
+        consistency_policy: Option<&str>,
+        io_max_retries: usize,
+        retry_estale: bool,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
         let path_owned = path.to_string();
-        let mut opts = make_open_options(
+        let base_opts = make_open_options(
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
             max_read_bytes,
             mode,
         );
+        let mut opts = apply_io_options(
+            base_opts,
+            strict_snapshot,
+            file_locking,
+            consistency_policy,
+            io_max_retries,
+            retry_estale,
+        )?;
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
         let file = py
@@ -882,6 +934,21 @@ impl NcFileHandle {
     #[getter]
     fn storage_mode(&self) -> &'static str {
         storage_mode_str(self.storage_mode)
+    }
+
+    #[getter]
+    fn resolved_storage_mode(&self) -> &'static str {
+        self.file.storage_kind()
+    }
+
+    #[getter]
+    fn filesystem_kind(&self) -> &'static str {
+        self.file.filesystem_kind().as_str()
+    }
+
+    #[getter]
+    fn file_locking(&self) -> &'static str {
+        self.file.file_locking_mode().as_str()
     }
 
     fn chunk_cache_config<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {

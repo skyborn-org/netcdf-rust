@@ -169,11 +169,13 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hdf5-core",
+ "io-guard",
  "libc",
  "lru",
  "lz4_flex",
  "memmap2",
  "ndarray",
+ "netcdf-planner",
  "parking_lot",
  "proptest",
  "rayon",
@@ -189,6 +191,8 @@ dependencies = [
  "flate2",
  "hdf5-core",
  "hdf5-reader",
+ "io-guard",
+ "netcdf-planner",
  "proptest",
  "rayon",
  "serde_json",
@@ -218,6 +222,15 @@ dependencies = [
  "hashbrown 0.16.1",
  "serde",
  "serde_core",
+]
+
+[[package]]
+name = "io-guard"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -362,6 +375,7 @@ dependencies = [
 name = "netcdf-planner"
 version = "0.1.0"
 dependencies = [
+ "io-guard",
  "proptest",
  "rayon",
  "tempfile",
@@ -373,9 +387,11 @@ name = "netcdf-reader"
 version = "0.1.0"
 dependencies = [
  "hdf5-reader",
+ "io-guard",
  "memmap2",
  "ndarray",
  "netcdf-core",
+ "netcdf-planner",
  "peak_alloc",
  "proptest",
  "rayon",
@@ -401,7 +417,9 @@ version = "0.1.0"
 dependencies = [
  "hdf5-reader",
  "hdf5-writer",
+ "io-guard",
  "netcdf-core",
+ "netcdf-planner",
  "netcdf-reader",
  "proptest",
  "serde_json",
