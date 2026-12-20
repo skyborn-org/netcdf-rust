@@ -8,7 +8,7 @@ use ndarray::{ArrayD, IxDyn};
 use netcdf_core::{NcSliceInfo, NcSliceInfoElem, NcType, NcValue};
 use netcdf_reader::scatter::{
     reverse_axis_in_place, row_major_strides, scatter_slab_recursive, scatter_slab_strided,
-    scatter_vectorized_bucket_indexed, scatter_vectorized_bucket_strided,
+    scatter_vectorized_bucket_indexed, scatter_vectorized_bucket_strided, ScatterScalar,
 };
 use netcdf_reader::{NcFile, NcReadable};
 use numpy::{IntoPyArray, PyArray1, PyArrayMethods};
@@ -683,7 +683,7 @@ struct OuterBucketJob {
     local_lists: Vec<Vec<usize>>,
 }
 
-pub(crate) fn iterate_buckets_outer<T: Clone + Send>(
+pub(crate) fn iterate_buckets_outer<T: ScatterScalar + Send>(
     plans: &[AxisPlan],
     out: &mut ArrayD<T>,
     read_slab: &(impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Sync),
@@ -691,7 +691,7 @@ pub(crate) fn iterate_buckets_outer<T: Clone + Send>(
     iterate_buckets_outer_with_threads(plans, out, None, &|sel, _| read_slab(sel))
 }
 
-fn iterate_buckets_outer_with_threads<T: Clone + Send>(
+fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
     plans: &[AxisPlan],
     out: &mut ArrayD<T>,
     threads: Option<usize>,
@@ -798,7 +798,7 @@ pub(crate) fn read_outer_with_reader<'py, T>(
     read_slab: impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
 ) -> PyResult<ArrayD<T>>
 where
-    T: Clone + Default + Send,
+    T: ScatterScalar + Default + Send,
 {
     read_outer_with_threads(py, axes, out_shape, chunk_shape, None, |sel, _| {
         read_slab(sel)
@@ -814,7 +814,7 @@ fn read_outer_with_threads<'py, T>(
     read_slab: impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
 ) -> PyResult<ArrayD<T>>
 where
-    T: Clone + Default + Send,
+    T: ScatterScalar + Default + Send,
 {
     if out_shape.contains(&0) {
         return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
@@ -855,7 +855,7 @@ pub(crate) fn read_outer_typed<'py, T>(
     threads: Option<usize>,
 ) -> PyResult<Py<PyAny>>
 where
-    T: NcReadable + numpy::Element + Clone + Default + Send,
+    T: NcReadable + numpy::Element + ScatterScalar + Default + Send,
 {
     if out_shape.contains(&0) {
         return Ok(ArrayD::<T>::default(IxDyn(out_shape))
@@ -900,7 +900,7 @@ fn read_vectorized_with_threads<'py, T>(
     read_slab: impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
 ) -> PyResult<ArrayD<T>>
 where
-    T: Clone + Default + Send,
+    T: ScatterScalar + Default + Send,
 {
     let VectorizedPlan {
         axes,
@@ -1081,7 +1081,7 @@ pub(crate) fn read_vectorized_typed<'py, T>(
     plan: &VectorizedPlan,
 ) -> PyResult<Py<PyAny>>
 where
-    T: NcReadable + numpy::Element + Clone + Default + Send,
+    T: NcReadable + numpy::Element + ScatterScalar + Default + Send,
 {
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;

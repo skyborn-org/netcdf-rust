@@ -16,7 +16,9 @@ use netcdf_planner::{
     AutoStreamMode, MultiFilePlan, MultiFileRequest, PlannedSession as RsPlannedSession,
     ResourceBudget as RsResourceBudget,
 };
-use netcdf_reader::scatter::{fill_mapped_slots, reverse_axis_in_place, scatter_piece_into_ptr};
+use netcdf_reader::scatter::{
+    fill_mapped_slots, reverse_axis_in_place, scatter_piece_into_ptr, ScatterScalar,
+};
 use netcdf_reader::{
     ChunkSlicePlan, Dataset, NcFile, NcReadable, DEFAULT_COALESCE_MAX_GAP_BYTES,
     DEFAULT_COALESCE_MAX_SPAN_BYTES,
@@ -560,7 +562,7 @@ impl MfNcStore {
         out_shape: &[usize],
     ) -> PyResult<ArrayD<T>>
     where
-        T: NcReadable + Copy + Default + Send + Sync,
+        T: NcReadable + ScatterScalar + Copy + Default + Send + Sync,
     {
         if out_shape.contains(&0) {
             return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
@@ -1036,7 +1038,7 @@ impl MfNcStore {
         Ok(out_arr)
     }
 
-    fn read_local_fallback<T: NcReadable + Clone + Default + Send + Sync>(
+    fn read_local_fallback<T: NcReadable + ScatterScalar + Default + Send + Sync>(
         file: &NcFile,
         full_path: &str,
         local_axes: &[AxisSelection],
@@ -1081,7 +1083,7 @@ impl MfNcStore {
         out_shape: &[usize],
     ) -> PyResult<Py<PyAny>>
     where
-        T: NcReadable + Clone + Default + Send + Sync + numpy::Element,
+        T: NcReadable + ScatterScalar + Default + Send + Sync + numpy::Element,
     {
         let threads = self.flat_threads.max(1);
         let arr = read_outer_with_reader(py, axes, out_shape, chunk_shape, |sl| {

@@ -1,17 +1,58 @@
 //! Pure-Rust strided scatter, vectorized bucket scatter, and in-place axis
 //! reversal kernels compiled once inside `netcdf-reader` at `opt-level = 3`.
 //!
-//! Equal-width numeric POD types (`i8`/`u8`, `i16`/`u16`, `i32`/`u32`/`f32`,
-//! `i64`/`u64`/`f64`) route through non-generic `#[inline(never)]` byte/width
-//! entrypoints so downstream crates tuned for size (such as `opt-level = "z"`
-//! FFI glue) neither duplicate machine code nor downgrade inner loops to
-//! size-optimized codegen.
+//! Only the sealed set of unpadded fixed-width numeric scalar types
+//! (`i8`/`u8`, `i16`/`u16`, `i32`/`u32`/`f32`, `i64`/`u64`/`f64`) implements
+//! [`ScatterScalar`] with `POD_WIDTH = Some(width)`, routing through
+//! non-generic `#[inline(never)]` `MaybeUninit`-typed byte/width cores so
+//! downstream crates tuned for size (such as `opt-level = "z"` FFI glue)
+//! neither duplicate machine code nor downgrade inner loops to size-optimized
+//! codegen. Non-POD types (`String`, `Option<NcValue>`) always run the safe
+//! generic `Clone` path.
 
-use std::mem::{align_of, needs_drop, size_of, MaybeUninit};
+use std::mem::{needs_drop, size_of, MaybeUninit};
 
 use ndarray::{ArrayD, Axis};
+use netcdf_core::NcValue;
 
 use crate::{Error, Result};
+
+mod private {
+    pub trait Sealed {}
+}
+
+/// Sealed trait identifying scalar element types eligible for
+/// [`scatter_slab_strided`] and [`scatter_vectorized_bucket_strided`].
+///
+/// Only unpadded fixed-width numeric POD primitives expose `POD_WIDTH = Some(_)`.
+pub trait ScatterScalar: Clone + private::Sealed {
+    /// Byte width when `Self` is an unpadded numeric `Copy` primitive whose
+    /// `Clone` is strictly bitwise copy, or `None` to force generic `Clone`.
+    const POD_WIDTH: Option<usize>;
+}
+
+macro_rules! impl_pod_scalar {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl private::Sealed for $ty {}
+            impl ScatterScalar for $ty {
+                const POD_WIDTH: Option<usize> = Some(size_of::<$ty>());
+            }
+        )+
+    };
+}
+
+impl_pod_scalar!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
+
+impl private::Sealed for String {}
+impl ScatterScalar for String {
+    const POD_WIDTH: Option<usize> = None;
+}
+
+impl private::Sealed for Option<NcValue> {}
+impl ScatterScalar for Option<NcValue> {
+    const POD_WIDTH: Option<usize> = None;
+}
 
 /// Compute row-major (C-order) element strides for `shape`.
 pub fn row_major_strides(shape: &[usize]) -> Vec<usize> {
@@ -22,32 +63,30 @@ pub fn row_major_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-fn is_pod_width<T, W>() -> bool {
-    !needs_drop::<T>() && size_of::<T>() == size_of::<W>() && align_of::<T>() == align_of::<W>()
-}
-
-/// View a slice of `T` as a raw byte slice.
-///
-/// # Safety
-/// Caller must ensure `T` contains no uninitialized padding bytes (true for
-/// all fixed-width numeric scalar POD types and `MaybeUninit`-free buffers).
-unsafe fn slice_as_bytes<T>(src: &[T]) -> &[u8] {
+/// View a slice of `T` as `&[MaybeUninit<u8>]` (sound even with padding bytes).
+fn slice_as_uninit_bytes<T>(src: &[T]) -> &[MaybeUninit<u8>] {
     let byte_len = src.len().saturating_mul(size_of::<T>());
-    // SAFETY: `src` is valid for `src.len() * size_of::<T>()` contiguous bytes.
-    unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) }
+    // SAFETY: `MaybeUninit<u8>` imposes no initialization requirement (padding
+    // bytes are valid), and `src` spans `src.len() * size_of::<T>()` bytes.
+    unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<MaybeUninit<u8>>(), byte_len) }
 }
 
-/// View a mutable slice of `T` as a mutable raw byte slice.
-///
-/// # Safety
-/// Same initialization invariant as [`slice_as_bytes`], plus exclusive access.
-unsafe fn slice_as_bytes_mut<T>(dst: &mut [T]) -> &mut [u8] {
+/// View a mutable slice of `T` as `&mut [MaybeUninit<u8>]` (sound even with padding bytes).
+fn slice_as_uninit_bytes_mut<T>(dst: &mut [T]) -> &mut [MaybeUninit<u8>] {
     let byte_len = dst.len().saturating_mul(size_of::<T>());
-    // SAFETY: `dst` is exclusively valid for `dst.len() * size_of::<T>()` bytes.
-    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) }
+    // SAFETY: `MaybeUninit<u8>` imposes no initialization requirement, and `dst`
+    // provides exclusive access across `dst.len() * size_of::<T>()` bytes.
+    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), byte_len) }
 }
 
-fn reverse_axis_contiguous_bytes(data: &mut [u8], shape: &[usize], elem_bytes: usize, axis: usize) {
+/// Non-generic contiguous in-place axis reversal compiled once at `opt-level = 3`.
+#[inline(never)]
+pub fn reverse_axis_in_place_bytes(
+    data: &mut [MaybeUninit<u8>],
+    shape: &[usize],
+    elem_bytes: usize,
+    axis: usize,
+) {
     let len = shape[axis];
     if len <= 1 || elem_bytes == 0 {
         return;
@@ -74,17 +113,6 @@ fn reverse_axis_contiguous_bytes(data: &mut [u8], shape: &[usize], elem_bytes: u
     }
 }
 
-/// Non-generic contiguous in-place axis reversal compiled once at `opt-level = 3`.
-#[inline(never)]
-pub fn reverse_axis_in_place_bytes(
-    data: &mut [u8],
-    shape: &[usize],
-    elem_bytes: usize,
-    axis: usize,
-) {
-    reverse_axis_contiguous_bytes(data, shape, elem_bytes, axis);
-}
-
 /// Reverse `axis` of `arr` in place with zero heap allocation.
 pub fn reverse_axis_in_place<T>(arr: &mut ArrayD<T>, axis: usize) {
     let len = arr.shape()[axis];
@@ -94,9 +122,7 @@ pub fn reverse_axis_in_place<T>(arr: &mut ArrayD<T>, axis: usize) {
     if !needs_drop::<T>() {
         let shape = arr.shape().to_vec();
         if let Some(slice) = arr.as_slice_mut() {
-            // SAFETY: `!needs_drop::<T>()` POD elements; swapping whole rows preserves
-            // bit patterns including any padding bytes identically.
-            let bytes = unsafe { slice_as_bytes_mut(slice) };
+            let bytes = slice_as_uninit_bytes_mut(slice);
             reverse_axis_in_place_bytes(bytes, &shape, size_of::<T>(), axis);
             return;
         }
@@ -152,6 +178,9 @@ fn scatter_slab_strided_core<T: Copy>(
 
 /// Non-generic strided slab scatter compiled once for widths 1/2/4/8 at `opt-level = 3`.
 ///
+/// Elements are typed as `MaybeUninit<W>` so copying potential padding bytes
+/// never triggers undefined behavior.
+///
 /// # Safety
 /// `slab_bytes` and `out_bytes` must be properly aligned for `elem_bytes` when
 /// `elem_bytes` is `1`, `2`, `4`, or `8`, and have lengths divisible by `elem_bytes`.
@@ -161,8 +190,8 @@ fn scatter_slab_strided_core<T: Copy>(
     reason = "internal flat-stride scatter entrypoint matching caller layout"
 )]
 pub unsafe fn scatter_slab_strided_bytes(
-    slab_bytes: &[u8],
-    out_bytes: &mut [u8],
+    slab_bytes: &[MaybeUninit<u8>],
+    out_bytes: &mut [MaybeUninit<u8>],
     elem_bytes: usize,
     slab_strides: &[usize],
     out_strides: &[usize],
@@ -173,12 +202,30 @@ pub unsafe fn scatter_slab_strided_bytes(
         ($w:ty) => {{
             let s_len = slab_bytes.len() / size_of::<$w>();
             let o_len = out_bytes.len() / size_of::<$w>();
-            // SAFETY: caller guarantees alignment and exact byte length multiple for `$w`.
-            let s = unsafe { std::slice::from_raw_parts(slab_bytes.as_ptr().cast::<$w>(), s_len) };
-            // SAFETY: caller guarantees exclusive alignment and exact byte length multiple for `$w`.
-            let o =
-                unsafe { std::slice::from_raw_parts_mut(out_bytes.as_mut_ptr().cast::<$w>(), o_len) };
-            scatter_slab_strided_core(s, o, slab_strides, out_strides, axis_maps, local_lists, 0, 0, 0);
+            // SAFETY: caller guarantees alignment and exact byte length multiple for `$w`;
+            // `MaybeUninit<$w>` permits uninitialized padding bytes.
+            let s = unsafe {
+                std::slice::from_raw_parts(slab_bytes.as_ptr().cast::<MaybeUninit<$w>>(), s_len)
+            };
+            // SAFETY: caller guarantees exclusive alignment and length multiple for `$w`;
+            // `MaybeUninit<$w>` permits uninitialized padding bytes.
+            let o = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out_bytes.as_mut_ptr().cast::<MaybeUninit<$w>>(),
+                    o_len,
+                )
+            };
+            scatter_slab_strided_core(
+                s,
+                o,
+                slab_strides,
+                out_strides,
+                axis_maps,
+                local_lists,
+                0,
+                0,
+                0,
+            );
             true
         }};
     }
@@ -197,7 +244,7 @@ pub unsafe fn scatter_slab_strided_bytes(
     clippy::too_many_arguments,
     reason = "internal recursive flat-stride scatter"
 )]
-pub fn scatter_slab_strided<T: Clone>(
+pub fn scatter_slab_strided<T: ScatterScalar>(
     slab: &[T],
     out: &mut [T],
     slab_strides: &[usize],
@@ -208,28 +255,24 @@ pub fn scatter_slab_strided<T: Clone>(
     slab_base: usize,
     out_base: usize,
 ) {
-    if depth == 0
-        && slab_base == 0
-        && out_base == 0
-        && (is_pod_width::<T, u8>()
-            || is_pod_width::<T, u16>()
-            || is_pod_width::<T, u32>()
-            || is_pod_width::<T, u64>())
-    {
-        // SAFETY: `is_pod_width` verified `!needs_drop::<T>()`, exact width, and exact alignment.
-        let handled = unsafe {
-            scatter_slab_strided_bytes(
-                slice_as_bytes(slab),
-                slice_as_bytes_mut(out),
-                size_of::<T>(),
-                slab_strides,
-                out_strides,
-                axis_maps,
-                local_lists,
-            )
-        };
-        if handled {
-            return;
+    if depth == 0 && slab_base == 0 && out_base == 0 {
+        if let Some(width) = T::POD_WIDTH {
+            // SAFETY: `ScatterScalar` is sealed to unpadded numeric POD types whose
+            // size and alignment equal the matching unsigned width primitive.
+            let handled = unsafe {
+                scatter_slab_strided_bytes(
+                    slice_as_uninit_bytes(slab),
+                    slice_as_uninit_bytes_mut(out),
+                    width,
+                    slab_strides,
+                    out_strides,
+                    axis_maps,
+                    local_lists,
+                )
+            };
+            if handled {
+                return;
+            }
         }
     }
     if depth == axis_maps.len() {
@@ -315,7 +358,7 @@ fn precompute_slice_offsets(
     clippy::too_many_arguments,
     reason = "passes precomputed bucket metadata without allocating wrapper structs"
 )]
-fn scatter_vectorized_core<T: Copy>(
+fn scatter_vectorized_core<T: Clone>(
     slab_slice: &[T],
     out_slice: &mut [T],
     slab_strides: &[usize],
@@ -342,12 +385,15 @@ fn scatter_vectorized_core<T: Copy>(
             slab_pt_base += (vec_indices[k][pt] - vec_span_starts[k]) * slab_strides[ax_i];
         }
         for &(s_off, o_off) in slice_offsets {
-            out_slice[out_pt_base + o_off] = slab_slice[slab_pt_base + s_off];
+            out_slice[out_pt_base + o_off] = slab_slice[slab_pt_base + s_off].clone();
         }
     }
 }
 
 /// Non-generic vectorized bucket scatter compiled once for widths 1/2/4/8 at `opt-level = 3`.
+///
+/// Elements are typed as `MaybeUninit<W>` so copying potential padding bytes
+/// never triggers undefined behavior.
 ///
 /// # Safety
 /// Same alignment and length-multiple requirements as [`scatter_slab_strided_bytes`].
@@ -357,8 +403,8 @@ fn scatter_vectorized_core<T: Copy>(
     reason = "passes precomputed bucket metadata without allocating wrapper structs"
 )]
 pub unsafe fn scatter_vectorized_bucket_bytes(
-    slab_bytes: &[u8],
-    out_bytes: &mut [u8],
+    slab_bytes: &[MaybeUninit<u8>],
+    out_bytes: &mut [MaybeUninit<u8>],
     elem_bytes: usize,
     slab_strides: &[usize],
     out_strides: &[usize],
@@ -377,11 +423,19 @@ pub unsafe fn scatter_vectorized_bucket_bytes(
         ($w:ty) => {{
             let s_len = slab_bytes.len() / size_of::<$w>();
             let o_len = out_bytes.len() / size_of::<$w>();
-            // SAFETY: caller guarantees alignment and exact byte length multiple for `$w`.
-            let s = unsafe { std::slice::from_raw_parts(slab_bytes.as_ptr().cast::<$w>(), s_len) };
-            // SAFETY: caller guarantees exclusive alignment and exact byte length multiple for `$w`.
-            let o =
-                unsafe { std::slice::from_raw_parts_mut(out_bytes.as_mut_ptr().cast::<$w>(), o_len) };
+            // SAFETY: caller guarantees alignment and exact byte length multiple for `$w`;
+            // `MaybeUninit<$w>` permits uninitialized padding bytes.
+            let s = unsafe {
+                std::slice::from_raw_parts(slab_bytes.as_ptr().cast::<MaybeUninit<$w>>(), s_len)
+            };
+            // SAFETY: caller guarantees exclusive alignment and length multiple for `$w`;
+            // `MaybeUninit<$w>` permits uninitialized padding bytes.
+            let o = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out_bytes.as_mut_ptr().cast::<MaybeUninit<$w>>(),
+                    o_len,
+                )
+            };
             scatter_vectorized_core(
                 s,
                 o,
@@ -415,7 +469,7 @@ pub unsafe fn scatter_vectorized_bucket_bytes(
     clippy::too_many_arguments,
     reason = "passes precomputed bucket metadata without allocating wrapper structs"
 )]
-pub fn scatter_vectorized_bucket_strided<T: Clone>(
+pub fn scatter_vectorized_bucket_strided<T: ScatterScalar>(
     slab_slice: &[T],
     out_slice: &mut [T],
     slab_strides: &[usize],
@@ -429,17 +483,14 @@ pub fn scatter_vectorized_bucket_strided<T: Clone>(
     slice_axes_meta: &[(usize, usize, usize, bool)],
     slice_total: usize,
 ) {
-    if is_pod_width::<T, u8>()
-        || is_pod_width::<T, u16>()
-        || is_pod_width::<T, u32>()
-        || is_pod_width::<T, u64>()
-    {
-        // SAFETY: `is_pod_width` verified `!needs_drop::<T>()`, exact width, and exact alignment.
+    if let Some(width) = T::POD_WIDTH {
+        // SAFETY: `ScatterScalar` is sealed to unpadded numeric POD types whose
+        // size and alignment equal the matching unsigned width primitive.
         let handled = unsafe {
             scatter_vectorized_bucket_bytes(
-                slice_as_bytes(slab_slice),
-                slice_as_bytes_mut(out_slice),
-                size_of::<T>(),
+                slice_as_uninit_bytes(slab_slice),
+                slice_as_uninit_bytes_mut(out_slice),
+                width,
                 slab_strides,
                 out_strides,
                 vec_strides,
@@ -458,23 +509,19 @@ pub fn scatter_vectorized_bucket_strided<T: Clone>(
     }
     let slice_offsets =
         precompute_slice_offsets(slab_strides, out_strides, slice_axes_meta, slice_total);
-    let vec_rank = vec_strides.len();
-    for &pt in pts {
-        let mut rem_pt = pt;
-        let mut out_pt_base = 0usize;
-        for (d, &stride) in vec_strides.iter().enumerate().take(vec_rank) {
-            let coord = rem_pt / stride;
-            rem_pt %= stride;
-            out_pt_base += coord * out_strides[insert_pos + d];
-        }
-        let mut slab_pt_base = 0usize;
-        for (k, &ax_i) in vec_raw_axes.iter().enumerate() {
-            slab_pt_base += (vec_indices[k][pt] - vec_span_starts[k]) * slab_strides[ax_i];
-        }
-        for &(s_off, o_off) in &slice_offsets {
-            out_slice[out_pt_base + o_off] = slab_slice[slab_pt_base + s_off].clone();
-        }
-    }
+    scatter_vectorized_core(
+        slab_slice,
+        out_slice,
+        slab_strides,
+        out_strides,
+        vec_strides,
+        insert_pos,
+        vec_raw_axes,
+        vec_indices,
+        vec_span_starts,
+        pts,
+        &slice_offsets,
+    );
 }
 
 /// Fallback vectorized bucket scatter for non-contiguous `ArrayD` buffers.
@@ -563,22 +610,8 @@ pub fn fill_mapped_slots<T: Copy>(
     out_map: &[usize],
     value: T,
 ) {
-    let out_byte_len = out.len().saturating_mul(size_of::<T>());
-    // SAFETY: `MaybeUninit<T>` and `MaybeUninit<u8>` share identical validity rules;
-    // `value` is `Copy` so reading its raw byte representation (including padding) into
-    // `&[MaybeUninit<u8>]` is sound for all `T: Copy`.
-    let (out_bytes, fill_bytes) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(
-                out.as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                out_byte_len,
-            ),
-            std::slice::from_raw_parts(
-                (&value as *const T).cast::<MaybeUninit<u8>>(),
-                size_of::<T>(),
-            ),
-        )
-    };
+    let out_bytes = slice_as_uninit_bytes_mut(out);
+    let fill_bytes = slice_as_uninit_bytes(std::slice::from_ref(&value));
     fill_mapped_slots_bytes(
         out_bytes,
         out_shape,
@@ -601,7 +634,7 @@ pub fn fill_mapped_slots<T: Copy>(
     reason = "non-generic raw-byte scatter entrypoint"
 )]
 pub unsafe fn scatter_piece_bytes_into_ptr(
-    src_bytes: &[u8],
+    src_bytes: &[MaybeUninit<u8>],
     piece_shape: &[usize],
     elem_bytes: usize,
     out_ptr: *mut u8,
@@ -619,7 +652,11 @@ pub unsafe fn scatter_piece_bytes_into_ptr(
         }
         // SAFETY: caller guarantees disjoint writable output slice of `out_byte_len` bytes.
         unsafe {
-            std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), out_ptr, src_bytes.len());
+            std::ptr::copy_nonoverlapping(
+                src_bytes.as_ptr().cast::<u8>(),
+                out_ptr,
+                src_bytes.len(),
+            );
         }
         return Ok(());
     };
@@ -666,7 +703,7 @@ pub unsafe fn scatter_piece_bytes_into_ptr(
             // SAFETY: distinct `out_pos` entries guarantee disjoint writes across tasks.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    src_bytes.as_ptr().add(src_start_bytes),
+                    src_bytes.as_ptr().add(src_start_bytes).cast::<u8>(),
                     out_ptr.add(dst_start_bytes),
                     inner_bytes,
                 );
@@ -696,8 +733,7 @@ pub unsafe fn scatter_piece_into_ptr<T: Copy>(
     let src_slice = piece
         .as_slice_memory_order()
         .ok_or_else(|| Error::InvalidData("decoded piece is not contiguous".to_string()))?;
-    // SAFETY: `src_slice` holds initialized `T: Copy` values for its full span.
-    let src_bytes = unsafe { slice_as_bytes(src_slice) };
+    let src_bytes = slice_as_uninit_bytes(src_slice);
     // SAFETY: forwarding caller's disjoint output write guarantee.
     unsafe {
         scatter_piece_bytes_into_ptr(
