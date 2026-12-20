@@ -52,8 +52,8 @@ pub use hdf5_reader::{
     BlockCacheStats, BlockCacheStorage, BytesStorage, ChunkCacheConfig, ChunkCacheStats,
     ChunkManifest, ChunkSlicePlan, Dataset, DatasetChunk, DatasetChunkIterator,
     ExternalFileResolver, ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
-    FilesystemExternalLinkResolver, ManifestLayout, RangeRequestStorage, Storage,
-    StorageBuffer, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    FilesystemExternalLinkResolver, ManifestLayout, RangeRequestStorage, Storage, StorageBuffer,
+    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
 };
 pub use io_guard::{
     global_registry, AccessMode, ConsistencyPolicy, FileAccessLease, FileAccessRegistry, FileId,
