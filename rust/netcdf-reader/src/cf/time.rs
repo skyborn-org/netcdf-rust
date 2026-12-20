@@ -1069,13 +1069,11 @@ fn pack_fixed_offsets(
     let mut out = Vec::with_capacity(values.len());
 
     let fast_params = if src_scale % dst_scale == 0 && epoch_ns % dst_scale == 0 {
-        match (
-            i64::try_from(src_scale / dst_scale),
-            i64::try_from(epoch_ns / dst_scale),
-        ) {
-            (Ok(step), Ok(base)) => Some((step, base, post_reform_min_ns.map(|m| m / dst_scale))),
-            _ => None,
-        }
+        Some((
+            src_scale / dst_scale,
+            epoch_ns / dst_scale,
+            post_reform_min_ns.map(|m| m / dst_scale),
+        ))
     } else {
         None
     };
@@ -1094,10 +1092,9 @@ fn pack_fixed_offsets(
             if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&val) {
                 let n = val as i64;
                 if n as f64 == val {
-                    let tick = n
+                    let tick_i128 = i128::from(n)
                         .checked_mul(step)
                         .and_then(|d| d.checked_add(base))
-                        .filter(|&t| t >= MIN_NON_NAT_I64)
                         .ok_or_else(|| {
                             make_fallback(
                                 EpochFallbackReason::OutOfRange,
@@ -1111,7 +1108,7 @@ fn pack_fixed_offsets(
                             )
                         })?;
                     if let Some(floor_tick) = min_tick {
-                        if (tick as i128) < floor_tick {
+                        if tick_i128 < floor_tick {
                             return Err(make_fallback(
                                 EpochFallbackReason::PreReformStandard,
                                 requested_unit,
@@ -1123,6 +1120,21 @@ fn pack_fixed_offsets(
                             ));
                         }
                     }
+                    let tick = i64::try_from(tick_i128)
+                        .ok()
+                        .filter(|&t| t >= MIN_NON_NAT_I64)
+                        .ok_or_else(|| {
+                            make_fallback(
+                                EpochFallbackReason::OutOfRange,
+                                requested_unit,
+                                calendar,
+                                Some(idx),
+                                format!(
+                                    "timestamp at index {idx} overflows int64 datetime64[{}]",
+                                    unit.as_str()
+                                ),
+                            )
+                        })?;
                     out.push(tick);
                     continue;
                 }
@@ -2949,5 +2961,68 @@ mod tests {
             }
             other => panic!("expected packed timedelta seconds, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pack_fixed_offsets_handles_epochs_near_1677_and_2262() {
+        let early = parse_time_units(
+            "days since 1677-09-22 00:00:00",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
+        let req = EpochTimeUnitRequest::Fixed(EpochTimeUnit::Nanoseconds);
+        let got_f64 = decode_times_to_epoch(&[120_000.0], &early, req, false);
+        let got_i128 = decode_times_i128_to_epoch(&[120_000], &early, req, false);
+        match (got_f64, got_i128) {
+            (
+                EpochDecodeOutcome::Packed {
+                    unit: u1,
+                    values: v1,
+                },
+                EpochDecodeOutcome::Packed {
+                    unit: u2,
+                    values: v2,
+                },
+            ) => {
+                assert_eq!(u1, u2);
+                assert_eq!(v1, v2);
+            }
+            (a, b) => panic!("expected Packed parity near 1677, got f64={a:?}, i128={b:?}"),
+        }
+
+        let late = parse_time_units(
+            "days since 2262-04-11 00:00:00",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
+        let late_f64 = decode_times_to_epoch(&[-120_000.0], &late, req, false);
+        let late_i128 = decode_times_i128_to_epoch(&[-120_000], &late, req, false);
+        match (late_f64, late_i128) {
+            (
+                EpochDecodeOutcome::Packed {
+                    unit: u1,
+                    values: v1,
+                },
+                EpochDecodeOutcome::Packed {
+                    unit: u2,
+                    values: v2,
+                },
+            ) => {
+                assert_eq!(u1, u2);
+                assert_eq!(v1, v2);
+            }
+            (a, b) => panic!("expected Packed parity near 2262, got f64={a:?}, i128={b:?}"),
+        }
+
+        // Epoch strictly before i64::MIN ns with positive offset inside datetime64[ns].
+        let pre_i64 = parse_time_units(
+            "days since 1677-09-20 00:00:00",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_times_to_epoch(&[120_000.0], &pre_i64, req, false),
+            decode_times_i128_to_epoch(&[120_000], &pre_i64, req, false)
+        );
     }
 }

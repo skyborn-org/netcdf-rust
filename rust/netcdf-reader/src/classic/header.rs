@@ -366,12 +366,10 @@ fn read_attr_values(
     })?;
     let padded = checked_pad_to_4(raw_bytes, "classic attribute byte count")?;
     // Bound the declared value count by the bytes actually present before any
-    // arm allocates; a tiny crafted header must not force a huge allocation.
+    // arm allocates; return UnexpectedEof so range-backed opens can double the
+    // header prefix when an attribute spans the initial 64 KiB read.
     if padded > cur.remaining() {
-        return Err(Error::InvalidData(format!(
-            "classic attribute claims {padded} bytes but only {} remain",
-            cur.remaining()
-        )));
+        return Err(cur.eof(padded));
     }
 
     let pad = padded.saturating_sub(raw_bytes);
@@ -1244,5 +1242,54 @@ mod tests {
             }
             assert!(parse_header(&buf, NcFormat::Classic).is_err());
         }
+    }
+
+    #[cfg(feature = "netcdf4")]
+    #[test]
+    fn classic_from_storage_doubles_prefix_for_attr_crossing_64kib() {
+        use crate::classic::ClassicFile;
+        use hdf5_reader::storage::BytesStorage;
+        use std::sync::Arc;
+
+        let payload = "a".repeat(70_000);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"CDF\x01");
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&ABSENT.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        write_name_cdf1(&mut buf, "history");
+        buf.extend_from_slice(&2u32.to_be_bytes()); // NC_CHAR
+        buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(payload.as_bytes());
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&ABSENT.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+
+        let file =
+            ClassicFile::from_storage(Arc::new(BytesStorage::new(buf.clone())), NcFormat::Classic)
+                .expect("classic attr crossing 64 KiB must succeed via prefix doubling");
+        let attr = file
+            .root_group()
+            .attribute("history")
+            .expect("history attribute missing");
+        assert_eq!(attr.value.as_string().as_deref(), Some(payload.as_str()));
+
+        // Truncated attribute must return UnexpectedEof without claiming InvalidData.
+        let truncated = buf[..buf.len() - 1024].to_vec();
+        let err = match ClassicFile::from_storage(
+            Arc::new(BytesStorage::new(truncated)),
+            NcFormat::Classic,
+        ) {
+            Ok(_) => panic!("truncated classic attr must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::UnexpectedEof { .. }),
+            "expected UnexpectedEof, got {err:?}"
+        );
     }
 }

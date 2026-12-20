@@ -374,11 +374,14 @@ fn unit_vec_to_geodetic(v: [f64; 3], config: SubsamplingConfig) -> (f64, f64) {
 
 #[inline]
 fn normalize_vec(v: [f64; 3]) -> [f64; 3] {
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+        return [f64::NAN, f64::NAN, f64::NAN];
+    }
     let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if norm > 0.0 {
+    if norm > 0.0 && norm.is_finite() {
         [v[0] / norm, v[1] / norm, v[2] / norm]
     } else {
-        [1.0, 0.0, 0.0]
+        [f64::NAN, f64::NAN, f64::NAN]
     }
 }
 
@@ -415,9 +418,15 @@ fn orthogonal_unit_vec(u: [f64; 3]) -> [f64; 3] {
 
 #[inline]
 fn slerp(u0: [f64; 3], u1: [f64; 3], t: f64, eps: f64) -> [f64; 3] {
+    if t == 0.0 {
+        return normalize_vec(u0);
+    }
+    if t == 1.0 {
+        return normalize_vec(u1);
+    }
     let dot = (u0[0] * u1[0] + u0[1] * u1[1] + u0[2] * u1[2]).clamp(-1.0, 1.0);
     let theta = dot.acos();
-    if theta < eps {
+    if theta <= eps {
         let blend = [
             (1.0 - t) * u0[0] + t * u1[0],
             (1.0 - t) * u0[1] + t * u1[1],
@@ -425,7 +434,7 @@ fn slerp(u0: [f64; 3], u1: [f64; 3], t: f64, eps: f64) -> [f64; 3] {
         ];
         return normalize_vec(blend);
     }
-    if std::f64::consts::PI - theta < eps {
+    if std::f64::consts::PI - theta <= eps {
         let ortho = orthogonal_unit_vec(u0);
         let angle = t * std::f64::consts::PI;
         let (sin_a, cos_a) = angle.sin_cos();
@@ -436,6 +445,9 @@ fn slerp(u0: [f64; 3], u1: [f64; 3], t: f64, eps: f64) -> [f64; 3] {
         ]);
     }
     let sin_theta = theta.sin();
+    if sin_theta == 0.0 {
+        return normalize_vec(u0);
+    }
     let w0 = ((1.0 - t) * theta).sin() / sin_theta;
     let w1 = (t * theta).sin() / sin_theta;
     normalize_vec([
@@ -453,7 +465,7 @@ fn unit_basis_tangent_normal(u0: [f64; 3], u1: [f64; 3], eps: f64) -> ([f64; 3],
         u0[0] * u1[1] - u0[1] * u1[0],
     ];
     let cross_norm = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
-    if cross_norm < eps {
+    if cross_norm <= eps {
         let tangent = orthogonal_unit_vec(u0);
         let normal = normalize_vec([
             u0[1] * tangent[2] - u0[2] * tangent[1],
@@ -545,25 +557,48 @@ pub fn reconstruct_quadratic_1d_slice(
     for i in slice {
         let k = enclosing_cell(indices, i);
         let val = if let Some(coeffs) = ca {
-            let i0 = indices[k] as f64;
-            let i1 = indices[k + 1] as f64;
-            let s = precision.round((i as f64 - i0) / (i1 - i0));
-            let v0 = precision.round(tie_values[k]);
-            let v1 = precision.round(tie_values[k + 1]);
-            let ck = precision.round(coeffs[k]);
-            precision.round(v0 + s * (v1 - v0) + 4.0 * s * (1.0 - s) * ck)
+            if i == indices[k] {
+                precision.round(tie_values[k])
+            } else if i == indices[k + 1] {
+                precision.round(tie_values[k + 1])
+            } else {
+                let i0 = indices[k] as f64;
+                let i1 = indices[k + 1] as f64;
+                let s = precision.round((i as f64 - i0) / (i1 - i0));
+                if s == 0.0 {
+                    precision.round(tie_values[k])
+                } else if s == 1.0 {
+                    precision.round(tie_values[k + 1])
+                } else {
+                    let v0 = precision.round(tie_values[k]);
+                    let v1 = precision.round(tie_values[k + 1]);
+                    let ck = precision.round(coeffs[k]);
+                    precision.round(v0 + s * (v1 - v0) + 4.0 * s * (1.0 - s) * ck)
+                }
+            }
         } else {
             let k0 = quadratic_stencil_start(indices.len(), k);
-            let w = lagrange_weights(
-                i as f64,
-                indices[k0] as f64,
-                indices[k0 + 1] as f64,
-                indices[k0 + 2] as f64,
-            );
-            let v = w[0] * precision.round(tie_values[k0])
-                + w[1] * precision.round(tie_values[k0 + 1])
-                + w[2] * precision.round(tie_values[k0 + 2]);
-            precision.round(v)
+            if i == indices[k0] {
+                precision.round(tie_values[k0])
+            } else if i == indices[k0 + 1] {
+                precision.round(tie_values[k0 + 1])
+            } else if i == indices[k0 + 2] {
+                precision.round(tie_values[k0 + 2])
+            } else {
+                let w = lagrange_weights(
+                    i as f64,
+                    indices[k0] as f64,
+                    indices[k0 + 1] as f64,
+                    indices[k0 + 2] as f64,
+                );
+                let mut v = 0.0;
+                for (m, &wm) in w.iter().enumerate() {
+                    if wm != 0.0 {
+                        v += wm * precision.round(tie_values[k0 + m]);
+                    }
+                }
+                precision.round(v)
+            }
         };
         out.push(val);
     }
@@ -629,13 +664,27 @@ pub fn reconstruct_bilinear_2d_slice(
                 (c as f64 - col_indices[kc] as f64)
                     / (col_indices[kc + 1] as f64 - col_indices[kc] as f64),
             );
-            let v00 = precision.round(tie_values[[kr, kc]]);
-            let v01 = precision.round(tie_values[[kr, kc + 1]]);
-            let v10 = precision.round(tie_values[[kr + 1, kc]]);
-            let v11 = precision.round(tie_values[[kr + 1, kc + 1]]);
-            let top = v00 + sc * (v01 - v00);
-            let bot = v10 + sc * (v11 - v10);
-            out.push(precision.round(top + sr * (bot - top)));
+            let lerp_row = |rk: usize| {
+                if sc == 0.0 {
+                    precision.round(tie_values[[rk, kc]])
+                } else if sc == 1.0 {
+                    precision.round(tie_values[[rk, kc + 1]])
+                } else {
+                    let v0 = precision.round(tie_values[[rk, kc]]);
+                    let v1 = precision.round(tie_values[[rk, kc + 1]]);
+                    v0 + sc * (v1 - v0)
+                }
+            };
+            let val = if sr == 0.0 {
+                lerp_row(kr)
+            } else if sr == 1.0 {
+                lerp_row(kr + 1)
+            } else {
+                let top = lerp_row(kr);
+                let bot = lerp_row(kr + 1);
+                top + sr * (bot - top)
+            };
+            out.push(precision.round(val));
         }
     }
     Array2::from_shape_vec((nrows, ncols), out)
@@ -682,14 +731,27 @@ pub fn reconstruct_bilinear_latlon_slice(
             let kc = enclosing_cell(col_indices, c);
             let sc = (c as f64 - col_indices[kc] as f64)
                 / (col_indices[kc + 1] as f64 - col_indices[kc] as f64);
-            let u00 = geodetic_to_unit_vec(tie_lat[[kr, kc]], tie_lon[[kr, kc]], config);
-            let u01 = geodetic_to_unit_vec(tie_lat[[kr, kc + 1]], tie_lon[[kr, kc + 1]], config);
-            let u10 = geodetic_to_unit_vec(tie_lat[[kr + 1, kc]], tie_lon[[kr + 1, kc]], config);
-            let u11 =
-                geodetic_to_unit_vec(tie_lat[[kr + 1, kc + 1]], tie_lon[[kr + 1, kc + 1]], config);
-            let top = slerp(u00, u01, sc, config.slerp_collinear_epsilon);
-            let bot = slerp(u10, u11, sc, config.slerp_collinear_epsilon);
-            let p = slerp(top, bot, sr, config.slerp_collinear_epsilon);
+            let slerp_row = |rk: usize| {
+                if sc == 0.0 {
+                    geodetic_to_unit_vec(tie_lat[[rk, kc]], tie_lon[[rk, kc]], config)
+                } else if sc == 1.0 {
+                    geodetic_to_unit_vec(tie_lat[[rk, kc + 1]], tie_lon[[rk, kc + 1]], config)
+                } else {
+                    let u0 = geodetic_to_unit_vec(tie_lat[[rk, kc]], tie_lon[[rk, kc]], config);
+                    let u1 =
+                        geodetic_to_unit_vec(tie_lat[[rk, kc + 1]], tie_lon[[rk, kc + 1]], config);
+                    slerp(u0, u1, sc, config.slerp_collinear_epsilon)
+                }
+            };
+            let p = if sr == 0.0 {
+                slerp_row(kr)
+            } else if sr == 1.0 {
+                slerp_row(kr + 1)
+            } else {
+                let top = slerp_row(kr);
+                let bot = slerp_row(kr + 1);
+                slerp(top, bot, sr, config.slerp_collinear_epsilon)
+            };
             let (lat, lon) = unit_vec_to_geodetic(p, config);
             out_lat.push(lat);
             out_lon.push(lon);
@@ -745,36 +807,57 @@ pub fn reconstruct_quadratic_latlon_slice(
     for i in slice {
         let k = enclosing_cell(indices, i);
         let p = if has_coeffs {
-            let s = (i as f64 - indices[k] as f64) / (indices[k + 1] as f64 - indices[k] as f64);
-            let u0 = geodetic_to_unit_vec(tie_lat[k], tie_lon[k], config);
-            let u1 = geodetic_to_unit_vec(tie_lat[k + 1], tie_lon[k + 1], config);
-            let base = slerp(u0, u1, s, config.slerp_collinear_epsilon);
-            let (tangent, normal) =
-                unit_basis_tangent_normal(u0, u1, config.slerp_collinear_epsilon);
-            let q = 4.0 * s * (1.0 - s);
-            let cav = ca.map_or(0.0, |v| v[k]);
-            let cev = ce.map_or(0.0, |v| v[k]);
-            normalize_vec([
-                base[0] + q * (cav * tangent[0] + cev * normal[0]),
-                base[1] + q * (cav * tangent[1] + cev * normal[1]),
-                base[2] + q * (cav * tangent[2] + cev * normal[2]),
-            ])
+            if i == indices[k] {
+                geodetic_to_unit_vec(tie_lat[k], tie_lon[k], config)
+            } else if i == indices[k + 1] {
+                geodetic_to_unit_vec(tie_lat[k + 1], tie_lon[k + 1], config)
+            } else {
+                let s =
+                    (i as f64 - indices[k] as f64) / (indices[k + 1] as f64 - indices[k] as f64);
+                let u0 = geodetic_to_unit_vec(tie_lat[k], tie_lon[k], config);
+                let u1 = geodetic_to_unit_vec(tie_lat[k + 1], tie_lon[k + 1], config);
+                let base = slerp(u0, u1, s, config.slerp_collinear_epsilon);
+                let q = 4.0 * s * (1.0 - s);
+                let cav = ca.map_or(0.0, |v| v[k]);
+                let cev = ce.map_or(0.0, |v| v[k]);
+                if q == 0.0 || (cav == 0.0 && cev == 0.0) {
+                    base
+                } else {
+                    let (tangent, normal) =
+                        unit_basis_tangent_normal(u0, u1, config.slerp_collinear_epsilon);
+                    normalize_vec([
+                        base[0] + q * (cav * tangent[0] + cev * normal[0]),
+                        base[1] + q * (cav * tangent[1] + cev * normal[1]),
+                        base[2] + q * (cav * tangent[2] + cev * normal[2]),
+                    ])
+                }
+            }
         } else {
             let k0 = quadratic_stencil_start(indices.len(), k);
-            let w = lagrange_weights(
-                i as f64,
-                indices[k0] as f64,
-                indices[k0 + 1] as f64,
-                indices[k0 + 2] as f64,
-            );
-            let u0 = geodetic_to_unit_vec(tie_lat[k0], tie_lon[k0], config);
-            let u1 = geodetic_to_unit_vec(tie_lat[k0 + 1], tie_lon[k0 + 1], config);
-            let u2 = geodetic_to_unit_vec(tie_lat[k0 + 2], tie_lon[k0 + 2], config);
-            normalize_vec([
-                w[0] * u0[0] + w[1] * u1[0] + w[2] * u2[0],
-                w[0] * u0[1] + w[1] * u1[1] + w[2] * u2[1],
-                w[0] * u0[2] + w[1] * u1[2] + w[2] * u2[2],
-            ])
+            if i == indices[k0] {
+                geodetic_to_unit_vec(tie_lat[k0], tie_lon[k0], config)
+            } else if i == indices[k0 + 1] {
+                geodetic_to_unit_vec(tie_lat[k0 + 1], tie_lon[k0 + 1], config)
+            } else if i == indices[k0 + 2] {
+                geodetic_to_unit_vec(tie_lat[k0 + 2], tie_lon[k0 + 2], config)
+            } else {
+                let w = lagrange_weights(
+                    i as f64,
+                    indices[k0] as f64,
+                    indices[k0 + 1] as f64,
+                    indices[k0 + 2] as f64,
+                );
+                let mut acc = [0.0f64; 3];
+                for (m, &wm) in w.iter().enumerate() {
+                    if wm != 0.0 {
+                        let u = geodetic_to_unit_vec(tie_lat[k0 + m], tie_lon[k0 + m], config);
+                        acc[0] += wm * u[0];
+                        acc[1] += wm * u[1];
+                        acc[2] += wm * u[2];
+                    }
+                }
+                normalize_vec(acc)
+            }
         };
         let (lat, lon) = unit_vec_to_geodetic(p, config);
         out_lat.push(lat);
@@ -870,57 +953,69 @@ pub fn reconstruct_biquadratic_latlon_slice(
                     / (row_indices[kr + 1] as f64 - row_indices[kr] as f64);
                 let sc = (c as f64 - col_indices[kc] as f64)
                     / (col_indices[kc + 1] as f64 - col_indices[kc] as f64);
-                let u00 = geodetic_to_unit_vec(tie_lat[[kr, kc]], tie_lon[[kr, kc]], config);
-                let u01 =
-                    geodetic_to_unit_vec(tie_lat[[kr, kc + 1]], tie_lon[[kr, kc + 1]], config);
-                let u10 =
-                    geodetic_to_unit_vec(tie_lat[[kr + 1, kc]], tie_lon[[kr + 1, kc]], config);
-                let u11 = geodetic_to_unit_vec(
-                    tie_lat[[kr + 1, kc + 1]],
-                    tie_lon[[kr + 1, kc + 1]],
-                    config,
-                );
                 let qr = 4.0 * sr * (1.0 - sr);
                 let qc = 4.0 * sc * (1.0 - sc);
-                let left = apply_quad_edge(
-                    u00,
-                    u10,
-                    sr,
-                    qr,
-                    expansion.ca1,
-                    expansion.ce1,
-                    (kr, kc),
-                    config,
-                );
-                let right = apply_quad_edge(
-                    u01,
-                    u11,
-                    sr,
-                    qr,
-                    expansion.ca1,
-                    expansion.ce1,
-                    (kr, kc + 1),
-                    config,
-                );
-                let (t_h, n_h) =
-                    unit_basis_tangent_normal(left, right, config.slerp_collinear_epsilon);
-                let base = slerp(left, right, sc, config.slerp_collinear_epsilon);
-                let ca2_blend = blend_pair(expansion.ca2, (kr, kc), (kr + 1, kc), sr);
-                let ce2_blend = blend_pair(expansion.ce2, (kr, kc), (kr + 1, kc), sr);
-                let ca3_v = expansion.ca3.map_or(0.0, |a| a[[kr, kc]]);
-                let ce3_v = expansion.ce3.map_or(0.0, |a| a[[kr, kc]]);
-                let cross = qr * qc;
-                normalize_vec([
-                    base[0]
-                        + (qc * ca2_blend + cross * ca3_v) * t_h[0]
-                        + (qc * ce2_blend + cross * ce3_v) * n_h[0],
-                    base[1]
-                        + (qc * ca2_blend + cross * ca3_v) * t_h[1]
-                        + (qc * ce2_blend + cross * ce3_v) * n_h[1],
-                    base[2]
-                        + (qc * ca2_blend + cross * ca3_v) * t_h[2]
-                        + (qc * ce2_blend + cross * ce3_v) * n_h[2],
-                ])
+                let edge_at = |col_idx: usize| {
+                    let u0 = if sr == 1.0 {
+                        [0.0; 3]
+                    } else {
+                        geodetic_to_unit_vec(tie_lat[[kr, col_idx]], tie_lon[[kr, col_idx]], config)
+                    };
+                    let u1 = if sr == 0.0 {
+                        [0.0; 3]
+                    } else {
+                        geodetic_to_unit_vec(
+                            tie_lat[[kr + 1, col_idx]],
+                            tie_lon[[kr + 1, col_idx]],
+                            config,
+                        )
+                    };
+                    apply_quad_edge(
+                        u0,
+                        u1,
+                        sr,
+                        qr,
+                        expansion.ca1,
+                        expansion.ce1,
+                        (kr, col_idx),
+                        config,
+                    )
+                };
+                if sc == 0.0 {
+                    edge_at(kc)
+                } else if sc == 1.0 {
+                    edge_at(kc + 1)
+                } else {
+                    let left = edge_at(kc);
+                    let right = edge_at(kc + 1);
+                    let base = slerp(left, right, sc, config.slerp_collinear_epsilon);
+                    let ca2_blend = blend_pair(expansion.ca2, (kr, kc), (kr + 1, kc), sr);
+                    let ce2_blend = blend_pair(expansion.ce2, (kr, kc), (kr + 1, kc), sr);
+                    let cross = qr * qc;
+                    let ca3_v = if cross == 0.0 {
+                        0.0
+                    } else {
+                        expansion.ca3.map_or(0.0, |a| a[[kr, kc]])
+                    };
+                    let ce3_v = if cross == 0.0 {
+                        0.0
+                    } else {
+                        expansion.ce3.map_or(0.0, |a| a[[kr, kc]])
+                    };
+                    let dt = qc * ca2_blend + cross * ca3_v;
+                    let dn = qc * ce2_blend + cross * ce3_v;
+                    if dt == 0.0 && dn == 0.0 {
+                        base
+                    } else {
+                        let (t_h, n_h) =
+                            unit_basis_tangent_normal(left, right, config.slerp_collinear_epsilon);
+                        normalize_vec([
+                            base[0] + dt * t_h[0] + dn * n_h[0],
+                            base[1] + dt * t_h[1] + dn * n_h[1],
+                            base[2] + dt * t_h[2] + dn * n_h[2],
+                        ])
+                    }
+                }
             } else {
                 let r0 = quadratic_stencil_start(row_indices.len(), kr);
                 let c0 = quadratic_stencil_start(col_indices.len(), kc);
@@ -938,7 +1033,13 @@ pub fn reconstruct_biquadratic_latlon_slice(
                 );
                 let mut acc = [0.0f64; 3];
                 for dr in 0..3 {
+                    if wr[dr] == 0.0 {
+                        continue;
+                    }
                     for dc in 0..3 {
+                        if wc[dc] == 0.0 {
+                            continue;
+                        }
                         let w = wr[dr] * wc[dc];
                         let u = geodetic_to_unit_vec(
                             tie_lat[[r0 + dr, c0 + dc]],
@@ -968,7 +1069,15 @@ pub fn reconstruct_biquadratic_latlon_slice(
 
 #[inline]
 fn blend_pair(arr: Option<&Array2<f64>>, p0: (usize, usize), p1: (usize, usize), t: f64) -> f64 {
-    arr.map_or(0.0, |a| (1.0 - t) * a[[p0.0, p0.1]] + t * a[[p1.0, p1.1]])
+    arr.map_or(0.0, |a| {
+        if t == 0.0 {
+            a[[p0.0, p0.1]]
+        } else if t == 1.0 {
+            a[[p1.0, p1.1]]
+        } else {
+            (1.0 - t) * a[[p0.0, p0.1]] + t * a[[p1.0, p1.1]]
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -983,7 +1092,16 @@ fn apply_quad_edge(
     pos: (usize, usize),
     config: SubsamplingConfig,
 ) -> [f64; 3] {
+    if s == 0.0 {
+        return normalize_vec(u0);
+    }
+    if s == 1.0 {
+        return normalize_vec(u1);
+    }
     let base = slerp(u0, u1, s, config.slerp_collinear_epsilon);
+    if q == 0.0 {
+        return base;
+    }
     let cav = ca.map_or(0.0, |a| a[[pos.0, pos.1]]);
     let cev = ce.map_or(0.0, |a| a[[pos.0, pos.1]]);
     if cav == 0.0 && cev == 0.0 {
@@ -1317,5 +1435,195 @@ mod tests {
         approx(exact[0], 12.5, 1e-12);
         assert!(exact[1].is_nan());
         assert!(exact[2].is_nan());
+    }
+
+    #[test]
+    fn eps_zero_and_zero_weight_nan_isolation() {
+        // normalize_vec must propagate NaN/zero instead of snapping to [1, 0, 0].
+        assert!(normalize_vec([0.0, 0.0, 0.0]).iter().all(|v| v.is_nan()));
+        assert!(normalize_vec([f64::NAN, 0.0, 1.0])
+            .iter()
+            .all(|v| v.is_nan()));
+
+        // slerp_collinear_epsilon == 0.0 with identical tie points must not yield Null Island (0, 0).
+        let zero_eps = SubsamplingConfig {
+            slerp_collinear_epsilon: 0.0,
+            ..SubsamplingConfig::default()
+        };
+        let (blat, blon) = reconstruct_bilinear_latlon_slice(
+            &[0, 2],
+            &[0, 2],
+            &Array2::from_shape_vec((2, 2), vec![45.0; 4]).unwrap(),
+            &Array2::from_shape_vec((2, 2), vec![90.0; 4]).unwrap(),
+            (3, 3),
+            0..3,
+            0..3,
+            zero_eps,
+        )
+        .unwrap();
+        approx(blat[[1, 1]], 45.0, 1e-12);
+        approx(blon[[1, 1]], 90.0, 1e-12);
+
+        let (qlat0, qlon0) = reconstruct_quadratic_latlon_slice(
+            &[0, 2],
+            &[45.0, 45.0],
+            &[90.0, 90.0],
+            Some(&[0.01]),
+            Some(&[0.0]),
+            3,
+            0..3,
+            zero_eps,
+        )
+        .unwrap();
+        assert!(qlat0[1].is_finite() && qlon0[1].is_finite());
+        approx(qlat0[0], 45.0, 1e-12);
+        approx(qlon0[0], 90.0, 1e-12);
+
+        // Quadratic 1-D zero-weight NaN isolation (ca and Lagrange modes).
+        let q_ca = reconstruct_quadratic_1d_slice(
+            &[0, 2],
+            &[10.0, 20.0],
+            Some(&[f64::NAN]),
+            3,
+            0..3,
+            SubsamplingPrecision::Double,
+        )
+        .unwrap();
+        approx(q_ca[0], 10.0, 1e-12);
+        assert!(q_ca[1].is_nan());
+        approx(q_ca[2], 20.0, 1e-12);
+
+        let q_lag = reconstruct_quadratic_1d_slice(
+            &[0, 2, 4],
+            &[10.0, 20.0, f64::NAN],
+            None,
+            5,
+            0..5,
+            SubsamplingPrecision::Double,
+        )
+        .unwrap();
+        approx(q_lag[0], 10.0, 1e-12);
+        approx(q_lag[2], 20.0, 1e-12);
+        assert!(q_lag[4].is_nan());
+
+        // Bilinear 2-D zero-weight NaN isolation.
+        let b2 = reconstruct_bilinear_2d_slice(
+            &[0, 2],
+            &[0, 2],
+            &Array2::from_shape_vec((2, 2), vec![10.0, 15.0, 20.0, f64::NAN]).unwrap(),
+            (3, 3),
+            0..3,
+            0..3,
+            SubsamplingPrecision::Double,
+        )
+        .unwrap();
+        approx(b2[[0, 0]], 10.0, 1e-12);
+        approx(b2[[0, 1]], 12.5, 1e-12);
+        approx(b2[[0, 2]], 15.0, 1e-12);
+        approx(b2[[1, 0]], 15.0, 1e-12);
+        approx(b2[[2, 0]], 20.0, 1e-12);
+        assert!(b2[[2, 2]].is_nan());
+
+        // Bilinear latlon zero-weight NaN isolation.
+        let (ll_lat, ll_lon) = reconstruct_bilinear_latlon_slice(
+            &[0, 2],
+            &[0, 2],
+            &Array2::from_shape_vec((2, 2), vec![10.0, 10.0, 20.0, f64::NAN]).unwrap(),
+            &Array2::from_shape_vec((2, 2), vec![30.0, 40.0, 30.0, f64::NAN]).unwrap(),
+            (3, 3),
+            0..3,
+            0..3,
+            SubsamplingConfig::default(),
+        )
+        .unwrap();
+        approx(ll_lat[[0, 0]], 10.0, 1e-12);
+        approx(ll_lon[[0, 0]], 30.0, 1e-12);
+        approx(ll_lat[[0, 2]], 10.0, 1e-12);
+        approx(ll_lon[[0, 2]], 40.0, 1e-12);
+        approx(ll_lat[[2, 0]], 20.0, 1e-12);
+        assert!(ll_lat[[2, 2]].is_nan());
+
+        // Quadratic latlon zero-weight NaN isolation (ca/ce and Lagrange modes).
+        let (ql_lat, ql_lon) = reconstruct_quadratic_latlon_slice(
+            &[0, 2],
+            &[10.0, f64::NAN],
+            &[20.0, f64::NAN],
+            Some(&[f64::NAN]),
+            Some(&[f64::NAN]),
+            3,
+            0..3,
+            SubsamplingConfig::default(),
+        )
+        .unwrap();
+        approx(ql_lat[0], 10.0, 1e-12);
+        approx(ql_lon[0], 20.0, 1e-12);
+        assert!(ql_lat[2].is_nan());
+
+        let (qll_lat, qll_lon) = reconstruct_quadratic_latlon_slice(
+            &[0, 2, 4],
+            &[10.0, 20.0, f64::NAN],
+            &[30.0, 40.0, f64::NAN],
+            None,
+            None,
+            5,
+            0..5,
+            SubsamplingConfig::default(),
+        )
+        .unwrap();
+        approx(qll_lat[0], 10.0, 1e-12);
+        approx(qll_lon[0], 30.0, 1e-12);
+        approx(qll_lat[2], 20.0, 1e-12);
+        assert!(qll_lat[4].is_nan());
+
+        // Biquadratic latlon zero-weight NaN isolation (expansion and Lagrange modes).
+        let ca2_nan = Array2::from_shape_vec((2, 1), vec![0.0, f64::NAN]).unwrap();
+        let ca3_nan = Array2::from_shape_vec((1, 1), vec![f64::NAN]).unwrap();
+        let (bq_lat, bq_lon) = reconstruct_biquadratic_latlon_slice(
+            &[0, 2],
+            &[0, 2],
+            &Array2::from_shape_vec((2, 2), vec![10.0, 10.0, 20.0, f64::NAN]).unwrap(),
+            &Array2::from_shape_vec((2, 2), vec![30.0, 40.0, 30.0, f64::NAN]).unwrap(),
+            BiQuadraticExpansion {
+                ca2: Some(&ca2_nan),
+                ca3: Some(&ca3_nan),
+                ..BiQuadraticExpansion::default()
+            },
+            (3, 3),
+            0..3,
+            0..3,
+            SubsamplingConfig::default(),
+        )
+        .unwrap();
+        approx(bq_lat[[0, 0]], 10.0, 1e-12);
+        approx(bq_lon[[0, 0]], 30.0, 1e-12);
+        approx(bq_lat[[0, 2]], 10.0, 1e-12);
+        approx(bq_lon[[0, 2]], 40.0, 1e-12);
+        approx(bq_lat[[2, 0]], 20.0, 1e-12);
+        assert!(bq_lat[[2, 2]].is_nan());
+
+        let mut bq_tlat =
+            Array2::from_shape_vec((3, 3), vec![0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 10.0, 10.0, 10.0])
+                .unwrap();
+        let mut bq_tlon =
+            Array2::from_shape_vec((3, 3), vec![0.0, 5.0, 10.0, 0.0, 5.0, 10.0, 0.0, 5.0, 10.0])
+                .unwrap();
+        bq_tlat[[2, 2]] = f64::NAN;
+        bq_tlon[[2, 2]] = f64::NAN;
+        let (bql_lat, bql_lon) = reconstruct_biquadratic_latlon_slice(
+            &[0, 2, 4],
+            &[0, 2, 4],
+            &bq_tlat,
+            &bq_tlon,
+            BiQuadraticExpansion::default(),
+            (5, 5),
+            0..5,
+            0..5,
+            SubsamplingConfig::default(),
+        )
+        .unwrap();
+        approx(bql_lat[[0, 0]], 0.0, 1e-12);
+        approx(bql_lon[[0, 0]], 0.0, 1e-12);
+        approx(bql_lat[[2, 2]], 5.0, 1e-12);
+        assert!(bql_lat[[4, 4]].is_nan());
     }
 }

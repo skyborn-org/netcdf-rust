@@ -21,6 +21,8 @@ use netcdf_reader::{
 struct ServerBehavior {
     reject_head_405: bool,
     ignore_range_return_200: bool,
+    omit_content_range_on_206: bool,
+    unsatisfied_content_range_on_206: bool,
     short_read_once: bool,
     fail_statuses: Vec<u16>,
     rtt_delay: Duration,
@@ -137,7 +139,7 @@ fn handle_conn(
         }
     }
 
-    let (reject_head, ignore_range, short_once, inject_status, rtt_delay) = {
+    let (reject_head, ignore_range, omit_cr, unsatisfied_cr, short_once, inject_status, rtt_delay) = {
         let mut guard = behavior.lock().unwrap();
         let status = if method == "GET" && !guard.fail_statuses.is_empty() {
             Some(guard.fail_statuses.remove(0))
@@ -153,6 +155,8 @@ fn handle_conn(
         (
             guard.reject_head_405,
             guard.ignore_range_return_200,
+            guard.omit_content_range_on_206,
+            guard.unsatisfied_content_range_on_206,
             short,
             status,
             guard.rtt_delay,
@@ -214,9 +218,18 @@ fn handle_conn(
                                 slice
                             };
                             stats.bytes_sent.fetch_add(body.len(), Ordering::SeqCst);
+                            let cr_line = if omit_cr {
+                                String::new()
+                            } else if unsatisfied_cr {
+                                format!("Content-Range: bytes */{}\r\n", payload.len())
+                            } else {
+                                format!(
+                                    "Content-Range: bytes {start}-{clamped_end}/{}\r\n",
+                                    payload.len()
+                                )
+                            };
                             let hdr = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                payload.len(),
+                                "HTTP/1.1 206 Partial Content\r\n{cr_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
                             let _ = stream.write_all(hdr.as_bytes());
@@ -339,15 +352,42 @@ fn http_range_rejects_unsupported_scheme_and_validates_retries_and_short_reads()
     assert!(Storage::read_range(&short_storage, 0, 32).is_err());
 
     let srv_200 = MockRangeServer::start(
-        data,
+        data.clone(),
         ServerBehavior {
             ignore_range_return_200: true,
             ..ServerBehavior::default()
         },
     );
-    let ignored_storage = HttpRangeStorage::open(&srv_200.url("/full.nc"), cfg).unwrap();
+    let ignored_storage = HttpRangeStorage::open(&srv_200.url("/full.nc"), cfg.clone()).unwrap();
     assert!(matches!(
         Storage::read_range(&ignored_storage, 16, 32),
+        Err(netcdf_reader::hdf5_error::Error::InvalidData(_))
+    ));
+
+    let srv_missing_cr = MockRangeServer::start(
+        data.clone(),
+        ServerBehavior {
+            omit_content_range_on_206: true,
+            ..ServerBehavior::default()
+        },
+    );
+    let missing_cr_storage =
+        HttpRangeStorage::open(&srv_missing_cr.url("/missing_cr.nc"), cfg.clone()).unwrap();
+    assert!(matches!(
+        Storage::read_range(&missing_cr_storage, 16, 32),
+        Err(netcdf_reader::hdf5_error::Error::InvalidData(_))
+    ));
+
+    let srv_unsat_cr = MockRangeServer::start(
+        data,
+        ServerBehavior {
+            unsatisfied_content_range_on_206: true,
+            ..ServerBehavior::default()
+        },
+    );
+    let unsat_cr_storage = HttpRangeStorage::open(&srv_unsat_cr.url("/unsat_cr.nc"), cfg).unwrap();
+    assert!(matches!(
+        Storage::read_range(&unsat_cr_storage, 16, 32),
         Err(netcdf_reader::hdf5_error::Error::InvalidData(_))
     ));
 }

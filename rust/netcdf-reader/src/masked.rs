@@ -26,14 +26,14 @@ pub(crate) enum MaskScalar {
 }
 
 impl MaskScalar {
-    fn as_f64_lossy(self) -> f64 {
+    pub(crate) fn as_f64_lossy(self) -> f64 {
         match self {
             MaskScalar::Int(v) => v as f64,
             MaskScalar::Float(v) => v,
         }
     }
 
-    fn is_nan(self) -> bool {
+    pub(crate) fn is_nan(self) -> bool {
         matches!(self, MaskScalar::Float(v) if v.is_nan())
     }
 }
@@ -76,7 +76,7 @@ fn cmp_i128_f64(x: i128, f: f64) -> Option<Ordering> {
     }
 }
 
-fn cmp_mask_scalar(lhs: MaskScalar, rhs: MaskScalar) -> Option<Ordering> {
+pub(crate) fn cmp_mask_scalar(lhs: MaskScalar, rhs: MaskScalar) -> Option<Ordering> {
     match (lhs, rhs) {
         (MaskScalar::Int(a), MaskScalar::Int(b)) => Some(a.cmp(&b)),
         (MaskScalar::Int(a), MaskScalar::Float(b)) => cmp_i128_f64(a, b),
@@ -107,7 +107,7 @@ fn default_fill_scalar(dtype: &NcType) -> Option<MaskScalar> {
     }
 }
 
-fn is_integer_dtype(dtype: &NcType) -> bool {
+pub(crate) fn is_integer_dtype(dtype: &NcType) -> bool {
     matches!(
         dtype,
         NcType::Byte
@@ -121,16 +121,13 @@ fn is_integer_dtype(dtype: &NcType) -> bool {
     )
 }
 
-fn is_wider_float_than(attr_dtype: &NcType, var_dtype: &NcType) -> bool {
+pub(crate) fn is_wider_float_than(attr_dtype: &NcType, var_dtype: &NcType) -> bool {
     (is_integer_dtype(var_dtype) && matches!(attr_dtype, NcType::Float | NcType::Double))
         || (*var_dtype == NcType::Float && *attr_dtype == NcType::Double)
 }
 
-fn parse_mask_attr(var: &NcVariable, name: &str) -> Result<Option<(NcType, Vec<MaskScalar>)>> {
-    let Some(attr) = var.attribute(name) else {
-        return Ok(None);
-    };
-    let (dtype, values) = match &attr.value {
+pub(crate) fn mask_scalars_from_attr_value(val: &NcAttrValue) -> Option<(NcType, Vec<MaskScalar>)> {
+    let pair = match val {
         NcAttrValue::Bytes(v) => (
             NcType::Byte,
             v.iter().map(|&x| MaskScalar::Int(i128::from(x))).collect(),
@@ -172,13 +169,23 @@ fn parse_mask_attr(var: &NcVariable, name: &str) -> Result<Option<(NcType, Vec<M
             v.iter().copied().map(MaskScalar::Float).collect(),
         ),
         NcAttrValue::Chars(_) | NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. } => {
-            return Err(Error::InvalidData(format!(
-                "attribute '{name}' on variable '{}' must be numeric",
-                var.name
-            )));
+            return None;
         }
     };
-    Ok(Some((dtype, values)))
+    Some(pair)
+}
+
+fn parse_mask_attr(var: &NcVariable, name: &str) -> Result<Option<(NcType, Vec<MaskScalar>)>> {
+    let Some(attr) = var.attribute(name) else {
+        return Ok(None);
+    };
+    let Some(pair) = mask_scalars_from_attr_value(&attr.value) else {
+        return Err(Error::InvalidData(format!(
+            "attribute '{name}' on variable '{}' must be numeric",
+            var.name
+        )));
+    };
+    Ok(Some(pair))
 }
 
 fn parse_scalar_mask_attr(var: &NcVariable, name: &str) -> Result<Option<(NcType, MaskScalar)>> {
@@ -195,7 +202,7 @@ fn parse_scalar_mask_attr(var: &NcVariable, name: &str) -> Result<Option<(NcType
     Ok(Some((dtype, values[0])))
 }
 
-fn normalize_stored_scalar(
+pub(crate) fn normalize_stored_scalar(
     raw: MaskScalar,
     var_dtype: &NcType,
     sign: Option<SignParams>,

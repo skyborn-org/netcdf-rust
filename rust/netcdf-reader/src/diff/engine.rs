@@ -264,12 +264,36 @@ fn compare_slab_slice<T, F, S>(
     slab: &SlabBox,
     stop: &StopState,
     opts: &DiffOptions,
-    mut cmp_item: F,
+    cmp_item: F,
     fmt_item: S,
 ) -> StatsAccumulator
 where
     F: FnMut(&T, &T) -> ElementOutcome,
     S: Fn(&T) -> String,
+{
+    compare_slab_slice_pair(
+        left, right, slab, stop, opts, cmp_item, &fmt_item, &fmt_item,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared slab comparison loop avoids duplicating limit tracking for mixed numeric types"
+)]
+fn compare_slab_slice_pair<L, R, F, SL, SR>(
+    left: &[L],
+    right: &[R],
+    slab: &SlabBox,
+    stop: &StopState,
+    opts: &DiffOptions,
+    mut cmp_item: F,
+    fmt_left: SL,
+    fmt_right: SR,
+) -> StatsAccumulator
+where
+    F: FnMut(&L, &R) -> ElementOutcome,
+    SL: Fn(&L) -> String,
+    SR: Fn(&R) -> String,
 {
     let mut acc = StatsAccumulator::default();
     if left.len() != right.len() {
@@ -304,8 +328,8 @@ where
                 flat,
                 record_samples: opts.record_samples,
             },
-            || fmt_item(a),
-            || fmt_item(b),
+            || fmt_left(a),
+            || fmt_right(b),
         ) {
             break;
         }
@@ -344,6 +368,7 @@ fn read_int_slab_as_i128(
     file: &NcFile,
     name: &str,
     dtype: &NcType,
+    sign: Option<crate::unpack::SignParams>,
     slab: &SlabBox,
     is_scalar: bool,
 ) -> Result<Vec<i128>> {
@@ -351,7 +376,10 @@ fn read_int_slab_as_i128(
         ($ty:ty) => {
             Ok(read_typed_slab::<$ty>(file, name, slab, is_scalar)?
                 .into_iter()
-                .map(i128::from)
+                .map(|raw| {
+                    let v = i128::from(raw);
+                    sign.map_or(v, |s| s.reinterpret_i128(v))
+                })
                 .collect())
         };
     }
@@ -461,8 +489,10 @@ fn compare_one_slab(ctx: &SlabCompareCtx<'_>, slab: &SlabBox) -> Result<StatsAcc
         ));
     }
     if is_integer_type(ld) && is_integer_type(rd) {
-        let lv = read_int_slab_as_i128(left, path, ld, slab, is_scalar)?;
-        let rv = read_int_slab_as_i128(right, path, rd, slab, is_scalar)?;
+        let lsign = crate::unpack::SignParams::from_variable(&matched.left);
+        let rsign = crate::unpack::SignParams::from_variable(&matched.right);
+        let lv = read_int_slab_as_i128(left, path, ld, lsign, slab, is_scalar)?;
+        let rv = read_int_slab_as_i128(right, path, rd, rsign, slab, is_scalar)?;
         return Ok(compare_slab_slice(
             &lv,
             &rv,
@@ -539,7 +569,39 @@ fn compare_one_slab(ctx: &SlabCompareCtx<'_>, slab: &SlabBox) -> Result<StatsAcc
         ));
     }
 
-    // Mixed numeric dtypes (when `force_dtype_compare` is enabled): promote to f64.
+    // Mixed numeric dtypes (when `force_dtype_compare` is enabled):
+    // keep integer slabs in exact `i128` (with `_Unsigned`) so 64-bit integer
+    // default or non-f64-exact fills are never rounded before masking.
+    if is_integer_type(ld) {
+        let lsign = crate::unpack::SignParams::from_variable(&matched.left);
+        let lv = read_int_slab_as_i128(left, path, ld, lsign, slab, is_scalar)?;
+        let rv = read_f64_slab(right, path, slab, is_scalar)?;
+        return Ok(compare_slab_slice_pair(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| crate::diff::numeric::compare_mixed_i128_f64_pair(*a, *b, lmask, rmask, opts),
+            ToString::to_string,
+            ToString::to_string,
+        ));
+    }
+    if is_integer_type(rd) {
+        let rsign = crate::unpack::SignParams::from_variable(&matched.right);
+        let lv = read_f64_slab(left, path, slab, is_scalar)?;
+        let rv = read_int_slab_as_i128(right, path, rd, rsign, slab, is_scalar)?;
+        return Ok(compare_slab_slice_pair(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| crate::diff::numeric::compare_mixed_f64_i128_pair(*a, *b, lmask, rmask, opts),
+            ToString::to_string,
+            ToString::to_string,
+        ));
+    }
     let lv = read_f64_slab(left, path, slab, is_scalar)?;
     let rv = read_f64_slab(right, path, slab, is_scalar)?;
     Ok(compare_slab_slice(

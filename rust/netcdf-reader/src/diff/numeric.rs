@@ -556,6 +556,54 @@ pub(crate) fn compare_f64_pair(
     right_mask: &VarFillMask,
     opts: &DiffOptions,
 ) -> ElementOutcome {
+    compare_f64_with_fills(
+        a,
+        b,
+        left_mask.is_fill_f64(a),
+        right_mask.is_fill_f64(b),
+        opts,
+    )
+}
+
+pub(crate) fn compare_mixed_i128_f64_pair(
+    a: i128,
+    b: f64,
+    left_mask: &VarFillMask,
+    right_mask: &VarFillMask,
+    opts: &DiffOptions,
+) -> ElementOutcome {
+    compare_f64_with_fills(
+        a as f64,
+        b,
+        left_mask.is_fill_i128(a),
+        right_mask.is_fill_f64(b),
+        opts,
+    )
+}
+
+pub(crate) fn compare_mixed_f64_i128_pair(
+    a: f64,
+    b: i128,
+    left_mask: &VarFillMask,
+    right_mask: &VarFillMask,
+    opts: &DiffOptions,
+) -> ElementOutcome {
+    compare_f64_with_fills(
+        a,
+        b as f64,
+        left_mask.is_fill_f64(a),
+        right_mask.is_fill_i128(b),
+        opts,
+    )
+}
+
+fn compare_f64_with_fills(
+    a: f64,
+    b: f64,
+    a_fill: bool,
+    b_fill: bool,
+    opts: &DiffOptions,
+) -> ElementOutcome {
     compare_float_pair_with_bits(
         FloatPair {
             a,
@@ -563,8 +611,8 @@ pub(crate) fn compare_f64_pair(
             a_bits: a.to_bits(),
             b_bits: b.to_bits(),
             ulp: ulp_distance_f64(a, b),
-            a_fill: left_mask.is_fill_f64(a),
-            b_fill: right_mask.is_fill_f64(b),
+            a_fill,
+            b_fill,
         },
         opts,
     )
