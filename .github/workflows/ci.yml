@@ -137,7 +137,7 @@ jobs:
   rust-test:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +169,7 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
