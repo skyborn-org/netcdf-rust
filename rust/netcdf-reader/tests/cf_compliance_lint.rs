@@ -27,6 +27,7 @@ enum CdfAttr {
     FloatVec(&'static str, Vec<f32>),
     Int(&'static str, Vec<i32>),
     Short(&'static str, i16),
+    Bytes(&'static str, Vec<i8>),
 }
 
 struct CdfVar {
@@ -88,6 +89,15 @@ fn write_attrs(buf: &mut Vec<u8>, attrs: &[CdfAttr]) {
                 buf.extend_from_slice(&1u32.to_be_bytes());
                 buf.extend_from_slice(&val.to_be_bytes());
                 buf.extend_from_slice(&[0, 0]);
+            }
+            CdfAttr::Bytes(name, vals) => {
+                push_name(buf, name);
+                buf.extend_from_slice(&1u32.to_be_bytes());
+                buf.extend_from_slice(&(vals.len() as u32).to_be_bytes());
+                for &v in vals {
+                    buf.push(v as u8);
+                }
+                pad4(buf);
             }
         }
     }
@@ -579,4 +589,72 @@ fn validates_flags_nan_ranges_quantization_version_scalar_bounds_units_and_xml()
     let table = StandardNameTable::from_xml(xml).unwrap();
     assert_eq!(table.lookup("esc_name"), Some("&lt;test&gt;"));
     assert_eq!(table.lookup("bare_name"), Some("1"));
+}
+
+#[test]
+fn lint_unsigned_and_vector_valid_minmax() {
+    let raw = build_cdf1(
+        &[("x", 2)],
+        &[CdfAttr::Chars("Conventions", "CF-1.12")],
+        &[
+            CdfVar {
+                name: "uns_ok_range",
+                dim_ids: vec![0],
+                nc_type: 1, // NC_BYTE
+                attrs: vec![
+                    CdfAttr::Chars("_Unsigned", "true"),
+                    CdfAttr::Bytes("valid_range", vec![0, -2]), // [0, 254]
+                ],
+                payload: vec![0, 10, 0, 0],
+            },
+            CdfVar {
+                name: "uns_bad_range",
+                dim_ids: vec![0],
+                nc_type: 1, // NC_BYTE
+                attrs: vec![
+                    CdfAttr::Chars("_Unsigned", "true"),
+                    CdfAttr::Bytes("valid_range", vec![-2, 0]), // [254, 0]
+                ],
+                payload: vec![0, 10, 0, 0],
+            },
+            CdfVar {
+                name: "uns_ok_minmax",
+                dim_ids: vec![0],
+                nc_type: 1, // NC_BYTE
+                attrs: vec![
+                    CdfAttr::Chars("_Unsigned", "true"),
+                    CdfAttr::Bytes("valid_min", vec![0]),
+                    CdfAttr::Bytes("valid_max", vec![-2]), // 254
+                ],
+                payload: vec![0, 10, 0, 0],
+            },
+            CdfVar {
+                name: "vec_vmin",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![CdfAttr::FloatVec("valid_min", vec![0.0, 5.0])],
+                payload: f32_bytes(&[1.0, 2.0]),
+            },
+            CdfVar {
+                name: "str_vmax",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![CdfAttr::Chars("valid_max", "10")],
+                payload: f32_bytes(&[1.0, 2.0]),
+            },
+        ],
+    );
+    let file = NcFile::from_bytes(&raw).unwrap();
+    let report = lint_cf(&file, &LintOptions::default()).unwrap();
+    let has_range = |var: &str| {
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.rule_id == "CF-RANGE-001" && d.location.variable.as_deref() == Some(var))
+    };
+    assert!(!has_range("uns_ok_range"), "{:?}", report.diagnostics);
+    assert!(has_range("uns_bad_range"), "{:?}", report.diagnostics);
+    assert!(!has_range("uns_ok_minmax"), "{:?}", report.diagnostics);
+    assert!(has_range("vec_vmin"), "{:?}", report.diagnostics);
+    assert!(has_range("str_vmax"), "{:?}", report.diagnostics);
 }

@@ -523,8 +523,7 @@ impl NcFile {
 
     /// Detect CF Discrete Sampling Geometry metadata in a group.
     pub fn dsg_layout(&self, group_path: &str) -> Result<Option<DsgLayout>> {
-        let group = self.group(group_path)?;
-        detect_dsg_layout(group)
+        dsg::detect_dsg_layout_at(self.root_group()?, group_path)
     }
 
     /// Resolve per-instance observation slices/indices for a DSG layout.

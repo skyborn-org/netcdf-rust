@@ -449,87 +449,123 @@ fn extract_cf_bounds(file: &NcFile, root: &NcGroup, rec: &mut CatalogFileRecord)
     use crate::cf::{
         decode_times_exact, discover_coordinate_axes, discover_time_coordinates, CfAxisType,
     };
-    if let Ok(time_coords) = discover_time_coordinates(root) {
-        if let Some(tc) = time_coords
-            .into_iter()
-            .find(|t| t.dimension.size > 0 && t.variable.ndim() == 1)
-        {
-            let n = tc.dimension.size;
-            let first_sel = NcSliceInfo {
-                selections: vec![NcSliceInfoElem::Index(0)],
-            };
-            let last_sel = NcSliceInfo {
-                selections: vec![NcSliceInfoElem::Index(n - 1)],
-            };
-            let v0 = file
-                .read_variable_slice_masked_with_options(&tc.variable.name, &first_sel, false)
-                .ok()
-                .and_then(|a| a.iter().copied().next());
-            let v1 = if n == 1 {
-                v0
-            } else {
-                file.read_variable_slice_masked_with_options(&tc.variable.name, &last_sel, false)
-                    .ok()
-                    .and_then(|a| a.iter().copied().next())
-            };
-            rec.time_var = Some(tc.variable.name.clone());
-            rec.time_units = tc
-                .variable
-                .attribute("units")
-                .and_then(|a| a.value.as_string());
-            rec.time_calendar = Some(format_calendar(tc.time_ref.calendar).to_string());
-            let bounds = match (v0, v1) {
-                (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
-                    Some(if a <= b { (a, b) } else { (b, a) })
-                }
-                _ if n <= MAX_COORD_BBOX_ELEMENTS => file
-                    .read_variable_masked_with_options(&tc.variable.name, false)
-                    .ok()
-                    .and_then(|arr| finite_minmax(arr.iter().copied())),
-                _ => None,
-            };
-            if let Some((lo, hi)) = bounds {
-                rec.time_start_num = Some(lo);
-                rec.time_end_num = Some(hi);
-                if let Ok(decoded) = decode_times_exact(&[lo, hi], &tc.time_ref) {
-                    if let (Some(dt0), Some(dt1)) = (decoded.first(), decoded.get(1)) {
-                        rec.time_start = Some(dt0.to_string().replacen(' ', "T", 1));
-                        rec.time_end = Some(dt1.to_string().replacen(' ', "T", 1));
+
+    fn qualify(group_path: &str, name: &str) -> String {
+        if group_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{group_path}/{name}")
+        }
+    }
+
+    fn visit(file: &NcFile, group: &NcGroup, group_path: &str, rec: &mut CatalogFileRecord) {
+        if rec.time_var.is_none() {
+            if let Ok(time_coords) = discover_time_coordinates(group) {
+                if let Some(tc) = time_coords
+                    .into_iter()
+                    .find(|t| t.dimension.size > 0 && t.variable.ndim() == 1)
+                {
+                    let var_path = qualify(group_path, &tc.variable.name);
+                    let n = tc.dimension.size;
+                    let first_sel = NcSliceInfo {
+                        selections: vec![NcSliceInfoElem::Index(0)],
+                    };
+                    let last_sel = NcSliceInfo {
+                        selections: vec![NcSliceInfoElem::Index(n - 1)],
+                    };
+                    let v0 = file
+                        .read_variable_slice_unpacked_masked_with_options(
+                            &var_path, &first_sel, false,
+                        )
+                        .ok()
+                        .and_then(|a| a.iter().copied().next());
+                    let v1 = if n == 1 {
+                        v0
+                    } else {
+                        file.read_variable_slice_unpacked_masked_with_options(
+                            &var_path, &last_sel, false,
+                        )
+                        .ok()
+                        .and_then(|a| a.iter().copied().next())
+                    };
+                    rec.time_var = Some(var_path.clone());
+                    rec.time_units = tc
+                        .variable
+                        .attribute("units")
+                        .and_then(|a| a.value.as_string());
+                    rec.time_calendar = Some(format_calendar(tc.time_ref.calendar).to_string());
+                    let bounds = match (v0, v1) {
+                        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
+                            Some(if a <= b { (a, b) } else { (b, a) })
+                        }
+                        _ if n <= MAX_COORD_BBOX_ELEMENTS => file
+                            .read_variable_unpacked_masked_with_options(&var_path, false)
+                            .ok()
+                            .and_then(|arr| finite_minmax(arr.iter().copied())),
+                        _ => None,
+                    };
+                    if let Some((lo, hi)) = bounds {
+                        rec.time_start_num = Some(lo);
+                        rec.time_end_num = Some(hi);
+                        if let Ok(decoded) = decode_times_exact(&[lo, hi], &tc.time_ref) {
+                            if let (Some(dt0), Some(dt1)) = (decoded.first(), decoded.get(1)) {
+                                rec.time_start = Some(dt0.to_string().replacen(' ', "T", 1));
+                                rec.time_end = Some(dt1.to_string().replacen(' ', "T", 1));
+                            }
+                        }
                     }
                 }
+            }
+        }
+
+        if rec.lat_min.is_none() || rec.lon_min.is_none() {
+            for axis in discover_coordinate_axes(group) {
+                if axis.variable.ndim() != 1
+                    || axis.dimension.size == 0
+                    || axis.dimension.size > MAX_COORD_BBOX_ELEMENTS
+                {
+                    continue;
+                }
+                let var_path = qualify(group_path, &axis.variable.name);
+                match axis.axis_type {
+                    CfAxisType::Y if rec.lat_min.is_none() => {
+                        if let Ok(arr) =
+                            file.read_variable_unpacked_masked_with_options(&var_path, false)
+                        {
+                            if let Some((lo, hi)) = finite_minmax(arr.iter().copied()) {
+                                rec.lat_min = Some(lo);
+                                rec.lat_max = Some(hi);
+                            }
+                        }
+                    }
+                    CfAxisType::X if rec.lon_min.is_none() => {
+                        if let Ok(arr) =
+                            file.read_variable_unpacked_masked_with_options(&var_path, false)
+                        {
+                            if let Some((lo, hi)) = finite_minmax(arr.iter().copied()) {
+                                rec.lon_min = Some(lo);
+                                rec.lon_max = Some(hi);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if rec.time_var.is_some() && rec.lat_min.is_some() && rec.lon_min.is_some() {
+            return;
+        }
+        for child in &group.groups {
+            let child_path = qualify(group_path, &child.name);
+            visit(file, child, &child_path, rec);
+            if rec.time_var.is_some() && rec.lat_min.is_some() && rec.lon_min.is_some() {
+                return;
             }
         }
     }
 
-    for axis in discover_coordinate_axes(root) {
-        if axis.variable.ndim() != 1
-            || axis.dimension.size == 0
-            || axis.dimension.size > MAX_COORD_BBOX_ELEMENTS
-        {
-            continue;
-        }
-        match axis.axis_type {
-            CfAxisType::Y if rec.lat_min.is_none() => {
-                if let Ok(arr) = file.read_variable_masked_with_options(&axis.variable.name, false)
-                {
-                    if let Some((lo, hi)) = finite_minmax(arr.iter().copied()) {
-                        rec.lat_min = Some(lo);
-                        rec.lat_max = Some(hi);
-                    }
-                }
-            }
-            CfAxisType::X if rec.lon_min.is_none() => {
-                if let Ok(arr) = file.read_variable_masked_with_options(&axis.variable.name, false)
-                {
-                    if let Some((lo, hi)) = finite_minmax(arr.iter().copied()) {
-                        rec.lon_min = Some(lo);
-                        rec.lon_max = Some(hi);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    visit(file, root, "", rec);
 }
 
 #[cfg(feature = "cf")]
@@ -712,4 +748,163 @@ pub fn scan_catalog(inputs: &[PathBuf], options: &CatalogOptions) -> Result<Cata
         }
     }
     Ok(result)
+}
+
+#[cfg(all(test, feature = "cf"))]
+mod tests {
+    use super::*;
+    use crate::classic::storage::ClassicStorage;
+    use crate::classic::ClassicFile;
+    use crate::types::{NcAttrValue, NcAttribute, NcDimension, NcType, NcVariable};
+    use crate::{NcFileInner, NcFormat};
+
+    #[test]
+    fn extract_cf_bounds_unpacks_and_searches_subgroups() {
+        let mut raw = Vec::new();
+        let t_off = raw.len() as u64;
+        for v in [0i16, 20] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        let lat_off = raw.len() as u64;
+        for v in [-4500i16, 4500] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        let lon_off = raw.len() as u64;
+        for v in [-9000i16, 9000] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let make_coord =
+            |name: &str, dim: NcDimension, attrs: Vec<NcAttribute>, off: u64| NcVariable {
+                name: name.into(),
+                dimensions: vec![dim],
+                dtype: NcType::Short,
+                attributes: attrs,
+                data_offset: off,
+                _data_size: 4,
+                is_record_var: false,
+                record_size: 0,
+                chunk_shape: None,
+            };
+        let tdim = NcDimension {
+            name: "time".into(),
+            size: 2,
+            is_unlimited: false,
+        };
+        let ydim = NcDimension {
+            name: "lat".into(),
+            size: 2,
+            is_unlimited: false,
+        };
+        let xdim = NcDimension {
+            name: "lon".into(),
+            size: 2,
+            is_unlimited: false,
+        };
+        let product = NcGroup {
+            name: "PRODUCT".into(),
+            dimensions: vec![tdim.clone(), ydim.clone(), xdim.clone()],
+            variables: vec![
+                make_coord(
+                    "time",
+                    tdim,
+                    vec![
+                        NcAttribute {
+                            name: "units".into(),
+                            value: NcAttrValue::Chars("days since 2000-01-01".into()),
+                        },
+                        NcAttribute {
+                            name: "scale_factor".into(),
+                            value: NcAttrValue::Doubles(vec![0.5]),
+                        },
+                        NcAttribute {
+                            name: "add_offset".into(),
+                            value: NcAttrValue::Doubles(vec![10.0]),
+                        },
+                    ],
+                    t_off,
+                ),
+                make_coord(
+                    "lat",
+                    ydim,
+                    vec![
+                        NcAttribute {
+                            name: "units".into(),
+                            value: NcAttrValue::Chars("degrees_north".into()),
+                        },
+                        NcAttribute {
+                            name: "scale_factor".into(),
+                            value: NcAttrValue::Doubles(vec![0.01]),
+                        },
+                    ],
+                    lat_off,
+                ),
+                make_coord(
+                    "lon",
+                    xdim,
+                    vec![
+                        NcAttribute {
+                            name: "units".into(),
+                            value: NcAttrValue::Chars("degrees_east".into()),
+                        },
+                        NcAttribute {
+                            name: "scale_factor".into(),
+                            value: NcAttrValue::Doubles(vec![0.01]),
+                        },
+                    ],
+                    lon_off,
+                ),
+            ],
+            attributes: vec![],
+            groups: vec![],
+        };
+        let root = NcGroup {
+            name: "/".into(),
+            dimensions: vec![],
+            variables: vec![],
+            attributes: vec![],
+            groups: vec![product],
+        };
+        let file = NcFile {
+            inner: NcFileInner::Classic(ClassicFile {
+                format: NcFormat::Cdf5,
+                root_group: root,
+                storage: ClassicStorage::from_bytes(raw),
+                numrecs: 0,
+                record_stride: 0,
+                max_read_bytes: usize::MAX,
+                attr_raw_bytes: std::collections::HashMap::new(),
+            }),
+            format: NcFormat::Cdf5,
+        };
+        let mut rec = CatalogFileRecord {
+            path: "subgroup.nc".into(),
+            mtime_ns: 0,
+            size: 0,
+            format: "Cdf5".into(),
+            groups: vec!["/PRODUCT".into()],
+            dimensions: vec![],
+            variables: vec![],
+            global_attrs: vec![],
+            time_var: None,
+            time_units: None,
+            time_calendar: None,
+            time_start: None,
+            time_end: None,
+            time_start_num: None,
+            time_end_num: None,
+            lat_min: None,
+            lat_max: None,
+            lon_min: None,
+            lon_max: None,
+        };
+        extract_cf_bounds(&file, file.root_group().unwrap(), &mut rec);
+        assert_eq!(rec.time_var.as_deref(), Some("PRODUCT/time"));
+        assert_eq!(rec.time_start_num, Some(10.0));
+        assert_eq!(rec.time_end_num, Some(20.0));
+        assert_eq!(rec.lat_min, Some(-45.0));
+        assert_eq!(rec.lat_max, Some(45.0));
+        assert_eq!(rec.lon_min, Some(-90.0));
+        assert_eq!(rec.lon_max, Some(90.0));
+    }
 }
