@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="420" viewBox="0 0 880 420" font-family="system-ui, -apple-system, sans-serif">
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="420" viewBox="0 0 880 420" font-family="system-ui, -apple-system, sans-serif" role="img" aria-label="netcdf-rust Zero-C Architecture">
+  <title>netcdf-rust Zero-C Architecture</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
@@ -6,51 +8,53 @@
   </defs>
   <rect width="100%" height="100%" fill="#f8fafc"/>
   <text x="440" y="34" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">netcdf-rust Zero-C Architecture</text>
-  <text x="440" y="54" text-anchor="middle" font-size="12.5" fill="#475569">Pure-Rust NetCDF-3 (CDF-1/2/5) &amp; NetCDF-4 (HDF5) stack with no libnetcdf / libhdf5 linkage</text>
+  <text x="440" y="54" text-anchor="middle" font-size="12.5" fill="#475569">14 pure-Rust crates · 21 Python/typing files · no libnetcdf / libhdf5 linkage</text>
 
   <!-- Layer 1: Python & CLI -->
-  <rect x="40" y="76" width="800" height="62" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
-  <text x="58" y="97" font-size="12" font-weight="700" fill="#0e7490">PYTHON &amp; CLI (LAZY IMPORTS)</text>
-  <rect x="58" y="104" width="142" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="129" y="121" text-anchor="middle" font-size="12" fill="#0f172a">xarray_plugin</text>
-  <rect x="214" y="104" width="132" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="280" y="121" text-anchor="middle" font-size="12" fill="#0f172a">dataset / mfdataset</text>
-  <rect x="360" y="104" width="120" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="420" y="121" text-anchor="middle" font-size="12" fill="#0f172a">ops (repack/val)</text>
-  <rect x="494" y="104" width="104" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="546" y="121" text-anchor="middle" font-size="12" fill="#0f172a">doctor / budget</text>
-  <rect x="612" y="104" width="100" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="662" y="121" text-anchor="middle" font-size="12" fill="#0f172a">netcdf-rust CLI</text>
-  <rect x="726" y="104" width="96" height="26" rx="5" fill="#ffffff" stroke="#0891b2"/>
-  <text x="774" y="121" text-anchor="middle" font-size="12" fill="#0f172a">DLPack / CDL</text>
+  <rect x="40" y="76" width="800" height="62" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="58" y="96" font-size="11.5" font-weight="700" fill="#1d4ed8">PYTHON &amp; CLI — src/netcdfrust/ (LAZY IMPORTS)</text>
+  <rect x="58" y="104" width="126" height="26" rx="5" fill="#ffffff" stroke="#3b82f6"/>
+  <text x="121" y="121" text-anchor="middle" font-size="11.5" fill="#0f172a">xarray / DataTree</text>
+  <rect x="194" y="104" width="126" height="26" rx="5" fill="#ffffff" stroke="#3b82f6"/>
+  <text x="257" y="121" text-anchor="middle" font-size="11.5" fill="#0f172a">compat / dataset</text>
+  <rect x="330" y="104" width="120" height="26" rx="5" fill="#ffffff" stroke="#3b82f6"/>
+  <text x="390" y="121" text-anchor="middle" font-size="11.5" fill="#0f172a">Arrow / DLPack</text>
+  <rect x="460" y="104" width="120" height="26" rx="5" fill="#ffffff" stroke="#3b82f6"/>
+  <text x="520" y="121" text-anchor="middle" font-size="11.5" fill="#0f172a">remote / VZarr</text>
+  <rect x="590" y="104" width="118" height="26" rx="5" fill="#ffffff" stroke="#3b82f6"/>
+  <text x="649" y="121" text-anchor="middle" font-size="11.5" fill="#0f172a">catalog / budget</text>
+  <rect x="718" y="104" width="104" height="26" rx="5" fill="#ffffff" stroke="#3b82f6"/>
+  <text x="770" y="121" text-anchor="middle" font-size="11.5" fill="#0f172a">ops / doctor / CLI</text>
 
   <!-- Arrow down -->
   <line x1="440" y1="138" x2="440" y2="158" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
 
-  <!-- Layer 2: PyO3 Bridge -->
-  <rect x="190" y="160" width="500" height="44" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
-  <text x="440" y="187" text-anchor="middle" font-size="13.5" font-weight="600" fill="#312e81">netcdf-rust-py (PyO3 cdylib · GIL-free · PEP 703 ready)</text>
+  <!-- Layer 2: PyO3 Bridge + Optional C ABI -->
+  <rect x="40" y="160" width="600" height="44" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
+  <text x="340" y="187" text-anchor="middle" font-size="13" font-weight="600" fill="#312e81">netcdf-rust-py (PyO3 cdylib · GIL-free · Python 3.10–3.15 &amp; 3.14t)</text>
+  <rect x="656" y="160" width="184" height="44" rx="8" fill="#f1f5f9" stroke="#64748b" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="748" y="186" text-anchor="middle" font-size="11.5" fill="#334155">netcdf-c-abi (optional)</text>
 
   <!-- Arrow down -->
-  <line x1="440" y1="204" x2="440" y2="224" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="340" y1="204" x2="340" y2="224" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
 
-  <!-- Layer 3: Operations & Engines -->
-  <rect x="40" y="226" width="800" height="84" rx="10" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
-  <text x="58" y="247" font-size="12" font-weight="700" fill="#115e59">PURE-RUST FORMAT ENGINES &amp; OPERATIONS</text>
-  <rect x="58" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="130" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">netcdf-reader</text>
-  <text x="130" y="290" text-anchor="middle" font-size="10.5" fill="#475569">CDF-1/2/5 · NC4 · CF · diff</text>
-  <rect x="214" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="286" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">netcdf-writer</text>
-  <text x="286" y="290" text-anchor="middle" font-size="10.5" fill="#475569">Stream · Nc4Appender</text>
-  <rect x="370" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="442" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">hdf5-reader / writer</text>
-  <text x="442" y="290" text-anchor="middle" font-size="10.5" fill="#475569">B-tree · Heap · Codecs</text>
-  <rect x="526" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="598" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">netcdf-ops</text>
-  <text x="598" y="290" text-anchor="middle" font-size="10.5" fill="#475569">cat · rechunk · scan · recover</text>
-  <rect x="682" y="256" width="140" height="42" rx="6" fill="#ffffff" stroke="#0f766e"/>
-  <text x="752" y="274" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">cdl · dap · nczarr</text>
+  <!-- Layer 3: Format Engines & Operations -->
+  <rect x="40" y="226" width="800" height="84" rx="10" fill="#f0f9ff" stroke="#1e40af" stroke-width="1.5"/>
+  <text x="58" y="246" font-size="11.5" font-weight="700" fill="#1e3a8a">PURE-RUST FORMAT ENGINES &amp; OPERATIONS</text>
+  <rect x="58" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#1e40af"/>
+  <text x="130" y="274" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">netcdf-reader</text>
+  <text x="130" y="290" text-anchor="middle" font-size="10.5" fill="#475569">CDF-1/2/5 · NC4 · CF</text>
+  <rect x="214" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#1e40af"/>
+  <text x="286" y="274" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">netcdf-writer</text>
+  <text x="286" y="290" text-anchor="middle" font-size="10.5" fill="#475569">Stream · Append</text>
+  <rect x="370" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#1e40af"/>
+  <text x="442" y="274" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">hdf5-reader / writer</text>
+  <text x="442" y="290" text-anchor="middle" font-size="10.5" fill="#475569">B-tree · VDS · Codecs</text>
+  <rect x="526" y="256" width="144" height="42" rx="6" fill="#ffffff" stroke="#1e40af"/>
+  <text x="598" y="274" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">netcdf-ops</text>
+  <text x="598" y="290" text-anchor="middle" font-size="10.5" fill="#475569">cat · rechunk · recover</text>
+  <rect x="682" y="256" width="140" height="42" rx="6" fill="#ffffff" stroke="#1e40af"/>
+  <text x="752" y="274" text-anchor="middle" font-size="12" font-weight="600" fill="#0f172a">cdl · dap · nczarr</text>
   <text x="752" y="290" text-anchor="middle" font-size="10.5" fill="#475569">CDL/NcML · HTTP · Zarr</text>
 
   <!-- Arrow down -->
@@ -58,13 +62,13 @@
 
   <!-- Layer 4: Core Foundation -->
   <rect x="40" y="332" width="800" height="66" rx="10" fill="#f1f5f9" stroke="#334155" stroke-width="1.5"/>
-  <text x="58" y="353" font-size="12" font-weight="700" fill="#334155">FOUNDATION, SAFETY &amp; RESOURCE GOVERNANCE</text>
+  <text x="58" y="352" font-size="11.5" font-weight="700" fill="#334155">FOUNDATION, SAFETY &amp; RESOURCE GOVERNANCE</text>
   <rect x="58" y="362" width="180" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="148" y="379" text-anchor="middle" font-size="12" fill="#0f172a">hdf5-core · SecurityLimits</text>
+  <text x="148" y="379" text-anchor="middle" font-size="11.5" fill="#0f172a">hdf5-core · SecurityLimits</text>
   <rect x="252" y="362" width="180" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="342" y="379" text-anchor="middle" font-size="12" fill="#0f172a">netcdf-core · Data Model</text>
+  <text x="342" y="379" text-anchor="middle" font-size="11.5" fill="#0f172a">netcdf-core · Data Model</text>
   <rect x="446" y="362" width="180" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="536" y="379" text-anchor="middle" font-size="12" fill="#0f172a">netcdf-planner · RAM/NUMA</text>
+  <text x="536" y="379" text-anchor="middle" font-size="11.5" fill="#0f172a">netcdf-planner · RAM/NUMA</text>
   <rect x="640" y="362" width="182" height="26" rx="5" fill="#ffffff" stroke="#334155"/>
-  <text x="731" y="379" text-anchor="middle" font-size="12" fill="#0f172a">io-guard · Lock/Retry/Advice</text>
+  <text x="731" y="379" text-anchor="middle" font-size="11.5" fill="#0f172a">io-guard · Lock/Retry</text>
 </svg>
