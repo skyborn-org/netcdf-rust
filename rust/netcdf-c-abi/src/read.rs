@@ -14,13 +14,23 @@ use crate::constants::{
 };
 use crate::convert::{convert_attr_numeric, convert_slice, NcCastFrom};
 use crate::ffi_guard;
-use crate::handles::lookup_handle;
+use crate::handles::lookup_read_handle;
 use crate::inquiry::read_c_str;
 
-/// Validated hyperslab selection and total element count.
-struct ResolvedSelection {
-    slice: Option<NcSliceInfo>,
-    total_elems: usize,
+/// Validated hyperslab selection, total element count, and resulting extents.
+pub(crate) struct ResolvedSelection {
+    pub(crate) slice: Option<NcSliceInfo>,
+    pub(crate) total_elems: usize,
+    pub(crate) extents: Vec<u64>,
+}
+
+/// Guard `from_raw_parts(_mut)` against byte lengths exceeding `isize::MAX`.
+pub(crate) fn check_slice_byte_len<T>(len: usize) -> Result<(), c_int> {
+    let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or(NC_ENOMEM)?;
+    if bytes > isize::MAX as usize {
+        return Err(NC_ENOMEM);
+    }
+    Ok(())
 }
 
 /// Allocate a NUL-terminated C string via Rust's allocator (freed by `nc_free_string`).
@@ -67,16 +77,20 @@ unsafe fn write_c_string_array(items: Vec<Vec<u8>>, out: *mut *mut c_char) -> Re
 
 /// Build and bounds-check an `NcSliceInfo` from optional C hyperslab pointers.
 ///
+/// When `for_write` is true, unlimited dimensions may grow past their current extent.
+///
 /// # Safety
 ///
 /// When `startp` / `countp` / `stridep` are non-NULL and `shape` is non-empty,
 /// they must be readable for `shape.len()` elements.
-unsafe fn resolve_selection(
+pub(crate) unsafe fn resolve_selection(
     shape: &[u64],
+    is_unlimited: &[bool],
     startp: *const usize,
     countp: *const usize,
     stridep: *const isize,
     use_slice: bool,
+    for_write: bool,
 ) -> Result<ResolvedSelection, c_int> {
     if !use_slice || shape.is_empty() {
         let mut total = 1usize;
@@ -87,6 +101,7 @@ unsafe fn resolve_selection(
         return Ok(ResolvedSelection {
             slice: None,
             total_elems: total,
+            extents: shape.to_vec(),
         });
     }
     if startp.is_null() || countp.is_null() {
@@ -104,6 +119,7 @@ unsafe fn resolve_selection(
     };
 
     let mut selections = Vec::with_capacity(shape.len());
+    let mut extents = shape.to_vec();
     let mut total_elems = 1usize;
     let mut empty = false;
     for (axis, &dim_len) in shape.iter().enumerate() {
@@ -114,22 +130,26 @@ unsafe fn resolve_selection(
             return Err(NC_ESTRIDE);
         }
         let step = step_signed as u64;
+        let can_grow = for_write && is_unlimited.get(axis).copied().unwrap_or(false);
         if count == 0 {
-            if start > dim_len {
+            if !can_grow && start > dim_len {
                 return Err(NC_EINVALCOORDS);
             }
             empty = true;
             continue;
         }
-        if start >= dim_len {
+        if !can_grow && start >= dim_len {
             return Err(NC_EINVALCOORDS);
         }
         let span = ((count - 1) as u64).checked_mul(step).ok_or(NC_EEDGE)?;
         let last = start.checked_add(span).ok_or(NC_EEDGE)?;
-        if last >= dim_len {
+        if !can_grow && last >= dim_len {
             return Err(NC_EEDGE);
         }
         let end = last.checked_add(1).ok_or(NC_EEDGE)?;
+        if can_grow && end > extents[axis] {
+            extents[axis] = end;
+        }
         total_elems = total_elems.checked_mul(count).ok_or(NC_ENOMEM)?;
         selections.push(NcSliceInfoElem::Slice { start, end, step });
     }
@@ -137,11 +157,56 @@ unsafe fn resolve_selection(
         return Ok(ResolvedSelection {
             slice: None,
             total_elems: 0,
+            extents: shape.to_vec(),
         });
     }
     Ok(ResolvedSelection {
         slice: Some(NcSliceInfo { selections }),
         total_elems,
+        extents,
+    })
+}
+
+/// Build and bounds-check a single-element selection for `nc_put_var1_*`.
+///
+/// # Safety
+///
+/// When `shape` is non-empty and `indexp` is non-NULL, it must be readable for `shape.len()` items.
+pub(crate) unsafe fn resolve_index_selection(
+    shape: &[u64],
+    is_unlimited: &[bool],
+    indexp: *const usize,
+) -> Result<ResolvedSelection, c_int> {
+    if shape.is_empty() {
+        return Ok(ResolvedSelection {
+            slice: None,
+            total_elems: 1,
+            extents: Vec::new(),
+        });
+    }
+    if indexp.is_null() {
+        return Err(NC_EINVAL);
+    }
+    // SAFETY: caller guarantees non-NULL `indexp` is readable for `shape.len()` entries.
+    let indices = unsafe { std::slice::from_raw_parts(indexp, shape.len()) };
+    let mut selections = Vec::with_capacity(shape.len());
+    let mut extents = shape.to_vec();
+    for (axis, &dim_len) in shape.iter().enumerate() {
+        let idx = indices[axis] as u64;
+        let can_grow = is_unlimited.get(axis).copied().unwrap_or(false);
+        if !can_grow && idx >= dim_len {
+            return Err(NC_EINVALCOORDS);
+        }
+        let end = idx.checked_add(1).ok_or(NC_EEDGE)?;
+        if can_grow && end > extents[axis] {
+            extents[axis] = end;
+        }
+        selections.push(NcSliceInfoElem::Index(idx));
+    }
+    Ok(ResolvedSelection {
+        slice: Some(NcSliceInfo { selections }),
+        total_elems: 1,
+        extents,
     })
 }
 
@@ -197,24 +262,29 @@ where
     Ok(range_error)
 }
 
+/// Hyperslab pointer bundle shared by numeric variable reader entrypoints.
+struct ReadSel {
+    startp: *const usize,
+    countp: *const usize,
+    stridep: *const isize,
+    use_slice: bool,
+}
+
 /// Core generic numeric variable reader supporting full, `vara`, and `vars` access.
 ///
 /// # Safety
 ///
-/// When `use_slice` is true and rank > 0, `startp`/`countp`/`stridep` follow C-ABI bounds.
+/// When `sel.use_slice` is true and rank > 0, `startp`/`countp`/`stridep` follow C-ABI bounds.
 /// When the selected element count is non-zero, `out` must be writable for that many `Dst` items.
 unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
     ncid: c_int,
     varid: c_int,
     expected_code: c_int,
-    startp: *const usize,
-    countp: *const usize,
-    stridep: *const isize,
-    use_slice: bool,
+    sel: ReadSel,
     out: *mut Dst,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_handle(ncid)?;
+        let (open_file, gid) = lookup_read_handle(ncid)?;
         let (var, path) = open_file.variable_meta(gid, varid)?;
         let var_code = nc_type_code(&var.dtype);
         if var.dtype == NcType::Char {
@@ -237,13 +307,24 @@ unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
         }
         let shape = var.shape();
         // SAFETY: validated inside `resolve_selection`.
-        let sel = unsafe { resolve_selection(&shape, startp, countp, stridep, use_slice)? };
+        let sel = unsafe {
+            resolve_selection(
+                &shape,
+                &[],
+                sel.startp,
+                sel.countp,
+                sel.stridep,
+                sel.use_slice,
+                false,
+            )?
+        };
         if sel.total_elems == 0 {
             return Ok(NC_NOERR);
         }
         if out.is_null() {
             return Err(NC_EINVAL);
         }
+        check_slice_byte_len::<Dst>(sel.total_elems)?;
         // SAFETY: caller guarantees `out` is valid and writable for `sel.total_elems` elements.
         let dst = unsafe { std::slice::from_raw_parts_mut(out, sel.total_elems) };
         if var_code == expected_code {
@@ -351,7 +432,7 @@ unsafe fn read_att_numeric<Dst: NcCastFrom>(
     out: *mut Dst,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_handle(ncid)?;
+        let (open_file, gid) = lookup_read_handle(ncid)?;
         // SAFETY: validated non-NULL inside `read_c_str`.
         let att_name = unsafe { read_c_str(name)? };
         let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
@@ -366,6 +447,7 @@ unsafe fn read_att_numeric<Dst: NcCastFrom>(
         if out.is_null() {
             return Err(NC_EINVAL);
         }
+        check_slice_byte_len::<Dst>(len)?;
         // SAFETY: caller guarantees `out` is writable for `len` elements of `Dst`.
         let dst = unsafe { std::slice::from_raw_parts_mut(out, len) };
         let range_err = convert_attr_numeric(&attr.value, dst)?;
@@ -388,10 +470,12 @@ macro_rules! define_numeric_read_fns {
                     ncid,
                     varid,
                     $nc_code,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    false,
+                    ReadSel {
+                        startp: ptr::null(),
+                        countp: ptr::null(),
+                        stridep: ptr::null(),
+                        use_slice: false,
+                    },
                     ip,
                 )
             }
@@ -416,10 +500,12 @@ macro_rules! define_numeric_read_fns {
                     ncid,
                     varid,
                     $nc_code,
-                    startp,
-                    countp,
-                    ptr::null(),
-                    true,
+                    ReadSel {
+                        startp,
+                        countp,
+                        stridep: ptr::null(),
+                        use_slice: true,
+                    },
                     ip,
                 )
             }
@@ -441,7 +527,18 @@ macro_rules! define_numeric_read_fns {
         ) -> c_int {
             // SAFETY: delegates pointer checks and reads to `read_var_numeric`.
             unsafe {
-                read_var_numeric::<$ty>(ncid, varid, $nc_code, startp, countp, stridep, true, ip)
+                read_var_numeric::<$ty>(
+                    ncid,
+                    varid,
+                    $nc_code,
+                    ReadSel {
+                        startp,
+                        countp,
+                        stridep,
+                        use_slice: true,
+                    },
+                    ip,
+                )
             }
         }
 
@@ -549,24 +646,26 @@ define_numeric_read_fns!(
 /// # Safety
 ///
 /// Pointer arguments follow the `<netcdf.h>` `nc_get_vars_text` contract.
-unsafe fn read_var_text(
-    ncid: c_int,
-    varid: c_int,
-    startp: *const usize,
-    countp: *const usize,
-    stridep: *const isize,
-    use_slice: bool,
-    tp: *mut c_char,
-) -> c_int {
+unsafe fn read_var_text(ncid: c_int, varid: c_int, sel: ReadSel, tp: *mut c_char) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_handle(ncid)?;
+        let (open_file, gid) = lookup_read_handle(ncid)?;
         let (var, path) = open_file.variable_meta(gid, varid)?;
         if var.dtype != NcType::Char {
             return Err(NC_ECHAR);
         }
         let shape = var.shape();
         // SAFETY: validated inside `resolve_selection`.
-        let sel = unsafe { resolve_selection(&shape, startp, countp, stridep, use_slice)? };
+        let sel = unsafe {
+            resolve_selection(
+                &shape,
+                &[],
+                sel.startp,
+                sel.countp,
+                sel.stridep,
+                sel.use_slice,
+                false,
+            )?
+        };
         if sel.total_elems == 0 {
             return Ok(NC_NOERR);
         }
@@ -578,6 +677,7 @@ unsafe fn read_var_text(
             Some(slice_info) => open_file.file.read_char_slice(&path, slice_info),
         }
         .map_err(|e| map_reader_error(&e))?;
+        check_slice_byte_len::<u8>(sel.total_elems)?;
         // SAFETY: caller guarantees `tp` is writable for `sel.total_elems` bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(tp.cast::<u8>(), sel.total_elems) };
         copy_into(arr.len(), arr.as_slice(), arr.iter().copied(), dst)?;
@@ -597,10 +697,12 @@ pub unsafe extern "C" fn nc_get_var_text(ncid: c_int, varid: c_int, tp: *mut c_c
         read_var_text(
             ncid,
             varid,
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            false,
+            ReadSel {
+                startp: ptr::null(),
+                countp: ptr::null(),
+                stridep: ptr::null(),
+                use_slice: false,
+            },
             tp,
         )
     }
@@ -620,7 +722,19 @@ pub unsafe extern "C" fn nc_get_vara_text(
     tp: *mut c_char,
 ) -> c_int {
     // SAFETY: delegated to `read_var_text`.
-    unsafe { read_var_text(ncid, varid, startp, countp, ptr::null(), true, tp) }
+    unsafe {
+        read_var_text(
+            ncid,
+            varid,
+            ReadSel {
+                startp,
+                countp,
+                stridep: ptr::null(),
+                use_slice: true,
+            },
+            tp,
+        )
+    }
 }
 
 /// Read a strided hyperslab of an `NC_CHAR` variable.
@@ -638,7 +752,19 @@ pub unsafe extern "C" fn nc_get_vars_text(
     tp: *mut c_char,
 ) -> c_int {
     // SAFETY: delegated to `read_var_text`.
-    unsafe { read_var_text(ncid, varid, startp, countp, stridep, true, tp) }
+    unsafe {
+        read_var_text(
+            ncid,
+            varid,
+            ReadSel {
+                startp,
+                countp,
+                stridep,
+                use_slice: true,
+            },
+            tp,
+        )
+    }
 }
 
 /// Read raw bytes of an `NC_CHAR` attribute (without appending a NUL terminator).
@@ -654,7 +780,7 @@ pub unsafe extern "C" fn nc_get_att_text(
     tp: *mut c_char,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_handle(ncid)?;
+        let (open_file, gid) = lookup_read_handle(ncid)?;
         // SAFETY: validated non-NULL inside `read_c_str`.
         let att_name = unsafe { read_c_str(name)? };
         let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
@@ -679,17 +805,9 @@ pub unsafe extern "C" fn nc_get_att_text(
 /// # Safety
 ///
 /// Pointer arguments follow the `<netcdf.h>` `nc_get_vars_string` contract.
-unsafe fn read_var_string(
-    ncid: c_int,
-    varid: c_int,
-    startp: *const usize,
-    countp: *const usize,
-    stridep: *const isize,
-    use_slice: bool,
-    ip: *mut *mut c_char,
-) -> c_int {
+unsafe fn read_var_string(ncid: c_int, varid: c_int, sel: ReadSel, ip: *mut *mut c_char) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_handle(ncid)?;
+        let (open_file, gid) = lookup_read_handle(ncid)?;
         let (var, path) = open_file.variable_meta(gid, varid)?;
         if var.dtype == NcType::Char {
             return Err(NC_ECHAR);
@@ -699,7 +817,17 @@ unsafe fn read_var_string(
         }
         let shape = var.shape();
         // SAFETY: validated inside `resolve_selection`.
-        let sel = unsafe { resolve_selection(&shape, startp, countp, stridep, use_slice)? };
+        let sel = unsafe {
+            resolve_selection(
+                &shape,
+                &[],
+                sel.startp,
+                sel.countp,
+                sel.stridep,
+                sel.use_slice,
+                false,
+            )?
+        };
         if sel.total_elems == 0 {
             return Ok(NC_NOERR);
         }
@@ -738,10 +866,12 @@ pub unsafe extern "C" fn nc_get_var_string(
         read_var_string(
             ncid,
             varid,
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            false,
+            ReadSel {
+                startp: ptr::null(),
+                countp: ptr::null(),
+                stridep: ptr::null(),
+                use_slice: false,
+            },
             ip,
         )
     }
@@ -761,7 +891,19 @@ pub unsafe extern "C" fn nc_get_vara_string(
     ip: *mut *mut c_char,
 ) -> c_int {
     // SAFETY: delegated to `read_var_string`.
-    unsafe { read_var_string(ncid, varid, startp, countp, ptr::null(), true, ip) }
+    unsafe {
+        read_var_string(
+            ncid,
+            varid,
+            ReadSel {
+                startp,
+                countp,
+                stridep: ptr::null(),
+                use_slice: true,
+            },
+            ip,
+        )
+    }
 }
 
 /// Read a strided hyperslab of an `NC_STRING` variable.
@@ -779,7 +921,19 @@ pub unsafe extern "C" fn nc_get_vars_string(
     ip: *mut *mut c_char,
 ) -> c_int {
     // SAFETY: delegated to `read_var_string`.
-    unsafe { read_var_string(ncid, varid, startp, countp, stridep, true, ip) }
+    unsafe {
+        read_var_string(
+            ncid,
+            varid,
+            ReadSel {
+                startp,
+                countp,
+                stridep,
+                use_slice: true,
+            },
+            ip,
+        )
+    }
 }
 
 /// Read an `NC_STRING` attribute into a caller-supplied array of `char*` pointers.
@@ -795,7 +949,7 @@ pub unsafe extern "C" fn nc_get_att_string(
     ip: *mut *mut c_char,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_handle(ncid)?;
+        let (open_file, gid) = lookup_read_handle(ncid)?;
         // SAFETY: validated non-NULL inside `read_c_str`.
         let att_name = unsafe { read_c_str(name)? };
         let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;

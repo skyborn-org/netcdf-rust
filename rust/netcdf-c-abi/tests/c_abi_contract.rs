@@ -132,7 +132,7 @@ fn build_nc4_fixture() -> Vec<u8> {
     let v_chunk = b
         .add_variable::<f32>("field", &[time, x])
         .expect("field var");
-    b.set_variable_chunking(v_chunk, &[2, 3])
+    b.set_variable_chunking(v_chunk, [2, 3])
         .expect("set chunking");
     b.set_variable_deflate(v_chunk, Some(4), true)
         .expect("set deflate");
@@ -700,4 +700,1074 @@ fn numeric_conversion_edge_bounds() {
     assert_eq!(f32_out[4], 42.0);
     assert_eq!(u8_out[4], 42);
     assert_eq!(nc_close(ncid), NC_NOERR);
+}
+
+fn fresh_output_path(tag: &str) -> TempFixture {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("netcdf_c_abi_out_{tag}_{}_{seq}.nc", std::process::id());
+    TempFixture {
+        path: std::env::temp_dir().join(name),
+    }
+}
+
+#[test]
+fn write_roundtrip_classic_formats_and_inquiry_on_write_handle() {
+    for (tag, cmode, expected_fmt, expected_fx_mode) in [
+        ("cdf1", NC_CLOBBER, NC_FORMAT_CLASSIC, NC_WRITE),
+        (
+            "cdf2",
+            NC_CLOBBER | NC_64BIT_OFFSET,
+            NC_FORMAT_64BIT_OFFSET,
+            NC_64BIT_OFFSET | NC_WRITE,
+        ),
+        (
+            "cdf5",
+            NC_CLOBBER | NC_64BIT_DATA,
+            NC_FORMAT_64BIT_DATA,
+            NC_64BIT_DATA | NC_WRITE,
+        ),
+    ] {
+        let out = fresh_output_path(tag);
+        let cpath = out.c_path();
+        let mut ncid = -1;
+        let mut tdim = -1;
+        let mut xdim = -1;
+        let mut tvar = -1;
+        let mut ivar = -1;
+        let mut bvar = -1;
+        let mut cvar = -1;
+        let mut svar = -1;
+        let mut ubvar = -1;
+        let mut usvar = -1;
+        let mut uivar = -1;
+        let mut i64var = -1;
+        let mut u64var = -1;
+        let mut fill_f64 = -999.0_f64;
+        let mut fill_ch = b'?';
+        let mut got_fmt = -1;
+        let mut got_fx = -1;
+        let mut got_mode = -1;
+
+        // SAFETY: all pointers reference initialized local variables sized per `<netcdf.h>`.
+        unsafe {
+            assert_eq!(nc_create(cpath.as_ptr(), cmode, &mut ncid), NC_NOERR);
+            assert_eq!(nc_inq_format(ncid, &mut got_fmt), NC_NOERR);
+            assert_eq!(
+                nc_inq_format_extended(ncid, &mut got_fx, &mut got_mode),
+                NC_NOERR
+            );
+            assert_eq!(got_fmt, expected_fmt);
+            assert_eq!(got_fx, NC_FORMATX_NC3);
+            assert_eq!(got_mode, expected_fx_mode);
+
+            assert_eq!(nc_def_dim(ncid, c"time".as_ptr(), 0, &mut tdim), NC_NOERR);
+            assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 4, &mut xdim), NC_NOERR);
+            let dims2 = [tdim, xdim];
+            assert_eq!(
+                nc_def_var(
+                    ncid,
+                    c"temp".as_ptr(),
+                    NC_DOUBLE,
+                    2,
+                    dims2.as_ptr(),
+                    &mut tvar
+                ),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_var(ncid, c"cnt".as_ptr(), NC_INT, 1, &xdim, &mut ivar),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_var(ncid, c"flags".as_ptr(), NC_BYTE, 1, &xdim, &mut bvar),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_var(ncid, c"label".as_ptr(), NC_CHAR, 1, &xdim, &mut cvar),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_var(
+                    ncid,
+                    c"scalar".as_ptr(),
+                    NC_FLOAT,
+                    0,
+                    ptr::null(),
+                    &mut svar
+                ),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_var_fill(
+                    ncid,
+                    tvar,
+                    NC_FILL,
+                    (&mut fill_f64 as *mut f64).cast::<c_void>()
+                ),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_var_fill(
+                    ncid,
+                    cvar,
+                    NC_FILL,
+                    (&mut fill_ch as *mut u8).cast::<c_void>()
+                ),
+                NC_NOERR
+            );
+            // Overwriting attributes before first flush is supported.
+            assert_eq!(
+                nc_put_att_text(ncid, NC_GLOBAL, c"title".as_ptr(), 3, c"old".as_ptr()),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_put_att_text(ncid, NC_GLOBAL, c"title".as_ptr(), 3, c"new".as_ptr()),
+                NC_NOERR
+            );
+            let scale_src = [1.5_f64, -2.5_f64];
+            assert_eq!(
+                nc_put_att_double(
+                    ncid,
+                    tvar,
+                    c"scale".as_ptr(),
+                    NC_FLOAT,
+                    2,
+                    scale_src.as_ptr()
+                ),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_put_att_int(ncid, NC_GLOBAL, c"empty".as_ptr(), NC_INT, 0, ptr::null()),
+                NC_NOERR
+            );
+            if (cmode & NC_64BIT_DATA) != 0 {
+                assert_eq!(
+                    nc_def_var(ncid, c"ub".as_ptr(), NC_UBYTE, 1, &xdim, &mut ubvar),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_def_var(ncid, c"us".as_ptr(), NC_USHORT, 1, &xdim, &mut usvar),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_def_var(ncid, c"ui".as_ptr(), NC_UINT, 1, &xdim, &mut uivar),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_def_var(ncid, c"i64v".as_ptr(), NC_INT64, 1, &xdim, &mut i64var),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_def_var(ncid, c"u64v".as_ptr(), NC_UINT64, 1, &xdim, &mut u64var),
+                    NC_NOERR
+                );
+            }
+
+            // Live inquiry on write handle.
+            let mut ndims = -1;
+            let mut nvars = -1;
+            let mut natts = -1;
+            let mut unlim = -2;
+            let mut found_id = -1;
+            let mut no_fill = -1;
+            let mut got_fill = 0.0_f64;
+            let mut name_buf = [0 as c_char; NC_MAX_NAME + 1];
+            let mut qtype = -1;
+            let mut qndims = -1;
+            let mut qdimids = [-1 as c_int; 2];
+            let mut qnatts = -1;
+            assert_eq!(
+                nc_inq(ncid, &mut ndims, &mut nvars, &mut natts, &mut unlim),
+                NC_NOERR
+            );
+            assert_eq!((ndims, natts, unlim), (2, 2, 0));
+            assert!(nvars >= 5);
+            assert_eq!(
+                nc_inq_varid(ncid, c"temp".as_ptr(), &mut found_id),
+                NC_NOERR
+            );
+            assert_eq!(found_id, tvar);
+            assert_eq!(
+                nc_inq_var(
+                    ncid,
+                    tvar,
+                    name_buf.as_mut_ptr(),
+                    &mut qtype,
+                    &mut qndims,
+                    qdimids.as_mut_ptr(),
+                    &mut qnatts
+                ),
+                NC_NOERR
+            );
+            assert_eq!(read_name_buf(&name_buf), "temp");
+            assert_eq!((qtype, qndims, qdimids, qnatts), (NC_DOUBLE, 2, [0, 1], 2));
+            assert_eq!(
+                nc_inq_var_fill(
+                    ncid,
+                    tvar,
+                    &mut no_fill,
+                    (&mut got_fill as *mut f64).cast::<c_void>()
+                ),
+                NC_NOERR
+            );
+            assert_eq!((no_fill, got_fill), (0, -999.0));
+
+            assert_eq!(nc_enddef(ncid), NC_NOERR);
+
+            // Growing unlimited dim with vara, var1, and strided vars.
+            let start0 = [0usize, 0usize];
+            let count0 = [2usize, 4usize];
+            let rows = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+            assert_eq!(
+                nc_put_vara_double(ncid, tvar, start0.as_ptr(), count0.as_ptr(), rows.as_ptr()),
+                NC_NOERR
+            );
+            let idx21 = [2usize, 1usize];
+            let single = 42.5_f64;
+            assert_eq!(
+                nc_put_var1_double(ncid, tvar, idx21.as_ptr(), &single),
+                NC_NOERR
+            );
+            let sstart = [2usize, 0usize];
+            let scount = [1usize, 2usize];
+            let sstride = [1isize, 2isize];
+            let svals = [9.0_f64, 11.0_f64];
+            assert_eq!(
+                nc_put_vars_double(
+                    ncid,
+                    tvar,
+                    sstart.as_ptr(),
+                    scount.as_ptr(),
+                    sstride.as_ptr(),
+                    svals.as_ptr()
+                ),
+                NC_NOERR
+            );
+            let mut grown = 0usize;
+            assert_eq!(nc_inq_dimlen(ncid, tdim, &mut grown), NC_NOERR);
+            assert_eq!(grown, 3);
+
+            // Cross-type write with `NC_ERANGE` (`200` overflows `i8`).
+            let i_src = [1_i32, -2, 3, 200];
+            assert_eq!(nc_put_var_int(ncid, bvar, i_src.as_ptr()), NC_ERANGE);
+            let ivals = [10_i32, -20, 30, 40];
+            assert_eq!(nc_put_var_int(ncid, ivar, ivals.as_ptr()), NC_NOERR);
+            assert_eq!(nc_put_var_text(ncid, cvar, c"ABCD".as_ptr()), NC_NOERR);
+            let c1 = b'Z' as c_char;
+            let cidx = [2usize];
+            assert_eq!(nc_put_var1_text(ncid, cvar, cidx.as_ptr(), &c1), NC_NOERR);
+            let sc = 3.5_f32;
+            assert_eq!(nc_put_var_float(ncid, svar, &sc), NC_NOERR);
+
+            if (cmode & NC_64BIT_DATA) != 0 {
+                assert_eq!(
+                    nc_put_var_uchar(ncid, ubvar, [0_u8, 5, 128, 255].as_ptr()),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_put_var_ushort(ncid, usvar, [0_u16, 10, 40000, 65000].as_ptr()),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_put_var_uint(
+                        ncid,
+                        uivar,
+                        [0_u32, 7, 3_000_000_000, 4_000_000_000].as_ptr()
+                    ),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_put_var_longlong(ncid, i64var, [-10_i64, 0, 10, 1_000_000_000_000].as_ptr()),
+                    NC_NOERR
+                );
+                assert_eq!(
+                    nc_put_var_ulonglong(ncid, u64var, [0_u64, 1, 99, 10_000_000_000_000].as_ptr()),
+                    NC_NOERR
+                );
+            }
+
+            // Sync, re-enter define mode, add a new attribute, enddef, close.
+            assert_eq!(nc_sync(ncid), NC_NOERR);
+            assert_eq!(nc_redef(ncid), NC_NOERR);
+            assert_eq!(
+                nc_put_att_text(ncid, NC_GLOBAL, c"history".as_ptr(), 4, c"done".as_ptr()),
+                NC_NOERR
+            );
+            assert_eq!(nc_enddef(ncid), NC_NOERR);
+            assert_eq!(nc_close(ncid), NC_NOERR);
+        }
+
+        // Re-open read-only and verify full round-trip fidelity.
+        let rncid = open_ro(&out.path);
+        let mut rfmt = -1;
+        let mut rtvar = -1;
+        let mut rbvar = -1;
+        let mut rcvar = -1;
+        let mut rsvar = -1;
+        let mut rtemp = [0.0_f64; 12];
+        let mut rflags = [0_i8; 4];
+        let mut rlabel = [0 as c_char; 4];
+        let mut rscalar = 0.0_f32;
+        let mut rtitle = [0 as c_char; 3];
+        let mut rhist = [0 as c_char; 4];
+        // SAFETY: buffers match written sizes.
+        unsafe {
+            assert_eq!(nc_inq_format(rncid, &mut rfmt), NC_NOERR);
+            assert_eq!(rfmt, expected_fmt);
+            assert_eq!(nc_inq_varid(rncid, c"temp".as_ptr(), &mut rtvar), NC_NOERR);
+            assert_eq!(nc_inq_varid(rncid, c"flags".as_ptr(), &mut rbvar), NC_NOERR);
+            assert_eq!(nc_inq_varid(rncid, c"label".as_ptr(), &mut rcvar), NC_NOERR);
+            assert_eq!(
+                nc_inq_varid(rncid, c"scalar".as_ptr(), &mut rsvar),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_get_var_double(rncid, rtvar, rtemp.as_mut_ptr()),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_get_var_schar(rncid, rbvar, rflags.as_mut_ptr()),
+                NC_NOERR
+            );
+            assert_eq!(nc_get_var_text(rncid, rcvar, rlabel.as_mut_ptr()), NC_NOERR);
+            assert_eq!(nc_get_var_float(rncid, rsvar, &mut rscalar), NC_NOERR);
+            assert_eq!(
+                nc_get_att_text(rncid, NC_GLOBAL, c"title".as_ptr(), rtitle.as_mut_ptr()),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_get_att_text(rncid, NC_GLOBAL, c"history".as_ptr(), rhist.as_mut_ptr()),
+                NC_NOERR
+            );
+            if (cmode & NC_64BIT_DATA) != 0 {
+                let mut rid = -1;
+                let mut ru64 = [0_u64; 4];
+                assert_eq!(nc_inq_varid(rncid, c"u64v".as_ptr(), &mut rid), NC_NOERR);
+                assert_eq!(
+                    nc_get_var_ulonglong(rncid, rid, ru64.as_mut_ptr()),
+                    NC_NOERR
+                );
+                assert_eq!(ru64, [0, 1, 99, 10_000_000_000_000]);
+            }
+        }
+        assert_eq!(
+            rtemp,
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 42.5, 11.0, -999.0]
+        );
+        assert_eq!(rflags, [1, -2, 3, 127]);
+        let rlabel_u8: Vec<u8> = rlabel.iter().map(|&c| c as u8).collect();
+        assert_eq!(rlabel_u8, b"ABZD");
+        assert_eq!(rscalar, 3.5);
+        assert_eq!(rtitle.iter().map(|&c| c as u8).collect::<Vec<_>>(), b"new");
+        assert_eq!(rhist.iter().map(|&c| c as u8).collect::<Vec<_>>(), b"done");
+        assert_eq!(nc_close(rncid), NC_NOERR);
+    }
+}
+
+#[test]
+fn write_roundtrip_netcdf4_groups_chunking_deflate_fill_and_strings() {
+    let out = fresh_output_path("nc4");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut grp = -1;
+    let mut xdim = -1;
+    let mut sdim = -1;
+    let mut zdim = -1;
+    let mut fvar = -1;
+    let mut svar = -1;
+    let mut gvar = -1;
+    let mut cvar = -1;
+
+    // SAFETY: all pointers reference live stack buffers matching `<netcdf.h>`.
+    unsafe {
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_CLOBBER | NC_NETCDF4, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 6, &mut xdim), NC_NOERR);
+        assert_eq!(nc_def_dim(ncid, c"s".as_ptr(), 3, &mut sdim), NC_NOERR);
+        assert_eq!(nc_def_grp(ncid, c"sub".as_ptr(), &mut grp), NC_NOERR);
+        assert_eq!(nc_def_dim(grp, c"z".as_ptr(), 2, &mut zdim), NC_NOERR);
+
+        assert_eq!(
+            nc_def_var(ncid, c"field".as_ptr(), NC_FLOAT, 1, &xdim, &mut fvar),
+            NC_NOERR
+        );
+        let chunk = [3usize];
+        assert_eq!(
+            nc_def_var_chunking(ncid, fvar, NC_CHUNKED, chunk.as_ptr()),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_var_deflate(ncid, fvar, 1, 1, 4), NC_NOERR);
+        assert_eq!(
+            nc_def_var_fill(ncid, fvar, NC_NOFILL, ptr::null()),
+            NC_NOERR
+        );
+
+        assert_eq!(
+            nc_def_var(ncid, c"contig".as_ptr(), NC_INT, 1, &xdim, &mut cvar),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var_chunking(ncid, cvar, NC_CONTIGUOUS, ptr::null()),
+            NC_NOERR
+        );
+
+        assert_eq!(
+            nc_def_var(ncid, c"names".as_ptr(), NC_STRING, 1, &sdim, &mut svar),
+            NC_NOERR
+        );
+        let sfill = c"MISSING".as_ptr();
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                svar,
+                NC_FILL,
+                (&sfill as *const *const c_char).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+
+        let tags = [c"alpha".as_ptr(), c"beta".as_ptr()];
+        assert_eq!(
+            nc_put_att_string(ncid, NC_GLOBAL, c"tags".as_ptr(), 2, tags.as_ptr()),
+            NC_NOERR
+        );
+        let gdims = [zdim, xdim];
+        assert_eq!(
+            nc_def_var(grp, c"vals".as_ptr(), NC_INT, 2, gdims.as_ptr(), &mut gvar),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_put_att_text(grp, gvar, c"units".as_ptr(), 1, c"m".as_ptr()),
+            NC_NOERR
+        );
+
+        // Live chunking/deflate/group inquiry on write handle.
+        let mut st = -1;
+        let mut qchunk = [0usize; 1];
+        let mut qshuf = -1;
+        let mut qdef = -1;
+        let mut qlev = -1;
+        let mut qgrp = -1;
+        assert_eq!(
+            nc_inq_var_chunking(ncid, fvar, &mut st, qchunk.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!((st, qchunk), (NC_CHUNKED, [3]));
+        assert_eq!(
+            nc_inq_var_deflate(ncid, fvar, &mut qshuf, &mut qdef, &mut qlev),
+            NC_NOERR
+        );
+        assert_eq!((qshuf, qdef, qlev), (1, 1, 4));
+        assert_eq!(nc_inq_grp_ncid(ncid, c"sub".as_ptr(), &mut qgrp), NC_NOERR);
+        assert_eq!(qgrp, grp);
+
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        assert_eq!(
+            nc_put_var_float(ncid, fvar, [0.0_f32, 1.5, 3.0, 4.5, 6.0, 7.5].as_ptr()),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_put_var_int(ncid, cvar, [1_i32, 2, 3, 4, 5, 6].as_ptr()),
+            NC_NOERR
+        );
+        let init_strs = [c"one".as_ptr(), c"two".as_ptr(), c"three".as_ptr()];
+        assert_eq!(nc_put_var_string(ncid, svar, init_strs.as_ptr()), NC_NOERR);
+        let one_str = c"TWO".as_ptr();
+        let sidx = [1usize];
+        assert_eq!(
+            nc_put_var1_string(ncid, svar, sidx.as_ptr(), &one_str),
+            NC_NOERR
+        );
+        let sl_start = [2usize];
+        let sl_count = [1usize];
+        let sl_str = [c"THREE".as_ptr()];
+        assert_eq!(
+            nc_put_vara_string(
+                ncid,
+                svar,
+                sl_start.as_ptr(),
+                sl_count.as_ptr(),
+                sl_str.as_ptr()
+            ),
+            NC_NOERR
+        );
+        let gdata: Vec<i32> = (0..12).collect();
+        assert_eq!(nc_put_var_int(grp, gvar, gdata.as_ptr()), NC_NOERR);
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+
+    // Re-open read-only and verify.
+    let rncid = open_ro(&out.path);
+    let mut rfmt = -1;
+    let mut rfvar = -1;
+    let mut rsvar = -1;
+    let mut rgrp = -1;
+    let mut rgvar = -1;
+    let mut storage = -1;
+    let mut chunks = [0usize; 1];
+    let mut shuf = -1;
+    let mut def = -1;
+    let mut lev = -1;
+    let mut no_fill = -1;
+    let mut fdata = [0.0_f32; 6];
+    let mut sptrs = [ptr::null_mut::<c_char>(); 3];
+    let mut tptrs = [ptr::null_mut::<c_char>(); 2];
+    let mut gvals = [0_i32; 12];
+    // SAFETY: buffers match written variable and attribute lengths.
+    unsafe {
+        assert_eq!(nc_inq_format(rncid, &mut rfmt), NC_NOERR);
+        assert_eq!(rfmt, NC_FORMAT_NETCDF4);
+        assert_eq!(nc_inq_varid(rncid, c"field".as_ptr(), &mut rfvar), NC_NOERR);
+        assert_eq!(
+            nc_inq_var_chunking(rncid, rfvar, &mut storage, chunks.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_inq_var_deflate(rncid, rfvar, &mut shuf, &mut def, &mut lev),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_inq_var_fill(rncid, rfvar, &mut no_fill, ptr::null_mut()),
+            NC_NOERR
+        );
+        assert_eq!(nc_get_var_float(rncid, rfvar, fdata.as_mut_ptr()), NC_NOERR);
+        assert_eq!(nc_inq_varid(rncid, c"names".as_ptr(), &mut rsvar), NC_NOERR);
+        assert_eq!(
+            nc_get_var_string(rncid, rsvar, sptrs.as_mut_ptr()),
+            NC_NOERR
+        );
+        let got_strs: Vec<String> = sptrs
+            .iter()
+            .map(|&p| CStr::from_ptr(p).to_str().expect("utf8").to_owned())
+            .collect();
+        assert_eq!(got_strs, vec!["one", "TWO", "THREE"]);
+        assert_eq!(nc_free_string(3, sptrs.as_mut_ptr()), NC_NOERR);
+        assert_eq!(
+            nc_get_att_string(rncid, NC_GLOBAL, c"tags".as_ptr(), tptrs.as_mut_ptr()),
+            NC_NOERR
+        );
+        let got_tags: Vec<String> = tptrs
+            .iter()
+            .map(|&p| CStr::from_ptr(p).to_str().expect("utf8").to_owned())
+            .collect();
+        assert_eq!(got_tags, vec!["alpha", "beta"]);
+        assert_eq!(nc_free_string(2, tptrs.as_mut_ptr()), NC_NOERR);
+        assert_eq!(nc_inq_grp_ncid(rncid, c"sub".as_ptr(), &mut rgrp), NC_NOERR);
+        assert_eq!(nc_inq_varid(rgrp, c"vals".as_ptr(), &mut rgvar), NC_NOERR);
+        assert_eq!(nc_get_var_int(rgrp, rgvar, gvals.as_mut_ptr()), NC_NOERR);
+    }
+    assert_eq!(
+        (storage, chunks, shuf, def, lev, no_fill),
+        (NC_CHUNKED, [3], 1, 1, 4, 1)
+    );
+    assert_eq!(fdata, [0.0, 1.5, 3.0, 4.5, 6.0, 7.5]);
+    assert_eq!(gvals, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(nc_close(rncid), NC_NOERR);
+}
+
+#[test]
+fn write_nc4_classic_model_and_empty_files() {
+    for (tag, cmode, expected_fmt) in [
+        ("empty_c", NC_CLOBBER, NC_FORMAT_CLASSIC),
+        ("empty_n4", NC_CLOBBER | NC_NETCDF4, NC_FORMAT_NETCDF4),
+        (
+            "n4_classic",
+            NC_CLOBBER | NC_NETCDF4 | NC_CLASSIC_MODEL,
+            NC_FORMAT_NETCDF4_CLASSIC,
+        ),
+    ] {
+        let out = fresh_output_path(tag);
+        let mut ncid = -1;
+        // SAFETY: valid path and stack pointer.
+        unsafe {
+            assert_eq!(nc_create(out.c_path().as_ptr(), cmode, &mut ncid), NC_NOERR);
+            if (cmode & NC_CLASSIC_MODEL) != 0 {
+                let mut g = -1;
+                assert_eq!(nc_def_grp(ncid, c"nope".as_ptr(), &mut g), NC_ENOTNC4);
+                let mut xd = -1;
+                let mut v = -1;
+                assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 4, &mut xd), NC_NOERR);
+                assert_eq!(
+                    nc_def_var(ncid, c"v".as_ptr(), NC_INT64, 1, &xd, &mut v),
+                    NC_EBADTYPE
+                );
+                assert_eq!(
+                    nc_def_var(ncid, c"v".as_ptr(), NC_STRING, 1, &xd, &mut v),
+                    NC_ENOTNC4
+                );
+            }
+            assert_eq!(nc_close(ncid), NC_NOERR);
+        }
+        let rncid = open_ro(&out.path);
+        let mut rfmt = -1;
+        let mut ndims = -1;
+        // SAFETY: valid stack pointers.
+        unsafe {
+            assert_eq!(nc_inq_format(rncid, &mut rfmt), NC_NOERR);
+            assert_eq!(nc_inq_ndims(rncid, &mut ndims), NC_NOERR);
+        }
+        assert_eq!(rfmt, expected_fmt);
+        assert_eq!(ndims, i32::from((cmode & NC_CLASSIC_MODEL) != 0));
+        assert_eq!(nc_close(rncid), NC_NOERR);
+    }
+}
+
+#[test]
+fn write_invalid_args_mode_guards_and_unaligned_fill() {
+    let out = fresh_output_path("guards");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut dummy = -1;
+    let overlong = CString::new("a".repeat(NC_MAX_NAME + 1)).expect("long name");
+    let bad_utf8 = [0xFFu8, 0x00u8];
+
+    // SAFETY: intentionally exercising NULL, invalid UTF-8, wrong-mode, and unaligned buffers.
+    unsafe {
+        assert_eq!(nc_create(ptr::null(), NC_CLOBBER, &mut ncid), NC_EINVAL);
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_CLOBBER, ptr::null_mut()),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_NETCDF4 | NC_64BIT_OFFSET, &mut ncid),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_64BIT_DATA | NC_CLASSIC_MODEL, &mut ncid),
+            NC_EINVAL
+        );
+        assert_eq!(nc_create(cpath.as_ptr(), NC_CLOBBER, &mut ncid), NC_NOERR);
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_NOCLOBBER, &mut dummy),
+            NC_EEXIST
+        );
+
+        assert_eq!(nc_redef(ncid), NC_EINDEFINE);
+        assert_eq!(nc_sync(ncid), NC_EINDEFINE);
+        assert_eq!(nc_def_dim(ncid, ptr::null(), 4, &mut dummy), NC_EINVAL);
+        assert_eq!(nc_def_dim(ncid, c"".as_ptr(), 4, &mut dummy), NC_EINVAL);
+        assert_eq!(nc_def_dim(ncid, c"a/b".as_ptr(), 4, &mut dummy), NC_EINVAL);
+        assert_eq!(
+            nc_def_dim(ncid, overlong.as_ptr(), 4, &mut dummy),
+            NC_EMAXNAME
+        );
+        assert_eq!(
+            nc_def_dim(ncid, bad_utf8.as_ptr().cast::<c_char>(), 4, &mut dummy),
+            NC_EINVAL
+        );
+        assert_eq!(nc_def_grp(ncid, c"g".as_ptr(), &mut dummy), NC_ENOTNC4);
+
+        let mut tdim = -1;
+        let mut xdim = -1;
+        let mut varid = -1;
+        assert_eq!(nc_def_dim(ncid, c"t".as_ptr(), 0, &mut tdim), NC_NOERR);
+        assert_eq!(
+            nc_def_dim(ncid, c"t".as_ptr(), 3, &mut dummy),
+            NC_ENAMEINUSE
+        );
+        assert_eq!(nc_def_dim(ncid, c"t2".as_ptr(), 0, &mut dummy), NC_EUNLIMIT);
+        assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 4, &mut xdim), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid, c"v".as_ptr(), NC_DOUBLE, 1, ptr::null(), &mut dummy),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"v".as_ptr(), NC_STRING, 1, &xdim, &mut dummy),
+            NC_ENOTNC4
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"v".as_ptr(), NC_DOUBLE, 1, &xdim, &mut varid),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"v".as_ptr(), NC_DOUBLE, 1, &xdim, &mut dummy),
+            NC_ENAMEINUSE
+        );
+        assert_eq!(
+            nc_def_var_chunking(ncid, NC_GLOBAL, NC_CHUNKED, ptr::null()),
+            NC_EGLOBAL
+        );
+        assert_eq!(
+            nc_def_var_chunking(ncid, varid, NC_CHUNKED, [2usize].as_ptr()),
+            NC_ENOTNC4
+        );
+        assert_eq!(nc_def_var_deflate(ncid, varid, 1, 1, 4), NC_ENOTNC4);
+        assert_eq!(nc_def_var_fill(ncid, varid, 99, ptr::null()), NC_EINVAL);
+
+        // Unaligned f64 pointer passed through `const void*`.
+        let mut raw_bytes = [0u8; 16];
+        let val_bytes = (-123.5_f64).to_ne_bytes();
+        raw_bytes[1..9].copy_from_slice(&val_bytes);
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                varid,
+                NC_FILL,
+                raw_bytes[1..].as_ptr().cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+
+        assert_eq!(
+            nc_put_att_text(
+                ncid,
+                NC_GLOBAL,
+                c"bad".as_ptr(),
+                2,
+                bad_utf8.as_ptr().cast::<c_char>()
+            ),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_put_att_text(ncid, NC_GLOBAL, c"k".as_ptr(), 2, c"v1".as_ptr()),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_put_att_int(ncid, varid, c"_FillValue".as_ptr(), NC_INT, 1, &1_i32),
+            NC_EBADTYPE
+        );
+        assert_eq!(
+            nc_put_var_double(ncid, varid, [1.0, 2.0, 3.0, 4.0].as_ptr()),
+            NC_EINDEFINE
+        );
+        assert_eq!(
+            nc_get_var_double(ncid, varid, ptr::null_mut()),
+            NC_EINDEFINE
+        );
+
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        assert_eq!(nc_enddef(ncid), NC_ENOTINDEFINE);
+        assert_eq!(
+            nc_def_dim(ncid, c"z".as_ptr(), 2, &mut dummy),
+            NC_ENOTINDEFINE
+        );
+        assert_eq!(
+            nc_get_var_double(ncid, varid, ptr::null_mut()),
+            NC_ECANTREAD
+        );
+        assert_eq!(
+            nc_put_vara_double(
+                ncid,
+                varid,
+                [0usize].as_ptr(),
+                [5usize].as_ptr(),
+                [1.0; 5].as_ptr()
+            ),
+            NC_EEDGE
+        );
+        assert_eq!(
+            nc_put_vars_double(
+                ncid,
+                varid,
+                [0usize].as_ptr(),
+                [2usize].as_ptr(),
+                [0isize].as_ptr(),
+                [1.0; 2].as_ptr()
+            ),
+            NC_ESTRIDE
+        );
+        assert_eq!(
+            nc_put_var1_double(ncid, varid, [4usize].as_ptr(), &1.0_f64),
+            NC_EINVALCOORDS
+        );
+        assert_eq!(nc_put_var_double(ncid, NC_GLOBAL, &1.0_f64), NC_EGLOBAL);
+        assert_eq!(nc_put_var_double(ncid, varid, ptr::null()), NC_EINVAL);
+        assert_eq!(
+            nc_put_var_double(ncid, varid, [1.0, 2.0, 3.0, 4.0].as_ptr()),
+            NC_NOERR
+        );
+        assert_eq!(nc_sync(ncid), NC_NOERR);
+        // Overwriting an attribute already flushed by `nc_sync` returns `NC_EPERM`.
+        assert_eq!(nc_redef(ncid), NC_NOERR);
+        assert_eq!(
+            nc_put_att_text(ncid, NC_GLOBAL, c"k".as_ptr(), 2, c"v2".as_ptr()),
+            NC_EPERM
+        );
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+
+    // Read-only handle rejects write/define calls with `NC_EPERM` / `NC_ENOTINDEFINE`.
+    let rncid = open_ro(&out.path);
+    // SAFETY: stack pointers are valid.
+    unsafe {
+        assert_eq!(nc_redef(rncid), NC_EPERM);
+        assert_eq!(nc_enddef(rncid), NC_ENOTINDEFINE);
+        assert_eq!(nc_sync(rncid), NC_NOERR);
+        assert_eq!(nc_def_dim(rncid, c"z".as_ptr(), 2, &mut dummy), NC_EPERM);
+        assert_eq!(nc_put_var_double(rncid, 0, [1.0; 4].as_ptr()), NC_EPERM);
+    }
+    assert_eq!(nc_close(rncid), NC_NOERR);
+
+    // Every new error code has a non-empty `nc_strerror` message.
+    for code in [
+        NC_EEXIST,
+        NC_ENOTINDEFINE,
+        NC_EINDEFINE,
+        NC_ENAMEINUSE,
+        NC_EGLOBAL,
+        NC_ESTS,
+        NC_EUNLIMIT,
+        NC_EDIMSIZE,
+        NC_ECANTWRITE,
+        NC_ECANTCREATE,
+    ] {
+        // SAFETY: `nc_strerror` always returns a valid static C string pointer.
+        let msg = unsafe { CStr::from_ptr(nc_strerror(code)) }
+            .to_str()
+            .expect("utf8 error");
+        assert!(!msg.is_empty());
+    }
+}
+
+#[test]
+fn write_nc4_string_and_filter_guards_and_concurrent_writers() {
+    let out = fresh_output_path("nc4_guards");
+    let mut ncid = -1;
+    let mut xdim = -1;
+    let mut fvar = -1;
+    let mut svar = -1;
+    let mut scvar = -1;
+    // SAFETY: intentionally passing invalid filter/string args.
+    unsafe {
+        assert_eq!(
+            nc_create(out.c_path().as_ptr(), NC_CLOBBER | NC_NETCDF4, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 2, &mut xdim), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid, c"f".as_ptr(), NC_FLOAT, 1, &xdim, &mut fvar),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"s".as_ptr(), NC_STRING, 1, &xdim, &mut svar),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"sc".as_ptr(), NC_FLOAT, 0, ptr::null(), &mut scvar),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_var_deflate(ncid, fvar, 0, 1, 10), NC_EINVAL);
+        assert_eq!(nc_def_var_deflate(ncid, scvar, 1, 1, 1), NC_EINVAL);
+        assert_eq!(
+            nc_def_var_chunking(ncid, scvar, NC_CHUNKED, [1usize].as_ptr()),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_def_var_fill(ncid, svar, NC_NOFILL, ptr::null()),
+            NC_EINVAL
+        );
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        let null_item = [c"ok".as_ptr(), ptr::null()];
+        assert_eq!(nc_put_var_string(ncid, svar, null_item.as_ptr()), NC_EINVAL);
+        assert_eq!(nc_put_var_int(ncid, svar, [1, 2].as_ptr()), NC_EBADTYPE);
+        assert_eq!(nc_put_var_text(ncid, fvar, c"ab".as_ptr()), NC_ECHAR);
+        // Uninitialized non-empty NC_STRING variable rejects flush with NC_EINVAL (handle is invalidated).
+        assert_eq!(nc_close(ncid), NC_EINVAL);
+        assert_eq!(nc_close(ncid), NC_EBADID);
+    }
+
+    // Rejected NULL string write must not poison subsequent valid write and close.
+    let out_ok = fresh_output_path("nc4_recover");
+    let mut ncid2 = -1;
+    let mut xd2 = -1;
+    let mut sv2 = -1;
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(
+            nc_create(
+                out_ok.c_path().as_ptr(),
+                NC_CLOBBER | NC_NETCDF4,
+                &mut ncid2
+            ),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid2, c"x".as_ptr(), 2, &mut xd2), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid2, c"s".as_ptr(), NC_STRING, 1, &xd2, &mut sv2),
+            NC_NOERR
+        );
+        assert_eq!(nc_enddef(ncid2), NC_NOERR);
+        let null_item = [c"ok".as_ptr(), ptr::null()];
+        assert_eq!(nc_put_var_string(ncid2, sv2, null_item.as_ptr()), NC_EINVAL);
+        let good_items = [c"a".as_ptr(), c"b".as_ptr()];
+        assert_eq!(nc_put_var_string(ncid2, sv2, good_items.as_ptr()), NC_NOERR);
+        assert_eq!(nc_close(ncid2), NC_NOERR);
+    }
+
+    // Concurrent independent write handles must not deadlock or corrupt data.
+    let paths: Vec<TempFixture> = (0..4)
+        .map(|i| fresh_output_path(&format!("conc_{i}")))
+        .collect();
+    let handles: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(idx, fixture)| {
+            let cpath = fixture.c_path();
+            thread::spawn(move || {
+                let mut wid = -1;
+                let mut d = -1;
+                let mut v = -1;
+                let vals = [
+                    idx as i32,
+                    idx as i32 + 10,
+                    idx as i32 + 20,
+                    idx as i32 + 30,
+                ];
+                // SAFETY: each thread owns an independent file handle and stack buffers.
+                unsafe {
+                    assert_eq!(nc_create(cpath.as_ptr(), NC_CLOBBER, &mut wid), NC_NOERR);
+                    assert_eq!(nc_def_dim(wid, c"x".as_ptr(), 4, &mut d), NC_NOERR);
+                    assert_eq!(
+                        nc_def_var(wid, c"v".as_ptr(), NC_INT, 1, &d, &mut v),
+                        NC_NOERR
+                    );
+                    assert_eq!(nc_enddef(wid), NC_NOERR);
+                    assert_eq!(nc_put_var_int(wid, v, vals.as_ptr()), NC_NOERR);
+                    assert_eq!(nc_close(wid), NC_NOERR);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("writer thread");
+    }
+    for (idx, fixture) in paths.iter().enumerate() {
+        let rid = open_ro(&fixture.path);
+        let mut out_vals = [0_i32; 4];
+        // SAFETY: buffer matches the 4-element `v` variable.
+        unsafe {
+            assert_eq!(nc_get_var_int(rid, 0, out_vals.as_mut_ptr()), NC_NOERR);
+        }
+        assert_eq!(
+            out_vals,
+            [
+                idx as i32,
+                idx as i32 + 10,
+                idx as i32 + 20,
+                idx as i32 + 30
+            ]
+        );
+        assert_eq!(nc_close(rid), NC_NOERR);
+    }
+}
+
+#[test]
+fn write_def_var_fill_and_char_attr_preserve_state_on_error() {
+    let out = fresh_output_path("fill_atomic");
+    let mut ncid = -1;
+    let mut xdim = -1;
+    let mut cvar = -1;
+    let mut svar = -1;
+    let mut no_fill = -1;
+    let mut got_ch = 0u8;
+    let bad_ch = 0xFFu8;
+    let ok_ch = b'?';
+    let alt_ch = b'!';
+    let null_str: *const c_char = ptr::null();
+
+    // SAFETY: stack buffers match `<netcdf.h>` pointer contracts.
+    unsafe {
+        assert_eq!(
+            nc_create(out.c_path().as_ptr(), NC_CLOBBER | NC_NETCDF4, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 2, &mut xdim), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid, c"ch".as_ptr(), NC_CHAR, 1, &xdim, &mut cvar),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"st".as_ptr(), NC_STRING, 1, &xdim, &mut svar),
+            NC_NOERR
+        );
+
+        // Failing `nc_def_var_fill` on `NC_CHAR` with invalid UTF-8 must leave `no_fill` at 0.
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                cvar,
+                NC_NOFILL,
+                (&bad_ch as *const u8).cast::<c_void>()
+            ),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_inq_var_fill(ncid, cvar, &mut no_fill, ptr::null_mut()),
+            NC_NOERR
+        );
+        assert_eq!(no_fill, 0);
+
+        // Failing `nc_def_var_fill` on `NC_STRING` with NULL inner pointer must leave `no_fill` at 0.
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                svar,
+                NC_FILL,
+                (&null_str as *const *const c_char).cast::<c_void>()
+            ),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_inq_var_fill(ncid, svar, &mut no_fill, ptr::null_mut()),
+            NC_NOERR
+        );
+        assert_eq!(no_fill, 0);
+
+        // Sync an `NC_CHAR` `_FillValue`, then verify rejected updates preserve both `no_fill` and fill byte.
+        assert_eq!(
+            nc_def_var_fill(ncid, cvar, NC_FILL, (&ok_ch as *const u8).cast::<c_void>()),
+            NC_NOERR
+        );
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        let init_strs = [c"a".as_ptr(), c"b".as_ptr()];
+        assert_eq!(nc_put_var_string(ncid, svar, init_strs.as_ptr()), NC_NOERR);
+        assert_eq!(nc_sync(ncid), NC_NOERR);
+        assert_eq!(nc_redef(ncid), NC_NOERR);
+
+        // Synced `NC_CHAR` `_FillValue` rejects overwrite with `NC_EPERM` without mutating cached fill value.
+        assert_eq!(
+            nc_put_att_text(
+                ncid,
+                cvar,
+                c"_FillValue".as_ptr(),
+                1,
+                (&alt_ch as *const u8).cast::<c_char>()
+            ),
+            NC_EPERM
+        );
+        assert_eq!(
+            nc_inq_var_fill(
+                ncid,
+                cvar,
+                &mut no_fill,
+                (&mut got_ch as *mut u8).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+        assert_eq!((no_fill, got_ch), (0, b'?'));
+
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                cvar,
+                NC_NOFILL,
+                (&alt_ch as *const u8).cast::<c_void>()
+            ),
+            NC_EPERM
+        );
+        assert_eq!(
+            nc_inq_var_fill(
+                ncid,
+                cvar,
+                &mut no_fill,
+                (&mut got_ch as *mut u8).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+        assert_eq!((no_fill, got_ch), (0, b'?'));
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
 }

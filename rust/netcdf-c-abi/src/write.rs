@@ -1,0 +1,1573 @@
+//! File creation, schema definition, and variable/attribute write C-ABI entrypoints.
+
+use std::ffi::{
+    c_char, c_int, c_longlong, c_schar, c_short, c_uchar, c_uint, c_ulonglong, c_ushort, c_void,
+};
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::ptr;
+
+use netcdf_core::{NcAttrValue, NcSliceInfo, NcType};
+use netcdf_writer::{NcFileBuilder, NcFillValueType, NcWriteFormat, NcWriteType, VariableId};
+
+use crate::constants::{
+    map_writer_error, nc_type_code, nc_type_from_code, NC_64BIT_DATA, NC_64BIT_OFFSET, NC_BYTE,
+    NC_CHUNKED, NC_CLASSIC_MODEL, NC_CONTIGUOUS, NC_DOUBLE, NC_EBADDIM, NC_EBADTYPE,
+    NC_ECANTCREATE, NC_ECHAR, NC_EEXIST, NC_EGLOBAL, NC_EINDEFINE, NC_EINVAL, NC_ENAMEINUSE,
+    NC_ENOMEM, NC_ENOTINDEFINE, NC_ENOTNC4, NC_EPERM, NC_ERANGE, NC_EUNLIMIT, NC_FILL, NC_FLOAT,
+    NC_GLOBAL, NC_INT, NC_INT64, NC_NETCDF4, NC_NOCLOBBER, NC_NOERR, NC_NOFILL, NC_SHORT, NC_UBYTE,
+    NC_UINT, NC_UINT64, NC_USHORT,
+};
+use crate::convert::{convert_to_vec, NcCastFrom, NcCastSource};
+use crate::ffi_guard;
+use crate::handles::{
+    encode_ncid, insert_write_session, lookup_handle, lookup_write_handle, OpenHandle, WriteDim,
+    WriteGroup, WriteSession, WriteVar, MAX_GROUPS_PER_FILE,
+};
+use crate::inquiry::{read_c_str, read_object_name, write_opt};
+use crate::read::{
+    check_slice_byte_len, resolve_index_selection, resolve_selection, ResolvedSelection,
+};
+
+/// Hyperslab selection style for shared variable write entrypoints.
+enum WriteSel {
+    Full,
+    Slice {
+        startp: *const usize,
+        countp: *const usize,
+        stridep: *const isize,
+    },
+    Index {
+        indexp: *const usize,
+    },
+}
+
+/// Parse `cmode` flags passed to `nc_create`.
+fn parse_create_mode(cmode: c_int) -> Result<(NcWriteFormat, bool), c_int> {
+    let want_nc4 = (cmode & NC_NETCDF4) != 0;
+    let want_off64 = (cmode & NC_64BIT_OFFSET) != 0;
+    let want_cdf5 = (cmode & NC_64BIT_DATA) != 0;
+    let want_classic_model = (cmode & NC_CLASSIC_MODEL) != 0;
+    let noclobber = (cmode & NC_NOCLOBBER) != 0;
+
+    let fmt_bits = usize::from(want_nc4) + usize::from(want_off64) + usize::from(want_cdf5);
+    if fmt_bits > 1 {
+        return Err(NC_EINVAL);
+    }
+    if want_cdf5 && want_classic_model {
+        return Err(NC_EINVAL);
+    }
+    let format = if want_nc4 {
+        if !cfg!(feature = "netcdf4") {
+            return Err(NC_ENOTNC4);
+        }
+        if want_classic_model {
+            NcWriteFormat::Nc4Classic
+        } else {
+            NcWriteFormat::Nc4
+        }
+    } else if want_cdf5 {
+        NcWriteFormat::Cdf5
+    } else if want_off64 {
+        NcWriteFormat::Offset64
+    } else {
+        NcWriteFormat::Classic
+    };
+    Ok((format, noclobber))
+}
+
+/// Probe and create the target file atomically for `NC_NOCLOBBER` / `NC_CLOBBER`.
+fn create_target_file(path: &Path, noclobber: bool) -> Result<(), c_int> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if noclobber {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    match opts.open(path) {
+        Ok(file) => {
+            drop(file);
+            Ok(())
+        }
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::AlreadyExists => Err(NC_EEXIST),
+            std::io::ErrorKind::PermissionDenied => Err(NC_EPERM),
+            _ => Err(NC_ECANTCREATE),
+        },
+    }
+}
+
+/// Validate `ncid` refers to a live write session in define mode and return its lock handle.
+fn check_define_mode(guard: &WriteSession) -> Result<(), c_int> {
+    if !guard.in_define_mode {
+        return Err(NC_ENOTINDEFINE);
+    }
+    Ok(())
+}
+
+/// Validate `ncid` refers to a live write session in data mode.
+fn check_data_mode(guard: &WriteSession) -> Result<(), c_int> {
+    if guard.in_define_mode {
+        return Err(NC_EINDEFINE);
+    }
+    Ok(())
+}
+
+/// Resolve a non-global `varid` on a write session.
+fn require_var_slot(guard: &WriteSession, group_id: u16, varid: c_int) -> Result<usize, c_int> {
+    if varid == NC_GLOBAL {
+        return Err(NC_EGLOBAL);
+    }
+    guard.var_slot(group_id, varid)
+}
+
+/// Verify an atomic type is valid for the target write format.
+fn validate_type_for_session(guard: &WriteSession, dtype: &NcType) -> Result<(), c_int> {
+    match dtype {
+        NcType::String if !guard.is_netcdf4() => Err(NC_ENOTNC4),
+        NcType::UByte | NcType::UShort | NcType::UInt | NcType::Int64 | NcType::UInt64
+            if !guard.supports_extended_ints() =>
+        {
+            Err(NC_EBADTYPE)
+        }
+        NcType::Byte
+        | NcType::Char
+        | NcType::Short
+        | NcType::Int
+        | NcType::Float
+        | NcType::Double
+        | NcType::UByte
+        | NcType::UShort
+        | NcType::UInt
+        | NcType::Int64
+        | NcType::UInt64
+        | NcType::String => Ok(()),
+        _ => Err(NC_EBADTYPE),
+    }
+}
+
+/// Set a numeric fill value directly on `NcFileBuilder` and record metadata on `WriteSession`.
+fn apply_numeric_fill<T: NcFillValueType>(
+    guard: &mut WriteSession,
+    slot: usize,
+    value: T,
+    attr_val: NcAttrValue,
+) -> Result<(), c_int> {
+    let builder_id = guard.vars[slot].builder_id;
+    guard
+        .builder
+        .set_variable_fill_value(builder_id, value)
+        .map_err(|e| map_writer_error(&e))?;
+    guard.record_synced_fill_attr(slot, attr_val);
+    Ok(())
+}
+
+/// Apply a variable `_FillValue` from a decoded `NcAttrValue` after type/length validation.
+fn apply_fill_from_attr_value(
+    guard: &mut WriteSession,
+    group_id: u16,
+    varid: c_int,
+    slot: usize,
+    attr_val: NcAttrValue,
+) -> Result<(), c_int> {
+    if guard.vars[slot].has_written_data {
+        return Err(NC_EINVAL);
+    }
+    match attr_val {
+        NcAttrValue::Bytes(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::UBytes(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::Shorts(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::UShorts(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::Ints(ref v) if v.len() == 1 => apply_numeric_fill(guard, slot, v[0], attr_val),
+        NcAttrValue::UInts(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::Int64s(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::UInt64s(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::Floats(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::Doubles(ref v) if v.len() == 1 => {
+            apply_numeric_fill(guard, slot, v[0], attr_val)
+        }
+        NcAttrValue::Chars(ref s) if s.len() == 1 => {
+            let saved = attr_val.clone();
+            guard.upsert_attr(group_id, varid, "_FillValue".to_owned(), attr_val, false)?;
+            guard.vars[slot].fill_value = Some(saved);
+            Ok(())
+        }
+        NcAttrValue::Strings(ref v) if v.len() == 1 => {
+            if v[0].as_bytes().contains(&0) {
+                return Err(NC_EINVAL);
+            }
+            let builder_id = guard.vars[slot].builder_id;
+            guard
+                .builder
+                .set_variable_fill_value_string(builder_id, v[0].clone())
+                .map_err(|e| map_writer_error(&e))?;
+            guard.record_synced_fill_attr(slot, attr_val);
+            Ok(())
+        }
+        _ => Err(NC_EINVAL),
+    }
+}
+
+/// Convert a typed numeric source slice into an `NcAttrValue` matching `target`.
+fn convert_slice_to_attr<Src: NcCastSource>(
+    src: &[Src],
+    target: &NcType,
+) -> Result<(NcAttrValue, bool), c_int> {
+    match target {
+        NcType::Byte => {
+            let (v, r) = convert_to_vec::<Src, i8>(src);
+            Ok((NcAttrValue::Bytes(v), r))
+        }
+        NcType::UByte => {
+            let (v, r) = convert_to_vec::<Src, u8>(src);
+            Ok((NcAttrValue::UBytes(v), r))
+        }
+        NcType::Short => {
+            let (v, r) = convert_to_vec::<Src, i16>(src);
+            Ok((NcAttrValue::Shorts(v), r))
+        }
+        NcType::UShort => {
+            let (v, r) = convert_to_vec::<Src, u16>(src);
+            Ok((NcAttrValue::UShorts(v), r))
+        }
+        NcType::Int => {
+            let (v, r) = convert_to_vec::<Src, i32>(src);
+            Ok((NcAttrValue::Ints(v), r))
+        }
+        NcType::UInt => {
+            let (v, r) = convert_to_vec::<Src, u32>(src);
+            Ok((NcAttrValue::UInts(v), r))
+        }
+        NcType::Int64 => {
+            let (v, r) = convert_to_vec::<Src, i64>(src);
+            Ok((NcAttrValue::Int64s(v), r))
+        }
+        NcType::UInt64 => {
+            let (v, r) = convert_to_vec::<Src, u64>(src);
+            Ok((NcAttrValue::UInt64s(v), r))
+        }
+        NcType::Float => {
+            let (v, r) = convert_to_vec::<Src, f32>(src);
+            Ok((NcAttrValue::Floats(v), r))
+        }
+        NcType::Double => {
+            let (v, r) = convert_to_vec::<Src, f64>(src);
+            Ok((NcAttrValue::Doubles(v), r))
+        }
+        NcType::Char => Err(NC_ECHAR),
+        _ => Err(NC_EBADTYPE),
+    }
+}
+
+/// Convert `src` to `Dst` and write full or sliced variable data to `NcFileBuilder`.
+fn write_converted_typed<Src, Dst>(
+    builder: &mut NcFileBuilder,
+    builder_id: VariableId,
+    slice: Option<&NcSliceInfo>,
+    src: &[Src],
+) -> Result<bool, c_int>
+where
+    Src: NcCastSource,
+    Dst: NcWriteType + NcCastFrom,
+{
+    let (converted, range_err) = convert_to_vec::<Src, Dst>(src);
+    match slice {
+        None => builder.write_variable(builder_id, &converted),
+        Some(sel) => builder.write_variable_slice(builder_id, sel, &converted),
+    }
+    .map_err(|e| map_writer_error(&e))?;
+    Ok(range_err)
+}
+
+/// Resolve a `WriteSel` against a variable's current shape and unlimited flags.
+///
+/// # Safety
+///
+/// Callers must uphold the pointer bounds of `resolve_selection` / `resolve_index_selection`.
+unsafe fn resolve_write_sel(
+    guard: &WriteSession,
+    slot: usize,
+    sel: WriteSel,
+) -> Result<ResolvedSelection, c_int> {
+    let (shape, unlim) = guard.var_shape_and_unlim(slot);
+    // SAFETY: pointer validity is forwarded from the enclosing `extern "C"` entrypoint.
+    unsafe {
+        match sel {
+            WriteSel::Full => resolve_selection(
+                &shape,
+                &unlim,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                false,
+                true,
+            ),
+            WriteSel::Slice {
+                startp,
+                countp,
+                stridep,
+            } => resolve_selection(&shape, &unlim, startp, countp, stridep, true, true),
+            WriteSel::Index { indexp } => resolve_index_selection(&shape, &unlim, indexp),
+        }
+    }
+}
+
+/// Read an array of `len` NUL-terminated UTF-8 C string pointers into owned `Vec<String>`.
+///
+/// # Safety
+///
+/// When `len > 0`, `ptr` must point to `len` readable `*const c_char` slots, each non-NULL
+/// element pointing to a valid NUL-terminated byte string.
+unsafe fn read_c_string_slice(ptr: *const *const c_char, len: usize) -> Result<Vec<String>, c_int> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() {
+        return Err(NC_EINVAL);
+    }
+    check_slice_byte_len::<*const c_char>(len)?;
+    // SAFETY: caller guarantees `ptr` is readable for `len` pointer slots.
+    let raw_ptrs = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut out = Vec::with_capacity(len);
+    for &item in raw_ptrs {
+        // SAFETY: validated non-NULL inside `read_c_str`.
+        let s = unsafe { read_c_str(item)? };
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+/// Create a new NetCDF file in define mode.
+///
+/// # Safety
+///
+/// `path` must be a valid NUL-terminated path string and `ncidp` must be a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn nc_create(path: *const c_char, cmode: c_int, ncidp: *mut c_int) -> c_int {
+    ffi_guard(|| {
+        if ncidp.is_null() {
+            return Err(NC_EINVAL);
+        }
+        // SAFETY: validated non-NULL inside `read_c_str`.
+        let path_str = unsafe { read_c_str(path)? };
+        if path_str.is_empty() {
+            return Err(NC_EINVAL);
+        }
+        let (format, noclobber) = parse_create_mode(cmode)?;
+        let target = Path::new(path_str);
+        create_target_file(target, noclobber)?;
+        let session = WriteSession::new(target.to_path_buf(), format);
+        let ncid = insert_write_session(session)?;
+        // SAFETY: `ncidp` was verified non-NULL above.
+        unsafe { ptr::write(ncidp, ncid) };
+        Ok(NC_NOERR)
+    })
+}
+
+/// Re-enter define mode on a writable NetCDF file handle.
+#[no_mangle]
+pub extern "C" fn nc_redef(ncid: c_int) -> c_int {
+    ffi_guard(|| {
+        let (session, _, _) = lookup_write_handle(ncid)?;
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.in_define_mode {
+            return Err(NC_EINDEFINE);
+        }
+        guard.in_define_mode = true;
+        Ok(NC_NOERR)
+    })
+}
+
+/// Leave define mode and enter data mode on a writable NetCDF file handle.
+#[no_mangle]
+pub extern "C" fn nc_enddef(ncid: c_int) -> c_int {
+    ffi_guard(|| {
+        let (handle, _) = lookup_handle(ncid)?;
+        match handle {
+            OpenHandle::Read(_) => Err(NC_ENOTINDEFINE),
+            OpenHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                guard.in_define_mode = false;
+                Ok(NC_NOERR)
+            }
+        }
+    })
+}
+
+/// Synchronize pending writes on a handle in data mode to disk.
+#[no_mangle]
+pub extern "C" fn nc_sync(ncid: c_int) -> c_int {
+    ffi_guard(|| {
+        let (handle, _) = lookup_handle(ncid)?;
+        match handle {
+            OpenHandle::Read(_) => Ok(NC_NOERR),
+            OpenHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_data_mode(&guard)?;
+                guard.flush()?;
+                Ok(NC_NOERR)
+            }
+        }
+    })
+}
+
+/// Define a new child group inside a NetCDF-4 write handle.
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated string; non-NULL `new_ncid` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn nc_def_grp(
+    parent_ncid: c_int,
+    name: *const c_char,
+    new_ncid: *mut c_int,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, file_id, gid) = lookup_write_handle(parent_ncid)?;
+        // SAFETY: validated non-NULL inside `read_object_name`.
+        let grp_name = unsafe { read_object_name(name)? };
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_netcdf4() {
+            return Err(NC_ENOTNC4);
+        }
+        check_define_mode(&guard)?;
+        if guard.groups.len() >= MAX_GROUPS_PER_FILE {
+            return Err(NC_ENOMEM);
+        }
+        let parent = guard.group(gid)?;
+        if parent
+            .children
+            .iter()
+            .any(|(existing, _)| existing == grp_name)
+        {
+            return Err(NC_ENAMEINUSE);
+        }
+        let child_path = guard.child_path(gid, grp_name)?;
+        let child_gid = u16::try_from(guard.groups.len()).map_err(|_| NC_ENOMEM)?;
+        guard.groups.push(WriteGroup {
+            path: child_path,
+            parent: Some(gid),
+            children: Vec::new(),
+            local_dim_ids: Vec::new(),
+            local_dim_by_name: std::collections::HashMap::new(),
+            var_ids: Vec::new(),
+            var_by_name: std::collections::HashMap::new(),
+            attrs: Vec::new(),
+            att_by_name: std::collections::HashMap::new(),
+        });
+        guard
+            .group_mut(gid)?
+            .children
+            .push((grp_name.to_owned(), child_gid));
+        guard.dirty = true;
+        // SAFETY: `write_opt` skips NULL pointers.
+        unsafe { write_opt(new_ncid, encode_ncid(file_id, child_gid)) };
+        Ok(NC_NOERR)
+    })
+}
+
+/// Define a new dimension in the group identified by `ncid`.
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated string; non-NULL `idp` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn nc_def_dim(
+    ncid: c_int,
+    name: *const c_char,
+    len: usize,
+    idp: *mut c_int,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        // SAFETY: validated non-NULL inside `read_object_name`.
+        let dim_name = unsafe { read_object_name(name)? };
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        if guard.group(gid)?.local_dim_by_name.contains_key(dim_name) {
+            return Err(NC_ENAMEINUSE);
+        }
+        let is_unlimited = len == 0;
+        if is_unlimited && !guard.is_netcdf4() && guard.dims.iter().any(|d| d.is_unlimited) {
+            return Err(NC_EUNLIMIT);
+        }
+        let dim_id = guard.dims.len();
+        let out_id = c_int::try_from(dim_id).map_err(|_| NC_ENOMEM)?;
+        let size = len as u64;
+        let full_path = guard.child_path(gid, dim_name)?;
+        let builder_id = match (gid == 0, is_unlimited) {
+            (true, true) => guard.builder.add_unlimited_dimension(dim_name),
+            (true, false) => guard.builder.add_dimension(dim_name, size),
+            (false, true) => guard.builder.add_unlimited_dimension_path(full_path),
+            (false, false) => guard.builder.add_dimension_path(full_path, size),
+        }
+        .map_err(|e| map_writer_error(&e))?;
+        guard.dims.push(WriteDim {
+            name: dim_name.to_owned(),
+            builder_id,
+            size,
+            is_unlimited,
+        });
+        let group = guard.group_mut(gid)?;
+        group.local_dim_ids.push(dim_id);
+        group.local_dim_by_name.insert(dim_name.to_owned(), dim_id);
+        guard.dirty = true;
+        // SAFETY: `write_opt` skips NULL pointers.
+        unsafe { write_opt(idp, out_id) };
+        Ok(NC_NOERR)
+    })
+}
+
+/// Define a new variable in the group identified by `ncid`.
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; when `ndims > 0`, `dimidsp` must hold `ndims` entries;
+/// non-NULL `varidp` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn nc_def_var(
+    ncid: c_int,
+    name: *const c_char,
+    xtype: c_int,
+    ndims: c_int,
+    dimidsp: *const c_int,
+    varidp: *mut c_int,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        // SAFETY: validated non-NULL inside `read_object_name`.
+        let var_name = unsafe { read_object_name(name)? };
+        let dtype = nc_type_from_code(xtype)?;
+        let rank = usize::try_from(ndims).map_err(|_| NC_EINVAL)?;
+        if rank > 0 && dimidsp.is_null() {
+            return Err(NC_EINVAL);
+        }
+        check_slice_byte_len::<c_int>(rank)?;
+        let raw_dimids: &[c_int] = if rank == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees `dimidsp` holds `rank` readable entries.
+            unsafe { std::slice::from_raw_parts(dimidsp, rank) }
+        };
+
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        validate_type_for_session(&guard, &dtype)?;
+        if guard.group(gid)?.var_by_name.contains_key(var_name) {
+            return Err(NC_ENAMEINUSE);
+        }
+        let mut dim_ids = Vec::with_capacity(rank);
+        let mut builder_dims = Vec::with_capacity(rank);
+        for &raw in raw_dimids {
+            let dim_idx = usize::try_from(raw).map_err(|_| NC_EBADDIM)?;
+            let dim = guard.dims.get(dim_idx).ok_or(NC_EBADDIM)?;
+            if !guard.is_dim_visible(gid, dim_idx) {
+                return Err(NC_EBADDIM);
+            }
+            dim_ids.push(dim_idx);
+            builder_dims.push(dim.builder_id);
+        }
+        let full_path = guard.child_path(gid, var_name)?;
+        let builder_id = add_builder_var(
+            &mut guard.builder,
+            gid == 0,
+            var_name,
+            &full_path,
+            &builder_dims,
+            &dtype,
+        )
+        .map_err(|e| map_writer_error(&e))?;
+        let slot = guard.vars.len();
+        let local_id = guard.group(gid)?.var_ids.len();
+        let out_id = c_int::try_from(local_id).map_err(|_| NC_ENOMEM)?;
+        guard.vars.push(WriteVar {
+            name: var_name.to_owned(),
+            builder_id,
+            dtype,
+            dim_ids,
+            attrs: Vec::new(),
+            att_by_name: std::collections::HashMap::new(),
+            no_fill: false,
+            fill_value: None,
+            chunking: None,
+            shuffle: false,
+            deflate_level: None,
+            has_written_data: false,
+        });
+        let group = guard.group_mut(gid)?;
+        group.var_ids.push(slot);
+        group.var_by_name.insert(var_name.to_owned(), local_id);
+        guard.dirty = true;
+        // SAFETY: `write_opt` skips NULL pointers.
+        unsafe { write_opt(varidp, out_id) };
+        Ok(NC_NOERR)
+    })
+}
+
+fn add_builder_var(
+    builder: &mut NcFileBuilder,
+    is_root: bool,
+    name: &str,
+    path: &str,
+    dims: &[netcdf_writer::DimensionId],
+    dtype: &NcType,
+) -> netcdf_writer::Result<VariableId> {
+    macro_rules! def_typed {
+        ($t:ty) => {
+            if is_root {
+                builder.add_variable::<$t>(name, dims)
+            } else {
+                builder.add_variable_path::<$t>(path, dims)
+            }
+        };
+    }
+    match dtype {
+        NcType::Byte => def_typed!(i8),
+        NcType::UByte => def_typed!(u8),
+        NcType::Short => def_typed!(i16),
+        NcType::UShort => def_typed!(u16),
+        NcType::Int => def_typed!(i32),
+        NcType::UInt => def_typed!(u32),
+        NcType::Int64 => def_typed!(i64),
+        NcType::UInt64 => def_typed!(u64),
+        NcType::Float => def_typed!(f32),
+        NcType::Double => def_typed!(f64),
+        NcType::Char => {
+            if is_root {
+                builder.add_char_variable(name, dims)
+            } else {
+                builder.add_char_variable_path(path, dims)
+            }
+        }
+        NcType::String => {
+            if is_root {
+                builder.add_string_variable(name, dims)
+            } else {
+                builder.add_string_variable_path(path, dims)
+            }
+        }
+        _ => Err(netcdf_writer::Error::InvalidDefinition(
+            "unsupported variable type".into(),
+        )),
+    }
+}
+
+/// Configure storage chunking for a NetCDF-4 variable.
+///
+/// # Safety
+///
+/// When `storage == NC_CHUNKED`, `chunksizesp` must hold `ndims` readable entries.
+#[no_mangle]
+pub unsafe extern "C" fn nc_def_var_chunking(
+    ncid: c_int,
+    varid: c_int,
+    storage: c_int,
+    chunksizesp: *const usize,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        let slot = require_var_slot(&guard, gid, varid)?;
+        if !guard.supports_nc4_storage() {
+            return Err(NC_ENOTNC4);
+        }
+        if guard.vars[slot].has_written_data {
+            return Err(NC_EINVAL);
+        }
+        match storage {
+            NC_CHUNKED => {
+                let rank = guard.vars[slot].dim_ids.len();
+                if rank == 0 || chunksizesp.is_null() {
+                    return Err(NC_EINVAL);
+                }
+                check_slice_byte_len::<usize>(rank)?;
+                // SAFETY: caller guarantees `chunksizesp` holds `rank` readable entries.
+                let raw = unsafe { std::slice::from_raw_parts(chunksizesp, rank) };
+                if raw.contains(&0) {
+                    return Err(NC_EINVAL);
+                }
+                let chunks: Vec<u64> = raw.iter().map(|&c| c as u64).collect();
+                let builder_id = guard.vars[slot].builder_id;
+                guard
+                    .builder
+                    .set_variable_chunking(builder_id, chunks.clone())
+                    .map_err(|e| map_writer_error(&e))?;
+                guard.vars[slot].chunking = Some(chunks);
+                guard.dirty = true;
+                Ok(NC_NOERR)
+            }
+            NC_CONTIGUOUS => {
+                let var = &guard.vars[slot];
+                let has_unlim = var.dim_ids.iter().any(|&d| guard.dims[d].is_unlimited);
+                if has_unlim || var.chunking.is_some() || var.shuffle || var.deflate_level.is_some()
+                {
+                    return Err(NC_EINVAL);
+                }
+                guard.dirty = true;
+                Ok(NC_NOERR)
+            }
+            _ => Err(NC_EINVAL),
+        }
+    })
+}
+
+/// Configure shuffle and deflate compression filters for a NetCDF-4 variable.
+#[no_mangle]
+pub extern "C" fn nc_def_var_deflate(
+    ncid: c_int,
+    varid: c_int,
+    shuffle: c_int,
+    deflate: c_int,
+    deflate_level: c_int,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        let slot = require_var_slot(&guard, gid, varid)?;
+        if !guard.supports_nc4_storage() {
+            return Err(NC_ENOTNC4);
+        }
+        if guard.vars[slot].has_written_data || guard.vars[slot].dim_ids.is_empty() {
+            return Err(NC_EINVAL);
+        }
+        let level = if deflate != 0 {
+            if !(0..=9).contains(&deflate_level) {
+                return Err(NC_EINVAL);
+            }
+            Some(deflate_level as u8)
+        } else {
+            None
+        };
+        let shuffle_on = shuffle != 0;
+        let builder_id = guard.vars[slot].builder_id;
+        guard
+            .builder
+            .set_variable_deflate(builder_id, level, shuffle_on)
+            .map_err(|e| map_writer_error(&e))?;
+        guard.vars[slot].shuffle = shuffle_on;
+        guard.vars[slot].deflate_level = level;
+        guard.dirty = true;
+        Ok(NC_NOERR)
+    })
+}
+
+/// Configure fill mode (`NC_FILL` / `NC_NOFILL`) and optional fill value for a variable.
+///
+/// # Safety
+///
+/// When `fill_value` is non-NULL, it must point to one readable element of the variable's native type.
+/// (For `NC_STRING`, it must point to a `*const c_char`.)
+#[no_mangle]
+pub unsafe extern "C" fn nc_def_var_fill(
+    ncid: c_int,
+    varid: c_int,
+    no_fill: c_int,
+    fill_value: *const c_void,
+) -> c_int {
+    ffi_guard(|| {
+        if no_fill != NC_FILL && no_fill != 1 && no_fill != NC_NOFILL {
+            return Err(NC_EINVAL);
+        }
+        let is_no_fill = no_fill != NC_FILL;
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        let slot = require_var_slot(&guard, gid, varid)?;
+        if guard.vars[slot].has_written_data {
+            return Err(NC_EINVAL);
+        }
+        let dtype = guard.vars[slot].dtype.clone();
+        if is_no_fill && dtype == NcType::String {
+            return Err(NC_EINVAL);
+        }
+        let decoded_fill = if fill_value.is_null() {
+            None
+        } else {
+            // SAFETY: caller guarantees `fill_value` points to one element of `dtype`;
+            // `read_unaligned` handles arbitrary C `void*` alignment safely.
+            let attr_val = unsafe {
+                match dtype {
+                    NcType::Byte => {
+                        NcAttrValue::Bytes(vec![ptr::read_unaligned(fill_value.cast::<i8>())])
+                    }
+                    NcType::UByte => {
+                        NcAttrValue::UBytes(vec![ptr::read_unaligned(fill_value.cast::<u8>())])
+                    }
+                    NcType::Short => {
+                        NcAttrValue::Shorts(vec![ptr::read_unaligned(fill_value.cast::<i16>())])
+                    }
+                    NcType::UShort => {
+                        NcAttrValue::UShorts(vec![ptr::read_unaligned(fill_value.cast::<u16>())])
+                    }
+                    NcType::Int => {
+                        NcAttrValue::Ints(vec![ptr::read_unaligned(fill_value.cast::<i32>())])
+                    }
+                    NcType::UInt => {
+                        NcAttrValue::UInts(vec![ptr::read_unaligned(fill_value.cast::<u32>())])
+                    }
+                    NcType::Int64 => {
+                        NcAttrValue::Int64s(vec![ptr::read_unaligned(fill_value.cast::<i64>())])
+                    }
+                    NcType::UInt64 => {
+                        NcAttrValue::UInt64s(vec![ptr::read_unaligned(fill_value.cast::<u64>())])
+                    }
+                    NcType::Float => {
+                        NcAttrValue::Floats(vec![ptr::read_unaligned(fill_value.cast::<f32>())])
+                    }
+                    NcType::Double => {
+                        NcAttrValue::Doubles(vec![ptr::read_unaligned(fill_value.cast::<f64>())])
+                    }
+                    NcType::Char => {
+                        let ch = ptr::read_unaligned(fill_value.cast::<u8>());
+                        let s = std::str::from_utf8(std::slice::from_ref(&ch))
+                            .map_err(|_| NC_EINVAL)?
+                            .to_owned();
+                        NcAttrValue::Chars(s)
+                    }
+                    NcType::String => {
+                        let inner = ptr::read_unaligned(fill_value.cast::<*const c_char>());
+                        let s = read_c_str(inner)?;
+                        NcAttrValue::Strings(vec![s.to_owned()])
+                    }
+                    _ => return Err(NC_EBADTYPE),
+                }
+            };
+            Some(attr_val)
+        };
+
+        if let Some(attr_val) = decoded_fill {
+            apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+        }
+        let builder_id = guard.vars[slot].builder_id;
+        guard
+            .builder
+            .set_variable_no_fill(builder_id, is_no_fill)
+            .map_err(|e| map_writer_error(&e))?;
+        guard.vars[slot].no_fill = is_no_fill;
+        guard.dirty = true;
+        Ok(NC_NOERR)
+    })
+}
+
+/// Core generic numeric attribute writer with type conversion and `_FillValue` handling.
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; when `len > 0`, `op` must be readable for `len` elements.
+unsafe fn put_att_numeric<Src: NcCastSource>(
+    ncid: c_int,
+    varid: c_int,
+    name: *const c_char,
+    xtype: c_int,
+    len: usize,
+    op: *const Src,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        // SAFETY: validated non-NULL inside `read_object_name`.
+        let att_name = unsafe { read_object_name(name)? };
+        let target = nc_type_from_code(xtype)?;
+        if target == NcType::Char {
+            return Err(NC_ECHAR);
+        }
+        if target == NcType::String {
+            return Err(NC_EBADTYPE);
+        }
+        let src: &[Src] = if len == 0 {
+            &[]
+        } else {
+            if op.is_null() {
+                return Err(NC_EINVAL);
+            }
+            check_slice_byte_len::<Src>(len)?;
+            // SAFETY: caller guarantees `op` holds `len` readable `Src` elements.
+            unsafe { std::slice::from_raw_parts(op, len) }
+        };
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        validate_type_for_session(&guard, &target)?;
+        let slot_opt = if varid == NC_GLOBAL {
+            None
+        } else {
+            Some(guard.var_slot(gid, varid)?)
+        };
+        let (attr_val, range_err) = convert_slice_to_attr(src, &target)?;
+        if att_name == "_FillValue" {
+            if let Some(slot) = slot_opt {
+                if nc_type_code(&guard.vars[slot].dtype) != xtype {
+                    return Err(NC_EBADTYPE);
+                }
+                if len != 1 {
+                    return Err(NC_EINVAL);
+                }
+                apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+                return Ok(if range_err { NC_ERANGE } else { NC_NOERR });
+            }
+        }
+        guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
+        Ok(if range_err { NC_ERANGE } else { NC_NOERR })
+    })
+}
+
+/// Core generic numeric variable writer supporting full, `vara`, `vars`, and `var1`.
+///
+/// # Safety
+///
+/// Pointer arguments must satisfy the `<netcdf.h>` contract for the selected write mode.
+unsafe fn put_var_numeric<Src: NcWriteType + NcCastSource>(
+    ncid: c_int,
+    varid: c_int,
+    expected_code: c_int,
+    sel_mode: WriteSel,
+    op: *const Src,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_data_mode(&guard)?;
+        let slot = require_var_slot(&guard, gid, varid)?;
+        let dtype = guard.vars[slot].dtype.clone();
+        if dtype == NcType::Char {
+            return Err(NC_ECHAR);
+        }
+        let var_code = nc_type_code(&dtype);
+        if !matches!(
+            dtype,
+            NcType::Byte
+                | NcType::UByte
+                | NcType::Short
+                | NcType::UShort
+                | NcType::Int
+                | NcType::UInt
+                | NcType::Int64
+                | NcType::UInt64
+                | NcType::Float
+                | NcType::Double
+        ) {
+            return Err(NC_EBADTYPE);
+        }
+        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+        let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
+        if sel.total_elems == 0 {
+            return Ok(NC_NOERR);
+        }
+        if op.is_null() {
+            return Err(NC_EINVAL);
+        }
+        check_slice_byte_len::<Src>(sel.total_elems)?;
+        // SAFETY: caller guarantees `op` holds `sel.total_elems` readable elements.
+        let src = unsafe { std::slice::from_raw_parts(op, sel.total_elems) };
+        let builder_id = guard.vars[slot].builder_id;
+        let range_err = if var_code == expected_code {
+            match &sel.slice {
+                None => guard.builder.write_variable(builder_id, src),
+                Some(slice_info) => guard
+                    .builder
+                    .write_variable_slice(builder_id, slice_info, src),
+            }
+            .map_err(|e| map_writer_error(&e))?;
+            false
+        } else {
+            let slice = sel.slice.as_ref();
+            match dtype {
+                NcType::Byte => {
+                    write_converted_typed::<Src, i8>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::UByte => {
+                    write_converted_typed::<Src, u8>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::Short => {
+                    write_converted_typed::<Src, i16>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::UShort => {
+                    write_converted_typed::<Src, u16>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::Int => {
+                    write_converted_typed::<Src, i32>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::UInt => {
+                    write_converted_typed::<Src, u32>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::Int64 => {
+                    write_converted_typed::<Src, i64>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::UInt64 => {
+                    write_converted_typed::<Src, u64>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::Float => {
+                    write_converted_typed::<Src, f32>(&mut guard.builder, builder_id, slice, src)?
+                }
+                NcType::Double => {
+                    write_converted_typed::<Src, f64>(&mut guard.builder, builder_id, slice, src)?
+                }
+                _ => return Err(NC_EBADTYPE),
+            }
+        };
+        guard.grow_unlimited_dims(slot, &sel.extents);
+        Ok(if range_err { NC_ERANGE } else { NC_NOERR })
+    })
+}
+
+macro_rules! define_numeric_write_fns {
+    ($ty:ty, $nc_code:expr, $var_fn:ident, $vara_fn:ident, $vars_fn:ident, $var1_fn:ident, $att_fn:ident) => {
+        /// Write all elements of a variable with type conversion.
+        ///
+        /// # Safety
+        ///
+        /// `op` must be readable for the variable's current element count.
+        #[no_mangle]
+        pub unsafe extern "C" fn $var_fn(ncid: c_int, varid: c_int, op: *const $ty) -> c_int {
+            // SAFETY: delegates pointer checks and writes to `put_var_numeric`.
+            unsafe { put_var_numeric::<$ty>(ncid, varid, $nc_code, WriteSel::Full, op) }
+        }
+
+        /// Write a contiguous hyperslab of a variable with type conversion.
+        ///
+        /// # Safety
+        ///
+        /// `startp` and `countp` must hold `ndims` entries; `op` must hold the selected count.
+        #[no_mangle]
+        pub unsafe extern "C" fn $vara_fn(
+            ncid: c_int,
+            varid: c_int,
+            startp: *const usize,
+            countp: *const usize,
+            op: *const $ty,
+        ) -> c_int {
+            // SAFETY: delegates pointer checks and writes to `put_var_numeric`.
+            unsafe {
+                put_var_numeric::<$ty>(
+                    ncid,
+                    varid,
+                    $nc_code,
+                    WriteSel::Slice {
+                        startp,
+                        countp,
+                        stridep: ptr::null(),
+                    },
+                    op,
+                )
+            }
+        }
+
+        /// Write a strided hyperslab of a variable with type conversion.
+        ///
+        /// # Safety
+        ///
+        /// `startp`, `countp`, and optional `stridep` must hold `ndims` entries; `op` must hold the selected count.
+        #[no_mangle]
+        pub unsafe extern "C" fn $vars_fn(
+            ncid: c_int,
+            varid: c_int,
+            startp: *const usize,
+            countp: *const usize,
+            stridep: *const isize,
+            op: *const $ty,
+        ) -> c_int {
+            // SAFETY: delegates pointer checks and writes to `put_var_numeric`.
+            unsafe {
+                put_var_numeric::<$ty>(
+                    ncid,
+                    varid,
+                    $nc_code,
+                    WriteSel::Slice {
+                        startp,
+                        countp,
+                        stridep,
+                    },
+                    op,
+                )
+            }
+        }
+
+        /// Write a single element of a variable with type conversion.
+        ///
+        /// # Safety
+        ///
+        /// When rank > 0, `indexp` must hold `ndims` entries; `op` must point to one readable element.
+        #[no_mangle]
+        pub unsafe extern "C" fn $var1_fn(
+            ncid: c_int,
+            varid: c_int,
+            indexp: *const usize,
+            op: *const $ty,
+        ) -> c_int {
+            // SAFETY: delegates pointer checks and writes to `put_var_numeric`.
+            unsafe { put_var_numeric::<$ty>(ncid, varid, $nc_code, WriteSel::Index { indexp }, op) }
+        }
+
+        /// Write a numeric attribute converting from the caller's type into `xtype`.
+        ///
+        /// # Safety
+        ///
+        /// `name` must be NUL-terminated; when `len > 0`, `op` must hold `len` readable elements.
+        #[no_mangle]
+        pub unsafe extern "C" fn $att_fn(
+            ncid: c_int,
+            varid: c_int,
+            name: *const c_char,
+            xtype: c_int,
+            len: usize,
+            op: *const $ty,
+        ) -> c_int {
+            // SAFETY: delegates pointer checks and conversion to `put_att_numeric`.
+            unsafe { put_att_numeric::<$ty>(ncid, varid, name, xtype, len, op) }
+        }
+    };
+}
+
+define_numeric_write_fns!(
+    c_schar,
+    NC_BYTE,
+    nc_put_var_schar,
+    nc_put_vara_schar,
+    nc_put_vars_schar,
+    nc_put_var1_schar,
+    nc_put_att_schar
+);
+define_numeric_write_fns!(
+    c_uchar,
+    NC_UBYTE,
+    nc_put_var_uchar,
+    nc_put_vara_uchar,
+    nc_put_vars_uchar,
+    nc_put_var1_uchar,
+    nc_put_att_uchar
+);
+define_numeric_write_fns!(
+    c_short,
+    NC_SHORT,
+    nc_put_var_short,
+    nc_put_vara_short,
+    nc_put_vars_short,
+    nc_put_var1_short,
+    nc_put_att_short
+);
+define_numeric_write_fns!(
+    c_ushort,
+    NC_USHORT,
+    nc_put_var_ushort,
+    nc_put_vara_ushort,
+    nc_put_vars_ushort,
+    nc_put_var1_ushort,
+    nc_put_att_ushort
+);
+define_numeric_write_fns!(
+    c_int,
+    NC_INT,
+    nc_put_var_int,
+    nc_put_vara_int,
+    nc_put_vars_int,
+    nc_put_var1_int,
+    nc_put_att_int
+);
+define_numeric_write_fns!(
+    c_uint,
+    NC_UINT,
+    nc_put_var_uint,
+    nc_put_vara_uint,
+    nc_put_vars_uint,
+    nc_put_var1_uint,
+    nc_put_att_uint
+);
+define_numeric_write_fns!(
+    c_longlong,
+    NC_INT64,
+    nc_put_var_longlong,
+    nc_put_vara_longlong,
+    nc_put_vars_longlong,
+    nc_put_var1_longlong,
+    nc_put_att_longlong
+);
+define_numeric_write_fns!(
+    c_ulonglong,
+    NC_UINT64,
+    nc_put_var_ulonglong,
+    nc_put_vara_ulonglong,
+    nc_put_vars_ulonglong,
+    nc_put_var1_ulonglong,
+    nc_put_att_ulonglong
+);
+define_numeric_write_fns!(
+    f32,
+    NC_FLOAT,
+    nc_put_var_float,
+    nc_put_vara_float,
+    nc_put_vars_float,
+    nc_put_var1_float,
+    nc_put_att_float
+);
+define_numeric_write_fns!(
+    f64,
+    NC_DOUBLE,
+    nc_put_var_double,
+    nc_put_vara_double,
+    nc_put_vars_double,
+    nc_put_var1_double,
+    nc_put_att_double
+);
+
+/// Shared `NC_CHAR` variable writer.
+///
+/// # Safety
+///
+/// Pointer arguments follow the `<netcdf.h>` contract for the selected write mode.
+unsafe fn put_var_text(ncid: c_int, varid: c_int, sel_mode: WriteSel, tp: *const c_char) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_data_mode(&guard)?;
+        let slot = require_var_slot(&guard, gid, varid)?;
+        if guard.vars[slot].dtype != NcType::Char {
+            return Err(NC_ECHAR);
+        }
+        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+        let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
+        if sel.total_elems == 0 {
+            return Ok(NC_NOERR);
+        }
+        if tp.is_null() {
+            return Err(NC_EINVAL);
+        }
+        check_slice_byte_len::<u8>(sel.total_elems)?;
+        // SAFETY: caller guarantees `tp` holds `sel.total_elems` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(tp.cast::<u8>(), sel.total_elems) };
+        let builder_id = guard.vars[slot].builder_id;
+        match &sel.slice {
+            None => guard.builder.write_char_variable(builder_id, bytes),
+            Some(slice_info) => guard
+                .builder
+                .write_char_variable_slice(builder_id, slice_info, bytes),
+        }
+        .map_err(|e| map_writer_error(&e))?;
+        guard.grow_unlimited_dims(slot, &sel.extents);
+        Ok(NC_NOERR)
+    })
+}
+
+/// Write all bytes of an `NC_CHAR` variable.
+///
+/// # Safety
+///
+/// `tp` must hold the variable's total byte count.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_var_text(ncid: c_int, varid: c_int, tp: *const c_char) -> c_int {
+    // SAFETY: delegated to `put_var_text`.
+    unsafe { put_var_text(ncid, varid, WriteSel::Full, tp) }
+}
+
+/// Write a contiguous hyperslab of an `NC_CHAR` variable.
+///
+/// # Safety
+///
+/// `startp`, `countp`, and `tp` must satisfy `<netcdf.h>` size guarantees.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_vara_text(
+    ncid: c_int,
+    varid: c_int,
+    startp: *const usize,
+    countp: *const usize,
+    tp: *const c_char,
+) -> c_int {
+    // SAFETY: delegated to `put_var_text`.
+    unsafe {
+        put_var_text(
+            ncid,
+            varid,
+            WriteSel::Slice {
+                startp,
+                countp,
+                stridep: ptr::null(),
+            },
+            tp,
+        )
+    }
+}
+
+/// Write a strided hyperslab of an `NC_CHAR` variable.
+///
+/// # Safety
+///
+/// `startp`, `countp`, optional `stridep`, and `tp` must satisfy `<netcdf.h>` size guarantees.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_vars_text(
+    ncid: c_int,
+    varid: c_int,
+    startp: *const usize,
+    countp: *const usize,
+    stridep: *const isize,
+    tp: *const c_char,
+) -> c_int {
+    // SAFETY: delegated to `put_var_text`.
+    unsafe {
+        put_var_text(
+            ncid,
+            varid,
+            WriteSel::Slice {
+                startp,
+                countp,
+                stridep,
+            },
+            tp,
+        )
+    }
+}
+
+/// Write a single byte of an `NC_CHAR` variable.
+///
+/// # Safety
+///
+/// When rank > 0, `indexp` must hold `ndims` entries; `tp` must point to one readable byte.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_var1_text(
+    ncid: c_int,
+    varid: c_int,
+    indexp: *const usize,
+    tp: *const c_char,
+) -> c_int {
+    // SAFETY: delegated to `put_var_text`.
+    unsafe { put_var_text(ncid, varid, WriteSel::Index { indexp }, tp) }
+}
+
+/// Write an `NC_CHAR` attribute from `len` raw UTF-8 bytes (without appending a NUL terminator).
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; when `len > 0`, `op` must hold `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_att_text(
+    ncid: c_int,
+    varid: c_int,
+    name: *const c_char,
+    len: usize,
+    op: *const c_char,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        // SAFETY: validated non-NULL inside `read_object_name`.
+        let att_name = unsafe { read_object_name(name)? };
+        let bytes: &[u8] = if len == 0 {
+            &[]
+        } else {
+            if op.is_null() {
+                return Err(NC_EINVAL);
+            }
+            check_slice_byte_len::<u8>(len)?;
+            // SAFETY: caller guarantees `op` holds `len` readable bytes.
+            unsafe { std::slice::from_raw_parts(op.cast::<u8>(), len) }
+        };
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| NC_EINVAL)?
+            .to_owned();
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        let attr_val = NcAttrValue::Chars(text);
+        if att_name == "_FillValue" && varid != NC_GLOBAL {
+            let slot = guard.var_slot(gid, varid)?;
+            if guard.vars[slot].dtype != NcType::Char {
+                return Err(NC_EBADTYPE);
+            }
+            if len != 1 {
+                return Err(NC_EINVAL);
+            }
+            apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+            return Ok(NC_NOERR);
+        }
+        guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
+        Ok(NC_NOERR)
+    })
+}
+
+/// Shared `NC_STRING` variable writer.
+///
+/// # Safety
+///
+/// Pointer arguments follow the `<netcdf.h>` contract for the selected write mode.
+unsafe fn put_var_string(
+    ncid: c_int,
+    varid: c_int,
+    sel_mode: WriteSel,
+    op: *const *const c_char,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_data_mode(&guard)?;
+        let slot = require_var_slot(&guard, gid, varid)?;
+        let dtype = guard.vars[slot].dtype.clone();
+        if dtype == NcType::Char {
+            return Err(NC_ECHAR);
+        }
+        if dtype != NcType::String {
+            return Err(NC_EBADTYPE);
+        }
+        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+        let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
+        if sel.total_elems == 0 {
+            return Ok(NC_NOERR);
+        }
+        // SAFETY: validated inside `read_c_string_slice`.
+        let items = unsafe { read_c_string_slice(op, sel.total_elems)? };
+        let builder_id = guard.vars[slot].builder_id;
+        match &sel.slice {
+            None => guard.builder.write_string_variable(builder_id, &items),
+            Some(slice_info) => guard
+                .builder
+                .write_string_variable_slice(builder_id, slice_info, &items),
+        }
+        .map_err(|e| map_writer_error(&e))?;
+        guard.grow_unlimited_dims(slot, &sel.extents);
+        Ok(NC_NOERR)
+    })
+}
+
+/// Write all elements of an `NC_STRING` variable.
+///
+/// # Safety
+///
+/// `op` must hold the variable's total count of readable NUL-terminated string pointers.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_var_string(
+    ncid: c_int,
+    varid: c_int,
+    op: *const *const c_char,
+) -> c_int {
+    // SAFETY: delegated to `put_var_string`.
+    unsafe { put_var_string(ncid, varid, WriteSel::Full, op) }
+}
+
+/// Write a contiguous hyperslab of an `NC_STRING` variable.
+///
+/// # Safety
+///
+/// `startp`, `countp`, and `op` must satisfy `<netcdf.h>` size guarantees.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_vara_string(
+    ncid: c_int,
+    varid: c_int,
+    startp: *const usize,
+    countp: *const usize,
+    op: *const *const c_char,
+) -> c_int {
+    // SAFETY: delegated to `put_var_string`.
+    unsafe {
+        put_var_string(
+            ncid,
+            varid,
+            WriteSel::Slice {
+                startp,
+                countp,
+                stridep: ptr::null(),
+            },
+            op,
+        )
+    }
+}
+
+/// Write a strided hyperslab of an `NC_STRING` variable.
+///
+/// # Safety
+///
+/// `startp`, `countp`, optional `stridep`, and `op` must satisfy `<netcdf.h>` size guarantees.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_vars_string(
+    ncid: c_int,
+    varid: c_int,
+    startp: *const usize,
+    countp: *const usize,
+    stridep: *const isize,
+    op: *const *const c_char,
+) -> c_int {
+    // SAFETY: delegated to `put_var_string`.
+    unsafe {
+        put_var_string(
+            ncid,
+            varid,
+            WriteSel::Slice {
+                startp,
+                countp,
+                stridep,
+            },
+            op,
+        )
+    }
+}
+
+/// Write a single element of an `NC_STRING` variable.
+///
+/// # Safety
+///
+/// When rank > 0, `indexp` must hold `ndims` entries; `op` must point to one readable string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_var1_string(
+    ncid: c_int,
+    varid: c_int,
+    indexp: *const usize,
+    op: *const *const c_char,
+) -> c_int {
+    // SAFETY: delegated to `put_var_string`.
+    unsafe { put_var_string(ncid, varid, WriteSel::Index { indexp }, op) }
+}
+
+/// Write a NetCDF-4 `NC_STRING` attribute from `len` NUL-terminated C string pointers.
+///
+/// # Safety
+///
+/// `name` must be NUL-terminated; when `len > 0`, `op` must hold `len` readable string pointers.
+#[no_mangle]
+pub unsafe extern "C" fn nc_put_att_string(
+    ncid: c_int,
+    varid: c_int,
+    name: *const c_char,
+    len: usize,
+    op: *const *const c_char,
+) -> c_int {
+    ffi_guard(|| {
+        let (session, _, gid) = lookup_write_handle(ncid)?;
+        // SAFETY: validated non-NULL inside `read_object_name`.
+        let att_name = unsafe { read_object_name(name)? };
+        // SAFETY: validated inside `read_c_string_slice`.
+        let items = unsafe { read_c_string_slice(op, len)? };
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        check_define_mode(&guard)?;
+        if !guard.is_netcdf4() {
+            return Err(NC_ENOTNC4);
+        }
+        let attr_val = NcAttrValue::Strings(items);
+        if att_name == "_FillValue" && varid != NC_GLOBAL {
+            let slot = guard.var_slot(gid, varid)?;
+            if guard.vars[slot].dtype != NcType::String {
+                return Err(NC_EBADTYPE);
+            }
+            if len != 1 {
+                return Err(NC_EINVAL);
+            }
+            apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+            return Ok(NC_NOERR);
+        }
+        guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
+        Ok(NC_NOERR)
+    })
+}

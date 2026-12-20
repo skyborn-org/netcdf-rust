@@ -1,19 +1,21 @@
-//! Minimal `libnetcdf`-compatible read-only C-ABI library backed by `netcdf-reader`.
+//! Minimal `libnetcdf`-compatible C-ABI library backed by pure-Rust `netcdf-reader` and `netcdf-writer`.
 //!
 //! This crate is standalone and excluded from the root workspace so default Rust
 //! builds and Python wheels incur zero compile-time, dependency, or binary-size cost.
 //!
 //! # Thread safety
 //!
-//! Open file handles live in a global `RwLock`-protected map holding `Arc<OpenFile>`.
-//! File opening and indexing occur outside the lock, and every inquiry or read call
-//! clones the `Arc` under a brief read lock before releasing it and executing I/O.
+//! Open file handles live in a global `RwLock`-protected map holding `OpenHandle`.
+//! File opening, creation, and metadata indexing occur outside the lock. Read handles
+//! clone `Arc<OpenFile>` and execute lock-free; write handles clone `Arc<Mutex<WriteSession>>`
+//! and release the global lock before locking their per-file mutex.
 
 pub mod constants;
 mod convert;
 mod handles;
 pub mod inquiry;
 pub mod read;
+pub mod write;
 
 use std::ffi::c_int;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,6 +23,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 pub use constants::*;
 pub use inquiry::*;
 pub use read::*;
+pub use write::*;
 
 /// Execute an FFI operation while preventing any Rust panic from unwinding across `extern "C"`.
 pub(crate) fn ffi_guard(op: impl FnOnce() -> Result<c_int, c_int>) -> c_int {
