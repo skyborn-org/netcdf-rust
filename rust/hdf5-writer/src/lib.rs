@@ -3126,23 +3126,10 @@ fn prepare_datasets(
                 element_size,
             )?
         } else if dataset.fill_value.is_some() || fill_time == FillTime::Never {
-            if matches!(dataset.layout, PlannedLayout::Compact) {
-                let filled = streaming::make_fill_buffer(
-                    expected,
-                    dataset.fill_value.as_deref(),
-                    element_size,
-                );
-                prepare_raw_dataset_storage(
-                    &filled,
-                    &dataset.shape,
-                    &dataset.layout,
-                    &filters,
-                    dataset.fill_value.as_deref(),
-                    element_size,
-                )?
-            } else if alloc_time == AllocTime::Early
-                && fill_time == FillTime::Always
-                && !dataset.shape.contains(&0)
+            if matches!(dataset.layout, PlannedLayout::Compact)
+                || (alloc_time == AllocTime::Early
+                    && fill_time == FillTime::Always
+                    && !dataset.shape.contains(&0))
             {
                 let filled = streaming::make_fill_buffer(
                     expected,
@@ -3386,14 +3373,12 @@ fn compute_data_heap_layout(
                     .as_deref()
                     .and_then(|s| s.get(idx).copied())
                     .unwrap_or(chunk.size);
-                let mut chunk_addr = match alignment {
-                    Some(hint) => hint.align_address(next_address, u64::from(slot_size))?,
-                    None => next_address,
-                };
-                if let Some(ps) = page_size {
-                    chunk_addr =
-                        file_space::place_paged_allocation(chunk_addr, u64::from(slot_size), ps)?;
-                }
+                let chunk_addr = file_space::align_and_place_allocation(
+                    next_address,
+                    u64::from(slot_size),
+                    alignment,
+                    page_size,
+                )?;
                 if idx == 0 {
                     ds_addr = chunk_addr;
                 }
@@ -3406,13 +3391,12 @@ fn compute_data_heap_layout(
             data_addresses.push(ds_addr);
             chunk_addresses.push(Some(addrs));
         } else {
-            let mut start = match alignment {
-                Some(hint) => hint.align_address(next_address, region_len as u64)?,
-                None => next_address,
-            };
-            if let Some(ps) = page_size {
-                start = file_space::place_paged_allocation(start, region_len as u64, ps)?;
-            }
+            let start = file_space::align_and_place_allocation(
+                next_address,
+                region_len as u64,
+                alignment,
+                page_size,
+            )?;
             data_addresses.push(start);
             chunk_addresses.push(None);
             next_address = align_u64(
@@ -4686,9 +4670,11 @@ pub(crate) fn encode_global_heap(objects: &[GlobalHeapObjectPlan]) -> Result<Enc
     })
 }
 
+type EncodedHeapCollection = (Vec<u8>, Vec<(usize, VLenHeapReference)>);
+
 fn encode_global_heap_collection_with_patches(
     objects: &[GlobalHeapObjectPlan],
-) -> Result<(Vec<u8>, Vec<(usize, VLenHeapReference)>)> {
+) -> Result<EncodedHeapCollection> {
     let mut body = Vec::new();
     let mut patches = Vec::new();
     for (position, object) in objects.iter().enumerate() {
@@ -4754,28 +4740,6 @@ pub(crate) fn encode_superblock_with_version(
     bytes
 }
 
-pub(crate) fn encode_group_header_from_plan_ordered(
-    links: &[PlannedLink],
-    group_addresses: &[u64],
-    dataset_addresses: &[u64],
-    datatype_addresses: &[u64],
-    attributes: &[PlannedAttribute],
-    heap: HeapLayout<'_>,
-    track_creation_order: bool,
-) -> Result<Vec<u8>> {
-    encode_group_header_from_plan_full(
-        links,
-        group_addresses,
-        dataset_addresses,
-        datatype_addresses,
-        &[],
-        attributes,
-        heap,
-        track_creation_order,
-        1,
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "shared group object-header encoder supporting hard/soft/external links and reference counts"
@@ -4807,7 +4771,7 @@ fn encode_group_header_from_plan_full(
     )
 }
 
-fn build_dense_attrs_for_object(
+pub(crate) fn build_dense_attrs_for_object(
     attributes: &[PlannedAttribute],
     heap: HeapLayout<'_>,
     track_creation_order: bool,
@@ -4835,7 +4799,7 @@ fn build_dense_attrs_for_object(
     clippy::too_many_arguments,
     reason = "single group header encoder supporting compact and dense links/attributes"
 )]
-fn encode_group_header_maybe_dense(
+pub(crate) fn encode_group_header_maybe_dense(
     links: &[PlannedLink],
     group_addresses: &[u64],
     dataset_addresses: &[u64],
@@ -5326,47 +5290,6 @@ pub(crate) fn encode_dataset_header_raw(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared dataset header encoder supporting inline or committed datatypes and optional creation-order tracking"
-)]
-pub(crate) fn encode_dataset_header_raw_ordered(
-    datatype: &Datatype,
-    shape: &[u64],
-    max_shape: Option<&[u64]>,
-    layout: &PlannedLayout,
-    filters: &[FilterDescription],
-    fill_value: Option<&[u8]>,
-    fill_time: FillTime,
-    alloc_time: AllocTime,
-    contiguous_size: u64,
-    compact_data: &[u8],
-    layout_address: u64,
-    attributes: &[PlannedAttribute],
-    heap: HeapLayout<'_>,
-    track_creation_order: bool,
-) -> Result<Vec<u8>> {
-    encode_dataset_header_raw_with_committed(
-        datatype,
-        None,
-        shape,
-        max_shape,
-        layout,
-        filters,
-        fill_value,
-        fill_time,
-        alloc_time,
-        contiguous_size,
-        compact_data,
-        layout_address,
-        None,
-        attributes,
-        heap,
-        track_creation_order,
-        1,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "single shared HDF5 dataset object-header encoder used by monolithic, streaming, append, and v4/v5 paths"
 )]
 fn encode_dataset_header_raw_with_committed(
@@ -5421,7 +5344,7 @@ fn encode_dataset_header_raw_with_committed(
     clippy::too_many_arguments,
     reason = "single shared HDF5 dataset object-header encoder avoiding duplication across v3 and v4/v5 layouts"
 )]
-fn encode_dataset_header_core(
+pub(crate) fn encode_dataset_header_core(
     datatype: &Datatype,
     committed_datatype_addr: Option<u64>,
     shape: &[u64],
@@ -5486,27 +5409,12 @@ fn encode_dataset_header_core(
         }
         PlannedLayout::Chunked { chunk_shape } => {
             if chunk_index_format.is_v4_or_v5() {
-                let eff_ext = if matches!(
+                let eff_ext = layout_v4::effective_ext_params(
                     chunk_index_format,
-                    ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray
-                ) {
-                    let grid_total = chunk_shape
-                        .iter()
-                        .zip(shape)
-                        .try_fold(1usize, |acc, (&c, &d)| {
-                            acc.checked_mul(usize::try_from(d.div_ceil(c)).unwrap_or(1))
-                        })
-                        .unwrap_or(usize::from(ext_params.idx_blk_elmts));
-                    ExtArrayParams {
-                        idx_blk_elmts: u8::try_from(
-                            grid_total.max(usize::from(ext_params.idx_blk_elmts)),
-                        )
-                        .unwrap_or(ext_params.idx_blk_elmts),
-                        ..*ext_params
-                    }
-                } else {
-                    *ext_params
-                };
+                    chunk_shape,
+                    shape,
+                    ext_params,
+                );
                 layout_v4::encode_chunked_layout_v4_v5(
                     chunk_index_format,
                     chunk_shape,
@@ -6568,7 +6476,7 @@ fn ensure_datatype_matches_element<T: H5WriteElement>(datatype: &Datatype) -> Re
     Ok(())
 }
 
-fn chunk_count(shape: &[u64], chunk_shape: &[u64]) -> Result<u64> {
+pub(crate) fn chunk_count(shape: &[u64], chunk_shape: &[u64]) -> Result<u64> {
     if shape.contains(&0) {
         return Ok(0);
     }

@@ -65,8 +65,7 @@ fn group_depth_and_count_limits_reject_nested_hierarchy() {
     // Explicit tight max_groups rejects opening more than 2 child groups.
     let mut many = Hdf5Builder::new();
     for i in 0..5 {
-        many = many
-            .dataset(DatasetBuilder::typed_data(format!("d{i}/v"), vec![1], &[i as i32]).unwrap());
+        many = many.dataset(DatasetBuilder::typed_data(format!("d{i}/v"), vec![1], &[i]).unwrap());
     }
     let many_bytes = build_bytes(many);
     let limited = Hdf5File::from_bytes_with_options(
@@ -85,7 +84,7 @@ fn group_depth_and_count_limits_reject_nested_hierarchy() {
 fn visited_object_and_attribute_limits_reject_dense_objects() {
     let mut b = Hdf5Builder::new();
     for i in 0..6 {
-        b = b.dataset(DatasetBuilder::typed_data(format!("v{i}"), vec![1], &[i as i32]).unwrap());
+        b = b.dataset(DatasetBuilder::typed_data(format!("v{i}"), vec![1], &[i]).unwrap());
     }
     let bytes = build_bytes(b);
     let f = Hdf5File::from_bytes_with_options(
@@ -103,7 +102,7 @@ fn visited_object_and_attribute_limits_reject_dense_objects() {
     let mut attr_builder = Hdf5Builder::new();
     for i in 0..12 {
         attr_builder =
-            attr_builder.attribute(AttributeBuilder::scalar(format!("a{i}"), i as i32).unwrap());
+            attr_builder.attribute(AttributeBuilder::scalar(format!("a{i}"), i).unwrap());
     }
     let attr_bytes = build_bytes(attr_builder);
     let af = Hdf5File::from_bytes_with_options(

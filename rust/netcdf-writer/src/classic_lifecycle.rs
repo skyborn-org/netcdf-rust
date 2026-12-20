@@ -1253,17 +1253,7 @@ fn encode_parsed_header(header: &ParsedClassicHeader, format: NcFormat) -> Resul
 }
 
 fn validate_classic_name(name: &str, context: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(Error::InvalidDefinition(format!(
-            "{context} name must not be empty"
-        )));
-    }
-    if name.as_bytes().contains(&0) {
-        return Err(Error::InvalidDefinition(format!(
-            "{context} name cannot contain NUL bytes"
-        )));
-    }
-    Ok(())
+    crate::validate_name(name, context)
 }
 
 fn unique_sibling_temp_path(parent: &Path, stem: &str) -> PathBuf {
@@ -1569,7 +1559,17 @@ fn parse_classic_attrs(cur: &mut HeaderCursor<'_>, format: NcFormat) -> Result<V
             "invalid classic attribute tag".into(),
         ));
     }
-    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    let min_entry_bytes = match format {
+        NcFormat::Cdf5 => 20u64,
+        _ => 12u64,
+    };
+    let max_attrs = ((cur.data.len().saturating_sub(cur.pos)) as u64) / min_entry_bytes;
+    if count > max_attrs {
+        return Err(Error::InvalidDefinition(
+            "classic attribute count exceeds remaining header bytes".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
         let code = cur.read_u32()?;

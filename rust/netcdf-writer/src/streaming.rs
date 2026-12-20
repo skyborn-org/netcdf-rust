@@ -38,8 +38,8 @@ use crate::{
     collect_exempt_bits_f32, collect_exempt_bits_f64, effective_nc4_fill_time,
     empty_dimension_list_attribute, format_hidden_scale_name, hdf5_error_to_unsupported,
     insert_reserved_path_ancestors, nc4_coordinates_attribute, nc4_default_fill_bytes,
-    nc_attr_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5, path_leaf_name,
-    plan_cf_quant_container, plan_nc4_var_h5_paths, quantize_f32_le_in_place,
+    nc_attr_to_hdf5, nc_endianness_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5_with_order,
+    path_leaf_name, plan_cf_quant_container, plan_nc4_var_h5_paths, quantize_f32_le_in_place,
     quantize_f64_le_in_place, quantize_float_type, quantize_metadata_attrs,
     validate_nc4_classic_attr_value, validate_nc4_classic_model, validate_nc4_var_paths,
     QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME, NC_PROPERTIES_VALUE,
@@ -220,6 +220,15 @@ impl StreamingNcSchema {
     }
 
     #[cfg(feature = "netcdf4")]
+    pub fn set_variable_endianness(
+        &mut self,
+        variable: VariableId,
+        endianness: crate::NcEndianness,
+    ) -> Result<()> {
+        self.inner.set_variable_endianness(variable, endianness)
+    }
+
+    #[cfg(feature = "netcdf4")]
     pub fn set_variable_quantize(
         &mut self,
         variable: VariableId,
@@ -236,6 +245,13 @@ pub struct StreamingNetcdfWriter<W: Write + Seek> {
     guards: Option<WriterGuards>,
 }
 
+#[cfg_attr(
+    feature = "netcdf4",
+    expect(
+        clippy::large_enum_variant,
+        reason = "single live backend instance per streaming writer"
+    )
+)]
 enum StreamingBackend<W: Write + Seek> {
     Classic(ClassicStreamingState<W>),
     #[cfg(feature = "netcdf4")]
@@ -271,6 +287,7 @@ struct Nc4StreamingState<W: Write + Seek> {
     writer: StreamingHdf5Writer<W>,
     var_ids: Vec<StreamingDatasetId>,
     var_dtypes: Vec<NcType>,
+    var_byte_orders: Vec<H5ByteOrder>,
     var_dims: Vec<Vec<DimensionId>>,
     var_chunked: Vec<bool>,
     var_quantize: Vec<Option<QuantizedStreamVar>>,
@@ -466,9 +483,11 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+        let needs_transform = n.var_quantize.get(var.0).and_then(Option::as_ref).is_some()
+            || n.var_byte_orders.get(var.0).copied() == Some(H5ByteOrder::BigEndian);
+        if needs_transform {
             let mut buf = std::mem::take(&mut n.encode_scratch);
-            let res = quantize_chunk_into(n, var.0, chunk_coords, native_le_bytes, &mut buf)
+            let res = prepare_chunk_bytes_into(n, var.0, chunk_coords, native_le_bytes, &mut buf)
                 .and_then(|()| {
                     n.writer
                         .write_chunk(ds_id, chunk_coords, &buf)
@@ -500,10 +519,12 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
-            let quantized = quantize_chunk_batch(n, var.0, chunks)?;
+        let needs_transform = n.var_quantize.get(var.0).and_then(Option::as_ref).is_some()
+            || n.var_byte_orders.get(var.0).copied() == Some(H5ByteOrder::BigEndian);
+        if needs_transform {
+            let prepared = prepare_chunk_batch(n, var.0, chunks)?;
             n.writer
-                .write_chunks(ds_id, &quantized)
+                .write_chunks(ds_id, &prepared)
                 .map_err(hdf5_error_to_unsupported)?;
         } else {
             n.writer
@@ -532,7 +553,9 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let batches = if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
+        let needs_transform = n.var_quantize.get(var.0).and_then(Option::as_ref).is_some()
+            || n.var_byte_orders.get(var.0).copied() == Some(H5ByteOrder::BigEndian);
+        let batches = if needs_transform {
             if chunks.is_empty() {
                 0
             } else {
@@ -540,9 +563,9 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
                 let per_batch = (max_batch_bytes / chunk_bytes).max(1);
                 let mut count = 0usize;
                 for slice in chunks.chunks(per_batch) {
-                    let quantized = quantize_chunk_batch(n, var.0, slice)?;
+                    let prepared = prepare_chunk_batch(n, var.0, slice)?;
                     n.writer
-                        .write_chunks(ds_id, &quantized)
+                        .write_chunks(ds_id, &prepared)
                         .map_err(hdf5_error_to_unsupported)?;
                     count += 1;
                 }
@@ -575,34 +598,48 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let batches = if let Some(qvar) = n.var_quantize.get(var.0).and_then(Option::as_ref) {
+        let qvar = n.var_quantize.get(var.0).and_then(Option::as_ref);
+        let byte_order = n
+            .var_byte_orders
+            .get(var.0)
+            .copied()
+            .unwrap_or(H5ByteOrder::LittleEndian);
+        let batches = if qvar.is_some() || byte_order == H5ByteOrder::BigEndian {
             let dtype = &n.var_dtypes[var.0];
             let var_dims = &n.var_dims[var.0];
             let dim_extents = &n.dim_extents;
-            let mut quant_err: Option<Error> = None;
+            let mut transform_err: Option<Error> = None;
             let res = n.writer.write_chunks_with_session_transform(
                 ds_id,
                 chunks,
                 session,
                 |coords, raw, out| {
-                    if let Err(err) = quantize_chunk_into_parts(
-                        qvar,
-                        dtype,
-                        var_dims,
-                        dim_extents,
-                        coords,
-                        raw,
-                        out,
-                    ) {
-                        quant_err = Some(err);
+                    let step = if let Some(qv) = qvar {
+                        quantize_chunk_into_parts(
+                            qv,
+                            dtype,
+                            var_dims,
+                            dim_extents,
+                            coords,
+                            raw,
+                            out,
+                        )
+                    } else {
+                        out.clear();
+                        out.extend_from_slice(raw);
+                        Ok(())
+                    }
+                    .and_then(|()| maybe_swap_to_order(dtype, byte_order, out));
+                    if let Err(err) = step {
+                        transform_err = Some(err);
                         return Err(hdf5_writer::Error::InvalidDefinition(
-                            "chunk quantization failed".into(),
+                            "chunk encoding transform failed".into(),
                         ));
                     }
                     Ok(())
                 },
             );
-            if let Some(err) = quant_err {
+            if let Some(err) = transform_err {
                 return Err(err);
             }
             res.map_err(hdf5_error_to_unsupported)?
@@ -1488,6 +1525,7 @@ fn init_nc4_stream<W: Write + Seek>(
 
     let mut var_ds_indices = Vec::with_capacity(builder.variables.len());
     let mut var_dtypes = Vec::with_capacity(builder.variables.len());
+    let mut var_byte_orders = Vec::with_capacity(builder.variables.len());
     let mut var_dims = Vec::with_capacity(builder.variables.len());
     let mut var_chunked = Vec::with_capacity(builder.variables.len());
     let mut var_quantize = Vec::with_capacity(builder.variables.len());
@@ -1520,16 +1558,22 @@ fn init_nc4_stream<W: Write + Seek>(
         let eff_fill_time = effective_nc4_fill_time(builder.fill_mode, variable);
         let fill_time = nc_fill_time_to_hdf5(eff_fill_time);
 
+        let target_order = nc_endianness_to_hdf5(variable.storage.endianness);
         let mut def = StreamingDatasetDef::new(
             h5_path,
-            nc_type_to_hdf5(&variable.dtype)?,
+            nc_type_to_hdf5_with_order(&variable.dtype, target_order)?,
             init_shape.clone(),
         )
         .fill_time(fill_time);
         if let Some(fill_bytes) =
             nc4_default_fill_bytes(&variable.dtype, eff_fill_time, variable.fill_value.as_ref())?
         {
-            def = def.fill_value(fill_bytes);
+            let ordered_fill = if target_order == H5ByteOrder::BigEndian {
+                crate::convert_classic_be_data_to_hdf5_le(&variable.dtype, &fill_bytes)?
+            } else {
+                fill_bytes
+            };
+            def = def.fill_value(ordered_fill);
         }
         let storage_plan = builder.plan_nc4_storage_for_shape(variable, &init_shape, false)?;
         let chunk_shape = match storage_plan.storage {
@@ -1639,6 +1683,7 @@ fn init_nc4_stream<W: Write + Seek>(
 
         var_ds_indices.push(h5_defs.len());
         var_dtypes.push(variable.dtype.clone());
+        var_byte_orders.push(target_order);
         var_dims.push(variable.dim_ids.clone());
         var_chunked.push(is_chunked);
         var_quantize.push(qstate);
@@ -1681,6 +1726,7 @@ fn init_nc4_stream<W: Write + Seek>(
         writer,
         var_ids,
         var_dtypes,
+        var_byte_orders,
         var_dims,
         var_chunked,
         var_quantize,
@@ -1765,11 +1811,16 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
     let rank = state.var_dims[var.0].len();
     let mut owned_bytes = None;
     let qstate = state.var_quantize.get(var.0).and_then(|q| q.as_ref());
-    let bytes: &[u8] = if let Some(q) = qstate {
+    let byte_order = state
+        .var_byte_orders
+        .get(var.0)
+        .copied()
+        .unwrap_or(H5ByteOrder::LittleEndian);
+    let bytes: &[u8] = if qstate.is_some() || byte_order == H5ByteOrder::BigEndian {
         let mut buf = std::mem::take(&mut state.encode_scratch);
         buf.clear();
         T::write_slice_le(values, &mut buf);
-        let qres =
+        let qres = if let Some(q) = qstate {
             validate_stream_slab_bounds(origin, shape, rank, elem_size, buf.len()).and_then(|()| {
                 quantize_stream_slab(
                     dtype,
@@ -1781,7 +1832,11 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
                     origin,
                     shape,
                 )
-            });
+            })
+        } else {
+            Ok(())
+        }
+        .and_then(|()| maybe_swap_to_order(dtype, byte_order, &mut buf));
         if let Err(err) = qres {
             state.encode_scratch = buf;
             return Err(err);
@@ -1906,32 +1961,6 @@ fn validate_stream_slab_bounds(
 }
 
 #[cfg(feature = "netcdf4")]
-fn quantize_chunk_into<W: Write + Seek>(
-    state: &Nc4StreamingState<W>,
-    var_idx: usize,
-    chunk_coords: &[u64],
-    raw_bytes: &[u8],
-    out_buf: &mut Vec<u8>,
-) -> Result<()> {
-    let qstate = state
-        .var_quantize
-        .get(var_idx)
-        .and_then(Option::as_ref)
-        .ok_or_else(|| {
-            Error::InvalidDefinition("missing quantization state for variable".into())
-        })?;
-    quantize_chunk_into_parts(
-        qstate,
-        &state.var_dtypes[var_idx],
-        &state.var_dims[var_idx],
-        &state.dim_extents,
-        chunk_coords,
-        raw_bytes,
-        out_buf,
-    )
-}
-
-#[cfg(feature = "netcdf4")]
 fn quantize_chunk_into_parts(
     qstate: &QuantizedStreamVar,
     dtype: &NcType,
@@ -1972,16 +2001,82 @@ fn quantize_chunk_into_parts(
 }
 
 #[cfg(feature = "netcdf4")]
-fn quantize_chunk_batch<W: Write + Seek>(
+fn maybe_swap_to_order(dtype: &NcType, order: H5ByteOrder, bytes: &mut [u8]) -> Result<()> {
+    if order != H5ByteOrder::BigEndian {
+        return Ok(());
+    }
+    let width = dtype.size()?;
+    if width <= 1 {
+        return Ok(());
+    }
+    if bytes.len() % width != 0 {
+        return Err(Error::InvalidDefinition(format!(
+            "variable data length {} is not a multiple of element size {width}",
+            bytes.len()
+        )));
+    }
+    match dtype {
+        NcType::Short
+        | NcType::UShort
+        | NcType::Int
+        | NcType::UInt
+        | NcType::Float
+        | NcType::Int64
+        | NcType::UInt64
+        | NcType::Double => {
+            for elem in bytes.chunks_exact_mut(width) {
+                elem.reverse();
+            }
+            Ok(())
+        }
+        _ => {
+            let swapped = crate::convert_classic_be_data_to_hdf5_le(dtype, bytes)?;
+            bytes.copy_from_slice(&swapped);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+fn prepare_chunk_bytes_into<W: Write + Seek>(
+    state: &Nc4StreamingState<W>,
+    var_idx: usize,
+    chunk_coords: &[u64],
+    raw_bytes: &[u8],
+    out_buf: &mut Vec<u8>,
+) -> Result<()> {
+    if let Some(qstate) = state.var_quantize.get(var_idx).and_then(Option::as_ref) {
+        quantize_chunk_into_parts(
+            qstate,
+            &state.var_dtypes[var_idx],
+            &state.var_dims[var_idx],
+            &state.dim_extents,
+            chunk_coords,
+            raw_bytes,
+            out_buf,
+        )?;
+    } else {
+        out_buf.clear();
+        out_buf.extend_from_slice(raw_bytes);
+    }
+    maybe_swap_to_order(
+        &state.var_dtypes[var_idx],
+        state.var_byte_orders[var_idx],
+        out_buf,
+    )
+}
+
+#[cfg(feature = "netcdf4")]
+fn prepare_chunk_batch<W: Write + Seek>(
     state: &Nc4StreamingState<W>,
     var_idx: usize,
     chunks: &[(Vec<u64>, Vec<u8>)],
 ) -> Result<Vec<(Vec<u64>, Vec<u8>)>> {
     let mut out = Vec::with_capacity(chunks.len());
     for (coords, raw) in chunks {
-        let mut qbuf = Vec::with_capacity(raw.len());
-        quantize_chunk_into(state, var_idx, coords, raw, &mut qbuf)?;
-        out.push((coords.clone(), qbuf));
+        let mut buf = Vec::with_capacity(raw.len());
+        prepare_chunk_bytes_into(state, var_idx, coords, raw, &mut buf)?;
+        out.push((coords.clone(), buf));
     }
     Ok(out)
 }

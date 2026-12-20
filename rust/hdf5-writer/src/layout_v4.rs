@@ -103,6 +103,34 @@ impl Default for ExtArrayParams {
     }
 }
 
+/// Compute effective Extensible Array geometry for `chunk_shape` and `shape`.
+pub(crate) fn effective_ext_params(
+    format: ChunkIndexFormat,
+    chunk_shape: &[u64],
+    shape: &[u64],
+    base: &ExtArrayParams,
+) -> ExtArrayParams {
+    if matches!(
+        format,
+        ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray
+    ) {
+        let grid_total = chunk_shape
+            .iter()
+            .zip(shape)
+            .try_fold(1usize, |acc, (&c, &d)| {
+                acc.checked_mul(usize::try_from(d.div_ceil(c)).unwrap_or(1))
+            })
+            .unwrap_or(usize::from(base.idx_blk_elmts));
+        ExtArrayParams {
+            idx_blk_elmts: u8::try_from(grid_total.max(usize::from(base.idx_blk_elmts)))
+                .unwrap_or(base.idx_blk_elmts),
+            ..*base
+        }
+    } else {
+        *base
+    }
+}
+
 /// Encode a v4 or v5 chunked Data Layout message (`0x0008`).
 pub(crate) fn encode_chunked_layout_v4_v5(
     format: ChunkIndexFormat,
@@ -171,7 +199,7 @@ pub(crate) fn encode_chunked_layout_v4_v5(
         }
         2 => {}
         3 => {
-            out.push(10); // default Fixed Array page_bits
+            out.push(0); // non-paged Fixed Array (page_bits = 0, matches FAHD)
         }
         4 => {
             out.push(ext_params.max_nelmts_bits);
