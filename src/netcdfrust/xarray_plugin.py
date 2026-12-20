@@ -34,14 +34,40 @@ from .session import (
 )
 
 _NETCDF_EXTENSIONS = frozenset({".nc", ".nc4", ".cdf"})
+_COMPRESSED_NETCDF_SUFFIXES = (
+    ".nc.gz",
+    ".nc4.gz",
+    ".cdf.gz",
+    ".nc.zst",
+    ".nc4.zst",
+    ".cdf.zst",
+)
+_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.zst", ".tzst", ".zip", ".tar")
 _CDF_MAGICS = (b"CDF\x01", b"CDF\x02", b"CDF\x05")
 _HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+_GZIP_MAGIC = b"\x1f\x8b"
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 
 def _is_netcdf_magic(head: bytes) -> bool:
     return (len(head) >= 4 and head[:4] in _CDF_MAGICS) or (
         len(head) >= 8 and head[:8] == _HDF5_MAGIC
     )
+
+
+def _is_archive_magic(head: bytes) -> bool:
+    if len(head) >= 2 and head[:2] == _GZIP_MAGIC:
+        return True
+    if len(head) >= 4 and (head[:4] == _ZSTD_MAGIC or head[:4] in _ZIP_MAGICS):
+        return True
+    if len(head) >= 263 and head[257:263] in (b"ustar\x00", b"ustar "):
+        return True
+    return False
+
+
+def _is_supported_magic(head: bytes) -> bool:
+    return _is_netcdf_magic(head) or _is_archive_magic(head)
 
 
 def _default_max_open_files() -> int:
@@ -449,6 +475,8 @@ class NetcdfRustDataStore(AbstractDataStore):
         max_open_files: int | None = None,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
         eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
@@ -462,7 +490,13 @@ class NetcdfRustDataStore(AbstractDataStore):
         pool: FileHandlePool | None
         identity: _FileIdentity | None
         handle_key: _HandleKey | None
+        is_archive_spec = False
         if isinstance(filename_or_obj, (str, os.PathLike)):
+            path_cand = os.fspath(filename_or_obj)
+            is_archive_spec = member is not None or (
+                "::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand)
+            )
+        if isinstance(filename_or_obj, (str, os.PathLike)) and not is_archive_spec:
             source_path = os.fspath(filename_or_obj)
             pool = FileHandlePool(max_open_files=max_open_files) if max_open_files is not None else _POOL
             handle, identity, handle_key = pool.acquire_pinned(
@@ -484,7 +518,11 @@ class NetcdfRustDataStore(AbstractDataStore):
                 lossy_metadata=eff_lossy,
                 max_read_bytes=eff_max_read,
                 num_threads=eff_threads,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
             )
+            if is_archive_spec:
+                source_path = None
             pool = None
             identity = None
             handle_key = None
@@ -730,41 +768,54 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "max_open_files",
         "max_read_bytes",
         "num_threads",
+        "member",
+        "max_archive_bytes",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
         if isinstance(filename_or_obj, (bytes, bytearray)):
-            return _is_netcdf_magic(bytes(filename_or_obj[:8]))
+            return _is_supported_magic(bytes(filename_or_obj[:264]))
         if isinstance(filename_or_obj, memoryview):
-            with filename_or_obj[:8] as head:
-                return _is_netcdf_magic(head.tobytes())
+            with filename_or_obj[:264] as head:
+                return _is_supported_magic(head.tobytes())
         if isinstance(filename_or_obj, io.BytesIO):
             if filename_or_obj.closed:
                 return False
             pos = filename_or_obj.tell()
             with filename_or_obj.getbuffer() as view:
-                return _is_netcdf_magic(view[pos : pos + 8].tobytes())
+                return _is_supported_magic(view[pos : pos + 264].tobytes())
         if callable(getattr(filename_or_obj, "read", None)):
             if callable(getattr(filename_or_obj, "seek", None)) and callable(
                 getattr(filename_or_obj, "tell", None)
             ):
                 try:
                     pos = filename_or_obj.tell()
-                    head = filename_or_obj.read(8)
+                    head = filename_or_obj.read(264)
                     filename_or_obj.seek(pos)
-                    return _is_netcdf_magic(bytes(head))
+                    return _is_supported_magic(bytes(head))
                 except Exception:
                     return False
             return False
         if not isinstance(filename_or_obj, (str, os.PathLike)):
             return False
         path_str = os.fspath(filename_or_obj)
-        _, ext = os.path.splitext(path_str)
-        if ext.lower() in _NETCDF_EXTENSIONS:
+        if "::" in path_str and "://" not in path_str and not os.path.exists(path_str):
+            outer_path, _member = path_str.split("::", 1)
+            path_str = outer_path
+        lower = path_str.lower()
+        _, ext = os.path.splitext(lower)
+        if ext in _NETCDF_EXTENSIONS or lower.endswith(_COMPRESSED_NETCDF_SUFFIXES):
             return True
+        if lower.endswith(_ARCHIVE_SUFFIXES):
+            try:
+                from ._netcdfrust_rs import list_archive_members
+
+                return bool(list_archive_members(path_str))
+            except Exception:
+                return False
         try:
             with open(path_str, "rb") as f:
-                return _is_netcdf_magic(f.read(8))
+                return _is_supported_magic(f.read(264))
         except OSError:
             return False
 
@@ -819,6 +870,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         max_open_files: int | None = None,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -830,6 +883,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             max_open_files=max_open_files,
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
         )
         return self._decode_store(
             store,

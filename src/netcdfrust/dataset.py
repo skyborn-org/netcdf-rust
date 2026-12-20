@@ -103,6 +103,8 @@ def open_handle(
     num_threads: int | None = None,
     storage_mode: str = "auto",
     chunk_cache_preemption: float | None = None,
+    member: str | None = None,
+    max_archive_bytes: int | None = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``."""
     eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
@@ -124,6 +126,8 @@ def open_handle(
             num_threads=eff_threads,
             storage_mode=eff_mode,
             chunk_cache_preemption=eff_w0,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
         )
         return handle, path_str
     if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
@@ -137,6 +141,8 @@ def open_handle(
                 max_read_bytes=eff_max_read,
                 num_threads=eff_threads,
                 chunk_cache_preemption=eff_w0,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
             ),
             None,
         )
@@ -161,6 +167,8 @@ def open_handle(
                 max_read_bytes=eff_max_read,
                 num_threads=eff_threads,
                 chunk_cache_preemption=eff_w0,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
             ),
             None,
         )
@@ -460,6 +468,8 @@ class NetcdfDataset:
         num_threads: int | None = None,
         storage_mode: str = "auto",
         chunk_cache_preemption: float | None = None,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
     ) -> None:
         handle, source_path = open_handle(
             filename_or_obj,
@@ -470,6 +480,8 @@ class NetcdfDataset:
             num_threads=num_threads,
             storage_mode=storage_mode,
             chunk_cache_preemption=chunk_cache_preemption,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
         )
         self._handle: NcFileHandle | None = handle
         self._source_path = source_path
@@ -538,6 +550,8 @@ def open(
     num_threads: int | None = None,
     storage_mode: str = "auto",
     chunk_cache_preemption: float | None = None,
+    member: str | None = None,
+    max_archive_bytes: int | None = None,
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust."""
     return NetcdfDataset(
@@ -550,6 +564,8 @@ def open(
         num_threads=num_threads,
         storage_mode=storage_mode,
         chunk_cache_preemption=chunk_cache_preemption,
+        member=member,
+        max_archive_bytes=max_archive_bytes,
     )
 
 

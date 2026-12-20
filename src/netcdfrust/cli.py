@@ -258,6 +258,146 @@ def _parse_precision(raw: str | None) -> tuple[int, int] | None:
     raise ValueError("precision must be '<f>' or '<f>,<d>'")
 
 
+def _add_catalog_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    cat_parser = sub.add_parser("catalog", help="Manage persistent SQLite NetCDF metadata catalogs.")
+    cat_sub = cat_parser.add_subparsers(dest="catalog_command", required=True)
+
+    b = cat_sub.add_parser("build", help="Scan paths in parallel and build a SQLite catalog.")
+    b.add_argument("db", help="Explicit SQLite catalog database path.")
+    b.add_argument("paths", nargs="+", help="Files, directories, or glob patterns to index.")
+    b.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
+    b.add_argument("--attr", action="append", default=None, metavar="KEY", help="Global attr to capture (repeatable; '*' for all).")
+    b.add_argument("--threads", type=int, default=None, help="Scanner worker thread count.")
+    b.add_argument("--no-archives", action="store_true", help="Skip compressed/archive containers.")
+    b.add_argument("--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting.")
+    b.add_argument("--append", action="store_true", help="Keep existing rows instead of replacing the catalog.")
+    b.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    u = cat_sub.add_parser("update", help="Incrementally update an existing SQLite catalog.")
+    u.add_argument("db", help="Explicit SQLite catalog database path.")
+    u.add_argument("paths", nargs="*", help="Optional paths/globs (defaults to stored catalog roots).")
+    u.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
+    u.add_argument("--attr", action="append", default=None, metavar="KEY", help="Override captured global attributes.")
+    u.add_argument("--threads", type=int, default=None, help="Scanner worker thread count.")
+    u.add_argument("--no-archives", action="store_true", help="Skip compressed/archive containers.")
+    u.add_argument("--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting.")
+    u.add_argument("--no-prune", action="store_true", help="Retain entries whose files are no longer seen.")
+    u.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    q = cat_sub.add_parser("query", help="Query a SQLite catalog with SQL pushdown filters.")
+    q.add_argument("db", help="Explicit SQLite catalog database path.")
+    q.add_argument("--var", action="append", default=None, metavar="NAME", help="Require variable name (repeatable).")
+    q.add_argument("--standard-name", default=None, help="Require CF standard_name.")
+    q.add_argument("--format", default=None, help="Filter by NetCDF format (e.g. NETCDF4, CLASSIC).")
+    q.add_argument("--attr", action="append", default=[], metavar="KEY=VAL", help="Filter global attr equality (repeatable).")
+    q.add_argument("--time-start", default=None, help="Minimum ISO-8601 time bound overlap.")
+    q.add_argument("--time-end", default=None, help="Maximum ISO-8601 time bound overlap.")
+    q.add_argument("--lat", nargs=2, type=float, default=None, metavar=("MIN", "MAX"), help="Latitude range overlap.")
+    q.add_argument("--lon", nargs=2, type=float, default=None, metavar=("MIN", "MAX"), help="Longitude range overlap.")
+    q.add_argument("--where", default=None, help="Advanced SQL WHERE predicate over files alias 'f'.")
+    q.add_argument("--order-by", default="path", help="Sort column (path, time_start, time_end, size, mtime_ns, format).")
+    q.add_argument("--limit", type=int, default=None, help="Maximum number of results.")
+    q.add_argument("--records", action="store_true", help="Return full metadata records instead of paths.")
+    q.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    i = cat_sub.add_parser("info", help="Print summary statistics for a SQLite catalog.")
+    i.add_argument("db", help="Explicit SQLite catalog database path.")
+    i.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+
+def _run_catalog(args: argparse.Namespace) -> int:
+    import json
+
+    from .catalog import NetcdfCatalog
+
+    try:
+        cmd = args.catalog_command
+        if cmd == "build":
+            with NetcdfCatalog(args.db) as cat:
+                summary = cat.build(
+                    args.paths,
+                    recursive=not args.no_recursive,
+                    attrs=args.attr,
+                    num_threads=args.threads,
+                    include_archives=not args.no_archives,
+                    ignore_errors=args.ignore_errors,
+                    replace=not args.append,
+                )
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(
+                    f"Built {summary['db_path']}: scanned={summary['scanned']} "
+                    f"total={summary['total_files']} errors={len(summary['errors'])} "
+                    f"elapsed={summary['elapsed_s']}s"
+                )
+            return 0
+        if cmd == "update":
+            with NetcdfCatalog(args.db) as cat:
+                summary = cat.update(
+                    args.paths or None,
+                    recursive=not args.no_recursive,
+                    attrs=args.attr,
+                    num_threads=args.threads,
+                    include_archives=not args.no_archives,
+                    ignore_errors=args.ignore_errors,
+                    prune=not args.no_prune,
+                )
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(
+                    f"Updated {summary['db_path']}: scanned={summary['scanned']} "
+                    f"skipped={summary['skipped']} removed={summary['removed']} "
+                    f"total={summary['total_files']} errors={len(summary['errors'])} "
+                    f"elapsed={summary['elapsed_s']}s"
+                )
+            return 0
+        if cmd == "query":
+            attr_map: dict[str, str] = {}
+            for item in args.attr:
+                if "=" not in item:
+                    raise ValueError(f"--attr expects KEY=VAL, got {item!r}")
+                k, v = item.split("=", 1)
+                attr_map[k] = v
+            with NetcdfCatalog(args.db, readonly=True) as cat:
+                res = cat.query(
+                    variables=args.var,
+                    standard_name=args.standard_name,
+                    format=args.format,
+                    attrs=attr_map or None,
+                    time_start=args.time_start,
+                    time_end=args.time_end,
+                    lat_range=tuple(args.lat) if args.lat is not None else None,
+                    lon_range=tuple(args.lon) if args.lon is not None else None,
+                    where=args.where,
+                    order_by=args.order_by,
+                    limit=args.limit,
+                    return_records=args.records,
+                )
+            if args.json or args.records:
+                print(json.dumps(res, indent=2))
+            else:
+                for p in res:
+                    print(p)
+            return 0
+        with NetcdfCatalog(args.db, readonly=True) as cat:
+            info = cat.info()
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Catalog: {info['db_path']} (schema v{info['schema_version']})")
+            print(f"Files: {info['file_count']} ({info['total_bytes']} bytes)")
+            print(f"Formats: {info['formats']}")
+            print(f"Variables: {', '.join(info['variables'])}")
+            if info["time_start"] or info["time_end"]:
+                print(f"Time: {info['time_start']} .. {info['time_end']}")
+        return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
 def _build_parser() -> argparse.ArgumentParser:
     from ._netcdfrust_rs import __version__
 
@@ -273,6 +413,7 @@ def _build_parser() -> argparse.ArgumentParser:
     info_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     _add_diff_parser(sub)
     _add_cf_check_parser(sub)
+    _add_catalog_parser(sub)
 
     dump_parser = sub.add_parser(
         "dump",
@@ -423,6 +564,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_diff(args)
         if args.command == "cf-check":
             return _run_cf_check(args)
+        if args.command == "catalog":
+            return _run_catalog(args)
         if args.command == "dump":
             return _cmd_dump(args)
         if args.command == "gen":

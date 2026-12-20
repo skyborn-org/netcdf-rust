@@ -24,6 +24,9 @@
 //! }
 //! ```
 
+#[cfg(feature = "archive")]
+pub mod archive;
+pub mod catalog;
 pub mod classic;
 pub mod diff;
 pub mod error;
@@ -296,6 +299,36 @@ impl NcFile {
     /// Open a NetCDF file from a custom random-access storage backend with custom options.
     #[cfg(feature = "netcdf4")]
     pub fn from_storage_with_options(storage: DynStorage, options: NcOpenOptions) -> Result<Self> {
+        #[cfg(feature = "archive")]
+        {
+            let member = options.archive_member.clone();
+            let max_archive_bytes = options.max_archive_bytes;
+            let magic_len = storage.len().min(HDF5_MAGIC.len() as u64) as usize;
+            let magic = storage.read_range(0, magic_len)?;
+            let plain = detect_format_past_user_block(magic.as_ref(), storage.len(), |offset| {
+                let bytes = storage.read_range(offset, HDF5_MAGIC.len())?;
+                Ok(magic_bytes(bytes.as_ref()))
+            });
+            if member.is_some() || matches!(plain, Err(Error::InvalidMagic)) {
+                let unwrapped = archive::open_archive_storage(
+                    storage,
+                    member.as_deref(),
+                    max_archive_bytes,
+                    None,
+                )?;
+                let mut inner_opts = options;
+                inner_opts.archive_member = None;
+                return Self::from_storage_plain_with_options(unwrapped, inner_opts);
+            }
+        }
+        Self::from_storage_plain_with_options(storage, options)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    fn from_storage_plain_with_options(
+        storage: DynStorage,
+        options: NcOpenOptions,
+    ) -> Result<Self> {
         let magic_len = storage.len().min(HDF5_MAGIC.len() as u64) as usize;
         let magic = storage.read_range(0, magic_len)?;
         let (format, _offset) =
@@ -324,7 +357,18 @@ impl NcFile {
     ///
     /// NC4 options are applied when the payload is HDF5-backed.
     pub fn from_bytes_with_options(data: &[u8], options: NcOpenOptions) -> Result<Self> {
-        let (format, _offset) = detect_format_in_bytes(data)?;
+        let detected = detect_format_in_bytes(data);
+        #[cfg(feature = "archive")]
+        let (format, _offset) = match detected {
+            Ok(pair) if options.archive_member.is_none() => pair,
+            Err(Error::InvalidMagic) | Ok(_) => {
+                let storage: DynStorage = Arc::new(BytesStorage::new(data.to_vec()));
+                return Self::from_storage_with_options(storage, options);
+            }
+            Err(err) => return Err(err),
+        };
+        #[cfg(not(feature = "archive"))]
+        let (format, _offset) = detected?;
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
@@ -1610,6 +1654,12 @@ pub struct NcOpenOptions {
     /// File-backed storage strategy for on-disk opens (Classic and NC4).
     /// Default: [`NcStorageMode::Auto`] (safe positional file I/O).
     pub storage_mode: NcStorageMode,
+    /// Optional member path inside a `.zip`, `.tar`, `.tar.gz`, or `.tar.zst` archive.
+    #[cfg(feature = "archive")]
+    pub archive_member: Option<String>,
+    /// Optional maximum decompressed byte budget for compressed/archive containers.
+    #[cfg(feature = "archive")]
+    pub max_archive_bytes: Option<usize>,
 }
 
 #[cfg(feature = "netcdf4")]
@@ -1684,6 +1734,20 @@ impl NcOpenOptions {
         self.external_link_resolver = Some(resolver);
         self
     }
+
+    /// Set [`NcOpenOptions::archive_member`].
+    #[cfg(feature = "archive")]
+    pub fn with_archive_member(mut self, member: impl Into<String>) -> Self {
+        self.archive_member = Some(member.into());
+        self
+    }
+
+    /// Set [`NcOpenOptions::max_archive_bytes`].
+    #[cfg(feature = "archive")]
+    pub fn with_max_archive_bytes(mut self, max_archive_bytes: usize) -> Self {
+        self.max_archive_bytes = Some(max_archive_bytes);
+        self
+    }
 }
 
 impl Default for NcOpenOptions {
@@ -1704,6 +1768,10 @@ impl Default for NcOpenOptions {
             #[cfg(feature = "netcdf4")]
             max_object_header_bytes: hdf5_reader::DEFAULT_MAX_OBJECT_HEADER_BYTES,
             storage_mode: NcStorageMode::default(),
+            #[cfg(feature = "archive")]
+            archive_member: None,
+            #[cfg(feature = "archive")]
+            max_archive_bytes: None,
         }
     }
 }
@@ -1755,16 +1823,50 @@ impl NcFile {
 
     /// Open a NetCDF file with custom options.
     pub fn open_with_options(path: impl AsRef<Path>, options: NcOpenOptions) -> Result<Self> {
-        let path = path.as_ref();
+        let path_ref = path.as_ref();
+        #[cfg(feature = "archive")]
+        let (resolved_path, resolved_member) = if options.archive_member.is_some() {
+            (path_ref.to_path_buf(), options.archive_member.clone())
+        } else if let Some(raw) = path_ref.to_str() {
+            let (base, spec_member) = archive::split_archive_spec(raw)?;
+            (
+                Path::new(base).to_path_buf(),
+                spec_member.map(str::to_string),
+            )
+        } else {
+            (path_ref.to_path_buf(), None)
+        };
+        #[cfg(feature = "archive")]
+        let path = resolved_path.as_path();
+        #[cfg(not(feature = "archive"))]
+        let path = path_ref;
         let mut file = File::open(path)?;
         let (magic, n) = read_magic_prefix(&mut file)?;
         let len = file.metadata()?.len();
-        let (format, _offset) = detect_format_past_user_block(&magic[..n], len, |offset| {
+        let detected = detect_format_past_user_block(&magic[..n], len, |offset| {
             let mut bytes = [0u8; 8];
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut bytes)?;
             Ok(bytes)
-        })?;
+        });
+        #[cfg(feature = "archive")]
+        let (format, _offset) = match detected {
+            Ok(pair) if resolved_member.is_none() => pair,
+            Err(Error::InvalidMagic) | Ok(_) => {
+                let storage = archive::open_archive_file(
+                    file,
+                    path,
+                    resolved_member.as_deref(),
+                    options.max_archive_bytes,
+                )?;
+                let mut inner_opts = options;
+                inner_opts.archive_member = None;
+                return Self::from_storage_plain_with_options(storage, inner_opts);
+            }
+            Err(err) => return Err(err),
+        };
+        #[cfg(not(feature = "archive"))]
+        let (format, _offset) = detected?;
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {

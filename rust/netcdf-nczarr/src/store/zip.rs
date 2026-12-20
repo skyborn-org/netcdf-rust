@@ -20,8 +20,8 @@ const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
 const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
 const CD_SIG: u32 = 0x0201_4b50;
 const LFH_SIG: u32 = 0x0403_4b50;
-const METHOD_STORE: u16 = 0;
-const METHOD_DEFLATE: u16 = 8;
+pub const ZIP_METHOD_STORE: u16 = 0;
+pub const ZIP_METHOD_DEFLATE: u16 = 8;
 const MAX_EOCD_SEARCH: usize = 65_535 + 22;
 
 /// Compression method for [`ZipStoreWriter`].
@@ -34,13 +34,14 @@ pub enum ZipCompression {
     Deflate(u32),
 }
 
-#[derive(Debug, Clone)]
-struct ZipEntry {
-    method: u16,
-    crc32: u32,
-    compressed_size: u64,
-    uncompressed_size: u64,
-    local_header_offset: u64,
+/// Parsed metadata for one entry from a ZIP32/ZIP64 central directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipEntryInfo {
+    pub method: u16,
+    pub crc32: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_header_offset: u64,
 }
 
 enum ZipBacking {
@@ -72,7 +73,7 @@ impl ZipBacking {
 /// Read-only pure-Rust ZIP [`ZarrStore`] supporting `STORE`, `DEFLATE`, ZIP32, and ZIP64.
 pub struct ZipStore {
     backing: ZipBacking,
-    entries: BTreeMap<String, ZipEntry>,
+    entries: BTreeMap<String, ZipEntryInfo>,
     limits: CodecLimits,
 }
 
@@ -86,7 +87,7 @@ impl ZipStore {
     pub fn open_with_limits(path: impl AsRef<Path>, limits: CodecLimits) -> Result<Self> {
         let mut file = File::open(path.as_ref())?;
         let total_len = file.metadata()?.len();
-        let entries = parse_central_directory(
+        let entries = parse_zip_directory(
             |off, len| {
                 file.seek(SeekFrom::Start(off))?;
                 let mut buf = vec![0u8; len];
@@ -107,7 +108,7 @@ impl ZipStore {
     pub fn from_bytes(bytes: Vec<u8>, limits: CodecLimits) -> Result<Self> {
         let total_len = bytes.len() as u64;
         let arc: Arc<[u8]> = Arc::from(bytes);
-        let entries = parse_central_directory(
+        let entries = parse_zip_directory(
             |off, len| {
                 let s = usize::try_from(off)
                     .map_err(|_| Error::InvalidArchive("ZIP offset exceeds usize".into()))?;
@@ -138,22 +139,11 @@ impl ZipStore {
         writer.finish()
     }
 
-    fn resolve_data_offset(&self, entry: &ZipEntry) -> Result<u64> {
-        let lfh = self.backing.read_at(entry.local_header_offset, 30)?;
-        let sig = read_u32_le(&lfh, 0, "ZIP local file header")?;
-        if sig != LFH_SIG {
-            return Err(Error::InvalidArchive(
-                "invalid ZIP local file header signature".into(),
-            ));
-        }
-        let name_len = u64::from(read_u16_le(&lfh, 26, "ZIP LFH name length")?);
-        let extra_len = u64::from(read_u16_le(&lfh, 28, "ZIP LFH extra length")?);
-        entry
-            .local_header_offset
-            .checked_add(30)
-            .and_then(|v| v.checked_add(name_len))
-            .and_then(|v| v.checked_add(extra_len))
-            .ok_or_else(|| Error::InvalidArchive("ZIP entry data offset overflow".into()))
+    fn resolve_data_offset(&self, entry: &ZipEntryInfo) -> Result<u64> {
+        resolve_zip_data_offset(
+            |off, len| self.backing.read_at(off, len),
+            entry.local_header_offset,
+        )
     }
 }
 
@@ -174,8 +164,8 @@ impl ZarrStore for ZipStore {
             .map_err(|_| Error::InvalidArchive("ZIP compressed size exceeds usize".into()))?;
         let raw = self.backing.read_at(data_off, comp_len)?;
         let decoded = match entry.method {
-            METHOD_STORE => raw,
-            METHOD_DEFLATE => {
+            ZIP_METHOD_STORE => raw,
+            ZIP_METHOD_DEFLATE => {
                 let mut dec = DeflateDecoder::new(raw.as_slice());
                 let mut out = Vec::new();
                 let limit = (self.limits.max_zip_entry_bytes as u64).saturating_add(1);
@@ -215,7 +205,7 @@ impl ZarrStore for ZipStore {
         let Some(entry) = self.entries.get(&valid) else {
             return Ok(None);
         };
-        if entry.method == METHOD_STORE {
+        if entry.method == ZIP_METHOD_STORE {
             let (start, end) = range.resolve(entry.uncompressed_size)?;
             let data_off = self.resolve_data_offset(entry)?;
             let abs = data_off
@@ -269,13 +259,55 @@ impl ZarrStore for ZipStore {
     }
 }
 
-fn parse_central_directory<F>(
+/// Resolve the payload byte offset of a ZIP entry from its local file header.
+pub fn resolve_zip_data_offset<F>(mut read_at: F, local_header_offset: u64) -> Result<u64>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    let lfh = read_at(local_header_offset, 30)?;
+    let sig = read_u32_le(&lfh, 0, "ZIP local file header")?;
+    if sig != LFH_SIG {
+        return Err(Error::InvalidArchive(
+            "invalid ZIP local file header signature".into(),
+        ));
+    }
+    let flags = read_u16_le(&lfh, 6, "ZIP LFH flags")?;
+    if (flags & 1) != 0 {
+        return Err(Error::UnsupportedCodec(
+            "encrypted ZIP entries are not supported".into(),
+        ));
+    }
+    let name_len = u64::from(read_u16_le(&lfh, 26, "ZIP LFH name length")?);
+    let extra_len = u64::from(read_u16_le(&lfh, 28, "ZIP LFH extra length")?);
+    local_header_offset
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| Error::InvalidArchive("ZIP entry data offset overflow".into()))
+}
+
+/// Parse a ZIP32/ZIP64 central directory using strict Zarr store-key validation.
+pub fn parse_zip_directory<F>(
+    read_at: F,
+    total_len: u64,
+    limits: &CodecLimits,
+) -> Result<BTreeMap<String, ZipEntryInfo>>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    parse_zip_directory_with_validator(read_at, total_len, limits, validate_store_key)
+}
+
+/// Parse a ZIP32/ZIP64 central directory using a caller-supplied entry-name validator.
+pub fn parse_zip_directory_with_validator<F, V>(
     mut read_at: F,
     total_len: u64,
     limits: &CodecLimits,
-) -> Result<BTreeMap<String, ZipEntry>>
+    mut validate_name: V,
+) -> Result<BTreeMap<String, ZipEntryInfo>>
 where
     F: FnMut(u64, usize) -> Result<Vec<u8>>,
+    V: FnMut(&str) -> Result<String>,
 {
     if total_len < 22 {
         return Err(Error::InvalidArchive(
@@ -344,6 +376,12 @@ where
                 "invalid ZIP central directory entry signature".into(),
             ));
         }
+        let flags = read_u16_le(&cd_bytes, pos + 8, "ZIP CD flags")?;
+        if (flags & 1) != 0 {
+            return Err(Error::UnsupportedCodec(
+                "encrypted ZIP entries are not supported".into(),
+            ));
+        }
         let method = read_u16_le(&cd_bytes, pos + 10, "ZIP CD method")?;
         let crc32 = read_u32_le(&cd_bytes, pos + 16, "ZIP CD crc32")?;
         let mut comp_size = u64::from(read_u32_le(&cd_bytes, pos + 20, "ZIP CD csize")?);
@@ -360,10 +398,10 @@ where
         let name = std::str::from_utf8(name_raw)
             .map_err(|_| Error::InvalidArchive("ZIP entry name is not valid UTF-8".into()))?;
         if !name.ends_with('/') {
-            let valid_key = validate_store_key(name)?;
+            let valid_key = validate_name(name)?;
             entries.insert(
                 valid_key,
-                ZipEntry {
+                ZipEntryInfo {
                     method,
                     crc32,
                     compressed_size: comp_size,
@@ -453,11 +491,11 @@ impl<W: Write> ZipStoreWriter<W> {
         let valid = validate_store_key(key)?;
         let crc = crc32_ieee(value);
         let (method, payload): (u16, Vec<u8>) = match self.compression {
-            ZipCompression::Store => (METHOD_STORE, value.to_vec()),
+            ZipCompression::Store => (ZIP_METHOD_STORE, value.to_vec()),
             ZipCompression::Deflate(level) => {
                 let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(level.min(9)));
                 enc.write_all(value)?;
-                (METHOD_DEFLATE, enc.finish()?)
+                (ZIP_METHOD_DEFLATE, enc.finish()?)
             }
         };
         let name_bytes = valid.as_bytes();
