@@ -773,6 +773,7 @@ pub(crate) struct FileContext {
     pub(crate) max_object_header_bytes: usize,
     pub(crate) lazy_metadata: bool,
     pub(crate) cache_advice: CacheAdvice,
+    pub(crate) file_open_policy: FileOpenPolicy,
     pub(crate) file_space_info: Option<FileSpaceInfoMessage>,
     pub(crate) base_dir: Option<PathBuf>,
     pub(crate) allow_vds_absolute_paths: bool,
@@ -787,6 +788,19 @@ impl FileContext {
         &self,
         reference: &[u8],
         base_element_size: usize,
+    ) -> Result<Vec<u8>> {
+        self.resolve_vlen_reference_bytes_with_limit(
+            reference,
+            base_element_size,
+            self.max_read_bytes,
+        )
+    }
+
+    pub(crate) fn resolve_vlen_reference_bytes_with_limit(
+        &self,
+        reference: &[u8],
+        base_element_size: usize,
+        max_heap_bytes: usize,
     ) -> Result<Vec<u8>> {
         let mut cursor = io::Cursor::new(reference);
         let count = cursor.read_u32_le()? as usize;
@@ -809,7 +823,7 @@ impl FileContext {
         self.security_state
             .try_reserve_alloc(bytes, &self.security_limits)
             .map_err(Error::ResourceLimit)?;
-        let heap = self.global_heap(address)?;
+        let heap = self.global_heap_with_limit(address, max_heap_bytes)?;
         let object = heap.get_object(index).ok_or_else(|| {
             Error::InvalidData(format!("missing vlen heap object {index} at {address:#x}"))
         })?;
@@ -819,8 +833,27 @@ impl FileContext {
         Ok(data.to_vec())
     }
 
-    pub(crate) fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+    pub(crate) fn read_range_with_limit(
+        &self,
+        offset: u64,
+        len: usize,
+        limit: usize,
+        label: &str,
+    ) -> Result<StorageBuffer> {
+        if len > limit {
+            return Err(Error::ResourceLimit(format!(
+                "{label} ({len} bytes) exceeds limit ({limit})"
+            )));
+        }
         self.storage.read_range(offset, len)
+    }
+
+    pub(crate) fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+        self.read_range_with_limit(offset, len, self.max_read_bytes, "range read")
+    }
+
+    pub(crate) fn read_metadata_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+        self.read_range_with_limit(offset, len, self.max_object_header_bytes, "metadata read")
     }
 
     pub(crate) fn chunk_cache_for_dataset(&self, data_address: u64) -> Arc<ChunkCache> {
@@ -845,15 +878,26 @@ impl FileContext {
 
     /// The global heap collection at `address`, parsed at most once while it stays cached.
     pub(crate) fn global_heap(&self, address: u64) -> Result<Arc<GlobalHeapCollection>> {
+        self.global_heap_with_limit(address, self.max_read_bytes)
+    }
+
+    pub(crate) fn global_heap_with_limit(
+        &self,
+        address: u64,
+        max_bytes: usize,
+    ) -> Result<Arc<GlobalHeapCollection>> {
         if let Some(collection) = self.global_heaps.lock().get(address) {
             return Ok(collection);
         }
 
-        let collection = Arc::new(GlobalHeapCollection::parse_at_storage(
+        let collection = Arc::new(GlobalHeapCollection::parse_at_storage_with_security(
             self.storage.as_ref(),
             address,
             self.superblock.offset_size,
             self.superblock.length_size,
+            max_bytes,
+            Some(&self.security_limits),
+            Some(self.security_state.as_ref()),
         )?);
         self.global_heaps.lock().insert(address, collection.clone());
         Ok(collection)
@@ -919,6 +963,7 @@ impl FileContext {
             self.superblock.offset_size,
             self.superblock.length_size,
             Some(self.filter_registry.as_ref()),
+            Some((&self.security_limits, self.security_state.as_ref())),
         )
     }
 
@@ -937,6 +982,7 @@ impl FileContext {
             self.superblock.offset_size,
             self.superblock.length_size,
             Some(self.filter_registry.as_ref()),
+            Some((&self.security_limits, self.security_state.as_ref())),
         )
     }
 
@@ -990,15 +1036,101 @@ impl FileContext {
             return Ok(None);
         };
         self.security_state
-            .try_record_external_file_open(&self.security_limits)
+            .check_external_file_open(&self.security_limits)
             .map_err(Error::ResourceLimit)?;
         let Some(storage) = resolver.resolve_external_file(filename)? else {
             return Ok(None);
         };
+        self.security_state
+            .try_record_external_file_open(&self.security_limits)
+            .map_err(Error::ResourceLimit)?;
         self.external_file_cache
             .lock()
             .insert(filename.to_string(), storage.clone());
         Ok(Some(storage))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(storage: DynStorage, offset_size: u8) -> Arc<Self> {
+        Arc::new(Self {
+            storage,
+            superblock: Superblock {
+                version: 2,
+                offset_size,
+                length_size: 8,
+                group_leaf_node_k: 0,
+                group_internal_node_k: 0,
+                indexed_storage_k: 0,
+                consistency_flags: 0,
+                base_address: 0,
+                free_space_address: u64::MAX,
+                eof_address: 0,
+                driver_info_address: u64::MAX,
+                root_symbol_table_entry: None,
+                root_object_header_address: Some(0),
+                extension_address: None,
+            },
+            driver_info: None,
+            chunk_cache: Arc::new(ChunkCache::new(1024, 8)),
+            var_chunk_caches: parking_lot::Mutex::new(HashMap::new()),
+            header_cache: HeaderCache::unbounded(),
+            old_groups: Default::default(),
+            global_heaps: Default::default(),
+            dataset_path_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            dataset_object_cache: Default::default(),
+            filter_registry: Arc::new(FilterRegistry::default()),
+            external_file_resolver: None,
+            external_link_resolver: None,
+            external_file_cache: parking_lot::Mutex::new(HashMap::new()),
+            external_link_cache: parking_lot::Mutex::new(HashMap::new()),
+            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+            max_read_bytes: DEFAULT_MAX_READ_BYTES,
+            max_object_header_bytes: DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            lazy_metadata: false,
+            cache_advice: CacheAdvice::Default,
+            file_open_policy: FileOpenPolicy::default(),
+            file_space_info: None,
+            base_dir: None,
+            allow_vds_absolute_paths: false,
+            security_limits: SecurityLimits::default(),
+            security_state: Arc::new(SecurityState::new()),
+            sohm_table: OnceLock::new(),
+            full_file_cache: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn open_child_file_at_path(
+        &self,
+        file: File,
+        target_path: &Path,
+        fallback_dir: &Path,
+    ) -> Result<Hdf5File> {
+        let target_parent = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| fallback_dir.to_path_buf());
+        let storage: DynStorage = Arc::new(FileStorage::from_file_with_policy(
+            file,
+            Some(target_path),
+            self.file_open_policy,
+        )?);
+        let child_ext_file_resolver = self.external_file_resolver.as_ref().map(|r| {
+            r.with_base_dir(&target_parent)
+                .unwrap_or_else(|| Arc::clone(r))
+        });
+        let child_ext_link_resolver = self.external_link_resolver.as_ref().map(|_| {
+            Arc::new(FilesystemExternalLinkResolver::new(target_parent.clone()))
+                as Arc<dyn ExternalLinkResolver>
+        });
+        let mut h5 = Hdf5File::from_parent_storage(
+            storage,
+            self,
+            child_ext_file_resolver,
+            child_ext_link_resolver,
+        )?;
+        h5.set_base_dir(target_parent);
+        Ok(h5)
     }
 
     pub(crate) fn resolve_external_link_file(&self, filename: &str) -> Result<Option<Hdf5File>> {
@@ -1008,9 +1140,6 @@ impl FileContext {
         let Some(resolver) = self.external_link_resolver.as_ref() else {
             return Ok(None);
         };
-        self.security_state
-            .try_record_external_file_open(&self.security_limits)
-            .map_err(Error::ResourceLimit)?;
         let Some(file) = (if let Some(base_dir) = resolver.filesystem_base_dir() {
             let relative_path = normalize_resolver_path(filename, "external link")?;
             let Some(opened) = open_external_file_within_base(
@@ -1022,26 +1151,22 @@ impl FileContext {
             else {
                 return Ok(None);
             };
-            let target_parent = base_dir
-                .join(&relative_path)
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| base_dir.to_path_buf());
-            let storage: DynStorage = Arc::new(FileStorage::from_file(opened)?);
-            let child_ext_file_resolver = self.external_file_resolver.as_ref().map(|r| {
-                r.with_base_dir(&target_parent)
-                    .unwrap_or_else(|| Arc::clone(r))
-            });
-            let child_ext_link_resolver: Arc<dyn ExternalLinkResolver> =
-                Arc::new(FilesystemExternalLinkResolver::new(target_parent));
-            Some(Hdf5File::from_parent_storage(
-                storage,
-                self,
-                child_ext_file_resolver,
-                Some(child_ext_link_resolver),
-            )?)
+            self.security_state
+                .try_record_external_file_open(&self.security_limits)
+                .map_err(Error::ResourceLimit)?;
+            let target_path = base_dir.join(&relative_path);
+            Some(self.open_child_file_at_path(opened, &target_path, base_dir)?)
         } else {
-            resolver.resolve_external_link(filename)?
+            self.security_state
+                .check_external_file_open(&self.security_limits)
+                .map_err(Error::ResourceLimit)?;
+            let resolved = resolver.resolve_external_link(filename)?;
+            if resolved.is_some() {
+                self.security_state
+                    .try_record_external_file_open(&self.security_limits)
+                    .map_err(Error::ResourceLimit)?;
+            }
+            resolved
         }) else {
             return Ok(None);
         };
@@ -1063,7 +1188,7 @@ fn normalized_parent_dir(path: &Path) -> Option<PathBuf> {
 }
 
 impl Hdf5File {
-    fn from_parent_storage(
+    pub(crate) fn from_parent_storage(
         storage: DynStorage,
         parent: &FileContext,
         external_file_resolver: Option<Arc<dyn ExternalFileResolver>>,
@@ -1104,6 +1229,7 @@ impl Hdf5File {
                 max_object_header_bytes: parent.max_object_header_bytes,
                 lazy_metadata: parent.lazy_metadata,
                 cache_advice: parent.cache_advice,
+                file_open_policy: parent.file_open_policy,
                 file_space_info: None,
                 base_dir: None,
                 allow_vds_absolute_paths: parent.allow_vds_absolute_paths,
@@ -1120,6 +1246,29 @@ impl Hdf5File {
         options: OpenOptions,
         lazy_metadata: bool,
     ) -> Result<Self> {
+        Self::from_storage_impl_with_state(
+            storage,
+            options,
+            lazy_metadata,
+            Arc::new(SecurityState::new()),
+        )
+    }
+
+    pub(crate) fn from_storage_with_options_and_state(
+        storage: DynStorage,
+        options: OpenOptions,
+        security_state: Arc<SecurityState>,
+    ) -> Result<Self> {
+        Self::from_storage_impl_with_state(storage, options, false, security_state)
+    }
+
+    fn from_storage_impl_with_state(
+        storage: DynStorage,
+        options: OpenOptions,
+        lazy_metadata: bool,
+        security_state: Arc<SecurityState>,
+    ) -> Result<Self> {
+        let file_open_policy = options.file_open_policy();
         let (mut superblock, mut probe) =
             Superblock::parse_from_storage_with_probe(storage.as_ref())?;
         let policy = options.consistency_policy;
@@ -1238,11 +1387,12 @@ impl Hdf5File {
                 max_object_header_bytes: options.max_object_header_bytes,
                 lazy_metadata,
                 cache_advice: options.cache_advice,
+                file_open_policy,
                 file_space_info,
                 base_dir: None,
                 allow_vds_absolute_paths: options.allow_vds_absolute_paths,
                 security_limits: options.security_limits,
-                security_state: Arc::new(SecurityState::new()),
+                security_state,
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1498,6 +1648,24 @@ impl Hdf5File {
     /// Structured consistency status decoded from superblock `consistency_flags`.
     pub fn consistency_status(&self) -> superblock::ConsistencyStatus {
         self.context.superblock.consistency_status()
+    }
+
+    /// Configured per-read byte ceiling enforced before decoding buffers are allocated.
+    pub fn max_read_bytes(&self) -> usize {
+        self.context.max_read_bytes
+    }
+
+    /// Configured unified security limits governing traversal and allocations.
+    pub fn security_limits(&self) -> &SecurityLimits {
+        &self.context.security_limits
+    }
+
+    /// Reserve `bytes` against this handle tree's cumulative `max_total_alloc_bytes` ceiling.
+    pub fn try_reserve_alloc(&self, bytes: usize) -> Result<()> {
+        self.context
+            .security_state
+            .try_reserve_alloc(bytes, &self.context.security_limits)
+            .map_err(Error::ResourceLimit)
     }
 
     /// Access the underlying random-access storage backend.
@@ -2135,5 +2303,13 @@ mod tests {
                 assert_eq!(a.raw_data, b.raw_data);
             }
         }
+    }
+
+    #[test]
+    fn file_context_read_range_enforces_max_read_bytes() {
+        let mut ctx = FileContext::new_for_test(Arc::new(BytesStorage::new(vec![0u8; 32])), 8);
+        Arc::get_mut(&mut ctx).unwrap().max_read_bytes = 8;
+        assert_eq!(ctx.read_range(0, 8).unwrap().len(), 8);
+        assert!(matches!(ctx.read_range(0, 9), Err(Error::ResourceLimit(_))));
     }
 }

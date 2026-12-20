@@ -13,12 +13,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use hdf5_core::{SecurityLimits, SecurityState};
+
 use crate::error::{Error, Result};
 use crate::io::usize_to_u64;
 use crate::storage::{DynStorage, OffsetStorage, Storage, StorageBuffer};
 use crate::superblock::{DriverInfo, Superblock};
 use crate::vfd::{
-    check_virtual_range, open_confined_file, open_required_confined_file, read_or_zero_fill,
+    check_virtual_range, open_confined_file_with_security,
+    open_required_confined_file_with_security, open_vfd_hdf5_with_state, read_or_zero_fill,
     read_range_via_into, split_parent_and_name,
 };
 use crate::{Hdf5File, OpenOptions};
@@ -39,9 +42,21 @@ impl FamilyStorage {
     /// pattern (for example `"dataset_%05d.h5"`), reading `member_size` from
     /// member `0`'s Superblock v0/v1 Driver Information Block.
     pub fn open(base_dir: impl AsRef<Path>, pattern: &str) -> Result<Self> {
-        let base_dir = base_dir.as_ref();
+        Self::open_with_security(base_dir.as_ref(), pattern, None)
+    }
+
+    fn open_with_security(
+        base_dir: &Path,
+        pattern: &str,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Self> {
         let first_name = format_family_member_name(pattern, 0)?;
-        let first = open_required_confined_file(base_dir, &first_name, "family member")?;
+        let first = open_required_confined_file_with_security(
+            base_dir,
+            &first_name,
+            "family member",
+            security,
+        )?;
         let superblock = Superblock::parse_from_storage(first.as_ref())?;
         let aligned = OffsetStorage::new(Arc::clone(&first), superblock.base_address);
         let Some(drv) = superblock.parse_driver_info(&aligned)? else {
@@ -54,13 +69,15 @@ impl FamilyStorage {
                 "family member 0 driver info block is not NCSAfami".into(),
             ));
         };
-        Self::open_remaining(
-            base_dir,
-            pattern,
-            first,
-            member_size,
-            DEFAULT_MAX_FAMILY_MEMBERS,
-        )
+        if member_size == 0 {
+            return Err(Error::InvalidData(
+                "family member size must be greater than zero".into(),
+            ));
+        }
+        let max_members = security.map_or(DEFAULT_MAX_FAMILY_MEMBERS, |(limits, _)| {
+            DEFAULT_MAX_FAMILY_MEMBERS.min(limits.max_external_file_opens)
+        });
+        Self::open_remaining(base_dir, pattern, first, member_size, max_members, security)
     }
 
     /// Open a family file set using an explicit member size instead of reading
@@ -87,8 +104,13 @@ impl FamilyStorage {
         }
         let base_dir = base_dir.as_ref();
         let first_name = format_family_member_name(pattern, 0)?;
-        let first = open_required_confined_file(base_dir, &first_name, "family member")?;
-        Self::open_remaining(base_dir, pattern, first, member_size, max_members)
+        let first = open_required_confined_file_with_security(
+            base_dir,
+            &first_name,
+            "family member",
+            None,
+        )?;
+        Self::open_remaining(base_dir, pattern, first, member_size, max_members, None)
     }
 
     /// Open an [`Hdf5File`] over a family file pattern, propagating `options`.
@@ -97,8 +119,13 @@ impl FamilyStorage {
         pattern: &str,
         options: OpenOptions,
     ) -> Result<Hdf5File> {
-        let storage = Self::open(base_dir, pattern)?;
-        Hdf5File::from_storage_with_options(Arc::new(storage), options)
+        let state = Arc::new(SecurityState::new());
+        let storage = Self::open_with_security(
+            base_dir.as_ref(),
+            pattern,
+            Some((&options.security_limits, &state)),
+        )?;
+        open_vfd_hdf5_with_state(Arc::new(storage), options, state)
     }
 
     /// Open an [`Hdf5File`] from a combined path such as `"dir/data_%05d.h5"`.
@@ -152,7 +179,13 @@ impl FamilyStorage {
         first: DynStorage,
         member_size: u64,
         max_members: usize,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Self> {
+        if member_size == 0 {
+            return Err(Error::InvalidData(
+                "family member size must be greater than zero".into(),
+            ));
+        }
         if max_members == 0 {
             return Err(Error::ResourceLimit(
                 "family member limit must be greater than zero".into(),
@@ -162,7 +195,7 @@ impl FamilyStorage {
         let mut index = 1usize;
         while let Some(next) = {
             let name = format_family_member_name(pattern, index)?;
-            open_confined_file(base_dir, &name, "family member")?
+            open_confined_file_with_security(base_dir, &name, "family member", security)?
         } {
             if members.len() >= max_members {
                 return Err(Error::ResourceLimit(format!(
@@ -323,4 +356,63 @@ pub(crate) fn format_family_member_name(pattern: &str, index: usize) -> Result<S
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::BytesStorage;
+
+    #[test]
+    fn zero_member_size_is_rejected_in_open_remaining() {
+        let first: DynStorage = Arc::new(BytesStorage::new(vec![0u8; 8]));
+        let err = FamilyStorage::open_remaining(Path::new("."), "data_%02d.h5", first, 0, 4, None);
+        assert!(matches!(err, Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn exact_limit_family_does_not_fail_probing_terminating_member() {
+        let dir = tempfile::tempdir().unwrap();
+        for idx in 0..3 {
+            std::fs::write(dir.path().join(format!("fam_{idx:02}.h5")), [idx as u8; 8]).unwrap();
+        }
+        let limits = SecurityLimits::untrusted().with_max_external_file_opens(3);
+        let state = SecurityState::new();
+        let first = open_required_confined_file_with_security(
+            dir.path(),
+            "fam_00.h5",
+            "family member",
+            Some((&limits, &state)),
+        )
+        .unwrap();
+        let storage = FamilyStorage::open_remaining(
+            dir.path(),
+            "fam_%02d.h5",
+            first,
+            8,
+            3,
+            Some((&limits, &state)),
+        )
+        .unwrap();
+        assert_eq!(storage.member_count(), 3);
+
+        let tight = SecurityLimits::untrusted().with_max_external_file_opens(2);
+        let tight_state = SecurityState::new();
+        let first_tight = open_required_confined_file_with_security(
+            dir.path(),
+            "fam_00.h5",
+            "family member",
+            Some((&tight, &tight_state)),
+        )
+        .unwrap();
+        let err = FamilyStorage::open_remaining(
+            dir.path(),
+            "fam_%02d.h5",
+            first_tight,
+            8,
+            3,
+            Some((&tight, &tight_state)),
+        );
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
+    }
 }

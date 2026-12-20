@@ -974,6 +974,51 @@ pub(crate) struct DatasetTemplate {
 }
 
 impl Dataset {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        context: Arc<FileContext>,
+        name: &str,
+        datatype: Datatype,
+        dims: Vec<u64>,
+        layout: DataLayout,
+    ) -> Self {
+        let rank = dims.len() as u8;
+        Dataset {
+            chunk_cache: context.chunk_cache.clone(),
+            filter_registry: context.filter_registry.clone(),
+            context,
+            name: name.to_string(),
+            data_address: 0,
+            storage_dims: None,
+            chunk_shape: match &layout {
+                DataLayout::Chunked { dims, .. } => {
+                    Some(dims.iter().map(|&d| u64::from(d)).collect())
+                }
+                _ => None,
+            },
+            dataspace: DataspaceMessage {
+                rank,
+                dims,
+                max_dims: None,
+                dataspace_type: DataspaceType::Simple,
+            },
+            datatype,
+            bit_layout: None,
+            layout,
+            fill_value: Arc::new(OnceLock::from(None)),
+            header_fill_time: FillTime::IfSet,
+            filters: None,
+            external_files: None,
+            attributes: Arc::new(OnceLock::from(Arc::<[AttributeMessage]>::from(Vec::new()))),
+            chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
+            full_chunk_entries: Arc::new(OnceLock::new()),
+            full_dataset_bytes: Arc::new(OnceLock::new()),
+            external_slots: Arc::new(OnceLock::new()),
+            raw_datatype: Arc::new(OnceLock::new()),
+            _header_lease: None,
+        }
+    }
+
     pub(crate) fn from_template(context: Arc<FileContext>, template: Arc<DatasetTemplate>) -> Self {
         let chunk_cache = context.chunk_cache_for_dataset(template.data_address);
         let header_lease = context.header_cache.lease(template.data_address);
@@ -1078,6 +1123,10 @@ impl Dataset {
                 context.context.superblock.length_size,
                 Some(context.context.filter_registry.as_ref()),
                 context.context.security_limits.max_attrs_per_object,
+                Some((
+                    &context.context.security_limits,
+                    context.context.security_state.as_ref(),
+                )),
             )?;
             if !has_header_fill_value {
                 let fallback = extract_attr_fill_value(
@@ -1372,6 +1421,10 @@ impl Dataset {
         };
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+        self.context
+            .security_state
+            .try_reserve_alloc(expected_len, &self.context.security_limits)
+            .map_err(Error::ResourceLimit)?;
         let decoded = if let Some(ref pipeline) = self.filters {
             let mut out = Vec::new();
             filters::apply_pipeline_into_with_security(
@@ -1477,7 +1530,12 @@ impl Dataset {
             })?;
             checked_mul_usize(chunk_elems, elem_size, "unfiltered chunk size")?
         };
-        let bytes = self.context.read_range(entry.address, read_len)?;
+        let bytes = self.context.read_range_with_limit(
+            entry.address,
+            read_len,
+            self.context.max_chunk_bytes,
+            "raw chunk read",
+        )?;
         Ok(Some(RawChunk {
             filter_mask: entry.filter_mask,
             data: bytes.to_vec(),
@@ -1694,6 +1752,10 @@ impl Dataset {
             self.length_size(),
             Some(self.context.filter_registry.as_ref()),
             self.context.security_limits.max_attrs_per_object,
+            Some((
+                &self.context.security_limits,
+                self.context.security_state.as_ref(),
+            )),
         )?;
         Ok(self.attributes.get_or_init(|| parsed.into()))
     }
@@ -1782,11 +1844,19 @@ impl Dataset {
                 encoding,
                 padding,
             } => {
-                let raw = self.read_raw_bytes()?;
                 let elem_size = *len as usize;
+                let max_str = self.context.security_limits.max_string_bytes;
+                if elem_size > max_str {
+                    return Err(Error::ResourceLimit(format!(
+                        "fixed string dataset '{}' element length {elem_size} exceeds max_string_bytes ({max_str})",
+                        self.name
+                    )));
+                }
                 let count = checked_usize(self.num_elements()?, "dataset string element count")?;
+                self.check_vlen_element_limit(count)?;
                 let expected_bytes =
                     checked_mul_usize(count, elem_size, "dataset string byte size")?;
+                let raw = self.read_raw_bytes()?;
                 if raw.len() < expected_bytes {
                     return Err(Error::InvalidData(format!(
                         "dataset '{}' string data too short: need {} bytes, have {}",
@@ -1796,7 +1866,6 @@ impl Dataset {
                     )));
                 }
 
-                self.check_vlen_element_limit(count)?;
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let start = i * elem_size;
@@ -1810,11 +1879,12 @@ impl Dataset {
                 encoding,
                 padding,
             } => {
-                let raw = self.read_raw_bytes()?;
                 let count = checked_usize(self.num_elements()?, "dataset string element count")?;
+                self.check_vlen_element_limit(count)?;
                 let ref_size = 4 + self.offset_size() as usize + 4;
                 let expected_bytes =
                     checked_mul_usize(count, ref_size, "dataset string reference byte size")?;
+                let raw = self.read_raw_bytes()?;
                 if raw.len() < expected_bytes {
                     return Err(Error::InvalidData(format!(
                         "dataset '{}' vlen string data too short: need {} bytes, have {}",
@@ -1824,7 +1894,6 @@ impl Dataset {
                     )));
                 }
 
-                self.check_vlen_element_limit(count)?;
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -1851,11 +1920,12 @@ impl Dataset {
                     });
                 }
 
-                let raw = self.read_raw_bytes()?;
                 let count = checked_usize(self.num_elements()?, "dataset string element count")?;
+                self.check_vlen_element_limit(count)?;
                 let ref_size = 4 + self.offset_size() as usize + 4;
                 let expected_bytes =
                     checked_mul_usize(count, ref_size, "dataset string reference byte size")?;
+                let raw = self.read_raw_bytes()?;
                 if raw.len() < expected_bytes {
                     return Err(Error::InvalidData(format!(
                         "dataset '{}' vlen byte string data too short: need {} bytes, have {}",
@@ -1865,7 +1935,6 @@ impl Dataset {
                     )));
                 }
 
-                self.check_vlen_element_limit(count)?;
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -2221,6 +2290,23 @@ impl Dataset {
     ) -> Result<Vec<u8>> {
         self.context
             .resolve_vlen_reference_bytes(reference, base_element_size)
+            .map_err(|err| err.with_context(&self.name))
+    }
+
+    /// Resolve a variable-length global heap reference belonging to dataset
+    /// metadata (such as `DIMENSION_LIST`), bounded by `max_object_header_bytes`
+    /// and [`crate::SecurityLimits`].
+    pub fn resolve_vlen_reference_metadata_bytes(
+        &self,
+        reference: &[u8],
+        base_element_size: usize,
+    ) -> Result<Vec<u8>> {
+        self.context
+            .resolve_vlen_reference_bytes_with_limit(
+                reference,
+                base_element_size,
+                self.context.max_object_header_bytes,
+            )
             .map_err(|err| err.with_context(&self.name))
     }
 
@@ -3448,6 +3534,12 @@ impl Dataset {
         }
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+        if self.chunk_cache.capacity_bytes() == 0 {
+            self.context
+                .security_state
+                .try_reserve_alloc(expected_len, &self.context.security_limits)
+                .map_err(Error::ResourceLimit)?;
+        }
         if entries.len() == 1 {
             let res = self.with_exact_chunk_bytes(
                 &entries[0],
@@ -3511,6 +3603,12 @@ impl Dataset {
         }
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+        if self.chunk_cache.capacity_bytes() == 0 {
+            self.context
+                .security_state
+                .try_reserve_alloc(expected_len, &self.context.security_limits)
+                .map_err(Error::ResourceLimit)?;
+        }
         if entries.len() == 1 {
             let res = self.with_exact_chunk_bytes(
                 &entries[0],
@@ -3790,7 +3888,15 @@ impl Dataset {
             return Ok(None);
         };
         let span_len = checked_usize(sub_end - run_start_addr, "coalesced chunk span length")?;
-        let span_buf = self.context.read_range(run_start_addr, span_len)?;
+        if span_len
+            > self
+                .context
+                .max_chunk_bytes
+                .max(self.context.max_read_bytes)
+        {
+            return Ok(None);
+        }
+        let span_buf = self.context.storage.read_range(run_start_addr, span_len)?;
         Ok(Some((run_start_addr, span_buf)))
     }
 
@@ -3804,7 +3910,12 @@ impl Dataset {
         } else {
             expected_len
         };
-        self.context.read_range(entry.address, size)
+        self.context.read_range_with_limit(
+            entry.address,
+            size,
+            self.context.max_chunk_bytes,
+            "encoded chunk read",
+        )
     }
 
     fn fetch_miss_run(
@@ -4142,6 +4253,10 @@ impl Dataset {
             };
 
             if let Some(ref pipeline) = self.filters {
+                self.context
+                    .security_state
+                    .try_reserve_alloc(expected_len, &self.context.security_limits)
+                    .map_err(Error::ResourceLimit)?;
                 let mut decoded = Vec::new();
                 filters::apply_pipeline_into_with_security(
                     raw,
@@ -4153,10 +4268,15 @@ impl Dataset {
                     Some(&self.context.security_limits),
                     &mut decoded,
                 )?;
-                self.context
-                    .security_state
-                    .try_reserve_alloc(decoded.len(), &self.context.security_limits)
-                    .map_err(Error::ResourceLimit)?;
+                if decoded.len() > expected_len {
+                    self.context
+                        .security_state
+                        .try_reserve_alloc(
+                            decoded.len().saturating_sub(expected_len),
+                            &self.context.security_limits,
+                        )
+                        .map_err(Error::ResourceLimit)?;
+                }
                 Ok(decoded)
             } else {
                 self.context
@@ -5987,15 +6107,16 @@ fn mask_edge_subslab(
     }
 }
 
+type DimChunkIndices = SmallVec<[SmallVec<[(usize, usize); 8]>; 4]>;
+
 fn collect_selected_chunk_indices(
     chunk_offsets: &[u64],
     chunk_shape: &[u64],
     shape: &[u64],
     resolved: &ResolvedSelection,
     ndim: usize,
-) -> Result<SmallVec<[SmallVec<[(usize, usize); 8]>; 4]>> {
-    let mut dim_indices: SmallVec<[SmallVec<[(usize, usize); 8]>; 4]> =
-        SmallVec::with_capacity(ndim);
+) -> Result<DimChunkIndices> {
+    let mut dim_indices: DimChunkIndices = SmallVec::with_capacity(ndim);
     for d in 0..ndim {
         let chunk_start = chunk_offsets[d];
         let chunk_end = chunk_start.saturating_add(chunk_shape[d]).min(shape[d]);
@@ -6310,54 +6431,8 @@ mod tests {
         assert_eq!(try_uninit_vec::<u64>(3).unwrap().len(), 3);
         assert_eq!(try_zeroed_bytes(5).unwrap(), vec![0u8; 5]);
     }
-    use crate::superblock::Superblock;
-    use std::collections::HashMap;
-
     fn test_context_with_storage(storage: DynStorage, offset_size: u8) -> Arc<FileContext> {
-        Arc::new(FileContext {
-            storage,
-            superblock: Superblock {
-                version: 2,
-                offset_size,
-                length_size: 8,
-                group_leaf_node_k: 0,
-                group_internal_node_k: 0,
-                indexed_storage_k: 0,
-                consistency_flags: 0,
-                base_address: 0,
-                free_space_address: u64::MAX,
-                eof_address: 0,
-                driver_info_address: u64::MAX,
-                root_symbol_table_entry: None,
-                root_object_header_address: Some(0),
-                extension_address: None,
-            },
-            driver_info: None,
-            chunk_cache: Arc::new(ChunkCache::new(1024, 8)),
-            var_chunk_caches: Mutex::new(HashMap::new()),
-            header_cache: crate::HeaderCache::unbounded(),
-            old_groups: Default::default(),
-            global_heaps: Default::default(),
-            dataset_path_cache: Arc::new(Mutex::new(HashMap::new())),
-            dataset_object_cache: Default::default(),
-            filter_registry: Arc::new(FilterRegistry::default()),
-            external_file_resolver: None,
-            external_link_resolver: None,
-            external_file_cache: Mutex::new(HashMap::new()),
-            external_link_cache: Mutex::new(HashMap::new()),
-            max_chunk_bytes: crate::DEFAULT_MAX_CHUNK_BYTES,
-            max_read_bytes: crate::DEFAULT_MAX_READ_BYTES,
-            max_object_header_bytes: crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
-            lazy_metadata: false,
-            cache_advice: crate::CacheAdvice::Default,
-            file_space_info: None,
-            base_dir: None,
-            allow_vds_absolute_paths: false,
-            security_limits: crate::SecurityLimits::default(),
-            security_state: Arc::new(crate::SecurityState::new()),
-            sohm_table: OnceLock::new(),
-            full_file_cache: OnceLock::new(),
-        })
+        FileContext::new_for_test(storage, offset_size)
     }
 
     fn test_context_with_offset_size(bytes: Vec<u8>, offset_size: u8) -> Arc<FileContext> {
@@ -7156,5 +7231,149 @@ mod tests {
         assert_eq!(counts, vec![1]);
         assert_eq!(local_start, vec![0]);
         assert_eq!(result_start, vec![1]);
+    }
+
+    #[test]
+    fn read_strings_enforces_limits_before_reading_and_decode_chunk_reserves_budget() {
+        let mut ctx = test_context_with_storage(Arc::new(BytesStorage::new(vec![0u8; 64])), 8);
+        let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+        ctx_mut.security_limits = crate::SecurityLimits::untrusted()
+            .with_max_string_bytes(8)
+            .with_max_vlen_elements(2)
+            .with_max_total_alloc_bytes(16);
+
+        let too_wide = Dataset::new_for_test(
+            Arc::clone(&ctx),
+            "wide",
+            Datatype::String {
+                size: StringSize::Fixed(16),
+                padding: crate::messages::datatype::StringPadding::NullTerminate,
+                encoding: crate::messages::datatype::StringEncoding::Utf8,
+            },
+            vec![1],
+            DataLayout::Contiguous {
+                address: 0,
+                size: 16,
+            },
+        );
+        assert!(matches!(
+            too_wide.read_strings(),
+            Err(Error::ResourceLimit(_))
+        ));
+
+        let too_many = Dataset::new_for_test(
+            Arc::clone(&ctx),
+            "many",
+            Datatype::String {
+                size: StringSize::Variable,
+                padding: crate::messages::datatype::StringPadding::NullTerminate,
+                encoding: crate::messages::datatype::StringEncoding::Utf8,
+            },
+            vec![4],
+            DataLayout::Contiguous {
+                address: 0,
+                size: 64,
+            },
+        );
+        assert!(matches!(
+            too_many.read_strings(),
+            Err(Error::ResourceLimit(_))
+        ));
+
+        let chunked = Dataset::new_for_test(
+            ctx,
+            "raw_chunk",
+            Datatype::FixedPoint {
+                size: 4,
+                signed: true,
+                byte_order: ByteOrder::LittleEndian,
+            },
+            vec![8],
+            DataLayout::Compact { data: Vec::new() },
+        );
+        assert!(matches!(
+            chunked.decode_and_cache_raw_chunk(&[0u8; 32], &[0], 0, &[8], 4),
+            Err(Error::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn cached_chunk_alloc_budget_charges_once_per_miss_and_zero_on_hits() {
+        let mut backing = vec![0u8; 48];
+        for (idx, chunk) in backing.chunks_exact_mut(16).enumerate() {
+            chunk.fill((idx + 1) as u8);
+        }
+        let mut ctx = test_context_with_storage(Arc::new(BytesStorage::new(backing)), 8);
+        let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+        ctx_mut.security_limits = crate::SecurityLimits::untrusted().with_max_total_alloc_bytes(32);
+
+        let ds = Dataset::new_for_test(
+            ctx,
+            "cached_budget",
+            Datatype::FixedPoint {
+                size: 4,
+                signed: true,
+                byte_order: ByteOrder::LittleEndian,
+            },
+            vec![12],
+            DataLayout::Compact { data: Vec::new() },
+        );
+        let c0 = chunk_index::ChunkEntry {
+            address: 0,
+            size: 16,
+            filter_mask: 0,
+            offsets: vec![0],
+        };
+        let c1 = chunk_index::ChunkEntry {
+            address: 16,
+            size: 16,
+            filter_mask: 0,
+            offsets: vec![4],
+        };
+        let c2 = chunk_index::ChunkEntry {
+            address: 32,
+            size: 16,
+            filter_mask: 0,
+            offsets: vec![8],
+        };
+
+        // First miss on c0 charges 16 bytes; repeated reads hit cache and charge 0.
+        for _ in 0..4 {
+            let data = ds
+                .load_chunk_data_with_bytes(&c0, 0, &[4], 4, None)
+                .unwrap();
+            assert_eq!(data.len(), 16);
+        }
+        // visit_chunks on cached dataset must not pre-charge before consulting cache.
+        let mut seen = 0usize;
+        ds.visit_chunks(std::slice::from_ref(&c0), 0, &[4], 4, |_entry, bytes| {
+            seen += bytes.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 16);
+
+        // Second distinct chunk brings cumulative allocation to exactly 32 == limit.
+        ds.visit_chunks(std::slice::from_ref(&c1), 0, &[4], 4, |_entry, bytes| {
+            assert_eq!(bytes[0], 2);
+            Ok(())
+        })
+        .unwrap();
+        // Re-reading both cached chunks continues to succeed (0 extra bytes charged).
+        assert_eq!(
+            ds.load_chunk_data_with_bytes(&c0, 0, &[4], 4, None)
+                .unwrap()[0],
+            1
+        );
+        assert_eq!(
+            ds.load_chunk_data_with_bytes(&c1, 0, &[4], 4, None)
+                .unwrap()[0],
+            2
+        );
+        // Third distinct chunk exceeds the 32-byte budget.
+        assert!(matches!(
+            ds.load_chunk_data_with_bytes(&c2, 0, &[4], 4, None),
+            Err(Error::ResourceLimit(_))
+        ));
     }
 }

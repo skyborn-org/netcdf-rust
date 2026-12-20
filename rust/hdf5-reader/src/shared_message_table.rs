@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use hdf5_core::{SecurityLimits, SecurityState};
 use parking_lot::Mutex;
 
 use crate::btree_v2::{self, BTreeV2Record};
@@ -158,6 +159,10 @@ impl SharedMessageTable {
 
     /// Resolve a SOHM heap ID into the concrete object-header message (and any
     /// non-default top-level datatype bit layout).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "threads optional SecurityLimits/SecurityState into SOHM fractal heap resolution"
+    )]
     pub(crate) fn resolve_heap_payload(
         &self,
         heap_id: &[u8],
@@ -166,6 +171,7 @@ impl SharedMessageTable {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Option<Vec<u8>>> {
         let preferred_indexes: Vec<&SharedMessageIndex> = self
             .indexes
@@ -185,12 +191,13 @@ impl SharedMessageTable {
                 continue;
             }
             let heap = index.fractal_heap(storage, offset_size, length_size)?;
-            let payload = heap.get_object_storage_with_registry(
+            let payload = heap.get_object_storage_with_security(
                 heap_id,
                 storage,
                 offset_size,
                 length_size,
                 filter_registry,
+                security,
             )?;
             return Ok(Some(payload));
         }
@@ -198,6 +205,10 @@ impl SharedMessageTable {
         Ok(None)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "threads optional SecurityLimits/SecurityState into SOHM fractal heap resolution"
+    )]
     pub(crate) fn resolve_heap_message(
         &self,
         heap_id: &[u8],
@@ -206,6 +217,7 @@ impl SharedMessageTable {
         offset_size: u8,
         length_size: u8,
         filter_registry: Option<&FilterRegistry>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<Option<(HdfMessage, Option<BitLayoutTree>)>> {
         let Some(payload) = self.resolve_heap_payload(
             heap_id,
@@ -214,6 +226,7 @@ impl SharedMessageTable {
             offset_size,
             length_size,
             filter_registry,
+            security,
         )?
         else {
             return Ok(None);

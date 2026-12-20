@@ -16,8 +16,8 @@ pub const DEFAULT_MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_VLEN_ELEMENTS: usize = 16_777_216;
 /// Default upper bound on nested external link hops.
 pub const DEFAULT_MAX_EXTERNAL_LINK_DEPTH: usize = 16;
-/// Default upper bound on external files opened through links or external datasets.
-pub const DEFAULT_MAX_EXTERNAL_FILE_OPENS: usize = 256;
+/// Default upper bound on external files opened through links, virtual datasets, or VFD sets.
+pub const DEFAULT_MAX_EXTERNAL_FILE_OPENS: usize = 65_536;
 /// Default upper bound on decompressed/compressed byte expansion ratio across filter stages.
 pub const DEFAULT_MAX_FILTER_EXPANSION_RATIO: u64 = 10_000;
 /// Default cumulative allocation ceiling for metadata/vlen/string decoding (unlimited).
@@ -242,6 +242,24 @@ impl SecurityState {
         )
     }
 
+    /// Check whether one more external file open is permitted without incrementing the counter.
+    pub fn check_external_file_open(&self, limits: &SecurityLimits) -> Result<(), String> {
+        let current = self.external_file_opens.load(Ordering::Relaxed);
+        let next = current.checked_add(1).ok_or_else(|| {
+            format!(
+                "external file open count counter overflow (limit {})",
+                limits.max_external_file_opens
+            )
+        })?;
+        if next > limits.max_external_file_opens {
+            return Err(format!(
+                "external file open count {next} exceeds limit {}",
+                limits.max_external_file_opens
+            ));
+        }
+        Ok(())
+    }
+
     /// Record opening an external file against `limits.max_external_file_opens`.
     pub fn try_record_external_file_open(&self, limits: &SecurityLimits) -> Result<(), String> {
         Self::try_increment(
@@ -297,7 +315,10 @@ mod tests {
         assert!(state.try_record_group(&limits).is_ok());
         assert!(state.try_record_group(&limits).is_ok());
         assert!(state.try_record_group(&limits).is_err());
+        assert!(state.check_external_file_open(&limits).is_ok());
+        assert!(state.check_external_file_open(&limits).is_ok());
         assert!(state.try_record_external_file_open(&limits).is_ok());
+        assert!(state.check_external_file_open(&limits).is_err());
         assert!(state.try_record_external_file_open(&limits).is_err());
         assert!(state.try_reserve_alloc(6, &limits).is_ok());
         assert!(state.try_reserve_alloc(5, &limits).is_err());

@@ -10,8 +10,13 @@
 //!   optional serialized `H5S` selection (`H5R_DATASET_REGION2`) or attribute name
 //!   (`H5R_ATTR`).
 
+use hdf5_core::SecurityLimits;
+
 use crate::error::{Error, Result};
 use crate::io::Cursor;
+
+/// Maximum dataspace rank permitted by the HDF5 specification (`H5S_MAX_RANK`).
+const MAX_SELECTION_RANK: usize = 32;
 
 /// Decoded HDF5 dataspace selection embedded in region references and VDS mappings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,9 +98,18 @@ pub fn parse_region_heap_id(ref_bytes: &[u8], offset_size: u8) -> Result<(u64, u
 
 /// Decode a legacy `H5R_DATASET_REGION` global-heap payload (`[obj_addr][H5S selection]`).
 pub fn decode_region_heap_payload(payload: &[u8], offset_size: u8) -> Result<DecodedReference> {
+    decode_region_heap_payload_with_limits(payload, offset_size, None)
+}
+
+/// Decode a legacy `H5R_DATASET_REGION` payload enforcing optional [`SecurityLimits`].
+pub fn decode_region_heap_payload_with_limits(
+    payload: &[u8],
+    offset_size: u8,
+    security: Option<&SecurityLimits>,
+) -> Result<DecodedReference> {
     let mut cursor = Cursor::new(payload);
     let address = cursor.read_offset(offset_size)?;
-    let selection = parse_selection_bytes(&mut cursor)?;
+    let selection = parse_selection_bytes_with_limits(&mut cursor, security)?;
     Ok(DecodedReference::DatasetRegion { address, selection })
 }
 
@@ -105,6 +119,16 @@ pub fn decode_reference_v2_blob(
     blob: &[u8],
     ref_kind: u8,
     offset_size: u8,
+) -> Result<DecodedReference> {
+    decode_reference_v2_blob_with_limits(blob, ref_kind, offset_size, None)
+}
+
+/// Decode an HDF5 1.12+ `H5T_STD_REF` blob enforcing optional [`SecurityLimits`].
+pub fn decode_reference_v2_blob_with_limits(
+    blob: &[u8],
+    ref_kind: u8,
+    offset_size: u8,
+    security: Option<&SecurityLimits>,
 ) -> Result<DecodedReference> {
     let mut cursor = Cursor::new(blob);
     let flags = cursor.read_u8()?;
@@ -125,10 +149,10 @@ pub fn decode_reference_v2_blob(
                 })?;
                 let sel_bytes = cursor.read_bytes(take)?;
                 let mut sel_cursor = Cursor::new(sel_bytes);
-                let selection = parse_selection_bytes(&mut sel_cursor)?;
+                let selection = parse_selection_bytes_with_limits(&mut sel_cursor, security)?;
                 return Ok(DecodedReference::DatasetRegion { address, selection });
             }
-            let selection = parse_selection_bytes(&mut cursor)?;
+            let selection = parse_selection_bytes_with_limits(&mut cursor, security)?;
             Ok(DecodedReference::DatasetRegion { address, selection })
         }
         4 => {
@@ -146,9 +170,47 @@ pub fn decode_reference_v2_blob(
     }
 }
 
+fn validate_selection_rank(raw_rank: u32) -> Result<usize> {
+    let rank = usize::try_from(raw_rank)
+        .map_err(|_| Error::InvalidData("selection rank exceeds platform usize".into()))?;
+    if rank > MAX_SELECTION_RANK {
+        return Err(Error::InvalidData(format!(
+            "selection rank {rank} exceeds HDF5 maximum ({MAX_SELECTION_RANK})"
+        )));
+    }
+    Ok(rank)
+}
+
+fn check_selection_bytes_available(
+    cursor: &Cursor<'_>,
+    needed: Option<u64>,
+    label: &str,
+) -> Result<()> {
+    let needed =
+        needed.ok_or_else(|| Error::InvalidData(format!("{label} byte length overflows u64")))?;
+    let available = cursor.remaining();
+    if needed > available {
+        return Err(Error::UnexpectedEof {
+            offset: cursor.position(),
+            needed,
+            available,
+        });
+    }
+    Ok(())
+}
+
 /// Parse an HDF5 serialized `H5S_SEL_*` dataspace selection payload (used by
 /// dataset region references and HDF5 Virtual Dataset mapping blocks).
 pub fn parse_selection_bytes(cursor: &mut Cursor<'_>) -> Result<RegionSelection> {
+    parse_selection_bytes_with_limits(cursor, None)
+}
+
+/// Parse an HDF5 serialized `H5S_SEL_*` dataspace selection payload while
+/// enforcing `H5S_MAX_RANK`, payload bounds, and optional [`SecurityLimits`].
+pub fn parse_selection_bytes_with_limits(
+    cursor: &mut Cursor<'_>,
+    security: Option<&SecurityLimits>,
+) -> Result<RegionSelection> {
     let sel_type = cursor.read_u32_le()?;
     match sel_type {
         0 => Ok(RegionSelection::None),
@@ -167,11 +229,16 @@ pub fn parse_selection_bytes(cursor: &mut Cursor<'_>) -> Result<RegionSelection>
             if sel_version == 1 {
                 let _reserved = cursor.read_u32_le()?;
                 let _total_len = cursor.read_u32_le()?;
-                let rank = cursor.read_u32_le()? as usize;
+                let rank = validate_selection_rank(cursor.read_u32_le()?)?;
                 let num_blocks = cursor.read_u32_le()? as usize;
                 let mut starts = vec![0u64; rank];
                 let mut blocks = vec![0u64; rank];
                 if num_blocks > 0 {
+                    check_selection_bytes_available(
+                        cursor,
+                        (rank as u64).checked_mul(8),
+                        "hyperslab v1 bounds",
+                    )?;
                     for slot in &mut starts {
                         *slot = u64::from(cursor.read_u32_le()?);
                     }
@@ -203,7 +270,14 @@ pub fn parse_selection_bytes(cursor: &mut Cursor<'_>) -> Result<RegionSelection>
                 }
             };
             let _ = enc_flags;
-            let rank = cursor.read_u32_le()? as usize;
+            let rank = validate_selection_rank(cursor.read_u32_le()?)?;
+            check_selection_bytes_available(
+                cursor,
+                (rank as u64)
+                    .checked_mul(4)
+                    .and_then(|n| n.checked_mul(coord_width as u64)),
+                "hyperslab selection",
+            )?;
             let mut starts = Vec::with_capacity(rank);
             let mut strides = Vec::with_capacity(rank);
             let mut counts = Vec::with_capacity(rank);
@@ -225,12 +299,49 @@ pub fn parse_selection_bytes(cursor: &mut Cursor<'_>) -> Result<RegionSelection>
         1 => {
             // H5S_SEL_POINTS: version u32, rank u32, num_points u32, coords...
             let sel_version = cursor.read_u32_le()?;
-            let rank = cursor.read_u32_le()? as usize;
+            let rank = validate_selection_rank(cursor.read_u32_le()?)?;
             let num_points = cursor.read_u32_le()? as usize;
+            if rank == 0 && num_points > 0 {
+                return Err(Error::InvalidData(
+                    "point selection with rank 0 cannot contain points".into(),
+                ));
+            }
             let coord_width = if sel_version >= 2 { 8 } else { 4 };
-            let mut points = Vec::with_capacity(num_points);
+            let needed = (num_points as u64)
+                .checked_mul(rank as u64)
+                .and_then(|n| n.checked_mul(coord_width as u64));
+            check_selection_bytes_available(cursor, needed, "point selection")?;
+            if let Some(limits) = security {
+                if num_points > limits.max_vlen_elements {
+                    return Err(Error::ResourceLimit(format!(
+                        "point selection count {num_points} exceeds max_vlen_elements ({})",
+                        limits.max_vlen_elements
+                    )));
+                }
+                let est_bytes = num_points
+                    .checked_mul(
+                        std::mem::size_of::<Vec<u64>>()
+                            .saturating_add(rank.saturating_mul(std::mem::size_of::<u64>())),
+                    )
+                    .ok_or_else(|| {
+                        Error::ResourceLimit("point selection allocation overflows usize".into())
+                    })?;
+                if est_bytes > limits.max_total_alloc_bytes {
+                    return Err(Error::ResourceLimit(format!(
+                        "point selection allocation {est_bytes} exceeds max_total_alloc_bytes ({})",
+                        limits.max_total_alloc_bytes
+                    )));
+                }
+            }
+            let mut points = Vec::new();
+            points.try_reserve_exact(num_points).map_err(|_| {
+                Error::ResourceLimit("failed to allocate point selection list".into())
+            })?;
             for _ in 0..num_points {
-                let mut pt = Vec::with_capacity(rank);
+                let mut pt = Vec::new();
+                pt.try_reserve_exact(rank).map_err(|_| {
+                    Error::ResourceLimit("failed to allocate point coordinates".into())
+                })?;
                 for _ in 0..rank {
                     pt.push(cursor.read_uvar(coord_width)?);
                 }
@@ -348,6 +459,50 @@ mod tests {
         assert!(matches!(
             resolve_object_reference(&data, 8).unwrap_err(),
             Error::InvalidData(_)
+        ));
+    }
+
+    #[test]
+    fn selection_parser_rejects_unbounded_rank_and_point_counts() {
+        // Hyperslab v1 with rank = u32::MAX.
+        let mut v1 = Vec::new();
+        for w in [2u32, 1, 0, 0, u32::MAX, 1] {
+            v1.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(parse_selection_bytes(&mut Cursor::new(&v1)).is_err());
+
+        // Hyperslab v3+ with rank = u32::MAX.
+        let mut v3 = Vec::new();
+        v3.extend_from_slice(&2u32.to_le_bytes());
+        v3.extend_from_slice(&3u32.to_le_bytes());
+        v3.push(0); // flags
+        v3.push(8); // coord_width
+        v3.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_selection_bytes(&mut Cursor::new(&v3)).is_err());
+
+        // Point selection with rank = 2, num_points = u32::MAX.
+        let mut pts = Vec::new();
+        for w in [1u32, 2, 2, u32::MAX] {
+            pts.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(parse_selection_bytes(&mut Cursor::new(&pts)).is_err());
+
+        // Point selection with rank = 0, num_points > 0.
+        let mut pts_zero_rank = Vec::new();
+        for w in [1u32, 2, 0, 16] {
+            pts_zero_rank.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(parse_selection_bytes(&mut Cursor::new(&pts_zero_rank)).is_err());
+
+        // Valid 2-point selection rejected when SecurityLimits caps point count.
+        let mut valid_pts = Vec::new();
+        for w in [1u32, 1, 1, 2, 10, 20] {
+            valid_pts.extend_from_slice(&w.to_le_bytes());
+        }
+        let limits = SecurityLimits::untrusted().with_max_vlen_elements(1);
+        assert!(matches!(
+            parse_selection_bytes_with_limits(&mut Cursor::new(&valid_pts), Some(&limits)),
+            Err(Error::ResourceLimit(_))
         ));
     }
 }

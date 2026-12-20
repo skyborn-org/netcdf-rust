@@ -103,6 +103,7 @@ pub use user_defined::{
     NcArrayValue, NcCompoundFieldView, NcCompoundValueField, NcEnumValue, NcValue, NcValueView,
 };
 
+#[cfg(feature = "archive")]
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -134,6 +135,10 @@ pub struct NcFile {
     inner: NcFileInner,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "classic handle is kept inline to avoid an extra allocation on open"
+)]
 enum NcFileInner {
     Classic(classic::ClassicFile),
     #[cfg(feature = "netcdf4")]
@@ -990,6 +995,10 @@ impl NcFile {
     /// Return HDF5 filter descriptors configured on `name` paired with canonical
     /// registered names when known. Returns empty for Classic files.
     #[cfg(feature = "netcdf4")]
+    #[expect(
+        clippy::type_complexity,
+        reason = "public tuple layout preserves existing return signature"
+    )]
     pub fn variable_filters(
         &self,
         name: &str,

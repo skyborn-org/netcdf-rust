@@ -222,7 +222,7 @@ fn convert_attribute_value_with_meta(
             _ => Ok(None),
         },
         Datatype::FloatingPoint { size, .. } => match size {
-            4 => read_attr(attr.read_1d::<f32>().map(NcAttrValue::Floats)),
+            2 | 4 => read_attr(attr.read_1d::<f32>().map(NcAttrValue::Floats)),
             8 => read_attr(attr.read_1d::<f64>().map(NcAttrValue::Doubles)),
             _ if strict => Err(unsupported()),
             _ => Ok(None),
@@ -234,7 +234,8 @@ fn convert_attribute_value_with_meta(
         } => {
             let is_vlen = matches!(size, hdf5_reader::StringSize::Variable);
             let is_scalar = attr.shape.is_empty();
-            let decoded = read_string_attribute_lossless(attr, source, size, *padding, *encoding);
+            let decoded =
+                read_string_attribute_lossless(attr, source, size, *padding, *encoding, strict);
             let raw_bytes = if !is_vlen && attr.raw_data.contains(&0) {
                 Some(attr.raw_data.clone())
             } else {
@@ -274,8 +275,9 @@ fn convert_attribute_value_with_meta(
             encoding,
         } if base.is_vlen_string_base() => {
             let is_scalar = attr.shape.is_empty();
-            let decoded =
-                read_vlen_string_attribute_lossless(attr, source, *padding, *encoding, true);
+            let decoded = read_vlen_string_attribute_lossless(
+                attr, source, *padding, *encoding, true, strict,
+            );
             let meta = NcAttrMeta {
                 raw_type: Some(NcType::String),
                 is_scalar: Some(is_scalar),
@@ -330,6 +332,7 @@ fn read_string_attribute_lossless(
     size: &hdf5_reader::StringSize,
     padding: hdf5_reader::StringPadding,
     encoding: hdf5_reader::StringEncoding,
+    strict: bool,
 ) -> Result<Vec<String>> {
     match size {
         hdf5_reader::StringSize::Fixed(len) => {
@@ -356,7 +359,7 @@ fn read_string_attribute_lossless(
                 .collect())
         }
         hdf5_reader::StringSize::Variable => {
-            read_vlen_string_attribute_lossless(attr, source, padding, encoding, false)
+            read_vlen_string_attribute_lossless(attr, source, padding, encoding, false, strict)
         }
     }
 }
@@ -374,14 +377,14 @@ pub(crate) fn read_dataset_attr_string_lossless(
             size,
             padding,
             encoding,
-        } => read_string_attribute_lossless(attr, source, size, *padding, *encoding)?,
+        } => read_string_attribute_lossless(attr, source, size, *padding, *encoding, true)?,
         Datatype::VarLen {
             base,
             kind: VarLenKind::String,
             padding,
             encoding,
         } if base.is_vlen_string_base() => {
-            read_vlen_string_attribute_lossless(attr, source, *padding, *encoding, true)?
+            read_vlen_string_attribute_lossless(attr, source, *padding, *encoding, true, true)?
         }
         other => {
             return Err(Error::InvalidData(format!(
@@ -405,6 +408,7 @@ fn read_vlen_string_attribute_lossless(
     padding: hdf5_reader::StringPadding,
     encoding: hdf5_reader::StringEncoding,
     is_byte_vlen: bool,
+    strict: bool,
 ) -> Result<Vec<String>> {
     // For `Datatype::String { Variable }`, `raw_data` always holds raw heap
     // references, so bypass `attr.decoded_strings` whenever a `source` is
@@ -427,12 +431,16 @@ fn read_vlen_string_attribute_lossless(
         let ref_size = source.vlen_reference_size()?;
         // For scalar byte-vlen string attributes, `hdf5-reader` replaces `raw_data`
         // with resolved bytes when heap lookup succeeded. If its length differs from
-        // a vlen reference slot (or resolving fails), decode `raw_data` directly.
+        // a vlen reference slot (or resolving fails in non-strict mode), decode directly.
         if attr.raw_data.len() == ref_size {
-            if let Ok(raw) = source.resolve_vlen_reference_bytes(&attr.raw_data, 1) {
-                return Ok(vec![crate::text::decode_hdf5_string_bytes(
-                    &raw, padding, encoding, None,
-                )]);
+            match source.resolve_vlen_reference_bytes(&attr.raw_data, 1) {
+                Ok(raw) => {
+                    return Ok(vec![crate::text::decode_hdf5_string_bytes(
+                        &raw, padding, encoding, None,
+                    )]);
+                }
+                Err(err) if strict => return Err(err),
+                Err(_) => {}
             }
         }
         return Ok(vec![crate::text::decode_hdf5_string_bytes(
@@ -603,5 +611,61 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(decoded, NcAttrValue::Chars("Universität".to_string()));
+    }
+
+    #[test]
+    fn float16_attribute_converts_to_floats() {
+        let attr = Attribute {
+            name: "half".to_string(),
+            datatype: Datatype::FloatingPoint {
+                size: 2,
+                byte_order: ByteOrder::LittleEndian,
+            },
+            shape: vec![2],
+            raw_data: [0x3C00u16, 0x4000u16]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            decoded_strings: None,
+        };
+        let decoded = convert_attribute_value(&attr, crate::NcMetadataMode::Strict)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, NcAttrValue::Floats(vec![1.0, 2.0]));
+    }
+
+    #[test]
+    fn dangling_scalar_byte_vlen_attribute_errors_in_strict_mode() {
+        let file = hdf5_reader::Hdf5File::from_bytes(include_bytes!(
+            "../../../../testdata/netcdf4/nc4_user_attribute_values.nc"
+        ))
+        .unwrap();
+        let group = file.root_group().unwrap();
+        let ref_size = 4 + usize::from(group.offset_size()) + 4;
+        let mut raw_ref = vec![0u8; ref_size];
+        raw_ref[..4].copy_from_slice(&4u32.to_le_bytes());
+        raw_ref[4 + usize::from(group.offset_size())..].copy_from_slice(&65535u32.to_le_bytes());
+        let attr = Attribute {
+            name: "dangling_scalar_byte_vlen".to_string(),
+            datatype: Datatype::VarLen {
+                base: Box::new(Datatype::FixedPoint {
+                    size: 1,
+                    signed: false,
+                    byte_order: ByteOrder::LittleEndian,
+                }),
+                kind: VarLenKind::String,
+                padding: hdf5_reader::StringPadding::NullTerminate,
+                encoding: hdf5_reader::StringEncoding::Utf8,
+            },
+            shape: vec![],
+            raw_data: raw_ref,
+            decoded_strings: None,
+        };
+        assert!(convert_attribute_value_with_source(
+            &attr,
+            crate::NcMetadataMode::Strict,
+            ValueSource::Group(&group),
+        )
+        .is_err());
     }
 }

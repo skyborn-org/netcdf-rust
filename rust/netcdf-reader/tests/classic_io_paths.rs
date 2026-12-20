@@ -81,7 +81,7 @@ fn build_synthetic_classic(format: NcFormat, n_t: usize, n_y: usize, n_x: usize)
     // Global numeric attributes exercising bulk BE decode.
     let attr_f64: Vec<f64> = (0..37).map(|i| i as f64 * 0.25 - 4.5).collect();
     let attr_i16: Vec<i16> = (0..33).map(|i| i as i16 * 3 - 20).collect();
-    let attr_i32: Vec<i32> = (0..17).map(|i| i as i32 * 100 - 500).collect();
+    let attr_i32: Vec<i32> = (0..17).map(|i| i * 100 - 500).collect();
     let attr_f32: Vec<f32> = (0..19).map(|i| i as f32 * 1.5 - 3.0).collect();
     let attr_i8: Vec<i8> = (0..21).map(|i| (i as i8) - 10).collect();
     let attr_u8: Vec<u8> = (0..23).map(|i| i as u8).collect();

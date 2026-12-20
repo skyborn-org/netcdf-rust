@@ -348,8 +348,32 @@ pub(crate) fn datatype_byte_order(datatype: &Datatype) -> Option<ByteOrder> {
     match datatype {
         Datatype::FixedPoint { byte_order, .. }
         | Datatype::FloatingPoint { byte_order, .. }
+        | Datatype::BFloat16 { byte_order }
+        | Datatype::Complex { byte_order, .. }
         | Datatype::Bitfield { byte_order, .. } => Some(*byte_order),
         Datatype::Enum { base, .. } | Datatype::Array { base, .. } => datatype_byte_order(base),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datatype_byte_order_reports_bfloat16_and_complex() {
+        assert_eq!(
+            datatype_byte_order(&Datatype::BFloat16 {
+                byte_order: ByteOrder::BigEndian,
+            }),
+            Some(ByteOrder::BigEndian)
+        );
+        assert_eq!(
+            datatype_byte_order(&Datatype::Complex {
+                component_size: 4,
+                byte_order: ByteOrder::LittleEndian,
+            }),
+            Some(ByteOrder::LittleEndian)
+        );
     }
 }

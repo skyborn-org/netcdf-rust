@@ -352,28 +352,35 @@ impl HttpRangeStorage {
         match resp.status {
             206 => {
                 check_identity_encoding(&resp, &self.url)?;
-                if let Some(cr) = resp.header("content-range") {
-                    let (span_opt, total_opt) =
-                        parse_content_range_header(cr).ok_or_else(|| {
-                            Error::InvalidData(format!(
-                                "HTTP 206 response for '{}' had invalid Content-Range '{cr}'",
-                                self.url
-                            ))
-                        })?;
-                    if let Some((start, end)) = span_opt {
-                        if start != offset || end != end_inclusive {
-                            return Err(Error::InvalidData(format!(
-                                "HTTP 206 Content-Range '{cr}' did not match requested {offset}-{end_inclusive}"
-                            )));
-                        }
-                    }
-                    if let Some(total) = total_opt {
-                        if total != self.len {
-                            return Err(Error::InvalidData(format!(
-                                "remote resource length changed ({} -> {total}) for '{}'",
-                                self.len, self.url
-                            )));
-                        }
+                let cr = resp.header("content-range").ok_or_else(|| {
+                    Error::InvalidData(format!(
+                        "HTTP 206 response for '{}' is missing Content-Range header for requested {offset}-{end_inclusive}",
+                        self.url
+                    ))
+                })?;
+                let (span_opt, total_opt) = parse_content_range_header(cr).ok_or_else(|| {
+                    Error::InvalidData(format!(
+                        "HTTP 206 response for '{}' had invalid Content-Range '{cr}'",
+                        self.url
+                    ))
+                })?;
+                let (start, end) = span_opt.ok_or_else(|| {
+                    Error::InvalidData(format!(
+                        "HTTP 206 response for '{}' had unsatisfied Content-Range '{cr}'",
+                        self.url
+                    ))
+                })?;
+                if start != offset || end != end_inclusive {
+                    return Err(Error::InvalidData(format!(
+                        "HTTP 206 Content-Range '{cr}' did not match requested {offset}-{end_inclusive}"
+                    )));
+                }
+                if let Some(total) = total_opt {
+                    if total != self.len {
+                        return Err(Error::InvalidData(format!(
+                            "remote resource length changed ({} -> {total}) for '{}'",
+                            self.len, self.url
+                        )));
                     }
                 }
                 if resp.body.len() != len {
@@ -648,5 +655,83 @@ impl NcFile {
             ));
             Self::open_async(cache, options).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netcdf_dap::DapResponse;
+
+    struct StaticResponseTransport {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl DapTransport for StaticResponseTransport {
+        fn execute(
+            &self,
+            _req: &DapRequest,
+            _limits: &DapLimits,
+        ) -> std::result::Result<DapResponse, netcdf_dap::error::Error> {
+            Ok(DapResponse {
+                status: self.status,
+                reason: "Partial Content".into(),
+                headers: self.headers.clone(),
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn http_206_requires_matching_content_range() {
+        let missing = Arc::new(StaticResponseTransport {
+            status: 206,
+            headers: vec![],
+            body: vec![1, 2, 3, 4],
+        });
+        let storage = HttpRangeStorage::with_known_len(
+            "http://example.invalid/a.nc",
+            8,
+            missing,
+            HttpRangeConfig::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            storage.fetch_exact_range(0, 4),
+            Err(Error::InvalidData(_))
+        ));
+
+        let unsatisfied = Arc::new(StaticResponseTransport {
+            status: 206,
+            headers: vec![("Content-Range".into(), "bytes */8".into())],
+            body: vec![1, 2, 3, 4],
+        });
+        let storage = HttpRangeStorage::with_known_len(
+            "http://example.invalid/a.nc",
+            8,
+            unsatisfied,
+            HttpRangeConfig::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            storage.fetch_exact_range(0, 4),
+            Err(Error::InvalidData(_))
+        ));
+
+        let valid = Arc::new(StaticResponseTransport {
+            status: 206,
+            headers: vec![("Content-Range".into(), "bytes 0-3/8".into())],
+            body: vec![1, 2, 3, 4],
+        });
+        let storage = HttpRangeStorage::with_known_len(
+            "http://example.invalid/a.nc",
+            8,
+            valid,
+            HttpRangeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(storage.fetch_exact_range(0, 4).unwrap(), vec![1, 2, 3, 4]);
     }
 }

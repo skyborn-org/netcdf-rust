@@ -272,6 +272,37 @@ impl PositionalReader {
     }
 }
 
+/// Guards held by an explicit read-only memory map backed by a disk file.
+pub struct MmapGuards {
+    pub filesystem_kind: FilesystemKind,
+    pub locking_mode: FileLockingMode,
+    pub _access_lease: FileAccessLease,
+    pub _lock_guard: Option<AdvisoryLockGuard>,
+}
+
+/// Acquire the read lease, filesystem kind, and optional advisory lock for a
+/// disk-backed memory map without reopening `file`.
+pub fn guard_mmap_file(
+    file: Arc<File>,
+    path: Option<&Path>,
+    policy: FileOpenPolicy,
+) -> Result<MmapGuards> {
+    let locking_mode = resolve_file_locking_mode(policy.locking, false)?;
+    let meta = read_open_metadata(&file, path)?;
+    let filesystem_kind = detect_filesystem_for_file(&file, path);
+    let display = path
+        .map(display_clean_path)
+        .unwrap_or_else(|| "<fd>".to_string());
+    let access_lease = global_registry().acquire(meta.file_id, AccessMode::Read, display)?;
+    let lock_guard = acquire_advisory_lock(file, locking_mode, false)?;
+    Ok(MmapGuards {
+        filesystem_kind,
+        locking_mode,
+        _access_lease: access_lease,
+        _lock_guard: lock_guard,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,35 +340,4 @@ mod tests {
         reader.read_exact_at(0, &mut buf).unwrap();
         assert_eq!(&buf, b"original");
     }
-}
-
-/// Guards held by an explicit read-only memory map backed by a disk file.
-pub struct MmapGuards {
-    pub filesystem_kind: FilesystemKind,
-    pub locking_mode: FileLockingMode,
-    pub _access_lease: FileAccessLease,
-    pub _lock_guard: Option<AdvisoryLockGuard>,
-}
-
-/// Acquire the read lease, filesystem kind, and optional advisory lock for a
-/// disk-backed memory map without reopening `file`.
-pub fn guard_mmap_file(
-    file: Arc<File>,
-    path: Option<&Path>,
-    policy: FileOpenPolicy,
-) -> Result<MmapGuards> {
-    let locking_mode = resolve_file_locking_mode(policy.locking, false)?;
-    let meta = read_open_metadata(&file, path)?;
-    let filesystem_kind = detect_filesystem_for_file(&file, path);
-    let display = path
-        .map(display_clean_path)
-        .unwrap_or_else(|| "<fd>".to_string());
-    let access_lease = global_registry().acquire(meta.file_id, AccessMode::Read, display)?;
-    let lock_guard = acquire_advisory_lock(file, locking_mode, false)?;
-    Ok(MmapGuards {
-        filesystem_kind,
-        locking_mode,
-        _access_lease: access_lease,
-        _lock_guard: lock_guard,
-    })
 }

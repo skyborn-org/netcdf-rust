@@ -589,12 +589,16 @@ impl Nc4File {
 
     /// Return the HDF5 filter pipeline descriptors configured on a variable,
     /// paired with canonical HDF Group registered filter names when known.
+    #[expect(
+        clippy::type_complexity,
+        reason = "public tuple layout preserves existing return signature"
+    )]
     pub fn variable_filters(
         &self,
         path: &str,
     ) -> Result<Vec<(u16, Option<&'static str>, Vec<u32>)>> {
         let normalized = normalize_dataset_path(path)?;
-        let dataset = self.hdf5.dataset(&normalized)?;
+        let dataset = self.hdf5.dataset(normalized)?;
         Ok(dataset
             .filters()
             .iter()

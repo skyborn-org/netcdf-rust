@@ -202,6 +202,9 @@ fn decompress_inner(
     }
 
     let size = desc.size();
+    if size == 0 {
+        return Err(filter_error("nbit descriptor size must be non-zero"));
+    }
     let total_size = element_count
         .checked_mul(size)
         .ok_or_else(|| filter_error("nbit output size overflowed"))?;
@@ -264,6 +267,9 @@ fn parse_desc_at(params: &[u32], index: &mut usize, depth: usize) -> Result<Type
         }
         NBIT_CLASS_ARRAY => {
             let size = next_usize(params, index, "nbit array size")?;
+            if size == 0 {
+                return Err(filter_error("nbit array size must be non-zero"));
+            }
             let base = parse_desc_at(params, index, child_depth)?;
             array_len(size, base.size())?;
             Ok(TypeDesc::Array {
@@ -273,6 +279,9 @@ fn parse_desc_at(params: &[u32], index: &mut usize, depth: usize) -> Result<Type
         }
         NBIT_CLASS_COMPOUND => {
             let size = next_usize(params, index, "nbit compound size")?;
+            if size == 0 {
+                return Err(filter_error("nbit compound size must be non-zero"));
+            }
             let member_count = next_usize(params, index, "nbit compound member count")?;
             // Each member needs at least an offset word and a class word.
             let remaining_words = params.len().saturating_sub(*index);
@@ -289,9 +298,13 @@ fn parse_desc_at(params: &[u32], index: &mut usize, depth: usize) -> Result<Type
             }
             Ok(TypeDesc::Compound { size, members })
         }
-        NBIT_CLASS_NOOP => Ok(TypeDesc::NoOp {
-            size: next_usize(params, index, "nbit no-op size")?,
-        }),
+        NBIT_CLASS_NOOP => {
+            let size = next_usize(params, index, "nbit no-op size")?;
+            if size == 0 {
+                return Err(filter_error("nbit no-op size must be non-zero"));
+            }
+            Ok(TypeDesc::NoOp { size })
+        }
         _ => Err(filter_error("nbit encountered an unknown descriptor class")),
     }
 }
@@ -639,5 +652,28 @@ mod tests {
         let params = vec![6u32, 0, 1, NBIT_CLASS_COMPOUND, 4, u32::MAX];
         let err = decompress(&[0; 4], &params).unwrap_err();
         assert!(err.to_string().contains("member count"));
+    }
+
+    #[test]
+    fn zero_size_descriptors_are_rejected_before_looping() {
+        let noop = vec![5u32, 0, u32::MAX, NBIT_CLASS_NOOP, 0];
+        assert!(decompress(&[], &noop).is_err());
+
+        let compound = vec![6u32, 0, u32::MAX, NBIT_CLASS_COMPOUND, 0, 0];
+        assert!(decompress(&[], &compound).is_err());
+
+        let array = vec![
+            10u32,
+            0,
+            u32::MAX,
+            NBIT_CLASS_ARRAY,
+            0,
+            NBIT_CLASS_ATOMIC,
+            1,
+            NBIT_ORDER_LE,
+            8,
+            0,
+        ];
+        assert!(decompress(&[], &array).is_err());
     }
 }

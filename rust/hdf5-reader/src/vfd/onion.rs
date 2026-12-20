@@ -15,13 +15,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use hdf5_core::{SecurityLimits, SecurityState};
+
 use crate::checksum::fletcher32;
 use crate::error::{Error, Result};
 use crate::io::{u64_to_usize, usize_to_u64, Cursor};
 use crate::storage::{DynStorage, Storage, StorageBuffer};
 use crate::vfd::{
-    check_virtual_range, open_required_confined_file, read_or_zero_fill, read_range_via_into,
-    split_parent_and_name,
+    check_virtual_range, open_required_confined_file_with_security, open_vfd_hdf5_with_state,
+    read_or_zero_fill, read_range_via_into, split_parent_and_name,
 };
 use crate::{Hdf5File, OpenOptions};
 
@@ -127,12 +129,27 @@ impl OnionStorage {
     /// Open `hdf5_path` together with its companion `<hdf5_path>.onion` file
     /// at the requested `revision`.
     pub fn open(hdf5_path: impl AsRef<Path>, revision: OnionRevision) -> Result<Self> {
-        let hdf5_path = hdf5_path.as_ref();
+        Self::open_with_security(
+            hdf5_path.as_ref(),
+            revision,
+            DEFAULT_MAX_ONION_METADATA_BYTES,
+            None,
+        )
+    }
+
+    fn open_with_security(
+        hdf5_path: &Path,
+        revision: OnionRevision,
+        max_metadata_bytes: usize,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Self> {
         let (dir, name) = split_parent_and_name(hdf5_path, "onion origin")?;
         let onion_name = format!("{name}.onion");
-        let origin = open_required_confined_file(dir, name, "onion origin")?;
-        let onion = open_required_confined_file(dir, &onion_name, "onion history")?;
-        Self::from_storages(origin, onion, revision)
+        let origin =
+            open_required_confined_file_with_security(dir, name, "onion origin", security)?;
+        let onion =
+            open_required_confined_file_with_security(dir, &onion_name, "onion history", security)?;
+        Self::from_storages_with_limit(origin, onion, revision, max_metadata_bytes)
     }
 
     /// Open explicit origin and `.onion` companion paths (each confined to its
@@ -145,8 +162,18 @@ impl OnionStorage {
         let (origin_dir, origin_name) =
             split_parent_and_name(origin_path.as_ref(), "onion origin")?;
         let (onion_dir, onion_name) = split_parent_and_name(onion_path.as_ref(), "onion history")?;
-        let origin = open_required_confined_file(origin_dir, origin_name, "onion origin")?;
-        let onion = open_required_confined_file(onion_dir, onion_name, "onion history")?;
+        let origin = open_required_confined_file_with_security(
+            origin_dir,
+            origin_name,
+            "onion origin",
+            None,
+        )?;
+        let onion = open_required_confined_file_with_security(
+            onion_dir,
+            onion_name,
+            "onion history",
+            None,
+        )?;
         Self::from_storages(origin, onion, revision)
     }
 
@@ -201,8 +228,17 @@ impl OnionStorage {
         revision: OnionRevision,
         options: OpenOptions,
     ) -> Result<Hdf5File> {
-        let storage = Self::open(hdf5_path, revision)?;
-        Hdf5File::from_storage_with_options(Arc::new(storage), options)
+        let state = Arc::new(SecurityState::new());
+        let max_metadata_bytes = DEFAULT_MAX_ONION_METADATA_BYTES
+            .min(options.max_read_bytes)
+            .min(options.security_limits.max_total_alloc_bytes);
+        let storage = Self::open_with_security(
+            hdf5_path.as_ref(),
+            revision,
+            max_metadata_bytes,
+            Some((&options.security_limits, &state)),
+        )?;
+        open_vfd_hdf5_with_state(Arc::new(storage), options, state)
     }
 
     /// Return the currently selected revision's metadata.

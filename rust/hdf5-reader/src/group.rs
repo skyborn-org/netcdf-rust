@@ -393,13 +393,17 @@ impl Group {
         // stored in the shared object header message (SOHM) table, so the
         // group attribute path supports the same sharing the dataset path does.
         let header = self.cached_header(self.address)?;
-        Ok(collect_attribute_messages_storage(
+        collect_attribute_messages_storage(
             &header,
             self.context.storage.as_ref(),
             self.offset_size(),
             self.length_size(),
             Some(self.context.filter_registry.as_ref()),
             self.context.security_limits.max_attrs_per_object,
+            Some((
+                &self.context.security_limits,
+                self.context.security_state.as_ref(),
+            )),
         )?
         .into_iter()
         .map(|attr| {
@@ -440,7 +444,7 @@ impl Group {
                 decoded_strings,
             })
         })
-        .collect::<Result<Vec<_>>>()?)
+        .collect::<Result<Vec<_>>>()
     }
 
     /// Find an attribute by name.
@@ -722,7 +726,9 @@ impl Group {
                     "old-style group revisits symbol table node at offset {snod_address:#x}"
                 )));
             }
-            let prefix = self.context.read_range(*snod_address, header_len)?;
+            let prefix = self
+                .context
+                .read_metadata_range(*snod_address, header_len)?;
             let mut prefix_cursor = Cursor::new(prefix.as_ref());
             let sig = prefix_cursor.read_bytes(4)?;
             if sig != *b"SNOD" {
@@ -768,7 +774,7 @@ impl Group {
                 node_len as u64,
                 "symbol table node traversal",
             )?;
-            let bytes = self.context.read_range(*snod_address, node_len)?;
+            let bytes = self.context.read_metadata_range(*snod_address, node_len)?;
             let mut cursor = Cursor::new(bytes.as_ref());
             let snod = crate::symbol_table::SymbolTableNode::parse(
                 &mut cursor,
@@ -780,7 +786,10 @@ impl Group {
                 if heap_bytes.is_none() {
                     let len = usize::try_from(heap.data_segment_size)
                         .map_err(|_| Error::InvalidData("heap segment exceeds usize".into()))?;
-                    heap_bytes = Some(self.context.read_range(heap.data_segment_address, len)?);
+                    heap_bytes = Some(
+                        self.context
+                            .read_metadata_range(heap.data_segment_address, len)?,
+                    );
                 }
                 let heap_segment = heap_bytes
                     .as_ref()
@@ -845,13 +854,17 @@ impl Group {
                 _ => continue,
             };
 
-            let managed_bytes = heap.get_object_storage_cached_with_registry(
+            let managed_bytes = heap.get_object_storage_cached_with_security(
                 heap_id,
                 self.context.storage.as_ref(),
                 self.offset_size(),
                 self.length_size(),
                 &mut direct_block_cache,
                 Some(self.context.filter_registry.as_ref()),
+                Some((
+                    &self.context.security_limits,
+                    self.context.security_state.as_ref(),
+                )),
             )?;
 
             let mut link_cursor = Cursor::new(&managed_bytes);
@@ -904,13 +917,17 @@ impl Group {
                 continue;
             };
 
-            let managed_bytes = heap.get_object_storage_cached_with_registry(
+            let managed_bytes = heap.get_object_storage_cached_with_security(
                 heap_id,
                 self.context.storage.as_ref(),
                 self.offset_size(),
                 self.length_size(),
                 &mut direct_block_cache,
                 Some(self.context.filter_registry.as_ref()),
+                Some((
+                    &self.context.security_limits,
+                    self.context.security_state.as_ref(),
+                )),
             )?;
 
             let mut link_cursor = Cursor::new(&managed_bytes);

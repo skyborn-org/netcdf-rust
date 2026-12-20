@@ -21,6 +21,7 @@
 
 use std::sync::Arc;
 
+use hdf5_core::{SecurityLimits, SecurityState};
 use lru::LruCache;
 
 use crate::error::{Error, Result};
@@ -126,7 +127,14 @@ impl GlobalHeapCollection {
             let obj_len = usize::try_from(obj_size).map_err(|_| {
                 Error::InvalidData("global heap object size exceeds platform usize capacity".into())
             })?;
-            let data = cursor.read_bytes(obj_len)?.to_vec();
+            let raw_slice = cursor.read_bytes(obj_len)?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(obj_len).map_err(|_| {
+                Error::ResourceLimit(format!(
+                    "failed to allocate {obj_len} bytes for global heap object"
+                ))
+            })?;
+            data.extend_from_slice(raw_slice);
 
             // Object data is padded to an 8-byte boundary.
             let padding = obj_size.wrapping_neg() & 7;
@@ -151,7 +159,34 @@ impl GlobalHeapCollection {
         offset_size: u8,
         length_size: u8,
     ) -> Result<Self> {
+        Self::parse_at_storage_with_security(
+            storage,
+            address,
+            offset_size,
+            length_size,
+            usize::MAX,
+            None,
+            None,
+        )
+    }
+
+    /// Parse a global heap collection from random-access storage while enforcing
+    /// `max_read_bytes` and optional [`SecurityLimits`] / [`SecurityState`].
+    pub(crate) fn parse_at_storage_with_security(
+        storage: &dyn Storage,
+        address: u64,
+        offset_size: u8,
+        length_size: u8,
+        max_read_bytes: usize,
+        security_limits: Option<&SecurityLimits>,
+        security_state: Option<&SecurityState>,
+    ) -> Result<Self> {
         let header_len = 8usize.saturating_add(usize::from(length_size));
+        if header_len > max_read_bytes {
+            return Err(Error::ResourceLimit(format!(
+                "global heap header ({header_len} bytes) exceeds max_read_bytes ({max_read_bytes})"
+            )));
+        }
         let header = storage.read_range(address, header_len)?;
         let mut cursor = Cursor::new(header.as_ref());
         let sig = cursor.read_bytes(4)?;
@@ -169,6 +204,16 @@ impl GlobalHeapCollection {
         let collection_len = usize::try_from(collection_size).map_err(|_| {
             Error::InvalidData("global heap collection exceeds platform usize capacity".into())
         })?;
+        if collection_len > max_read_bytes {
+            return Err(Error::ResourceLimit(format!(
+                "global heap collection ({collection_len} bytes) exceeds max_read_bytes ({max_read_bytes})"
+            )));
+        }
+        if let (Some(limits), Some(state)) = (security_limits, security_state) {
+            state
+                .try_reserve_alloc(collection_len, limits)
+                .map_err(Error::ResourceLimit)?;
+        }
         let bytes = storage.read_range(address, collection_len)?;
         let mut full_cursor = Cursor::new(bytes.as_ref());
         Self::parse(&mut full_cursor, offset_size, length_size)
@@ -218,18 +263,23 @@ impl GlobalHeapCache {
         self.collections.get(&address).cloned()
     }
 
-    /// Cache `collection`, evicting the least recently used others once over budget. The
-    /// newest collection always stays, however large, because the next element of the read
-    /// that loaded it most likely needs it again.
+    /// Cache `collection`, evicting the least recently used entries once over
+    /// budget. Collections larger than `max_bytes` are not retained.
     pub(crate) fn insert(&mut self, address: u64, collection: Arc<GlobalHeapCollection>) {
-        self.bytes = self.bytes.saturating_add(collection.data_bytes());
-        if let Some(replaced) = self.collections.put(address, collection) {
+        let new_bytes = collection.data_bytes();
+        if let Some(replaced) = self.collections.pop(&address) {
             self.bytes = self.bytes.saturating_sub(replaced.data_bytes());
         }
-        while self.bytes > self.max_bytes && self.collections.len() > 1 {
-            if let Some((_, evicted)) = self.collections.pop_lru() {
-                self.bytes = self.bytes.saturating_sub(evicted.data_bytes());
-            }
+        if new_bytes > self.max_bytes {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(new_bytes);
+        let _ = self.collections.put(address, collection);
+        while self.bytes > self.max_bytes {
+            let Some((_, evicted)) = self.collections.pop_lru() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted.data_bytes());
         }
     }
 }
@@ -313,12 +363,15 @@ mod tests {
     }
 
     #[test]
-    fn cache_keeps_a_collection_larger_than_its_budget() {
+    fn cache_rejects_a_collection_larger_than_its_budget() {
         let mut cache = GlobalHeapCache::with_max_bytes(10);
         cache.insert(1, collection(&[(1, &[0; 4])]));
         cache.insert(2, collection(&[(1, &[0; 64])]));
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        cache.insert(1, collection(&[(1, &[0; 64])]));
         assert!(cache.get(1).is_none());
-        assert!(cache.get(2).is_some());
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
@@ -435,5 +488,27 @@ mod tests {
             GlobalHeapCollection::parse(&mut cursor, 8, 8),
             Err(Error::UnsupportedGlobalHeapVersion(2))
         ));
+    }
+
+    #[test]
+    fn parse_at_storage_enforces_read_and_alloc_limits() {
+        let data = build_gcol(&[(1, 1, &[b'a'; 32])], 8);
+        let storage = crate::storage::BytesStorage::new(data.clone());
+        let err =
+            GlobalHeapCollection::parse_at_storage_with_security(&storage, 0, 8, 8, 24, None, None);
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
+
+        let limits = SecurityLimits::untrusted().with_max_total_alloc_bytes(24);
+        let state = SecurityState::new();
+        let err = GlobalHeapCollection::parse_at_storage_with_security(
+            &storage,
+            0,
+            8,
+            8,
+            usize::MAX,
+            Some(&limits),
+            Some(&state),
+        );
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
     }
 }
