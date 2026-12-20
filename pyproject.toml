@@ -54,6 +54,11 @@ dev = [
     "dask",
     "mypy>=1.10",
 ]
+arrow = ["pyarrow>=14.0"]
+parquet = ["pyarrow>=14.0"]
+polars = ["polars>=1.0"]
+duckdb = ["duckdb>=1.0"]
+virtualizarr = ["virtualizarr>=2.0", "zarr>=3.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/skyborn-org/netcdf-rust"
@@ -143,5 +148,13 @@ module = [
     "fsspec.*",
     "obstore",
     "obstore.*",
+    "pyarrow",
+    "pyarrow.*",
+    "polars",
+    "polars.*",
+    "duckdb",
+    "duckdb.*",
+    "virtualizarr",
+    "virtualizarr.*",
 ]
 ignore_missing_imports = true

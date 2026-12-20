@@ -91,7 +91,7 @@ pub use io_guard::{
 };
 pub use manifest::{
     map_filters_to_zarr, ChunkManifest, ChunkSpan, ManifestChunk, ManifestLayout, ZarrCodec,
-    ZarrFilterMapping,
+    ZarrCodecValue, ZarrFilterMapping,
 };
 pub use messages::datatype::Datatype;
 pub use messages::file_space_info::{FileSpaceInfoMessage, FileSpaceStrategy};

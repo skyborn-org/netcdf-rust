@@ -6,10 +6,11 @@ use std::sync::Arc;
 use netcdf_reader::{
     BatchPolicy, BatchSelection, BatchValue, ChunkCacheConfig, ChunkCacheStats, HeaderCacheStats,
     NcAttrMeta, NcByteOrder, NcChunkManifest, NcFile, NcStringCharset, NcStringPadding, NcType,
-    ReadRequest, ZarrCodec, DEFAULT_BATCH_MAX_MEMORY_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    ReadRequest, ZarrCodec, ZarrCodecValue, DEFAULT_BATCH_MAX_MEMORY_BYTES,
+    DEFAULT_COALESCE_MAX_SPAN_BYTES,
 };
 use numpy::{IntoPyArray, PyArray1};
-use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
@@ -113,8 +114,11 @@ pub(crate) fn attr_meta_to_py_dict<'py>(
 fn codec_to_py_dict<'py>(py: Python<'py>, codec: &ZarrCodec) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("id", codec.id())?;
-    for (k, v) in codec.params() {
-        d.set_item(k, v)?;
+    for (k, v) in codec.params_typed() {
+        match v {
+            ZarrCodecValue::Int(i) => d.set_item(k, i)?,
+            ZarrCodecValue::Str(s) => d.set_item(k, s)?,
+        }
     }
     Ok(d)
 }
@@ -365,17 +369,29 @@ pub(crate) const DEFAULT_MANIFEST_MAX_OPEN_FILES: usize = 64;
 
 /// Extract metadata-only manifests for one or more files in parallel without
 /// reading payload bytes. Honors `max_open_files` by processing in bounded waves.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors public Python extract_chunk_manifests keyword signature"
+)]
 #[pyfunction]
-#[pyo3(signature = (paths, variables=None, parallel=true, max_open_files=None))]
+#[pyo3(signature = (paths, variables=None, parallel=true, max_open_files=None, num_threads=None, virtual_chunk_bytes=None, max_entries=None))]
 fn extract_chunk_manifests<'py>(
     py: Python<'py>,
     paths: Vec<String>,
     variables: Option<Vec<String>>,
     parallel: bool,
     max_open_files: Option<usize>,
+    num_threads: Option<usize>,
+    virtual_chunk_bytes: Option<u64>,
+    max_entries: Option<usize>,
 ) -> PyResult<Py<PyList>> {
     if paths.is_empty() {
         return Ok(PyList::empty(py).unbind());
+    }
+    if let Some(t) = num_threads {
+        if t == 0 {
+            return Err(PyValueError::new_err("num_threads must be >= 1"));
+        }
     }
     let window = max_open_files
         .unwrap_or(DEFAULT_MANIFEST_MAX_OPEN_FILES)
@@ -394,16 +410,29 @@ fn extract_chunk_manifests<'py>(
                         let mut list = if let Some(ref filter) = vars_filter {
                             let mut out = Vec::new();
                             for v in filter {
-                                out.push(file.variable_manifest(v)?);
+                                out.push(
+                                    file.variable_manifest_with_options(v, virtual_chunk_bytes)?,
+                                );
                             }
                             out.sort_by(|a, b| a.variable_name.cmp(&b.variable_name));
                             out
                         } else {
-                            file.all_variable_manifests()?
+                            file.all_variable_manifests_with_options(virtual_chunk_bytes)?
                                 .into_iter()
                                 .map(|(_, m)| m)
                                 .collect()
                         };
+                        if let Some(limit) = max_entries {
+                            for m in &list {
+                                if m.chunks.len() > limit {
+                                    return Err(netcdf_reader::Error::InvalidData(format!(
+                                        "manifest for '{}' has {} chunks, exceeding limit {limit}",
+                                        m.variable_name,
+                                        m.chunks.len()
+                                    )));
+                                }
+                            }
+                        }
                         if list.len() > 1 {
                             list.sort_by(|a, b| a.variable_name.cmp(&b.variable_name));
                         }
@@ -413,10 +442,13 @@ fn extract_chunk_manifests<'py>(
                 let mut all_out = Vec::with_capacity(paths.len());
                 for chunk in paths.chunks(window) {
                     if parallel && chunk.len() > 1 {
-                        let workers = std::thread::available_parallelism()
+                        let default_workers = std::thread::available_parallelism()
                             .map(|n| n.get())
-                            .unwrap_or(4)
-                            .min(chunk.len());
+                            .unwrap_or(4);
+                        let workers = num_threads
+                            .unwrap_or(default_workers)
+                            .min(chunk.len())
+                            .max(1);
                         let next_idx = std::sync::atomic::AtomicUsize::new(0);
                         let results_mutex = std::sync::Mutex::new(
                             (0..chunk.len())
@@ -457,7 +489,7 @@ fn extract_chunk_manifests<'py>(
                 Ok(all_out)
             },
         )
-        .map_err(|e| PyOSError::new_err(e.to_string()))?;
+        .map_err(nc_err_to_py)?;
 
     let out = PyList::empty(py);
     for (path, manifests) in extracted {

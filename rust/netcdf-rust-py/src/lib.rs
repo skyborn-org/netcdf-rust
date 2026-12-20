@@ -18,6 +18,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyTuple};
 
 mod archive;
+mod arrow_ffi;
+mod arrow_stream;
 mod batch_manifest;
 mod catalog;
 mod cdl;
@@ -25,7 +27,9 @@ mod cf;
 mod cf_lint;
 mod compare;
 mod compat_write;
+mod diagnostics;
 mod dlpack;
+mod exceptions;
 mod filters;
 mod indexing;
 mod mf;
@@ -33,31 +37,7 @@ mod ops;
 mod planner;
 mod remote;
 
-pub(crate) fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
-    match &err {
-        netcdf_reader::Error::VariableNotFound(_)
-        | netcdf_reader::Error::GroupNotFound(_)
-        | netcdf_reader::Error::DimensionNotFound(_)
-        | netcdf_reader::Error::AttributeNotFound(_) => PyKeyError::new_err(err.to_string()),
-        netcdf_reader::Error::TypeMismatch { .. } => PyTypeError::new_err(err.to_string()),
-        netcdf_reader::Error::InvalidData(_)
-        | netcdf_reader::Error::InvalidMagic
-        | netcdf_reader::Error::UnsupportedVersion(_)
-        | netcdf_reader::Error::UnsupportedFeature(_) => PyValueError::new_err(err.to_string()),
-        netcdf_reader::Error::Guard(GuardError::InvalidPolicy(_)) => {
-            PyValueError::new_err(err.to_string())
-        }
-        netcdf_reader::Error::UnexpectedEof { .. }
-        | netcdf_reader::Error::Hdf5(netcdf_reader::hdf5_error::Error::UnexpectedEof { .. })
-        | netcdf_reader::Error::Io(_)
-        | netcdf_reader::Error::Guard(
-            GuardError::FileModifiedExternally { .. }
-            | GuardError::LockFailed { .. }
-            | GuardError::Io(_),
-        ) => PyOSError::new_err(err.to_string()),
-        _ => PyRuntimeError::new_err(err.to_string()),
-    }
-}
+pub(crate) use exceptions::nc_err_to_py;
 
 pub(crate) fn format_str(fmt: NcFormat) -> &'static str {
     match fmt {
@@ -2828,6 +2808,27 @@ impl NcFileHandle {
             self.effective_threads(),
         )
     }
+
+    #[pyo3(signature = (name, group_path=None, selections=None, mask_fill=true, scale_values=true, nan_as_null=false))]
+    fn variable_to_arrow(
+        &self,
+        name: &str,
+        group_path: Option<&str>,
+        selections: Option<Vec<(bool, u64, u64, u64)>>,
+        mask_fill: bool,
+        scale_values: bool,
+        nan_as_null: bool,
+    ) -> PyResult<arrow_ffi::ArrowArrayHolder> {
+        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
+        arrow_stream::variable_to_arrow_holder(
+            &self.file,
+            &full_path,
+            parsed.map(|(sel, _)| sel),
+            mask_fill,
+            scale_values,
+            nan_as_null,
+        )
+    }
 }
 
 type OptionalSelection = Option<(NcSliceInfo, Vec<usize>)>;
@@ -2855,6 +2856,8 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NcFileHandle>()?;
     archive::register(m)?;
+    arrow_ffi::register(m)?;
+    arrow_stream::register(m)?;
     batch_manifest::register(m)?;
     catalog::register(m)?;
     cdl::register(m)?;
@@ -2862,7 +2865,9 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cf_lint::register(m)?;
     compare::register(m)?;
     compat_write::register(m)?;
+    diagnostics::register(m)?;
     dlpack::register(m)?;
+    exceptions::register(m)?;
     filters::register(m)?;
     mf::register(m)?;
     ops::register(m)?;

@@ -39,6 +39,9 @@ def chunk_manifest(
     *,
     parallel: bool = True,
     max_open_files: int | None = None,
+    num_threads: int | None = None,
+    virtual_chunk_bytes: int | None = None,
+    max_entries: int | None = None,
 ) -> dict[str, dict[str, Any]] | dict[str, dict[str, dict[str, Any]]]:
     """Extract metadata-only chunk manifests without reading payload bytes.
 
@@ -51,6 +54,8 @@ def chunk_manifest(
     """
     if max_open_files is not None and max_open_files < 1:
         raise ValueError(f"max_open_files must be >= 1, got {max_open_files}")
+    if num_threads is not None and num_threads < 1:
+        raise ValueError(f"num_threads must be >= 1, got {num_threads}")
     var_list = list(variables) if variables is not None else None
     is_single = isinstance(path_or_paths, (str, os.PathLike))
     if isinstance(path_or_paths, (str, os.PathLike)):
@@ -62,6 +67,9 @@ def chunk_manifest(
         variables=var_list,
         parallel=parallel,
         max_open_files=max_open_files,
+        num_threads=num_threads,
+        virtual_chunk_bytes=virtual_chunk_bytes,
+        max_entries=max_entries,
     )
     result: dict[str, dict[str, dict[str, Any]]] = {}
     for file_path, per_var in raw:
@@ -135,11 +143,24 @@ def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict
     return global_attrs, var_attrs
 
 
-def _fill_value_for_json(manifest: dict[str, Any]) -> Any:
-    raw = manifest.get("fill_value")
+def _decode_fill_value_raw(
+    raw: bytes | None,
+    dtype_tag: str,
+    byte_order: str | None,
+    *,
+    strict_v2: bool,
+) -> Any:
     if raw is None:
         return None
-    dt = np.dtype(_zarr_dtype_string(str(manifest["dtype"]), manifest.get("byte_order")))
+    if strict_v2:
+        dt = np.dtype(_zarr_dtype_string(dtype_tag, byte_order))
+    elif dtype_tag in ("i1", "u1", "S1"):
+        dt = np.dtype(f"|{dtype_tag}")
+    elif dtype_tag in _PRIMITIVE_ZARR_DTYPES and dtype_tag != "string":
+        prefix = byte_order if byte_order in ("<", ">") else "<"
+        dt = np.dtype(f"{prefix}{dtype_tag}")
+    else:
+        return base64.b64encode(raw).decode("ascii")
     if len(raw) == dt.itemsize and dt.kind in ("i", "u", "f"):
         val = np.frombuffer(raw, dtype=dt)[0].item()
         if isinstance(val, float):
@@ -151,6 +172,15 @@ def _fill_value_for_json(manifest: dict[str, Any]) -> Any:
                 return "-Infinity"
         return val
     return base64.b64encode(raw).decode("ascii")
+
+
+def _fill_value_for_json(manifest: dict[str, Any]) -> Any:
+    return _decode_fill_value_raw(
+        manifest.get("fill_value"),
+        str(manifest["dtype"]),
+        manifest.get("byte_order"),
+        strict_v2=True,
+    )
 
 
 def to_kerchunk_refs(
@@ -273,7 +303,7 @@ class NetcdfRustParser:
         _ = registry
         refs = self.to_refs(url)
         try:
-            from virtualizarr.parsers.kerchunk import KerchunkJSONParser  # type: ignore[import-not-found]
+            from virtualizarr.parsers.kerchunk import KerchunkJSONParser
         except (ImportError, ModuleNotFoundError):
             return refs
         return KerchunkJSONParser()(refs)

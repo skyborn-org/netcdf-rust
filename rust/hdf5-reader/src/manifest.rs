@@ -6,10 +6,12 @@
 
 use crate::error::{ByteOrder, Error, Result};
 use crate::filters::{
-    resolve_shuffle_width, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZ4, FILTER_SHUFFLE,
+    resolve_shuffle_width, FILTER_BLOSC, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FLETCHER32,
+    FILTER_LZ4, FILTER_SHUFFLE, FILTER_ZSTD,
 };
 use crate::messages::datatype::Datatype;
 use crate::messages::filter_pipeline::FilterDescription;
+use hdf5_core::blosc::BloscCname;
 
 /// Storage layout category recorded in a [`ChunkManifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,13 +66,38 @@ impl ManifestChunk {
     }
 }
 
+/// JSON-compatible codec parameter value emitted by [`ZarrCodec::params_typed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZarrCodecValue {
+    Int(u64),
+    Str(&'static str),
+}
+
 /// Zarr / numcodecs codec equivalent for an HDF5 filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZarrCodec {
-    Zlib { level: u32 },
-    Shuffle { elementsize: usize },
+    Zlib {
+        level: u32,
+    },
+    Shuffle {
+        elementsize: usize,
+    },
     Fletcher32,
-    Lz4 { acceleration: u32 },
+    Lz4 {
+        acceleration: u32,
+    },
+    Zstd {
+        level: u32,
+    },
+    Bz2 {
+        level: u32,
+    },
+    Blosc {
+        cname: &'static str,
+        clevel: u32,
+        shuffle: u32,
+        blocksize: u32,
+    },
 }
 
 impl ZarrCodec {
@@ -81,16 +108,50 @@ impl ZarrCodec {
             ZarrCodec::Shuffle { .. } => "shuffle",
             ZarrCodec::Fletcher32 => "fletcher32",
             ZarrCodec::Lz4 { .. } => "lz4",
+            ZarrCodec::Zstd { .. } => "zstd",
+            ZarrCodec::Bz2 { .. } => "bz2",
+            ZarrCodec::Blosc { .. } => "blosc",
         }
     }
 
     /// Return the numcodecs JSON-compatible `(key, integer_value)` parameter list.
     pub fn params(&self) -> Vec<(&'static str, u64)> {
+        self.params_typed()
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                ZarrCodecValue::Int(i) => Some((k, i)),
+                ZarrCodecValue::Str(_) => None,
+            })
+            .collect()
+    }
+
+    /// Return the full typed numcodecs JSON-compatible parameter list.
+    pub fn params_typed(&self) -> Vec<(&'static str, ZarrCodecValue)> {
         match self {
-            ZarrCodec::Zlib { level } => vec![("level", u64::from(*level))],
-            ZarrCodec::Shuffle { elementsize } => vec![("elementsize", *elementsize as u64)],
+            ZarrCodec::Zlib { level } => vec![("level", ZarrCodecValue::Int(u64::from(*level)))],
+            ZarrCodec::Shuffle { elementsize } => {
+                vec![("elementsize", ZarrCodecValue::Int(*elementsize as u64))]
+            }
             ZarrCodec::Fletcher32 => Vec::new(),
-            ZarrCodec::Lz4 { acceleration } => vec![("acceleration", u64::from(*acceleration))],
+            ZarrCodec::Lz4 { acceleration } => {
+                vec![(
+                    "acceleration",
+                    ZarrCodecValue::Int(u64::from(*acceleration)),
+                )]
+            }
+            ZarrCodec::Zstd { level } => vec![("level", ZarrCodecValue::Int(u64::from(*level)))],
+            ZarrCodec::Bz2 { level } => vec![("level", ZarrCodecValue::Int(u64::from(*level)))],
+            ZarrCodec::Blosc {
+                cname,
+                clevel,
+                shuffle,
+                blocksize,
+            } => vec![
+                ("cname", ZarrCodecValue::Str(cname)),
+                ("clevel", ZarrCodecValue::Int(u64::from(*clevel))),
+                ("shuffle", ZarrCodecValue::Int(u64::from(*shuffle))),
+                ("blocksize", ZarrCodecValue::Int(u64::from(*blocksize))),
+            ],
         }
     }
 }
@@ -145,6 +206,49 @@ pub fn map_filters_to_zarr(
                     ));
                 }
                 compressor = Some(ZarrCodec::Lz4 { acceleration });
+            }
+            FILTER_ZSTD => {
+                let level = filter.client_data.first().copied().unwrap_or(3);
+                if compressor.is_some() {
+                    return Err(Error::InvalidData(
+                        "multiple compressors cannot be mapped to a single Zarr compressor".into(),
+                    ));
+                }
+                compressor = Some(ZarrCodec::Zstd { level });
+            }
+            FILTER_BZIP2 => {
+                let level = filter.client_data.first().copied().unwrap_or(5);
+                if level > 9 {
+                    return Err(Error::InvalidData(format!(
+                        "bzip2 compression level {level} is outside 0..=9"
+                    )));
+                }
+                if compressor.is_some() {
+                    return Err(Error::InvalidData(
+                        "multiple compressors cannot be mapped to a single Zarr compressor".into(),
+                    ));
+                }
+                compressor = Some(ZarrCodec::Bz2 { level });
+            }
+            FILTER_BLOSC => {
+                if compressor.is_some() {
+                    return Err(Error::InvalidData(
+                        "multiple compressors cannot be mapped to a single Zarr compressor".into(),
+                    ));
+                }
+                let blocksize = filter.client_data.get(3).copied().unwrap_or(0);
+                let clevel = filter.client_data.get(4).copied().unwrap_or(5);
+                let shuffle = filter.client_data.get(5).copied().unwrap_or(1);
+                let compcode = filter.client_data.get(6).copied().unwrap_or(0);
+                let cname = BloscCname::from_hdf5_compcode(compcode)
+                    .map_err(|e| Error::UnsupportedFilter(e.to_string()))?
+                    .as_str();
+                compressor = Some(ZarrCodec::Blosc {
+                    cname,
+                    clevel,
+                    shuffle,
+                    blocksize,
+                });
             }
             other => {
                 return Err(Error::UnsupportedFilter(format!(
