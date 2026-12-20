@@ -24,7 +24,7 @@ use netcdf_nczarr::codec::zstd as nczarr_zstd;
 use netcdf_nczarr::key::validate_store_key;
 
 use crate::error::{Error, Result};
-use crate::{detect_format_past_user_block, HDF5_MAGIC};
+use crate::{detect_format, detect_hdf5_user_block, NcFormat, HDF5_MAGIC};
 
 /// Environment variable overriding the default per-member decompression limit in bytes.
 pub const MAX_ARCHIVE_BYTES_ENV: &str = "NETCDFRUST_MAX_ARCHIVE_BYTES";
@@ -487,24 +487,49 @@ pub(crate) fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> Result<usiz
     Ok(filled)
 }
 
+/// Detect plain NetCDF/HDF5 magic at offset 0 first, then archive/compression magic
+/// (including TAR headers at offset 0), and only then HDF5 user-block offsets (512, 1024, ...).
+///
+/// Checking archive magic before HDF5 user-block offsets prevents a plain `.tar` whose
+/// first member is a NetCDF-4/HDF5 file (magic at offset 512) from being misclassified as
+/// a plain HDF5 file with a 512-byte user block.
+pub(crate) fn detect_plain_or_container<F>(
+    prefix: &[u8],
+    total_len: u64,
+    mut read_at: F,
+) -> Result<(ContainerKind, Option<(NcFormat, u64)>)>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>>,
+{
+    match detect_format(prefix) {
+        Ok(fmt) => return Ok((ContainerKind::Plain, Some((fmt, 0)))),
+        Err(Error::InvalidMagic) => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(kind) = detect_container_kind(prefix, total_len, &mut read_at)? {
+        return Ok((kind, None));
+    }
+    let plain = detect_hdf5_user_block(total_len, |offset| {
+        let buf = read_at(offset, HDF5_MAGIC.len())?;
+        if buf.len() < HDF5_MAGIC.len() {
+            return Err(Error::InvalidMagic);
+        }
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&buf[..8]);
+        Ok(arr)
+    })?;
+    Ok((ContainerKind::Plain, Some(plain)))
+}
+
 /// Detect the container format of `storage` without decompressing the entire payload.
 pub fn detect_storage_container(storage: &DynStorage) -> Result<ContainerKind> {
     let total_len = storage.len();
     let prefix_len = usize::try_from(total_len.min(HDF5_MAGIC.len() as u64)).unwrap_or(0);
     let prefix = storage.read_range(0, prefix_len)?;
-    let plain = detect_format_past_user_block(prefix.as_ref(), total_len, |offset| {
-        let buf = storage.read_range(offset, HDF5_MAGIC.len())?;
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(&buf.as_ref()[..8]);
-        Ok(arr)
-    });
-    if plain.is_ok() {
-        return Ok(ContainerKind::Plain);
-    }
-    detect_container_kind(prefix.as_ref(), total_len, |off, len| {
+    let (kind, _) = detect_plain_or_container(prefix.as_ref(), total_len, |off, len| {
         storage_read_vec(storage, off, len)
-    })?
-    .ok_or(Error::InvalidMagic)
+    })?;
+    Ok(kind)
 }
 
 /// List selectable members inside a compressed stream or archive container on disk.
@@ -556,16 +581,16 @@ pub fn list_archive_members(
     }
 }
 
-/// Open an already-detected non-plain container [`Storage`] and return a random-access
-/// [`Storage`] representing the selected NetCDF member payload.
-pub fn open_archive_storage(
+/// Open an already-detected container [`Storage`] and return a random-access [`Storage`]
+/// representing the selected NetCDF member payload.
+pub(crate) fn open_archive_storage_with_kind(
     storage: DynStorage,
+    kind: ContainerKind,
     member: Option<&str>,
     max_archive_bytes: Option<usize>,
     hint_name: Option<&str>,
 ) -> Result<DynStorage> {
     let max_bytes = resolve_max_archive_bytes(max_archive_bytes);
-    let kind = detect_storage_container(&storage)?;
     let stream_name = hint_name
         .map(|s| strip_stream_suffix(Path::new(s), kind))
         .unwrap_or_else(|| "dataset.nc".to_string());
@@ -598,6 +623,31 @@ pub fn open_archive_storage(
             )
         }
     }
+}
+
+/// Open an already-detected non-plain container [`Storage`] and return a random-access
+/// [`Storage`] representing the selected NetCDF member payload.
+pub fn open_archive_storage(
+    storage: DynStorage,
+    member: Option<&str>,
+    max_archive_bytes: Option<usize>,
+    hint_name: Option<&str>,
+) -> Result<DynStorage> {
+    let kind = detect_storage_container(&storage)?;
+    open_archive_storage_with_kind(storage, kind, member, max_archive_bytes, hint_name)
+}
+
+/// Open an already-detected archive file directly into a random-access [`Storage`].
+pub(crate) fn open_archive_file_with_kind(
+    file: File,
+    kind: ContainerKind,
+    path: &Path,
+    member: Option<&str>,
+    max_archive_bytes: Option<usize>,
+) -> Result<DynStorage> {
+    let storage: DynStorage = Arc::new(FileStorage::from_file(file)?);
+    let hint = path.file_name().and_then(|s| s.to_str());
+    open_archive_storage_with_kind(storage, kind, member, max_archive_bytes, hint)
 }
 
 /// Open a compressed stream or archive file directly into a random-access [`Storage`].

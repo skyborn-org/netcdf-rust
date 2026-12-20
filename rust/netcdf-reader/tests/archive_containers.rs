@@ -13,9 +13,10 @@ use netcdf_nczarr::codec::zstd as nczarr_zstd;
 use netcdf_nczarr::store::{ZipCompression, ZipStoreWriter};
 use netcdf_reader::archive::zstd_seek::{SEEKABLE_FOOTER_MAGIC, SEEKABLE_SKIPPABLE_MAGIC};
 use netcdf_reader::archive::{
-    list_archive_members, open_archive_storage, split_archive_spec, SubRangeStorage,
+    detect_storage_container, list_archive_members, open_archive_storage, split_archive_spec,
+    ContainerKind, SubRangeStorage,
 };
-use netcdf_reader::{NcFile, NcOpenOptions};
+use netcdf_reader::{detect_format_in_bytes, detect_format_with_offset, NcFile, NcOpenOptions};
 
 fn fixture_bytes(rel: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -547,4 +548,88 @@ fn tar_ustar_pax_gnu_and_compressed_tar_streams() {
     std::fs::write(&gpax_path, &gpax_tar).unwrap();
     let gpax_members = list_archive_members(&gpax_path, None).unwrap();
     assert_eq!(gpax_members[0].name, "global/override.nc");
+}
+
+#[test]
+fn plain_tar_with_nc4_first_member_detection_and_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nc4_a = fixture_bytes("netcdf4/nc4_basic.nc");
+    let nc4_b = fixture_bytes("netcdf4/nc4_scalar_variable.nc");
+    let expected_a_vars: Vec<String> = NcFile::from_bytes(&nc4_a)
+        .unwrap()
+        .variables()
+        .unwrap()
+        .iter()
+        .map(|v| v.name.clone())
+        .collect();
+    let expected_b_vars: Vec<String> = NcFile::from_bytes(&nc4_b)
+        .unwrap()
+        .variables()
+        .unwrap()
+        .iter()
+        .map(|v| v.name.clone())
+        .collect();
+
+    // Single NC4/HDF5 member placed immediately at offset 512 (same offset as an HDF5 user block).
+    let mut single_tar = Vec::new();
+    push_tar_entry(&mut single_tar, "inner.nc", "", b'0', &nc4_a);
+    finish_tar(&mut single_tar);
+    let single_path = tmp.path().join("single_nc4.tar");
+    std::fs::write(&single_path, &single_tar).unwrap();
+
+    let storage: DynStorage = Arc::new(BytesStorage::new(single_tar.clone()));
+    assert_eq!(
+        detect_storage_container(&storage).unwrap(),
+        ContainerKind::Tar
+    );
+    assert!(detect_format_in_bytes(&single_tar).is_err());
+    assert!(detect_format_with_offset(&single_path).is_err());
+
+    let members = list_archive_members(&single_path, None).unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].name, "inner.nc");
+    assert_eq!(members[0].method, "tar");
+    assert!(members[0].is_zero_copy);
+
+    let spec = format!("{}::inner.nc", single_path.display());
+    for nc in [
+        NcFile::open(&single_path).unwrap(),
+        NcFile::open(&spec).unwrap(),
+        NcFile::open_with_options(
+            &single_path,
+            NcOpenOptions::default().with_archive_member("inner.nc"),
+        )
+        .unwrap(),
+        NcFile::from_bytes(&single_tar).unwrap(),
+        NcFile::from_storage(Arc::clone(&storage)).unwrap(),
+    ] {
+        let got: Vec<String> = nc
+            .variables()
+            .unwrap()
+            .iter()
+            .map(|v| v.name.clone())
+            .collect();
+        assert_eq!(got, expected_a_vars);
+    }
+
+    // Multi-member TAR with NC4/HDF5 as member #1 must fail without member selection
+    // instead of silently opening member #1 as an HDF5 user-block file.
+    let mut multi_tar = Vec::new();
+    push_tar_entry(&mut multi_tar, "first.nc", "", b'0', &nc4_a);
+    push_tar_entry(&mut multi_tar, "second.nc", "", b'0', &nc4_b);
+    finish_tar(&mut multi_tar);
+    let multi_path = tmp.path().join("multi_nc4.tar");
+    std::fs::write(&multi_path, &multi_tar).unwrap();
+
+    assert!(NcFile::open(&multi_path).is_err());
+    assert!(NcFile::from_bytes(&multi_tar).is_err());
+    let second_spec = format!("{}::second.nc", multi_path.display());
+    let nc_second = NcFile::open(&second_spec).unwrap();
+    let got_second: Vec<String> = nc_second
+        .variables()
+        .unwrap()
+        .iter()
+        .map(|v| v.name.clone())
+        .collect();
+    assert_eq!(got_second, expected_b_vars);
 }

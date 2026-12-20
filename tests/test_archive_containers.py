@@ -190,3 +190,51 @@ def test_zip_and_tar_containers_member_selection_and_security(tmp_path: Path) ->
     assert not entry.guess_can_open(evil_zip)
     with pytest.raises(ValueError):
         netcdfrust.open(evil_zip)
+
+
+def test_plain_tar_with_nc4_first_member(tmp_path: Path) -> None:
+    fixtures_dir = Path(__file__).resolve().parent.parent / "testdata" / "netcdf4"
+    nc4_a = (fixtures_dir / "nc4_basic.nc").read_bytes()
+    nc4_b = (fixtures_dir / "nc4_scalar_variable.nc").read_bytes()
+    with netcdfrust.open(fixtures_dir / "nc4_basic.nc") as ref_a:
+        expected_a_vars = sorted(ref_a.variables)
+    with netcdfrust.open(fixtures_dir / "nc4_scalar_variable.nc") as ref_b:
+        expected_b_vars = sorted(ref_b.variables)
+
+    entry = NetcdfRustBackendEntrypoint()
+    single_tar = tmp_path / "single_nc4.tar"
+    with tarfile.open(single_tar, "w", format=tarfile.USTAR_FORMAT) as tf:
+        info = tarfile.TarInfo("inner.nc")
+        info.size = len(nc4_a)
+        tf.addfile(info, io.BytesIO(nc4_a))
+
+    members = list_archive_members(str(single_tar))
+    assert len(members) == 1
+    assert members[0]["name"] == "inner.nc"
+    assert members[0]["method"] == "tar"
+
+    spec = f"{single_tar}::inner.nc"
+    assert entry.guess_can_open(single_tar)
+    assert entry.guess_can_open(spec)
+    with netcdfrust.open(single_tar) as ds:
+        assert sorted(ds.variables) == expected_a_vars
+    with netcdfrust.open(spec) as ds:
+        assert sorted(ds.variables) == expected_a_vars
+    with xr.open_dataset(single_tar, engine="netcdf-rust") as xds:
+        assert sorted(xds.data_vars) == [v for v in expected_a_vars if v not in xds.coords]
+    with xr.open_dataset(spec, engine="netcdf-rust") as xds:
+        assert sorted(xds.data_vars) == [v for v in expected_a_vars if v not in xds.coords]
+    with xr.open_dataset(single_tar, engine="netcdf-rust", member="inner.nc") as xds:
+        assert sorted(xds.data_vars) == [v for v in expected_a_vars if v not in xds.coords]
+
+    multi_tar = tmp_path / "multi_nc4.tar"
+    with tarfile.open(multi_tar, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for name, payload in (("first.nc", nc4_a), ("second.nc", nc4_b)):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+    with pytest.raises(ValueError):
+        netcdfrust.open(multi_tar)
+    with netcdfrust.open(f"{multi_tar}::second.nc") as ds:
+        assert sorted(ds.variables) == expected_b_vars

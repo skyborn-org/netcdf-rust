@@ -126,20 +126,11 @@ fn detect_format(data: &[u8]) -> Result<NcFormat> {
     Err(Error::InvalidMagic)
 }
 
-/// [`detect_format`], also finding HDF5 files behind a user block as netCDF-C does: the
-/// superblock can start at 512 bytes or any doubling of that. Returns `(format, magic_offset)`.
-fn detect_format_past_user_block(
-    prefix: &[u8],
+/// Search HDF5 user-block offsets (512, 1024, 2048, ...) for the HDF5 superblock magic.
+fn detect_hdf5_user_block(
     len: u64,
     mut read_magic_at: impl FnMut(u64) -> Result<[u8; 8]>,
 ) -> Result<(NcFormat, u64)> {
-    let format = detect_format(prefix);
-    match format {
-        Ok(fmt) => return Ok((fmt, 0)),
-        Err(Error::InvalidMagic) => {}
-        Err(err) => return Err(err),
-    }
-
     let offsets = std::iter::successors(Some(512u64), |offset| offset.checked_mul(2));
     for offset in offsets.take_while(|&offset| offset.saturating_add(8) <= len) {
         if read_magic_at(offset)? == HDF5_MAGIC {
@@ -149,12 +140,52 @@ fn detect_format_past_user_block(
     Err(Error::InvalidMagic)
 }
 
+/// [`detect_format`], also finding HDF5 files behind a user block as netCDF-C does: the
+/// superblock can start at 512 bytes or any doubling of that. Returns `(format, magic_offset)`.
+fn detect_format_past_user_block(
+    prefix: &[u8],
+    len: u64,
+    read_magic_at: impl FnMut(u64) -> Result<[u8; 8]>,
+) -> Result<(NcFormat, u64)> {
+    let format = detect_format(prefix);
+    match format {
+        Ok(fmt) => return Ok((fmt, 0)),
+        Err(Error::InvalidMagic) => {}
+        Err(err) => return Err(err),
+    }
+
+    detect_hdf5_user_block(len, read_magic_at)
+}
+
+#[cfg(feature = "archive")]
+fn read_file_vec_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(feature = "archive")]
+fn read_slice_vec_at(data: &[u8], offset: u64, len: usize) -> Result<Vec<u8>> {
+    let start = usize::try_from(offset).map_err(|_| Error::InvalidMagic)?;
+    let end = start.checked_add(len).ok_or(Error::InvalidMagic)?;
+    Ok(data.get(start..end).ok_or(Error::InvalidMagic)?.to_vec())
+}
+
 /// Detect the NetCDF format and superblock/magic byte offset in a file on disk
 /// (checking HDF5 user-block offsets 0, 512, 1024, ... with a single open).
 pub fn detect_format_with_offset(path: impl AsRef<Path>) -> Result<(NcFormat, u64)> {
     let mut file = File::open(path)?;
     let (magic, n) = read_magic_prefix(&mut file)?;
     let len = file.metadata()?.len();
+    #[cfg(feature = "archive")]
+    {
+        let (_kind, plain) = archive::detect_plain_or_container(&magic[..n], len, |off, sz| {
+            read_file_vec_at(&mut file, off, sz)
+        })?;
+        plain.ok_or(Error::InvalidMagic)
+    }
+    #[cfg(not(feature = "archive"))]
     detect_format_past_user_block(&magic[..n], len, |offset| {
         let mut bytes = [0u8; 8];
         file.seek(SeekFrom::Start(offset))?;
@@ -165,6 +196,15 @@ pub fn detect_format_with_offset(path: impl AsRef<Path>) -> Result<(NcFormat, u6
 
 /// Detect the NetCDF format and superblock/magic byte offset in an in-memory buffer.
 pub fn detect_format_in_bytes(data: &[u8]) -> Result<(NcFormat, u64)> {
+    #[cfg(feature = "archive")]
+    {
+        let (_kind, plain) =
+            archive::detect_plain_or_container(data, data.len() as u64, |off, sz| {
+                read_slice_vec_at(data, off, sz)
+            })?;
+        plain.ok_or(Error::InvalidMagic)
+    }
+    #[cfg(not(feature = "archive"))]
     detect_format_past_user_block(data, data.len() as u64, |offset| {
         Ok(magic_bytes(&data[offset as usize..]))
     })
@@ -305,13 +345,14 @@ impl NcFile {
             let max_archive_bytes = options.max_archive_bytes;
             let magic_len = storage.len().min(HDF5_MAGIC.len() as u64) as usize;
             let magic = storage.read_range(0, magic_len)?;
-            let plain = detect_format_past_user_block(magic.as_ref(), storage.len(), |offset| {
-                let bytes = storage.read_range(offset, HDF5_MAGIC.len())?;
-                Ok(magic_bytes(bytes.as_ref()))
-            });
-            if member.is_some() || matches!(plain, Err(Error::InvalidMagic)) {
-                let unwrapped = archive::open_archive_storage(
+            let (kind, _plain) =
+                archive::detect_plain_or_container(magic.as_ref(), storage.len(), |off, sz| {
+                    Ok(storage.read_range(off, sz)?.as_ref().to_vec())
+                })?;
+            if kind != archive::ContainerKind::Plain || member.is_some() {
+                let unwrapped = archive::open_archive_storage_with_kind(
                     storage,
+                    kind,
                     member.as_deref(),
                     max_archive_bytes,
                     None,
@@ -357,18 +398,33 @@ impl NcFile {
     ///
     /// NC4 options are applied when the payload is HDF5-backed.
     pub fn from_bytes_with_options(data: &[u8], options: NcOpenOptions) -> Result<Self> {
-        let detected = detect_format_in_bytes(data);
         #[cfg(feature = "archive")]
-        let (format, _offset) = match detected {
-            Ok(pair) if options.archive_member.is_none() => pair,
-            Err(Error::InvalidMagic) | Ok(_) => {
-                let storage: DynStorage = Arc::new(BytesStorage::new(data.to_vec()));
-                return Self::from_storage_with_options(storage, options);
+        let (format, _offset) = {
+            let (kind, plain) =
+                archive::detect_plain_or_container(data, data.len() as u64, |off, sz| {
+                    read_slice_vec_at(data, off, sz)
+                })?;
+            match (kind, plain) {
+                (archive::ContainerKind::Plain, Some(pair)) if options.archive_member.is_none() => {
+                    pair
+                }
+                _ => {
+                    let storage: DynStorage = Arc::new(BytesStorage::new(data.to_vec()));
+                    let unwrapped = archive::open_archive_storage_with_kind(
+                        storage,
+                        kind,
+                        options.archive_member.as_deref(),
+                        options.max_archive_bytes,
+                        None,
+                    )?;
+                    let mut inner_opts = options;
+                    inner_opts.archive_member = None;
+                    return Self::from_storage_plain_with_options(unwrapped, inner_opts);
+                }
             }
-            Err(err) => return Err(err),
         };
         #[cfg(not(feature = "archive"))]
-        let (format, _offset) = detected?;
+        let (format, _offset) = detect_format_in_bytes(data)?;
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
@@ -1843,30 +1899,34 @@ impl NcFile {
         let mut file = File::open(path)?;
         let (magic, n) = read_magic_prefix(&mut file)?;
         let len = file.metadata()?.len();
-        let detected = detect_format_past_user_block(&magic[..n], len, |offset| {
+        #[cfg(feature = "archive")]
+        let (format, _offset) = {
+            let (kind, plain) = archive::detect_plain_or_container(&magic[..n], len, |off, sz| {
+                read_file_vec_at(&mut file, off, sz)
+            })?;
+            match (kind, plain) {
+                (archive::ContainerKind::Plain, Some(pair)) if resolved_member.is_none() => pair,
+                _ => {
+                    let storage = archive::open_archive_file_with_kind(
+                        file,
+                        kind,
+                        path,
+                        resolved_member.as_deref(),
+                        options.max_archive_bytes,
+                    )?;
+                    let mut inner_opts = options;
+                    inner_opts.archive_member = None;
+                    return Self::from_storage_plain_with_options(storage, inner_opts);
+                }
+            }
+        };
+        #[cfg(not(feature = "archive"))]
+        let (format, _offset) = detect_format_past_user_block(&magic[..n], len, |offset| {
             let mut bytes = [0u8; 8];
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut bytes)?;
             Ok(bytes)
-        });
-        #[cfg(feature = "archive")]
-        let (format, _offset) = match detected {
-            Ok(pair) if resolved_member.is_none() => pair,
-            Err(Error::InvalidMagic) | Ok(_) => {
-                let storage = archive::open_archive_file(
-                    file,
-                    path,
-                    resolved_member.as_deref(),
-                    options.max_archive_bytes,
-                )?;
-                let mut inner_opts = options;
-                inner_opts.archive_member = None;
-                return Self::from_storage_plain_with_options(storage, inner_opts);
-            }
-            Err(err) => return Err(err),
-        };
-        #[cfg(not(feature = "archive"))]
-        let (format, _offset) = detected?;
+        })?;
 
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
