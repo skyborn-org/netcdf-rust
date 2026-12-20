@@ -61,7 +61,7 @@
 <a id="benchmarks"></a>
 ## Benchmarks
 
-Measured on real **CESM2-LE model-level `V`** NetCDF-4 files (`[profile.dist]` stripped release build, Linux `x86_64`, `combine="by_coords"`, `chunks=None`; lower is better):
+Measured on multi-file 4D compressed NetCDF-4 datasets (`float32`, `[profile.dist]` stripped release build, Linux `x86_64`, `combine="by_coords"`, `chunks=None`; lower is better):
 
 <p align="center">
   <picture>
@@ -78,7 +78,7 @@ Measured on real **CESM2-LE model-level `V`** NetCDF-4 files (`[profile.dist]` s
 | `N = 2` · `[240, 32, 192, 288]` | `1,620.0 MiB` | **`10.46 s`** | `227.57 s` | `3,741.1` vs `3,597.9 MiB` | **`21.75×`** | `max_abs = 0.0` |
 | `N = 1` · `[120, 32, 192, 288]` | `810.0 MiB` | **`9.52 s`** | `122.40 s` | `1,983.2` vs `1,859.0 MiB` | **`12.86×`** | `max_abs = 0.0` |
 
-<sub>Medians across repeated runs for `N = 1, 2, 4` (`N = 8`: single end-to-end run; all `nan_mask_mismatches = 0`). High `netCDF4` variance across `N = 1–4` reflects shared-storage page caching (`N = 4` ran warmer than `N = 1`). Cold single-file CLI startup (`hyperfine`, 5 runs, `CESM2` `TS`, `142.1 MiB` on disk, including fresh Python/`xarray` import and plugin discovery): `netcdf-rust` `14.55 ± 1.24 s` (`809.9 MiB` RSS) vs `netCDF4` `13.78 ± 5.50 s` (`740.7 MiB` RSS) — dominated by Python/`xarray` startup rather than I/O decode speed.</sub>
+<sub>Medians across repeated runs for `N = 1, 2, 4` (`N = 8`: single end-to-end run; all `nan_mask_mismatches = 0`). High `netCDF4` variance across `N = 1–4` reflects OS page caching (`N = 4` ran warmer than `N = 1`). Cold single-file CLI startup (`hyperfine`, 5 runs, `142.1 MiB` on-disk 3D NetCDF-4 file, including fresh Python/`xarray` import and plugin discovery): `netcdf-rust` `14.55 ± 1.24 s` (`809.9 MiB` RSS) vs `netCDF4` `13.78 ± 5.50 s` (`740.7 MiB` RSS) — dominated by Python/`xarray` startup rather than I/O decode speed.</sub>
 
 **Release artifact & synthetic microbenchmarks** (see [docs/benchmarks.md](docs/benchmarks.md) for `benchmarks/bench_vs_c.py`):
 
@@ -109,7 +109,7 @@ import netcdfrust as ncr
 import xarray as xr
 
 # Drop-in xarray backend (also registered under engine="netcdfrust")
-with xr.open_dataset("era5.nc", engine="netcdf-rust") as ds:
+with xr.open_dataset("sample.nc", engine="netcdf-rust") as ds:
     t2m = ds["t2m"].isel(time=slice(0, 12)).load()
 
 # Parallel multi-file open & hierarchical multi-file DataTree (with optional Dask HLG fusion)
@@ -119,7 +119,7 @@ tree = ncr.open_mfdatatree("runs/swath_*.nc", group_policy="strict", dask_fusion
 # Write atomically with cloud-optimized paged space (1 MiB pages) or incremental append
 ncr.to_netcdf(
     ds,
-    "era5_paged.nc",
+    "sample_paged.nc",
     format="NETCDF4",
     cloud_optimized=True,
     file_space_page_size=1024 * 1024,
@@ -169,16 +169,16 @@ import netcdfrust as ncr
 
 # Bounded-memory Arrow C Stream (__arrow_c_schema__ / __arrow_c_stream__)
 stream = ncr.to_arrow_stream(
-    "era5.nc",
+    "sample.nc",
     variables=["t2m"],
     bbox=(100.0, 20.0, 130.0, 45.0),
     time_range=("2024-01-01", "2024-01-31"),
     max_mem_bytes=256 * 1024 * 1024,
 )
-table = ncr.to_arrow_table("era5.nc", variables=["t2m"])
+table = ncr.to_arrow_table("sample.nc", variables=["t2m"])
 
 # Zero-copy CPU DLPack v1.0 / PEP 3118 tensor export (PyTorch, JAX, NumPy, CuPy)
-with ncr.open("era5.nc") as ds:
+with ncr.open("sample.nc") as ds:
     tensor = ncr.read_tensor(ds, "t2m", order="C", read_only=True)
     capsule = ncr.to_dlpack_capsule(tensor)
     # Or directly:
@@ -193,8 +193,8 @@ import netcdfrust as ncr
 
 # Streaming atomic Parquet / GeoParquet write (never materializes full table)
 report = ncr.to_parquet(
-    "era5.nc",
-    "era5.parquet",
+    "sample.nc",
+    "sample.parquet",
     variables=["t2m"],
     compression="zstd",
     bbox=(100.0, 20.0, 130.0, 45.0),
@@ -203,8 +203,8 @@ report = ncr.to_parquet(
 # Zero-copy Polars DataFrame & DuckDB SQL view across globbed NetCDF archives
 df = ncr.to_polars("stations.nc", mode="dsg")
 conn = duckdb.connect()
-ncr.register_duckdb(conn, "era5", "runs/era5_*.nc", variables=["t2m"])
-avg = conn.execute("SELECT lat, AVG(t2m) AS mean_t FROM era5 GROUP BY lat").fetchall()
+ncr.register_duckdb(conn, "sample", "runs/sample_*.nc", variables=["t2m"])
+avg = conn.execute("SELECT lat, AVG(t2m) AS mean_t FROM sample GROUP BY lat").fetchall()
 ```
 
 ### VirtualiZarr v2, Kerchunk, Icechunk & Remote Range Reads
@@ -224,7 +224,7 @@ manifest_store = parser("day1.nc")
 
 # Remote HTTP / HTTPS / S3 / GS / Azure / obstore / fsspec range handle
 cfg = ncr.RemoteRangeConfig(block_size=1024 * 1024, max_concurrency=8, max_retries=3)
-handle = ncr.open_remote("https://example.org/era5.nc", config=cfg)
+handle = ncr.open_remote("https://example.org/sample.nc", config=cfg)
 ```
 
 ### Resource Budget, Catalog, Operations, Diagnostics & CLI
@@ -250,27 +250,27 @@ diag = ncr.doctor()
 
 ```bash
 # Inspect, dump, compile, diff, and CF-check (ncdump / ncgen / nccopy / nco parity)
-netcdf-rust info era5.nc --values
-netcdf-rust stats era5.nc -v t2m --json
-netcdf-rust dump era5.nc -s -h
+netcdf-rust info sample.nc --values
+netcdf-rust stats sample.nc -v t2m --json
+netcdf-rust dump sample.nc -s -h
 netcdf-rust gen model.cdl -k netCDF-4 -o model.nc
 netcdf-rust diff left.nc right.nc --atol 1e-6 --stats
-netcdf-rust cf-check era5.nc --cf-version 1.12 --format sarif
-netcdf-rust validate era5.nc --strict --check-coord-monotonic
+netcdf-rust cf-check sample.nc --cf-version 1.12 --format sarif
+netcdf-rust validate sample.nc --strict --check-coord-monotonic
 
 # Repack, concatenate, subset, convert, streaming rechunk, scan & recover
 netcdf-rust copy in.nc -o out.nc -k nc4 -d 4 -s --fletcher32
 netcdf-rust repack in.nc -o packed.nc -k nc4 -c 16,64,64 -d 4 -s --jobs 4
 netcdf-rust cat day1.nc day2.nc -o merged.nc --dim time --append-history
-netcdf-rust subset era5.nc -o sub.nc -v t2m -d time,0,24,1
+netcdf-rust subset sample.nc -o sub.nc -v t2m -d time,0,24,1
 netcdf-rust convert classic.nc -o modern.nc -k nc4 -d 4 -s
 netcdf-rust rechunk in.nc -o out.nc -c 1,128,128 --max-mem 1073741824 -d 4 -s
 netcdf-rust scan suspect.nc --json
 netcdf-rust recover damaged.nc -o salvaged.nc --report damage.json
 
 # Telemetry, Parquet export, SQLite catalog, capabilities & diagnostics
-netcdf-rust trace era5.nc -v t2m --chrome-trace io.jsonl
-netcdf-rust export-parquet era5.nc -o era5.parquet --compression zstd --bbox 100,20,130,45
+netcdf-rust trace sample.nc -v t2m --chrome-trace io.jsonl
+netcdf-rust export-parquet sample.nc -o sample.parquet --compression zstd --bbox 100,20,130,45
 netcdf-rust catalog build catalog.sqlite runs/
 netcdf-rust catalog query catalog.sqlite --var t2m --time-start 2024-01-01 --time-end 2024-12-31
 netcdf-rust capabilities --json
