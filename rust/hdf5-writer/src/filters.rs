@@ -671,8 +671,10 @@ pub(crate) fn parse_blosc_cd_values(
         _ => fallback_element_size.max(1),
     };
     let clevel = cd.get(4).copied().unwrap_or(5).min(9);
-    let shuffle = BloscShuffle::from_v2_int(i64::from(cd.get(5).copied().unwrap_or(1)))
-        .map_err(map_codec_err)?;
+    let shuffle_raw = cd.get(5).copied().unwrap_or(1);
+    let shuffle =
+        BloscShuffle::from_v2_int(i64::from(i32::from_ne_bytes(shuffle_raw.to_ne_bytes())))
+            .map_err(map_codec_err)?;
     let compcode = cd.get(6).copied().unwrap_or(5); // default zstd when unspecified
     let cname = BloscCname::from_hdf5_compcode(compcode).map_err(map_codec_err)?;
     Ok((cname, clevel, shuffle, typesize, 0))
@@ -681,4 +683,30 @@ pub(crate) fn parse_blosc_cd_values(
 /// Built-in writer filter capabilities exposed for preflight validation and diagnostics.
 pub fn supported_filters() -> Vec<FilterCapability> {
     hdf5_core::codec::builtin_filter_capabilities(cfg!(feature = "lz4"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_blosc_cd_values_sign_extends_blosc_auto() {
+        let cd_auto = [2u32, 1, 4, 0, 5, (-1i32) as u32, 5];
+        let (_c, _l, shuffle, ts, _bs) = parse_blosc_cd_values(&cd_auto, 4).unwrap();
+        assert_eq!(shuffle, BloscShuffle::Auto);
+        assert_eq!(ts, 4);
+
+        for (raw, expected) in [
+            (0u32, BloscShuffle::NoShuffle),
+            (1u32, BloscShuffle::Shuffle),
+            (2u32, BloscShuffle::BitShuffle),
+        ] {
+            let cd = [2u32, 1, 4, 0, 5, raw, 5];
+            let (_c, _l, got, _ts, _bs) = parse_blosc_cd_values(&cd, 4).unwrap();
+            assert_eq!(got, expected);
+        }
+
+        assert!(parse_blosc_cd_values(&[2u32, 1, 4, 0, 5, 3, 5], 4).is_err());
+        assert!(parse_blosc_cd_values(&[2u32, 1, 4, 0, 5, (-2i32) as u32, 5], 4).is_err());
+    }
 }
