@@ -24,6 +24,7 @@ enum CdfAttr {
     Chars(&'static str, &'static str),
     Double(&'static str, f64),
     Float(&'static str, f32),
+    FloatVec(&'static str, Vec<f32>),
     Int(&'static str, Vec<i32>),
     Short(&'static str, i16),
 }
@@ -64,6 +65,14 @@ fn write_attrs(buf: &mut Vec<u8>, attrs: &[CdfAttr]) {
                 buf.extend_from_slice(&5u32.to_be_bytes());
                 buf.extend_from_slice(&1u32.to_be_bytes());
                 buf.extend_from_slice(&val.to_be_bytes());
+            }
+            CdfAttr::FloatVec(name, vals) => {
+                push_name(buf, name);
+                buf.extend_from_slice(&5u32.to_be_bytes());
+                buf.extend_from_slice(&(vals.len() as u32).to_be_bytes());
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_be_bytes());
+                }
             }
             CdfAttr::Int(name, vals) => {
                 push_name(buf, name);
@@ -450,4 +459,124 @@ fn metadata_only_lint_reads_zero_bytes_from_data_payload() {
         open_end < (data_start + (payload_len * 8) as u64),
         "expected open to skip bulk data payload, read up to {open_end}"
     );
+}
+
+#[test]
+fn validates_flags_nan_ranges_quantization_version_scalar_bounds_units_and_xml() {
+    let raw = build_cdf1(
+        &[("x", 2), ("nv3", 3)],
+        &[CdfAttr::Chars("Conventions", "CF-1.11")],
+        &[
+            CdfVar {
+                name: "flag_no_meanings",
+                dim_ids: vec![0],
+                nc_type: 4,
+                attrs: vec![CdfAttr::Int("flag_values", vec![1, 2])],
+                payload: i32_bytes(&[1, 2]),
+            },
+            CdfVar {
+                name: "flag_zero_mask",
+                dim_ids: vec![0],
+                nc_type: 4,
+                attrs: vec![
+                    CdfAttr::Int("flag_masks", vec![0, 2]),
+                    CdfAttr::Chars("flag_meanings", "a b"),
+                ],
+                payload: i32_bytes(&[0, 2]),
+            },
+            CdfVar {
+                name: "flag_float_mask",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![
+                    CdfAttr::FloatVec("flag_masks", vec![1.0, 2.0]),
+                    CdfAttr::Chars("flag_meanings", "a b"),
+                ],
+                payload: f32_bytes(&[1.0, 2.0]),
+            },
+            CdfVar {
+                name: "nan_range",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![CdfAttr::FloatVec("valid_range", vec![f32::NAN, 10.0])],
+                payload: f32_bytes(&[1.0, 2.0]),
+            },
+            CdfVar {
+                name: "nan_minmax",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![
+                    CdfAttr::Float("valid_min", f32::NAN),
+                    CdfAttr::Float("valid_max", f32::NAN),
+                ],
+                payload: f32_bytes(&[1.0, 2.0]),
+            },
+            CdfVar {
+                name: "quant_old_cf",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![CdfAttr::Int("quantization_nsb", vec![8])],
+                payload: f32_bytes(&[1.0, 2.0]),
+            },
+            CdfVar {
+                name: "scalar_coord",
+                dim_ids: vec![],
+                nc_type: 6,
+                attrs: vec![
+                    CdfAttr::Chars("units", "m"),
+                    CdfAttr::Chars("bounds", "scalar_bnds"),
+                ],
+                payload: f64_bytes(&[1.0]),
+            },
+            CdfVar {
+                name: "scalar_bnds",
+                dim_ids: vec![1],
+                nc_type: 6,
+                attrs: vec![],
+                payload: f64_bytes(&[0.0, 1.0, 2.0]),
+            },
+            CdfVar {
+                name: "pressure_mb",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![
+                    CdfAttr::Chars("standard_name", "air_pressure"),
+                    CdfAttr::Chars("units", "mb"),
+                ],
+                payload: f32_bytes(&[1000.0, 1013.25]),
+            },
+            CdfVar {
+                name: "bad_prefix",
+                dim_ids: vec![0],
+                nc_type: 5,
+                attrs: vec![CdfAttr::Chars("units", "exbimeter")],
+                payload: f32_bytes(&[1.0, 2.0]),
+            },
+        ],
+    );
+    let file = NcFile::from_bytes(&raw).unwrap();
+    let report = lint_cf(&file, &LintOptions::default()).unwrap();
+    let has = |rule: &str, var: &str| {
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.rule_id == rule && d.location.variable.as_deref() == Some(var))
+    };
+    assert!(has("CF-FLAG-001", "flag_no_meanings"));
+    assert!(has("CF-FLAG-001", "flag_zero_mask"));
+    assert!(has("CF-FLAG-001", "flag_float_mask"));
+    assert!(has("CF-RANGE-001", "nan_range"));
+    assert!(has("CF-RANGE-001", "nan_minmax"));
+    assert!(has("CF-QUANT-002", "quant_old_cf"));
+    assert!(has("CF-BNDS-002", "scalar_coord"));
+    assert!(!has("CF-UNIT-001", "pressure_mb"));
+    assert!(has("CF-UNIT-001", "bad_prefix"));
+
+    let xml = "<standard_name_table>\
+      <entry\tid=\"esc_name\"><canonical_units>&amp;lt;test&amp;gt;</canonical_units></entry>\
+      <entry id=\"bare_name\"/>\
+    </standard_name_table>";
+    let table = StandardNameTable::from_xml(xml).unwrap();
+    assert_eq!(table.lookup("esc_name"), Some("&lt;test&gt;"));
+    assert_eq!(table.lookup("bare_name"), Some("1"));
 }

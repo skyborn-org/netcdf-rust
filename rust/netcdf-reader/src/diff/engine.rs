@@ -127,8 +127,7 @@ fn plan_slabs(
     for d in (0..rank).rev() {
         if tile[d] < shape[d] {
             let per_other = tile_bytes(&tile, elem_bytes) / u128::from(tile[d].max(1));
-            if per_other > 0 {
-                let max_ext = budget / per_other;
+            if let Some(max_ext) = budget.checked_div(per_other) {
                 let max_u64 = u64::try_from(max_ext).unwrap_or(shape[d]).max(tile[d]);
                 let step = tile[d];
                 let mult = (max_u64 / step).max(1);
@@ -163,6 +162,12 @@ fn plan_slabs(
     }
 }
 
+enum DiffClaim {
+    Accepted,
+    AcceptedLimitReached,
+    RejectedLimitReached,
+}
+
 struct StopState {
     stop: AtomicBool,
     diffs: AtomicU64,
@@ -179,19 +184,31 @@ impl StopState {
     }
 
     fn should_stop(&self) -> bool {
-        self.limit.is_some() && self.stop.load(Ordering::Relaxed)
+        self.limit.is_some() && self.stop.load(Ordering::Acquire)
     }
 
-    fn record_mismatch(&self) -> bool {
+    fn try_claim_mismatch(&self) -> DiffClaim {
         let Some(limit) = self.limit else {
-            return false;
+            return DiffClaim::Accepted;
         };
-        let prev = self.diffs.fetch_add(1, Ordering::Relaxed);
-        if prev.saturating_add(1) >= limit {
-            self.stop.store(true, Ordering::Relaxed);
-            return true;
+        loop {
+            let cur = self.diffs.load(Ordering::Acquire);
+            if cur >= limit {
+                self.stop.store(true, Ordering::Release);
+                return DiffClaim::RejectedLimitReached;
+            }
+            if self
+                .diffs
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if cur + 1 >= limit {
+                    self.stop.store(true, Ordering::Release);
+                    return DiffClaim::AcceptedLimitReached;
+                }
+                return DiffClaim::Accepted;
+            }
         }
-        false
     }
 }
 
@@ -204,34 +221,92 @@ fn effective_diff_limit(opts: &DiffOptions, remaining_global: Option<usize>) -> 
     }
 }
 
-fn compare_slab_slice<T, F>(
+struct SlabRecordTarget<'a> {
+    slab: &'a SlabBox,
+    flat: usize,
+    record_samples: usize,
+}
+
+fn record_outcome_with_limit(
+    acc: &mut StatsAccumulator,
+    stop: &StopState,
+    outcome: &ElementOutcome,
+    target: SlabRecordTarget<'_>,
+    left_str: impl Fn() -> String,
+    right_str: impl Fn() -> String,
+) -> bool {
+    let idx = || target.slab.global_index(target.flat);
+    if outcome.mismatch.is_some() {
+        match stop.try_claim_mismatch() {
+            DiffClaim::Accepted => {
+                acc.record_outcome(outcome, idx, left_str, right_str, target.record_samples);
+                false
+            }
+            DiffClaim::AcceptedLimitReached => {
+                acc.record_outcome(outcome, idx, left_str, right_str, target.record_samples);
+                acc.truncated = true;
+                true
+            }
+            DiffClaim::RejectedLimitReached => {
+                acc.truncated = true;
+                true
+            }
+        }
+    } else {
+        acc.record_outcome(outcome, idx, left_str, right_str, target.record_samples);
+        false
+    }
+}
+
+fn compare_slab_slice<T, F, S>(
     left: &[T],
     right: &[T],
     slab: &SlabBox,
     stop: &StopState,
     opts: &DiffOptions,
     mut cmp_item: F,
+    fmt_item: S,
 ) -> StatsAccumulator
 where
-    T: std::fmt::Display,
     F: FnMut(&T, &T) -> ElementOutcome,
+    S: Fn(&T) -> String,
 {
     let mut acc = StatsAccumulator::default();
+    if left.len() != right.len() {
+        let outcome = mismatch_outcome(MismatchReason::LengthMismatch);
+        let _ = record_outcome_with_limit(
+            &mut acc,
+            stop,
+            &outcome,
+            SlabRecordTarget {
+                slab,
+                flat: 0,
+                record_samples: opts.record_samples,
+            },
+            || format!("len={}", left.len()),
+            || format!("len={}", right.len()),
+        );
+        acc.truncated = true;
+        return acc;
+    }
     for (flat, (a, b)) in left.iter().zip(right.iter()).enumerate() {
         if stop.should_stop() {
             acc.truncated = true;
             break;
         }
         let outcome = cmp_item(a, b);
-        acc.record_outcome(
+        if record_outcome_with_limit(
+            &mut acc,
+            stop,
             &outcome,
-            || slab.global_index(flat),
-            || a.to_string(),
-            || b.to_string(),
-            opts.record_samples,
-        );
-        if outcome.mismatch.is_some() && stop.record_mismatch() {
-            acc.truncated = true;
+            SlabRecordTarget {
+                slab,
+                flat,
+                record_samples: opts.record_samples,
+            },
+            || fmt_item(a),
+            || fmt_item(b),
+        ) {
             break;
         }
     }
@@ -296,6 +371,21 @@ fn read_int_slab_as_i128(
     }
 }
 
+fn mismatch_outcome(reason: MismatchReason) -> ElementOutcome {
+    ElementOutcome {
+        mismatch: Some(reason),
+        signed_diff: None,
+        abs_diff: None,
+        rel_diff: None,
+        ulp: None,
+        exact_int_abs: None,
+        is_fill_mismatch: false,
+        is_nan_mismatch: false,
+        is_inf_mismatch: false,
+        is_mask_mismatch: false,
+    }
+}
+
 fn eq_outcome(equal: bool) -> ElementOutcome {
     if equal {
         ElementOutcome {
@@ -311,35 +401,32 @@ fn eq_outcome(equal: bool) -> ElementOutcome {
             is_mask_mismatch: false,
         }
     } else {
-        ElementOutcome {
-            mismatch: Some(MismatchReason::Value),
-            signed_diff: None,
-            abs_diff: None,
-            rel_diff: None,
-            ulp: None,
-            exact_int_abs: None,
-            is_fill_mismatch: false,
-            is_nan_mismatch: false,
-            is_inf_mismatch: false,
-            is_mask_mismatch: false,
-        }
+        mismatch_outcome(MismatchReason::Value)
     }
 }
 
-fn compare_one_slab(
-    left: &NcFile,
-    right: &NcFile,
-    matched: &MatchedVariable,
-    slab: &SlabBox,
-    lmask: &VarFillMask,
-    rmask: &VarFillMask,
-    stop: &StopState,
-    opts: &DiffOptions,
-) -> Result<StatsAccumulator> {
+struct SlabCompareCtx<'a> {
+    left: &'a NcFile,
+    right: &'a NcFile,
+    matched: &'a MatchedVariable,
+    lmask: &'a VarFillMask,
+    rmask: &'a VarFillMask,
+    stop: &'a StopState,
+    opts: &'a DiffOptions,
+}
+
+fn compare_one_slab(ctx: &SlabCompareCtx<'_>, slab: &SlabBox) -> Result<StatsAccumulator> {
+    let SlabCompareCtx {
+        left,
+        right,
+        matched,
+        lmask,
+        rmask,
+        stop,
+        opts,
+    } = *ctx;
     if stop.should_stop() {
-        let mut acc = StatsAccumulator::default();
-        acc.truncated = true;
-        return Ok(acc);
+        return Ok(StatsAccumulator::truncated());
     }
 
     let is_scalar = slab.starts.is_empty();
@@ -350,23 +437,41 @@ fn compare_one_slab(
     if *ld == NcType::Float && *rd == NcType::Float {
         let lv = read_typed_slab::<f32>(left, path, slab, is_scalar)?;
         let rv = read_typed_slab::<f32>(right, path, slab, is_scalar)?;
-        return Ok(compare_slab_slice(&lv, &rv, slab, stop, opts, |a, b| {
-            compare_f32_pair(*a, *b, lmask, rmask, opts)
-        }));
+        return Ok(compare_slab_slice(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| compare_f32_pair(*a, *b, lmask, rmask, opts),
+            ToString::to_string,
+        ));
     }
     if *ld == NcType::Double && *rd == NcType::Double {
         let lv = read_typed_slab::<f64>(left, path, slab, is_scalar)?;
         let rv = read_typed_slab::<f64>(right, path, slab, is_scalar)?;
-        return Ok(compare_slab_slice(&lv, &rv, slab, stop, opts, |a, b| {
-            compare_f64_pair(*a, *b, lmask, rmask, opts)
-        }));
+        return Ok(compare_slab_slice(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| compare_f64_pair(*a, *b, lmask, rmask, opts),
+            ToString::to_string,
+        ));
     }
     if is_integer_type(ld) && is_integer_type(rd) {
         let lv = read_int_slab_as_i128(left, path, ld, slab, is_scalar)?;
         let rv = read_int_slab_as_i128(right, path, rd, slab, is_scalar)?;
-        return Ok(compare_slab_slice(&lv, &rv, slab, stop, opts, |a, b| {
-            compare_i128_pair(*a, *b, lmask, rmask, opts)
-        }));
+        return Ok(compare_slab_slice(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| compare_i128_pair(*a, *b, lmask, rmask, opts),
+            ToString::to_string,
+        ));
     }
     if *ld == NcType::Char && *rd == NcType::Char {
         let lv = if is_scalar {
@@ -379,9 +484,15 @@ fn compare_one_slab(
         } else {
             array_to_vec(right.read_char_slice(path, &slab.to_slice_info()?)?)
         };
-        return Ok(compare_slab_slice(&lv, &rv, slab, stop, opts, |a, b| {
-            eq_outcome(a == b)
-        }));
+        return Ok(compare_slab_slice(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| eq_outcome(a == b),
+            ToString::to_string,
+        ));
     }
     if *ld == NcType::String && *rd == NcType::String {
         let lv = if is_scalar {
@@ -394,9 +505,15 @@ fn compare_one_slab(
         } else {
             right.read_variable_strings_slice(path, &slab.to_slice_info()?)?
         };
-        return Ok(compare_slab_slice(&lv, &rv, slab, stop, opts, |a, b| {
-            eq_outcome(a == b)
-        }));
+        return Ok(compare_slab_slice(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| eq_outcome(a == b),
+            Clone::clone,
+        ));
     }
 
     #[cfg(feature = "netcdf4")]
@@ -411,64 +528,53 @@ fn compare_one_slab(
         } else {
             array_to_vec(right.read_variable_user_defined_slice(path, &slab.to_slice_info()?)?)
         };
-        let mut acc = StatsAccumulator::default();
-        for (flat, (a, b)) in lv.iter().zip(rv.iter()).enumerate() {
-            if stop.should_stop() {
-                acc.truncated = true;
-                break;
-            }
-            let equal = crate::diff::numeric::nc_values_equal(a, b, opts);
-            let outcome = eq_outcome(equal);
-            acc.record_outcome(
-                &outcome,
-                || slab.global_index(flat),
-                || format!("{a:?}"),
-                || format!("{b:?}"),
-                opts.record_samples,
-            );
-            if outcome.mismatch.is_some() && stop.record_mismatch() {
-                acc.truncated = true;
-                break;
-            }
-        }
-        return Ok(acc);
+        return Ok(compare_slab_slice(
+            &lv,
+            &rv,
+            slab,
+            stop,
+            opts,
+            |a, b| eq_outcome(crate::diff::numeric::nc_values_equal(a, b, opts)),
+            |v| format!("{v:?}"),
+        ));
     }
 
     // Mixed numeric dtypes (when `force_dtype_compare` is enabled): promote to f64.
     let lv = read_f64_slab(left, path, slab, is_scalar)?;
     let rv = read_f64_slab(right, path, slab, is_scalar)?;
-    Ok(compare_slab_slice(&lv, &rv, slab, stop, opts, |a, b| {
-        compare_f64_pair(*a, *b, lmask, rmask, opts)
-    }))
+    Ok(compare_slab_slice(
+        &lv,
+        &rv,
+        slab,
+        stop,
+        opts,
+        |a, b| compare_f64_pair(*a, *b, lmask, rmask, opts),
+        ToString::to_string,
+    ))
 }
 
 fn elem_byte_estimate(dtype: &NcType) -> usize {
-    dtype.size().unwrap_or(16).max(8)
+    match dtype {
+        NcType::String => 128,
+        _ => dtype.size().unwrap_or(16).max(8),
+    }
 }
 
 #[cfg(feature = "rayon")]
 fn run_slabs(
-    left: &NcFile,
-    right: &NcFile,
-    matched: &MatchedVariable,
+    ctx: &SlabCompareCtx<'_>,
     slabs: &[SlabBox],
-    lmask: &VarFillMask,
-    rmask: &VarFillMask,
-    stop: &StopState,
-    opts: &DiffOptions,
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<StatsAccumulator>> {
     use rayon::prelude::*;
 
-    if slabs.len() <= 1 || opts.num_threads == Some(1) || stop.limit == Some(1) {
+    if slabs.len() <= 1 || ctx.opts.num_threads == Some(1) || ctx.stop.limit == Some(1) {
         let mut out = Vec::with_capacity(slabs.len());
         for slab in slabs {
-            if stop.should_stop() {
+            if ctx.stop.should_stop() {
                 break;
             }
-            out.push(compare_one_slab(
-                left, right, matched, slab, lmask, rmask, stop, opts,
-            )?);
+            out.push(compare_one_slab(ctx, slab)?);
         }
         return Ok(out);
     }
@@ -476,7 +582,7 @@ fn run_slabs(
     let work = || {
         slabs
             .par_iter()
-            .map(|slab| compare_one_slab(left, right, matched, slab, lmask, rmask, stop, opts))
+            .map(|slab| compare_one_slab(ctx, slab))
             .collect::<Result<Vec<_>>>()
     };
     match pool {
@@ -486,24 +592,13 @@ fn run_slabs(
 }
 
 #[cfg(not(feature = "rayon"))]
-fn run_slabs(
-    left: &NcFile,
-    right: &NcFile,
-    matched: &MatchedVariable,
-    slabs: &[SlabBox],
-    lmask: &VarFillMask,
-    rmask: &VarFillMask,
-    stop: &StopState,
-    opts: &DiffOptions,
-) -> Result<Vec<StatsAccumulator>> {
+fn run_slabs(ctx: &SlabCompareCtx<'_>, slabs: &[SlabBox]) -> Result<Vec<StatsAccumulator>> {
     let mut out = Vec::with_capacity(slabs.len());
     for slab in slabs {
-        if stop.should_stop() {
+        if ctx.stop.should_stop() {
             break;
         }
-        out.push(compare_one_slab(
-            left, right, matched, slab, lmask, rmask, stop, opts,
-        )?);
+        out.push(compare_one_slab(ctx, slab)?);
     }
     Ok(out)
 }
@@ -533,13 +628,20 @@ pub(crate) fn compare_variable(
     let rmask = VarFillMask::from_variable(&matched.right, opts.check_fill_mask);
     let limit = effective_diff_limit(opts, remaining_global);
     let stop = StopState::new(limit);
+    let ctx = SlabCompareCtx {
+        left,
+        right,
+        matched,
+        lmask: &lmask,
+        rmask: &rmask,
+        stop: &stop,
+        opts,
+    };
 
     #[cfg(feature = "rayon")]
-    let parts = run_slabs(
-        left, right, matched, &slabs, &lmask, &rmask, &stop, opts, pool,
-    )?;
+    let parts = run_slabs(&ctx, &slabs, pool)?;
     #[cfg(not(feature = "rayon"))]
-    let parts = run_slabs(left, right, matched, &slabs, &lmask, &rmask, &stop, opts)?;
+    let parts = run_slabs(&ctx, &slabs)?;
 
     let mut total = StatsAccumulator::default();
     for part in parts {
@@ -556,4 +658,56 @@ pub(crate) fn compare_variable(
         shape,
         n_elements,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_state_never_overshoots_under_concurrent_claims() {
+        let stop = StopState::new(Some(3));
+        let accepted = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let stop_ref = &stop;
+                let acc_ref = &accepted;
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        match stop_ref.try_claim_mismatch() {
+                            DiffClaim::Accepted | DiffClaim::AcceptedLimitReached => {
+                                acc_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                            DiffClaim::RejectedLimitReached => break,
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(Ordering::Relaxed), 3);
+        assert!(stop.should_stop());
+    }
+
+    #[test]
+    fn compare_slab_slice_reports_length_mismatch_and_string_estimate() {
+        let slab = SlabBox {
+            starts: vec![0],
+            lens: vec![3],
+        };
+        let stop = StopState::new(None);
+        let opts = DiffOptions::default();
+        let acc = compare_slab_slice(
+            &[1.0f64, 2.0],
+            &[1.0f64, 2.0, 3.0],
+            &slab,
+            &stop,
+            &opts,
+            |a, b| eq_outcome(a == b),
+            ToString::to_string,
+        );
+        assert_eq!(acc.n_differing, 1);
+        assert!(acc.truncated);
+        assert_eq!(acc.samples[0].reason, MismatchReason::LengthMismatch);
+        assert!(elem_byte_estimate(&NcType::String) >= 128);
+    }
 }

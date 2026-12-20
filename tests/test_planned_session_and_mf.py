@@ -311,3 +311,38 @@ def test_storage_mode_cache_preemption_and_session_telemetry(tmp_path: pathlib.P
         assert tel["max_chunk_bytes_cap"] <= 2 * 1024**2
     assert nc_session.get_active_session() is None
     assert netcdfrust.get_resource_budget() is None
+
+
+def test_plan_multifile_keeps_budget_num_workers_and_thread_safe_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import concurrent.futures
+
+    from netcdfrust.budget import PlannerPolicy
+
+    monkeypatch.delenv("DASK_NUM_WORKERS", raising=False)
+    monkeypatch.setitem(sys.modules, "distributed", None)
+    monkeypatch.setitem(sys.modules, "dask.distributed", None)
+    monkeypatch.setitem(sys.modules, "dask", None)
+
+    policy = PlannerPolicy(nofile_headroom_divisor=4)
+    sess = netcdfrust.PlannedSession(
+        num_workers=4,
+        policy=policy,
+        alloc_cpus_override=8,
+        physical_cpus_override=8,
+        available_bytes_override=2 * 1024**3,
+        total_bytes_override=4 * 1024**3,
+        process_rss_bytes_override=32 * 1024**2,
+    )
+    plan = sess.plan_multifile(16, rlimit_nofile=40)
+    assert plan["outer_workers"] == 4
+    assert plan["max_open_files"] == 10
+
+    def _enter_and_exit(_: int) -> None:
+        with sess:
+            assert nc_session.get_active_session() is sess
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_enter_and_exit, range(24)))
+    assert nc_session.get_active_session() is None

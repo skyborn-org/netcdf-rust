@@ -115,6 +115,7 @@ fn chunk_cache_preemption_and_auto_sizing_policy() {
             max_bytes: 1024,
             max_slots: 16,
             preemption: bad,
+            ..ChunkCacheConfig::default()
         })
         .is_err());
     }
@@ -129,6 +130,7 @@ fn chunk_cache_preemption_and_auto_sizing_policy() {
         max_bytes: 8,
         max_slots: 16,
         preemption: 0.0,
+        ..ChunkCacheConfig::default()
     })
     .unwrap();
     lru_cache.insert_with_completion(key(0), vec![0u8; 4], false);
@@ -142,6 +144,7 @@ fn chunk_cache_preemption_and_auto_sizing_policy() {
         max_bytes: 8,
         max_slots: 16,
         preemption: 1.0,
+        ..ChunkCacheConfig::default()
     })
     .unwrap();
     full_first.insert_with_completion(key(0), vec![0u8; 4], false);
@@ -156,6 +159,7 @@ fn chunk_cache_preemption_and_auto_sizing_policy() {
         max_bytes: 12,
         max_slots: 16,
         preemption: 0.75,
+        ..ChunkCacheConfig::default()
     })
     .unwrap();
     weighted.insert_with_completion(key(0), vec![0u8; 4], false); // seq = 1 (partial)
