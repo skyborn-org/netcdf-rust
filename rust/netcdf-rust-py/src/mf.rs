@@ -85,73 +85,62 @@ impl FdTracker {
 
 struct FdReservation {
     tracker: Arc<FdTracker>,
-    armed: bool,
 }
 
 impl Drop for FdReservation {
     fn drop(&mut self) {
-        if self.armed {
-            self.tracker.release_slot();
-        }
+        self.tracker.release_slot();
     }
 }
 
 struct TrackedNcFile {
-    file: Option<Arc<NcFile>>,
-    tracker: Arc<FdTracker>,
+    file: Arc<NcFile>,
+    // Declaration order guarantees `file` closes before `_slot` releases the FD slot.
+    _slot: FdReservation,
 }
 
 impl std::ops::Deref for TrackedNcFile {
     type Target = NcFile;
     fn deref(&self) -> &NcFile {
-        self.file.as_ref().expect("NcFile present until Drop")
-    }
-}
-
-impl Drop for TrackedNcFile {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        self.tracker.release_slot();
+        &self.file
     }
 }
 
 struct LeasedNcFile {
-    inner: Option<Arc<TrackedNcFile>>,
+    inner: std::mem::ManuallyDrop<Arc<TrackedNcFile>>,
 }
 
 impl LeasedNcFile {
     fn new(arc: Arc<TrackedNcFile>) -> Self {
-        Self { inner: Some(arc) }
+        Self {
+            inner: std::mem::ManuallyDrop::new(arc),
+        }
     }
 
     fn file_arc(&self) -> &Arc<NcFile> {
-        self.inner
-            .as_ref()
-            .expect("leased NcFile present")
-            .file
-            .as_ref()
-            .expect("NcFile present until Drop")
+        &self.inner.file
     }
 }
 
 impl std::ops::Deref for LeasedNcFile {
     type Target = NcFile;
     fn deref(&self) -> &NcFile {
-        self.inner.as_ref().expect("leased NcFile present")
+        &self.inner.file
     }
 }
 
 impl Drop for LeasedNcFile {
     fn drop(&mut self) {
-        if let Some(arc) = self.inner.take() {
-            let tracker = Arc::clone(&arc.tracker);
-            let maybe_evictable = Arc::strong_count(&arc) <= 2;
-            drop(arc);
-            if maybe_evictable {
-                let mut st = lock_unpoisoned(&tracker.state);
-                st.release_epoch = st.release_epoch.wrapping_add(1);
-                tracker.cv.notify_all();
-            }
+        let tracker = Arc::clone(&self.inner._slot.tracker);
+        let maybe_evictable = Arc::strong_count(&self.inner) <= 2;
+        // SAFETY: `self.inner` is dropped exactly once here before notifying waiters.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.inner);
+        }
+        if maybe_evictable {
+            let mut st = lock_unpoisoned(&tracker.state);
+            st.release_epoch = st.release_epoch.wrapping_add(1);
+            tracker.cv.notify_all();
         }
     }
 }
@@ -673,7 +662,7 @@ impl MfNcStore {
             }
             (guard.paths[idx].clone(), guard.generation)
         };
-        let mut reservation = loop {
+        let reservation = loop {
             let epoch = lock_unpoisoned(&self.tracker.state).release_epoch;
             let evicted = {
                 let mut guard = lock_unpoisoned(&self.state);
@@ -694,7 +683,6 @@ impl MfNcStore {
                 }
                 break FdReservation {
                     tracker: Arc::clone(&self.tracker),
-                    armed: true,
                 };
             }
             if evicted_none && st.release_epoch == epoch {
@@ -702,10 +690,9 @@ impl MfNcStore {
             }
         };
         let nc_file = self.open_spec.open_file(&path)?;
-        reservation.armed = false;
         let tracked = Arc::new(TrackedNcFile {
-            file: Some(Arc::new(nc_file)),
-            tracker: Arc::clone(&self.tracker),
+            file: Arc::new(nc_file),
+            _slot: reservation,
         });
         self.handles_opened_after_scan
             .fetch_add(1, Ordering::Relaxed);
