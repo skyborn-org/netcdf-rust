@@ -10,8 +10,8 @@ use hdf5_core::codec::{format_filter_id, CodecError, CodecResult, FilterCapabili
 use hdf5_core::FILTER_LZ4;
 use hdf5_core::{
     fletcher32, FilterDescription, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2,
-    FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE,
-    FILTER_SZIP, FILTER_ZSTD,
+    FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ3,
+    FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
 };
 
 use crate::{Error, Result};
@@ -319,6 +319,20 @@ fn apply_one_filter(
         }
         FILTER_SCALEOFFSET => {
             let encoded = crate::filters_packed::compress_scaleoffset(src, &filter.client_data)?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_ZFP => {
+            let encoded = hdf5_core::zfp::compress_filter(src, &filter.client_data, element_size)
+                .map_err(map_codec_err)?;
+            dst.clear();
+            dst.extend_from_slice(&encoded);
+            Ok(())
+        }
+        FILTER_SZ3 => {
+            let encoded = hdf5_core::sz3::compress_filter(src, &filter.client_data, element_size)
+                .map_err(map_codec_err)?;
             dst.clear();
             dst.extend_from_slice(&encoded);
             Ok(())

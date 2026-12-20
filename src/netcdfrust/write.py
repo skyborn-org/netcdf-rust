@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -66,6 +67,7 @@ def _extract_encoding(
     if blocksize_raw is None and compression is not None and str(compression).strip().lower() == "szip":
         blocksize_raw = raw.get("szip_pixels_per_block")
     blocksize = int(blocksize_raw) if blocksize_raw is not None else None
+    compression = _normalize_lossy_compression_spec(var_name, compression, raw)
 
     qmode_raw = raw.get("quantize_mode")
     sig_raw = raw.get("significant_digits")
@@ -147,6 +149,176 @@ def _extract_encoding(
         "fill_value_le": fill_value_le,
         "packing": packing,
     }
+
+
+def _fmt_nonneg_float(var_name: str, key: str, value: Any) -> str:
+    if isinstance(value, bool):
+        raise ValueError(f"variable {var_name!r} parameter {key!r} must be a float, got bool")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(
+            f"variable {var_name!r} parameter {key!r} must be finite and >= 0, got {value!r}"
+        )
+    return repr(fval)
+
+
+def _fmt_strict_int(var_name: str, key: str, value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"variable {var_name!r} parameter {key!r} must be an integer, got {value!r}")
+    return str(value)
+
+
+def _resolve_float_alias(
+    var_name: str,
+    key_a: str,
+    key_b: str,
+    raw: Mapping[str, Any],
+) -> str | None:
+    val_a = raw.get(key_a)
+    val_b = raw.get(key_b)
+    fmt_a = _fmt_nonneg_float(var_name, key_a, val_a) if val_a is not None else None
+    fmt_b = _fmt_nonneg_float(var_name, key_b, val_b) if val_b is not None else None
+    if fmt_a is not None and fmt_b is not None and float(fmt_a) != float(fmt_b):
+        raise ValueError(f"variable {var_name!r} specifies conflicting {key_a!r} and {key_b!r}")
+    return fmt_a if fmt_a is not None else fmt_b
+
+
+def _normalize_zfp_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) -> str:
+    mode_raw = raw.get("zfp_mode")
+    rate_raw = raw.get("zfp_rate")
+    prec_raw = raw.get("zfp_precision")
+    tol_fmt = _resolve_float_alias(var_name, "zfp_tolerance", "zfp_accuracy", raw)
+    rev_raw = raw.get("zfp_reversible")
+    if rev_raw is not None and not isinstance(rev_raw, bool):
+        raise ValueError(
+            f"variable {var_name!r} parameter 'zfp_reversible' must be a bool, got {rev_raw!r}"
+        )
+    expert_keys = {
+        "minbits": raw.get("zfp_minbits"),
+        "maxbits": raw.get("zfp_maxbits"),
+        "maxprec": raw.get("zfp_maxprec"),
+        "minexp": raw.get("zfp_minexp"),
+    }
+    has_expert = any(v is not None for v in expert_keys.values())
+    has_other = any(v is not None for v in (rate_raw, prec_raw, tol_fmt)) or has_expert
+    has_any = mode_raw is not None or rev_raw is not None or has_other
+    if not has_any:
+        return comp_str
+    if ":" in comp_str:
+        raise ValueError(
+            f"variable {var_name!r} cannot combine parameterized {comp_str!r} with zfp_* options"
+        )
+    mode_norm = str(mode_raw).strip().lower() if mode_raw is not None else None
+    if rev_raw is True:
+        if mode_norm not in (None, "reversible", "lossless") or has_other:
+            raise ValueError(
+                f"variable {var_name!r} cannot combine zfp_reversible=True with other zfp_* options"
+            )
+    elif rev_raw is False:
+        if mode_norm in ("reversible", "lossless"):
+            raise ValueError(
+                f"variable {var_name!r} specifies conflicting zfp_reversible=False and zfp_mode={mode_raw!r}"
+            )
+        if mode_norm is None and not has_other:
+            raise ValueError(
+                f"variable {var_name!r} zfp_reversible=False requires another zfp mode parameter"
+            )
+    parts: list[str] = []
+    if mode_norm is not None:
+        parts.append(f"mode={mode_norm}")
+    elif rev_raw is True:
+        parts.append("mode=reversible")
+    if rate_raw is not None:
+        parts.append(f"rate={_fmt_nonneg_float(var_name, 'zfp_rate', rate_raw)}")
+    if prec_raw is not None:
+        parts.append(f"precision={_fmt_strict_int(var_name, 'zfp_precision', prec_raw)}")
+    if tol_fmt is not None:
+        parts.append(f"tolerance={tol_fmt}")
+    for ek, ev in expert_keys.items():
+        if ev is not None:
+            parts.append(f"{ek}={_fmt_strict_int(var_name, f'zfp_{ek}', ev)}")
+    return "zfp:" + ",".join(parts) if parts else "zfp"
+
+
+def _normalize_sz3_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) -> str:
+    mode_a = raw.get("sz3_mode")
+    mode_b = raw.get("sz3_eb_mode")
+    if mode_a is not None and mode_b is not None and str(mode_a).strip().lower() != str(mode_b).strip().lower():
+        raise ValueError(
+            f"variable {var_name!r} specifies conflicting 'sz3_mode' and 'sz3_eb_mode'"
+        )
+    mode_raw = mode_a if mode_a is not None else mode_b
+    abs_fmt = _resolve_float_alias(var_name, "sz3_abs_bound", "sz3_abs", raw)
+    rel_fmt = _resolve_float_alias(var_name, "sz3_rel_bound", "sz3_rel", raw)
+    bins_raw = raw.get("sz3_quant_bins")
+    has_any = any(v is not None for v in (mode_raw, abs_fmt, rel_fmt, bins_raw))
+    if not has_any:
+        return comp_str
+    if ":" in comp_str:
+        raise ValueError(
+            f"variable {var_name!r} cannot combine parameterized {comp_str!r} with sz3_* options"
+        )
+    parts: list[str] = []
+    if mode_raw is not None:
+        parts.append(f"mode={str(mode_raw).strip().lower()}")
+    if abs_fmt is not None:
+        parts.append(f"abs={abs_fmt}")
+    if rel_fmt is not None:
+        parts.append(f"rel={rel_fmt}")
+    if bins_raw is not None:
+        parts.append(f"quant_bins={_fmt_strict_int(var_name, 'sz3_quant_bins', bins_raw)}")
+    return "sz3:" + ",".join(parts) if parts else "sz3"
+
+
+_ZFP_PARAM_KEYS = frozenset(
+    {
+        "zfp_mode",
+        "zfp_rate",
+        "zfp_precision",
+        "zfp_tolerance",
+        "zfp_accuracy",
+        "zfp_reversible",
+        "zfp_minbits",
+        "zfp_maxbits",
+        "zfp_maxprec",
+        "zfp_minexp",
+    }
+)
+_SZ3_PARAM_KEYS = frozenset(
+    {"sz3_mode", "sz3_eb_mode", "sz3_abs_bound", "sz3_abs", "sz3_rel_bound", "sz3_rel", "sz3_quant_bins"}
+)
+
+
+def _normalize_lossy_compression_spec(
+    var_name: str,
+    compression: Any,
+    raw: Mapping[str, Any],
+) -> Any:
+    has_zfp_keys = any(raw.get(k) is not None for k in _ZFP_PARAM_KEYS)
+    has_sz3_keys = any(raw.get(k) is not None for k in _SZ3_PARAM_KEYS)
+    if compression is None:
+        if has_zfp_keys or has_sz3_keys:
+            raise ValueError(
+                f"variable {var_name!r} specifies zfp_*/sz3_* options without compression='zfp'|'sz3'"
+            )
+        return None
+    comp_str = str(compression).strip()
+    comp_low = comp_str.lower()
+    is_zfp = comp_low == "zfp" or comp_low.startswith("zfp:")
+    is_sz3 = comp_low == "sz3" or comp_low.startswith("sz3:")
+    if has_zfp_keys and not is_zfp:
+        raise ValueError(
+            f"variable {var_name!r} specifies zfp_* options with non-ZFP compression={compression!r}"
+        )
+    if has_sz3_keys and not is_sz3:
+        raise ValueError(
+            f"variable {var_name!r} specifies sz3_* options with non-SZ3 compression={compression!r}"
+        )
+    if is_zfp:
+        return _normalize_zfp_spec(var_name, raw, comp_str)
+    if is_sz3:
+        return _normalize_sz3_spec(var_name, raw, comp_str)
+    return compression
 
 
 def _materialize_array(obj: Any, np_mod: Any) -> Any:

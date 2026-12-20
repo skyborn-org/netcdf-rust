@@ -8,7 +8,9 @@ pub mod lz4;
 pub mod nbit;
 pub mod scaleoffset;
 pub mod shuffle;
+pub mod sz3;
 pub mod szip;
+pub mod zfp;
 pub mod zstd;
 
 use std::cell::RefCell;
@@ -42,8 +44,8 @@ enum FilterImplementation {
 /// A registry of filter implementations.
 ///
 /// Comes pre-loaded with deflate, shuffle, fletcher32, szip, nbit, scaleoffset,
-/// zstd, bzip2, blosc, blosc2, bitshuffle, and (with `lz4` feature) lz4. Users
-/// can register additional filters (e.g., ZFP, SZ3) before reading datasets.
+/// zstd, zfp, sz3, bzip2, blosc, blosc2, bitshuffle, and (with `lz4` feature) lz4. Users
+/// can register additional filters (e.g., SZ v2) before reading datasets.
 pub struct FilterRegistry {
     filters: HashMap<u16, FilterImplementation>,
     legacy_fletcher32_fallback: bool,
@@ -67,6 +69,8 @@ impl FilterRegistry {
         registry.register_builtin(FILTER_BLOSC2);
         registry.register_builtin(FILTER_BITSHUFFLE);
         registry.register_builtin(FILTER_ZSTD);
+        registry.register_builtin(FILTER_ZFP);
+        registry.register_builtin(FILTER_SZ3);
         #[cfg(feature = "lz4")]
         registry.register_builtin(FILTER_LZ4);
         registry
@@ -626,6 +630,8 @@ fn apply_builtin_filter_with_options(
             bitshuffle::decompress_with_limit(data, &filter.client_data, element_size, limit)
         }
         FILTER_ZSTD => zstd::decompress_with_limit(data, limit),
+        FILTER_ZFP => zfp::decompress_with_limit(data, &filter.client_data, element_size, limit),
+        FILTER_SZ3 => sz3::decompress_with_limit(data, &filter.client_data, element_size, limit),
         #[cfg(feature = "lz4")]
         FILTER_LZ4 => lz4::decompress_with_limit(data, limit),
         id => Err(Error::UnsupportedFilter(format_filter_id(id))),
@@ -803,6 +809,8 @@ mod tests {
         assert!(registry.filters.contains_key(&FILTER_FLETCHER32));
         assert!(registry.filters.contains_key(&FILTER_NBIT));
         assert!(registry.filters.contains_key(&FILTER_SCALEOFFSET));
+        assert!(registry.filters.contains_key(&FILTER_ZFP));
+        assert!(registry.filters.contains_key(&FILTER_SZ3));
     }
 
     #[test]

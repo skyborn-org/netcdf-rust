@@ -6288,6 +6288,30 @@ fn validate_writer_filters(
     dataset: &DatasetBuilder,
     element_size: usize,
 ) -> Result<Vec<FilterDescription>> {
+    for filter in &dataset.filters {
+        match filter.id {
+            FILTER_ZFP | FILTER_SZ3 => {
+                let codec = if filter.id == FILTER_ZFP {
+                    "ZFP"
+                } else {
+                    "SZ3"
+                };
+                match dataset.datatype {
+                    Datatype::FloatingPoint {
+                        size: 4 | 8,
+                        byte_order: ByteOrder::LittleEndian,
+                    } => {}
+                    _ => {
+                        return Err(Error::InvalidDefinition(format!(
+                            "{codec} filter requires little-endian 32-bit or 64-bit floating-point datatype, got {:?}",
+                            dataset.datatype
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     validate_writer_filters_raw(
         &dataset.layout,
         &dataset.shape,
@@ -6454,6 +6478,50 @@ pub(crate) fn validate_writer_filters_raw(
             FILTER_SCALEOFFSET => {
                 filters_packed::validate_scaleoffset(&filter.client_data)?;
                 filters.push(filter.clone());
+            }
+            FILTER_ZFP => {
+                let (_cfg, kind, dims) =
+                    hdf5_core::zfp::ZfpConfig::from_cd_values(&filter.client_data)
+                        .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+                if element_size != kind.byte_size() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "ZFP element_size {element_size} does not match cd_values datatype width {}",
+                        kind.byte_size()
+                    )));
+                }
+                let cd_dims_u64: Vec<u64> = dims.iter().map(|&d| u64::from(d)).collect();
+                if cd_dims_u64.as_slice() != chunk_shape.as_slice() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "ZFP cd_values chunk dims {dims:?} do not match dataset chunk_shape {chunk_shape:?}"
+                    )));
+                }
+                filters.push(FilterDescription {
+                    id: FILTER_ZFP,
+                    name: filter.name.clone().or_else(|| Some("zfp".into())),
+                    client_data: filter.client_data.clone(),
+                });
+            }
+            FILTER_SZ3 => {
+                let (_cfg, kind, dims) =
+                    hdf5_core::sz3::Sz3Config::from_cd_values(&filter.client_data)
+                        .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+                if element_size != kind.byte_size() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "SZ3 element_size {element_size} does not match cd_values datatype width {}",
+                        kind.byte_size()
+                    )));
+                }
+                let cd_dims_u64: Vec<u64> = dims.iter().map(|&d| u64::from(d)).collect();
+                if cd_dims_u64.as_slice() != chunk_shape.as_slice() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "SZ3 cd_values chunk dims {dims:?} do not match dataset chunk_shape {chunk_shape:?}"
+                    )));
+                }
+                filters.push(FilterDescription {
+                    id: FILTER_SZ3,
+                    name: filter.name.clone().or_else(|| Some("sz3".into())),
+                    client_data: filter.client_data.clone(),
+                });
             }
             other => {
                 return Err(Error::UnsupportedFeature(format!(
