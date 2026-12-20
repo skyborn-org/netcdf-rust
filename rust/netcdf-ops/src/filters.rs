@@ -3,16 +3,262 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::common::{atomic_write_file, check_chunk_nonzero, is_nc4_write_format};
+use crate::common::{
+    atomic_write_file, build_canonical_filters, check_chunk_nonzero, is_nc4_write_format,
+};
 use crate::{OpsError, Result};
 use hdf5_core::blosc::{BloscCname, BloscShuffle};
 use hdf5_core::{
     format_filter_id, registered_filter_name, FilterCapability, FilterDescription,
     FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_LZ4,
-    FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
+    FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
 };
 use netcdf_core::{NcAttribute, NcType};
 use netcdf_writer::{DimensionId, NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId};
+
+const SO_SCALE_FLOAT_DSCALE: u32 = 0;
+const SO_SCALE_INT: u32 = 2;
+const SO_CLASS_INTEGER: u32 = 0;
+const SO_CLASS_FLOAT: u32 = 1;
+const SO_SIGN_UNSIGNED: u32 = 0;
+const SO_SIGN_SIGNED: u32 = 1;
+const SO_ORDER_LE: u32 = 0;
+const SO_TOTAL_PARAMS: usize = 20;
+const SO_FILL_PARAM_START: usize = 8;
+const NBIT_CLASS_ATOMIC: u32 = 1;
+const NBIT_ORDER_LE: u32 = 0;
+
+/// Return `true` when `compression` selects an active codec other than `"none"`/`""`.
+pub(crate) fn is_active_compression(compression: Option<&str>) -> bool {
+    compression.is_some_and(|c| {
+        let trimmed = c.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none")
+    })
+}
+
+/// Return `true` when `compression` names a codec other than built-in `deflate`/`zlib`/`none`.
+pub(crate) fn is_custom_compression(compression: Option<&str>) -> bool {
+    compression.is_some_and(|c| {
+        let k = c.trim().to_ascii_lowercase();
+        !matches!(k.as_str(), "" | "none" | "zlib" | "deflate")
+    })
+}
+
+/// Per-variable filter configuration accepted by [`resolve_var_filters`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VarFilterOptions<'a> {
+    pub compression: Option<&'a str>,
+    pub complevel: Option<u32>,
+    pub shuffle: bool,
+    pub blosc_shuffle: Option<i64>,
+    pub blocksize: Option<u32>,
+    pub fletcher32: bool,
+}
+
+fn pack_scaleoffset_fill(fill_le: &[u8], cd: &mut [u32]) {
+    let mut native = fill_le.to_vec();
+    if cfg!(target_endian = "big") && native.len() > 1 {
+        native.reverse();
+    }
+    cd[7] = 1;
+    if cfg!(target_endian = "little") {
+        for (idx, chunk) in native.chunks(4).enumerate() {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            if let Some(slot) = cd.get_mut(SO_FILL_PARAM_START + idx) {
+                *slot = u32::from_ne_bytes(word);
+            }
+        }
+    } else {
+        for (idx, chunk) in native.rchunks(4).enumerate() {
+            let mut word = [0u8; 4];
+            let start = 4 - chunk.len();
+            word[start..].copy_from_slice(chunk);
+            if let Some(slot) = cd.get_mut(SO_FILL_PARAM_START + idx) {
+                *slot = u32::from_ne_bytes(word);
+            }
+        }
+    }
+}
+
+fn build_scaleoffset_filter(
+    dtype: &NcType,
+    chunk_elems: u32,
+    complevel: Option<u32>,
+    fill_value_le: Option<&[u8]>,
+) -> Result<FilterDescription> {
+    let (scale_type, class, sign, default_factor, elem_size) = match dtype {
+        NcType::Byte => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_SIGNED, 0u32, 1usize),
+        NcType::UByte => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_UNSIGNED, 0, 1),
+        NcType::Short => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_SIGNED, 0, 2),
+        NcType::UShort => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_UNSIGNED, 0, 2),
+        NcType::Int => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_SIGNED, 0, 4),
+        NcType::UInt => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_UNSIGNED, 0, 4),
+        NcType::Int64 => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_SIGNED, 0, 8),
+        NcType::UInt64 => (SO_SCALE_INT, SO_CLASS_INTEGER, SO_SIGN_UNSIGNED, 0, 8),
+        NcType::Float => (SO_SCALE_FLOAT_DSCALE, SO_CLASS_FLOAT, SO_SIGN_SIGNED, 2, 4),
+        NcType::Double => (SO_SCALE_FLOAT_DSCALE, SO_CLASS_FLOAT, SO_SIGN_SIGNED, 2, 8),
+        other => {
+            return Err(OpsError::Unsupported(format!(
+                "scaleoffset filter does not support dtype {other:?}"
+            )));
+        }
+    };
+    let factor_u32 = complevel.unwrap_or(default_factor);
+    let factor_i32 = i32::try_from(factor_u32).map_err(|_| {
+        OpsError::InvalidOption(format!("scaleoffset factor {factor_u32} exceeds i32::MAX"))
+    })?;
+    let mut cd = vec![0u32; SO_TOTAL_PARAMS];
+    cd[0] = scale_type;
+    cd[1] = u32::from_ne_bytes(factor_i32.to_ne_bytes());
+    cd[2] = chunk_elems;
+    cd[3] = class;
+    cd[4] = elem_size as u32;
+    cd[5] = sign;
+    cd[6] = SO_ORDER_LE;
+    if let Some(fv) = fill_value_le {
+        if fv.len() != elem_size {
+            return Err(OpsError::InvalidOption(format!(
+                "scaleoffset fill value length {} does not match element size {elem_size}",
+                fv.len()
+            )));
+        }
+        pack_scaleoffset_fill(fv, &mut cd);
+    }
+    Ok(FilterDescription {
+        id: FILTER_SCALEOFFSET,
+        name: None,
+        client_data: cd,
+    })
+}
+
+fn build_nbit_filter(
+    dtype: &NcType,
+    chunk_elems: u32,
+    complevel: Option<u32>,
+) -> Result<FilterDescription> {
+    let elem_size = dtype.size()?;
+    if !matches!(elem_size, 1 | 2 | 4 | 8)
+        || !matches!(
+            dtype,
+            NcType::Byte
+                | NcType::UByte
+                | NcType::Short
+                | NcType::UShort
+                | NcType::Int
+                | NcType::UInt
+                | NcType::Int64
+                | NcType::UInt64
+                | NcType::Float
+                | NcType::Double
+        )
+    {
+        return Err(OpsError::Unsupported(format!(
+            "nbit filter does not support dtype {dtype:?}"
+        )));
+    }
+    let full_bits = (elem_size * 8) as u32;
+    let precision = complevel.unwrap_or(full_bits);
+    if precision == 0 || precision > full_bits {
+        return Err(OpsError::InvalidOption(format!(
+            "nbit precision must be in 1..={full_bits} for {dtype:?}, got {precision}"
+        )));
+    }
+    Ok(FilterDescription {
+        id: FILTER_NBIT,
+        name: None,
+        client_data: vec![
+            8,
+            0,
+            chunk_elems,
+            NBIT_CLASS_ATOMIC,
+            elem_size as u32,
+            NBIT_ORDER_LE,
+            precision,
+            0,
+        ],
+    })
+}
+
+fn chunk_elem_count_u32(chunk_shape: Option<&[u64]>, codec: &str) -> Result<u32> {
+    let cs = chunk_shape.ok_or_else(|| {
+        OpsError::InvalidOption(format!("{codec} filter requires chunked storage"))
+    })?;
+    let elems = netcdf_core::checked_shape_elements(cs, "chunk element count")?;
+    u32::try_from(elems).map_err(|_| {
+        OpsError::InvalidOption(format!(
+            "{codec} chunk element count {elems} exceeds u32::MAX"
+        ))
+    })
+}
+
+/// Resolve per-variable HDF5 filters across all built-in codecs (`deflate`,
+/// `zstd`, `blosc`, `blosc2`, `lz4`, `bzip2`, `bitshuffle`, `szip`,
+/// `scaleoffset`, `nbit`) in canonical `shuffle -> codec -> fletcher32` order.
+pub fn resolve_var_filters(
+    dtype: &NcType,
+    chunk_shape: Option<&[u64]>,
+    fill_value_le: Option<&[u8]>,
+    opts: VarFilterOptions<'_>,
+) -> Result<Vec<FilterDescription>> {
+    let elem_size = dtype.size()?.max(1);
+    let mut codec_filters = Vec::new();
+    if let Some(comp) = opts.compression {
+        let key = comp.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "scaleoffset" => {
+                let elems = chunk_elem_count_u32(chunk_shape, "scaleoffset")?;
+                codec_filters.push(build_scaleoffset_filter(
+                    dtype,
+                    elems,
+                    opts.complevel,
+                    fill_value_le,
+                )?);
+            }
+            "nbit" => {
+                let elems = chunk_elem_count_u32(chunk_shape, "nbit")?;
+                codec_filters.push(build_nbit_filter(dtype, elems, opts.complevel)?);
+            }
+            _ => {
+                let mut parsed = parse_compression_spec(
+                    comp,
+                    opts.complevel,
+                    opts.blosc_shuffle,
+                    opts.blocksize,
+                    elem_size,
+                )?;
+                for f in &mut parsed {
+                    if f.id == FILTER_SZIP && f.client_data.len() == 4 {
+                        if let Some(last_chunk) = chunk_shape.and_then(|c| c.last()) {
+                            let ppb = f.client_data[1].max(2);
+                            let scanline = u32::try_from(*last_chunk)
+                                .unwrap_or(ppb.saturating_mul(4096))
+                                .clamp(ppb, ppb.saturating_mul(4096));
+                            f.client_data[3] = scanline;
+                        }
+                    }
+                }
+                codec_filters.extend(parsed);
+            }
+        }
+    }
+    let deflate_level = codec_filters
+        .iter()
+        .find(|f| f.id == FILTER_DEFLATE)
+        .and_then(|f| f.client_data.first().copied())
+        .map(|l| l as u8);
+    let base: Vec<FilterDescription> = codec_filters
+        .into_iter()
+        .filter(|f| f.id != FILTER_DEFLATE)
+        .collect();
+    build_canonical_filters(
+        &base,
+        deflate_level,
+        opts.shuffle.then_some(true),
+        opts.fletcher32.then_some(true),
+        elem_size,
+    )
+}
 
 /// Return all built-in filter capabilities exposed by the writer.
 pub fn supported_filters() -> Vec<FilterCapability> {
@@ -119,16 +365,25 @@ pub fn parse_compression_spec(
             name: Some("bitshuffle".into()),
             client_data: vec![0, 0, elem_size as u32, blocksize.unwrap_or(0), 3],
         }],
-        "blosc_lz" | "blosc_blosclz" => vec![make_blosc(FILTER_BLOSC, BloscCname::BloscLz)],
+        "blosc" | "blosc_lz" | "blosc_blosclz" => {
+            vec![make_blosc(FILTER_BLOSC, BloscCname::BloscLz)]
+        }
         "blosc_lz4" => vec![make_blosc(FILTER_BLOSC, BloscCname::Lz4)],
         "blosc_lz4hc" => vec![make_blosc(FILTER_BLOSC, BloscCname::Lz4Hc)],
         "blosc_zlib" => vec![make_blosc(FILTER_BLOSC, BloscCname::Zlib)],
         "blosc_zstd" => vec![make_blosc(FILTER_BLOSC, BloscCname::Zstd)],
-        "blosc2_lz" | "blosc2_blosclz" => vec![make_blosc(FILTER_BLOSC2, BloscCname::BloscLz)],
+        "blosc2" | "blosc2_lz" | "blosc2_blosclz" => {
+            vec![make_blosc(FILTER_BLOSC2, BloscCname::BloscLz)]
+        }
         "blosc2_lz4" => vec![make_blosc(FILTER_BLOSC2, BloscCname::Lz4)],
         "blosc2_lz4hc" => vec![make_blosc(FILTER_BLOSC2, BloscCname::Lz4Hc)],
         "blosc2_zlib" => vec![make_blosc(FILTER_BLOSC2, BloscCname::Zlib)],
         "blosc2_zstd" => vec![make_blosc(FILTER_BLOSC2, BloscCname::Zstd)],
+        "scaleoffset" | "nbit" => {
+            return Err(OpsError::InvalidOption(format!(
+                "{key} filter requires datatype and chunk shape; use resolve_var_filters"
+            )));
+        }
         "szip" => {
             let bits_per_pixel = (elem_size.saturating_mul(8)) as u32;
             let pixels_per_block = blocksize.unwrap_or(16);
@@ -304,6 +559,116 @@ pub fn write_netcdf_with_encoding_mode(
     format: NcWriteFormat,
     atomic: bool,
 ) -> Result<()> {
+    let has_udt = vars.iter().any(|spec| {
+        matches!(
+            spec.dtype,
+            NcType::Compound { .. }
+                | NcType::Enum { .. }
+                | NcType::Opaque { .. }
+                | NcType::Array { .. }
+        )
+    });
+    if !has_udt {
+        return write_encoding_via_unified_pipeline(path, dims, vars, global_attrs, format, atomic);
+    }
+    write_encoding_with_udt_builder(path, dims, vars, global_attrs, format, atomic)
+}
+
+fn write_encoding_via_unified_pipeline(
+    path: &Path,
+    dims: &[(String, u64, bool)],
+    vars: &[VariableWriteSpec],
+    global_attrs: &[NcAttribute],
+    format: NcWriteFormat,
+    atomic: bool,
+) -> Result<()> {
+    use crate::write_api::{
+        write_dataset, VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions, WriteVarInput,
+    };
+
+    let dim_sizes: BTreeMap<&str, u64> = dims.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
+    let plain_dims: Vec<(String, u64)> = dims.iter().map(|(n, s, _)| (n.clone(), *s)).collect();
+    let unlimited_dims = dims
+        .iter()
+        .filter(|(_, _, is_u)| *is_u)
+        .map(|(n, _, _)| n.clone())
+        .collect();
+    let mut write_vars = Vec::with_capacity(vars.len());
+    let mut var_encodings = BTreeMap::new();
+    for spec in vars {
+        let shape: Vec<u64> = spec
+            .dims
+            .iter()
+            .map(|d| {
+                dim_sizes.get(d.as_str()).copied().ok_or_else(|| {
+                    OpsError::InvalidOption(format!(
+                        "variable '{}' references undefined dimension '{d}'",
+                        spec.name
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let elem_size = spec.dtype.size()?;
+        let fill_value_le =
+            crate::common::extract_fill_bytes_le(&spec.attrs, &spec.dtype, elem_size);
+        write_vars.push(WriteVarInput {
+            name: spec.name.clone(),
+            dim_names: spec.dims.clone(),
+            dtype: spec.dtype.clone(),
+            shape,
+            data_le: spec.data_le.clone(),
+            chunk_shape: spec.chunks.clone(),
+            deflate_level: None,
+            shuffle: spec.shuffle.unwrap_or(false),
+            fletcher32: spec.fletcher32.unwrap_or(false),
+            fill_value_le,
+            attributes: spec.attrs.clone(),
+            packing: None,
+        });
+        let comp_norm = spec
+            .compression
+            .as_deref()
+            .map(|c| c.trim().to_ascii_lowercase());
+        let complevel = match (spec.complevel, comp_norm.as_deref()) {
+            (Some(lvl), _) => Some(lvl),
+            (None, Some("zlib" | "deflate")) => Some(4),
+            _ => None,
+        };
+        var_encodings.insert(
+            spec.name.clone(),
+            VarEncodingOptions {
+                compression: spec.compression.clone(),
+                complevel,
+                blosc_shuffle: spec.blosc_shuffle,
+                blocksize: spec.blocksize,
+                quantize: None,
+            },
+        );
+    }
+    let opts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Overwrite,
+        format,
+        unlimited_dims,
+        append_dim: None,
+        region: None,
+        file_space: netcdf_writer::FileSpaceStrategy::Default,
+        max_mem_bytes: None,
+        global_attrs: global_attrs.to_vec(),
+        atomic,
+        var_encodings,
+    };
+    let _ = write_dataset(path, &plain_dims, &write_vars, &opts)?;
+    Ok(())
+}
+
+fn write_encoding_with_udt_builder(
+    path: &Path,
+    dims: &[(String, u64, bool)],
+    vars: &[VariableWriteSpec],
+    global_attrs: &[NcAttribute],
+    format: NcWriteFormat,
+    atomic: bool,
+) -> Result<()> {
     let mut builder = NcFileBuilder::new();
     let mut dim_map: BTreeMap<String, DimensionId> = BTreeMap::new();
     for (name, size, is_unlimited) in dims {
@@ -331,7 +696,6 @@ pub fn write_netcdf_with_encoding_mode(
                 })
             })
             .collect::<Result<_>>()?;
-        let elem_size = spec.dtype.size()?;
         let var_id = add_builder_variable(&mut builder, spec, &dim_ids)?;
         for attr in &spec.attrs {
             builder.add_variable_attribute(var_id, &attr.name, attr.value.clone())?;
@@ -346,10 +710,7 @@ pub fn write_netcdf_with_encoding_mode(
             check_chunk_nonzero(chunks, &spec.name)?;
             builder.set_variable_chunking(var_id, chunks.clone())?;
         }
-        let has_compression = spec
-            .compression
-            .as_deref()
-            .is_some_and(|c| !c.trim().is_empty() && !c.trim().eq_ignore_ascii_case("none"));
+        let has_compression = is_active_compression(spec.compression.as_deref());
         let has_filter =
             has_compression || spec.shuffle == Some(true) || spec.fletcher32 == Some(true);
         if has_filter && !is_nc4 {
@@ -359,42 +720,35 @@ pub fn write_netcdf_with_encoding_mode(
             });
         }
         if is_nc4 {
-            if spec.shuffle == Some(true) {
-                builder.set_variable_shuffle(var_id, true)?;
-            }
-            if let Some(comp) = spec.compression.as_deref() {
-                let filters = parse_compression_spec(
-                    comp,
-                    spec.complevel,
-                    spec.blosc_shuffle,
-                    spec.blocksize,
-                    elem_size.max(1),
-                )?;
-                for mut f in filters {
-                    if f.id == FILTER_DEFLATE {
+            let filters = resolve_var_filters(
+                &spec.dtype,
+                spec.chunks.as_deref(),
+                None,
+                VarFilterOptions {
+                    compression: spec.compression.as_deref(),
+                    complevel: spec.complevel,
+                    shuffle: spec.shuffle.unwrap_or(false),
+                    blosc_shuffle: spec.blosc_shuffle,
+                    blocksize: spec.blocksize,
+                    fletcher32: spec.fletcher32.unwrap_or(false),
+                },
+            )?;
+            for f in filters {
+                match f.id {
+                    hdf5_core::FILTER_SHUFFLE => builder.set_variable_shuffle(var_id, true)?,
+                    hdf5_core::FILTER_FLETCHER32 => {
+                        builder.set_variable_fletcher32(var_id, true)?
+                    }
+                    FILTER_DEFLATE => {
                         let lvl = f.client_data.first().copied().unwrap_or(4) as u8;
                         builder.set_variable_deflate(
                             var_id,
                             Some(lvl),
                             spec.shuffle.unwrap_or(false),
                         )?;
-                    } else {
-                        if f.id == FILTER_SZIP && f.client_data.len() == 4 {
-                            if let Some(last_chunk) = spec.chunks.as_deref().and_then(|c| c.last())
-                            {
-                                let ppb = f.client_data[1].max(2);
-                                let scanline = u32::try_from(*last_chunk)
-                                    .unwrap_or(ppb.saturating_mul(4096))
-                                    .clamp(ppb, ppb.saturating_mul(4096));
-                                f.client_data[3] = scanline;
-                            }
-                        }
-                        builder.add_variable_filter(var_id, f)?;
                     }
+                    _ => builder.add_variable_filter(var_id, f)?,
                 }
-            }
-            if spec.fletcher32 == Some(true) {
-                builder.set_variable_fletcher32(var_id, true)?;
             }
         }
         write_builder_var_bytes_le(&mut builder, var_id, &spec.dtype, &spec.data_le)?;

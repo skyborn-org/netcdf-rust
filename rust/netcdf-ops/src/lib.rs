@@ -25,8 +25,9 @@ pub mod write_api;
 
 pub use common::{parse_write_format as common_parse_format, unique_temp_path};
 pub use filters::{
-    filter_name, parse_compression_spec, supported_filters, write_netcdf_with_encoding,
-    write_netcdf_with_encoding_mode, VariableWriteSpec,
+    filter_name, parse_compression_spec, resolve_var_filters, supported_filters,
+    write_netcdf_with_encoding, write_netcdf_with_encoding_mode, VarFilterOptions,
+    VariableWriteSpec,
 };
 pub use netcdf_writer as writer;
 pub use netcdf_writer::{
@@ -54,8 +55,8 @@ pub use virtual_agg::{
     VirtualSourceInput,
 };
 pub use write_api::{
-    write_dataset, RegionSliceSpec, WriteDatasetMode, WriteDatasetOptions, WriteDatasetReport,
-    WriteVarInput,
+    write_dataset, RegionSliceSpec, VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions,
+    WriteDatasetReport, WriteVarInput,
 };
 
 /// Errors produced by `netcdf-ops`.
