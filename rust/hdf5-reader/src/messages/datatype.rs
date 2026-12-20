@@ -47,9 +47,15 @@ impl BitLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BitLayoutTree {
     Atomic(BitLayout),
-    Array { elem: Box<BitLayoutTree> },
-    Compound { members: Vec<(u32, BitLayoutTree)> },
-    Enum { elem: Box<BitLayoutTree> },
+    Array {
+        elem: Box<BitLayoutTree>,
+    },
+    Compound {
+        members: Vec<(usize, BitLayoutTree)>,
+    },
+    Enum {
+        elem: Box<BitLayoutTree>,
+    },
 }
 
 fn validate_bit_layout(
@@ -132,12 +138,11 @@ pub(crate) fn apply_bit_layout_tree_to_buffer(
                 )));
             }
             for rec in bytes.chunks_exact_mut(rec_size) {
-                for (member_offset, sub_tree) in members {
-                    let Some(field) = fields.iter().find(|f| f.byte_offset == *member_offset)
-                    else {
+                for (field_idx, sub_tree) in members {
+                    let Some(field) = fields.get(*field_idx) else {
                         continue;
                     };
-                    let start = usize::try_from(*member_offset)
+                    let start = usize::try_from(field.byte_offset)
                         .map_err(|_| Error::InvalidData("compound offset exceeds usize".into()))?;
                     let field_len = crate::datatype_api::dtype_element_size(&field.datatype)?;
                     let end = start
@@ -557,7 +562,7 @@ fn parse_compound(
     let mut fields = Vec::with_capacity(n_members);
     let mut bit_members = Vec::new();
 
-    for _ in 0..n_members {
+    for field_idx in 0..n_members {
         let name_start = cursor.position();
         let name = cursor.read_null_terminated_string()?;
 
@@ -581,20 +586,56 @@ fn parse_compound(
             cursor.read_u32_le()?
         };
 
-        if version == 1 {
+        let inline_dims = if version == 1 {
             // V1: dimensionality (1 byte), reserved (3 bytes), dim perm (4 bytes),
             // reserved (4 bytes), dim sizes (4 * 4 = 16 bytes)
-            let _dimensionality = cursor.read_u8()?;
+            let dimensionality = cursor.read_u8()?;
             cursor.skip(3)?; // reserved
             cursor.skip(4)?; // dimension permutation
             cursor.skip(4)?; // reserved
-            cursor.skip(16)?; // 4 dimension sizes (each u32)
-        }
+            let mut raw_dims = [0u32; 4];
+            for slot in &mut raw_dims {
+                *slot = cursor.read_u32_le()?;
+            }
+            if dimensionality > 4 {
+                return Err(Error::InvalidData(format!(
+                    "compound v1 member dimensionality {dimensionality} exceeds 4"
+                )));
+            }
+            let dims = raw_dims[..usize::from(dimensionality)]
+                .iter()
+                .map(|&d| {
+                    if d == 0 {
+                        Err(Error::InvalidData(
+                            "compound v1 member array has a zero-sized dimension".into(),
+                        ))
+                    } else {
+                        Ok(u64::from(d))
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (!dims.is_empty()).then_some(dims)
+        } else {
+            None
+        };
 
-        let (member_dt, _member_size, member_bits) =
+        let (raw_member_dt, _member_size, raw_member_bits) =
             parse_datatype_description_at_depth(cursor, depth + 1)?;
+        let (member_dt, member_bits) = if let Some(dims) = inline_dims {
+            (
+                Datatype::Array {
+                    base: Box::new(raw_member_dt),
+                    dims,
+                },
+                raw_member_bits.map(|elem| BitLayoutTree::Array {
+                    elem: Box::new(elem),
+                }),
+            )
+        } else {
+            (raw_member_dt, raw_member_bits)
+        };
         if let Some(tree) = member_bits {
-            bit_members.push((byte_offset, tree));
+            bit_members.push((field_idx, tree));
         }
 
         fields.push(CompoundField {
@@ -657,10 +698,16 @@ fn parse_enum(
     version: u8,
     depth: usize,
 ) -> Result<(Datatype, Option<BitLayoutTree>)> {
+    let size = nonzero_size("enum", size)?;
     let n_members = (flags & 0xFFFF) as usize;
 
     // Base type
-    let (base_dt, _base_size, base_bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, base_size, base_bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    if size != base_size {
+        return Err(Error::InvalidData(format!(
+            "enum datatype size ({size}) does not match base datatype size ({base_size})"
+        )));
+    }
 
     // Member names (null-terminated)
     let mut names = Vec::with_capacity(n_members);
@@ -752,10 +799,11 @@ fn string_encoding_from_bits(bits: u32) -> StringEncoding {
 
 fn parse_array(
     cursor: &mut Cursor<'_>,
-    _size: u32,
+    size: u32,
     version: u8,
     depth: usize,
 ) -> Result<(Datatype, Option<BitLayoutTree>)> {
+    let size = nonzero_size("array", size)?;
     let rank = cursor.read_u8()? as usize;
 
     if version < 3 {
@@ -782,7 +830,16 @@ fn parse_array(
     }
 
     // Base type
-    let (base_dt, _base_size, base_bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let (base_dt, base_size, base_bits) = parse_datatype_description_at_depth(cursor, depth + 1)?;
+    let expected_size = dims
+        .iter()
+        .try_fold(u64::from(base_size), |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidData("array datatype byte size overflows u64".into()))?;
+    if u64::from(size) != expected_size {
+        return Err(Error::InvalidData(format!(
+            "array datatype size ({size}) does not match expected size ({expected_size})"
+        )));
+    }
     let layout = base_bits.map(|elem| BitLayoutTree::Array {
         elem: Box::new(elem),
     });
@@ -847,9 +904,12 @@ mod tests {
     /// base.
     fn nested_array_datatype(levels: usize) -> Vec<u8> {
         let mut data = Vec::new();
-        for _ in 0..levels {
+        for level in 0..levels {
+            let depth_remaining = levels - level;
+            let shift = u32::try_from(depth_remaining.min(29)).unwrap_or(29);
+            let size = 4u32.saturating_mul(1u32 << shift);
             data.extend_from_slice(&class_word(10, 3, 0x00).to_le_bytes());
-            data.extend_from_slice(&4u32.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
             data.push(1); // rank
             data.extend_from_slice(&2u32.to_le_bytes()); // dim
         }
@@ -1436,7 +1496,7 @@ mod tests {
     fn zero_sized_array_dimension_is_rejected() {
         let mut data = Vec::new();
         data.extend_from_slice(&class_word(10, 3, 0).to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&4u32.to_le_bytes()); // non-zero size so dimension check runs
         data.push(1); // rank
         data.extend_from_slice(&0u32.to_le_bytes()); // dimension 0
         data.extend_from_slice(&datatype_with_size(0, 0, 4, &[0, 0, 32, 0]));
@@ -1733,5 +1793,108 @@ mod tests {
 
         let mut cursor = Cursor::new(&data);
         assert!(parse(&mut cursor, data.len()).is_err());
+    }
+
+    #[test]
+    fn compound_v1_inline_array_and_validation() {
+        let mut f32_dt = Vec::new();
+        f32_dt.extend_from_slice(&class_word(1, 1, 0x20).to_le_bytes());
+        f32_dt.extend_from_slice(&4u32.to_le_bytes());
+        f32_dt.extend_from_slice(&0u16.to_le_bytes());
+        f32_dt.extend_from_slice(&32u16.to_le_bytes());
+        f32_dt.extend_from_slice(&[23, 8, 0, 23]);
+        f32_dt.extend_from_slice(&127u32.to_le_bytes());
+
+        let build_cmp = |dimensionality: u8, dim0: u32| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&class_word(6, 1, 1).to_le_bytes());
+            data.extend_from_slice(&12u32.to_le_bytes());
+            data.extend_from_slice(b"arr\0\0\0\0\0");
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.push(dimensionality);
+            data.extend_from_slice(&[0u8; 11]); // reserved + perm + reserved
+            data.extend_from_slice(&dim0.to_le_bytes());
+            data.extend_from_slice(&[0u8; 12]);
+            data.extend_from_slice(&f32_dt);
+            data
+        };
+
+        let ok = build_cmp(1, 3);
+        let msg = parse(&mut Cursor::new(&ok), ok.len()).unwrap();
+        let Datatype::Compound { fields, .. } = msg.datatype else {
+            panic!("expected Compound");
+        };
+        assert_eq!(
+            fields[0].datatype,
+            Datatype::Array {
+                base: Box::new(Datatype::FloatingPoint {
+                    size: 4,
+                    byte_order: ByteOrder::LittleEndian,
+                }),
+                dims: vec![3],
+            }
+        );
+        let bad_rank = build_cmp(5, 1);
+        assert!(parse(&mut Cursor::new(&bad_rank), bad_rank.len()).is_err());
+        let zero_dim = build_cmp(1, 0);
+        assert!(parse(&mut Cursor::new(&zero_dim), zero_dim.len()).is_err());
+    }
+
+    #[test]
+    fn compound_bit_layout_distinguishes_shared_byte_offset() {
+        let mut f32_dt = Vec::new();
+        f32_dt.extend_from_slice(&class_word(1, 1, 0x20).to_le_bytes());
+        f32_dt.extend_from_slice(&4u32.to_le_bytes());
+        f32_dt.extend_from_slice(&0u16.to_le_bytes());
+        f32_dt.extend_from_slice(&32u16.to_le_bytes());
+        f32_dt.extend_from_slice(&[23, 8, 0, 23]);
+        f32_dt.extend_from_slice(&127u32.to_le_bytes());
+
+        let mut packed_u32 = Vec::new();
+        packed_u32.extend_from_slice(&class_word(0, 1, 0).to_le_bytes());
+        packed_u32.extend_from_slice(&4u32.to_le_bytes());
+        packed_u32.extend_from_slice(&4u16.to_le_bytes());
+        packed_u32.extend_from_slice(&12u16.to_le_bytes());
+
+        let mut cmp = Vec::new();
+        cmp.extend_from_slice(&class_word(6, 3, 2).to_le_bytes());
+        cmp.extend_from_slice(&4u32.to_le_bytes());
+        cmp.extend_from_slice(b"f\0");
+        cmp.push(0); // offset 0
+        cmp.extend_from_slice(&f32_dt);
+        cmp.extend_from_slice(b"b\0");
+        cmp.push(0); // same byte_offset 0!
+        cmp.extend_from_slice(&packed_u32);
+
+        let (msg, tree) = parse_with_bit_layout(&mut Cursor::new(&cmp), cmp.len()).unwrap();
+        let tree = tree.expect("compound must keep bit layout for second field");
+        let mut bytes = 0x1230u32.to_le_bytes().to_vec();
+        apply_bit_layout_tree_to_buffer(&msg.datatype, &tree, &mut bytes, true).unwrap();
+        assert_eq!(u32::from_ne_bytes(bytes.try_into().unwrap()), 0x123);
+    }
+
+    #[test]
+    fn enum_and_array_reject_zero_and_mismatched_sizes() {
+        let mut u32_dt = Vec::new();
+        u32_dt.extend_from_slice(&class_word(0, 1, 0).to_le_bytes());
+        u32_dt.extend_from_slice(&4u32.to_le_bytes());
+        u32_dt.extend_from_slice(&0u16.to_le_bytes());
+        u32_dt.extend_from_slice(&32u16.to_le_bytes());
+
+        for bad_size in [0u32, 8u32] {
+            let mut enm = Vec::new();
+            enm.extend_from_slice(&class_word(8, 3, 0).to_le_bytes());
+            enm.extend_from_slice(&bad_size.to_le_bytes());
+            enm.extend_from_slice(&u32_dt);
+            assert!(parse(&mut Cursor::new(&enm), enm.len()).is_err());
+
+            let mut arr = Vec::new();
+            arr.extend_from_slice(&class_word(10, 3, 0).to_le_bytes());
+            arr.extend_from_slice(&bad_size.to_le_bytes());
+            arr.push(1); // rank 1
+            arr.extend_from_slice(&3u32.to_le_bytes());
+            arr.extend_from_slice(&u32_dt);
+            assert!(parse(&mut Cursor::new(&arr), arr.len()).is_err());
+        }
     }
 }

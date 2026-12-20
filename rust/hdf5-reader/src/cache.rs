@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 
 use crate::error::{Error, Result};
@@ -196,19 +196,26 @@ fn hash_chunk_key(key: &ChunkKey) -> u64 {
 /// least 64 KiB and 64 slots stripe across 16 shards so parallel chunk hits
 /// do not serialize on one lock. Values are `Arc<Vec<u8>>` so multiple readers
 /// share decompressed chunk data without copying.
+#[derive(Debug, Clone, Copy)]
+struct ActiveCacheConfig {
+    max_bytes: usize,
+    max_slots: usize,
+    preemption: f64,
+}
+
 pub struct ChunkCache {
     shards: Box<[Mutex<ChunkCacheShard>]>,
     shard_count: usize,
     sharded_min_bytes: usize,
     sharded_min_slots: usize,
-    config_lock: Mutex<()>,
+    /// Read-only mirror of `config.max_bytes` on the hit path so sharded lookups
+    /// avoid taking `config.read()` RMWs on a shared cache line.
+    max_bytes_fast: AtomicUsize,
+    config: RwLock<ActiveCacheConfig>,
     seq: AtomicU64,
     current_bytes: AtomicUsize,
     entries: AtomicUsize,
     evict_cursor: AtomicUsize,
-    max_bytes: AtomicUsize,
-    max_slots: AtomicUsize,
-    preemption_bits: AtomicU64,
 }
 
 struct ChunkCacheShard {
@@ -408,14 +415,16 @@ impl ChunkCache {
             shard_count: config.shard_count,
             sharded_min_bytes: config.sharded_min_bytes,
             sharded_min_slots: config.sharded_min_slots,
-            config_lock: Mutex::new(()),
+            max_bytes_fast: AtomicUsize::new(config.max_bytes),
+            config: RwLock::new(ActiveCacheConfig {
+                max_bytes: config.max_bytes,
+                max_slots: slots.get(),
+                preemption: config.preemption,
+            }),
             seq: AtomicU64::new(0),
             current_bytes: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
             evict_cursor: AtomicUsize::new(0),
-            max_bytes: AtomicUsize::new(config.max_bytes),
-            max_slots: AtomicUsize::new(slots.get()),
-            preemption_bits: AtomicU64::new(config.preemption.to_bits()),
         }
     }
 
@@ -434,19 +443,24 @@ impl ChunkCache {
     }
 
     fn record_eviction(&self, bytes: usize) {
-        self.current_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        self.entries.fetch_sub(1, Ordering::Relaxed);
+        self.current_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.entries.fetch_sub(1, Ordering::AcqRel);
     }
 
-    fn evict_over_budget(&self, origin_shard: usize, protected: Option<&ChunkKey>) {
-        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
-        let max_slots = self.max_slots.load(Ordering::Relaxed);
-        let preemption = self.preemption();
+    fn evict_over_budget(
+        &self,
+        origin_shard: usize,
+        protected: Option<&ChunkKey>,
+        cfg: ActiveCacheConfig,
+    ) {
+        let max_bytes = cfg.max_bytes;
+        let max_slots = cfg.max_slots;
+        let preemption = cfg.preemption;
         let n = self.shards.len();
         if n == 1 {
             let mut shard = self.shards[0].lock();
-            while self.current_bytes.load(Ordering::Relaxed) > max_bytes
-                || self.entries.load(Ordering::Relaxed) > max_slots
+            while self.current_bytes.load(Ordering::Acquire) > max_bytes
+                || self.entries.load(Ordering::Acquire) > max_slots
             {
                 let now_seq = self.seq.load(Ordering::Relaxed);
                 let Some(freed) = shard.evict_one(now_seq, preemption, protected) else {
@@ -459,15 +473,15 @@ impl ChunkCache {
         // Two-pass sweep: prefer uncontended shards via `try_lock`, then block if still over budget.
         let mut made_progress = true;
         while made_progress
-            && (self.current_bytes.load(Ordering::Relaxed) > max_bytes
-                || self.entries.load(Ordering::Relaxed) > max_slots)
+            && (self.current_bytes.load(Ordering::Acquire) > max_bytes
+                || self.entries.load(Ordering::Acquire) > max_slots)
         {
             made_progress = false;
             let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (n - 1);
             for pass in 0..2 {
                 for offset in 0..n {
-                    if self.current_bytes.load(Ordering::Relaxed) <= max_bytes
-                        && self.entries.load(Ordering::Relaxed) <= max_slots
+                    if self.current_bytes.load(Ordering::Acquire) <= max_bytes
+                        && self.entries.load(Ordering::Acquire) <= max_slots
                     {
                         return;
                     }
@@ -562,11 +576,15 @@ impl ChunkCache {
     pub fn reconfigure(&self, max_bytes: usize, max_slots: usize, preemption: f64) -> Result<()> {
         let preemption = validate_preemption(preemption)?;
         let slots = NonZeroUsize::new(max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
-        let _cfg = self.config_lock.lock();
-        self.max_bytes.store(max_bytes, Ordering::Relaxed);
-        self.max_slots.store(slots.get(), Ordering::Relaxed);
-        self.preemption_bits
-            .store(preemption.to_bits(), Ordering::Relaxed);
+        // Lock ordering invariant: always acquire `config` before any shard mutex.
+        let next = ActiveCacheConfig {
+            max_bytes,
+            max_slots: slots.get(),
+            preemption,
+        };
+        let mut cfg = self.config.write();
+        *cfg = next;
+        self.max_bytes_fast.store(max_bytes, Ordering::Release);
         if max_bytes == 0 {
             for shard in &*self.shards {
                 let mut state = shard.lock();
@@ -576,22 +594,22 @@ impl ChunkCache {
                 state.full.clear();
                 state.current_bytes = 0;
                 state.evictions = state.evictions.saturating_add(drained as u64);
-                self.current_bytes.fetch_sub(freed, Ordering::Relaxed);
-                self.entries.fetch_sub(drained, Ordering::Relaxed);
+                self.current_bytes.fetch_sub(freed, Ordering::AcqRel);
+                self.entries.fetch_sub(drained, Ordering::AcqRel);
             }
         } else {
-            self.evict_over_budget(usize::MAX, None);
+            self.evict_over_budget(usize::MAX, None, next);
         }
         Ok(())
     }
 
     /// Return the active cache configuration.
     pub fn config(&self) -> ChunkCacheConfig {
-        let _cfg = self.config_lock.lock();
+        let cfg = *self.config.read();
         ChunkCacheConfig {
-            max_bytes: self.max_bytes.load(Ordering::Relaxed),
-            max_slots: self.max_slots.load(Ordering::Relaxed),
-            preemption: self.preemption(),
+            max_bytes: cfg.max_bytes,
+            max_slots: cfg.max_slots,
+            preemption: cfg.preemption,
             shard_count: self.shard_count,
             sharded_min_bytes: self.sharded_min_bytes,
             sharded_min_slots: self.sharded_min_slots,
@@ -600,18 +618,18 @@ impl ChunkCache {
 
     /// Configured preemption weight (`rdcc_w0`).
     pub fn preemption(&self) -> f64 {
-        f64::from_bits(self.preemption_bits.load(Ordering::Relaxed))
+        self.config.read().preemption
     }
 
     /// Configured byte capacity. A cache of zero bytes keeps no chunks: every
     /// load runs directly, without in-flight bookkeeping.
     pub fn capacity_bytes(&self) -> usize {
-        self.max_bytes.load(Ordering::Relaxed)
+        self.max_bytes_fast.load(Ordering::Acquire)
     }
 
     /// Configured slot capacity.
     pub(crate) fn capacity_slots(&self) -> usize {
-        self.max_slots.load(Ordering::Relaxed)
+        self.config.read().max_slots
     }
 
     /// Inspect residency without changing statistics or LRU order.
@@ -664,19 +682,19 @@ impl ChunkCache {
         let data_len = data.len();
         let arc = Arc::new(data);
         let shard_idx = self.shard_index(&key);
-        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
-        if max_bytes == 0 || data_len > max_bytes {
+        // Hold a shared read guard across insertion and eviction so `reconfigure`
+        // cannot shrink limits between the capacity check and the atomic counter update.
+        let cfg_guard = self.config.read();
+        let cfg = *cfg_guard;
+        let cur_max = cfg.max_bytes;
+        let max_slots = cfg.max_slots;
+        let preemption = cfg.preemption;
+        if cur_max == 0 || data_len > cur_max {
             return arc;
         }
-        let max_slots = self.max_slots.load(Ordering::Relaxed);
-        let preemption = self.preemption();
 
         let (need_global_evict, protected_key) = {
             let mut state = self.shards[shard_idx].lock();
-            let cur_max = self.max_bytes.load(Ordering::Relaxed);
-            if cur_max == 0 || data_len > cur_max {
-                return arc;
-            }
             // Preserve `full` classification on replacement unless caller specifies full.
             let was_full = if let Some((prev, prev_full)) = state.remove_key(&key) {
                 self.record_eviction(prev.data.len());
@@ -690,10 +708,10 @@ impl ChunkCache {
                 let slot_limit = max_slots.saturating_sub(1);
                 while self
                     .current_bytes
-                    .load(Ordering::Relaxed)
+                    .load(Ordering::Acquire)
                     .saturating_add(data_len)
                     > cur_max
-                    || self.entries.load(Ordering::Relaxed) > slot_limit
+                    || self.entries.load(Ordering::Acquire) > slot_limit
                 {
                     let now_seq = self.seq.load(Ordering::Relaxed);
                     let Some(freed) = state.evict_one(now_seq, preemption, None) else {
@@ -706,8 +724,8 @@ impl ChunkCache {
             let last_seq = self.next_seq();
             state.current_bytes = state.current_bytes.saturating_add(data_len);
             state.inserts = state.inserts.saturating_add(1);
-            self.current_bytes.fetch_add(data_len, Ordering::Relaxed);
-            self.entries.fetch_add(1, Ordering::Relaxed);
+            self.current_bytes.fetch_add(data_len, Ordering::AcqRel);
+            self.entries.fetch_add(1, Ordering::AcqRel);
             let entry = CacheEntry {
                 data: Arc::clone(&arc),
                 last_seq,
@@ -723,13 +741,13 @@ impl ChunkCache {
                 state.partial.put(key, entry);
             }
 
-            let over = self.current_bytes.load(Ordering::Relaxed) > cur_max
-                || self.entries.load(Ordering::Relaxed) > max_slots;
+            let over = self.current_bytes.load(Ordering::Acquire) > cur_max
+                || self.entries.load(Ordering::Acquire) > max_slots;
             if over && self.shards.len() > 1 {
                 let fair_bytes = cur_max / self.shards.len();
                 let fair_slots = max_slots / self.shards.len();
-                while (self.current_bytes.load(Ordering::Relaxed) > cur_max
-                    || self.entries.load(Ordering::Relaxed) > max_slots)
+                while (self.current_bytes.load(Ordering::Acquire) > cur_max
+                    || self.entries.load(Ordering::Acquire) > max_slots)
                     && (state.current_bytes > fair_bytes || state.total_entries() > fair_slots)
                 {
                     let now_seq = self.seq.load(Ordering::Relaxed);
@@ -740,15 +758,16 @@ impl ChunkCache {
                 }
             }
             let still_over = self.shards.len() > 1
-                && (self.current_bytes.load(Ordering::Relaxed) > cur_max
-                    || self.entries.load(Ordering::Relaxed) > max_slots);
+                && (self.current_bytes.load(Ordering::Acquire) > cur_max
+                    || self.entries.load(Ordering::Acquire) > max_slots);
             (still_over, prot)
         };
 
         if need_global_evict {
-            self.evict_over_budget(shard_idx, protected_key.as_ref());
+            self.evict_over_budget(shard_idx, protected_key.as_ref(), cfg);
         }
 
+        drop(cfg_guard);
         arc
     }
 
@@ -757,14 +776,14 @@ impl ChunkCache {
     where
         F: FnOnce() -> Result<Vec<u8>>,
     {
-        if self.capacity_bytes() == 0 {
+        if self.max_bytes_fast.load(Ordering::Acquire) == 0 {
             return load().map(Arc::new);
         }
         let shard_idx = self.shard_index(&key);
         loop {
             let in_flight = {
                 let mut state = self.shards[shard_idx].lock();
-                if self.max_bytes.load(Ordering::Relaxed) == 0 {
+                if self.max_bytes_fast.load(Ordering::Acquire) == 0 {
                     drop(state);
                     return load().map(Arc::new);
                 }
@@ -800,9 +819,10 @@ impl ChunkCache {
 
     /// Return current cache statistics.
     pub fn stats(&self) -> ChunkCacheStats {
+        let cfg = self.config.read();
         let mut stats = ChunkCacheStats {
-            max_bytes: self.max_bytes.load(Ordering::Relaxed),
-            max_slots: self.max_slots.load(Ordering::Relaxed),
+            max_bytes: cfg.max_bytes,
+            max_slots: cfg.max_slots,
             ..ChunkCacheStats::default()
         };
         for shard in &*self.shards {
@@ -1175,5 +1195,54 @@ mod tests {
         assert_eq!(custom.config().shard_count, 4);
         assert_eq!(custom.config().sharded_min_bytes, 512);
         assert_eq!(custom.config().sharded_min_slots, 8);
+    }
+
+    #[test]
+    fn reconfigure_race_never_strands_oversized_entries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct StopGuard<'a>(&'a AtomicBool);
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let cache = Arc::new(ChunkCache::new(128 * 1024, 128));
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let _guard = StopGuard(&stop);
+            let mut writers = Vec::new();
+            for tid in 0..4u64 {
+                let c = Arc::clone(&cache);
+                let stop = Arc::clone(&stop);
+                writers.push(scope.spawn(move || {
+                    let mut seq = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        c.insert_with_completion(
+                            key(tid * 1_000_000 + (seq & 63)),
+                            vec![tid as u8; 32 * 1024],
+                            false,
+                        );
+                        seq = seq.wrapping_add(1);
+                    }
+                }));
+            }
+            for _ in 0..400 {
+                cache.reconfigure(128 * 1024, 128, 0.75).unwrap();
+                cache.reconfigure(16 * 1024, 1, 0.75).unwrap();
+                let stats = cache.stats();
+                assert!(
+                    stats.current_bytes <= 16 * 1024 && stats.entries <= 1,
+                    "stranded entry after shrink: bytes={}, entries={}",
+                    stats.current_bytes,
+                    stats.entries
+                );
+            }
+            stop.store(true, Ordering::Relaxed);
+            for w in writers {
+                w.join().unwrap();
+            }
+        });
     }
 }

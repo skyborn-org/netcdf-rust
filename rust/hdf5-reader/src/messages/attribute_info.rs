@@ -59,10 +59,7 @@ pub fn parse(
         None
     };
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "attribute info")?;
 
     Ok(AttributeInfoMessage {
         creation_order_tracked,

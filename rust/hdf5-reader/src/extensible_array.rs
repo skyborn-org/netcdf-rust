@@ -79,6 +79,11 @@ fn parse_header(data: &[u8], address: u64, offset_size: u8, length_size: u8) -> 
 
     let client_id = cursor.read_u8()?;
     let element_size = cursor.read_u8()?;
+    if element_size == 0 || element_size < offset_size {
+        return Err(Error::InvalidData(format!(
+            "invalid extensible array element size {element_size} for offset size {offset_size}"
+        )));
+    }
     let max_nelmts_bits = cursor.read_u8()?;
     let idx_blk_elmts = cursor.read_u8()?;
     let data_blk_min_elmts = cursor.read_u8()?;
@@ -351,6 +356,20 @@ fn read_entries(
     offset_size: u8,
     entry_size: u8,
 ) -> Result<Vec<EaRawEntry>> {
+    if entry_size == 0 || entry_size < offset_size {
+        return Err(Error::InvalidData(format!(
+            "invalid extensible array entry size {entry_size} for offset size {offset_size}"
+        )));
+    }
+    let needed = checked_mul_usize(count, usize::from(entry_size), "extensible array entries")?;
+    let remaining = checked_usize_from_u64(cursor.remaining(), "extensible array cursor")?;
+    if needed > remaining {
+        return Err(Error::UnexpectedEof {
+            offset: cursor.position(),
+            needed: checked_u64_from_usize(needed, "extensible array entries")?,
+            available: cursor.remaining(),
+        });
+    }
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let address = cursor.read_offset(offset_size)?;
@@ -392,10 +411,14 @@ fn read_index_block_storage(
     params: &EaParams,
 ) -> Result<IndexBlock> {
     let offset_size = params.offset_size;
-    let data = storage.read_range(
-        header.index_block_address,
-        index_block_len(header, sb_layout, offset_size)?,
+    let block_len = index_block_len(header, sb_layout, offset_size)?;
+    crate::io::check_metadata_read_len(
+        block_len,
+        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+        None,
+        "extensible array index block",
     )?;
+    let data = storage.read_range(header.index_block_address, block_len)?;
     verify_trailing_checksum(data.as_ref(), "extensible array block")?;
     let mut cursor = Cursor::new(data.as_ref());
 
@@ -522,6 +545,12 @@ fn parse_secondary_block_storage(
         params.sizeof_nelmts,
         page_bitmap_bytes,
     )?;
+    crate::io::check_metadata_read_len(
+        read_len,
+        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+        None,
+        "extensible array secondary block",
+    )?;
     let bytes = storage.read_range(address, read_len)?;
     parse_secondary_block(
         bytes.as_ref(),
@@ -548,6 +577,12 @@ fn fetch_verified<'a>(
     match cache.entry(key) {
         Entry::Occupied(entry) => Ok(entry.into_mut().as_slice()),
         Entry::Vacant(entry) => {
+            crate::io::check_metadata_read_len(
+                len,
+                crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+                None,
+                "extensible array data block",
+            )?;
             let bytes = storage.read_range(position, len)?.as_ref().to_vec();
             verify_trailing_checksum(&bytes, "extensible array block")?;
             Ok(entry.insert(bytes).as_slice())
@@ -1968,5 +2003,64 @@ mod tests {
         // Bounds of the wrong rank are an error as well.
         let err = scan(&storage, Some((&[1, 2], &[1, 2]))).unwrap_err();
         assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
+    }
+
+    #[test]
+    fn rejects_invalid_element_size_and_checks_remaining_before_read() {
+        for bad_elem_size in [0u8, 4u8] {
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(&EAHD_SIGNATURE);
+            hdr.push(0); // version
+            hdr.push(0); // client_id (unfiltered)
+            hdr.push(bad_elem_size);
+            hdr.push(4); // max_nelmts_bits
+            hdr.push(0); // idx_blk_elmts
+            hdr.push(2); // data_blk_min_elmts
+            hdr.push(2); // sec_blk_min_data_ptrs
+            hdr.push(0); // max_dblk_page_nelmts_bits
+            hdr.extend_from_slice(&[0u8; 6 * 8]); // statistics
+            hdr.extend_from_slice(&u64::MAX.to_le_bytes()); // index_block_address
+            let csum = jenkins_lookup3(&hdr);
+            hdr.extend_from_slice(&csum.to_le_bytes());
+            assert!(parse_header(&hdr, 0, 8, 8).is_err());
+        }
+
+        // read_entries must reject count * entry_size > cursor.remaining() before advancing.
+        let buf = [0u8; 8];
+        let mut cursor = Cursor::new(&buf);
+        assert!(read_entries(&mut cursor, 2, false, 8, 8).is_err());
+        assert_eq!(cursor.position(), 0);
+    }
+
+    #[test]
+    fn read_blocks_enforce_metadata_read_limit() {
+        use crate::storage::RangeRequestStorage;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        let storage = RangeRequestStorage::new(1 << 30, move |_off, len| {
+            if len > (64 << 20) {
+                called_cb.store(true, Ordering::SeqCst);
+            }
+            Ok(vec![0u8; len.min(64)])
+        });
+        let params = EaParams {
+            is_filtered: false,
+            offset_size: 8,
+            entry_size: 8,
+            sizeof_nelmts: 4,
+            page_nelmts: 0,
+        };
+        let block = DataBlockRef {
+            address: 0,
+            num_entries: 32 << 20, // 256 MiB of 8-byte entries
+            page_init: None,
+        };
+        let mut cache = VerifiedBlocks::new();
+        let err = data_block_head(&storage, &mut cache, &block, &params).unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
+        assert!(!called.load(Ordering::SeqCst));
     }
 }

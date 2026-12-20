@@ -20,10 +20,12 @@ pub fn parse(
     cursor: &mut Cursor<'_>,
     offset_size: u8,
     length_size: u8,
-    _msg_size: usize,
+    msg_size: usize,
 ) -> Result<ContinuationMessage> {
+    let start = cursor.position();
     let offset = cursor.read_offset(offset_size)?;
     let length = cursor.read_length(length_size)?;
+    super::finish_message(cursor, start, msg_size, "continuation")?;
 
     Ok(ContinuationMessage { offset, length })
 }

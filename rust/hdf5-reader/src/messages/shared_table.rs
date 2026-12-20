@@ -32,10 +32,7 @@ pub fn parse(
     let table_address = cursor.read_offset(offset_size)?;
     let num_indices = cursor.read_u8()?;
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "shared message table")?;
 
     Ok(SharedTableMessage {
         table_address,

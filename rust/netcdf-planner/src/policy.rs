@@ -153,8 +153,12 @@ impl PlannerPolicy {
                 )));
             }
         }
+        if self.knee_cap_bytes == Some(0) {
+            return Err(PlannerError::InvalidArgument(
+                "PlannerPolicy.knee_cap_bytes must be >= 1 when set".to_string(),
+            ));
+        }
         for (name, opt) in [
-            ("knee_cap_bytes", self.knee_cap_bytes.map(|v| v as usize)),
             ("default_io_concurrency", self.default_io_concurrency),
             ("network_io_concurrency", self.network_io_concurrency),
         ] {
@@ -365,4 +369,31 @@ pub(crate) fn read_workers_env_pair() -> (Option<String>, Option<String>) {
 
 pub(crate) fn read_max_mem_env() -> Option<u128> {
     parse_max_mem_env(std::env::var("NETCDFRUST_MAX_MEM_BYTES").ok().as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_knee_cap_bytes_checks_full_u64() {
+        assert!(PlannerPolicy {
+            knee_cap_bytes: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(PlannerPolicy {
+            knee_cap_bytes: Some(1u64 << 32),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(PlannerPolicy {
+            knee_cap_bytes: Some(u64::MAX),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+    }
 }

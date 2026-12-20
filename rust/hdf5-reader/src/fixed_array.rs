@@ -609,7 +609,15 @@ fn collect_fixed_array_chunk_entries_at_storage(
     targets: Vec<(usize, Vec<u64>)>,
 ) -> Result<Vec<ChunkEntry>> {
     collect_fixed_array_chunk_entries_at(
-        &|address, len| Ok(storage.read_range(address, len)?.as_ref().to_vec()),
+        &|address, len| {
+            crate::io::check_metadata_read_len(
+                len,
+                crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+                None,
+                "fixed array data block",
+            )?;
+            Ok(storage.read_range(address, len)?.as_ref().to_vec())
+        },
         header,
         offset_size,
         targets,
@@ -783,6 +791,12 @@ pub fn collect_fixed_array_chunk_entries_storage(
     // Checked closed form: a wrapped length would read a short block and then
     // size the entry vector from the unwrapped count.
     let block_len = geometry.block_len(header_len)?;
+    crate::io::check_metadata_read_len(
+        block_len,
+        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+        None,
+        "fixed array data block",
+    )?;
     let block = storage.read_range(header.data_block_address, block_len)?;
     let raw_entries = parse_data_block(block.as_ref(), 0, &header, offset_size)?;
     raw_entries_to_chunks(
@@ -1117,5 +1131,40 @@ mod tests {
                 assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
             }
         }
+    }
+
+    #[test]
+    fn collect_fixed_array_storage_enforces_metadata_read_limit() {
+        use crate::storage::RangeRequestStorage;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&FAHD_SIGNATURE);
+        hdr.push(0); // version
+        hdr.push(0); // client_id
+        hdr.push(8); // entry_size
+        hdr.push(0); // page_bits (unpaged)
+        hdr.extend_from_slice(&(32u64 << 20).to_le_bytes()); // 256 MiB block
+        hdr.extend_from_slice(&64u64.to_le_bytes()); // data_block_address
+        let csum = jenkins_lookup3(&hdr);
+        hdr.extend_from_slice(&csum.to_le_bytes());
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        let storage = RangeRequestStorage::new(1 << 30, move |off, len| {
+            if off == 0 && len <= hdr.len() {
+                return Ok(hdr[..len].to_vec());
+            }
+            if len > (64 << 20) {
+                called_cb.store(true, Ordering::SeqCst);
+            }
+            Ok(vec![0u8; len.min(64)])
+        });
+        let err =
+            collect_fixed_array_chunk_entries_storage(&storage, 0, 8, 8, &[32 << 20], &[1], None)
+                .unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
+        assert!(!called.load(Ordering::SeqCst));
     }
 }

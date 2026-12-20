@@ -254,46 +254,33 @@ impl ObjectHeader {
         offset_size: u8,
         length_size: u8,
     ) -> Result<()> {
-        let old_messages = std::mem::take(&mut self.messages);
-        let mut resolved = Vec::with_capacity(old_messages.len());
-        for msg in old_messages {
-            match msg {
-                HdfMessage::Shared(SharedMessage::SharedInOhdr {
+        let mut resolve_one =
+            |shared: SharedMessage| -> Result<(HdfMessage, Option<BitLayoutTree>)> {
+                match shared {
+                SharedMessage::SharedInOhdr {
                     message_type,
                     address,
-                }) => {
-                    let target_header = Self::parse_at(data, address, offset_size, length_size)
-                        .inspect_err(|_| {
-                            self.messages = std::mem::take(&mut resolved);
-                        })?;
+                } => {
+                    let target_header = Self::parse_at(data, address, offset_size, length_size)?;
                     let target_bit_layout = if message_type == crate::messages::MSG_DATATYPE {
                         target_header.datatype_bit_layout.clone()
                     } else {
                         None
                     };
-                    let Some(target_msg) = select_shared_message(target_header, message_type)
-                    else {
-                        self.messages = resolved;
+                    let Some(target_msg) = select_shared_message(target_header, message_type) else {
                         return Err(Error::InvalidData(format!(
                             "shared object header at {address:#x} contains no message of type {message_type:#x}"
                         )));
                     };
-                    if message_type == crate::messages::MSG_DATATYPE {
-                        self.datatype_bit_layout = target_bit_layout;
-                    }
-                    resolved.push(target_msg);
+                    Ok((target_msg, target_bit_layout))
                 }
-                HdfMessage::Shared(SharedMessage::SharedInSohm { .. }) => {
-                    self.messages = resolved;
-                    return Err(Error::Other(
-                        "SOHM table lookup not yet supported — file uses shared object header messages".to_string(),
-                    ));
-                }
-                other => resolved.push(other),
+                SharedMessage::SharedInSohm { .. } => Err(Error::Other(
+                    "SOHM table lookup not yet supported — file uses shared object header messages"
+                        .to_string(),
+                )),
             }
-        }
-        self.messages = resolved;
-        Ok(())
+            };
+        self.resolve_shared_messages_with(&mut resolve_one)
     }
 
     /// Resolve shared messages using random-access storage and a SOHM resolver.
@@ -308,109 +295,46 @@ impl ObjectHeader {
     where
         F: FnMut(&[u8], u16) -> Result<Option<(HdfMessage, Option<BitLayoutTree>)>>,
     {
+        let mut resolve_one = |shared: SharedMessage| {
+            Self::resolve_one_shared_storage(
+                shared,
+                storage,
+                offset_size,
+                length_size,
+                max_header_bytes,
+                &mut resolve_sohm,
+            )
+        };
+        self.resolve_shared_messages_with(&mut resolve_one)
+    }
+
+    fn resolve_shared_messages_with<F>(&mut self, resolve_one: &mut F) -> Result<()>
+    where
+        F: FnMut(SharedMessage) -> Result<(HdfMessage, Option<BitLayoutTree>)>,
+    {
         let old_messages = std::mem::take(&mut self.messages);
         let mut resolved = Vec::with_capacity(old_messages.len());
         for msg in old_messages {
             match msg {
-                HdfMessage::Shared(SharedMessage::SharedInOhdr {
-                    message_type,
-                    address,
-                }) => {
-                    let target_header = Self::parse_at_storage_with_limit(
-                        storage,
-                        address,
-                        offset_size,
-                        length_size,
-                        max_header_bytes,
-                    )
-                    .inspect_err(|_| {
-                        self.messages = std::mem::take(&mut resolved);
-                    })?;
-                    let target_bit_layout = if message_type == crate::messages::MSG_DATATYPE {
-                        target_header.datatype_bit_layout.clone()
-                    } else {
-                        None
+                HdfMessage::Shared(shared) => {
+                    let message_type = match &shared {
+                        SharedMessage::SharedInOhdr { message_type, .. }
+                        | SharedMessage::SharedInSohm { message_type, .. } => *message_type,
                     };
-                    let Some(target_msg) = select_shared_message(target_header, message_type)
-                    else {
-                        self.messages = resolved;
-                        return Err(Error::InvalidData(format!(
-                            "shared object header at {address:#x} contains no message of type {message_type:#x}"
-                        )));
+                    let (target_msg, target_bit_layout) = match resolve_one(shared) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            self.messages = resolved;
+                            return Err(err);
+                        }
                     };
                     if message_type == crate::messages::MSG_DATATYPE {
                         self.datatype_bit_layout = target_bit_layout;
                     }
                     resolved.push(target_msg);
                 }
-                HdfMessage::Shared(SharedMessage::SharedInSohm {
-                    message_type,
-                    heap_id,
-                }) => {
-                    if let Some((message, bit_layout)) = resolve_sohm(&heap_id, message_type)? {
-                        if message_type == crate::messages::MSG_DATATYPE {
-                            self.datatype_bit_layout = bit_layout;
-                        }
-                        resolved.push(message);
-                    } else {
-                        self.messages = resolved;
-                        return Err(Error::Other(format!(
-                            "SOHM entry for message type {message_type:#x} not found"
-                        )));
-                    }
-                }
                 HdfMessage::Attribute(mut attr) if attr.has_pending_shared() => {
-                    let resolved_dt = if let Some(sm) = attr.pending_shared_datatype.take() {
-                        match Self::resolve_one_shared_storage(
-                            sm,
-                            storage,
-                            offset_size,
-                            length_size,
-                            max_header_bytes,
-                            &mut resolve_sohm,
-                        ) {
-                            Ok((HdfMessage::Datatype(dt_msg), bl)) => Some((dt_msg, bl)),
-                            Ok(other) => {
-                                self.messages = resolved;
-                                return Err(Error::InvalidData(format!(
-                                    "shared attribute '{}' datatype resolved to unexpected message {other:?}",
-                                    attr.name
-                                )));
-                            }
-                            Err(err) => {
-                                self.messages = resolved;
-                                return Err(err);
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let resolved_ds = if let Some(sm) = attr.pending_shared_dataspace.take() {
-                        match Self::resolve_one_shared_storage(
-                            sm,
-                            storage,
-                            offset_size,
-                            length_size,
-                            max_header_bytes,
-                            &mut resolve_sohm,
-                        ) {
-                            Ok((HdfMessage::Dataspace(ds_msg), _)) => Some(ds_msg),
-                            Ok(other) => {
-                                self.messages = resolved;
-                                return Err(Error::InvalidData(format!(
-                                    "shared attribute '{}' dataspace resolved to unexpected message {other:?}",
-                                    attr.name
-                                )));
-                            }
-                            Err(err) => {
-                                self.messages = resolved;
-                                return Err(err);
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    if let Err(err) = attr.finalize_shared(resolved_dt, resolved_ds) {
+                    if let Err(err) = Self::resolve_attribute_shared(&mut attr, &mut *resolve_one) {
                         self.messages = resolved;
                         return Err(err);
                     }
@@ -423,7 +347,44 @@ impl ObjectHeader {
         Ok(())
     }
 
-    fn resolve_one_shared_storage<F>(
+    /// Resolve pending shared datatype and/or dataspace references on an attribute message.
+    pub(crate) fn resolve_attribute_shared<F>(
+        attr: &mut crate::messages::attribute::AttributeMessage,
+        resolve_one: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(SharedMessage) -> Result<(HdfMessage, Option<BitLayoutTree>)>,
+    {
+        let resolved_dt = if let Some(sm) = attr.pending_shared_datatype.take() {
+            match resolve_one(sm)? {
+                (HdfMessage::Datatype(dt_msg), bl) => Some((dt_msg, bl)),
+                (other, _) => {
+                    return Err(Error::InvalidData(format!(
+                        "shared attribute '{}' datatype resolved to unexpected message {other:?}",
+                        attr.name
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let resolved_ds = if let Some(sm) = attr.pending_shared_dataspace.take() {
+            match resolve_one(sm)? {
+                (HdfMessage::Dataspace(ds_msg), _) => Some(ds_msg),
+                (other, _) => {
+                    return Err(Error::InvalidData(format!(
+                        "shared attribute '{}' dataspace resolved to unexpected message {other:?}",
+                        attr.name
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        attr.finalize_shared(resolved_dt, resolved_ds)
+    }
+
+    pub(crate) fn resolve_one_shared_storage<F>(
         shared: SharedMessage,
         storage: &dyn Storage,
         offset_size: u8,
@@ -2364,5 +2325,52 @@ mod tests {
             comments(ObjectHeader::parse_at_storage(&v2_storage, 0, 8, 8).unwrap()),
             vec!["A", "B"]
         );
+    }
+
+    #[test]
+    fn resolve_shared_messages_resolves_attribute_refs() {
+        let mut u32_dt = Vec::new();
+        u32_dt.extend_from_slice(&(0x01u32 << 4).to_le_bytes());
+        u32_dt.extend_from_slice(&4u32.to_le_bytes());
+        u32_dt.extend_from_slice(&0u16.to_le_bytes());
+        u32_dt.extend_from_slice(&32u16.to_le_bytes());
+        let target_ohdr = build_v2_header(
+            0x00,
+            &[(crate::messages::MSG_DATATYPE as u8, 0, &u32_dt)],
+            None,
+            None,
+        );
+
+        let mut attr_payload = vec![2u8, 0x01]; // v2, shared datatype
+        attr_payload.extend_from_slice(&2u16.to_le_bytes()); // name_size
+        attr_payload.extend_from_slice(&10u16.to_le_bytes()); // shared dt v2 len
+        attr_payload.extend_from_slice(&4u16.to_le_bytes()); // scalar ds len
+        attr_payload.extend_from_slice(b"a\0");
+        attr_payload.extend_from_slice(&[2u8, 2]);
+        attr_payload.extend_from_slice(&0u64.to_le_bytes()); // committed OHDR at offset 0
+        attr_payload.extend_from_slice(&[2u8, 0, 0, 0]); // scalar v2
+        attr_payload.extend_from_slice(&42u32.to_le_bytes());
+
+        let mut file = target_ohdr.clone();
+        let src_addr = file.len() as u64;
+        let src_ohdr = build_v2_header(
+            0x00,
+            &[(crate::messages::MSG_ATTRIBUTE as u8, 0, &attr_payload)],
+            None,
+            None,
+        );
+        file.extend_from_slice(&src_ohdr);
+
+        let mut hdr = ObjectHeader::parse_at(&file, src_addr, 8, 8).unwrap();
+        hdr.resolve_shared_messages(&file, 8, 8).unwrap();
+        let HdfMessage::Attribute(attr) = &hdr.messages[0] else {
+            panic!("expected Attribute");
+        };
+        assert!(!attr.has_pending_shared());
+        assert!(matches!(
+            attr.datatype,
+            crate::messages::datatype::Datatype::FixedPoint { size: 4, .. }
+        ));
+        assert_eq!(attr.raw_data, 42u32.to_le_bytes());
     }
 }

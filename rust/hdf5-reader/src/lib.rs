@@ -967,7 +967,7 @@ impl FileContext {
         )
     }
 
-    fn resolve_sohm_message(
+    pub(crate) fn resolve_sohm_message(
         &self,
         heap_id: &[u8],
         message_type: u16,

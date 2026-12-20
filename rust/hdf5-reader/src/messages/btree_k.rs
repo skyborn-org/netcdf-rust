@@ -25,10 +25,7 @@ pub fn parse(
     let _version = cursor.read_u8()?;
     let indexed_storage_internal_k = cursor.read_u16_le()?;
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "B-tree K")?;
 
     Ok(BTreeKMessage {
         indexed_storage_internal_k,
