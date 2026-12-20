@@ -1,23 +1,34 @@
 //! Thread-safe `ncid` handle table and pre-indexed group/dimension metadata.
 //!
 //! Locking discipline:
-//! - File opening and metadata tree indexing happen outside the global lock.
-//! - The global `RwLock` is held only to insert, remove, or clone an `Arc<OpenFile>`.
-//! - Every inquiry and variable read executes lock-free against the cloned `Arc`.
+//! - File opening, creation, and metadata tree indexing happen outside the global lock.
+//! - The global `RwLock` is held only to insert, remove, or clone an `OpenHandle` (`Arc`).
+//! - Read handles execute lock-free against the cloned `Arc<OpenFile>`.
+//! - Write handles release the global lock before locking their per-file `Mutex<WriteSession>`.
 
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::path::Path;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use netcdf_core::{NcAttribute, NcDimension, NcGroup, NcVariable};
+use netcdf_core::{NcAttrValue, NcAttribute, NcDimension, NcGroup, NcType, NcVariable};
 use netcdf_reader::NcFile;
+use netcdf_writer::{
+    replace_file_with_retry, AtomicReplacePolicy, DimensionId, NcFileBuilder, NcWriteFormat,
+    NcWriteOptions, VariableId,
+};
 
-use crate::constants::{map_reader_error, NC_EBADGRPID, NC_EBADID, NC_ENOMEM};
+use crate::constants::{
+    map_reader_error, map_writer_error, NC_EBADGRPID, NC_EBADID, NC_ECANTREAD, NC_ECANTWRITE,
+    NC_EINDEFINE, NC_ENOMEM, NC_ENOTATT, NC_ENOTVAR, NC_EPERM, NC_GLOBAL,
+};
 
 /// Maximum number of distinct file IDs and group indices packed into one `c_int`.
 const MAX_FILE_ID: u16 = 0x7FFF;
-const MAX_GROUPS_PER_FILE: usize = 0x1_0000;
+pub(crate) const MAX_GROUPS_PER_FILE: usize = 0x1_0000;
 
 /// Pre-indexed metadata for one dimension in an open file.
 pub struct DimEntry {
@@ -261,9 +272,423 @@ pub fn decode_ncid(ncid: c_int) -> Result<(u16, u16), c_int> {
     Ok((file_id, group_id))
 }
 
+/// Attribute tracked on a write session before/after syncing into `NcFileBuilder`.
+pub struct WriteAttr {
+    pub attr: NcAttribute,
+    pub synced: bool,
+}
+
+/// Dimension metadata tracked by a live write session.
+pub struct WriteDim {
+    pub name: String,
+    pub builder_id: DimensionId,
+    pub size: u64,
+    pub is_unlimited: bool,
+}
+
+/// Variable metadata tracked by a live write session.
+pub struct WriteVar {
+    pub name: String,
+    pub builder_id: VariableId,
+    pub dtype: NcType,
+    pub dim_ids: Vec<usize>,
+    pub attrs: Vec<WriteAttr>,
+    pub att_by_name: HashMap<String, usize>,
+    pub no_fill: bool,
+    pub fill_value: Option<NcAttrValue>,
+    pub chunking: Option<Vec<u64>>,
+    pub shuffle: bool,
+    pub deflate_level: Option<u8>,
+    pub has_written_data: bool,
+}
+
+/// Group metadata tracked by a live write session.
+pub struct WriteGroup {
+    pub path: String,
+    pub parent: Option<u16>,
+    pub children: Vec<(String, u16)>,
+    pub local_dim_ids: Vec<usize>,
+    pub local_dim_by_name: HashMap<String, usize>,
+    pub var_ids: Vec<usize>,
+    pub var_by_name: HashMap<String, usize>,
+    pub attrs: Vec<WriteAttr>,
+    pub att_by_name: HashMap<String, usize>,
+}
+
+/// RAII cleanup guard ensuring temporary output files are removed on error or panic.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_sibling_temp_file(target: &Path) -> Result<(File, PathBuf), c_int> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("netcdf");
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.nc_cabi_{pid}_{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(NC_EPERM);
+            }
+            Err(_) => return Err(NC_ECANTWRITE),
+        }
+    }
+    Err(NC_ECANTWRITE)
+}
+
+/// Thread-safe handle state for a newly created NetCDF file.
+pub struct WriteSession {
+    pub path: PathBuf,
+    pub format: NcWriteFormat,
+    pub in_define_mode: bool,
+    pub dirty: bool,
+    pub has_flushed: bool,
+    pub builder: NcFileBuilder,
+    pub dims: Vec<WriteDim>,
+    pub vars: Vec<WriteVar>,
+    pub groups: Vec<WriteGroup>,
+}
+
+impl WriteSession {
+    /// Create a fresh write session starting in define mode at root group `0`.
+    pub fn new(path: PathBuf, format: NcWriteFormat) -> Self {
+        let root = WriteGroup {
+            path: String::new(),
+            parent: None,
+            children: Vec::new(),
+            local_dim_ids: Vec::new(),
+            local_dim_by_name: HashMap::new(),
+            var_ids: Vec::new(),
+            var_by_name: HashMap::new(),
+            attrs: Vec::new(),
+            att_by_name: HashMap::new(),
+        };
+        Self {
+            path,
+            format,
+            in_define_mode: true,
+            dirty: true,
+            has_flushed: false,
+            builder: NcFileBuilder::new(),
+            dims: Vec::new(),
+            vars: Vec::new(),
+            groups: vec![root],
+        }
+    }
+
+    /// Return whether the target format supports NetCDF-4 group/filter/string features.
+    pub fn is_netcdf4(&self) -> bool {
+        matches!(self.format, NcWriteFormat::Nc4)
+    }
+
+    /// Return whether the target format supports NetCDF-4 storage options (chunking/deflate).
+    pub fn supports_nc4_storage(&self) -> bool {
+        matches!(self.format, NcWriteFormat::Nc4 | NcWriteFormat::Nc4Classic)
+    }
+
+    /// Return whether the target format supports CDF-5 / NC4 extended integer types.
+    pub fn supports_extended_ints(&self) -> bool {
+        matches!(self.format, NcWriteFormat::Cdf5 | NcWriteFormat::Nc4)
+    }
+
+    /// Return a reference to `group_id` after bounds checking.
+    pub fn group(&self, group_id: u16) -> Result<&WriteGroup, c_int> {
+        self.groups.get(usize::from(group_id)).ok_or(NC_EBADGRPID)
+    }
+
+    /// Return a mutable reference to `group_id` after bounds checking.
+    pub fn group_mut(&mut self, group_id: u16) -> Result<&mut WriteGroup, c_int> {
+        self.groups
+            .get_mut(usize::from(group_id))
+            .ok_or(NC_EBADGRPID)
+    }
+
+    /// Resolve a child path relative to `group_id`.
+    pub fn child_path(&self, group_id: u16, leaf: &str) -> Result<String, c_int> {
+        let group = self.group(group_id)?;
+        if group.path.is_empty() {
+            Ok(leaf.to_owned())
+        } else {
+            Ok(format!("{}/{leaf}", group.path))
+        }
+    }
+
+    /// Resolve a dimension name starting in `group_id` and walking ancestor groups.
+    pub fn resolve_dim_id(&self, group_id: u16, name: &str) -> Option<usize> {
+        let mut current = Some(group_id);
+        while let Some(gid) = current {
+            let group = self.groups.get(usize::from(gid))?;
+            if let Some(&dim_id) = group.local_dim_by_name.get(name) {
+                return Some(dim_id);
+            }
+            current = group.parent;
+        }
+        None
+    }
+
+    /// Check whether `dim_id` is defined in `group_id` or one of its ancestors.
+    pub fn is_dim_visible(&self, group_id: u16, dim_id: usize) -> bool {
+        let mut current = Some(group_id);
+        while let Some(gid) = current {
+            let Some(group) = self.groups.get(usize::from(gid)) else {
+                return false;
+            };
+            if group.local_dim_ids.contains(&dim_id) {
+                return true;
+            }
+            current = group.parent;
+        }
+        false
+    }
+
+    /// Return the file-wide `dimid` of the first unlimited dimension visible from `group_id`.
+    pub fn first_unlimited_dim_id(&self, group_id: u16) -> Option<usize> {
+        let mut current = Some(group_id);
+        while let Some(gid) = current {
+            let group = self.groups.get(usize::from(gid))?;
+            for &dim_id in &group.local_dim_ids {
+                if self.dims.get(dim_id).is_some_and(|d| d.is_unlimited) {
+                    return Some(dim_id);
+                }
+            }
+            current = group.parent;
+        }
+        None
+    }
+
+    /// Resolve a group-local `varid` into its global slot inside `self.vars`.
+    pub fn var_slot(&self, group_id: u16, varid: c_int) -> Result<usize, c_int> {
+        let idx = usize::try_from(varid).map_err(|_| NC_ENOTVAR)?;
+        let group = self.group(group_id)?;
+        group.var_ids.get(idx).copied().ok_or(NC_ENOTVAR)
+    }
+
+    /// Return the current `(shape, is_unlimited)` vectors for a variable slot.
+    pub fn var_shape_and_unlim(&self, slot: usize) -> (Vec<u64>, Vec<bool>) {
+        let var = &self.vars[slot];
+        let mut shape = Vec::with_capacity(var.dim_ids.len());
+        let mut unlim = Vec::with_capacity(var.dim_ids.len());
+        for &dim_id in &var.dim_ids {
+            let dim = &self.dims[dim_id];
+            shape.push(dim.size);
+            unlim.push(dim.is_unlimited);
+        }
+        (shape, unlim)
+    }
+
+    /// Return attributes and lookup table for `(group_id, varid)`.
+    pub fn attrs_for(&self, group_id: u16, varid: c_int) -> Result<&[WriteAttr], c_int> {
+        if varid == NC_GLOBAL {
+            return Ok(&self.group(group_id)?.attrs);
+        }
+        let slot = self.var_slot(group_id, varid)?;
+        Ok(&self.vars[slot].attrs)
+    }
+
+    /// Find an attribute by name on `(group_id, varid)`.
+    pub fn find_attr_by_name(
+        &self,
+        group_id: u16,
+        varid: c_int,
+        name: &str,
+    ) -> Result<(usize, &NcAttribute), c_int> {
+        let (attrs, map) = if varid == NC_GLOBAL {
+            let group = self.group(group_id)?;
+            (&group.attrs, &group.att_by_name)
+        } else {
+            let slot = self.var_slot(group_id, varid)?;
+            let var = &self.vars[slot];
+            (&var.attrs, &var.att_by_name)
+        };
+        let &idx = map.get(name).ok_or(NC_ENOTATT)?;
+        let attr = attrs.get(idx).ok_or(NC_ENOTATT)?;
+        Ok((idx, &attr.attr))
+    }
+
+    /// Upsert a non-`_FillValue` attribute (or deferred `NC_CHAR` `_FillValue`).
+    ///
+    /// Attributes already synced into `NcFileBuilder` by an earlier `nc_sync`
+    /// cannot be mutated in-place, so conflicting updates return `NC_EPERM`.
+    pub fn upsert_attr(
+        &mut self,
+        group_id: u16,
+        varid: c_int,
+        name: String,
+        value: NcAttrValue,
+        synced: bool,
+    ) -> Result<(), c_int> {
+        let (attrs, map) = if varid == NC_GLOBAL {
+            let group = self.group_mut(group_id)?;
+            (&mut group.attrs, &mut group.att_by_name)
+        } else {
+            let slot = self.var_slot(group_id, varid)?;
+            let var = &mut self.vars[slot];
+            (&mut var.attrs, &mut var.att_by_name)
+        };
+        if let Some(&idx) = map.get(&name) {
+            if attrs[idx].synced {
+                if attrs[idx].attr.value == value {
+                    return Ok(());
+                }
+                return Err(NC_EPERM);
+            }
+            attrs[idx].attr.value = value;
+            attrs[idx].synced = synced;
+        } else {
+            let idx = attrs.len();
+            map.insert(name.clone(), idx);
+            attrs.push(WriteAttr {
+                attr: NcAttribute { name, value },
+                synced,
+            });
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Update tracked `_FillValue` attribute metadata after calling `builder.set_variable_fill_value*`.
+    pub fn record_synced_fill_attr(&mut self, slot: usize, value: NcAttrValue) {
+        let var = &mut self.vars[slot];
+        var.fill_value = Some(value.clone());
+        let name = "_FillValue";
+        if let Some(&idx) = var.att_by_name.get(name) {
+            var.attrs[idx].attr.value = value;
+            var.attrs[idx].synced = true;
+        } else {
+            let idx = var.attrs.len();
+            var.att_by_name.insert(name.to_owned(), idx);
+            var.attrs.push(WriteAttr {
+                attr: NcAttribute {
+                    name: name.to_owned(),
+                    value,
+                },
+                synced: true,
+            });
+        }
+        self.dirty = true;
+    }
+
+    /// Record grown unlimited dimension lengths after a variable write.
+    pub fn grow_unlimited_dims(&mut self, slot: usize, new_extents: &[u64]) {
+        for (&dim_id, &extent) in self.vars[slot].dim_ids.iter().zip(new_extents.iter()) {
+            let dim = &mut self.dims[dim_id];
+            if dim.is_unlimited && extent > dim.size {
+                dim.size = extent;
+            }
+        }
+        self.vars[slot].has_written_data = true;
+        self.dirty = true;
+    }
+
+    /// Commit pending attributes into `NcFileBuilder` and atomically flush to disk.
+    pub fn flush(&mut self) -> Result<(), c_int> {
+        if !self.dirty && self.has_flushed {
+            return Ok(());
+        }
+        for gid in 0..self.groups.len() {
+            let path = self.groups[gid].path.clone();
+            let pending: Vec<(usize, NcAttribute)> = self.groups[gid]
+                .attrs
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| !a.synced)
+                .map(|(idx, a)| (idx, a.attr.clone()))
+                .collect();
+            for (idx, attr) in pending {
+                let res = if gid == 0 {
+                    self.builder.add_attribute(attr.name, attr.value)
+                } else {
+                    self.builder
+                        .add_group_attribute(path.as_str(), attr.name, attr.value)
+                };
+                res.map_err(|e| map_writer_error(&e))?;
+                self.groups[gid].attrs[idx].synced = true;
+            }
+        }
+        for vid in 0..self.vars.len() {
+            let builder_id = self.vars[vid].builder_id;
+            let pending: Vec<(usize, NcAttribute)> = self.vars[vid]
+                .attrs
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| !a.synced)
+                .map(|(idx, a)| (idx, a.attr.clone()))
+                .collect();
+            for (idx, attr) in pending {
+                self.builder
+                    .add_variable_attribute(builder_id, attr.name, attr.value)
+                    .map_err(|e| map_writer_error(&e))?;
+                self.vars[vid].attrs[idx].synced = true;
+            }
+        }
+
+        let (tmp_file, tmp_path) = create_sibling_temp_file(&self.path)?;
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+        let mut writer = BufWriter::new(tmp_file);
+        self.builder
+            .write_seek(
+                &mut writer,
+                NcWriteOptions {
+                    format: self.format,
+                },
+            )
+            .map_err(|e| map_writer_error(&e))?;
+        writer.flush().map_err(|_| NC_ECANTWRITE)?;
+        let file = writer.into_inner().map_err(|_| NC_ECANTWRITE)?;
+        file.sync_all().map_err(|_| NC_ECANTWRITE)?;
+        drop(file);
+        replace_file_with_retry(&tmp_path, &self.path, AtomicReplacePolicy::default())
+            .map_err(|_| NC_ECANTWRITE)?;
+        guard.disarm();
+        self.dirty = false;
+        self.has_flushed = true;
+        Ok(())
+    }
+}
+
+/// Polymorphic open NetCDF handle stored in the global handle table.
+#[derive(Clone)]
+pub enum OpenHandle {
+    Read(Arc<OpenFile>),
+    Write(Arc<Mutex<WriteSession>>),
+}
+
 struct HandleTable {
     next_file_id: u16,
-    files: HashMap<u16, Arc<OpenFile>>,
+    files: HashMap<u16, OpenHandle>,
 }
 
 impl HandleTable {
@@ -274,14 +699,14 @@ impl HandleTable {
         }
     }
 
-    fn insert(&mut self, file: Arc<OpenFile>) -> Result<c_int, c_int> {
+    fn insert(&mut self, handle: OpenHandle) -> Result<c_int, c_int> {
         if self.files.len() >= usize::from(MAX_FILE_ID) {
             return Err(NC_ENOMEM);
         }
         let mut candidate = self.next_file_id;
         loop {
-            if !self.files.contains_key(&candidate) {
-                self.files.insert(candidate, file);
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.files.entry(candidate) {
+                entry.insert(handle);
                 self.next_file_id = if candidate == MAX_FILE_ID {
                     1
                 } else {
@@ -300,27 +725,80 @@ impl HandleTable {
 
 static HANDLES: LazyLock<RwLock<HandleTable>> = LazyLock::new(|| RwLock::new(HandleTable::new()));
 
-/// Insert an already-opened file into the global table and return its root `ncid`.
+/// Insert an already-opened read-only file into the global table and return its root `ncid`.
 pub fn insert_file(open_file: OpenFile) -> Result<c_int, c_int> {
     let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
-    table.insert(Arc::new(open_file))
+    table.insert(OpenHandle::Read(Arc::new(open_file)))
 }
 
-/// Clone the `Arc<OpenFile>` and `group_id` for `ncid`, dropping the lock before I/O.
-pub fn lookup_handle(ncid: c_int) -> Result<(Arc<OpenFile>, u16), c_int> {
+/// Insert a newly created write session into the global table and return its root `ncid`.
+pub fn insert_write_session(session: WriteSession) -> Result<c_int, c_int> {
+    let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
+    table.insert(OpenHandle::Write(Arc::new(Mutex::new(session))))
+}
+
+/// Clone the `OpenHandle` and `group_id` for `ncid`, dropping the global lock before I/O.
+pub fn lookup_handle(ncid: c_int) -> Result<(OpenHandle, u16), c_int> {
     let (file_id, group_id) = decode_ncid(ncid)?;
-    let file = {
+    let handle = {
         let table = HANDLES.read().unwrap_or_else(|e| e.into_inner());
         table.files.get(&file_id).cloned().ok_or(NC_EBADID)?
     };
-    if usize::from(group_id) >= file.groups.len() {
-        return Err(NC_EBADGRPID);
+    match &handle {
+        OpenHandle::Read(file) => {
+            if usize::from(group_id) >= file.groups.len() {
+                return Err(NC_EBADGRPID);
+            }
+        }
+        OpenHandle::Write(session) => {
+            let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            if usize::from(group_id) >= guard.groups.len() {
+                return Err(NC_EBADGRPID);
+            }
+        }
     }
-    Ok((file, group_id))
+    Ok((handle, group_id))
+}
+
+/// Look up a read-only handle; returns `NC_EINDEFINE` or `NC_ECANTREAD` for write handles.
+pub fn lookup_read_handle(ncid: c_int) -> Result<(Arc<OpenFile>, u16), c_int> {
+    let (handle, group_id) = lookup_handle(ncid)?;
+    match handle {
+        OpenHandle::Read(file) => Ok((file, group_id)),
+        OpenHandle::Write(session) => {
+            let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.in_define_mode {
+                Err(NC_EINDEFINE)
+            } else {
+                Err(NC_ECANTREAD)
+            }
+        }
+    }
+}
+
+/// Look up a writable handle, returning `(session, file_id, group_id)` or `NC_EPERM` for read-only handles.
+pub fn lookup_write_handle(ncid: c_int) -> Result<(Arc<Mutex<WriteSession>>, u16, u16), c_int> {
+    let (file_id, group_id) = decode_ncid(ncid)?;
+    let handle = {
+        let table = HANDLES.read().unwrap_or_else(|e| e.into_inner());
+        table.files.get(&file_id).cloned().ok_or(NC_EBADID)?
+    };
+    match handle {
+        OpenHandle::Read(_) => Err(NC_EPERM),
+        OpenHandle::Write(session) => {
+            {
+                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if usize::from(group_id) >= guard.groups.len() {
+                    return Err(NC_EBADGRPID);
+                }
+            }
+            Ok((session, file_id, group_id))
+        }
+    }
 }
 
 /// Remove the file identified by a root `ncid`, invalidating all its group IDs.
-pub fn remove_file(ncid: c_int) -> Result<(), c_int> {
+pub fn remove_file(ncid: c_int) -> Result<OpenHandle, c_int> {
     let (file_id, group_id) = decode_ncid(ncid)?;
     if group_id != 0 {
         return Err(NC_EBADID);
@@ -329,9 +807,5 @@ pub fn remove_file(ncid: c_int) -> Result<(), c_int> {
         let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
         table.files.remove(&file_id)
     };
-    if removed.is_some() {
-        Ok(())
-    } else {
-        Err(NC_EBADID)
-    }
+    removed.ok_or(NC_EBADID)
 }

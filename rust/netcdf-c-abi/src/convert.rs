@@ -280,3 +280,44 @@ pub fn convert_attr_numeric<D: NcCastFrom>(
         }
     }
 }
+
+/// Source-side adapter enabling checked conversions from a statically known
+/// C numeric type into a dynamically dispatched destination type.
+pub trait NcCastSource: Copy {
+    fn cast_to<D: NcCastFrom>(self) -> (D, bool);
+}
+
+macro_rules! impl_cast_source {
+    ($src:ty, $method:ident) => {
+        impl NcCastSource for $src {
+            #[inline]
+            fn cast_to<D: NcCastFrom>(self) -> (D, bool) {
+                D::$method(self)
+            }
+        }
+    };
+}
+
+impl_cast_source!(i8, cast_from_i8);
+impl_cast_source!(u8, cast_from_u8);
+impl_cast_source!(i16, cast_from_i16);
+impl_cast_source!(u16, cast_from_u16);
+impl_cast_source!(i32, cast_from_i32);
+impl_cast_source!(u32, cast_from_u32);
+impl_cast_source!(i64, cast_from_i64);
+impl_cast_source!(u64, cast_from_u64);
+impl_cast_source!(f32, cast_from_f32);
+impl_cast_source!(f64, cast_from_f64);
+
+/// Convert a source numeric slice into a newly allocated destination vector,
+/// returning `true` if any element triggered `NC_ERANGE`.
+pub fn convert_to_vec<S: NcCastSource, D: NcCastFrom>(src: &[S]) -> (Vec<D>, bool) {
+    let mut dst = Vec::with_capacity(src.len());
+    let mut range_error = false;
+    for &val in src {
+        let (converted, overflow) = val.cast_to::<D>();
+        dst.push(converted);
+        range_error |= overflow;
+    }
+    (dst, range_error)
+}
