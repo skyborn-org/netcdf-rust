@@ -11,6 +11,11 @@
 pub use hdf5_writer::alignment::{
     alignment_from_env, parse_alignment_spec, probe_filesystem_stripe_size, AlignmentHint,
 };
+#[cfg(feature = "netcdf4")]
+pub use hdf5_writer::file_space::{
+    FileSpaceStrategy, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE, MAX_FILE_SPACE_PAGE_SIZE,
+    MIN_FILE_SPACE_PAGE_SIZE,
+};
 
 /// File-layout alignment hints covering Classic and NetCDF-4 backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,6 +38,9 @@ pub struct LayoutHints {
     /// Optional HDF5 metadata block alignment (`H5Pset_meta_block_size`).
     #[cfg(feature = "netcdf4")]
     pub meta_block_size: Option<u64>,
+    /// HDF5 file-space aggregation strategy (`Default` or `Page { page_size }`).
+    #[cfg(feature = "netcdf4")]
+    pub file_space: FileSpaceStrategy,
 }
 
 impl LayoutHints {
@@ -80,6 +88,25 @@ impl LayoutHints {
     pub fn meta_block_size(mut self, bytes: u64) -> Self {
         self.meta_block_size = (bytes > 1).then_some(bytes);
         self
+    }
+
+    /// Enable or disable cloud-optimized paged file-space layout (1 MiB pages).
+    #[cfg(feature = "netcdf4")]
+    pub fn cloud_optimized(mut self, enabled: bool) -> Self {
+        self.file_space = if enabled {
+            FileSpaceStrategy::cloud_optimized()
+        } else {
+            FileSpaceStrategy::Default
+        };
+        self
+    }
+
+    /// Configure an explicit HDF5 paged file-space page size (power of two).
+    #[cfg(feature = "netcdf4")]
+    pub fn file_space_page_size(mut self, page_size: u64) -> crate::Result<Self> {
+        self.file_space =
+            FileSpaceStrategy::page(page_size).map_err(crate::hdf5_error_to_unsupported)?;
+        Ok(self)
     }
 
     /// True when no Classic padding hints are active.

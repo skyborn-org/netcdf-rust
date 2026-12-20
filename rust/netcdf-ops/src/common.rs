@@ -365,6 +365,7 @@ macro_rules! match_numeric_fill {
         }
     };
 }
+pub(crate) use match_numeric_fill;
 
 /// Extract an explicit `_FillValue` as little-endian bytes if present and sized to `elem_size`.
 pub(crate) fn extract_fill_bytes_le(
@@ -441,6 +442,178 @@ pub(crate) fn schema_add_variable(
         }
     };
     Ok(id)
+}
+
+/// Set a runtime-typed fill value from native little-endian bytes on any
+/// builder exposing `set_variable_fill_value<T: NcFillValueType>`.
+macro_rules! set_fill_value_from_le {
+    ($target:expr, $vid:expr, $dtype:expr, $bytes:expr) => {
+        match $dtype {
+            NcType::Byte if $bytes.len() == 1 => {
+                $target.set_variable_fill_value($vid, $bytes[0] as i8)?;
+            }
+            NcType::UByte | NcType::Char if $bytes.len() == 1 => {
+                $target.set_variable_fill_value($vid, $bytes[0])?;
+            }
+            NcType::Short if $bytes.len() == 2 => {
+                $target
+                    .set_variable_fill_value($vid, i16::from_le_bytes([$bytes[0], $bytes[1]]))?;
+            }
+            NcType::UShort if $bytes.len() == 2 => {
+                $target
+                    .set_variable_fill_value($vid, u16::from_le_bytes([$bytes[0], $bytes[1]]))?;
+            }
+            NcType::Int if $bytes.len() == 4 => {
+                $target.set_variable_fill_value(
+                    $vid,
+                    i32::from_le_bytes([$bytes[0], $bytes[1], $bytes[2], $bytes[3]]),
+                )?;
+            }
+            NcType::UInt if $bytes.len() == 4 => {
+                $target.set_variable_fill_value(
+                    $vid,
+                    u32::from_le_bytes([$bytes[0], $bytes[1], $bytes[2], $bytes[3]]),
+                )?;
+            }
+            NcType::Float if $bytes.len() == 4 => {
+                $target.set_variable_fill_value(
+                    $vid,
+                    f32::from_le_bytes([$bytes[0], $bytes[1], $bytes[2], $bytes[3]]),
+                )?;
+            }
+            NcType::Double if $bytes.len() == 8 => {
+                $target.set_variable_fill_value(
+                    $vid,
+                    f64::from_le_bytes([
+                        $bytes[0], $bytes[1], $bytes[2], $bytes[3], $bytes[4], $bytes[5],
+                        $bytes[6], $bytes[7],
+                    ]),
+                )?;
+            }
+            NcType::Int64 if $bytes.len() == 8 => {
+                $target.set_variable_fill_value(
+                    $vid,
+                    i64::from_le_bytes([
+                        $bytes[0], $bytes[1], $bytes[2], $bytes[3], $bytes[4], $bytes[5],
+                        $bytes[6], $bytes[7],
+                    ]),
+                )?;
+            }
+            NcType::UInt64 if $bytes.len() == 8 => {
+                $target.set_variable_fill_value(
+                    $vid,
+                    u64::from_le_bytes([
+                        $bytes[0], $bytes[1], $bytes[2], $bytes[3], $bytes[4], $bytes[5],
+                        $bytes[6], $bytes[7],
+                    ]),
+                )?;
+            }
+            _ => {
+                return Err(OpsError::InvalidOption(format!(
+                    "fill value byte length {} incompatible with dtype {:?}",
+                    $bytes.len(),
+                    $dtype
+                )));
+            }
+        }
+    };
+}
+pub(crate) use set_fill_value_from_le;
+
+/// Write a single scalar (0-D) element from native little-endian bytes.
+pub(crate) fn classic_write_scalar_bytes<W: Write + std::io::Seek>(
+    writer: &mut StreamingNetcdfWriter<W>,
+    var_id: VariableId,
+    dtype: &NcType,
+    le_bytes: &[u8],
+) -> Result<()> {
+    match dtype {
+        NcType::Byte if le_bytes.len() == 1 => {
+            writer.write_variable(var_id, &[le_bytes[0] as i8])?
+        }
+        NcType::UByte | NcType::Char if le_bytes.len() == 1 => {
+            writer.write_variable(var_id, le_bytes)?
+        }
+        NcType::Short if le_bytes.len() == 2 => {
+            writer.write_variable(var_id, &[i16::from_le_bytes([le_bytes[0], le_bytes[1]])])?
+        }
+        NcType::UShort if le_bytes.len() == 2 => {
+            writer.write_variable(var_id, &[u16::from_le_bytes([le_bytes[0], le_bytes[1]])])?
+        }
+        NcType::Int if le_bytes.len() == 4 => writer.write_variable(
+            var_id,
+            &[i32::from_le_bytes([
+                le_bytes[0],
+                le_bytes[1],
+                le_bytes[2],
+                le_bytes[3],
+            ])],
+        )?,
+        NcType::UInt if le_bytes.len() == 4 => writer.write_variable(
+            var_id,
+            &[u32::from_le_bytes([
+                le_bytes[0],
+                le_bytes[1],
+                le_bytes[2],
+                le_bytes[3],
+            ])],
+        )?,
+        NcType::Float if le_bytes.len() == 4 => writer.write_variable(
+            var_id,
+            &[f32::from_le_bytes([
+                le_bytes[0],
+                le_bytes[1],
+                le_bytes[2],
+                le_bytes[3],
+            ])],
+        )?,
+        NcType::Double if le_bytes.len() == 8 => writer.write_variable(
+            var_id,
+            &[f64::from_le_bytes([
+                le_bytes[0],
+                le_bytes[1],
+                le_bytes[2],
+                le_bytes[3],
+                le_bytes[4],
+                le_bytes[5],
+                le_bytes[6],
+                le_bytes[7],
+            ])],
+        )?,
+        NcType::Int64 if le_bytes.len() == 8 => writer.write_variable(
+            var_id,
+            &[i64::from_le_bytes([
+                le_bytes[0],
+                le_bytes[1],
+                le_bytes[2],
+                le_bytes[3],
+                le_bytes[4],
+                le_bytes[5],
+                le_bytes[6],
+                le_bytes[7],
+            ])],
+        )?,
+        NcType::UInt64 if le_bytes.len() == 8 => writer.write_variable(
+            var_id,
+            &[u64::from_le_bytes([
+                le_bytes[0],
+                le_bytes[1],
+                le_bytes[2],
+                le_bytes[3],
+                le_bytes[4],
+                le_bytes[5],
+                le_bytes[6],
+                le_bytes[7],
+            ])],
+        )?,
+        _ => {
+            return Err(OpsError::InvalidOption(format!(
+                "scalar byte length {} incompatible with dtype {dtype:?}",
+                le_bytes.len()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Write a native little-endian slab of runtime [`NcType`] into a [`StreamingNetcdfWriter`].

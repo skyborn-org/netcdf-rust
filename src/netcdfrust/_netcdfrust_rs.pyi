@@ -958,3 +958,43 @@ def plan_range_coalesce(
     max_coalesced_bytes: int | None = None,
     max_concurrency: int = 8,
 ) -> list[tuple[int, int, list[tuple[int, int, int]]]]: ...
+
+def create_virtual_variable(
+    name: str,
+    sources: list[tuple[str, str, list[int]]],
+    dim: str = "time",
+    *,
+    output: str | None = None,
+    relative_paths: bool = True,
+    fill_value_le: bytes | None = None,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+) -> dict[str, Any]: ...
+
+def aggregate_netcdf(
+    paths: list[str],
+    out: str,
+    dim: str = "time",
+    mode: str = "virtual",
+    *,
+    relative_paths: bool = True,
+    fill_value_le: bytes | None = None,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+) -> dict[str, Any]: ...
+
+def write_netcdf_dataset(
+    path: str,
+    dims: list[tuple[str, int]],
+    vars: list[dict[str, Any]],
+    *,
+    mode: str = "w",
+    format: str = "NETCDF4",
+    unlimited_dims: list[str] | None = None,
+    append_dim: str | None = None,
+    region: dict[str, tuple[int, int]] | None = None,
+    global_attrs: dict[str, Any] | None = None,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+    max_mem_bytes: int | None = None,
+) -> dict[str, Any]: ...

@@ -208,13 +208,34 @@ impl Superblock {
         })
     }
 
-    /// Parse the superblock from random-access storage.
+    /// Parse the superblock from random-access storage using a single probe
+    /// read when the HDF5 signature sits at offset 0.
     pub fn parse_from_storage(storage: &dyn Storage) -> Result<Self> {
-        let magic_offset = find_magic_in_storage(storage)?;
-        let remaining = storage.len().saturating_sub(magic_offset);
-        let header_len = u64_to_usize(remaining.min(256))?;
-        let header = storage.read_range(magic_offset, header_len)?;
-        let mut cursor = Cursor::new(header.as_ref());
+        Self::parse_from_storage_with_probe(storage).map(|(sb, _)| sb)
+    }
+
+    /// Parse the superblock and return the initial probe buffer when the
+    /// signature is at offset 0 so callers can reuse it for extension parsing
+    /// without issuing a second range request.
+    pub(crate) fn parse_from_storage_with_probe(
+        storage: &dyn Storage,
+    ) -> Result<(Self, Option<Vec<u8>>)> {
+        let probe_len = u64_to_usize(storage.len().min(256))?;
+        let (magic_offset, header_bytes, return_probe) = if probe_len >= 8 {
+            let probe = storage.read_range(0, probe_len)?;
+            if probe.as_ref().get(..8) == Some(HDF5_MAGIC.as_slice()) {
+                (0u64, probe.as_ref().to_vec(), true)
+            } else {
+                let magic_offset = find_magic_in_storage(storage)?;
+                let remaining = storage.len().saturating_sub(magic_offset);
+                let header_len = u64_to_usize(remaining.min(256))?;
+                let header = storage.read_range(magic_offset, header_len)?;
+                (magic_offset, header.as_ref().to_vec(), false)
+            }
+        } else {
+            return Err(Error::InvalidMagic);
+        };
+        let mut cursor = Cursor::new(&header_bytes);
         cursor.set_position(8);
 
         let version = cursor.read_u8()?;
@@ -223,10 +244,11 @@ impl Superblock {
             2 | 3 => Self::parse_v2_v3(&mut cursor, version, 0),
             v => Err(Error::UnsupportedSuperblockVersion(v)),
         }?;
-        Ok(Superblock {
+        let sb = Superblock {
             base_address: magic_offset,
             ..superblock
-        })
+        };
+        Ok((sb, return_probe.then_some(header_bytes)))
     }
 
     fn parse_v0_v1(cursor: &mut Cursor<'_>, version: u8) -> Result<Self> {

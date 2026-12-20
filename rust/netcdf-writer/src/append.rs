@@ -439,14 +439,6 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         shape: &[u64],
         values: &[T],
     ) -> Result<()> {
-        let var_key = var_name.trim_matches('/').to_string();
-        let h5_key = self.h5_path_for(&var_key).to_string();
-        let info = self
-            .h5
-            .dataset_info(&h5_key)
-            .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
-            .clone();
-        validate_appender_dtype(&T::nc_type(), &info)?;
         let expected_elems = require_usize(
             checked_shape_elements(shape, "region element count")?,
             "region element count",
@@ -459,8 +451,43 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         }
         let mut le_bytes = Vec::with_capacity(std::mem::size_of_val(values));
         T::write_slice_le(values, &mut le_bytes);
+        self.write_region_bytes(var_name, T::nc_type(), origin, shape, &le_bytes)
+    }
+
+    /// Apply a chunk-scoped `region` update using raw native little-endian bytes.
+    pub fn write_region_bytes(
+        &mut self,
+        var_name: &str,
+        dtype: NcType,
+        origin: &[u64],
+        shape: &[u64],
+        native_le_bytes: &[u8],
+    ) -> Result<()> {
+        let var_key = var_name.trim_matches('/').to_string();
+        let h5_key = self.h5_path_for(&var_key).to_string();
+        let info = self
+            .h5
+            .dataset_info(&h5_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
+            .clone();
+        validate_appender_dtype(&dtype, &info)?;
+        let elem_size = nc4_hdf5_element_size(&dtype)?;
+        let expected_bytes = require_usize(
+            checked_mul_u64(
+                checked_shape_elements(shape, "region element count")?,
+                u64::try_from(elem_size).unwrap_or(0),
+                "region byte count",
+            )?,
+            "region byte count",
+        )?;
+        if native_le_bytes.len() != expected_bytes {
+            return Err(Error::DataLengthMismatch {
+                expected: expected_bytes,
+                actual: native_le_bytes.len(),
+            });
+        }
         self.h5
-            .write_slab(&h5_key, origin, shape, &le_bytes)
+            .write_slab(&h5_key, origin, shape, native_le_bytes)
             .map_err(hdf5_error_to_unsupported)?;
         // Sync any unlimited dimensions (plus their scale/coord and sibling vars)
         // that grew during this region write.

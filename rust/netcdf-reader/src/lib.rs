@@ -2118,6 +2118,7 @@ impl From<NcOpenOptions> for hdf5_reader::OpenOptions {
             strict_snapshot: options.strict_snapshot,
             cache_advice: options.cache_advice,
             legacy_fletcher32_fallback: false,
+            allow_vds_absolute_paths: false,
         }
     }
 }
@@ -2288,6 +2289,15 @@ impl NcFile {
             NcFileInner::Classic(c) => c.file_locking_mode(),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.file_locking_mode(),
+        }
+    }
+
+    /// Return the HDF5 file-space page size when paged aggregation is active.
+    pub fn file_space_page_size(&self) -> Option<u64> {
+        match &self.inner {
+            NcFileInner::Classic(_) => None,
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.file_space_page_size(),
         }
     }
 

@@ -21,16 +21,30 @@ pub use streaming::{StreamingNcSchema, StreamingNetcdfWriter};
 #[cfg(feature = "netcdf4")]
 mod append;
 #[cfg(feature = "netcdf4")]
+mod vds;
+#[cfg(feature = "netcdf4")]
 pub use append::{AppendVarSlice, AppendVariableSpec, Nc4Appender};
+#[cfg(feature = "netcdf4")]
+pub use vds::{VirtualSourceSpec, VirtualVariableOptions};
 
 #[cfg(feature = "netcdf4")]
 pub use hdf5_writer::alignment::{
     alignment_from_env, parse_alignment_spec, probe_filesystem_stripe_size, AlignmentHint,
 };
 #[cfg(feature = "netcdf4")]
+pub use hdf5_writer::file_space::{
+    FileSpaceStrategy, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE, MAX_FILE_SPACE_PAGE_SIZE,
+    MIN_FILE_SPACE_PAGE_SIZE,
+};
+#[cfg(feature = "netcdf4")]
 pub use hdf5_writer::quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
     QuantizeMode,
+};
+#[cfg(feature = "netcdf4")]
+pub use hdf5_writer::vds::{
+    MissingSourcePolicy, VdsView, VirtualConcatSource, VirtualLayoutSpec, VirtualMapping,
+    VirtualSelection,
 };
 
 #[cfg(feature = "netcdf4")]
@@ -414,6 +428,8 @@ struct VariableDef {
     vlen_values: Option<Vec<Vec<u8>>>,
     storage: VariableStorageDef,
     fill_value: Option<VariableFillValue>,
+    #[cfg(feature = "netcdf4")]
+    virtual_layout: Option<VirtualLayoutSpec>,
     /// Last `(dim_id, extent)` registered in `DimensionDef::single_var_extents`.
     tracked_unlimited_contribution: Option<(DimensionId, u64)>,
 }
@@ -738,6 +754,19 @@ impl NcFileBuilder {
     /// Configure file-level Classic / NetCDF-4 alignment layout hints.
     pub fn set_layout_hints(&mut self, hints: LayoutHints) {
         self.layout_hints = hints;
+    }
+
+    /// Enable or disable cloud-optimized paged file-space layout (1 MiB pages).
+    #[cfg(feature = "netcdf4")]
+    pub fn set_cloud_optimized(&mut self, enabled: bool) {
+        self.layout_hints = self.layout_hints.cloud_optimized(enabled);
+    }
+
+    /// Configure an explicit HDF5 paged file-space page size (power of two).
+    #[cfg(feature = "netcdf4")]
+    pub fn set_file_space_page_size(&mut self, page_size: u64) -> Result<()> {
+        self.layout_hints = self.layout_hints.file_space_page_size(page_size)?;
+        Ok(())
     }
 
     /// Return the configured layout hints.
@@ -1678,6 +1707,7 @@ impl NcFileBuilder {
             .with_alignment(self.layout_hints.hdf5_alignment)
             .with_meta_block_size(self.layout_hints.meta_block_size)
             .with_creation_order(true)
+            .with_file_space(self.layout_hints.file_space)
     }
 
     #[cfg(feature = "netcdf4")]
@@ -1856,7 +1886,11 @@ impl NcFileBuilder {
                 .map(|id| dimension_sizes[id.0])
                 .collect::<Vec<_>>();
             let effective_fill = effective_nc4_fill_time(self.fill_mode, variable);
-            let mut dataset = if variable.dtype == NcType::String {
+            let is_virtual = variable.virtual_layout.is_some();
+            let mut dataset = if let Some(vds_spec) = &variable.virtual_layout {
+                H5DatasetBuilder::new(h5_path, nc_type_to_hdf5(&variable.dtype)?, shape.clone())
+                    .virtual_layout(vds_spec.clone())
+            } else if variable.dtype == NcType::String {
                 let empty = Vec::new();
                 let values = match variable.string_values.as_ref() {
                     Some(values) => values,
@@ -1962,24 +1996,27 @@ impl NcFileBuilder {
                 dataset = dataset.committed_datatype(dt_path);
             }
             let max_shape = self.nc4_variable_max_shape(variable);
-            let allow_compact = !matches!(variable.dtype, NcType::String | NcType::VLen { .. })
-                && max_shape.is_none()
-                && !variable.data.is_empty();
-            let storage_plan = self.plan_nc4_storage_for_shape(variable, &shape, allow_compact)?;
-            if let Some(max_shape) = max_shape {
+            if let Some(max_shape) = max_shape.clone() {
                 dataset = dataset.max_shape(max_shape);
             }
-            match storage_plan.storage {
-                StorageClass::Chunked(chunk_shape) => {
-                    dataset = dataset.chunked(chunk_shape);
+            if !is_virtual {
+                let allow_compact = !matches!(variable.dtype, NcType::String | NcType::VLen { .. })
+                    && max_shape.is_none()
+                    && !variable.data.is_empty();
+                let storage_plan =
+                    self.plan_nc4_storage_for_shape(variable, &shape, allow_compact)?;
+                match storage_plan.storage {
+                    StorageClass::Chunked(chunk_shape) => {
+                        dataset = dataset.chunked(chunk_shape);
+                    }
+                    StorageClass::Compact => {
+                        dataset = dataset.compact();
+                    }
+                    StorageClass::Contiguous => {}
                 }
-                StorageClass::Compact => {
-                    dataset = dataset.compact();
+                for filter in nc4_variable_filters(variable) {
+                    dataset = dataset.filter(filter);
                 }
-                StorageClass::Contiguous => {}
-            }
-            for filter in nc4_variable_filters(variable) {
-                dataset = dataset.filter(filter);
             }
 
             if self.variable_is_coordinate_scale(variable)? {
@@ -2253,6 +2290,8 @@ impl NcFileBuilder {
             vlen_values: None,
             storage: VariableStorageDef::default(),
             fill_value: None,
+            #[cfg(feature = "netcdf4")]
+            virtual_layout: None,
             tracked_unlimited_contribution: None,
         });
         Ok(id)
@@ -4385,6 +4424,9 @@ fn validate_nc4_variable_data(
     let elements = nc4_variable_elements(variable, dimension_sizes)?;
     validate_nc4_variable_storage(variable)?;
     validate_nc4_variable_fill_value(variable)?;
+    if variable.virtual_layout.is_some() {
+        return Ok(());
+    }
     if variable.dtype == NcType::String {
         let expected = checked_usize(elements, "NetCDF-4 string variable element count")?;
         if expected == 0 && variable.string_values.is_none() {
@@ -4545,6 +4587,9 @@ fn infer_nc4_dimension_size_from_variable(
     variable: &VariableDef,
     sizes: &mut [Option<u64>],
 ) -> Result<bool> {
+    if variable.virtual_layout.is_some() {
+        return Ok(false);
+    }
     let (elements, elem_size, actual_bytes) = variable_payload_element_count(variable)?;
     let mut known_product = 1u64;
     let mut unknown = Vec::new();
