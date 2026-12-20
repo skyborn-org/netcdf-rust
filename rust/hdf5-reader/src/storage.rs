@@ -1157,14 +1157,18 @@ impl Storage for DirectFileStorage {
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
-        if let DirectBackend::Buffered(file) = &self.backend {
-            file.prefetch_range(offset, len);
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(_) => {}
+            DirectBackend::Buffered(file) => file.prefetch_range(offset, len),
         }
     }
 
     fn release_range(&self, offset: u64, len: usize) {
-        if let DirectBackend::Buffered(file) = &self.backend {
-            file.release_range(offset, len);
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(_) => {}
+            DirectBackend::Buffered(file) => file.release_range(offset, len),
         }
     }
 
