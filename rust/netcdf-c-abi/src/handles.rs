@@ -28,7 +28,7 @@ use crate::constants::{
 
 /// Maximum number of distinct file IDs and group indices packed into one `c_int`.
 const MAX_FILE_ID: u16 = 0x7FFF;
-const MAX_GROUPS_PER_FILE: usize = 0x1_0000;
+pub(crate) const MAX_GROUPS_PER_FILE: usize = 0x1_0000;
 
 /// Pre-indexed metadata for one dimension in an open file.
 pub struct DimEntry {

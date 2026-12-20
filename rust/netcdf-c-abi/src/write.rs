@@ -22,15 +22,12 @@ use crate::convert::{convert_to_vec, NcCastFrom, NcCastSource};
 use crate::ffi_guard;
 use crate::handles::{
     encode_ncid, insert_write_session, lookup_handle, lookup_write_handle, OpenHandle, WriteDim,
-    WriteGroup, WriteSession, WriteVar,
+    WriteGroup, WriteSession, WriteVar, MAX_GROUPS_PER_FILE,
 };
 use crate::inquiry::{read_c_str, read_object_name, write_opt};
 use crate::read::{
     check_slice_byte_len, resolve_index_selection, resolve_selection, ResolvedSelection,
 };
-
-/// Maximum number of groups packed into one `c_int` `ncid`.
-const MAX_GROUPS_PER_FILE: usize = 0x1_0000;
 
 /// Hyperslab selection style for shared variable write entrypoints.
 enum WriteSel {
@@ -207,8 +204,10 @@ fn apply_fill_from_attr_value(
             apply_numeric_fill(guard, slot, v[0], attr_val)
         }
         NcAttrValue::Chars(ref s) if s.len() == 1 => {
-            guard.vars[slot].fill_value = Some(attr_val.clone());
-            guard.upsert_attr(group_id, varid, "_FillValue".to_owned(), attr_val, false)
+            let saved = attr_val.clone();
+            guard.upsert_attr(group_id, varid, "_FillValue".to_owned(), attr_val, false)?;
+            guard.vars[slot].fill_value = Some(saved);
+            Ok(())
         }
         NcAttrValue::Strings(ref v) if v.len() == 1 => {
             if v[0].as_bytes().contains(&0) {
@@ -803,15 +802,9 @@ pub unsafe extern "C" fn nc_def_var_fill(
         if is_no_fill && dtype == NcType::String {
             return Err(NC_EINVAL);
         }
-        let builder_id = guard.vars[slot].builder_id;
-        guard
-            .builder
-            .set_variable_no_fill(builder_id, is_no_fill)
-            .map_err(|e| map_writer_error(&e))?;
-        guard.vars[slot].no_fill = is_no_fill;
-        guard.dirty = true;
-
-        if !fill_value.is_null() {
+        let decoded_fill = if fill_value.is_null() {
+            None
+        } else {
             // SAFETY: caller guarantees `fill_value` points to one element of `dtype`;
             // `read_unaligned` handles arbitrary C `void*` alignment safely.
             let attr_val = unsafe {
@@ -861,8 +854,19 @@ pub unsafe extern "C" fn nc_def_var_fill(
                     _ => return Err(NC_EBADTYPE),
                 }
             };
+            Some(attr_val)
+        };
+
+        if let Some(attr_val) = decoded_fill {
             apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
         }
+        let builder_id = guard.vars[slot].builder_id;
+        guard
+            .builder
+            .set_variable_no_fill(builder_id, is_no_fill)
+            .map_err(|e| map_writer_error(&e))?;
+        guard.vars[slot].no_fill = is_no_fill;
+        guard.dirty = true;
         Ok(NC_NOERR)
     })
 }

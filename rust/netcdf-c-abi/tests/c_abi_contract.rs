@@ -1653,3 +1653,121 @@ fn write_nc4_string_and_filter_guards_and_concurrent_writers() {
         assert_eq!(nc_close(rid), NC_NOERR);
     }
 }
+
+#[test]
+fn write_def_var_fill_and_char_attr_preserve_state_on_error() {
+    let out = fresh_output_path("fill_atomic");
+    let mut ncid = -1;
+    let mut xdim = -1;
+    let mut cvar = -1;
+    let mut svar = -1;
+    let mut no_fill = -1;
+    let mut got_ch = 0u8;
+    let bad_ch = 0xFFu8;
+    let ok_ch = b'?';
+    let alt_ch = b'!';
+    let null_str: *const c_char = ptr::null();
+
+    // SAFETY: stack buffers match `<netcdf.h>` pointer contracts.
+    unsafe {
+        assert_eq!(
+            nc_create(out.c_path().as_ptr(), NC_CLOBBER | NC_NETCDF4, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 2, &mut xdim), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid, c"ch".as_ptr(), NC_CHAR, 1, &xdim, &mut cvar),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"st".as_ptr(), NC_STRING, 1, &xdim, &mut svar),
+            NC_NOERR
+        );
+
+        // Failing `nc_def_var_fill` on `NC_CHAR` with invalid UTF-8 must leave `no_fill` at 0.
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                cvar,
+                NC_NOFILL,
+                (&bad_ch as *const u8).cast::<c_void>()
+            ),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_inq_var_fill(ncid, cvar, &mut no_fill, ptr::null_mut()),
+            NC_NOERR
+        );
+        assert_eq!(no_fill, 0);
+
+        // Failing `nc_def_var_fill` on `NC_STRING` with NULL inner pointer must leave `no_fill` at 0.
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                svar,
+                NC_FILL,
+                (&null_str as *const *const c_char).cast::<c_void>()
+            ),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_inq_var_fill(ncid, svar, &mut no_fill, ptr::null_mut()),
+            NC_NOERR
+        );
+        assert_eq!(no_fill, 0);
+
+        // Sync an `NC_CHAR` `_FillValue`, then verify rejected updates preserve both `no_fill` and fill byte.
+        assert_eq!(
+            nc_def_var_fill(ncid, cvar, NC_FILL, (&ok_ch as *const u8).cast::<c_void>()),
+            NC_NOERR
+        );
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        let init_strs = [c"a".as_ptr(), c"b".as_ptr()];
+        assert_eq!(nc_put_var_string(ncid, svar, init_strs.as_ptr()), NC_NOERR);
+        assert_eq!(nc_sync(ncid), NC_NOERR);
+        assert_eq!(nc_redef(ncid), NC_NOERR);
+
+        // Synced `NC_CHAR` `_FillValue` rejects overwrite with `NC_EPERM` without mutating cached fill value.
+        assert_eq!(
+            nc_put_att_text(
+                ncid,
+                cvar,
+                c"_FillValue".as_ptr(),
+                1,
+                (&alt_ch as *const u8).cast::<c_char>()
+            ),
+            NC_EPERM
+        );
+        assert_eq!(
+            nc_inq_var_fill(
+                ncid,
+                cvar,
+                &mut no_fill,
+                (&mut got_ch as *mut u8).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+        assert_eq!((no_fill, got_ch), (0, b'?'));
+
+        assert_eq!(
+            nc_def_var_fill(
+                ncid,
+                cvar,
+                NC_NOFILL,
+                (&alt_ch as *const u8).cast::<c_void>()
+            ),
+            NC_EPERM
+        );
+        assert_eq!(
+            nc_inq_var_fill(
+                ncid,
+                cvar,
+                &mut no_fill,
+                (&mut got_ch as *mut u8).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+        assert_eq!((no_fill, got_ch), (0, b'?'));
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+}
