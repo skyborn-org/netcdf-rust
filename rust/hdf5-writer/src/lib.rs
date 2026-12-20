@@ -29,12 +29,14 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 
 pub mod alignment;
 mod append;
+pub mod dense;
 pub mod file_space;
 mod filters;
 mod filters_ccsds;
 mod filters_packed;
 mod free_space;
 pub mod layout;
+pub mod layout_v4;
 mod links;
 pub mod quantize;
 mod streaming;
@@ -44,6 +46,11 @@ pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentH
 pub use append::{
     AppenderOptions, ExistingAttribute, ExistingDatasetInfo, Hdf5Appender,
     SB_CONSISTENCY_SWMR_WRITE_ACCESS, SB_CONSISTENCY_WRITE_ACCESS,
+};
+pub use dense::{
+    DenseStorageConfig, DEFAULT_BTREE_V2_NODE_SIZE, DEFAULT_FRHP_MAX_DIRECT_BLOCK_SIZE,
+    DEFAULT_FRHP_STARTING_BLOCK_SIZE, DEFAULT_MAX_COMPACT_ATTRS, DEFAULT_MAX_COMPACT_LINKS,
+    DEFAULT_MIN_DENSE_ATTRS, DEFAULT_MIN_DENSE_LINKS,
 };
 pub use file_space::{
     FileSpaceStrategy, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE, MAX_FILE_SPACE_PAGE_SIZE,
@@ -60,6 +67,7 @@ pub use layout::{
     LayoutPromotionInput, LayoutPromotionPolicy, DEFAULT_COMPACT_MAX_BYTES,
     DEFAULT_PROMOTION_CHUNK_TARGET_BYTES, DEFAULT_PROMOTION_UNLIM_1D_BYTES,
 };
+pub use layout_v4::{ChunkIndexFormat, ExtArrayParams};
 pub use links::{LinkBuilder, RegionReferenceTarget, RegionSelection};
 pub use quantize::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
@@ -93,6 +101,38 @@ const MSG_FILL_VALUE: u8 = 0x05;
 const MSG_LINK: u8 = 0x06;
 const MSG_DATA_LAYOUT: u8 = 0x08;
 const MSG_GROUP_INFO: u8 = 0x0a;
+
+/// Execute `op(chunk_idx, chunk_slice)` across mutable chunks of `buf`,
+/// dispatching across Rayon threads when `feature = "rayon"` is enabled and
+/// `buf.len() >= threshold_bytes`.
+pub fn parallel_for_chunks_mut<F>(
+    buf: &mut [u8],
+    chunk_len: usize,
+    threshold_bytes: usize,
+    op: F,
+) -> Result<()>
+where
+    F: Fn(usize, &mut [u8]) -> Result<()> + Sync,
+{
+    if chunk_len == 0 {
+        return Err(Error::InvalidDefinition(
+            "parallel chunk length must be greater than zero".into(),
+        ));
+    }
+    #[cfg(feature = "rayon")]
+    if buf.len() >= threshold_bytes {
+        use rayon::prelude::*;
+        return buf
+            .par_chunks_mut(chunk_len)
+            .enumerate()
+            .try_for_each(|(idx, slice)| op(idx, slice));
+    }
+    let _ = threshold_bytes;
+    for (idx, slice) in buf.chunks_mut(chunk_len).enumerate() {
+        op(idx, slice)?;
+    }
+    Ok(())
+}
 const MSG_FILTER_PIPELINE: u8 = 0x0b;
 const MSG_ATTRIBUTE: u8 = 0x0c;
 const MSG_CONTINUATION: u8 = 0x10;
@@ -206,6 +246,13 @@ pub struct WriteOptions {
     pub track_creation_order: bool,
     /// File-space aggregation strategy (`Default` or `Page { page_size }`).
     pub file_space: FileSpaceStrategy,
+    /// Optional dense group-link / dense attribute storage thresholds.
+    /// When `None`, existing compact header emission stays byte-identical.
+    pub dense_storage: Option<DenseStorageConfig>,
+    /// Default chunked-layout indexing format (`V3BTree` by default; supports v4/v5).
+    pub chunk_index_format: ChunkIndexFormat,
+    /// Extensible Array creation parameters when emitting v4/v5 Extensible Array indexes.
+    pub ext_array_params: ExtArrayParams,
 }
 
 impl Default for WriteOptions {
@@ -217,6 +264,9 @@ impl Default for WriteOptions {
             meta_block_size: None,
             track_creation_order: false,
             file_space: FileSpaceStrategy::Default,
+            dense_storage: None,
+            chunk_index_format: ChunkIndexFormat::V3BTree,
+            ext_array_params: ExtArrayParams::default(),
         }
     }
 }
@@ -234,6 +284,16 @@ impl WriteOptions {
 
     pub fn with_creation_order(mut self, enabled: bool) -> Self {
         self.track_creation_order = enabled;
+        self
+    }
+
+    pub fn with_dense_storage(mut self, config: Option<DenseStorageConfig>) -> Self {
+        self.dense_storage = config;
+        self
+    }
+
+    pub fn with_chunk_index_format(mut self, format: ChunkIndexFormat) -> Self {
+        self.chunk_index_format = format;
         self
     }
 
@@ -429,6 +489,7 @@ pub struct DatasetBuilder {
     shape: Vec<u64>,
     max_shape: Option<Vec<u64>>,
     layout: PlannedLayout,
+    chunk_index_format: Option<ChunkIndexFormat>,
     filters: Vec<FilterDescription>,
     fill_value: Option<Vec<u8>>,
     fill_time: Option<FillTime>,
@@ -436,6 +497,8 @@ pub struct DatasetBuilder {
     raw_data: Option<Vec<u8>>,
     vlen_string_values: Option<Vec<String>>,
     vlen_sequence_values: Option<Vec<Vec<u8>>>,
+    vlen_nested_strings: Option<Vec<Vec<String>>>,
+    vlen_nested_sequences: Option<Vec<Vec<Vec<u8>>>>,
     object_reference_targets: Option<Vec<String>>,
     region_reference_targets: Option<Vec<RegionReferenceTarget>>,
     attributes: Vec<AttributeBuilder>,
@@ -458,6 +521,7 @@ impl DatasetBuilder {
             shape: shape.into(),
             max_shape: None,
             layout: PlannedLayout::Contiguous,
+            chunk_index_format: None,
             filters: Vec::new(),
             fill_value: None,
             fill_time: None,
@@ -465,6 +529,8 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: None,
+            vlen_nested_strings: None,
+            vlen_nested_sequences: None,
             object_reference_targets: None,
             region_reference_targets: None,
             attributes: Vec::new(),
@@ -559,9 +625,12 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: Some(strings),
             vlen_sequence_values: None,
+            vlen_nested_strings: None,
+            vlen_nested_sequences: None,
             object_reference_targets: None,
             region_reference_targets: None,
             attributes: Vec::new(),
+            chunk_index_format: None,
         })
     }
 
@@ -612,6 +681,141 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: Some(values),
+            vlen_nested_strings: None,
+            vlen_nested_sequences: None,
+            object_reference_targets: None,
+            region_reference_targets: None,
+            attributes: Vec::new(),
+            chunk_index_format: None,
+        })
+    }
+
+    /// Build a nested variable-length dataset of `VLen<String>` sequences whose
+    /// inner strings and outer sequence arrays are both stored on the global heap.
+    pub fn vlen_string_sequences<S: AsRef<str>>(
+        name: impl Into<String>,
+        shape: impl Into<Vec<u64>>,
+        rows: &[Vec<S>],
+    ) -> Result<Self> {
+        let name = name.into();
+        let shape = shape.into();
+        let expected = expected_element_count(&shape)?;
+        if rows.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{name}' nested vlen string sequences"),
+                expected,
+                actual: rows.len(),
+            });
+        }
+        let mut owned = Vec::with_capacity(rows.len());
+        let mut encoding = StringEncoding::Ascii;
+        for row in rows {
+            let mut inner = Vec::with_capacity(row.len());
+            for item in row {
+                let s = item.as_ref();
+                if s.as_bytes().contains(&0) {
+                    return Err(Error::InvalidDefinition(
+                        "nested variable-length strings cannot contain NUL bytes".into(),
+                    ));
+                }
+                if !s.is_ascii() {
+                    encoding = StringEncoding::Utf8;
+                }
+                inner.push(s.to_string());
+            }
+            owned.push(inner);
+        }
+        let base = Datatype::String {
+            size: StringSize::Variable,
+            encoding,
+            padding: StringPadding::NullTerminate,
+        };
+        Ok(Self {
+            name,
+            datatype: Datatype::VarLen {
+                base: Box::new(base),
+                kind: VarLenKind::Sequence,
+                encoding,
+                padding: StringPadding::NullTerminate,
+            },
+            committed_datatype: None,
+            shape,
+            max_shape: None,
+            layout: PlannedLayout::Contiguous,
+            chunk_index_format: None,
+            filters: Vec::new(),
+            fill_value: None,
+            fill_time: None,
+            alloc_time: None,
+            raw_data: None,
+            vlen_string_values: None,
+            vlen_sequence_values: None,
+            vlen_nested_strings: Some(owned),
+            vlen_nested_sequences: None,
+            object_reference_targets: None,
+            region_reference_targets: None,
+            attributes: Vec::new(),
+        })
+    }
+
+    /// Build a nested variable-length dataset of `VLen<VLen<inner_base>>`
+    /// sequences backed by recursive global-heap objects.
+    pub fn vlen_nested_sequences(
+        name: impl Into<String>,
+        inner_base: Datatype,
+        shape: impl Into<Vec<u64>>,
+        rows: Vec<Vec<Vec<u8>>>,
+    ) -> Result<Self> {
+        let name = name.into();
+        let shape = shape.into();
+        let expected = expected_element_count(&shape)?;
+        if rows.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{name}' nested vlen sequences"),
+                expected,
+                actual: rows.len(),
+            });
+        }
+        validate_vlen_sequence_base(&inner_base)?;
+        let inner_elem_size = datatype_element_size(&inner_base)?;
+        for row in &rows {
+            for seq in row {
+                if seq.len() % inner_elem_size != 0 {
+                    return Err(Error::InvalidDefinition(format!(
+                        "dataset '{name}' inner sequence length {} is not a multiple of {inner_elem_size}",
+                        seq.len()
+                    )));
+                }
+            }
+        }
+        let inner_dt = Datatype::VarLen {
+            base: Box::new(inner_base),
+            kind: VarLenKind::Sequence,
+            encoding: StringEncoding::Ascii,
+            padding: StringPadding::NullTerminate,
+        };
+        Ok(Self {
+            name,
+            datatype: Datatype::VarLen {
+                base: Box::new(inner_dt),
+                kind: VarLenKind::Sequence,
+                encoding: StringEncoding::Ascii,
+                padding: StringPadding::NullTerminate,
+            },
+            committed_datatype: None,
+            shape,
+            max_shape: None,
+            layout: PlannedLayout::Contiguous,
+            chunk_index_format: None,
+            filters: Vec::new(),
+            fill_value: None,
+            fill_time: None,
+            alloc_time: None,
+            raw_data: None,
+            vlen_string_values: None,
+            vlen_sequence_values: None,
+            vlen_nested_strings: None,
+            vlen_nested_sequences: Some(rows),
             object_reference_targets: None,
             region_reference_targets: None,
             attributes: Vec::new(),
@@ -655,9 +859,12 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: None,
+            vlen_nested_strings: None,
+            vlen_nested_sequences: None,
             object_reference_targets: Some(targets),
             region_reference_targets: None,
             attributes: Vec::new(),
+            chunk_index_format: None,
         })
     }
 
@@ -699,9 +906,12 @@ impl DatasetBuilder {
             raw_data: None,
             vlen_string_values: None,
             vlen_sequence_values: None,
+            vlen_nested_strings: None,
+            vlen_nested_sequences: None,
             object_reference_targets: None,
             region_reference_targets: Some(targets),
             attributes: Vec::new(),
+            chunk_index_format: None,
         })
     }
 
@@ -712,6 +922,14 @@ impl DatasetBuilder {
         self
     }
 
+    /// Select a specific HDF5 layout message version and chunk index structure
+    /// (`V3BTree` default, or v4/v5 `SingleChunk`, `Implicit`, `FixedArray`,
+    /// `ExtensibleArray`, `BTreeV2`).
+    pub fn chunk_index_format(mut self, format: ChunkIndexFormat) -> Self {
+        self.chunk_index_format = Some(format);
+        self
+    }
+
     /// Configure this dataset as a zero-copy HDF5 Virtual Dataset (VDS)
     /// emitting layout message v4 class 3 (`Virtual`) plus global-heap mappings.
     pub fn virtual_layout(mut self, spec: VirtualLayoutSpec) -> Self {
@@ -719,6 +937,8 @@ impl DatasetBuilder {
         self.raw_data = None;
         self.vlen_string_values = None;
         self.vlen_sequence_values = None;
+        self.vlen_nested_strings = None;
+        self.vlen_nested_sequences = None;
         self.object_reference_targets = None;
         self.region_reference_targets = None;
         self
@@ -756,6 +976,8 @@ impl DatasetBuilder {
         self.raw_data = Some(bytes.into());
         self.vlen_string_values = None;
         self.vlen_sequence_values = None;
+        self.vlen_nested_strings = None;
+        self.vlen_nested_sequences = None;
         self.object_reference_targets = None;
         self.region_reference_targets = None;
         self
@@ -781,6 +1003,8 @@ impl DatasetBuilder {
         self.raw_data = Some(bytes);
         self.vlen_string_values = None;
         self.vlen_sequence_values = None;
+        self.vlen_nested_strings = None;
+        self.vlen_nested_sequences = None;
         self.object_reference_targets = None;
         self.region_reference_targets = None;
         Ok(self)
@@ -846,6 +1070,8 @@ impl DatasetBuilder {
             if self.raw_data.is_some()
                 || self.vlen_string_values.is_some()
                 || self.vlen_sequence_values.is_some()
+                || self.vlen_nested_strings.is_some()
+                || self.vlen_nested_sequences.is_some()
                 || self.object_reference_targets.is_some()
                 || self.region_reference_targets.is_some()
             {
@@ -884,13 +1110,38 @@ impl DatasetBuilder {
             }
         }
         if let Some(fill_value) = &self.fill_value {
-            let element_size = datatype_element_size(&self.datatype)?;
-            if fill_value.len() != element_size {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' fill value byte length must match datatype element size: expected {element_size}, got {}",
-                    self.name,
-                    fill_value.len()
-                )));
+            let is_vlen_string = matches!(
+                self.datatype,
+                Datatype::String {
+                    size: StringSize::Variable,
+                    ..
+                }
+            );
+            if is_vlen_string {
+                // Raw variable-length string fill value is placed on the global heap during encoding.
+            } else if let Datatype::VarLen {
+                base,
+                kind: VarLenKind::Sequence,
+                ..
+            } = &self.datatype
+            {
+                let base_size = datatype_element_size(base)?;
+                if fill_value.len() % base_size != 0 {
+                    return Err(Error::InvalidDefinition(format!(
+                        "dataset '{}' vlen fill value byte length {} is not a multiple of base element size {base_size}",
+                        self.name,
+                        fill_value.len()
+                    )));
+                }
+            } else if !matches!(self.datatype, Datatype::VarLen { .. }) {
+                let element_size = datatype_element_size(&self.datatype)?;
+                if fill_value.len() != element_size {
+                    return Err(Error::InvalidDefinition(format!(
+                        "dataset '{}' fill value byte length must match datatype element size: expected {element_size}, got {}",
+                        self.name,
+                        fill_value.len()
+                    )));
+                }
             }
         }
         if let Some(values) = &self.vlen_sequence_values {
@@ -1874,6 +2125,17 @@ struct VLenHeapReference {
 struct GlobalHeapObjectPlan {
     reference_count: u16,
     data: Vec<u8>,
+    nested_refs: Vec<(usize, VLenHeapReference)>,
+}
+
+impl GlobalHeapObjectPlan {
+    fn plain(reference_count: u16, data: Vec<u8>) -> Self {
+        Self {
+            reference_count,
+            data,
+            nested_refs: Vec::new(),
+        }
+    }
 }
 
 /// Where the file's global heap collections sit, for encoding references to their objects.
@@ -1910,6 +2172,7 @@ struct PlannedAttributes {
     groups: Vec<Vec<PlannedAttribute>>,
     datasets: Vec<Vec<PlannedAttribute>>,
     dataset_vlen_refs: Vec<Option<Vec<VLenHeapReference>>>,
+    dataset_fill_heap_refs: Vec<Option<VLenHeapReference>>,
     dataset_region_refs: Vec<Option<Vec<u32>>>,
     dataset_vds_heap_objs: Vec<Option<u32>>,
     heap_objects: Vec<GlobalHeapObjectPlan>,
@@ -1983,6 +2246,9 @@ fn write_hdf5_plan<W: Write + Seek>(
     if let Some(hint) = options.alignment {
         hint.validate()?;
     }
+    if let Some(dense_cfg) = options.dense_storage {
+        dense_cfg.validate()?;
+    }
     options.file_space.validate()?;
     let track_order = options.track_creation_order;
     let active_alignment = options.alignment.filter(AlignmentHint::is_active);
@@ -2021,7 +2287,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         &plan.links,
     );
     let placeholder_attributes = plan_attributes(plan, &groups, &placeholder_targets)?;
-    let root_header_size = encode_group_header_from_plan_full(
+    let root_header_size = encode_group_header_maybe_dense(
         &groups.root_links,
         &placeholder_group_addresses,
         &placeholder_dataset_addresses,
@@ -2031,7 +2297,10 @@ fn write_hdf5_plan<W: Write + Seek>(
         HeapLayout::PLACEHOLDER,
         track_order,
         1,
+        options.dense_storage,
+        0,
     )?
+    .0
     .len();
     let mut next_address = match &sb_extension {
         Some((ext_addr, ext_bytes)) => align_u64(
@@ -2062,7 +2331,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         .zip(&groups.group_ref_counts)
     {
         group_addresses.push(next_address);
-        let placeholder = encode_group_header_from_plan_full(
+        let placeholder = encode_group_header_maybe_dense(
             group_links,
             &placeholder_group_addresses,
             &placeholder_dataset_addresses,
@@ -2072,7 +2341,10 @@ fn write_hdf5_plan<W: Write + Seek>(
             HeapLayout::PLACEHOLDER,
             track_order,
             ref_count,
-        )?;
+            options.dense_storage,
+            0,
+        )?
+        .0;
         next_address = align_u64(
             checked_add_u64(
                 next_address,
@@ -2119,7 +2391,20 @@ fn write_hdf5_plan<W: Write + Seek>(
             .as_deref()
             .and_then(|name| committed_index_by_name.get(name))
             .map(|&idx| committed_datatype_addresses[idx]);
-        let placeholder = encode_dataset_header_ordered(
+        let eff_idx_fmt = prepared_dataset
+            .dataset
+            .chunk_index_format
+            .unwrap_or(options.chunk_index_format);
+        let placeholder_fill_ref = placeholder_attributes
+            .dataset_fill_heap_refs
+            .get(header_addresses.len() - 1)
+            .and_then(Option::as_ref);
+        let placeholder_fv = if placeholder_fill_ref.is_some() {
+            Some(vec![0u8; 4 + usize::from(OFFSET_SIZE) + 4])
+        } else {
+            prepared_dataset.dataset.fill_value.clone()
+        };
+        let placeholder = encode_dataset_header_with_options(
             prepared_dataset,
             attributes,
             0,
@@ -2128,7 +2413,15 @@ fn write_hdf5_plan<W: Write + Seek>(
             HeapLayout::PLACEHOLDER,
             track_order,
             ref_count,
-        )?;
+            eff_idx_fmt,
+            None,
+            0,
+            &options.ext_array_params,
+            placeholder_fv.as_deref(),
+            options.dense_storage,
+            0,
+        )?
+        .0;
         next_address = align_u64(
             checked_add_u64(
                 next_address,
@@ -2142,16 +2435,97 @@ fn write_hdf5_plan<W: Write + Seek>(
     let mut chunk_index_addresses = Vec::with_capacity(prepared.len());
     for prepared_dataset in &prepared {
         if let Some(chunk_index) = &prepared_dataset.chunk_index {
-            // The index size depends only on the chunk count and rank, so it
-            // can be placed before the (address-sensitive) chunk data.
-            let index_len = btree_v1_chunk_index_size(chunk_index)?;
-            chunk_index_addresses.push(Some(next_address));
-            next_address = align_u64(
-                checked_add_u64(next_address, index_len, "chunk index end")?,
-                8,
-            );
+            let eff_idx_fmt = prepared_dataset
+                .dataset
+                .chunk_index_format
+                .unwrap_or(options.chunk_index_format);
+            let index_len = compute_chunk_index_byte_size(
+                prepared_dataset,
+                chunk_index,
+                eff_idx_fmt,
+                &options.ext_array_params,
+            )?;
+            if let Some(len) = index_len {
+                chunk_index_addresses.push(Some(next_address));
+                next_address = align_u64(checked_add_u64(next_address, len, "chunk index end")?, 8);
+            } else {
+                chunk_index_addresses.push(None);
+            }
         } else {
             chunk_index_addresses.push(None);
+        }
+    }
+
+    let mut dense_blobs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let root_dense_base = next_address;
+    let (_, root_dense_len) = encode_group_header_maybe_dense(
+        &groups.root_links,
+        &placeholder_group_addresses,
+        &placeholder_dataset_addresses,
+        &placeholder_datatype_addresses,
+        &plan.links,
+        &placeholder_attributes.root,
+        HeapLayout::PLACEHOLDER,
+        track_order,
+        1,
+        options.dense_storage,
+        root_dense_base,
+    )?;
+    if !root_dense_len.is_empty() {
+        next_address = align_u64(
+            checked_add_u64(next_address, root_dense_len.len() as u64, "root dense end")?,
+            8,
+        );
+    }
+    let mut group_dense_bases = Vec::with_capacity(groups.paths.len());
+    for ((group_links, attributes), &ref_count) in groups
+        .group_links
+        .iter()
+        .zip(&placeholder_attributes.groups)
+        .zip(&groups.group_ref_counts)
+    {
+        let base = next_address;
+        group_dense_bases.push(base);
+        let (_, dbytes) = encode_group_header_maybe_dense(
+            group_links,
+            &placeholder_group_addresses,
+            &placeholder_dataset_addresses,
+            &placeholder_datatype_addresses,
+            &plan.links,
+            attributes,
+            HeapLayout::PLACEHOLDER,
+            track_order,
+            ref_count,
+            options.dense_storage,
+            base,
+        )?;
+        if !dbytes.is_empty() {
+            next_address = align_u64(
+                checked_add_u64(next_address, dbytes.len() as u64, "group dense end")?,
+                8,
+            );
+        }
+    }
+    let mut ds_dense_bases = Vec::with_capacity(prepared.len());
+    for attributes in &placeholder_attributes.datasets {
+        let base = next_address;
+        ds_dense_bases.push(base);
+        if let Some(cfg) = options.dense_storage {
+            if attributes.len() > cfg.max_compact_attrs {
+                let (_, dbytes) = build_dense_attrs_for_object(
+                    attributes,
+                    HeapLayout::PLACEHOLDER,
+                    track_order,
+                    cfg,
+                    base,
+                )?;
+                if !dbytes.is_empty() {
+                    next_address = align_u64(
+                        checked_add_u64(next_address, dbytes.len() as u64, "dataset dense end")?,
+                        8,
+                    );
+                }
+            }
         }
     }
 
@@ -2167,11 +2541,15 @@ fn write_hdf5_plan<W: Write + Seek>(
     resolve_object_reference_datasets(&mut prepared, &target_addresses)?;
     let planned_attributes = plan_attributes(plan, &groups, &target_addresses)?;
 
-    let global_heap = encode_global_heap(&planned_attributes.heap_objects)?;
+    let mut global_heap = encode_global_heap(&planned_attributes.heap_objects)?;
     let has_vlen_or_region_refs = planned_attributes
         .dataset_vlen_refs
         .iter()
         .any(Option::is_some)
+        || planned_attributes
+            .dataset_fill_heap_refs
+            .iter()
+            .any(Option::is_some)
         || planned_attributes
             .dataset_region_refs
             .iter()
@@ -2214,9 +2592,10 @@ fn write_hdf5_plan<W: Write + Seek>(
         options.file_space,
         front_heap_address,
     )?;
+    global_heap.patch_nested_refs(heap_address);
     let heap = global_heap.layout(heap_address);
 
-    let mut root_header = encode_group_header_from_plan_full(
+    let (mut root_header, root_dense) = encode_group_header_maybe_dense(
         &groups.root_links,
         &group_addresses,
         &header_addresses,
@@ -2226,18 +2605,24 @@ fn write_hdf5_plan<W: Write + Seek>(
         heap,
         track_order,
         1,
+        options.dense_storage,
+        root_dense_base,
     )?;
     patch_ohdr_continuation_address(&mut root_header, root_address);
+    if !root_dense.is_empty() {
+        dense_blobs.push((root_dense_base, root_dense));
+    }
 
     let mut group_emissions = Vec::with_capacity(groups.paths.len());
-    for (((group_links, attributes), header_address), &ref_count) in groups
+    for ((((group_links, attributes), header_address), &ref_count), &dbase) in groups
         .group_links
         .iter()
         .zip(&planned_attributes.groups)
         .zip(group_addresses.iter().copied())
         .zip(&groups.group_ref_counts)
+        .zip(&group_dense_bases)
     {
-        let mut header = encode_group_header_from_plan_full(
+        let (mut header, gdense) = encode_group_header_maybe_dense(
             group_links,
             &group_addresses,
             &header_addresses,
@@ -2247,8 +2632,13 @@ fn write_hdf5_plan<W: Write + Seek>(
             heap,
             track_order,
             ref_count,
+            options.dense_storage,
+            dbase,
         )?;
         patch_ohdr_continuation_address(&mut header, header_address);
+        if !gdense.is_empty() {
+            dense_blobs.push((dbase, gdense));
+        }
         group_emissions.push(GroupEmission {
             header_address,
             header,
@@ -2261,24 +2651,35 @@ fn write_hdf5_plan<W: Write + Seek>(
     for (
         (
             (
-                ((((prepared_dataset, attributes), vds_heap_obj), header_address), data_address),
+                (
+                    (
+                        (((prepared_dataset, attributes), vds_heap_obj), fill_heap_ref),
+                        header_address,
+                    ),
+                    data_address,
+                ),
                 chunk_index_address,
             ),
             ds_chunk_addrs,
         ),
-        &ref_count,
+        (&ref_count, &dbase),
     ) in prepared
         .into_iter()
         .zip(&planned_attributes.datasets)
         .zip(&planned_attributes.dataset_vds_heap_objs)
+        .zip(&planned_attributes.dataset_fill_heap_refs)
         .zip(header_addresses.iter().copied())
         .zip(data_addresses.iter().copied())
         .zip(chunk_index_addresses.iter().copied())
         .zip(chunk_addresses)
-        .zip(&groups.dataset_ref_counts)
+        .zip(groups.dataset_ref_counts.iter().zip(&ds_dense_bases))
     {
-        // A chunked dataset's layout message points at its B-tree root, which
-        // is the first node written at the index address.
+        let eff_idx_fmt = prepared_dataset
+            .dataset
+            .chunk_index_format
+            .unwrap_or(options.chunk_index_format);
+        // Chunked datasets with a separate index point at the index address;
+        // SingleChunk and Implicit point directly at `data_address`.
         let layout_address = chunk_index_address.unwrap_or(data_address);
         let committed_addr = prepared_dataset
             .dataset
@@ -2286,7 +2687,25 @@ fn write_hdf5_plan<W: Write + Seek>(
             .as_deref()
             .and_then(|name| committed_index_by_name.get(name))
             .map(|&idx| committed_datatype_addresses[idx]);
-        let mut header = encode_dataset_header_ordered(
+        let (single_filtered_size, single_filter_mask) = if matches!(
+            eff_idx_fmt,
+            ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+        ) {
+            prepared_dataset
+                .chunk_index
+                .as_ref()
+                .and_then(|ci| ci.chunks.first())
+                .map_or((None, 0), |c| (Some(u64::from(c.size)), c.filter_mask))
+        } else {
+            (None, 0)
+        };
+        let resolved_fv = fill_heap_ref
+            .as_ref()
+            .map(|r| encode_vlen_heap_references(std::slice::from_ref(r), heap));
+        let eff_fv = resolved_fv
+            .as_deref()
+            .or(prepared_dataset.dataset.fill_value.as_deref());
+        let (mut header, ddense) = encode_dataset_header_with_options(
             &prepared_dataset,
             attributes,
             layout_address,
@@ -2295,14 +2714,31 @@ fn write_hdf5_plan<W: Write + Seek>(
             heap,
             track_order,
             ref_count,
+            eff_idx_fmt,
+            single_filtered_size,
+            single_filter_mask,
+            &options.ext_array_params,
+            eff_fv,
+            options.dense_storage,
+            dbase,
         )?;
         patch_ohdr_continuation_address(&mut header, header_address);
+        if !ddense.is_empty() {
+            dense_blobs.push((dbase, ddense));
+        }
         let (chunk_index, aligned_chunks) = if let (Some(chunk_index), Some(address)) =
             (&prepared_dataset.chunk_index, chunk_index_address)
         {
             if let Some(abs_addrs) = ds_chunk_addrs {
-                let nodes =
-                    encode_btree_v1_chunk_index_with_addrs(chunk_index, address, &abs_addrs)?;
+                let nodes = encode_chunk_index_with_format(
+                    eff_idx_fmt,
+                    &prepared_dataset,
+                    chunk_index,
+                    address,
+                    Some(&abs_addrs),
+                    data_address,
+                    &options.ext_array_params,
+                )?;
                 let spans = chunk_index
                     .chunks
                     .iter()
@@ -2314,7 +2750,15 @@ fn write_hdf5_plan<W: Write + Seek>(
                 (
                     Some(ChunkIndexEmission {
                         address,
-                        nodes: encode_btree_v1_chunk_index(chunk_index, address, data_address)?,
+                        nodes: encode_chunk_index_with_format(
+                            eff_idx_fmt,
+                            &prepared_dataset,
+                            chunk_index,
+                            address,
+                            None,
+                            data_address,
+                            &options.ext_array_params,
+                        )?,
                     }),
                     Vec::new(),
                 )
@@ -2411,6 +2855,18 @@ fn write_hdf5_plan<W: Write + Seek>(
                 "chunk index end",
             )?;
         }
+    }
+
+    dense_blobs.sort_by_key(|(addr, _)| *addr);
+    for (addr, bytes) in &dense_blobs {
+        written = pad_sink_to(sink, written, *addr)?;
+        sink.write_all(bytes)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(bytes.len())
+                .map_err(|_| Error::InvalidDefinition("dense metadata region overflow".into()))?,
+            "dense metadata region end",
+        )?;
     }
 
     if front_heap_address.is_some() && !global_heap.bytes.is_empty() {
@@ -2518,21 +2974,13 @@ struct DataHeapLayout {
 
 fn prepare_datasets(
     plan: &Hdf5WritePlan,
-    options: WriteOptions,
+    _options: WriteOptions,
 ) -> Result<Vec<PreparedDataset<'_>>> {
     plan.validate()?;
     let mut prepared = Vec::with_capacity(plan.datasets.len());
     for dataset in &plan.datasets {
         let element_size = datatype_element_size(&dataset.datatype)?;
         let filters = validate_writer_filters(dataset, element_size)?;
-        if let Some(datatype_order) = datatype_numeric_order(&dataset.datatype) {
-            if datatype_order != options.byte_order {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' datatype byte order {:?} does not match writer byte order {:?}",
-                    dataset.name, datatype_order, options.byte_order
-                )));
-            }
-        }
         let fill_time = dataset.fill_time.unwrap_or(plan.default_fill_time);
         let alloc_time = dataset.alloc_time.unwrap_or(match dataset.layout {
             PlannedLayout::Compact => AllocTime::Early,
@@ -2543,18 +2991,6 @@ fn prepare_datasets(
         let (storage_data, chunk_index) = if matches!(dataset.layout, PlannedLayout::Virtual(_)) {
             (Vec::new(), None)
         } else if let Some(values) = &dataset.vlen_string_values {
-            if dataset.fill_value.is_some() {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' cannot combine variable-length strings with a fill value",
-                    dataset.name
-                )));
-            }
-            if matches!(dataset.layout, PlannedLayout::Compact) {
-                return Err(Error::UnsupportedFeature(format!(
-                    "compact variable-length string HDF5 datasets are not emitted yet: '{}'",
-                    dataset.name
-                )));
-            }
             let refs = vlen_string_heap_references(&dataset.name, values, None)?;
             let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
             if raw_data.len() != expected {
@@ -2573,18 +3009,6 @@ fn prepare_datasets(
                 element_size,
             )?
         } else if let Some(values) = &dataset.vlen_sequence_values {
-            if dataset.fill_value.is_some() {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' cannot combine variable-length sequences with a fill value",
-                    dataset.name
-                )));
-            }
-            if matches!(dataset.layout, PlannedLayout::Compact) {
-                return Err(Error::UnsupportedFeature(format!(
-                    "compact variable-length sequence HDF5 datasets are not emitted yet: '{}'",
-                    dataset.name
-                )));
-            }
             let Datatype::VarLen {
                 base,
                 kind: VarLenKind::Sequence,
@@ -2607,6 +3031,44 @@ fn prepare_datasets(
                     raw_data.len()
                 )));
             }
+            prepare_raw_dataset_storage(
+                &raw_data,
+                &dataset.shape,
+                &dataset.layout,
+                &filters,
+                None,
+                element_size,
+            )?
+        } else if let Some(rows) = &dataset.vlen_nested_strings {
+            let refs = nested_vlen_string_heap_references(&dataset.name, rows, None)?;
+            let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
+            prepare_raw_dataset_storage(
+                &raw_data,
+                &dataset.shape,
+                &dataset.layout,
+                &filters,
+                None,
+                element_size,
+            )?
+        } else if let Some(rows) = &dataset.vlen_nested_sequences {
+            let Datatype::VarLen { base, .. } = &dataset.datatype else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' nested vlen sequence values require nested VarLen datatype",
+                    dataset.name
+                )));
+            };
+            let Datatype::VarLen {
+                base: inner_base, ..
+            } = base.as_ref()
+            else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' nested vlen sequence values require VarLen<VarLen<T>>",
+                    dataset.name
+                )));
+            };
+            let inner_size = datatype_element_size(inner_base)?;
+            let refs = nested_vlen_sequence_heap_references(&dataset.name, rows, inner_size, None)?;
+            let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
             prepare_raw_dataset_storage(
                 &raw_data,
                 &dataset.shape,
@@ -2638,12 +3100,6 @@ fn prepare_datasets(
                     dataset.name
                 )));
             }
-            if matches!(dataset.layout, PlannedLayout::Compact) {
-                return Err(Error::UnsupportedFeature(format!(
-                    "compact region-reference HDF5 datasets are not emitted yet: '{}'",
-                    dataset.name
-                )));
-            }
             let raw_data = vec![0u8; targets.len().saturating_mul(12)];
             prepare_raw_dataset_storage(
                 &raw_data,
@@ -2671,12 +3127,20 @@ fn prepare_datasets(
             )?
         } else if dataset.fill_value.is_some() || fill_time == FillTime::Never {
             if matches!(dataset.layout, PlannedLayout::Compact) {
-                return Err(Error::UnsupportedFeature(format!(
-                    "compact HDF5 datasets are not emitted yet: '{}'",
-                    dataset.name
-                )));
-            }
-            if alloc_time == AllocTime::Early
+                let filled = streaming::make_fill_buffer(
+                    expected,
+                    dataset.fill_value.as_deref(),
+                    element_size,
+                );
+                prepare_raw_dataset_storage(
+                    &filled,
+                    &dataset.shape,
+                    &dataset.layout,
+                    &filters,
+                    dataset.fill_value.as_deref(),
+                    element_size,
+                )?
+            } else if alloc_time == AllocTime::Early
                 && fill_time == FillTime::Always
                 && !dataset.shape.contains(&0)
             {
@@ -3670,13 +4134,77 @@ fn plan_attributes(
                         })?;
                 let payload = links::encode_region_reference_object(target_addr, target)?;
                 let obj_id = next_heap_object(&heap_objects)?;
-                heap_objects.push(GlobalHeapObjectPlan {
-                    reference_count: 1,
-                    data: payload,
-                });
+                heap_objects.push(GlobalHeapObjectPlan::plain(1, payload));
                 objs.push(obj_id);
             }
             Ok(Some(objs))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let dataset_fill_heap_refs = plan
+        .datasets
+        .iter()
+        .map(|dataset| {
+            let Some(fv) = dataset.fill_value.as_deref() else {
+                return Ok(None);
+            };
+            if dataset.vlen_string_values.is_some()
+                || matches!(
+                    dataset.datatype,
+                    Datatype::String {
+                        size: StringSize::Variable,
+                        ..
+                    }
+                )
+            {
+                let mut data = fv.to_vec();
+                if data.last() != Some(&0) {
+                    data.push(0);
+                }
+                let seq_len = u32::try_from(data.len()).map_err(|_| {
+                    Error::UnsupportedFeature("vlen string fill value exceeds u32 capacity".into())
+                })?;
+                let heap_object = next_heap_object(&heap_objects)?;
+                heap_objects.push(GlobalHeapObjectPlan::plain(1, data));
+                return Ok(Some(VLenHeapReference {
+                    sequence_len: seq_len,
+                    heap_object,
+                }));
+            }
+            if let Datatype::VarLen {
+                base,
+                kind: VarLenKind::Sequence,
+                ..
+            } = &dataset.datatype
+            {
+                if dataset.vlen_nested_strings.is_none() && dataset.vlen_nested_sequences.is_none()
+                {
+                    let base_size = datatype_element_size(base)?;
+                    if fv.len() % base_size != 0 {
+                        return Err(Error::InvalidDefinition(format!(
+                            "dataset '{}' vlen fill value length {} is not a multiple of {base_size}",
+                            dataset.name,
+                            fv.len()
+                        )));
+                    }
+                    let seq_len = u32::try_from(fv.len() / base_size).map_err(|_| {
+                        Error::UnsupportedFeature(
+                            "vlen sequence fill value exceeds u32 capacity".into(),
+                        )
+                    })?;
+                    let heap_object = if seq_len == 0 {
+                        0
+                    } else {
+                        let id = next_heap_object(&heap_objects)?;
+                        heap_objects.push(GlobalHeapObjectPlan::plain(1, fv.to_vec()));
+                        id
+                    };
+                    return Ok(Some(VLenHeapReference {
+                        sequence_len: seq_len,
+                        heap_object,
+                    }));
+                }
+            }
+            Ok(None)
         })
         .collect::<Result<Vec<_>>>()?;
     let dataset_vds_heap_objs = plan
@@ -3689,10 +4217,7 @@ fn plan_attributes(
             let payload = hdf5_core::encode_virtual_mappings(&spec.mappings)
                 .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
             let obj_id = next_heap_object(&heap_objects)?;
-            heap_objects.push(GlobalHeapObjectPlan {
-                reference_count: 1,
-                data: payload,
-            });
+            heap_objects.push(GlobalHeapObjectPlan::plain(1, payload));
             Ok(Some(obj_id))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -3701,6 +4226,7 @@ fn plan_attributes(
         groups,
         datasets,
         dataset_vlen_refs,
+        dataset_fill_heap_refs,
         dataset_region_refs,
         dataset_vds_heap_objs,
         heap_objects,
@@ -3783,10 +4309,7 @@ fn plan_attribute(
                     attribute.name
                 ))
             })?;
-            heap_objects.push(GlobalHeapObjectPlan {
-                reference_count: 1,
-                data,
-            });
+            heap_objects.push(GlobalHeapObjectPlan::plain(1, data));
             refs.push(VLenHeapReference {
                 sequence_len,
                 heap_object,
@@ -3857,7 +4380,145 @@ fn plan_dataset_vlen_values(
         return vlen_sequence_heap_references(&dataset.name, values, base_size, Some(heap_objects))
             .map(Some);
     }
+    if let Some(rows) = dataset.vlen_nested_strings.as_ref() {
+        return nested_vlen_string_heap_references(&dataset.name, rows, Some(heap_objects))
+            .map(Some);
+    }
+    if let Some(rows) = dataset.vlen_nested_sequences.as_ref() {
+        let Datatype::VarLen { base, .. } = &dataset.datatype else {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset '{}' nested vlen sequence values require VarLen",
+                dataset.name
+            )));
+        };
+        let Datatype::VarLen {
+            base: inner_base, ..
+        } = base.as_ref()
+        else {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset '{}' nested vlen sequence values require VarLen<VarLen<T>>",
+                dataset.name
+            )));
+        };
+        let inner_size = datatype_element_size(inner_base)?;
+        return nested_vlen_sequence_heap_references(
+            &dataset.name,
+            rows,
+            inner_size,
+            Some(heap_objects),
+        )
+        .map(Some);
+    }
     Ok(None)
+}
+
+fn nested_vlen_string_heap_references(
+    context: &str,
+    rows: &[Vec<String>],
+    mut heap_objects: Option<&mut Vec<GlobalHeapObjectPlan>>,
+) -> Result<Vec<VLenHeapReference>> {
+    let mut out_refs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sequence_len = u32::try_from(row.len()).map_err(|_| {
+            Error::UnsupportedFeature(format!(
+                "'{context}' nested vlen string row exceeds u32 length"
+            ))
+        })?;
+        let heap_object = match heap_objects.as_deref_mut() {
+            Some(heap) if sequence_len != 0 => {
+                let mut inner_refs = Vec::with_capacity(row.len());
+                let mut nested_patches = Vec::with_capacity(row.len());
+                for (idx, s) in row.iter().enumerate() {
+                    let s_len = u32::try_from(s.len() + 1).map_err(|_| {
+                        Error::UnsupportedFeature(format!(
+                            "'{context}' inner string exceeds u32 length"
+                        ))
+                    })?;
+                    let child_id = next_heap_object(heap)?;
+                    let mut s_bytes = Vec::with_capacity(s.len() + 1);
+                    s_bytes.extend_from_slice(s.as_bytes());
+                    s_bytes.push(0);
+                    heap.push(GlobalHeapObjectPlan::plain(1, s_bytes));
+                    let href = VLenHeapReference {
+                        sequence_len: s_len,
+                        heap_object: child_id,
+                    };
+                    nested_patches.push((idx * 16, href.clone()));
+                    inner_refs.push(href);
+                }
+                let outer_data = encode_vlen_heap_references(&inner_refs, HeapLayout::PLACEHOLDER);
+                let outer_id = next_heap_object(heap)?;
+                heap.push(GlobalHeapObjectPlan {
+                    reference_count: 1,
+                    data: outer_data,
+                    nested_refs: nested_patches,
+                });
+                outer_id
+            }
+            _ => 0,
+        };
+        out_refs.push(VLenHeapReference {
+            sequence_len,
+            heap_object,
+        });
+    }
+    Ok(out_refs)
+}
+
+fn nested_vlen_sequence_heap_references(
+    context: &str,
+    rows: &[Vec<Vec<u8>>],
+    inner_elem_size: usize,
+    mut heap_objects: Option<&mut Vec<GlobalHeapObjectPlan>>,
+) -> Result<Vec<VLenHeapReference>> {
+    let mut out_refs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sequence_len = u32::try_from(row.len()).map_err(|_| {
+            Error::UnsupportedFeature(format!(
+                "'{context}' nested vlen sequence row exceeds u32 length"
+            ))
+        })?;
+        let heap_object = match heap_objects.as_deref_mut() {
+            Some(heap) if sequence_len != 0 => {
+                let mut inner_refs = Vec::with_capacity(row.len());
+                let mut nested_patches = Vec::with_capacity(row.len());
+                for (idx, seq) in row.iter().enumerate() {
+                    let s_len = u32::try_from(seq.len() / inner_elem_size).map_err(|_| {
+                        Error::UnsupportedFeature(format!(
+                            "'{context}' inner sequence exceeds u32 length"
+                        ))
+                    })?;
+                    let child_id = if s_len == 0 {
+                        0
+                    } else {
+                        let id = next_heap_object(heap)?;
+                        heap.push(GlobalHeapObjectPlan::plain(1, seq.clone()));
+                        id
+                    };
+                    let href = VLenHeapReference {
+                        sequence_len: s_len,
+                        heap_object: child_id,
+                    };
+                    nested_patches.push((idx * 16, href.clone()));
+                    inner_refs.push(href);
+                }
+                let outer_data = encode_vlen_heap_references(&inner_refs, HeapLayout::PLACEHOLDER);
+                let outer_id = next_heap_object(heap)?;
+                heap.push(GlobalHeapObjectPlan {
+                    reference_count: 1,
+                    data: outer_data,
+                    nested_refs: nested_patches,
+                });
+                outer_id
+            }
+            _ => 0,
+        };
+        out_refs.push(VLenHeapReference {
+            sequence_len,
+            heap_object,
+        });
+    }
+    Ok(out_refs)
 }
 
 /// Plan the global-heap references for variable-length string values.
@@ -3888,10 +4549,7 @@ fn vlen_string_heap_references(
                 let mut data = Vec::with_capacity(value.len() + 1);
                 data.extend_from_slice(value.as_bytes());
                 data.push(0);
-                heap.push(GlobalHeapObjectPlan {
-                    reference_count: 1,
-                    data,
-                });
+                heap.push(GlobalHeapObjectPlan::plain(1, data));
                 heap_object
             }
             None => 0,
@@ -3929,10 +4587,7 @@ fn vlen_sequence_heap_references(
         let heap_object = match heap_objects.as_deref_mut() {
             Some(heap) if sequence_len != 0 => {
                 let heap_object = next_heap_object(heap)?;
-                heap.push(GlobalHeapObjectPlan {
-                    reference_count: 1,
-                    data: value.clone(),
-                });
+                heap.push(GlobalHeapObjectPlan::plain(1, value.clone()));
                 heap_object
             }
             _ => 0,
@@ -3953,12 +4608,6 @@ fn dataset_vlen_storage_data(
 ) -> Result<(Vec<u8>, Option<PreparedChunkIndex>)> {
     let element_size = datatype_element_size(&dataset.datatype)?;
     let raw_data = encode_vlen_heap_references(refs, heap);
-    if matches!(&dataset.layout, PlannedLayout::Compact) {
-        return Err(Error::UnsupportedFeature(format!(
-            "compact variable-length HDF5 datasets are not emitted yet: '{}'",
-            dataset.name
-        )));
-    }
     prepare_raw_dataset_storage(
         &raw_data,
         &dataset.shape,
@@ -3986,6 +4635,7 @@ const GLOBAL_HEAP_MAX_OBJECTS: usize = u16::MAX as usize;
 pub(crate) struct EncodedGlobalHeap {
     pub(crate) bytes: Vec<u8>,
     pub(crate) collection_offsets: Vec<u64>,
+    pub(crate) nested_patches: Vec<(usize, VLenHeapReference)>,
 }
 
 impl EncodedGlobalHeap {
@@ -3995,29 +4645,62 @@ impl EncodedGlobalHeap {
             collection_offsets: &self.collection_offsets,
         }
     }
+
+    pub(crate) fn patch_nested_refs(&mut self, heap_address: u64) {
+        if self.nested_patches.is_empty() {
+            return;
+        }
+        let layout = HeapLayout {
+            address: heap_address,
+            collection_offsets: &self.collection_offsets,
+        };
+        for (byte_offset, href) in &self.nested_patches {
+            let encoded = encode_vlen_heap_references(std::slice::from_ref(href), layout);
+            if let Some(slot) = self
+                .bytes
+                .get_mut(*byte_offset..*byte_offset + encoded.len())
+            {
+                slot.copy_from_slice(&encoded);
+            }
+        }
+    }
 }
 
 pub(crate) fn encode_global_heap(objects: &[GlobalHeapObjectPlan]) -> Result<EncodedGlobalHeap> {
     let mut bytes = Vec::new();
     let mut collection_offsets = Vec::new();
+    let mut nested_patches = Vec::new();
     for collection in objects.chunks(GLOBAL_HEAP_MAX_OBJECTS) {
-        collection_offsets.push(bytes.len() as u64);
-        bytes.extend_from_slice(&encode_global_heap_collection(collection)?);
+        let base_off = bytes.len();
+        collection_offsets.push(base_off as u64);
+        let (coll_bytes, coll_patches) = encode_global_heap_collection_with_patches(collection)?;
+        for (rel_off, href) in coll_patches {
+            nested_patches.push((base_off + rel_off, href));
+        }
+        bytes.extend_from_slice(&coll_bytes);
     }
     Ok(EncodedGlobalHeap {
         bytes,
         collection_offsets,
+        nested_patches,
     })
 }
 
-fn encode_global_heap_collection(objects: &[GlobalHeapObjectPlan]) -> Result<Vec<u8>> {
+fn encode_global_heap_collection_with_patches(
+    objects: &[GlobalHeapObjectPlan],
+) -> Result<(Vec<u8>, Vec<(usize, VLenHeapReference)>)> {
     let mut body = Vec::new();
+    let mut patches = Vec::new();
     for (position, object) in objects.iter().enumerate() {
         let index = (position + 1) as u16;
         body.extend_from_slice(&index.to_le_bytes());
         body.extend_from_slice(&object.reference_count.to_le_bytes());
         body.extend_from_slice(&[0; 4]);
         body.extend_from_slice(&(object.data.len() as u64).to_le_bytes());
+        let data_start = 16 + body.len();
+        for (rel, href) in &object.nested_refs {
+            patches.push((data_start + *rel, href.clone()));
+        }
         body.extend_from_slice(&object.data);
         let padded_len = align_u64(object.data.len() as u64, 8) as usize;
         body.resize(body.len() + (padded_len - object.data.len()), 0);
@@ -4042,7 +4725,7 @@ fn encode_global_heap_collection(objects: &[GlobalHeapObjectPlan]) -> Result<Vec
     bytes.extend_from_slice(&collection_size.to_le_bytes());
     bytes.extend_from_slice(&body);
     bytes.resize(checked_usize(collection_size, "global heap size")?, 0);
-    Ok(bytes)
+    Ok((bytes, patches))
 }
 
 fn encode_superblock_v2(root_address: u64, eof_address: u64) -> Vec<u8> {
@@ -4124,6 +4807,385 @@ fn encode_group_header_from_plan_full(
     )
 }
 
+fn build_dense_attrs_for_object(
+    attributes: &[PlannedAttribute],
+    heap: HeapLayout<'_>,
+    track_creation_order: bool,
+    config: DenseStorageConfig,
+    base_address: u64,
+) -> Result<(HeaderMessage, Vec<u8>)> {
+    let entries: Vec<(&str, u8, u32, Vec<u8>)> = attributes
+        .iter()
+        .enumerate()
+        .map(|(idx, attr)| {
+            let payload = encode_attribute_message(attr, heap)?;
+            Ok((attr.name.as_str(), 0u8, idx as u32, payload))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let region =
+        dense::encode_dense_attrs_region(&entries, track_creation_order, &config, base_address)?;
+    let msg_payload = dense::encode_dense_attribute_info_message(&region, track_creation_order)?;
+    Ok((
+        HeaderMessage::new(MSG_ATTRIBUTE_INFO, msg_payload),
+        region.bytes,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single group header encoder supporting compact and dense links/attributes"
+)]
+fn encode_group_header_maybe_dense(
+    links: &[PlannedLink],
+    group_addresses: &[u64],
+    dataset_addresses: &[u64],
+    datatype_addresses: &[u64],
+    explicit_links: &[LinkBuilder],
+    attributes: &[PlannedAttribute],
+    heap: HeapLayout<'_>,
+    track_creation_order: bool,
+    ref_count: u32,
+    dense_storage: Option<DenseStorageConfig>,
+    dense_base_address: u64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let Some(cfg) = dense_storage else {
+        let hdr = encode_group_header_from_plan_full(
+            links,
+            group_addresses,
+            dataset_addresses,
+            datatype_addresses,
+            explicit_links,
+            attributes,
+            heap,
+            track_creation_order,
+            ref_count,
+        )?;
+        return Ok((hdr, Vec::new()));
+    };
+    let dense_links = links.len() > cfg.max_compact_links;
+    let dense_attrs = attributes.len() > cfg.max_compact_attrs;
+    if !dense_links && !dense_attrs {
+        let hdr = encode_group_header_from_plan_full(
+            links,
+            group_addresses,
+            dataset_addresses,
+            datatype_addresses,
+            explicit_links,
+            attributes,
+            heap,
+            track_creation_order,
+            ref_count,
+        )?;
+        return Ok((hdr, Vec::new()));
+    }
+
+    let resolved_links = resolve_planned_links(
+        links,
+        group_addresses,
+        dataset_addresses,
+        datatype_addresses,
+        explicit_links,
+    )?;
+    let mut messages = Vec::new();
+    let mut dense_bytes = Vec::new();
+
+    if dense_links {
+        let link_entries = encode_resolved_link_entries(&resolved_links, track_creation_order)?;
+        let region = dense::encode_dense_links_region(
+            &link_entries,
+            track_creation_order,
+            &cfg,
+            dense_base_address,
+        )?;
+        messages.push(HeaderMessage::new(
+            MSG_LINK_INFO,
+            dense::encode_dense_link_info_message(&region, track_creation_order),
+        ));
+        dense_bytes.extend_from_slice(&region.bytes);
+    } else {
+        messages.push(HeaderMessage::new(
+            MSG_LINK_INFO,
+            encode_link_info_message_with_order(track_creation_order, resolved_links.len() as u64),
+        ));
+    }
+    messages.push(HeaderMessage::new(
+        MSG_GROUP_INFO,
+        if dense_links {
+            encode_group_info_message_with_phase_change(cfg.max_compact_links, cfg.min_dense_links)
+        } else {
+            encode_group_info_message()
+        },
+    ));
+    if ref_count > 1 {
+        messages.push(HeaderMessage::new(
+            links::MSG_REF_COUNT,
+            links::encode_ref_count_message(ref_count),
+        ));
+    }
+
+    if dense_attrs {
+        let aligned = align_u64(dense_base_address + dense_bytes.len() as u64, 8);
+        dense_bytes.resize((aligned - dense_base_address) as usize, 0);
+        let (attr_info_msg, abytes) =
+            build_dense_attrs_for_object(attributes, heap, track_creation_order, cfg, aligned)?;
+        messages.push(attr_info_msg);
+        dense_bytes.extend_from_slice(&abytes);
+    } else {
+        messages.extend(encode_attribute_header_messages(attributes, heap)?);
+    }
+
+    if !dense_links {
+        for (_name, payload) in encode_resolved_link_entries(&resolved_links, track_creation_order)?
+        {
+            messages.push(HeaderMessage::new(MSG_LINK, payload));
+        }
+    }
+
+    let hdr = encode_object_header_v2_with_order(&messages, track_creation_order)?;
+    Ok((hdr, dense_bytes))
+}
+
+fn indexed_chunks_from(
+    chunk_index: &PreparedChunkIndex,
+    abs_chunk_addrs: Option<&[u64]>,
+    data_address: u64,
+) -> Vec<layout_v4::IndexedChunk> {
+    chunk_index
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let address = abs_chunk_addrs
+                .and_then(|a| a.get(idx).copied())
+                .unwrap_or(data_address + c.relative_address);
+            layout_v4::IndexedChunk {
+                address,
+                size: c.size,
+                filter_mask: c.filter_mask,
+                scaled_offsets: c.scaled_offsets.clone(),
+            }
+        })
+        .collect()
+}
+
+fn compute_chunk_index_byte_size(
+    prepared: &PreparedDataset<'_>,
+    chunk_index: &PreparedChunkIndex,
+    format: ChunkIndexFormat,
+    ext_params: &ExtArrayParams,
+) -> Result<Option<u64>> {
+    let PlannedLayout::Chunked { chunk_shape } = &prepared.dataset.layout else {
+        return Ok(None);
+    };
+    let is_filtered = !prepared.filters.is_empty();
+    let placeholders = indexed_chunks_from(chunk_index, None, 0);
+    match format {
+        ChunkIndexFormat::V3BTree => btree_v1_chunk_index_size(chunk_index).map(Some),
+        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
+            if chunk_index.chunks.len() > 1 {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' has {} chunks; SingleChunk layout requires at most 1 chunk",
+                    prepared.dataset.name,
+                    chunk_index.chunks.len()
+                )));
+            }
+            Ok(None)
+        }
+        ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => {
+            if is_filtered {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' cannot combine Implicit chunk index with filters",
+                    prepared.dataset.name
+                )));
+            }
+            Ok(None)
+        }
+        ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray => {
+            let bytes = layout_v4::encode_fixed_array_index(
+                &placeholders,
+                &prepared.dataset.shape,
+                chunk_shape,
+                is_filtered,
+                format.chunk_size_len(),
+                0,
+            )?;
+            Ok(Some(bytes.len() as u64))
+        }
+        ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray => {
+            let (_, bytes) = layout_v4::encode_extensible_array_index(
+                &placeholders,
+                &prepared.dataset.shape,
+                chunk_shape,
+                is_filtered,
+                format.chunk_size_len(),
+                ext_params,
+                0,
+            )?;
+            Ok(Some(bytes.len() as u64))
+        }
+        ChunkIndexFormat::V4BTreeV2 | ChunkIndexFormat::V5BTreeV2 => {
+            let bytes = layout_v4::encode_btree_v2_chunk_index(
+                &placeholders,
+                is_filtered,
+                format.chunk_size_len(),
+                0,
+            )?;
+            Ok(Some(bytes.len() as u64))
+        }
+    }
+}
+
+fn encode_chunk_index_with_format(
+    format: ChunkIndexFormat,
+    prepared: &PreparedDataset<'_>,
+    chunk_index: &PreparedChunkIndex,
+    index_address: u64,
+    abs_chunk_addrs: Option<&[u64]>,
+    data_address: u64,
+    ext_params: &ExtArrayParams,
+) -> Result<Vec<u8>> {
+    if format == ChunkIndexFormat::V3BTree {
+        return match abs_chunk_addrs {
+            Some(addrs) => {
+                encode_btree_v1_chunk_index_with_addrs(chunk_index, index_address, addrs)
+            }
+            None => encode_btree_v1_chunk_index(chunk_index, index_address, data_address),
+        };
+    }
+    let PlannedLayout::Chunked { chunk_shape } = &prepared.dataset.layout else {
+        return Ok(Vec::new());
+    };
+    let is_filtered = !prepared.filters.is_empty();
+    let relocated = indexed_chunks_from(chunk_index, abs_chunk_addrs, data_address);
+    match format {
+        ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray => {
+            layout_v4::encode_fixed_array_index(
+                &relocated,
+                &prepared.dataset.shape,
+                chunk_shape,
+                is_filtered,
+                format.chunk_size_len(),
+                index_address,
+            )
+        }
+        ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray => {
+            let (_, bytes) = layout_v4::encode_extensible_array_index(
+                &relocated,
+                &prepared.dataset.shape,
+                chunk_shape,
+                is_filtered,
+                format.chunk_size_len(),
+                ext_params,
+                index_address,
+            )?;
+            Ok(bytes)
+        }
+        ChunkIndexFormat::V4BTreeV2 | ChunkIndexFormat::V5BTreeV2 => {
+            layout_v4::encode_btree_v2_chunk_index(
+                &relocated,
+                is_filtered,
+                format.chunk_size_len(),
+                index_address,
+            )
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single dataset header encoder supporting v3/v4/v5 chunked layouts, fill heap refs, and dense attrs"
+)]
+fn encode_dataset_header_with_options(
+    dataset: &PreparedDataset<'_>,
+    attributes: &[PlannedAttribute],
+    data_address: u64,
+    vds_heap_obj: Option<u32>,
+    committed_datatype_addr: Option<u64>,
+    heap: HeapLayout<'_>,
+    track_creation_order: bool,
+    ref_count: u32,
+    chunk_index_format: ChunkIndexFormat,
+    single_filtered_size: Option<u64>,
+    single_filter_mask: u32,
+    ext_params: &ExtArrayParams,
+    fill_value: Option<&[u8]>,
+    dense_storage: Option<DenseStorageConfig>,
+    dense_base_address: u64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let is_chunked = matches!(dataset.dataset.layout, PlannedLayout::Chunked { .. });
+    let layout_address = if (dataset.data_size == 0 && !is_chunked)
+        || (is_chunked && dataset.chunk_index.is_none())
+    {
+        UNDEFINED_ADDRESS
+    } else {
+        data_address
+    };
+    let (hdr, _dense) = encode_dataset_header_core(
+        &dataset.dataset.datatype,
+        committed_datatype_addr,
+        &dataset.dataset.shape,
+        dataset.dataset.max_shape.as_deref(),
+        &dataset.dataset.layout,
+        &dataset.filters,
+        fill_value,
+        dataset.fill_time,
+        dataset.alloc_time,
+        dataset.data_size,
+        &dataset.raw_data,
+        layout_address,
+        vds_heap_obj,
+        attributes,
+        heap,
+        track_creation_order,
+        ref_count,
+        chunk_index_format,
+        single_filtered_size,
+        single_filter_mask,
+        ext_params,
+        dense_storage,
+        dense_base_address,
+    )?;
+    Ok((hdr, _dense))
+}
+
+fn encode_resolved_link_entries<'a>(
+    links: &[ResolvedPlannedLink<'a>],
+    track_creation_order: bool,
+) -> Result<Vec<(&'a str, Vec<u8>)>> {
+    links
+        .iter()
+        .enumerate()
+        .map(|(idx, link)| {
+            let co = track_creation_order.then_some(idx as u64);
+            let (name, payload) = match *link {
+                ResolvedPlannedLink::Hard { name, address } => (
+                    name,
+                    links::encode_hard_link_message_with_order(name, address, co)?,
+                ),
+                ResolvedPlannedLink::Soft { name, target_path } => (
+                    name,
+                    links::encode_soft_link_message_with_order(name, target_path, co)?,
+                ),
+                ResolvedPlannedLink::External {
+                    name,
+                    file_path,
+                    object_path,
+                } => (
+                    name,
+                    links::encode_external_link_message_with_order(
+                        name,
+                        file_path,
+                        object_path,
+                        co,
+                    )?,
+                ),
+            };
+            Ok((name, payload))
+        })
+        .collect()
+}
+
 fn encode_group_header_from_links(
     links: &[ResolvedPlannedLink<'_>],
     attributes: &[PlannedAttribute],
@@ -4147,33 +5209,9 @@ fn encode_group_header_from_links(
         ));
     }
     messages.extend(encode_attribute_header_messages(attributes, heap)?);
-    let link_messages: Result<Vec<_>> = links
-        .iter()
-        .enumerate()
-        .map(|(idx, link)| {
-            let co = track_creation_order.then_some(idx as u64);
-            let payload = match *link {
-                ResolvedPlannedLink::Hard { name, address } => {
-                    links::encode_hard_link_message_with_order(name, address, co)?
-                }
-                ResolvedPlannedLink::Soft { name, target_path } => {
-                    links::encode_soft_link_message_with_order(name, target_path, co)?
-                }
-                ResolvedPlannedLink::External {
-                    name,
-                    file_path,
-                    object_path,
-                } => links::encode_external_link_message_with_order(
-                    name,
-                    file_path,
-                    object_path,
-                    co,
-                )?,
-            };
-            Ok(HeaderMessage::new(MSG_LINK, payload))
-        })
-        .collect();
-    messages.extend(link_messages?);
+    for (_name, payload) in encode_resolved_link_entries(links, track_creation_order)? {
+        messages.push(HeaderMessage::new(MSG_LINK, payload));
+    }
     encode_object_header_v2_with_order(&messages, track_creation_order)
 }
 
@@ -4231,47 +5269,19 @@ pub(crate) fn encode_group_info_message() -> Vec<u8> {
     vec![0, 0]
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single shared HDF5 dataset object-header encoder supporting committed datatypes and virtual datasets"
-)]
-fn encode_dataset_header_ordered(
-    dataset: &PreparedDataset<'_>,
-    attributes: &[PlannedAttribute],
-    data_address: u64,
-    vds_heap_obj: Option<u32>,
-    committed_datatype_addr: Option<u64>,
-    heap: HeapLayout<'_>,
-    track_creation_order: bool,
-    ref_count: u32,
-) -> Result<Vec<u8>> {
-    let is_chunked = matches!(dataset.dataset.layout, PlannedLayout::Chunked { .. });
-    let layout_address = if (dataset.data_size == 0 && !is_chunked)
-        || (is_chunked && dataset.chunk_index.is_none())
-    {
-        UNDEFINED_ADDRESS
-    } else {
-        data_address
-    };
-    encode_dataset_header_raw_with_committed(
-        &dataset.dataset.datatype,
-        committed_datatype_addr,
-        &dataset.dataset.shape,
-        dataset.dataset.max_shape.as_deref(),
-        &dataset.dataset.layout,
-        &dataset.filters,
-        dataset.dataset.fill_value.as_deref(),
-        dataset.fill_time,
-        dataset.alloc_time,
-        dataset.data_size,
-        &dataset.raw_data,
-        layout_address,
-        vds_heap_obj,
-        attributes,
-        heap,
-        track_creation_order,
-        ref_count,
-    )
+/// Group Info message carrying explicit link phase-change thresholds.
+pub(crate) fn encode_group_info_message_with_phase_change(
+    max_compact_links: usize,
+    min_dense_links: usize,
+) -> Vec<u8> {
+    let max_c = u16::try_from(max_compact_links).unwrap_or(u16::MAX);
+    let min_d = u16::try_from(min_dense_links).unwrap_or(u16::MAX);
+    let mut bytes = Vec::with_capacity(6);
+    bytes.push(0); // version
+    bytes.push(0x01); // bit 0: link phase-change values present
+    bytes.extend_from_slice(&max_c.to_le_bytes());
+    bytes.extend_from_slice(&min_d.to_le_bytes());
+    bytes
 }
 
 #[expect(
@@ -4357,7 +5367,7 @@ pub(crate) fn encode_dataset_header_raw_ordered(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared dataset header encoder supporting inline or committed datatypes and reference counts"
+    reason = "single shared HDF5 dataset object-header encoder used by monolithic, streaming, append, and v4/v5 paths"
 )]
 fn encode_dataset_header_raw_with_committed(
     datatype: &Datatype,
@@ -4378,6 +5388,64 @@ fn encode_dataset_header_raw_with_committed(
     track_creation_order: bool,
     ref_count: u32,
 ) -> Result<Vec<u8>> {
+    let ext_params = ExtArrayParams::default();
+    let (hdr, _dense) = encode_dataset_header_core(
+        datatype,
+        committed_datatype_addr,
+        shape,
+        max_shape,
+        layout,
+        filters,
+        fill_value,
+        fill_time,
+        alloc_time,
+        contiguous_size,
+        compact_data,
+        layout_address,
+        vds_heap_obj,
+        attributes,
+        heap,
+        track_creation_order,
+        ref_count,
+        ChunkIndexFormat::V3BTree,
+        None,
+        0,
+        &ext_params,
+        None,
+        0,
+    )?;
+    Ok(hdr)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single shared HDF5 dataset object-header encoder avoiding duplication across v3 and v4/v5 layouts"
+)]
+fn encode_dataset_header_core(
+    datatype: &Datatype,
+    committed_datatype_addr: Option<u64>,
+    shape: &[u64],
+    max_shape: Option<&[u64]>,
+    layout: &PlannedLayout,
+    filters: &[FilterDescription],
+    fill_value: Option<&[u8]>,
+    fill_time: FillTime,
+    alloc_time: AllocTime,
+    contiguous_size: u64,
+    compact_data: &[u8],
+    layout_address: u64,
+    vds_heap_obj: Option<u32>,
+    attributes: &[PlannedAttribute],
+    heap: HeapLayout<'_>,
+    track_creation_order: bool,
+    ref_count: u32,
+    chunk_index_format: ChunkIndexFormat,
+    single_filtered_size: Option<u64>,
+    single_filter_mask: u32,
+    ext_params: &ExtArrayParams,
+    dense_storage: Option<DenseStorageConfig>,
+    dense_base_address: u64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut messages = Vec::new();
     if ref_count > 1 {
         messages.push(HeaderMessage::new(
@@ -4397,7 +5465,7 @@ fn encode_dataset_header_raw_with_committed(
     messages.push(HeaderMessage::new(
         MSG_FILL_VALUE,
         match fill_value {
-            Some(fill_value) => encode_fill_value_message(fill_value, alloc_bits, fill_time)?,
+            Some(fv) => encode_fill_value_message(fv, alloc_bits, fill_time)?,
             None => encode_default_fill_value_message(alloc_bits, fill_time),
         },
     ));
@@ -4416,11 +5484,46 @@ fn encode_dataset_header_raw_with_committed(
             };
             encode_contiguous_layout_message(addr, contiguous_size)
         }
-        PlannedLayout::Chunked { chunk_shape } => encode_chunked_layout_message(
-            layout_address,
-            chunk_shape,
-            chunk_element_size(datatype)?,
-        )?,
+        PlannedLayout::Chunked { chunk_shape } => {
+            if chunk_index_format.is_v4_or_v5() {
+                let eff_ext = if matches!(
+                    chunk_index_format,
+                    ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray
+                ) {
+                    let grid_total = chunk_shape
+                        .iter()
+                        .zip(shape)
+                        .try_fold(1usize, |acc, (&c, &d)| {
+                            acc.checked_mul(usize::try_from(d.div_ceil(c)).unwrap_or(1))
+                        })
+                        .unwrap_or(usize::from(ext_params.idx_blk_elmts));
+                    ExtArrayParams {
+                        idx_blk_elmts: u8::try_from(
+                            grid_total.max(usize::from(ext_params.idx_blk_elmts)),
+                        )
+                        .unwrap_or(ext_params.idx_blk_elmts),
+                        ..*ext_params
+                    }
+                } else {
+                    *ext_params
+                };
+                layout_v4::encode_chunked_layout_v4_v5(
+                    chunk_index_format,
+                    chunk_shape,
+                    layout_address,
+                    single_filtered_size,
+                    single_filter_mask,
+                    !filters.is_empty(),
+                    &eff_ext,
+                )?
+            } else {
+                encode_chunked_layout_message(
+                    layout_address,
+                    chunk_shape,
+                    chunk_element_size(datatype)?,
+                )?
+            }
+        }
         PlannedLayout::Compact => encode_compact_layout_message(compact_data)?,
         PlannedLayout::Virtual(_) => {
             let (heap_addr, heap_idx) = match vds_heap_obj {
@@ -4431,8 +5534,27 @@ fn encode_dataset_header_raw_with_committed(
         }
     };
     messages.push(HeaderMessage::new(MSG_DATA_LAYOUT, layout_payload));
-    messages.extend(encode_attribute_header_messages(attributes, heap)?);
-    encode_object_header_v2_with_order(&messages, track_creation_order)
+
+    let mut dense_bytes = Vec::new();
+    if let Some(cfg) = dense_storage {
+        if attributes.len() > cfg.max_compact_attrs {
+            let (attr_info_msg, abytes) = build_dense_attrs_for_object(
+                attributes,
+                heap,
+                track_creation_order,
+                cfg,
+                dense_base_address,
+            )?;
+            messages.push(attr_info_msg);
+            dense_bytes = abytes;
+        } else {
+            messages.extend(encode_attribute_header_messages(attributes, heap)?);
+        }
+    } else {
+        messages.extend(encode_attribute_header_messages(attributes, heap)?);
+    }
+    let hdr = encode_object_header_v2_with_order(&messages, track_creation_order)?;
+    Ok((hdr, dense_bytes))
 }
 
 /// Byte width of one dataset element as stored in chunked data, appended as

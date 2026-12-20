@@ -7,6 +7,35 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+_PACK_DTYPE_MAP: dict[str, str] = {
+    "int8": "byte",
+    "i1": "byte",
+    "byte": "byte",
+    "uint8": "ubyte",
+    "u1": "ubyte",
+    "ubyte": "ubyte",
+    "int16": "short",
+    "i2": "short",
+    "short": "short",
+    "uint16": "ushort",
+    "u2": "ushort",
+    "ushort": "ushort",
+    "int32": "int",
+    "i4": "int",
+    "int": "int",
+}
+
+
+def _is_dask_array(obj: Any) -> bool:
+    """Return ``True`` if ``obj`` duck-types as a Dask array without importing ``dask``."""
+    return hasattr(obj, "__dask_graph__") and callable(getattr(obj, "compute", None))
+
+
+def _is_writable_stream(path: Any) -> bool:
+    return not isinstance(path, (str, bytes, os.PathLike)) and callable(
+        getattr(path, "write", None)
+    )
+
 
 def _extract_encoding(
     var_name: str,
@@ -34,15 +63,51 @@ def _extract_encoding(
     compression = raw.get("compression")
     blosc_shuffle = int(raw["blosc_shuffle"]) if raw.get("blosc_shuffle") is not None else None
     blocksize = int(raw["blocksize"]) if raw.get("blocksize") is not None else None
+
+    has_scale = "scale_factor" in raw and raw["scale_factor"] is not None
+    has_offset = "add_offset" in raw and raw["add_offset"] is not None
+    auto_pack = bool(raw.get("auto_pack", False))
+    raw_dtype = raw.get("dtype")
+    packing: dict[str, Any] | None = None
     fill_raw = raw.get("_FillValue")
     fill_value_le: bytes | None = None
-    if fill_raw is not None:
+
+    if has_scale or has_offset or auto_pack:
+        if dtype.kind != "f":
+            raise ValueError(
+                f"variable {var_name!r} CF packing requires floating-point input data, got {dtype}"
+            )
+        if raw_dtype is None:
+            raise ValueError(
+                f"variable {var_name!r} CF packing requires an integer 'dtype' in encoding"
+            )
+        dtype_key = str(np_mod.dtype(raw_dtype)) if not isinstance(raw_dtype, str) else raw_dtype.lower()
+        target_dtype = _PACK_DTYPE_MAP.get(dtype_key)
+        if target_dtype is None:
+            raise ValueError(
+                f"variable {var_name!r} unsupported CF packing dtype {raw_dtype!r}; "
+                "expected int8/uint8/int16/uint16/int32"
+            )
+        if auto_pack and (has_scale or has_offset):
+            raise ValueError(
+                f"variable {var_name!r} cannot combine auto_pack=True with explicit scale_factor/add_offset"
+            )
+        packing = {
+            "target_dtype": target_dtype,
+            "scale_factor": float(raw["scale_factor"]) if has_scale else None,
+            "add_offset": float(raw["add_offset"]) if has_offset else None,
+            "fill_value": int(fill_raw) if fill_raw is not None else None,
+            "auto_pack": auto_pack,
+            "allow_saturate": bool(raw.get("allow_saturate", False)),
+        }
+    elif fill_raw is not None:
         fill_arr = np_mod.asarray(fill_raw, dtype=dtype.newbyteorder("<"))
         if fill_arr.size != 1:
             raise ValueError(
                 f"variable {var_name!r} _FillValue must be a scalar, got shape {fill_arr.shape}"
             )
         fill_value_le = fill_arr.tobytes()
+
     return {
         "chunksizes": chunks_list,
         "zlib": zlib,
@@ -56,7 +121,14 @@ def _extract_encoding(
         "blosc_shuffle": blosc_shuffle,
         "blocksize": blocksize,
         "fill_value_le": fill_value_le,
+        "packing": packing,
     }
+
+
+def _materialize_array(obj: Any, np_mod: Any) -> Any:
+    if _is_dask_array(obj):
+        obj = obj.compute()
+    return np_mod.asarray(obj)
 
 
 def _record_dim_sizes(
@@ -97,19 +169,19 @@ def _collect_dataset_payload(
         for name in (*obj.coords, *obj.data_vars):
             da = obj[name]
             vdims = tuple(str(d) for d in da.dims)
-            arr = np.asarray(da.values)
+            arr = _materialize_array(da.data if hasattr(da, "data") else da.values, np)
             _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
             vattrs = {str(k): v for k, v in getattr(da, "attrs", {}).items()}
             raw_vars.append((str(name), vdims, arr, vattrs))
-    elif hasattr(obj, "dims") and hasattr(obj, "values") and hasattr(obj, "coords"):
+    elif hasattr(obj, "dims") and (hasattr(obj, "data") or hasattr(obj, "values")) and hasattr(obj, "coords"):
         vname = str(obj.name or "value")
         vdims = tuple(str(d) for d in obj.dims)
-        arr = np.asarray(obj.values)
+        arr = _materialize_array(obj.data if hasattr(obj, "data") else obj.values, np)
         _record_dim_sizes(dims_map, vdims, arr.shape, vname)
         for cname in obj.coords:
             coord = obj.coords[cname]
             cdims = tuple(str(d) for d in coord.dims)
-            carr = np.asarray(coord.values)
+            carr = _materialize_array(coord.data if hasattr(coord, "data") else coord.values, np)
             _record_dim_sizes(dims_map, cdims, carr.shape, str(cname))
             cattrs = {str(k): v for k, v in getattr(coord, "attrs", {}).items()}
             raw_vars.append((str(cname), cdims, carr, cattrs))
@@ -133,7 +205,7 @@ def _collect_dataset_payload(
                     f"variable {name!r} entry must be (dims, data) or (dims, data, attrs)"
                 )
             vdims = tuple(str(d) for d in spec_dims)
-            arr = np.asarray(values)
+            arr = _materialize_array(values, np)
             _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
             raw_vars.append((str(name), vdims, arr, {str(k): v for k, v in dict(vattrs).items()}))
     else:
@@ -167,6 +239,7 @@ def _collect_dataset_payload(
                 "blosc_shuffle": enc["blosc_shuffle"],
                 "blocksize": enc["blocksize"],
                 "fill_value_le": enc["fill_value_le"],
+                "packing": enc["packing"],
                 "attrs": vattrs,
             }
         )
@@ -193,45 +266,48 @@ def _normalize_region(region: Mapping[str, slice] | None) -> dict[str, tuple[int
     return out
 
 
-def to_netcdf(
+def _execute_write(
     obj: Any,
-    path: str | os.PathLike[str],
+    path: Any,
     *,
-    mode: str = "w",
-    format: str = "NETCDF4",
-    encoding: Mapping[str, Mapping[str, Any]] | None = None,
-    unlimited_dims: Sequence[str] | None = None,
-    append_dim: str | None = None,
-    region: Mapping[str, slice] | None = None,
-    cloud_optimized: bool = False,
-    file_space_page_size: int | None = None,
-    max_mem_bytes: int | None = None,
+    mode: str,
+    format: str,
+    encoding: Mapping[str, Mapping[str, Any]] | None,
+    unlimited_dims: Sequence[str] | None,
+    append_dim: str | None,
+    region: Mapping[str, slice] | None,
+    cloud_optimized: bool,
+    file_space_page_size: int | None,
+    max_mem_bytes: int | None,
+    atomic: bool,
 ) -> dict[str, Any]:
-    """Write or incrementally update a NetCDF file via the pure-Rust writer engine.
-
-    Supports cloud-optimized paged layout (``cloud_optimized=True`` /
-    ``file_space_page_size=...``), planner-governed streaming writes
-    (``max_mem_bytes=...``), and incremental ``append_dim`` / ``region`` updates
-    on existing NetCDF-4 files.
-    """
-    from ._netcdfrust_rs import write_netcdf_dataset
-
-    mode_norm = mode.strip().lower()
-    if mode_norm not in {"w", "write", "overwrite", "a", "append"}:
-        raise ValueError(f"unsupported write mode {mode!r}; expected 'w' or 'a'")
-    is_write = mode_norm in {"w", "write", "overwrite"}
-    if append_dim is not None and region is not None:
-        raise ValueError("append_dim and region are mutually exclusive")
-    if is_write and (append_dim is not None or region is not None):
-        raise ValueError("append_dim and region require mode='a'")
+    from ._netcdfrust_rs import write_netcdf_bytes, write_netcdf_dataset
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
-    region_bounds = _normalize_region(region)
+    unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
     has_custom_filter = any(
         v["compression"] is not None or v["blosc_shuffle"] is not None or v["blocksize"] is not None
         for v in vars_out
     )
+    if _is_writable_stream(path):
+        if has_custom_filter:
+            raise ValueError(
+                "custom compression filters are not yet supported for in-memory binary streams"
+            )
+        actual_fmt, payload = write_netcdf_bytes(
+            dims_out,
+            vars_out,
+            format=format,
+            unlimited_dims=unlim,
+            global_attrs=global_attrs or None,
+            cloud_optimized=cloud_optimized,
+            file_space_page_size=file_space_page_size,
+        )
+        path.write(payload)
+        return {"bytes_written": len(payload), "format": actual_fmt}
+
     if has_custom_filter:
+        is_write = mode.strip().lower() in {"w", "write", "overwrite"}
         if (
             not is_write
             or cloud_optimized
@@ -246,6 +322,10 @@ def to_netcdf(
             raise ValueError(
                 "custom compression filters cannot yet be combined with _FillValue in to_netcdf"
             )
+        if any(v["packing"] is not None for v in vars_out):
+            raise ValueError(
+                "custom compression filters cannot yet be combined with CF packing in to_netcdf"
+            )
         from ._netcdfrust_rs import write_netcdf_with_encoding
 
         unlim_set = {str(d) for d in unlimited_dims} if unlimited_dims is not None else set()
@@ -253,7 +333,11 @@ def to_netcdf(
         filter_vars: list[dict[str, Any]] = []
         for v in vars_out:
             comp = v["compression"]
-            if v["zlib"] and comp is not None and str(comp).strip().lower() not in {"zlib", "deflate"}:
+            if (
+                v["zlib"]
+                and comp is not None
+                and str(comp).strip().lower() not in {"zlib", "deflate"}
+            ):
                 raise ValueError(
                     f"variable {v['name']!r} specifies conflicting zlib=True and compression={comp!r}"
                 )
@@ -293,17 +377,111 @@ def to_netcdf(
             "appended_dim": None,
             "appended_count": 0,
         }
+
+    region_bounds = _normalize_region(region)
     return write_netcdf_dataset(
         os.fspath(path),
         dims_out,
         vars_out,
         mode=mode,
         format=format,
-        unlimited_dims=[str(d) for d in unlimited_dims] if unlimited_dims is not None else None,
+        unlimited_dims=unlim,
         append_dim=append_dim,
         region=region_bounds,
         global_attrs=global_attrs or None,
         cloud_optimized=cloud_optimized,
         file_space_page_size=file_space_page_size,
         max_mem_bytes=max_mem_bytes,
+        atomic=atomic,
     )
+
+
+def to_bytes(
+    obj: Any,
+    *,
+    format: str = "NETCDF4",
+    encoding: Mapping[str, Mapping[str, Any]] | None = None,
+    unlimited_dims: Sequence[str] | None = None,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+) -> bytes:
+    """Serialize a dataset directly to NetCDF bytes with zero temporary disk writes."""
+    from ._netcdfrust_rs import write_netcdf_bytes
+
+    dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
+    if any(
+        v["compression"] is not None or v["blosc_shuffle"] is not None or v["blocksize"] is not None
+        for v in vars_out
+    ):
+        raise ValueError(
+            "custom compression filters are not yet supported for in-memory bytes serialization"
+        )
+    _actual_fmt, payload = write_netcdf_bytes(
+        dims_out,
+        vars_out,
+        format=format,
+        unlimited_dims=[str(d) for d in unlimited_dims] if unlimited_dims is not None else None,
+        global_attrs=global_attrs or None,
+        cloud_optimized=cloud_optimized,
+        file_space_page_size=file_space_page_size,
+    )
+    return payload
+
+
+def to_netcdf(
+    obj: Any,
+    path: str | os.PathLike[str] | Any,
+    *,
+    mode: str = "w",
+    format: str = "NETCDF4",
+    encoding: Mapping[str, Mapping[str, Any]] | None = None,
+    unlimited_dims: Sequence[str] | None = None,
+    append_dim: str | None = None,
+    region: Mapping[str, slice] | None = None,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+    max_mem_bytes: int | None = None,
+    atomic: bool = True,
+    compute: bool = True,
+) -> Any:
+    """Write or incrementally update a NetCDF file or binary stream via the pure-Rust engine.
+
+    Supports atomic temp-file writes (``atomic=True``), in-memory ``BytesIO`` targets
+    with zero temporary disk writes, deferred ``dask.delayed.Delayed`` execution
+    (``compute=False``), cloud-optimized paged layout (``cloud_optimized=True`` /
+    ``file_space_page_size=...``), planner-governed streaming writes
+    (``max_mem_bytes=...``), CF linear integer packing via ``encoding=``, and
+    incremental ``append_dim`` / ``region`` updates on existing NetCDF-4 files.
+    """
+    mode_norm = mode.strip().lower()
+    if mode_norm not in {"w", "write", "overwrite", "a", "append"}:
+        raise ValueError(f"unsupported write mode {mode!r}; expected 'w' or 'a'")
+    is_write = mode_norm in {"w", "write", "overwrite"}
+    if append_dim is not None and region is not None:
+        raise ValueError("append_dim and region are mutually exclusive")
+    if is_write and (append_dim is not None or region is not None):
+        raise ValueError("append_dim and region require mode='a'")
+    if _is_writable_stream(path):
+        if not is_write:
+            raise ValueError("writing to a binary stream requires mode='w'")
+        if append_dim is not None or region is not None:
+            raise ValueError("append_dim and region are not supported for binary streams")
+        if max_mem_bytes is not None:
+            raise ValueError("max_mem_bytes is not supported for in-memory binary streams")
+
+    kwargs: dict[str, Any] = {
+        "mode": mode,
+        "format": format,
+        "encoding": encoding,
+        "unlimited_dims": unlimited_dims,
+        "append_dim": append_dim,
+        "region": region,
+        "cloud_optimized": cloud_optimized,
+        "file_space_page_size": file_space_page_size,
+        "max_mem_bytes": max_mem_bytes,
+        "atomic": atomic,
+    }
+    if not compute:
+        dask_mod = importlib.import_module("dask")
+        return dask_mod.delayed(_execute_write)(obj, path, **kwargs)
+    return _execute_write(obj, path, **kwargs)

@@ -77,9 +77,16 @@ if TYPE_CHECKING:
         open_groups_as_dict,
     )
     from .mfdataset import MfNcBackendArray, MfNcFileBackendArray, open_mfdataset
-    from .remote import AsyncRangeAdapter, RemoteRangeConfig, open_async, open_remote
+    from .remote import (
+        AsyncRangeAdapter,
+        RemoteRangeConfig,
+        open_async,
+        open_remote,
+        to_virtual_references,
+        to_virtual_references_json,
+    )
     from .session import PlannedSession, get_active_session, planned_session
-    from .write import to_netcdf
+    from .write import to_bytes, to_netcdf
     from .xarray_plugin import (
         FileHandlePool,
         NetcdfRustBackendArray,
@@ -134,7 +141,10 @@ _LAZY: dict[str, str] = {
     "set_log_level": "._netcdfrust_rs",
     "subset_netcdf": "._netcdfrust_rs",
     "supported_filters": "._netcdfrust_rs",
+    "to_bytes": ".write",
     "to_netcdf": ".write",
+    "to_virtual_references": ".remote",
+    "to_virtual_references_json": ".remote",
     "transpose_netcdf": "._netcdfrust_rs",
     "TraceIoReport": ".ops",
     "trace_io": ".ops",
@@ -251,9 +261,12 @@ __all__ = [
     "set_num_threads",
     "subset_netcdf",
     "supported_filters",
+    "to_bytes",
     "to_dlpack_capsule",
     "to_kerchunk_refs",
     "to_netcdf",
+    "to_virtual_references",
+    "to_virtual_references_json",
     "trace_io",
     "transpose_netcdf",
 ]

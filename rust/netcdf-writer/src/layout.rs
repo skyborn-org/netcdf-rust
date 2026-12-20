@@ -27,6 +27,9 @@ pub struct LayoutHints {
     /// Alignment boundary for each Classic fixed variable's `begin` offset
     /// (`nc_var_align_size`; skipped when `<= 4`).
     pub var_align: u64,
+    /// Extra free space reserved after the Classic fixed variable section and
+    /// before the record section (`v_minfree` in `nc__enddef`).
+    pub var_min_free: u64,
     /// Alignment boundary for the Classic record section start (`nc_record_align_size`).
     pub record_align: u64,
     /// Automatically promote `Classic` (CDF-1) to `Offset64` (CDF-2) when
@@ -65,6 +68,12 @@ impl LayoutHints {
     /// Equivalent to `nc__enddef`'s `h_minfree` parameter.
     pub fn header_min_free(mut self, bytes: u64) -> Self {
         self.header_min_free = bytes;
+        self
+    }
+
+    /// Equivalent to `nc__enddef`'s `v_minfree` parameter.
+    pub fn var_min_free(mut self, bytes: u64) -> Self {
+        self.var_min_free = bytes;
         self
     }
 
@@ -114,6 +123,7 @@ impl LayoutHints {
         self.header_align <= 1
             && self.header_min_free == 0
             && self.var_align <= 4
+            && self.var_min_free == 0
             && self.record_align <= 4
     }
 

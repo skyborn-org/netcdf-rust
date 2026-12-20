@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use netcdf_core::{NcAttribute, NcType};
 use netcdf_planner::{PlannedSession, ResourceBudget};
 use netcdf_writer::{
-    AppendVarSlice, AppendVariableSpec, FileSpaceStrategy, Nc4Appender, NcWriteFormat,
-    NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter,
+    compute_packing_params, compute_packing_params_f32, pack_f32_to_le_bytes, pack_f64_to_le_bytes,
+    AppendVarSlice, AppendVariableSpec, CfPackingConfig, FileSpaceStrategy, Nc4Appender,
+    NcFileBuilder, NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter,
 };
 
 use crate::common::{
@@ -65,6 +66,17 @@ pub struct RegionSliceSpec {
     pub stop: u64,
 }
 
+/// Optional CF linear integer packing specification for a variable write.
+#[derive(Debug, Clone)]
+pub struct CfPackingInput {
+    pub target_dtype: NcType,
+    pub scale_factor: Option<f64>,
+    pub add_offset: Option<f64>,
+    pub fill_value: Option<i64>,
+    pub auto_pack: bool,
+    pub allow_saturate: bool,
+}
+
 /// Single variable payload supplied to [`write_dataset`].
 #[derive(Debug, Clone)]
 pub struct WriteVarInput {
@@ -79,9 +91,10 @@ pub struct WriteVarInput {
     pub fletcher32: bool,
     pub fill_value_le: Option<Vec<u8>>,
     pub attributes: Vec<NcAttribute>,
+    pub packing: Option<CfPackingInput>,
 }
 
-/// Options governing [`write_dataset`].
+/// Options governing [`write_dataset`] and [`write_dataset_bytes`].
 #[derive(Debug, Clone)]
 pub struct WriteDatasetOptions {
     pub mode: WriteDatasetMode,
@@ -92,6 +105,8 @@ pub struct WriteDatasetOptions {
     pub file_space: FileSpaceStrategy,
     pub max_mem_bytes: Option<u128>,
     pub global_attrs: Vec<NcAttribute>,
+    /// Write via sibling temp file + `sync_all` + atomic rename (default `true`).
+    pub atomic: bool,
 }
 
 impl Default for WriteDatasetOptions {
@@ -105,6 +120,7 @@ impl Default for WriteDatasetOptions {
             file_space: FileSpaceStrategy::Default,
             max_mem_bytes: None,
             global_attrs: Vec::new(),
+            atomic: true,
         }
     }
 }
@@ -320,10 +336,218 @@ fn write_add_new_vars(path: &Path, vars: &[WriteVarInput]) -> Result<WriteDatase
     })
 }
 
+/// Serialize a dataset purely in memory via [`NcFileBuilder::to_vec`] with
+/// zero temporary disk writes.
+pub fn write_dataset_bytes(
+    dims: &[(String, u64)],
+    vars: &[WriteVarInput],
+    options: &WriteDatasetOptions,
+) -> Result<(String, Vec<u8>)> {
+    options.file_space.validate()?;
+    let format = match options.format {
+        NcWriteFormat::AutoClassic => NcWriteFormat::Nc4,
+        other => other,
+    };
+    let mut builder = NcFileBuilder::new();
+    if let Some(ps) = options.file_space.page_size() {
+        builder.set_file_space_page_size(ps)?;
+    }
+    for attr in &options.global_attrs {
+        builder.add_attribute(attr.name.clone(), attr.value.clone())?;
+    }
+    let mut dim_ids = BTreeMap::new();
+    for (dname, dsize) in dims {
+        let id = if options.unlimited_dims.contains(dname) {
+            builder.add_unlimited_dimension(dname.clone())?
+        } else {
+            builder.add_dimension(dname.clone(), *dsize)?
+        };
+        dim_ids.insert(dname.clone(), id);
+    }
+    for raw_var in vars {
+        let var = apply_cf_packing_if_requested(raw_var)?;
+        validate_var_payload(&var)?;
+        let vdims: Vec<_> = var
+            .dim_names
+            .iter()
+            .map(|d| {
+                dim_ids.get(d).copied().ok_or_else(|| {
+                    OpsError::SchemaMismatch(format!(
+                        "variable '{}' references unknown dimension '{d}'",
+                        var.name
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let vid = builder_add_var_bytes(&mut builder, &var, &vdims, format)?;
+        if let Some(cs) = &var.chunk_shape {
+            builder.set_variable_chunking(vid, cs.clone())?;
+        }
+        if var.deflate_level.is_some() || var.shuffle {
+            builder.set_variable_deflate(vid, var.deflate_level, var.shuffle)?;
+        }
+        if var.fletcher32 {
+            builder.set_variable_fletcher32(vid, true)?;
+        }
+        if let Some(fv) = &var.fill_value_le {
+            set_fill_value_from_le!(&mut builder, vid, &var.dtype, fv);
+        }
+        for attr in &var.attributes {
+            if attr.name != "_FillValue" {
+                builder.add_variable_attribute(vid, attr.name.clone(), attr.value.clone())?;
+            }
+        }
+    }
+    let (actual_fmt, bytes) = builder.to_vec(NcWriteOptions { format })?;
+    Ok((format!("{actual_fmt:?}"), bytes))
+}
+
+fn builder_add_var_bytes(
+    builder: &mut NcFileBuilder,
+    var: &WriteVarInput,
+    vdims: &[netcdf_writer::DimensionId],
+    format: NcWriteFormat,
+) -> Result<netcdf_writer::VariableId> {
+    let is_nc4 = is_nc4_write_format(format);
+    macro_rules! add_typed {
+        ($T:ty, $width:expr) => {{
+            let vid = builder.add_variable::<$T>(&var.name, vdims)?;
+            let mut vals = Vec::with_capacity(var.data_le.len() / $width);
+            for c in var.data_le.chunks_exact($width) {
+                let arr: [u8; $width] = c
+                    .try_into()
+                    .map_err(|_| OpsError::InvalidOption("invalid element byte slice".into()))?;
+                vals.push(<$T>::from_le_bytes(arr));
+            }
+            if is_nc4 {
+                builder.write_variable_native(vid, &vals)?;
+            } else {
+                builder.write_variable(vid, &vals)?;
+            }
+            Ok(vid)
+        }};
+    }
+    match var.dtype {
+        NcType::Byte => add_typed!(i8, 1),
+        NcType::UByte => add_typed!(u8, 1),
+        NcType::Short => add_typed!(i16, 2),
+        NcType::UShort => add_typed!(u16, 2),
+        NcType::Int => add_typed!(i32, 4),
+        NcType::UInt => add_typed!(u32, 4),
+        NcType::Int64 => add_typed!(i64, 8),
+        NcType::UInt64 => add_typed!(u64, 8),
+        NcType::Float => add_typed!(f32, 4),
+        NcType::Double => add_typed!(f64, 8),
+        NcType::Char => {
+            let vid = builder.add_char_variable(&var.name, vdims)?;
+            builder.write_char_variable(vid, &var.data_le)?;
+            Ok(vid)
+        }
+        ref other => Err(OpsError::InvalidOption(format!(
+            "unsupported variable dtype {other:?} for in-memory write"
+        ))),
+    }
+}
+
+fn apply_cf_packing_if_requested(var: &WriteVarInput) -> Result<WriteVarInput> {
+    let Some(ref pack) = var.packing else {
+        return Ok(var.clone());
+    };
+    validate_var_payload(var)?;
+    let (packed_bytes, cfg) = match var.dtype {
+        NcType::Double => {
+            let vals: Vec<f64> = var
+                .data_le
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                .collect();
+            let mut cfg =
+                if pack.auto_pack || (pack.scale_factor.is_none() && pack.add_offset.is_none()) {
+                    compute_packing_params(&vals, pack.target_dtype.clone(), pack.fill_value)?
+                } else {
+                    let mut c = CfPackingConfig::new(
+                        pack.target_dtype.clone(),
+                        pack.scale_factor.unwrap_or(1.0),
+                        pack.add_offset.unwrap_or(0.0),
+                    );
+                    c.fill_value = pack.fill_value;
+                    c
+                };
+            cfg.allow_saturate = pack.allow_saturate;
+            (pack_f64_to_le_bytes(&vals, &cfg)?, cfg)
+        }
+        NcType::Float => {
+            let vals: Vec<f32> = var
+                .data_le
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut cfg =
+                if pack.auto_pack || (pack.scale_factor.is_none() && pack.add_offset.is_none()) {
+                    compute_packing_params_f32(&vals, pack.target_dtype.clone(), pack.fill_value)?
+                } else {
+                    let mut c = CfPackingConfig::new(
+                        pack.target_dtype.clone(),
+                        pack.scale_factor.unwrap_or(1.0),
+                        pack.add_offset.unwrap_or(0.0),
+                    );
+                    c.fill_value = pack.fill_value;
+                    c
+                };
+            cfg.allow_saturate = pack.allow_saturate;
+            (pack_f32_to_le_bytes(&vals, &cfg)?, cfg)
+        }
+        ref other => {
+            return Err(OpsError::InvalidOption(format!(
+                "CF linear packing expects Float or Double input variable '{}', got {other:?}",
+                var.name
+            )))
+        }
+    };
+    let cf_attrs = cfg.cf_attributes()?;
+    let fill_value_le = cf_attrs
+        .iter()
+        .find(|a| a.name == "_FillValue")
+        .and_then(|a| match &a.value {
+            netcdf_core::NcAttrValue::Bytes(v) => Some(vec![v[0] as u8]),
+            netcdf_core::NcAttrValue::UBytes(v) => Some(vec![v[0]]),
+            netcdf_core::NcAttrValue::Shorts(v) => Some(v[0].to_le_bytes().to_vec()),
+            netcdf_core::NcAttrValue::UShorts(v) => Some(v[0].to_le_bytes().to_vec()),
+            netcdf_core::NcAttrValue::Ints(v) => Some(v[0].to_le_bytes().to_vec()),
+            _ => None,
+        });
+    let mut attrs: Vec<NcAttribute> = var
+        .attributes
+        .iter()
+        .filter(|a| {
+            !matches!(
+                a.name.as_str(),
+                "scale_factor" | "add_offset" | "_FillValue"
+            )
+        })
+        .cloned()
+        .collect();
+    attrs.extend(cf_attrs);
+    Ok(WriteVarInput {
+        name: var.name.clone(),
+        dim_names: var.dim_names.clone(),
+        dtype: pack.target_dtype.clone(),
+        shape: var.shape.clone(),
+        data_le: packed_bytes,
+        chunk_shape: var.chunk_shape.clone(),
+        deflate_level: var.deflate_level,
+        shuffle: var.shuffle,
+        fletcher32: var.fletcher32,
+        fill_value_le,
+        attributes: attrs,
+        packing: None,
+    })
+}
+
 fn write_new_streaming_file(
     path: &Path,
     dims: &[(String, u64)],
-    vars: &[WriteVarInput],
+    raw_vars: &[WriteVarInput],
     options: &WriteDatasetOptions,
 ) -> Result<WriteDatasetReport> {
     if let Some(parent) = path.parent() {
@@ -335,6 +559,11 @@ fn write_new_streaming_file(
         NcWriteFormat::AutoClassic => NcWriteFormat::Nc4,
         other => other,
     };
+    let packed_vars: Vec<WriteVarInput> = raw_vars
+        .iter()
+        .map(apply_cf_packing_if_requested)
+        .collect::<Result<Vec<_>>>()?;
+    let vars = packed_vars.as_slice();
     let mut schema = StreamingNcSchema::new();
     if let Some(ps) = options.file_space.page_size() {
         schema.set_file_space_page_size(ps)?;
@@ -407,26 +636,32 @@ fn write_new_streaming_file(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let tmp_path = unique_temp_path(parent, stem, ".tmp");
+    let target_path = if options.atomic {
+        unique_temp_path(parent, stem, ".tmp")
+    } else {
+        path.to_path_buf()
+    };
 
     struct CleanupGuard<'a> {
         path: &'a Path,
+        active: bool,
         committed: bool,
     }
     impl Drop for CleanupGuard<'_> {
         fn drop(&mut self) {
-            if !self.committed {
+            if self.active && !self.committed {
                 let _ = std::fs::remove_file(self.path);
             }
         }
     }
     let mut guard = CleanupGuard {
-        path: &tmp_path,
+        path: &target_path,
+        active: options.atomic,
         committed: false,
     };
 
     let mut writer =
-        StreamingNetcdfWriter::create_path(&tmp_path, schema, NcWriteOptions { format })?;
+        StreamingNetcdfWriter::create_path(&target_path, schema, NcWriteOptions { format })?;
     let mut windows_written = 0usize;
     for (var, &vid) in vars.iter().zip(&var_ids) {
         if var.data_le.is_empty() {
@@ -537,13 +772,15 @@ fn write_new_streaming_file(
     writer.finish()?;
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&tmp_path)?
+        .open(&target_path)?
         .sync_all()?;
-    netcdf_writer::replace_file_with_retry(
-        &tmp_path,
-        path,
-        netcdf_writer::AtomicReplacePolicy::default(),
-    )?;
+    if options.atomic {
+        netcdf_writer::replace_file_with_retry(
+            &target_path,
+            path,
+            netcdf_writer::AtomicReplacePolicy::default(),
+        )?;
+    }
     guard.committed = true;
     Ok(WriteDatasetReport {
         output_path: path.to_path_buf(),
