@@ -10,7 +10,7 @@ import datetime as _dt
 import glob as _glob
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -511,6 +511,35 @@ def _normalize_compound_field_dtype(fdt: np.dtype[Any]) -> str | dict[str, Any]:
     return _normalize_write_dtype(fdt)[0]
 
 
+def _spec_to_numpy_dtype(spec: Any) -> np.dtype[Any] | None:
+    if isinstance(spec, str):
+        if spec == "string":
+            return np.dtype(object)
+        return np.dtype(spec)
+    if isinstance(spec, dict) and spec.get("kind") == "compound":
+        fields = [
+            (str(f["name"]), _spec_to_numpy_dtype(f["dtype"]), int(f["offset"]))
+            for f in spec["fields"]
+        ]
+        if any(fdt is None for _, fdt, _ in fields):
+            return None
+        dt_dict: dict[str, Any] = {
+            "names": [name for name, _, _ in fields],
+            "formats": [fdt for _, fdt, _ in fields],
+            "offsets": [off for _, _, off in fields],
+            "itemsize": int(spec["size"]),
+        }
+        return np.dtype(cast(Any, dt_dict))
+    if isinstance(spec, dict) and spec.get("kind") == "array":
+        base = _spec_to_numpy_dtype(spec["base"])
+        if base is None:
+            return None
+        return np.dtype((base, tuple(int(d) for d in spec["dims"])))
+    if isinstance(spec, dict) and spec.get("kind") == "enum":
+        return _spec_to_numpy_dtype(spec["base"])
+    return None
+
+
 def _encode_udt_payload(
     staged: Any,
     dtype_spec: Any,
@@ -524,7 +553,8 @@ def _encode_udt_payload(
         default_enum = 0 if fill_value is None else int(fill_value)
         return [default_enum if x is None else int(x) for x in np.asarray(staged, dtype=object).ravel()]
     if isinstance(dtype_spec, dict) and dtype_spec["kind"] == "vlen":
-        elem_dt = var_dtype.newbyteorder("<")
+        base_dt = _spec_to_numpy_dtype(dtype_spec.get("base"))
+        elem_dt = (base_dt if base_dt is not None else var_dtype).newbyteorder("<")
         return [
             b"" if item is None else np.ascontiguousarray(item, dtype=elem_dt).tobytes()
             for item in np.asarray(staged, dtype=object).ravel()
@@ -550,7 +580,8 @@ def _encode_udt_payload(
                 chunks.append(b)
         return b"".join(chunks)
     if isinstance(dtype_spec, dict) and dtype_spec["kind"] == "compound":
-        le_dt = var_dtype.newbyteorder("<")
+        resolved_dt = _spec_to_numpy_dtype(dtype_spec) if var_dtype == np.dtype(object) else var_dtype
+        le_dt = (resolved_dt if resolved_dt is not None else var_dtype).newbyteorder("<")
         arr = np.asarray(staged)
         if arr.dtype != object:
             return np.ascontiguousarray(arr, dtype=le_dt).tobytes()
@@ -672,6 +703,8 @@ def _qualify_path(group_path: str, name: str) -> str:
 def _parse_indexing_key(
     key: Any,
     shape: tuple[int, ...],
+    *,
+    unlimited_axes: set[int] | None = None,
 ) -> tuple[list[Any], np.ndarray | None, list[int]]:
     if not isinstance(key, tuple):
         key_tuple: tuple[Any, ...] = (key,)
@@ -708,7 +741,8 @@ def _parse_indexing_key(
             idx = int(elem)
             if idx < 0:
                 idx += dim_len
-            if idx < 0 or idx >= dim_len:
+            is_unlim = unlimited_axes is not None and axis in unlimited_axes
+            if idx < 0 or (idx >= dim_len and not is_unlim):
                 raise IndexError(f"index {elem} out of bounds for axis {axis} with size {dim_len}")
             normalized.append(idx)
             scalar_axes.append(axis)
@@ -716,7 +750,9 @@ def _parse_indexing_key(
             normalized.append(elem)
         elif isinstance(elem, (np.ndarray, list, tuple)):
             arr = np.asarray(elem)
-            if arr.dtype == np.bool_:
+            if arr.size == 0 and arr.ndim == 1:
+                normalized.append(np.empty(0, dtype=np.int64))
+            elif arr.dtype == np.bool_:
                 if arr.ndim != 1 or arr.shape[0] != dim_len:
                     raise IndexError(
                         f"boolean index shape {arr.shape} does not match axis {axis} length {dim_len}"
@@ -1071,10 +1107,23 @@ class Variable(_AttrObject):
                     out["blosc"] = True
         elif self._write_spec is not None:
             lvl = self._write_spec.get("deflate_level")
+            comp = str(self._write_spec.get("compression") or "").strip().lower()
             out["zlib"] = lvl is not None
-            out["complevel"] = int(lvl) if lvl is not None else 0
+            out["complevel"] = int(lvl) if lvl is not None else (
+                int(self._write_spec["complevel"])
+                if self._write_spec.get("complevel") is not None and comp in {"zlib", "deflate"}
+                else 0
+            )
             out["shuffle"] = bool(self._write_spec.get("shuffle", False))
             out["fletcher32"] = bool(self._write_spec.get("fletcher32", False))
+            if comp == "zstd":
+                out["zstd"] = True
+            elif comp == "bzip2":
+                out["bzip2"] = True
+            elif comp.startswith("blosc"):
+                out["blosc"] = True
+            elif comp == "szip":
+                out["szip"] = True
         return out
 
     def endian(self) -> str:
@@ -1128,11 +1177,18 @@ class Variable(_AttrObject):
         key: Any,
         cur_shape: tuple[int, ...],
     ) -> np.ndarray:
-        if self._dtype_tag == "object":
-            full = np.asarray(
-                handle.read_variable(self.name, group_path=self._group._rel_path())
-            )
-            return np.asarray(full[key])
+        if self._dtype_tag in {"object", "string"}:
+            full = handle.read_variable(self.name, group_path=self._group._rel_path())
+            if isinstance(full, np.ndarray):
+                return np.asarray(full[key])
+            full_obj = np.empty(cur_shape, dtype=object)
+            if len(cur_shape) == 0:
+                full_obj[()] = full
+            else:
+                flat = list(full)
+                for idx, item in zip(np.ndindex(cur_shape), flat, strict=False):
+                    full_obj[idx] = item
+            return np.asarray(full_obj[key], dtype=object)
         normalized, bool_full, _scalar_axes = _parse_indexing_key(key, cur_shape)
         if bool_full is not None:
             full = np.asarray(
@@ -1286,6 +1342,192 @@ class Variable(_AttrObject):
             self._staged_data[key] = value
         root._dirty = True
 
+    def _build_object_payload_array(
+        self,
+        value: Any,
+        target_shape: tuple[int, ...],
+        *,
+        is_vlen: bool,
+        is_string: bool,
+        is_scalar_target: bool = False,
+    ) -> np.ndarray:
+        if is_scalar_target or len(target_shape) == 0:
+            out = np.empty(target_shape, dtype=object)
+            out[()] = value
+            return out
+        if is_string:
+            if isinstance(value, str) or value is None:
+                out = np.empty(target_shape, dtype=object)
+                out.fill(value)
+                return out
+            arr = np.asarray(value, dtype=object)
+            return np.broadcast_to(arr, target_shape).copy()
+        if is_vlen:
+            if isinstance(value, np.ndarray) and value.dtype != object and value.ndim == 1 and len(target_shape) == 1 and value.shape[0] != target_shape[0]:
+                out = np.empty(target_shape, dtype=object)
+                out.fill(value)
+                return out
+            if isinstance(value, (list, tuple)) and len(target_shape) == 1 and len(value) == target_shape[0]:
+                out = np.empty(target_shape, dtype=object)
+                for i, item in enumerate(value):
+                    out[i] = item
+                return out
+            if value is None or isinstance(value, (bytes, bytearray, memoryview)):
+                out = np.empty(target_shape, dtype=object)
+                out.fill(value)
+                return out
+            arr = np.empty(len(value), dtype=object) if isinstance(value, (list, tuple)) else np.asarray(value, dtype=object)
+            if isinstance(value, (list, tuple)):
+                for i, item in enumerate(value):
+                    arr[i] = item
+            return np.broadcast_to(arr, target_shape).copy()
+        if isinstance(value, (Mapping, bytes, bytearray, memoryview)) or value is None:
+            out = np.empty(target_shape, dtype=object)
+            out.fill(value)
+            return out
+        if isinstance(value, np.ndarray) and value.dtype != object:
+            return np.broadcast_to(np.asarray(value, dtype=self.dtype), target_shape)
+        if len(target_shape) == 1 and isinstance(value, (list, tuple)) and len(value) == target_shape[0]:
+            out = np.empty(target_shape, dtype=object)
+            for i, item in enumerate(value):
+                out[i] = item
+            return out
+        return np.broadcast_to(np.asarray(value, dtype=object), target_shape)
+
+    def _emit_inplace_region(
+        self,
+        editor: Nc4Editor,
+        dtype_spec: Any,
+        origin: list[int],
+        slab_shape: list[int],
+        target_arr: np.ndarray,
+        *,
+        is_udt_fixed: bool,
+        is_vlen_or_str: bool,
+    ) -> None:
+        if is_vlen_or_str:
+            payload = _encode_udt_payload(
+                target_arr,
+                dtype_spec,
+                self.dtype,
+                fill_value=self._attrs.get("_FillValue"),
+            )
+            editor.write_vlen_region(self._full_path(), dtype_spec, origin, slab_shape, payload)
+        elif is_udt_fixed:
+            raw_le = _encode_udt_payload(
+                target_arr,
+                dtype_spec,
+                self.dtype,
+                fill_value=self._attrs.get("_FillValue"),
+            )
+            editor.write_region(self._full_path(), dtype_spec, origin, slab_shape, raw_le)
+        else:
+            raw_le = _to_le_bytes(target_arr, self.dtype)
+            editor.write_region(self._full_path(), dtype_spec, origin, slab_shape, raw_le)
+        for ax, (orig, slen) in enumerate(zip(origin, slab_shape, strict=True)):
+            dim = self._group._lookup_dimension(self.dimensions[ax])
+            if dim.isunlimited() and orig + slen > dim.size:
+                dim.size = orig + slen
+
+    def _write_inplace_rmw(
+        self,
+        root: Dataset,
+        dtype_spec: Any,
+        cur_shape: tuple[int, ...],
+        origin: list[int],
+        slab_shape: list[int],
+        local_idx: tuple[Any, ...],
+        value: Any,
+        *,
+        is_udt_fixed: bool,
+        is_vlen_or_str: bool,
+        bool_full: np.ndarray | None = None,
+    ) -> None:
+        is_vlen = isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "vlen"
+        is_string = dtype_spec == "string"
+        is_compound = isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "compound"
+        rank = len(cur_shape)
+        read_hi = [min(origin[ax] + slab_shape[ax], cur_shape[ax]) for ax in range(rank)]
+        needs_read = all(read_hi[ax] > origin[ax] for ax in range(rank))
+        if needs_read:
+            bbox_key = tuple(slice(origin[ax], read_hi[ax]) for ax in range(rank))
+            read_arr = root._with_read_handle(
+                lambda h: self._read_raw_from_handle(h, bbox_key, cur_shape)
+            )
+            if root._editor is None:
+                raise RuntimeError("Dataset editor is unavailable after read")
+            editor = root._editor
+            if is_vlen_or_str:
+                read_shape = tuple(read_hi[ax] - origin[ax] for ax in range(rank))
+                read_buf = np.empty(read_shape, dtype=object)
+                if read_arr.dtype == object and read_arr.shape == read_shape:
+                    for idx in np.ndindex(read_shape):
+                        read_buf[idx] = read_arr[idx]
+                else:
+                    for idx, item in zip(np.ndindex(read_shape), np.asarray(read_arr, dtype=object).ravel(), strict=False):
+                        read_buf[idx] = item
+                read_arr = read_buf
+            else:
+                read_arr = np.array(read_arr, copy=True)
+        else:
+            if root._editor is None:
+                raise RuntimeError("Dataset editor is unavailable after read")
+            editor = root._editor
+            read_arr = None
+
+        if read_arr is not None and read_arr.shape == tuple(slab_shape):
+            buf = read_arr
+        else:
+            if is_vlen_or_str:
+                buf = np.empty(tuple(slab_shape), dtype=object)
+                buf.fill("" if is_string else None)
+            elif is_compound:
+                resolved_dt = _spec_to_numpy_dtype(dtype_spec) if self.dtype == np.dtype(object) else self.dtype
+                buf = np.zeros(tuple(slab_shape), dtype=resolved_dt if resolved_dt is not None else self.dtype)
+            elif is_udt_fixed:
+                buf = np.empty(tuple(slab_shape), dtype=object)
+                buf.fill(None)
+            else:
+                fill = self._attrs.get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
+                buf = np.full(tuple(slab_shape), fill, dtype=self.dtype)
+            if read_arr is not None:
+                dst_slices = tuple(slice(0, read_hi[ax] - origin[ax]) for ax in range(rank))
+                buf[dst_slices] = read_arr
+
+        sel = bool_full if bool_full is not None else local_idx
+        if is_compound and isinstance(value, Mapping):
+            if buf.dtype.kind != "V":
+                resolved_dt = _spec_to_numpy_dtype(dtype_spec) if self.dtype == np.dtype(object) else self.dtype
+                if resolved_dt is not None and resolved_dt.kind == "V":
+                    raw_buf = _encode_udt_payload(buf, dtype_spec, self.dtype)
+                    if isinstance(raw_buf, bytes):
+                        buf = np.frombuffer(raw_buf, dtype=resolved_dt.newbyteorder("<")).reshape(tuple(slab_shape)).copy()
+            if buf.dtype.kind != "V":
+                raise TypeError("Mapping assignment requires a fixed-field compound dtype")
+            for fname, fval in value.items():
+                buf[fname][sel] = fval
+        elif is_vlen_or_str:
+            rhs_shape = (int(np.count_nonzero(bool_full)),) if bool_full is not None else buf[local_idx].shape
+            rhs_arr = self._build_object_payload_array(
+                value,
+                rhs_shape,
+                is_vlen=is_vlen,
+                is_string=is_string,
+            )
+            buf[sel] = rhs_arr
+        else:
+            buf[sel] = value
+
+        self._emit_inplace_region(
+            editor,
+            dtype_spec,
+            origin,
+            slab_shape,
+            buf,
+            is_udt_fixed=is_udt_fixed,
+            is_vlen_or_str=is_vlen_or_str,
+        )
+
     def _write_inplace(
         self,
         editor: Nc4Editor,
@@ -1293,110 +1535,198 @@ class Variable(_AttrObject):
         value: Any,
         cur_shape: tuple[int, ...],
     ) -> None:
-        dtype_spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
-        if dtype_spec == "string" or (isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "vlen"):
-            raise NotImplementedError("in-place writes for variable-length string/vlen variables are not supported")
-        normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape)
+        root = self._group._root()
+        if self._write_spec is not None and "dtype_spec" in self._write_spec:
+            dtype_spec = self._write_spec["dtype_spec"]
+        elif self._dtype_tag == "object":
+            dtype_spec = editor.variable_dtype_spec(self._full_path())
+        else:
+            dtype_spec = self._dtype_tag
+        is_string = dtype_spec == "string"
+        is_vlen = isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "vlen"
+        is_vlen_or_str = is_string or is_vlen
         is_udt_fixed = isinstance(dtype_spec, dict) and dtype_spec.get("kind") in {
             "opaque",
             "compound",
         }
+        unlim_axes = {
+            ax
+            for ax, dn in enumerate(self.dimensions)
+            if self._group._lookup_dimension(dn).isunlimited()
+        }
+        normalized, bool_full, scalar_axes = _parse_indexing_key(
+            key, cur_shape, unlimited_axes=unlim_axes
+        )
         if bool_full is not None:
             if not bool(np.any(bool_full)):
                 return
-            root = self._group._root()
-            full = np.array(
-                root._with_read_handle(
-                    lambda h: self._read_raw_from_handle(h, slice(None), cur_shape)
-                ),
-                copy=True,
+            nz = np.nonzero(bool_full)
+            origin = [int(ax_idx.min()) for ax_idx in nz]
+            slab_shape = [int(ax_idx.max()) - orig + 1 for ax_idx, orig in zip(nz, origin, strict=True)]
+            sub_mask = bool_full[tuple(slice(o, o + s) for o, s in zip(origin, slab_shape, strict=True))]
+            self._write_inplace_rmw(
+                root,
+                dtype_spec,
+                cur_shape,
+                origin,
+                slab_shape,
+                (),
+                value,
+                is_udt_fixed=is_udt_fixed,
+                is_vlen_or_str=is_vlen_or_str,
+                bool_full=sub_mask,
             )
-            # `_with_read_handle` closes the previous editor and reopens a fresh one.
-            if root._editor is None:
-                raise RuntimeError("Dataset editor is unavailable after read")
-            editor = root._editor
-            if isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "compound" and isinstance(value, Mapping) and full.dtype.kind == "V":
-                for fname, fval in value.items():
-                    full[fname][bool_full] = fval
-            else:
-                full[bool_full] = value
-            origin = [0] * len(cur_shape)
-            slab_shape = list(cur_shape)
-            target_arr = full
-        elif len(cur_shape) == 0:
-            origin = []
-            slab_shape = []
-            if is_udt_fixed:
-                target_arr = np.empty((), dtype=object)
-                target_arr[()] = value
+            return
+
+        if len(cur_shape) == 0:
+            if is_udt_fixed or is_vlen_or_str:
+                target_arr = self._build_object_payload_array(
+                    value,
+                    (),
+                    is_vlen=is_vlen,
+                    is_string=is_string,
+                    is_scalar_target=True,
+                )
             else:
                 target_arr = np.asarray(value, dtype=self.dtype).reshape(())
-        else:
-            origin = []
-            slab_shape = []
-            val_shape = self._value_shape(value, dtype_spec)
-            scalar_set = set(scalar_axes)
-            non_scalar_axes = [ax for ax in range(len(cur_shape)) if ax not in scalar_set]
-            for ax, elem in enumerate(normalized):
-                dim_len = cur_shape[ax]
-                dim = self._group._lookup_dimension(self.dimensions[ax])
-                if isinstance(elem, int):
-                    origin.append(elem)
-                    slab_shape.append(1)
-                elif isinstance(elem, slice):
-                    step = 1 if elem.step is None else int(elem.step)
-                    if step != 1:
-                        raise NotImplementedError("in-place strided slice writes require step=1")
-                    if dim.isunlimited() and (elem.stop is None or int(elem.stop) >= 0):
-                        raw_start = 0 if elem.start is None else int(elem.start)
-                        start = max(0, raw_start + dim_len) if raw_start < 0 else raw_start
-                        if elem.stop is None:
-                            stop = dim_len
-                            if len(val_shape) > 0:
-                                pos = non_scalar_axes.index(ax)
-                                val_ax = pos - (len(non_scalar_axes) - len(val_shape))
-                                if 0 <= val_ax < len(val_shape):
-                                    stop = max(stop, start + int(val_shape[val_ax]))
-                        else:
-                            stop = int(elem.stop)
-                    else:
-                        start, stop, _ = elem.indices(dim_len)
-                    origin.append(start)
-                    slab_shape.append(max(0, stop - start))
-                else:
-                    raise NotImplementedError("in-place fancy slice writes are not supported")
-            if any(s == 0 for s in slab_shape):
-                return
-            bcast_shape = tuple(slab_shape[ax] for ax in non_scalar_axes)
-            if is_udt_fixed:
-                if isinstance(value, (Mapping, bytes, bytearray, memoryview)) or value is None:
-                    bcast_arr = np.empty(bcast_shape, dtype=object)
-                    bcast_arr.fill(value)
-                elif isinstance(value, np.ndarray) and value.dtype != object:
-                    bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
-                elif len(bcast_shape) == 1 and isinstance(value, (list, tuple)) and len(value) == bcast_shape[0]:
-                    bcast_arr = np.empty(bcast_shape, dtype=object)
-                    for i, item in enumerate(value):
-                        bcast_arr[i] = item
-                else:
-                    bcast_arr = np.broadcast_to(np.asarray(value, dtype=object), bcast_shape)
-            else:
-                bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
-            target_arr = bcast_arr.reshape(tuple(slab_shape))
-        if is_udt_fixed:
-            raw_le = _encode_udt_payload(
-                target_arr,
+            self._emit_inplace_region(
+                editor,
                 dtype_spec,
-                self.dtype,
-                fill_value=self._attrs.get("_FillValue"),
+                [],
+                [],
+                target_arr,
+                is_udt_fixed=is_udt_fixed,
+                is_vlen_or_str=is_vlen_or_str,
+            )
+            return
+
+        origin = []
+        slab_shape = []
+        local_elems: list[Any] = []
+        needs_rmw = False
+        scalar_set = set(scalar_axes)
+        non_scalar_axes = [ax for ax in range(len(cur_shape)) if ax not in scalar_set]
+        all_scalar = not non_scalar_axes
+        val_shape = () if (is_vlen and all_scalar) else self._value_shape(value, dtype_spec)
+
+        for ax, elem in enumerate(normalized):
+            dim_len = cur_shape[ax]
+            dim = self._group._lookup_dimension(self.dimensions[ax])
+            if isinstance(elem, int):
+                origin.append(elem)
+                slab_shape.append(1)
+                local_elems.append(0)
+            elif isinstance(elem, slice):
+                step = 1 if elem.step is None else int(elem.step)
+                if step == 0:
+                    raise ValueError("slice step cannot be zero")
+                if step > 0 and dim.isunlimited() and (elem.stop is None or int(elem.stop) >= 0):
+                    raw_start = 0 if elem.start is None else int(elem.start)
+                    start = max(0, raw_start + dim_len) if raw_start < 0 else raw_start
+                    if elem.stop is None:
+                        stop = dim_len
+                        if len(val_shape) > 0:
+                            pos = non_scalar_axes.index(ax)
+                            val_ax = pos - (len(non_scalar_axes) - len(val_shape))
+                            if 0 <= val_ax < len(val_shape):
+                                req = start + (int(val_shape[val_ax]) - 1) * step + 1 if step > 1 else start + int(val_shape[val_ax])
+                                stop = max(stop, req)
+                    else:
+                        stop = int(elem.stop)
+                    idxs = range(start, stop, step)
+                else:
+                    start, stop, step = elem.indices(dim_len)
+                    idxs = range(start, stop, step)
+                if len(idxs) == 0:
+                    return
+                if step == 1:
+                    origin.append(idxs[0])
+                    slab_shape.append(len(idxs))
+                    local_elems.append(slice(0, len(idxs), 1))
+                else:
+                    needs_rmw = True
+                    if step > 0:
+                        lo, hi = idxs[0], idxs[-1] + 1
+                        local_elems.append(slice(0, hi - lo, step))
+                    else:
+                        lo, hi = idxs[-1], idxs[0] + 1
+                        local_elems.append(slice(idxs[0] - lo, None, step))
+                    origin.append(lo)
+                    slab_shape.append(hi - lo)
+            else:
+                idxs_arr = np.asarray(elem, dtype=np.int64)
+                if idxs_arr.size == 0:
+                    return
+                if bool(np.any(idxs_arr < 0)) or bool(np.any(idxs_arr >= dim_len)):
+                    raise IndexError(f"fancy index out of bounds for axis {ax} with size {dim_len}")
+                needs_rmw = True
+                lo = int(idxs_arr.min())
+                hi = int(idxs_arr.max()) + 1
+                origin.append(lo)
+                slab_shape.append(hi - lo)
+                local_elems.append(idxs_arr - lo)
+
+        if any(s == 0 for s in slab_shape):
+            return
+
+        if needs_rmw:
+            has_fancy = any(isinstance(e, np.ndarray) for e in local_elems)
+            if has_fancy:
+                # Build orthogonal/outer index tuple matching Variable.__getitem__
+                # and netCDF4-python semantics (avoids NumPy fancy-axis hoisting).
+                outer_idx: list[Any] = []
+                n_ns = len(non_scalar_axes)
+                ns_pos = 0
+                for ax, loc in enumerate(local_elems):
+                    if ax in scalar_set:
+                        outer_idx.append(0)
+                    else:
+                        vec = (
+                            loc
+                            if isinstance(loc, np.ndarray)
+                            else np.arange(*loc.indices(slab_shape[ax]), dtype=np.int64)
+                        )
+                        shape_vec = [1] * n_ns
+                        shape_vec[ns_pos] = int(vec.size)
+                        outer_idx.append(vec.reshape(shape_vec))
+                        ns_pos += 1
+                local_key: tuple[Any, ...] = tuple(outer_idx)
+            else:
+                local_key = tuple(local_elems)
+            self._write_inplace_rmw(
+                root,
+                dtype_spec,
+                cur_shape,
+                origin,
+                slab_shape,
+                local_key,
+                value,
+                is_udt_fixed=is_udt_fixed,
+                is_vlen_or_str=is_vlen_or_str,
+            )
+            return
+
+        bcast_shape = tuple(slab_shape[ax] for ax in non_scalar_axes)
+        if is_udt_fixed or is_vlen_or_str:
+            bcast_arr = self._build_object_payload_array(
+                value,
+                bcast_shape,
+                is_vlen=is_vlen,
+                is_string=is_string,
+                is_scalar_target=all_scalar,
             )
         else:
-            raw_le = _to_le_bytes(target_arr, self.dtype)
-        editor.write_region(self._full_path(), dtype_spec, origin, slab_shape, raw_le)
-        for ax, (orig, slen) in enumerate(zip(origin, slab_shape, strict=True)):
-            dim = self._group._lookup_dimension(self.dimensions[ax])
-            if dim.isunlimited() and orig + slen > dim.size:
-                dim.size = orig + slen
+            bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
+        target_arr = bcast_arr.reshape(tuple(slab_shape))
+        self._emit_inplace_region(
+            editor,
+            dtype_spec,
+            origin,
+            slab_shape,
+            target_arr,
+            is_udt_fixed=is_udt_fixed,
+            is_vlen_or_str=is_vlen_or_str,
+        )
 
     def __repr__(self) -> str:
         return (
@@ -1604,18 +1934,13 @@ class Group(_AttrObject):
         **kwargs: Any,
     ) -> Variable:
         _ = kwargs
-        import sys
-
         if endian not in {"native", "little", "big"}:
             raise ValueError(f"unsupported endian value {endian!r}")
-        if endian != "native" and endian != sys.byteorder:
-            raise NotImplementedError(
-                f"non-native endian={endian!r} is not supported by Dataset.createVariable"
-            )
-        if compression is not None and compression.lower() not in {"zlib", "deflate"}:
-            raise NotImplementedError(
-                f"compression={compression!r} is not supported by Dataset.createVariable"
-            )
+        comp_norm = compression.strip().lower() if compression is not None else None
+        if comp_norm in {"", "none"}:
+            comp_norm = None
+        blosc_shuffle = kwargs.get("blosc_shuffle")
+        blocksize = kwargs.get("blocksize")
         root = self._root()
         if root._mode == "r":
             raise RuntimeError("Dataset is opened read-only")
@@ -1638,6 +1963,7 @@ class Group(_AttrObject):
                 quantize_mode=quantize_mode,
                 fill_value=fill_value,
                 compression=compression,
+                **kwargs,
             )
         if varname in self.variables:
             raise RuntimeError(f"NetCDF: String match to name in use: {varname!r}")
@@ -1648,9 +1974,20 @@ class Group(_AttrObject):
         dtype_tag = dtype_spec if isinstance(dtype_spec, str) else "object"
 
         eff_deflate: int | None = None
-        if zlib or (compression is not None and compression.lower() in {"zlib", "deflate"}):
+        eff_extra_comp: str | None = None
+        if zlib or comp_norm in {"zlib", "deflate"}:
             eff_deflate = int(complevel)
-        eff_shuffle = bool(shuffle and (eff_deflate is not None or fletcher32))
+        elif comp_norm is not None:
+            eff_extra_comp = comp_norm
+        uses_h5_shuffle = (
+            eff_deflate is not None
+            or fletcher32
+            or (
+                eff_extra_comp is not None
+                and not eff_extra_comp.startswith(("blosc", "bitshuffle", "szip"))
+            )
+        )
+        eff_shuffle = bool(shuffle and uses_h5_shuffle)
         eff_chunks = None if contiguous else ([int(c) for c in chunksizes] if chunksizes is not None else None)
         eff_digits = significant_digits if significant_digits is not None else least_significant_digit
         no_fill = fill_value is False or (fill_value is None and root._fill_mode == NC_NOFILL)
@@ -1661,6 +1998,7 @@ class Group(_AttrObject):
             if isinstance(dtype_spec, str) and dtype_spec not in {"string", "S1"}:
                 fill_le = np.asarray(fill_value, dtype=np_dtype.newbyteorder("<")).tobytes()
 
+        eff_byte_order = None if endian == "native" else endian
         write_spec: dict[str, Any] = {
             "dtype_spec": dtype_spec,
             "chunks": eff_chunks,
@@ -1671,12 +2009,17 @@ class Group(_AttrObject):
             "fill_value_le": fill_le,
             "quantize_digits": int(eff_digits) if eff_digits is not None else None,
             "quantize_mode": quantize_mode,
+            "compression": eff_extra_comp,
+            "complevel": int(complevel) if eff_extra_comp is not None else None,
+            "blosc_shuffle": int(blosc_shuffle) if blosc_shuffle is not None else None,
+            "blocksize": int(blocksize) if blocksize is not None else None,
+            "endian": eff_byte_order,
         }
         storage_dict: dict[str, Any] = {
             "layout": "chunked" if eff_chunks is not None else "contiguous",
             "chunks": eff_chunks,
             "filters": [],
-            "byte_order": None,
+            "byte_order": eff_byte_order,
         }
         if eff_shuffle:
             storage_dict["filters"].append({"id": 2, "name": "shuffle", "client_data": []})
@@ -1684,6 +2027,25 @@ class Group(_AttrObject):
             storage_dict["filters"].append(
                 {"id": 1, "name": "deflate", "client_data": [eff_deflate], "level": eff_deflate}
             )
+        if eff_extra_comp is not None:
+            comp_id_map = {
+                "szip": 4,
+                "bzip2": 307,
+                "zstd": 32015,
+            }
+            cid = comp_id_map.get(eff_extra_comp)
+            if cid is None and eff_extra_comp.startswith("blosc2"):
+                cid = 32026
+            elif cid is None and eff_extra_comp.startswith("blosc"):
+                cid = 32001
+            elif cid is None and eff_extra_comp == "lz4":
+                cid = 32004
+            elif cid is None and eff_extra_comp.startswith("bitshuffle"):
+                cid = 32008
+            if cid is not None:
+                storage_dict["filters"].append(
+                    {"id": cid, "name": eff_extra_comp, "client_data": []}
+                )
         if fletcher32:
             storage_dict["filters"].append({"id": 3, "name": "fletcher32", "client_data": []})
 
@@ -1691,28 +2053,29 @@ class Group(_AttrObject):
             dim_objs = [self._lookup_dimension(dn) for dn in dim_tuple]
             dim_paths = [_qualify_path(d.group().path, d.name) for d in dim_objs]
             init_raw: bytes | None = None
-            if (
-                eff_chunks is None
-                and isinstance(dtype_spec, str)
-                and dtype_spec != "string"
-                and not any(d.isunlimited() for d in dim_objs)
-            ):
+            is_vlen_or_str = dtype_spec == "string" or (
+                isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "vlen"
+            )
+            if eff_chunks is None and not any(d.isunlimited() for d in dim_objs):
                 total_elems = 1
                 for d in dim_objs:
                     total_elems *= len(d)
                 if total_elems > 0:
-                    if fill_le is not None:
-                        elem_fill = fill_le
-                    elif dtype_spec == "S1" and fill_value is not None and fill_value is not False:
-                        elem_fill = np.asarray(fill_value, dtype="S1").tobytes()
-                    elif not no_fill and dtype_tag != "S1" and dtype_tag in default_fillvals:
-                        elem_fill = np.asarray(
-                            default_fillvals[dtype_tag],
-                            dtype=np_dtype.newbyteorder("<"),
-                        ).tobytes()
-                    else:
-                        elem_fill = bytes(np_dtype.itemsize)
-                    init_raw = elem_fill * total_elems
+                    if is_vlen_or_str:
+                        init_raw = bytes(16 * total_elems)
+                    elif isinstance(dtype_spec, str):
+                        if fill_le is not None:
+                            elem_fill = fill_le
+                        elif dtype_spec == "S1" and fill_value is not None and fill_value is not False:
+                            elem_fill = np.asarray(fill_value, dtype="S1").tobytes()
+                        elif not no_fill and dtype_tag != "S1" and dtype_tag in default_fillvals:
+                            elem_fill = np.asarray(
+                                default_fillvals[dtype_tag],
+                                dtype=np_dtype.newbyteorder("<"),
+                            ).tobytes()
+                        else:
+                            elem_fill = bytes(np_dtype.itemsize)
+                        init_raw = elem_fill * total_elems
             attr_tuples = _var_attr_tuples(attrs, dtype_spec, fill_le)
             root._editor.add_variable(
                 _qualify_path(self.path, varname),
@@ -1728,6 +2091,11 @@ class Group(_AttrObject):
                 quantize_digits=write_spec["quantize_digits"],
                 quantize_mode=write_spec["quantize_mode"],
                 attrs=attr_tuples or None,
+                compression=eff_extra_comp,
+                complevel=write_spec["complevel"],
+                blosc_shuffle=write_spec["blosc_shuffle"],
+                blocksize=write_spec["blocksize"],
+                endian=endian,
             )
 
         var = Variable(
@@ -1748,40 +2116,90 @@ class Group(_AttrObject):
         return var
 
     def renameDimension(self, oldname: str, newname: str) -> None:
-        if self._root()._editor is not None:
-            raise NotImplementedError("renameDimension is not yet supported for in-place NetCDF-4 edits")
+        root = self._root()
+        if root._mode == "r":
+            raise RuntimeError("Dataset is opened read-only")
         if oldname not in self.dimensions:
             raise KeyError(oldname)
+        if newname in self.dimensions and newname != oldname:
+            raise RuntimeError(f"NetCDF: String match to name in use: {newname!r}")
+        if oldname == newname:
+            return
+        old_full = _qualify_path(self.path, oldname)
+        new_full = _qualify_path(self.path, newname)
+        if root._editor is not None:
+            had_old_var = old_full in root._editor.variable_names()
+            root._editor.rename_dimension(old_full, new_full)
+            if had_old_var and old_full not in root._editor.variable_names() and new_full in root._editor.variable_names():
+                if oldname in self.variables and newname not in self.variables:
+                    cvar = self.variables.pop(oldname)
+                    object.__setattr__(cvar, "name", newname)
+                    self.variables[newname] = cvar
         dim = self.dimensions.pop(oldname)
         dim.name = newname
         self.dimensions[newname] = dim
-        for var in self.variables.values():
-            if oldname in var.dimensions:
-                object.__setattr__(
-                    var,
-                    "dimensions",
-                    tuple(newname if d == oldname else d for d in var.dimensions),
-                )
+        stack: list[Group] = [self]
+        while stack:
+            grp = stack.pop()
+            for var in grp.variables.values():
+                if oldname in var.dimensions:
+                    object.__setattr__(
+                        var,
+                        "dimensions",
+                        tuple(newname if d == oldname else d for d in var.dimensions),
+                    )
+            for child in grp.groups.values():
+                if oldname not in child.dimensions:
+                    stack.append(child)
+        root._dirty = True
 
     def renameVariable(self, oldname: str, newname: str) -> None:
-        if self._root()._editor is not None:
-            raise NotImplementedError("renameVariable is not yet supported for in-place NetCDF-4 edits")
+        root = self._root()
+        if root._mode == "r":
+            raise RuntimeError("Dataset is opened read-only")
         if oldname not in self.variables:
             raise KeyError(oldname)
+        if newname in self.variables and newname != oldname:
+            raise RuntimeError(f"NetCDF: String match to name in use: {newname!r}")
+        if oldname == newname:
+            return
+        if root._editor is not None:
+            root._editor.rename_variable(
+                _qualify_path(self.path, oldname),
+                _qualify_path(self.path, newname),
+            )
         var = self.variables.pop(oldname)
         object.__setattr__(var, "name", newname)
         self.variables[newname] = var
+        root._dirty = True
 
     def renameGroup(self, oldname: str, newname: str) -> None:
-        if self._root()._editor is not None:
-            raise NotImplementedError("renameGroup is not yet supported for in-place NetCDF-4 edits")
+        root = self._root()
+        if root._mode == "r":
+            raise RuntimeError("Dataset is opened read-only")
         if oldname not in self.groups:
             raise KeyError(oldname)
-        grp = self.groups.pop(oldname)
-        object.__setattr__(grp, "name", newname)
+        if newname in self.groups and newname != oldname:
+            raise RuntimeError(f"NetCDF: String match to name in use: {newname!r}")
+        if oldname == newname:
+            return
+        grp = self.groups[oldname]
         new_path = f"{self.path.rstrip('/')}/{newname}" if self.path != "/" else f"/{newname}"
+        if root._editor is not None:
+            root._editor.rename_group(grp.path, new_path)
+        self.groups.pop(oldname)
+        old_prefix = f"{grp.path.rstrip('/')}/"
+        object.__setattr__(grp, "name", newname)
         object.__setattr__(grp, "path", new_path)
+        stack: list[Group] = list(grp.groups.values())
+        while stack:
+            desc = stack.pop()
+            if desc.path.startswith(old_prefix):
+                rel = desc.path[len(old_prefix) :]
+                object.__setattr__(desc, "path", f"{new_path}/{rel}")
+            stack.extend(desc.groups.values())
         self.groups[newname] = grp
+        root._dirty = True
 
     def __getitem__(self, key: str) -> Any:
         if key in self.variables:
@@ -1884,6 +2302,11 @@ class Group(_AttrObject):
                     "fill_value_le": spec.get("fill_value_le"),
                     "quantize_digits": spec.get("quantize_digits"),
                     "quantize_mode": spec.get("quantize_mode"),
+                    "compression": spec.get("compression"),
+                    "complevel": spec.get("complevel"),
+                    "blosc_shuffle": spec.get("blosc_shuffle"),
+                    "blocksize": spec.get("blocksize"),
+                    "endian": spec.get("endian"),
                     "attrs": var_attrs,
                 }
             )

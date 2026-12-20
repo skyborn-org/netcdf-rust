@@ -4,6 +4,7 @@
 //! attribute CRUD, and `hdf5-reader` parser reuse for v1/v2 metadata, SOHM, and
 //! layout v4/v5 chunk indexes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -12,7 +13,7 @@ use std::sync::Arc;
 
 use hdf5_core::{
     jenkins_lookup3, ChunkIndexing, DataLayout, DataspaceType, Datatype, FillTime,
-    FilterDescription, ReferenceType, UNLIMITED,
+    FilterDescription, ReferenceType, StringSize, VarLenKind, UNLIMITED,
 };
 use hdf5_reader::io::Cursor as HdfCursor;
 use hdf5_reader::messages::{
@@ -885,6 +886,200 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         }
     }
 
+    /// Write an N-D hyperslab into an existing variable-length string or `VarLen`
+    /// dataset by appending new global-heap (`GCOL`) collection(s) and updating
+    /// only the touched 16-byte heap descriptors via [`Self::write_slab`].
+    pub fn write_vlen_slab(
+        &mut self,
+        path: &str,
+        origin: &[u64],
+        slab_shape: &[u64],
+        payloads: &[Vec<u8>],
+        elem_size: usize,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        if elem_size == 0 {
+            return Err(Error::InvalidDefinition(
+                "variable-length element size must be non-zero".into(),
+            ));
+        }
+        let key = normalize_path(path);
+        let entry = self
+            .datasets
+            .get(&key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("dataset '{key}' not found")))?
+            .clone();
+        let is_var_string = match &entry.info.datatype {
+            Datatype::String {
+                size: StringSize::Variable,
+                ..
+            }
+            | Datatype::VarLen {
+                kind: VarLenKind::String,
+                ..
+            } => {
+                if elem_size != 1 {
+                    return Err(Error::InvalidDefinition(format!(
+                        "variable-length string dataset '{key}' expects element size 1, got {elem_size}"
+                    )));
+                }
+                true
+            }
+            Datatype::VarLen { base, .. } => {
+                let expected_base = datatype_element_size(base)?;
+                if elem_size != expected_base {
+                    return Err(Error::InvalidDefinition(format!(
+                        "vlen dataset '{key}' expects base element size {expected_base}, got {elem_size}"
+                    )));
+                }
+                false
+            }
+            other => {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{key}' is not variable-length string or vlen (got {other:?})"
+                )));
+            }
+        };
+
+        let rank = entry.info.shape.len();
+        if origin.len() != rank || slab_shape.len() != rank {
+            return Err(Error::InvalidDefinition(format!(
+                "slab rank mismatch for dataset '{key}': expected {rank}"
+            )));
+        }
+        let expected_elems = checked_usize(
+            slab_shape.iter().try_fold(1u64, |acc, &d| {
+                checked_mul_u64(acc, d, "vlen slab element count")
+            })?,
+            "vlen slab element count",
+        )?;
+        if payloads.len() != expected_elems {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{key}' vlen slab"),
+                expected: expected_elems,
+                actual: payloads.len(),
+            });
+        }
+        if expected_elems == 0 {
+            return Ok(());
+        }
+
+        // Pre-validate patchable layout constraints before allocating heap space.
+        let header = entry.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "dataset '{key}' uses a read-only object header and cannot be modified in place"
+            ))
+        })?;
+        match &entry.layout.kind {
+            LayoutKind::Compact | LayoutKind::ReadOnly => {
+                return Err(Error::UnsupportedFeature(format!(
+                    "dataset '{key}' layout cannot be updated via write_vlen_slab"
+                )));
+            }
+            LayoutKind::Contiguous { address } => {
+                if *address == UNDEFINED_ADDRESS {
+                    return Err(Error::InvalidDefinition(format!(
+                        "contiguous dataset '{key}' has no allocated storage"
+                    )));
+                }
+                for d in 0..rank {
+                    let end = checked_add_u64(origin[d], slab_shape[d], "vlen slab end")?;
+                    if end > entry.info.shape[d] {
+                        return Err(Error::InvalidDefinition(format!(
+                            "slab range {}..{end} exceeds fixed dimension {d} size {} of dataset '{key}'",
+                            origin[d], entry.info.shape[d]
+                        )));
+                    }
+                }
+            }
+            kind => {
+                let shape_offset = entry.layout.dataspace_shape_offset.ok_or_else(|| {
+                    Error::UnsupportedFeature(format!(
+                        "dataset '{key}' has no patchable dataspace shape field"
+                    ))
+                })?;
+                let _ = find_header_chunk_index(header, shape_offset)?;
+                for d in 0..rank {
+                    let end = checked_add_u64(origin[d], slab_shape[d], "vlen slab end")?;
+                    if !entry.info.is_unlimited_dim(d) && end > entry.info.shape[d] {
+                        return Err(Error::InvalidDefinition(format!(
+                            "slab range {}..{end} exceeds fixed dimension {d} size {} of dataset '{key}'",
+                            origin[d], entry.info.shape[d]
+                        )));
+                    }
+                    if let (LayoutKind::V4SingleChunk { .. }, Some(cs)) =
+                        (kind, entry.layout.chunk_shape.as_deref())
+                    {
+                        if end > cs[d] {
+                            return Err(Error::UnsupportedFeature(format!(
+                                "dataset '{key}' uses v4 SingleChunk layout and cannot extend past chunk dimension {d} ({})",
+                                cs[d]
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut heap_items: Vec<&[u8]> = Vec::new();
+        let mut refs: Vec<(u32, usize)> = Vec::with_capacity(expected_elems);
+        for item in payloads {
+            if item.len() % elem_size != 0 {
+                return Err(Error::InvalidDefinition(format!(
+                    "vlen payload byte length {} is not divisible by element size {elem_size}",
+                    item.len()
+                )));
+            }
+            if item.is_empty() {
+                if is_var_string {
+                    let slot = heap_items.len();
+                    heap_items.push(b"\0");
+                    refs.push((1, slot));
+                } else {
+                    refs.push((0, usize::MAX));
+                }
+            } else {
+                let seq_len = u32::try_from(item.len() / elem_size).map_err(|_| {
+                    Error::UnsupportedFeature(format!(
+                        "dataset '{key}' vlen sequence exceeds u32 element count"
+                    ))
+                })?;
+                let slot = heap_items.len();
+                heap_items.push(item.as_slice());
+                refs.push((seq_len, slot));
+            }
+        }
+
+        let (gcol_bytes, item_locations) = encode_gcol_collections(&heap_items)?;
+        let heap_base = if gcol_bytes.is_empty() {
+            0u64
+        } else {
+            let len_u64 = u64::try_from(gcol_bytes.len())
+                .map_err(|_| Error::InvalidDefinition("global heap collection overflow".into()))?;
+            self.with_mutation_guard(|this| {
+                let addr = this.alloc_space(len_u64)?;
+                this.file.seek(SeekFrom::Start(addr))?;
+                this.file.write_all(&gcol_bytes)?;
+                Ok(addr)
+            })?
+        };
+
+        let mut ref_bytes = Vec::with_capacity(expected_elems * 16);
+        for (seq_len, slot) in refs {
+            if slot == usize::MAX {
+                ref_bytes.extend_from_slice(&[0u8; 16]);
+                continue;
+            }
+            let (rel_coll_off, obj_idx) = item_locations[slot];
+            let coll_addr = checked_add_u64(heap_base, rel_coll_off, "global heap address")?;
+            ref_bytes.extend_from_slice(&seq_len.to_le_bytes());
+            ref_bytes.extend_from_slice(&coll_addr.to_le_bytes());
+            ref_bytes.extend_from_slice(&obj_idx.to_le_bytes());
+            ref_bytes.extend_from_slice(&0u16.to_le_bytes());
+        }
+        self.write_slab(path, origin, slab_shape, &ref_bytes)
+    }
+
     fn write_slab_v3_btree(
         &mut self,
         plan: &SlabPlan<'_>,
@@ -908,6 +1103,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
         let batch_config = self.options.batch_config;
 
+        let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
         self.with_mutation_guard(|this| {
             // Stream full-overwrite chunks in bounded compression windows.
             if !full_jobs.is_empty() {
@@ -920,6 +1116,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                             scratch,
                             &full_jobs[idx],
                             plan.entry,
+                            &active_filters,
                             plan.chunk_shape,
                             plan.chunk_bytes,
                             plan.raw_bytes,
@@ -932,7 +1129,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                             let coords = full_jobs[start + rel].coords.clone();
                             let prev = chunk_map.get(&coords).copied();
                             let loc = this.write_chunk_payload(
-                                &plan.entry.info.filters,
+                                &active_filters,
+                                write_filter_mask,
                                 prev,
                                 &payload,
                                 &mut pending_frees,
@@ -948,6 +1146,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             // never exceed the configured batch window.
             this.apply_partial_jobs_batched(
                 plan,
+                &active_filters,
+                write_filter_mask,
                 &partial_jobs,
                 &slab_strides,
                 &chunk_strides,
@@ -1047,11 +1247,13 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let mut pending_frees = Vec::new();
         let mut scratch = crate::filters::FilterScratch::default();
 
+        let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
         let payload = if let Some(job) = full_jobs.first() {
             encode_full_job(
                 &mut scratch,
                 job,
                 plan.entry,
+                &active_filters,
                 plan.chunk_shape,
                 plan.chunk_bytes,
                 plan.raw_bytes,
@@ -1062,6 +1264,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             self.decode_merge_encode_partial(
                 &mut scratch,
                 plan,
+                &active_filters,
                 job,
                 &slab_strides,
                 &chunk_strides,
@@ -1086,7 +1289,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.with_mutation_guard(|this| {
             let prev = chunk_map.get(&zero_coords).copied();
             let loc = this.write_chunk_payload(
-                &plan.entry.info.filters,
+                &active_filters,
+                write_filter_mask,
                 prev,
                 &payload,
                 &mut pending_frees,
@@ -1193,6 +1397,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let (full_jobs, partial_jobs) = classify_slab_chunks(plan, &chunk_map)?;
         let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
         let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
+        let (_, active_filters) = effective_write_filters(plan.entry);
         self.with_mutation_guard(|this| {
             let mut scratch = crate::filters::FilterScratch::default();
             for job in &full_jobs {
@@ -1200,6 +1405,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     &mut scratch,
                     job,
                     plan.entry,
+                    &active_filters,
                     plan.chunk_shape,
                     plan.chunk_bytes,
                     plan.raw_bytes,
@@ -1214,6 +1420,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 let payload = this.decode_merge_encode_partial(
                     &mut scratch,
                     plan,
+                    &active_filters,
                     job,
                     &slab_strides,
                     &chunk_strides,
@@ -1371,6 +1578,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let mut pending_frees = Vec::new();
         let batch_config = self.options.batch_config;
 
+        let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
         self.with_mutation_guard(|this| {
             let mut updated: Vec<(Vec<u64>, ChunkLocation)> = Vec::new();
             if !full_jobs.is_empty() {
@@ -1383,6 +1591,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                             scratch,
                             &full_jobs[idx],
                             plan.entry,
+                            &active_filters,
                             plan.chunk_shape,
                             plan.chunk_bytes,
                             plan.raw_bytes,
@@ -1395,7 +1604,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                             let coords = full_jobs[start + rel].coords.clone();
                             let prev = chunk_map.get(&coords).copied();
                             let loc = this.write_chunk_payload(
-                                &plan.entry.info.filters,
+                                &active_filters,
+                                write_filter_mask,
                                 prev,
                                 &payload,
                                 &mut pending_frees,
@@ -1408,6 +1618,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
             this.apply_partial_jobs_batched(
                 plan,
+                &active_filters,
+                write_filter_mask,
                 &partial_jobs,
                 &slab_strides,
                 &chunk_strides,
@@ -1493,6 +1705,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
 
         // Encode all chunks in bounded windows first and verify every touched
         // chunk already exists with matching byte length before overwriting.
+        let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut scratch = crate::filters::FilterScratch::default();
         for job in &full_jobs {
@@ -1506,6 +1719,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &mut scratch,
                 job,
                 plan.entry,
+                &active_filters,
                 plan.chunk_shape,
                 plan.chunk_bytes,
                 plan.raw_bytes,
@@ -1518,9 +1732,9 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     plan.key
                 )));
             }
-            if prev.filter_mask != 0 {
+            if prev.filter_mask != write_filter_mask {
                 return Err(Error::UnsupportedFeature(format!(
-                    "clearing non-zero filter_mask ({:#x}) in dataset '{}' v4 chunk index is not yet supported",
+                    "changing filter_mask ({:#x} -> {write_filter_mask:#x}) in dataset '{}' v4 chunk index is not yet supported",
                     prev.filter_mask, plan.key
                 )));
             }
@@ -1530,6 +1744,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             let payload = self.decode_merge_encode_partial(
                 &mut scratch,
                 plan,
+                &active_filters,
                 job,
                 &slab_strides,
                 &chunk_strides,
@@ -1540,9 +1755,9 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     plan.key
                 )));
             }
-            if job.existing.filter_mask != 0 {
+            if job.existing.filter_mask != write_filter_mask {
                 return Err(Error::UnsupportedFeature(format!(
-                    "clearing non-zero filter_mask ({:#x}) in dataset '{}' v4 chunk index is not yet supported",
+                    "changing filter_mask ({:#x} -> {write_filter_mask:#x}) in dataset '{}' v4 chunk index is not yet supported",
                     job.existing.filter_mask, plan.key
                 )));
             }
@@ -1571,9 +1786,15 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched partial-update loop shares precomputed active filters and filter_mask"
+    )]
     fn apply_partial_jobs_batched(
         &mut self,
         plan: &SlabPlan<'_>,
+        active_filters: &[FilterDescription],
+        write_filter_mask: u32,
         partial_jobs: &[PartialJob],
         slab_strides: &[u64],
         chunk_strides: &[u64],
@@ -1599,7 +1820,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     let mut out = Vec::new();
                     scratch.apply_filters_into(
                         &decoded_batch[idx].1,
-                        &plan.entry.info.filters,
+                        active_filters,
                         plan.entry.info.element_size,
                         &mut out,
                     )?;
@@ -1610,7 +1831,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                         let coords = decoded_batch[start + rel].0.clone();
                         let prev = chunk_map.get(&coords).copied();
                         let loc = self.write_chunk_payload(
-                            &plan.entry.info.filters,
+                            active_filters,
+                            write_filter_mask,
                             prev,
                             &payload,
                             pending_frees,
@@ -1672,6 +1894,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         &mut self,
         scratch: &mut crate::filters::FilterScratch,
         plan: &SlabPlan<'_>,
+        active_filters: &[FilterDescription],
         job: &PartialJob,
         slab_strides: &[u64],
         chunk_strides: &[u64],
@@ -1680,7 +1903,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let mut out = Vec::new();
         scratch.apply_filters_into(
             &decoded,
-            &plan.entry.info.filters,
+            active_filters,
             plan.entry.info.element_size,
             &mut out,
         )?;
@@ -1690,6 +1913,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     fn write_chunk_payload(
         &mut self,
         filters: &[FilterDescription],
+        filter_mask: u32,
         prev: Option<ChunkLocation>,
         payload: &[u8],
         pending_frees: &mut Vec<(u64, u64)>,
@@ -1701,7 +1925,9 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         })?;
         let target_addr = match prev {
             Some(p)
-                if filters.is_empty() && usize::try_from(p.size).ok() == Some(payload.len()) =>
+                if filters.is_empty()
+                    && p.filter_mask == filter_mask
+                    && usize::try_from(p.size).ok() == Some(payload.len()) =>
             {
                 p.address
             }
@@ -1722,7 +1948,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         Ok(ChunkLocation {
             address: target_addr,
             size,
-            filter_mask: 0,
+            filter_mask,
         })
     }
 
@@ -3922,6 +4148,40 @@ fn classify_slab_chunks(
     Ok((full_jobs, partial_jobs))
 }
 
+/// Return `(filter_mask, active_filters)` for chunk writes, skipping
+/// unparameterized `FILTER_SHUFFLE` entries on variable-length datasets to
+/// match `libhdf5` chunk filter-mask semantics.
+fn effective_write_filters(entry: &DatasetEntry) -> (u32, Cow<'_, [FilterDescription]>) {
+    if !matches!(
+        entry.info.datatype,
+        Datatype::VarLen { .. }
+            | Datatype::String {
+                size: StringSize::Variable,
+                ..
+            }
+    ) {
+        return (0, Cow::Borrowed(&entry.info.filters));
+    }
+    let mut mask = 0u32;
+    for (idx, flt) in entry.info.filters.iter().enumerate() {
+        if idx < 32 && flt.id == hdf5_core::FILTER_SHUFFLE && flt.client_data.is_empty() {
+            mask |= 1u32 << idx;
+        }
+    }
+    if mask == 0 {
+        return (0, Cow::Borrowed(&entry.info.filters));
+    }
+    let active = entry
+        .info
+        .filters
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx >= 32 || ((mask >> idx) & 1) == 0)
+        .map(|(_, flt)| flt.clone())
+        .collect();
+    (mask, Cow::Owned(active))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single helper encoding one full/new chunk inside batched Rayon closures"
@@ -3930,6 +4190,7 @@ fn encode_full_job(
     scratch: &mut crate::filters::FilterScratch,
     job: &FullJob,
     entry: &DatasetEntry,
+    active_filters: &[FilterDescription],
     chunk_shape: &[u64],
     chunk_bytes: usize,
     raw_bytes: &[u8],
@@ -3960,7 +4221,7 @@ fn encode_full_job(
         0,
     )?;
     let mut out = Vec::new();
-    scratch.apply_raw_chunk_into(&entry.info.filters, entry.info.element_size, &mut out)?;
+    scratch.apply_raw_chunk_into(active_filters, entry.info.element_size, &mut out)?;
     Ok(out)
 }
 
@@ -4527,6 +4788,82 @@ fn validate_reference_list_layout(datatype: &Datatype, raw_data: &[u8]) -> Resul
         )));
     }
     Ok(())
+}
+
+/// Minimum HDF5 v1 global heap (`GCOL`) collection size enforced by `libhdf5`.
+const GLOBAL_HEAP_MIN_COLLECTION_SIZE: u64 = 4096;
+
+/// Encode raw global-heap payloads into one or more 8-byte-aligned HDF5 v1
+/// `GCOL` collections, returning concatenated bytes and `(rel_coll_off, obj_idx)`.
+fn encode_gcol_collections(items: &[&[u8]]) -> Result<(Vec<u8>, Vec<(u64, u16)>)> {
+    if items.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let max_per_collection = usize::from(u16::MAX);
+    let mut bytes = Vec::new();
+    let mut locations = Vec::with_capacity(items.len());
+    for chunk in items.chunks(max_per_collection) {
+        let rel_coll_off = u64::try_from(bytes.len())
+            .map_err(|_| Error::InvalidDefinition("global heap offset overflow".into()))?;
+        let mut objects_len = 0usize;
+        for &payload in chunk {
+            let padded_u64 = align_u64(
+                u64::try_from(payload.len())
+                    .map_err(|_| Error::InvalidDefinition("global heap item overflow".into()))?,
+                8,
+            );
+            let padded = checked_usize(padded_u64, "global heap padded length")?;
+            objects_len = objects_len
+                .checked_add(16)
+                .and_then(|v| v.checked_add(padded))
+                .ok_or_else(|| Error::InvalidDefinition("global heap body overflow".into()))?;
+        }
+        // libhdf5 requires collections >= 4096 bytes with the trailing free-space
+        // object (index 0) declaring the remaining bytes including its 16-byte header.
+        let used_u64 = checked_add_u64(
+            16,
+            u64::try_from(objects_len)
+                .map_err(|_| Error::InvalidDefinition("global heap body overflow".into()))?,
+            "global heap used size",
+        )?;
+        let coll_size_u64 = align_u64(
+            checked_add_u64(used_u64, 16, "global heap free object end")?,
+            8,
+        )
+        .max(GLOBAL_HEAP_MIN_COLLECTION_SIZE);
+        let free_space_u64 = coll_size_u64.saturating_sub(used_u64);
+        let coll_size = checked_usize(coll_size_u64, "global heap collection size")?;
+        let target_end = checked_usize(
+            checked_add_u64(rel_coll_off, coll_size_u64, "global heap end")?,
+            "global heap end",
+        )?;
+        bytes.reserve(coll_size);
+        bytes.extend_from_slice(b"GCOL");
+        bytes.push(1);
+        bytes.extend_from_slice(&[0u8; 3]);
+        bytes.extend_from_slice(&coll_size_u64.to_le_bytes());
+        for (pos, &payload) in chunk.iter().enumerate() {
+            let obj_idx = u16::try_from(pos + 1).map_err(|_| {
+                Error::InvalidDefinition("global heap object index exceeds u16::MAX".into())
+            })?;
+            let obj_len_u64 = u64::try_from(payload.len())
+                .map_err(|_| Error::InvalidDefinition("global heap item overflow".into()))?;
+            bytes.extend_from_slice(&obj_idx.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes()); // ref_count = 1
+            bytes.extend_from_slice(&[0u8; 4]);
+            bytes.extend_from_slice(&obj_len_u64.to_le_bytes());
+            bytes.extend_from_slice(payload);
+            let pad = (8 - (payload.len() % 8)) % 8;
+            bytes.resize(bytes.len() + pad, 0);
+            locations.push((rel_coll_off, obj_idx));
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&free_space_u64.to_le_bytes());
+        bytes.resize(target_end, 0);
+    }
+    Ok((bytes, locations))
 }
 
 fn parse_header_messages(

@@ -429,13 +429,15 @@ def test_compat_edge_validation_and_atomic_writes(
     )
     assert netcdfrust.chartostring(np.bytes_(b"hello")) == "hello"
 
-    # 3. createVariable rejects unsupported compression= and non-native endian=
-    with netcdfrust.Dataset(tmp_path / "unsupported.nc", "w", format="NETCDF4", diskless=True) as ds:
+    # 3. createVariable supports non-zlib compression= and non-native endian=, rejects invalid values
+    with netcdfrust.Dataset(tmp_path / "supported_enc.nc", "w", format="NETCDF4", diskless=True) as ds:
         ds.createDimension("x", 4)
-        with pytest.raises(NotImplementedError, match="compression"):
-            ds.createVariable("z", "f4", ("x",), compression="zstd")
-        with pytest.raises(NotImplementedError, match="endian"):
-            ds.createVariable("e", "f4", ("x",), endian="big")
+        zv = ds.createVariable("z", "f4", ("x",), compression="zstd", chunksizes=(4,))
+        zv[:] = np.arange(4, dtype=np.float32)
+        ev = ds.createVariable("e", "f4", ("x",), endian="big")
+        ev[:] = np.arange(4, dtype=np.float32)
+        assert (zv.filters() or {}).get("zstd") is True
+        assert ev.endian() == "big"
         with pytest.raises(ValueError, match="endian"):
             ds.createVariable("eb", "f4", ("x",), endian="middle")
 

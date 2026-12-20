@@ -8,12 +8,13 @@ use netcdf_core::{
     NcAttrValue, NcAttribute, NcCompoundField, NcEnumMember, NcIntegerValue, NcType,
     NC_FILL_DOUBLE, NC_FILL_FLOAT,
 };
+use netcdf_ops::parse_compression_spec;
 use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, replace_file_with_retry, AppendVarSlice,
     AppendVariableSpec, AtomicReplacePolicy, DimensionId, H5FilterDescription, Nc4Appender,
-    NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeFloatType,
-    QuantizeMode, VariableId,
+    NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig,
+    QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -48,6 +49,174 @@ fn parse_write_format(raw: &str) -> PyResult<NcWriteFormat> {
         other => Err(PyValueError::new_err(format!(
             "unsupported NetCDF write format '{other}'"
         ))),
+    }
+}
+
+fn parse_endianness(raw: Option<&str>) -> PyResult<NcEndianness> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("native") => Ok(NcEndianness::Native),
+        Some("little") => Ok(NcEndianness::Little),
+        Some("big") => Ok(NcEndianness::Big),
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unsupported endian value '{other}'"
+        ))),
+    }
+}
+
+fn nc_int_value_to_i128(val: &NcIntegerValue) -> i128 {
+    match *val {
+        NcIntegerValue::I8(v) => i128::from(v),
+        NcIntegerValue::U8(v) => i128::from(v),
+        NcIntegerValue::I16(v) => i128::from(v),
+        NcIntegerValue::U16(v) => i128::from(v),
+        NcIntegerValue::I32(v) => i128::from(v),
+        NcIntegerValue::U32(v) => i128::from(v),
+        NcIntegerValue::I64(v) => i128::from(v),
+        NcIntegerValue::U64(v) => i128::from(v),
+    }
+}
+
+fn nc_type_to_py_spec(py: Python<'_>, dtype: &NcType) -> PyResult<Py<PyAny>> {
+    let tag = match dtype {
+        NcType::Byte => Some("i1"),
+        NcType::UByte => Some("u1"),
+        NcType::Short => Some("i2"),
+        NcType::UShort => Some("u2"),
+        NcType::Int => Some("i4"),
+        NcType::UInt => Some("u4"),
+        NcType::Int64 => Some("i8"),
+        NcType::UInt64 => Some("u8"),
+        NcType::Float => Some("f4"),
+        NcType::Double => Some("f8"),
+        NcType::Char => Some("S1"),
+        NcType::String => Some("string"),
+        _ => None,
+    };
+    if let Some(t) = tag {
+        return Ok(t.into_pyobject(py)?.into_any().unbind());
+    }
+    let dict = PyDict::new(py);
+    match dtype {
+        NcType::Enum { base, members } => {
+            dict.set_item("kind", "enum")?;
+            dict.set_item("base", nc_type_to_py_spec(py, base)?)?;
+            let mdict = PyDict::new(py);
+            for m in members {
+                mdict.set_item(&m.name, nc_int_value_to_i128(&m.value))?;
+            }
+            dict.set_item("members", mdict)?;
+        }
+        NcType::Compound { size, fields } => {
+            dict.set_item("kind", "compound")?;
+            dict.set_item("size", *size)?;
+            let flist = PyList::empty(py);
+            for f in fields {
+                let fd = PyDict::new(py);
+                fd.set_item("name", &f.name)?;
+                fd.set_item("offset", f.offset)?;
+                fd.set_item("dtype", nc_type_to_py_spec(py, &f.dtype)?)?;
+                flist.append(fd)?;
+            }
+            dict.set_item("fields", flist)?;
+        }
+        NcType::Opaque { size, tag } => {
+            dict.set_item("kind", "opaque")?;
+            dict.set_item("size", *size)?;
+            dict.set_item("tag", tag)?;
+        }
+        NcType::VLen { base } => {
+            dict.set_item("kind", "vlen")?;
+            dict.set_item("base", nc_type_to_py_spec(py, base)?)?;
+        }
+        NcType::Array { base, dims } => {
+            dict.set_item("kind", "array")?;
+            dict.set_item("base", nc_type_to_py_spec(py, base)?)?;
+            dict.set_item("dims", dims.clone())?;
+        }
+        _ => unreachable!("primitive tags handled above"),
+    }
+    Ok(dict.into_any().unbind())
+}
+
+fn nc_type_filter_elem_size(dtype: &NcType) -> usize {
+    match dtype {
+        NcType::String | NcType::VLen { .. } => 16,
+        other => other.size().unwrap_or(1).max(1),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "centralizes NetCDF-4 filter resolution across write_nc_dataset_spec and Nc4Editor"
+)]
+fn resolve_variable_filters(
+    compression: Option<&str>,
+    complevel: Option<u32>,
+    blosc_shuffle: Option<i64>,
+    blocksize: Option<u32>,
+    deflate_level: Option<u8>,
+    shuffle: bool,
+    fletcher32: bool,
+    chunks: Option<&[u64]>,
+    extra_filters_raw: Option<Vec<(u16, Vec<u32>)>>,
+    elem_size: usize,
+) -> PyResult<(bool, Option<u8>, bool, Vec<H5FilterDescription>)> {
+    let mut eff_deflate = deflate_level;
+    let mut extra_filters = Vec::new();
+    if let Some(comp) = compression.map(str::trim).filter(|s| !s.is_empty()) {
+        if !comp.eq_ignore_ascii_case("none") {
+            let parsed =
+                parse_compression_spec(comp, complevel, blosc_shuffle, blocksize, elem_size.max(1))
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            for mut flt in parsed {
+                if flt.id == H5_FILTER_DEFLATE {
+                    let lvl = flt.client_data.first().copied().unwrap_or(4);
+                    let lvl_u8 = u8::try_from(lvl)
+                        .map_err(|_| PyValueError::new_err("deflate level out of range"))?;
+                    eff_deflate = Some(lvl_u8);
+                } else {
+                    if flt.id == H5_FILTER_SZIP && flt.client_data.len() == 4 {
+                        if let Some(last_chunk) = chunks.and_then(|c| c.last()) {
+                            let ppb = flt.client_data[1].max(2);
+                            let scanline = u32::try_from(*last_chunk)
+                                .unwrap_or(ppb.saturating_mul(4096))
+                                .clamp(ppb, ppb.saturating_mul(4096));
+                            flt.client_data[3] = scanline;
+                        }
+                    }
+                    extra_filters.push(flt);
+                }
+            }
+        }
+    }
+    if let Some(raw_list) = extra_filters_raw {
+        for (id, client_data) in raw_list {
+            extra_filters.push(H5FilterDescription {
+                id,
+                name: None,
+                client_data,
+            });
+        }
+    }
+    Ok((shuffle, eff_deflate, fletcher32, extra_filters))
+}
+
+fn rekey_quantized_prefix(map: &mut BTreeMap<String, QuantizeState>, old_key: &str, new_key: &str) {
+    let prefix = format!("{old_key}/");
+    let keys: Vec<String> = map
+        .keys()
+        .filter(|k| *k == old_key || k.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for k in keys {
+        if let Some(st) = map.remove(&k) {
+            let target = if k == old_key {
+                new_key.to_string()
+            } else {
+                format!("{new_key}/{}", &k[prefix.len()..])
+            };
+            map.insert(target, st);
+        }
     }
 }
 
@@ -444,42 +613,91 @@ fn add_variable_from_dict(
         }
     };
 
-    if let Some(chunks) = vd
+    let chunks = vd
         .get_item("chunks")?
         .filter(|o| !o.is_none())
         .map(|o| o.extract::<Vec<u64>>())
-        .transpose()?
-    {
+        .transpose()?;
+    if let Some(ref cs) = chunks {
         builder
-            .set_variable_chunking(vid, chunks)
+            .set_variable_chunking(vid, cs.clone())
             .map_err(writer_err_to_py)?;
     }
-    let eff_shuffle = vd
+    let endian_str = vd
+        .get_item("endian")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract::<String>())
+        .transpose()?;
+    if endian_str.is_some() {
+        let order = parse_endianness(endian_str.as_deref())?;
+        builder
+            .set_variable_endianness(vid, order)
+            .map_err(writer_err_to_py)?;
+    }
+    let raw_shuffle = vd
         .get_item("shuffle")?
         .filter(|o| !o.is_none())
         .map(|o| o.extract::<bool>())
-        .transpose()?;
-    if let Some(true) = eff_shuffle {
-        builder
-            .set_variable_shuffle(vid, true)
-            .map_err(writer_err_to_py)?;
-    }
-    if let Some(level) = vd
+        .transpose()?
+        .unwrap_or(false);
+    let raw_deflate = vd
         .get_item("deflate_level")?
         .filter(|o| !o.is_none())
         .map(|o| o.extract::<u8>())
-        .transpose()?
-    {
-        builder
-            .set_variable_deflate(vid, Some(level), eff_shuffle.unwrap_or(false))
-            .map_err(writer_err_to_py)?;
-    }
-    if let Some(true) = vd
+        .transpose()?;
+    let raw_fletcher32 = vd
         .get_item("fletcher32")?
         .filter(|o| !o.is_none())
         .map(|o| o.extract::<bool>())
         .transpose()?
-    {
+        .unwrap_or(false);
+    let compression = vd
+        .get_item("compression")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract::<String>())
+        .transpose()?;
+    let complevel = vd
+        .get_item("complevel")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract::<u32>())
+        .transpose()?;
+    let blosc_shuffle = vd
+        .get_item("blosc_shuffle")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract::<i64>())
+        .transpose()?;
+    let blocksize = vd
+        .get_item("blocksize")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract::<u32>())
+        .transpose()?;
+    let raw_extra_filters = vd
+        .get_item("extra_filters")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract::<Vec<(u16, Vec<u32>)>>())
+        .transpose()?;
+    let (eff_shuffle, eff_deflate, eff_fletcher32, extra_filters) = resolve_variable_filters(
+        compression.as_deref(),
+        complevel,
+        blosc_shuffle,
+        blocksize,
+        raw_deflate,
+        raw_shuffle,
+        raw_fletcher32,
+        chunks.as_deref(),
+        raw_extra_filters,
+        nc_type_filter_elem_size(&dtype),
+    )?;
+    if let Some(level) = eff_deflate {
+        builder
+            .set_variable_deflate(vid, Some(level), eff_shuffle)
+            .map_err(writer_err_to_py)?;
+    } else if eff_shuffle {
+        builder
+            .set_variable_shuffle(vid, true)
+            .map_err(writer_err_to_py)?;
+    }
+    if eff_fletcher32 {
         builder
             .set_variable_fletcher32(vid, true)
             .map_err(writer_err_to_py)?;
@@ -521,24 +739,10 @@ fn add_variable_from_dict(
             )
             .map_err(writer_err_to_py)?;
     }
-    if let Some(extra_filters) = vd
-        .get_item("extra_filters")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<Vec<(u16, Vec<u32>)>>())
-        .transpose()?
-    {
-        for (id, client_data) in extra_filters {
-            builder
-                .add_variable_filter(
-                    vid,
-                    H5FilterDescription {
-                        id,
-                        name: None,
-                        client_data,
-                    },
-                )
-                .map_err(writer_err_to_py)?;
-        }
+    for flt in extra_filters {
+        builder
+            .add_variable_filter(vid, flt)
+            .map_err(writer_err_to_py)?;
     }
     if let Some(attrs_obj) = vd.get_item("attrs")?.filter(|o| !o.is_none()) {
         for item in attrs_obj.cast::<PyList>()?.iter() {
@@ -932,6 +1136,11 @@ impl Nc4Editor {
         quantize_digits=None,
         quantize_mode=None,
         attrs=None,
+        compression=None,
+        complevel=None,
+        blosc_shuffle=None,
+        blocksize=None,
+        endian=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -952,8 +1161,26 @@ impl Nc4Editor {
         quantize_digits: Option<u8>,
         quantize_mode: Option<&str>,
         attrs: Option<&Bound<'_, PyList>>,
+        compression: Option<&str>,
+        complevel: Option<u32>,
+        blosc_shuffle: Option<i64>,
+        blocksize: Option<u32>,
+        endian: Option<&str>,
     ) -> PyResult<()> {
         let dtype = parse_dtype_spec(dtype_spec)?;
+        let endianness = parse_endianness(endian)?;
+        let (eff_shuffle, eff_deflate, eff_fletcher32, extra_filters) = resolve_variable_filters(
+            compression,
+            complevel,
+            blosc_shuffle,
+            blocksize,
+            deflate_level,
+            shuffle,
+            fletcher32,
+            chunks.as_deref(),
+            None,
+            nc_type_filter_elem_size(&dtype),
+        )?;
         let mut parsed_attrs = Vec::new();
         if let Some(list) = attrs {
             for item in list.iter() {
@@ -1001,9 +1228,9 @@ impl Nc4Editor {
             dim_names,
             dtype,
             chunk_shape: chunks,
-            shuffle,
-            deflate_level,
-            fletcher32,
+            shuffle: eff_shuffle,
+            deflate_level: eff_deflate,
+            fletcher32: eff_fletcher32,
             fill_mode: if no_fill {
                 NcFillMode::NoFill
             } else {
@@ -1015,8 +1242,13 @@ impl Nc4Editor {
         };
         let qkey = name.trim_matches('/').to_string();
         self.with_editor(|app, quantized| {
-            app.add_variable_raw_le(&spec, init_bytes.as_deref())
-                .map_err(writer_err_to_py)?;
+            app.add_variable_raw_le_with_options(
+                &spec,
+                init_bytes.as_deref(),
+                &extra_filters,
+                endianness,
+            )
+            .map_err(writer_err_to_py)?;
             if let Some(st) = qstate {
                 quantized.insert(qkey, st);
             }
@@ -1041,6 +1273,80 @@ impl Nc4Editor {
             app.write_region_bytes(name, dtype, &origin, &shape, &raw_le_bytes)
                 .map_err(writer_err_to_py)
         })
+    }
+
+    fn write_vlen_region(
+        &self,
+        name: &str,
+        dtype_spec: &Bound<'_, PyAny>,
+        origin: Vec<u64>,
+        shape: Vec<u64>,
+        payloads: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let dtype = parse_dtype_spec(dtype_spec)?;
+        match dtype {
+            NcType::String => {
+                let strings: Vec<String> = payloads.extract()?;
+                self.with_appender(|app| {
+                    app.write_string_region(name, &origin, &shape, &strings)
+                        .map_err(writer_err_to_py)
+                })
+            }
+            NcType::VLen { .. } => {
+                let seqs: Vec<Vec<u8>> = payloads.extract()?;
+                self.with_appender(|app| {
+                    app.write_vlen_region(name, dtype, &origin, &shape, &seqs)
+                        .map_err(writer_err_to_py)
+                })
+            }
+            other => Err(PyValueError::new_err(format!(
+                "write_vlen_region expects string or vlen dtype, got {other:?}"
+            ))),
+        }
+    }
+
+    fn rename_dimension(&self, old_name: &str, new_name: &str) -> PyResult<()> {
+        let old_key = old_name.trim_matches('/');
+        let new_key = new_name.trim_matches('/');
+        self.with_editor(|app, quantized| {
+            let had_old_var = app.variable_names().iter().any(|v| v == old_key);
+            app.rename_dimension(old_name, new_name)
+                .map_err(writer_err_to_py)?;
+            if had_old_var && !app.variable_names().iter().any(|v| v == old_key) {
+                rekey_quantized_prefix(quantized, old_key, new_key);
+            }
+            Ok(())
+        })
+    }
+
+    fn rename_variable(&self, old_path: &str, new_path: &str) -> PyResult<()> {
+        let old_key = old_path.trim_matches('/');
+        let new_key = new_path.trim_matches('/');
+        self.with_editor(|app, quantized| {
+            app.rename_variable(old_path, new_path)
+                .map_err(writer_err_to_py)?;
+            if let Some(st) = quantized.remove(old_key) {
+                quantized.insert(new_key.to_string(), st);
+            }
+            Ok(())
+        })
+    }
+
+    fn rename_group(&self, old_path: &str, new_path: &str) -> PyResult<()> {
+        let old_key = old_path.trim_matches('/');
+        let new_key = new_path.trim_matches('/');
+        self.with_editor(|app, quantized| {
+            app.rename_group(old_path, new_path)
+                .map_err(writer_err_to_py)?;
+            rekey_quantized_prefix(quantized, old_key, new_key);
+            Ok(())
+        })
+    }
+
+    fn variable_dtype_spec(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let nc_type =
+            self.with_appender(|app| app.variable_nc_type(name).map_err(writer_err_to_py))?;
+        nc_type_to_py_spec(py, &nc_type)
     }
 
     fn append_along_dim(

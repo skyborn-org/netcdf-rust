@@ -2,28 +2,33 @@
 //! chunk-scoped `region` updates, and adding new variables without rewriting
 //! untouched chunks on disk.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use hdf5_writer::{
-    AttributeBuilder as H5AttributeBuilder, Datatype as H5Datatype, ExistingDatasetInfo,
-    FileLockingMode, FillTime as H5FillTime, FilterDescription as H5FilterDesc, Hdf5Appender,
-    StreamingDatasetDef, FILTER_DEFLATE as H5_FILTER_DEFLATE,
+    AttributeBuilder as H5AttributeBuilder, ByteOrder as H5ByteOrder, Datatype as H5Datatype,
+    ExistingDatasetInfo, FileLockingMode, FillTime as H5FillTime,
+    FilterDescription as H5FilterDesc, Hdf5Appender, StreamingDatasetDef,
+    StringSize as H5StringSize, VarLenKind as H5VarLenKind, FILTER_DEFLATE as H5_FILTER_DEFLATE,
     FILTER_FLETCHER32 as H5_FILTER_FLETCHER32, FILTER_SHUFFLE as H5_FILTER_SHUFFLE,
     UNLIMITED as H5_UNLIMITED,
 };
-use netcdf_core::{NcAttrValue, NcAttribute, NcType};
+use netcdf_core::{
+    NcAttrValue, NcAttribute, NcCompoundField, NcEnumMember, NcIntegerValue, NcType,
+};
 
 use crate::{
-    checked_add, checked_mul_u64, checked_shape_elements, chunking, fill_value_from_attr,
-    hdf5_error_to_unsupported, nc4_default_fill_bytes, nc4_hdf5_element_size, nc_attr_to_hdf5,
-    nc_fill_time_to_hdf5, nc_type_to_hdf5, parent_group_path, path_leaf_name, require_usize,
-    validate_path_name, ChunkingConfig, Error, NcFillMode, NcFillTime, NcFillValueType,
-    NcWriteType, Result, FILL_VALUE_ATTR_NAME, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE,
-    NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT,
-    NC_FILL_UINT64, NC_FILL_USHORT, NON_COORD_PREPEND,
+    checked_add, checked_mul_u64, checked_shape_elements, chunking,
+    convert_classic_be_data_to_hdf5_le, fill_value_from_attr, hdf5_error_to_unsupported,
+    nc4_default_fill_bytes, nc4_hdf5_element_size, nc_attr_to_hdf5, nc_endianness_to_hdf5,
+    nc_fill_time_to_hdf5, nc_type_to_hdf5, nc_type_to_hdf5_with_order, parent_group_path,
+    path_leaf_name, require_usize, validate_path_name, ChunkingConfig, Error, NcEndianness,
+    NcFillMode, NcFillTime, NcFillValueType, NcWriteType, Result, FILL_VALUE_ATTR_NAME,
+    NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64,
+    NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT, NON_COORD_PREPEND,
 };
 
 #[derive(Debug, Clone)]
@@ -352,6 +357,17 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             self.dims.get(&old_key).cloned().ok_or_else(|| {
                 Error::InvalidDefinition(format!("dimension '{old_key}' not found"))
             })?;
+        if dim.is_coordinate_var && self.var_dims.contains_key(&new_key) {
+            return Err(Error::InvalidDefinition(format!(
+                "variable '{new_key}' already exists"
+            )));
+        }
+        if !dim.is_coordinate_var && self.var_h5_paths.values().any(|p| p == &dim.scale_path) {
+            return Err(Error::InvalidDefinition(format!(
+                "cannot rename dimension '{old_key}' because its scale object '{}' is shared with a renamed variable",
+                dim.scale_path
+            )));
+        }
         let old_scale = dim.scale_path.clone();
         self.h5
             .rename_link(&old_scale, &new_key)
@@ -617,6 +633,22 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             .ok_or_else(|| Error::InvalidDefinition(format!("variable '{key}' not found")))
     }
 
+    /// Return the resolved NetCDF datatype of an existing variable.
+    pub fn variable_nc_type(&self, name: &str) -> Result<NcType> {
+        let key = name.trim_matches('/');
+        let h5_key = self.h5_path_for(key);
+        let info = self
+            .h5
+            .dataset_info(h5_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("variable '{key}' not found")))?;
+        hdf5_datatype_to_nc_type(&info.datatype).ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "variable '{key}' has unsupported HDF5 datatype {:?}",
+                info.datatype
+            ))
+        })
+    }
+
     /// Append `count` new slices along unlimited dimension `dim_name` across
     /// one or more variables (and optionally its coordinate variable) without
     /// rewriting existing chunks on disk.
@@ -667,7 +699,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                     "variable '{var_key}' does not span dimension '{dim_key}'"
                 ))
             })?;
-            validate_appender_dtype(&entry.dtype, &info)?;
+            let target_order = validate_appender_dtype_and_order(&entry.dtype, &info)?;
             let mut origin = vec![0u64; info.shape.len()];
             origin[axis] = start;
             let mut slab_shape = info.shape.clone();
@@ -685,14 +717,16 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                     actual: entry.native_le_bytes.len(),
                 });
             }
+            let ordered_bytes =
+                swap_le_to_order(&entry.dtype, target_order, entry.native_le_bytes)?;
             written_vars.insert(var_key);
-            validated.push((h5_key, origin, slab_shape, entry.native_le_bytes));
+            validated.push((h5_key, origin, slab_shape, ordered_bytes));
         }
 
         let mut coord_written = false;
-        for (h5_key, origin, slab_shape, native_le_bytes) in validated {
+        for (h5_key, origin, slab_shape, ordered_bytes) in validated {
             self.h5
-                .write_slab(&h5_key, &origin, &slab_shape, native_le_bytes)
+                .write_slab(&h5_key, &origin, &slab_shape, ordered_bytes.as_ref())
                 .map_err(hdf5_error_to_unsupported)?;
             if h5_key == dim.scale_path {
                 coord_written = true;
@@ -748,7 +782,8 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.write_region_bytes(var_name, T::nc_type(), origin, shape, &le_bytes)
     }
 
-    /// Apply a chunk-scoped `region` update using raw native little-endian bytes.
+    /// Apply a chunk-scoped `region` update using raw native little-endian bytes,
+    /// transparently byte-swapping when the target dataset uses big-endian storage.
     pub fn write_region_bytes(
         &mut self,
         var_name: &str,
@@ -764,7 +799,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             .dataset_info(&h5_key)
             .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
             .clone();
-        validate_appender_dtype(&dtype, &info)?;
+        let target_order = validate_appender_dtype_and_order(&dtype, &info)?;
         let elem_size = nc4_hdf5_element_size(&dtype)?;
         let expected_bytes = require_usize(
             checked_mul_u64(
@@ -780,15 +815,105 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 actual: native_le_bytes.len(),
             });
         }
+        let ordered_bytes = swap_le_to_order(&dtype, target_order, native_le_bytes)?;
         self.h5
-            .write_slab(&h5_key, origin, shape, native_le_bytes)
+            .write_slab(&h5_key, origin, shape, ordered_bytes.as_ref())
             .map_err(hdf5_error_to_unsupported)?;
+        self.sync_grown_dims_after_write(&var_key, &h5_key)
+    }
+
+    /// Apply an in-place slice update to an `NC_STRING` variable without rewriting
+    /// untouched elements or chunks.
+    pub fn write_string_region(
+        &mut self,
+        var_name: &str,
+        origin: &[u64],
+        shape: &[u64],
+        values: &[String],
+    ) -> Result<()> {
+        let var_key = var_name.trim_matches('/').to_string();
+        let h5_key = self.h5_path_for(&var_key).to_string();
+        let info = self
+            .h5
+            .dataset_info(&h5_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
+            .clone();
+        if !matches!(
+            info.datatype,
+            H5Datatype::String {
+                size: H5StringSize::Variable,
+                ..
+            } | H5Datatype::VarLen {
+                kind: H5VarLenKind::String,
+                ..
+            }
+        ) {
+            return Err(Error::TypeMismatch {
+                expected: "String".into(),
+                actual: format!("{:?}", info.datatype),
+            });
+        }
+        let payloads: Vec<Vec<u8>> = values
+            .iter()
+            .map(|s| {
+                let mut buf = Vec::with_capacity(s.len() + 1);
+                buf.extend_from_slice(s.as_bytes());
+                buf.push(0);
+                buf
+            })
+            .collect();
+        self.h5
+            .write_vlen_slab(&h5_key, origin, shape, &payloads, 1)
+            .map_err(hdf5_error_to_unsupported)?;
+        self.sync_grown_dims_after_write(&var_key, &h5_key)
+    }
+
+    /// Apply an in-place slice update to an `NC_VLEN` variable using raw
+    /// little-endian element payloads per sequence, byte-swapping when needed.
+    pub fn write_vlen_region(
+        &mut self,
+        var_name: &str,
+        dtype: NcType,
+        origin: &[u64],
+        shape: &[u64],
+        payloads: &[Vec<u8>],
+    ) -> Result<()> {
+        let NcType::VLen { ref base } = dtype else {
+            return Err(Error::TypeMismatch {
+                expected: "VLen".into(),
+                actual: format!("{dtype:?}"),
+            });
+        };
+        let var_key = var_name.trim_matches('/').to_string();
+        let h5_key = self.h5_path_for(&var_key).to_string();
+        let info = self
+            .h5
+            .dataset_info(&h5_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
+            .clone();
+        let target_order = validate_appender_dtype_and_order(&dtype, &info)?;
+        let base_size = nc4_hdf5_element_size(base)?;
+        let ordered_payloads: Vec<Vec<u8>> = if target_order == H5ByteOrder::BigEndian {
+            payloads
+                .iter()
+                .map(|p| swap_le_to_order(base, target_order, p).map(Cow::into_owned))
+                .collect::<Result<_>>()?
+        } else {
+            payloads.to_vec()
+        };
+        self.h5
+            .write_vlen_slab(&h5_key, origin, shape, &ordered_payloads, base_size)
+            .map_err(hdf5_error_to_unsupported)?;
+        self.sync_grown_dims_after_write(&var_key, &h5_key)
+    }
+
+    fn sync_grown_dims_after_write(&mut self, var_key: &str, h5_key: &str) -> Result<()> {
         // Sync any unlimited dimensions (plus their scale/coord and sibling vars)
         // that grew during this region write.
         let mut grown = Vec::new();
         if let (Some(updated_info), Some(dnames)) = (
-            self.h5.dataset_info(&h5_key).cloned(),
-            self.var_dims.get(&var_key).cloned(),
+            self.h5.dataset_info(h5_key).cloned(),
+            self.var_dims.get(var_key).cloned(),
         ) {
             for (dname, &extent) in dnames.iter().zip(&updated_info.shape) {
                 if let Some(dim) = self.dims.get_mut(dname) {
@@ -800,7 +925,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             }
         }
         let mut skip = BTreeSet::new();
-        skip.insert(var_key.clone());
+        skip.insert(var_key.to_string());
         for dim in grown {
             if h5_key != dim.scale_path {
                 self.extend_coord_or_scale(&dim, dim.size)?;
@@ -838,6 +963,18 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         spec: &AppendVariableSpec,
         raw_le_bytes: Option<&[u8]>,
     ) -> Result<()> {
+        self.add_variable_raw_le_with_options(spec, raw_le_bytes, &[], NcEndianness::Little)
+    }
+
+    /// Add a brand-new variable with arbitrary HDF5 filters and explicit
+    /// on-disk byte order without rewriting existing variable chunks.
+    pub fn add_variable_raw_le_with_options(
+        &mut self,
+        spec: &AppendVariableSpec,
+        raw_le_bytes: Option<&[u8]>,
+        extra_filters: &[H5FilterDesc],
+        endianness: NcEndianness,
+    ) -> Result<()> {
         let var_key = validate_path_name(spec.name.clone(), "variable")?;
         if self.var_dims.contains_key(&var_key) {
             return Err(Error::InvalidDefinition(format!(
@@ -865,8 +1002,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             resolved_dims.push(dkey.to_string());
         }
 
+        let target_order = nc_endianness_to_hdf5(endianness);
         let elem_size = nc4_hdf5_element_size(&spec.dtype)?;
-        if let Some(bytes) = raw_le_bytes {
+        let ordered_raw = if let Some(bytes) = raw_le_bytes {
             let expected = require_usize(
                 checked_mul_u64(
                     checked_shape_elements(&shape, "new variable element count")?,
@@ -881,7 +1019,10 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                     actual: bytes.len(),
                 });
             }
-        }
+            Some(swap_le_to_order(&spec.dtype, target_order, bytes)?)
+        } else {
+            None
+        };
 
         let eff_fill_time = spec.fill_time.unwrap_or(match spec.fill_mode {
             NcFillMode::NoFill => NcFillTime::Never,
@@ -904,9 +1045,11 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             }
         }
         let effective_fill_bytes = if let Some(fv) = resolved_fill_le {
-            Some(fv)
+            Some(swap_le_to_order(&spec.dtype, target_order, &fv)?.into_owned())
+        } else if let Some(default_fv) = nc4_default_fill_bytes(&spec.dtype, eff_fill_time, None)? {
+            Some(swap_le_to_order(&spec.dtype, target_order, &default_fv)?.into_owned())
         } else {
-            nc4_default_fill_bytes(&spec.dtype, eff_fill_time, None)?
+            None
         };
         let var_parent = parent_group_path(&var_key);
         let var_leaf = path_leaf_name(&var_key);
@@ -923,9 +1066,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         } else {
             var_key.clone()
         };
+        let h5_dtype = nc_type_to_hdf5_with_order(&spec.dtype, target_order)?;
         let mut def =
-            StreamingDatasetDef::new(&h5_path, nc_type_to_hdf5(&spec.dtype)?, shape.clone())
-                .fill_time(fill_time);
+            StreamingDatasetDef::new(&h5_path, h5_dtype, shape.clone()).fill_time(fill_time);
         if let Some(fv) = effective_fill_bytes {
             def = def.fill_value(fv);
         }
@@ -943,7 +1086,10 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 .collect();
             def = def.max_shape(max_shape);
         }
-        let has_filters = spec.shuffle || spec.deflate_level.is_some() || spec.fletcher32;
+        let has_filters = spec.shuffle
+            || spec.deflate_level.is_some()
+            || spec.fletcher32
+            || !extra_filters.is_empty();
         let is_unlim_flags: Vec<bool> = resolved_dims
             .iter()
             .map(|d| self.dims[d].is_unlimited)
@@ -977,6 +1123,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 client_data: vec![u32::from(level)],
             });
         }
+        for flt in extra_filters {
+            def = def.filter(flt.clone());
+        }
         if spec.fletcher32 {
             def = def.filter(H5FilterDesc {
                 id: H5_FILTER_FLETCHER32,
@@ -1006,7 +1155,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
 
         let var_addr = self
             .h5
-            .add_dataset(&def, raw_le_bytes, &scale_addrs)
+            .add_dataset(&def, ordered_raw.as_deref(), &scale_addrs)
             .map_err(hdf5_error_to_unsupported)?;
         for (dim_idx, dkey) in resolved_dims.iter().enumerate() {
             let scale_path = self.dims[dkey].scale_path.clone();
@@ -1215,64 +1364,239 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
     }
 }
 
-fn validate_appender_dtype(dtype: &NcType, info: &ExistingDatasetInfo) -> Result<()> {
-    let expected = nc_type_to_hdf5(dtype)?;
+fn h5_datatype_byte_order(dt: &H5Datatype) -> H5ByteOrder {
+    match dt {
+        H5Datatype::FixedPoint { byte_order, .. }
+        | H5Datatype::FloatingPoint { byte_order, .. } => *byte_order,
+        H5Datatype::Enum { base, .. }
+        | H5Datatype::VarLen { base, .. }
+        | H5Datatype::Array { base, .. } => h5_datatype_byte_order(base),
+        H5Datatype::Compound { fields, .. } => {
+            fields.first().map_or(H5ByteOrder::LittleEndian, |f| {
+                h5_datatype_byte_order(&f.datatype)
+            })
+        }
+        _ => H5ByteOrder::LittleEndian,
+    }
+}
+
+fn validate_appender_dtype_and_order(
+    dtype: &NcType,
+    info: &ExistingDatasetInfo,
+) -> Result<H5ByteOrder> {
+    let target_order = h5_datatype_byte_order(&info.datatype);
+    let expected = nc_type_to_hdf5_with_order(dtype, target_order)?;
     if expected != info.datatype {
         return Err(Error::TypeMismatch {
             expected: format!("{:?}", info.datatype),
             actual: format!("{dtype:?}"),
         });
     }
-    Ok(())
+    Ok(target_order)
+}
+
+fn swap_le_to_order<'a>(
+    dtype: &NcType,
+    order: H5ByteOrder,
+    bytes: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
+    if order != H5ByteOrder::BigEndian || bytes.is_empty() {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    match dtype {
+        NcType::Byte
+        | NcType::UByte
+        | NcType::Char
+        | NcType::String
+        | NcType::VLen { .. }
+        | NcType::Opaque { .. } => Ok(Cow::Borrowed(bytes)),
+        NcType::Enum { base, .. } | NcType::Array { base, .. } => {
+            swap_le_to_order(base, order, bytes)
+        }
+        other => convert_classic_be_data_to_hdf5_le(other, bytes).map(Cow::Owned),
+    }
+}
+
+fn decode_enum_member_value(
+    base: &NcType,
+    raw: &[u8],
+    order: H5ByteOrder,
+) -> Option<NcIntegerValue> {
+    let mut buf = raw.to_vec();
+    if order == H5ByteOrder::BigEndian {
+        buf.reverse();
+    }
+    match (base, buf.as_slice()) {
+        (NcType::Byte, [b]) => Some(NcIntegerValue::I8(i8::from_le_bytes([*b]))),
+        (NcType::UByte, [b]) => Some(NcIntegerValue::U8(*b)),
+        (NcType::Short, b) => Some(NcIntegerValue::I16(i16::from_le_bytes(b.try_into().ok()?))),
+        (NcType::UShort, b) => Some(NcIntegerValue::U16(u16::from_le_bytes(b.try_into().ok()?))),
+        (NcType::Int, b) => Some(NcIntegerValue::I32(i32::from_le_bytes(b.try_into().ok()?))),
+        (NcType::UInt, b) => Some(NcIntegerValue::U32(u32::from_le_bytes(b.try_into().ok()?))),
+        (NcType::Int64, b) => Some(NcIntegerValue::I64(i64::from_le_bytes(b.try_into().ok()?))),
+        (NcType::UInt64, b) => Some(NcIntegerValue::U64(u64::from_le_bytes(b.try_into().ok()?))),
+        _ => None,
+    }
+}
+
+fn hdf5_datatype_to_nc_type(dt: &H5Datatype) -> Option<NcType> {
+    match dt {
+        H5Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            ..
+        } => Some(NcType::Byte),
+        H5Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            ..
+        } => Some(NcType::UByte),
+        H5Datatype::FixedPoint {
+            size: 2,
+            signed: true,
+            ..
+        } => Some(NcType::Short),
+        H5Datatype::FixedPoint {
+            size: 2,
+            signed: false,
+            ..
+        } => Some(NcType::UShort),
+        H5Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            ..
+        } => Some(NcType::Int),
+        H5Datatype::FixedPoint {
+            size: 4,
+            signed: false,
+            ..
+        } => Some(NcType::UInt),
+        H5Datatype::FixedPoint {
+            size: 8,
+            signed: true,
+            ..
+        } => Some(NcType::Int64),
+        H5Datatype::FixedPoint {
+            size: 8,
+            signed: false,
+            ..
+        } => Some(NcType::UInt64),
+        H5Datatype::FloatingPoint { size: 4, .. } => Some(NcType::Float),
+        H5Datatype::FloatingPoint { size: 8, .. } => Some(NcType::Double),
+        H5Datatype::String {
+            size: H5StringSize::Fixed(1),
+            ..
+        } => Some(NcType::Char),
+        H5Datatype::String {
+            size: H5StringSize::Variable,
+            ..
+        } => Some(NcType::String),
+        H5Datatype::Opaque { size, tag } => Some(NcType::Opaque {
+            size: *size,
+            tag: tag.clone(),
+        }),
+        H5Datatype::VarLen {
+            kind: H5VarLenKind::String,
+            ..
+        } => Some(NcType::String),
+        H5Datatype::VarLen {
+            kind: H5VarLenKind::Sequence,
+            base,
+            ..
+        } => Some(NcType::VLen {
+            base: Box::new(hdf5_datatype_to_nc_type(base)?),
+        }),
+        H5Datatype::Enum { base, members } => {
+            let nc_base = hdf5_datatype_to_nc_type(base)?;
+            let order = h5_datatype_byte_order(base);
+            let mut nc_members = Vec::with_capacity(members.len());
+            for m in members {
+                nc_members.push(NcEnumMember {
+                    name: m.name.clone(),
+                    value: decode_enum_member_value(&nc_base, &m.value, order)?,
+                });
+            }
+            Some(NcType::Enum {
+                base: Box::new(nc_base),
+                members: nc_members,
+            })
+        }
+        H5Datatype::Compound { size, fields } => {
+            let mut nc_fields = Vec::with_capacity(fields.len());
+            for f in fields {
+                nc_fields.push(NcCompoundField {
+                    name: f.name.clone(),
+                    offset: u64::from(f.byte_offset),
+                    dtype: hdf5_datatype_to_nc_type(&f.datatype)?,
+                });
+            }
+            Some(NcType::Compound {
+                size: *size,
+                fields: nc_fields,
+            })
+        }
+        H5Datatype::Array { base, dims } => Some(NcType::Array {
+            base: Box::new(hdf5_datatype_to_nc_type(base)?),
+            dims: dims.clone(),
+        }),
+        _ => None,
+    }
 }
 
 fn default_native_fill_for_h5_dtype(dtype: &H5Datatype) -> Option<Vec<u8>> {
-    match dtype {
+    let mut bytes = match dtype {
         H5Datatype::FixedPoint {
             size: 1,
             signed: true,
             ..
-        } => Some(vec![NC_FILL_BYTE as u8]),
+        } => vec![NC_FILL_BYTE as u8],
         H5Datatype::FixedPoint {
             size: 1,
             signed: false,
             ..
-        } => Some(vec![NC_FILL_UBYTE]),
+        } => vec![NC_FILL_UBYTE],
         H5Datatype::FixedPoint {
             size: 2,
             signed: true,
             ..
-        } => Some(NC_FILL_SHORT.to_le_bytes().to_vec()),
+        } => NC_FILL_SHORT.to_le_bytes().to_vec(),
         H5Datatype::FixedPoint {
             size: 2,
             signed: false,
             ..
-        } => Some(NC_FILL_USHORT.to_le_bytes().to_vec()),
+        } => NC_FILL_USHORT.to_le_bytes().to_vec(),
         H5Datatype::FixedPoint {
             size: 4,
             signed: true,
             ..
-        } => Some(NC_FILL_INT.to_le_bytes().to_vec()),
+        } => NC_FILL_INT.to_le_bytes().to_vec(),
         H5Datatype::FixedPoint {
             size: 4,
             signed: false,
             ..
-        } => Some(NC_FILL_UINT.to_le_bytes().to_vec()),
+        } => NC_FILL_UINT.to_le_bytes().to_vec(),
         H5Datatype::FixedPoint {
             size: 8,
             signed: true,
             ..
-        } => Some(NC_FILL_INT64.to_le_bytes().to_vec()),
+        } => NC_FILL_INT64.to_le_bytes().to_vec(),
         H5Datatype::FixedPoint {
             size: 8,
             signed: false,
             ..
-        } => Some(NC_FILL_UINT64.to_le_bytes().to_vec()),
-        H5Datatype::FloatingPoint { size: 4, .. } => Some(NC_FILL_FLOAT.to_le_bytes().to_vec()),
-        H5Datatype::FloatingPoint { size: 8, .. } => Some(NC_FILL_DOUBLE.to_le_bytes().to_vec()),
-        H5Datatype::String { .. } => Some(vec![NC_FILL_CHAR]),
-        _ => None,
+        } => NC_FILL_UINT64.to_le_bytes().to_vec(),
+        H5Datatype::FloatingPoint { size: 4, .. } => NC_FILL_FLOAT.to_le_bytes().to_vec(),
+        H5Datatype::FloatingPoint { size: 8, .. } => NC_FILL_DOUBLE.to_le_bytes().to_vec(),
+        H5Datatype::String {
+            size: H5StringSize::Fixed(1),
+            ..
+        } => vec![NC_FILL_CHAR],
+        _ => return None,
+    };
+    if h5_datatype_byte_order(dtype) == H5ByteOrder::BigEndian && bytes.len() > 1 {
+        bytes.reverse();
     }
+    Some(bytes)
 }
 
 fn repeat_fill_pattern(elem_count: usize, pattern: &[u8]) -> Vec<u8> {
