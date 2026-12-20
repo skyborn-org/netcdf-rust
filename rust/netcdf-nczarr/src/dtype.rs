@@ -62,7 +62,8 @@ impl ZarrDType {
             Self::Int16 | Self::UInt16 => 2,
             Self::Int32 | Self::UInt32 | Self::Float32 => 4,
             Self::Int64 | Self::UInt64 | Self::Float64 => 8,
-            Self::FixedBytes(n) | Self::FixedString(n) => *n,
+            Self::FixedBytes(n) => *n,
+            Self::FixedString(n) => n.saturating_mul(4),
             Self::VLenString => 0,
         }
     }
@@ -98,6 +99,11 @@ impl ZarrDType {
             s if s.starts_with('U') => {
                 let n: usize = s[1..].parse().map_err(|_| {
                     Error::UnsupportedType(format!("invalid fixed string dtype '{spec}'"))
+                })?;
+                n.checked_mul(4).ok_or_else(|| {
+                    Error::UnsupportedType(format!(
+                        "fixed string dtype '{spec}' byte size overflows usize"
+                    ))
                 })?;
                 Self::FixedString(n)
             }
@@ -239,7 +245,8 @@ impl ZarrDType {
             Self::Float32 => NC_FILL_FLOAT.to_le_bytes().to_vec(),
             Self::Float64 => NC_FILL_DOUBLE.to_le_bytes().to_vec(),
             Self::FixedBytes(1) => vec![NC_FILL_CHAR],
-            Self::FixedBytes(n) | Self::FixedString(n) => vec![0u8; *n],
+            Self::FixedBytes(n) => vec![0u8; *n],
+            Self::FixedString(n) => vec![0u8; n.saturating_mul(4)],
             Self::VLenString => Vec::new(),
         }
     }
@@ -250,49 +257,60 @@ impl ZarrDType {
             return Ok(vec![0u8; self.byte_size()]);
         }
         match self {
-            Self::Bool => Ok(vec![u8::from(val.as_bool().unwrap_or(false))]),
-            Self::Int8 => Ok(json_to_i64(val)
-                .map(|v| (v as i8).to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0])),
-            Self::UInt8 => Ok(json_to_u64(val)
-                .map(|v| (v as u8).to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0])),
-            Self::Int16 => Ok(json_to_i64(val)
-                .map(|v| (v as i16).to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0; 2])),
-            Self::UInt16 => Ok(json_to_u64(val)
-                .map(|v| (v as u16).to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0; 2])),
-            Self::Int32 => Ok(json_to_i64(val)
-                .map(|v| (v as i32).to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0; 4])),
-            Self::UInt32 => Ok(json_to_u64(val)
-                .map(|v| (v as u32).to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0; 4])),
-            Self::Int64 => Ok(json_to_i64(val)
-                .map(|v| v.to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0; 8])),
-            Self::UInt64 => Ok(json_to_u64(val)
-                .map(|v| v.to_le_bytes().to_vec())
-                .unwrap_or_else(|| vec![0; 8])),
+            Self::Bool => {
+                let b = val.as_bool().ok_or_else(|| {
+                    Error::InvalidMetadata(format!("invalid bool fill_value: {val}"))
+                })?;
+                Ok(vec![u8::from(b)])
+            }
+            Self::Int8 => Ok(require_i_fill::<i8>(val, "int8")?.to_le_bytes().to_vec()),
+            Self::UInt8 => Ok(require_u_fill::<u8>(val, "uint8")?.to_le_bytes().to_vec()),
+            Self::Int16 => Ok(require_i_fill::<i16>(val, "int16")?.to_le_bytes().to_vec()),
+            Self::UInt16 => Ok(require_u_fill::<u16>(val, "uint16")?.to_le_bytes().to_vec()),
+            Self::Int32 => Ok(require_i_fill::<i32>(val, "int32")?.to_le_bytes().to_vec()),
+            Self::UInt32 => Ok(require_u_fill::<u32>(val, "uint32")?.to_le_bytes().to_vec()),
+            Self::Int64 => Ok(require_i_fill::<i64>(val, "int64")?.to_le_bytes().to_vec()),
+            Self::UInt64 => Ok(require_u_fill::<u64>(val, "uint64")?.to_le_bytes().to_vec()),
             Self::Float32 => {
-                let f = json_to_f64(val)? as f32;
+                let f = json_to_f32(val)?;
                 Ok(f.to_le_bytes().to_vec())
             }
             Self::Float64 => {
                 let f = json_to_f64(val)?;
                 Ok(f.to_le_bytes().to_vec())
             }
-            Self::FixedBytes(n) | Self::FixedString(n) => {
+            Self::FixedBytes(n) => {
+                let s = val.as_str().ok_or_else(|| {
+                    Error::InvalidMetadata(format!("invalid fixed-bytes fill_value: {val}"))
+                })?;
                 let mut out = vec![0u8; *n];
-                if let Some(s) = val.as_str() {
-                    let bytes = s.as_bytes();
-                    let copy = bytes.len().min(*n);
-                    out[..copy].copy_from_slice(&bytes[..copy]);
+                let bytes = s.as_bytes();
+                let copy = bytes.len().min(*n);
+                out[..copy].copy_from_slice(&bytes[..copy]);
+                Ok(out)
+            }
+            Self::FixedString(n) => {
+                let s = val.as_str().ok_or_else(|| {
+                    Error::InvalidMetadata(format!("invalid fixed-string fill_value: {val}"))
+                })?;
+                let byte_len = n.checked_mul(4).ok_or_else(|| {
+                    Error::InvalidMetadata("fixed-string fill_value byte size overflow".into())
+                })?;
+                let mut out = vec![0u8; byte_len];
+                for (i, ch) in s.chars().take(*n).enumerate() {
+                    let off = i * 4;
+                    out[off..off + 4].copy_from_slice(&(ch as u32).to_le_bytes());
                 }
                 Ok(out)
             }
-            Self::VLenString => Ok(Vec::new()),
+            Self::VLenString => {
+                if !val.is_string() {
+                    return Err(Error::InvalidMetadata(format!(
+                        "invalid string fill_value: {val}"
+                    )));
+                }
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -325,14 +343,38 @@ impl ZarrDType {
                 ]);
                 encode_f64_json(v)
             }
-            Self::FixedBytes(_) | Self::FixedString(_) => Value::String(
+            Self::FixedBytes(_) => Value::String(
                 String::from_utf8_lossy(raw)
                     .trim_end_matches('\0')
                     .to_string(),
             ),
+            Self::FixedString(_) => {
+                let decoded: String = raw
+                    .chunks_exact(4)
+                    .map(|c| {
+                        let code = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+                    })
+                    .collect();
+                Value::String(decoded.trim_end_matches('\0').to_string())
+            }
             Self::VLenString => Value::String(String::new()),
         }
     }
+}
+
+fn require_i_fill<T: TryFrom<i64>>(val: &Value, label: &str) -> Result<T> {
+    let v = json_to_i64(val)
+        .ok_or_else(|| Error::InvalidMetadata(format!("invalid {label} fill_value: {val}")))?;
+    T::try_from(v)
+        .map_err(|_| Error::InvalidMetadata(format!("{label} fill_value {v} out of range")))
+}
+
+fn require_u_fill<T: TryFrom<u64>>(val: &Value, label: &str) -> Result<T> {
+    let v = json_to_u64(val)
+        .ok_or_else(|| Error::InvalidMetadata(format!("invalid {label} fill_value: {val}")))?;
+    T::try_from(v)
+        .map_err(|_| Error::InvalidMetadata(format!("{label} fill_value {v} out of range")))
 }
 
 fn json_to_i64(val: &Value) -> Option<i64> {
@@ -345,19 +387,49 @@ fn json_to_u64(val: &Value) -> Option<u64> {
         .or_else(|| val.as_i64().and_then(|i| u64::try_from(i).ok()))
 }
 
+fn parse_special_float_str(s: &str) -> Option<f64> {
+    match s {
+        "NaN" | "nan" => Some(f64::NAN),
+        "Infinity" | "+Infinity" | "inf" => Some(f64::INFINITY),
+        "-Infinity" | "-inf" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
+fn json_to_f32(val: &Value) -> Result<f32> {
+    if let Some(u) = val.as_u64() {
+        return Ok(u as f32);
+    }
+    if let Some(i) = val.as_i64() {
+        return Ok(i as f32);
+    }
+    if let Some(f) = val.as_f64() {
+        return Ok(f as f32);
+    }
+    if let Some(s) = val.as_str() {
+        if let Some(special) = parse_special_float_str(s) {
+            return Ok(special as f32);
+        }
+        return s
+            .parse::<f32>()
+            .map_err(|_| Error::InvalidMetadata(format!("invalid float fill_value '{s}'")));
+    }
+    Err(Error::InvalidMetadata(format!(
+        "invalid float fill_value: {val}"
+    )))
+}
+
 fn json_to_f64(val: &Value) -> Result<f64> {
     if let Some(f) = val.as_f64() {
         return Ok(f);
     }
     if let Some(s) = val.as_str() {
-        return match s {
-            "NaN" | "nan" => Ok(f64::NAN),
-            "Infinity" | "+Infinity" | "inf" => Ok(f64::INFINITY),
-            "-Infinity" | "-inf" => Ok(f64::NEG_INFINITY),
-            other => other
-                .parse::<f64>()
-                .map_err(|_| Error::InvalidMetadata(format!("invalid float fill_value '{other}'"))),
-        };
+        if let Some(special) = parse_special_float_str(s) {
+            return Ok(special);
+        }
+        return s
+            .parse::<f64>()
+            .map_err(|_| Error::InvalidMetadata(format!("invalid float fill_value '{s}'")));
     }
     Err(Error::InvalidMetadata(format!(
         "invalid float fill_value: {val}"
@@ -447,18 +519,21 @@ fn numeric_slice_to_nc_attr(vals: &[Value], type_hint: Option<&str>) -> NcAttrVa
         Some("<u8") | Some(">u8") => {
             NcAttrValue::UInt64s(vals.iter().filter_map(json_to_u64).collect())
         }
-        Some("<f4") | Some(">f4") => NcAttrValue::Floats(
-            vals.iter()
-                .filter_map(|v| json_to_f64(v).ok())
-                .map(|x| x as f32)
-                .collect(),
-        ),
+        Some("<f4") | Some(">f4") => {
+            NcAttrValue::Floats(vals.iter().filter_map(|v| json_to_f32(v).ok()).collect())
+        }
         Some("<f8") | Some(">f8") => {
             NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
         }
         _ => {
             if vals.iter().all(|v| v.is_i64() || v.is_u64()) {
-                NcAttrValue::Int64s(vals.iter().filter_map(json_to_i64).collect())
+                if vals.iter().all(|v| v.as_i64().is_some()) {
+                    NcAttrValue::Int64s(vals.iter().filter_map(json_to_i64).collect())
+                } else if vals.iter().all(|v| json_to_u64(v).is_some()) {
+                    NcAttrValue::UInt64s(vals.iter().filter_map(json_to_u64).collect())
+                } else {
+                    NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
+                }
             } else {
                 NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
             }

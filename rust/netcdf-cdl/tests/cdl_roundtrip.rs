@@ -548,3 +548,450 @@ data:
         .collect();
     assert_eq!(vals, vec![1.0, -99.0, 3.0]);
 }
+
+#[test]
+fn identifier_escaping_roundtrips_digits_keywords_and_special_chars() {
+    let mut builder = netcdf_writer::NcFileBuilder::new();
+    let d1 = builder.add_dimension("123dim", 2).unwrap();
+    let v_digit = builder.add_variable::<i32>("123var", &[d1]).unwrap();
+    let v_data = builder.add_variable::<i32>("data", &[d1]).unwrap();
+    let v_amp = builder.add_variable::<i32>("a&b", &[d1]).unwrap();
+    let v_star = builder.add_variable::<i32>("a*b", &[d1]).unwrap();
+    let v_bracket = builder.add_variable::<i32>("a[0]", &[d1]).unwrap();
+    builder.write_variable(v_digit, &[1, 2]).unwrap();
+    builder.write_variable(v_data, &[3, 4]).unwrap();
+    builder.write_variable(v_amp, &[5, 6]).unwrap();
+    builder.write_variable(v_star, &[7, 8]).unwrap();
+    builder.write_variable(v_bracket, &[9, 10]).unwrap();
+
+    let (_, raw_bytes) = builder
+        .to_vec(netcdf_writer::NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        })
+        .unwrap();
+    let nc = NcFile::from_bytes(&raw_bytes).unwrap();
+    let dumped = dump_to_string(
+        &nc,
+        &DumpOptions {
+            dataset_name: Some("group".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dumped.contains("netcdf \\group {"));
+    assert!(dumped.contains("\\123dim = 2 ;"));
+    assert!(dumped.contains("int \\123var(\\123dim) ;"));
+    assert!(dumped.contains("int \\data(\\123dim) ;"));
+    assert!(dumped.contains("a\\&b"));
+    assert!(dumped.contains("a\\*b"));
+    assert!(dumped.contains("a\\[0\\]"));
+
+    let (_, rt_bytes) = compile_cdl_to_bytes(&dumped, Some(NcWriteFormat::Classic)).unwrap();
+    let nc_rt = NcFile::from_bytes(&rt_bytes).unwrap();
+    for (name, expected) in [
+        ("123var", vec![1i32, 2]),
+        ("data", vec![3, 4]),
+        ("a&b", vec![5, 6]),
+        ("a*b", vec![7, 8]),
+        ("a[0]", vec![9, 10]),
+    ] {
+        let got: Vec<i32> = nc_rt
+            .read_variable::<i32>(name)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(got, expected, "round-trip mismatch for {name:?}");
+    }
+}
+
+#[test]
+fn single_precision_float_literals_avoid_double_rounding() {
+    let mid_lit = "1.0000000596046447753906250000000000000000000001";
+    let expected_mid = mid_lit.parse::<f32>().unwrap();
+    let double_rounded = (mid_lit.parse::<f64>().unwrap()) as f32;
+    assert_ne!(
+        expected_mid.to_bits(),
+        double_rounded.to_bits(),
+        "test literal must exhibit f64->f32 double rounding"
+    );
+    let subnormal_lit = "1.401298464324817e-45";
+    let expected_sub = subnormal_lit.parse::<f32>().unwrap();
+    assert_eq!(expected_sub.to_bits(), 1);
+
+    let cdl = format!(
+        r#"
+netcdf f32_exact {{
+dimensions:
+  n = 4 ;
+variables:
+  float v(n) ;
+    v:attr_suffixed = {mid_lit}f ;
+    float v:attr_typed = {mid_lit} ;
+data:
+  v = {mid_lit}f, {mid_lit}, -{mid_lit}f, {subnormal_lit}f ;
+}}
+"#
+    );
+    let (_, bytes) = compile_cdl_to_bytes(&cdl, Some(NcWriteFormat::Classic)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    let got: Vec<f32> = nc.read_variable::<f32>("v").unwrap().into_iter().collect();
+    assert_eq!(got[0].to_bits(), expected_mid.to_bits());
+    assert_eq!(got[1].to_bits(), expected_mid.to_bits());
+    assert_eq!(got[2].to_bits(), (-expected_mid).to_bits());
+    assert_eq!(got[3].to_bits(), expected_sub.to_bits());
+    match &nc
+        .variable("v")
+        .unwrap()
+        .attribute("attr_suffixed")
+        .unwrap()
+        .value
+    {
+        NcAttrValue::Floats(vals) => assert_eq!(vals[0].to_bits(), expected_mid.to_bits()),
+        other => panic!("unexpected attr_suffixed: {other:?}"),
+    }
+    match &nc
+        .variable("v")
+        .unwrap()
+        .attribute("attr_typed")
+        .unwrap()
+        .value
+    {
+        NcAttrValue::Floats(vals) => assert_eq!(vals[0].to_bits(), expected_mid.to_bits()),
+        other => panic!("unexpected attr_typed: {other:?}"),
+    }
+}
+
+#[test]
+#[cfg(feature = "netcdf4")]
+fn storage_and_endianness_virtual_attributes_enforced() {
+    // `_Storage = "compact"` is rejected explicitly.
+    let compact = r#"
+netcdf c {
+dimensions:
+  n = 2 ;
+variables:
+  int x(n) ;
+    x:_Storage = "compact" ;
+}
+"#;
+    assert!(compile_cdl_to_bytes(compact, Some(NcWriteFormat::Nc4)).is_err());
+
+    // `_Storage = "contiguous"` conflicting with `_ChunkSizes` is rejected.
+    let conflict = r#"
+netcdf c {
+dimensions:
+  n = 4 ;
+variables:
+  int x(n) ;
+    x:_Storage = "contiguous" ;
+    x:_ChunkSizes = 2 ;
+}
+"#;
+    assert!(compile_cdl_to_bytes(conflict, Some(NcWriteFormat::Nc4)).is_err());
+
+    // `_Storage = "chunked"` without `_ChunkSizes` actually creates chunked storage.
+    let chunked_auto = r#"
+netcdf c {
+dimensions:
+  n = 8 ;
+variables:
+  int x(n) ;
+    x:_Storage = "chunked" ;
+    x:_Endianness = "little" ;
+data:
+  x = 1, 2, 3, 4, 5, 6, 7, 8 ;
+}
+"#;
+    let (_, bytes) = compile_cdl_to_bytes(chunked_auto, None).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    let info = nc.variable_storage_info("x").unwrap();
+    assert_eq!(info.layout, NcStorageLayout::Chunked);
+    assert_eq!(info.endianness, Some(NcByteOrder::Little));
+
+    // `_Endianness = "big"` on NC4 (little-endian writer) is rejected.
+    let big_nc4 = r#"
+netcdf c {
+dimensions:
+  n = 4 ;
+variables:
+  int x(n) ;
+    x:_Storage = "contiguous" ;
+    x:_Endianness = "big" ;
+}
+"#;
+    assert!(compile_cdl_to_bytes(big_nc4, None).is_err());
+
+    // `_Endianness = "little"` on Classic (big-endian format) is rejected; "big" and "native" succeed.
+    let little_classic = r#"
+netcdf c {
+dimensions:
+  n = 2 ;
+variables:
+  int x(n) ;
+    x:_Endianness = "little" ;
+}
+"#;
+    assert!(compile_cdl_to_bytes(little_classic, Some(NcWriteFormat::Classic)).is_err());
+
+    let big_classic = r#"
+netcdf c {
+dimensions:
+  n = 2 ;
+variables:
+  int x(n) ;
+    x:_Endianness = "big" ;
+data:
+  x = 1, 2 ;
+}
+"#;
+    assert!(compile_cdl_to_bytes(big_classic, Some(NcWriteFormat::Classic)).is_ok());
+
+    let chunked_classic = r#"
+netcdf c {
+dimensions:
+  n = 2 ;
+variables:
+  int x(n) ;
+    x:_Storage = "chunked" ;
+}
+"#;
+    assert!(compile_cdl_to_bytes(chunked_classic, Some(NcWriteFormat::Classic)).is_err());
+}
+
+#[test]
+#[cfg(feature = "netcdf4")]
+fn omitted_fixed_variables_prefill_primitives_and_udts() {
+    let cdl = r#"
+netcdf prefill_all {
+types:
+  byte enum flag_t {Off = 0, On = 1} ;
+  compound rec_t {
+    int id ;
+    float val ;
+  } ;
+  int(*) seq_t ;
+  opaque(3) raw_t ;
+dimensions:
+  r = 100 ;
+  c = 50 ;
+  n = 4 ;
+variables:
+  int grid(r, c) ;
+    grid:_FillValue = -77 ;
+  flag_t flags(n) ;
+  rec_t recs(n) ;
+  seq_t seqs(n) ;
+  raw_t raws(n) ;
+}
+"#;
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Nc4)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    let grid: Vec<i32> = nc
+        .read_variable::<i32>("grid")
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(grid.len(), 5000);
+    assert!(grid.iter().all(|&v| v == -77));
+
+    assert_eq!(nc.read_variable_user_defined("flags").unwrap().len(), 4);
+    assert_eq!(nc.read_variable_user_defined("recs").unwrap().len(), 4);
+    assert_eq!(nc.read_variable_user_defined("seqs").unwrap().len(), 4);
+    assert_eq!(nc.read_variable_user_defined("raws").unwrap().len(), 4);
+}
+
+#[test]
+#[cfg(feature = "cf")]
+fn cf_iso_time_masks_fill_and_missing_and_pads_negative_years() {
+    let cdl = r#"
+netcdf iso_edge {
+dimensions:
+  t = 4 ;
+variables:
+  double time(t) ;
+    time:units = "days since 0000-01-01 00:00:00" ;
+    time:calendar = "proleptic_gregorian" ;
+    time:_FillValue = -999.0 ;
+    time:missing_value = -888.0, -777.0 ;
+data:
+  time = -366.0, -999.0, -888.0, 0.0 ;
+}
+"#;
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Classic)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+
+    let dumped_cdl = dump_to_string(
+        &nc,
+        &DumpOptions {
+            iso_times: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        dumped_cdl.contains("\"-0002-12-31\""),
+        "expected sign-padded negative year, got:\n{dumped_cdl}"
+    );
+    assert!(
+        dumped_cdl.contains("time = \"-0002-12-31\", _, _, \"0000-01-01\" ;"),
+        "expected masked fill/missing entries, got:\n{dumped_cdl}"
+    );
+
+    let dumped_json = dump_to_string(
+        &nc,
+        &DumpOptions {
+            format: DumpFormat::Json,
+            iso_times: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        dumped_json.contains("[\"-0002-12-31\", null, null, \"0000-01-01\"]"),
+        "unexpected JSON iso_times:\n{dumped_json}"
+    );
+
+    let dumped_ncml = dump_to_string(
+        &nc,
+        &DumpOptions {
+            format: DumpFormat::Ncml,
+            iso_times: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        dumped_ncml.contains("-0002-12-31|_|_|0000-01-01"),
+        "unexpected NcML iso_times:\n{dumped_ncml}"
+    );
+}
+
+#[test]
+fn multidimensional_braced_primitive_literals_and_scalar_rejection() {
+    let cdl = r#"
+netcdf braced {
+dimensions:
+  r = 2 ;
+  c = 2 ;
+  w = 3 ;
+variables:
+  int mat(r, c) ;
+  int mat2(r, c) ;
+  char labels(r, w) ;
+data:
+  mat = {1, 2}, {3, 4} ;
+  mat2 = {{5, 6}, {7, 8}} ;
+  labels = {"ab", "cd"} ;
+}
+"#;
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Classic)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        nc.read_variable::<i32>("mat")
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        nc.read_variable::<i32>("mat2")
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![5, 6, 7, 8]
+    );
+    assert_eq!(
+        nc.read_variable_as_strings("labels").unwrap(),
+        vec!["ab".to_string(), "cd".to_string()]
+    );
+
+    let bad_scalar = "netcdf s {\nvariables:\n  int a;\ndata:\n  a = {1};\n}\n";
+    let err = compile_cdl_to_bytes(bad_scalar, Some(NcWriteFormat::Classic)).unwrap_err();
+    assert!(err.to_string().contains("scalar"));
+
+    let bad_depth =
+        "netcdf d {\ndimensions:\n  r = 2;\nvariables:\n  int a(r);\ndata:\n  a = {{1, 2}};\n}\n";
+    let err2 = compile_cdl_to_bytes(bad_depth, Some(NcWriteFormat::Classic)).unwrap_err();
+    assert!(err2.to_string().contains("nesting depth"));
+}
+
+#[test]
+#[cfg(feature = "netcdf4")]
+fn ncml_multi_string_separator_avoids_pipe_collision_and_streams_large_string_vars() {
+    let mut builder = netcdf_writer::NcFileBuilder::new();
+    let n_attr = builder.add_dimension("n", 3).unwrap();
+    let big_r = builder.add_dimension("big_r", 1200).unwrap();
+    let big_w = builder.add_dimension("big_w", 4).unwrap();
+    let v_str = builder.add_string_variable("tags", &[n_attr]).unwrap();
+    let v_char = builder
+        .add_char_variable("ctags", &[n_attr, big_w])
+        .unwrap();
+    let v_big_str = builder.add_string_variable("big_tags", &[big_r]).unwrap();
+    let v_big_char = builder
+        .add_char_variable("big_char", &[big_r, big_w])
+        .unwrap();
+    builder
+        .add_attribute(
+            "pipe_attr",
+            NcAttrValue::Strings(vec!["a|b".into(), "c,d".into(), "e&f".into()]),
+        )
+        .unwrap();
+    builder
+        .write_string_variable(v_str, &["x|y", "z,w", "p;q"])
+        .unwrap();
+    builder
+        .write_char_variable_strings(v_char, &["a|b", "c|d", "e,f"])
+        .unwrap();
+    let big_strs: Vec<String> = (0..1200).map(|i| format!("s{i}")).collect();
+    let big_chars: Vec<String> = (0..1200).map(|i| format!("{:04}", i % 10000)).collect();
+    builder.write_string_variable(v_big_str, &big_strs).unwrap();
+    builder
+        .write_char_variable_strings(v_big_char, &big_chars)
+        .unwrap();
+
+    let (_, bytes) = builder
+        .to_vec(netcdf_writer::NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        })
+        .unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    let ncml = dump_to_string(
+        &nc,
+        &DumpOptions {
+            format: DumpFormat::Ncml,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // `pipe_attr` contains `|`, `,`, `&`, so separator must avoid all of them (and `;`).
+    let attr_line = ncml
+        .lines()
+        .find(|l| l.contains("name=\"pipe_attr\""))
+        .expect("missing pipe_attr line");
+    let sep = attr_line
+        .split("separator=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(
+        !matches!(sep, "|" | "," | "&" | ";"),
+        "bad separator {sep:?}"
+    );
+    assert!(ncml.contains("big_tags") && ncml.contains("s1199"));
+    assert!(ncml.contains("big_char") && ncml.contains("1199"));
+    // Verify `tags` separator avoids `|`, `,`, and `;`.
+    let tags_block = ncml.split("name=\"tags\"").nth(1).unwrap();
+    let tags_sep = tags_block
+        .split("separator=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(
+        !matches!(tags_sep, "|" | "," | "&" | ";"),
+        "bad tags separator {tags_sep:?}"
+    );
+}

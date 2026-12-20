@@ -256,13 +256,29 @@ fn parse_v3_array(
         None => vec![0u8; dtype.byte_size()],
     };
 
-    let mut codecs = Vec::new();
+    let mut pre_codecs = Vec::new();
+    let mut post_codecs = Vec::new();
     let mut sharding = None;
+    let mut seen_bytes = false;
     let mut endian = Endian::Little;
     if let Some(arr) = doc.get("codecs").and_then(Value::as_array) {
         for item in arr {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
             if name == "sharding_indexed" {
+                if sharding.is_some() {
+                    return Err(Error::InvalidMetadata(format!(
+                        "{label}: duplicate 'sharding_indexed' codec"
+                    )));
+                }
+                if seen_bytes
+                    || pre_codecs
+                        .iter()
+                        .any(|c| !matches!(c, CodecSpec::Transpose { .. }))
+                {
+                    return Err(Error::InvalidMetadata(format!(
+                        "{label}: only array-to-array codecs may precede 'sharding_indexed'"
+                    )));
+                }
                 let cfg = item.get("configuration").unwrap_or(&Value::Null);
                 let parsed = ShardingConfig::from_v3_json(cfg, registry)?;
                 if let Some(CodecSpec::Bytes { endian: e }) = parsed
@@ -275,13 +291,27 @@ fn parse_v3_array(
                 sharding = Some(parsed);
             } else {
                 let spec = CodecSpec::from_v3_json(item, registry)?;
-                if let CodecSpec::Bytes { endian: e } = spec {
-                    endian = e;
+                if sharding.is_some() {
+                    if matches!(spec, CodecSpec::Transpose { .. } | CodecSpec::Bytes { .. }) {
+                        return Err(Error::InvalidMetadata(format!(
+                            "{label}: array codec '{name}' cannot follow 'sharding_indexed'"
+                        )));
+                    }
+                    post_codecs.push(spec);
+                } else {
+                    if let CodecSpec::Bytes { endian: e } = spec {
+                        endian = e;
+                        seen_bytes = true;
+                    } else if !matches!(spec, CodecSpec::Transpose { .. }) {
+                        seen_bytes = true;
+                    }
+                    pre_codecs.push(spec);
                 }
-                codecs.push(spec);
             }
         }
     }
+    pre_codecs.extend(post_codecs);
+    let codecs = pre_codecs;
 
     let dim_names = doc
         .get("dimension_names")
@@ -354,7 +384,19 @@ pub fn encode_group_json(group: &GroupMetadata) -> Value {
 /// Encode a Zarr v3 array `zarr.json` document (supports optional `sharding_indexed`).
 pub fn encode_array_json(meta: &ArrayMetadata) -> Result<Value> {
     let codecs_val: Vec<Value> = if let Some(shard) = &meta.sharding {
-        vec![shard.to_v3_json()?]
+        let mut out = Vec::with_capacity(meta.codecs.len() + 1);
+        for c in &meta.codecs {
+            if matches!(c, CodecSpec::Transpose { .. }) {
+                out.push(c.to_v3_json()?);
+            }
+        }
+        out.push(shard.to_v3_json()?);
+        for c in &meta.codecs {
+            if !matches!(c, CodecSpec::Transpose { .. }) {
+                out.push(c.to_v3_json()?);
+            }
+        }
+        out
     } else if meta.codecs.is_empty() {
         vec![CodecSpec::Bytes {
             endian: meta.endian,

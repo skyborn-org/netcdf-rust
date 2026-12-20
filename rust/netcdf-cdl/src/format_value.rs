@@ -14,8 +14,8 @@ use netcdf_reader::{NcByteOrder, NcFile, NcStorageLayout, NcVariableStorageInfo}
 
 use crate::{CdlError, DumpOptions, Result};
 
-/// Maximum elements fetched per slice when streaming large variables.
-const STREAM_BATCH_ELEMENTS: u64 = 4096;
+/// Maximum elements fetched or prefilled per slice batch.
+pub(crate) const STREAM_BATCH_ELEMENTS: u64 = 4096;
 
 /// Resolved named user-defined type table for a group scope.
 #[derive(Debug, Default)]
@@ -149,29 +149,29 @@ fn type_structural_key(dtype: &NcType) -> String {
     format!("{dtype:?}")
 }
 
-/// Format a CDL identifier, escaping characters outside plain ASCII identifiers.
-pub(crate) fn format_cdl_ident(name: &str) -> String {
-    let mut needs_escape = name.is_empty();
-    for (idx, ch) in name.chars().enumerate() {
-        let ok = if idx == 0 {
-            ch.is_ascii_alphabetic() || ch == '_'
-        } else {
-            ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' || ch == '+'
-        };
-        if !ok {
-            needs_escape = true;
-            break;
-        }
+fn is_plain_cdl_ident_char(idx: usize, ch: char) -> bool {
+    if idx == 0 {
+        ch.is_ascii_alphabetic() || ch == '_'
+    } else {
+        ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' || ch == '+'
     }
-    if !needs_escape && !is_reserved_cdl_keyword(name) {
+}
+
+/// Format a CDL identifier, escaping leading digits, reserved keywords, and special chars.
+pub(crate) fn format_cdl_ident(name: &str) -> String {
+    let is_keyword = is_reserved_cdl_keyword(name);
+    let needs_escape = name.is_empty()
+        || is_keyword
+        || name
+            .chars()
+            .enumerate()
+            .any(|(idx, ch)| !is_plain_cdl_ident_char(idx, ch));
+    if !needs_escape {
         return name.to_string();
     }
     let mut out = String::with_capacity(name.len() + 4);
-    for ch in name.chars() {
-        if matches!(
-            ch,
-            ' ' | '/' | ':' | ';' | ',' | '(' | ')' | '{' | '}' | '=' | '\\' | '"' | '\''
-        ) {
+    for (idx, ch) in name.chars().enumerate() {
+        if (idx == 0 && is_keyword) || !is_plain_cdl_ident_char(idx, ch) {
             out.push('\\');
         }
         out.push(ch);
@@ -180,19 +180,19 @@ pub(crate) fn format_cdl_ident(name: &str) -> String {
 }
 
 fn is_reserved_cdl_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "netcdf"
-            | "types"
-            | "dimensions"
-            | "variables"
-            | "data"
-            | "group"
-            | "enum"
-            | "compound"
-            | "opaque"
-            | "UNLIMITED"
-    )
+    name.eq_ignore_ascii_case("UNLIMITED")
+        || matches!(
+            name,
+            "netcdf"
+                | "types"
+                | "dimensions"
+                | "variables"
+                | "data"
+                | "group"
+                | "enum"
+                | "compound"
+                | "opaque"
+        )
 }
 
 /// Escape a string as a double-quoted CDL literal.
@@ -840,22 +840,88 @@ pub(crate) fn default_fill_i128(dtype: &NcType) -> Option<i128> {
     }
 }
 
-/// Format optional CF time strings for `-t` / `-tc` mode.
+/// Candidate single-character NcML separators (excludes `&` and `;` to stay clear of XML entities).
+const NCML_SEP_CANDIDATES: &[char] =
+    &['|', ',', '\t', '~', '^', '\u{241f}', '\u{241e}', '\u{00a7}'];
+const NCML_PUA_START: u32 = 0xE000;
+const NCML_PUA_END: u32 = 0xF8FF;
+
+/// Bounded-memory tracker selecting a single-character NcML separator absent from all strings.
+pub(crate) struct NcmlSeparatorChooser {
+    seen_candidates: [bool; NCML_SEP_CANDIDATES.len()],
+    seen_pua: Vec<bool>,
+}
+
+impl NcmlSeparatorChooser {
+    pub(crate) fn new() -> Self {
+        Self {
+            seen_candidates: [false; NCML_SEP_CANDIDATES.len()],
+            seen_pua: Vec::new(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self, text: &str) {
+        for ch in text.chars() {
+            if let Some(idx) = NCML_SEP_CANDIDATES.iter().position(|&c| c == ch) {
+                self.seen_candidates[idx] = true;
+            } else if (NCML_PUA_START..=NCML_PUA_END).contains(&(ch as u32)) {
+                if self.seen_pua.is_empty() {
+                    self.seen_pua
+                        .resize((NCML_PUA_END - NCML_PUA_START + 1) as usize, false);
+                }
+                self.seen_pua[(ch as u32 - NCML_PUA_START) as usize] = true;
+            }
+        }
+    }
+
+    pub(crate) fn finish(&self) -> Result<String> {
+        if let Some(idx) = self.seen_candidates.iter().position(|&used| !used) {
+            return Ok(NCML_SEP_CANDIDATES[idx].to_string());
+        }
+        if self.seen_pua.is_empty() {
+            return Ok(char::from_u32(NCML_PUA_START).unwrap_or('|').to_string());
+        }
+        if let Some(offset) = self.seen_pua.iter().position(|&used| !used) {
+            let code = NCML_PUA_START + offset as u32;
+            if let Some(ch) = char::from_u32(code) {
+                return Ok(ch.to_string());
+            }
+        }
+        Err(CdlError::InvalidOption(
+            "cannot select a collision-free NcML string separator".to_string(),
+        ))
+    }
+}
+
+/// Choose a collision-free NcML separator for an in-memory sequence of strings.
+pub(crate) fn choose_ncml_separator<'a>(
+    items: impl IntoIterator<Item = &'a str>,
+) -> Result<String> {
+    let mut chooser = NcmlSeparatorChooser::new();
+    for item in items {
+        chooser.observe(item);
+    }
+    chooser.finish()
+}
+
+/// Format optional CF time strings for `-t` / `-tc` mode (`None` marks fill/missing entries).
 #[cfg(feature = "cf")]
 pub(crate) fn try_decode_cf_time_strings(
     file: &NcFile,
     var: &NcVariable,
     var_path: &str,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<Vec<Option<String>>>> {
     use netcdf_reader::cf::{
-        decode_char_times, decode_times_exact, is_char_time_variable, time_ref_from_variable,
+        decode_char_times, decode_time_exact, is_char_time_variable, time_ref_from_variable,
     };
     if is_char_time_variable(var) {
         let bytes = file.read_char_bytes(var_path)?;
         let raw: Vec<u8> = bytes.iter().copied().collect();
         return match decode_char_times(var, &raw) {
             Ok(dts) => Ok(Some(
-                dts.into_iter().map(|dt| format_iso_datetime(&dt)).collect(),
+                dts.into_iter()
+                    .map(|dt| Some(format_iso_datetime(&dt)))
+                    .collect(),
             )),
             Err(_) => Ok(None),
         };
@@ -866,28 +932,118 @@ pub(crate) fn try_decode_cf_time_strings(
     }) else {
         return Ok(None);
     };
-    if !matches!(
-        var.dtype,
-        NcType::Byte
-            | NcType::UByte
-            | NcType::Short
-            | NcType::UShort
-            | NcType::Int
-            | NcType::UInt
-            | NcType::Int64
-            | NcType::UInt64
-            | NcType::Float
-            | NcType::Double
-    ) {
-        return Ok(None);
+
+    macro_rules! decode_int_times {
+        ($ty:ty, $default_fill:expr) => {{
+            let arr = file.read_variable::<$ty>(var_path)?;
+            let mut out = Vec::with_capacity(arr.len());
+            for &val in &arr {
+                let v128 = i128::from(val);
+                if value_is_fill_i128(v128, var, i128::from($default_fill))
+                    || attr_contains_i128(var, "missing_value", v128)
+                {
+                    out.push(None);
+                } else {
+                    match decode_time_exact(val as f64, &time_ref) {
+                        Ok(dt) => out.push(Some(format_iso_datetime(&dt))),
+                        Err(_) => return Ok(None),
+                    }
+                }
+            }
+            out
+        }};
     }
-    let arr = file.read_variable_as_f64(var_path)?;
-    let vals: Vec<f64> = arr.iter().copied().collect();
-    match decode_times_exact(&vals, &time_ref) {
-        Ok(dts) => Ok(Some(
-            dts.into_iter().map(|dt| format_iso_datetime(&dt)).collect(),
-        )),
-        Err(_) => Ok(None),
+
+    let decoded = match var.dtype {
+        NcType::Byte => decode_int_times!(i8, NC_FILL_BYTE),
+        NcType::UByte => decode_int_times!(u8, NC_FILL_UBYTE),
+        NcType::Short => decode_int_times!(i16, NC_FILL_SHORT),
+        NcType::UShort => decode_int_times!(u16, NC_FILL_USHORT),
+        NcType::Int => decode_int_times!(i32, NC_FILL_INT),
+        NcType::UInt => decode_int_times!(u32, NC_FILL_UINT),
+        NcType::Int64 => decode_int_times!(i64, NC_FILL_INT64),
+        NcType::UInt64 => decode_int_times!(u64, NC_FILL_UINT64),
+        NcType::Float => {
+            let arr = file.read_variable::<f32>(var_path)?;
+            let mut out = Vec::with_capacity(arr.len());
+            for &val in &arr {
+                if val.is_nan()
+                    || value_is_fill_f32(val, var)
+                    || attr_contains_f32(var, "missing_value", val)
+                {
+                    out.push(None);
+                } else {
+                    match decode_time_exact(f64::from(val), &time_ref) {
+                        Ok(dt) => out.push(Some(format_iso_datetime(&dt))),
+                        Err(_) => return Ok(None),
+                    }
+                }
+            }
+            out
+        }
+        NcType::Double => {
+            let arr = file.read_variable::<f64>(var_path)?;
+            let mut out = Vec::with_capacity(arr.len());
+            for &val in &arr {
+                if val.is_nan()
+                    || value_is_fill_f64(val, var)
+                    || attr_contains_f64(var, "missing_value", val)
+                {
+                    out.push(None);
+                } else {
+                    match decode_time_exact(val, &time_ref) {
+                        Ok(dt) => out.push(Some(format_iso_datetime(&dt))),
+                        Err(_) => return Ok(None),
+                    }
+                }
+            }
+            out
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(decoded))
+}
+
+#[cfg(feature = "cf")]
+fn attr_contains_i128(var: &NcVariable, name: &str, val: i128) -> bool {
+    match var.attribute(name).map(|a| &a.value) {
+        Some(NcAttrValue::Bytes(v)) => v.iter().any(|&f| i128::from(f) == val),
+        Some(NcAttrValue::UBytes(v)) => v.iter().any(|&f| i128::from(f) == val),
+        Some(NcAttrValue::Shorts(v)) => v.iter().any(|&f| i128::from(f) == val),
+        Some(NcAttrValue::UShorts(v)) => v.iter().any(|&f| i128::from(f) == val),
+        Some(NcAttrValue::Ints(v)) => v.iter().any(|&f| i128::from(f) == val),
+        Some(NcAttrValue::UInts(v)) => v.iter().any(|&f| i128::from(f) == val),
+        Some(NcAttrValue::Int64s(v)) => v.iter().any(|&f| i128::from(f) == val),
+        Some(NcAttrValue::UInt64s(v)) => v.iter().any(|&f| i128::from(f) == val),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "cf")]
+fn attr_contains_f32(var: &NcVariable, name: &str, val: f32) -> bool {
+    match var.attribute(name).map(|a| &a.value) {
+        Some(NcAttrValue::Floats(v)) => v
+            .iter()
+            .any(|&f| (f.is_nan() && val.is_nan()) || f.to_bits() == val.to_bits()),
+        Some(NcAttrValue::Doubles(v)) => v.iter().any(|&f| {
+            let f32v = f as f32;
+            (f32v.is_nan() && val.is_nan()) || f32v.to_bits() == val.to_bits()
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "cf")]
+fn attr_contains_f64(var: &NcVariable, name: &str, val: f64) -> bool {
+    match var.attribute(name).map(|a| &a.value) {
+        Some(NcAttrValue::Doubles(v)) => v
+            .iter()
+            .any(|&f| (f.is_nan() && val.is_nan()) || f.to_bits() == val.to_bits()),
+        Some(NcAttrValue::Floats(v)) => v.iter().any(|&f| {
+            let f64v = f64::from(f);
+            (f64v.is_nan() && val.is_nan()) || f64v.to_bits() == val.to_bits()
+        }),
+        _ => false,
     }
 }
 
@@ -896,33 +1052,149 @@ pub(crate) fn try_decode_cf_time_strings(
     _file: &NcFile,
     _var: &NcVariable,
     _var_path: &str,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<Vec<Option<String>>>> {
     Ok(None)
 }
 
 #[cfg(feature = "cf")]
+fn format_iso_year(year: i32) -> String {
+    if year < 0 {
+        format!("-{:04}", year.unsigned_abs())
+    } else {
+        format!("{year:04}")
+    }
+}
+
+#[cfg(feature = "cf")]
 fn format_iso_datetime(dt: &netcdf_reader::cf::CfDateTime) -> String {
+    let date = format!("{}-{:02}-{:02}", format_iso_year(dt.year), dt.month, dt.day);
     if dt.nanosecond != 0 {
         let frac = format!("{:09}", dt.nanosecond);
         let trimmed = frac.trim_end_matches('0');
         format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{trimmed}",
-            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+            "{date} {:02}:{:02}:{:02}.{trimmed}",
+            dt.hour, dt.minute, dt.second
         )
     } else if dt.hour == 0 && dt.minute == 0 && dt.second == 0 {
-        format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day)
+        date
     } else {
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-        )
+        format!("{date} {:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second)
+    }
+}
+
+/// Partition `shape` into row-major contiguous hyperslabs of at most `max_elems` elements.
+///
+/// When `allow_innermost_split` is `false` (used for `NC_CHAR` rows), the innermost axis is
+/// kept whole so individual string rows are never split across batches.
+pub(crate) fn for_each_slab<F>(
+    shape: &[u64],
+    max_elems: u64,
+    allow_innermost_split: bool,
+    mut on_slab: F,
+) -> Result<()>
+where
+    F: FnMut(NcSliceInfo, Vec<u64>) -> Result<()>,
+{
+    let total = checked_shape_elements(shape, "variable element count")?;
+    if total == 0 {
+        return Ok(());
+    }
+    if shape.is_empty() || total <= max_elems {
+        let selections = shape
+            .iter()
+            .map(|&d| NcSliceInfoElem::Slice {
+                start: 0,
+                end: d,
+                step: 1,
+            })
+            .collect();
+        return on_slab(NcSliceInfo { selections }, shape.to_vec());
+    }
+    let last_splittable = if allow_innermost_split {
+        shape.len() - 1
+    } else {
+        if shape.len() < 2 {
+            let selections = shape
+                .iter()
+                .map(|&d| NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: d,
+                    step: 1,
+                })
+                .collect();
+            return on_slab(NcSliceInfo { selections }, shape.to_vec());
+        }
+        shape.len() - 2
+    };
+
+    let mut split_ax = last_splittable;
+    let mut inner_elems = 1u64;
+    for &extent in shape.iter().skip(split_ax + 1) {
+        inner_elems = inner_elems.saturating_mul(extent.max(1));
+    }
+    while split_ax > 0 {
+        let candidate = inner_elems.saturating_mul(shape[split_ax].max(1));
+        if candidate <= max_elems {
+            inner_elems = candidate;
+            split_ax -= 1;
+        } else {
+            break;
+        }
+    }
+    let step = (max_elems / inner_elems.max(1)).max(1);
+    let mut prefix = vec![0u64; split_ax];
+    loop {
+        let split_len = shape[split_ax];
+        let mut start = 0u64;
+        while start < split_len {
+            let end = start.saturating_add(step).min(split_len);
+            let mut selections = Vec::with_capacity(shape.len());
+            let mut slab_shape = Vec::with_capacity(shape.len());
+            for &idx in &prefix {
+                selections.push(NcSliceInfoElem::Slice {
+                    start: idx,
+                    end: idx + 1,
+                    step: 1,
+                });
+                slab_shape.push(1);
+            }
+            selections.push(NcSliceInfoElem::Slice {
+                start,
+                end,
+                step: 1,
+            });
+            slab_shape.push(end - start);
+            for &d in &shape[(split_ax + 1)..] {
+                selections.push(NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: d,
+                    step: 1,
+                });
+                slab_shape.push(d);
+            }
+            on_slab(NcSliceInfo { selections }, slab_shape)?;
+            start = end;
+        }
+        let mut carry = split_ax;
+        loop {
+            if carry == 0 {
+                return Ok(());
+            }
+            carry -= 1;
+            prefix[carry] += 1;
+            if prefix[carry] < shape[carry] {
+                break;
+            }
+            prefix[carry] = 0;
+        }
     }
 }
 
 /// Callback-based streaming reader for a variable's flattened row-major elements.
 ///
-/// Streams in outer-axis slabs when a variable has more than [`STREAM_BATCH_ELEMENTS`]
-/// elements so dumping huge files never materializes the full dataset in memory.
+/// Streams in bounded slabs of at most [`STREAM_BATCH_ELEMENTS`] elements for numeric,
+/// `String`, user-defined, and rank >= 2 `Char` variables (rank-1 `Char` represents a
+/// single string token and is yielded whole).
 pub(crate) fn for_each_variable_batch<F>(
     file: &NcFile,
     var: &NcVariable,
@@ -938,16 +1210,36 @@ where
         return Ok(());
     }
     if matches!(var.dtype, NcType::Char) {
+        if shape.len() >= 2 && total > STREAM_BATCH_ELEMENTS {
+            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, false, |sel, slab_shape| {
+                let raw = file.read_char_slice(var_path, &sel)?;
+                let bytes: Vec<u8> = raw.into_iter().collect();
+                on_batch(VariableBatch::CharBytes(&bytes, &slab_shape))
+            });
+        }
         let raw = file.read_char_bytes(var_path)?;
-        let bytes: Vec<u8> = raw.iter().copied().collect();
+        let bytes: Vec<u8> = raw.into_iter().collect();
         return on_batch(VariableBatch::CharBytes(&bytes, &shape));
     }
     if matches!(var.dtype, NcType::String) {
+        if !shape.is_empty() && total > STREAM_BATCH_ELEMENTS {
+            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, |sel, _| {
+                let strings = file.read_variable_strings_slice(var_path, &sel)?;
+                on_batch(VariableBatch::Strings(&strings))
+            });
+        }
         let strings = file.read_variable_as_strings(var_path)?;
         return on_batch(VariableBatch::Strings(&strings));
     }
     #[cfg(feature = "netcdf4")]
     if !var.dtype.is_primitive() {
+        if !shape.is_empty() && total > STREAM_BATCH_ELEMENTS {
+            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, |sel, _| {
+                let values = file.read_variable_user_defined_slice(var_path, &sel)?;
+                let flat: Vec<NcValue> = values.into_iter().collect();
+                on_batch(VariableBatch::UserDefined(&flat))
+            });
+        }
         let values = file.read_variable_user_defined(var_path)?;
         let flat: Vec<NcValue> = values.into_iter().collect();
         return on_batch(VariableBatch::UserDefined(&flat));
@@ -959,46 +1251,19 @@ where
         ));
     }
 
-    let step_outer = if shape.len() >= 2 && total > STREAM_BATCH_ELEMENTS {
-        let inner = total / shape[0].max(1);
-        let rows = (STREAM_BATCH_ELEMENTS / inner.max(1)).max(1);
-        Some(rows)
-    } else {
-        None
-    };
-
     macro_rules! stream_typed {
         ($ty:ty, $variant:ident) => {{
-            if let Some(rows_per_batch) = step_outer {
-                let outer = shape[0];
-                let mut start = 0u64;
-                while start < outer {
-                    let end = start.saturating_add(rows_per_batch).min(outer);
-                    let mut selections = Vec::with_capacity(shape.len());
-                    selections.push(NcSliceInfoElem::Slice {
-                        start,
-                        end,
-                        step: 1,
-                    });
-                    for &d in &shape[1..] {
-                        selections.push(NcSliceInfoElem::Slice {
-                            start: 0,
-                            end: d,
-                            step: 1,
-                        });
-                    }
-                    let sel = NcSliceInfo { selections };
+            if !shape.is_empty() && total > STREAM_BATCH_ELEMENTS {
+                for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, |sel, _| {
                     let arr = file.read_variable_slice::<$ty>(var_path, &sel)?;
                     let flat: Vec<$ty> = arr.into_iter().collect();
-                    on_batch(VariableBatch::$variant(&flat))?;
-                    start = end;
-                }
+                    on_batch(VariableBatch::$variant(&flat))
+                })
             } else {
                 let arr = file.read_variable::<$ty>(var_path)?;
                 let flat: Vec<$ty> = arr.into_iter().collect();
-                on_batch(VariableBatch::$variant(&flat))?;
+                on_batch(VariableBatch::$variant(&flat))
             }
-            Ok(())
         }};
     }
 
@@ -1198,5 +1463,25 @@ fn format_json_scalar_or_array<T>(items: &[T], mut f: impl FnMut(&T) -> String) 
         f(&items[0])
     } else {
         format_json_array(items, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_cdl_ident;
+
+    #[test]
+    fn format_cdl_ident_escapes_control_digits_keywords_and_specials() {
+        assert_eq!(format_cdl_ident("123var"), "\\123var");
+        assert_eq!(format_cdl_ident("data"), "\\data");
+        assert_eq!(format_cdl_ident("netcdf"), "\\netcdf");
+        assert_eq!(format_cdl_ident("group"), "\\group");
+        assert_eq!(format_cdl_ident("UNLIMITED"), "\\UNLIMITED");
+        assert_eq!(format_cdl_ident("unlimited"), "\\unlimited");
+        assert_eq!(format_cdl_ident("a&b"), "a\\&b");
+        assert_eq!(format_cdl_ident("a*b"), "a\\*b");
+        assert_eq!(format_cdl_ident("a\tb"), "a\\\tb");
+        assert_eq!(format_cdl_ident("a[0]"), "a\\[0\\]");
+        assert_eq!(format_cdl_ident("plain_name-1.0+"), "plain_name-1.0+");
     }
 }

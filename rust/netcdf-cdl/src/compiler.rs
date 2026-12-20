@@ -17,6 +17,7 @@ use crate::ast::{
     CdlAttrDef, CdlAttrValue, CdlDataStmt, CdlDataValue, CdlFile, CdlGroup, CdlScalar, CdlTypeDef,
     CdlTypeRef, IntSuffix, Span,
 };
+use crate::format_value::{for_each_slab, STREAM_BATCH_ELEMENTS};
 use crate::parser::parse_cdl;
 use crate::{parse_format_kind, CdlError, Result};
 
@@ -93,7 +94,6 @@ struct CompiledVar {
     id: VariableId,
     dtype: NcType,
     dim_ids: Vec<DimensionId>,
-    full_path: String,
     fill_attr: Option<NcAttrValue>,
     no_fill: bool,
     has_data: bool,
@@ -108,6 +108,8 @@ fn build_nc_file(
     let mut root_format_attr: Option<NcWriteFormat> = None;
 
     let mut scopes: Vec<GroupScope> = Vec::new();
+    let mut pending_storage = Vec::new();
+    let mut pending_endianness = Vec::new();
     compile_group(
         &ast.root,
         "",
@@ -115,18 +117,44 @@ fn build_nc_file(
         &mut builder,
         &mut requires_nc4,
         &mut root_format_attr,
+        &mut pending_storage,
+        &mut pending_endianness,
     )?;
 
-    let format = format_override.or(root_format_attr).unwrap_or_else(|| {
-        if requires_nc4 {
-            NcWriteFormat::Nc4
-        } else {
-            NcWriteFormat::AutoClassic
+    let default_format = if requires_nc4 {
+        NcWriteFormat::Nc4
+    } else {
+        NcWriteFormat::AutoClassic
+    };
+    let format = format_override
+        .or(root_format_attr)
+        .unwrap_or(default_format);
+    let is_nc4_output = matches!(format, NcWriteFormat::Nc4 | NcWriteFormat::Nc4Classic);
+    for (span, var_path, mode) in pending_storage {
+        if mode == "chunked" && !is_nc4_output {
+            return Err(sem_err(
+                span,
+                format!(
+                    "_Storage = \"chunked\" on variable '{var_path}' is not supported for format {format:?}"
+                ),
+            ));
         }
-    });
+    }
+    let written_endian = if is_nc4_output { "little" } else { "big" };
+    for (span, var_path, mode) in pending_endianness {
+        if mode != "native" && mode != written_endian {
+            return Err(sem_err(
+                span,
+                format!(
+                    "_Endianness = \"{mode}\" on variable '{var_path}' is not supported for format {format:?} (writer emits {written_endian}-endian)"
+                ),
+            ));
+        }
+    }
     Ok((builder, format))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_group(
     group: &CdlGroup,
     group_path: &str,
@@ -134,6 +162,8 @@ fn compile_group(
     builder: &mut NcFileBuilder,
     requires_nc4: &mut bool,
     root_format_attr: &mut Option<NcWriteFormat>,
+    pending_storage: &mut Vec<(Span, String, String)>,
+    pending_endianness: &mut Vec<(Span, String, String)>,
 ) -> Result<()> {
     if !group.groups.is_empty() || !group.types.is_empty() || !group_path.is_empty() {
         *requires_nc4 = true;
@@ -223,6 +253,10 @@ fn compile_group(
         let mut no_fill = false;
         let mut deflate_level: Option<u8> = None;
         let mut shuffle = false;
+        let mut fletcher32 = false;
+        let mut has_explicit_chunks = false;
+        let mut requested_storage: Option<(String, Span)> = None;
+        let mut requested_endianness: Option<(String, Span)> = None;
         let mut seen_attrs = BTreeSet::new();
         for attr in &var.attributes {
             if !seen_attrs.insert(attr.name.clone()) {
@@ -242,7 +276,11 @@ fn compile_group(
                     attr,
                     &mut deflate_level,
                     &mut shuffle,
+                    &mut fletcher32,
+                    &mut has_explicit_chunks,
                     &mut no_fill,
+                    &mut requested_storage,
+                    &mut requested_endianness,
                 )?;
                 continue;
             }
@@ -266,6 +304,56 @@ fn compile_group(
         } else if shuffle {
             builder.set_variable_shuffle(id, true)?;
         }
+        if let Some((mode, span)) = requested_storage {
+            let dim_meta: Vec<(Option<u64>, bool)> = dim_ids
+                .iter()
+                .map(|did| lookup_dim_by_id(*did, scopes, &scope.dims).unwrap_or((None, false)))
+                .collect();
+            let has_unlim = dim_meta.iter().any(|(_, u)| *u);
+            let has_filters = deflate_level.is_some() || shuffle || fletcher32;
+            match mode.as_str() {
+                "compact" => {
+                    return Err(sem_err(
+                        span,
+                        "_Storage = \"compact\" is not supported by netcdf-writer",
+                    ));
+                }
+                "contiguous" => {
+                    if has_explicit_chunks || has_filters || has_unlim {
+                        return Err(sem_err(
+                            span,
+                            format!(
+                                "_Storage = \"contiguous\" on variable '{}' conflicts with chunking, filters, or unlimited dimensions",
+                                var.name
+                            ),
+                        ));
+                    }
+                }
+                "chunked" => {
+                    if !has_explicit_chunks && !has_filters && !has_unlim {
+                        if dim_ids.is_empty() {
+                            return Err(sem_err(
+                                span,
+                                format!(
+                                    "_Storage = \"chunked\" is not supported for scalar variable '{}'",
+                                    var.name
+                                ),
+                            ));
+                        }
+                        let chunk_shape: Vec<u64> = dim_meta
+                            .iter()
+                            .map(|(s, _)| s.unwrap_or(1).max(1))
+                            .collect();
+                        builder.set_variable_chunking(id, chunk_shape)?;
+                    }
+                    pending_storage.push((span, full_path.clone(), mode));
+                }
+                _ => {}
+            }
+        }
+        if let Some((mode, span)) = requested_endianness {
+            pending_endianness.push((span, full_path.clone(), mode));
+        }
 
         scope.vars.insert(
             var.name.clone(),
@@ -273,7 +361,6 @@ fn compile_group(
                 id,
                 dtype,
                 dim_ids,
-                full_path,
                 fill_attr,
                 no_fill,
                 has_data: false,
@@ -354,13 +441,15 @@ fn compile_group(
         if count == 0 {
             continue;
         }
-        let n = usize::try_from(count).map_err(|_| {
-            sem_err(
-                group.span,
-                format!("variable '{}' element count exceeds usize", cvar.full_path),
-            )
-        })?;
-        write_default_fill(builder, cvar.id, &cvar.dtype, cvar.fill_attr.as_ref(), n)?;
+        write_default_fill(
+            builder,
+            cvar.id,
+            &cvar.dtype,
+            &shape,
+            cvar.fill_attr.as_ref(),
+            count,
+            group.span,
+        )?;
     }
 
     // 6. Nested groups.
@@ -381,6 +470,8 @@ fn compile_group(
             builder,
             requires_nc4,
             root_format_attr,
+            pending_storage,
+            pending_endianness,
         )?;
     }
     scopes.pop();
@@ -640,13 +731,18 @@ fn add_typed_variable(
     Ok(id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_virtual_var_attr(
     builder: &mut NcFileBuilder,
     var_id: VariableId,
     attr: &CdlAttrDef,
     deflate_level: &mut Option<u8>,
     shuffle: &mut bool,
+    fletcher32: &mut bool,
+    has_explicit_chunks: &mut bool,
     no_fill: &mut bool,
+    requested_storage: &mut Option<(String, Span)>,
+    requested_endianness: &mut Option<(String, Span)>,
 ) -> Result<()> {
     match attr.name.as_str() {
         "_Storage" => {
@@ -657,6 +753,7 @@ fn apply_virtual_var_attr(
                     format!("invalid _Storage value '{mode}'"),
                 ));
             }
+            *requested_storage = Some((mode, attr.span));
         }
         "_ChunkSizes" => {
             let mut chunks = Vec::with_capacity(attr.values.len());
@@ -671,6 +768,7 @@ fn apply_virtual_var_attr(
                 chunks.push(n);
             }
             builder.set_variable_chunking(var_id, chunks)?;
+            *has_explicit_chunks = true;
         }
         "_DeflateLevel" => {
             let Some(CdlAttrValue::Scalar(s)) = attr.values.first() else {
@@ -686,7 +784,9 @@ fn apply_virtual_var_attr(
             *shuffle = extract_bool_attr(attr)?;
         }
         "_Fletcher32" => {
-            builder.set_variable_fletcher32(var_id, extract_bool_attr(attr)?)?;
+            let enabled = extract_bool_attr(attr)?;
+            *fletcher32 = enabled;
+            builder.set_variable_fletcher32(var_id, enabled)?;
         }
         "_NoFill" => {
             let enabled = extract_bool_attr(attr)?;
@@ -701,6 +801,7 @@ fn apply_virtual_var_attr(
                     format!("invalid _Endianness value '{mode}'"),
                 ));
             }
+            *requested_endianness = Some((mode, attr.span));
         }
         _ => {}
     }
@@ -969,16 +1070,18 @@ fn compile_data_stmt(
     if stmt.values.is_empty() {
         return Ok(());
     }
+    let mut flattened_scalars: Option<Vec<&CdlScalar>> = None;
     macro_rules! expect_scalars {
         ($conv:expr) => {{
-            let mut out = Vec::with_capacity(stmt.values.len());
-            for item in &stmt.values {
-                let CdlDataValue::Scalar(s) = item else {
-                    return Err(sem_err(
-                        stmt.span,
-                        "unexpected braced literal for scalar variable",
-                    ));
-                };
+            let scalars = match &flattened_scalars {
+                Some(s) => s,
+                None => {
+                    let s = collect_data_scalars(dim_info, stmt, "scalar variable")?;
+                    flattened_scalars.insert(s)
+                }
+            };
+            let mut out = Vec::with_capacity(scalars.len());
+            for &s in scalars {
                 out.push($conv(s)?);
             }
             out
@@ -1043,34 +1146,26 @@ fn compile_data_stmt(
             builder.write_variable(var_id, &vals)?;
         }
         NcType::Char => {
-            let all_strings = stmt
-                .values
-                .iter()
-                .all(|v| matches!(v, CdlDataValue::Scalar(CdlScalar::Str(_, _))));
+            let scalars = collect_data_scalars(dim_info, stmt, "char variable")?;
+            let all_strings = scalars.iter().all(|v| matches!(v, CdlScalar::Str(_, _)));
             if all_strings && !dim_info.is_empty() {
-                let mut strings = Vec::with_capacity(stmt.values.len());
-                for v in &stmt.values {
-                    if let CdlDataValue::Scalar(CdlScalar::Str(s, _)) = v {
+                let mut strings = Vec::with_capacity(scalars.len());
+                for v in scalars {
+                    if let CdlScalar::Str(s, _) = v {
                         strings.push(s.as_str());
                     }
                 }
                 builder.write_char_variable_strings(var_id, &strings)?;
             } else {
                 let mut bytes = Vec::new();
-                for v in &stmt.values {
+                for v in scalars {
                     match v {
-                        CdlDataValue::Scalar(CdlScalar::Str(s, _)) => {
+                        CdlScalar::Str(s, _) => {
                             bytes.extend_from_slice(s.as_bytes());
                         }
-                        CdlDataValue::Scalar(CdlScalar::Char(b, _)) => bytes.push(*b),
-                        CdlDataValue::Scalar(CdlScalar::Fill(_)) => bytes.push(NC_FILL_CHAR),
-                        CdlDataValue::Scalar(s) => bytes.push(scalar_to_i8(s, None)? as u8),
-                        CdlDataValue::Braced(_, sp) => {
-                            return Err(sem_err(
-                                *sp,
-                                "unexpected braced literal for char variable",
-                            ));
-                        }
+                        CdlScalar::Char(b, _) => bytes.push(*b),
+                        CdlScalar::Fill(_) => bytes.push(NC_FILL_CHAR),
+                        s => bytes.push(scalar_to_i8(s, None)? as u8),
                     }
                 }
                 builder.write_char_variable(var_id, &bytes)?;
@@ -1321,6 +1416,56 @@ fn encode_fixed_udt_le(
     }
 }
 
+fn max_brace_depth(val: &CdlDataValue) -> (usize, Span) {
+    match val {
+        CdlDataValue::Scalar(s) => (0, s.span()),
+        CdlDataValue::Braced(items, sp) => {
+            let child_max = items
+                .iter()
+                .map(|i| max_brace_depth(i).0)
+                .max()
+                .unwrap_or(0);
+            (child_max + 1, *sp)
+        }
+    }
+}
+
+fn collect_data_scalars<'a>(
+    dim_info: &[(Option<u64>, bool)],
+    stmt: &'a CdlDataStmt,
+    label: &str,
+) -> Result<Vec<&'a CdlScalar>> {
+    let rank = dim_info.len();
+    let mut flat = Vec::with_capacity(stmt.values.len());
+    for item in &stmt.values {
+        let (depth, sp) = max_brace_depth(item);
+        if depth > 0 && rank == 0 {
+            return Err(sem_err(
+                sp,
+                format!("unexpected braced literal for scalar {label}"),
+            ));
+        }
+        if depth > rank {
+            return Err(sem_err(
+                sp,
+                format!("braced literal nesting depth {depth} exceeds variable rank {rank}"),
+            ));
+        }
+        flatten_data_values(item, &mut flat);
+    }
+    let mut out = Vec::with_capacity(flat.len());
+    for item in flat {
+        let CdlDataValue::Scalar(s) = item else {
+            return Err(sem_err(
+                stmt.span,
+                format!("unexpected nested braced literal for {label}"),
+            ));
+        };
+        out.push(s);
+    }
+    Ok(out)
+}
+
 fn flatten_data_values<'a>(val: &'a CdlDataValue, out: &mut Vec<&'a CdlDataValue>) {
     match val {
         CdlDataValue::Braced(items, _) => {
@@ -1349,87 +1494,175 @@ fn write_default_fill(
     builder: &mut NcFileBuilder,
     var_id: VariableId,
     dtype: &NcType,
+    shape: &[u64],
     fill_attr: Option<&NcAttrValue>,
-    count: usize,
+    count: u64,
+    span: Span,
 ) -> Result<()> {
+    macro_rules! fill_prim {
+        ($ty:ty, $variant:ident, $default:expr) => {{
+            let v: $ty = match fill_attr {
+                Some(NcAttrValue::$variant(f)) => f.first().copied().unwrap_or($default),
+                _ => $default,
+            };
+            if count <= STREAM_BATCH_ELEMENTS {
+                let n = usize::try_from(count)
+                    .map_err(|_| sem_err(span, "variable element count exceeds usize"))?;
+                builder.write_variable(var_id, &vec![v; n])?;
+            } else {
+                let mut buf = Vec::new();
+                for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
+                    let slab_elems = usize::try_from(checked_shape_elements(
+                        &slab_shape,
+                        "prefill slab element count",
+                    )?)
+                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                    if buf.len() != slab_elems {
+                        buf.resize(slab_elems, v);
+                    }
+                    builder.write_variable_slice(var_id, &sel, &buf)?;
+                    Ok(())
+                })?;
+            }
+        }};
+    }
+
     match dtype {
-        NcType::Byte => {
-            let v = match fill_attr {
-                Some(NcAttrValue::Bytes(f)) => f.first().copied().unwrap_or(NC_FILL_BYTE),
-                _ => NC_FILL_BYTE,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::UByte => {
-            let v = match fill_attr {
-                Some(NcAttrValue::UBytes(f)) => f.first().copied().unwrap_or(NC_FILL_UBYTE),
-                _ => NC_FILL_UBYTE,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::Short => {
-            let v = match fill_attr {
-                Some(NcAttrValue::Shorts(f)) => f.first().copied().unwrap_or(NC_FILL_SHORT),
-                _ => NC_FILL_SHORT,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::UShort => {
-            let v = match fill_attr {
-                Some(NcAttrValue::UShorts(f)) => f.first().copied().unwrap_or(NC_FILL_USHORT),
-                _ => NC_FILL_USHORT,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::Int => {
-            let v = match fill_attr {
-                Some(NcAttrValue::Ints(f)) => f.first().copied().unwrap_or(NC_FILL_INT),
-                _ => NC_FILL_INT,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::UInt => {
-            let v = match fill_attr {
-                Some(NcAttrValue::UInts(f)) => f.first().copied().unwrap_or(NC_FILL_UINT),
-                _ => NC_FILL_UINT,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::Int64 => {
-            let v = match fill_attr {
-                Some(NcAttrValue::Int64s(f)) => f.first().copied().unwrap_or(NC_FILL_INT64),
-                _ => NC_FILL_INT64,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::UInt64 => {
-            let v = match fill_attr {
-                Some(NcAttrValue::UInt64s(f)) => f.first().copied().unwrap_or(NC_FILL_UINT64),
-                _ => NC_FILL_UINT64,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::Float => {
-            let v = match fill_attr {
-                Some(NcAttrValue::Floats(f)) => f.first().copied().unwrap_or(NC_FILL_FLOAT),
-                _ => NC_FILL_FLOAT,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
-        NcType::Double => {
-            let v = match fill_attr {
-                Some(NcAttrValue::Doubles(f)) => f.first().copied().unwrap_or(NC_FILL_DOUBLE),
-                _ => NC_FILL_DOUBLE,
-            };
-            builder.write_variable(var_id, &vec![v; count])?;
-        }
+        NcType::Byte => fill_prim!(i8, Bytes, NC_FILL_BYTE),
+        NcType::UByte => fill_prim!(u8, UBytes, NC_FILL_UBYTE),
+        NcType::Short => fill_prim!(i16, Shorts, NC_FILL_SHORT),
+        NcType::UShort => fill_prim!(u16, UShorts, NC_FILL_USHORT),
+        NcType::Int => fill_prim!(i32, Ints, NC_FILL_INT),
+        NcType::UInt => fill_prim!(u32, UInts, NC_FILL_UINT),
+        NcType::Int64 => fill_prim!(i64, Int64s, NC_FILL_INT64),
+        NcType::UInt64 => fill_prim!(u64, UInt64s, NC_FILL_UINT64),
+        NcType::Float => fill_prim!(f32, Floats, NC_FILL_FLOAT),
+        NcType::Double => fill_prim!(f64, Doubles, NC_FILL_DOUBLE),
         NcType::Char => {
-            builder.write_char_variable(var_id, &vec![NC_FILL_CHAR; count])?;
+            let mut buf = Vec::new();
+            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
+                let slab_elems = usize::try_from(checked_shape_elements(
+                    &slab_shape,
+                    "prefill char slab count",
+                )?)
+                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                if buf.len() != slab_elems {
+                    buf.resize(slab_elems, NC_FILL_CHAR);
+                }
+                if count <= STREAM_BATCH_ELEMENTS {
+                    builder.write_char_variable(var_id, &buf)?;
+                } else {
+                    builder.write_char_variable_slice(var_id, &sel, &buf)?;
+                }
+                Ok(())
+            })?;
         }
         NcType::String => {
-            builder.write_string_variable(var_id, &vec![String::new(); count])?;
+            let mut buf: Vec<&str> = Vec::new();
+            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
+                let slab_elems = usize::try_from(checked_shape_elements(
+                    &slab_shape,
+                    "prefill string slab count",
+                )?)
+                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                if buf.len() != slab_elems {
+                    buf.resize(slab_elems, "");
+                }
+                if count <= STREAM_BATCH_ELEMENTS {
+                    builder.write_string_variable(var_id, &buf)?;
+                } else {
+                    builder.write_string_variable_slice(var_id, &sel, &buf)?;
+                }
+                Ok(())
+            })?;
         }
-        _ => {}
+        NcType::Enum { members, .. } => {
+            let fill_val = members
+                .first()
+                .map(|m| m.value)
+                .ok_or_else(|| sem_err(span, "enum variable has no members for default fill"))?;
+            let mut buf = Vec::new();
+            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
+                let slab_elems = usize::try_from(checked_shape_elements(
+                    &slab_shape,
+                    "prefill enum slab count",
+                )?)
+                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                if buf.len() != slab_elems {
+                    buf.resize(slab_elems, fill_val);
+                }
+                if count <= STREAM_BATCH_ELEMENTS {
+                    builder.write_enum_variable(var_id, &buf)?;
+                } else {
+                    builder.write_enum_variable_slice(var_id, &sel, &buf)?;
+                }
+                Ok(())
+            })?;
+        }
+        NcType::Opaque { size, .. } => {
+            let elem_len = usize::try_from(*size)
+                .map_err(|_| sem_err(span, "opaque element size exceeds usize"))?;
+            let zero_blob = vec![0u8; elem_len];
+            let mut buf: Vec<&[u8]> = Vec::new();
+            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
+                let slab_elems = usize::try_from(checked_shape_elements(
+                    &slab_shape,
+                    "prefill opaque slab count",
+                )?)
+                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                if buf.len() != slab_elems {
+                    buf.resize(slab_elems, zero_blob.as_slice());
+                }
+                if count <= STREAM_BATCH_ELEMENTS {
+                    builder.write_opaque_variable(var_id, &buf)?;
+                } else {
+                    builder.write_opaque_variable_slice(var_id, &sel, &buf)?;
+                }
+                Ok(())
+            })?;
+        }
+        NcType::Compound { .. } | NcType::Array { .. } => {
+            let elem_size = dtype.size()?;
+            let mut buf = Vec::new();
+            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
+                let slab_elems = usize::try_from(checked_shape_elements(
+                    &slab_shape,
+                    "prefill udt slab count",
+                )?)
+                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                let byte_len = slab_elems
+                    .checked_mul(elem_size)
+                    .ok_or_else(|| sem_err(span, "prefill udt slab byte size overflows usize"))?;
+                if buf.len() != byte_len {
+                    buf.resize(byte_len, 0u8);
+                }
+                if count <= STREAM_BATCH_ELEMENTS {
+                    builder.write_user_defined_variable_bytes(var_id, &buf)?;
+                } else {
+                    builder.write_user_defined_variable_slice_bytes(var_id, &sel, &buf)?;
+                }
+                Ok(())
+            })?;
+        }
+        NcType::VLen { .. } => {
+            let mut buf: Vec<&[u8]> = Vec::new();
+            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
+                let slab_elems = usize::try_from(checked_shape_elements(
+                    &slab_shape,
+                    "prefill vlen slab count",
+                )?)
+                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                if buf.len() != slab_elems {
+                    buf.resize(slab_elems, &[]);
+                }
+                if count <= STREAM_BATCH_ELEMENTS {
+                    builder.write_vlen_variable_bytes(var_id, &buf)?;
+                } else {
+                    builder.write_vlen_variable_slice_bytes(var_id, &sel, &buf)?;
+                }
+                Ok(())
+            })?;
+        }
     }
     Ok(())
 }
@@ -1555,10 +1788,40 @@ fn scalar_to_u64_fill(s: &CdlScalar, fill: Option<u128>) -> Result<u64> {
     u64::try_from(u).map_err(|_| sem_err(s.span(), format!("value {u} overflows uint64")))
 }
 
+fn parse_cdl_f32(raw: &str, span: Span) -> Result<f32> {
+    let (neg, unsigned) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    if let Some((special, _)) = crate::parser::parse_special_float(unsigned) {
+        let v = special as f32;
+        return Ok(if neg { -v } else { v });
+    }
+    let core = unsigned
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(unsigned);
+    let v = core
+        .parse::<f32>()
+        .map_err(|e| sem_err(span, format!("invalid float literal '{raw}': {e}")))?;
+    Ok(if neg { -v } else { v })
+}
+
 fn scalar_to_f32(s: &CdlScalar, fill: Option<f32>) -> Result<f32> {
     match s {
         CdlScalar::Fill(sp) => fill.ok_or_else(|| sem_err(*sp, "fill value '_' not allowed here")),
-        CdlScalar::Float { value, .. } => Ok(*value as f32),
+        CdlScalar::Float {
+            raw, value, is_f32, ..
+        } => {
+            if *is_f32 {
+                // Already parsed directly as `f32` in the lexer and widened losslessly to `f64`.
+                Ok(*value as f32)
+            } else {
+                parse_cdl_f32(raw, s.span())
+            }
+        }
         CdlScalar::Int { value, .. } => Ok(*value as f32),
         other => Err(sem_err(other.span(), "expected float literal")),
     }

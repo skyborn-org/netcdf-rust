@@ -716,7 +716,10 @@ fn decode_frame(
                 "Zstd frame content size {projected} exceeds max_chunk_bytes {max_output_bytes}"
             )));
         }
-        output.reserve(exp_usize);
+        let reserve_cap = exp_usize
+            .min(input.len().saturating_sub(pos).saturating_mul(16))
+            .min(max_output_bytes);
+        output.reserve(reserve_cap);
     }
 
     let _ = window_size;
@@ -813,8 +816,8 @@ fn ensure_capacity(current: usize, add: usize, max_bytes: usize) -> Result<()> {
     Ok(())
 }
 
-fn decode_literals<'a>(
-    block: &'a [u8],
+fn decode_literals(
+    block: &[u8],
     state: &mut FrameDecoderState,
     literals_buf: &mut Vec<u8>,
 ) -> Result<usize> {
@@ -1125,7 +1128,17 @@ fn decode_compressed_block(
         }
 
         let of_extra = br.read_bits_strict(u32::from(of_code))?;
-        let of_value = (1usize << usize::from(of_code)) + (of_extra as usize);
+        let of_bits = usize::from(of_code);
+        if of_bits >= usize::BITS as usize {
+            return Err(Error::Codec(format!(
+                "Zstd offset code {of_code} exceeds platform address width"
+            )));
+        }
+        let of_extra_usize = usize::try_from(of_extra)
+            .map_err(|_| Error::Codec("Zstd offset extra bits exceed usize".to_string()))?;
+        let of_value = (1usize << of_bits)
+            .checked_add(of_extra_usize)
+            .ok_or_else(|| Error::Codec("Zstd offset value overflow".to_string()))?;
         let ml_extra = br.read_bits_strict(u32::from(ML_BITS[ml_code]))?;
         let ml_len = (ML_BASE[ml_code] as usize) + (ml_extra as usize);
         let ll_extra = br.read_bits_strict(u32::from(LL_BITS[ll_code]))?;
@@ -1151,8 +1164,7 @@ fn decode_compressed_block(
                 1 => state.rep[0],
                 2 => {
                     let off = state.rep[1];
-                    state.rep[1] = state.rep[0];
-                    state.rep[0] = off;
+                    state.rep.swap(1, 0);
                     off
                 }
                 _ => {
@@ -1167,8 +1179,7 @@ fn decode_compressed_block(
             match of_value {
                 1 => {
                     let off = state.rep[1];
-                    state.rep[1] = state.rep[0];
-                    state.rep[0] = off;
+                    state.rep.swap(1, 0);
                     off
                 }
                 2 => {
