@@ -2,6 +2,7 @@
 //! per-thread compression scratch buffers, and optional Rayon chunk parallelism.
 
 use std::io::{Read, Write};
+use std::mem::MaybeUninit;
 
 use flate2::{write::ZlibEncoder, Compression};
 use hdf5_core::{fletcher32, FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE};
@@ -310,41 +311,54 @@ fn fletcher32_into(src: &[u8], dst: &mut Vec<u8>) {
 /// and 8-byte elements and a tiled fallback for arbitrary widths.
 pub(crate) fn shuffle_into(src: &[u8], dst: &mut Vec<u8>, element_size: usize) {
     dst.clear();
-    dst.resize(src.len(), 0);
+    dst.reserve(src.len());
     if element_size <= 1 || src.len() < element_size {
-        dst.copy_from_slice(src);
+        dst.extend_from_slice(src);
         return;
     }
 
     let n_elements = src.len() / element_size;
     let complete = n_elements * element_size;
+    let out = &mut dst.spare_capacity_mut()[..src.len()];
 
     match element_size {
-        2 => shuffle_2(&src[..complete], &mut dst[..complete], n_elements),
-        4 => shuffle_4(&src[..complete], &mut dst[..complete], n_elements),
-        8 => shuffle_8(&src[..complete], &mut dst[..complete], n_elements),
+        2 => shuffle_2(&src[..complete], &mut out[..complete], n_elements),
+        4 => shuffle_4(&src[..complete], &mut out[..complete], n_elements),
+        8 => shuffle_8(&src[..complete], &mut out[..complete], n_elements),
         _ => shuffle_generic(
             &src[..complete],
-            &mut dst[..complete],
+            &mut out[..complete],
             element_size,
             n_elements,
         ),
     }
 
     if complete < src.len() {
-        dst[complete..].copy_from_slice(&src[complete..]);
+        copy_tail_uninit(&src[complete..], &mut out[complete..]);
+    }
+    // SAFETY: `0..complete` was written by the matching shuffle kernel and
+    // `complete..src.len()` was initialized by `copy_tail_uninit`.
+    unsafe { dst.set_len(src.len()) };
+}
+
+fn copy_tail_uninit(src: &[u8], dst: &mut [MaybeUninit<u8>]) {
+    if !src.is_empty() {
+        // SAFETY: `src.len() == dst.len()` and borrows are disjoint.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+        }
     }
 }
 
-fn shuffle_2(src: &[u8], dst: &mut [u8], n: usize) {
+fn shuffle_2(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize) {
     let (p0, p1) = dst.split_at_mut(n);
     for (i, elem) in src.chunks_exact(2).enumerate() {
-        p0[i] = elem[0];
-        p1[i] = elem[1];
+        p0[i].write(elem[0]);
+        p1[i].write(elem[1]);
     }
 }
 
-fn shuffle_4(src: &[u8], dst: &mut [u8], n: usize) {
+fn shuffle_4(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize) {
     let (p0, rest) = dst.split_at_mut(n);
     let (p1, rest) = rest.split_at_mut(n);
     let (p2, p3) = rest.split_at_mut(n);
@@ -352,23 +366,23 @@ fn shuffle_4(src: &[u8], dst: &mut [u8], n: usize) {
     for block in src.chunks_exact(32) {
         for k in 0..8 {
             let base = k * 4;
-            p0[i + k] = block[base];
-            p1[i + k] = block[base + 1];
-            p2[i + k] = block[base + 2];
-            p3[i + k] = block[base + 3];
+            p0[i + k].write(block[base]);
+            p1[i + k].write(block[base + 1]);
+            p2[i + k].write(block[base + 2]);
+            p3[i + k].write(block[base + 3]);
         }
         i += 8;
     }
     for elem in src[i * 4..].chunks_exact(4) {
-        p0[i] = elem[0];
-        p1[i] = elem[1];
-        p2[i] = elem[2];
-        p3[i] = elem[3];
+        p0[i].write(elem[0]);
+        p1[i].write(elem[1]);
+        p2[i].write(elem[2]);
+        p3[i].write(elem[3]);
         i += 1;
     }
 }
 
-fn shuffle_8(src: &[u8], dst: &mut [u8], n: usize) {
+fn shuffle_8(src: &[u8], dst: &mut [MaybeUninit<u8>], n: usize) {
     let (p0, rest) = dst.split_at_mut(n);
     let (p1, rest) = rest.split_at_mut(n);
     let (p2, rest) = rest.split_at_mut(n);
@@ -380,38 +394,38 @@ fn shuffle_8(src: &[u8], dst: &mut [u8], n: usize) {
     for block in src.chunks_exact(64) {
         for k in 0..8 {
             let base = k * 8;
-            p0[i + k] = block[base];
-            p1[i + k] = block[base + 1];
-            p2[i + k] = block[base + 2];
-            p3[i + k] = block[base + 3];
-            p4[i + k] = block[base + 4];
-            p5[i + k] = block[base + 5];
-            p6[i + k] = block[base + 6];
-            p7[i + k] = block[base + 7];
+            p0[i + k].write(block[base]);
+            p1[i + k].write(block[base + 1]);
+            p2[i + k].write(block[base + 2]);
+            p3[i + k].write(block[base + 3]);
+            p4[i + k].write(block[base + 4]);
+            p5[i + k].write(block[base + 5]);
+            p6[i + k].write(block[base + 6]);
+            p7[i + k].write(block[base + 7]);
         }
         i += 8;
     }
     for elem in src[i * 8..].chunks_exact(8) {
-        p0[i] = elem[0];
-        p1[i] = elem[1];
-        p2[i] = elem[2];
-        p3[i] = elem[3];
-        p4[i] = elem[4];
-        p5[i] = elem[5];
-        p6[i] = elem[6];
-        p7[i] = elem[7];
+        p0[i].write(elem[0]);
+        p1[i].write(elem[1]);
+        p2[i].write(elem[2]);
+        p3[i].write(elem[3]);
+        p4[i].write(elem[4]);
+        p5[i].write(elem[5]);
+        p6[i].write(elem[6]);
+        p7[i].write(elem[7]);
         i += 1;
     }
 }
 
-fn shuffle_generic(src: &[u8], dst: &mut [u8], width: usize, n: usize) {
+fn shuffle_generic(src: &[u8], dst: &mut [MaybeUninit<u8>], width: usize, n: usize) {
     let mut start = 0usize;
     while start < n {
         let end = (start + GENERIC_SHUFFLE_BLOCK_ELEMS).min(n);
         for byte_idx in 0..width {
             let dst_base = byte_idx * n;
             for elem in start..end {
-                dst[dst_base + elem] = src[elem * width + byte_idx];
+                dst[dst_base + elem].write(src[elem * width + byte_idx]);
             }
         }
         start = end;
@@ -422,30 +436,31 @@ fn shuffle_generic(src: &[u8], dst: &mut [u8], width: usize, n: usize) {
 /// partial-chunk region updates).
 pub(crate) fn unshuffle_into(src: &[u8], dst: &mut Vec<u8>, element_size: usize) {
     dst.clear();
-    dst.resize(src.len(), 0);
+    dst.reserve(src.len());
     if element_size <= 1 || src.len() < element_size {
-        dst.copy_from_slice(src);
+        dst.extend_from_slice(src);
         return;
     }
     let n = src.len() / element_size;
     let complete = n * element_size;
+    let dst_uninit = &mut dst.spare_capacity_mut()[..src.len()];
     match element_size {
         2 => {
             let (p0, p1) = src[..complete].split_at(n);
-            for (i, out) in dst[..complete].chunks_exact_mut(2).enumerate() {
-                out[0] = p0[i];
-                out[1] = p1[i];
+            for (i, out) in dst_uninit[..complete].chunks_exact_mut(2).enumerate() {
+                out[0].write(p0[i]);
+                out[1].write(p1[i]);
             }
         }
         4 => {
             let (p0, rest) = src[..complete].split_at(n);
             let (p1, rest) = rest.split_at(n);
             let (p2, p3) = rest.split_at(n);
-            for (i, out) in dst[..complete].chunks_exact_mut(4).enumerate() {
-                out[0] = p0[i];
-                out[1] = p1[i];
-                out[2] = p2[i];
-                out[3] = p3[i];
+            for (i, out) in dst_uninit[..complete].chunks_exact_mut(4).enumerate() {
+                out[0].write(p0[i]);
+                out[1].write(p1[i]);
+                out[2].write(p2[i]);
+                out[3].write(p3[i]);
             }
         }
         8 => {
@@ -456,28 +471,34 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut Vec<u8>, element_size: usize)
             let (p4, rest) = rest.split_at(n);
             let (p5, rest) = rest.split_at(n);
             let (p6, p7) = rest.split_at(n);
-            for (i, out) in dst[..complete].chunks_exact_mut(8).enumerate() {
-                out[0] = p0[i];
-                out[1] = p1[i];
-                out[2] = p2[i];
-                out[3] = p3[i];
-                out[4] = p4[i];
-                out[5] = p5[i];
-                out[6] = p6[i];
-                out[7] = p7[i];
+            for (i, out) in dst_uninit[..complete].chunks_exact_mut(8).enumerate() {
+                out[0].write(p0[i]);
+                out[1].write(p1[i]);
+                out[2].write(p2[i]);
+                out[3].write(p3[i]);
+                out[4].write(p4[i]);
+                out[5].write(p5[i]);
+                out[6].write(p6[i]);
+                out[7].write(p7[i]);
             }
         }
         _ => {
-            for (elem, out) in dst[..complete].chunks_exact_mut(element_size).enumerate() {
+            for (elem, out) in dst_uninit[..complete]
+                .chunks_exact_mut(element_size)
+                .enumerate()
+            {
                 for (byte_idx, slot) in out.iter_mut().enumerate() {
-                    *slot = src[byte_idx * n + elem];
+                    slot.write(src[byte_idx * n + elem]);
                 }
             }
         }
     }
     if complete < src.len() {
-        dst[complete..].copy_from_slice(&src[complete..]);
+        copy_tail_uninit(&src[complete..], &mut dst_uninit[complete..]);
     }
+    // SAFETY: `0..complete` was initialized element-by-element and
+    // `complete..src.len()` was initialized by `copy_tail_uninit`.
+    unsafe { dst.set_len(src.len()) };
 }
 
 /// Encode `count` independent chunks produced by `producer(scratch, index)`.

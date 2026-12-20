@@ -14,8 +14,9 @@ pub mod groups;
 pub mod types;
 pub mod variables;
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use hdf5_reader::datatype_api::H5Type;
 use hdf5_reader::storage::DynStorage;
@@ -141,23 +142,79 @@ fn group_tree_has_dimension_scale(
     Ok(false)
 }
 
+/// Cached lookup index populated during the single-pass metadata scan.
+struct Nc4DatasetIndex {
+    non_coord_paths: HashMap<String, String>,
+    dim_only_scale_paths: HashSet<String>,
+    unlimited_shapes: HashMap<String, Vec<u64>>,
+}
+
+impl Nc4DatasetIndex {
+    fn from_scan(
+        non_coord_paths: HashMap<String, String>,
+        dim_only_scale_paths: HashSet<String>,
+        root: &NcGroup,
+    ) -> Self {
+        let mut unlimited_shapes = HashMap::new();
+        collect_unlimited_shapes(root, "", &mut unlimited_shapes);
+        Self {
+            non_coord_paths,
+            dim_only_scale_paths,
+            unlimited_shapes,
+        }
+    }
+}
+
+fn collect_unlimited_shapes(group: &NcGroup, prefix: &str, out: &mut HashMap<String, Vec<u64>>) {
+    for var in &group.variables {
+        if var.is_record_var {
+            let key = if prefix.is_empty() {
+                var.name.clone()
+            } else {
+                format!("{prefix}/{}", var.name)
+            };
+            out.insert(key, var.shape());
+        }
+    }
+    for child in &group.groups {
+        let child_prefix = if prefix.is_empty() {
+            child.name.clone()
+        } else {
+            format!("{prefix}/{}", child.name)
+        };
+        collect_unlimited_shapes(child, &child_prefix, out);
+    }
+}
+
 /// An opened NetCDF-4 file (backed by HDF5).
 pub struct Nc4File {
     hdf5: Hdf5File,
     metadata_mode: crate::NcMetadataMode,
     is_plain_hdf5: bool,
-    root_metadata: OnceLock<NcGroup>,
+    pending_scan: Mutex<Option<groups::FileMetadataScan>>,
     metadata_tree: OnceLock<NcGroup>,
-    dimension_extents: OnceLock<groups::DimensionExtents>,
+    dataset_index: OnceLock<Nc4DatasetIndex>,
+    resolved_datasets: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl Nc4File {
     pub(crate) fn from_hdf5(hdf5: Hdf5File, metadata_mode: crate::NcMetadataMode) -> Result<Self> {
-        // A plain HDF5 file (not written through NetCDF-4) has no `_NCProperties` attribute and
-        // no dimension scales. netCDF-C reads such files with phony dimensions; strict NetCDF-4
-        // validation would reject every dataset for lacking `DIMENSION_LIST`, so they are read
-        // in lossy mode (dimensions named by size). NetCDF-4 files keep the requested mode.
-        let plain_hdf5 = is_plain_hdf5(&hdf5);
+        // NetCDF-4 files carry `_NCProperties` at root so we avoid any full-tree
+        // scan during open. Only files lacking `_NCProperties` perform one
+        // single-pass scan here, which is retained for `root_group()` so no
+        // second HDF5 tree traversal occurs.
+        let has_nc_props = hdf5
+            .root_group()
+            .ok()
+            .is_some_and(|root| root.attribute("_NCProperties").is_ok());
+        let (plain_hdf5, pending_scan) = if has_nc_props {
+            (false, None)
+        } else {
+            match groups::scan_file_metadata(&hdf5) {
+                Ok(scan) => (!scan.has_dimension_scale, Some(scan)),
+                Err(_) => (false, None),
+            }
+        };
         let metadata_mode = if metadata_mode == crate::NcMetadataMode::Strict && plain_hdf5 {
             crate::NcMetadataMode::Lossy
         } else {
@@ -167,9 +224,10 @@ impl Nc4File {
             hdf5,
             metadata_mode,
             is_plain_hdf5: plain_hdf5,
-            root_metadata: OnceLock::new(),
+            pending_scan: Mutex::new(pending_scan),
             metadata_tree: OnceLock::new(),
-            dimension_extents: OnceLock::new(),
+            dataset_index: OnceLock::new(),
+            resolved_datasets: Mutex::new(HashMap::new()),
         })
     }
 
@@ -213,20 +271,30 @@ impl Nc4File {
         Nc4File::from_hdf5(hdf5, metadata_mode)
     }
 
-    /// The root group.
+    /// The root group (populated from one single-pass HDF5 traversal).
     pub fn root_group(&self) -> Result<&NcGroup> {
         if let Some(group) = self.metadata_tree.get() {
             return Ok(group);
         }
-        let metadata_tree = groups::build_group_at_path_with_extents(
-            &self.hdf5,
-            "/",
+        let scan = match self
+            .pending_scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            Some(existing) => existing,
+            None => groups::scan_file_metadata(&self.hdf5)?,
+        };
+        let tree = groups::build_root_group_from_scan(
+            &scan.root,
             self.metadata_mode,
-            true,
             !self.is_plain_hdf5,
-            self.dimension_extents()?,
+            &scan.extents,
         )?;
-        let _ = self.metadata_tree.set(metadata_tree);
+        let index =
+            Nc4DatasetIndex::from_scan(scan.non_coord_paths, scan.dim_only_scale_paths, &tree);
+        let _ = self.dataset_index.set(index);
+        let _ = self.metadata_tree.set(tree);
         self.metadata_tree
             .get()
             .ok_or_else(|| Error::InvalidData("metadata tree was not initialized".to_string()))
@@ -471,7 +539,42 @@ impl Nc4File {
         }
         let hdf5_sel = to_hdf5_slice_info(selection);
         let raw = dataset.read_slice::<crate::user_defined::RawCharByte>(&hdf5_sel)?;
-        Ok(raw.mapv(|b| b.0))
+        Ok(crate::user_defined::raw_char_array_to_u8(raw))
+    }
+
+    /// Read raw `NC_CHAR` bytes in parallel across chunks.
+    #[cfg(feature = "rayon")]
+    pub fn read_char_bytes_parallel(&self, path: &str) -> Result<ArrayD<u8>> {
+        let dataset = self.dataset(path)?;
+        let dtype = dataset_nc_type(&dataset)?;
+        if dtype != NcType::Char {
+            return Err(Error::TypeMismatch {
+                expected: "Char".to_string(),
+                actual: format!("{dtype:?}"),
+            });
+        }
+        let raw = dataset.read_array_parallel::<crate::user_defined::RawCharByte>()?;
+        Ok(crate::user_defined::raw_char_array_to_u8(raw))
+    }
+
+    /// Read a chunk-scoped hyperslab of raw `NC_CHAR` bytes in parallel.
+    #[cfg(feature = "rayon")]
+    pub fn read_char_slice_parallel(
+        &self,
+        path: &str,
+        selection: &crate::types::NcSliceInfo,
+    ) -> Result<ArrayD<u8>> {
+        let dataset = self.dataset(path)?;
+        let dtype = dataset_nc_type(&dataset)?;
+        if dtype != NcType::Char {
+            return Err(Error::TypeMismatch {
+                expected: "Char".to_string(),
+                actual: format!("{dtype:?}"),
+            });
+        }
+        let hdf5_sel = to_hdf5_slice_info(selection);
+        let raw = dataset.read_slice_parallel::<crate::user_defined::RawCharByte>(&hdf5_sel)?;
+        Ok(crate::user_defined::raw_char_array_to_u8(raw))
     }
 
     /// Read raw element byte payloads from a hyperslab of a string or char variable.
@@ -589,17 +692,6 @@ impl Nc4File {
 }
 
 impl Nc4File {
-    fn dimension_extents(&self) -> Result<&groups::DimensionExtents> {
-        if let Some(extents) = self.dimension_extents.get() {
-            return Ok(extents);
-        }
-        let extents = groups::collect_dimension_extents(&self.hdf5)?;
-        let _ = self.dimension_extents.set(extents);
-        self.dimension_extents
-            .get()
-            .ok_or_else(|| Error::InvalidData("dimension extents were not initialized".to_string()))
-    }
-
     fn dataset(&self, path: &str) -> Result<hdf5_reader::Dataset> {
         let normalized = normalize_dataset_path(path)?;
         let dataset = self.resolve_hdf5_dataset(normalized)?;
@@ -607,7 +699,15 @@ impl Nc4File {
             .max_dims()
             .is_some_and(|dims| dims.contains(&u64::MAX))
         {
-            let shape = self.variable(normalized)?.shape();
+            let shape = if let Some(index) = self.dataset_index.get() {
+                if let Some(cached_shape) = index.unlimited_shapes.get(normalized) {
+                    cached_shape.clone()
+                } else {
+                    self.variable(normalized)?.shape()
+                }
+            } else {
+                self.variable(normalized)?.shape()
+            };
             Ok(dataset.with_padded_shape(&shape)?)
         } else {
             Ok(dataset)
@@ -615,50 +715,98 @@ impl Nc4File {
     }
 
     fn resolve_hdf5_dataset(&self, normalized: &str) -> Result<hdf5_reader::Dataset> {
+        if self.is_plain_hdf5 {
+            return Ok(self.hdf5.dataset(normalized)?);
+        }
+
+        if let Some(cached) = self
+            .resolved_datasets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(normalized)
+            .cloned()
+        {
+            return match cached {
+                Some(phys_path) => Ok(self.hdf5.dataset(&phys_path)?),
+                None => Err(Error::VariableNotFound(normalized.to_string())),
+            };
+        }
+
+        // Fast path when the single-pass metadata index is initialized: zero
+        // `_nc4_non_coord_` miss walks and zero `is_dimension_only_scale` probes.
+        if let Some(index) = self.dataset_index.get() {
+            let resolved = if let Some(prefixed) = index.non_coord_paths.get(normalized) {
+                Some(prefixed.clone())
+            } else {
+                let leaf = leaf_name(normalized);
+                if (leaf.starts_with(variables::NON_COORD_PREPEND)
+                    && leaf.len() > variables::NON_COORD_PREPEND.len())
+                    || index.dim_only_scale_paths.contains(normalized)
+                {
+                    None
+                } else {
+                    Some(normalized.to_string())
+                }
+            };
+            let result = match &resolved {
+                Some(phys_path) => Ok(self.hdf5.dataset(phys_path)?),
+                None => Err(Error::VariableNotFound(normalized.to_string())),
+            };
+            if result.is_ok() || resolved.is_none() {
+                self.resolved_datasets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(normalized.to_string(), resolved);
+            }
+            return result;
+        }
+
         let (parent, leaf) = match normalized.rsplit_once('/') {
             Some((parent, leaf)) => (Some(parent), leaf),
             None => (None, normalized),
         };
-        if !self.is_plain_hdf5 {
-            let prefixed = match parent {
-                Some(parent) => format!("{parent}/{}{leaf}", variables::NON_COORD_PREPEND),
-                None => format!("{}{leaf}", variables::NON_COORD_PREPEND),
-            };
-            match self.hdf5.dataset(&prefixed) {
-                Ok(dataset) if !dimensions::is_dimension_scale(&dataset) => return Ok(dataset),
-                Ok(_) => {}
-                Err(err) if is_hdf5_dataset_not_found(&err) => {}
-                Err(err) => return Err(err.into()),
+        let prefixed = match parent {
+            Some(parent) => format!("{parent}/{}{leaf}", variables::NON_COORD_PREPEND),
+            None => format!("{}{leaf}", variables::NON_COORD_PREPEND),
+        };
+        match self.hdf5.dataset(&prefixed) {
+            Ok(dataset) if !dimensions::is_dimension_scale(&dataset) => {
+                self.resolved_datasets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(normalized.to_string(), Some(prefixed));
+                return Ok(dataset);
             }
-            if leaf.starts_with(variables::NON_COORD_PREPEND)
-                && leaf.len() > variables::NON_COORD_PREPEND.len()
-            {
-                return Err(Error::VariableNotFound(normalized.to_string()));
-            }
+            Ok(_) => {}
+            Err(err) if is_hdf5_dataset_not_found(&err) => {}
+            Err(err) => return Err(err.into()),
         }
-        let dataset = self.hdf5.dataset(normalized)?;
-        if !self.is_plain_hdf5 && variables::is_dimension_only_scale(&dataset, false)? {
+        if leaf.starts_with(variables::NON_COORD_PREPEND)
+            && leaf.len() > variables::NON_COORD_PREPEND.len()
+        {
+            self.resolved_datasets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(normalized.to_string(), None);
             return Err(Error::VariableNotFound(normalized.to_string()));
         }
+        let dataset = self.hdf5.dataset(normalized)?;
+        if variables::is_dimension_only_scale(&dataset, false)? {
+            self.resolved_datasets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(normalized.to_string(), None);
+            return Err(Error::VariableNotFound(normalized.to_string()));
+        }
+        self.resolved_datasets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(normalized.to_string(), Some(normalized.to_string()));
         Ok(dataset)
     }
 
     fn root_metadata(&self) -> Result<&NcGroup> {
-        if let Some(group) = self.root_metadata.get() {
-            return Ok(group);
-        }
-        let root_metadata = groups::build_group_at_path_with_extents(
-            &self.hdf5,
-            "/",
-            self.metadata_mode,
-            false,
-            !self.is_plain_hdf5,
-            self.dimension_extents()?,
-        )?;
-        let _ = self.root_metadata.set(root_metadata);
-        self.root_metadata
-            .get()
-            .ok_or_else(|| Error::InvalidData("root metadata was not initialized".to_string()))
+        self.root_group()
     }
 }
 

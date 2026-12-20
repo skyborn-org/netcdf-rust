@@ -189,6 +189,8 @@ enum StreamingBackend<W: Write + Seek> {
     Nc4(Nc4StreamingState<W>),
 }
 
+const STREAM_SCRATCH_BYTES: usize = 64 * 1024;
+
 struct ClassicStreamingState<W: Write + Seek> {
     sink: W,
     format: NcFormat,
@@ -198,6 +200,9 @@ struct ClassicStreamingState<W: Write + Seek> {
     file_fill_mode: NcFillMode,
     dim_sizes: Vec<(u64, bool)>,
     vars: Vec<PlannedVar>,
+    fill_buf: Vec<u8>,
+    fill_buf_pattern: Vec<u8>,
+    encode_scratch: Vec<u8>,
 }
 
 #[cfg(feature = "netcdf4")]
@@ -210,6 +215,7 @@ struct Nc4StreamingState<W: Write + Seek> {
     dim_is_unlimited: Vec<bool>,
     dim_extents: Vec<u64>,
     hidden_unlimited_scales: Vec<(DimensionId, StreamingDatasetId, Vec<u64>)>,
+    encode_scratch: Vec<u8>,
 }
 
 impl<W: Write + Seek> StreamingNetcdfWriter<W> {
@@ -361,11 +367,17 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
                 actual: format!("{:?}", T::nc_type()),
             });
         }
-        let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
-        for &v in values {
-            v.write_one_le(&mut bytes);
+        if let Some(native_bytes) = T::native_le_bytes(values) {
+            return self.write_chunk_bytes(var, chunk_coords, native_bytes);
         }
-        self.write_chunk_bytes(var, chunk_coords, &bytes)
+        let mut bytes = std::mem::take(&mut n.encode_scratch);
+        bytes.clear();
+        T::write_slice_le(values, &mut bytes);
+        let res = self.write_chunk_bytes(var, chunk_coords, &bytes);
+        if let StreamingBackend::Nc4(n) = &mut self.backend {
+            n.encode_scratch = bytes;
+        }
+        res
     }
 
     /// Write raw native little-endian bytes for a single aligned HDF5 chunk.
@@ -570,6 +582,7 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             StreamingBackend::Nc4(mut n) => {
                 // Ensure hidden unlimited dimension-scale datasets match the final
                 // dimension extents and carry their zero-initialized scale entries.
+                let mut zeros = Vec::new();
                 for (dim_id, scale_id, chunk_shape) in n.hidden_unlimited_scales {
                     let final_len = n.dim_extents[dim_id.0];
                     if final_len == 0 {
@@ -578,13 +591,17 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
                     let chunk_len = chunk_shape.first().copied().unwrap_or(1).max(1);
                     let mut written = 0u64;
                     let max_block = chunk_len.min(64 * 1024);
+                    let max_bytes = checked_usize(max_block, "dimension scale block")?
+                        .saturating_mul(std::mem::size_of::<i32>());
+                    if zeros.len() < max_bytes {
+                        zeros.resize(max_bytes, 0);
+                    }
                     while written < final_len {
                         let step = (final_len - written).min(max_block);
-                        let step_usize = checked_usize(step, "dimension scale block")?;
-                        let zeros =
-                            vec![0u8; step_usize.saturating_mul(std::mem::size_of::<i32>())];
+                        let step_bytes = checked_usize(step, "dimension scale block")?
+                            .saturating_mul(std::mem::size_of::<i32>());
                         n.writer
-                            .write_slab(scale_id, &[written], &[step], &zeros)
+                            .write_slab(scale_id, &[written], &[step], &zeros[..step_bytes])
                             .map_err(hdf5_error_to_unsupported)?;
                         written += step;
                     }
@@ -701,6 +718,8 @@ fn init_classic_stream<W: Write + Seek>(
 
     // Track cursor past fixed variables; in Fill mode prefill fixed variables once.
     let mut cursor = header_len;
+    let mut fill_buf = Vec::new();
+    let mut fill_buf_pattern = Vec::new();
     for var in &vars {
         if !var.is_record {
             let var_end = checked_add(var.begin, var.layout_vsize, "fixed variable end")?;
@@ -708,7 +727,14 @@ fn init_classic_stream<W: Write + Seek>(
                 && var.layout_vsize > 0
             {
                 let pattern = variable_fill_pattern(&var.def)?;
-                write_classic_fill_region(&mut sink, var.begin, var.layout_vsize, &pattern)?;
+                write_classic_fill_region(
+                    &mut sink,
+                    var.begin,
+                    var.layout_vsize,
+                    &pattern,
+                    &mut fill_buf,
+                    &mut fill_buf_pattern,
+                )?;
             }
             cursor = cursor.max(var_end);
         }
@@ -728,6 +754,9 @@ fn init_classic_stream<W: Write + Seek>(
         file_fill_mode: builder.fill_mode,
         dim_sizes,
         vars,
+        fill_buf,
+        fill_buf_pattern,
+        encode_scratch: Vec::new(),
     })
 }
 
@@ -736,26 +765,59 @@ fn write_classic_fill_region<W: Write + Seek>(
     offset: u64,
     byte_len: u64,
     pattern: &[u8],
+    fill_buf: &mut Vec<u8>,
+    fill_buf_pattern: &mut Vec<u8>,
 ) -> Result<()> {
-    const BLOCK_BYTES: usize = 64 * 1024;
     let unit = pattern.len().max(1);
-    let block_len = (BLOCK_BYTES / unit).max(1).saturating_mul(unit);
-    let mut block = vec![0u8; block_len];
-    if !pattern.is_empty() {
-        for slot in block.chunks_exact_mut(pattern.len()) {
-            slot.copy_from_slice(pattern);
+    let block_len = (STREAM_SCRATCH_BYTES / unit).max(1).saturating_mul(unit);
+    if fill_buf.len() != block_len || fill_buf_pattern.as_slice() != pattern {
+        fill_buf.resize(block_len, 0);
+        if pattern.is_empty() {
+            fill_buf.fill(0);
+        } else {
+            for slot in fill_buf.chunks_exact_mut(pattern.len()) {
+                slot.copy_from_slice(pattern);
+            }
         }
+        fill_buf_pattern.clear();
+        fill_buf_pattern.extend_from_slice(pattern);
     }
     sink.seek(SeekFrom::Start(offset))?;
     let mut remaining = byte_len;
     while remaining > 0 {
         let step = require_usize(
-            remaining.min(u64::try_from(block.len()).unwrap_or(u64::MAX)),
+            remaining.min(u64::try_from(fill_buf.len()).unwrap_or(u64::MAX)),
             "classic fill write step",
         )?;
-        sink.write_all(&block[..step])?;
+        sink.write_all(&fill_buf[..step])?;
         remaining -= u64::try_from(step)
             .map_err(|_| Error::InvalidDefinition("classic fill step overflow".into()))?;
+    }
+    Ok(())
+}
+
+fn write_values_be_chunked<W: Write, T: NcWriteType>(
+    sink: &mut W,
+    scratch: &mut Vec<u8>,
+    values: &[T],
+) -> Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    if std::mem::size_of::<T>() == 1 || cfg!(target_endian = "big") {
+        // SAFETY: all `NcWriteType` implementors are primitive scalars without padding.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        sink.write_all(bytes)?;
+        return Ok(());
+    }
+    let elem_size = std::mem::size_of::<T>().max(1);
+    let chunk_elems = (STREAM_SCRATCH_BYTES / elem_size).max(1);
+    for chunk in values.chunks(chunk_elems) {
+        scratch.clear();
+        T::write_slice_be(chunk, scratch);
+        sink.write_all(scratch)?;
     }
     Ok(())
 }
@@ -846,10 +908,6 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
     let elem_size = pv.def.dtype.size()?;
     let elem_u64 = u64::try_from(elem_size)
         .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
-    let mut encoded = Vec::with_capacity(values.len().saturating_mul(elem_size));
-    for &v in values {
-        v.write_one_be(&mut encoded);
-    }
 
     if pv.is_record {
         let rec_start = origin[0];
@@ -877,7 +935,6 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
             checked_shape_elements(&shape[1..], "record slab elems")?,
             "record slab elems",
         )?;
-        let slab_rec_bytes = slab_rec_elems.saturating_mul(elem_size);
         let full_rec_cover = origin[1..].iter().all(|&o| o == 0) && shape[1..] == trailing_dims;
         let pad_len = pv.layout_vsize - pv.record_slab_len;
         let no_fill = effective_fill_mode(state.file_fill_mode, &pv.def) == NcFillMode::NoFill;
@@ -892,25 +949,40 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
             // across all Fill-mode record variables, skipping only full-record
             // overwrites belonging to the current variable write.
             let old_records = state.num_records;
+            let fill_specs: Vec<(u64, u64, bool, Vec<u8>)> = state
+                .vars
+                .iter()
+                .filter(|rv| {
+                    rv.is_record
+                        && effective_fill_mode(state.file_fill_mode, &rv.def) != NcFillMode::NoFill
+                })
+                .map(|rv| {
+                    let is_self_full = full_rec_cover && rv.def.name == pv.def.name;
+                    Ok((
+                        rv.begin,
+                        rv.layout_vsize,
+                        is_self_full,
+                        variable_fill_pattern(&rv.def)?,
+                    ))
+                })
+                .collect::<Result<_>>()?;
             for r in old_records..rec_end {
-                for rv in &state.vars {
-                    if !rv.is_record {
+                let rec_offset = checked_mul_u64(r, state.record_stride, "rec off")?;
+                for &(begin, vsize, is_self_full, ref pat) in &fill_specs {
+                    if r >= rec_start && is_self_full {
                         continue;
                     }
-                    let pos = checked_add(
-                        rv.begin,
-                        checked_mul_u64(r, state.record_stride, "rec off")?,
-                        "rec pos",
+                    let pos = checked_add(begin, rec_offset, "rec pos")?;
+                    write_classic_fill_region(
+                        &mut state.sink,
+                        pos,
+                        vsize,
+                        pat,
+                        &mut state.fill_buf,
+                        &mut state.fill_buf_pattern,
                     )?;
-                    let skip_fill = r >= rec_start && rv.def.name == pv.def.name && full_rec_cover;
-                    if !skip_fill
-                        && effective_fill_mode(state.file_fill_mode, &rv.def) != NcFillMode::NoFill
-                    {
-                        let pat = variable_fill_pattern(&rv.def)?;
-                        write_classic_fill_region(&mut state.sink, pos, rv.layout_vsize, &pat)?;
-                        let end_pos = checked_add(pos, rv.layout_vsize, "record end")?;
-                        state.cursor = state.cursor.max(end_pos);
-                    }
+                    let end_pos = checked_add(pos, vsize, "record end")?;
+                    state.cursor = state.cursor.max(end_pos);
                 }
             }
             state.num_records = rec_end;
@@ -923,24 +995,24 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
                 checked_mul_u64(rec_idx, state.record_stride, "record stride")?,
                 "record address",
             )?;
-            let src_start = require_usize(r, "record index")?.saturating_mul(slab_rec_bytes);
+            let src_start = require_usize(r, "record index")?.saturating_mul(slab_rec_elems);
+            let rec_values = &values[src_start..src_start + slab_rec_elems];
             if full_rec_cover {
                 state.sink.seek(SeekFrom::Start(rec_base))?;
-                state
-                    .sink
-                    .write_all(&encoded[src_start..src_start + slab_rec_bytes])?;
+                write_values_be_chunked(&mut state.sink, &mut state.encode_scratch, rec_values)?;
                 if pad_len > 0 {
                     write_fill_padding(&mut state.sink, pad_len, &fill_pat)?;
                 }
             } else {
-                write_strided_rows(
+                write_strided_rows_be(
                     &mut state.sink,
+                    &mut state.encode_scratch,
                     rec_base,
                     &trailing_dims,
                     &origin[1..],
                     &shape[1..],
                     elem_u64,
-                    &encoded[src_start..src_start + slab_rec_bytes],
+                    rec_values,
                 )?;
             }
             let end_pos = checked_add(rec_base, pv.layout_vsize, "record end")?;
@@ -957,7 +1029,7 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
         .collect();
     if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
         state.sink.seek(SeekFrom::Start(pv.begin))?;
-        state.sink.write_all(&encoded)?;
+        write_values_be_chunked(&mut state.sink, &mut state.encode_scratch, values)?;
         let pad_len = pv.layout_vsize - pv.fixed_data_len;
         if pad_len > 0 {
             let pat = if effective_fill_mode(state.file_fill_mode, &pv.def) == NcFillMode::NoFill {
@@ -968,14 +1040,15 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
             write_fill_padding(&mut state.sink, pad_len, &pat)?;
         }
     } else {
-        write_strided_rows(
+        write_strided_rows_be(
             &mut state.sink,
+            &mut state.encode_scratch,
             pv.begin,
             &full_shape,
             origin,
             shape,
             elem_u64,
-            &encoded,
+            values,
         )?;
     }
     state.cursor = state
@@ -984,14 +1057,19 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
     Ok(())
 }
 
-fn write_strided_rows<W: Write + Seek>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal classic strided row writer"
+)]
+fn write_strided_rows_be<W: Write + Seek, T: NcWriteType>(
     sink: &mut W,
+    scratch: &mut Vec<u8>,
     base_addr: u64,
     full_shape: &[u64],
     origin: &[u64],
     slab_shape: &[u64],
     elem_u64: u64,
-    encoded: &[u8],
+    values: &[T],
 ) -> Result<()> {
     let rank = full_shape.len();
     for d in 0..rank {
@@ -1005,15 +1083,11 @@ fn write_strided_rows<W: Write + Seek>(
     }
     if rank == 0 {
         sink.seek(SeekFrom::Start(base_addr))?;
-        sink.write_all(encoded)?;
-        return Ok(());
+        return write_values_be_chunked(sink, scratch, values);
     }
     let dst_strides = row_major_strides(full_shape, "classic dst stride")?;
     let src_strides = row_major_strides(slab_shape, "classic src stride")?;
-    let row_bytes = require_usize(
-        checked_mul_u64(slab_shape[rank - 1], elem_u64, "row bytes")?,
-        "row bytes",
-    )?;
+    let row_elems = require_usize(slab_shape[rank - 1], "row elems")?;
     let outer = require_usize(
         checked_shape_elements(&slab_shape[..rank - 1], "outer rows")?,
         "outer rows",
@@ -1034,14 +1108,14 @@ fn write_strided_rows<W: Write + Seek>(
                 "dst off",
             )?;
         }
-        let src_byte = require_usize(checked_mul_u64(src_elem, elem_u64, "src byte")?, "src byte")?;
+        let src_idx = require_usize(src_elem, "src elem")?;
         let dst_addr = checked_add(
             base_addr,
             checked_mul_u64(dst_elem, elem_u64, "dst byte")?,
             "dst addr",
         )?;
         sink.seek(SeekFrom::Start(dst_addr))?;
-        sink.write_all(&encoded[src_byte..src_byte + row_bytes])?;
+        write_values_be_chunked(sink, scratch, &values[src_idx..src_idx + row_elems])?;
         if row_idx + 1 < outer {
             for d in (0..rank - 1).rev() {
                 coords[d] += 1;
@@ -1284,6 +1358,7 @@ fn init_nc4_stream<W: Write + Seek>(
         dim_is_unlimited,
         dim_extents,
         hidden_unlimited_scales,
+        encode_scratch: Vec::new(),
     })
 }
 
@@ -1358,17 +1433,23 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
     }
     let ds_id = state.var_ids[var.0];
     let elem_size = dtype.size()?;
-    let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
-    for &v in values {
-        v.write_one_le(&mut bytes);
-    }
+    let mut owned_bytes = None;
+    let bytes: &[u8] = if let Some(native) = T::native_le_bytes(values) {
+        native
+    } else {
+        let mut buf = std::mem::take(&mut state.encode_scratch);
+        buf.clear();
+        T::write_slice_le(values, &mut buf);
+        owned_bytes = Some(buf);
+        owned_bytes.as_deref().unwrap_or(&[])
+    };
 
-    if state.var_chunked[var.0] {
+    let result = if state.var_chunked[var.0] {
         state
             .writer
-            .write_slab(ds_id, origin, shape, &bytes)
-            .map_err(hdf5_error_to_unsupported)?;
-        sync_nc4_dim_extents_from_dataset(state, var.0, ds_id)?;
+            .write_slab(ds_id, origin, shape, bytes)
+            .map_err(hdf5_error_to_unsupported)
+            .and_then(|()| sync_nc4_dim_extents_from_dataset(state, var.0, ds_id))
     } else {
         let full_shape: Vec<u64> = state.var_dims[var.0]
             .iter()
@@ -1378,8 +1459,8 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
         if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
             state
                 .writer
-                .write_contiguous_at(ds_id, 0, &bytes)
-                .map_err(hdf5_error_to_unsupported)?;
+                .write_contiguous_at(ds_id, 0, bytes)
+                .map_err(hdf5_error_to_unsupported)
         } else {
             let elem_u64 = u64::try_from(elem_size)
                 .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
@@ -1394,6 +1475,7 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
                 "outer rows",
             )?;
             let mut coords = vec![0u64; rank - 1];
+            let mut loop_res = Ok(());
             for row_idx in 0..outer {
                 let mut src_elem = 0u64;
                 let mut dst_elem = origin[rank - 1];
@@ -1412,10 +1494,14 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
                 let src_byte =
                     require_usize(checked_mul_u64(src_elem, elem_u64, "src byte")?, "src byte")?;
                 let dst_byte = checked_mul_u64(dst_elem, elem_u64, "dst byte")?;
-                state
+                if let Err(err) = state
                     .writer
                     .write_contiguous_at(ds_id, dst_byte, &bytes[src_byte..src_byte + row_bytes])
-                    .map_err(hdf5_error_to_unsupported)?;
+                    .map_err(hdf5_error_to_unsupported)
+                {
+                    loop_res = Err(err);
+                    break;
+                }
                 if row_idx + 1 < outer {
                     for d in (0..rank - 1).rev() {
                         coords[d] += 1;
@@ -1426,10 +1512,14 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
                     }
                 }
             }
+            loop_res
         }
+    };
+    if let Some(buf) = owned_bytes {
+        state.encode_scratch = buf;
     }
     let _ = (H5_FILTER_SHUFFLE, H5_FILTER_DEFLATE, H5_FILTER_FLETCHER32);
-    Ok(())
+    result
 }
 
 #[cfg(feature = "netcdf4")]

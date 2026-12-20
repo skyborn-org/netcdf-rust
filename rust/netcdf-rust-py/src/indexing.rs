@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ndarray::{ArrayD, Axis, IxDyn};
-use netcdf_core::{NcSliceInfo, NcSliceInfoElem, NcType};
+use netcdf_core::{NcSliceInfo, NcSliceInfoElem, NcType, NcValue};
 use netcdf_reader::{NcFile, NcReadable};
 use numpy::{IntoPyArray, PyArray1, PyArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::{empty_object_array_py, nc_err_to_py, typed_value_to_py};
+use crate::{array_to_object_py, empty_object_array_py, nc_err_to_py, typed_value_to_py};
 
 /// Normalized selection along one axis with exact Python semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +62,10 @@ pub(crate) struct VectorizedPlan {
 pub(crate) struct VarReadTarget<'a> {
     pub(crate) file: &'a Arc<NcFile>,
     pub(crate) full_path: String,
+    #[expect(
+        dead_code,
+        reason = "retained for multi-file callers sharing VarReadTarget"
+    )]
     pub(crate) shape: &'a [u64],
     pub(crate) chunk_shape: Option<&'a [u64]>,
     pub(crate) threads: Option<usize>,
@@ -565,6 +569,160 @@ where
     })
 }
 
+fn row_major_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1].saturating_mul(shape[i + 1]);
+    }
+    strides
+}
+
+fn bucket_worker_count(total: usize, threads: Option<usize>) -> usize {
+    if total <= 1 || threads == Some(1) {
+        return 1;
+    }
+    threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .clamp(1, 8)
+        .min(total)
+}
+
+fn fetch_slabs_bounded<T: Send>(
+    selections: &[NcSliceInfo],
+    workers: usize,
+    read_slab: &(impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Sync),
+    threads: Option<usize>,
+) -> PyResult<Vec<ArrayD<T>>> {
+    if workers <= 1 || selections.len() <= 1 {
+        return selections
+            .iter()
+            .map(|sel| read_slab(sel, threads).map_err(nc_err_to_py))
+            .collect();
+    }
+    let inner_threads = Some(1);
+    let mut results = Vec::with_capacity(selections.len());
+    for batch in selections.chunks(workers) {
+        let batch_out: Vec<PyResult<ArrayD<T>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|sel| scope.spawn(move || read_slab(sel, inner_threads).map_err(nc_err_to_py)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(PyRuntimeError::new_err("bucket reader panicked")))
+                })
+                .collect()
+        });
+        for item in batch_out {
+            results.push(item?);
+        }
+    }
+    Ok(results)
+}
+
+fn slice_output_shape(sel: &NcSliceInfo) -> PyResult<Vec<usize>> {
+    let mut shape = Vec::new();
+    for elem in &sel.selections {
+        if let NcSliceInfoElem::Slice { start, end, step } = elem {
+            let count = if *end > *start && *step > 0 {
+                ((*end - *start - 1) / *step) + 1
+            } else {
+                0
+            };
+            shape.push(
+                usize::try_from(count)
+                    .map_err(|_| PyValueError::new_err("slice output dimension exceeds usize"))?,
+            );
+        }
+    }
+    Ok(shape)
+}
+
+fn read_char_slab(
+    file: &NcFile,
+    path: &str,
+    sel: &NcSliceInfo,
+    threads: Option<usize>,
+) -> netcdf_reader::Result<ArrayD<u8>> {
+    netcdf_planner::run_with_threads(threads, || {
+        if threads == Some(1) {
+            file.read_char_slice(path, sel)
+        } else {
+            file.read_char_slice_parallel(path, sel)
+        }
+    })
+}
+
+fn read_strings_slab(
+    file: &NcFile,
+    path: &str,
+    sel: &NcSliceInfo,
+    threads: Option<usize>,
+) -> netcdf_reader::Result<ArrayD<String>> {
+    let shape =
+        slice_output_shape(sel).map_err(|e| netcdf_reader::Error::InvalidData(e.to_string()))?;
+    let strings =
+        netcdf_planner::run_with_threads(threads, || file.read_variable_strings_slice(path, sel))?;
+    ArrayD::from_shape_vec(IxDyn(&shape), strings)
+        .map_err(|e| netcdf_reader::Error::InvalidData(e.to_string()))
+}
+
+fn read_user_defined_slab(
+    file: &NcFile,
+    path: &str,
+    sel: &NcSliceInfo,
+    threads: Option<usize>,
+) -> netcdf_reader::Result<ArrayD<Option<NcValue>>> {
+    let values = netcdf_planner::run_with_threads(threads, || {
+        file.read_variable_user_defined_slice(path, sel)
+    })?;
+    Ok(values.mapv(Some))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recursive flat-stride scatter"
+)]
+fn scatter_slab_strided<T: Clone>(
+    slab: &[T],
+    out: &mut [T],
+    slab_strides: &[usize],
+    out_strides: &[usize],
+    axis_maps: &[Vec<usize>],
+    local_lists: &[Vec<usize>],
+    depth: usize,
+    slab_base: usize,
+    out_base: usize,
+) {
+    if depth == axis_maps.len() {
+        out[out_base] = slab[slab_base].clone();
+        return;
+    }
+    let s_stride = slab_strides[depth];
+    let o_stride = out_strides[depth];
+    if depth + 1 == axis_maps.len() && s_stride == 1 && o_stride == 1 {
+        for (&o, &l) in axis_maps[depth].iter().zip(local_lists[depth].iter()) {
+            out[out_base + o] = slab[slab_base + l].clone();
+        }
+        return;
+    }
+    for (&o, &l) in axis_maps[depth].iter().zip(local_lists[depth].iter()) {
+        scatter_slab_strided(
+            slab,
+            out,
+            slab_strides,
+            out_strides,
+            axis_maps,
+            local_lists,
+            depth + 1,
+            slab_base + l * s_stride,
+            out_base + o * o_stride,
+        );
+    }
+}
+
 fn scatter_slab_recursive<T: Clone>(
     slab: &ArrayD<T>,
     out: &mut ArrayD<T>,
@@ -593,10 +751,25 @@ fn scatter_slab_recursive<T: Clone>(
     }
 }
 
-pub(crate) fn iterate_buckets_outer<T: Clone>(
+struct OuterBucketJob {
+    sel: NcSliceInfo,
+    out_lists: Vec<Vec<usize>>,
+    local_lists: Vec<Vec<usize>>,
+}
+
+pub(crate) fn iterate_buckets_outer<T: Clone + Send>(
     plans: &[AxisPlan],
     out: &mut ArrayD<T>,
-    read_slab: &impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>>,
+    read_slab: &(impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Sync),
+) -> PyResult<()> {
+    iterate_buckets_outer_with_threads(plans, out, None, &|sel, _| read_slab(sel))
+}
+
+fn iterate_buckets_outer_with_threads<T: Clone + Send>(
+    plans: &[AxisPlan],
+    out: &mut ArrayD<T>,
+    threads: Option<usize>,
+    read_slab: &(impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Sync),
 ) -> PyResult<()> {
     let bucket_counts: Vec<usize> = plans.iter().map(|p| p.elem_buckets.len()).collect();
     let total_combos = bucket_counts
@@ -604,7 +777,8 @@ pub(crate) fn iterate_buckets_outer<T: Clone>(
         .try_fold(1usize, |acc, &n| acc.checked_mul(n))
         .ok_or_else(|| PyValueError::new_err("bucket combination count overflows usize"))?;
     let mut combo = vec![0usize; plans.len()];
-    let kept_plans: Vec<&AxisPlan> = plans.iter().filter(|p| !p.is_dropped).collect();
+    let kept_count = plans.iter().filter(|p| !p.is_dropped).count();
+    let mut jobs: Vec<OuterBucketJob> = Vec::with_capacity(total_combos);
 
     for idx in 0..total_combos {
         let mut rem = idx;
@@ -612,8 +786,8 @@ pub(crate) fn iterate_buckets_outer<T: Clone>(
             combo[ax] = rem % bucket_counts[ax];
             rem /= bucket_counts[ax];
         }
-        let mut out_lists: Vec<Vec<usize>> = Vec::with_capacity(kept_plans.len());
-        let mut local_lists: Vec<Vec<usize>> = Vec::with_capacity(kept_plans.len());
+        let mut out_lists: Vec<Vec<usize>> = Vec::with_capacity(kept_count);
+        let mut local_lists: Vec<Vec<usize>> = Vec::with_capacity(kept_count);
         let mut skip = false;
         for (ax, p) in plans.iter().enumerate() {
             if p.is_dropped {
@@ -643,18 +817,49 @@ pub(crate) fn iterate_buckets_outer<T: Clone>(
             .enumerate()
             .map(|(ax, p)| p.elem_buckets[combo[ax]].clone())
             .collect();
-        let slab = read_slab(&NcSliceInfo { selections: elems }).map_err(nc_err_to_py)?;
-        let mut slab_idx = vec![0usize; kept_plans.len()];
-        let mut out_idx = vec![0usize; kept_plans.len()];
-        scatter_slab_recursive(
-            &slab,
-            out,
-            &out_lists,
-            &local_lists,
-            0,
-            &mut slab_idx,
-            &mut out_idx,
-        );
+        jobs.push(OuterBucketJob {
+            sel: NcSliceInfo { selections: elems },
+            out_lists,
+            local_lists,
+        });
+    }
+
+    let workers = bucket_worker_count(jobs.len(), threads);
+    let out_strides = row_major_strides(out.shape());
+    let batch_size = workers.max(1);
+    let mut sels = Vec::with_capacity(batch_size);
+    for job_batch in jobs.chunks(batch_size) {
+        sels.clear();
+        sels.extend(job_batch.iter().map(|j| j.sel.clone()));
+        let slabs = fetch_slabs_bounded(&sels, workers, read_slab, threads)?;
+        for (job, slab) in job_batch.iter().zip(slabs) {
+            if let (Some(slab_slice), Some(out_slice)) = (slab.as_slice(), out.as_slice_mut()) {
+                let slab_strides = row_major_strides(slab.shape());
+                scatter_slab_strided(
+                    slab_slice,
+                    out_slice,
+                    &slab_strides,
+                    &out_strides,
+                    &job.out_lists,
+                    &job.local_lists,
+                    0,
+                    0,
+                    0,
+                );
+            } else {
+                let mut slab_idx = vec![0usize; kept_count];
+                let mut out_idx = vec![0usize; kept_count];
+                scatter_slab_recursive(
+                    &slab,
+                    out,
+                    &job.out_lists,
+                    &job.local_lists,
+                    0,
+                    &mut slab_idx,
+                    &mut out_idx,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -669,11 +874,29 @@ pub(crate) fn read_outer_with_reader<'py, T>(
 where
     T: Clone + Default + Send,
 {
+    read_outer_with_threads(py, axes, out_shape, chunk_shape, None, |sel, _| {
+        read_slab(sel)
+    })
+}
+
+fn read_outer_with_threads<'py, T>(
+    py: Python<'py>,
+    axes: &[AxisSelection],
+    out_shape: &[usize],
+    chunk_shape: Option<&[u64]>,
+    threads: Option<usize>,
+    read_slab: impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
+) -> PyResult<ArrayD<T>>
+where
+    T: Clone + Default + Send,
+{
     if out_shape.contains(&0) {
         return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
     }
     if let Some((slice_info, rev_axes)) = basic_slice_info(axes) {
-        let mut arr = py.detach(|| read_slab(&slice_info)).map_err(nc_err_to_py)?;
+        let mut arr = py
+            .detach(|| read_slab(&slice_info, threads))
+            .map_err(nc_err_to_py)?;
         for ax in rev_axes {
             reverse_axis_in_place(&mut arr, ax);
         }
@@ -692,7 +915,7 @@ where
         .collect::<PyResult<_>>()?;
 
     let mut out = ArrayD::<T>::default(IxDyn(out_shape));
-    py.detach(|| iterate_buckets_outer(&plans, &mut out, &read_slab))?;
+    py.detach(|| iterate_buckets_outer_with_threads(&plans, &mut out, threads, &read_slab))?;
     Ok(out)
 }
 
@@ -719,8 +942,8 @@ where
     }
     let file_ref = Arc::clone(file);
     let path_ref = full_path;
-    let arr = read_outer_with_reader(py, axes, out_shape, chunk_shape, move |sel| {
-        read_slab_generic::<T>(&file_ref, &path_ref, sel, threads)
+    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, move |sel, t| {
+        read_slab_generic::<T>(&file_ref, &path_ref, sel, t)
     })?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
@@ -736,18 +959,19 @@ pub(crate) fn read_outer_char<'py>(
 ) -> PyResult<Py<PyAny>> {
     let file_ref = Arc::clone(file);
     let path_ref = full_path;
-    let arr = read_outer_with_reader(py, axes, out_shape, chunk_shape, move |sel| {
-        netcdf_planner::run_with_threads(threads, || file_ref.read_char_slice(&path_ref, sel))
+    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, move |sel, t| {
+        read_char_slab(&file_ref, &path_ref, sel, t)
     })?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
 /// Read vectorized selection by grouping points by chunk bucket so each touched chunk is read once.
-pub(crate) fn read_vectorized_with_reader<'py, T>(
+fn read_vectorized_with_threads<'py, T>(
     py: Python<'py>,
     plan: &VectorizedPlan,
     chunk_shape: Option<&[u64]>,
-    read_slab: impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
+    threads: Option<usize>,
+    read_slab: impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
 ) -> PyResult<ArrayD<T>>
 where
     T: Clone + Default + Send,
@@ -801,7 +1025,7 @@ where
         groups.entry(key).or_default().push(pt);
     }
 
-    let mut slice_out_axes: Vec<(usize, usize, bool)> = Vec::new();
+    let mut slice_axes_meta: Vec<(usize, usize, usize, bool)> = Vec::new();
     {
         let mut out_ax = 0usize;
         let mut inserted = false;
@@ -818,84 +1042,130 @@ where
             } = ax
             {
                 let len = ((*end - *start - 1) / *step) + 1;
-                slice_out_axes.push((out_ax, len, *reversed));
+                slice_axes_meta.push((i, out_ax, len, *reversed));
                 out_ax += 1;
             }
         }
     }
 
     let vec_rank = vec_shape.len();
-    let mut vec_strides = vec![1usize; vec_rank];
-    for i in (0..vec_rank).rev().skip(1) {
-        vec_strides[i] = vec_strides[i + 1] * vec_shape[i + 1];
+    let vec_strides = row_major_strides(vec_shape);
+    let out_strides = row_major_strides(out_shape);
+    let slice_total = slice_axes_meta
+        .iter()
+        .try_fold(1usize, |acc, &(_, _, l, _)| acc.checked_mul(l))
+        .ok_or_else(|| PyValueError::new_err("slice output size overflows usize"))?;
+
+    let mut jobs: Vec<(Vec<usize>, Vec<usize>, NcSliceInfo)> = Vec::with_capacity(groups.len());
+    for (bucket_key, pts) in groups {
+        let mut elems = Vec::with_capacity(axes.len());
+        let mut vi = 0usize;
+        for ax in axes {
+            match ax {
+                VecAxis::Slice {
+                    start, end, step, ..
+                } => {
+                    elems.push(NcSliceInfoElem::Slice {
+                        start: u64::try_from(*start)
+                            .map_err(|_| PyValueError::new_err("start exceeds u64"))?,
+                        end: u64::try_from(*end)
+                            .map_err(|_| PyValueError::new_err("end exceeds u64"))?,
+                        step: u64::try_from(*step)
+                            .map_err(|_| PyValueError::new_err("step exceeds u64"))?,
+                    });
+                }
+                VecAxis::VecIndex(_) => {
+                    let (s, e) = vec_spans[vi][bucket_key[vi]];
+                    elems.push(NcSliceInfoElem::Slice {
+                        start: u64::try_from(s)
+                            .map_err(|_| PyValueError::new_err("start exceeds u64"))?,
+                        end: u64::try_from(e)
+                            .map_err(|_| PyValueError::new_err("end exceeds u64"))?,
+                        step: 1,
+                    });
+                    vi += 1;
+                }
+            }
+        }
+        jobs.push((bucket_key, pts, NcSliceInfo { selections: elems }));
     }
 
     let mut out = ArrayD::<T>::default(IxDyn(out_shape));
+    let workers = bucket_worker_count(jobs.len(), threads);
+    let batch_size = workers.max(1);
+    let mut sels = Vec::with_capacity(batch_size);
     py.detach(|| -> PyResult<()> {
-        for (bucket_key, pts) in &groups {
-            let mut elems = Vec::with_capacity(axes.len());
-            let mut vi = 0usize;
-            for ax in axes {
-                match ax {
-                    VecAxis::Slice {
-                        start, end, step, ..
-                    } => {
-                        elems.push(NcSliceInfoElem::Slice {
-                            start: u64::try_from(*start)
-                                .map_err(|_| PyValueError::new_err("start exceeds u64"))?,
-                            end: u64::try_from(*end)
-                                .map_err(|_| PyValueError::new_err("end exceeds u64"))?,
-                            step: u64::try_from(*step)
-                                .map_err(|_| PyValueError::new_err("step exceeds u64"))?,
-                        });
-                    }
-                    VecAxis::VecIndex(_) => {
-                        let (s, e) = vec_spans[vi][bucket_key[vi]];
-                        elems.push(NcSliceInfoElem::Slice {
-                            start: u64::try_from(s)
-                                .map_err(|_| PyValueError::new_err("start exceeds u64"))?,
-                            end: u64::try_from(e)
-                                .map_err(|_| PyValueError::new_err("end exceeds u64"))?,
-                            step: 1,
-                        });
-                        vi += 1;
-                    }
-                }
-            }
-            let slab = read_slab(&NcSliceInfo { selections: elems }).map_err(nc_err_to_py)?;
-            let slice_total = slice_out_axes
-                .iter()
-                .try_fold(1usize, |acc, &(_, l, _)| acc.checked_mul(l))
-                .ok_or_else(|| PyValueError::new_err("slice output size overflows usize"))?;
-            let mut slab_idx = vec![0usize; axes.len()];
-            let mut out_idx = vec![0usize; out_shape.len()];
-            for &pt in pts {
-                let mut rem_pt = pt;
-                for d in 0..vec_rank {
-                    out_idx[insert_pos + d] = rem_pt / vec_strides[d];
-                    rem_pt %= vec_strides[d];
-                }
-                for (k, &ax_i) in vec_raw_axes.iter().enumerate() {
-                    let VecAxis::VecIndex(vals) = &axes[ax_i] else {
-                        return Err(PyRuntimeError::new_err("expected vectorized axis"));
-                    };
-                    slab_idx[ax_i] = vals[pt] - vec_spans[k][bucket_key[k]].0;
-                }
-                for s_i in 0..slice_total {
-                    let mut rem_s = s_i;
-                    let mut s_pos = 0usize;
-                    for (ax_i, ax) in axes.iter().enumerate() {
-                        if let VecAxis::Slice { .. } = ax {
-                            let (out_ax, len, rev) = slice_out_axes[s_pos];
-                            let coord = rem_s % len;
-                            rem_s /= len;
-                            let slab_c = if rev { len - 1 - coord } else { coord };
-                            slab_idx[ax_i] = slab_c;
-                            out_idx[out_ax] = coord;
-                            s_pos += 1;
+        for job_batch in jobs.chunks(batch_size) {
+            sels.clear();
+            sels.extend(job_batch.iter().map(|(_, _, sel)| sel.clone()));
+            let slabs = fetch_slabs_bounded(&sels, workers, &read_slab, threads)?;
+            for ((bucket_key, pts, _), slab) in job_batch.iter().zip(slabs) {
+                let slab_strides = row_major_strides(slab.shape());
+                let (Some(slab_slice), Some(out_slice)) = (slab.as_slice(), out.as_slice_mut())
+                else {
+                    let mut slab_idx = vec![0usize; axes.len()];
+                    let mut out_idx = vec![0usize; out_shape.len()];
+                    for &pt in pts {
+                        let mut rem_pt = pt;
+                        for d in 0..vec_rank {
+                            out_idx[insert_pos + d] = rem_pt / vec_strides[d];
+                            rem_pt %= vec_strides[d];
+                        }
+                        for (k, &ax_i) in vec_raw_axes.iter().enumerate() {
+                            let VecAxis::VecIndex(vals) = &axes[ax_i] else {
+                                return Err(PyRuntimeError::new_err("expected vectorized axis"));
+                            };
+                            slab_idx[ax_i] = vals[pt] - vec_spans[k][bucket_key[k]].0;
+                        }
+                        for s_i in 0..slice_total {
+                            let mut rem_s = s_i;
+                            for &(ax_i, out_ax, len, rev) in &slice_axes_meta {
+                                let coord = rem_s % len;
+                                rem_s /= len;
+                                slab_idx[ax_i] = if rev { len - 1 - coord } else { coord };
+                                out_idx[out_ax] = coord;
+                            }
+                            out[out_idx.as_slice()] = slab[slab_idx.as_slice()].clone();
                         }
                     }
-                    out[out_idx.as_slice()] = slab[slab_idx.as_slice()].clone();
+                    continue;
+                };
+
+                // Precompute flat slice offsets once per bucket instead of recomputing per point.
+                let mut slice_offsets: Vec<(usize, usize)> = Vec::with_capacity(slice_total);
+                for s_i in 0..slice_total {
+                    let mut rem_s = s_i;
+                    let mut s_off = 0usize;
+                    let mut o_off = 0usize;
+                    for &(ax_i, out_ax, len, rev) in &slice_axes_meta {
+                        let coord = rem_s % len;
+                        rem_s /= len;
+                        let slab_c = if rev { len - 1 - coord } else { coord };
+                        s_off += slab_c * slab_strides[ax_i];
+                        o_off += coord * out_strides[out_ax];
+                    }
+                    slice_offsets.push((s_off, o_off));
+                }
+
+                for &pt in pts {
+                    let mut rem_pt = pt;
+                    let mut out_pt_base = 0usize;
+                    for d in 0..vec_rank {
+                        let coord = rem_pt / vec_strides[d];
+                        rem_pt %= vec_strides[d];
+                        out_pt_base += coord * out_strides[insert_pos + d];
+                    }
+                    let mut slab_pt_base = 0usize;
+                    for (k, &ax_i) in vec_raw_axes.iter().enumerate() {
+                        let VecAxis::VecIndex(vals) = &axes[ax_i] else {
+                            return Err(PyRuntimeError::new_err("expected vectorized axis"));
+                        };
+                        slab_pt_base +=
+                            (vals[pt] - vec_spans[k][bucket_key[k]].0) * slab_strides[ax_i];
+                    }
+                    for &(s_off, o_off) in &slice_offsets {
+                        out_slice[out_pt_base + o_off] = slab_slice[slab_pt_base + s_off].clone();
+                    }
                 }
             }
         }
@@ -915,9 +1185,10 @@ where
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;
     let threads = target.threads;
-    let arr = read_vectorized_with_reader(py, plan, target.chunk_shape, move |sel| {
-        read_slab_generic::<T>(&file_ref, &path_ref, sel, threads)
-    })?;
+    let arr =
+        read_vectorized_with_threads(py, plan, target.chunk_shape, threads, move |sel, t| {
+            read_slab_generic::<T>(&file_ref, &path_ref, sel, t)
+        })?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -929,69 +1200,10 @@ pub(crate) fn read_vectorized_char<'py>(
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;
     let threads = target.threads;
-    let arr = read_vectorized_with_reader(py, plan, target.chunk_shape, move |sel| {
-        netcdf_planner::run_with_threads(threads, || file_ref.read_char_slice(&path_ref, sel))
-    })?;
-    Ok(arr.into_pyarray(py).into_any().unbind())
-}
-
-/// Gather outer-indexed positions out of an already-decoded `String` or `NcValue` array.
-pub(crate) fn gather_outer_object<'py, T>(
-    py: Python<'py>,
-    src: &ArrayD<T>,
-    axes: &[AxisSelection],
-    out_shape: &[usize],
-    conv: impl Fn(&T) -> PyResult<Py<PyAny>>,
-) -> PyResult<Py<PyAny>> {
-    if out_shape.contains(&0) {
-        return empty_object_array_py(py, out_shape);
-    }
-    let expanded: Vec<(Vec<usize>, bool)> = axes
-        .iter()
-        .map(|sel| match sel {
-            AxisSelection::Index(i) => (vec![*i], false),
-            AxisSelection::Slice {
-                start,
-                end,
-                step,
-                reversed,
-            } => {
-                let mut idxs: Vec<usize> = (*start..*end).step_by(*step).collect();
-                if *reversed {
-                    idxs.reverse();
-                }
-                (idxs, true)
-            }
-            AxisSelection::Indices(v) => (v.clone(), true),
-        })
-        .collect();
-    let total = out_shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| PyValueError::new_err("output size overflows usize"))?;
-    let mut items = Vec::with_capacity(total);
-    let mut strides = vec![1usize; out_shape.len()];
-    for i in (0..out_shape.len()).rev().skip(1) {
-        strides[i] = strides[i + 1] * out_shape[i + 1];
-    }
-    let mut full = vec![0usize; expanded.len()];
-    for flat in 0..total {
-        let mut rem = flat;
-        let mut k = 0usize;
-        for (ax, (idxs, kept)) in expanded.iter().enumerate() {
-            if *kept {
-                let coord = rem / strides[k];
-                rem %= strides[k];
-                full[ax] = idxs[coord];
-                k += 1;
-            } else {
-                full[ax] = idxs[0];
-            }
-        }
-        items.push(conv(&src[full.as_slice()])?);
-    }
-    let arr = ArrayD::from_shape_vec(IxDyn(out_shape), items)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let arr =
+        read_vectorized_with_threads(py, plan, target.chunk_shape, threads, move |sel, t| {
+            read_char_slab(&file_ref, &path_ref, sel, t)
+        })?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1007,38 +1219,33 @@ pub(crate) fn read_outer_object<'py>(
     }
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
-    let shape = target.shape;
     let threads = target.threads;
     match dtype {
         NcType::String => {
-            let strings = py
-                .detach(move || {
-                    netcdf_planner::run_with_threads(threads, move || {
-                        file_cloned.read_variable_as_strings(&full_path)
-                    })
-                })
-                .map_err(nc_err_to_py)?;
-            let dims: Vec<usize> = shape
-                .iter()
-                .map(|&d| usize::try_from(d))
-                .collect::<Result<_, _>>()
-                .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
-            let arr = ArrayD::from_shape_vec(IxDyn(&dims), strings)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            gather_outer_object(py, &arr, axes, out_shape, |s| {
-                Ok(s.into_pyobject(py)?.into_any().unbind())
-            })
+            let arr = read_outer_with_threads(
+                py,
+                axes,
+                out_shape,
+                target.chunk_shape,
+                threads,
+                move |sel, t| read_strings_slab(&file_cloned, &full_path, sel, t),
+            )?;
+            array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
         }
         _ => {
-            let values = py
-                .detach(move || {
-                    netcdf_planner::run_with_threads(threads, move || {
-                        file_cloned.read_variable_user_defined(&full_path)
-                    })
-                })
-                .map_err(nc_err_to_py)?;
-            gather_outer_object(py, &values, axes, out_shape, |v| {
-                typed_value_to_py(py, v, dtype)
+            let values = read_outer_with_threads(
+                py,
+                axes,
+                out_shape,
+                target.chunk_shape,
+                threads,
+                move |sel, t| read_user_defined_slab(&file_cloned, &full_path, sel, t),
+            )?;
+            array_to_object_py(py, &values, |v| match v {
+                Some(inner) => typed_value_to_py(py, inner, dtype),
+                None => Err(PyRuntimeError::new_err(
+                    "missing user-defined slice element",
+                )),
             })
         }
     }
@@ -1050,119 +1257,37 @@ pub(crate) fn read_vectorized_object<'py>(
     dtype: &NcType,
     plan: &VectorizedPlan,
 ) -> PyResult<Py<PyAny>> {
-    let VectorizedPlan {
-        axes,
-        out_shape,
-        insert_pos,
-        vec_shape,
-        vec_len,
-    } = plan;
-    let insert_pos = *insert_pos;
-    let vec_len = *vec_len;
-    if out_shape.contains(&0) {
-        return empty_object_array_py(py, out_shape);
+    if plan.out_shape.contains(&0) {
+        return empty_object_array_py(py, &plan.out_shape);
     }
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
-    let shape = target.shape;
     let threads = target.threads;
-    let gather = |src_get: &dyn Fn(&[usize]) -> PyResult<Py<PyAny>>| -> PyResult<Py<PyAny>> {
-        let mut slice_out_axes: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
-        let mut out_ax = 0usize;
-        let mut inserted = false;
-        for (i, ax) in axes.iter().enumerate() {
-            if !inserted && i == insert_pos {
-                out_ax += vec_shape.len();
-                inserted = true;
-            }
-            if let VecAxis::Slice {
-                start,
-                end,
-                step,
-                reversed,
-            } = ax
-            {
-                let len = ((*end - *start - 1) / *step) + 1;
-                slice_out_axes.push((out_ax, *start, *step, len, *reversed));
-                out_ax += 1;
-            }
-        }
-        let vec_rank = vec_shape.len();
-        let mut out_strides = vec![1usize; out_shape.len()];
-        for i in (0..out_shape.len()).rev().skip(1) {
-            out_strides[i] = out_strides[i + 1] * out_shape[i + 1];
-        }
-        let mut vec_strides = vec![1usize; vec_rank];
-        for i in (0..vec_rank).rev().skip(1) {
-            vec_strides[i] = vec_strides[i + 1] * vec_shape[i + 1];
-        }
-        let total = out_shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| PyValueError::new_err("output size overflows usize"))?;
-        let mut items = Vec::with_capacity(total);
-        let mut src_idx = vec![0usize; axes.len()];
-        let mut out_coords = vec![0usize; out_shape.len()];
-        for flat in 0..total {
-            let mut rem = flat;
-            for d in 0..out_shape.len() {
-                out_coords[d] = rem / out_strides[d];
-                rem %= out_strides[d];
-            }
-            let mut pt = 0usize;
-            for d in 0..vec_rank {
-                pt += out_coords[insert_pos + d] * vec_strides[d];
-            }
-            let _ = vec_len;
-            let mut s_pos = 0usize;
-            for (ax_i, ax) in axes.iter().enumerate() {
-                match ax {
-                    VecAxis::VecIndex(vals) => {
-                        src_idx[ax_i] = vals[pt];
-                    }
-                    VecAxis::Slice { .. } => {
-                        let (o_ax, start, step, len, rev) = slice_out_axes[s_pos];
-                        let c = out_coords[o_ax];
-                        let k = if rev { len - 1 - c } else { c };
-                        src_idx[ax_i] = start + k * step;
-                        s_pos += 1;
-                    }
-                }
-            }
-            items.push(src_get(&src_idx)?);
-        }
-        let arr = ArrayD::from_shape_vec(IxDyn(out_shape), items)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(arr.into_pyarray(py).into_any().unbind())
-    };
-
     match dtype {
         NcType::String => {
-            let strings = py
-                .detach(move || {
-                    netcdf_planner::run_with_threads(threads, move || {
-                        file_cloned.read_variable_as_strings(&full_path)
-                    })
-                })
-                .map_err(nc_err_to_py)?;
-            let dims: Vec<usize> = shape
-                .iter()
-                .map(|&d| usize::try_from(d))
-                .collect::<Result<_, _>>()
-                .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
-            let arr = ArrayD::from_shape_vec(IxDyn(&dims), strings)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            gather(&|idx| Ok(arr[idx].clone().into_pyobject(py)?.into_any().unbind()))
+            let arr = read_vectorized_with_threads(
+                py,
+                plan,
+                target.chunk_shape,
+                threads,
+                move |sel, t| read_strings_slab(&file_cloned, &full_path, sel, t),
+            )?;
+            array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
         }
         _ => {
-            let values = py
-                .detach(move || {
-                    netcdf_planner::run_with_threads(threads, move || {
-                        file_cloned.read_variable_user_defined(&full_path)
-                    })
-                })
-                .map_err(nc_err_to_py)?;
-            gather(&|idx| typed_value_to_py(py, &values[idx], dtype))
+            let values = read_vectorized_with_threads(
+                py,
+                plan,
+                target.chunk_shape,
+                threads,
+                move |sel, t| read_user_defined_slab(&file_cloned, &full_path, sel, t),
+            )?;
+            array_to_object_py(py, &values, |v| match v {
+                Some(inner) => typed_value_to_py(py, inner, dtype),
+                None => Err(PyRuntimeError::new_err(
+                    "missing user-defined slice element",
+                )),
+            })
         }
     }
 }

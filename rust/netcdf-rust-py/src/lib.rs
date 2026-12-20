@@ -9,7 +9,7 @@ use netcdf_core::{
 use netcdf_reader::{
     ChunkManifest, ManifestLayout, NcFile, NcMetadataMode, NcOpenOptions, NcReadable,
 };
-use numpy::{IntoPyArray, PyArray1};
+use numpy::{IntoPyArray, PyArray1, PyArrayDescrMethods};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
@@ -215,85 +215,6 @@ pub(crate) fn typed_value_to_py<'py>(
     }
 }
 
-/// Select `sel` out of `src`, returning references in output (index axes dropped) order.
-fn gather_refs<'a, T>(
-    src: &'a ndarray::ArrayD<T>,
-    sel: &NcSliceInfo,
-) -> PyResult<ndarray::ArrayD<&'a T>> {
-    if sel.selections.len() != src.ndim() {
-        return Err(PyValueError::new_err(format!(
-            "selection rank {} does not match data rank {}",
-            sel.selections.len(),
-            src.ndim()
-        )));
-    }
-    let mut axes: Vec<(Vec<usize>, bool)> = Vec::with_capacity(sel.selections.len());
-    let mut out_shape: Vec<usize> = Vec::new();
-    for (axis, elem) in sel.selections.iter().enumerate() {
-        let dim_len = src.shape()[axis];
-        match elem {
-            NcSliceInfoElem::Index(i) => {
-                let i = usize::try_from(*i)
-                    .ok()
-                    .filter(|i| *i < dim_len)
-                    .ok_or_else(|| PyValueError::new_err("index out of bounds"))?;
-                axes.push((vec![i], false));
-            }
-            NcSliceInfoElem::Slice { start, end, step } => {
-                let step = usize::try_from(*step)
-                    .ok()
-                    .filter(|s| *s > 0)
-                    .ok_or_else(|| PyValueError::new_err("invalid slice step"))?;
-                let start = usize::try_from(*start).unwrap_or(dim_len).min(dim_len);
-                let end = usize::try_from(*end).unwrap_or(dim_len).min(dim_len);
-                let idxs: Vec<usize> = (start..end).step_by(step).collect();
-                out_shape.push(idxs.len());
-                axes.push((idxs, true));
-            }
-        }
-    }
-    Ok(ndarray::ArrayD::from_shape_fn(
-        ndarray::IxDyn(&out_shape),
-        move |ix| {
-            let mut full: Vec<usize> = Vec::with_capacity(axes.len());
-            let mut k = 0;
-            for (idxs, kept) in &axes {
-                if *kept {
-                    full.push(idxs[ix[k]]);
-                    k += 1;
-                } else {
-                    full.push(idxs[0]);
-                }
-            }
-            &src[&full[..]]
-        },
-    ))
-}
-
-fn refs_to_object_array<'py, T>(
-    py: Python<'py>,
-    refs: &ndarray::ArrayD<&T>,
-    conv: impl Fn(&T) -> PyResult<Py<PyAny>>,
-) -> PyResult<Py<PyAny>> {
-    let items: Vec<Py<PyAny>> = refs.iter().map(|r| conv(r)).collect::<PyResult<_>>()?;
-    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(refs.shape()), items)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py).into_any().unbind())
-}
-
-fn full_selection(shape: &[u64]) -> NcSliceInfo {
-    NcSliceInfo {
-        selections: shape
-            .iter()
-            .map(|&n| NcSliceInfoElem::Slice {
-                start: 0,
-                end: n,
-                step: 1,
-            })
-            .collect(),
-    }
-}
-
 pub(crate) fn empty_object_array_py<'py>(
     py: Python<'py>,
     out_shape: &[usize],
@@ -309,7 +230,7 @@ fn read_strings_py<'py>(
     file: &Arc<NcFile>,
     full_path: String,
     shape: &[u64],
-    sel: &NcSliceInfo,
+    sel: Option<&NcSliceInfo>,
     out_shape: &[usize],
     threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
@@ -317,22 +238,27 @@ fn read_strings_py<'py>(
         return empty_object_array_py(py, out_shape);
     }
     let file_cloned = Arc::clone(file);
+    let sel_owned = sel.cloned();
+    let expected_shape = if sel_owned.is_some() {
+        out_shape.to_vec()
+    } else {
+        shape
+            .iter()
+            .map(|&d| usize::try_from(d))
+            .collect::<Result<_, _>>()
+            .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?
+    };
     let strings = py
         .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || {
-                file_cloned.read_variable_as_strings(&full_path)
+            netcdf_planner::run_with_threads(threads, move || match sel_owned.as_ref() {
+                Some(slice_info) => file_cloned.read_variable_strings_slice(&full_path, slice_info),
+                None => file_cloned.read_variable_as_strings(&full_path),
             })
         })
         .map_err(nc_err_to_py)?;
-    let dims: Vec<usize> = shape
-        .iter()
-        .map(|&d| usize::try_from(d))
-        .collect::<Result<_, _>>()
-        .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
-    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&dims), strings)
+    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&expected_shape), strings)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    let refs = gather_refs(&arr, sel)?;
-    refs_to_object_array(py, &refs, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
+    array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
 }
 
 /// Selection-aware read of enum/compound/opaque/array/vlen variables into an object ndarray.
@@ -341,7 +267,7 @@ fn read_user_defined_py<'py>(
     file: &Arc<NcFile>,
     full_path: String,
     dtype: &NcType,
-    sel: &NcSliceInfo,
+    sel: Option<&NcSliceInfo>,
     out_shape: &[usize],
     threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
@@ -349,28 +275,55 @@ fn read_user_defined_py<'py>(
         return empty_object_array_py(py, out_shape);
     }
     let file_cloned = Arc::clone(file);
+    let sel_owned = sel.cloned();
     let values = py
         .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || {
-                file_cloned.read_variable_user_defined(&full_path)
+            netcdf_planner::run_with_threads(threads, move || match sel_owned.as_ref() {
+                Some(slice_info) => {
+                    file_cloned.read_variable_user_defined_slice(&full_path, slice_info)
+                }
+                None => file_cloned.read_variable_user_defined(&full_path),
             })
         })
         .map_err(nc_err_to_py)?;
-    let refs = gather_refs(&values, sel)?;
-    refs_to_object_array(py, &refs, |v| typed_value_to_py(py, v, dtype))
+    array_to_object_py(py, &values, |v| typed_value_to_py(py, v, dtype))
+}
+
+pub(crate) fn array_to_object_py<'py, T>(
+    py: Python<'py>,
+    src: &ndarray::ArrayD<T>,
+    conv: impl Fn(&T) -> PyResult<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let items: Vec<Py<PyAny>> = src.iter().map(conv).collect::<PyResult<_>>()?;
+    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(src.shape()), items)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
 fn slice_to_py_attr<'py, T>(py: Python<'py>, values: &[T]) -> PyResult<Py<PyAny>>
 where
     T: numpy::Element + Copy,
 {
-    let arr = PyArray1::from_slice(py, values);
     if values.len() == 1 {
-        let scalar = arr.as_any().call_method1("__getitem__", (0usize,))?;
-        Ok(scalar.unbind())
-    } else {
-        Ok(arr.into_any().unbind())
+        let descr = T::get_dtype(py);
+        let val = values[0];
+        // SAFETY: `PyArray_Scalar` copies `size_of::<T>()` bytes from `val`,
+        // borrows `descr` (kept alive for this call), and returns a new owned
+        // Python object reference or null on error.
+        let ptr = unsafe {
+            numpy::npyffi::PY_ARRAY_API.PyArray_Scalar(
+                py,
+                (&val as *const T).cast_mut().cast(),
+                descr.as_dtype_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: `ptr` is either a newly owned reference from `PyArray_Scalar`
+        // or null with a Python exception set.
+        let obj = unsafe { Bound::from_owned_ptr_or_err(py, ptr)? };
+        return Ok(obj.unbind());
     }
+    Ok(PyArray1::from_slice(py, values).into_any().unbind())
 }
 
 fn nc_attr_value_to_py<'py>(py: Python<'py>, val: &NcAttrValue) -> PyResult<Py<PyAny>> {
@@ -1002,7 +955,11 @@ impl NcFileHandle {
                 let arr = py
                     .detach(move || {
                         netcdf_planner::run_with_threads(threads, move || {
-                            file_cloned.read_char_bytes(&path_owned)
+                            if threads == Some(1) {
+                                file_cloned.read_char_bytes(&path_owned)
+                            } else {
+                                file_cloned.read_char_bytes_parallel(&path_owned)
+                            }
                         })
                     })
                     .map_err(nc_err_to_py)?;
@@ -1015,8 +972,7 @@ impl NcFileHandle {
                     .map(|&d| usize::try_from(d))
                     .collect::<Result<_, _>>()
                     .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
-                let sel = full_selection(&shape);
-                read_strings_py(py, &self.file, full_path, &shape, &sel, &out_shape, threads)
+                read_strings_py(py, &self.file, full_path, &shape, None, &out_shape, threads)
             }
             NcType::Enum { .. }
             | NcType::Compound { .. }
@@ -1029,8 +985,7 @@ impl NcFileHandle {
                     .map(|&d| usize::try_from(d))
                     .collect::<Result<_, _>>()
                     .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
-                let sel = full_selection(&shape);
-                read_user_defined_py(py, &self.file, full_path, &dtype, &sel, &out_shape, threads)
+                read_user_defined_py(py, &self.file, full_path, &dtype, None, &out_shape, threads)
             }
         }
     }
@@ -1131,7 +1086,11 @@ impl NcFileHandle {
                 let arr = py
                     .detach(move || {
                         netcdf_planner::run_with_threads(threads, move || {
-                            file_cloned.read_char_slice(&path_owned, &slice_info)
+                            if threads == Some(1) {
+                                file_cloned.read_char_slice(&path_owned, &slice_info)
+                            } else {
+                                file_cloned.read_char_slice_parallel(&path_owned, &slice_info)
+                            }
                         })
                     })
                     .map_err(nc_err_to_py)?;
@@ -1142,7 +1101,7 @@ impl NcFileHandle {
                 &self.file,
                 full_path,
                 &shape,
-                &slice_info,
+                Some(&slice_info),
                 &out_shape,
                 threads,
             ),
@@ -1155,7 +1114,7 @@ impl NcFileHandle {
                 &self.file,
                 full_path,
                 &dtype,
-                &slice_info,
+                Some(&slice_info),
                 &out_shape,
                 threads,
             ),

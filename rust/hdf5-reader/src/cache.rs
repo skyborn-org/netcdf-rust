@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lru::LruCache;
@@ -139,23 +139,54 @@ struct CacheEntry {
     last_seq: u64,
 }
 
-/// LRU cache for decompressed chunks with HDF5 `rdcc_w0` preemption support.
-///
-/// Thread-safe via `parking_lot::Mutex` (non-poisoning). Values are
-/// `Arc<Vec<u8>>` so multiple readers can share the same decompressed chunk data.
-pub struct ChunkCache {
-    inner: Mutex<ChunkCacheState>,
-    max_bytes: AtomicUsize,
-    max_slots: AtomicUsize,
+/// Number of independent mutex shards used for caches large enough that
+/// parallel chunk hits benefit from lock striping.
+const DEFAULT_CACHE_SHARDS: usize = 16;
+const SHARDED_MIN_BYTES: usize = 64 * 1024;
+const SHARDED_MIN_SLOTS: usize = 64;
+
+fn hash_chunk_key(key: &ChunkKey) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.dataset_addr.to_le_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &offset in &key.chunk_offsets {
+        for byte in offset.to_le_bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    // SplitMix64 finalizer so sequential chunk offsets spread evenly across power-of-two shards.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
-struct ChunkCacheState {
+/// LRU cache for decompressed chunks with HDF5 `rdcc_w0` preemption support.
+///
+/// Thread-safe via sharded `parking_lot::Mutex` (non-poisoning). Small caches
+/// keep a single shard for strict global LRU/`rdcc_w0` ordering; caches of at
+/// least 64 KiB and 64 slots stripe across 16 shards so parallel chunk hits
+/// do not serialize on one lock. Values are `Arc<Vec<u8>>` so multiple readers
+/// share decompressed chunk data without copying.
+pub struct ChunkCache {
+    shards: Box<[Mutex<ChunkCacheShard>]>,
+    config_lock: Mutex<()>,
+    seq: AtomicU64,
+    current_bytes: AtomicUsize,
+    entries: AtomicUsize,
+    evict_cursor: AtomicUsize,
+    max_bytes: AtomicUsize,
+    max_slots: AtomicUsize,
+    preemption_bits: AtomicU64,
+}
+
+struct ChunkCacheShard {
     partial: LruCache<ChunkKey, CacheEntry>,
     full: LruCache<ChunkKey, CacheEntry>,
-    seq: u64,
-    max_bytes: usize,
-    max_slots: usize,
-    preemption: f64,
     current_bytes: usize,
     in_flight: HashMap<ChunkKey, Arc<InFlightSignal>>,
     hits: u64,
@@ -164,10 +195,18 @@ struct ChunkCacheState {
     evictions: u64,
 }
 
-impl ChunkCacheState {
-    fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
+impl ChunkCacheShard {
+    fn new() -> Self {
+        Self {
+            partial: LruCache::unbounded(),
+            full: LruCache::unbounded(),
+            current_bytes: 0,
+            in_flight: HashMap::new(),
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            evictions: 0,
+        }
     }
 
     fn total_entries(&self) -> usize {
@@ -186,20 +225,49 @@ impl ChunkCacheState {
         None
     }
 
-    fn evict_one(&mut self) -> bool {
-        let pick_full = match (self.partial.peek_lru(), self.full.peek_lru()) {
-            (None, None) => return false,
+    fn lookup_hit(&mut self, key: &ChunkKey, next_seq: u64) -> Option<Arc<Vec<u8>>> {
+        if let Some(entry) = self.partial.get_mut(key) {
+            entry.last_seq = next_seq;
+            let data = Arc::clone(&entry.data);
+            self.hits = self.hits.saturating_add(1);
+            return Some(data);
+        }
+        if let Some(entry) = self.full.get_mut(key) {
+            entry.last_seq = next_seq;
+            let data = Arc::clone(&entry.data);
+            self.hits = self.hits.saturating_add(1);
+            return Some(data);
+        }
+        None
+    }
+
+    fn evict_one(
+        &mut self,
+        now_seq: u64,
+        preemption: f64,
+        protected: Option<&ChunkKey>,
+    ) -> Option<usize> {
+        let partial_lru = self
+            .partial
+            .peek_lru()
+            .filter(|(k, _)| !(self.partial.len() == 1 && protected == Some(*k)));
+        let full_lru = self
+            .full
+            .peek_lru()
+            .filter(|(k, _)| !(self.full.len() == 1 && protected == Some(*k)));
+        let pick_full = match (partial_lru, full_lru) {
+            (None, None) => return None,
             (Some(_), None) => false,
             (None, Some(_)) => true,
             (Some((_, p)), Some((_, f))) => {
-                if self.preemption <= 0.0 {
+                if preemption <= 0.0 {
                     f.last_seq < p.last_seq
-                } else if self.preemption >= 1.0 {
+                } else if preemption >= 1.0 {
                     true
                 } else {
-                    let age_full = self.seq.saturating_sub(f.last_seq) as f64;
-                    let age_partial = self.seq.saturating_sub(p.last_seq) as f64;
-                    age_full >= (1.0 - self.preemption) * age_partial
+                    let age_full = now_seq.saturating_sub(f.last_seq) as f64;
+                    let age_partial = now_seq.saturating_sub(p.last_seq) as f64;
+                    age_full >= (1.0 - preemption) * age_partial
                 }
             }
         };
@@ -208,25 +276,12 @@ impl ChunkCacheState {
         } else {
             self.partial.pop_lru()
         };
-        if let Some((_, entry)) = evicted {
-            self.current_bytes = self.current_bytes.saturating_sub(entry.data.len());
+        evicted.map(|(_, entry)| {
+            let len = entry.data.len();
+            self.current_bytes = self.current_bytes.saturating_sub(len);
             self.evictions = self.evictions.saturating_add(1);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn evict_to_fit(&mut self, incoming_bytes: usize, reserve_slot: bool) {
-        let slot_limit = if reserve_slot {
-            self.max_slots.saturating_sub(1)
-        } else {
-            self.max_slots
-        };
-        while (self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes
-            || self.total_entries() > slot_limit)
-            && self.evict_one()
-        {}
+            len
+        })
     }
 }
 
@@ -236,15 +291,16 @@ impl ChunkCacheState {
 /// Waiters then find no cached value and retry the load themselves.
 struct InFlightGuard<'a> {
     cache: &'a ChunkCache,
+    shard_idx: usize,
     key: &'a ChunkKey,
     load: &'a InFlightSignal,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.cache.inner.lock();
-        state.in_flight.remove(self.key);
-        drop(state);
+        let mut shard = self.cache.shards[self.shard_idx].lock();
+        shard.in_flight.remove(self.key);
+        drop(shard);
         self.load.notify_all();
     }
 }
@@ -280,23 +336,101 @@ impl ChunkCache {
 
     fn build(max_bytes: usize, max_slots: usize, preemption: f64) -> Self {
         let slots = NonZeroUsize::new(max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
+        let num_shards = if max_bytes >= SHARDED_MIN_BYTES && slots.get() >= SHARDED_MIN_SLOTS {
+            DEFAULT_CACHE_SHARDS
+        } else {
+            1
+        };
+        let shards = (0..num_shards)
+            .map(|_| Mutex::new(ChunkCacheShard::new()))
+            .collect();
         ChunkCache {
-            inner: Mutex::new(ChunkCacheState {
-                partial: LruCache::unbounded(),
-                full: LruCache::unbounded(),
-                seq: 0,
-                max_bytes,
-                max_slots: slots.get(),
-                preemption,
-                current_bytes: 0,
-                in_flight: HashMap::new(),
-                hits: 0,
-                misses: 0,
-                inserts: 0,
-                evictions: 0,
-            }),
+            shards,
+            config_lock: Mutex::new(()),
+            seq: AtomicU64::new(0),
+            current_bytes: AtomicUsize::new(0),
+            entries: AtomicUsize::new(0),
+            evict_cursor: AtomicUsize::new(0),
             max_bytes: AtomicUsize::new(max_bytes),
             max_slots: AtomicUsize::new(slots.get()),
+            preemption_bits: AtomicU64::new(preemption.to_bits()),
+        }
+    }
+
+    #[inline]
+    fn shard_index(&self, key: &ChunkKey) -> usize {
+        if self.shards.len() == 1 {
+            0
+        } else {
+            (hash_chunk_key(key) as usize) & (self.shards.len() - 1)
+        }
+    }
+
+    #[inline]
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn record_eviction(&self, bytes: usize) {
+        self.current_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.entries.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn evict_over_budget(&self, origin_shard: usize, protected: Option<&ChunkKey>) {
+        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+        let max_slots = self.max_slots.load(Ordering::Relaxed);
+        let preemption = self.preemption();
+        let n = self.shards.len();
+        if n == 1 {
+            let mut shard = self.shards[0].lock();
+            while self.current_bytes.load(Ordering::Relaxed) > max_bytes
+                || self.entries.load(Ordering::Relaxed) > max_slots
+            {
+                let now_seq = self.seq.load(Ordering::Relaxed);
+                let Some(freed) = shard.evict_one(now_seq, preemption, protected) else {
+                    break;
+                };
+                self.record_eviction(freed);
+            }
+            return;
+        }
+        // Two-pass sweep: prefer uncontended shards via `try_lock`, then block if still over budget.
+        let mut made_progress = true;
+        while made_progress
+            && (self.current_bytes.load(Ordering::Relaxed) > max_bytes
+                || self.entries.load(Ordering::Relaxed) > max_slots)
+        {
+            made_progress = false;
+            let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (n - 1);
+            for pass in 0..2 {
+                for offset in 0..n {
+                    if self.current_bytes.load(Ordering::Relaxed) <= max_bytes
+                        && self.entries.load(Ordering::Relaxed) <= max_slots
+                    {
+                        return;
+                    }
+                    let idx = (start + offset) & (n - 1);
+                    let guard = if pass == 0 {
+                        match self.shards[idx].try_lock() {
+                            Some(g) => g,
+                            None => continue,
+                        }
+                    } else {
+                        self.shards[idx].lock()
+                    };
+                    let mut shard = guard;
+                    let prot = if idx == origin_shard { protected } else { None };
+                    let now_seq = self.seq.load(Ordering::Relaxed);
+                    if let Some(freed) = shard.evict_one(now_seq, preemption, prot) {
+                        self.record_eviction(freed);
+                        made_progress = true;
+                        break;
+                    }
+                }
+                if made_progress {
+                    break;
+                }
+            }
         }
     }
 
@@ -363,37 +497,42 @@ impl ChunkCache {
     pub fn reconfigure(&self, max_bytes: usize, max_slots: usize, preemption: f64) -> Result<()> {
         let preemption = validate_preemption(preemption)?;
         let slots = NonZeroUsize::new(max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
-        let mut state = self.inner.lock();
-        state.max_bytes = max_bytes;
-        state.max_slots = slots.get();
-        state.preemption = preemption;
+        let _cfg = self.config_lock.lock();
         self.max_bytes.store(max_bytes, Ordering::Relaxed);
         self.max_slots.store(slots.get(), Ordering::Relaxed);
+        self.preemption_bits
+            .store(preemption.to_bits(), Ordering::Relaxed);
         if max_bytes == 0 {
-            let drained = state.total_entries();
-            state.partial.clear();
-            state.full.clear();
-            state.current_bytes = 0;
-            state.evictions = state.evictions.saturating_add(drained as u64);
+            for shard in &*self.shards {
+                let mut state = shard.lock();
+                let drained = state.total_entries();
+                let freed = state.current_bytes;
+                state.partial.clear();
+                state.full.clear();
+                state.current_bytes = 0;
+                state.evictions = state.evictions.saturating_add(drained as u64);
+                self.current_bytes.fetch_sub(freed, Ordering::Relaxed);
+                self.entries.fetch_sub(drained, Ordering::Relaxed);
+            }
         } else {
-            state.evict_to_fit(0, false);
+            self.evict_over_budget(usize::MAX, None);
         }
         Ok(())
     }
 
     /// Return the active cache configuration.
     pub fn config(&self) -> ChunkCacheConfig {
-        let state = self.inner.lock();
+        let _cfg = self.config_lock.lock();
         ChunkCacheConfig {
-            max_bytes: state.max_bytes,
-            max_slots: state.max_slots,
-            preemption: state.preemption,
+            max_bytes: self.max_bytes.load(Ordering::Relaxed),
+            max_slots: self.max_slots.load(Ordering::Relaxed),
+            preemption: self.preemption(),
         }
     }
 
     /// Configured preemption weight (`rdcc_w0`).
     pub fn preemption(&self) -> f64 {
-        self.inner.lock().preemption
+        f64::from_bits(self.preemption_bits.load(Ordering::Relaxed))
     }
 
     /// Configured byte capacity. A cache of zero bytes keeps no chunks: every
@@ -409,33 +548,31 @@ impl ChunkCache {
 
     /// Inspect residency without changing statistics or LRU order.
     pub(crate) fn contains(&self, key: &ChunkKey) -> bool {
-        let state = self.inner.lock();
+        let state = self.shards[self.shard_index(key)].lock();
         state.partial.contains(key) || state.full.contains(key)
     }
 
     /// Mark an already-resident chunk as fully read so `rdcc_w0` preemption
     /// can prioritize evicting it ahead of partially read chunks.
     pub fn mark_fully_read(&self, key: &ChunkKey) {
-        let mut state = self.inner.lock();
+        let mut state = self.shards[self.shard_index(key)].lock();
         if let Some(entry) = state.partial.pop(key) {
             state.full.put(key.clone(), entry);
         }
     }
 
+    /// Return a cached chunk and promote it on hit without recording a miss.
+    pub(crate) fn get_hit_only(&self, key: &ChunkKey) -> Option<Arc<Vec<u8>>> {
+        let mut state = self.shards[self.shard_index(key)].lock();
+        let next_seq = self.next_seq();
+        state.lookup_hit(key, next_seq)
+    }
+
     /// Get a cached chunk, if present. Promotes the entry in LRU order.
     pub fn get(&self, key: &ChunkKey) -> Option<Arc<Vec<u8>>> {
-        let mut state = self.inner.lock();
-        let next_seq = state.next_seq();
-        if let Some(entry) = state.partial.get_mut(key) {
-            entry.last_seq = next_seq;
-            let data = Arc::clone(&entry.data);
-            state.hits = state.hits.saturating_add(1);
-            return Some(data);
-        }
-        if let Some(entry) = state.full.get_mut(key) {
-            entry.last_seq = next_seq;
-            let data = Arc::clone(&entry.data);
-            state.hits = state.hits.saturating_add(1);
+        let mut state = self.shards[self.shard_index(key)].lock();
+        let next_seq = self.next_seq();
+        if let Some(data) = state.lookup_hit(key, next_seq) {
             return Some(data);
         }
         state.misses = state.misses.saturating_add(1);
@@ -458,30 +595,90 @@ impl ChunkCache {
     ) -> Arc<Vec<u8>> {
         let data_len = data.len();
         let arc = Arc::new(data);
-
-        let mut state = self.inner.lock();
-        if state.max_bytes == 0 || data_len > state.max_bytes {
+        let shard_idx = self.shard_index(&key);
+        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+        if max_bytes == 0 || data_len > max_bytes {
             return arc;
         }
+        let max_slots = self.max_slots.load(Ordering::Relaxed);
+        let preemption = self.preemption();
 
-        // Preserve `full` classification on replacement unless caller specifies full.
-        let was_full = state
-            .remove_key(&key)
-            .is_some_and(|(_, prev_full)| prev_full);
-        let place_in_full = fully_read || was_full;
+        let (need_global_evict, protected_key) = {
+            let mut state = self.shards[shard_idx].lock();
+            let cur_max = self.max_bytes.load(Ordering::Relaxed);
+            if cur_max == 0 || data_len > cur_max {
+                return arc;
+            }
+            // Preserve `full` classification on replacement unless caller specifies full.
+            let was_full = if let Some((prev, prev_full)) = state.remove_key(&key) {
+                self.record_eviction(prev.data.len());
+                prev_full
+            } else {
+                false
+            };
+            let place_in_full = fully_read || was_full;
 
-        state.evict_to_fit(data_len, true);
-        let last_seq = state.next_seq();
-        state.current_bytes = state.current_bytes.saturating_add(data_len);
-        state.inserts = state.inserts.saturating_add(1);
-        let entry = CacheEntry {
-            data: Arc::clone(&arc),
-            last_seq,
+            if self.shards.len() == 1 {
+                let slot_limit = max_slots.saturating_sub(1);
+                while self
+                    .current_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(data_len)
+                    > cur_max
+                    || self.entries.load(Ordering::Relaxed) > slot_limit
+                {
+                    let now_seq = self.seq.load(Ordering::Relaxed);
+                    let Some(freed) = state.evict_one(now_seq, preemption, None) else {
+                        break;
+                    };
+                    self.record_eviction(freed);
+                }
+            }
+
+            let last_seq = self.next_seq();
+            state.current_bytes = state.current_bytes.saturating_add(data_len);
+            state.inserts = state.inserts.saturating_add(1);
+            self.current_bytes.fetch_add(data_len, Ordering::Relaxed);
+            self.entries.fetch_add(1, Ordering::Relaxed);
+            let entry = CacheEntry {
+                data: Arc::clone(&arc),
+                last_seq,
+            };
+            let prot = if self.shards.len() > 1 {
+                Some(key.clone())
+            } else {
+                None
+            };
+            if place_in_full {
+                state.full.put(key, entry);
+            } else {
+                state.partial.put(key, entry);
+            }
+
+            let over = self.current_bytes.load(Ordering::Relaxed) > cur_max
+                || self.entries.load(Ordering::Relaxed) > max_slots;
+            if over && self.shards.len() > 1 {
+                let fair_bytes = cur_max / self.shards.len();
+                let fair_slots = max_slots / self.shards.len();
+                while (self.current_bytes.load(Ordering::Relaxed) > cur_max
+                    || self.entries.load(Ordering::Relaxed) > max_slots)
+                    && (state.current_bytes > fair_bytes || state.total_entries() > fair_slots)
+                {
+                    let now_seq = self.seq.load(Ordering::Relaxed);
+                    let Some(freed) = state.evict_one(now_seq, preemption, prot.as_ref()) else {
+                        break;
+                    };
+                    self.record_eviction(freed);
+                }
+            }
+            let still_over = self.shards.len() > 1
+                && (self.current_bytes.load(Ordering::Relaxed) > cur_max
+                    || self.entries.load(Ordering::Relaxed) > max_slots);
+            (still_over, prot)
         };
-        if place_in_full {
-            state.full.put(key, entry);
-        } else {
-            state.partial.put(key, entry);
+
+        if need_global_evict {
+            self.evict_over_budget(shard_idx, protected_key.as_ref());
         }
 
         arc
@@ -495,24 +692,16 @@ impl ChunkCache {
         if self.capacity_bytes() == 0 {
             return load().map(Arc::new);
         }
+        let shard_idx = self.shard_index(&key);
         loop {
             let in_flight = {
-                let mut state = self.inner.lock();
-                if state.max_bytes == 0 {
+                let mut state = self.shards[shard_idx].lock();
+                if self.max_bytes.load(Ordering::Relaxed) == 0 {
                     drop(state);
                     return load().map(Arc::new);
                 }
-                let next_seq = state.next_seq();
-                if let Some(entry) = state.partial.get_mut(&key) {
-                    entry.last_seq = next_seq;
-                    let data = Arc::clone(&entry.data);
-                    state.hits = state.hits.saturating_add(1);
-                    return Ok(data);
-                }
-                if let Some(entry) = state.full.get_mut(&key) {
-                    entry.last_seq = next_seq;
-                    let data = Arc::clone(&entry.data);
-                    state.hits = state.hits.saturating_add(1);
+                let next_seq = self.next_seq();
+                if let Some(data) = state.lookup_hit(&key, next_seq) {
                     return Ok(data);
                 }
                 state.misses = state.misses.saturating_add(1);
@@ -526,6 +715,7 @@ impl ChunkCache {
 
                     let guard = InFlightGuard {
                         cache: self,
+                        shard_idx,
                         key: &key,
                         load: &in_flight,
                     };
@@ -542,18 +732,22 @@ impl ChunkCache {
 
     /// Return current cache statistics.
     pub fn stats(&self) -> ChunkCacheStats {
-        let state = self.inner.lock();
-        ChunkCacheStats {
-            hits: state.hits,
-            misses: state.misses,
-            inserts: state.inserts,
-            evictions: state.evictions,
-            current_bytes: state.current_bytes,
-            entries: state.total_entries(),
-            in_flight: state.in_flight.len(),
-            max_bytes: state.max_bytes,
-            max_slots: state.max_slots,
+        let mut stats = ChunkCacheStats {
+            max_bytes: self.max_bytes.load(Ordering::Relaxed),
+            max_slots: self.max_slots.load(Ordering::Relaxed),
+            ..ChunkCacheStats::default()
+        };
+        for shard in &*self.shards {
+            let state = shard.lock();
+            stats.hits = stats.hits.saturating_add(state.hits);
+            stats.misses = stats.misses.saturating_add(state.misses);
+            stats.inserts = stats.inserts.saturating_add(state.inserts);
+            stats.evictions = stats.evictions.saturating_add(state.evictions);
+            stats.current_bytes = stats.current_bytes.saturating_add(state.current_bytes);
+            stats.entries = stats.entries.saturating_add(state.total_entries());
+            stats.in_flight = stats.in_flight.saturating_add(state.in_flight.len());
         }
+        stats
     }
 }
 
@@ -830,5 +1024,37 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.entries, 1);
         assert_eq!(stats.current_bytes, 16);
+    }
+
+    #[test]
+    fn sharded_cache_concurrent_hits_and_eviction() {
+        let cache = Arc::new(ChunkCache::new(256 * 1024, 128));
+        assert_eq!(cache.shards.len(), DEFAULT_CACHE_SHARDS);
+        for n in 0..64u64 {
+            assert!(cache.get_hit_only(&key(n)).is_none());
+            assert_eq!(cache.stats().misses, 0);
+            cache.insert(key(n), vec![n as u8; 1024]);
+        }
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let c = Arc::clone(&cache);
+                scope.spawn(move || {
+                    for n in 0..64u64 {
+                        let k = key((n + t * 7) % 64);
+                        let hit = c.get_hit_only(&k).expect("inserted chunk must be resident");
+                        assert_eq!(hit.len(), 1024);
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.stats().hits, 256);
+        assert_eq!(cache.stats().current_bytes, 64 * 1024);
+        for n in 64..320u64 {
+            cache.insert(key(n), vec![n as u8; 2048]);
+        }
+        let stats = cache.stats();
+        assert!(stats.current_bytes <= 256 * 1024);
+        assert!(stats.entries <= 128);
+        assert!(stats.evictions > 0);
     }
 }
