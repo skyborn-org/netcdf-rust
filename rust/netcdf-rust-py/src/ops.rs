@@ -30,8 +30,10 @@ use netcdf_ops::virtual_agg::{
 };
 use netcdf_ops::write_api::{
     write_dataset as rs_write_dataset, write_dataset_bytes as rs_write_dataset_bytes,
-    CfPackingInput, RegionSliceSpec, WriteDatasetMode, WriteDatasetOptions, WriteVarInput,
+    CfPackingInput, RegionSliceSpec, VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions,
+    WriteVarInput,
 };
+use netcdf_ops::writer::{QuantizeConfig, QuantizeMode};
 use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -1028,8 +1030,11 @@ fn aggregate_netcdf<'py>(
     }
 }
 
-fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<Vec<WriteVarInput>> {
+fn extract_write_vars(
+    vars: Vec<Bound<'_, PyDict>>,
+) -> PyResult<(Vec<WriteVarInput>, BTreeMap<String, VarEncodingOptions>)> {
     let mut parsed_vars = Vec::with_capacity(vars.len());
+    let mut var_encodings = BTreeMap::new();
     for vd in vars {
         let name: String = vd
             .get_item("name")?
@@ -1126,6 +1131,67 @@ fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<Vec<WriteVarInpu
         } else {
             None
         };
+        let compression: Option<String> = vd
+            .get_item("compression")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let complevel: Option<u32> = vd
+            .get_item("complevel")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let blosc_shuffle: Option<i64> = vd
+            .get_item("blosc_shuffle")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let blocksize: Option<u32> = vd
+            .get_item("blocksize")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let quantize = if let Some(qd_obj) = vd.get_item("quantize")? {
+            if qd_obj.is_none() {
+                None
+            } else {
+                let qd = qd_obj.cast::<PyDict>()?;
+                let mode_str: String = qd
+                    .get_item("mode")?
+                    .ok_or_else(|| PyValueError::new_err("quantize dict missing 'mode'"))?
+                    .extract()?;
+                let mode = QuantizeMode::parse(&mode_str)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let precision: u8 = qd
+                    .get_item("precision")?
+                    .ok_or_else(|| PyValueError::new_err("quantize dict missing 'precision'"))?
+                    .extract()?;
+                let write_cf_metadata: bool = qd
+                    .get_item("write_cf_metadata")?
+                    .map(|o| o.extract())
+                    .transpose()?
+                    .unwrap_or(false);
+                Some(QuantizeConfig::new(mode, precision).with_cf_metadata(write_cf_metadata))
+            }
+        } else {
+            None
+        };
+        if compression.is_some()
+            || blosc_shuffle.is_some()
+            || blocksize.is_some()
+            || quantize.is_some()
+        {
+            var_encodings.insert(
+                name.clone(),
+                VarEncodingOptions {
+                    compression,
+                    complevel,
+                    blosc_shuffle,
+                    blocksize,
+                    quantize,
+                },
+            );
+        }
         parsed_vars.push(WriteVarInput {
             name,
             dim_names,
@@ -1141,7 +1207,7 @@ fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<Vec<WriteVarInpu
             packing,
         });
     }
-    Ok(parsed_vars)
+    Ok((parsed_vars, var_encodings))
 }
 
 #[pyfunction]
@@ -1202,7 +1268,7 @@ fn write_netcdf_dataset<'py>(
     } else {
         None
     };
-    let parsed_vars = extract_write_vars(vars)?;
+    let (parsed_vars, var_encodings) = extract_write_vars(vars)?;
     let opts = WriteDatasetOptions {
         mode: write_mode,
         format: parsed_format,
@@ -1213,11 +1279,15 @@ fn write_netcdf_dataset<'py>(
         max_mem_bytes,
         global_attrs: extract_py_attrs(global_attrs)?,
         atomic,
+        var_encodings,
     };
     let out_path = path.to_string();
     let rep = py
         .detach(move || rs_write_dataset(&out_path, &dims, &parsed_vars, &opts))
-        .map_err(ops_err_to_py)?;
+        .map_err(|err| match &err {
+            OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
+            _ => ops_err_to_py(err),
+        })?;
     let d = PyDict::new(py);
     d.set_item("output_path", rep.output_path.display().to_string())?;
     d.set_item("format", rep.format)?;
@@ -1254,7 +1324,7 @@ fn write_netcdf_bytes<'py>(
     file_space_page_size: Option<u64>,
 ) -> PyResult<(String, Py<PyBytes>)> {
     let parsed_format = common_parse_format(format).map_err(ops_err_to_py)?;
-    let parsed_vars = extract_write_vars(vars)?;
+    let (parsed_vars, var_encodings) = extract_write_vars(vars)?;
     let opts = WriteDatasetOptions {
         mode: WriteDatasetMode::Overwrite,
         format: parsed_format,
@@ -1265,10 +1335,14 @@ fn write_netcdf_bytes<'py>(
         max_mem_bytes: None,
         global_attrs: extract_py_attrs(global_attrs)?,
         atomic: false,
+        var_encodings,
     };
     let (actual_fmt, bytes) = py
         .detach(move || rs_write_dataset_bytes(&dims, &parsed_vars, &opts))
-        .map_err(ops_err_to_py)?;
+        .map_err(|err| match &err {
+            OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
+            _ => ops_err_to_py(err),
+        })?;
     Ok((actual_fmt, PyBytes::new(py, &bytes).unbind()))
 }
 

@@ -55,12 +55,37 @@ def _extract_encoding(
     chunks_list = [int(c) for c in chunks] if chunks is not None else None
     zlib = bool(raw.get("zlib", False))
     complevel = raw.get("complevel")
+    if complevel is None and raw.get("blosc_clevel") is not None:
+        complevel = raw["blosc_clevel"]
     deflate_level: int | None = (int(complevel) if complevel is not None else 4) if zlib else None
     shuffle = bool(raw.get("shuffle", False))
     fletcher32 = bool(raw.get("fletcher32", False))
     compression = raw.get("compression")
     blosc_shuffle = int(raw["blosc_shuffle"]) if raw.get("blosc_shuffle") is not None else None
-    blocksize = int(raw["blocksize"]) if raw.get("blocksize") is not None else None
+    blocksize_raw = raw.get("blocksize")
+    if blocksize_raw is None and compression is not None and str(compression).strip().lower() == "szip":
+        blocksize_raw = raw.get("szip_pixels_per_block")
+    blocksize = int(blocksize_raw) if blocksize_raw is not None else None
+
+    qmode_raw = raw.get("quantize_mode")
+    sig_raw = raw.get("significant_digits")
+    qdigits_raw = raw.get("quantize_digits")
+    if sig_raw is not None and qdigits_raw is not None and int(sig_raw) != int(qdigits_raw):
+        raise ValueError(
+            f"variable {var_name!r} specifies conflicting 'significant_digits' and 'quantize_digits'"
+        )
+    precision_raw = sig_raw if sig_raw is not None else qdigits_raw
+    quantize: dict[str, Any] | None = None
+    if qmode_raw is not None and precision_raw is None:
+        raise ValueError(
+            f"variable {var_name!r} specifies quantize_mode without significant_digits"
+        )
+    if precision_raw is not None:
+        quantize = {
+            "mode": str(qmode_raw) if qmode_raw is not None else "bitgroom",
+            "precision": int(precision_raw),
+            "write_cf_metadata": bool(raw.get("quantize_cf_metadata", False)),
+        }
 
     has_scale = "scale_factor" in raw and raw["scale_factor"] is not None
     has_offset = "add_offset" in raw and raw["add_offset"] is not None
@@ -118,6 +143,7 @@ def _extract_encoding(
         "compression": compression,
         "blosc_shuffle": blosc_shuffle,
         "blocksize": blocksize,
+        "quantize": quantize,
         "fill_value_le": fill_value_le,
         "packing": packing,
     }
@@ -132,6 +158,7 @@ def _materialize_array(obj: Any, np_mod: Any) -> Any:
 def _normalize_builtin_compression(var_spec: dict[str, Any]) -> None:
     comp_raw = var_spec["compression"]
     if comp_raw is None:
+        var_spec["complevel"] = None
         return
     comp_norm = str(comp_raw).strip().lower()
     if comp_norm in {"none", ""}:
@@ -141,18 +168,28 @@ def _normalize_builtin_compression(var_spec: dict[str, Any]) -> None:
             )
         if var_spec["blosc_shuffle"] is None and var_spec["blocksize"] is None:
             var_spec["compression"] = None
-    elif comp_norm in {"zlib", "deflate"} and var_spec["blosc_shuffle"] is None and var_spec["blocksize"] is None:
-        var_spec["zlib"] = True
-        if var_spec["deflate_level"] is None:
-            var_spec["deflate_level"] = var_spec["complevel"] if var_spec["complevel"] is not None else 4
-        var_spec["compression"] = None
-
-
-def _has_custom_filter(vars_out: Sequence[dict[str, Any]]) -> bool:
-    return any(
-        v["compression"] is not None or v["blosc_shuffle"] is not None or v["blocksize"] is not None
-        for v in vars_out
-    )
+            var_spec["complevel"] = None
+    elif comp_norm in {"zlib", "deflate"}:
+        if var_spec["blosc_shuffle"] is None and var_spec["blocksize"] is None:
+            var_spec["zlib"] = True
+            if var_spec["deflate_level"] is None:
+                var_spec["deflate_level"] = (
+                    var_spec["complevel"] if var_spec["complevel"] is not None else 4
+                )
+            var_spec["compression"] = None
+            var_spec["complevel"] = None
+        else:
+            if var_spec["deflate_level"] is None:
+                var_spec["deflate_level"] = (
+                    var_spec["complevel"] if var_spec["complevel"] is not None else 4
+                )
+            if var_spec["complevel"] is None:
+                var_spec["complevel"] = var_spec["deflate_level"]
+            var_spec["zlib"] = True
+    elif var_spec["zlib"]:
+        raise ValueError(
+            f"variable {var_spec['name']!r} specifies conflicting zlib=True and compression={comp_raw!r}"
+        )
 
 
 def _record_dim_sizes(
@@ -237,9 +274,9 @@ def _collect_dataset_payload(
 
     vars_out: list[dict[str, Any]] = []
     for name, vdims, values, vattrs in raw_vars:
-        arr = np.ascontiguousarray(values)
+        arr = values if values.ndim == 0 else np.ascontiguousarray(values)
         le_dtype = arr.dtype.newbyteorder("<")
-        arr_le = np.ascontiguousarray(arr, dtype=le_dtype)
+        arr_le = arr.astype(le_dtype, copy=False) if arr.ndim == 0 else np.ascontiguousarray(arr, dtype=le_dtype)
         enc = _extract_encoding(name, encoding, arr_le.dtype, np)
         dtype_tag = f"{arr_le.dtype.kind}{arr_le.dtype.itemsize}"
         if arr_le.dtype.kind == "S" and arr_le.dtype.itemsize == 1:
@@ -261,6 +298,7 @@ def _collect_dataset_payload(
             "compression": enc["compression"],
             "blosc_shuffle": enc["blosc_shuffle"],
             "blocksize": enc["blocksize"],
+            "quantize": enc["quantize"],
             "fill_value_le": enc["fill_value_le"],
             "packing": enc["packing"],
             "attrs": vattrs,
@@ -309,12 +347,7 @@ def _execute_write(
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
     unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
-    has_custom_filter = _has_custom_filter(vars_out)
     if _is_writable_stream(path):
-        if has_custom_filter:
-            raise ValueError(
-                "custom compression filters are not yet supported for in-memory binary streams"
-            )
         actual_fmt, payload = write_netcdf_bytes(
             dims_out,
             vars_out,
@@ -326,80 +359,6 @@ def _execute_write(
         )
         path.write(payload)
         return {"bytes_written": len(payload), "format": actual_fmt}
-
-    if has_custom_filter:
-        is_write = mode.strip().lower() in {"w", "write", "overwrite"}
-        if (
-            not is_write
-            or cloud_optimized
-            or file_space_page_size is not None
-            or max_mem_bytes is not None
-        ):
-            raise ValueError(
-                "custom compression filters are supported only with mode='w' and without "
-                "cloud_optimized, file_space_page_size, or max_mem_bytes"
-            )
-        if any(v["fill_value_le"] is not None for v in vars_out):
-            raise ValueError(
-                "custom compression filters cannot yet be combined with _FillValue in to_netcdf"
-            )
-        if any(v["packing"] is not None for v in vars_out):
-            raise ValueError(
-                "custom compression filters cannot yet be combined with CF packing in to_netcdf"
-            )
-        from ._netcdfrust_rs import write_netcdf_with_encoding
-
-        unlim_set = {str(d) for d in unlimited_dims} if unlimited_dims is not None else set()
-        filter_dims = [(k, v, k in unlim_set) for k, v in dims_out]
-        filter_vars: list[dict[str, Any]] = []
-        for v in vars_out:
-            comp = v["compression"]
-            if (
-                v["zlib"]
-                and comp is not None
-                and str(comp).strip().lower() not in {"zlib", "deflate"}
-            ):
-                raise ValueError(
-                    f"variable {v['name']!r} specifies conflicting zlib=True and compression={comp!r}"
-                )
-            if comp is None and v["deflate_level"] is not None:
-                comp = "zlib"
-            lvl = v["complevel"]
-            comp_norm = str(comp).strip().lower() if comp is not None else None
-            if lvl is None and comp_norm in {"zlib", "deflate"}:
-                lvl = v["deflate_level"] if v["deflate_level"] is not None else 4
-            filter_vars.append(
-                {
-                    "name": v["name"],
-                    "dims": v["dims"],
-                    "dtype": v["dtype"],
-                    "data": v["data"],
-                    "chunks": v["chunksizes"],
-                    "compression": comp,
-                    "complevel": lvl,
-                    "shuffle": v["shuffle_opt"],
-                    "blosc_shuffle": v["blosc_shuffle"],
-                    "blocksize": v["blocksize"],
-                    "fletcher32": v["fletcher32_opt"],
-                    "attrs": v["attrs"],
-                }
-            )
-        write_netcdf_with_encoding(
-            os.fspath(path),
-            filter_dims,
-            filter_vars,
-            global_attrs=global_attrs or None,
-            format=format,
-            atomic=atomic,
-        )
-        return {
-            "output_path": os.fspath(path),
-            "format": format,
-            "windows_written": len(filter_vars),
-            "file_space_page_size": None,
-            "appended_dim": None,
-            "appended_count": 0,
-        }
 
     region_bounds = _normalize_region(region)
     return write_netcdf_dataset(
@@ -432,10 +391,6 @@ def to_bytes(
     from ._netcdfrust_rs import write_netcdf_bytes
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
-    if _has_custom_filter(vars_out):
-        raise ValueError(
-            "custom compression filters are not yet supported for in-memory bytes serialization"
-        )
     _actual_fmt, payload = write_netcdf_bytes(
         dims_out,
         vars_out,
