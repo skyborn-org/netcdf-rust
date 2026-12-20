@@ -26,11 +26,13 @@
 
 #[cfg(feature = "archive")]
 pub mod archive;
+pub mod batch;
 pub mod catalog;
 pub mod classic;
 pub mod diff;
 pub mod error;
 mod json;
+pub mod manifest;
 pub mod masked;
 pub mod scatter;
 mod text;
@@ -47,6 +49,10 @@ pub mod user_defined;
 #[cfg(feature = "cf")]
 pub mod cf;
 
+pub use batch::{
+    Batch, BatchPolicy, BatchSelection, BatchValue, ReadRequest, RequestId,
+    DEFAULT_BATCH_MAX_MEMORY_BYTES,
+};
 pub use error::{Error, Result};
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::error as hdf5_error;
@@ -61,18 +67,21 @@ pub use hdf5_reader::{
     block_on, normalize_logical_block_size, plan_coalesced_ranges, run_bounded_prefetch_pipeline,
     scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage, AsyncRangeRequestStorage,
     AsyncStorage, AsyncToSyncStorage, BlockCacheStats, BlockCacheStorage, BoundedJoin, BoxFuture,
-    BytesStorage, ChunkCacheConfig, ChunkCacheStats, ChunkManifest, ChunkSlicePlan, CoalescePolicy,
-    CoalescedGroup, CoalescedSlice, Dataset, DatasetChunk, DatasetChunkIterator, DirectFileStorage,
-    DynAsyncStorage, ExternalFileResolver, ExternalLinkResolver, FileStorage,
-    FilesystemExternalFileResolver, FilesystemExternalLinkResolver, ManifestLayout, PrefetchedSpan,
-    RangeRequestStorage, Storage, StorageBuffer, SyncToAsyncStorage,
-    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES,
+    BytesStorage, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats, ChunkManifest,
+    ChunkSlicePlan, CoalescePolicy, CoalescedGroup, CoalescedSlice, Dataset, DatasetChunk,
+    DatasetChunkIterator, DirectFileStorage, DynAsyncStorage, ExternalFileResolver,
+    ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
+    FilesystemExternalLinkResolver, HeaderCacheStats, ManifestLayout, PrefetchedSpan,
+    RangeRequestStorage, Storage, StorageBuffer, SyncToAsyncStorage, ZarrCodec, ZarrFilterMapping,
+    DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION, DEFAULT_COALESCE_MAX_GAP_BYTES,
+    DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES, DEFAULT_MIN_AUTO_CACHE_SLOTS,
 };
 pub use io_guard::{
     global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
     FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
     GuardError, IoRetryPolicy, ResolvedStorageKind,
 };
+pub use manifest::{NcChunkManifest, NcManifestChunk, NcManifestFilter, NcManifestLayout};
 #[cfg(feature = "netcdf4")]
 pub use nc4::types::{complex_compound_kind, ComplexKind};
 #[cfg(feature = "remote")]
@@ -750,6 +759,186 @@ impl NcFile {
                 "chunk cache tuning requires a NetCDF-4 file".to_string(),
             )),
             NcFileInner::Nc4(n) => n.set_chunk_cache(max_bytes, max_slots, preemption),
+        }
+    }
+
+    /// Return `(max_bytes, max_slots, preemption)` for NetCDF-4 files
+    /// (`nc_get_chunk_cache` parity).
+    #[cfg(feature = "netcdf4")]
+    pub fn get_chunk_cache(&self) -> Option<(usize, usize, f64)> {
+        match &self.inner {
+            NcFileInner::Classic(_) => None,
+            NcFileInner::Nc4(n) => Some(n.get_chunk_cache()),
+        }
+    }
+
+    /// Install or reconfigure a persistent per-variable chunk cache
+    /// (`nc_set_var_chunk_cache` parity).
+    #[cfg(feature = "netcdf4")]
+    pub fn set_var_chunk_cache(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        max_slots: usize,
+        preemption: f64,
+    ) -> Result<()> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Err(Error::UnsupportedFeature(
+                "per-variable chunk cache requires a NetCDF-4 file".to_string(),
+            )),
+            NcFileInner::Nc4(n) => n.set_var_chunk_cache(name, max_bytes, max_slots, preemption),
+        }
+    }
+
+    /// Return the active chunk-cache configuration for `name`
+    /// (`nc_get_var_chunk_cache` parity).
+    #[cfg(feature = "netcdf4")]
+    pub fn get_var_chunk_cache(&self, name: &str) -> Result<Option<ChunkCacheConfig>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(None),
+            NcFileInner::Nc4(n) => n.get_var_chunk_cache(name).map(Some),
+        }
+    }
+
+    /// Return chunk-cache statistics for variable `name`.
+    #[cfg(feature = "netcdf4")]
+    pub fn var_chunk_cache_stats(&self, name: &str) -> Result<Option<ChunkCacheStats>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(None),
+            NcFileInner::Nc4(n) => n.var_chunk_cache_stats(name).map(Some),
+        }
+    }
+
+    /// Auto-size and install a per-variable chunk cache tuned for reading along
+    /// `fastest_axis` within `budget_bytes`.
+    #[cfg(feature = "netcdf4")]
+    pub fn auto_size_var_chunk_cache(
+        &self,
+        name: &str,
+        fastest_axis: usize,
+        budget_bytes: usize,
+        policy: ChunkCacheAutoPolicy,
+    ) -> Result<Option<ChunkCacheConfig>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(None),
+            NcFileInner::Nc4(n) => n
+                .auto_size_var_chunk_cache(name, fastest_axis, budget_bytes, policy)
+                .map(Some),
+        }
+    }
+
+    /// Return statistics for the parsed object-header LRU cache (NetCDF-4 only).
+    #[cfg(feature = "netcdf4")]
+    pub fn header_cache_stats(&self) -> Option<HeaderCacheStats> {
+        match &self.inner {
+            NcFileInner::Classic(_) => None,
+            NcFileInner::Nc4(n) => Some(n.header_cache_stats()),
+        }
+    }
+
+    /// Return encoding provenance metadata for a group or global attribute.
+    pub fn group_attribute_meta(
+        &self,
+        group_path: &str,
+        attr_name: &str,
+    ) -> Result<Option<NcAttrMeta>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                let _ = group_path;
+                Ok(c.global_attribute_meta(attr_name))
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.group_attribute_meta(group_path, attr_name),
+        }
+    }
+
+    /// Return encoding provenance metadata for a global attribute.
+    pub fn global_attribute_meta(&self, attr_name: &str) -> Result<Option<NcAttrMeta>> {
+        self.group_attribute_meta("", attr_name)
+    }
+
+    /// Return encoding provenance metadata for a variable attribute.
+    pub fn variable_attribute_meta(
+        &self,
+        var_name: &str,
+        attr_name: &str,
+    ) -> Result<Option<NcAttrMeta>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => Ok(c.variable_attribute_meta(var_name, attr_name)),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.variable_attribute_meta(var_name, attr_name),
+        }
+    }
+
+    /// Extract a unified metadata-only [`NcChunkManifest`] covering both Classic
+    /// (CDF-1/2/5 fixed contiguous & interleaved record) and NetCDF-4
+    /// (chunked/contiguous/compact/external) variables without reading payloads.
+    pub fn variable_manifest(&self, name: &str) -> Result<NcChunkManifest> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                let var = self.variable(name)?;
+                NcChunkManifest::from_classic(var, c.numrecs, c.record_stride)
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => {
+                let var = self.variable(name)?;
+                let h5 = n.chunk_manifest(name)?;
+                let dims = var.dimensions.iter().map(|d| d.name.clone()).collect();
+                Ok(NcChunkManifest::from_hdf5(&h5, var.dtype.clone(), dims))
+            }
+        }
+    }
+
+    /// Extract unified metadata-only [`NcChunkManifest`] entries for every
+    /// variable in the file without reading payloads.
+    pub fn all_variable_manifests(&self) -> Result<Vec<(String, NcChunkManifest)>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                let mut out = Vec::with_capacity(c.root_group.variables.len());
+                for var in &c.root_group.variables {
+                    out.push((
+                        var.name.clone(),
+                        NcChunkManifest::from_classic(var, c.numrecs, c.record_stride)?,
+                    ));
+                }
+                Ok(out)
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => {
+                fn collect_nc4_manifests(
+                    n: &nc4::Nc4File,
+                    group: &NcGroup,
+                    prefix: &str,
+                    out: &mut Vec<(String, NcChunkManifest)>,
+                ) -> Result<()> {
+                    for var in &group.variables {
+                        let path = if prefix.is_empty() {
+                            var.name.clone()
+                        } else {
+                            format!("{prefix}/{}", var.name)
+                        };
+                        let h5 = n.chunk_manifest(&path)?;
+                        let dims = var.dimensions.iter().map(|d| d.name.clone()).collect();
+                        out.push((
+                            path,
+                            NcChunkManifest::from_hdf5(&h5, var.dtype.clone(), dims),
+                        ));
+                    }
+                    for sub in &group.groups {
+                        let sub_prefix = if prefix.is_empty() {
+                            sub.name.clone()
+                        } else {
+                            format!("{prefix}/{}", sub.name)
+                        };
+                        collect_nc4_manifests(n, sub, &sub_prefix, out)?;
+                    }
+                    Ok(())
+                }
+                let root = n.root_group()?;
+                let mut out = Vec::new();
+                collect_nc4_manifests(n, root, "", &mut out)?;
+                Ok(out)
+            }
         }
     }
 
@@ -2061,6 +2250,12 @@ pub struct NcOpenOptions {
     pub chunk_cache_bytes: usize,
     /// Maximum number of chunk cache slots (NC4 only). Default: 521.
     pub chunk_cache_slots: usize,
+    /// Preemption weight `rdcc_w0` in `[0.0, 1.0]` (NC4 only). Default: `0.75`.
+    pub chunk_cache_preemption: f64,
+    /// Optional byte ceiling for the parsed object-header LRU cache (NC4 only).
+    pub max_metadata_cache_bytes: Option<usize>,
+    /// Evict cached object headers once their last handle closes (NC4 only).
+    pub evict_on_close: bool,
     /// NetCDF-4 metadata reconstruction policy. Default: strict.
     pub metadata_mode: NcMetadataMode,
     /// Custom filter registry (NC4 only).
@@ -2125,6 +2320,9 @@ impl From<NcOpenOptions> for hdf5_reader::OpenOptions {
         hdf5_reader::OpenOptions {
             chunk_cache_bytes: options.chunk_cache_bytes,
             chunk_cache_slots: options.chunk_cache_slots,
+            chunk_cache_preemption: options.chunk_cache_preemption,
+            max_metadata_cache_bytes: options.max_metadata_cache_bytes,
+            evict_on_close: options.evict_on_close,
             filter_registry: options.filter_registry,
             external_file_resolver: options.external_file_resolver,
             external_link_resolver: options.external_link_resolver,
@@ -2248,6 +2446,9 @@ impl Default for NcOpenOptions {
         NcOpenOptions {
             chunk_cache_bytes: 64 * 1024 * 1024,
             chunk_cache_slots: 521,
+            chunk_cache_preemption: 0.75,
+            max_metadata_cache_bytes: None,
+            evict_on_close: false,
             metadata_mode: NcMetadataMode::Strict,
             #[cfg(feature = "netcdf4")]
             filter_registry: None,

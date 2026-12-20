@@ -91,6 +91,25 @@ impl StreamingDatasetDef {
         &self.shape
     }
 
+    /// Resolve this streaming dataset's layout under `policy` and `config`.
+    pub fn apply_layout_promotion(
+        mut self,
+        policy: crate::LayoutPromotionPolicy,
+        config: crate::LayoutPromotionConfig,
+    ) -> Result<Self> {
+        let input = crate::LayoutPromotionInput {
+            name: &self.name,
+            requested: self.layout.clone(),
+            datatype: &self.datatype,
+            shape: &self.shape,
+            max_shape: self.max_shape.as_deref(),
+            has_filters: !self.filters.is_empty(),
+            object_header_exhausted: false,
+        };
+        self.layout = crate::promote_dataset_layout(&input, policy, config)?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.name)?;
         if self.shape.len() > HDF5_MAX_RANK {

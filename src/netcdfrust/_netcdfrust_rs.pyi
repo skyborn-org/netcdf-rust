@@ -22,6 +22,13 @@ class NcFileHandle:
         consistency_policy: str | None = None,
         io_max_retries: int = 0,
         retry_estale: bool = False,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_bytes(
@@ -34,6 +41,13 @@ class NcFileHandle:
         chunk_cache_preemption: float | None = None,
         member: str | None = None,
         max_archive_bytes: int | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def open_http(
@@ -85,6 +99,74 @@ class NcFileHandle:
     @property
     def storage_mode(self) -> str: ...
     def chunk_cache_config(self) -> dict[str, Any] | None: ...
+    def get_chunk_cache(self) -> tuple[int, int, float] | None: ...
+    def set_chunk_cache(
+        self,
+        size: int | None = None,
+        nelems: int | None = None,
+        preemption: float | None = None,
+    ) -> None: ...
+    def chunk_cache_stats(self) -> dict[str, int] | None: ...
+    def get_var_chunk_cache(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> tuple[int, int, float] | None: ...
+    def set_var_chunk_cache(
+        self,
+        name: str,
+        size: int | None = None,
+        nelems: int | None = None,
+        preemption: float | None = None,
+        group_path: str | None = None,
+    ) -> None: ...
+    def var_chunk_cache_stats(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> dict[str, int] | None: ...
+    def auto_size_var_chunk_cache(
+        self,
+        name: str,
+        fastest_axis: int,
+        budget_bytes: int,
+        *,
+        slot_multiplier: int = 100,
+        min_slots: int = 521,
+        preemption: float = 0.75,
+        group_path: str | None = None,
+    ) -> dict[str, Any] | None: ...
+    def header_cache_stats(self) -> dict[str, Any] | None: ...
+    def variable_manifest(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> dict[str, Any]: ...
+    def all_variable_manifests(self) -> dict[str, dict[str, Any]]: ...
+    def attribute_metadata(
+        self,
+        attr_name: str,
+        var_name: str | None = None,
+        group_path: str | None = None,
+    ) -> dict[str, Any] | None: ...
+    def read_many(
+        self,
+        requests: list[
+            tuple[
+                str,
+                list[tuple[bool, int, int, int]] | None,
+                list[int],
+                list[tuple[list[tuple[bool, int, int, int]], list[int]]] | None,
+            ]
+        ],
+        *,
+        group_path: str | None = None,
+        on_error: str = "raise",
+        max_gap_bytes: int = 65536,
+        max_coalesced_bytes: int | None = None,
+        max_memory_bytes: int | None = None,
+        use_parallel_decode: bool = True,
+    ) -> list[Any]: ...
     def chunk_manifest(
         self,
         name: str,
@@ -1017,3 +1099,9 @@ def write_netcdf_with_encoding(
     global_attrs: dict[str, Any] | None = None,
     format: str = "NETCDF4",
 ) -> None: ...
+def extract_chunk_manifests(
+    paths: list[str],
+    variables: list[str] | None = None,
+    parallel: bool = True,
+    max_open_files: int | None = None,
+) -> list[tuple[str, dict[str, dict[str, Any]]]]: ...
