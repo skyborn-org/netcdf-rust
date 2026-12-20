@@ -294,7 +294,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.13t", "3.14t"]
+        # PyO3 0.30+ supports free-threaded CPython >= 3.14t (3.13t is rejected at build time).
+        python-version: ["3.14t"]
     steps:
       - uses: actions/checkout@v7
         with:
