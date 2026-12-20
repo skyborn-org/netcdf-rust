@@ -6455,6 +6455,38 @@ pub(crate) fn validate_writer_filters_raw(
                 filters_packed::validate_scaleoffset(&filter.client_data)?;
                 filters.push(filter.clone());
             }
+            FILTER_ZFP => {
+                let (_cfg, kind, _dims) =
+                    hdf5_core::zfp::ZfpConfig::from_cd_values(&filter.client_data)
+                        .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+                if element_size != kind.byte_size() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "ZFP element_size {element_size} does not match cd_values datatype width {}",
+                        kind.byte_size()
+                    )));
+                }
+                filters.push(FilterDescription {
+                    id: FILTER_ZFP,
+                    name: filter.name.clone().or_else(|| Some("zfp".into())),
+                    client_data: filter.client_data.clone(),
+                });
+            }
+            FILTER_SZ3 => {
+                let (_cfg, kind, _dims) =
+                    hdf5_core::sz3::Sz3Config::from_cd_values(&filter.client_data)
+                        .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+                if element_size != kind.byte_size() {
+                    return Err(Error::InvalidDefinition(format!(
+                        "SZ3 element_size {element_size} does not match cd_values datatype width {}",
+                        kind.byte_size()
+                    )));
+                }
+                filters.push(FilterDescription {
+                    id: FILTER_SZ3,
+                    name: filter.name.clone().or_else(|| Some("sz3".into())),
+                    client_data: filter.client_data.clone(),
+                });
+            }
             other => {
                 return Err(Error::UnsupportedFeature(format!(
                     "{} is not implemented for writing",

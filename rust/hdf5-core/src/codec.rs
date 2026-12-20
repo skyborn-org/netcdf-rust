@@ -389,6 +389,18 @@ pub fn builtin_filter_capabilities(lz4_enabled: bool) -> Vec<FilterCapability> {
             can_read: true,
             can_write: true,
         },
+        FilterCapability {
+            id: FILTER_ZFP,
+            name: "zfp",
+            can_read: true,
+            can_write: true,
+        },
+        FilterCapability {
+            id: FILTER_SZ3,
+            name: "sz3",
+            can_read: true,
+            can_write: true,
+        },
     ];
     if lz4_enabled {
         caps.push(FilterCapability {
@@ -399,4 +411,289 @@ pub fn builtin_filter_capabilities(lz4_enabled: bool) -> Vec<FilterCapability> {
         });
     }
     caps
+}
+
+/// Supported IEEE-754 element types for scientific floating-point filters (`ZFP`, `SZ3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatElemKind {
+    F32,
+    F64,
+}
+
+impl FloatElemKind {
+    /// Element width in bytes (`4` for `f32`, `8` for `f64`).
+    #[inline]
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F64 => 8,
+        }
+    }
+
+    /// Infer floating-point element kind from an HDF5 datatype byte width.
+    pub fn from_byte_size(byte_size: usize, context: &str) -> CodecResult<Self> {
+        match byte_size {
+            4 => Ok(Self::F32),
+            8 => Ok(Self::F64),
+            other => Err(CodecError::Unsupported(format!(
+                "{context}: only 4-byte f32 and 8-byte f64 elements are supported (got {other} bytes)"
+            ))),
+        }
+    }
+}
+
+/// Pack an IEEE-754 `f64` into two little-endian `u32` HDF5 `cd_values` words `[lo, hi]`.
+#[inline]
+pub fn pack_f64_cd_words(value: f64) -> [u32; 2] {
+    let bits = value.to_bits();
+    let lo = (bits & 0xffff_ffff) as u32;
+    let hi = (bits >> 32) as u32;
+    [lo, hi]
+}
+
+/// Unpack an IEEE-754 `f64` from two little-endian `u32` HDF5 `cd_values` words `[lo, hi]`.
+#[inline]
+pub fn unpack_f64_cd_words(lo: u32, hi: u32) -> f64 {
+    f64::from_bits(u64::from(lo) | (u64::from(hi) << 32))
+}
+
+/// Encode 1D–4D chunk dimensions into a fixed 4-word `cd_values` tail (zero-padded).
+pub fn encode_cd_dims(dims: &[u32], context: &str) -> CodecResult<[u32; 4]> {
+    if dims.is_empty() || dims.len() > 4 {
+        return Err(CodecError::Invalid(format!(
+            "{context}: rank must be in 1..=4, got {}",
+            dims.len()
+        )));
+    }
+    let mut out = [0u32; 4];
+    for (idx, &d) in dims.iter().enumerate() {
+        if d == 0 {
+            return Err(CodecError::Invalid(format!(
+                "{context}: chunk dimension {idx} must be >= 1"
+            )));
+        }
+        out[idx] = d;
+    }
+    Ok(out)
+}
+
+/// Decode 1D–4D chunk dimensions from a fixed 4-word `cd_values` tail, rejecting interior zeros.
+pub fn decode_cd_dims(words: &[u32], context: &str) -> CodecResult<Vec<u32>> {
+    if words.len() != 4 {
+        return Err(CodecError::Invalid(format!(
+            "{context}: expected 4 dimension words, got {}",
+            words.len()
+        )));
+    }
+    let mut dims = Vec::with_capacity(4);
+    let mut saw_zero = false;
+    for &d in words {
+        if d == 0 {
+            saw_zero = true;
+        } else if saw_zero {
+            return Err(CodecError::Invalid(format!(
+                "{context}: non-zero chunk dimension after trailing zero padding"
+            )));
+        } else {
+            dims.push(d);
+        }
+    }
+    if dims.is_empty() {
+        return Err(CodecError::Invalid(format!(
+            "{context}: chunk dimensions must contain at least one non-zero axis"
+        )));
+    }
+    Ok(dims)
+}
+
+/// Validate 1D–4D chunk dimensions and return `(total_elements, total_bytes)`.
+pub fn checked_float_chunk_sizes(
+    dims: &[u32],
+    kind: FloatElemKind,
+    context: &str,
+) -> CodecResult<(usize, usize)> {
+    if dims.is_empty() || dims.len() > 4 {
+        return Err(CodecError::Invalid(format!(
+            "{context}: rank must be in 1..=4, got {}",
+            dims.len()
+        )));
+    }
+    let mut elems = 1usize;
+    for (idx, &d) in dims.iter().enumerate() {
+        if d == 0 {
+            return Err(CodecError::Invalid(format!(
+                "{context}: chunk dimension {idx} must be >= 1"
+            )));
+        }
+        let d_usize = usize::try_from(d).map_err(|_| {
+            CodecError::Invalid(format!("{context}: dimension {d} overflows usize"))
+        })?;
+        elems = elems.checked_mul(d_usize).ok_or_else(|| {
+            CodecError::Invalid(format!("{context}: chunk element count overflows usize"))
+        })?;
+    }
+    let bytes = elems.checked_mul(kind.byte_size()).ok_or_else(|| {
+        CodecError::Invalid(format!("{context}: chunk byte size overflows usize"))
+    })?;
+    Ok((elems, bytes))
+}
+
+/// Validate that `dims` read from a stream header match `expected` from `cd_values`.
+pub fn check_dims_match(header_dims: &[u32], cd_dims: &[u32], context: &str) -> CodecResult<()> {
+    if header_dims != cd_dims {
+        return Err(CodecError::Invalid(format!(
+            "{context}: stream dimensions {header_dims:?} do not match cd_values {cd_dims:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Compute row-major strides for 1D–4D chunk dimensions (`strides[ndim - 1] == 1`).
+pub fn row_major_strides(dims: &[u32], context: &str) -> CodecResult<Vec<usize>> {
+    let mut strides = vec![1usize; dims.len()];
+    let mut acc = 1usize;
+    for (idx, &d) in dims.iter().enumerate().rev() {
+        if let Some(slot) = strides.get_mut(idx) {
+            *slot = acc;
+        }
+        let d_usize = usize::try_from(d).map_err(|_| {
+            CodecError::Invalid(format!("{context}: dimension {d} overflows usize"))
+        })?;
+        acc = acc
+            .checked_mul(d_usize)
+            .ok_or_else(|| CodecError::Invalid(format!("{context}: stride overflow")))?;
+    }
+    Ok(strides)
+}
+
+/// Read an IEEE-754 little-endian float buffer into `f64` values (exact for both `f32` and `f64`)
+/// while preserving raw bit patterns when needed via caller inspection.
+pub fn decode_le_floats_to_f64(
+    src: &[u8],
+    kind: FloatElemKind,
+    context: &str,
+) -> CodecResult<Vec<f64>> {
+    let elem_size = kind.byte_size();
+    if src.len() % elem_size != 0 {
+        return Err(CodecError::Invalid(format!(
+            "{context}: input byte length {} is not divisible by {elem_size}",
+            src.len()
+        )));
+    }
+    let count = src.len() / elem_size;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| {
+        CodecError::Invalid(format!("{context}: cannot allocate {count} float values"))
+    })?;
+    match kind {
+        FloatElemKind::F32 => {
+            for chunk in src.chunks_exact(4) {
+                let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out.push(f64::from(f32::from_bits(bits)));
+            }
+        }
+        FloatElemKind::F64 => {
+            for chunk in src.chunks_exact(8) {
+                let bits = u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                out.push(f64::from_bits(bits));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Write raw little-endian bits for a single `f64` value (downcasting when `kind == F32`).
+#[inline]
+pub fn push_f64_as_le(dst: &mut Vec<u8>, value: f64, kind: FloatElemKind) {
+    match kind {
+        FloatElemKind::F32 => dst.extend_from_slice(&(value as f32).to_le_bytes()),
+        FloatElemKind::F64 => dst.extend_from_slice(&value.to_le_bytes()),
+    }
+}
+
+/// Write raw IEEE-754 element bytes for index `idx` from the original `src` buffer.
+#[inline]
+pub fn read_raw_bits_u64(
+    src: &[u8],
+    idx: usize,
+    kind: FloatElemKind,
+    context: &str,
+) -> CodecResult<u64> {
+    let elem_size = kind.byte_size();
+    let offset = idx
+        .checked_mul(elem_size)
+        .ok_or_else(|| CodecError::Invalid(format!("{context}: element offset overflow")))?;
+    match kind {
+        FloatElemKind::F32 => Ok(u64::from(read_u32_le(src, offset, context)?)),
+        FloatElemKind::F64 => read_u64_le(src, offset, context),
+    }
+}
+
+/// Write `bits` back into `dst` as little-endian IEEE-754 bytes for `kind`.
+#[inline]
+pub fn push_raw_bits_le(dst: &mut Vec<u8>, bits: u64, kind: FloatElemKind) {
+    match kind {
+        FloatElemKind::F32 => dst.extend_from_slice(&(bits as u32).to_le_bytes()),
+        FloatElemKind::F64 => dst.extend_from_slice(&bits.to_le_bytes()),
+    }
+}
+
+/// Read an explicit `u32` stream header length prefix capped against `max_bytes`.
+pub fn parse_stream_dims(
+    data: &[u8],
+    offset: &mut usize,
+    ndim: usize,
+    kind: FloatElemKind,
+    max_output_len: usize,
+    context: &str,
+) -> CodecResult<(Vec<u32>, usize, usize)> {
+    if ndim == 0 || ndim > 4 {
+        return Err(CodecError::Invalid(format!(
+            "{context}: invalid rank {ndim} (expected 1..=4)"
+        )));
+    }
+    let mut dims = Vec::with_capacity(ndim);
+    for _ in 0..ndim {
+        let d = read_u32_le(data, *offset, context)?;
+        *offset = offset
+            .checked_add(4)
+            .ok_or_else(|| CodecError::Invalid(format!("{context}: header offset overflow")))?;
+        dims.push(d);
+    }
+    let (elems, bytes) = checked_float_chunk_sizes(&dims, kind, context)?;
+    if bytes > max_output_len {
+        return Err(CodecError::Invalid(format!(
+            "{context}: decoded chunk size {bytes} bytes exceeds limit {max_output_len}"
+        )));
+    }
+    Ok((dims, elems, bytes))
+}
+
+/// Parse an error-bound / tolerance decimal floating-point parameter strictly.
+pub fn parse_nonneg_finite_f64(raw: &str, name: &str, context: &str) -> CodecResult<f64> {
+    let val: f64 = raw.trim().parse().map_err(|_| {
+        CodecError::Invalid(format!("{context}: invalid float for '{name}': {raw:?}"))
+    })?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(CodecError::Invalid(format!(
+            "{context}: '{name}' must be finite and >= 0, got {val}"
+        )));
+    }
+    Ok(val)
+}
+
+/// NetCDF-4 specification default float fill value (`NC_FILL_FLOAT = 9.96921e36f32`).
+pub const NC_FILL_FLOAT_BITS: u32 = 9.969_21e36_f32.to_bits();
+/// NetCDF-4 specification default double fill value (`NC_FILL_DOUBLE = 9.969209968386869e36f64`).
+pub const NC_FILL_DOUBLE_BITS: u64 = 9.969_209_968_386_869e36_f64.to_bits();
+
+/// Return `true` when `raw_bits` matches the NetCDF-4 default fill sentinel for `kind`.
+#[inline]
+pub const fn is_nc_fill_bits(raw_bits: u64, kind: FloatElemKind) -> bool {
+    match kind {
+        FloatElemKind::F32 => raw_bits == NC_FILL_FLOAT_BITS as u64,
+        FloatElemKind::F64 => raw_bits == NC_FILL_DOUBLE_BITS,
+    }
 }

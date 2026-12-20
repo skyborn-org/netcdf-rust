@@ -9,7 +9,7 @@ use crate::common::{
 use crate::{OpsError, Result};
 use hdf5_core::blosc::{BloscCname, BloscShuffle};
 use hdf5_core::{
-    format_filter_id, registered_filter_name, FilterCapability, FilterDescription,
+    format_filter_id, registered_filter_name, FilterCapability, FilterDescription, FloatElemKind,
     FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_LZ4,
     FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
 };
@@ -192,9 +192,47 @@ fn chunk_elem_count_u32(chunk_shape: Option<&[u64]>, codec: &str) -> Result<u32>
     })
 }
 
+fn float_kind_and_chunk_dims(
+    dtype: &NcType,
+    chunk_shape: Option<&[u64]>,
+    codec: &str,
+) -> Result<(FloatElemKind, Vec<u32>)> {
+    let kind = match dtype {
+        NcType::Float => FloatElemKind::F32,
+        NcType::Double => FloatElemKind::F64,
+        other => {
+            return Err(OpsError::Unsupported(format!(
+                "{codec} filter only supports Float (f32) and Double (f64) dtypes, got {other:?}"
+            )));
+        }
+    };
+    let cs = chunk_shape.ok_or_else(|| {
+        OpsError::InvalidOption(format!("{codec} filter requires chunked storage"))
+    })?;
+    if cs.is_empty() || cs.len() > 4 {
+        return Err(OpsError::InvalidOption(format!(
+            "{codec} filter requires chunk rank in 1..=4, got {}",
+            cs.len()
+        )));
+    }
+    let mut dims = Vec::with_capacity(cs.len());
+    for (idx, &d) in cs.iter().enumerate() {
+        if d == 0 {
+            return Err(OpsError::InvalidOption(format!(
+                "{codec} chunk dimension {idx} must be >= 1"
+            )));
+        }
+        let d_u32 = u32::try_from(d).map_err(|_| {
+            OpsError::InvalidOption(format!("{codec} chunk dimension {d} exceeds u32::MAX"))
+        })?;
+        dims.push(d_u32);
+    }
+    Ok((kind, dims))
+}
+
 /// Resolve per-variable HDF5 filters across all built-in codecs (`deflate`,
 /// `zstd`, `blosc`, `blosc2`, `lz4`, `bzip2`, `bitshuffle`, `szip`,
-/// `scaleoffset`, `nbit`) in canonical `shuffle -> codec -> fletcher32` order.
+/// `scaleoffset`, `nbit`, `zfp`, `sz3`) in canonical `shuffle -> codec -> fletcher32` order.
 pub fn resolve_var_filters(
     dtype: &NcType,
     chunk_shape: Option<&[u64]>,
@@ -218,6 +256,32 @@ pub fn resolve_var_filters(
             "nbit" => {
                 let elems = chunk_elem_count_u32(chunk_shape, "nbit")?;
                 codec_filters.push(build_nbit_filter(dtype, elems, opts.complevel)?);
+            }
+            _ if key == "zfp" || key.starts_with("zfp:") => {
+                let (kind, dims) = float_kind_and_chunk_dims(dtype, chunk_shape, "zfp")?;
+                let cfg = hdf5_core::zfp::ZfpConfig::from_spec(comp, opts.complevel)
+                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+                let client_data = cfg
+                    .to_cd_values(kind, &dims)
+                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+                codec_filters.push(FilterDescription {
+                    id: FILTER_ZFP,
+                    name: Some("zfp".into()),
+                    client_data,
+                });
+            }
+            _ if key == "sz3" || key.starts_with("sz3:") => {
+                let (kind, dims) = float_kind_and_chunk_dims(dtype, chunk_shape, "sz3")?;
+                let cfg = hdf5_core::sz3::Sz3Config::from_spec(comp)
+                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+                let client_data = cfg
+                    .to_cd_values(kind, &dims)
+                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+                codec_filters.push(FilterDescription {
+                    id: FILTER_SZ3,
+                    name: Some("sz3".into()),
+                    client_data,
+                });
             }
             _ => {
                 let mut parsed = parse_compression_spec(
@@ -406,8 +470,8 @@ pub fn parse_compression_spec(
             }]
         }
         "zfp" => {
-            return Err(OpsError::Unsupported(format!(
-                "{} is not supported for writing",
+            return Err(OpsError::InvalidOption(format!(
+                "{} requires datatype and chunk shape; use resolve_var_filters",
                 format_filter_id(FILTER_ZFP)
             )));
         }
@@ -418,9 +482,14 @@ pub fn parse_compression_spec(
             )));
         }
         "sz3" => {
-            return Err(OpsError::Unsupported(format!(
-                "{} is not supported for writing",
+            return Err(OpsError::InvalidOption(format!(
+                "{} requires datatype and chunk shape; use resolve_var_filters",
                 format_filter_id(FILTER_SZ3)
+            )));
+        }
+        other if other.starts_with("zfp:") || other.starts_with("sz3:") => {
+            return Err(OpsError::InvalidOption(format!(
+                "{other} filter requires datatype and chunk shape; use resolve_var_filters"
             )));
         }
         other => {

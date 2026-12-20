@@ -213,7 +213,7 @@ fn roundtrip_szip_nbit_and_scaleoffset_int_and_float_dscale() {
 #[test]
 fn unwritable_filters_and_oversized_headers_fail_cleanly() {
     let registry = FilterRegistry::new();
-    for (id, name) in [(FILTER_ZFP, "zfp"), (FILTER_SZ, "sz"), (FILTER_SZ3, "sz3")] {
+    for (id, name) in [(FILTER_SZ, "sz")] {
         let err = Hdf5Builder::new()
             .dataset(
                 DatasetBuilder::typed_data("bad", vec![4], &[1_i32, 2, 3, 4])
@@ -423,6 +423,8 @@ fn supported_filters_table_matches_reader_and_writer() {
         (FILTER_SZIP, true, true),
         (FILTER_NBIT, true, true),
         (FILTER_SCALEOFFSET, true, true),
+        (FILTER_ZFP, true, true),
+        (FILTER_SZ3, true, true),
     ] {
         let cap = rd
             .iter()
@@ -431,7 +433,7 @@ fn supported_filters_table_matches_reader_and_writer() {
         assert_eq!(cap.can_read, expect_read, "filter {id} can_read");
         assert_eq!(cap.can_write, expect_write, "filter {id} can_write");
     }
-    for (id, name) in [(FILTER_ZFP, "zfp"), (FILTER_SZ, "sz"), (FILTER_SZ3, "sz3")] {
+    for (id, name) in [(FILTER_SZ, "sz")] {
         assert!(
             !rd.iter().any(|c| c.id == id),
             "unsupported filter {id} should not appear in supported_filters"
