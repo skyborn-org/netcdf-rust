@@ -38,7 +38,7 @@ rayon = ["dep:rayon"]
 planner = ["dep:netcdf-planner"]
 
 [dependencies.lz4_flex]
-version = "0.14"
+workspace = true
 optional = true
 
 [dependencies.rayon]

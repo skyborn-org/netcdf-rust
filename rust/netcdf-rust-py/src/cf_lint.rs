@@ -9,7 +9,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::nc_err_to_py;
 
 /// Structured result returned by [`lint_cf`].
-#[pyclass(name = "CfLintReport", from_py_object)]
+#[pyclass(frozen, name = "CfLintReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyCfLintReport {
     inner: RsLintReport,
