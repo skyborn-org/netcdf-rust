@@ -133,17 +133,128 @@ class NcFileHandle:
         name: str,
         group_path: str | None = None,
     ) -> dict[str, Any] | None: ...
+    def cf_time_variables(
+        self,
+        group_path: str | None = None,
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]: ...
     def decode_cf_time_variable(
         self,
         name: str,
         group_path: str | None = None,
-    ) -> tuple[dict[str, Any], list[tuple[int, int, int, int, int, int, int]]]: ...
+        time_unit: str | None = None,
+        allow_rounding: bool = False,
+    ) -> tuple[dict[str, Any], Any]: ...
+    def decode_cf_time_variable_checked(
+        self,
+        name: str,
+        group_path: str | None = None,
+        time_unit: str = "ns",
+        allow_rounding: bool = False,
+    ) -> tuple[dict[str, Any], Any | None, dict[str, Any]]: ...
+    def decode_wrf_times(
+        self,
+        name: str,
+        group_path: str | None = None,
+        time_unit: str | None = None,
+        allow_rounding: bool = False,
+    ) -> Any: ...
+    def read_tensor(
+        self,
+        name: str,
+        group_path: str | None = None,
+        selections: list[tuple[bool, int, int, int]] | None = None,
+        order: str = "C",
+        read_only: bool = False,
+    ) -> DlpackTensor: ...
+    def read_dlpack(
+        self,
+        name: str,
+        group_path: str | None = None,
+        selections: list[tuple[bool, int, int, int]] | None = None,
+        order: str = "C",
+        read_only: bool = False,
+        max_version: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
 
 def decode_cf_times(
-    values: list[float],
+    values: Any,
     units: str,
     calendar: str = "standard",
-) -> list[tuple[int, int, int, int, int, int, int]]: ...
+    time_unit: str | None = None,
+    allow_rounding: bool = False,
+) -> Any: ...
+def decode_cf_datetime64(
+    values: Any,
+    units: str,
+    calendar: str = "standard",
+    time_unit: str = "ns",
+    allow_rounding: bool = False,
+) -> tuple[Any | None, dict[str, Any]]: ...
+def decode_cf_timedeltas(
+    values: Any,
+    units: str,
+    time_unit: str = "ns",
+    allow_rounding: bool = False,
+) -> Any: ...
+def decode_cf_timedelta64(
+    values: Any,
+    units: str,
+    time_unit: str = "ns",
+    allow_rounding: bool = False,
+) -> tuple[Any | None, dict[str, Any]]: ...
+def decode_cf_day_as_format(
+    values: Any,
+    calendar: str = "standard",
+    time_unit: str | None = None,
+    allow_rounding: bool = False,
+) -> Any: ...
+def classify_cf_time_units(
+    units: str,
+    calendar: str = "standard",
+) -> dict[str, Any] | None: ...
+
+class DlpackTensor:
+    @property
+    def shape(self) -> list[int]: ...
+    @property
+    def strides(self) -> list[int]: ...
+    @property
+    def byte_strides(self) -> list[int]: ...
+    @property
+    def ndim(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def itemsize(self) -> int: ...
+    @property
+    def dtype(self) -> str: ...
+    @property
+    def read_only(self) -> bool: ...
+    @property
+    def is_c_contiguous(self) -> bool: ...
+    @property
+    def is_f_contiguous(self) -> bool: ...
+    @property
+    def order(self) -> str: ...
+    @property
+    def data_ptr(self) -> int: ...
+    def to_order(self, order: str = "C") -> DlpackTensor: ...
+    def transpose(self) -> DlpackTensor: ...
+    def read_only_view(self) -> DlpackTensor: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
+    def __buffer__(self, flags: int) -> memoryview: ...
+
+def dlpack_abi_version() -> tuple[int, int]: ...
+def dlpack_live_buffer_count() -> int: ...
 @overload
 def dump_cdl(
     path: str,
