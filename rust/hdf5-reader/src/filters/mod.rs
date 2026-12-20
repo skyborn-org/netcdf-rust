@@ -44,6 +44,7 @@ enum FilterImplementation {
 /// additional filters (e.g., Blosc, LZ4, ZFP) before reading datasets.
 pub struct FilterRegistry {
     filters: HashMap<u16, FilterImplementation>,
+    legacy_fletcher32_fallback: bool,
 }
 
 impl FilterRegistry {
@@ -51,6 +52,7 @@ impl FilterRegistry {
     pub fn new() -> Self {
         let mut registry = FilterRegistry {
             filters: HashMap::new(),
+            legacy_fletcher32_fallback: false,
         };
         registry.register_builtin(FILTER_DEFLATE);
         registry.register_builtin(FILTER_SHUFFLE);
@@ -61,6 +63,17 @@ impl FilterRegistry {
         #[cfg(feature = "lz4")]
         registry.register_builtin(FILTER_LZ4);
         registry
+    }
+
+    /// Enable or disable the opt-in HDF5 `< 1.6.3` Fletcher-32 checksum fallback.
+    pub fn with_legacy_fletcher32_fallback(mut self, enabled: bool) -> Self {
+        self.legacy_fletcher32_fallback = enabled;
+        self
+    }
+
+    /// Returns whether legacy HDF5 `< 1.6.3` Fletcher-32 fallback is enabled.
+    pub fn legacy_fletcher32_fallback(&self) -> bool {
+        self.legacy_fletcher32_fallback
     }
 
     fn register_builtin(&mut self, id: u16) {
@@ -94,9 +107,13 @@ impl FilterRegistry {
         max_output_len: Option<usize>,
     ) -> Result<Vec<u8>> {
         match self.filters.get(&filter.id) {
-            Some(FilterImplementation::Builtin) => {
-                apply_builtin_filter_with_limit(filter, data, element_size, max_output_len)
-            }
+            Some(FilterImplementation::Builtin) => apply_builtin_filter_with_options(
+                filter,
+                data,
+                element_size,
+                max_output_len,
+                self.legacy_fletcher32_fallback,
+            ),
             Some(FilterImplementation::Custom(f)) => f(filter, data, element_size),
             None => Err(Error::UnsupportedFilter(format!("filter id {}", filter.id))),
         }
@@ -222,6 +239,8 @@ pub fn apply_pipeline_into(
     max_output_len: Option<usize>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    let legacy_fletcher32 = registry.is_some_and(FilterRegistry::legacy_fletcher32_fallback);
+
     // Fast path: all-builtin `[fletcher32, shuffle, deflate]` with none skipped.
     if is_builtin_fletcher32_shuffle_deflate(filters, filter_mask, registry) {
         let width = resolve_shuffle_width(&filters[1], element_size)?;
@@ -234,13 +253,14 @@ pub fn apply_pipeline_into(
             let mut inflated = inflated_cell.borrow_mut();
             deflate::decompress_into(data, deflate_limit, &mut inflated)?;
             shuffle::unshuffle_into(&inflated, width, output);
-            let payload_len = match fletcher32::verify_and_strip_slice(output) {
-                Ok(payload) => payload.len(),
-                Err(err) => {
-                    output.clear();
-                    return Err(err);
-                }
-            };
+            let payload_len =
+                match fletcher32::verify_and_strip_slice_with_fallback(output, legacy_fletcher32) {
+                    Ok(payload) => payload.len(),
+                    Err(err) => {
+                        output.clear();
+                        return Err(err);
+                    }
+                };
             if let Err(err) = validate_output_limit("filter pipeline", payload_len, max_output_len)
             {
                 output.clear();
@@ -256,7 +276,7 @@ pub fn apply_pipeline_into(
     if is_builtin_shuffle_deflate_fletcher32(filters, filter_mask, registry) {
         let width = resolve_shuffle_width(&filters[0], element_size)?;
         let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
-        let verified = fletcher32::verify_and_strip_slice(data)?;
+        let verified = fletcher32::verify_and_strip_slice_with_fallback(data, legacy_fletcher32)?;
         FILTER_SCRATCH.with(|scratch| {
             let mut inflated = scratch.borrow_mut();
             deflate::decompress_into(verified, limit, &mut inflated)?;
@@ -307,7 +327,7 @@ pub fn apply_pipeline_into(
     if filters.len() == 1
         && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_FLETCHER32, registry)
     {
-        let payload = fletcher32::verify_and_strip_slice(data)?;
+        let payload = fletcher32::verify_and_strip_slice_with_fallback(data, legacy_fletcher32)?;
         validate_output_limit("filter pipeline", payload.len(), max_output_len)?;
         output.clear();
         output.reserve(payload.len());
@@ -468,6 +488,16 @@ fn apply_builtin_filter_with_limit(
     element_size: usize,
     max_output_len: Option<usize>,
 ) -> Result<Vec<u8>> {
+    apply_builtin_filter_with_options(filter, data, element_size, max_output_len, false)
+}
+
+fn apply_builtin_filter_with_options(
+    filter: &FilterDescription,
+    data: &[u8],
+    element_size: usize,
+    max_output_len: Option<usize>,
+    legacy_fletcher32_fallback: bool,
+) -> Result<Vec<u8>> {
     // Built-in decoders size their output from file content, so every call is
     // bounded, including callers that pass no limit.
     let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
@@ -477,7 +507,9 @@ fn apply_builtin_filter_with_limit(
             let width = resolve_shuffle_width(filter, element_size)?;
             Ok(shuffle::unshuffle(data, width))
         }
-        FILTER_FLETCHER32 => fletcher32::verify_and_strip(data),
+        FILTER_FLETCHER32 => {
+            fletcher32::verify_and_strip_with_fallback(data, legacy_fletcher32_fallback)
+        }
         FILTER_SZIP => szip::decompress_with_limit(data, &filter.client_data, limit),
         FILTER_NBIT => nbit::decompress_with_limit(data, &filter.client_data, limit),
         FILTER_SCALEOFFSET => scaleoffset::decompress_with_limit(data, &filter.client_data, limit),
