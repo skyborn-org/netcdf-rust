@@ -15,6 +15,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 mod cf;
+mod cf_lint;
+mod compare;
 mod indexing;
 mod mf;
 mod planner;
@@ -1458,6 +1460,8 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NcFileHandle>()?;
     cf::register(m)?;
+    cf_lint::register(m)?;
+    compare::register(m)?;
     mf::register(m)?;
     planner::register(m)?;
     Ok(())
