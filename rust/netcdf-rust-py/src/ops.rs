@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use netcdf_core::{NcAttrValue, NcAttribute, NcType};
 use netcdf_ops::filters::{
     filter_name as rs_filter_name, supported_filters as rs_supported_filters,
-    write_netcdf_with_encoding as rs_write_netcdf, VariableWriteSpec,
+    write_netcdf_with_encoding_mode as rs_write_netcdf_mode, VariableWriteSpec,
 };
 use netcdf_ops::ops::{
     concat_netcdf as rs_concat, convert_netcdf_kind as rs_convert, subset_netcdf as rs_subset,
@@ -37,30 +37,22 @@ use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-pub(crate) fn extract_untagged_attr_value(
-    obj: &Bound<'_, PyAny>,
-    narrow_i32: bool,
-    allow_string_list: bool,
-) -> PyResult<NcAttrValue> {
+pub(crate) fn extract_untagged_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(NcAttrValue::Chars(s));
     }
     if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(NcAttrValue::UBytes(b.as_bytes().to_vec()));
     }
-    if allow_string_list {
-        if let Ok(v) = obj.extract::<Vec<String>>() {
-            return Ok(NcAttrValue::Strings(v));
-        }
+    if let Ok(v) = obj.extract::<Vec<String>>() {
+        return Ok(NcAttrValue::Strings(v));
     }
     if let Ok(b) = obj.extract::<bool>() {
         return Ok(NcAttrValue::Bytes(vec![i8::from(b)]));
     }
     if let Ok(v) = obj.extract::<i64>() {
-        if narrow_i32 {
-            if let Ok(i32v) = i32::try_from(v) {
-                return Ok(NcAttrValue::Ints(vec![i32v]));
-            }
+        if let Ok(i32v) = i32::try_from(v) {
+            return Ok(NcAttrValue::Ints(vec![i32v]));
         }
         return Ok(NcAttrValue::Int64s(vec![v]));
     }
@@ -68,6 +60,13 @@ pub(crate) fn extract_untagged_attr_value(
         return Ok(NcAttrValue::Doubles(vec![v]));
     }
     if let Ok(v) = obj.extract::<Vec<i64>>() {
+        if let Ok(narrowed) = v
+            .iter()
+            .map(|&x| i32::try_from(x))
+            .collect::<Result<Vec<i32>, _>>()
+        {
+            return Ok(NcAttrValue::Ints(narrowed));
+        }
         return Ok(NcAttrValue::Int64s(v));
     }
     if let Ok(v) = obj.extract::<Vec<f64>>() {
@@ -79,7 +78,7 @@ pub(crate) fn extract_untagged_attr_value(
 }
 
 fn extract_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
-    extract_untagged_attr_value(obj, false, true)
+    extract_untagged_attr_value(obj)
 }
 
 fn extract_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>> {
@@ -135,7 +134,7 @@ fn filter_name(id: u16) -> Option<&'static str> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, dims, variables, *, global_attrs=None, format="NETCDF4"))]
+#[pyo3(signature = (path, dims, variables, *, global_attrs=None, format="NETCDF4", atomic=true))]
 fn write_netcdf_with_encoding(
     py: Python<'_>,
     path: &str,
@@ -143,6 +142,7 @@ fn write_netcdf_with_encoding(
     variables: Vec<Bound<'_, PyDict>>,
     global_attrs: Option<Bound<'_, PyDict>>,
     format: &str,
+    atomic: bool,
 ) -> PyResult<()> {
     let fmt = common_parse_format(format).map_err(ops_err_to_py)?;
     let g_attrs = extract_attrs(global_attrs)?;
@@ -220,7 +220,7 @@ fn write_netcdf_with_encoding(
         });
     }
     let out_path = PathBuf::from(path);
-    py.detach(move || rs_write_netcdf(&out_path, &dims, &specs, &g_attrs, fmt))
+    py.detach(move || rs_write_netcdf_mode(&out_path, &dims, &specs, &g_attrs, fmt, atomic))
         .map_err(|err| match &err {
             OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
             _ => ops_err_to_py(err),
@@ -895,7 +895,7 @@ fn extract_py_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>
     };
     for (k, v) in dict.iter() {
         let name: String = k.extract()?;
-        let val = extract_untagged_attr_value(&v, true, false)?;
+        let val = extract_untagged_attr_value(&v)?;
         out.push(NcAttribute { name, value: val });
     }
     Ok(out)

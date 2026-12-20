@@ -13,13 +13,33 @@ from ._netcdfrust_rs import DlpackTensor, dlpack_abi_version, dlpack_live_buffer
 MemoryOrder = Literal["C", "F"]
 
 
-def _resolve_handle(source: Any) -> Any:
-    handle = getattr(source, "_handle", None)
-    if handle is not None:
-        return handle
-    if hasattr(source, "read_tensor") and hasattr(source, "read_dlpack"):
-        return source
-    raise TypeError(f"Expected NcFileHandle or NetcdfDataset, got {type(source).__name__!r}")
+def _resolve_handle_and_group(
+    source: Any,
+    group: str | None,
+    *,
+    required_attrs: tuple[str, ...],
+) -> tuple[Any, str | None]:
+    if callable(getattr(source, "_require_open_handle", None)):
+        handle = source._require_open_handle()
+    elif hasattr(source, "_handle"):
+        handle = source._handle
+        if handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+    elif all(hasattr(source, attr) for attr in required_attrs):
+        handle = source
+    else:
+        raise TypeError(f"Expected NcFileHandle or NetcdfDataset, got {type(source).__name__!r}")
+
+    base_raw = getattr(source, "_group_path", None)
+    base = base_raw.strip("/") if isinstance(base_raw, str) else ""
+    if group is None:
+        eff_group = base or None
+    elif group.startswith("/"):
+        eff_group = group.strip("/") or None
+    else:
+        rel = group.strip("/")
+        eff_group = f"{base}/{rel}" if base and rel else (base or rel or None)
+    return handle, eff_group
 
 
 def read_tensor(
@@ -32,10 +52,12 @@ def read_tensor(
     read_only: bool = False,
 ) -> DlpackTensor:
     """Read a numeric NetCDF variable into a zero-copy ``DlpackTensor`` wrapper."""
-    handle = _resolve_handle(source)
+    handle, eff_group = _resolve_handle_and_group(
+        source, group, required_attrs=("read_tensor", "read_dlpack")
+    )
     return handle.read_tensor(
         var_name,
-        group_path=group,
+        group_path=eff_group,
         selections=selections,
         order=order,
         read_only=read_only,
@@ -54,10 +76,12 @@ def read_dlpack(
     copy: bool | None = None,
 ) -> Any:
     """Read a numeric NetCDF variable directly into a DLPack ``PyCapsule``."""
-    handle = _resolve_handle(source)
+    handle, eff_group = _resolve_handle_and_group(
+        source, group, required_attrs=("read_tensor", "read_dlpack")
+    )
     return handle.read_dlpack(
         var_name,
-        group_path=group,
+        group_path=eff_group,
         selections=selections,
         order=order,
         read_only=read_only,

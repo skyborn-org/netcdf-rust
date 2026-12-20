@@ -131,6 +131,12 @@ def _normalize_order_by(order_by: str) -> str:
     return f"f.{col} {direction}"
 
 
+def _same_attr_keys(stored: list[str] | None, requested: list[str] | None) -> bool:
+    if stored is None or requested is None:
+        return stored is None and requested is None
+    return set(stored) == set(requested)
+
+
 class NetcdfCatalog:
     """Persistent SQLite WAL metadata catalog backed by a Rayon-parallel Rust header scanner.
 
@@ -358,11 +364,13 @@ class NetcdfCatalog:
         attrs: Sequence[str] | None,
         removed: int,
         t0: float,
+        update_attr_meta: bool = True,
     ) -> dict[str, Any]:
         now = _utc_now_iso()
         self._upsert_records(scan["records"], now)
         self._set_meta("roots", json.dumps(stored_roots))
-        self._set_meta("attr_keys", json.dumps(list(attrs) if attrs is not None else None))
+        if update_attr_meta:
+            self._set_meta("attr_keys", json.dumps(list(attrs) if attrs is not None else None))
         self._set_meta("updated_at", now)
         total_files = int(self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
         return {
@@ -405,11 +413,21 @@ class NetcdfCatalog:
             if replace:
                 self._conn.execute("DELETE FROM files")
                 stored_roots = root_list
+                update_attr_meta = True
             else:
                 prev_raw = self._get_meta("roots")
                 prev_roots: list[str] = json.loads(prev_raw) if prev_raw else []
                 stored_roots = sorted(set(prev_roots) | set(root_list))
-            return self._finalize_scan(scan, stored_roots=stored_roots, attrs=attrs, removed=0, t0=t0)
+                prev_attr_raw = self._get_meta("attr_keys")
+                update_attr_meta = not (attrs is None and prev_attr_raw is not None)
+            return self._finalize_scan(
+                scan,
+                stored_roots=stored_roots,
+                attrs=attrs,
+                removed=0,
+                t0=t0,
+                update_attr_meta=update_attr_meta,
+            )
 
     def update(
         self,
@@ -439,13 +457,14 @@ class NetcdfCatalog:
             stored_roots = sorted(set(prev_roots) | set(root_list))
             scoped_prune = bool(prev_roots)
 
-        eff_attrs: Sequence[str] | None = attrs
-        if eff_attrs is None:
-            raw_attrs = self._get_meta("attr_keys")
-            if raw_attrs is not None:
-                parsed_attrs = json.loads(raw_attrs)
-                if isinstance(parsed_attrs, list):
-                    eff_attrs = parsed_attrs
+        raw_attrs = self._get_meta("attr_keys")
+        stored_attrs: list[str] | None = json.loads(raw_attrs) if raw_attrs is not None else None
+        if attrs is None:
+            eff_attrs: Sequence[str] | None = stored_attrs if isinstance(stored_attrs, list) else None
+            attrs_changed = False
+        else:
+            eff_attrs = list(attrs)
+            attrs_changed = not _same_attr_keys(stored_attrs, list(eff_attrs))
 
         existing: dict[str, tuple[int, int]] = {
             str(row[0]): (int(row[1]), int(row[2]))
@@ -458,9 +477,13 @@ class NetcdfCatalog:
             num_threads=num_threads,
             include_archives=include_archives,
             ignore_errors=ignore_errors,
-            skip_unchanged=existing,
+            skip_unchanged=(None if attrs_changed else existing),
             max_archive_bytes=max_archive_bytes,
         )
+        covers_all_existing = all(
+            any(_path_under_root(p, r) for r in root_list) for p in existing
+        )
+        update_attr_meta = (not attrs_changed) or (covers_all_existing and not scan["errors"])
         removed = 0
         with self._conn:
             if prune:
@@ -480,6 +503,7 @@ class NetcdfCatalog:
                 attrs=eff_attrs,
                 removed=removed,
                 t0=t0,
+                update_attr_meta=update_attr_meta,
             )
 
     def query(

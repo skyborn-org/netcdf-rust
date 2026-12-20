@@ -17,9 +17,10 @@ from ._netcdfrust_rs import (
     supported_filters,
 )
 from .write import to_netcdf
-from .budget import active_max_mem, active_num_threads, get_resource_budget
+from .budget import PlannerPolicy, active_max_mem, active_num_threads, get_resource_budget
 
 DEFAULT_CHUNK_CACHE_BYTES = 64 * 1024 * 1024
+_DEFAULT_CHUNK_CAP_BYTES = 256 * 1024 * 1024
 _DEFAULT_READ_CAP_U64 = (1 << 64) - 1
 
 _DATA_MODEL_MAP: dict[str, str] = {
@@ -65,15 +66,16 @@ def dtype_from_tag(tag: str) -> np.dtype[Any]:
     raise TypeError(f"Unsupported NetCDF variable dtype for array conversion: {tag!r}")
 
 
-def resolve_open_options(
+def _resolve_open_options_with_limits(
     *,
     chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
     chunk_cache_slots: int = 521,
     lossy_metadata: bool = False,
     max_read_bytes: int | None = None,
     num_threads: int | None = None,
-) -> tuple[int, int, bool, int | None, int | None]:
-    """Resolve open options with active ``resource_budget`` clamping and thread env overrides."""
+    session: Any = None,
+) -> tuple[int, int, bool, int | None, int | None, int | None, int | None]:
+    """Resolve open options with active ``PlannedSession`` / ``resource_budget`` clamping."""
     if chunk_cache_bytes < 0:
         raise ValueError(f"chunk_cache_bytes must be non-negative, got {chunk_cache_bytes}")
     if chunk_cache_slots < 0:
@@ -81,14 +83,75 @@ def resolve_open_options(
     if max_read_bytes is not None and max_read_bytes < 0:
         raise ValueError(f"max_read_bytes must be non-negative, got {max_read_bytes}")
 
+    active_sess = session
+    if active_sess is None:
+        from .session import get_active_session
+
+        active_sess = get_active_session()
+
     eff_threads = active_num_threads(num_threads)
+    if eff_threads is None and active_sess is not None:
+        eff_threads = active_sess.num_threads
     eff_max_mem = active_max_mem()
     eff_cache = chunk_cache_bytes
     eff_max_read = max_read_bytes
+    lim_chunk: int | None = None
+    lim_hdr: int | None = None
+    default_chunk_cap = max(_DEFAULT_CHUNK_CAP_BYTES, chunk_cache_bytes)
 
-    if eff_max_mem is not None:
+    if active_sess is not None:
+        sess_limits = active_sess.open_limits(
+            default_read_cap=_DEFAULT_READ_CAP_U64,
+            default_chunk_cap=default_chunk_cap,
+        )
+        clamped_read = int(sess_limits["max_read_bytes"])
+        clamped_chunk = int(sess_limits["max_chunk_bytes"])
+        if "max_object_header_bytes" in sess_limits:
+            lim_hdr = int(sess_limits["max_object_header_bytes"])
+
+        tel = active_sess.telemetry() if callable(getattr(active_sess, "telemetry", None)) else {}
+        sess_avail = int(tel.get("available_bytes", 0) or 0)
+        ledger_reserved = int(tel.get("ledger_reserved_bytes", 0) or 0)
+        sess_budget_bytes = int(tel.get("budget_bytes", 0) or 0)
+        sess_budget = getattr(active_sess, "budget", None)
+        sess_policy = getattr(sess_budget, "policy", None) if sess_budget is not None else None
+        policy_dict = sess_policy.to_dict() if sess_policy is not None else None
+        ultra_ceiling = (
+            int(policy_dict["ultra_low_ram_ceiling_bytes"])
+            if (policy_dict is not None and "ultra_low_ram_ceiling_bytes" in policy_dict)
+            else PlannerPolicy().ultra_low_ram_ceiling_bytes
+        )
+        clamp_low_ram = bool(getattr(sess_budget, "clamp_low_ram", False))
+        sess_max_mem = active_sess.max_mem_bytes
+        nested_tighter = eff_max_mem is not None and (
+            sess_max_mem is None or eff_max_mem < sess_max_mem
+        )
+        low_ram_tight = clamp_low_ram and 0 < sess_avail <= ultra_ceiling and sess_budget_bytes > 0
+        if ledger_reserved > 0 or low_ram_tight or nested_tighter:
+            eff_avail = max(1, sess_avail - ledger_reserved) if sess_avail > 0 else 1
+            if low_ram_tight:
+                eff_avail = min(eff_avail, sess_budget_bytes)
+            extra = clamp_open_limits(
+                eff_avail,
+                explicit_max_mem=eff_max_mem,
+                default_read_cap=_DEFAULT_READ_CAP_U64,
+                default_chunk_cap=default_chunk_cap,
+                policy=policy_dict,
+            )
+            clamped_read = min(clamped_read, int(extra["max_read_bytes"]))
+            clamped_chunk = min(clamped_chunk, int(extra["max_chunk_bytes"]))
+            if "max_object_header_bytes" in extra:
+                extra_hdr = int(extra["max_object_header_bytes"])
+                lim_hdr = extra_hdr if lim_hdr is None else min(lim_hdr, extra_hdr)
+
+        eff_max_read = clamped_read if eff_max_read is None else min(eff_max_read, clamped_read)
+        eff_cache = min(eff_cache, clamped_chunk)
+        lim_chunk = clamped_chunk
+    elif eff_max_mem is not None:
         budget = get_resource_budget()
-        policy = budget.policy.to_dict() if (budget is not None and budget.policy is not None) else None
+        policy = (
+            budget.policy.to_dict() if (budget is not None and budget.policy is not None) else None
+        )
         avail = int(probe_system_memory()["available_bytes"])
         limits = clamp_open_limits(
             avail,
@@ -102,7 +165,30 @@ def resolve_open_options(
         eff_max_read = clamped_read if eff_max_read is None else min(eff_max_read, clamped_read)
         eff_cache = min(eff_cache, clamped_chunk)
 
-    return eff_cache, chunk_cache_slots, lossy_metadata, eff_max_read, eff_threads
+    return eff_cache, chunk_cache_slots, lossy_metadata, eff_max_read, eff_threads, lim_chunk, lim_hdr
+
+
+def resolve_open_options(
+    *,
+    chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+    chunk_cache_slots: int = 521,
+    lossy_metadata: bool = False,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
+    session: Any = None,
+) -> tuple[int, int, bool, int | None, int | None]:
+    """Resolve open options with active ``resource_budget`` / ``PlannedSession`` clamping."""
+    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads, _lim_c, _lim_h = (
+        _resolve_open_options_with_limits(
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            session=session,
+        )
+    )
+    return eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads
 
 
 _VALID_STORAGE_MODES = frozenset({"auto", "file", "mmap", "block_cache"})
@@ -137,6 +223,105 @@ def _normalize_storage_and_preemption(
             )
         chunk_cache_preemption = w0
     return norm_mode, chunk_cache_preemption
+
+
+def _open_handle_resolved(
+    filename_or_obj: Any,
+    *,
+    eff_cache: int,
+    eff_slots: int,
+    eff_lossy: bool,
+    eff_max_read: int | None,
+    eff_threads: int | None,
+    eff_mode: str,
+    eff_w0: float | None,
+    member: str | None = None,
+    max_archive_bytes: int | None = None,
+    strict_snapshot: bool = False,
+    file_locking: str | None = None,
+    consistency_policy: str | None = None,
+    io_max_retries: int = 0,
+    retry_estale: bool = False,
+    eff_max_chunk: int | None = None,
+    eff_max_hdr: int | None = None,
+    eff_max_meta: int | None = None,
+    evict_on_close: bool = False,
+    allow_external_files: bool = False,
+    allow_external_links: bool = False,
+    eff_ext_dir: str | None = None,
+    eff_phony: str | None = None,
+    filter_registry: Any = None,
+) -> tuple[NcFileHandle, str | None]:
+    common_kwargs: dict[str, Any] = {
+        "chunk_cache_bytes": eff_cache,
+        "chunk_cache_slots": eff_slots,
+        "lossy_metadata": eff_lossy,
+        "max_read_bytes": eff_max_read,
+        "num_threads": eff_threads,
+        "chunk_cache_preemption": eff_w0,
+        "member": member,
+        "max_archive_bytes": max_archive_bytes,
+        "max_chunk_bytes": eff_max_chunk,
+        "max_object_header_bytes": eff_max_hdr,
+        "max_metadata_cache_bytes": eff_max_meta,
+        "evict_on_close": bool(evict_on_close),
+        "allow_external_files": bool(allow_external_files),
+        "allow_external_links": bool(allow_external_links),
+        "external_base_dir": eff_ext_dir,
+        "phony_dims": eff_phony,
+        "filter_registry": filter_registry,
+    }
+    if isinstance(filename_or_obj, (str, os.PathLike)):
+        path_str = os.fspath(filename_or_obj)
+        from .remote import is_remote_url, open_remote
+
+        if isinstance(path_str, str) and is_remote_url(path_str):
+            return open_remote(path_str, **common_kwargs), None
+        handle = NcFileHandle.open(
+            path_str,
+            storage_mode=eff_mode,
+            strict_snapshot=strict_snapshot,
+            file_locking=file_locking,
+            consistency_policy=consistency_policy,
+            io_max_retries=io_max_retries,
+            retry_estale=retry_estale,
+            **common_kwargs,
+        )
+        return handle, path_str
+    if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
+        return NcFileHandle.from_bytes(filename_or_obj, **common_kwargs), None
+    from .remote import is_range_reader_obj, open_remote
+
+    if is_range_reader_obj(filename_or_obj):
+        return open_remote(filename_or_obj, **common_kwargs), None
+    if isinstance(filename_or_obj, io.BytesIO) or callable(getattr(filename_or_obj, "read", None)):
+        pos: int | None = None
+        seekable_fn = getattr(filename_or_obj, "seekable", None)
+        is_seekable = bool(seekable_fn()) if callable(seekable_fn) else None
+        if is_seekable is not False and callable(getattr(filename_or_obj, "tell", None)):
+            try:
+                pos = filename_or_obj.tell()
+            except (io.UnsupportedOperation, OSError):
+                pos = None
+        try:
+            raw = filename_or_obj.read()
+        finally:
+            if (
+                pos is not None
+                and is_seekable is not False
+                and callable(getattr(filename_or_obj, "seek", None))
+            ):
+                try:
+                    filename_or_obj.seek(pos)
+                except (io.UnsupportedOperation, OSError):
+                    pass
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                "NetCDF stream must be opened in binary mode and return bytes, "
+                f"got {type(raw).__name__!r} from read()"
+            )
+        return NcFileHandle.from_bytes(raw, **common_kwargs), None
+    raise TypeError(f"Unsupported NetCDF source type: {type(filename_or_obj)!r}")
 
 
 def open_handle(
@@ -175,140 +360,51 @@ def open_handle(
     ``file_locking`` defaults to ``None`` (honors ``HDF5_USE_FILE_LOCKING``,
     otherwise lockless ``"none"``).
     """
-    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
-        chunk_cache_bytes=chunk_cache_bytes,
-        chunk_cache_slots=chunk_cache_slots,
-        lossy_metadata=lossy_metadata,
-        max_read_bytes=max_read_bytes,
-        num_threads=num_threads,
+    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads, lim_chunk, lim_hdr = (
+        _resolve_open_options_with_limits(
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+        )
     )
     eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
     eff_max_chunk = _validate_optional_non_negative_int(max_chunk_bytes, "max_chunk_bytes")
     eff_max_hdr = _validate_optional_non_negative_int(max_object_header_bytes, "max_object_header_bytes")
+    if lim_chunk is not None:
+        eff_max_chunk = lim_chunk if eff_max_chunk is None else min(eff_max_chunk, lim_chunk)
+    if lim_hdr is not None:
+        eff_max_hdr = lim_hdr if eff_max_hdr is None else min(eff_max_hdr, lim_hdr)
     eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
     eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
     eff_phony = normalize_phony_dims(phony_dims)
-    if isinstance(filename_or_obj, (str, os.PathLike)):
-        path_str = os.fspath(filename_or_obj)
-        from .remote import is_remote_url, open_remote
-
-        if isinstance(path_str, str) and is_remote_url(path_str):
-            handle = open_remote(
-                path_str,
-                chunk_cache_bytes=eff_cache,
-                chunk_cache_slots=eff_slots,
-                lossy_metadata=eff_lossy,
-                max_read_bytes=eff_max_read,
-                num_threads=eff_threads,
-                chunk_cache_preemption=eff_w0,
-                member=member,
-                max_archive_bytes=max_archive_bytes,
-            )
-            return handle, None
-        handle = NcFileHandle.open(
-            path_str,
-            chunk_cache_bytes=eff_cache,
-            chunk_cache_slots=eff_slots,
-            lossy_metadata=eff_lossy,
-            max_read_bytes=eff_max_read,
-            num_threads=eff_threads,
-            storage_mode=eff_mode,
-            chunk_cache_preemption=eff_w0,
-            member=member,
-            max_archive_bytes=max_archive_bytes,
-            strict_snapshot=strict_snapshot,
-            file_locking=file_locking,
-            consistency_policy=consistency_policy,
-            io_max_retries=io_max_retries,
-            retry_estale=retry_estale,
-            max_chunk_bytes=eff_max_chunk,
-            max_object_header_bytes=eff_max_hdr,
-            max_metadata_cache_bytes=eff_max_meta,
-            evict_on_close=bool(evict_on_close),
-            allow_external_files=bool(allow_external_files),
-            allow_external_links=bool(allow_external_links),
-            external_base_dir=eff_ext_dir,
-            phony_dims=eff_phony,
-            filter_registry=filter_registry,
-        )
-        return handle, path_str
-    if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
-        return (
-            NcFileHandle.from_bytes(
-                filename_or_obj,
-                chunk_cache_bytes=eff_cache,
-                chunk_cache_slots=eff_slots,
-                lossy_metadata=eff_lossy,
-                max_read_bytes=eff_max_read,
-                num_threads=eff_threads,
-                chunk_cache_preemption=eff_w0,
-                member=member,
-                max_archive_bytes=max_archive_bytes,
-                max_chunk_bytes=eff_max_chunk,
-                max_object_header_bytes=eff_max_hdr,
-                max_metadata_cache_bytes=eff_max_meta,
-                evict_on_close=bool(evict_on_close),
-                allow_external_files=bool(allow_external_files),
-                allow_external_links=bool(allow_external_links),
-                external_base_dir=eff_ext_dir,
-                phony_dims=eff_phony,
-                filter_registry=filter_registry,
-            ),
-            None,
-        )
-    from .remote import is_range_reader_obj, open_remote
-
-    if is_range_reader_obj(filename_or_obj):
-        return (
-            open_remote(
-                filename_or_obj,
-                chunk_cache_bytes=eff_cache,
-                chunk_cache_slots=eff_slots,
-                lossy_metadata=eff_lossy,
-                max_read_bytes=eff_max_read,
-                num_threads=eff_threads,
-                chunk_cache_preemption=eff_w0,
-                member=member,
-                max_archive_bytes=max_archive_bytes,
-            ),
-            None,
-        )
-    if isinstance(filename_or_obj, io.BytesIO) or callable(getattr(filename_or_obj, "read", None)):
-        pos = filename_or_obj.tell() if callable(getattr(filename_or_obj, "tell", None)) else None
-        try:
-            raw = filename_or_obj.read()
-        finally:
-            if pos is not None and callable(getattr(filename_or_obj, "seek", None)):
-                filename_or_obj.seek(pos)
-        if not isinstance(raw, (bytes, bytearray, memoryview)):
-            raise TypeError(
-                "NetCDF stream must be opened in binary mode and return bytes, "
-                f"got {type(raw).__name__!r} from read()"
-            )
-        return (
-            NcFileHandle.from_bytes(
-                raw,
-                chunk_cache_bytes=eff_cache,
-                chunk_cache_slots=eff_slots,
-                lossy_metadata=eff_lossy,
-                max_read_bytes=eff_max_read,
-                num_threads=eff_threads,
-                chunk_cache_preemption=eff_w0,
-                member=member,
-                max_archive_bytes=max_archive_bytes,
-                max_chunk_bytes=eff_max_chunk,
-                max_object_header_bytes=eff_max_hdr,
-                max_metadata_cache_bytes=eff_max_meta,
-                evict_on_close=bool(evict_on_close),
-                allow_external_files=bool(allow_external_files),
-                allow_external_links=bool(allow_external_links),
-                external_base_dir=eff_ext_dir,
-                phony_dims=eff_phony,
-                filter_registry=filter_registry,
-            ),
-            None,
-        )
-    raise TypeError(f"Unsupported NetCDF source type: {type(filename_or_obj)!r}")
+    return _open_handle_resolved(
+        filename_or_obj,
+        eff_cache=eff_cache,
+        eff_slots=eff_slots,
+        eff_lossy=eff_lossy,
+        eff_max_read=eff_max_read,
+        eff_threads=eff_threads,
+        eff_mode=eff_mode,
+        eff_w0=eff_w0,
+        member=member,
+        max_archive_bytes=max_archive_bytes,
+        strict_snapshot=strict_snapshot,
+        file_locking=file_locking,
+        consistency_policy=consistency_policy,
+        io_max_retries=io_max_retries,
+        retry_estale=retry_estale,
+        eff_max_chunk=eff_max_chunk,
+        eff_max_hdr=eff_max_hdr,
+        eff_max_meta=eff_max_meta,
+        evict_on_close=evict_on_close,
+        allow_external_files=allow_external_files,
+        allow_external_links=allow_external_links,
+        eff_ext_dir=eff_ext_dir,
+        eff_phony=eff_phony,
+        filter_registry=filter_registry,
+    )
 
 
 def normalize_basic_key(
@@ -354,6 +450,13 @@ def normalize_basic_key(
 
     for dim_idx, elem in enumerate(expanded):
         dim_len = shape[dim_idx]
+        if isinstance(elem, np.ndarray) and elem.ndim == 0:
+            if elem.dtype == np.bool_:
+                raise IndexError("boolean index elements are not supported")
+            if np.issubdtype(elem.dtype, np.integer):
+                elem = int(elem.item())
+            else:
+                raise IndexError(f"unsupported 0-D array index dtype: {elem.dtype!r}")
         if isinstance(elem, (bool, np.bool_)):
             raise IndexError("boolean index elements are not supported")
         if isinstance(elem, (int, np.integer)):
@@ -516,6 +619,7 @@ def read_var_vectorized(
 ) -> np.ndarray:
     """Read a vectorized selection from ``NcFileHandle`` with Rust-native chunk bucketing."""
     if len(shape) == 0:
+        _ = _expand_key_tuple(key, 0)
         out = np.asarray(handle.read_variable(name, group_path=group_path))
     else:
         axes, vec_shape = encode_vectorized_axes(key, shape)
@@ -639,12 +743,15 @@ class NetcdfVariable:
 
     def __getitem__(self, key: Any) -> np.ndarray:
         if self._dtype_tag == "object":
+            if len(self.shape) == 0:
+                _ = _expand_key_tuple(key, 0)
+                return self.read()
             is_full = (
                 key is Ellipsis
                 or (isinstance(key, slice) and key == slice(None))
                 or (isinstance(key, tuple) and key == (slice(None),) * len(self.shape))
             )
-            if is_full or len(self.shape) == 0:
+            if is_full:
                 return self.read()
             sels, flip_axes, _ = normalize_basic_key(key, self.shape)
             out = np.asarray(
@@ -1079,8 +1186,6 @@ class NetcdfDataset:
         if key in self.groups:
             return self.groups[key]
         parts = [p for p in key.strip("/").split("/") if p]
-        if len(parts) == 0 and key.startswith("/"):
-            return self
         if len(parts) > 1 or key.startswith("/"):
             cur: Any = self
             if key.startswith("/"):

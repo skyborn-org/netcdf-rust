@@ -164,8 +164,12 @@ where
     if task_count == 0 {
         return Ok(());
     }
-    let producers = io_concurrency.max(1).min(task_count);
-    let consumers = compute_threads.max(1).min(task_count);
+    let max_producers = compute_threads.saturating_sub(1).max(1);
+    let producers = io_concurrency.clamp(1, max_producers).min(task_count);
+    let consumers = compute_threads
+        .saturating_sub(producers)
+        .max(1)
+        .min(task_count);
     let queue: BoundedByteQueue<T> = BoundedByteQueue::new(max_prefetch_bytes);
     let next_idx = AtomicUsize::new(0);
     let remaining_producers = AtomicUsize::new(producers);
@@ -392,5 +396,49 @@ mod tests {
             },
         );
         assert_eq!(cons_err, Err("consumer failed"));
+    }
+
+    #[test]
+    fn total_active_threads_respect_compute_thread_budget() {
+        for (io_conc, compute_budget) in [(1usize, 4usize), (2usize, 4usize), (4usize, 2usize)] {
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let update_peak = |val: usize| {
+                let mut cur = peak.load(Ordering::Relaxed);
+                while val > cur {
+                    match peak.compare_exchange_weak(cur, val, Ordering::SeqCst, Ordering::Relaxed)
+                    {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            };
+            run_bounded_prefetch_pipeline::<usize, &'static str, _, _>(
+                24,
+                io_conc,
+                compute_budget,
+                16 * 1024,
+                |idx| {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    update_peak(cur);
+                    std::thread::sleep(Duration::from_millis(5));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(Some((idx, 64)))
+                },
+                |_idx| {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    update_peak(cur);
+                    std::thread::sleep(Duration::from_millis(5));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                peak.load(Ordering::SeqCst) <= compute_budget,
+                "io_conc={io_conc} compute_budget={compute_budget}: peak_total_threads={}",
+                peak.load(Ordering::SeqCst)
+            );
+        }
     }
 }

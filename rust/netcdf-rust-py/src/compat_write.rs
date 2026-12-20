@@ -215,7 +215,7 @@ fn extract_typed_attr(
                 "unsupported attribute dtype tag '{other}' for '{name}'"
             )));
         }
-        None => extract_untagged_attr_value(value, true, true)?,
+        None => extract_untagged_attr_value(value)?,
     };
     Ok(NcAttribute { name, value: val })
 }

@@ -95,9 +95,20 @@ def is_range_reader_obj(value: Any) -> bool:
     return callable(getattr(value, "read_range", None))
 
 
-def _is_obstore_like(obj: Any) -> bool:
-    return callable(getattr(obj, "head_async", None)) or callable(getattr(obj, "get_range_async", None)) or (
-        type(obj).__module__.startswith("obstore")
+def _is_real_obstore(obj: Any) -> bool:
+    return type(obj).__module__.startswith("obstore")
+
+
+def _is_obstore_sync(obj: Any) -> bool:
+    return _is_real_obstore(obj) or (
+        callable(getattr(obj, "head", None)) and callable(getattr(obj, "get_range", None))
+    )
+
+
+def _is_obstore_async(obj: Any) -> bool:
+    return _is_real_obstore(obj) or (
+        callable(getattr(obj, "head_async", None))
+        and callable(getattr(obj, "get_range_async", None))
     )
 
 
@@ -372,19 +383,25 @@ class _UrllibRangeSource:
             self.bytes_fetched += len(body)
         if status == 206:
             _check_identity_encoding(headers, self.url)
-            if headers is not None and headers.get("Content-Range") is not None:
-                parsed = _parse_content_range(headers.get("Content-Range", ""))
-                if parsed is None:
-                    raise OSError(f"invalid Content-Range header for {self.url!r}")
-                span, total = parsed
-                if span is not None and span != (offset, end_incl):
-                    raise OSError(
-                        f"Content-Range mismatch for {self.url!r}: expected {offset}-{end_incl}, got {span}"
-                    )
-                if total is not None and total != self.total_len:
-                    raise OSError(
-                        f"remote length changed for {self.url!r}: expected {self.total_len}, got {total}"
-                    )
+            content_range = headers.get("Content-Range") if headers is not None else None
+            if not content_range:
+                raise OSError(f"missing Content-Range header on HTTP 206 response for {self.url!r}")
+            parsed = _parse_content_range(content_range)
+            if parsed is None:
+                raise OSError(f"invalid Content-Range header for {self.url!r}")
+            span, total = parsed
+            if span is None:
+                raise OSError(
+                    f"unsatisfied or missing byte range in Content-Range {content_range!r} for {self.url!r}"
+                )
+            if span != (offset, end_incl):
+                raise OSError(
+                    f"Content-Range mismatch for {self.url!r}: expected {offset}-{end_incl}, got {span}"
+                )
+            if total is not None and total != self.total_len:
+                raise OSError(
+                    f"remote length changed for {self.url!r}: expected {self.total_len}, got {total}"
+                )
             return _validate_exact_length(body, offset, length)
         if status == 200:
             _check_identity_encoding(headers, self.url)
@@ -402,17 +419,59 @@ class _UrllibRangeSource:
             return list(pool.map(lambda pair: self.read_range(pair[0], pair[1]), ranges))
 
 
-def _resolve_obstore_store_and_path(
+def _prepare_http_storage_options(
+    cfg: RemoteRangeConfig,
+    storage_options: Mapping[str, Any] | None,
+) -> tuple[RemoteRangeConfig, Mapping[str, Any] | None]:
+    """Merge ``storage_options['headers']`` into ``cfg`` and return remaining keys."""
+    if not storage_options:
+        return cfg, None
+    extra = dict(storage_options)
+    opt_headers = extra.pop("headers", None)
+    if opt_headers is not None:
+        if not isinstance(opt_headers, Mapping):
+            raise TypeError(
+                "storage_options['headers'] must be a mapping of header names to values"
+            )
+        merged = dict(cfg.headers or {})
+        merged.update({str(k): str(v) for k, v in opt_headers.items()})
+        cfg = dataclasses.replace(cfg, headers=merged)
+    return cfg, (extra or None)
+
+
+def _resolve_object_store_or_fsspec(
     url: str,
     storage_options: Mapping[str, Any] | None,
-) -> tuple[Any, str] | None:
+    scheme: str | None,
+) -> tuple[str, Any, str]:
+    ob_err: Exception | None = None
     try:
         import obstore
     except ImportError:
-        return None
+        obstore = None
+    if obstore is not None:
+        opts = dict(storage_options or {})
+        try:
+            return "obstore", obstore.store.from_url(url, **opts), ""
+        except Exception as exc:
+            ob_err = exc
+    try:
+        import fsspec
+    except ImportError:
+        if ob_err is not None:
+            raise ob_err
+        raise ImportError(
+            f"Remote scheme {scheme!r} requires either 'obstore' or 'fsspec' to be installed, "
+            "or pass an explicit store/filesystem object."
+        ) from None
     opts = dict(storage_options or {})
-    store = obstore.store.from_url(url, **opts)
-    return store, ""
+    try:
+        fs, obj_path = fsspec.core.url_to_fs(url, **opts)
+    except Exception as fs_err:
+        if ob_err is not None:
+            raise fs_err from ob_err
+        raise
+    return "fsspec", fs, str(obj_path)
 
 
 def _resolve_fsspec_fs_and_path(
@@ -429,17 +488,23 @@ def _resolve_fsspec_fs_and_path(
 
 
 def _obstore_sync_size(store: Any, path: str) -> int:
-    import obstore
+    if callable(getattr(store, "head", None)):
+        meta = store.head(path)
+    else:
+        import obstore
 
-    meta = obstore.head(store, path)
+        meta = obstore.head(store, path)
     size = meta["size"] if isinstance(meta, Mapping) else getattr(meta, "size")
     return int(size)
 
 
 def _obstore_sync_read_range(store: Any, path: str, offset: int, length: int) -> bytes:
-    import obstore
+    if callable(getattr(store, "get_range", None)):
+        buf = store.get_range(path, start=offset, length=length)
+    else:
+        import obstore
 
-    buf = obstore.get_range(store, path, start=offset, length=length)
+        buf = obstore.get_range(store, path, start=offset, length=length)
     return _validate_exact_length(buf, offset, length)
 
 
@@ -708,7 +773,7 @@ class AsyncRangeAdapter:
         filesystem, HTTP(S)/object-store URL, or custom range-reader object.
         """
         cfg = config or RemoteRangeConfig()
-        if _is_obstore_like(source):
+        if _is_obstore_async(source):
             obj_path = "" if path is None else path
             return await cls._from_obstore(source, obj_path, cfg)
         if _is_fsspec_fs(source):
@@ -718,7 +783,18 @@ class AsyncRangeAdapter:
         if isinstance(source, str) and is_remote_url(source):
             scheme = _url_scheme(source)
             if scheme in ("http", "https"):
-                urllib_src = await asyncio.to_thread(_UrllibRangeSource, source, cfg)
+                eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
+                if extra_opts is not None:
+                    fs_opts = dict(extra_opts)
+                    if eff_cfg.headers:
+                        fs_opts.setdefault("headers", dict(eff_cfg.headers))
+                    fs_pair = _resolve_fsspec_fs_and_path(source, fs_opts)
+                    if fs_pair is None:
+                        raise ImportError(
+                            f"HTTP(S) storage_options keys {sorted(extra_opts)!r} require 'fsspec' to be installed."
+                        )
+                    return await cls._from_fsspec(fs_pair[0], fs_pair[1], eff_cfg)
+                urllib_src = await asyncio.to_thread(_UrllibRangeSource, source, eff_cfg)
 
                 async def _fetch_one(off: int, ln: int) -> bytes:
                     return await asyncio.to_thread(urllib_src.read_range, off, ln)
@@ -730,18 +806,14 @@ class AsyncRangeAdapter:
                     urllib_src.total_len,
                     fetch_range=_fetch_one,
                     fetch_ranges=_fetch_many,
-                    config=cfg,
+                    config=eff_cfg,
                 )
-            ob_pair = _resolve_obstore_store_and_path(source, storage_options)
-            if ob_pair is not None:
-                return await cls._from_obstore(ob_pair[0], ob_pair[1], cfg)
-            fs_pair = _resolve_fsspec_fs_and_path(source, storage_options)
-            if fs_pair is not None:
-                return await cls._from_fsspec(fs_pair[0], fs_pair[1], cfg)
-            raise ImportError(
-                f"Remote scheme {scheme!r} requires either 'obstore' or 'fsspec' to be installed, "
-                "or pass an explicit store/filesystem object."
+            backend, store_obj, obj_path = _resolve_object_store_or_fsspec(
+                source, storage_options, scheme
             )
+            if backend == "obstore":
+                return await cls._from_obstore(store_obj, obj_path, cfg)
+            return await cls._from_fsspec(store_obj, obj_path, cfg)
         if is_range_reader_obj(source):
             total_len = _custom_range_size(source)
 
@@ -778,23 +850,27 @@ class AsyncRangeAdapter:
                 raw = await obstore.get_range_async(store, obj_path, start=off, length=ln)
             return _validate_exact_length(raw, off, ln)
 
-        async def _get_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
-            starts = [off for off, _ln in spans]
-            lengths = [ln for _off, ln in spans]
-            if callable(getattr(store, "get_ranges_async", None)):
-                raw_list = await store.get_ranges_async(obj_path, starts=starts, lengths=lengths)
-            else:
-                import obstore
+        has_batch = callable(getattr(store, "get_ranges_async", None)) or _is_real_obstore(store)
+        if has_batch:
+            async def _get_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+                starts = [off for off, _ln in spans]
+                lengths = [ln for _off, ln in spans]
+                if callable(getattr(store, "get_ranges_async", None)):
+                    raw_list = await store.get_ranges_async(obj_path, starts=starts, lengths=lengths)
+                else:
+                    import obstore
 
-                raw_list = await obstore.get_ranges_async(
-                    store, obj_path, starts=starts, lengths=lengths
-                )
-            return [
-                _validate_exact_length(buf, off, ln)
-                for (off, ln), buf in zip(spans, raw_list, strict=True)
-            ]
+                    raw_list = await obstore.get_ranges_async(
+                        store, obj_path, starts=starts, lengths=lengths
+                    )
+                return [
+                    _validate_exact_length(buf, off, ln)
+                    for (off, ln), buf in zip(spans, raw_list, strict=True)
+                ]
 
-        return cls(size, fetch_range=_get_one, fetch_ranges=_get_many, config=cfg)
+            return cls(size, fetch_range=_get_one, fetch_ranges=_get_many, config=cfg)
+
+        return cls(size, fetch_range=_get_one, fetch_ranges=None, config=cfg)
 
     @classmethod
     async def _from_fsspec(
@@ -845,6 +921,15 @@ def _open_from_callable_reader(
     chunk_cache_preemption: float | None,
     member: str | None,
     max_archive_bytes: int | None,
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
+    evict_on_close: bool = False,
+    allow_external_files: bool = False,
+    allow_external_links: bool = False,
+    external_base_dir: str | None = None,
+    phony_dims: str | None = None,
+    filter_registry: Any = None,
 ) -> Any:
     from ._netcdfrust_rs import NcFileHandle
 
@@ -861,6 +946,15 @@ def _open_from_callable_reader(
         max_blocks=cfg.max_blocks,
         member=member,
         max_archive_bytes=max_archive_bytes,
+        max_chunk_bytes=max_chunk_bytes,
+        max_object_header_bytes=max_object_header_bytes,
+        max_metadata_cache_bytes=max_metadata_cache_bytes,
+        evict_on_close=evict_on_close,
+        allow_external_files=allow_external_files,
+        allow_external_links=allow_external_links,
+        external_base_dir=external_base_dir,
+        phony_dims=phony_dims,
+        filter_registry=filter_registry,
     )
 
 
@@ -878,18 +972,37 @@ def open_remote(
     chunk_cache_preemption: float | None = None,
     member: str | None = None,
     max_archive_bytes: int | None = None,
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
+    evict_on_close: bool = False,
+    allow_external_files: bool = False,
+    allow_external_links: bool = False,
+    external_base_dir: str | None = None,
+    phony_dims: str | None = None,
+    filter_registry: Any = None,
 ) -> Any:
     """Open a remote URL, ``obstore`` store, ``fsspec`` filesystem, or custom
     ``read_range`` object as a range-backed ``NcFileHandle``.
 
-    Plain ``http://`` URLs without extra ``storage_options`` route directly to
-    the pure-Rust ``NcFileHandle.open_http`` client (zero GIL overhead during
-    concurrent chunk fetches and decompression).
+    Plain ``http://`` URLs without extra non-header ``storage_options`` route
+    directly to the pure-Rust ``NcFileHandle.open_http`` client (zero GIL
+    overhead during concurrent chunk fetches and decompression).
     """
     from ._netcdfrust_rs import NcFileHandle
 
     cfg = config or RemoteRangeConfig()
-    headers_list = list(cfg.headers.items()) if cfg.headers else None
+    safety_kwargs: dict[str, Any] = {
+        "max_chunk_bytes": max_chunk_bytes,
+        "max_object_header_bytes": max_object_header_bytes,
+        "max_metadata_cache_bytes": max_metadata_cache_bytes,
+        "evict_on_close": evict_on_close,
+        "allow_external_files": allow_external_files,
+        "allow_external_links": allow_external_links,
+        "external_base_dir": external_base_dir,
+        "phony_dims": phony_dims,
+        "filter_registry": filter_registry,
+    }
 
     def _open_cb(total_len: int, reader: Callable[[int, int], bytes]) -> Any:
         return _open_from_callable_reader(
@@ -904,57 +1017,70 @@ def open_remote(
             chunk_cache_preemption=chunk_cache_preemption,
             member=member,
             max_archive_bytes=max_archive_bytes,
+            **safety_kwargs,
         )
 
     if isinstance(source, str) and is_remote_url(source):
         scheme = _url_scheme(source)
-        if scheme == "http" and not storage_options:
-            return NcFileHandle.open_http(
-                source,
-                chunk_cache_bytes=chunk_cache_bytes,
-                chunk_cache_slots=chunk_cache_slots,
-                lossy_metadata=lossy_metadata,
-                max_read_bytes=max_read_bytes,
-                num_threads=num_threads,
-                chunk_cache_preemption=chunk_cache_preemption,
-                block_size=cfg.block_size,
-                max_blocks=cfg.max_blocks,
-                max_concurrency=cfg.max_concurrency,
-                max_coalesce_gap=cfg.max_coalesce_gap,
-                max_coalesce_bytes=cfg.max_coalesce_bytes,
-                connect_timeout_s=cfg.connect_timeout,
-                read_timeout_s=cfg.read_timeout,
-                max_retries=cfg.max_retries,
-                retry_base_backoff_s=cfg.retry_base_backoff,
-                retry_max_backoff_s=cfg.retry_max_backoff,
-                headers=headers_list,
-                follow_redirects=cfg.follow_redirects,
-                member=member,
-                max_archive_bytes=max_archive_bytes,
-            )
         if scheme in ("http", "https"):
+            cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
+            headers_list = list(cfg.headers.items()) if cfg.headers else None
+            if extra_opts is not None:
+                fs_opts = dict(extra_opts)
+                if cfg.headers:
+                    fs_opts.setdefault("headers", dict(cfg.headers))
+                fs_pair = _resolve_fsspec_fs_and_path(source, fs_opts)
+                if fs_pair is None:
+                    raise ImportError(
+                        f"HTTP(S) storage_options keys {sorted(extra_opts)!r} require 'fsspec' to be installed."
+                    )
+                fs, obj_path = fs_pair
+                return _open_cb(
+                    _fsspec_sync_size(fs, obj_path),
+                    lambda off, ln: _fsspec_sync_read_range(fs, obj_path, off, ln),
+                )
+            if scheme == "http":
+                return NcFileHandle.open_http(
+                    source,
+                    chunk_cache_bytes=chunk_cache_bytes,
+                    chunk_cache_slots=chunk_cache_slots,
+                    lossy_metadata=lossy_metadata,
+                    max_read_bytes=max_read_bytes,
+                    num_threads=num_threads,
+                    chunk_cache_preemption=chunk_cache_preemption,
+                    block_size=cfg.block_size,
+                    max_blocks=cfg.max_blocks,
+                    max_concurrency=cfg.max_concurrency,
+                    max_coalesce_gap=cfg.max_coalesce_gap,
+                    max_coalesce_bytes=cfg.max_coalesce_bytes,
+                    connect_timeout_s=cfg.connect_timeout,
+                    read_timeout_s=cfg.read_timeout,
+                    max_retries=cfg.max_retries,
+                    retry_base_backoff_s=cfg.retry_base_backoff,
+                    retry_max_backoff_s=cfg.retry_max_backoff,
+                    headers=headers_list,
+                    follow_redirects=cfg.follow_redirects,
+                    max_redirects=cfg.max_redirects,
+                    member=member,
+                    max_archive_bytes=max_archive_bytes,
+                    **safety_kwargs,
+                )
             urllib_src = _UrllibRangeSource(source, cfg)
             return _open_cb(urllib_src.total_len, urllib_src.read_range)
-        ob_pair = _resolve_obstore_store_and_path(source, storage_options)
-        if ob_pair is not None:
-            store, obj_path = ob_pair
+        backend, store_obj, obj_path = _resolve_object_store_or_fsspec(
+            source, storage_options, scheme
+        )
+        if backend == "obstore":
             return _open_cb(
-                _obstore_sync_size(store, obj_path),
-                lambda off, ln: _obstore_sync_read_range(store, obj_path, off, ln),
+                _obstore_sync_size(store_obj, obj_path),
+                lambda off, ln: _obstore_sync_read_range(store_obj, obj_path, off, ln),
             )
-        fs_pair = _resolve_fsspec_fs_and_path(source, storage_options)
-        if fs_pair is not None:
-            fs, obj_path = fs_pair
-            return _open_cb(
-                _fsspec_sync_size(fs, obj_path),
-                lambda off, ln: _fsspec_sync_read_range(fs, obj_path, off, ln),
-            )
-        raise ImportError(
-            f"Remote scheme {scheme!r} requires either 'obstore' or 'fsspec' to be installed, "
-            "or pass an explicit store/filesystem object."
+        return _open_cb(
+            _fsspec_sync_size(store_obj, obj_path),
+            lambda off, ln: _fsspec_sync_read_range(store_obj, obj_path, off, ln),
         )
 
-    if _is_obstore_like(source):
+    if _is_obstore_sync(source):
         obj_path = "" if path is None else path
         return _open_cb(
             _obstore_sync_size(source, obj_path),
@@ -993,6 +1119,15 @@ async def open_async(
     chunk_cache_preemption: float | None = None,
     member: str | None = None,
     max_archive_bytes: int | None = None,
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
+    evict_on_close: bool = False,
+    allow_external_files: bool = False,
+    allow_external_links: bool = False,
+    external_base_dir: str | None = None,
+    phony_dims: str | None = None,
+    filter_registry: Any = None,
 ) -> Any:
     """Asynchronously open a remote NetCDF dataset without blocking the event loop.
 
@@ -1007,25 +1142,39 @@ async def open_async(
     from .dataset import NetcdfDataset
 
     cfg = config or RemoteRangeConfig()
-    if isinstance(source, str) and _url_scheme(source) == "http" and not storage_options:
-        handle = await asyncio.to_thread(
-            open_remote,
-            source,
-            path=path,
-            config=cfg,
-            storage_options=storage_options,
-            chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots,
-            lossy_metadata=lossy_metadata,
-            max_read_bytes=max_read_bytes,
-            num_threads=num_threads,
-            chunk_cache_preemption=chunk_cache_preemption,
-            member=member,
-            max_archive_bytes=max_archive_bytes,
-        )
-        return await asyncio.to_thread(
-            NetcdfDataset._from_handle, handle, source_path=None, group=group
-        )
+    safety_kwargs: dict[str, Any] = {
+        "max_chunk_bytes": max_chunk_bytes,
+        "max_object_header_bytes": max_object_header_bytes,
+        "max_metadata_cache_bytes": max_metadata_cache_bytes,
+        "evict_on_close": evict_on_close,
+        "allow_external_files": allow_external_files,
+        "allow_external_links": allow_external_links,
+        "external_base_dir": external_base_dir,
+        "phony_dims": phony_dims,
+        "filter_registry": filter_registry,
+    }
+    if isinstance(source, str) and _url_scheme(source) == "http":
+        eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
+        if extra_opts is None:
+            handle = await asyncio.to_thread(
+                open_remote,
+                source,
+                path=path,
+                config=eff_cfg,
+                storage_options=None,
+                chunk_cache_bytes=chunk_cache_bytes,
+                chunk_cache_slots=chunk_cache_slots,
+                lossy_metadata=lossy_metadata,
+                max_read_bytes=max_read_bytes,
+                num_threads=num_threads,
+                chunk_cache_preemption=chunk_cache_preemption,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
+                **safety_kwargs,
+            )
+            return await asyncio.to_thread(
+                NetcdfDataset._from_handle, handle, source_path=None, group=group
+            )
 
     loop = asyncio.get_running_loop()
     adapter = (
@@ -1062,6 +1211,7 @@ async def open_async(
         chunk_cache_preemption=chunk_cache_preemption,
         member=member,
         max_archive_bytes=max_archive_bytes,
+        **safety_kwargs,
     )
     ds = await asyncio.to_thread(
         NetcdfDataset._from_handle, handle, source_path=None, group=group
