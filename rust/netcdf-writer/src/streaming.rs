@@ -189,6 +189,16 @@ impl StreamingNcSchema {
         self.inner.set_layout_hints(hints);
     }
 
+    #[cfg(feature = "netcdf4")]
+    pub fn set_cloud_optimized(&mut self, enabled: bool) {
+        self.inner.set_cloud_optimized(enabled);
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub fn set_file_space_page_size(&mut self, page_size: u64) -> Result<()> {
+        self.inner.set_file_space_page_size(page_size)
+    }
+
     pub fn set_chunking_config(&mut self, config: ChunkingConfig) {
         self.inner.set_chunking_config(config);
     }
@@ -397,42 +407,7 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
         if count == 0 {
             return Ok(());
         }
-        let shape: Vec<u64> =
-            match &self.backend {
-                StreamingBackend::Classic(c) => {
-                    let pv = c.vars.get(var.0).ok_or_else(|| {
-                        Error::InvalidDefinition("invalid variable handle".into())
-                    })?;
-                    if pv.def.dim_ids.is_empty() {
-                        return Err(Error::InvalidDefinition(
-                            "scalar variables cannot be written by record".into(),
-                        ));
-                    }
-                    let mut s = Vec::with_capacity(pv.def.dim_ids.len());
-                    s.push(count);
-                    for &did in pv.def.dim_ids.iter().skip(1) {
-                        s.push(c.dim_sizes[did.0].0);
-                    }
-                    s
-                }
-                #[cfg(feature = "netcdf4")]
-                StreamingBackend::Nc4(n) => {
-                    let dims = n.var_dims.get(var.0).ok_or_else(|| {
-                        Error::InvalidDefinition("invalid variable handle".into())
-                    })?;
-                    if dims.is_empty() {
-                        return Err(Error::InvalidDefinition(
-                            "scalar variables cannot be written by record".into(),
-                        ));
-                    }
-                    let mut s = Vec::with_capacity(dims.len());
-                    s.push(count);
-                    for &did in dims.iter().skip(1) {
-                        s.push(n.dim_extents[did.0]);
-                    }
-                    s
-                }
-            };
+        let shape = self.record_slab_shape(var, count)?;
         let mut origin = vec![0u64; shape.len()];
         origin[0] = start_record;
         self.write_slab(var, &origin, &shape, values)
@@ -600,11 +575,37 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let batches = if n.var_quantize.get(var.0).and_then(Option::as_ref).is_some() {
-            let quantized = quantize_chunk_batch(n, var.0, chunks)?;
-            n.writer
-                .write_chunks_with_session(ds_id, &quantized, session)
-                .map_err(hdf5_error_to_unsupported)?
+        let batches = if let Some(qvar) = n.var_quantize.get(var.0).and_then(Option::as_ref) {
+            let dtype = &n.var_dtypes[var.0];
+            let var_dims = &n.var_dims[var.0];
+            let dim_extents = &n.dim_extents;
+            let mut quant_err: Option<Error> = None;
+            let res = n.writer.write_chunks_with_session_transform(
+                ds_id,
+                chunks,
+                session,
+                |coords, raw, out| {
+                    if let Err(err) = quantize_chunk_into_parts(
+                        qvar,
+                        dtype,
+                        var_dims,
+                        dim_extents,
+                        coords,
+                        raw,
+                        out,
+                    ) {
+                        quant_err = Some(err);
+                        return Err(hdf5_writer::Error::InvalidDefinition(
+                            "chunk quantization failed".into(),
+                        ));
+                    }
+                    Ok(())
+                },
+            );
+            if let Some(err) = quant_err {
+                return Err(err);
+            }
+            res.map_err(hdf5_error_to_unsupported)?
         } else {
             n.writer
                 .write_chunks_with_session(ds_id, chunks, session)
@@ -698,6 +699,138 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             }
         }
         Ok(windows)
+    }
+
+    /// Stream an N-D NetCDF-4 hyperslab from raw native little-endian bytes
+    /// using adaptive planner-governed windows.
+    #[cfg(all(feature = "netcdf4", feature = "planner"))]
+    pub fn write_slab_bytes_with_session(
+        &mut self,
+        var: VariableId,
+        origin: &[u64],
+        shape: &[u64],
+        native_le_bytes: &[u8],
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<usize> {
+        let StreamingBackend::Nc4(n) = &mut self.backend else {
+            return Err(Error::UnsupportedFeature(
+                "raw byte slab writes require NetCDF-4 format".into(),
+            ));
+        };
+        let ds_id = *n
+            .var_ids
+            .get(var.0)
+            .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+        let is_chunked = n.var_chunked.get(var.0).copied().unwrap_or(false);
+        let windows = if is_chunked {
+            n.writer
+                .write_slab_with_session(ds_id, origin, shape, native_le_bytes, session)
+                .map_err(hdf5_error_to_unsupported)?
+        } else {
+            let elem_size = n.var_dtypes[var.0].size()?;
+            let expected = require_usize(
+                checked_mul_u64(
+                    checked_shape_elements(shape, "contiguous slab elements")?,
+                    u64::try_from(elem_size).unwrap_or(0),
+                    "contiguous slab bytes",
+                )?,
+                "contiguous slab bytes",
+            )?;
+            if native_le_bytes.len() != expected {
+                return Err(Error::DataLengthMismatch {
+                    expected,
+                    actual: native_le_bytes.len(),
+                });
+            }
+            let total_offset = if origin.iter().all(|&o| o == 0) {
+                0u64
+            } else {
+                let dims = &n.var_dims[var.0];
+                let var_shape: Vec<u64> = dims.iter().map(|d| n.dim_extents[d.0]).collect();
+                let strides = row_major_strides(&var_shape, "contiguous slab stride")?;
+                let elem_off = origin
+                    .iter()
+                    .zip(&strides)
+                    .try_fold(0u64, |acc, (&o, &s)| {
+                        checked_add(
+                            acc,
+                            checked_mul_u64(o, s, "contiguous origin stride")?,
+                            "contiguous origin offset",
+                        )
+                    })?;
+                checked_mul_u64(
+                    elem_off,
+                    u64::try_from(elem_size).unwrap_or(0),
+                    "contiguous byte offset",
+                )?
+            };
+            n.writer
+                .write_contiguous_at(ds_id, total_offset, native_le_bytes)
+                .map_err(hdf5_error_to_unsupported)?;
+            1
+        };
+        sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
+        Ok(windows)
+    }
+
+    /// Stream `count` consecutive records starting at `start_record` along
+    /// leading dimension 0 using adaptive planner-governed windows.
+    #[cfg(feature = "planner")]
+    pub fn write_records_with_session<T: NcWriteType>(
+        &mut self,
+        var: VariableId,
+        start_record: u64,
+        count: u64,
+        values: &[T],
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<usize> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let shape = self.record_slab_shape(var, count)?;
+        let mut origin = vec![0u64; shape.len()];
+        origin[0] = start_record;
+        self.write_slab_with_session(var, &origin, &shape, values, session)
+    }
+
+    fn record_slab_shape(&self, var: VariableId, count: u64) -> Result<Vec<u64>> {
+        match &self.backend {
+            StreamingBackend::Classic(c) => {
+                let pv = c
+                    .vars
+                    .get(var.0)
+                    .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+                if pv.def.dim_ids.is_empty() {
+                    return Err(Error::InvalidDefinition(
+                        "scalar variables cannot be written by record".into(),
+                    ));
+                }
+                let mut s = Vec::with_capacity(pv.def.dim_ids.len());
+                s.push(count);
+                for &did in pv.def.dim_ids.iter().skip(1) {
+                    s.push(c.dim_sizes[did.0].0);
+                }
+                Ok(s)
+            }
+            #[cfg(feature = "netcdf4")]
+            StreamingBackend::Nc4(n) => {
+                let dims = n
+                    .var_dims
+                    .get(var.0)
+                    .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+                if dims.is_empty() {
+                    return Err(Error::InvalidDefinition(
+                        "scalar variables cannot be written by record".into(),
+                    ));
+                }
+                let mut s = Vec::with_capacity(dims.len());
+                s.push(count);
+                for &did in dims.iter().skip(1) {
+                    s.push(n.dim_extents[did.0]);
+                }
+                Ok(s)
+            }
+        }
     }
 
     /// Finalize record counts / B-tree indexes / superblock, flush, and return `W`.
@@ -1787,10 +1920,30 @@ fn quantize_chunk_into<W: Write + Seek>(
         .ok_or_else(|| {
             Error::InvalidDefinition("missing quantization state for variable".into())
         })?;
+    quantize_chunk_into_parts(
+        qstate,
+        &state.var_dtypes[var_idx],
+        &state.var_dims[var_idx],
+        &state.dim_extents,
+        chunk_coords,
+        raw_bytes,
+        out_buf,
+    )
+}
+
+#[cfg(feature = "netcdf4")]
+fn quantize_chunk_into_parts(
+    qstate: &QuantizedStreamVar,
+    dtype: &NcType,
+    var_dims: &[DimensionId],
+    dim_extents: &[u64],
+    chunk_coords: &[u64],
+    raw_bytes: &[u8],
+    out_buf: &mut Vec<u8>,
+) -> Result<()> {
     let chunk_shape = qstate.chunk_shape.as_deref().ok_or_else(|| {
         Error::InvalidDefinition("chunk write requires a chunked variable".into())
     })?;
-    let dtype = &state.var_dtypes[var_idx];
     let elem_size = dtype.size()?;
     let rank = chunk_shape.len();
     if chunk_coords.len() != rank {
@@ -1811,8 +1964,8 @@ fn quantize_chunk_into<W: Write + Seek>(
         qstate,
         out_buf,
         elem_size,
-        &state.var_dims[var_idx],
-        &state.dim_extents,
+        var_dims,
+        dim_extents,
         &origin,
         chunk_shape,
     )

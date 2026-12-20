@@ -29,16 +29,22 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 
 pub mod alignment;
 mod append;
+pub mod file_space;
 mod filters;
 mod free_space;
 mod links;
 pub mod quantize;
 mod streaming;
+pub mod vds;
 
 pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentHint};
 pub use append::{
     AppenderOptions, ExistingAttribute, ExistingDatasetInfo, Hdf5Appender,
     SB_CONSISTENCY_SWMR_WRITE_ACCESS, SB_CONSISTENCY_WRITE_ACCESS,
+};
+pub use file_space::{
+    FileSpaceStrategy, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE, MAX_FILE_SPACE_PAGE_SIZE,
+    MIN_FILE_SPACE_PAGE_SIZE,
 };
 pub use filters::{
     CompressionBatchConfig, DEFAULT_BATCH_CHUNKS_PER_THREAD,
@@ -52,6 +58,10 @@ pub use quantize::{
     QuantizeMode,
 };
 pub use streaming::{StreamingDatasetDef, StreamingDatasetId, StreamingHdf5Writer};
+pub use vds::{
+    MissingSourcePolicy, VdsView, VirtualConcatSource, VirtualLayoutSpec, VirtualMapping,
+    VirtualSelection,
+};
 
 pub use hdf5_core::{
     fletcher32, jenkins_lookup3, ByteOrder, ChunkIndexing, CompoundField, DataLayout,
@@ -183,6 +193,8 @@ pub struct WriteOptions {
     pub meta_block_size: Option<u64>,
     /// Enable link and attribute creation-order tracking (`H5P_CRT_ORDER_TRACKED`).
     pub track_creation_order: bool,
+    /// File-space aggregation strategy (`Default` or `Page { page_size }`).
+    pub file_space: FileSpaceStrategy,
 }
 
 impl Default for WriteOptions {
@@ -193,6 +205,7 @@ impl Default for WriteOptions {
             alignment: None,
             meta_block_size: None,
             track_creation_order: false,
+            file_space: FileSpaceStrategy::Default,
         }
     }
 }
@@ -210,6 +223,11 @@ impl WriteOptions {
 
     pub fn with_creation_order(mut self, enabled: bool) -> Self {
         self.track_creation_order = enabled;
+        self
+    }
+
+    pub fn with_file_space(mut self, file_space: FileSpaceStrategy) -> Self {
+        self.file_space = file_space;
         self
     }
 }
@@ -417,6 +435,7 @@ pub enum PlannedLayout {
     Compact,
     Contiguous,
     Chunked { chunk_shape: Vec<u64> },
+    Virtual(VirtualLayoutSpec),
 }
 
 impl DatasetBuilder {
@@ -682,6 +701,18 @@ impl DatasetBuilder {
         self
     }
 
+    /// Configure this dataset as a zero-copy HDF5 Virtual Dataset (VDS)
+    /// emitting layout message v4 class 3 (`Virtual`) plus global-heap mappings.
+    pub fn virtual_layout(mut self, spec: VirtualLayoutSpec) -> Self {
+        self.layout = PlannedLayout::Virtual(spec);
+        self.raw_data = None;
+        self.vlen_string_values = None;
+        self.vlen_sequence_values = None;
+        self.object_reference_targets = None;
+        self.region_reference_targets = None;
+        self
+    }
+
     /// Reference a committed (named) datatype registered on [`Hdf5Builder`]
     /// instead of encoding the datatype inline inside the dataset header.
     pub fn committed_datatype(mut self, path: impl Into<String>) -> Self {
@@ -757,9 +788,12 @@ impl DatasetBuilder {
                     "dataset max_shape rank must match shape rank".into(),
                 ));
             }
-            if !matches!(self.layout, PlannedLayout::Chunked { .. }) {
+            if !matches!(
+                self.layout,
+                PlannedLayout::Chunked { .. } | PlannedLayout::Virtual(_)
+            ) {
                 return Err(Error::InvalidDefinition(
-                    "resizable HDF5 datasets must use chunked layout".into(),
+                    "resizable HDF5 datasets must use chunked layout (or virtual layout)".into(),
                 ));
             }
             for (&dim, &max_dim) in self.shape.iter().zip(max_shape) {
@@ -774,6 +808,20 @@ impl DatasetBuilder {
             return Err(Error::InvalidDefinition(
                 "filtered HDF5 datasets must use chunked layout".into(),
             ));
+        }
+        if let PlannedLayout::Virtual(spec) = &self.layout {
+            spec.validate(&self.shape, self.max_shape.as_deref())?;
+            if self.raw_data.is_some()
+                || self.vlen_string_values.is_some()
+                || self.vlen_sequence_values.is_some()
+                || self.object_reference_targets.is_some()
+                || self.region_reference_targets.is_some()
+            {
+                return Err(Error::InvalidDefinition(format!(
+                    "virtual dataset '{}' cannot carry inline raw data or heap payloads",
+                    self.name
+                )));
+            }
         }
         if let PlannedLayout::Chunked { chunk_shape } = &self.layout {
             if self.shape.is_empty() {
@@ -1802,6 +1850,7 @@ struct PlannedAttributes {
     datasets: Vec<Vec<PlannedAttribute>>,
     dataset_vlen_refs: Vec<Option<Vec<VLenHeapReference>>>,
     dataset_region_refs: Vec<Option<Vec<u32>>>,
+    dataset_vds_heap_objs: Vec<Option<u32>>,
     heap_objects: Vec<GlobalHeapObjectPlan>,
 }
 
@@ -1873,8 +1922,17 @@ fn write_hdf5_plan<W: Write + Seek>(
     if let Some(hint) = options.alignment {
         hint.validate()?;
     }
+    options.file_space.validate()?;
     let track_order = options.track_creation_order;
     let active_alignment = options.alignment.filter(AlignmentHint::is_active);
+    let sb_extension = match options.file_space.page_size() {
+        Some(page_size) => {
+            let ext_addr = align_u64(SUPERBLOCK_V2_SIZE as u64, 8);
+            let ext_bytes = file_space::encode_superblock_extension(page_size)?;
+            Some((ext_addr, ext_bytes))
+        }
+        None => None,
+    };
 
     let mut prepared = prepare_datasets(plan, options)?;
     let groups = plan_group_hierarchy(
@@ -1914,7 +1972,17 @@ fn write_hdf5_plan<W: Write + Seek>(
         1,
     )?
     .len();
-    let mut next_address = align_u64(SUPERBLOCK_V2_SIZE as u64, 8);
+    let mut next_address = match &sb_extension {
+        Some((ext_addr, ext_bytes)) => align_u64(
+            checked_add_u64(
+                *ext_addr,
+                ext_bytes.len() as u64,
+                "superblock extension end",
+            )?,
+            8,
+        ),
+        None => align_u64(SUPERBLOCK_V2_SIZE as u64, 8),
+    };
     let root_address = next_address;
     next_address = align_u64(
         checked_add_u64(
@@ -1994,6 +2062,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             prepared_dataset,
             attributes,
             0,
+            None,
             committed_addr,
             HeapLayout::PLACEHOLDER,
             track_order,
@@ -2025,9 +2094,6 @@ fn write_hdf5_plan<W: Write + Seek>(
         }
     }
 
-    let data_start_address =
-        AlignmentHint::align_metadata_end(next_address, options.meta_block_size)?;
-
     let target_addresses = object_target_addresses_with_aliases(
         &prepared,
         &header_addresses,
@@ -2041,6 +2107,38 @@ fn write_hdf5_plan<W: Write + Seek>(
     let planned_attributes = plan_attributes(plan, &groups, &target_addresses)?;
 
     let global_heap = encode_global_heap(&planned_attributes.heap_objects)?;
+    let has_vlen_or_region_refs = planned_attributes
+        .dataset_vlen_refs
+        .iter()
+        .any(Option::is_some)
+        || planned_attributes
+            .dataset_region_refs
+            .iter()
+            .any(Option::is_some);
+    let front_heap_address = if options.file_space.is_page() && !has_vlen_or_region_refs {
+        let addr = if global_heap.bytes.is_empty() {
+            0
+        } else {
+            next_address
+        };
+        if !global_heap.bytes.is_empty() {
+            next_address = align_u64(
+                checked_add_u64(
+                    next_address,
+                    global_heap.bytes.len() as u64,
+                    "front global heap end",
+                )?,
+                8,
+            );
+        }
+        Some(addr)
+    } else {
+        None
+    };
+    let data_start_address = file_space::align_metadata_end_for_strategy(
+        AlignmentHint::align_metadata_end(next_address, options.meta_block_size)?,
+        options.file_space,
+    );
     let DataHeapLayout {
         data_addresses,
         chunk_addresses,
@@ -2052,6 +2150,8 @@ fn write_hdf5_plan<W: Write + Seek>(
         data_start_address,
         &global_heap,
         active_alignment,
+        options.file_space,
+        front_heap_address,
     )?;
     let heap = global_heap.layout(heap_address);
 
@@ -2097,13 +2197,17 @@ fn write_hdf5_plan<W: Write + Seek>(
     // instead of being cloned.
     for (
         (
-            ((((prepared_dataset, attributes), header_address), data_address), chunk_index_address),
+            (
+                ((((prepared_dataset, attributes), vds_heap_obj), header_address), data_address),
+                chunk_index_address,
+            ),
             ds_chunk_addrs,
         ),
         &ref_count,
     ) in prepared
         .into_iter()
         .zip(&planned_attributes.datasets)
+        .zip(&planned_attributes.dataset_vds_heap_objs)
         .zip(header_addresses.iter().copied())
         .zip(data_addresses.iter().copied())
         .zip(chunk_index_addresses.iter().copied())
@@ -2123,6 +2227,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             &prepared_dataset,
             attributes,
             layout_address,
+            *vds_heap_obj,
             committed_addr,
             heap,
             track_order,
@@ -2167,10 +2272,26 @@ fn write_hdf5_plan<W: Write + Seek>(
     // Stream sections directly to `sink` without materializing a single
     // full-file `Vec<u8>`.
     sink.seek(SeekFrom::Start(0))?;
-    let sb = encode_superblock_v2(root_address, eof_address);
+    let sb = match &sb_extension {
+        Some((ext_addr, _)) => {
+            encode_superblock_with_version(3, 0, *ext_addr, root_address, eof_address)
+        }
+        None => encode_superblock_v2(root_address, eof_address),
+    };
     sink.write_all(&sb)?;
     let mut written = u64::try_from(sb.len())
         .map_err(|_| Error::InvalidDefinition("superblock length overflow".into()))?;
+
+    if let Some((ext_addr, ext_bytes)) = &sb_extension {
+        written = pad_sink_to(sink, written, *ext_addr)?;
+        sink.write_all(ext_bytes)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(ext_bytes.len())
+                .map_err(|_| Error::InvalidDefinition("superblock extension overflow".into()))?,
+            "superblock extension end",
+        )?;
+    }
 
     written = pad_sink_to(sink, written, root_address)?;
     sink.write_all(&root_header)?;
@@ -2228,8 +2349,22 @@ fn write_hdf5_plan<W: Write + Seek>(
         }
     }
 
+    if front_heap_address.is_some() && !global_heap.bytes.is_empty() {
+        written = pad_sink_to(sink, written, heap_address)?;
+        sink.write_all(&global_heap.bytes)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(global_heap.bytes.len())
+                .map_err(|_| Error::InvalidDefinition("global heap length overflow".into()))?,
+            "global heap end",
+        )?;
+    }
+
     for emission in &emissions {
-        if !matches!(emission.dataset.layout, PlannedLayout::Compact) {
+        if !matches!(
+            emission.dataset.layout,
+            PlannedLayout::Compact | PlannedLayout::Virtual(_)
+        ) {
             if !emission.aligned_chunks.is_empty() {
                 for &(raw_offset, len, abs_addr) in &emission.aligned_chunks {
                     let start = checked_usize(raw_offset, "aligned chunk offset")?;
@@ -2257,7 +2392,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         }
     }
 
-    if !global_heap.bytes.is_empty() {
+    if front_heap_address.is_none() && !global_heap.bytes.is_empty() {
         written = pad_sink_to(sink, written, heap_address)?;
         sink.write_all(&global_heap.bytes)?;
         written = checked_add_u64(
@@ -2338,10 +2473,12 @@ fn prepare_datasets(
         let alloc_time = dataset.alloc_time.unwrap_or(match dataset.layout {
             PlannedLayout::Compact => AllocTime::Early,
             PlannedLayout::Contiguous => AllocTime::Late,
-            PlannedLayout::Chunked { .. } => AllocTime::Incremental,
+            PlannedLayout::Chunked { .. } | PlannedLayout::Virtual(_) => AllocTime::Incremental,
         });
         let expected = expected_data_len(&dataset.shape, element_size)?;
-        let (storage_data, chunk_index) = if let Some(values) = &dataset.vlen_string_values {
+        let (storage_data, chunk_index) = if matches!(dataset.layout, PlannedLayout::Virtual(_)) {
+            (Vec::new(), None)
+        } else if let Some(values) = &dataset.vlen_string_values {
             if dataset.fill_value.is_some() {
                 return Err(Error::InvalidDefinition(format!(
                     "dataset '{}' cannot combine variable-length strings with a fill value",
@@ -2530,7 +2667,9 @@ fn prepare_raw_dataset_storage(
     element_size: usize,
 ) -> Result<(Vec<u8>, Option<PreparedChunkIndex>)> {
     match layout {
-        PlannedLayout::Contiguous | PlannedLayout::Compact => Ok((raw_data.to_vec(), None)),
+        PlannedLayout::Contiguous | PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
+            Ok((raw_data.to_vec(), None))
+        }
         PlannedLayout::Chunked { chunk_shape } => {
             if filters.is_empty() {
                 let storage =
@@ -2557,13 +2696,16 @@ fn stabilize_vlen_dataset_storage(
     data_start_address: u64,
     heap: &EncodedGlobalHeap,
     alignment: Option<AlignmentHint>,
+    file_space: FileSpaceStrategy,
+    front_heap_address: Option<u64>,
 ) -> Result<DataHeapLayout> {
     // Dataset regions and aligned per-chunk slots only ever grow: a compressed
     // VLen dataset whose size oscillates with the (address-dependent) heap
     // references keeps the largest region/chunk seen, so iteration is monotone
     // and guaranteed non-overlapping even when one chunk grows while another shrinks.
     let mut reserved: Vec<usize> = prepared.iter().map(|p| p.raw_data.len()).collect();
-    let mut chunk_reserved: Vec<Option<Vec<u32>>> = if alignment.is_some() {
+    let per_chunk_placement = alignment.is_some() || file_space.is_page();
+    let mut chunk_reserved: Vec<Option<Vec<u32>>> = if per_chunk_placement {
         prepared
             .iter()
             .map(|p| {
@@ -2582,6 +2724,8 @@ fn stabilize_vlen_dataset_storage(
         data_start_address,
         &heap.bytes,
         alignment,
+        file_space,
+        front_heap_address,
     )?;
     for _ in 0..STABILIZE_MAX_ITERATIONS {
         let mut region_grew = false;
@@ -2662,6 +2806,8 @@ fn stabilize_vlen_dataset_storage(
             data_start_address,
             &heap.bytes,
             alignment,
+            file_space,
+            front_heap_address,
         )?;
     }
 
@@ -2674,6 +2820,10 @@ fn stabilize_vlen_dataset_storage(
 /// and are bounded by the compressed size, so this is only a safety net.
 const STABILIZE_MAX_ITERATIONS: usize = 64;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes raw-data, chunk, global-heap, and EOF addresses across alignment and paged file-space modes"
+)]
 fn compute_data_heap_layout(
     prepared: &[PreparedDataset<'_>],
     reserved: &[usize],
@@ -2681,19 +2831,26 @@ fn compute_data_heap_layout(
     data_start_address: u64,
     heap: &[u8],
     alignment: Option<AlignmentHint>,
+    file_space: FileSpaceStrategy,
+    front_heap_address: Option<u64>,
 ) -> Result<DataHeapLayout> {
     let mut next_address = data_start_address;
     let mut data_addresses = Vec::with_capacity(prepared.len());
     let mut chunk_addresses = Vec::with_capacity(prepared.len());
+    let page_size = file_space.page_size();
+    let per_chunk_placement = alignment.is_some() || page_size.is_some();
     for ((prepared_dataset, &region_len), c_reserve) in
         prepared.iter().zip(reserved).zip(chunk_reserved)
     {
-        if matches!(prepared_dataset.dataset.layout, PlannedLayout::Compact) {
+        if matches!(
+            prepared_dataset.dataset.layout,
+            PlannedLayout::Compact | PlannedLayout::Virtual(_)
+        ) {
             data_addresses.push(next_address);
             chunk_addresses.push(None);
             continue;
         }
-        if let (Some(hint), Some(chunk_index)) = (alignment, &prepared_dataset.chunk_index) {
+        if let (true, Some(chunk_index)) = (per_chunk_placement, &prepared_dataset.chunk_index) {
             let mut addrs = Vec::with_capacity(chunk_index.chunks.len());
             let mut ds_addr = next_address;
             for (idx, chunk) in chunk_index.chunks.iter().enumerate() {
@@ -2701,7 +2858,14 @@ fn compute_data_heap_layout(
                     .as_deref()
                     .and_then(|s| s.get(idx).copied())
                     .unwrap_or(chunk.size);
-                let chunk_addr = hint.align_address(next_address, u64::from(slot_size))?;
+                let mut chunk_addr = match alignment {
+                    Some(hint) => hint.align_address(next_address, u64::from(slot_size))?,
+                    None => next_address,
+                };
+                if let Some(ps) = page_size {
+                    chunk_addr =
+                        file_space::place_paged_allocation(chunk_addr, u64::from(slot_size), ps)?;
+                }
                 if idx == 0 {
                     ds_addr = chunk_addr;
                 }
@@ -2714,10 +2878,13 @@ fn compute_data_heap_layout(
             data_addresses.push(ds_addr);
             chunk_addresses.push(Some(addrs));
         } else {
-            let start = match alignment {
+            let mut start = match alignment {
                 Some(hint) => hint.align_address(next_address, region_len as u64)?,
                 None => next_address,
             };
+            if let Some(ps) = page_size {
+                start = file_space::place_paged_allocation(start, region_len as u64, ps)?;
+            }
             data_addresses.push(start);
             chunk_addresses.push(None);
             next_address = align_u64(
@@ -2727,11 +2894,19 @@ fn compute_data_heap_layout(
         }
     }
 
-    let heap_address = if heap.is_empty() { 0 } else { next_address };
-    let eof_address = align_u64(
-        checked_add_u64(next_address, heap.len() as u64, "global heap end")?,
-        8,
-    );
+    let (heap_address, end_address) = if let Some(addr) = front_heap_address {
+        (addr, next_address)
+    } else if heap.is_empty() {
+        (0, next_address)
+    } else {
+        let addr = match page_size {
+            Some(ps) => align_u64(next_address, ps),
+            None => next_address,
+        };
+        let end = checked_add_u64(addr, heap.len() as u64, "global heap end")?;
+        (addr, end)
+    };
+    let eof_address = file_space::align_eof_for_strategy(end_address, file_space);
     Ok(DataHeapLayout {
         data_addresses,
         chunk_addresses,
@@ -3440,12 +3615,30 @@ fn plan_attributes(
             Ok(Some(objs))
         })
         .collect::<Result<Vec<_>>>()?;
+    let dataset_vds_heap_objs = plan
+        .datasets
+        .iter()
+        .map(|dataset| {
+            let PlannedLayout::Virtual(spec) = &dataset.layout else {
+                return Ok(None);
+            };
+            let payload = hdf5_core::encode_virtual_mappings(&spec.mappings)
+                .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+            let obj_id = next_heap_object(&heap_objects)?;
+            heap_objects.push(GlobalHeapObjectPlan {
+                reference_count: 1,
+                data: payload,
+            });
+            Ok(Some(obj_id))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(PlannedAttributes {
         root,
         groups,
         datasets,
         dataset_vlen_refs,
         dataset_region_refs,
+        dataset_vds_heap_objs,
         heap_objects,
     })
 }
@@ -3974,10 +4167,15 @@ pub(crate) fn encode_group_info_message() -> Vec<u8> {
     vec![0, 0]
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single shared HDF5 dataset object-header encoder supporting committed datatypes and virtual datasets"
+)]
 fn encode_dataset_header_ordered(
     dataset: &PreparedDataset<'_>,
     attributes: &[PlannedAttribute],
     data_address: u64,
+    vds_heap_obj: Option<u32>,
     committed_datatype_addr: Option<u64>,
     heap: HeapLayout<'_>,
     track_creation_order: bool,
@@ -4004,6 +4202,7 @@ fn encode_dataset_header_ordered(
         dataset.data_size,
         &dataset.raw_data,
         layout_address,
+        vds_heap_obj,
         attributes,
         heap,
         track_creation_order,
@@ -4043,6 +4242,7 @@ pub(crate) fn encode_dataset_header_raw(
         contiguous_size,
         compact_data,
         layout_address,
+        None,
         attributes,
         heap,
         false,
@@ -4083,6 +4283,7 @@ pub(crate) fn encode_dataset_header_raw_ordered(
         contiguous_size,
         compact_data,
         layout_address,
+        None,
         attributes,
         heap,
         track_creation_order,
@@ -4107,6 +4308,7 @@ fn encode_dataset_header_raw_with_committed(
     contiguous_size: u64,
     compact_data: &[u8],
     layout_address: u64,
+    vds_heap_obj: Option<u32>,
     attributes: &[PlannedAttribute],
     heap: HeapLayout<'_>,
     track_creation_order: bool,
@@ -4156,6 +4358,13 @@ fn encode_dataset_header_raw_with_committed(
             chunk_element_size(datatype)?,
         )?,
         PlannedLayout::Compact => encode_compact_layout_message(compact_data)?,
+        PlannedLayout::Virtual(_) => {
+            let (heap_addr, heap_idx) = match vds_heap_obj {
+                Some(obj_id) => heap.locate(obj_id),
+                None => (0, 0),
+            };
+            hdf5_core::encode_virtual_layout_message(heap_addr, heap_idx)
+        }
     };
     messages.push(HeaderMessage::new(MSG_DATA_LAYOUT, layout_payload));
     messages.extend(encode_attribute_header_messages(attributes, heap)?);

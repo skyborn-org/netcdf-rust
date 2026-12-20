@@ -50,7 +50,7 @@ const MSG_DATA_LAYOUT: u8 = 0x08;
 const MSG_FILTER_PIPELINE: u8 = 0x0b;
 const MSG_ATTRIBUTE: u8 = 0x0c;
 const MSG_CONTINUATION: u8 = 0x10;
-const MSG_SHARED_MSG_TABLE: u8 = 0x17;
+const MSG_SHARED_MSG_TABLE: u8 = 0x0f;
 
 /// Superblock v3 status flag marking active write access (`H5F_SUPER_WRITE_ACCESS`).
 pub const SB_CONSISTENCY_WRITE_ACCESS: u8 = 0x01;
@@ -1836,11 +1836,14 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let alloc_time = def.alloc_time.unwrap_or(match def.layout {
             PlannedLayout::Compact => AllocTime::Early,
             PlannedLayout::Contiguous => AllocTime::Late,
-            PlannedLayout::Chunked { .. } => AllocTime::Incremental,
+            PlannedLayout::Chunked { .. } | PlannedLayout::Virtual(_) => AllocTime::Incremental,
         });
-        if matches!(def.layout, PlannedLayout::Compact) {
+        if matches!(
+            def.layout,
+            PlannedLayout::Compact | PlannedLayout::Virtual(_)
+        ) {
             return Err(Error::UnsupportedFeature(
-                "appending compact datasets is not supported".into(),
+                "appending compact or virtual datasets is not supported".into(),
             ));
         }
 
@@ -1949,7 +1952,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     };
                     (addr, 0u64)
                 }
-                PlannedLayout::Compact => unreachable!("checked above"),
+                PlannedLayout::Compact | PlannedLayout::Virtual(_) => unreachable!("checked above"),
             };
 
             let mut targets = target_addresses.clone();
@@ -4543,6 +4546,11 @@ fn parse_layout_with_offsets(
         DataLayout::Contiguous { address, .. } => Ok(ParsedDatasetLayout {
             chunk_shape: None,
             kind: LayoutKind::Contiguous { address },
+            dataspace_shape_offset,
+        }),
+        DataLayout::Virtual { .. } => Ok(ParsedDatasetLayout {
+            chunk_shape: None,
+            kind: LayoutKind::ReadOnly,
             dataspace_shape_offset,
         }),
         DataLayout::Chunked {

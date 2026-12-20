@@ -1,0 +1,274 @@
+//! Integration tests for zero-copy VDS aggregation and unified `write_dataset`
+//! (`append_dim`, `region`, paged cloud-optimized layout, and planner streaming).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use netcdf_core::{NcAttrValue, NcType};
+use netcdf_ops::{
+    aggregate_netcdf_virtual, create_virtual_variable_file, write_dataset, FileSpaceStrategy,
+    RegionSliceSpec, VirtualAggOptions, VirtualSourceInput, WriteDatasetMode, WriteDatasetOptions,
+    WriteVarInput,
+};
+use netcdf_reader::NcFile;
+use netcdf_writer::{NcFileBuilder, NcWriteFormat, NcWriteOptions};
+
+fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn write_monthly_source(path: &std::path::Path, month: usize, nx: u64) -> Vec<f32> {
+    let mut b = NcFileBuilder::new();
+    let t = b.add_dimension("time", 1).unwrap();
+    let x = b.add_dimension("x", nx).unwrap();
+    let tv = b.add_variable::<f64>("time", &[t]).unwrap();
+    let xv = b.add_variable::<f32>("x", &[x]).unwrap();
+    let v = b.add_variable::<f32>("temp", &[t, x]).unwrap();
+    b.add_variable_attribute(v, "units", NcAttrValue::Chars("K".into()))
+        .unwrap();
+    b.set_variable_fill_value(v, -999.0_f32).unwrap();
+    b.write_variable_native(tv, &[month as f64]).unwrap();
+    let xs: Vec<f32> = (0..nx).map(|i| i as f32).collect();
+    b.write_variable_native(xv, &xs).unwrap();
+    let data: Vec<f32> = (0..nx).map(|i| (month * 1000) as f32 + i as f32).collect();
+    b.write_variable_native(v, &data).unwrap();
+    let (_, bytes) = b
+        .to_vec(NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        })
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+    data
+}
+
+#[test]
+fn virtual_aggregation_thousand_sources_stays_compact_and_preserves_attrs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::with_capacity(1000);
+    for m in 0..1000usize {
+        let p = dir.path().join(format!("m_{m:04}.nc"));
+        let _ = write_monthly_source(&p, m, 2);
+        paths.push(p);
+    }
+
+    let out = dir.path().join("all_1000.nc");
+    let rep = aggregate_netcdf_virtual(
+        &paths,
+        &out,
+        &VirtualAggOptions {
+            dim: "time".into(),
+            relative_paths: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.sources, 1000);
+    assert_eq!(rep.concat_extent, 1000);
+    assert!(
+        rep.file_size_bytes < 10 * 1024 * 1024,
+        "1000-source VDS exceeded 10 MiB: {} bytes",
+        rep.file_size_bytes
+    );
+
+    let nc = NcFile::open(&out).unwrap();
+    assert_eq!(nc.dimension("time").unwrap().size, 1000);
+    let temp_var = nc.variable("temp").unwrap();
+    assert!(temp_var.attributes.iter().any(|a| a.name == "units"));
+    let got = nc.read_variable::<f32>("temp").unwrap();
+    assert_eq!(got.shape(), &[1000, 2]);
+    assert_eq!(got[[0, 1]], 1.0);
+    assert_eq!(got[[500, 0]], 500_000.0);
+    assert_eq!(got[[999, 1]], 999_001.0);
+
+    // Verify single-variable API + missing source fallback to fill_value.
+    let single_out = dir.path().join("single_vds.nc");
+    let src_inputs = vec![
+        VirtualSourceInput {
+            path: paths[0].to_string_lossy().into_owned(),
+            var_name: "temp".into(),
+            shape: vec![1, 2],
+        },
+        VirtualSourceInput {
+            path: dir.path().join("missing.nc").to_string_lossy().into_owned(),
+            var_name: "temp".into(),
+            shape: vec![1, 2],
+        },
+    ];
+    let srep = create_virtual_variable_file(
+        &single_out,
+        "temp",
+        &src_inputs,
+        &VirtualAggOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(srep.concat_extent, 2);
+    let snc = NcFile::open(&single_out).unwrap();
+    let sgot = snc.read_variable::<f32>("temp").unwrap();
+    assert_eq!(sgot[[0, 0]], 0.0);
+    assert_eq!(sgot[[1, 0]], -999.0);
+}
+
+#[test]
+fn write_dataset_paged_append_dim_and_region_preserve_existing_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("series.nc");
+
+    let first_six: Vec<f32> = (0..(6 * 4)).map(|i| i as f32 + 1.0).collect();
+    let next_six: Vec<f32> = (0..(6 * 4)).map(|i| i as f32 + 101.0).collect();
+    let base_vars = vec![WriteVarInput {
+        name: "t".into(),
+        dim_names: vec!["time".into(), "x".into()],
+        dtype: NcType::Float,
+        shape: vec![6, 4],
+        data_le: f32_bytes(&first_six),
+        chunk_shape: Some(vec![2, 4]),
+        deflate_level: Some(3),
+        shuffle: true,
+        fletcher32: false,
+        fill_value_le: Some((-999.0_f32).to_le_bytes().to_vec()),
+        attributes: Vec::new(),
+    }];
+
+    let wopts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Overwrite,
+        format: NcWriteFormat::Nc4,
+        unlimited_dims: BTreeSet::from(["time".to_string()]),
+        file_space: FileSpaceStrategy::page(65_536).unwrap(),
+        max_mem_bytes: Some(256 * 1024),
+        ..Default::default()
+    };
+    let wrep = write_dataset(
+        &path,
+        &[("time".into(), 6), ("x".into(), 4)],
+        &base_vars,
+        &wopts,
+    )
+    .unwrap();
+    assert_eq!(wrep.file_space_page_size, Some(65_536));
+
+    // Snapshot raw chunk byte ranges for months 0..6 before appending.
+    let before_bytes = std::fs::read(&path).unwrap();
+    let h5_before = hdf5_reader::Hdf5File::from_bytes(&before_bytes).unwrap();
+    let before_manifest = h5_before.chunk_manifest("/t").unwrap();
+    assert_eq!(before_manifest.chunks.len(), 3);
+    let before_payloads: Vec<(Vec<u64>, Vec<u8>)> = before_manifest
+        .chunks
+        .iter()
+        .map(|c| {
+            let s = c.offset as usize;
+            let e = s + c.length as usize;
+            (c.chunk_coords.clone(), before_bytes[s..e].to_vec())
+        })
+        .collect();
+
+    // Append months 6..12.
+    let append_vars = vec![WriteVarInput {
+        name: "t".into(),
+        dim_names: vec!["time".into(), "x".into()],
+        dtype: NcType::Float,
+        shape: vec![6, 4],
+        data_le: f32_bytes(&next_six),
+        chunk_shape: None,
+        deflate_level: None,
+        shuffle: false,
+        fletcher32: false,
+        fill_value_le: None,
+        attributes: Vec::new(),
+    }];
+    let aopts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Append,
+        append_dim: Some("time".into()),
+        ..Default::default()
+    };
+    let arep = write_dataset(
+        &path,
+        &[("time".into(), 6), ("x".into(), 4)],
+        &append_vars,
+        &aopts,
+    )
+    .unwrap();
+    assert_eq!(arep.appended_count, 6);
+
+    // Existing months 0..6 chunks must remain byte-for-byte identical at the same offsets.
+    let after_bytes = std::fs::read(&path).unwrap();
+    let h5_after = hdf5_reader::Hdf5File::from_bytes(&after_bytes).unwrap();
+    let after_manifest = h5_after.chunk_manifest("/t").unwrap();
+    assert_eq!(after_manifest.chunks.len(), 6);
+    for (coords, payload) in &before_payloads {
+        let found = after_manifest
+            .chunks
+            .iter()
+            .find(|c| &c.chunk_coords == coords)
+            .expect("existing chunk preserved");
+        let s = found.offset as usize;
+        let e = s + found.length as usize;
+        assert_eq!(&after_bytes[s..e], payload.as_slice());
+    }
+
+    // Update region [2, 4) along time.
+    let patch: Vec<f32> = (0..8).map(|i| 700.0 + i as f32).collect();
+    let rvars = vec![WriteVarInput {
+        name: "t".into(),
+        dim_names: vec!["time".into(), "x".into()],
+        dtype: NcType::Float,
+        shape: vec![2, 4],
+        data_le: f32_bytes(&patch),
+        chunk_shape: None,
+        deflate_level: None,
+        shuffle: false,
+        fletcher32: false,
+        fill_value_le: None,
+        attributes: Vec::new(),
+    }];
+    let ropts = WriteDatasetOptions {
+        mode: WriteDatasetMode::Append,
+        region: Some(BTreeMap::from([(
+            "time".into(),
+            RegionSliceSpec { start: 2, stop: 4 },
+        )])),
+        ..Default::default()
+    };
+    write_dataset(
+        &path,
+        &[("time".into(), 2), ("x".into(), 4)],
+        &rvars,
+        &ropts,
+    )
+    .unwrap();
+
+    let nc = NcFile::open(&path).unwrap();
+    assert_eq!(nc.dimension("time").unwrap().size, 12);
+    let got = nc.read_variable::<f32>("t").unwrap();
+    assert_eq!(got.shape(), &[12, 4]);
+    let slice = got.as_slice_memory_order().unwrap();
+    assert_eq!(&slice[0..8], &first_six[0..8]);
+    assert_eq!(&slice[8..16], patch.as_slice());
+    assert_eq!(&slice[16..24], &first_six[16..24]);
+    assert_eq!(&slice[24..48], next_six.as_slice());
+}
+
+#[test]
+fn write_dataset_rejects_invalid_append_and_region_combinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid.nc");
+    let bad_both = WriteDatasetOptions {
+        mode: WriteDatasetMode::Append,
+        append_dim: Some("time".into()),
+        region: Some(BTreeMap::from([(
+            "time".into(),
+            RegionSliceSpec { start: 0, stop: 1 },
+        )])),
+        ..Default::default()
+    };
+    assert!(write_dataset(&path, &[], &[], &bad_both).is_err());
+
+    let bad_overwrite = WriteDatasetOptions {
+        mode: WriteDatasetMode::Overwrite,
+        append_dim: Some("time".into()),
+        ..Default::default()
+    };
+    assert!(write_dataset(&path, &[], &[], &bad_overwrite).is_err());
+}

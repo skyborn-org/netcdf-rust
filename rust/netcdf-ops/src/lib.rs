@@ -19,8 +19,13 @@ pub mod ops;
 pub mod rechunk;
 pub mod recovery;
 pub mod telemetry;
+pub mod virtual_agg;
+pub mod write_api;
 
 pub use common::parse_write_format as common_parse_format;
+pub use netcdf_writer::{
+    FileSpaceStrategy, MissingSourcePolicy, NcWriteFormat, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE,
+};
 pub use ops::{
     concat_netcdf, convert_netcdf_kind, subset_netcdf, ConcatMode, ConcatOptions, ConvertOptions,
     CopyMode, OperationPlan, OperationReport, PlanEntry, SlabSpec, SubsetOptions, VarOverride,
@@ -37,6 +42,14 @@ pub use telemetry::{
     get_log_level, set_log_level, FilterTiming, IndexKind, IoEvent, IoObserver, IoPhase,
     IoProfiler, IoReport, IoTelemetry, LogLevel, ProfiledReadOptions, TelemetryConfig,
     TelemetryStorage, VariableTelemetry,
+};
+pub use virtual_agg::{
+    aggregate_netcdf_virtual, create_virtual_variable_file, VirtualAggOptions, VirtualAggReport,
+    VirtualSourceInput,
+};
+pub use write_api::{
+    write_dataset, RegionSliceSpec, WriteDatasetMode, WriteDatasetOptions, WriteDatasetReport,
+    WriteVarInput,
 };
 
 /// Errors produced by `netcdf-ops`.

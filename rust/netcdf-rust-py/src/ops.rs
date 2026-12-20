@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use netcdf_core::{NcAttrValue, NcAttribute, NcType};
 use netcdf_ops::ops::{
     concat_netcdf as rs_concat, convert_netcdf_kind as rs_convert, subset_netcdf as rs_subset,
     ConcatMode, ConcatOptions, ConvertOptions, SlabSpec, SubsetOptions, VarOverride,
@@ -19,7 +20,15 @@ use netcdf_ops::telemetry::{
     get_log_level as rs_get_log_level, profile_netcdf_read as rs_profile_read,
     set_log_level as rs_set_log_level, LogLevel, ProfiledReadOptions,
 };
-use netcdf_ops::{common_parse_format, OpsError};
+use netcdf_ops::virtual_agg::{
+    aggregate_netcdf_virtual as rs_aggregate_virtual,
+    create_virtual_variable_file as rs_create_virtual_var, VirtualAggOptions, VirtualSourceInput,
+};
+use netcdf_ops::write_api::{
+    write_dataset as rs_write_dataset, RegionSliceSpec, WriteDatasetMode, WriteDatasetOptions,
+    WriteVarInput,
+};
+use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -653,6 +662,343 @@ fn profile_netcdf_read<'py>(
     Ok(d.unbind())
 }
 
+fn resolve_file_space(
+    cloud_optimized: bool,
+    file_space_page_size: Option<u64>,
+) -> PyResult<FileSpaceStrategy> {
+    if let Some(ps) = file_space_page_size {
+        FileSpaceStrategy::page(ps).map_err(|e| PyValueError::new_err(e.to_string()))
+    } else if cloud_optimized {
+        Ok(FileSpaceStrategy::cloud_optimized())
+    } else {
+        Ok(FileSpaceStrategy::Default)
+    }
+}
+
+fn parse_nc_type_name(raw: &str) -> PyResult<NcType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "i1" | "int8" | "byte" => Ok(NcType::Byte),
+        "u1" | "uint8" | "ubyte" => Ok(NcType::UByte),
+        "i2" | "int16" | "short" => Ok(NcType::Short),
+        "u2" | "uint16" | "ushort" => Ok(NcType::UShort),
+        "i4" | "int32" | "int" => Ok(NcType::Int),
+        "u4" | "uint32" | "uint" => Ok(NcType::UInt),
+        "i8" | "int64" => Ok(NcType::Int64),
+        "u8" | "uint64" => Ok(NcType::UInt64),
+        "f4" | "float32" | "float" => Ok(NcType::Float),
+        "f8" | "float64" | "double" => Ok(NcType::Double),
+        "s1" | "char" => Ok(NcType::Char),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported NetCDF dtype '{other}'"
+        ))),
+    }
+}
+
+fn extract_py_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>> {
+    let mut out = Vec::new();
+    let Some(dict) = raw else {
+        return Ok(out);
+    };
+    for (k, v) in dict.iter() {
+        let name: String = k.extract()?;
+        let val = if let Ok(s) = v.extract::<String>() {
+            NcAttrValue::Chars(s)
+        } else if let Ok(b) = v.extract::<bool>() {
+            NcAttrValue::Bytes(vec![i8::from(b)])
+        } else if let Ok(i) = v.extract::<i64>() {
+            if let Ok(i32v) = i32::try_from(i) {
+                NcAttrValue::Ints(vec![i32v])
+            } else {
+                NcAttrValue::Int64s(vec![i])
+            }
+        } else if let Ok(f) = v.extract::<f64>() {
+            NcAttrValue::Doubles(vec![f])
+        } else if let Ok(vs) = v.extract::<Vec<f64>>() {
+            NcAttrValue::Doubles(vs)
+        } else if let Ok(vs) = v.extract::<Vec<i64>>() {
+            NcAttrValue::Int64s(vs)
+        } else {
+            return Err(PyValueError::new_err(format!(
+                "unsupported attribute value type for '{name}'"
+            )));
+        };
+        out.push(NcAttribute { name, value: val });
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    name,
+    sources,
+    dim="time",
+    *,
+    output=None,
+    relative_paths=true,
+    fill_value_le=None,
+    cloud_optimized=false,
+    file_space_page_size=None,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors create_virtual_variable API options directly in Python"
+)]
+fn create_virtual_variable<'py>(
+    py: Python<'py>,
+    name: &str,
+    sources: Vec<(String, String, Vec<u64>)>,
+    dim: &str,
+    output: Option<&str>,
+    relative_paths: bool,
+    fill_value_le: Option<Vec<u8>>,
+    cloud_optimized: bool,
+    file_space_page_size: Option<u64>,
+) -> PyResult<Py<PyDict>> {
+    let out_path = output
+        .ok_or_else(|| PyValueError::new_err("output path is required"))?
+        .to_string();
+    let opts = VirtualAggOptions {
+        dim: dim.to_string(),
+        relative_paths,
+        fill_value: fill_value_le,
+        file_space: resolve_file_space(cloud_optimized, file_space_page_size)?,
+        ..VirtualAggOptions::default()
+    };
+    let inputs: Vec<VirtualSourceInput> = sources
+        .into_iter()
+        .map(|(path, var_name, shape)| VirtualSourceInput {
+            path,
+            var_name,
+            shape,
+        })
+        .collect();
+    let vname = name.to_string();
+    let rep = py
+        .detach(move || rs_create_virtual_var(&out_path, &vname, &inputs, &opts))
+        .map_err(ops_err_to_py)?;
+    let d = PyDict::new(py);
+    d.set_item("output_path", rep.output_path.display().to_string())?;
+    d.set_item("variables", rep.variables)?;
+    d.set_item("sources", rep.sources)?;
+    d.set_item("concat_dim", rep.concat_dim)?;
+    d.set_item("concat_extent", rep.concat_extent)?;
+    d.set_item("file_size_bytes", rep.file_size_bytes)?;
+    Ok(d.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    paths,
+    out,
+    dim="time",
+    mode="virtual",
+    *,
+    relative_paths=true,
+    fill_value_le=None,
+    cloud_optimized=false,
+    file_space_page_size=None,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors aggregate_netcdf API options directly in Python"
+)]
+fn aggregate_netcdf<'py>(
+    py: Python<'py>,
+    paths: Vec<String>,
+    out: &str,
+    dim: &str,
+    mode: &str,
+    relative_paths: bool,
+    fill_value_le: Option<Vec<u8>>,
+    cloud_optimized: bool,
+    file_space_page_size: Option<u64>,
+) -> PyResult<Py<PyDict>> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "virtual" => {
+            let opts = VirtualAggOptions {
+                dim: dim.to_string(),
+                relative_paths,
+                fill_value: fill_value_le,
+                file_space: resolve_file_space(cloud_optimized, file_space_page_size)?,
+                ..VirtualAggOptions::default()
+            };
+            let out_path = out.to_string();
+            let rep = py
+                .detach(move || rs_aggregate_virtual(&paths, &out_path, &opts))
+                .map_err(ops_err_to_py)?;
+            let d = PyDict::new(py);
+            d.set_item("output_path", rep.output_path.display().to_string())?;
+            d.set_item("variables", rep.variables)?;
+            d.set_item("sources", rep.sources)?;
+            d.set_item("concat_dim", rep.concat_dim)?;
+            d.set_item("concat_extent", rep.concat_extent)?;
+            d.set_item("file_size_bytes", rep.file_size_bytes)?;
+            d.set_item("mode", "virtual")?;
+            Ok(d.unbind())
+        }
+        "copy" | "record" | "ncrcat" => {
+            let opts = ConcatOptions {
+                dim: dim.to_string(),
+                mode: ConcatMode::Record,
+                ..ConcatOptions::default()
+            };
+            let out_path = out.to_string();
+            let rep = py
+                .detach(move || rs_concat(&paths, &out_path, &opts))
+                .map_err(ops_err_to_py)?;
+            op_report_to_py(py, &rep)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unsupported aggregate mode '{other}'; expected 'virtual' or 'copy'"
+        ))),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    path,
+    dims,
+    vars,
+    *,
+    mode="w",
+    format="NETCDF4",
+    unlimited_dims=None,
+    append_dim=None,
+    region=None,
+    global_attrs=None,
+    cloud_optimized=false,
+    file_space_page_size=None,
+    max_mem_bytes=None,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors to_netcdf writer options directly in Python"
+)]
+fn write_netcdf_dataset<'py>(
+    py: Python<'py>,
+    path: &str,
+    dims: Vec<(String, u64)>,
+    vars: Vec<Bound<'py, PyDict>>,
+    mode: &str,
+    format: &str,
+    unlimited_dims: Option<Vec<String>>,
+    append_dim: Option<String>,
+    region: Option<Bound<'py, PyDict>>,
+    global_attrs: Option<Bound<'py, PyDict>>,
+    cloud_optimized: bool,
+    file_space_page_size: Option<u64>,
+    max_mem_bytes: Option<u128>,
+) -> PyResult<Py<PyDict>> {
+    let write_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "w" | "write" | "overwrite" => WriteDatasetMode::Overwrite,
+        "a" | "append" => WriteDatasetMode::Append,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported write mode '{other}'; expected 'w' or 'a'"
+            )));
+        }
+    };
+    let parsed_format = common_parse_format(format).map_err(ops_err_to_py)?;
+    let parsed_region = if let Some(rd) = region {
+        let mut map = BTreeMap::new();
+        for (k, v) in rd.iter() {
+            let name: String = k.extract()?;
+            let (start, stop): (u64, u64) = v.extract()?;
+            map.insert(name, RegionSliceSpec { start, stop });
+        }
+        Some(map)
+    } else {
+        None
+    };
+    let mut parsed_vars = Vec::with_capacity(vars.len());
+    for vd in vars {
+        let name: String = vd
+            .get_item("name")?
+            .ok_or_else(|| PyValueError::new_err("variable dict missing 'name'"))?
+            .extract()?;
+        let dim_names: Vec<String> = vd
+            .get_item("dims")?
+            .ok_or_else(|| PyValueError::new_err("variable dict missing 'dims'"))?
+            .extract()?;
+        let dtype_str: String = vd
+            .get_item("dtype")?
+            .ok_or_else(|| PyValueError::new_err("variable dict missing 'dtype'"))?
+            .extract()?;
+        let shape: Vec<u64> = vd
+            .get_item("shape")?
+            .ok_or_else(|| PyValueError::new_err("variable dict missing 'shape'"))?
+            .extract()?;
+        let data_le: Vec<u8> = vd
+            .get_item("data")?
+            .ok_or_else(|| PyValueError::new_err("variable dict missing 'data'"))?
+            .extract()?;
+        let chunk_shape: Option<Vec<u64>> = vd
+            .get_item("chunksizes")?
+            .map(|o| o.extract())
+            .transpose()?
+            .flatten();
+        let deflate_level: Option<u8> = vd
+            .get_item("deflate_level")?
+            .map(|o| o.extract())
+            .transpose()?
+            .flatten();
+        let shuffle: bool = vd
+            .get_item("shuffle")?
+            .map(|o| o.extract())
+            .transpose()?
+            .unwrap_or(false);
+        let fletcher32: bool = vd
+            .get_item("fletcher32")?
+            .map(|o| o.extract())
+            .transpose()?
+            .unwrap_or(false);
+        let fill_value_le: Option<Vec<u8>> = vd
+            .get_item("fill_value_le")?
+            .map(|o| o.extract())
+            .transpose()?
+            .flatten();
+        let attrs_dict: Option<Bound<'py, PyDict>> = vd
+            .get_item("attrs")?
+            .map(|o| o.cast_into::<PyDict>())
+            .transpose()?;
+        parsed_vars.push(WriteVarInput {
+            name,
+            dim_names,
+            dtype: parse_nc_type_name(&dtype_str)?,
+            shape,
+            data_le,
+            chunk_shape,
+            deflate_level,
+            shuffle,
+            fletcher32,
+            fill_value_le,
+            attributes: extract_py_attrs(attrs_dict)?,
+        });
+    }
+    let opts = WriteDatasetOptions {
+        mode: write_mode,
+        format: parsed_format,
+        unlimited_dims: unlimited_dims.unwrap_or_default().into_iter().collect(),
+        append_dim,
+        region: parsed_region,
+        file_space: resolve_file_space(cloud_optimized, file_space_page_size)?,
+        max_mem_bytes,
+        global_attrs: extract_py_attrs(global_attrs)?,
+    };
+    let out_path = path.to_string();
+    let rep = py
+        .detach(move || rs_write_dataset(&out_path, &dims, &parsed_vars, &opts))
+        .map_err(ops_err_to_py)?;
+    let d = PyDict::new(py);
+    d.set_item("output_path", rep.output_path.display().to_string())?;
+    d.set_item("format", rep.format)?;
+    d.set_item("windows_written", rep.windows_written)?;
+    d.set_item("file_space_page_size", rep.file_space_page_size)?;
+    d.set_item("appended_dim", rep.appended_dim)?;
+    d.set_item("appended_count", rep.appended_count)?;
+    Ok(d.unbind())
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(concat_netcdf, m)?)?;
     m.add_function(wrap_pyfunction!(subset_netcdf, m)?)?;
@@ -665,5 +1011,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_log_level, m)?)?;
     m.add_function(wrap_pyfunction!(get_log_level, m)?)?;
     m.add_function(wrap_pyfunction!(profile_netcdf_read, m)?)?;
+    m.add_function(wrap_pyfunction!(create_virtual_variable, m)?)?;
+    m.add_function(wrap_pyfunction!(aggregate_netcdf, m)?)?;
+    m.add_function(wrap_pyfunction!(write_netcdf_dataset, m)?)?;
     Ok(())
 }

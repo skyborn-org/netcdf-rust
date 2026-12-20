@@ -1205,6 +1205,7 @@ impl Dataset {
             DataLayout::Contiguous { .. } => ManifestLayout::Contiguous,
             DataLayout::Chunked { .. } => ManifestLayout::Chunked,
             DataLayout::Compact { .. } => ManifestLayout::Compact,
+            DataLayout::Virtual { .. } => ManifestLayout::Virtual,
         }
     }
 
@@ -1583,6 +1584,20 @@ impl Dataset {
                     inline_data: Some(data.clone()),
                 })
             }
+            DataLayout::Virtual { .. } => Ok(ChunkManifest {
+                dataset_name: self.name.clone(),
+                chunk_shape: shape.clone(),
+                dataset_shape: shape,
+                chunk_grid_shape: vec![0u64; ndim],
+                datatype: self.datatype.clone(),
+                byte_order,
+                element_size,
+                fill_value,
+                layout: ManifestLayout::Virtual,
+                filters,
+                chunks: Vec::new(),
+                inline_data: None,
+            }),
         }
     }
 
@@ -1840,6 +1855,10 @@ impl Dataset {
                     element_size,
                     chunk_indexing,
                 } => self.read_chunked::<T>(*address, dims, *element_size, chunk_indexing.as_ref()),
+                DataLayout::Virtual {
+                    heap_address,
+                    heap_index,
+                } => self.read_virtual_array::<T>(*heap_address, *heap_index),
             });
         result.map_err(|e| e.with_context(&self.name))
     }
@@ -1952,6 +1971,10 @@ impl Dataset {
                 selection,
                 &resolved,
             ),
+            DataLayout::Virtual {
+                heap_address,
+                heap_index,
+            } => self.read_virtual_slice::<T>(*heap_address, *heap_index, selection),
             _ => self.read_slice::<T>(selection),
         }
     }
@@ -1979,6 +2002,10 @@ impl Dataset {
                 selection,
                 &resolved,
             ),
+            DataLayout::Virtual {
+                heap_address,
+                heap_index,
+            } => self.read_virtual_slice::<T>(*heap_address, *heap_index, selection),
         }
     }
 
@@ -2079,6 +2106,10 @@ impl Dataset {
                 element_size: _,
                 chunk_indexing,
             } => self.read_chunked_bytes_into(*address, dims, chunk_indexing.as_ref(), dst),
+            DataLayout::Virtual {
+                heap_address,
+                heap_index,
+            } => self.read_virtual_bytes_into(*heap_address, *heap_index, dst),
         }
     }
 
@@ -5049,7 +5080,7 @@ impl Dataset {
             .map_err(|e| Error::InvalidData(format!("array shape error: {e}")))
     }
 
-    fn decode_raw_data<T: H5Type>(&self, raw: &[u8]) -> Result<ArrayD<T>> {
+    pub(crate) fn decode_raw_data<T: H5Type>(&self, raw: &[u8]) -> Result<ArrayD<T>> {
         let n = checked_usize(self.num_elements()?, "dataset element count")?;
         let mut shape = Vec::with_capacity(self.dataspace.dims.len());
         for &dim in &self.dataspace.dims {
@@ -6208,6 +6239,9 @@ mod tests {
             max_object_header_bytes: crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
             lazy_metadata: false,
             cache_advice: crate::CacheAdvice::Default,
+            file_space_info: None,
+            base_dir: None,
+            allow_vds_absolute_paths: false,
             sohm_table: OnceLock::new(),
             full_file_cache: OnceLock::new(),
         })

@@ -2,8 +2,14 @@
 
 pub mod fletcher32;
 pub mod shuffle;
+pub mod vds;
 
 pub use fletcher32::fletcher32;
+pub use vds::{
+    decode_virtual_mappings, encode_virtual_layout_message, encode_virtual_mappings,
+    expand_vds_block_template, has_printf_block_token, MissingSourcePolicy, VdsView,
+    VirtualMapping, VirtualSelection, VDS_LAYOUT_CLASS, VDS_LAYOUT_VERSION,
+};
 
 use std::fmt;
 
@@ -347,6 +353,10 @@ pub enum DataLayout {
         dims: Vec<u32>,
         element_size: u32,
         chunk_indexing: Option<ChunkIndexing>,
+    },
+    Virtual {
+        heap_address: u64,
+        heap_index: u32,
     },
 }
 

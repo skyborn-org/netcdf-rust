@@ -23,6 +23,8 @@ pub enum ManifestLayout {
     Compact,
     /// HDF5 external raw-data file storage.
     External,
+    /// HDF5 virtual dataset (VDS) storage referencing external datasets.
+    Virtual,
 }
 
 /// Byte span and filter mask for one allocated chunk.
