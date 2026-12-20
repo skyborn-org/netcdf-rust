@@ -289,10 +289,23 @@ impl Sz3Config {
                     ));
                 }
             }
-            Sz3ErrorBoundMode::Rel if rel_bound.is_none() => {
-                return Err(CodecError::Invalid("SZ3: rel mode requires 'rel='".into()));
+            Sz3ErrorBoundMode::Rel => {
+                if rel_bound.is_none() {
+                    return Err(CodecError::Invalid("SZ3: rel mode requires 'rel='".into()));
+                }
+                if abs_bound.is_some() {
+                    return Err(CodecError::Invalid(
+                        "SZ3: rel mode does not accept 'abs='".into(),
+                    ));
+                }
             }
-            _ => {}
+            Sz3ErrorBoundMode::Abs => {
+                if rel_bound.is_some() {
+                    return Err(CodecError::Invalid(
+                        "SZ3: abs mode does not accept 'rel='".into(),
+                    ));
+                }
+            }
         }
         cfg.validate()?;
         Ok(cfg)
@@ -759,7 +772,11 @@ fn compute_effective_bound(
     }
     let rel_eb = config.rel_bound * range;
     if !rel_eb.is_finite() {
-        return None;
+        return match config.eb_mode {
+            Sz3ErrorBoundMode::AbsAndRel => Some(config.abs_bound),
+            Sz3ErrorBoundMode::Rel | Sz3ErrorBoundMode::AbsOrRel => None,
+            Sz3ErrorBoundMode::Abs => Some(config.abs_bound),
+        };
     }
     match config.eb_mode {
         Sz3ErrorBoundMode::Abs => Some(config.abs_bound),

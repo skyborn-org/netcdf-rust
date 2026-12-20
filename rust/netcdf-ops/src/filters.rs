@@ -271,6 +271,11 @@ pub fn resolve_var_filters(
                 });
             }
             _ if key == "sz3" || key.starts_with("sz3:") => {
+                if opts.complevel.is_some() {
+                    return Err(OpsError::InvalidOption(
+                        "sz3 filter does not accept 'complevel'; use abs/rel error bounds".into(),
+                    ));
+                }
                 let (kind, dims) = float_kind_and_chunk_dims(dtype, chunk_shape, "sz3")?;
                 let cfg = hdf5_core::sz3::Sz3Config::from_spec(comp)
                     .map_err(|e| OpsError::InvalidOption(e.to_string()))?;

@@ -215,6 +215,135 @@ fn security_limits_and_malformed_headers_rejected_before_alloc() {
     let mut sz3_enc = sz3::compress_filter(&raw, &sz3_cd_small, 4).unwrap();
     sz3_enc.push(0xff); // trailing byte must be rejected
     assert!(sz3::decompress_filter(&sz3_enc, &sz3_cd_small, 4, raw.len()).is_err());
+
+    // ZFP1 trailing byte and non-zero padding bits must be rejected.
+    let mut zfp_trailing = enc.clone();
+    zfp_trailing.push(0x00);
+    assert!(zfp::decompress_filter(&zfp_trailing, &cd, 4, raw.len()).is_err());
+    let zfp_pad_raw = to_le_f32_bytes(&[0.0, 0.0, 0.0, 0.0]);
+    let mut zfp_pad_enc = zfp::compress_filter(&zfp_pad_raw, &cd, 4).unwrap();
+    // 1 all-zero block uses 2 bits (`0b00`), so the final 6 bits are padding.
+    if let Some(last) = zfp_pad_enc.last_mut() {
+        *last |= 0x01;
+    }
+    assert!(zfp::decompress_filter(&zfp_pad_enc, &cd, 4, zfp_pad_raw.len()).is_err());
+
+    // Conflicting/extra codec parameters must be rejected.
+    assert!(ZfpConfig::from_spec("zfp:mode=reversible,tolerance=1e-3", None).is_err());
+    assert!(ZfpConfig::from_spec("zfp:mode=rate,rate=8,tolerance=1e-3", None).is_err());
+    assert!(ZfpConfig::from_spec("zfp:mode=reversible", Some(16)).is_err());
+    assert!(ZfpConfig::from_spec("zfp:mode=precision,precision=12", Some(16)).is_err());
+    assert!(Sz3Config::from_spec("sz3:mode=abs,rel=1e-4").is_err());
+    assert!(Sz3Config::from_spec("sz3:mode=rel,abs=1e-3,rel=1e-4").is_err());
+
+    // Writer must reject mismatched cd_dims, non-float 4-byte types, and big-endian floats.
+    let zfp_bad_dims = ZfpConfig::default()
+        .to_cd_values(FloatElemKind::F32, &[2, 8])
+        .unwrap();
+    let sz3_bad_dims = Sz3Config::default()
+        .to_cd_values(FloatElemKind::F32, &[2, 8])
+        .unwrap();
+    let data16 = vec![1.0f32; 16];
+    let int16 = vec![1i32; 16];
+    let be_bytes: Vec<u8> = data16.iter().flat_map(|v| v.to_be_bytes()).collect();
+    let opaque_bytes = vec![0u8; 64];
+    for (id, name, bad_cd, good_cd) in [
+        (
+            FILTER_ZFP,
+            "zfp",
+            zfp_bad_dims,
+            ZfpConfig::default()
+                .to_cd_values(FloatElemKind::F32, &[4, 4])
+                .unwrap(),
+        ),
+        (
+            FILTER_SZ3,
+            "sz3",
+            sz3_bad_dims,
+            Sz3Config::default()
+                .to_cd_values(FloatElemKind::F32, &[4, 4])
+                .unwrap(),
+        ),
+    ] {
+        // Mismatched cd_dims = [2, 8] on chunked([4, 4])
+        assert!(Hdf5Builder::new()
+            .dataset(
+                DatasetBuilder::typed_data("bad_dims", vec![4, 4], &data16)
+                    .unwrap()
+                    .chunked(vec![4, 4])
+                    .filter(FilterDescription {
+                        id,
+                        name: Some(name.into()),
+                        client_data: bad_cd,
+                    }),
+            )
+            .into_plan()
+            .unwrap()
+            .encode(WriteOptions::default())
+            .is_err());
+        // Non-float i32 (4-byte)
+        assert!(Hdf5Builder::new()
+            .dataset(
+                DatasetBuilder::typed_data("bad_i32", vec![4, 4], &int16)
+                    .unwrap()
+                    .chunked(vec![4, 4])
+                    .filter(FilterDescription {
+                        id,
+                        name: Some(name.into()),
+                        client_data: good_cd.clone(),
+                    }),
+            )
+            .into_plan()
+            .unwrap()
+            .encode(WriteOptions::default())
+            .is_err());
+        // Opaque(4)
+        assert!(Hdf5Builder::new()
+            .dataset(
+                DatasetBuilder::new(
+                    "bad_opaque",
+                    hdf5_core::Datatype::Opaque {
+                        size: 4,
+                        tag: "test".into(),
+                    },
+                    vec![4, 4],
+                )
+                .raw_data(opaque_bytes.clone())
+                .chunked(vec![4, 4])
+                .filter(FilterDescription {
+                    id,
+                    name: Some(name.into()),
+                    client_data: good_cd.clone(),
+                }),
+            )
+            .into_plan()
+            .unwrap()
+            .encode(WriteOptions::default())
+            .is_err());
+        // Big-endian f32
+        assert!(Hdf5Builder::new()
+            .dataset(
+                DatasetBuilder::new(
+                    "bad_be",
+                    hdf5_core::Datatype::FloatingPoint {
+                        size: 4,
+                        byte_order: hdf5_core::ByteOrder::BigEndian,
+                    },
+                    vec![4, 4],
+                )
+                .raw_data(be_bytes.clone())
+                .chunked(vec![4, 4])
+                .filter(FilterDescription {
+                    id,
+                    name: Some(name.into()),
+                    client_data: good_cd,
+                }),
+            )
+            .into_plan()
+            .unwrap()
+            .encode(WriteOptions::default())
+            .is_err());
+    }
 }
 
 proptest! {

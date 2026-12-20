@@ -382,33 +382,85 @@ impl ZfpConfig {
                 }
             },
         };
+        let has_expert =
+            minbits.is_some() || maxbits.is_some() || maxprec.is_some() || minexp.is_some();
         let mode = match chosen {
             "rate" => {
+                if precision.is_some() || tolerance.is_some() || has_expert || complevel.is_some() {
+                    return Err(CodecError::Invalid(
+                        "ZFP: rate mode does not accept precision, tolerance, expert, or complevel parameters"
+                            .into(),
+                    ));
+                }
                 let r = rate
                     .ok_or_else(|| CodecError::Invalid("ZFP: rate mode requires 'rate='".into()))?;
                 ZfpMode::Rate(r)
             }
             "precision" | "prec" => {
+                if rate.is_some() || tolerance.is_some() || has_expert {
+                    return Err(CodecError::Invalid(
+                        "ZFP: precision mode does not accept rate, tolerance, or expert parameters"
+                            .into(),
+                    ));
+                }
+                if let (Some(p), Some(cl)) = (precision, complevel) {
+                    if p != cl {
+                        return Err(CodecError::Invalid(format!(
+                            "ZFP: conflicting precision={p} and complevel={cl}"
+                        )));
+                    }
+                }
                 let p = precision.or(complevel).ok_or_else(|| {
                     CodecError::Invalid("ZFP: precision mode requires 'precision='".into())
                 })?;
                 ZfpMode::Precision(p)
             }
             "accuracy" | "tolerance" | "tol" => {
+                if rate.is_some() || precision.is_some() || has_expert || complevel.is_some() {
+                    return Err(CodecError::Invalid(
+                        "ZFP: accuracy mode does not accept rate, precision, expert, or complevel parameters"
+                            .into(),
+                    ));
+                }
                 let t = tolerance.ok_or_else(|| {
                     CodecError::Invalid("ZFP: accuracy mode requires 'tolerance='".into())
                 })?;
                 ZfpMode::Accuracy(t)
             }
-            "expert" => ZfpMode::Expert {
-                minbits: minbits.unwrap_or(0),
-                maxbits: maxbits.ok_or_else(|| {
-                    CodecError::Invalid("ZFP: expert mode requires 'maxbits='".into())
-                })?,
-                maxprec: maxprec.unwrap_or(ZFP_MAX_PRECISION),
-                minexp: minexp.unwrap_or(ZFP_MIN_EXP_DEFAULT),
-            },
-            "reversible" | "lossless" => ZfpMode::Reversible,
+            "expert" => {
+                if rate.is_some()
+                    || precision.is_some()
+                    || tolerance.is_some()
+                    || complevel.is_some()
+                {
+                    return Err(CodecError::Invalid(
+                        "ZFP: expert mode does not accept rate, precision, tolerance, or complevel parameters"
+                            .into(),
+                    ));
+                }
+                ZfpMode::Expert {
+                    minbits: minbits.unwrap_or(0),
+                    maxbits: maxbits.ok_or_else(|| {
+                        CodecError::Invalid("ZFP: expert mode requires 'maxbits='".into())
+                    })?,
+                    maxprec: maxprec.unwrap_or(ZFP_MAX_PRECISION),
+                    minexp: minexp.unwrap_or(ZFP_MIN_EXP_DEFAULT),
+                }
+            }
+            "reversible" | "lossless" => {
+                if rate.is_some()
+                    || precision.is_some()
+                    || tolerance.is_some()
+                    || has_expert
+                    || complevel.is_some()
+                {
+                    return Err(CodecError::Invalid(
+                        "ZFP: reversible mode does not accept rate, precision, tolerance, expert, or complevel parameters"
+                            .into(),
+                    ));
+                }
+                ZfpMode::Reversible
+            }
             other => {
                 return Err(CodecError::Invalid(format!(
                     "ZFP: unknown mode {other:?} (expected rate, precision, accuracy, expert, reversible)"
@@ -619,12 +671,29 @@ fn decompress_checked(
             "ZFP: invalid stream mode code {mode_code}"
         )));
     }
-    let _minbits = read_u16_le(data, 6, "ZFP")?;
-    let _maxbits = read_u16_le(data, 8, "ZFP")?;
-    let _maxprec = *data
+    let minbits = read_u16_le(data, 6, "ZFP")?;
+    let maxbits = read_u16_le(data, 8, "ZFP")?;
+    let maxprec = *data
         .get(10)
         .ok_or_else(|| CodecError::Invalid("ZFP: truncated maxprec byte".into()))?;
-    let _minexp = i16::from_le_bytes(read_u16_le(data, 11, "ZFP")?.to_le_bytes());
+    let minexp = i32::from(i16::from_le_bytes(
+        read_u16_le(data, 11, "ZFP")?.to_le_bytes(),
+    ));
+    if maxbits == 0 || minbits > maxbits {
+        return Err(CodecError::Invalid(format!(
+            "ZFP: invalid stream bit bounds (minbits={minbits}, maxbits={maxbits})"
+        )));
+    }
+    if u32::from(maxprec) == 0 || u32::from(maxprec) > ZFP_MAX_PRECISION {
+        return Err(CodecError::Invalid(format!(
+            "ZFP: invalid stream maxprec {maxprec}"
+        )));
+    }
+    if !(-1075..=1024).contains(&minexp) {
+        return Err(CodecError::Invalid(format!(
+            "ZFP: invalid stream minexp {minexp}"
+        )));
+    }
 
     let mut offset = 13usize;
     let (dims, total_elems, total_bytes) =
@@ -694,6 +763,26 @@ fn decompress_checked(
             elem_size,
             sequential_valid,
         )?;
+    }
+
+    let consumed_bytes = reader.bits_read.div_ceil(8);
+    if consumed_bytes != payload.len() {
+        return Err(CodecError::Invalid(format!(
+            "ZFP: payload length mismatch (consumed {consumed_bytes} bytes, got {})",
+            payload.len()
+        )));
+    }
+    let rem_bits = reader.bits_read % 8;
+    if rem_bits != 0 {
+        if let Some(&last) = payload.last() {
+            let pad_bits = 8usize.saturating_sub(rem_bits);
+            let pad_mask = (1u8.wrapping_shl(pad_bits as u32)).wrapping_sub(1);
+            if (last & pad_mask) != 0 {
+                return Err(CodecError::Invalid(
+                    "ZFP: non-zero trailing padding bits in payload".into(),
+                ));
+            }
+        }
     }
 
     Ok(out)

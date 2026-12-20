@@ -106,8 +106,10 @@ elements:
 - **`SZ3` (`SZ3R` framing)**: Uses a 1D–4D closed-loop Lorenzo predictor,
   linear quantization centered at `quant_bin_count / 2` (bin `0` reserved for
   unpredictable outliers, non-finite IEEE-754 values, and NetCDF-4 default
-  fill sentinels `NC_FILL_FLOAT`/`NC_FILL_DOUBLE` so padded edge chunks never
-  inflate value-range relative bounds), byte-shuffled `u16`
+  fill sentinels `NC_FILL_FLOAT`/`NC_FILL_DOUBLE` so default-padded edge
+  chunks never inflate value-range relative bounds; custom finite
+  `_FillValue` sentinels are not automatically excluded in `SZ3` `REL` mode),
+  byte-shuffled `u16`
   quantization bins, verbatim outlier storage, and the in-repo RFC 8878
   `hdf5-core::zstd` entropy stage (lossless bypass when effective error bound
   is `0`). **Interop note**: `FILTER_SZ3` shares the registered ID (`32024`)

@@ -221,6 +221,15 @@ def test_zfp_and_sz3_compress_smooth_fields_and_reject_invalid_options():
         {"compression": "zstd", "sz3_abs_bound": 1e-3, "chunksizes": (8,)},
         {"zfp_rate": 8.0, "chunksizes": (8,)},
         {"compression": "zfp:mode=rate,rate=8", "zfp_rate": 8.0, "chunksizes": (8,)},
+        {"compression": "zfp", "zfp_mode": "reversible", "zfp_tolerance": 1e-3, "chunksizes": (8,)},
+        {"compression": "zfp", "zfp_mode": "reversible", "complevel": 16, "chunksizes": (8,)},
+        {"compression": "zfp", "zfp_mode": "accuracy", "zfp_tolerance": 1e-3, "complevel": 16, "chunksizes": (8,)},
+        {"compression": "zfp", "zfp_tolerance": 1.0, "zfp_accuracy": True, "chunksizes": (8,)},
+        {"compression": "zfp", "zfp_reversible": False, "zfp_mode": "reversible", "chunksizes": (8,)},
+        {"compression": "sz3", "complevel": 4, "chunksizes": (8,)},
+        {"compression": "sz3:mode=abs,rel=1e-4", "chunksizes": (8,)},
+        {"compression": "sz3:mode=rel,abs=1e-3,rel=1e-4", "chunksizes": (8,)},
+        {"compression": "sz3", "sz3_abs_bound": 1.0, "sz3_abs": True, "chunksizes": (8,)},
     ):
         with pytest.raises(ValueError):
             ncr.to_bytes(flt_ds, encoding={"f": bad_fenc})

@@ -168,18 +168,31 @@ def _fmt_strict_int(var_name: str, key: str, value: Any) -> str:
     return str(value)
 
 
+def _resolve_float_alias(
+    var_name: str,
+    key_a: str,
+    key_b: str,
+    raw: Mapping[str, Any],
+) -> str | None:
+    val_a = raw.get(key_a)
+    val_b = raw.get(key_b)
+    fmt_a = _fmt_nonneg_float(var_name, key_a, val_a) if val_a is not None else None
+    fmt_b = _fmt_nonneg_float(var_name, key_b, val_b) if val_b is not None else None
+    if fmt_a is not None and fmt_b is not None and float(fmt_a) != float(fmt_b):
+        raise ValueError(f"variable {var_name!r} specifies conflicting {key_a!r} and {key_b!r}")
+    return fmt_a if fmt_a is not None else fmt_b
+
+
 def _normalize_zfp_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) -> str:
     mode_raw = raw.get("zfp_mode")
     rate_raw = raw.get("zfp_rate")
     prec_raw = raw.get("zfp_precision")
-    tol_a = raw.get("zfp_tolerance")
-    tol_b = raw.get("zfp_accuracy")
-    if tol_a is not None and tol_b is not None and float(tol_a) != float(tol_b):
-        raise ValueError(
-            f"variable {var_name!r} specifies conflicting 'zfp_tolerance' and 'zfp_accuracy'"
-        )
-    tol_raw = tol_a if tol_a is not None else tol_b
+    tol_fmt = _resolve_float_alias(var_name, "zfp_tolerance", "zfp_accuracy", raw)
     rev_raw = raw.get("zfp_reversible")
+    if rev_raw is not None and not isinstance(rev_raw, bool):
+        raise ValueError(
+            f"variable {var_name!r} parameter 'zfp_reversible' must be a bool, got {rev_raw!r}"
+        )
     expert_keys = {
         "minbits": raw.get("zfp_minbits"),
         "maxbits": raw.get("zfp_maxbits"),
@@ -187,34 +200,40 @@ def _normalize_zfp_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) ->
         "minexp": raw.get("zfp_minexp"),
     }
     has_expert = any(v is not None for v in expert_keys.values())
-    has_any = any(
-        (mode_raw is not None, rate_raw is not None, prec_raw is not None, tol_raw is not None, rev_raw is not None, has_expert)
-    )
+    has_other = any(v is not None for v in (rate_raw, prec_raw, tol_fmt)) or has_expert
+    has_any = mode_raw is not None or rev_raw is not None or has_other
     if not has_any:
         return comp_str
     if ":" in comp_str:
         raise ValueError(
             f"variable {var_name!r} cannot combine parameterized {comp_str!r} with zfp_* options"
         )
-    parts: list[str] = []
-    if mode_raw is not None:
-        parts.append(f"mode={str(mode_raw).strip().lower()}")
-    elif rev_raw is True:
-        if any(v is not None for v in (rate_raw, prec_raw, tol_raw)) or has_expert:
+    mode_norm = str(mode_raw).strip().lower() if mode_raw is not None else None
+    if rev_raw is True:
+        if mode_norm not in (None, "reversible", "lossless") or has_other:
             raise ValueError(
                 f"variable {var_name!r} cannot combine zfp_reversible=True with other zfp_* options"
             )
+    elif rev_raw is False:
+        if mode_norm in ("reversible", "lossless"):
+            raise ValueError(
+                f"variable {var_name!r} specifies conflicting zfp_reversible=False and zfp_mode={mode_raw!r}"
+            )
+        if mode_norm is None and not has_other:
+            raise ValueError(
+                f"variable {var_name!r} zfp_reversible=False requires another zfp mode parameter"
+            )
+    parts: list[str] = []
+    if mode_norm is not None:
+        parts.append(f"mode={mode_norm}")
+    elif rev_raw is True:
         parts.append("mode=reversible")
-    elif rev_raw is False and not any(v is not None for v in (rate_raw, prec_raw, tol_raw)) and not has_expert:
-        raise ValueError(
-            f"variable {var_name!r} zfp_reversible=False requires another zfp mode parameter"
-        )
     if rate_raw is not None:
         parts.append(f"rate={_fmt_nonneg_float(var_name, 'zfp_rate', rate_raw)}")
     if prec_raw is not None:
         parts.append(f"precision={_fmt_strict_int(var_name, 'zfp_precision', prec_raw)}")
-    if tol_raw is not None:
-        parts.append(f"tolerance={_fmt_nonneg_float(var_name, 'zfp_tolerance', tol_raw)}")
+    if tol_fmt is not None:
+        parts.append(f"tolerance={tol_fmt}")
     for ek, ev in expert_keys.items():
         if ev is not None:
             parts.append(f"{ek}={_fmt_strict_int(var_name, f'zfp_{ek}', ev)}")
@@ -229,22 +248,10 @@ def _normalize_sz3_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) ->
             f"variable {var_name!r} specifies conflicting 'sz3_mode' and 'sz3_eb_mode'"
         )
     mode_raw = mode_a if mode_a is not None else mode_b
-    abs_a = raw.get("sz3_abs_bound")
-    abs_b = raw.get("sz3_abs")
-    if abs_a is not None and abs_b is not None and float(abs_a) != float(abs_b):
-        raise ValueError(
-            f"variable {var_name!r} specifies conflicting 'sz3_abs_bound' and 'sz3_abs'"
-        )
-    abs_raw = abs_a if abs_a is not None else abs_b
-    rel_a = raw.get("sz3_rel_bound")
-    rel_b = raw.get("sz3_rel")
-    if rel_a is not None and rel_b is not None and float(rel_a) != float(rel_b):
-        raise ValueError(
-            f"variable {var_name!r} specifies conflicting 'sz3_rel_bound' and 'sz3_rel'"
-        )
-    rel_raw = rel_a if rel_a is not None else rel_b
+    abs_fmt = _resolve_float_alias(var_name, "sz3_abs_bound", "sz3_abs", raw)
+    rel_fmt = _resolve_float_alias(var_name, "sz3_rel_bound", "sz3_rel", raw)
     bins_raw = raw.get("sz3_quant_bins")
-    has_any = any(v is not None for v in (mode_raw, abs_raw, rel_raw, bins_raw))
+    has_any = any(v is not None for v in (mode_raw, abs_fmt, rel_fmt, bins_raw))
     if not has_any:
         return comp_str
     if ":" in comp_str:
@@ -254,10 +261,10 @@ def _normalize_sz3_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) ->
     parts: list[str] = []
     if mode_raw is not None:
         parts.append(f"mode={str(mode_raw).strip().lower()}")
-    if abs_raw is not None:
-        parts.append(f"abs={_fmt_nonneg_float(var_name, 'sz3_abs_bound', abs_raw)}")
-    if rel_raw is not None:
-        parts.append(f"rel={_fmt_nonneg_float(var_name, 'sz3_rel_bound', rel_raw)}")
+    if abs_fmt is not None:
+        parts.append(f"abs={abs_fmt}")
+    if rel_fmt is not None:
+        parts.append(f"rel={rel_fmt}")
     if bins_raw is not None:
         parts.append(f"quant_bins={_fmt_strict_int(var_name, 'sz3_quant_bins', bins_raw)}")
     return "sz3:" + ",".join(parts) if parts else "sz3"
