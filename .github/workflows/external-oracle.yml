@@ -1,0 +1,44 @@
+name: External Oracle Validation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  external-oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install system HDF5/NetCDF CLI tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends netcdf-bin hdf5-tools
+
+      - name: Install Python oracle libraries
+        run: |
+          python -m pip install --upgrade pip numpy xarray netCDF4 h5py h5netcdf pytest
+
+      - name: Run hdf5-writer and netcdf-writer external validation
+        env:
+          NETCDF_RUST_EXTERNAL_VALIDATION: "1"
+          NETCDF_RUST_VALIDATOR_PYTHON: python
+        run: |
+          cargo test -p hdf5-writer --test external_validation -- --ignored
+          cargo test -p netcdf-writer --test external_validation -- --ignored

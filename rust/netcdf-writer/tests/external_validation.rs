@@ -18,7 +18,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use netcdf_writer::{NcAttrValue, NcFileBuilder, NcWriteFormat, NcWriteOptions};
+use netcdf_core::{NcCompoundValueField, NcValue};
+use netcdf_writer::{
+    AppendVarSlice, AppendVariableSpec, Nc4Appender, NcAttrValue, NcCompoundField, NcEnumMember,
+    NcFileBuilder, NcIntegerValue, NcType, NcWriteFormat, NcWriteOptions, StreamingNcSchema,
+    StreamingNetcdfWriter,
+};
 use serde_json::{json, Value};
 
 fn repo_root() -> PathBuf {
@@ -486,18 +491,317 @@ fn nc4_scales(dir: &Path) -> Value {
     })
 }
 
+/// StreamingNetcdfWriter covering Classic CDF-1 and NC4 with partial slabs and no_fill.
+fn streaming_writers(dir: &Path) -> Vec<Value> {
+    let classic_path = dir.join("stream_classic.nc");
+    {
+        let mut s = StreamingNcSchema::new();
+        let time = s.add_unlimited_dimension("time").unwrap();
+        let x = s.add_dimension("x", 3).unwrap();
+        let v = s.add_variable::<i32>("obs", &[time, x]).unwrap();
+        s.set_variable_no_fill(v, true).unwrap();
+        let file = std::fs::File::create(&classic_path).unwrap();
+        let mut w = StreamingNetcdfWriter::create(file, s, NcWriteOptions::classic()).unwrap();
+        w.write_records(v, 0, 2, &[1_i32, 2, 3, 4, 5, 6]).unwrap();
+        w.finish().unwrap();
+    }
+
+    let nc4_path = dir.join("stream_nc4.nc");
+    {
+        let mut s = StreamingNcSchema::new();
+        let time = s.add_unlimited_dimension("time").unwrap();
+        let x = s.add_dimension("x", 4).unwrap();
+        let v = s.add_variable::<f32>("temp", &[time, x]).unwrap();
+        s.set_variable_chunking(v, [2, 2]).unwrap();
+        s.set_variable_deflate(v, Some(3), true).unwrap();
+        s.set_variable_no_fill(v, true).unwrap();
+        let file = std::fs::File::create(&nc4_path).unwrap();
+        let mut w = StreamingNetcdfWriter::create(file, s, nc4_options()).unwrap();
+        w.write_slab(
+            v,
+            &[0, 0],
+            &[2, 4],
+            &[280.0_f32, 281.0, 282.0, 283.0, 284.0, 285.0, 286.0, 287.0],
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+
+    vec![
+        json!({
+            "path": "stream_classic.nc",
+            "kind": "netcdf",
+            "data_model": "NETCDF3_CLASSIC",
+            "xarray_check": true,
+            "dimensions": [dim("time", 2, true), dim("x", 3, false)],
+            "variables": [{
+                "name": "obs", "dtype": "i4", "shape": [2, 3], "dimensions": ["time", "x"],
+                "values": [1, 2, 3, 4, 5, 6]
+            }]
+        }),
+        json!({
+            "path": "stream_nc4.nc",
+            "kind": "netcdf",
+            "data_model": "NETCDF4",
+            "xarray_check": true,
+            "dimensions": [dim("time", 2, true), dim("x", 4, false)],
+            "variables": [{
+                "name": "temp", "dtype": "f4", "shape": [2, 4], "dimensions": ["time", "x"],
+                "values": [280.0, 281.0, 282.0, 283.0, 284.0, 285.0, 286.0, 287.0],
+                "rtol": 1e-11, "atol": 1e-12
+            }]
+        }),
+    ]
+}
+
+/// Nc4Appender lifecycle: append_along_dim, write_region, add_variable, and scale wiring.
+fn nc4_appender_lifecycle(dir: &Path) -> Value {
+    let path = dir.join("nc4_appended.nc");
+    {
+        let mut b = NcFileBuilder::new();
+        let time = b.add_unlimited_dimension("time").unwrap();
+        let x = b.add_dimension("x", 3).unwrap();
+        let tcoord = b.add_variable::<f64>("time", &[time]).unwrap();
+        let xcoord = b.add_variable::<f32>("x", &[x]).unwrap();
+        let data = b.add_variable::<f64>("flux", &[time, x]).unwrap();
+        b.set_variable_chunking(data, [2, 3]).unwrap();
+        b.write_variable(tcoord, &[0.0_f64, 1.0]).unwrap();
+        b.write_variable(xcoord, &[10.0_f32, 20.0, 30.0]).unwrap();
+        b.write_variable(data, &[1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0])
+            .unwrap();
+        let (_, bytes) = b.to_vec(nc4_options()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    }
+
+    {
+        let mut app = Nc4Appender::open_path(&path).unwrap();
+        let new_t: Vec<u8> = [2.0_f64].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let new_flux: Vec<u8> = [7.0_f64, 8.0, 9.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        app.append_along_dim(
+            "time",
+            1,
+            &[
+                AppendVarSlice::from_le_bytes("time", NcType::Double, &new_t),
+                AppendVarSlice::from_le_bytes("flux", NcType::Double, &new_flux),
+            ],
+        )
+        .unwrap();
+        app.write_region("flux", &[0, 1], &[1, 1], &[99.0_f64])
+            .unwrap();
+        let spec = AppendVariableSpec::new::<i32>("flags", vec!["x".into()]).chunked(vec![3]);
+        app.add_variable(&spec, &[1_i32, 0, 1]).unwrap();
+        app.finish().unwrap();
+    }
+
+    json!({
+        "path": "nc4_appended.nc",
+        "kind": "netcdf",
+        "data_model": "NETCDF4",
+        "xarray_check": true,
+        "dimensions": [dim("time", 3, true), dim("x", 3, false)],
+        "variables": [
+            {"name": "time", "dtype": "f8", "shape": [3], "values": [0.0, 1.0, 2.0]},
+            {"name": "x", "dtype": "f4", "shape": [3], "values": [10.0, 20.0, 30.0]},
+            {
+                "name": "flux", "dtype": "f8", "shape": [3, 3],
+                "values": [1.0, 99.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+                "rtol": 1e-11, "atol": 1e-12
+            },
+            {"name": "flags", "dtype": "i4", "shape": [3], "values": [1, 0, 1]}
+        ],
+        "scales": [
+            {"variable": "flux", "dim_index": 0, "scale": "time"},
+            {"variable": "flux", "dim_index": 1, "scale": "x"}
+        ]
+    })
+}
+
+/// NetCDF-4 UDTs (Enum, Compound, Opaque, VLen, Array) and creation-order preservation.
+fn nc4_udts_and_order(dir: &Path) -> Value {
+    let mut b = NcFileBuilder::new();
+    let n = b.add_dimension("n", 2).unwrap();
+    let enum_ty = NcType::Enum {
+        base: Box::new(NcType::Byte),
+        members: vec![
+            NcEnumMember {
+                name: "OFF".into(),
+                value: NcIntegerValue::I8(0),
+            },
+            NcEnumMember {
+                name: "ON".into(),
+                value: NcIntegerValue::I8(1),
+            },
+        ],
+    };
+    let ev = b.add_user_defined_variable("state", &[n], enum_ty).unwrap();
+    b.write_enum_variable(ev, &[NcIntegerValue::I8(0), NcIntegerValue::I8(1)])
+        .unwrap();
+
+    let opq_ty = NcType::Opaque {
+        size: 3,
+        tag: "raw".into(),
+    };
+    let ov = b.add_user_defined_variable("blob", &[n], opq_ty).unwrap();
+    b.write_opaque_variable(ov, &[&[1_u8, 2, 3], &[4, 5, 6]])
+        .unwrap();
+
+    let vlen_ty = NcType::VLen {
+        base: Box::new(NcType::Int),
+    };
+    let vv = b
+        .add_user_defined_variable("ragged", &[n], vlen_ty)
+        .unwrap();
+    b.write_vlen_variable(vv, &[vec![10_i32, 20], vec![30]])
+        .unwrap();
+
+    // NetCDF-4 permits fixed-size Array types as fields inside Compound types.
+    let comp_ty = NcType::Compound {
+        size: 16,
+        fields: vec![
+            NcCompoundField {
+                name: "id".into(),
+                offset: 0,
+                dtype: NcType::Int,
+            },
+            NcCompoundField {
+                name: "val".into(),
+                offset: 4,
+                dtype: NcType::Float,
+            },
+            NcCompoundField {
+                name: "pair".into(),
+                offset: 8,
+                dtype: NcType::Array {
+                    base: Box::new(NcType::Int),
+                    dims: vec![2],
+                },
+            },
+        ],
+    };
+    let cv = b.add_user_defined_variable("rec", &[n], comp_ty).unwrap();
+    b.write_compound_variable(
+        cv,
+        &[
+            NcValue::Compound(vec![
+                NcCompoundValueField {
+                    name: "id".into(),
+                    value: NcValue::Int(1),
+                },
+                NcCompoundValueField {
+                    name: "val".into(),
+                    value: NcValue::Float(1.5),
+                },
+                NcCompoundValueField {
+                    name: "pair".into(),
+                    value: NcValue::Array(netcdf_core::NcArrayValue {
+                        dims: vec![2],
+                        values: vec![NcValue::Int(10), NcValue::Int(11)],
+                    }),
+                },
+            ]),
+            NcValue::Compound(vec![
+                NcCompoundValueField {
+                    name: "id".into(),
+                    value: NcValue::Int(2),
+                },
+                NcCompoundValueField {
+                    name: "val".into(),
+                    value: NcValue::Float(2.5),
+                },
+                NcCompoundValueField {
+                    name: "pair".into(),
+                    value: NcValue::Array(netcdf_core::NcArrayValue {
+                        dims: vec![2],
+                        values: vec![NcValue::Int(20), NcValue::Int(21)],
+                    }),
+                },
+            ]),
+        ],
+    )
+    .unwrap();
+
+    write_file(dir, "nc4_udts.nc", &b, nc4_options());
+    json!({
+        "path": "nc4_udts.nc",
+        "kind": "netcdf",
+        "data_model": "NETCDF4",
+        "dimensions": [dim("n", 2, false)],
+        "var_order": ["state", "ragged", "rec"],
+        "ncdump_contains": ["opaque(3)", "blob(n)"],
+        "variables": [
+            {"name": "state", "shape": [2], "values": [0, 1]},
+            {"name": "ragged", "shape": [2], "vlen": [[10, 20], [30]]},
+            {
+                "name": "rec", "shape": [2],
+                "compound_rows": [{"id": 1, "val": 1.5, "pair": [10, 11]}, {"id": 2, "val": 2.5, "pair": [20, 21]}]
+            }
+        ]
+    })
+}
+
+#[test]
+fn nc4_classic_and_appender_reject_invalid_constructs() {
+    // Nc4Classic must reject NC_STRING attributes.
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 2).unwrap();
+    let v = b.add_variable::<f32>("v", &[x]).unwrap();
+    b.write_variable(v, &[1.0_f32, 2.0]).unwrap();
+    b.add_attribute("s", NcAttrValue::Strings(vec!["hello".into()]))
+        .unwrap();
+    let err = b.to_vec(NcWriteOptions {
+        format: NcWriteFormat::Nc4Classic,
+    });
+    assert!(err.is_err(), "Nc4Classic must reject string attributes");
+
+    // AutoClassic must pick Classic for simple small schemas.
+    let mut classic = NcFileBuilder::new();
+    let d = classic.add_dimension("x", 3).unwrap();
+    let cv = classic.add_variable::<i32>("a", &[d]).unwrap();
+    classic.write_variable(cv, &[1_i32, 2, 3]).unwrap();
+    let (fmt, _) = classic
+        .to_vec(NcWriteOptions {
+            format: NcWriteFormat::AutoClassic,
+        })
+        .unwrap();
+    assert_eq!(fmt, netcdf_writer::NcFormat::Classic);
+
+    // Nc4Appender must reject dtype mismatches.
+    let mut base = NcFileBuilder::new();
+    let t = base.add_unlimited_dimension("time").unwrap();
+    let fv = base.add_variable::<f64>("obs", &[t]).unwrap();
+    base.write_variable(fv, &[1.0_f64, 2.0]).unwrap();
+    let (_, bytes) = base.to_vec(nc4_options()).unwrap();
+    let mut app = Nc4Appender::open_bytes(bytes).unwrap();
+    let mismatch = app.append_along_dim(
+        "time",
+        1,
+        &[AppendVarSlice::from_le_bytes(
+            "obs",
+            NcType::Int,
+            &[0, 0, 0, 0],
+        )],
+    );
+    assert!(mismatch.is_err(), "Nc4Appender must reject dtype mismatch");
+}
+
 #[test]
 #[ignore = "requires python with netCDF4/h5py; run scripts/validate-writer-output.sh"]
 fn nc4_files_validate_against_netcdf_c() {
     require_validation_env();
     let dir = tempfile::tempdir().unwrap();
-    let files = vec![
+    let mut files = vec![
         nc4_basic(dir.path()),
         nc4_filters(dir.path()),
         nc4_unlimited(dir.path()),
         nc4_strings(dir.path()),
         nc4_classic_model(dir.path()),
         nc4_scales(dir.path()),
+        nc4_appender_lifecycle(dir.path()),
+        nc4_udts_and_order(dir.path()),
     ];
+    files.extend(streaming_writers(dir.path()));
     run_validator(dir.path(), json!({"files": files}));
 }

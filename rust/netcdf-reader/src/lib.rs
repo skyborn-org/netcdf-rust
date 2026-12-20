@@ -65,6 +65,8 @@ pub use hdf5_reader::messages::filter_pipeline::FilterDescription;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::storage::DynStorage;
 #[cfg(feature = "netcdf4")]
+pub use hdf5_reader::SecurityLimits;
+#[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
     block_on, normalize_logical_block_size, plan_coalesced_ranges, run_bounded_prefetch_pipeline,
     scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage, AsyncRangeRequestStorage,
@@ -2359,6 +2361,9 @@ pub struct NcOpenOptions {
     pub strict_snapshot: bool,
     /// Opt-in OS page-cache access-pattern and streaming-eviction policy.
     pub cache_advice: CacheAdvice,
+    /// Unified parser and decoder limits for untrusted HDF5 / NetCDF-4 files.
+    #[cfg(feature = "netcdf4")]
+    pub security_limits: SecurityLimits,
 }
 
 fn classic_var_byte_order(dtype: &NcType) -> Option<NcByteOrder> {
@@ -2407,6 +2412,7 @@ impl From<NcOpenOptions> for hdf5_reader::OpenOptions {
             cache_advice: options.cache_advice,
             legacy_fletcher32_fallback: false,
             allow_vds_absolute_paths: false,
+            security_limits: options.security_limits,
         }
     }
 }
@@ -2477,6 +2483,13 @@ impl NcOpenOptions {
         self
     }
 
+    /// Set [`NcOpenOptions::security_limits`].
+    #[cfg(feature = "netcdf4")]
+    pub fn with_security_limits(mut self, security_limits: SecurityLimits) -> Self {
+        self.security_limits = security_limits;
+        self
+    }
+
     /// Set [`NcOpenOptions::external_file_resolver`].
     #[cfg(feature = "netcdf4")]
     pub fn with_external_file_resolver(
@@ -2543,6 +2556,8 @@ impl Default for NcOpenOptions {
             retry_policy: IoRetryPolicy::default(),
             strict_snapshot: false,
             cache_advice: CacheAdvice::Default,
+            #[cfg(feature = "netcdf4")]
+            security_limits: SecurityLimits::default(),
         }
     }
 }

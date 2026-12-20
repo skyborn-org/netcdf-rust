@@ -7,10 +7,14 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
+[features]
+default = []
+diff-oracle = []
+
 [dependencies]
 libfuzzer-sys = "0.4"
 hdf5-reader = { path = "../rust/hdf5-reader" }
-netcdf-reader = { path = "../rust/netcdf-reader" }
+netcdf-reader = { path = "../rust/netcdf-reader", features = ["cf"] }
 netcdf-writer = { path = "../rust/netcdf-writer" }
 
 # Standalone crate: not a member of the root workspace (see `exclude` there).
@@ -50,6 +54,21 @@ bench = false
 [[bin]]
 name = "fuzz_nc4_mutated_roundtrip"
 path = "fuzz_targets/fuzz_nc4_mutated_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cf_parsers"
+path = "fuzz_targets/fuzz_cf_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_libnetcdf"
+path = "fuzz_targets/fuzz_diff_libnetcdf.rs"
+required-features = ["diff-oracle"]
 test = false
 doc = false
 bench = false

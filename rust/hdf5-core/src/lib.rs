@@ -7,6 +7,7 @@ pub mod codec;
 pub mod fletcher32;
 pub mod float16;
 pub mod lz4_frame;
+pub mod security;
 pub mod shuffle;
 pub mod vds;
 pub mod xxh64;
@@ -20,6 +21,16 @@ pub use codec::{
     FILTER_SZ3, FILTER_SZIP, FILTER_VBZ, FILTER_ZFP, FILTER_ZSTD,
 };
 pub use fletcher32::fletcher32;
+pub use security::{
+    SecurityLimits, SecurityState, DEFAULT_MAX_ATTRS_PER_OBJECT, DEFAULT_MAX_EXTERNAL_FILE_OPENS,
+    DEFAULT_MAX_EXTERNAL_LINK_DEPTH, DEFAULT_MAX_FILTER_EXPANSION_RATIO, DEFAULT_MAX_GROUPS,
+    DEFAULT_MAX_GROUP_DEPTH, DEFAULT_MAX_STRING_BYTES, DEFAULT_MAX_TOTAL_ALLOC_BYTES,
+    DEFAULT_MAX_VISITED_OBJECTS, DEFAULT_MAX_VLEN_ELEMENTS, UNTRUSTED_MAX_ATTRS_PER_OBJECT,
+    UNTRUSTED_MAX_EXTERNAL_FILE_OPENS, UNTRUSTED_MAX_EXTERNAL_LINK_DEPTH,
+    UNTRUSTED_MAX_FILTER_EXPANSION_RATIO, UNTRUSTED_MAX_GROUPS, UNTRUSTED_MAX_GROUP_DEPTH,
+    UNTRUSTED_MAX_STRING_BYTES, UNTRUSTED_MAX_TOTAL_ALLOC_BYTES, UNTRUSTED_MAX_VISITED_OBJECTS,
+    UNTRUSTED_MAX_VLEN_ELEMENTS,
+};
 pub use vds::{
     decode_virtual_mappings, encode_virtual_layout_message, encode_virtual_mappings,
     expand_vds_block_template, has_printf_block_token, MissingSourcePolicy, VdsView,

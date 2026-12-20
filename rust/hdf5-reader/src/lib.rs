@@ -42,6 +42,7 @@ pub mod filters;
 pub mod cache;
 pub mod header_cache;
 pub use hdf5_core::float16;
+pub use hdf5_core::security::{SecurityLimits, SecurityState};
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -262,6 +263,8 @@ pub struct OpenOptions {
     /// Permit resolving absolute source file paths inside HDF5 Virtual Datasets.
     /// Defaults to `false` so untrusted files cannot probe arbitrary paths.
     pub allow_vds_absolute_paths: bool,
+    /// Unified traversal, metadata, VLen/string, filter-expansion, and allocation limits.
+    pub security_limits: SecurityLimits,
 }
 
 impl Default for OpenOptions {
@@ -285,6 +288,7 @@ impl Default for OpenOptions {
             cache_advice: CacheAdvice::Default,
             legacy_fletcher32_fallback: false,
             allow_vds_absolute_paths: false,
+            security_limits: SecurityLimits::default(),
         }
     }
 }
@@ -341,6 +345,12 @@ impl OpenOptions {
     /// Set [`OpenOptions::allow_vds_absolute_paths`].
     pub fn with_allow_vds_absolute_paths(mut self, allow: bool) -> Self {
         self.allow_vds_absolute_paths = allow;
+        self
+    }
+
+    /// Set [`OpenOptions::security_limits`].
+    pub fn with_security_limits(mut self, security_limits: SecurityLimits) -> Self {
+        self.security_limits = security_limits;
         self
     }
 
@@ -766,6 +776,8 @@ pub(crate) struct FileContext {
     pub(crate) file_space_info: Option<FileSpaceInfoMessage>,
     pub(crate) base_dir: Option<PathBuf>,
     pub(crate) allow_vds_absolute_paths: bool,
+    pub(crate) security_limits: SecurityLimits,
+    pub(crate) security_state: Arc<SecurityState>,
     sohm_table: OnceLock<std::result::Result<Option<SharedMessageTableRef>, String>>,
     full_file_cache: OnceLock<StorageBuffer>,
 }
@@ -783,11 +795,20 @@ impl FileContext {
         if io::Cursor::is_undefined_offset(address, self.superblock.offset_size) || index == 0 {
             return Ok(Vec::new());
         }
+        if count > self.security_limits.max_vlen_elements {
+            return Err(Error::ResourceLimit(format!(
+                "vlen sequence has {count} elements, exceeding max_vlen_elements ({})",
+                self.security_limits.max_vlen_elements
+            )));
+        }
         let index = u16::try_from(index)
             .map_err(|_| Error::InvalidData("vlen heap object index exceeds u16".into()))?;
         let bytes = count
             .checked_mul(base_element_size)
             .ok_or_else(|| Error::InvalidData("vlen sequence byte size overflows".into()))?;
+        self.security_state
+            .try_reserve_alloc(bytes, &self.security_limits)
+            .map_err(Error::ResourceLimit)?;
         let heap = self.global_heap(address)?;
         let object = heap.get_object(index).ok_or_else(|| {
             Error::InvalidData(format!("missing vlen heap object {index} at {address:#x}"))
@@ -968,6 +989,9 @@ impl FileContext {
         let Some(resolver) = self.external_file_resolver.as_ref() else {
             return Ok(None);
         };
+        self.security_state
+            .try_record_external_file_open(&self.security_limits)
+            .map_err(Error::ResourceLimit)?;
         let Some(storage) = resolver.resolve_external_file(filename)? else {
             return Ok(None);
         };
@@ -984,6 +1008,9 @@ impl FileContext {
         let Some(resolver) = self.external_link_resolver.as_ref() else {
             return Ok(None);
         };
+        self.security_state
+            .try_record_external_file_open(&self.security_limits)
+            .map_err(Error::ResourceLimit)?;
         let Some(file) = (if let Some(base_dir) = resolver.filesystem_base_dir() {
             let relative_path = normalize_resolver_path(filename, "external link")?;
             let Some(opened) = open_external_file_within_base(
@@ -1080,6 +1107,8 @@ impl Hdf5File {
                 file_space_info: None,
                 base_dir: None,
                 allow_vds_absolute_paths: parent.allow_vds_absolute_paths,
+                security_limits: parent.security_limits,
+                security_state: Arc::clone(&parent.security_state),
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1212,6 +1241,8 @@ impl Hdf5File {
                 file_space_info,
                 base_dir: None,
                 allow_vds_absolute_paths: options.allow_vds_absolute_paths,
+                security_limits: options.security_limits,
+                security_state: Arc::new(SecurityState::new()),
                 sohm_table: OnceLock::new(),
                 full_file_cache: OnceLock::new(),
             }),
@@ -1665,6 +1696,7 @@ impl Hdf5File {
             addr,
             "/".to_string(),
             addr, // root_address = self
+            0,
         ))
     }
 
