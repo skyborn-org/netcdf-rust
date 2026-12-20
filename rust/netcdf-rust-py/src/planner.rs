@@ -1374,6 +1374,10 @@ impl PlannedSession {
         max_workers=None,
         threads_per_worker=None,
     ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ResourceBudget::plan_worker_pool keyword signature in Python"
+    )]
     fn plan_worker_pool<'py>(
         &self,
         py: Python<'py>,

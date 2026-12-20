@@ -125,21 +125,33 @@ def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict
     from ._netcdfrust_rs import NcFileHandle
 
     handle = NcFileHandle.open(file_path)
-    _dims, vars_meta, raw_global, _children = handle.group_metadata()
-    global_attrs = {
-        str(k): val
-        for k, raw in raw_global.items()
-        if (val := _json_safe_attr_value(raw)) is not None
-    }
+    global_attrs: dict[str, Any] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
-    for entry in vars_meta:
-        vname = str(entry[0])
-        vraw = entry[4]
-        var_attrs[vname] = {
-            str(k): val
-            for k, raw in vraw.items()
-            if (val := _json_safe_attr_value(raw)) is not None
-        }
+
+    def _walk(group_path: str | None) -> None:
+        _dims, vars_meta, raw_group, children = handle.group_metadata(group_path=group_path)
+        prefix = "" if not group_path else f"{group_path.strip('/')}/"
+        if group_path is None:
+            global_attrs.update(
+                {
+                    str(k): val
+                    for k, raw in raw_group.items()
+                    if (val := _json_safe_attr_value(raw)) is not None
+                }
+            )
+        for entry in vars_meta:
+            vname = f"{prefix}{entry[0]}"
+            vraw = entry[4]
+            var_attrs[vname] = {
+                str(k): val
+                for k, raw in vraw.items()
+                if (val := _json_safe_attr_value(raw)) is not None
+            }
+        for child_name in children or ():
+            child_path = f"{prefix}{str(child_name).strip('/')}"
+            _walk(child_path)
+
+    _walk(None)
     return global_attrs, var_attrs
 
 

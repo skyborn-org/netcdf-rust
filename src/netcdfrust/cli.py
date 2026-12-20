@@ -339,10 +339,42 @@ def _run_diff(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    summary_stats: dict[str, Any] | None = None
+    if args.stats:
+        vdiffs = report.variable_diffs
+        max_abs_vals = [float(v["max_abs_diff"]) for v in vdiffs if v.get("max_abs_diff") is not None]
+        rmse_vals = [float(v["rmse"]) for v in vdiffs if v.get("rmse") is not None]
+        summary_stats = {
+            "variables_compared": len(vdiffs),
+            "variables_identical": sum(1 for v in vdiffs if int(v["n_differing"]) == 0),
+            "variables_differing": sum(1 for v in vdiffs if int(v["n_differing"]) > 0),
+            "total_elements": sum(int(v["n_elements"]) for v in vdiffs),
+            "total_compared": sum(int(v["n_compared"]) for v in vdiffs),
+            "total_differing": sum(int(v["n_differing"]) for v in vdiffs),
+            "max_abs_diff": max(max_abs_vals) if max_abs_vals else None,
+            "max_rmse": max(rmse_vals) if rmse_vals else None,
+        }
+
     if args.json or args.format == "json":
-        _emit_output(report.to_json(), args.output)
+        if summary_stats is not None:
+            payload = json.loads(report.to_json())
+            payload["summary_stats"] = summary_stats
+            _emit_output(json.dumps(payload), args.output)
+        else:
+            _emit_output(report.to_json(), args.output)
     else:
-        _emit_output(report.to_text(), args.output, end="")
+        text = report.to_text()
+        if summary_stats is not None:
+            text += (
+                "\nSummary statistics:\n"
+                f"  variables: {summary_stats['variables_compared']} "
+                f"(identical={summary_stats['variables_identical']}, "
+                f"differing={summary_stats['variables_differing']})\n"
+                f"  elements: {summary_stats['total_differing']}/{summary_stats['total_compared']} differing "
+                f"(total={summary_stats['total_elements']})\n"
+                f"  max_abs_diff={summary_stats['max_abs_diff']} max_rmse={summary_stats['max_rmse']}\n"
+            )
+        _emit_output(text, args.output, end="")
     return report.exit_code
 
 
@@ -1017,8 +1049,9 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             args.output,
             default_chunks=chunks,
             deflate_level=args.deflate,
-            shuffle=args.shuffle,
-            fletcher32=args.fletcher32,
+            shuffle=bool(args.shuffle),
+            fletcher32=bool(args.fletcher32),
+            jobs=args.jobs,
             dry_run=args.dry_run,
         )
     _emit_output(rep["json"], None)

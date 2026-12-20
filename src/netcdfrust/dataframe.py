@@ -9,6 +9,7 @@ from __future__ import annotations
 import glob as _glob
 import json
 import os
+import re
 import tempfile
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -42,8 +43,8 @@ def _normalize_bbox(
     if bbox is None:
         return None
     min_lon, min_lat, max_lon, max_lat = (float(x) for x in bbox)
-    if min_lon > max_lon or min_lat > max_lat:
-        raise ValueError(f"invalid bbox {bbox!r}: min must be <= max")
+    if min_lat > max_lat:
+        raise ValueError(f"invalid bbox {bbox!r}: min_lat must be <= max_lat")
     return (min_lon, min_lat, max_lon, max_lat)
 
 
@@ -123,6 +124,71 @@ def _require_duckdb() -> Any:
     return duckdb
 
 
+def _wkt_to_projjson(crs_wkt: str) -> dict[str, Any] | None:
+    try:
+        import pyproj  # type: ignore[import-not-found,unused-ignore]  # noqa: TID251
+
+        return dict(pyproj.CRS.from_wkt(crs_wkt).to_json_dict())
+    except Exception:
+        pass
+
+    name_match = re.search(r'(?:GEOGCRS|GEOGCS|PROJCRS|PROJCS)\["([^"]+)"', crs_wkt)
+    crs_name = name_match.group(1) if name_match else "Unknown CRS"
+    id_matches = re.findall(r'(?:ID|AUTHORITY)\["([^"]+)"\s*,\s*"?(\d+)"?\]', crs_wkt)
+    crs_id = (
+        {"authority": id_matches[-1][0], "code": int(id_matches[-1][1])}
+        if id_matches
+        else None
+    )
+    if re.search(r"\b(?:GEOGCRS|GEOGCS)\[", crs_wkt):
+        doc: dict[str, Any] = {
+            "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+            "type": "GeographicCRS",
+            "name": crs_name,
+            "datum": {"type": "GeodeticReferenceFrame", "name": crs_name},
+            "coordinate_system": {
+                "subtype": "ellipsoidal",
+                "axis": [
+                    {
+                        "name": "Geodetic latitude",
+                        "abbreviation": "Lat",
+                        "direction": "north",
+                        "unit": "degree",
+                    },
+                    {
+                        "name": "Geodetic longitude",
+                        "abbreviation": "Lon",
+                        "direction": "east",
+                        "unit": "degree",
+                    },
+                ],
+            },
+        }
+        sph_match = re.search(
+            r'SPHEROID\["([^"]+)"\s*,\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)',
+            crs_wkt,
+        )
+        if sph_match:
+            doc["datum"]["ellipsoid"] = {
+                "name": sph_match.group(1),
+                "semi_major_axis": float(sph_match.group(2)),
+                "inverse_flattening": float(sph_match.group(3)),
+            }
+        if crs_id is not None:
+            doc["id"] = crs_id
+        return doc
+    if re.search(r"\b(?:PROJCRS|PROJCS)\[", crs_wkt):
+        doc = {
+            "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+            "type": "ProjectedCRS",
+            "name": crs_name,
+        }
+        if crs_id is not None:
+            doc["id"] = crs_id
+        return doc
+    return None
+
+
 def _build_geoparquet_meta(schema_metadata: dict[str, str]) -> dict[bytes, bytes] | None:
     geom_type = schema_metadata.get("geo:geometry_type")
     if not geom_type:
@@ -133,7 +199,9 @@ def _build_geoparquet_meta(schema_metadata: dict[str, str]) -> dict[bytes, bytes
     }
     crs_wkt = schema_metadata.get("geo:crs_wkt")
     if crs_wkt:
-        col_meta["crs"] = crs_wkt
+        projjson = _wkt_to_projjson(crs_wkt)
+        if projjson is not None:
+            col_meta["crs"] = projjson
     geo_payload = {
         "version": "1.0.0",
         "primary_column": "geometry",

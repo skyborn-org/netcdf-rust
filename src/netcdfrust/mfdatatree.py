@@ -296,6 +296,11 @@ def _rebuild_dask_layer(
     )
 
 
+def _group_slug(group_path: str | None) -> str:
+    stripped = (group_path or "").strip("/")
+    return "root" if not stripped else stripped.replace("/", "__")
+
+
 def build_coalesced_dask_array(
     paths: Sequence[str | os.PathLike[str]],
     group_path: str | None,
@@ -322,7 +327,7 @@ def build_coalesced_dask_array(
 
     dt = np.dtype(dtype_from_tag(dtype_tag))
     norm_chunks = _normalize_chunks_tuple(shape, chunks)
-    layer_name = name or f"ncrust-{var_name}-{file_idx}"
+    layer_name = name or f"ncrust-{_group_slug(group_path)}-{var_name}-{file_idx}"
     cls = make_coalesced_dask_layer_class()
     layer = cls(
         layer_name,
@@ -554,7 +559,14 @@ def open_mfdatatree(
                 resolved_dim = concat_dim
             else:
                 try:
-                    resolved_dim = _detect_concat_dim(metas, store, None, combine)
+                    grp_arg_det = None if gpath == "/" else gpath.lstrip("/")
+                    resolved_dim = _detect_concat_dim(
+                        metas,
+                        store,
+                        None,
+                        combine,
+                        group_path=grp_arg_det,
+                    )
                 except ValueError:
                     resolved_dim = None
         elif concat_dim is not None and any(dname == concat_dim for dname, _, _ in metas[0][2]):
@@ -614,6 +626,7 @@ def open_mfdatatree(
                         open_kwargs=open_kwargs,
                         fusion_group_size=fusion_group_size,
                         fusion_max_bytes=fusion_max_bytes,
+                        name=f"ncrust-{_group_slug(gpath)}-{vname}-{file_indices[0]}",
                     )
                     vars_dict[vname] = xr.Variable(vdims, dask_arr, dict(vattrs))
                 else:

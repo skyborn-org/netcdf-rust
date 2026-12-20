@@ -30,30 +30,27 @@ impl FilterRegistry {
                 Box::new(
                     move |desc: &FilterDescription, data: &[u8], elem_size: usize| {
                         Python::attach(|py| -> netcdf_reader::hdf5_error::Result<Vec<u8>> {
+                            let map_py_err = |e: PyErr| {
+                                netcdf_reader::hdf5_error::Error::Io(
+                                    crate::exceptions::wrap_py_err_in_io(e),
+                                )
+                            };
                             let meta = PyDict::new(py);
-                            meta.set_item("id", desc.id).map_err(|e| {
-                                netcdf_reader::hdf5_error::Error::InvalidData(e.to_string())
-                            })?;
+                            meta.set_item("id", desc.id).map_err(map_py_err)?;
                             meta.set_item(
                                 "name",
                                 desc.name
                                     .as_deref()
                                     .or_else(|| registered_filter_name(desc.id)),
                             )
-                            .map_err(|e| {
-                                netcdf_reader::hdf5_error::Error::InvalidData(e.to_string())
-                            })?;
+                            .map_err(map_py_err)?;
                             meta.set_item("client_data", &desc.client_data)
-                                .map_err(|e| {
-                                    netcdf_reader::hdf5_error::Error::InvalidData(e.to_string())
-                                })?;
+                                .map_err(map_py_err)?;
                             let input = PyBytes::new(py, data);
-                            let res = cb.bind(py).call1((meta, input, elem_size)).map_err(|e| {
-                                netcdf_reader::hdf5_error::Error::InvalidData(format!(
-                                    "custom Python filter {} failed: {e}",
-                                    desc.id
-                                ))
-                            })?;
+                            let res = cb
+                                .bind(py)
+                                .call1((meta, input, elem_size))
+                                .map_err(map_py_err)?;
                             if let Ok(buf) = pyo3::buffer::PyBuffer::<u8>::get(&res) {
                                 if let Ok(vec) = buf.to_vec(py) {
                                     return Ok(vec);

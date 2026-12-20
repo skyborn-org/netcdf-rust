@@ -176,7 +176,10 @@ def test_geoparquet_wkb_export(tmp_path: Path) -> None:
     geo = json.loads(meta[b"geo"].decode("utf-8"))
     assert geo["primary_column"] == "geometry"
     assert geo["columns"]["geometry"]["encoding"] == "WKB"
-    assert "WGS 84" in geo["columns"]["geometry"]["crs"]
+    crs = geo["columns"]["geometry"]["crs"]
+    assert isinstance(crs, dict)
+    assert crs["type"] == "GeographicCRS"
+    assert "WGS 84" in crs["name"]
 
 
 def test_optional_engines_and_cli_export_parquet(tmp_path: Path) -> None:

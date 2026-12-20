@@ -37,17 +37,31 @@ use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-fn extract_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
+pub(crate) fn extract_untagged_attr_value(
+    obj: &Bound<'_, PyAny>,
+    narrow_i32: bool,
+    allow_string_list: bool,
+) -> PyResult<NcAttrValue> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(NcAttrValue::Chars(s));
     }
-    if let Ok(v) = obj.extract::<Vec<String>>() {
-        return Ok(NcAttrValue::Strings(v));
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(NcAttrValue::UBytes(b.as_bytes().to_vec()));
+    }
+    if allow_string_list {
+        if let Ok(v) = obj.extract::<Vec<String>>() {
+            return Ok(NcAttrValue::Strings(v));
+        }
     }
     if let Ok(b) = obj.extract::<bool>() {
         return Ok(NcAttrValue::Bytes(vec![i8::from(b)]));
     }
     if let Ok(v) = obj.extract::<i64>() {
+        if narrow_i32 {
+            if let Ok(i32v) = i32::try_from(v) {
+                return Ok(NcAttrValue::Ints(vec![i32v]));
+            }
+        }
         return Ok(NcAttrValue::Int64s(vec![v]));
     }
     if let Ok(v) = obj.extract::<f64>() {
@@ -62,6 +76,10 @@ fn extract_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
     Err(PyValueError::new_err(format!(
         "unsupported attribute value: {obj}"
     )))
+}
+
+fn extract_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
+    extract_untagged_attr_value(obj, false, true)
 }
 
 fn extract_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>> {
@@ -877,27 +895,7 @@ fn extract_py_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>
     };
     for (k, v) in dict.iter() {
         let name: String = k.extract()?;
-        let val = if let Ok(s) = v.extract::<String>() {
-            NcAttrValue::Chars(s)
-        } else if let Ok(b) = v.extract::<bool>() {
-            NcAttrValue::Bytes(vec![i8::from(b)])
-        } else if let Ok(i) = v.extract::<i64>() {
-            if let Ok(i32v) = i32::try_from(i) {
-                NcAttrValue::Ints(vec![i32v])
-            } else {
-                NcAttrValue::Int64s(vec![i])
-            }
-        } else if let Ok(f) = v.extract::<f64>() {
-            NcAttrValue::Doubles(vec![f])
-        } else if let Ok(vs) = v.extract::<Vec<i64>>() {
-            NcAttrValue::Int64s(vs)
-        } else if let Ok(vs) = v.extract::<Vec<f64>>() {
-            NcAttrValue::Doubles(vs)
-        } else {
-            return Err(PyValueError::new_err(format!(
-                "unsupported attribute value type for '{name}'"
-            )));
-        };
+        let val = extract_untagged_attr_value(&v, true, false)?;
         out.push(NcAttribute { name, value: val });
     }
     Ok(out)

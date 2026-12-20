@@ -37,6 +37,8 @@ class Nc4Editor:
         fletcher32: bool = False,
         no_fill: bool = False,
         fill_value_le: bytes | None = None,
+        quantize_digits: int | None = None,
+        quantize_mode: str | None = None,
         attrs: list[tuple[str, str | None, Any]] | None = None,
     ) -> None: ...
     def write_region(

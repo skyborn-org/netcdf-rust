@@ -57,6 +57,11 @@ def repack_netcdf(
         or transpose is not None
     )
     if use_rechunk:
+        if fix_all_unlimited:
+            raise ValueError(
+                "fix_all_unlimited is not supported with streaming rechunking options "
+                "(variable_chunks, transpose, max_mem_bytes, or temp_dir)"
+            )
         var_chunks_dict = (
             {k: list(v) for k, v in variable_chunks.items()} if variable_chunks is not None else None
         )
@@ -217,9 +222,7 @@ def trace_io(level: str = "summary") -> Iterator[TraceIoReport]:
 
     global _TRACE_DEPTH, _TRACE_SAVED_LEVEL
     with _TRACE_LOCK:
-        if _TRACE_DEPTH == 0:
-            _TRACE_SAVED_LEVEL = get_log_level()
-        _TRACE_DEPTH += 1
+        saved = get_log_level() if _TRACE_DEPTH == 0 else None
         env_raw = os.environ.get("NETCDFRUST_LOG_LEVEL")
         if env_raw is not None:
             set_log_level(env_raw)
@@ -227,6 +230,9 @@ def trace_io(level: str = "summary") -> Iterator[TraceIoReport]:
             set_log_level(5)
         elif level == "summary":
             set_log_level(3)
+        if _TRACE_DEPTH == 0:
+            _TRACE_SAVED_LEVEL = saved
+        _TRACE_DEPTH += 1
     report = TraceIoReport(level=level)
     try:
         yield report

@@ -207,7 +207,11 @@ fn batch_value_to_py<'py>(py: Python<'py>, value: BatchValue) -> PyResult<Py<PyA
     Ok(match value {
         BatchValue::Byte(a) => a.into_pyarray(py).into_any().unbind(),
         BatchValue::UByte(a) => a.into_pyarray(py).into_any().unbind(),
-        BatchValue::Char(a) => a.into_pyarray(py).into_any().unbind(),
+        BatchValue::Char(a) => a
+            .into_pyarray(py)
+            .call_method1("view", ("S1",))?
+            .into_any()
+            .unbind(),
         BatchValue::Short(a) => a.into_pyarray(py).into_any().unbind(),
         BatchValue::UShort(a) => a.into_pyarray(py).into_any().unbind(),
         BatchValue::Int(a) => a.into_pyarray(py).into_any().unbind(),
@@ -401,101 +405,90 @@ fn extract_chunk_manifests<'py>(
             .collect::<std::collections::HashSet<String>>()
     });
 
-    let extracted: Vec<(String, Vec<NcChunkManifest>)> = py
-        .detach(
-            move || -> netcdf_reader::Result<Vec<(String, Vec<NcChunkManifest>)>> {
-                let scan_one =
-                    |path: &String| -> netcdf_reader::Result<(String, Vec<NcChunkManifest>)> {
-                        let file = NcFile::open(path)?;
-                        let mut list = if let Some(ref filter) = vars_filter {
-                            let mut out = Vec::new();
-                            for v in filter {
-                                out.push(
-                                    file.variable_manifest_with_options(v, virtual_chunk_bytes)?,
-                                );
-                            }
-                            out.sort_by(|a, b| a.variable_name.cmp(&b.variable_name));
-                            out
-                        } else {
-                            file.all_variable_manifests_with_options(virtual_chunk_bytes)?
-                                .into_iter()
-                                .map(|(_, m)| m)
-                                .collect()
-                        };
-                        if let Some(limit) = max_entries {
-                            for m in &list {
-                                if m.chunks.len() > limit {
-                                    return Err(netcdf_reader::Error::InvalidData(format!(
-                                        "manifest for '{}' has {} chunks, exceeding limit {limit}",
-                                        m.variable_name,
-                                        m.chunks.len()
-                                    )));
-                                }
-                            }
-                        }
-                        if list.len() > 1 {
-                            list.sort_by(|a, b| a.variable_name.cmp(&b.variable_name));
-                        }
-                        Ok((path.clone(), list))
-                    };
-
-                let mut all_out = Vec::with_capacity(paths.len());
-                for chunk in paths.chunks(window) {
-                    if parallel && chunk.len() > 1 {
-                        let default_workers = std::thread::available_parallelism()
-                            .map(|n| n.get())
-                            .unwrap_or(4);
-                        let workers = num_threads
-                            .unwrap_or(default_workers)
-                            .min(chunk.len())
-                            .max(1);
-                        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                        let results_mutex = std::sync::Mutex::new(
-                            (0..chunk.len())
-                                .map(|_| {
-                                    None::<netcdf_reader::Result<(String, Vec<NcChunkManifest>)>>
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                        std::thread::scope(|scope| {
-                            for _ in 0..workers {
-                                scope.spawn(|| loop {
-                                    let i =
-                                        next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if i >= chunk.len() {
-                                        break;
-                                    }
-                                    let res = scan_one(&chunk[i]);
-                                    if let Ok(mut guard) = results_mutex.lock() {
-                                        guard[i] = Some(res);
-                                    }
-                                });
-                            }
-                        });
-                        let finalized = results_mutex.into_inner().map_err(|_| {
-                            netcdf_reader::Error::InvalidData(
-                                "manifest worker lock poisoned".into(),
-                            )
-                        })?;
-                        for slot in finalized.into_iter().flatten() {
-                            all_out.push(slot?);
-                        }
-                    } else {
-                        for p in chunk {
-                            all_out.push(scan_one(p)?);
+    type FileManifestList = (String, Vec<(String, NcChunkManifest)>);
+    let extracted: Vec<FileManifestList> = py
+        .detach(move || -> netcdf_reader::Result<Vec<FileManifestList>> {
+            let scan_one = |path: &String| -> netcdf_reader::Result<FileManifestList> {
+                let file = NcFile::open(path)?;
+                let mut list = if let Some(ref filter) = vars_filter {
+                    let mut out = Vec::new();
+                    for v in filter {
+                        let m = file.variable_manifest_with_options(v, virtual_chunk_bytes)?;
+                        let key = v.trim_start_matches('/').to_string();
+                        out.push((key, m));
+                    }
+                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    out
+                } else {
+                    file.all_variable_manifests_with_options(virtual_chunk_bytes)?
+                };
+                if let Some(limit) = max_entries {
+                    for (key, m) in &list {
+                        if m.chunks.len() > limit {
+                            return Err(netcdf_reader::Error::InvalidData(format!(
+                                "manifest for '{key}' has {} chunks, exceeding limit {limit}",
+                                m.chunks.len()
+                            )));
                         }
                     }
                 }
-                Ok(all_out)
-            },
-        )
+                if list.len() > 1 {
+                    list.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                Ok((path.clone(), list))
+            };
+
+            let mut all_out = Vec::with_capacity(paths.len());
+            for chunk in paths.chunks(window) {
+                if parallel && chunk.len() > 1 {
+                    let default_workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4);
+                    let workers = num_threads
+                        .unwrap_or(default_workers)
+                        .min(chunk.len())
+                        .max(1);
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let results_mutex = std::sync::Mutex::new(
+                        (0..chunk.len())
+                            .map(|_| None::<netcdf_reader::Result<FileManifestList>>)
+                            .collect::<Vec<_>>(),
+                    );
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            scope.spawn(|| loop {
+                                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= chunk.len() {
+                                    break;
+                                }
+                                let res = scan_one(&chunk[i]);
+                                if let Ok(mut guard) = results_mutex.lock() {
+                                    guard[i] = Some(res);
+                                }
+                            });
+                        }
+                    });
+                    let finalized = results_mutex.into_inner().map_err(|_| {
+                        netcdf_reader::Error::InvalidData("manifest worker lock poisoned".into())
+                    })?;
+                    for slot in finalized.into_iter().flatten() {
+                        all_out.push(slot?);
+                    }
+                } else {
+                    for p in chunk {
+                        all_out.push(scan_one(p)?);
+                    }
+                }
+            }
+            Ok(all_out)
+        })
         .map_err(nc_err_to_py)?;
 
     let out = PyList::empty(py);
     for (path, manifests) in extracted {
         let per_var = PyDict::new(py);
-        for m in &manifests {
-            let key = m.variable_name.trim_start_matches('/');
+        for (var_key, m) in &manifests {
+            let key = var_key.trim_start_matches('/');
             per_var.set_item(key, manifest_to_py_dict(py, m, Some(&path))?)?;
         }
         out.append(PyTuple::new(

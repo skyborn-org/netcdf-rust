@@ -152,7 +152,7 @@ class CompoundType:
                 {
                     "name": str(fname),
                     "offset": int(offset),
-                    "dtype": _normalize_write_dtype(fdt)[0],
+                    "dtype": _normalize_compound_field_dtype(fdt),
                 }
             )
         return {"kind": "compound", "size": int(self.dtype.itemsize), "fields": fields}
@@ -197,12 +197,18 @@ class VLType:
 def chartostring(b: Any, encoding: str = "utf-8") -> Any:
     """Convert trailing-axis ``S1`` character arrays into string arrays matching ``netCDF4``."""
     is_masked = np.ma.isMaskedArray(b)
+    char_mask = np.ma.getmaskarray(b) if is_masked else None
     arr = np.asarray(b.data if is_masked else b)
     if arr.dtype.kind == "S" and arr.dtype.itemsize > 1:
-        arr = np.ascontiguousarray(arr).view("S1").reshape((*arr.shape, arr.dtype.itemsize))
+        orig_itemsize = arr.dtype.itemsize
+        arr = np.ascontiguousarray(arr).view("S1").reshape((*arr.shape, orig_itemsize))
+        if char_mask is not None and char_mask.shape != arr.shape:
+            char_mask = np.broadcast_to(char_mask[..., np.newaxis], arr.shape)
     elif arr.dtype.kind != "S" or arr.dtype.itemsize != 1:
         arr = arr.astype("S1")
     if arr.ndim == 0:
+        if char_mask is not None and bool(char_mask.item()):
+            return np.ma.masked
         return arr.item().rstrip(b"\x00").decode(encoding)
     width = arr.shape[-1]
     out_shape = arr.shape[:-1]
@@ -212,6 +218,12 @@ def chartostring(b: Any, encoding: str = "utf-8") -> Any:
     out = np.array(decoded, dtype=f"U{max(1, max_len)}" if max_len == 0 else f"U{max_len}").reshape(
         out_shape
     )
+    if char_mask is not None and char_mask.shape == arr.shape:
+        row_mask = np.all(char_mask, axis=-1)
+        if out_shape == ():
+            return np.ma.masked if bool(row_mask.item()) else str(out.item())
+        if bool(np.any(row_mask)):
+            return np.ma.MaskedArray(out, mask=row_mask)
     if out_shape == ():
         return str(out.item())
     return out
@@ -246,7 +258,7 @@ def stringtoarr(string: str | bytes, numchars: int, dtype: str | np.dtype[Any] =
     if out.dtype.kind == "S" and take > 0:
         out[:take] = np.frombuffer(encoded[:take], dtype="S1")
     elif out.dtype.kind == "U":
-        text = encoded[:numchars].decode("utf-8", errors="ignore")
+        text = string[:numchars] if isinstance(string, str) else encoded.decode("utf-8", errors="ignore")[:numchars]
         for idx, ch in enumerate(text):
             out[idx] = ch
     elif take > 0:
@@ -273,13 +285,19 @@ def _make_datetime_object(
 ) -> Any:
     year, month, day, hour, minute, second, nanos = tup
     usec = int(round(nanos / 1000.0))
+    carry_sec, usec = divmod(usec, 1_000_000)
     if use_cftime and cftime_mod is not None:
         if has_year_zero is not None:
-            return cftime_mod.datetime(
+            dt_obj = cftime_mod.datetime(
                 year, month, day, hour, minute, second, usec, calendar=calendar, has_year_zero=has_year_zero
             )
-        return cftime_mod.datetime(year, month, day, hour, minute, second, usec, calendar=calendar)
-    return _dt.datetime(year, month, day, hour, minute, second, usec)
+        else:
+            dt_obj = cftime_mod.datetime(year, month, day, hour, minute, second, usec, calendar=calendar)
+    else:
+        dt_obj = _dt.datetime(year, month, day, hour, minute, second, usec)
+    if carry_sec:
+        dt_obj = dt_obj + _dt.timedelta(seconds=carry_sec)
+    return dt_obj
 
 
 def num2date(
@@ -418,41 +436,136 @@ def date2index(
     targets = date2num(dates, units, calendar=calendar, has_year_zero=has_year_zero)
     is_scalar = np.ndim(targets) == 0
     target_arr = np.atleast_1d(np.asarray(targets, dtype=np.float64))
-    time_vals = np.asarray(nctime[:], dtype=np.float64)
+    raw_time = nctime[:]
+    is_masked = np.ma.isMaskedArray(raw_time)
+    if is_masked:
+        valid_mask = ~np.ma.getmaskarray(raw_time)
+        raw_vals = np.asarray(raw_time.data, dtype=np.float64)
+        valid_indices = np.flatnonzero(valid_mask)
+        time_vals = raw_vals[valid_indices]
+    else:
+        time_vals = np.asarray(raw_time, dtype=np.float64)
+        valid_indices = np.arange(time_vals.size, dtype=np.int64)
     if time_vals.size == 0:
         raise ValueError("time variable is empty")
-    if time_vals.size > 1 and not bool(np.all(np.diff(time_vals) >= 0)):
-        raise ValueError("time variable values must be sorted in ascending order for date2index")
+    is_asc = time_vals.size <= 1 or bool(np.all(np.diff(time_vals) >= 0))
+    is_desc = not is_asc and bool(np.all(np.diff(time_vals) <= 0))
+    if not is_asc and not is_desc:
+        raise ValueError("time variable values must be monotonic for date2index")
+    search_vals = time_vals[::-1] if is_desc else time_vals
+    n_valid = search_vals.size
     indices: list[int] = []
     for val in target_arr.ravel():
-        pos = int(np.searchsorted(time_vals, val, side="left"))
+        pos = int(np.searchsorted(search_vals, val, side="left"))
         if select == "exact":
-            if pos >= time_vals.size or not np.isclose(time_vals[pos], val, rtol=0.0, atol=1e-9):
+            if pos >= n_valid or not np.isclose(search_vals[pos], val, rtol=0.0, atol=1e-9):
                 raise ValueError(f"date offset {val} not found in time variable")
-            indices.append(pos)
+            s_idx = pos
         elif select == "before":
-            if pos < time_vals.size and np.isclose(time_vals[pos], val, rtol=0.0, atol=1e-9):
-                indices.append(pos)
+            if pos < n_valid and np.isclose(search_vals[pos], val, rtol=0.0, atol=1e-9):
+                s_idx = pos
             elif pos == 0:
                 raise ValueError(f"date offset {val} precedes first time value")
             else:
-                indices.append(pos - 1)
+                s_idx = pos - 1
         elif select == "after":
-            if pos >= time_vals.size:
+            if pos >= n_valid:
                 raise ValueError(f"date offset {val} follows last time value")
-            indices.append(pos)
+            s_idx = pos
         else:
             if pos == 0:
-                indices.append(0)
-            elif pos >= time_vals.size:
-                indices.append(time_vals.size - 1)
+                s_idx = 0
+            elif pos >= n_valid:
+                s_idx = n_valid - 1
             else:
-                left_dist = abs(val - time_vals[pos - 1])
-                right_dist = abs(time_vals[pos] - val)
-                indices.append(pos - 1 if left_dist <= right_dist else pos)
+                left_dist = abs(val - search_vals[pos - 1])
+                right_dist = abs(search_vals[pos] - val)
+                s_idx = pos - 1 if left_dist <= right_dist else pos
+        orig_pos = (n_valid - 1 - s_idx) if is_desc else s_idx
+        indices.append(int(valid_indices[orig_pos]))
     if is_scalar:
         return int(indices[0])
     return np.asarray(indices, dtype=np.int64).reshape(np.asarray(targets).shape)
+
+
+def _normalize_compound_field_dtype(fdt: np.dtype[Any]) -> str | dict[str, Any]:
+    if fdt.subdtype is not None:
+        base_dt, sub_shape = fdt.subdtype
+        return {
+            "kind": "array",
+            "base": _normalize_compound_field_dtype(np.dtype(base_dt)),
+            "dims": [int(d) for d in sub_shape],
+        }
+    if fdt.kind == "S" and fdt.itemsize > 1:
+        return {"kind": "array", "base": "S1", "dims": [int(fdt.itemsize)]}
+    if fdt.fields is not None:
+        fields = [
+            {
+                "name": str(name),
+                "offset": int(fdt.fields[name][1]),
+                "dtype": _normalize_compound_field_dtype(fdt.fields[name][0]),
+            }
+            for name in (fdt.names or ())
+        ]
+        return {"kind": "compound", "size": int(fdt.itemsize), "fields": fields}
+    return _normalize_write_dtype(fdt)[0]
+
+
+def _encode_udt_payload(
+    staged: Any,
+    dtype_spec: Any,
+    var_dtype: np.dtype[Any],
+    *,
+    fill_value: Any = None,
+) -> Any:
+    if dtype_spec == "string":
+        return ["" if x is None else str(x) for x in np.asarray(staged, dtype=object).ravel()]
+    if isinstance(dtype_spec, dict) and dtype_spec["kind"] == "enum":
+        default_enum = 0 if fill_value is None else int(fill_value)
+        return [default_enum if x is None else int(x) for x in np.asarray(staged, dtype=object).ravel()]
+    if isinstance(dtype_spec, dict) and dtype_spec["kind"] == "vlen":
+        elem_dt = var_dtype.newbyteorder("<")
+        return [
+            b"" if item is None else np.ascontiguousarray(item, dtype=elem_dt).tobytes()
+            for item in np.asarray(staged, dtype=object).ravel()
+        ]
+    if isinstance(dtype_spec, dict) and dtype_spec["kind"] == "opaque":
+        size = int(dtype_spec["size"])
+        arr = np.asarray(staged)
+        if arr.dtype != object:
+            return np.ascontiguousarray(arr).tobytes()
+        chunks: list[bytes] = []
+        for item in arr.ravel():
+            if item is None:
+                chunks.append(bytes(size))
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                b = bytes(item)
+                if len(b) != size:
+                    raise ValueError(f"opaque element length {len(b)} != {size}")
+                chunks.append(b)
+            else:
+                b = np.ascontiguousarray(item).tobytes()
+                if len(b) != size:
+                    raise ValueError(f"opaque element length {len(b)} != {size}")
+                chunks.append(b)
+        return b"".join(chunks)
+    if isinstance(dtype_spec, dict) and dtype_spec["kind"] == "compound":
+        le_dt = var_dtype.newbyteorder("<")
+        arr = np.asarray(staged)
+        if arr.dtype != object:
+            return np.ascontiguousarray(arr, dtype=le_dt).tobytes()
+        out = np.zeros(arr.shape, dtype=le_dt)
+        for idx in np.ndindex(arr.shape):
+            item = arr[idx]
+            if item is None:
+                continue
+            if isinstance(item, Mapping):
+                for fname, fval in item.items():
+                    out[idx][fname] = fval
+            else:
+                out[idx] = item
+        return out.tobytes()
+    return _to_le_bytes(staged, var_dtype)
 
 
 def _normalize_write_dtype(datatype: Any) -> tuple[str | dict[str, Any], np.dtype[Any]]:
@@ -639,6 +752,20 @@ def _preferred_scaled_dtype(raw_dtype: np.dtype[Any], attrs: Mapping[str, Any]) 
     return np.dtype(np.float64 if has_f64 else np.float32)
 
 
+def _cast_fill_scalar(
+    raw_val: Any,
+    raw_dtype: np.dtype[Any],
+    working_dtype: np.dtype[Any],
+    *,
+    is_unsigned_attr: bool,
+) -> Any:
+    if is_unsigned_attr and raw_dtype.kind == "i" and working_dtype.kind == "u":
+        scalar = np.asarray(raw_val).item()
+        if isinstance(scalar, (int, np.integer)) and int(scalar) < 0:
+            return np.asarray(scalar, dtype=raw_dtype).view(working_dtype).item()
+    return np.asarray(raw_val, dtype=working_dtype).item()
+
+
 def _apply_mask_and_scale(
     raw: np.ndarray,
     dtype_tag: str,
@@ -660,8 +787,13 @@ def _apply_mask_and_scale(
     if auto_mask:
         mask_arr = np.zeros(working.shape, dtype=bool)
         if "_FillValue" in attrs:
-            fill_val = np.asarray(attrs["_FillValue"]).item()
-            fv_cast = np.asarray(fill_val, dtype=working.dtype).item()
+            fv_cast = _cast_fill_scalar(
+                attrs["_FillValue"],
+                raw.dtype,
+                working.dtype,
+                is_unsigned_attr=is_unsigned_attr,
+            )
+            fill_val = fv_cast
             if np.issubdtype(working.dtype, np.floating) and np.isnan(fv_cast):
                 mask_arr |= np.isnan(working)
             else:
@@ -672,7 +804,12 @@ def _apply_mask_and_scale(
             mask_arr |= working == fv_cast
         if "missing_value" in attrs:
             for mv in np.atleast_1d(np.asarray(attrs["missing_value"])):
-                mv_cast = np.asarray(mv, dtype=working.dtype).item()
+                mv_cast = _cast_fill_scalar(
+                    mv,
+                    raw.dtype,
+                    working.dtype,
+                    is_unsigned_attr=is_unsigned_attr,
+                )
                 if np.issubdtype(working.dtype, np.floating) and np.isnan(mv_cast):
                     mask_arr |= np.isnan(working)
                 else:
@@ -1020,38 +1157,6 @@ class Variable(_AttrObject):
         raw = self._read_raw(key)
         if not self._auto_mask and not self._auto_scale:
             return raw
-        # Delegate pure float mask-and-scale full reads directly to the fused Rust pipeline.
-        root = self._group._root()
-        is_full = (
-            key is Ellipsis
-            or (isinstance(key, slice) and key == slice(None))
-            or (isinstance(key, tuple) and key == (slice(None),) * self.ndim)
-        )
-        if (
-            is_full
-            and self._auto_mask
-            and self._auto_scale
-            and not self._always_mask
-            and root._handle is not None
-            and not root._dirty
-            and self._staged_data is None
-            and self._dtype_tag in {"f4", "f8"}
-            and "_FillValue" not in self._attrs
-            and "missing_value" not in self._attrs
-        ):
-            arr = np.asarray(
-                root._handle.read_variable_decoded(
-                    self.name,
-                    mask=True,
-                    unpack=True,
-                    mask_default_fill=True,
-                    group_path=self._group._rel_path(),
-                )
-            )
-            mask = np.isnan(arr)
-            if mask.any():
-                return np.ma.MaskedArray(arr, mask=mask, fill_value=default_fillvals.get(self._dtype_tag))
-            return arr
         return _apply_mask_and_scale(
             raw,
             self._dtype_tag,
@@ -1060,6 +1165,52 @@ class Variable(_AttrObject):
             auto_scale=self._auto_scale,
             always_mask=self._always_mask,
         )
+
+    def _init_staged_buffer(self, shape: tuple[int, ...]) -> np.ndarray:
+        spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
+        if isinstance(spec, dict) and spec.get("kind") == "compound":
+            return np.zeros(shape, dtype=self.dtype)
+        if self._dtype_tag in {"object", "string"}:
+            return np.empty(shape, dtype=object)
+        fill = self._attrs.get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
+        return np.full(shape, fill, dtype=self.dtype)
+
+    def _sync_sibling_staged_for_dim(self, dim: Dimension, new_size: int) -> None:
+        dim.size = new_size
+        stack: list[Group] = [self._group._root()]
+        while stack:
+            grp = stack.pop()
+            for var in grp.variables.values():
+                if var is self or var._staged_data is None:
+                    continue
+                if not any(grp._lookup_dimension(dn) is dim for dn in var.dimensions):
+                    continue
+                cur = var._staged_data.shape
+                target = tuple(
+                    new_size if grp._lookup_dimension(dn) is dim else cur[ax]
+                    for ax, dn in enumerate(var.dimensions)
+                )
+                if target != cur:
+                    resized = var._init_staged_buffer(target)
+                    old_slices = tuple(slice(0, s) for s in cur)
+                    resized[old_slices] = var._staged_data
+                    object.__setattr__(var, "_staged_data", resized)
+            stack.extend(grp.groups.values())
+
+    def _value_shape(self, value: Any, spec: Any) -> tuple[int, ...]:
+        is_compound = isinstance(spec, dict) and spec.get("kind") == "compound"
+        is_vlen = isinstance(spec, dict) and spec.get("kind") == "vlen"
+        if isinstance(value, (Mapping, bytes, bytearray, memoryview)) or value is None:
+            return ()
+        if is_vlen and isinstance(value, (list, tuple)):
+            if value and all(isinstance(el, (list, tuple, np.ndarray)) or el is None for el in value):
+                return (len(value),)
+        if is_compound or self._dtype_tag == "object":
+            try:
+                return np.asarray(value).shape
+            except (TypeError, ValueError):
+                return ()
+        return np.asarray(value).shape
 
     def __setitem__(self, key: Any, value: Any) -> None:
         root = self._group._root()
@@ -1071,53 +1222,64 @@ class Variable(_AttrObject):
             root._dirty = True
             return
         if self._staged_data is None:
-            fill = self._attrs.get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
-            if self._dtype_tag == "object":
-                object.__setattr__(self, "_staged_data", np.empty(cur_shape, dtype=object))
-            else:
-                object.__setattr__(self, "_staged_data", np.full(cur_shape, fill, dtype=self.dtype))
+            object.__setattr__(self, "_staged_data", self._init_staged_buffer(cur_shape))
         assert self._staged_data is not None
-        vals = np.asarray(value)
-        # Support growing unlimited leading/any dimension on write.
-        if isinstance(key, tuple):
-            key_tup = key
+        spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
+        is_compound = isinstance(spec, dict) and spec.get("kind") == "compound"
+        val_shape = self._value_shape(value, spec)
+        key_tup = key if isinstance(key, tuple) else (key,)
+        # Expand Ellipsis so unlimited-dimension growth also applies to `var[..., i]`.
+        if self.ndim > 0:
+            expanded_key: list[Any] = []
+            ellipsis_seen = False
+            for elem in key_tup:
+                if elem is Ellipsis:
+                    if ellipsis_seen:
+                        raise IndexError("an index can only have a single ellipsis ('...')")
+                    ellipsis_seen = True
+                    fill_n = self.ndim - sum(1 for x in key_tup if x is not Ellipsis)
+                    if fill_n < 0:
+                        raise IndexError("too many indices for array")
+                    expanded_key.extend([slice(None)] * fill_n)
+                else:
+                    expanded_key.append(elem)
+            if len(expanded_key) <= self.ndim:
+                padded_key = tuple(expanded_key) + (slice(None),) * (self.ndim - len(expanded_key))
+                new_shape = list(self._staged_data.shape)
+                non_int_axes = [
+                    i for i, e in enumerate(padded_key) if not isinstance(e, (int, np.integer))
+                ]
+                for ax, elem in enumerate(padded_key):
+                    dim = self._group._lookup_dimension(self.dimensions[ax])
+                    if not dim.isunlimited():
+                        continue
+                    if isinstance(elem, slice):
+                        if elem.stop is not None and elem.stop > new_shape[ax]:
+                            new_shape[ax] = int(elem.stop)
+                        elif elem.stop is None and len(val_shape) > 0:
+                            pos = non_int_axes.index(ax)
+                            val_ax = pos - (len(non_int_axes) - len(val_shape))
+                            if 0 <= val_ax < len(val_shape):
+                                req = int(elem.start or 0) + int(val_shape[val_ax])
+                                if req > new_shape[ax]:
+                                    new_shape[ax] = req
+                    elif isinstance(elem, (int, np.integer)) and int(elem) >= new_shape[ax]:
+                        new_shape[ax] = int(elem) + 1
+                if tuple(new_shape) != self._staged_data.shape:
+                    resized = self._init_staged_buffer(tuple(new_shape))
+                    old_slices = tuple(slice(0, s) for s in self._staged_data.shape)
+                    resized[old_slices] = self._staged_data
+                    object.__setattr__(self, "_staged_data", resized)
+                    for ax, size in enumerate(new_shape):
+                        dim = self._group._lookup_dimension(self.dimensions[ax])
+                        if size > dim.size:
+                            self._sync_sibling_staged_for_dim(dim, size)
+        if is_compound and isinstance(value, Mapping):
+            target_slot = self._staged_data[key]
+            for fname, fval in value.items():
+                target_slot[fname] = fval
         else:
-            key_tup = (key,)
-        if self.ndim > 0 and len(key_tup) <= self.ndim and Ellipsis not in key_tup:
-            new_shape = list(self._staged_data.shape)
-            padded_key = key_tup + (slice(None),) * (self.ndim - len(key_tup))
-            non_int_axes = [
-                i for i, e in enumerate(padded_key) if not isinstance(e, (int, np.integer))
-            ]
-            for ax, elem in enumerate(padded_key):
-                dim = self._group._lookup_dimension(self.dimensions[ax])
-                if not dim.isunlimited():
-                    continue
-                if isinstance(elem, slice):
-                    if elem.stop is not None and elem.stop > new_shape[ax]:
-                        new_shape[ax] = int(elem.stop)
-                    elif elem.stop is None and vals.ndim > 0:
-                        pos = non_int_axes.index(ax)
-                        val_ax = pos - (len(non_int_axes) - vals.ndim)
-                        if 0 <= val_ax < vals.ndim:
-                            req = int(elem.start or 0) + int(vals.shape[val_ax])
-                            if req > new_shape[ax]:
-                                new_shape[ax] = req
-                elif isinstance(elem, (int, np.integer)) and int(elem) >= new_shape[ax]:
-                    new_shape[ax] = int(elem) + 1
-            if tuple(new_shape) != self._staged_data.shape:
-                fill = self._attrs.get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
-                resized = (
-                    np.empty(new_shape, dtype=object)
-                    if self._dtype_tag == "object"
-                    else np.full(new_shape, fill, dtype=self.dtype)
-                )
-                old_slices = tuple(slice(0, s) for s in self._staged_data.shape)
-                resized[old_slices] = self._staged_data
-                object.__setattr__(self, "_staged_data", resized)
-                for ax, size in enumerate(new_shape):
-                    self._group._lookup_dimension(self.dimensions[ax]).size = size
-        self._staged_data[key] = value
+            self._staged_data[key] = value
         root._dirty = True
 
     def _write_inplace(
@@ -1127,33 +1289,106 @@ class Variable(_AttrObject):
         value: Any,
         cur_shape: tuple[int, ...],
     ) -> None:
-        normalized, _bool_full, _scalar_axes = _parse_indexing_key(key, cur_shape)
-        origin: list[int] = []
-        slab_shape: list[int] = []
-        for ax, elem in enumerate(normalized):
-            if isinstance(elem, int):
-                origin.append(elem)
-                slab_shape.append(1)
-            elif isinstance(elem, slice):
-                step = 1 if elem.step is None else int(elem.step)
-                if step != 1:
-                    raise NotImplementedError("in-place strided slice writes require step=1")
-                start = 0 if elem.start is None else int(elem.start)
-                if elem.stop is None:
-                    arr_in = np.asarray(value)
-                    stop = cur_shape[ax]
-                    dim = self._group._lookup_dimension(self.dimensions[ax])
-                    if dim.isunlimited() and arr_in.ndim == len(cur_shape):
-                        stop = max(stop, start + int(arr_in.shape[ax]))
-                else:
-                    stop = int(elem.stop)
-                origin.append(start)
-                slab_shape.append(max(0, stop - start))
+        dtype_spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
+        if dtype_spec == "string" or (isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "vlen"):
+            raise NotImplementedError("in-place writes for variable-length string/vlen variables are not supported")
+        normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape)
+        is_udt_fixed = isinstance(dtype_spec, dict) and dtype_spec.get("kind") in {
+            "opaque",
+            "compound",
+        }
+        if bool_full is not None:
+            if not bool(np.any(bool_full)):
+                return
+            root = self._group._root()
+            full = np.array(
+                root._with_read_handle(
+                    lambda h: self._read_raw_from_handle(h, slice(None), cur_shape)
+                ),
+                copy=True,
+            )
+            # `_with_read_handle` closes the previous editor and reopens a fresh one.
+            if root._editor is None:
+                raise RuntimeError("Dataset editor is unavailable after read")
+            editor = root._editor
+            if isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "compound" and isinstance(value, Mapping) and full.dtype.kind == "V":
+                for fname, fval in value.items():
+                    full[fname][bool_full] = fval
             else:
-                raise NotImplementedError("in-place fancy slice writes are not supported")
-        target_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), tuple(slab_shape))
-        raw_le = _to_le_bytes(target_arr, self.dtype)
-        editor.write_region(self._full_path(), self._dtype_tag, origin, slab_shape, raw_le)
+                full[bool_full] = value
+            origin = [0] * len(cur_shape)
+            slab_shape = list(cur_shape)
+            target_arr = full
+        elif len(cur_shape) == 0:
+            origin = []
+            slab_shape = []
+            if is_udt_fixed:
+                target_arr = np.empty((), dtype=object)
+                target_arr[()] = value
+            else:
+                target_arr = np.asarray(value, dtype=self.dtype).reshape(())
+        else:
+            origin = []
+            slab_shape = []
+            val_shape = self._value_shape(value, dtype_spec)
+            scalar_set = set(scalar_axes)
+            non_scalar_axes = [ax for ax in range(len(cur_shape)) if ax not in scalar_set]
+            for ax, elem in enumerate(normalized):
+                dim_len = cur_shape[ax]
+                dim = self._group._lookup_dimension(self.dimensions[ax])
+                if isinstance(elem, int):
+                    origin.append(elem)
+                    slab_shape.append(1)
+                elif isinstance(elem, slice):
+                    step = 1 if elem.step is None else int(elem.step)
+                    if step != 1:
+                        raise NotImplementedError("in-place strided slice writes require step=1")
+                    if dim.isunlimited() and (elem.stop is None or int(elem.stop) >= 0):
+                        raw_start = 0 if elem.start is None else int(elem.start)
+                        start = max(0, raw_start + dim_len) if raw_start < 0 else raw_start
+                        if elem.stop is None:
+                            stop = dim_len
+                            if len(val_shape) > 0:
+                                pos = non_scalar_axes.index(ax)
+                                val_ax = pos - (len(non_scalar_axes) - len(val_shape))
+                                if 0 <= val_ax < len(val_shape):
+                                    stop = max(stop, start + int(val_shape[val_ax]))
+                        else:
+                            stop = int(elem.stop)
+                    else:
+                        start, stop, _ = elem.indices(dim_len)
+                    origin.append(start)
+                    slab_shape.append(max(0, stop - start))
+                else:
+                    raise NotImplementedError("in-place fancy slice writes are not supported")
+            if any(s == 0 for s in slab_shape):
+                return
+            bcast_shape = tuple(slab_shape[ax] for ax in non_scalar_axes)
+            if is_udt_fixed:
+                if isinstance(value, (Mapping, bytes, bytearray, memoryview)) or value is None:
+                    bcast_arr = np.empty(bcast_shape, dtype=object)
+                    bcast_arr.fill(value)
+                elif isinstance(value, np.ndarray) and value.dtype != object:
+                    bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
+                elif len(bcast_shape) == 1 and isinstance(value, (list, tuple)) and len(value) == bcast_shape[0]:
+                    bcast_arr = np.empty(bcast_shape, dtype=object)
+                    for i, item in enumerate(value):
+                        bcast_arr[i] = item
+                else:
+                    bcast_arr = np.broadcast_to(np.asarray(value, dtype=object), bcast_shape)
+            else:
+                bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
+            target_arr = bcast_arr.reshape(tuple(slab_shape))
+        if is_udt_fixed:
+            raw_le = _encode_udt_payload(
+                target_arr,
+                dtype_spec,
+                self.dtype,
+                fill_value=self._attrs.get("_FillValue"),
+            )
+        else:
+            raw_le = _to_le_bytes(target_arr, self.dtype)
+        editor.write_region(self._full_path(), dtype_spec, origin, slab_shape, raw_le)
         for ax, (orig, slen) in enumerate(zip(origin, slab_shape, strict=True)):
             dim = self._group._lookup_dimension(self.dimensions[ax])
             if dim.isunlimited() and orig + slen > dim.size:
@@ -1414,7 +1649,7 @@ class Group(_AttrObject):
         eff_shuffle = bool(shuffle and (eff_deflate is not None or fletcher32))
         eff_chunks = None if contiguous else ([int(c) for c in chunksizes] if chunksizes is not None else None)
         eff_digits = significant_digits if significant_digits is not None else least_significant_digit
-        no_fill = fill_value is False or root._fill_mode == NC_NOFILL
+        no_fill = fill_value is False or (fill_value is None and root._fill_mode == NC_NOFILL)
         fill_le: bytes | None = None
         attrs: dict[str, Any] = {}
         if fill_value is not None and fill_value is not False:
@@ -1486,6 +1721,8 @@ class Group(_AttrObject):
                 fletcher32=bool(fletcher32),
                 no_fill=no_fill,
                 fill_value_le=fill_le,
+                quantize_digits=write_spec["quantize_digits"],
+                quantize_mode=write_spec["quantize_mode"],
                 attrs=attr_tuples or None,
             )
 
@@ -1621,18 +1858,12 @@ class Group(_AttrObject):
             data_payload: Any = None
             staged = var._staged_data
             if staged is not None:
-                if dtype_spec == "string":
-                    data_payload = [str(x) for x in np.asarray(staged, dtype=object).ravel()]
-                elif isinstance(dtype_spec, dict) and dtype_spec["kind"] == "enum":
-                    data_payload = [int(x) for x in np.asarray(staged).ravel()]
-                elif isinstance(dtype_spec, dict) and dtype_spec["kind"] == "vlen":
-                    data_payload = [
-                        np.ascontiguousarray(item).tobytes() for item in np.asarray(staged, dtype=object).ravel()
-                    ]
-                elif isinstance(dtype_spec, dict) and dtype_spec["kind"] in {"opaque", "compound"}:
-                    data_payload = np.ascontiguousarray(staged).tobytes()
-                else:
-                    data_payload = _to_le_bytes(staged, var.dtype)
+                data_payload = _encode_udt_payload(
+                    staged,
+                    dtype_spec,
+                    var.dtype,
+                    fill_value=var._attrs.get("_FillValue"),
+                )
             var_attrs = _var_attr_tuples(var._attrs, dtype_spec, spec.get("fill_value_le"))
             dim_paths = [_qualify_path(self._lookup_dimension(dn).group().path, dn) for dn in var.dimensions]
             vars_out.append(
@@ -1791,6 +2022,7 @@ class Dataset(Group):
             try:
                 object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
             except Exception:
+                object.__setattr__(self, "_closed", True)
                 if orig_exc is None:
                     raise
 
@@ -1919,14 +2151,24 @@ class _MFVariable:
         store = self._mf._store
         if store is None:
             raise RuntimeError("MFDataset is closed")
-        normalized, _bool_full, _scalar = _parse_indexing_key(key, self.shape)
-        axes = encode_outer_axes(tuple(normalized), self.shape)
-        if self._concat_axis is not None:
-            raw = np.asarray(
-                store.read_concat_slice(self.name, self._concat_axis, list(self._file_lengths), axes)
-            )
+        normalized, bool_full, _scalar = _parse_indexing_key(key, self.shape)
+        if bool_full is not None:
+            full_axes = encode_outer_axes(tuple([slice(None)] * len(self.shape)), self.shape)
+            if self._concat_axis is not None:
+                raw = np.asarray(
+                    store.read_concat_slice(self.name, self._concat_axis, list(self._file_lengths), full_axes)
+                )
+            else:
+                raw = np.asarray(store.read_file_slice(0, self.name, full_axes))
+            raw = raw[bool_full]
         else:
-            raw = np.asarray(store.read_file_slice(0, self.name, axes))
+            axes = encode_outer_axes(tuple(normalized), self.shape)
+            if self._concat_axis is not None:
+                raw = np.asarray(
+                    store.read_concat_slice(self.name, self._concat_axis, list(self._file_lengths), axes)
+                )
+            else:
+                raw = np.asarray(store.read_file_slice(0, self.name, axes))
         if self._dtype_tag == "S1":
             raw = raw.view("S1")
         if not self._mf._auto_mask and not self._mf._auto_scale:

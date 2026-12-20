@@ -153,6 +153,9 @@ class FileHandlePool:
 
     def __init__(self, max_open_files: int | None = None) -> None:
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._opening: set[_HandleKey] = set()
+        self._in_flight = 0
         self._handles: OrderedDict[_HandleKey, _PoolEntry] = OrderedDict()
         self._max = max_open_files if max_open_files is not None else _default_max_open_files()
         if self._max < 1:
@@ -169,6 +172,7 @@ class FileHandlePool:
         with self._lock:
             self._max = value
             self._evict_locked(self._max)
+            self._cond.notify_all()
 
     def __len__(self) -> int:
         with self._lock:
@@ -261,57 +265,80 @@ class FileHandlePool:
             eff_phony,
         )
         with self._lock:
-            entry = self._handles.get(key)
-            if entry is not None:
-                self._handles.move_to_end(key)
-                return self._bind_owner_locked(owner, entry, bind_owner=bind_owner)
-            # Evict down below capacity before opening so peak open fds stay bounded.
-            self._evict_locked(max(0, self._max - 1))
+            while True:
+                entry = self._handles.get(key)
+                if entry is not None:
+                    self._handles.move_to_end(key)
+                    return self._bind_owner_locked(owner, entry, bind_owner=bind_owner)
+                if key in self._opening:
+                    self._cond.wait()
+                    continue
+                # Reserve a slot before releasing the lock so concurrent misses
+                # never open more than `self._max` simultaneous handles.
+                self._evict_locked(max(0, self._max - 1 - self._in_flight))
+                if len(self._handles) + self._in_flight < self._max or self._in_flight == 0:
+                    self._in_flight += 1
+                    self._opening.add(key)
+                    break
+                self._cond.wait()
 
-        handle = NcFileHandle.open(
-            path,
-            chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots,
-            lossy_metadata=lossy_metadata,
-            max_read_bytes=max_read_bytes,
-            num_threads=num_threads,
-            storage_mode=storage_mode,
-            chunk_cache_preemption=chunk_cache_preemption,
-            max_chunk_bytes=max_chunk_bytes,
-            max_object_header_bytes=max_object_header_bytes,
-            max_metadata_cache_bytes=max_metadata_cache_bytes,
-            evict_on_close=evict_on_close,
-            allow_external_files=allow_external_files,
-            allow_external_links=allow_external_links,
-            external_base_dir=external_base_dir,
-            phony_dims=eff_phony,
-        )
+        try:
+            handle = NcFileHandle.open(
+                path,
+                chunk_cache_bytes=chunk_cache_bytes,
+                chunk_cache_slots=chunk_cache_slots,
+                lossy_metadata=lossy_metadata,
+                max_read_bytes=max_read_bytes,
+                num_threads=num_threads,
+                storage_mode=storage_mode,
+                chunk_cache_preemption=chunk_cache_preemption,
+                max_chunk_bytes=max_chunk_bytes,
+                max_object_header_bytes=max_object_header_bytes,
+                max_metadata_cache_bytes=max_metadata_cache_bytes,
+                evict_on_close=evict_on_close,
+                allow_external_files=allow_external_files,
+                allow_external_links=allow_external_links,
+                external_base_dir=external_base_dir,
+                phony_dims=eff_phony,
+            )
+        except BaseException:
+            with self._lock:
+                self._in_flight -= 1
+                self._opening.discard(key)
+                self._cond.notify_all()
+            raise
+
         with self._lock:
-            existing = self._handles.get(key)
-            if existing is not None:
-                self._handles.move_to_end(key)
-                return self._bind_owner_locked(owner, existing, bind_owner=bind_owner)
-            if owner is not None and bind_owner:
-                with owner._handle_lock:
-                    if owner._closed:
-                        raise RuntimeError("NetcdfRustDataStore is closed")
-                    if owner._pinned_handle is not None:
-                        return (
-                            owner._pinned_handle,
-                            owner._file_identity or identity,
-                            owner._handle_key or key,
-                        )
-            # Drop only unowned stale entries for the same path so active stores remain pinned.
-            for stale_key in [
-                k for k, ent in self._handles.items() if k[0] == path and not ent.owners
-            ]:
-                self._handles.pop(stale_key, None)
-            self._evict_locked(max(0, self._max - 1))
-            entry = _PoolEntry(key, identity, handle)
-            bound = self._bind_owner_locked(owner, entry, bind_owner=bind_owner)
-            if owner is None or entry.owners:
-                self._handles[key] = entry
-            return bound
+            try:
+                existing = self._handles.get(key)
+                if existing is not None:
+                    self._handles.move_to_end(key)
+                    return self._bind_owner_locked(owner, existing, bind_owner=bind_owner)
+                if owner is not None and bind_owner:
+                    with owner._handle_lock:
+                        if owner._closed:
+                            raise RuntimeError("NetcdfRustDataStore is closed")
+                        if owner._pinned_handle is not None:
+                            return (
+                                owner._pinned_handle,
+                                owner._file_identity or identity,
+                                owner._handle_key or key,
+                            )
+                # Drop only unowned stale entries for the same path so active stores remain pinned.
+                for stale_key in [
+                    k for k, ent in self._handles.items() if k[0] == path and not ent.owners
+                ]:
+                    self._handles.pop(stale_key, None)
+                self._evict_locked(max(0, self._max - 1))
+                entry = _PoolEntry(key, identity, handle)
+                bound = self._bind_owner_locked(owner, entry, bind_owner=bind_owner)
+                if owner is None or entry.owners:
+                    self._handles[key] = entry
+                return bound
+            finally:
+                self._in_flight -= 1
+                self._opening.discard(key)
+                self._cond.notify_all()
 
     def acquire(
         self,
@@ -379,6 +406,15 @@ _StoreParams = tuple[
     bool,
     int | None,
     int | None,
+    str,
+    float | None,
+    int | None,
+    int | None,
+    int | None,
+    bool,
+    bool,
+    bool,
+    str | None,
     str | None,
     _FileIdentity | None,
 ]
@@ -396,6 +432,15 @@ def _lazy_store(
     lossy_metadata: bool,
     max_read_bytes: int | None,
     num_threads: int | None,
+    storage_mode: str,
+    chunk_cache_preemption: float | None,
+    max_chunk_bytes: int | None,
+    max_object_header_bytes: int | None,
+    max_metadata_cache_bytes: int | None,
+    evict_on_close: bool,
+    allow_external_files: bool,
+    allow_external_links: bool,
+    external_base_dir: str | None,
     phony_dims: str | None,
     file_identity: _FileIdentity | None,
 ) -> NetcdfRustDataStore:
@@ -408,6 +453,15 @@ def _lazy_store(
         lossy_metadata,
         max_read_bytes,
         num_threads,
+        storage_mode,
+        chunk_cache_preemption,
+        max_chunk_bytes,
+        max_object_header_bytes,
+        max_metadata_cache_bytes,
+        evict_on_close,
+        allow_external_files,
+        allow_external_links,
+        external_base_dir,
         phony_dims,
         file_identity,
     )
@@ -424,6 +478,15 @@ def _lazy_store(
                 max_read_bytes=max_read_bytes,
                 num_threads=num_threads,
                 max_open_files=None,
+                storage_mode=storage_mode,
+                chunk_cache_preemption=chunk_cache_preemption,
+                max_chunk_bytes=max_chunk_bytes,
+                max_object_header_bytes=max_object_header_bytes,
+                max_metadata_cache_bytes=max_metadata_cache_bytes,
+                evict_on_close=evict_on_close,
+                allow_external_files=allow_external_files,
+                allow_external_links=allow_external_links,
+                external_base_dir=external_base_dir,
                 phony_dims=phony_dims,
                 pool=_POOL,
                 file_identity=file_identity,
@@ -441,6 +504,15 @@ _BackendArrayState = tuple[
     bool,
     int | None,
     int | None,
+    str,
+    float | None,
+    int | None,
+    int | None,
+    int | None,
+    bool,
+    bool,
+    bool,
+    str | None,
     str | None,
     _FileIdentity | None,
     str,
@@ -486,6 +558,15 @@ class NetcdfRustBackendArray(BackendArray):
             self.datastore._lossy_metadata,
             self.datastore._max_read_bytes,
             self.datastore._num_threads,
+            self.datastore._storage_mode,
+            self.datastore._chunk_cache_preemption,
+            self.datastore._max_chunk_bytes,
+            self.datastore._max_object_header_bytes,
+            self.datastore._max_metadata_cache_bytes,
+            self.datastore._evict_on_close,
+            self.datastore._allow_external_files,
+            self.datastore._allow_external_links,
+            self.datastore._external_base_dir,
             self.datastore._phony_dims,
             self.datastore._file_identity,
             self.var_name,
@@ -502,6 +583,15 @@ class NetcdfRustBackendArray(BackendArray):
             lossy_metadata,
             max_read_bytes,
             num_threads,
+            storage_mode,
+            chunk_cache_preemption,
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            evict_on_close,
+            allow_external_files,
+            allow_external_links,
+            external_base_dir,
             phony_dims,
             file_identity,
             var_name,
@@ -519,6 +609,15 @@ class NetcdfRustBackendArray(BackendArray):
             lossy_metadata,
             max_read_bytes,
             num_threads,
+            storage_mode,
+            chunk_cache_preemption,
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            evict_on_close,
+            allow_external_files,
+            allow_external_links,
+            external_base_dir,
             phony_dims,
             file_identity,
         )
@@ -697,6 +796,15 @@ class NetcdfRustDataStore(AbstractDataStore):
             max_read_bytes=eff_max_read,
             num_threads=eff_threads,
             max_open_files=max_open_files,
+            storage_mode=eff_mode,
+            chunk_cache_preemption=eff_w0,
+            max_chunk_bytes=eff_max_chunk,
+            max_object_header_bytes=eff_max_hdr,
+            max_metadata_cache_bytes=eff_max_meta,
+            evict_on_close=bool(evict_on_close),
+            allow_external_files=bool(allow_external_files),
+            allow_external_links=bool(allow_external_links),
+            external_base_dir=eff_ext_dir,
             phony_dims=eff_phony,
             pool=pool,
             file_identity=identity,
@@ -716,6 +824,15 @@ class NetcdfRustDataStore(AbstractDataStore):
         max_read_bytes: int | None,
         num_threads: int | None,
         max_open_files: int | None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
         phony_dims: str | None,
         pool: FileHandlePool | None,
         file_identity: _FileIdentity | None,
@@ -730,6 +847,15 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._max_read_bytes = max_read_bytes
         self._num_threads = num_threads
         self._max_open_files = max_open_files
+        self._storage_mode = storage_mode
+        self._chunk_cache_preemption = chunk_cache_preemption
+        self._max_chunk_bytes = max_chunk_bytes
+        self._max_object_header_bytes = max_object_header_bytes
+        self._max_metadata_cache_bytes = max_metadata_cache_bytes
+        self._evict_on_close = evict_on_close
+        self._allow_external_files = allow_external_files
+        self._allow_external_links = allow_external_links
+        self._external_base_dir = external_base_dir
         self._phony_dims = phony_dims
         self._pool = pool
         self._file_identity = file_identity
@@ -796,6 +922,15 @@ class NetcdfRustDataStore(AbstractDataStore):
             lossy_metadata=self._lossy_metadata,
             max_read_bytes=self._max_read_bytes,
             num_threads=self._num_threads,
+            storage_mode=self._storage_mode,
+            chunk_cache_preemption=self._chunk_cache_preemption,
+            max_chunk_bytes=self._max_chunk_bytes,
+            max_object_header_bytes=self._max_object_header_bytes,
+            max_metadata_cache_bytes=self._max_metadata_cache_bytes,
+            evict_on_close=self._evict_on_close,
+            allow_external_files=self._allow_external_files,
+            allow_external_links=self._allow_external_links,
+            external_base_dir=self._external_base_dir,
             phony_dims=self._phony_dims,
             expected_identity=self._file_identity,
             bind_owner=True,
@@ -1552,6 +1687,8 @@ def _detect_concat_dim(
     store: Any,
     concat_dim: str | None,
     combine: str,
+    *,
+    group_path: str | None = None,
 ) -> str:
     if concat_dim is not None:
         return concat_dim
@@ -1569,11 +1706,23 @@ def _detect_concat_dim(
     if len(varying) == 1:
         return varying[0]
 
-    time_coords = store.cf_time_coordinates()
-    if time_coords and time_coords[0]:
-        time_dims = {entry["dimension"] for entry in time_coords[0]}
-        if len(time_dims) == 1:
-            return next(iter(time_dims))
+    if group_path is None or group_path.strip("/") == "":
+        time_coords = store.cf_time_coordinates()
+        if time_coords and time_coords[0]:
+            time_dims = {entry["dimension"] for entry in time_coords[0]}
+            if len(time_dims) == 1:
+                return next(iter(time_dims))
+    else:
+        sub_time_dims: set[str] = set()
+        for vname, vdims, _vshape, _vdtype, vattrs, *_extra in metas[0][3]:
+            if len(vdims) != 1 or vdims[0] != vname:
+                continue
+            units = vattrs.get("units")
+            cal = str(vattrs.get("calendar", "standard"))
+            if isinstance(units, str) and " since " in units.lower() and cal.lower() != "none":
+                sub_time_dims.add(vdims[0])
+        if len(sub_time_dims) == 1:
+            return next(iter(sub_time_dims))
 
     unlim = [dname for dname, _dsize, is_unlim in metas[0][2] if is_unlim]
     if len(unlim) == 1:
@@ -1679,17 +1828,24 @@ def _sort_files_by_coord(
         vname, vdims, vshape, _vdtype, vattrs, *_extra = vars_map[concat_dim]
         if list(vdims) != [concat_dim] or len(vshape) != 1 or int(vshape[0]) == 0:
             return None
-        raw0 = np.asarray(
+        raw_arr = np.asarray(
             store.read_concat_slice(vname, 0, file_lengths, [("i", offset)])
-        ).item()
+        )
+        if str(vattrs.get("_Unsigned", "")).strip().lower() == "true" and raw_arr.dtype.kind == "i":
+            raw_arr = raw_arr.view(np.dtype(f"u{raw_arr.dtype.itemsize}"))
+        coord_val = float(raw_arr.item())
+        if "scale_factor" in vattrs:
+            coord_val *= float(np.asarray(vattrs["scale_factor"]).item())
+        if "add_offset" in vattrs:
+            coord_val += float(np.asarray(vattrs["add_offset"]).item())
         offset += file_lengths[idx]
         units = vattrs.get("units")
         cal = str(vattrs.get("calendar", "standard"))
         if isinstance(units, str) and " since " in units.lower() and cal.lower() != "none":
-            ts = decode_cf_times([float(raw0)], units, cal)[0]
+            ts = decode_cf_times([coord_val], units, cal)[0]
             keys.append((0, ts, idx))
         else:
-            keys.append((1, float(raw0), idx))
+            keys.append((1, coord_val, idx))
 
     if len({k[0] for k in keys}) != 1:
         return None

@@ -8,12 +8,12 @@ use netcdf_core::{
 };
 use netcdf_reader::{
     complex_compound_kind, CfDecodedArray, ChunkManifest, ComplexKind, ConsistencyPolicy,
-    FileLockingMode, FilesystemExternalLinkResolver, GuardError, IoRetryPolicy, ManifestLayout,
-    NcByteOrder, NcFile, NcMetadataMode, NcOpenOptions, NcReadable, NcVariableStorageMeta,
+    FileLockingMode, FilesystemExternalLinkResolver, IoRetryPolicy, ManifestLayout, NcByteOrder,
+    NcFile, NcMetadataMode, NcOpenOptions, NcReadable, NcVariableStorageMeta,
 };
 use numpy::{IntoPyArray, PyArray1, PyArrayDescrMethods};
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyKeyError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyTuple};
 
@@ -497,6 +497,10 @@ fn read_complex_py<'py>(
     bytes_to_numpy_array(py, &raw, dtype_descr, out_shape)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards file handle, selection, shape, threading, and compound decode mode"
+)]
 fn read_structured_or_dict_py<'py>(
     py: Python<'py>,
     file: &Arc<NcFile>,
@@ -986,46 +990,42 @@ fn vars_to_py_list<'py>(
     }
 }
 
-/// Zero-copy owner pinning a read-only C-contiguous Python buffer (`bytes`,
-/// read-only `memoryview`, read-only `ndarray`) for the lifetime of `NcFile`.
-struct PyReadonlyBufferOwner {
-    raw: Box<pyo3::ffi::Py_buffer>,
+/// Zero-copy owner pinning an exact, provably immutable Python `bytes` object
+/// for the lifetime of `NcFile`.
+struct PyBytesOwner {
+    obj: Option<Py<PyBytes>>,
+    ptr: *const u8,
+    len: usize,
 }
 
-// SAFETY: `PyObject_GetBuffer` with `PyBUF_CONTIG_RO` succeeds only on read-only,
-// C-contiguous buffers and increments the exporter's reference count / export
-// lock until `PyBuffer_Release` runs inside `Python::attach` on `Drop`.
-unsafe impl Send for PyReadonlyBufferOwner {}
-// SAFETY: Shared references only expose an immutable byte slice over memory
-// pinned read-only by the Python buffer export protocol.
-unsafe impl Sync for PyReadonlyBufferOwner {}
+// SAFETY: Exact CPython `bytes` instances (`PyBytes_CheckExact`) are immutable
+// for their entire lifetime, and `Py<PyBytes>` is `Send + Sync` in PyO3.
+unsafe impl Send for PyBytesOwner {}
+// SAFETY: Shared references only expose an immutable byte slice backed by an
+// exact, immutable `PyBytes` allocation kept alive until `Drop`.
+unsafe impl Sync for PyBytesOwner {}
 
-impl AsRef<[u8]> for PyReadonlyBufferOwner {
+impl AsRef<[u8]> for PyBytesOwner {
     fn as_ref(&self) -> &[u8] {
-        let len = usize::try_from(self.raw.len).unwrap_or(0);
-        if len == 0 || self.raw.buf.is_null() {
+        if self.len == 0 || self.ptr.is_null() {
             return &[];
         }
-        // SAFETY: `PyObject_GetBuffer(..., PyBUF_CONTIG_RO)` succeeded and keeps
-        // `raw.buf` valid and immutable for `raw.len` bytes until `Drop`.
-        unsafe { std::slice::from_raw_parts(self.raw.buf.cast::<u8>(), len) }
+        // SAFETY: `self.obj` keeps the exact immutable `PyBytes` buffer alive
+        // for `self.len` bytes at `self.ptr` until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
-impl Drop for PyReadonlyBufferOwner {
+impl Drop for PyBytesOwner {
     fn drop(&mut self) {
-        Python::attach(|_py| {
-            // SAFETY: `self.raw` was initialized by a successful `PyObject_GetBuffer`
-            // call and has not yet been released.
-            unsafe {
-                pyo3::ffi::PyBuffer_Release(&mut *self.raw);
-            }
-        });
+        if let Some(obj) = self.obj.take() {
+            Python::attach(|_py| drop(obj));
+        }
     }
 }
 
 enum BytesOwner {
-    BorrowedPy(PyReadonlyBufferOwner),
+    BorrowedPy(PyBytesOwner),
     Copied(Vec<u8>),
 }
 
@@ -1039,28 +1039,20 @@ impl AsRef<[u8]> for BytesOwner {
 }
 
 fn acquire_bytes_owner(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<BytesOwner> {
-    // SAFETY: `Py_buffer` is a plain C struct whose all-zero bit pattern is valid
-    // before `PyObject_GetBuffer` initializes it.
-    let mut raw = Box::new(unsafe { std::mem::zeroed::<pyo3::ffi::Py_buffer>() });
-    // SAFETY: `data` is a live Python object for the duration of this GIL/attached
-    // call, and `raw` points to a zeroed `Py_buffer` on the heap.
-    let rc = unsafe {
-        pyo3::ffi::PyObject_GetBuffer(data.as_ptr(), &mut *raw, pyo3::ffi::PyBUF_CONTIG_RO)
-    };
-    if rc == 0 {
-        if raw.readonly != 0 && raw.len >= 0 {
-            return Ok(BytesOwner::BorrowedPy(PyReadonlyBufferOwner { raw }));
-        }
-        // SAFETY: `PyObject_GetBuffer` returned 0, so we must release before falling back.
-        unsafe {
-            pyo3::ffi::PyBuffer_Release(&mut *raw);
-        }
-    } else {
-        // SAFETY: `PyObject_GetBuffer` failed with a Python exception (typically
-        // BufferError for writable bytearray); clear before trying the copy path.
-        unsafe {
-            pyo3::ffi::PyErr_Clear();
-        }
+    // Only exact `bytes` instances are provably immutable; read-only views over
+    // mutable backing stores (such as `memoryview(bytearray).toreadonly()` or
+    // read-only NumPy views) can still be mutated via the original owner and
+    // must be copied. Plain writable `bytearray` also goes through the copy path.
+    if let Ok(exact_bytes) = data.cast_exact::<PyBytes>() {
+        let slice = exact_bytes.as_bytes();
+        let ptr = slice.as_ptr();
+        let len = slice.len();
+        let obj = exact_bytes.clone().unbind();
+        return Ok(BytesOwner::BorrowedPy(PyBytesOwner {
+            obj: Some(obj),
+            ptr,
+            len,
+        }));
     }
     let buf = PyBuffer::<u8>::get(data)?;
     Ok(BytesOwner::Copied(buf.to_vec(py)?))

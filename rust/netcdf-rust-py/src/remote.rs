@@ -118,8 +118,8 @@ pub(crate) fn remote_stats_to_dict<'py>(
     Ok(d.unbind())
 }
 
-fn py_range_err(message: String) -> hdf5_error::Error {
-    hdf5_error::Error::Io(std::io::Error::other(message))
+fn py_range_err(err: PyErr) -> hdf5_error::Error {
+    hdf5_error::Error::Io(crate::exceptions::wrap_py_err_in_io(err))
 }
 
 #[expect(
@@ -244,22 +244,18 @@ pub(crate) fn from_range_reader_impl(
         total_len,
         move |offset: u64, len: usize| {
             Python::attach(|py| -> hdf5_error::Result<Vec<u8>> {
-                let result = reader_arc
-                    .call1(py, (offset, len))
-                    .map_err(|err| py_range_err(err.to_string()))?;
+                let result = reader_arc.call1(py, (offset, len)).map_err(py_range_err)?;
                 let bound = result.bind(py);
                 let bytes: Vec<u8> = if let Ok(py_bytes) = bound.cast::<PyBytes>() {
                     py_bytes.as_bytes().to_vec()
                 } else if let Ok(coerced) = bound.call_method0("tobytes") {
                     coerced
                         .cast::<PyBytes>()
-                        .map_err(|err| py_range_err(err.to_string()))?
+                        .map_err(|err| py_range_err(err.into()))?
                         .as_bytes()
                         .to_vec()
                 } else {
-                    bound
-                        .extract::<Vec<u8>>()
-                        .map_err(|err| py_range_err(err.to_string()))?
+                    bound.extract::<Vec<u8>>().map_err(py_range_err)?
                 };
                 Ok(bytes)
             })
