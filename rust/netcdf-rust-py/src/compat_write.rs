@@ -6,21 +6,36 @@ use std::sync::Mutex;
 
 use netcdf_core::{
     NcAttrValue, NcAttribute, NcCompoundField, NcEnumMember, NcIntegerValue, NcType,
+    NC_FILL_DOUBLE, NC_FILL_FLOAT,
 };
 use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
-    replace_file_with_retry, AppendVarSlice, AppendVariableSpec, AtomicReplacePolicy, DimensionId,
-    H5FilterDescription, Nc4Appender, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions,
-    QuantizeConfig, QuantizeMode, VariableId,
+    quantize_f32_le_in_place, quantize_f64_le_in_place, replace_file_with_retry, AppendVarSlice,
+    AppendVariableSpec, AtomicReplacePolicy, DimensionId, H5FilterDescription, Nc4Appender,
+    NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeFloatType,
+    QuantizeMode, VariableId,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-use crate::ops::parse_nc_type_name;
+use crate::exceptions::{guard_err_to_py, io_err_to_py};
+use crate::ops::{extract_untagged_attr_value, parse_nc_type_name};
 
 fn writer_err_to_py(err: netcdf_ops::writer::Error) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    use netcdf_ops::writer::Error as WriterError;
+    let msg = err.to_string();
+    match &err {
+        WriterError::Io(io_err) => io_err_to_py(io_err, msg),
+        WriterError::Guard(guard) => guard_err_to_py(guard, msg),
+        WriterError::TypeMismatch { .. } => PyTypeError::new_err(msg),
+        WriterError::Core(_)
+        | WriterError::InvalidDefinition(_)
+        | WriterError::DataLengthMismatch { .. }
+        | WriterError::RequiresNetcdf4 { .. }
+        | WriterError::FormatCapacityExceeded { .. }
+        | WriterError::UnsupportedFeature(_) => PyValueError::new_err(msg),
+    }
 }
 
 fn parse_write_format(raw: &str) -> PyResult<NcWriteFormat> {
@@ -157,6 +172,20 @@ fn parse_dtype_spec(obj: &Bound<'_, PyAny>) -> PyResult<NcType> {
                 base: Box::new(base),
             })
         }
+        "array" => {
+            let base_obj = dict
+                .get_item("base")?
+                .ok_or_else(|| PyValueError::new_err("array dtype missing 'base'"))?;
+            let base = parse_dtype_spec(&base_obj)?;
+            let dims: Vec<u64> = dict
+                .get_item("dims")?
+                .ok_or_else(|| PyValueError::new_err("array dtype missing 'dims'"))?
+                .extract()?;
+            Ok(NcType::Array {
+                base: Box::new(base),
+                dims,
+            })
+        }
         other => Err(PyValueError::new_err(format!(
             "unsupported user-defined dtype kind '{other}'"
         ))),
@@ -186,31 +215,7 @@ fn extract_typed_attr(
                 "unsupported attribute dtype tag '{other}' for '{name}'"
             )));
         }
-        None => {
-            if let Ok(s) = value.extract::<String>() {
-                NcAttrValue::Chars(s)
-            } else if let Ok(v) = value.extract::<Vec<String>>() {
-                NcAttrValue::Strings(v)
-            } else if let Ok(b) = value.extract::<bool>() {
-                NcAttrValue::Bytes(vec![i8::from(b)])
-            } else if let Ok(i) = value.extract::<i64>() {
-                if let Ok(i32v) = i32::try_from(i) {
-                    NcAttrValue::Ints(vec![i32v])
-                } else {
-                    NcAttrValue::Int64s(vec![i])
-                }
-            } else if let Ok(f) = value.extract::<f64>() {
-                NcAttrValue::Doubles(vec![f])
-            } else if let Ok(vs) = value.extract::<Vec<i64>>() {
-                NcAttrValue::Int64s(vs)
-            } else if let Ok(vs) = value.extract::<Vec<f64>>() {
-                NcAttrValue::Doubles(vs)
-            } else {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported attribute value for '{name}'"
-                )));
-            }
-        }
+        None => extract_untagged_attr_value(value, true, true)?,
     };
     Ok(NcAttribute { name, value: val })
 }
@@ -454,9 +459,9 @@ fn add_variable_from_dict(
         .filter(|o| !o.is_none())
         .map(|o| o.extract::<bool>())
         .transpose()?;
-    if let Some(shuffle) = eff_shuffle {
+    if let Some(true) = eff_shuffle {
         builder
-            .set_variable_shuffle(vid, shuffle)
+            .set_variable_shuffle(vid, true)
             .map_err(writer_err_to_py)?;
     }
     if let Some(level) = vd
@@ -469,14 +474,14 @@ fn add_variable_from_dict(
             .set_variable_deflate(vid, Some(level), eff_shuffle.unwrap_or(false))
             .map_err(writer_err_to_py)?;
     }
-    if let Some(fletcher32) = vd
+    if let Some(true) = vd
         .get_item("fletcher32")?
         .filter(|o| !o.is_none())
         .map(|o| o.extract::<bool>())
         .transpose()?
     {
         builder
-            .set_variable_fletcher32(vid, fletcher32)
+            .set_variable_fletcher32(vid, true)
             .map_err(writer_err_to_py)?;
     }
     if let Some(true) = vd
@@ -726,26 +731,164 @@ fn write_nc_dataset_spec<'py>(
     Ok(out_path_ret.into_pyobject(py)?.into_any().unbind())
 }
 
+fn decode_fill_attr_from_le(dtype: &NcType, raw: &[u8]) -> PyResult<Option<NcAttrValue>> {
+    macro_rules! one {
+        ($ty:ty, $n:expr, $conv:expr, $var:ident) => {{
+            let vals = decode_le_vec::<$ty, $n>(raw, $conv)?;
+            if vals.len() != 1 {
+                return Err(PyValueError::new_err("fill value must contain one scalar"));
+            }
+            Ok(Some(NcAttrValue::$var(vals)))
+        }};
+    }
+    match dtype {
+        NcType::Byte => one!(i8, 1, i8::from_le_bytes, Bytes),
+        NcType::UByte => one!(u8, 1, u8::from_le_bytes, UBytes),
+        NcType::Short => one!(i16, 2, i16::from_le_bytes, Shorts),
+        NcType::UShort => one!(u16, 2, u16::from_le_bytes, UShorts),
+        NcType::Int => one!(i32, 4, i32::from_le_bytes, Ints),
+        NcType::UInt => one!(u32, 4, u32::from_le_bytes, UInts),
+        NcType::Int64 => one!(i64, 8, i64::from_le_bytes, Int64s),
+        NcType::UInt64 => one!(u64, 8, u64::from_le_bytes, UInt64s),
+        NcType::Float => one!(f32, 4, f32::from_le_bytes, Floats),
+        NcType::Double => one!(f64, 8, f64::from_le_bytes, Doubles),
+        _ => Ok(None),
+    }
+}
+
+struct QuantizeState {
+    dtype: NcType,
+    config: QuantizeConfig,
+    exempt_f32: Vec<u32>,
+    exempt_f64: Vec<u64>,
+}
+
+impl QuantizeState {
+    fn new(
+        dtype: &NcType,
+        config: QuantizeConfig,
+        no_fill: bool,
+        fill_value_le: Option<&[u8]>,
+        attrs: &[NcAttribute],
+    ) -> PyResult<Self> {
+        let mut exempt_f32 = Vec::new();
+        let mut exempt_f64 = Vec::new();
+        match dtype {
+            NcType::Float => {
+                config
+                    .validate(QuantizeFloatType::F32)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                if let Some(raw) = fill_value_le {
+                    if let Ok(arr) = <[u8; 4]>::try_from(raw) {
+                        exempt_f32.push(f32::from_le_bytes(arr).to_bits());
+                    }
+                } else if !no_fill {
+                    exempt_f32.push(NC_FILL_FLOAT.to_bits());
+                }
+                for attr in attrs {
+                    if attr.name == "_FillValue" || attr.name == "missing_value" {
+                        match &attr.value {
+                            NcAttrValue::Floats(vals) => {
+                                exempt_f32.extend(vals.iter().map(|v| v.to_bits()));
+                            }
+                            NcAttrValue::Doubles(vals) => {
+                                exempt_f32.extend(vals.iter().map(|v| (*v as f32).to_bits()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            NcType::Double => {
+                config
+                    .validate(QuantizeFloatType::F64)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                if let Some(raw) = fill_value_le {
+                    if let Ok(arr) = <[u8; 8]>::try_from(raw) {
+                        exempt_f64.push(f64::from_le_bytes(arr).to_bits());
+                    }
+                } else if !no_fill {
+                    exempt_f64.push(NC_FILL_DOUBLE.to_bits());
+                }
+                for attr in attrs {
+                    if attr.name == "_FillValue" || attr.name == "missing_value" {
+                        match &attr.value {
+                            NcAttrValue::Doubles(vals) => {
+                                exempt_f64.extend(vals.iter().map(|v| v.to_bits()));
+                            }
+                            NcAttrValue::Floats(vals) => {
+                                exempt_f64.extend(vals.iter().map(|v| f64::from(*v).to_bits()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "quantization requires float or double variable, got {other:?}"
+                )));
+            }
+        }
+        Ok(Self {
+            dtype: dtype.clone(),
+            config,
+            exempt_f32,
+            exempt_f64,
+        })
+    }
+
+    fn apply(&self, le_bytes: &mut [u8], element_offset: u64) -> PyResult<()> {
+        match self.dtype {
+            NcType::Float => {
+                quantize_f32_le_in_place(le_bytes, &self.config, element_offset, &self.exempt_f32)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))
+            }
+            NcType::Double => {
+                quantize_f64_le_in_place(le_bytes, &self.config, element_offset, &self.exempt_f64)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+struct EditorInner {
+    appender: Option<Nc4Appender<File>>,
+    quantized: BTreeMap<String, QuantizeState>,
+}
+
 /// In-place NetCDF-4 editor wrapping `Nc4Appender` for `mode="r+"` / `mode="a"`
 /// updates without rewriting untouched variable chunks.
 #[pyclass(frozen, module = "netcdfrust._netcdfrust_rs")]
 pub(crate) struct Nc4Editor {
-    inner: Mutex<Option<Nc4Appender<File>>>,
+    inner: Mutex<EditorInner>,
 }
 
 impl Nc4Editor {
-    fn with_appender<R>(
+    fn with_editor<R>(
         &self,
-        f: impl FnOnce(&mut Nc4Appender<File>) -> PyResult<R>,
+        f: impl FnOnce(&mut Nc4Appender<File>, &mut BTreeMap<String, QuantizeState>) -> PyResult<R>,
     ) -> PyResult<R> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
-        let app = guard
+        let EditorInner {
+            appender,
+            quantized,
+        } = &mut *guard;
+        let app = appender
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("Nc4Editor is closed"))?;
-        f(app)
+        f(app, quantized)
+    }
+
+    fn with_appender<R>(
+        &self,
+        f: impl FnOnce(&mut Nc4Appender<File>) -> PyResult<R>,
+    ) -> PyResult<R> {
+        self.with_editor(|app, _q| f(app))
     }
 }
 
@@ -755,7 +898,10 @@ impl Nc4Editor {
     fn open(path: &str) -> PyResult<Self> {
         let app = Nc4Appender::open_path(path).map_err(writer_err_to_py)?;
         Ok(Self {
-            inner: Mutex::new(Some(app)),
+            inner: Mutex::new(EditorInner {
+                appender: Some(app),
+                quantized: BTreeMap::new(),
+            }),
         })
     }
 
@@ -783,6 +929,8 @@ impl Nc4Editor {
         fletcher32=false,
         no_fill=false,
         fill_value_le=None,
+        quantize_digits=None,
+        quantize_mode=None,
         attrs=None,
     ))]
     #[expect(
@@ -801,6 +949,8 @@ impl Nc4Editor {
         fletcher32: bool,
         no_fill: bool,
         fill_value_le: Option<Vec<u8>>,
+        quantize_digits: Option<u8>,
+        quantize_mode: Option<&str>,
         attrs: Option<&Bound<'_, PyList>>,
     ) -> PyResult<()> {
         let dtype = parse_dtype_spec(dtype_spec)?;
@@ -810,6 +960,41 @@ impl Nc4Editor {
                 let (aname, dt, val) = extract_attr_tuple(&item)?;
                 parsed_attrs.push(extract_typed_attr(aname, dt.as_deref(), &val)?);
             }
+        }
+        if let Some(raw) = fill_value_le.as_deref() {
+            if !parsed_attrs.iter().any(|a| a.name == "_FillValue") {
+                if let Some(fv_attr) = decode_fill_attr_from_le(&dtype, raw)? {
+                    parsed_attrs.push(NcAttribute {
+                        name: "_FillValue".to_string(),
+                        value: fv_attr,
+                    });
+                }
+            }
+        }
+        let qstate = if let Some(digits) = quantize_digits {
+            let mode = parse_quantize_mode(quantize_mode.unwrap_or("bitgroom"))?;
+            let qcfg = QuantizeConfig::new(mode, digits);
+            let st = QuantizeState::new(
+                &dtype,
+                qcfg,
+                no_fill,
+                fill_value_le.as_deref(),
+                &parsed_attrs,
+            )?;
+            let attr_name = mode.netcdf_attr_name();
+            if !parsed_attrs.iter().any(|a| a.name == attr_name) {
+                parsed_attrs.push(NcAttribute {
+                    name: attr_name.to_string(),
+                    value: NcAttrValue::Ints(vec![i32::from(digits)]),
+                });
+            }
+            Some(st)
+        } else {
+            None
+        };
+        let mut init_bytes = raw_le_bytes;
+        if let (Some(st), Some(buf)) = (&qstate, init_bytes.as_mut()) {
+            st.apply(buf, 0)?;
         }
         let spec = AppendVariableSpec {
             name: name.to_string(),
@@ -828,9 +1013,14 @@ impl Nc4Editor {
             fill_value_le,
             attributes: parsed_attrs,
         };
-        self.with_appender(|app| {
-            app.add_variable_raw_le(&spec, raw_le_bytes.as_deref())
-                .map_err(writer_err_to_py)
+        let qkey = name.trim_matches('/').to_string();
+        self.with_editor(|app, quantized| {
+            app.add_variable_raw_le(&spec, init_bytes.as_deref())
+                .map_err(writer_err_to_py)?;
+            if let Some(st) = qstate {
+                quantized.insert(qkey, st);
+            }
+            Ok(())
         })
     }
 
@@ -840,10 +1030,14 @@ impl Nc4Editor {
         dtype_spec: &Bound<'_, PyAny>,
         origin: Vec<u64>,
         shape: Vec<u64>,
-        raw_le_bytes: Vec<u8>,
+        mut raw_le_bytes: Vec<u8>,
     ) -> PyResult<()> {
         let dtype = parse_dtype_spec(dtype_spec)?;
-        self.with_appender(|app| {
+        let qkey = name.trim_matches('/').to_string();
+        self.with_editor(|app, quantized| {
+            if let Some(st) = quantized.get(&qkey) {
+                st.apply(&mut raw_le_bytes, 0)?;
+            }
             app.write_region_bytes(name, dtype, &origin, &shape, &raw_le_bytes)
                 .map_err(writer_err_to_py)
         })
@@ -859,7 +1053,13 @@ impl Nc4Editor {
         for (vname, dt_obj, raw) in entries {
             parsed.push((vname, parse_dtype_spec(&dt_obj)?, raw));
         }
-        self.with_appender(|app| {
+        self.with_editor(|app, quantized| {
+            for (vname, _dt, raw) in &mut parsed {
+                let qkey = vname.trim_matches('/');
+                if let Some(st) = quantized.get(qkey) {
+                    st.apply(raw, 0)?;
+                }
+            }
             let slices: Vec<AppendVarSlice<'_>> = parsed
                 .iter()
                 .map(|(vname, dt, raw)| AppendVarSlice::from_le_bytes(vname, dt.clone(), raw))
@@ -908,7 +1108,8 @@ impl Nc4Editor {
             .inner
             .lock()
             .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
-        if let Some(app) = guard.take() {
+        guard.quantized.clear();
+        if let Some(app) = guard.appender.take() {
             let _ = app.finish().map_err(writer_err_to_py)?;
         }
         Ok(())

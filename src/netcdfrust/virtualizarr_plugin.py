@@ -24,7 +24,7 @@ _ZARR_V3_DTYPES: dict[str, str] = {
     "u8": "uint64",
     "f4": "float32",
     "f8": "float64",
-    "S1": "bytes1",
+    "S1": "S1",
 }
 
 _MULTI_BYTE_DTYPES = frozenset({"i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"})

@@ -1,7 +1,9 @@
 //! Typed Python exception hierarchy and lossless error conversion from
 //! `netcdf-reader` / `hdf5-reader` errors.
 
+use std::fmt;
 use std::io::ErrorKind;
+use std::sync::Mutex;
 
 use netcdf_reader::{Error as NcError, GuardError};
 use pyo3::create_exception;
@@ -66,7 +68,37 @@ create_exception!(
     "Raised when a requested attribute does not exist."
 );
 
-fn io_err_to_py(io_err: &std::io::Error, msg: String) -> PyErr {
+struct PyErrCarrier(Mutex<Option<PyErr>>);
+
+impl fmt::Debug for PyErrCarrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PyErrCarrier")
+    }
+}
+
+impl fmt::Display for PyErrCarrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Python callback exception")
+    }
+}
+
+impl std::error::Error for PyErrCarrier {}
+
+/// Wrap a Python exception inside `std::io::Error` so it survives Rust reader
+/// error propagation (including `KeyboardInterrupt`) without flattening.
+pub(crate) fn wrap_py_err_in_io(err: PyErr) -> std::io::Error {
+    std::io::Error::other(PyErrCarrier(Mutex::new(Some(err))))
+}
+
+fn take_py_err_from_io(io_err: &std::io::Error) -> Option<PyErr> {
+    let carrier = io_err.get_ref()?.downcast_ref::<PyErrCarrier>()?;
+    carrier.0.lock().ok()?.take()
+}
+
+pub(crate) fn io_err_to_py(io_err: &std::io::Error, msg: String) -> PyErr {
+    if let Some(py_err) = take_py_err_from_io(io_err) {
+        return py_err;
+    }
     match io_err.kind() {
         ErrorKind::NotFound => PyFileNotFoundError::new_err(msg),
         ErrorKind::PermissionDenied => PyPermissionError::new_err(msg),
@@ -128,7 +160,7 @@ fn hdf5_err_to_py(err: &netcdf_reader::hdf5_error::Error, full_msg: String) -> P
     }
 }
 
-fn guard_err_to_py(guard: &GuardError, msg: String) -> PyErr {
+pub(crate) fn guard_err_to_py(guard: &GuardError, msg: String) -> PyErr {
     match guard {
         GuardError::InvalidPolicy(_) => PyValueError::new_err(msg),
         GuardError::Io(io_err) => io_err_to_py(io_err, msg),
