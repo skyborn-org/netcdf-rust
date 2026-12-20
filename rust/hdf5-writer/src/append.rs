@@ -16,11 +16,11 @@ use crate::{
     align_u64, checked_add_u64, checked_mul_u64, checked_usize, compound_member_offset_size,
     copy_chunk_rows, datatype_element_size, encode_attribute_message,
     encode_btree_v1_chunk_index_abs, encode_dataset_header_raw, encode_global_heap,
-    encode_hard_link_message, encode_object_header_v2, encode_superblock_with_version,
-    expected_data_len, increment_row_major_index, pad_sink_to, parent_path, path_basename,
-    plan_attribute_list, row_major_strides, validate_writer_filters_raw, AllocTime,
-    AttributeBuilder, ChunkLocation, HeaderMessage, HeapLayout, PlannedLayout, MSG_ATTRIBUTE_INFO,
-    MSG_FLAG_SHARED, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+    encode_superblock_with_version, expected_data_len, increment_row_major_index, pad_sink_to,
+    parent_path, path_basename, plan_attribute_list, row_major_strides,
+    validate_writer_filters_raw, AllocTime, AttributeBuilder, ChunkLocation, HeaderMessage,
+    HeapLayout, PlannedLayout, MSG_ATTRIBUTE_INFO, MSG_FLAG_SHARED, SUPERBLOCK_V2_SIZE,
+    UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
@@ -882,7 +882,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         // Relocate parent group header with the new hard link appended.
         let parent_key = parent_path(&key).unwrap_or("").to_string();
         let link_name = path_basename(&key).to_string();
-        let link_payload = encode_hard_link_message(&link_name, dataset_addr)?;
+        let link_payload = self.encode_group_link_message(&parent_key, &link_name, dataset_addr)?;
         self.append_group_message(&parent_key, MSG_LINK, link_payload)?;
 
         // Re-index the newly written dataset header for subsequent operations.
@@ -1403,11 +1403,18 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 format!("{current}/{component}")
             };
             if !self.groups.contains_key(&next) {
+                let parent_track_order = self
+                    .groups
+                    .get(&current)
+                    .is_some_and(|g| g.header.track_order);
+                let link_info_msg =
+                    crate::encode_link_info_message_with_order(parent_track_order, 0);
                 let messages = vec![
-                    HeaderMessage::new(MSG_LINK_INFO, crate::encode_link_info_message()),
+                    HeaderMessage::new(MSG_LINK_INFO, link_info_msg),
                     HeaderMessage::new(0x0a, crate::encode_group_info_message()),
                 ];
-                let header = encode_object_header_v2(&messages)?;
+                let header =
+                    crate::encode_object_header_v2_with_order(&messages, parent_track_order)?;
                 let addr = align_u64(self.eof, 8);
                 self.file.seek(SeekFrom::Start(addr))?;
                 self.file.write_all(&header)?;
@@ -1421,7 +1428,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     )?,
                     8,
                 );
-                let link_payload = encode_hard_link_message(component, addr)?;
+                let link_payload = self.encode_group_link_message(&current, component, addr)?;
                 self.append_group_message(&current, MSG_LINK, link_payload)?;
                 let mut visited = BTreeSet::new();
                 let mut dummy_ds = BTreeMap::new();
@@ -1440,6 +1447,38 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         Ok(())
     }
 
+    fn encode_group_link_message(
+        &self,
+        group_key: &str,
+        link_name: &str,
+        target_addr: u64,
+    ) -> Result<Vec<u8>> {
+        let next_co = self.groups.get(group_key).and_then(|group| {
+            group
+                .header
+                .messages
+                .iter()
+                .find(|m| m.type_id == MSG_LINK_INFO)
+                .and_then(|m| {
+                    if m.payload.len() >= 10 && m.payload[0] == 0 && (m.payload[1] & 0x01) != 0 {
+                        Some(u64::from_le_bytes([
+                            m.payload[2],
+                            m.payload[3],
+                            m.payload[4],
+                            m.payload[5],
+                            m.payload[6],
+                            m.payload[7],
+                            m.payload[8],
+                            m.payload[9],
+                        ]))
+                    } else {
+                        None
+                    }
+                })
+        });
+        crate::encode_hard_link_message_with_order(link_name, target_addr, next_co)
+    }
+
     fn append_group_message(
         &mut self,
         group_key: &str,
@@ -1455,14 +1494,36 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             .header
             .messages
             .iter()
-            .map(|m| HeaderMessage {
-                type_id: m.type_id,
-                flags: m.flags,
-                payload: m.payload.clone(),
+            .map(|m| {
+                let mut msg_payload = m.payload.clone();
+                if type_id == MSG_LINK
+                    && m.type_id == MSG_LINK_INFO
+                    && msg_payload.len() >= 10
+                    && msg_payload[0] == 0
+                    && (msg_payload[1] & 0x01) != 0
+                {
+                    let cur = u64::from_le_bytes([
+                        msg_payload[2],
+                        msg_payload[3],
+                        msg_payload[4],
+                        msg_payload[5],
+                        msg_payload[6],
+                        msg_payload[7],
+                        msg_payload[8],
+                        msg_payload[9],
+                    ]);
+                    msg_payload[2..10].copy_from_slice(&cur.saturating_add(1).to_le_bytes());
+                }
+                HeaderMessage {
+                    type_id: m.type_id,
+                    flags: m.flags,
+                    payload: msg_payload,
+                }
             })
             .collect();
         messages.push(HeaderMessage::new(type_id, payload));
-        let new_header = encode_object_header_v2(&messages)?;
+        let new_header =
+            crate::encode_object_header_v2_with_order(&messages, group.header.track_order)?;
         let new_addr = align_u64(self.eof, 8);
         self.file.seek(SeekFrom::Start(new_addr))?;
         self.file.write_all(&new_header)?;

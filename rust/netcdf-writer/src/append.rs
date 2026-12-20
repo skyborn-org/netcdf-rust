@@ -16,12 +16,13 @@ use hdf5_writer::{
 use netcdf_core::{NcAttrValue, NcAttribute, NcType};
 
 use crate::{
-    checked_add, checked_mul_u64, checked_shape_elements, fill_value_from_attr,
-    hdf5_error_to_unsupported, nc4_default_chunk_shape, nc4_default_fill_bytes,
-    nc4_hdf5_element_size, nc_attr_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5, require_usize,
-    validate_path_name, Error, NcFillMode, NcFillTime, NcFillValueType, NcWriteType, Result,
-    FILL_VALUE_ATTR_NAME, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT,
-    NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
+    checked_add, checked_mul_u64, checked_shape_elements, chunking, fill_value_from_attr,
+    hdf5_error_to_unsupported, nc4_default_fill_bytes, nc4_hdf5_element_size, nc_attr_to_hdf5,
+    nc_fill_time_to_hdf5, nc_type_to_hdf5, parent_group_path, path_leaf_name, require_usize,
+    validate_path_name, ChunkingConfig, Error, NcFillMode, NcFillTime, NcFillValueType,
+    NcWriteType, Result, FILL_VALUE_ATTR_NAME, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE,
+    NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT,
+    NC_FILL_UINT64, NC_FILL_USHORT, NON_COORD_PREPEND,
 };
 
 #[derive(Debug, Clone)]
@@ -139,6 +140,7 @@ pub struct Nc4Appender<F: Read + Write + Seek> {
     h5: Hdf5Appender<F>,
     dims: BTreeMap<String, DiscoveredDimension>,
     var_dims: BTreeMap<String, Vec<String>>,
+    var_h5_paths: BTreeMap<String, String>,
 }
 
 impl Nc4Appender<File> {
@@ -200,6 +202,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         }
 
         let mut var_dims = BTreeMap::new();
+        let mut var_h5_paths = BTreeMap::new();
         for path in &paths {
             let Some(info) = h5.dataset_info(path).cloned() else {
                 continue;
@@ -207,6 +210,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             if is_dimension_scale(&info) && !dims.get(path).is_some_and(|d| d.is_coordinate_var) {
                 continue;
             }
+            let logical_name = strip_non_coord_prefix(path);
             if is_dimension_scale(&info) {
                 let mut dnames = vec![path.clone()];
                 if let Some(coords_attr) = info.attribute("_Netcdf4Coordinates") {
@@ -223,7 +227,8 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                         dnames = parsed;
                     }
                 }
-                var_dims.insert(path.clone(), dnames);
+                var_dims.insert(logical_name.clone(), dnames);
+                var_h5_paths.insert(logical_name, path.clone());
                 continue;
             }
             if let Some(dim_list) = info.attribute("DIMENSION_LIST") {
@@ -258,12 +263,18 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                     }
                 }
                 if resolved.len() == info.shape.len() {
-                    var_dims.insert(path.clone(), resolved);
+                    var_dims.insert(logical_name.clone(), resolved);
+                    var_h5_paths.insert(logical_name, path.clone());
                 }
             }
         }
 
-        Ok(Self { h5, dims, var_dims })
+        Ok(Self {
+            h5,
+            dims,
+            var_dims,
+            var_h5_paths,
+        })
     }
 
     pub fn dimension_names(&self) -> Vec<String> {
@@ -282,10 +293,17 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.var_dims.keys().cloned().collect()
     }
 
+    fn h5_path_for<'a>(&'a self, var_key: &'a str) -> &'a str {
+        self.var_h5_paths
+            .get(var_key)
+            .map_or(var_key, String::as_str)
+    }
+
     pub fn variable_shape(&self, name: &str) -> Result<Vec<u64>> {
         let key = name.trim_matches('/');
+        let h5_key = self.h5_path_for(key);
         self.h5
-            .dataset_info(key)
+            .dataset_info(h5_key)
             .map(|i| i.shape.clone())
             .ok_or_else(|| Error::InvalidDefinition(format!("variable '{key}' not found")))
     }
@@ -320,9 +338,10 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         let mut written_vars = BTreeSet::new();
         for entry in entries {
             let var_key = entry.var_name.trim_matches('/').to_string();
+            let h5_key = self.h5_path_for(&var_key).to_string();
             let info = self
                 .h5
-                .dataset_info(&var_key)
+                .dataset_info(&h5_key)
                 .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
                 .clone();
             let dnames = self
@@ -344,16 +363,16 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             origin[axis] = start;
             let mut slab_shape = info.shape.clone();
             slab_shape[axis] = count;
-            written_vars.insert(var_key.clone());
-            validated.push((var_key, origin, slab_shape, entry.native_le_bytes));
+            written_vars.insert(var_key);
+            validated.push((h5_key, origin, slab_shape, entry.native_le_bytes));
         }
 
         let mut coord_written = false;
-        for (var_key, origin, slab_shape, native_le_bytes) in validated {
+        for (h5_key, origin, slab_shape, native_le_bytes) in validated {
             self.h5
-                .write_slab(&var_key, &origin, &slab_shape, native_le_bytes)
+                .write_slab(&h5_key, &origin, &slab_shape, native_le_bytes)
                 .map_err(hdf5_error_to_unsupported)?;
-            if var_key == dim.scale_path {
+            if h5_key == dim.scale_path {
                 coord_written = true;
             }
         }
@@ -393,9 +412,10 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         values: &[T],
     ) -> Result<()> {
         let var_key = var_name.trim_matches('/').to_string();
+        let h5_key = self.h5_path_for(&var_key).to_string();
         let info = self
             .h5
-            .dataset_info(&var_key)
+            .dataset_info(&h5_key)
             .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
             .clone();
         validate_appender_dtype(&T::nc_type(), &info)?;
@@ -412,13 +432,13 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         let mut le_bytes = Vec::with_capacity(std::mem::size_of_val(values));
         T::write_slice_le(values, &mut le_bytes);
         self.h5
-            .write_slab(&var_key, origin, shape, &le_bytes)
+            .write_slab(&h5_key, origin, shape, &le_bytes)
             .map_err(hdf5_error_to_unsupported)?;
         // Sync any unlimited dimensions (plus their scale/coord and sibling vars)
         // that grew during this region write.
         let mut grown = Vec::new();
         if let (Some(updated_info), Some(dnames)) = (
-            self.h5.dataset_info(&var_key).cloned(),
+            self.h5.dataset_info(&h5_key).cloned(),
             self.var_dims.get(&var_key).cloned(),
         ) {
             for (dname, &extent) in dnames.iter().zip(&updated_info.shape) {
@@ -433,7 +453,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         let mut skip = BTreeSet::new();
         skip.insert(var_key.clone());
         for dim in grown {
-            if var_key != dim.scale_path {
+            if h5_key != dim.scale_path {
                 self.extend_coord_or_scale(&dim, dim.size)?;
             }
             self.sync_sibling_unlimited_vars(&dim.name, dim.size, &skip, &dim.scale_path)?;
@@ -539,8 +559,23 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         } else {
             nc4_default_fill_bytes(&spec.dtype, eff_fill_time, None)?
         };
+        let var_parent = parent_group_path(&var_key);
+        let var_leaf = path_leaf_name(&var_key);
+        let collides_with_hidden_scale = self.dims.values().any(|d| {
+            !d.is_coordinate_var
+                && parent_group_path(&d.scale_path) == var_parent
+                && path_leaf_name(&d.scale_path) == var_leaf
+        });
+        let h5_path = if collides_with_hidden_scale {
+            match var_parent {
+                Some(parent) => format!("{parent}/{NON_COORD_PREPEND}{var_leaf}"),
+                None => format!("{NON_COORD_PREPEND}{var_leaf}"),
+            }
+        } else {
+            var_key.clone()
+        };
         let mut def =
-            StreamingDatasetDef::new(&var_key, nc_type_to_hdf5(&spec.dtype)?, shape.clone())
+            StreamingDatasetDef::new(&h5_path, nc_type_to_hdf5(&spec.dtype)?, shape.clone())
                 .fill_time(fill_time);
         if let Some(fv) = effective_fill_bytes {
             def = def.fill_value(fv);
@@ -560,11 +595,20 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             def = def.max_shape(max_shape);
         }
         let has_filters = spec.shuffle || spec.deflate_level.is_some() || spec.fletcher32;
+        let is_unlim_flags: Vec<bool> = resolved_dims
+            .iter()
+            .map(|d| self.dims[d].is_unlimited)
+            .collect();
+        let dim_name_refs: Vec<&str> = resolved_dims.iter().map(String::as_str).collect();
         let chunk_shape = match &spec.chunk_shape {
             Some(cs) => Some(cs.clone()),
-            None if has_unlimited || has_filters => {
-                Some(nc4_default_chunk_shape(&shape, elem_size)?)
-            }
+            None if has_unlimited || has_filters => Some(chunking::choose_chunk_shape(
+                &shape,
+                &is_unlim_flags,
+                &dim_name_refs,
+                elem_size,
+                &ChunkingConfig::default(),
+            )?),
             None => None,
         };
         if let Some(cs) = chunk_shape {
@@ -599,6 +643,19 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 "DIMENSION_LIST",
                 target_refs,
             ));
+            if h5_path != var_key {
+                let coords: Vec<i32> = resolved_dims
+                    .iter()
+                    .map(|d| i32::try_from(self.dims[d].dim_id))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| {
+                        Error::InvalidDefinition("dimension id exceeds i32 capacity".into())
+                    })?;
+                def = def.attribute(
+                    H5AttributeBuilder::vector("_Netcdf4Coordinates", &coords)
+                        .map_err(hdf5_error_to_unsupported)?,
+                );
+            }
         }
         for attr in &spec.attributes {
             def = def.attribute(nc_attr_to_hdf5(attr)?);
@@ -610,7 +667,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             .map_err(hdf5_error_to_unsupported)?;
         for (dim_idx, dkey) in resolved_dims.iter().enumerate() {
             let scale_path = self.dims[dkey].scale_path.clone();
-            if var_key == scale_path {
+            if h5_path == scale_path {
                 continue;
             }
             let dim_index_u32 = u32::try_from(dim_idx).map_err(|_| {
@@ -620,6 +677,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 .append_reference_list_entry(&scale_path, var_addr, dim_index_u32)
                 .map_err(hdf5_error_to_unsupported)?;
         }
+        self.var_h5_paths.insert(var_key.clone(), h5_path);
         self.var_dims.insert(var_key, resolved_dims);
         Ok(())
     }
@@ -689,7 +747,8 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             .collect();
 
         for (sib_key, axes) in siblings {
-            let Some(info) = self.h5.dataset_info(&sib_key).cloned() else {
+            let h5_key = self.h5_path_for(&sib_key).to_string();
+            let Some(info) = self.h5.dataset_info(&h5_key).cloned() else {
                 continue;
             };
             let mut target_shape = info.shape.clone();
@@ -728,20 +787,20 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                         )?;
                         let fill_buf = repeat_fill_pattern(elems, &fill_pat);
                         self.h5
-                            .write_slab(&sib_key, &origin, &slab_shape, &fill_buf)
+                            .write_slab(&h5_key, &origin, &slab_shape, &fill_buf)
                             .map_err(hdf5_error_to_unsupported)?;
                         cur_shape[axis] = new_size;
                     }
                     if cur_shape != info.shape {
                         self.h5
-                            .extend_dataset_shape(&sib_key, &cur_shape)
+                            .extend_dataset_shape(&h5_key, &cur_shape)
                             .map_err(hdf5_error_to_unsupported)?;
                     }
                     continue;
                 }
             }
             self.h5
-                .extend_dataset_shape(&sib_key, &target_shape)
+                .extend_dataset_shape(&h5_key, &target_shape)
                 .map_err(hdf5_error_to_unsupported)?;
         }
         Ok(())
@@ -819,6 +878,19 @@ fn repeat_fill_pattern(elem_count: usize, pattern: &[u8]) -> Vec<u8> {
         out.extend_from_slice(pattern);
     }
     out
+}
+
+fn strip_non_coord_prefix(path: &str) -> String {
+    let leaf = path_leaf_name(path);
+    if let Some(stripped) = leaf.strip_prefix(NON_COORD_PREPEND) {
+        if !stripped.is_empty() {
+            return match parent_group_path(path) {
+                Some(parent) => format!("{parent}/{stripped}"),
+                None => stripped.to_string(),
+            };
+        }
+    }
+    path.to_string()
 }
 
 fn is_dimension_scale(info: &ExistingDatasetInfo) -> bool {
