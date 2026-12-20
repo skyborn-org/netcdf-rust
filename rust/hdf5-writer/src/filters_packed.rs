@@ -360,9 +360,7 @@ pub(crate) fn compress_scaleoffset(input: &[u8], client_data: &[u32]) -> Result<
     out[5..13].copy_from_slice(&minval_u64.to_le_bytes());
 
     if minbits == full_bits {
-        for elem in &encoded_elems {
-            out.extend_from_slice(elem);
-        }
+        out.extend_from_slice(&native);
     } else if minbits > 0 {
         let mut writer = MsbBitWriter::new();
         let skip = full_bits - minbits;
@@ -468,6 +466,9 @@ fn encode_so_integers(
     } else {
         min_s as u64
     };
+    if minbits == size * 8 {
+        return Ok((minval_u64, Vec::new(), minbits));
+    }
     let elems = deltas
         .into_iter()
         .map(|d| {
@@ -569,6 +570,9 @@ fn encode_so_floats(
     } else {
         min_f.to_bits()
     };
+    if minbits == size * 8 {
+        return Ok((minval_u64, Vec::new(), minbits));
+    }
     let elems = quants
         .into_iter()
         .map(|q| write_u64_native(q.unwrap_or(fill_marker), size))
@@ -671,5 +675,185 @@ mod tests {
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let (minval_u64, _elems, _minbits) = encode_so_floats(&raw, 4, 3, None).unwrap();
         assert_eq!(minval_u64, u64::from(vals[0].to_bits()));
+    }
+
+    fn make_so_cd(
+        scale_type: u32,
+        scale_factor: i32,
+        elem_count: usize,
+        class: u32,
+        size: usize,
+        sign: u32,
+        order: u32,
+        fill_bytes: Option<&[u8]>,
+    ) -> Vec<u32> {
+        let mut cd = vec![0u32; SO_TOTAL_PARAMS];
+        cd[0] = scale_type;
+        cd[1] = u32::from_ne_bytes(scale_factor.to_ne_bytes());
+        cd[2] = elem_count as u32;
+        cd[3] = class;
+        cd[4] = size as u32;
+        cd[5] = sign;
+        cd[6] = order;
+        if let Some(fill) = fill_bytes {
+            cd[7] = 1;
+            if cfg!(target_endian = "little") {
+                for (idx, chunk) in fill.chunks(4).enumerate() {
+                    let mut word = [0u8; 4];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    cd[FILL_PARAM_START + idx] = u32::from_ne_bytes(word);
+                }
+            } else {
+                for (idx, chunk) in fill.rchunks(4).enumerate() {
+                    let mut word = [0u8; 4];
+                    word[4 - chunk.len()..].copy_from_slice(chunk);
+                    cd[FILL_PARAM_START + idx] = u32::from_ne_bytes(word);
+                }
+            }
+        }
+        cd
+    }
+
+    #[test]
+    fn scaleoffset_full_width_minbits_round_trips_unshifted_bytes() {
+        // Unsigned u16 without fill: delta = 32768 -> minbits = 16 == full_bits.
+        let u16_vals = [100u16, 32_868u16];
+        let u16_raw: Vec<u8> = u16_vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let cd_u16 = make_so_cd(
+            SCALE_INT,
+            0,
+            u16_vals.len(),
+            CLASS_INTEGER,
+            2,
+            SIGN_UNSIGNED,
+            native_order(),
+            None,
+        );
+        let enc_u16 = compress_scaleoffset(&u16_raw, &cd_u16).unwrap();
+        assert_eq!(u32::from_le_bytes(enc_u16[..4].try_into().unwrap()), 16);
+        assert_eq!(
+            hdf5_reader::filters::scaleoffset::decompress(&enc_u16, &cd_u16).unwrap(),
+            u16_raw
+        );
+
+        // Unsigned u16 with fill: max_delta = 32767 -> bits_needed(32767, true) = 16 == full_bits.
+        let fill_u16 = 999u16.to_ne_bytes();
+        let u16_fill_vals = [100u16, 32_867u16, 999u16];
+        let u16_fill_raw: Vec<u8> = u16_fill_vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let cd_u16_fill = make_so_cd(
+            SCALE_INT,
+            0,
+            u16_fill_vals.len(),
+            CLASS_INTEGER,
+            2,
+            SIGN_UNSIGNED,
+            native_order(),
+            Some(&fill_u16),
+        );
+        let enc_u16_fill = compress_scaleoffset(&u16_fill_raw, &cd_u16_fill).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(enc_u16_fill[..4].try_into().unwrap()),
+            16
+        );
+        assert_eq!(
+            hdf5_reader::filters::scaleoffset::decompress(&enc_u16_fill, &cd_u16_fill).unwrap(),
+            u16_fill_raw
+        );
+
+        // Signed i16 with non-native byte order.
+        let other_order = if native_order() == ORDER_LE {
+            ORDER_BE
+        } else {
+            ORDER_LE
+        };
+        let i16_vals = [-100i16, 32_668i16];
+        let i16_raw: Vec<u8> = i16_vals
+            .iter()
+            .flat_map(|v| {
+                let mut b = v.to_ne_bytes();
+                b.reverse();
+                b
+            })
+            .collect();
+        let cd_i16 = make_so_cd(
+            SCALE_INT,
+            0,
+            i16_vals.len(),
+            CLASS_INTEGER,
+            2,
+            SIGN_SIGNED,
+            other_order,
+            None,
+        );
+        let enc_i16 = compress_scaleoffset(&i16_raw, &cd_i16).unwrap();
+        assert_eq!(u32::from_le_bytes(enc_i16[..4].try_into().unwrap()), 16);
+        assert_eq!(
+            hdf5_reader::filters::scaleoffset::decompress(&enc_i16, &cd_i16).unwrap(),
+            i16_raw
+        );
+
+        // Float f32 D-scale: quantized residual hits 32 bits == full_bits.
+        let f32_vals = [1.0f32, 30_000_000.0f32];
+        let f32_raw: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let cd_f32 = make_so_cd(
+            SCALE_FLOAT_DSCALE,
+            2,
+            f32_vals.len(),
+            CLASS_FLOAT,
+            4,
+            SIGN_SIGNED,
+            native_order(),
+            None,
+        );
+        let enc_f32 = compress_scaleoffset(&f32_raw, &cd_f32).unwrap();
+        assert_eq!(u32::from_le_bytes(enc_f32[..4].try_into().unwrap()), 32);
+        assert_eq!(
+            hdf5_reader::filters::scaleoffset::decompress(&enc_f32, &cd_f32).unwrap(),
+            f32_raw
+        );
+
+        // Float f32 D-scale with fill value at full width.
+        let fill_f32 = (-999.0f32).to_ne_bytes();
+        let f32_fill_vals = [1.0f32, 30_000_000.0f32, -999.0f32];
+        let f32_fill_raw: Vec<u8> = f32_fill_vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let cd_f32_fill = make_so_cd(
+            SCALE_FLOAT_DSCALE,
+            2,
+            f32_fill_vals.len(),
+            CLASS_FLOAT,
+            4,
+            SIGN_SIGNED,
+            native_order(),
+            Some(&fill_f32),
+        );
+        let enc_f32_fill = compress_scaleoffset(&f32_fill_raw, &cd_f32_fill).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(enc_f32_fill[..4].try_into().unwrap()),
+            32
+        );
+        assert_eq!(
+            hdf5_reader::filters::scaleoffset::decompress(&enc_f32_fill, &cd_f32_fill).unwrap(),
+            f32_fill_raw
+        );
+
+        // Float f64 D-scale hitting 64 bits == full_bits.
+        let f64_vals = [0.0f64, 9_223_372_036_854_775_808.0f64];
+        let f64_raw: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let cd_f64 = make_so_cd(
+            SCALE_FLOAT_DSCALE,
+            0,
+            f64_vals.len(),
+            CLASS_FLOAT,
+            8,
+            SIGN_SIGNED,
+            native_order(),
+            None,
+        );
+        let enc_f64 = compress_scaleoffset(&f64_raw, &cd_f64).unwrap();
+        assert_eq!(u32::from_le_bytes(enc_f64[..4].try_into().unwrap()), 64);
+        assert_eq!(
+            hdf5_reader::filters::scaleoffset::decompress(&enc_f64, &cd_f64).unwrap(),
+            f64_raw
+        );
     }
 }

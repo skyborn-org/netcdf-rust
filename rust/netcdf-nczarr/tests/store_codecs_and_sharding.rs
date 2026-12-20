@@ -889,37 +889,55 @@ fn zarr_v3_sharding_outer_codecs_roundtrip_and_ordering_validation() {
 }
 
 #[test]
-fn blosc_split_block_respects_shuffle_threshold_and_raw_blocks() {
-    let make_nonsplit_frame = |flags: u8, typesize: u8, payload: &[u8]| -> Vec<u8> {
-        let nbytes = payload.len() as u32;
-        let blocksize = payload.len() as u32;
+fn blosc_split_block_follows_nosplit_flag_and_raw_blocks() {
+    let make_frame = |flags: u8, typesize: u8, streams: &[&[u8]]| -> Vec<u8> {
+        let nbytes: u32 = streams.iter().map(|s| s.len() as u32).sum();
+        let body_bytes: usize = streams.iter().map(|s| 4 + s.len()).sum();
         let bstart = 20u32;
-        let cbytes = 24u32 + nbytes;
-        let mut frame = Vec::with_capacity(cbytes as usize);
+        let cbytes = bstart as usize + body_bytes;
+        let mut frame = Vec::with_capacity(cbytes);
         frame.push(2);
         frame.push(1);
-        frame.push(flags); // BLOSC_NOSPLIT unset (0x10 == 0)
+        frame.push(flags);
         frame.push(typesize);
         frame.extend_from_slice(&nbytes.to_le_bytes());
-        frame.extend_from_slice(&blocksize.to_le_bytes());
-        frame.extend_from_slice(&cbytes.to_le_bytes());
-        frame.extend_from_slice(&bstart.to_le_bytes());
-        // csize == out_block_len denotes raw uncompressed block in c-blosc
         frame.extend_from_slice(&nbytes.to_le_bytes());
-        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&(cbytes as u32).to_le_bytes());
+        frame.extend_from_slice(&bstart.to_le_bytes());
+        for stream in streams {
+            // csize == stream len denotes raw uncompressed stream in c-blosc
+            frame.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+            frame.extend_from_slice(stream);
+        }
         frame
     };
 
-    // NOSHUFFLE, typesize=4, blocksize=256, BLOSC_NOSPLIT=0 must NOT enter split mode.
     let raw256: Vec<u8> = (0..256).map(|i| (i & 0xff) as u8).collect();
-    let frame_noshuffle = make_nonsplit_frame(1 << 5, 4, &raw256);
+    let shuffled256 = blosc::byte_shuffle(&raw256, 4);
+
+    // Single-stream raw frames must set BLOSC_NOSPLIT (0x10) per c-blosc/c-blosc2 blosc_d.
+    let frame_noshuffle = make_frame((1 << 5) | 0x10, 4, &[&raw256]);
     assert_eq!(blosc::decompress(&frame_noshuffle, 1024).unwrap(), raw256);
 
-    // SHUFFLE, typesize=4, blocksize=256 (256/4 = 64 < 128), BLOSC_NOSPLIT=0 must NOT enter split mode.
-    let shuffled256 = blosc::byte_shuffle(&raw256, 4);
-    let frame_small_shuffle = make_nonsplit_frame((1 << 5) | 0x01, 4, &shuffled256);
+    let frame_shuffle_nosplit = make_frame((1 << 5) | 0x10 | 0x01, 4, &[&shuffled256]);
     assert_eq!(
-        blosc::decompress(&frame_small_shuffle, 1024).unwrap(),
+        blosc::decompress(&frame_shuffle_nosplit, 1024).unwrap(),
+        raw256
+    );
+
+    // With BLOSC_NOSPLIT unset (0x10 == 0), c-blosc/c-blosc2 blosc_d splits into `typesize` streams
+    // even when blocksize / typesize < 128 (256 / 4 == 64).
+    let raw_streams: Vec<&[u8]> = raw256.chunks_exact(64).collect();
+    let frame_noshuffle_split = make_frame(1 << 5, 4, &raw_streams);
+    assert_eq!(
+        blosc::decompress(&frame_noshuffle_split, 1024).unwrap(),
+        raw256
+    );
+
+    let shuffled_streams: Vec<&[u8]> = shuffled256.chunks_exact(64).collect();
+    let frame_shuffle_split = make_frame((1 << 5) | 0x01, 4, &shuffled_streams);
+    assert_eq!(
+        blosc::decompress(&frame_shuffle_split, 1024).unwrap(),
         raw256
     );
 }

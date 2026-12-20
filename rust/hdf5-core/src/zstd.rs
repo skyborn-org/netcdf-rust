@@ -1164,11 +1164,11 @@ fn decode_compressed_block(
         let ll_len = (LL_BASE[ll_code] as usize) + (ll_extra as usize);
 
         if seq_idx + 1 < num_sequences {
-            let (ll_b, _) = br.read_bits_padded(u32::from(ll_e.num_bits));
+            let ll_b = br.read_bits_strict(u32::from(ll_e.num_bits))?;
             ll_state = usize::from(ll_e.baseline) + (ll_b as usize);
-            let (ml_b, _) = br.read_bits_padded(u32::from(ml_e.num_bits));
+            let ml_b = br.read_bits_strict(u32::from(ml_e.num_bits))?;
             ml_state = usize::from(ml_e.baseline) + (ml_b as usize);
-            let (of_b, _) = br.read_bits_padded(u32::from(of_e.num_bits));
+            let of_b = br.read_bits_strict(u32::from(of_e.num_bits))?;
             of_state = usize::from(of_e.baseline) + (of_b as usize);
         }
 
@@ -1257,6 +1257,12 @@ fn decode_compressed_block(
         }
     }
 
+    if br.bits_remaining != 0 {
+        return Err(CodecError::Invalid(
+            "Zstd sequence stream has unconsumed trailing bits".to_string(),
+        ));
+    }
+
     let tail = &literals_buf[lit_cursor..];
     produced_in_block = produced_in_block
         .checked_add(tail.len())
@@ -1325,4 +1331,34 @@ pub fn compress(input: &[u8], checksum: bool) -> Result<Vec<u8>> {
         out.extend_from_slice(&digest.to_le_bytes());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_truncated_sequence_fse_update_bits() {
+        let frame: [u8; 22] = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x0a, 0x20, 0x00, 0x00, b'A', b'B', b'C', b'D', 0x35,
+            0x00, 0x00, 0x00, 0x02, 0x14, 0x00, 0x00, 0x40,
+        ];
+        let err = decompress(&frame, 64).unwrap_err();
+        assert!(matches!(err, CodecError::Invalid(_)), "{err:?}");
+    }
+
+    #[test]
+    fn rejects_trailing_unconsumed_sequence_bits() {
+        // Exact 6-bit sequence stream succeeds; 7-bit stream leaves 1 trailing bit and must fail.
+        let valid: [u8; 22] = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x07, 0x20, 0x00, 0x00, b'A', b'B', b'C', b'D', 0x35,
+            0x00, 0x00, 0x00, 0x01, 0x14, 0x00, 0x00, 0x40,
+        ];
+        assert_eq!(decompress(&valid, 64).unwrap(), b"ABCDABC");
+
+        let mut trailing = valid;
+        trailing[21] = 0x80;
+        let err = decompress(&trailing, 64).unwrap_err();
+        assert!(matches!(err, CodecError::Invalid(_)), "{err:?}");
+    }
 }

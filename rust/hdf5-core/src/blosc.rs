@@ -28,7 +28,7 @@ const BLOSC2_FILTER_SHUFFLE: u8 = 1;
 const BLOSC2_FILTER_BITSHUFFLE: u8 = 2;
 const BLOSC2_FILTER_DELTA: u8 = 3;
 const BLOSC_DEFAULT_BLOCKSIZE: usize = 256 * 1024;
-const BLOSC_SPLIT_MIN_BYTES: usize = 128;
+const BLOSC_MAX_TYPESIZE: usize = 255;
 
 /// Optional external block codecs (`lz4`/`lz4hc` and `zlib`).
 #[derive(Default)]
@@ -282,6 +282,9 @@ pub fn decompress(
     let bstarts_bytes = nblocks
         .checked_mul(4)
         .ok_or_else(|| CodecError::Invalid("Blosc block table size overflow".into()))?;
+    let header_and_table = header_len
+        .checked_add(bstarts_bytes)
+        .ok_or_else(|| CodecError::Invalid("Blosc block table size overflow".into()))?;
     let _ = slice_checked(frame, header_len, bstarts_bytes, "Blosc bstarts")?;
 
     let ext_filters: Option<([u8; 6], [u8; 6])> = if is_blosc2_ext {
@@ -298,22 +301,26 @@ pub fn decompress(
 
     let do_shuffle = !is_blosc2_ext && (flags & BLOSC_DOSHUFFLE) != 0;
     let do_bitshuffle = !is_blosc2_ext && (flags & BLOSC_DOBITSHUFFLE) != 0;
-    let split_block = (flags & BLOSC_SPLIT_FLAG) == 0
-        && typesize > 1
-        && (blocksize / typesize) >= BLOSC_SPLIT_MIN_BYTES;
+    let split_block = (flags & BLOSC_SPLIT_FLAG) == 0 && typesize > 1;
 
     let mut output = try_zeroed_vec(nbytes, "Blosc")?;
     let mut write_pos = 0usize;
     for blk_idx in 0..nblocks {
-        let bstart = read_u32_le(frame, header_len + blk_idx * 4, "Blosc bstart")? as usize;
+        let bstart_raw = i32::from_ne_bytes(
+            read_u32_le(frame, header_len + blk_idx * 4, "Blosc bstart")?.to_ne_bytes(),
+        );
+        if bstart_raw < 0 {
+            return Err(CodecError::Invalid("Blosc block offset is negative".into()));
+        }
+        let bstart = bstart_raw as usize;
         let out_block_len = if blk_idx + 1 == nblocks {
             nbytes - blk_idx * blocksize
         } else {
             blocksize
         };
-        if bstart >= frame.len() {
+        if bstart < header_and_table || bstart >= frame.len() {
             return Err(CodecError::Invalid(
-                "Blosc block offset exceeds buffer length".into(),
+                "Blosc block offset out of bounds".into(),
             ));
         }
 
@@ -323,15 +330,10 @@ pub fn decompress(
             let sub_len = blocksize / typesize;
             let mut cursor = bstart;
             for _ in 0..typesize {
-                let csize = read_u32_le(frame, cursor, "Blosc split csize")? as usize;
+                let csize = read_positive_csize(frame, cursor, "Blosc split csize")?;
                 cursor = cursor
                     .checked_add(4)
                     .ok_or_else(|| CodecError::Invalid("Blosc split cursor overflow".into()))?;
-                if csize == 0 || csize > frame.len() {
-                    return Err(CodecError::Invalid(
-                        "invalid Blosc split stream size".into(),
-                    ));
-                }
                 let payload = slice_checked(frame, cursor, csize, "Blosc split payload")?;
                 cursor = cursor
                     .checked_add(csize)
@@ -344,25 +346,15 @@ pub fn decompress(
             }
             joined
         } else {
-            let csize_raw = read_u32_le(frame, bstart, "Blosc block csize")? as i32;
+            let csize = read_positive_csize(frame, bstart, "Blosc block csize")?;
             let data_start = bstart
                 .checked_add(4)
                 .ok_or_else(|| CodecError::Invalid("Blosc block offset overflow".into()))?;
-            if csize_raw < 0 {
-                slice_checked(frame, data_start, out_block_len, "Blosc raw block")?.to_vec()
+            let payload = slice_checked(frame, data_start, csize, "Blosc compressed block")?;
+            if csize == out_block_len {
+                payload.to_vec()
             } else {
-                let csize = csize_raw as usize;
-                if csize == 0 {
-                    return Err(CodecError::Invalid(
-                        "Blosc compressed block size is zero".into(),
-                    ));
-                }
-                let payload = slice_checked(frame, data_start, csize, "Blosc compressed block")?;
-                if csize == out_block_len {
-                    payload.to_vec()
-                } else {
-                    decompress_stream(cname, payload, out_block_len, codecs)?
-                }
+                decompress_stream(cname, payload, out_block_len, codecs)?
             }
         };
 
@@ -387,6 +379,17 @@ pub fn decompress(
     }
 
     Ok(output)
+}
+
+fn read_positive_csize(frame: &[u8], offset: usize, label: &str) -> CodecResult<usize> {
+    let raw = i32::from_ne_bytes(read_u32_le(frame, offset, label)?.to_ne_bytes());
+    if raw < 0 {
+        return Err(CodecError::Invalid(format!("{label} is negative ({raw})")));
+    }
+    if raw == 0 {
+        return Err(CodecError::Invalid(format!("{label} is zero")));
+    }
+    Ok(raw as usize)
 }
 
 fn fill_nan_pattern(out: &mut [u8], typesize: usize) {
@@ -645,7 +648,11 @@ fn compress_inner(
     codecs: &BloscCodecs<'_>,
     use_blosc2: bool,
 ) -> CodecResult<Vec<u8>> {
-    let ts = typesize.clamp(1, 255);
+    let ts = if typesize == 0 || typesize > BLOSC_MAX_TYPESIZE {
+        1
+    } else {
+        typesize
+    };
     let nbytes_u32 = u32::try_from(input.len())
         .map_err(|_| CodecError::Invalid("Blosc input exceeds 4 GiB limit".into()))?;
     let effective_shuffle = match shuffle {
@@ -681,7 +688,11 @@ fn compress_inner(
         let mut out = Vec::with_capacity(header_len + input.len());
         out.push(version);
         out.push(1);
-        out.push(BLOSC_MEMCPYED | BLOSC_SPLIT_FLAG);
+        out.push(if use_blosc2 {
+            shuffle_flag | BLOSC_MEMCPYED | BLOSC_SPLIT_FLAG
+        } else {
+            BLOSC_MEMCPYED | BLOSC_SPLIT_FLAG
+        });
         out.push(ts as u8);
         out.extend_from_slice(&nbytes_u32.to_le_bytes());
         out.extend_from_slice(&nbytes_u32.max(1).to_le_bytes());
@@ -846,5 +857,149 @@ mod tests {
             let decoded = decompress(&frame, block_len, &BloscCodecs::default()).unwrap();
             assert_eq!(decoded, payload);
         }
+    }
+
+    #[test]
+    fn blosc2_clevel0_and_empty_preserve_extended_header_and_bytes() {
+        let codecs = BloscCodecs::default();
+        let input = [1u8, 2, 3, 4];
+        let frame = compress_blosc2(
+            &input,
+            BloscCname::Zstd,
+            0,
+            BloscShuffle::Shuffle,
+            4,
+            0,
+            &codecs,
+        )
+        .unwrap();
+        assert_eq!(frame[2] & (BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE), 0x05);
+        assert_eq!(frame.len(), BLOSC2_EXT_HEADER_LEN + input.len());
+        assert_eq!(decompress(&frame, input.len(), &codecs).unwrap(), input);
+
+        let empty = compress_blosc2(
+            &[],
+            BloscCname::Zstd,
+            5,
+            BloscShuffle::NoShuffle,
+            4,
+            0,
+            &codecs,
+        )
+        .unwrap();
+        assert_eq!(empty[2] & (BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE), 0x05);
+        assert_eq!(empty.len(), BLOSC2_EXT_HEADER_LEN);
+        assert!(decompress(&empty, 16, &codecs).unwrap().is_empty());
+
+        let b1_zero = compress(
+            &input,
+            BloscCname::Zstd,
+            0,
+            BloscShuffle::Shuffle,
+            4,
+            0,
+            &codecs,
+        )
+        .unwrap();
+        assert_eq!(b1_zero[2] & (BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE), 0);
+        assert_eq!(decompress(&b1_zero, input.len(), &codecs).unwrap(), input);
+    }
+
+    #[test]
+    fn blosc_typesize_over_max_falls_back_to_one() {
+        let codecs = BloscCodecs::default();
+        for ts in [0usize, 256, 512] {
+            let big = vec![0xABu8; 512];
+            let b1 = compress(
+                &big,
+                BloscCname::Zstd,
+                5,
+                BloscShuffle::Auto,
+                ts,
+                0,
+                &codecs,
+            )
+            .unwrap();
+            assert_eq!(b1[3], 1, "typesize={ts} should fall back to 1");
+            assert_eq!(big.len() % usize::from(b1[3]), 0);
+            assert_eq!(decompress(&b1, big.len(), &codecs).unwrap(), big);
+        }
+    }
+
+    #[test]
+    fn blosc_decoder_handles_small_split_blocks() {
+        // typesize=4, blocksize=64 -> blocksize/typesize = 16 (< 128) with split flag cleared.
+        let codecs = BloscCodecs::default();
+        let typesize = 4usize;
+        let sub_len = 16usize;
+        let blocksize = typesize * sub_len;
+        let streams: Vec<Vec<u8>> = (0..typesize)
+            .map(|s| (0..sub_len).map(|i| (s * 32 + i) as u8).collect())
+            .collect();
+        let mut expected = Vec::with_capacity(blocksize);
+        for stream in &streams {
+            expected.extend_from_slice(stream);
+        }
+        let bstart = BLOSC1_HEADER_LEN + 4;
+        let mut frame = vec![0u8; bstart];
+        frame[0] = 2;
+        frame[1] = 1;
+        frame[2] = BloscCname::Zstd.format_code() << 5; // split flag cleared (0x10 == 0)
+        frame[3] = typesize as u8;
+        frame[4..8].copy_from_slice(&(blocksize as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&(blocksize as u32).to_le_bytes());
+        frame[16..20].copy_from_slice(&(bstart as u32).to_le_bytes());
+        for stream in &streams {
+            frame.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+            frame.extend_from_slice(stream);
+        }
+        let cbytes = frame.len() as u32;
+        frame[12..16].copy_from_slice(&cbytes.to_le_bytes());
+        assert_eq!(decompress(&frame, blocksize, &codecs).unwrap(), expected);
+    }
+
+    #[test]
+    fn blosc_decoder_rejects_negative_and_zero_csize_and_bad_bstarts() {
+        let codecs = BloscCodecs::default();
+        // Non-split negative csize (-1).
+        let mut bad = vec![
+            2,
+            1,
+            BLOSC_SPLIT_FLAG | (BloscCname::Zstd.format_code() << 5),
+            1,
+        ];
+        bad.extend_from_slice(&4u32.to_le_bytes());
+        bad.extend_from_slice(&4u32.to_le_bytes());
+        bad.extend_from_slice(&28u32.to_le_bytes());
+        bad.extend_from_slice(&20u32.to_le_bytes());
+        bad.extend_from_slice(&((-1i32) as u32).to_le_bytes());
+        bad.extend_from_slice(&[9, 8, 7, 6]);
+        assert!(decompress(&bad, 4, &codecs).is_err());
+
+        // Non-split zero csize.
+        let mut bad_zero = bad.clone();
+        bad_zero[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decompress(&bad_zero, 4, &codecs).is_err());
+
+        // Split negative and zero csize.
+        let mut bad_split = vec![2, 1, BloscCname::Zstd.format_code() << 5, 2];
+        bad_split.extend_from_slice(&8u32.to_le_bytes());
+        bad_split.extend_from_slice(&8u32.to_le_bytes());
+        bad_split.extend_from_slice(&36u32.to_le_bytes());
+        bad_split.extend_from_slice(&20u32.to_le_bytes());
+        bad_split.extend_from_slice(&((-1i32) as u32).to_le_bytes());
+        bad_split.extend_from_slice(&[1, 2, 3, 4]);
+        bad_split.extend_from_slice(&4u32.to_le_bytes());
+        bad_split.extend_from_slice(&[5, 6, 7, 8]);
+        assert!(decompress(&bad_split, 8, &codecs).is_err());
+        bad_split[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decompress(&bad_split, 8, &codecs).is_err());
+
+        // Negative bstart and header-overlapping bstart.
+        let mut bad_bstart = bad.clone();
+        bad_bstart[16..20].copy_from_slice(&((-1i32) as u32).to_le_bytes());
+        assert!(decompress(&bad_bstart, 4, &codecs).is_err());
+        bad_bstart[16..20].copy_from_slice(&16u32.to_le_bytes());
+        assert!(decompress(&bad_bstart, 4, &codecs).is_err());
     }
 }
