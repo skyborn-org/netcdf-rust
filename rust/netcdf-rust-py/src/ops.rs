@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use netcdf_core::{NcAttrValue, NcAttribute, NcType};
 use netcdf_ops::filters::{
-    filter_name as rs_filter_name, supported_filters as rs_supported_filters,
-    write_netcdf_with_encoding as rs_write_netcdf, VariableWriteSpec,
+    filter_name as rs_filter_name, parse_compression_spec as rs_parse_compression_spec,
+    supported_filters as rs_supported_filters, write_netcdf_with_encoding as rs_write_netcdf,
+    VariableWriteSpec,
 };
 use netcdf_ops::ops::{
     concat_netcdf as rs_concat, convert_netcdf_kind as rs_convert, subset_netcdf as rs_subset,
@@ -32,35 +33,28 @@ use netcdf_ops::write_api::{
     write_dataset as rs_write_dataset, write_dataset_bytes as rs_write_dataset_bytes,
     CfPackingInput, RegionSliceSpec, WriteDatasetMode, WriteDatasetOptions, WriteVarInput,
 };
-use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
+use netcdf_ops::writer::{DimensionId, NcFileBuilder, NcWriteOptions, VariableId};
+use netcdf_ops::{common_parse_format, FileSpaceStrategy, NcWriteFormat, OpsError};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-pub(crate) fn extract_untagged_attr_value(
-    obj: &Bound<'_, PyAny>,
-    narrow_i32: bool,
-    allow_string_list: bool,
-) -> PyResult<NcAttrValue> {
+pub(crate) fn extract_untagged_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(NcAttrValue::Chars(s));
     }
     if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(NcAttrValue::UBytes(b.as_bytes().to_vec()));
     }
-    if allow_string_list {
-        if let Ok(v) = obj.extract::<Vec<String>>() {
-            return Ok(NcAttrValue::Strings(v));
-        }
+    if let Ok(v) = obj.extract::<Vec<String>>() {
+        return Ok(NcAttrValue::Strings(v));
     }
     if let Ok(b) = obj.extract::<bool>() {
         return Ok(NcAttrValue::Bytes(vec![i8::from(b)]));
     }
     if let Ok(v) = obj.extract::<i64>() {
-        if narrow_i32 {
-            if let Ok(i32v) = i32::try_from(v) {
-                return Ok(NcAttrValue::Ints(vec![i32v]));
-            }
+        if let Ok(i32v) = i32::try_from(v) {
+            return Ok(NcAttrValue::Ints(vec![i32v]));
         }
         return Ok(NcAttrValue::Int64s(vec![v]));
     }
@@ -68,6 +62,13 @@ pub(crate) fn extract_untagged_attr_value(
         return Ok(NcAttrValue::Doubles(vec![v]));
     }
     if let Ok(v) = obj.extract::<Vec<i64>>() {
+        if let Ok(narrowed) = v
+            .iter()
+            .map(|&x| i32::try_from(x))
+            .collect::<Result<Vec<i32>, _>>()
+        {
+            return Ok(NcAttrValue::Ints(narrowed));
+        }
         return Ok(NcAttrValue::Int64s(v));
     }
     if let Ok(v) = obj.extract::<Vec<f64>>() {
@@ -79,7 +80,7 @@ pub(crate) fn extract_untagged_attr_value(
 }
 
 fn extract_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
-    extract_untagged_attr_value(obj, false, true)
+    extract_untagged_attr_value(obj)
 }
 
 fn extract_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>> {
@@ -134,8 +135,195 @@ fn filter_name(id: u16) -> Option<&'static str> {
     rs_filter_name(id)
 }
 
+fn add_direct_var(
+    builder: &mut NcFileBuilder,
+    spec: &VariableWriteSpec,
+    dim_ids: &[DimensionId],
+) -> Result<VariableId, OpsError> {
+    let var_id = match &spec.dtype {
+        NcType::Byte => builder.add_variable::<i8>(&spec.name, dim_ids)?,
+        NcType::UByte => builder.add_variable::<u8>(&spec.name, dim_ids)?,
+        NcType::Char => builder.add_char_variable(&spec.name, dim_ids)?,
+        NcType::Short => builder.add_variable::<i16>(&spec.name, dim_ids)?,
+        NcType::UShort => builder.add_variable::<u16>(&spec.name, dim_ids)?,
+        NcType::Int => builder.add_variable::<i32>(&spec.name, dim_ids)?,
+        NcType::UInt => builder.add_variable::<u32>(&spec.name, dim_ids)?,
+        NcType::Int64 => builder.add_variable::<i64>(&spec.name, dim_ids)?,
+        NcType::UInt64 => builder.add_variable::<u64>(&spec.name, dim_ids)?,
+        NcType::Float => builder.add_variable::<f32>(&spec.name, dim_ids)?,
+        NcType::Double => builder.add_variable::<f64>(&spec.name, dim_ids)?,
+        other => {
+            return Err(OpsError::Unsupported(format!(
+                "direct non-atomic write for dtype {other:?} is unsupported"
+            )));
+        }
+    };
+    Ok(var_id)
+}
+
+fn write_direct_var_payload(
+    builder: &mut NcFileBuilder,
+    var_id: VariableId,
+    dtype: &NcType,
+    raw: &[u8],
+) -> Result<(), OpsError> {
+    macro_rules! push_le {
+        ($t:ty) => {{
+            const W: usize = std::mem::size_of::<$t>();
+            let items: Vec<$t> = raw
+                .chunks_exact(W)
+                .map(|c| {
+                    let mut b = [0u8; W];
+                    b.copy_from_slice(c);
+                    <$t>::from_le_bytes(b)
+                })
+                .collect();
+            builder.write_variable_native(var_id, &items)?;
+        }};
+    }
+    match dtype {
+        NcType::Byte => push_le!(i8),
+        NcType::UByte => push_le!(u8),
+        NcType::Char => builder.write_char_variable(var_id, raw)?,
+        NcType::Short => push_le!(i16),
+        NcType::UShort => push_le!(u16),
+        NcType::Int => push_le!(i32),
+        NcType::UInt => push_le!(u32),
+        NcType::Int64 => push_le!(i64),
+        NcType::UInt64 => push_le!(u64),
+        NcType::Float => push_le!(f32),
+        NcType::Double => push_le!(f64),
+        other => {
+            return Err(OpsError::Unsupported(format!(
+                "direct non-atomic write for dtype {other:?} is unsupported"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Write an encoded NetCDF file directly in place (`atomic=False`), avoiding
+/// temporary files and rename replacement so existing inodes are preserved.
+fn write_netcdf_with_encoding_direct(
+    path: &std::path::Path,
+    dims: &[(String, u64, bool)],
+    specs: &[VariableWriteSpec],
+    global_attrs: &[NcAttribute],
+    format: NcWriteFormat,
+) -> Result<(), OpsError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = NcFileBuilder::new();
+    let mut dim_ids_by_name: BTreeMap<&str, DimensionId> = BTreeMap::new();
+    for (name, len, unlimited) in dims {
+        let id = if *unlimited {
+            builder.add_unlimited_dimension(name)?
+        } else {
+            builder.add_dimension(name, *len)?
+        };
+        dim_ids_by_name.insert(name.as_str(), id);
+    }
+    for attr in global_attrs {
+        builder.add_attribute(&attr.name, attr.value.clone())?;
+    }
+    let nc4 = matches!(format, NcWriteFormat::Nc4 | NcWriteFormat::Nc4Classic);
+    for spec in specs {
+        let mut var_dims = Vec::with_capacity(spec.dims.len());
+        for d in &spec.dims {
+            let id = dim_ids_by_name.get(d.as_str()).copied().ok_or_else(|| {
+                OpsError::InvalidOption(format!(
+                    "variable '{}' references undefined dimension '{d}'",
+                    spec.name
+                ))
+            })?;
+            var_dims.push(id);
+        }
+        let var_id = add_direct_var(&mut builder, spec, &var_dims)?;
+        for attr in &spec.attrs {
+            builder.add_variable_attribute(var_id, &attr.name, attr.value.clone())?;
+        }
+        if let Some(chunks) = &spec.chunks {
+            if !nc4 {
+                return Err(OpsError::IncompatibleFormat {
+                    target: format,
+                    reason: format!("chunking requires NETCDF4, got {format:?}"),
+                });
+            }
+            if chunks.contains(&0) {
+                return Err(OpsError::InvalidOption(format!(
+                    "variable '{}' has a zero chunk extent",
+                    spec.name
+                )));
+            }
+            builder.set_variable_chunking(var_id, chunks.clone())?;
+        }
+        let wants_comp = spec
+            .compression
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty() && !c.trim().eq_ignore_ascii_case("none"));
+        if (wants_comp || spec.shuffle == Some(true) || spec.fletcher32 == Some(true)) && !nc4 {
+            return Err(OpsError::IncompatibleFormat {
+                target: format,
+                reason: format!("compression filters require NETCDF4, got {format:?}"),
+            });
+        }
+        if nc4 {
+            if spec.shuffle == Some(true) {
+                builder.set_variable_shuffle(var_id, true)?;
+            }
+            if let Some(comp) = spec.compression.as_deref() {
+                let width = spec.dtype.size()?.max(1);
+                let parsed = rs_parse_compression_spec(
+                    comp,
+                    spec.complevel,
+                    spec.blosc_shuffle,
+                    spec.blocksize,
+                    width,
+                )?;
+                for mut flt in parsed {
+                    match rs_filter_name(flt.id) {
+                        Some("deflate") => {
+                            let lvl = flt.client_data.first().copied().unwrap_or(4) as u8;
+                            builder.set_variable_deflate(
+                                var_id,
+                                Some(lvl),
+                                spec.shuffle.unwrap_or(false),
+                            )?;
+                        }
+                        Some("szip") => {
+                            if flt.client_data.len() == 4 {
+                                if let Some(last) = spec.chunks.as_deref().and_then(|c| c.last()) {
+                                    // HDF5 limits SZIP scanlines to 4096 * pixels_per_block.
+                                    let ppb = flt.client_data[1].max(2);
+                                    flt.client_data[3] = u32::try_from(*last)
+                                        .unwrap_or(ppb.saturating_mul(4096))
+                                        .clamp(ppb, ppb.saturating_mul(4096));
+                                }
+                            }
+                            builder.add_variable_filter(var_id, flt)?;
+                        }
+                        _ => {
+                            builder.add_variable_filter(var_id, flt)?;
+                        }
+                    }
+                }
+            }
+            if spec.fletcher32 == Some(true) {
+                builder.set_variable_fletcher32(var_id, true)?;
+            }
+        }
+        write_direct_var_payload(&mut builder, var_id, &spec.dtype, &spec.data_le)?;
+    }
+    let file = std::fs::File::create(path)?;
+    let mut writer = std::io::BufWriter::new(file);
+    builder.write_seek(&mut writer, NcWriteOptions { format })?;
+    std::io::Write::flush(&mut writer)?;
+    Ok(())
+}
+
 #[pyfunction]
-#[pyo3(signature = (path, dims, variables, *, global_attrs=None, format="NETCDF4"))]
+#[pyo3(signature = (path, dims, variables, *, global_attrs=None, format="NETCDF4", atomic=true))]
 fn write_netcdf_with_encoding(
     py: Python<'_>,
     path: &str,
@@ -143,6 +331,7 @@ fn write_netcdf_with_encoding(
     variables: Vec<Bound<'_, PyDict>>,
     global_attrs: Option<Bound<'_, PyDict>>,
     format: &str,
+    atomic: bool,
 ) -> PyResult<()> {
     let fmt = common_parse_format(format).map_err(ops_err_to_py)?;
     let g_attrs = extract_attrs(global_attrs)?;
@@ -220,11 +409,17 @@ fn write_netcdf_with_encoding(
         });
     }
     let out_path = PathBuf::from(path);
-    py.detach(move || rs_write_netcdf(&out_path, &dims, &specs, &g_attrs, fmt))
-        .map_err(|err| match &err {
-            OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
-            _ => ops_err_to_py(err),
-        })
+    py.detach(move || {
+        if atomic {
+            rs_write_netcdf(&out_path, &dims, &specs, &g_attrs, fmt)
+        } else {
+            write_netcdf_with_encoding_direct(&out_path, &dims, &specs, &g_attrs, fmt)
+        }
+    })
+    .map_err(|err| match &err {
+        OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
+        _ => ops_err_to_py(err),
+    })
 }
 
 fn ops_err_to_py(err: OpsError) -> PyErr {
@@ -895,7 +1090,7 @@ fn extract_py_attrs(raw: Option<Bound<'_, PyDict>>) -> PyResult<Vec<NcAttribute>
     };
     for (k, v) in dict.iter() {
         let name: String = k.extract()?;
-        let val = extract_untagged_attr_value(&v, true, false)?;
+        let val = extract_untagged_attr_value(&v)?;
         out.push(NcAttribute { name, value: val });
     }
     Ok(out)

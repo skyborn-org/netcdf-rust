@@ -55,9 +55,7 @@ def _extract_encoding(
     chunks_list = [int(c) for c in chunks] if chunks is not None else None
     zlib = bool(raw.get("zlib", False))
     complevel = raw.get("complevel")
-    deflate_level: int | None = int(complevel) if complevel is not None else (4 if zlib else None)
-    if not zlib and complevel is None:
-        deflate_level = None
+    deflate_level: int | None = (int(complevel) if complevel is not None else 4) if zlib else None
     shuffle = bool(raw.get("shuffle", False))
     fletcher32 = bool(raw.get("fletcher32", False))
     compression = raw.get("compression")
@@ -129,6 +127,32 @@ def _materialize_array(obj: Any, np_mod: Any) -> Any:
     if _is_dask_array(obj):
         obj = obj.compute()
     return np_mod.asarray(obj)
+
+
+def _normalize_builtin_compression(var_spec: dict[str, Any]) -> None:
+    comp_raw = var_spec["compression"]
+    if comp_raw is None:
+        return
+    comp_norm = str(comp_raw).strip().lower()
+    if comp_norm in {"none", ""}:
+        if var_spec["zlib"]:
+            raise ValueError(
+                f"variable {var_spec['name']!r} specifies conflicting zlib=True and compression={comp_raw!r}"
+            )
+        if var_spec["blosc_shuffle"] is None and var_spec["blocksize"] is None:
+            var_spec["compression"] = None
+    elif comp_norm in {"zlib", "deflate"} and var_spec["blosc_shuffle"] is None and var_spec["blocksize"] is None:
+        var_spec["zlib"] = True
+        if var_spec["deflate_level"] is None:
+            var_spec["deflate_level"] = var_spec["complevel"] if var_spec["complevel"] is not None else 4
+        var_spec["compression"] = None
+
+
+def _has_custom_filter(vars_out: Sequence[dict[str, Any]]) -> bool:
+    return any(
+        v["compression"] is not None or v["blosc_shuffle"] is not None or v["blocksize"] is not None
+        for v in vars_out
+    )
 
 
 def _record_dim_sizes(
@@ -220,29 +244,29 @@ def _collect_dataset_payload(
         dtype_tag = f"{arr_le.dtype.kind}{arr_le.dtype.itemsize}"
         if arr_le.dtype.kind == "S" and arr_le.dtype.itemsize == 1:
             dtype_tag = "S1"
-        vars_out.append(
-            {
-                "name": name,
-                "dims": list(vdims),
-                "dtype": dtype_tag,
-                "shape": [int(s) for s in arr_le.shape],
-                "data": arr_le.tobytes(),
-                "chunksizes": enc["chunksizes"],
-                "zlib": enc["zlib"],
-                "deflate_level": enc["deflate_level"],
-                "complevel": enc["complevel"],
-                "shuffle": enc["shuffle"],
-                "shuffle_opt": enc["shuffle_opt"],
-                "fletcher32": enc["fletcher32"],
-                "fletcher32_opt": enc["fletcher32_opt"],
-                "compression": enc["compression"],
-                "blosc_shuffle": enc["blosc_shuffle"],
-                "blocksize": enc["blocksize"],
-                "fill_value_le": enc["fill_value_le"],
-                "packing": enc["packing"],
-                "attrs": vattrs,
-            }
-        )
+        var_spec = {
+            "name": name,
+            "dims": list(vdims),
+            "dtype": dtype_tag,
+            "shape": [int(s) for s in arr_le.shape],
+            "data": arr_le.tobytes(),
+            "chunksizes": enc["chunksizes"],
+            "zlib": enc["zlib"],
+            "deflate_level": enc["deflate_level"],
+            "complevel": enc["complevel"],
+            "shuffle": enc["shuffle"],
+            "shuffle_opt": enc["shuffle_opt"],
+            "fletcher32": enc["fletcher32"],
+            "fletcher32_opt": enc["fletcher32_opt"],
+            "compression": enc["compression"],
+            "blosc_shuffle": enc["blosc_shuffle"],
+            "blocksize": enc["blocksize"],
+            "fill_value_le": enc["fill_value_le"],
+            "packing": enc["packing"],
+            "attrs": vattrs,
+        }
+        _normalize_builtin_compression(var_spec)
+        vars_out.append(var_spec)
     dims_out = [(k, int(v)) for k, v in dims_map.items()]
     return dims_out, vars_out, global_attrs
 
@@ -285,10 +309,7 @@ def _execute_write(
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
     unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
-    has_custom_filter = any(
-        v["compression"] is not None or v["blosc_shuffle"] is not None or v["blocksize"] is not None
-        for v in vars_out
-    )
+    has_custom_filter = _has_custom_filter(vars_out)
     if _is_writable_stream(path):
         if has_custom_filter:
             raise ValueError(
@@ -344,8 +365,9 @@ def _execute_write(
             if comp is None and v["deflate_level"] is not None:
                 comp = "zlib"
             lvl = v["complevel"]
-            if lvl is None and comp == "zlib":
-                lvl = v["deflate_level"]
+            comp_norm = str(comp).strip().lower() if comp is not None else None
+            if lvl is None and comp_norm in {"zlib", "deflate"}:
+                lvl = v["deflate_level"] if v["deflate_level"] is not None else 4
             filter_vars.append(
                 {
                     "name": v["name"],
@@ -368,6 +390,7 @@ def _execute_write(
             filter_vars,
             global_attrs=global_attrs or None,
             format=format,
+            atomic=atomic,
         )
         return {
             "output_path": os.fspath(path),
@@ -409,10 +432,7 @@ def to_bytes(
     from ._netcdfrust_rs import write_netcdf_bytes
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
-    if any(
-        v["compression"] is not None or v["blosc_shuffle"] is not None or v["blocksize"] is not None
-        for v in vars_out
-    ):
+    if _has_custom_filter(vars_out):
         raise ValueError(
             "custom compression filters are not yet supported for in-memory bytes serialization"
         )
