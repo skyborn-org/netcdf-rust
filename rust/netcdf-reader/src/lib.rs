@@ -1393,6 +1393,14 @@ impl CfDecode {
     }
 }
 
+#[cfg(feature = "netcdf4")]
+#[derive(Clone, Copy)]
+pub(crate) enum FastScale {
+    None,
+    F32 { scale: f32, offset: f32 },
+    F64 { scale: f64, offset: f64 },
+}
+
 pub(crate) struct PreparedCfDecode {
     mode: CfDecode,
     sign: Option<unpack::SignParams>,
@@ -1401,6 +1409,47 @@ pub(crate) struct PreparedCfDecode {
 }
 
 impl PreparedCfDecode {
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn flip_signedness(&self) -> bool {
+        self.sign.is_some()
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn single_fill_i128(&self) -> Option<Option<i128>> {
+        self.mask
+            .as_ref()
+            .map_or(Some(None), masked::ResolvedMaskParams::single_fill_i128)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn single_fill_f64(&self) -> Option<Option<f64>> {
+        self.mask
+            .as_ref()
+            .map_or(Some(None), masked::ResolvedMaskParams::single_fill_f64)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub(crate) fn fast_scale(&self) -> FastScale {
+        if self.mode == CfDecode::Mask {
+            return FastScale::None;
+        }
+        let Some(u) = self.unpack else {
+            return FastScale::None;
+        };
+        if u.scale_factor == 1.0 && u.add_offset == 0.0 {
+            return FastScale::None;
+        }
+        match u.preferred_dtype {
+            UnpackDtype::Float32 => FastScale::F32 {
+                scale: u.scale_factor as f32,
+                offset: u.add_offset as f32,
+            },
+            UnpackDtype::Float64 => FastScale::F64 {
+                scale: u.scale_factor,
+                offset: u.add_offset,
+            },
+        }
+    }
     fn from_variable(var: &NcVariable, mode: CfDecode, mask_default_fill: bool) -> Result<Self> {
         let sign = unpack::SignParams::from_variable(var);
         let mask = if mode != CfDecode::Unpack {
@@ -1764,11 +1813,29 @@ impl NcFile {
 }
 
 pub(crate) trait CfFloatOut: Copy + Send + Sync {
+    #[cfg(feature = "netcdf4")]
+    const NAN: Self;
+    #[cfg(feature = "netcdf4")]
+    fn from_f64(val: f64) -> Self;
+    #[cfg(feature = "netcdf4")]
+    fn from_f32_unpacked(val: f32) -> Self;
     fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self;
     fn decode_float(prepared: &PreparedCfDecode, val: f64) -> Self;
 }
 
 impl CfFloatOut for f64 {
+    #[cfg(feature = "netcdf4")]
+    const NAN: Self = f64::NAN;
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f64(val: f64) -> Self {
+        val
+    }
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f32_unpacked(val: f32) -> Self {
+        f64::from(val)
+    }
     #[inline(always)]
     fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self {
         prepared.decode_int_f64(raw)
@@ -1780,6 +1847,18 @@ impl CfFloatOut for f64 {
 }
 
 impl CfFloatOut for f32 {
+    #[cfg(feature = "netcdf4")]
+    const NAN: Self = f32::NAN;
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f64(val: f64) -> Self {
+        val as f32
+    }
+    #[cfg(feature = "netcdf4")]
+    #[inline(always)]
+    fn from_f32_unpacked(val: f32) -> Self {
+        val
+    }
     #[inline(always)]
     fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self {
         prepared.decode_int_f32(raw)

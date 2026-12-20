@@ -79,11 +79,11 @@ impl ChunkEmitter for RawBytesEmitter {
 
 struct DecodedEmitter<Out, F> {
     src_elem_size: usize,
-    decode: F,
+    decode_run: F,
     _marker: std::marker::PhantomData<Out>,
 }
 
-impl<Out: Copy, F: Fn(&[u8]) -> Out> ChunkEmitter for DecodedEmitter<Out, F> {
+impl<Out: Copy, F: Fn(&[u8], &mut [MaybeUninit<Out>])> ChunkEmitter for DecodedEmitter<Out, F> {
     #[inline(always)]
     fn src_elem_size(&self) -> usize {
         self.src_elem_size
@@ -96,16 +96,11 @@ impl<Out: Copy, F: Fn(&[u8]) -> Out> ChunkEmitter for DecodedEmitter<Out, F> {
 
     #[inline(always)]
     unsafe fn emit_run(&mut self, src: &[u8], dst: *mut u8, count: usize) {
-        let step = self.src_elem_size;
-        let out_ptr = dst.cast::<Out>();
-        for i in 0..count {
-            let start = i * step;
-            let val = (self.decode)(&src[start..start + step]);
-            // SAFETY: caller guarantees `dst` holds `count` aligned writable slots of `Out`.
-            unsafe {
-                out_ptr.add(i).write(val);
-            }
-        }
+        // SAFETY: caller guarantees `dst` holds `count` aligned writable slots of `Out`
+        // disjoint from `src`; `MaybeUninit<Out>` has the exact layout of `Out`.
+        let out_slice =
+            unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<Out>>(), count) };
+        (self.decode_run)(src, out_slice);
     }
 }
 
@@ -869,17 +864,17 @@ impl Dataset {
         prep: &PreparedDecodedSlice<'_>,
         chunk_plan: &PreparedChunkSliceRead,
         dst_ptr: SendMutPtr,
-        decode: &F,
+        decode_run: &F,
         parallel: bool,
     ) -> Result<()>
     where
         Out: Copy + Send + Sync,
-        F: Fn(&[u8]) -> Out + Sync,
+        F: Fn(&[u8], &mut [MaybeUninit<Out>]) + Sync,
     {
         let on_chunk = |entry: &ChunkEntry, chunk_data: &[u8]| {
             let mut emitter = DecodedEmitter {
                 src_elem_size: prep.elem_size,
-                decode,
+                decode_run,
                 _marker: std::marker::PhantomData::<Out>,
             };
             // SAFETY: `dst_ptr` stays live for the entire visit call and validated
@@ -933,12 +928,12 @@ impl Dataset {
         dst: &mut [Out],
         expected_raw_elem_size: usize,
         fill_decoded: Out,
-        decode: F,
+        decode_run: F,
         parallel: bool,
     ) -> Result<bool>
     where
         Out: Copy + Send + Sync,
-        F: Fn(&[u8]) -> Out + Sync,
+        F: Fn(&[u8], &mut [MaybeUninit<Out>]) + Sync,
     {
         let Some(prep) = self.prepare_decoded_slice(selection, expected_raw_elem_size)? else {
             return Ok(false);
@@ -973,7 +968,7 @@ impl Dataset {
             ptr: dst.as_mut_ptr().cast::<u8>(),
             len: dst_byte_len,
         };
-        self.execute_decoded_chunks(&prep, &chunk_plan, dst_ptr, &decode, parallel)?;
+        self.execute_decoded_chunks(&prep, &chunk_plan, dst_ptr, &decode_run, parallel)?;
         Ok(true)
     }
 
@@ -987,12 +982,12 @@ impl Dataset {
         selection: &SliceInfo,
         expected_raw_elem_size: usize,
         fill_decoded: Out,
-        decode: F,
+        decode_run: F,
         parallel: bool,
     ) -> Result<Option<ndarray::ArrayD<Out>>>
     where
         Out: Copy + Send + Sync,
-        F: Fn(&[u8]) -> Out + Sync,
+        F: Fn(&[u8], &mut [MaybeUninit<Out>]) + Sync,
     {
         let Some(prep) = self.prepare_decoded_slice(selection, expected_raw_elem_size)? else {
             return Ok(None);
@@ -1029,7 +1024,7 @@ impl Dataset {
             ptr: buf.as_mut_ptr().cast::<u8>(),
             len: dst_byte_len,
         };
-        self.execute_decoded_chunks(&prep, &chunk_plan, dst_ptr, &decode, parallel)?;
+        self.execute_decoded_chunks(&prep, &chunk_plan, dst_ptr, &decode_run, parallel)?;
         let mut raw_buf = std::mem::ManuallyDrop::new(buf);
         // SAFETY: `MaybeUninit<Out>` has the exact layout of `Out`; every slot was
         // initialized either by `fill_chunks_maybe_par` or by full chunk coverage.
@@ -1193,7 +1188,11 @@ mod tests {
         let mut out_f32 = vec![0.0f32; 8];
         let mut dec_emitter = DecodedEmitter {
             src_elem_size: 2,
-            decode: |b: &[u8]| f32::from(i16::from_le_bytes([b[0], b[1]])) * 0.5 + 10.0,
+            decode_run: |src: &[u8], dst: &mut [MaybeUninit<f32>]| {
+                for (b, slot) in src.chunks_exact(2).zip(dst.iter_mut()) {
+                    slot.write(f32::from(i16::from_le_bytes([b[0], b[1]])) * 0.5 + 10.0);
+                }
+            },
             _marker: std::marker::PhantomData::<f32>,
         };
         // SAFETY: `out_f32` is exclusively owned, 8 aligned `f32` slots, and disjoint from `raw`.
