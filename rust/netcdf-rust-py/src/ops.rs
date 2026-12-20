@@ -1,0 +1,669 @@
+//! PyO3 bindings for `netcdf-ops` (lossless concat/subset/convert, two-stage
+//! rechunk/transpose, corruption scan/recover, and I/O telemetry).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use netcdf_ops::ops::{
+    concat_netcdf as rs_concat, convert_netcdf_kind as rs_convert, subset_netcdf as rs_subset,
+    ConcatMode, ConcatOptions, ConvertOptions, SlabSpec, SubsetOptions, VarOverride,
+};
+use netcdf_ops::rechunk::{
+    plan_two_stage_rechunk as rs_plan_rechunk, rechunk_netcdf as rs_rechunk,
+    transpose_netcdf as rs_transpose, RechunkOptions, TwoStageRechunkConfig,
+};
+use netcdf_ops::recovery::{
+    recover_file as rs_recover, scan_file as rs_scan, RecoveryOptions, ScanOptions,
+};
+use netcdf_ops::telemetry::{
+    get_log_level as rs_get_log_level, profile_netcdf_read as rs_profile_read,
+    set_log_level as rs_set_log_level, LogLevel, ProfiledReadOptions,
+};
+use netcdf_ops::{common_parse_format, OpsError};
+use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+
+fn ops_err_to_py(err: OpsError) -> PyErr {
+    match &err {
+        OpsError::Io(_) => PyIOError::new_err(err.to_string()),
+        OpsError::InvalidOption(_)
+        | OpsError::SchemaMismatch(_)
+        | OpsError::IncompatibleFormat { .. }
+        | OpsError::MissingTempDir => PyValueError::new_err(err.to_string()),
+        _ => PyRuntimeError::new_err(err.to_string()),
+    }
+}
+
+fn parse_concat_mode(raw: &str) -> PyResult<ConcatMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "record" | "ncrcat" => Ok(ConcatMode::Record),
+        "new_dim" | "ncecat" | "ensemble" => Ok(ConcatMode::NewDim),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported concat mode '{other}'; expected 'record' or 'new_dim'"
+        ))),
+    }
+}
+
+fn extract_hyperslab(raw: Option<Bound<'_, PyDict>>) -> PyResult<BTreeMap<String, SlabSpec>> {
+    let mut map = BTreeMap::new();
+    let Some(dict) = raw else {
+        return Ok(map);
+    };
+    for (k, v) in dict.iter() {
+        let name: String = k.extract()?;
+        let tup: (Option<i64>, Option<i64>, Option<usize>) = v.extract()?;
+        map.insert(
+            name,
+            SlabSpec {
+                start: tup.0,
+                stop: tup.1,
+                stride: tup.2.unwrap_or(1),
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn extract_var_overrides(
+    raw: Option<Bound<'_, PyDict>>,
+) -> PyResult<BTreeMap<String, VarOverride>> {
+    let mut map = BTreeMap::new();
+    let Some(dict) = raw else {
+        return Ok(map);
+    };
+    for (k, v) in dict.iter() {
+        let name: String = k.extract()?;
+        let d = v.cast::<PyDict>()?;
+        let chunk_shape: Option<Vec<u64>> = d
+            .get_item("chunk_shape")?
+            .map(|o| o.extract())
+            .transpose()?;
+        let deflate_level: Option<u8> = d
+            .get_item("deflate_level")?
+            .map(|o| o.extract())
+            .transpose()?;
+        let shuffle: Option<bool> = d.get_item("shuffle")?.map(|o| o.extract()).transpose()?;
+        let fletcher32: Option<bool> =
+            d.get_item("fletcher32")?.map(|o| o.extract()).transpose()?;
+        map.insert(
+            name,
+            VarOverride {
+                chunk_shape,
+                deflate_level,
+                shuffle,
+                fletcher32,
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn op_report_to_py<'py>(
+    py: Python<'py>,
+    rep: &netcdf_ops::OperationReport,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("dry_run", rep.dry_run)?;
+    d.set_item(
+        "output_path",
+        rep.output_path.as_ref().map(|p| p.display().to_string()),
+    )?;
+    d.set_item("target_format", &rep.plan.target_format)?;
+    d.set_item("raw_chunks_copied", rep.raw_chunks_copied)?;
+    d.set_item("chunks_recoded", rep.chunks_recoded)?;
+    d.set_item("raw_bytes_total", rep.plan.raw_bytes_total)?;
+    d.set_item("logical_bytes_total", rep.plan.logical_bytes_total)?;
+    d.set_item("compression_ratio", rep.plan.compression_ratio())?;
+    d.set_item("json", rep.to_json())?;
+    let entries = PyList::empty(py);
+    for e in &rep.plan.entries {
+        let ed = PyDict::new(py);
+        ed.set_item("variable", &e.variable)?;
+        ed.set_item("mode", e.mode.as_str())?;
+        ed.set_item("estimated_raw_bytes", e.estimated_raw_bytes)?;
+        ed.set_item("estimated_logical_bytes", e.estimated_logical_bytes)?;
+        ed.set_item("reason", &e.reason)?;
+        entries.append(ed)?;
+    }
+    d.set_item("entries", entries)?;
+    Ok(d.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    inputs,
+    output,
+    *,
+    dim="time",
+    mode="record",
+    append_history=false,
+    record_threads=false,
+    jobs=None,
+    max_mem_bytes=None,
+    dry_run=false,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors concat_netcdf API options directly in Python"
+)]
+fn concat_netcdf<'py>(
+    py: Python<'py>,
+    inputs: Vec<String>,
+    output: &str,
+    dim: &str,
+    mode: &str,
+    append_history: bool,
+    record_threads: bool,
+    jobs: Option<usize>,
+    max_mem_bytes: Option<u128>,
+    dry_run: bool,
+) -> PyResult<Py<PyDict>> {
+    let opts = ConcatOptions {
+        dim: dim.to_string(),
+        mode: parse_concat_mode(mode)?,
+        append_history,
+        record_threads,
+        jobs,
+        max_mem_bytes,
+        dry_run,
+    };
+    let out_path = output.to_string();
+    let rep = py
+        .detach(move || rs_concat(&inputs, &out_path, &opts))
+        .map_err(ops_err_to_py)?;
+    op_report_to_py(py, &rep)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    input,
+    output,
+    *,
+    variables=None,
+    groups=None,
+    include_coords=true,
+    hyperslab=None,
+    fix_unlimited=None,
+    make_unlimited=None,
+    fix_all_unlimited=false,
+    append_history=false,
+    jobs=None,
+    max_mem_bytes=None,
+    dry_run=false,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors subset_netcdf API options directly in Python"
+)]
+fn subset_netcdf<'py>(
+    py: Python<'py>,
+    input: &str,
+    output: &str,
+    variables: Option<Vec<String>>,
+    groups: Option<Vec<String>>,
+    include_coords: bool,
+    hyperslab: Option<Bound<'py, PyDict>>,
+    fix_unlimited: Option<Vec<String>>,
+    make_unlimited: Option<Vec<String>>,
+    fix_all_unlimited: bool,
+    append_history: bool,
+    jobs: Option<usize>,
+    max_mem_bytes: Option<u128>,
+    dry_run: bool,
+) -> PyResult<Py<PyDict>> {
+    let opts = SubsetOptions {
+        variables,
+        groups,
+        include_coords,
+        hyperslab: extract_hyperslab(hyperslab)?,
+        fix_unlimited: fix_unlimited.unwrap_or_default(),
+        make_unlimited: make_unlimited.unwrap_or_default(),
+        fix_all_unlimited,
+        append_history,
+        jobs,
+        max_mem_bytes,
+        dry_run,
+    };
+    let in_path = input.to_string();
+    let out_path = output.to_string();
+    let rep = py
+        .detach(move || rs_subset(&in_path, &out_path, &opts))
+        .map_err(ops_err_to_py)?;
+    op_report_to_py(py, &rep)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    input,
+    output,
+    kind,
+    *,
+    fix_all_unlimited=false,
+    fix_unlimited=None,
+    make_unlimited=None,
+    default_chunks=None,
+    deflate_level=None,
+    shuffle=None,
+    fletcher32=None,
+    var_overrides=None,
+    append_history=false,
+    jobs=None,
+    max_mem_bytes=None,
+    dry_run=false,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors convert_netcdf_kind / nccopy flags directly in Python"
+)]
+fn convert_netcdf_kind<'py>(
+    py: Python<'py>,
+    input: &str,
+    output: &str,
+    kind: &str,
+    fix_all_unlimited: bool,
+    fix_unlimited: Option<Vec<String>>,
+    make_unlimited: Option<Vec<String>>,
+    default_chunks: Option<Vec<u64>>,
+    deflate_level: Option<u8>,
+    shuffle: Option<bool>,
+    fletcher32: Option<bool>,
+    var_overrides: Option<Bound<'py, PyDict>>,
+    append_history: bool,
+    jobs: Option<usize>,
+    max_mem_bytes: Option<u128>,
+    dry_run: bool,
+) -> PyResult<Py<PyDict>> {
+    let parsed_kind = common_parse_format(kind).map_err(ops_err_to_py)?;
+    let default_override = if default_chunks.is_some()
+        || deflate_level.is_some()
+        || shuffle.is_some()
+        || fletcher32.is_some()
+    {
+        Some(VarOverride {
+            chunk_shape: default_chunks,
+            deflate_level,
+            shuffle,
+            fletcher32,
+        })
+    } else {
+        None
+    };
+    let opts = ConvertOptions {
+        kind: parsed_kind,
+        fix_all_unlimited,
+        fix_unlimited: fix_unlimited.unwrap_or_default(),
+        make_unlimited: make_unlimited.unwrap_or_default(),
+        default_override,
+        var_overrides: extract_var_overrides(var_overrides)?,
+        append_history,
+        jobs,
+        max_mem_bytes,
+        dry_run,
+    };
+    let in_path = input.to_string();
+    let out_path = output.to_string();
+    let rep = py
+        .detach(move || rs_convert(&in_path, &out_path, &opts))
+        .map_err(ops_err_to_py)?;
+    op_report_to_py(py, &rep)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    shape,
+    source_chunks,
+    target_chunks,
+    element_size,
+    max_mem_bytes,
+    *,
+    order=None,
+    compression_ratio_hint=1.0,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors plan_two_stage_rechunk parameters directly in Python"
+)]
+fn plan_two_stage_rechunk<'py>(
+    py: Python<'py>,
+    shape: Vec<u64>,
+    source_chunks: Vec<u64>,
+    target_chunks: Vec<u64>,
+    element_size: usize,
+    max_mem_bytes: u128,
+    order: Option<Vec<usize>>,
+    compression_ratio_hint: f64,
+) -> PyResult<Py<PyDict>> {
+    let cfg = TwoStageRechunkConfig {
+        shape,
+        source_chunks,
+        target_chunks,
+        order,
+        element_size,
+        max_mem_bytes,
+        compression_ratio_hint,
+    };
+    let plan = rs_plan_rechunk(&cfg).map_err(ops_err_to_py)?;
+    let d = PyDict::new(py);
+    d.set_item("stage_count", plan.stage_count)?;
+    d.set_item("intermediate_chunks", plan.intermediate_chunks.clone())?;
+    d.set_item("source_read_block", plan.source_read_block.clone())?;
+    d.set_item("target_chunks", plan.target_chunks.clone())?;
+    d.set_item("estimated_peak_bytes", plan.estimated_peak_bytes)?;
+    d.set_item("estimated_spill_bytes", plan.estimated_spill_bytes)?;
+    d.set_item("read_amplification", plan.read_amplification)?;
+    d.set_item("write_amplification", plan.write_amplification)?;
+    d.set_item("total_io_ops", plan.total_io_ops)?;
+    d.set_item("json", plan.to_json())?;
+    Ok(d.unbind())
+}
+
+fn rechunk_report_to_py<'py>(
+    py: Python<'py>,
+    rep: &netcdf_ops::RechunkReport,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("dry_run", rep.dry_run)?;
+    d.set_item(
+        "output_path",
+        rep.output_path.as_ref().map(|p| p.display().to_string()),
+    )?;
+    d.set_item("spill_files_created", rep.spill_files_created)?;
+    d.set_item("max_stage_count", rep.max_stage_count)?;
+    d.set_item("json", rep.to_json())?;
+    let plans = PyDict::new(py);
+    for (name, p) in &rep.plans {
+        let pd = PyDict::new(py);
+        pd.set_item("stage_count", p.stage_count)?;
+        pd.set_item("intermediate_chunks", p.intermediate_chunks.clone())?;
+        pd.set_item("estimated_peak_bytes", p.estimated_peak_bytes)?;
+        pd.set_item("estimated_spill_bytes", p.estimated_spill_bytes)?;
+        plans.set_item(name, pd)?;
+    }
+    d.set_item("plans", plans)?;
+    Ok(d.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    input,
+    output,
+    *,
+    variable_chunks=None,
+    default_chunks=None,
+    transpose=None,
+    deflate_level=None,
+    shuffle=false,
+    fletcher32=false,
+    max_mem_bytes=None,
+    temp_dir=None,
+    format=None,
+    jobs=None,
+    dry_run=false,
+    compression_ratio_hint=1.0,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors rechunk_netcdf options directly in Python"
+)]
+fn rechunk_netcdf<'py>(
+    py: Python<'py>,
+    input: &str,
+    output: &str,
+    variable_chunks: Option<BTreeMap<String, Vec<u64>>>,
+    default_chunks: Option<Vec<u64>>,
+    transpose: Option<BTreeMap<String, Vec<usize>>>,
+    deflate_level: Option<u8>,
+    shuffle: bool,
+    fletcher32: bool,
+    max_mem_bytes: Option<u128>,
+    temp_dir: Option<String>,
+    format: Option<&str>,
+    jobs: Option<usize>,
+    dry_run: bool,
+    compression_ratio_hint: f64,
+) -> PyResult<Py<PyDict>> {
+    let parsed_fmt = format
+        .map(common_parse_format)
+        .transpose()
+        .map_err(ops_err_to_py)?;
+    let opts = RechunkOptions {
+        variable_chunks: variable_chunks.unwrap_or_default(),
+        default_chunks,
+        transpose: transpose.unwrap_or_default(),
+        deflate_level,
+        shuffle,
+        fletcher32,
+        max_mem_bytes,
+        temp_dir: temp_dir.map(PathBuf::from),
+        format: parsed_fmt,
+        jobs,
+        dry_run,
+        compression_ratio_hint,
+        ..RechunkOptions::default()
+    };
+    let in_path = input.to_string();
+    let out_path = output.to_string();
+    let rep = py
+        .detach(move || rs_rechunk(&in_path, &out_path, &opts))
+        .map_err(ops_err_to_py)?;
+    rechunk_report_to_py(py, &rep)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    input,
+    output,
+    order,
+    *,
+    variable_chunks=None,
+    default_chunks=None,
+    deflate_level=None,
+    shuffle=false,
+    fletcher32=false,
+    max_mem_bytes=None,
+    temp_dir=None,
+    format=None,
+    jobs=None,
+    dry_run=false,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors transpose_netcdf options directly in Python"
+)]
+fn transpose_netcdf<'py>(
+    py: Python<'py>,
+    input: &str,
+    output: &str,
+    order: BTreeMap<String, Vec<usize>>,
+    variable_chunks: Option<BTreeMap<String, Vec<u64>>>,
+    default_chunks: Option<Vec<u64>>,
+    deflate_level: Option<u8>,
+    shuffle: bool,
+    fletcher32: bool,
+    max_mem_bytes: Option<u128>,
+    temp_dir: Option<String>,
+    format: Option<&str>,
+    jobs: Option<usize>,
+    dry_run: bool,
+) -> PyResult<Py<PyDict>> {
+    let parsed_fmt = format
+        .map(common_parse_format)
+        .transpose()
+        .map_err(ops_err_to_py)?;
+    let opts = RechunkOptions {
+        variable_chunks: variable_chunks.unwrap_or_default(),
+        default_chunks,
+        transpose: BTreeMap::new(),
+        deflate_level,
+        shuffle,
+        fletcher32,
+        max_mem_bytes,
+        temp_dir: temp_dir.map(PathBuf::from),
+        format: parsed_fmt,
+        jobs,
+        dry_run,
+        compression_ratio_hint: 1.0,
+        ..RechunkOptions::default()
+    };
+    let in_path = input.to_string();
+    let out_path = output.to_string();
+    let rep = py
+        .detach(move || rs_transpose(&in_path, &out_path, order, opts))
+        .map_err(ops_err_to_py)?;
+    rechunk_report_to_py(py, &rep)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, *, verify_decompress=true, max_chunk_bytes=None))]
+fn scan_file<'py>(
+    py: Python<'py>,
+    path: &str,
+    verify_decompress: bool,
+    max_chunk_bytes: Option<usize>,
+) -> PyResult<Py<PyDict>> {
+    let mut opts = ScanOptions {
+        verify_decompress,
+        ..ScanOptions::default()
+    };
+    if let Some(cap) = max_chunk_bytes {
+        opts.max_chunk_bytes = cap;
+    }
+    let p = path.to_string();
+    let rep = py.detach(move || rs_scan(&p, &opts));
+    let d = PyDict::new(py);
+    d.set_item("exit_code", rep.exit_code)?;
+    d.set_item("recoverable", rep.recoverable)?;
+    d.set_item("physical_size", rep.physical_size)?;
+    d.set_item("declared_eof", rep.declared_eof)?;
+    d.set_item("consistency_flags", rep.consistency_flags)?;
+    d.set_item("event_count", rep.events.len())?;
+    d.set_item("json", rep.to_json())?;
+    d.set_item("text", rep.to_text())?;
+    Ok(d.unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    input,
+    output,
+    *,
+    report_path=None,
+    truncate_to_complete_records=false,
+    max_chunk_bytes=None,
+))]
+fn recover_file<'py>(
+    py: Python<'py>,
+    input: &str,
+    output: &str,
+    report_path: Option<String>,
+    truncate_to_complete_records: bool,
+    max_chunk_bytes: Option<usize>,
+) -> PyResult<Py<PyDict>> {
+    let mut scan = ScanOptions::default();
+    if let Some(cap) = max_chunk_bytes {
+        scan.max_chunk_bytes = cap;
+    }
+    let opts = RecoveryOptions {
+        scan,
+        report_path: report_path.map(PathBuf::from),
+        truncate_to_complete_records,
+    };
+    let in_path = input.to_string();
+    let out_path = output.to_string();
+    let rep = py
+        .detach(move || rs_recover(&in_path, &out_path, &opts))
+        .map_err(ops_err_to_py)?;
+    let d = PyDict::new(py);
+    d.set_item("output_path", rep.output_path.display().to_string())?;
+    d.set_item("intact_chunks_copied_raw", rep.intact_chunks_copied_raw)?;
+    d.set_item("intact_chunks_recoded", rep.intact_chunks_recoded)?;
+    d.set_item("filled_chunks", rep.filled_chunks)?;
+    d.set_item("recovered_records", rep.recovered_records)?;
+    d.set_item("total_declared_records", rep.total_declared_records)?;
+    d.set_item("json", rep.to_json())?;
+    Ok(d.unbind())
+}
+
+#[pyfunction]
+fn set_log_level(level: &Bound<'_, PyAny>) -> PyResult<()> {
+    let parsed = if let Ok(n) = level.extract::<u8>() {
+        LogLevel::from_u8(n)
+    } else {
+        let s: String = level.extract()?;
+        LogLevel::parse(&s).map_err(ops_err_to_py)?
+    };
+    rs_set_log_level(parsed);
+    Ok(())
+}
+
+#[pyfunction]
+fn get_log_level() -> u8 {
+    rs_get_log_level() as u8
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    path,
+    *,
+    variables=None,
+    level="summary",
+    chunk_cache_bytes=None,
+    chunk_cache_slots=None,
+))]
+fn profile_netcdf_read<'py>(
+    py: Python<'py>,
+    path: &str,
+    variables: Option<Vec<String>>,
+    level: &str,
+    chunk_cache_bytes: Option<usize>,
+    chunk_cache_slots: Option<usize>,
+) -> PyResult<Py<PyDict>> {
+    let record_events = matches!(
+        level.trim().to_ascii_lowercase().as_str(),
+        "detailed" | "trace"
+    );
+    let opts = ProfiledReadOptions {
+        record_events,
+        chunk_cache_bytes,
+        chunk_cache_slots,
+        ..ProfiledReadOptions::default()
+    };
+    let p = path.to_string();
+    let rep = py
+        .detach(move || rs_profile_read(&p, variables.as_deref(), opts))
+        .map_err(ops_err_to_py)?;
+    let d = PyDict::new(py);
+    d.set_item("read_ops", rep.read_ops)?;
+    d.set_item("metadata_bytes", rep.metadata_bytes)?;
+    d.set_item("index_bytes", rep.index_bytes)?;
+    d.set_item("payload_bytes", rep.payload_bytes)?;
+    d.set_item("fetched_bytes", rep.fetched_bytes)?;
+    d.set_item("logical_bytes", rep.logical_bytes)?;
+    d.set_item("decoded_bytes", rep.decoded_bytes)?;
+    d.set_item("chunks_decoded", rep.chunks_decoded)?;
+    d.set_item("cache_hits", rep.cache_hits)?;
+    d.set_item("cache_misses", rep.cache_misses)?;
+    d.set_item("cache_evictions", rep.cache_evictions)?;
+    d.set_item("re_decode_count", rep.re_decode_count)?;
+    d.set_item("read_amplification", rep.read_amplification)?;
+    d.set_item("decode_amplification", rep.decode_amplification)?;
+    d.set_item("json", rep.to_json())?;
+    d.set_item("chrome_trace_jsonl", rep.to_chrome_trace_jsonl())?;
+    Ok(d.unbind())
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(concat_netcdf, m)?)?;
+    m.add_function(wrap_pyfunction!(subset_netcdf, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_netcdf_kind, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_two_stage_rechunk, m)?)?;
+    m.add_function(wrap_pyfunction!(rechunk_netcdf, m)?)?;
+    m.add_function(wrap_pyfunction!(transpose_netcdf, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_file, m)?)?;
+    m.add_function(wrap_pyfunction!(recover_file, m)?)?;
+    m.add_function(wrap_pyfunction!(set_log_level, m)?)?;
+    m.add_function(wrap_pyfunction!(get_log_level, m)?)?;
+    m.add_function(wrap_pyfunction!(profile_netcdf_read, m)?)?;
+    Ok(())
+}

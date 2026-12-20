@@ -1,0 +1,38 @@
+[package]
+name = "netcdf-ops"
+description = "Lossless NetCDF file operations (concat/subset/convert), memory-bounded two-stage rechunking/transpose, corruption scanning/recovery, and structured I/O telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["netcdf", "hdf5", "rechunk", "recovery", "telemetry"]
+categories = ["science", "encoding", "filesystem"]
+
+[lints]
+workspace = true
+
+[dependencies]
+hdf5-core = { path = "../hdf5-core" }
+hdf5-reader = { path = "../hdf5-reader", default-features = false }
+hdf5-writer = { path = "../hdf5-writer", default-features = false }
+netcdf-core = { workspace = true }
+netcdf-planner = { workspace = true }
+netcdf-reader = { path = "../netcdf-reader", default-features = false, features = ["netcdf4"] }
+netcdf-writer = { path = "../netcdf-writer", default-features = false, features = ["netcdf4"] }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon", "lz4"]
+rayon = [
+    "hdf5-reader/rayon",
+    "hdf5-writer/rayon",
+    "netcdf-reader/rayon",
+    "netcdf-writer/rayon",
+]
+lz4 = ["hdf5-reader/lz4"]
+
+[dev-dependencies]
+tempfile = "3"

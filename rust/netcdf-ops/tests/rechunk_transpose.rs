@@ -1,0 +1,217 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use netcdf_ops::rechunk::{
+    plan_two_stage_rechunk, rechunk_netcdf, transpose_netcdf, RechunkOptions, TwoStageRechunkConfig,
+};
+use netcdf_reader::NcFile;
+use netcdf_writer::{NcFileBuilder, NcWriteFormat, NcWriteOptions};
+use tempfile::TempDir;
+
+fn make_3d_fixture(path: &Path, shape: [u64; 3], chunks: [u64; 3]) -> Vec<f32> {
+    let mut b = NcFileBuilder::new();
+    let t = b.add_dimension("time", shape[0]).unwrap();
+    let y = b.add_dimension("lat", shape[1]).unwrap();
+    let x = b.add_dimension("lon", shape[2]).unwrap();
+    let v = b.add_variable::<f32>("field", &[t, y, x]).unwrap();
+    b.set_variable_chunking(v, chunks.to_vec()).unwrap();
+    b.set_variable_deflate(v, Some(1), true).unwrap();
+    b.set_variable_fill_value(v, -999.0_f32).unwrap();
+
+    let total = (shape[0] * shape[1] * shape[2]) as usize;
+    let data: Vec<f32> = (0..total).map(|i| (i as f32) * 0.5 - 12.25).collect();
+    b.write_variable(v, &data).unwrap();
+    b.write(
+        fs::File::create(path).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+    data
+}
+
+#[test]
+fn orthogonal_rechunk_and_transpose_two_stage_bit_identical() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src.nc");
+    let dst = dir.path().join("dst.nc");
+    let spill = dir.path().join("spill");
+    fs::create_dir_all(&spill).unwrap();
+
+    let shape = [64u64, 32, 32];
+    let src_data = make_3d_fixture(&src, shape, [1, 32, 32]);
+
+    // Total array = 64 * 32 * 32 * 4 = 262_144 bytes.
+    // Force two-stage spill with a tight budget of 65_536 bytes.
+    let cfg =
+        TwoStageRechunkConfig::new(shape.to_vec(), vec![1, 32, 32], vec![64, 8, 8], 4, 65_536);
+    let plan = plan_two_stage_rechunk(&cfg).unwrap();
+    assert_eq!(plan.stage_count, 2);
+    assert!(plan.estimated_peak_bytes <= 65_536);
+    assert!(plan.estimated_spill_bytes > 0);
+
+    // Without explicit temp_dir, two-stage plan must refuse to silently spill to system temp.
+    let mut no_tmp = RechunkOptions::default();
+    no_tmp
+        .variable_chunks
+        .insert("field".into(), vec![64, 8, 8]);
+    no_tmp.max_mem_bytes = Some(65_536);
+    assert!(rechunk_netcdf(&src, &dst, &no_tmp).is_err());
+
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("field".into(), vec![64, 8, 8]);
+    opts.max_mem_bytes = Some(65_536);
+    opts.temp_dir = Some(spill.clone());
+    opts.deflate_level = Some(3);
+    opts.shuffle = true;
+    let rep = rechunk_netcdf(&src, &dst, &opts).unwrap();
+    assert_eq!(rep.max_stage_count, 2);
+    assert!(rep.spill_files_created > 0);
+    // All staging files must be cleaned up on completion.
+    assert_eq!(fs::read_dir(&spill).unwrap().count(), 0);
+
+    let out_nc = NcFile::open(&dst).unwrap();
+    let out_arr = out_nc.read_variable::<f32>("field").unwrap();
+    assert_eq!(out_arr.shape(), &[64, 32, 32]);
+    assert_eq!(out_arr.as_slice().unwrap(), src_data.as_slice());
+
+    // Now test transpose (time, lat, lon) -> (lat, lon, time) under tight memory.
+    let dst_t = dir.path().join("transposed.nc");
+    let mut orders = BTreeMap::new();
+    orders.insert("field".into(), vec![1, 2, 0]);
+    let mut t_opts = RechunkOptions::default();
+    t_opts
+        .variable_chunks
+        .insert("field".into(), vec![8, 8, 64]);
+    t_opts.max_mem_bytes = Some(65_536);
+    t_opts.temp_dir = Some(spill.clone());
+    let trep = transpose_netcdf(&src, &dst_t, orders, t_opts).unwrap();
+    assert_eq!(trep.max_stage_count, 2);
+    assert_eq!(fs::read_dir(&spill).unwrap().count(), 0);
+
+    let t_nc = NcFile::open(&dst_t).unwrap();
+    let t_arr = t_nc.read_variable::<f32>("field").unwrap();
+    assert_eq!(t_arr.shape(), &[32, 32, 64]);
+    for it in 0..64usize {
+        for iy in 0..32usize {
+            for ix in 0..32usize {
+                let expected = src_data[it * 32 * 32 + iy * 32 + ix];
+                assert_eq!(t_arr[[iy, ix, it]], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_pass_creates_zero_spill_files_and_non_aligned_edges_match() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src_edge.nc");
+    let dst = dir.path().join("dst_edge.nc");
+    let spill = dir.path().join("spill_empty");
+    fs::create_dir_all(&spill).unwrap();
+
+    let shape = [13u64, 11, 9];
+    let src_data = make_3d_fixture(&src, shape, [5, 4, 4]);
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("field".into(), vec![7, 5, 3]);
+    opts.max_mem_bytes = Some(16 * 1024 * 1024);
+    opts.temp_dir = Some(spill.clone());
+
+    let rep = rechunk_netcdf(&src, &dst, &opts).unwrap();
+    assert_eq!(rep.max_stage_count, 1);
+    assert_eq!(rep.spill_files_created, 0);
+    assert_eq!(fs::read_dir(&spill).unwrap().count(), 0);
+
+    let out_nc = NcFile::open(&dst).unwrap();
+    let out_arr = out_nc.read_variable::<f32>("field").unwrap();
+    assert_eq!(out_arr.as_slice().unwrap(), src_data.as_slice());
+}
+
+#[test]
+fn plan_dry_run_reports_metrics() {
+    let cfg = TwoStageRechunkConfig::new(
+        vec![256, 64, 64],
+        vec![1, 64, 64],
+        vec![256, 8, 8],
+        4,
+        512 * 1024,
+    );
+    let plan = plan_two_stage_rechunk(&cfg).unwrap();
+    assert_eq!(plan.stage_count, 2);
+    assert!(plan.estimated_peak_bytes <= 512 * 1024);
+    let json = plan.to_json();
+    assert!(json.contains("\"stage_count\":2"));
+    assert!(json.contains("\"intermediate_chunks\""));
+}
+
+#[test]
+fn explicit_deflate_zero_clears_inherited_filters() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src_comp.nc");
+    let dst = dir.path().join("dst_uncomp.nc");
+    let src_data = make_3d_fixture(&src, [8, 8, 8], [4, 4, 4]);
+    assert!(!hdf5_reader::Hdf5File::open(&src)
+        .unwrap()
+        .dataset("/field")
+        .unwrap()
+        .filters()
+        .is_empty());
+
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("field".into(), vec![2, 8, 8]);
+    opts.deflate_level = Some(0);
+    opts.shuffle = false;
+    opts.fletcher32 = false;
+    opts.max_mem_bytes = Some(4 * 1024 * 1024);
+    rechunk_netcdf(&src, &dst, &opts).unwrap();
+
+    let out_h5 = hdf5_reader::Hdf5File::open(&dst).unwrap();
+    assert!(out_h5.dataset("/field").unwrap().filters().is_empty());
+    let out_nc = NcFile::open(&dst).unwrap();
+    assert_eq!(
+        out_nc
+            .read_variable::<f32>("field")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        src_data.as_slice()
+    );
+}
+
+#[test]
+fn nested_group_ancestor_dim_rechunks_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("nested_src.nc");
+    let dst = dir.path().join("nested_dst.nc");
+    let mut b = NcFileBuilder::new();
+    let t = b.add_dimension("time", 4).unwrap();
+    let x = b.add_dimension_path("sub/x", 6).unwrap();
+    let v = b.add_variable_path::<f32>("sub/temp", &[t, x]).unwrap();
+    b.set_variable_chunking(v, vec![2, 3]).unwrap();
+    let data: Vec<f32> = (0..24).map(|i| i as f32 * 0.5).collect();
+    b.write_variable(v, &data).unwrap();
+    b.write(
+        fs::File::create(&src).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("sub/temp".into(), vec![4, 2]);
+    opts.max_mem_bytes = Some(1024 * 1024);
+    rechunk_netcdf(&src, &dst, &opts).unwrap();
+
+    let out_nc = NcFile::open(&dst).unwrap();
+    assert_eq!(
+        out_nc
+            .read_variable::<f32>("sub/temp")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        data.as_slice()
+    );
+}

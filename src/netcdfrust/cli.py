@@ -483,7 +483,191 @@ def _build_parser() -> argparse.ArgumentParser:
         "-k", "--kind", dest="format", default=None, help="Output format kind (classic, cdf5, netCDF-4, ...)."
     )
     gen_parser.add_argument("-o", "--output", dest="output", default=None, help="Output NetCDF file path.")
+    _add_ops_parsers(sub)
     return parser
+
+
+def _parse_chunk_spec(raw: str | None) -> list[int] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return [int(p) for p in parts] if parts else None
+
+
+def _parse_hyperslab_args(items: list[str] | None) -> dict[str, tuple[int | None, int | None, int | None]] | None:
+    if not items:
+        return None
+    slabs: dict[str, tuple[int | None, int | None, int | None]] = {}
+    for item in items:
+        parts = [p.strip() for p in item.split(",")]
+        name = parts[0]
+        start = int(parts[1]) if len(parts) > 1 and parts[1] else None
+        stop = int(parts[2]) if len(parts) > 2 and parts[2] else None
+        stride = int(parts[3]) if len(parts) > 3 and parts[3] else None
+        slabs[name] = (start, stop, stride)
+    return slabs
+
+
+def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    cat_p = sub.add_parser("cat", help="Concatenate NetCDF files along a record or new dimension (ncrcat/ncecat parity).")
+    cat_p.add_argument("inputs", nargs="+", help="Input NetCDF files.")
+    cat_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    cat_p.add_argument("--dim", default="time", help="Aggregation dimension name.")
+    cat_p.add_argument("--mode", choices=("record", "new_dim"), default="record", help="Concatenation mode.")
+    cat_p.add_argument("--append-history", action="store_true", help="Append provenance to history attribute.")
+    cat_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    cat_p.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    cat_p.add_argument("--dry-run", action="store_true", help="Print planned copy-vs-recode report without writing.")
+
+    sub_p = sub.add_parser("subset", help="Subset variables, groups, or hyperslabs (ncks parity).")
+    sub_p.add_argument("input", help="Input NetCDF file.")
+    sub_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    sub_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    sub_p.add_argument("-g", "--groups", dest="groups", default=None, help="Comma-separated group names.")
+    sub_p.add_argument("-d", "--dim", dest="hyperslab", action="append", help="dim,start,stop,stride slice spec.")
+    sub_p.add_argument("--fix-rec-dmn", dest="fix_unlimited", action="append", default=[], help="Convert unlimited dim to fixed.")
+    sub_p.add_argument("--mk-rec-dmn", dest="make_unlimited", action="append", default=[], help="Convert fixed dim to unlimited.")
+    sub_p.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert all unlimited dims to fixed.")
+    sub_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    sub_p.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
+
+    conv_p = sub.add_parser("convert", help="Convert NetCDF format kind and chunking/filters (nccopy parity).")
+    conv_p.add_argument("input", help="Input NetCDF file.")
+    conv_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    conv_p.add_argument("-k", "--kind", required=True, help="Target format kind (classic, offset64, cdf5, nc4, nc4_classic).")
+    conv_p.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert unlimited dims to fixed.")
+    conv_p.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
+    conv_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
+    conv_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
+    conv_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
+    conv_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    conv_p.add_argument("--dry-run", action="store_true", help="Print plan and compression ratio without writing.")
+
+    rch_p = sub.add_parser("rechunk", help="Memory-bounded two-stage streaming rechunking and transposition.")
+    rch_p.add_argument("input", help="Input NetCDF file.")
+    rch_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    rch_p.add_argument("-c", "--chunks", default=None, help="Comma-separated default target chunk sizes.")
+    rch_p.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    rch_p.add_argument("--temp-dir", default=None, help="Explicit staging directory for two-stage spill.")
+    rch_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
+    rch_p.add_argument("-s", "--shuffle", action="store_true", help="Enable shuffle filter.")
+    rch_p.add_argument("--fletcher32", action="store_true", help="Enable Fletcher-32 filter.")
+    rch_p.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
+    rch_p.add_argument("--dry-run", action="store_true", help="Print stage plan without writing.")
+
+    scan_p = sub.add_parser("scan", help="Audit a NetCDF file for corruption, truncation, and checksum errors.")
+    scan_p.add_argument("path", help="Input NetCDF file.")
+    scan_p.add_argument("--json", action="store_true", help="Emit JSON health report.")
+    scan_p.add_argument("--no-verify-decompress", action="store_true", help="Skip decompression validation.")
+
+    rec_p = sub.add_parser("recover", help="Salvage intact chunks/records from a damaged NetCDF file.")
+    rec_p.add_argument("input", help="Damaged input NetCDF file.")
+    rec_p.add_argument("-o", "--output", required=True, help="Clean recovered output NetCDF file.")
+    rec_p.add_argument("--report", default=None, help="Optional JSON damage manifest output path.")
+    rec_p.add_argument("--truncate-records", action="store_true", help="Truncate Classic numrecs to intact records.")
+
+    tr_p = sub.add_parser("trace", help="Profile I/O, chunk amplification, and filter timing for a file read.")
+    tr_p.add_argument("path", help="Input NetCDF file.")
+    tr_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    tr_p.add_argument("--level", choices=("summary", "detailed"), default="summary", help="Trace verbosity.")
+    tr_p.add_argument("--json", action="store_true", help="Print JSON report.")
+    tr_p.add_argument("--chrome-trace", default=None, help="Write Chrome Trace Event JSONL to path.")
+
+
+def _cmd_ops(args: argparse.Namespace) -> int:
+    from ._netcdfrust_rs import (
+        concat_netcdf,
+        convert_netcdf_kind,
+        profile_netcdf_read,
+        rechunk_netcdf,
+        recover_file,
+        scan_file,
+        subset_netcdf,
+    )
+
+    if args.command == "cat":
+        rep = concat_netcdf(
+            args.inputs,
+            args.output,
+            dim=args.dim,
+            mode=args.mode,
+            append_history=args.append_history,
+            jobs=args.jobs,
+            max_mem_bytes=args.max_mem,
+            dry_run=args.dry_run,
+        )
+        print(rep["json"])
+        return 0
+    if args.command == "subset":
+        rep = subset_netcdf(
+            args.input,
+            args.output,
+            variables=_parse_csv(args.variables),
+            groups=_parse_csv(args.groups),
+            hyperslab=_parse_hyperslab_args(args.hyperslab),
+            fix_unlimited=args.fix_unlimited or None,
+            make_unlimited=args.make_unlimited or None,
+            fix_all_unlimited=args.fix_all_unlimited,
+            jobs=args.jobs,
+            dry_run=args.dry_run,
+        )
+        print(rep["json"])
+        return 0
+    if args.command == "convert":
+        rep = convert_netcdf_kind(
+            args.input,
+            args.output,
+            args.kind,
+            fix_all_unlimited=args.fix_all_unlimited,
+            default_chunks=_parse_chunk_spec(args.chunks),
+            deflate_level=args.deflate,
+            shuffle=args.shuffle,
+            fletcher32=args.fletcher32,
+            jobs=args.jobs,
+            dry_run=args.dry_run,
+        )
+        print(rep["json"])
+        return 0
+    if args.command == "rechunk":
+        rep = rechunk_netcdf(
+            args.input,
+            args.output,
+            default_chunks=_parse_chunk_spec(args.chunks),
+            max_mem_bytes=args.max_mem,
+            temp_dir=args.temp_dir,
+            deflate_level=args.deflate,
+            shuffle=args.shuffle,
+            fletcher32=args.fletcher32,
+            format=args.format,
+            dry_run=args.dry_run,
+        )
+        print(rep["json"])
+        return 0
+    if args.command == "scan":
+        rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress)
+        if args.json:
+            print(rep["json"])
+        else:
+            print(rep["text"], end="")
+        return int(rep["exit_code"])
+    if args.command == "recover":
+        rep = recover_file(
+            args.input,
+            args.output,
+            report_path=args.report,
+            truncate_to_complete_records=args.truncate_records,
+        )
+        print(rep["json"])
+        return 0
+    rep = profile_netcdf_read(
+        args.path,
+        variables=_parse_csv(args.variables),
+        level=args.level,
+    )
+    if args.chrome_trace is not None:
+        Path(args.chrome_trace).write_text(rep["chrome_trace_jsonl"], encoding="utf-8")
+    print(rep["json"])
+    return 0
 
 
 def _cmd_info(args: argparse.Namespace) -> int:
@@ -569,6 +753,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_dump(args)
         if args.command == "gen":
             return _cmd_gen(args)
+        if args.command in ("cat", "subset", "convert", "rechunk", "scan", "recover", "trace"):
+            return _cmd_ops(args)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

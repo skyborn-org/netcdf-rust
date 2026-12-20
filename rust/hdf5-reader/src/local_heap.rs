@@ -128,7 +128,7 @@ impl LocalHeap {
         Ok(s.to_string())
     }
 
-    pub(crate) fn get_string_segment(&self, offset: u64, bytes: &[u8]) -> Result<String> {
+    pub fn get_string_segment(&self, offset: u64, bytes: &[u8]) -> Result<String> {
         if offset >= self.data_segment_size {
             return Err(Error::OffsetOutOfBounds(offset));
         }

@@ -288,7 +288,7 @@ fn ceil_div_u128(a: u128, b: u128) -> u128 {
 }
 
 #[inline]
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
         a = b;
@@ -298,7 +298,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 }
 
 #[inline]
-fn lcm_u128_capped(a: u128, b: u128, cap: u128) -> u128 {
+pub fn lcm_u128_capped(a: u128, b: u128, cap: u128) -> u128 {
     if a == 0 || b == 0 {
         return cap;
     }

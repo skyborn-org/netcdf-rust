@@ -11,6 +11,7 @@ members = [
     "rust/netcdf-reader",
     "rust/netcdf-writer",
     "rust/netcdf-cdl",
+    "rust/netcdf-ops",
     "rust/netcdf-rust-py",
 ]
 # Standalone crates; never built by default workspace commands.
@@ -29,6 +30,7 @@ netcdf-core = { path = "rust/netcdf-core" }
 netcdf-planner = { path = "rust/netcdf-planner" }
 netcdf-reader = { path = "rust/netcdf-reader" }
 netcdf-cdl = { path = "rust/netcdf-cdl" }
+netcdf-ops = { path = "rust/netcdf-ops" }
 
 ndarray = "0.17"
 thiserror = "2"

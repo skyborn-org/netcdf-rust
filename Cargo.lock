@@ -359,6 +359,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "netcdf-ops"
+version = "0.1.0"
+dependencies = [
+ "hdf5-core",
+ "hdf5-reader",
+ "hdf5-writer",
+ "netcdf-core",
+ "netcdf-planner",
+ "netcdf-reader",
+ "netcdf-writer",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "netcdf-planner"
 version = "0.1.0"
 dependencies = [
@@ -389,6 +404,7 @@ version = "0.1.0"
 dependencies = [
  "ndarray",
  "netcdf-core",
+ "netcdf-ops",
  "netcdf-planner",
  "netcdf-reader",
  "numpy",
