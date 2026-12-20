@@ -209,17 +209,14 @@ pub fn try_lock_file_nb(file: &File, exclusive: bool) -> io::Result<()> {
 /// Returns `true` when a non-blocking lock attempt failed because another
 /// handle currently holds a conflicting lock.
 pub fn is_lock_contention(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::WouldBlock {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         const ERROR_LOCK_VIOLATION: i32 = 33;
-        return err.raw_os_error() == Some(ERROR_LOCK_VIOLATION);
+        err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        false
+        err.kind() == io::ErrorKind::WouldBlock
     }
 }
 

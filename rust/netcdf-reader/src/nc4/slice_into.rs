@@ -467,6 +467,10 @@ struct CfRunDecoder<Out, F> {
     decode_run: F,
 }
 
+#[expect(
+    clippy::type_complexity,
+    reason = "returns unboxed closure matching CfRunDecoder generic parameter"
+)]
 fn build_cf_run_decoder<'a, Out: CfFloatOut>(
     dataset: &Dataset,
     width: usize,

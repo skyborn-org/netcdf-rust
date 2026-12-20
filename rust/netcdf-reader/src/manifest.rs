@@ -157,9 +157,9 @@ impl NcChunkManifest {
                             .ok_or_else(|| {
                                 Error::InvalidData("classic outer slice byte size overflow".into())
                             })?;
-                    if row_bytes > 0 {
+                    if let Some(raw_rows) = target_bytes.checked_div(row_bytes) {
                         let outer_len = shape[0];
-                        let rows_per_chunk = (target_bytes / row_bytes).max(1).min(outer_len);
+                        let rows_per_chunk = raw_rows.max(1).min(outer_len);
                         if rows_per_chunk < outer_len {
                             let n_chunks = outer_len.div_ceil(rows_per_chunk);
                             let mut chunk_shape = shape.clone();

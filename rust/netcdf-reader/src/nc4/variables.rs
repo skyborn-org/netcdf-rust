@@ -635,7 +635,7 @@ pub(crate) fn resolve_dimension_scale_addresses(
 
     for entry in raw_data.chunks_exact(entry_size).take(ndim) {
         let heap_data = ds
-            .resolve_vlen_reference_bytes(entry, usize::from(offset_size))
+            .resolve_vlen_reference_metadata_bytes(entry, usize::from(offset_size))
             .map_err(|err| {
                 Error::InvalidData(format!(
                     "dataset '{}' has unreadable DIMENSION_LIST heap object: {err}",

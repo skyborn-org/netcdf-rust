@@ -356,11 +356,13 @@ fn http_range_rejects_unsupported_scheme_and_validates_retries_and_short_reads()
 fn http_range_and_async_block_cache_coalesce_and_deduplicate() {
     let data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
     let srv = MockRangeServer::start(data.clone(), ServerBehavior::default());
-    let mut cfg = HttpRangeConfig::default();
-    cfg.coalesce = CoalescePolicy {
-        max_gap_bytes: 64,
-        max_coalesced_bytes: 512,
-        max_concurrency: 4,
+    let cfg = HttpRangeConfig {
+        coalesce: CoalescePolicy {
+            max_gap_bytes: 64,
+            max_coalesced_bytes: 512,
+            max_concurrency: 4,
+        },
+        ..HttpRangeConfig::default()
     };
     let http = Arc::new(HttpRangeStorage::open(&srv.url("/coalesce.nc"), cfg).unwrap());
     let bufs = http
@@ -413,9 +415,11 @@ fn http_and_async_open_match_local_bit_exact_across_formats() {
         let bytes = std::fs::read(&path).unwrap();
         let srv = MockRangeServer::start(bytes, ServerBehavior::default());
         let local = NcFile::open(&path).unwrap();
-        let mut cfg = HttpRangeConfig::default();
-        cfg.block_size = 512;
-        cfg.max_blocks = 64;
+        let cfg = HttpRangeConfig {
+            block_size: 512,
+            max_blocks: 64,
+            ..HttpRangeConfig::default()
+        };
         let remote_sync = NcFile::open_http_with_config(
             &srv.url("/dataset.nc"),
             cfg.clone(),
@@ -444,11 +448,13 @@ fn concurrent_range_fetch_beats_serial_under_simulated_50ms_rtt() {
             ..ServerBehavior::default()
         },
     );
-    let mut cfg = HttpRangeConfig::default();
-    cfg.coalesce = CoalescePolicy {
-        max_gap_bytes: 0,
-        max_coalesced_bytes: 1024,
-        max_concurrency: 8,
+    let cfg = HttpRangeConfig {
+        coalesce: CoalescePolicy {
+            max_gap_bytes: 0,
+            max_coalesced_bytes: 1024,
+            max_concurrency: 8,
+        },
+        ..HttpRangeConfig::default()
     };
     let http = Arc::new(HttpRangeStorage::open(&srv.url("/rtt.nc"), cfg).unwrap());
     let spans: Vec<(u64, usize)> = (0..8).map(|i| (i * 2048, 64)).collect();

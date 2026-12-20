@@ -11,16 +11,19 @@
 //! HDF5 Multi (`H5FD_MULTI`) and Split (`H5FD_SPLIT`) VFD read-only storage
 //! adapters backed by the `NCSAmult` Driver Information Block.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+
+use hdf5_core::{SecurityLimits, SecurityState};
 
 use crate::error::{Error, Result};
 use crate::io::usize_to_u64;
 use crate::storage::{DynStorage, OffsetStorage, Storage, StorageBuffer};
 use crate::superblock::{DriverInfo, DriverInfoBlock, MemoryType, Superblock};
 use crate::vfd::{
-    check_virtual_range, open_required_confined_file, read_range_via_into, split_parent_and_name,
+    check_virtual_range, open_required_confined_file_with_security, open_vfd_hdf5_with_state,
+    read_range_via_into, split_parent_and_name,
 };
 use crate::{Hdf5File, OpenOptions};
 
@@ -52,8 +55,20 @@ impl MultiStorage {
     /// The `%s` template prefix is inferred from the superblock member's
     /// `name_template` in the `NCSAmult` Driver Information Block.
     pub fn open(base_dir: impl AsRef<Path>, entry_filename: &str) -> Result<Self> {
-        let base_dir = base_dir.as_ref();
-        let entry = open_required_confined_file(base_dir, entry_filename, "multi superblock")?;
+        Self::open_with_security(base_dir.as_ref(), entry_filename, None)
+    }
+
+    fn open_with_security(
+        base_dir: &Path,
+        entry_filename: &str,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Self> {
+        let entry = open_required_confined_file_with_security(
+            base_dir,
+            entry_filename,
+            "multi superblock",
+            security,
+        )?;
         let superblock = Superblock::parse_from_storage(entry.as_ref())?;
         let aligned = OffsetStorage::new(Arc::clone(&entry), superblock.base_address);
         let Some(drv) = superblock.parse_driver_info(&aligned)? else {
@@ -72,7 +87,13 @@ impl MultiStorage {
             .or_else(|| members.first())
             .ok_or_else(|| Error::InvalidData("multi driver info has no members".into()))?;
         let prefix = infer_template_prefix(entry_filename, &super_member.name_template)?;
-        Self::open_with_driver_info(base_dir, &prefix, drv)
+        Self::open_with_driver_info_inner(
+            base_dir,
+            &prefix,
+            drv,
+            Some((entry_filename, &entry)),
+            security,
+        )
     }
 
     /// Open a Multi or Split file set using an explicit `%s` prefix and parsed
@@ -82,16 +103,40 @@ impl MultiStorage {
         prefix: &str,
         driver_info: DriverInfoBlock,
     ) -> Result<Self> {
-        let base_dir = base_dir.as_ref();
+        Self::open_with_driver_info_inner(base_dir.as_ref(), prefix, driver_info, None, None)
+    }
+
+    fn open_with_driver_info_inner(
+        base_dir: &Path,
+        prefix: &str,
+        driver_info: DriverInfoBlock,
+        preopened_entry: Option<(&str, &DynStorage)>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
+    ) -> Result<Self> {
         let DriverInfo::Multi { ref members, .. } = driver_info.info else {
             return Err(Error::InvalidData(
                 "driver info block is not NCSAmult".into(),
             ));
         };
+        let mut opened_by_name: HashMap<String, DynStorage> = HashMap::new();
+        if let Some((entry_name, entry_storage)) = preopened_entry {
+            opened_by_name.insert(entry_name.to_string(), Arc::clone(entry_storage));
+        }
         let mut opened = Vec::with_capacity(members.len());
         for spec in members {
             let member_name = format_multi_member_name(&spec.name_template, prefix)?;
-            let storage = open_required_confined_file(base_dir, &member_name, "multi member")?;
+            let storage = if let Some(existing) = opened_by_name.get(&member_name) {
+                Arc::clone(existing)
+            } else {
+                let fresh = open_required_confined_file_with_security(
+                    base_dir,
+                    &member_name,
+                    "multi member",
+                    security,
+                )?;
+                opened_by_name.insert(member_name, Arc::clone(&fresh));
+                fresh
+            };
             opened.push(MultiStorageMember {
                 memory_type: spec.memory_type,
                 start_address: spec.start_address,
@@ -111,8 +156,13 @@ impl MultiStorage {
         entry_filename: &str,
         options: OpenOptions,
     ) -> Result<Hdf5File> {
-        let storage = Self::open(base_dir, entry_filename)?;
-        Hdf5File::from_storage_with_options(Arc::new(storage), options)
+        let state = Arc::new(SecurityState::new());
+        let storage = Self::open_with_security(
+            base_dir.as_ref(),
+            entry_filename,
+            Some((&options.security_limits, &state)),
+        )?;
+        open_vfd_hdf5_with_state(Arc::new(storage), options, state)
     }
 
     /// Open an [`Hdf5File`] from a combined path such as `"dir/data-m.h5"`.
@@ -249,8 +299,19 @@ impl SplitStorage {
         meta_filename: &str,
         options: OpenOptions,
     ) -> Result<Hdf5File> {
-        let storage = Self::open(base_dir, meta_filename)?;
-        Hdf5File::from_storage_with_options(Arc::new(storage), options)
+        let state = Arc::new(SecurityState::new());
+        let inner = MultiStorage::open_with_security(
+            base_dir.as_ref(),
+            meta_filename,
+            Some((&options.security_limits, &state)),
+        )?;
+        let is_split = inner.driver_info().is_some_and(|drv| drv.info.is_split());
+        if !is_split {
+            return Err(Error::InvalidData(
+                "driver info block does not describe an H5FD_SPLIT layout".into(),
+            ));
+        }
+        open_vfd_hdf5_with_state(Arc::new(Self { inner }), options, state)
     }
 
     /// Borrow the underlying [`MultiStorage`] router.
@@ -273,11 +334,12 @@ impl Storage for SplitStorage {
     }
 }
 
-/// Format an `NCSAmult` member name template containing at most one `%s`
+/// Split an `NCSAmult` member name template at its single unescaped `%s`
 /// specifier (`%%` escapes literal `%`).
-pub(crate) fn format_multi_member_name(template: &str, prefix: &str) -> Result<String> {
+pub(crate) fn split_multi_template(template: &str) -> Result<(String, Option<String>)> {
     let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len().saturating_add(prefix.len()));
+    let mut head = String::with_capacity(template.len());
+    let mut tail = String::new();
     let mut pos = 0usize;
     let mut seen_s = false;
     while let Some(&byte) = bytes.get(pos) {
@@ -286,7 +348,11 @@ pub(crate) fn format_multi_member_name(template: &str, prefix: &str) -> Result<S
                 .get(pos..)
                 .and_then(|s| s.chars().next())
                 .ok_or_else(|| Error::InvalidData("invalid UTF-8 in multi template".into()))?;
-            out.push(ch);
+            if seen_s {
+                tail.push(ch);
+            } else {
+                head.push(ch);
+            }
             pos = pos.saturating_add(ch.len_utf8());
             continue;
         }
@@ -298,11 +364,14 @@ pub(crate) fn format_multi_member_name(template: &str, prefix: &str) -> Result<S
         };
         match spec {
             b'%' => {
-                out.push('%');
+                if seen_s {
+                    tail.push('%');
+                } else {
+                    head.push('%');
+                }
                 pos = pos.saturating_add(1);
             }
             b's' if !seen_s => {
-                out.push_str(prefix);
                 seen_s = true;
                 pos = pos.saturating_add(1);
             }
@@ -319,25 +388,122 @@ pub(crate) fn format_multi_member_name(template: &str, prefix: &str) -> Result<S
             }
         }
     }
+    Ok((head, seen_s.then_some(tail)))
+}
+
+/// Format an `NCSAmult` member name template containing at most one `%s`
+/// specifier (`%%` escapes literal `%`).
+fn format_multi_member_name(template: &str, prefix: &str) -> Result<String> {
+    let (head, tail) = split_multi_template(template)?;
+    let Some(tail) = tail else {
+        return Ok(head);
+    };
+    let mut out = String::with_capacity(
+        head.len()
+            .saturating_add(prefix.len())
+            .saturating_add(tail.len()),
+    );
+    out.push_str(&head);
+    out.push_str(prefix);
+    out.push_str(&tail);
     Ok(out)
 }
 
 fn infer_template_prefix(entry_filename: &str, template: &str) -> Result<String> {
-    let Some((head, tail)) = template.split_once("%s") else {
+    let (head, tail) = split_multi_template(template)?;
+    let Some(tail) = tail else {
         return Ok(String::new());
     };
-    if tail.contains("%s") {
-        return Err(Error::InvalidData(
-            "multi member template contains multiple '%s' specifiers".into(),
-        ));
-    }
-    let head_unescaped = head.replace("%%", "%");
-    let tail_unescaped = tail.replace("%%", "%");
-    if let Some(rest) = entry_filename.strip_prefix(&head_unescaped) {
-        if let Some(prefix) = rest.strip_suffix(&tail_unescaped) {
+    if let Some(rest) = entry_filename.strip_prefix(&head) {
+        if let Some(prefix) = rest.strip_suffix(&tail) {
             return Ok(prefix.to_string());
         }
     }
     // Fall back to treating `entry_filename` directly as the prefix (matches H5Fopen).
     Ok(entry_filename.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_template_prefix_handles_escaped_percent_before_specifier() {
+        let prefix = infer_template_prefix("pre_%s_demo-m.h5", "pre_%%s_%s-m.h5").unwrap();
+        assert_eq!(prefix, "demo");
+        let formatted = format_multi_member_name("pre_%%s_%s-r.h5", &prefix).unwrap();
+        assert_eq!(formatted, "pre_%s_demo-r.h5");
+        assert!(infer_template_prefix("a_b", "%s_%s").is_err());
+    }
+
+    #[test]
+    fn preopened_entry_and_shared_members_are_counted_once() {
+        use crate::storage::BytesStorage;
+        use crate::superblock::MultiFileMember;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("set-m.h5"), b"meta").unwrap();
+        std::fs::write(dir.path().join("set-r.h5"), b"raw!").unwrap();
+        let entry: DynStorage = Arc::new(BytesStorage::new(b"meta".to_vec()));
+        let drv = DriverInfoBlock {
+            version: 0,
+            driver_name: *b"NCSAmult",
+            info: DriverInfo::Multi {
+                member_map: [
+                    MemoryType::Super,
+                    MemoryType::Super,
+                    MemoryType::Draw,
+                    MemoryType::GHeap,
+                    MemoryType::Super,
+                    MemoryType::Super,
+                ],
+                members: vec![
+                    MultiFileMember {
+                        memory_type: MemoryType::Super,
+                        start_address: 0,
+                        eoa: 4,
+                        name_template: "%s-m.h5".into(),
+                    },
+                    MultiFileMember {
+                        memory_type: MemoryType::GHeap,
+                        start_address: 4,
+                        eoa: 8,
+                        name_template: "%s-m.h5".into(),
+                    },
+                    MultiFileMember {
+                        memory_type: MemoryType::Draw,
+                        start_address: 8,
+                        eoa: 12,
+                        name_template: "%s-r.h5".into(),
+                    },
+                ],
+            },
+        };
+
+        // Entry file already occupies slot 1; raw member takes slot 2; shared meta member reuses entry.
+        let limits = SecurityLimits::untrusted().with_max_external_file_opens(2);
+        let state = SecurityState::new();
+        state.try_record_external_file_open(&limits).unwrap();
+        let storage = MultiStorage::open_with_driver_info_inner(
+            dir.path(),
+            "set",
+            drv.clone(),
+            Some(("set-m.h5", &entry)),
+            Some((&limits, &state)),
+        )
+        .unwrap();
+        assert_eq!(storage.len(), 12);
+
+        let tight = SecurityLimits::untrusted().with_max_external_file_opens(1);
+        let tight_state = SecurityState::new();
+        tight_state.try_record_external_file_open(&tight).unwrap();
+        let err = MultiStorage::open_with_driver_info_inner(
+            dir.path(),
+            "set",
+            drv,
+            Some(("set-m.h5", &entry)),
+            Some((&tight, &tight_state)),
+        );
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
+    }
 }

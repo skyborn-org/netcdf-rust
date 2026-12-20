@@ -1,3 +1,5 @@
+use hdf5_core::{SecurityLimits, SecurityState};
+
 use crate::error::{Error, Result};
 use crate::filters::FilterRegistry;
 use crate::fractal_heap::FractalHeap;
@@ -57,11 +59,30 @@ impl Attribute {
         offset_size: u8,
         length_size: u8,
     ) -> Self {
+        Self::from_message_with_sizes_and_limits(
+            msg,
+            file_data,
+            offset_size,
+            length_size,
+            &SecurityLimits::default(),
+        )
+    }
+
+    /// Like [`Attribute::from_message_with_sizes`] while enforcing `limits`
+    /// on variable-length element counts, string sizes, and cumulative decoded bytes.
+    pub fn from_message_with_sizes_and_limits(
+        msg: AttributeMessage,
+        file_data: Option<&[u8]>,
+        offset_size: u8,
+        length_size: u8,
+        limits: &SecurityLimits,
+    ) -> Self {
         let shape = match msg.dataspace.dataspace_type {
             DataspaceType::Scalar => vec![],
             DataspaceType::Null => vec![0],
             DataspaceType::Simple => msg.dataspace.dims.clone(),
         };
+        let state = SecurityState::new();
         let decoded_strings = file_data.and_then(|file_data| {
             decoded_vlen_strings(
                 &msg.datatype,
@@ -70,14 +91,23 @@ impl Attribute {
                 offset_size,
                 length_size,
                 msg.dataspace.num_elements().ok()?,
+                limits,
+                &state,
             )
         });
         let raw_data = if let (Some(file_data), Datatype::VarLen { base, kind, .. }) =
             (file_data, &msg.datatype)
         {
             if *kind == VarLenKind::String && is_byte_vlen(base) && shape.is_empty() {
-                resolve_vlen_bytes(&msg.raw_data, file_data, offset_size, length_size)
-                    .unwrap_or_else(|| msg.raw_data.clone())
+                resolve_vlen_bytes(
+                    &msg.raw_data,
+                    file_data,
+                    offset_size,
+                    length_size,
+                    limits,
+                    &state,
+                )
+                .unwrap_or_else(|| msg.raw_data.clone())
             } else {
                 msg.raw_data.clone()
             }
@@ -485,6 +515,7 @@ pub(crate) fn collect_raw_attributes(
         context.superblock.length_size,
         Some(context.filter_registry.as_ref()),
         context.security_limits.max_attrs_per_object,
+        Some((&context.security_limits, context.security_state.as_ref())),
     )?;
     raw.extend(capture.finish().attributes);
 
@@ -516,6 +547,7 @@ pub(crate) fn collect_attribute_messages_storage(
     length_size: u8,
     filter_registry: Option<&FilterRegistry>,
     max_attrs: usize,
+    security: Option<(&SecurityLimits, &SecurityState)>,
 ) -> Result<Vec<AttributeMessage>> {
     let mut attributes = Vec::new();
     let mut attribute_info = None;
@@ -545,12 +577,17 @@ pub(crate) fn collect_attribute_messages_storage(
             filter_registry,
             remaining,
             max_attrs,
+            security,
         )?);
     }
 
     Ok(attributes)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loads dense attributes from fractal heap with optional security limits"
+)]
 fn load_dense_attribute_messages_storage(
     info: &AttributeInfoMessage,
     storage: &dyn Storage,
@@ -559,6 +596,7 @@ fn load_dense_attribute_messages_storage(
     filter_registry: Option<&FilterRegistry>,
     remaining_attrs: usize,
     total_limit: usize,
+    security: Option<(&SecurityLimits, &SecurityState)>,
 ) -> Result<Vec<AttributeMessage>> {
     if Cursor::is_undefined_offset(info.fractal_heap_address, offset_size) {
         return Ok(Vec::new());
@@ -586,12 +624,13 @@ fn load_dense_attribute_messages_storage(
             _ => continue,
         };
 
-        let managed_bytes = heap.get_object_storage_with_registry(
+        let managed_bytes = heap.get_object_storage_with_security(
             &heap_id,
             storage,
             offset_size,
             length_size,
             filter_registry,
+            security,
         )?;
 
         let mut attr_cursor = Cursor::new(&managed_bytes);
@@ -681,7 +720,32 @@ fn vlen_object_index(raw: u32) -> Result<u16> {
 }
 
 /// Read one variable-length string from a vlen reference in raw_data.
-pub(crate) fn read_one_vlen_string(
+fn slice_and_check_vlen_string<'a>(
+    data: &'a [u8],
+    seq_len: usize,
+    limits: Option<(&SecurityLimits, &SecurityState)>,
+) -> Result<&'a [u8]> {
+    let slice = &data[..data.len().min(seq_len)];
+    if let Some((limits, state)) = limits {
+        if slice.len() > limits.max_string_bytes {
+            return Err(Error::ResourceLimit(format!(
+                "string attribute length {} exceeds max_string_bytes ({})",
+                slice.len(),
+                limits.max_string_bytes
+            )));
+        }
+        state
+            .try_reserve_alloc(slice.len(), limits)
+            .map_err(Error::ResourceLimit)?;
+    }
+    Ok(slice)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reads one vlen string from raw file bytes with optional security limits"
+)]
+fn read_one_vlen_string_with_limits(
     raw_data: &[u8],
     offset: usize,
     file_data: &[u8],
@@ -689,9 +753,10 @@ pub(crate) fn read_one_vlen_string(
     length_size: u8,
     padding: StringPadding,
     encoding: StringEncoding,
+    security: Option<(&SecurityLimits, &SecurityState)>,
 ) -> Result<String> {
     let mut cursor = Cursor::new(raw_data.get(offset..).ok_or_else(vlen_ref_oob)?);
-    let _seq_len = cursor.read_u32_le()?;
+    let seq_len = cursor.read_u32_le()? as usize;
     let heap_addr = cursor.read_offset(offset_size)?;
     let obj_index = vlen_object_index(cursor.read_u32_le()?)?;
 
@@ -704,9 +769,33 @@ pub(crate) fn read_one_vlen_string(
     let collection = GlobalHeapCollection::parse(&mut heap_cursor, offset_size, length_size)?;
 
     match collection.get_object(obj_index) {
-        Some(obj) => decode_string(&obj.data, padding, encoding),
+        Some(obj) => {
+            let slice = slice_and_check_vlen_string(&obj.data, seq_len, security)?;
+            decode_string(slice, padding, encoding)
+        }
         None => Ok(String::new()),
     }
+}
+
+pub(crate) fn read_one_vlen_string(
+    raw_data: &[u8],
+    offset: usize,
+    file_data: &[u8],
+    offset_size: u8,
+    length_size: u8,
+    padding: StringPadding,
+    encoding: StringEncoding,
+) -> Result<String> {
+    read_one_vlen_string_with_limits(
+        raw_data,
+        offset,
+        file_data,
+        offset_size,
+        length_size,
+        padding,
+        encoding,
+        None,
+    )
 }
 
 pub(crate) fn read_one_vlen_string_storage(
@@ -718,7 +807,7 @@ pub(crate) fn read_one_vlen_string_storage(
 ) -> Result<String> {
     let offset_size = context.superblock.offset_size;
     let mut cursor = Cursor::new(raw_data.get(offset..).ok_or_else(vlen_ref_oob)?);
-    let _seq_len = cursor.read_u32_le()?;
+    let seq_len = cursor.read_u32_le()? as usize;
     let heap_addr = cursor.read_offset(offset_size)?;
     let obj_index = vlen_object_index(cursor.read_u32_le()?)?;
 
@@ -728,18 +817,12 @@ pub(crate) fn read_one_vlen_string_storage(
 
     let collection = context.global_heap(heap_addr)?;
     let data = &heap_object(&collection, heap_addr, obj_index)?.data;
-    if data.len() > context.security_limits.max_string_bytes {
-        return Err(Error::ResourceLimit(format!(
-            "string attribute length {} exceeds max_string_bytes ({})",
-            data.len(),
-            context.security_limits.max_string_bytes
-        )));
-    }
-    context
-        .security_state
-        .try_reserve_alloc(data.len(), &context.security_limits)
-        .map_err(Error::ResourceLimit)?;
-    decode_string(data, padding, encoding)
+    let slice = slice_and_check_vlen_string(
+        data,
+        seq_len,
+        Some((&context.security_limits, context.security_state.as_ref())),
+    )?;
+    decode_string(slice, padding, encoding)
 }
 
 fn heap_object(
@@ -764,6 +847,9 @@ pub(crate) fn decoded_vlen_strings_storage(
     let (padding, encoding) = vlen_string_format(datatype)?;
     let ref_size = 4 + context.superblock.offset_size as usize + 4;
     let n = checked_usize(element_count, "attribute string element count").ok()?;
+    if n > context.security_limits.max_vlen_elements {
+        return None;
+    }
     if raw_data.len() < n.checked_mul(ref_size)? {
         return None;
     }
@@ -777,6 +863,10 @@ pub(crate) fn decoded_vlen_strings_storage(
     Some(result)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes vlen string attribute array while enforcing SecurityLimits"
+)]
 fn decoded_vlen_strings(
     datatype: &Datatype,
     raw_data: &[u8],
@@ -784,17 +874,22 @@ fn decoded_vlen_strings(
     offset_size: u8,
     length_size: u8,
     element_count: u64,
+    limits: &SecurityLimits,
+    state: &SecurityState,
 ) -> Option<Vec<String>> {
     let (padding, encoding) = vlen_string_format(datatype)?;
     let ref_size = 4 + offset_size as usize + 4;
     let n = checked_usize(element_count, "attribute string element count").ok()?;
+    if n > limits.max_vlen_elements {
+        return None;
+    }
     if raw_data.len() < n.checked_mul(ref_size)? {
         return None;
     }
     let mut result = Vec::with_capacity(n);
     for i in 0..n {
         result.push(
-            read_one_vlen_string(
+            read_one_vlen_string_with_limits(
                 raw_data,
                 i * ref_size,
                 file_data,
@@ -802,6 +897,7 @@ fn decoded_vlen_strings(
                 length_size,
                 padding,
                 encoding,
+                Some((limits, state)),
             )
             .ok()?,
         );
@@ -869,6 +965,8 @@ pub(crate) fn resolve_vlen_bytes(
     file_data: &[u8],
     offset_size: u8,
     length_size: u8,
+    limits: &SecurityLimits,
+    state: &SecurityState,
 ) -> Option<Vec<u8>> {
     if raw_data.len() < 4 + offset_size as usize + 4 {
         return None;
@@ -888,7 +986,8 @@ pub(crate) fn resolve_vlen_bytes(
     let collection =
         GlobalHeapCollection::parse(&mut heap_cursor, offset_size, length_size).ok()?;
     let object = collection.get_object(obj_index)?;
-    Some(object.data[..object.data.len().min(seq_len)].to_vec())
+    let slice = slice_and_check_vlen_string(&object.data, seq_len, Some((limits, state))).ok()?;
+    Some(slice.to_vec())
 }
 
 pub(crate) fn resolve_vlen_bytes_storage(
@@ -1068,5 +1167,90 @@ mod tests {
         let err = load_dense_attribute_records_storage(&info, &storage, 8, 8).unwrap_err();
         assert!(matches!(err, Error::InvalidData(_)));
         assert!(err.to_string().contains("dense attribute"));
+    }
+
+    #[test]
+    fn vlen_string_readers_slice_payload_to_seq_len_and_enforce_limits() {
+        let payload = b"hello_trailing_garbage";
+        let mut gcol = Vec::new();
+        gcol.extend_from_slice(b"GCOL");
+        gcol.push(1);
+        gcol.extend_from_slice(&[0u8; 3]);
+        let obj_padded = (payload.len() + 7) & !7;
+        let col_size = 16 + 16 + obj_padded + 2;
+        gcol.extend_from_slice(&(col_size as u64).to_le_bytes());
+        gcol.extend_from_slice(&1u16.to_le_bytes());
+        gcol.extend_from_slice(&1u16.to_le_bytes());
+        gcol.extend_from_slice(&[0u8; 4]);
+        gcol.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        gcol.extend_from_slice(payload);
+        gcol.resize(gcol.len() + (obj_padded - payload.len()), 0);
+        gcol.extend_from_slice(&0u16.to_le_bytes());
+
+        // Reference: seq_len = 5 ("hello"), heap_addr = 0, obj_index = 1.
+        let mut raw_ref = Vec::new();
+        raw_ref.extend_from_slice(&5u32.to_le_bytes());
+        raw_ref.extend_from_slice(&0u64.to_le_bytes());
+        raw_ref.extend_from_slice(&1u32.to_le_bytes());
+
+        let got = read_one_vlen_string(
+            &raw_ref,
+            0,
+            &gcol,
+            8,
+            8,
+            StringPadding::NullTerminate,
+            StringEncoding::Utf8,
+        )
+        .unwrap();
+        assert_eq!(got, "hello");
+
+        let msg = AttributeMessage {
+            name: "s".into(),
+            datatype: Datatype::String {
+                size: StringSize::Variable,
+                padding: StringPadding::NullTerminate,
+                encoding: StringEncoding::Utf8,
+            },
+            dataspace: crate::messages::dataspace::DataspaceMessage {
+                dataspace_type: DataspaceType::Scalar,
+                rank: 0,
+                dims: vec![],
+                max_dims: None,
+            },
+            pending_shared_datatype: None,
+            pending_shared_dataspace: None,
+            pending_bit_layout: None,
+            inline_dtype_size: None,
+            raw_data: raw_ref.clone(),
+        };
+        let ok_attr = Attribute::from_message_with_sizes_and_limits(
+            msg.clone(),
+            Some(&gcol),
+            8,
+            8,
+            &SecurityLimits::default().with_max_string_bytes(5),
+        );
+        assert_eq!(ok_attr.decoded_strings, Some(vec!["hello".to_string()]));
+        let blocked_attr = Attribute::from_message_with_sizes_and_limits(
+            msg,
+            Some(&gcol),
+            8,
+            8,
+            &SecurityLimits::untrusted().with_max_string_bytes(4),
+        );
+        assert_eq!(blocked_attr.decoded_strings, None);
+
+        // Verify storage path slices to seq_len too.
+        let ctx = FileContext::new_for_test(std::sync::Arc::new(BytesStorage::new(gcol)), 8);
+        let got_storage = read_one_vlen_string_storage(
+            &raw_ref,
+            0,
+            &ctx,
+            StringPadding::NullTerminate,
+            StringEncoding::Utf8,
+        )
+        .unwrap();
+        assert_eq!(got_storage, "hello");
     }
 }

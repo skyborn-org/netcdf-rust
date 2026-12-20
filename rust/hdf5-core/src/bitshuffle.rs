@@ -116,9 +116,12 @@ fn bit_shuffle_tile(
     };
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0usize;
-    for k in done..tile_len {
-        let off = k * BITSHUFFLE_GROUP_ELEMS;
-        let chunk = &col_tile[off..off + BITSHUFFLE_GROUP_ELEMS];
+    for (k, chunk) in col_tile
+        .chunks_exact(BITSHUFFLE_GROUP_ELEMS)
+        .enumerate()
+        .take(tile_len)
+        .skip(done)
+    {
         let w = u64::from_le_bytes([
             chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
         ]);

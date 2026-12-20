@@ -138,6 +138,10 @@ pub fn reverse_axis_in_place<T>(arr: &mut ArrayD<T>, axis: usize) {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive strided slab scatter carrying strides and axis index maps"
+)]
 fn scatter_slab_strided_core<T: Copy>(
     slab: &[T],
     out: &mut [T],
@@ -185,10 +189,6 @@ fn scatter_slab_strided_core<T: Copy>(
 /// `slab_bytes` and `out_bytes` must be properly aligned for `elem_bytes` when
 /// `elem_bytes` is `1`, `2`, `4`, or `8`, and have lengths divisible by `elem_bytes`.
 #[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal flat-stride scatter entrypoint matching caller layout"
-)]
 pub unsafe fn scatter_slab_strided_bytes(
     slab_bytes: &[MaybeUninit<u8>],
     out_bytes: &mut [MaybeUninit<u8>],
