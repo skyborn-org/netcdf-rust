@@ -34,8 +34,13 @@ fn time_unit_str(unit: CfTimeUnit) -> &'static str {
         CfTimeUnit::Minutes => "minutes",
         CfTimeUnit::Hours => "hours",
         CfTimeUnit::Days => "days",
+        CfTimeUnit::Weeks => "weeks",
         CfTimeUnit::Months => "months",
         CfTimeUnit::Years => "years",
+        CfTimeUnit::CalendarMonths => "calendar_months",
+        CfTimeUnit::CalendarYears => "calendar_years",
+        CfTimeUnit::CommonYears => "common_years",
+        CfTimeUnit::LeapYears => "leap_years",
     }
 }
 
