@@ -400,10 +400,12 @@ impl Group {
             self.length_size(),
             Some(self.context.filter_registry.as_ref()),
             self.context.security_limits.max_attrs_per_object,
+            self.context.max_object_header_bytes,
             Some((
                 &self.context.security_limits,
                 self.context.security_state.as_ref(),
             )),
+            |heap_id, msg_type| self.context.resolve_sohm_message(heap_id, msg_type),
         )?
         .into_iter()
         .map(|attr| {
@@ -786,6 +788,19 @@ impl Group {
                 if heap_bytes.is_none() {
                     let len = usize::try_from(heap.data_segment_size)
                         .map_err(|_| Error::InvalidData("heap segment exceeds usize".into()))?;
+                    crate::io::check_metadata_read_len(
+                        len,
+                        self.context.max_object_header_bytes,
+                        Some((
+                            &self.context.security_limits,
+                            self.context.security_state.as_ref(),
+                        )),
+                        "local heap segment",
+                    )?;
+                    self.context
+                        .security_state
+                        .try_reserve_alloc(len, &self.context.security_limits)
+                        .map_err(Error::ResourceLimit)?;
                     heap_bytes = Some(
                         self.context
                             .read_metadata_range(heap.data_segment_address, len)?,

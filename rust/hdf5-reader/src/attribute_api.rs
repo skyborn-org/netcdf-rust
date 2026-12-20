@@ -515,7 +515,9 @@ pub(crate) fn collect_raw_attributes(
         context.superblock.length_size,
         Some(context.filter_registry.as_ref()),
         context.security_limits.max_attrs_per_object,
+        context.max_object_header_bytes,
         Some((&context.security_limits, context.security_state.as_ref())),
+        |heap_id, msg_type| context.resolve_sohm_message(heap_id, msg_type),
     )?;
     raw.extend(capture.finish().attributes);
 
@@ -540,15 +542,24 @@ pub(crate) fn collect_raw_attributes(
     Ok(result)
 }
 
-pub(crate) fn collect_attribute_messages_storage(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "collects compact and dense attributes with shared-message and security resolution"
+)]
+pub(crate) fn collect_attribute_messages_storage<F>(
     header: &ObjectHeader,
     storage: &dyn Storage,
     offset_size: u8,
     length_size: u8,
     filter_registry: Option<&FilterRegistry>,
     max_attrs: usize,
+    max_header_bytes: usize,
     security: Option<(&SecurityLimits, &SecurityState)>,
-) -> Result<Vec<AttributeMessage>> {
+    mut resolve_sohm: F,
+) -> Result<Vec<AttributeMessage>>
+where
+    F: FnMut(&[u8], u16) -> Result<Option<(HdfMessage, Option<messages::datatype::BitLayoutTree>)>>,
+{
     let mut attributes = Vec::new();
     let mut attribute_info = None;
 
@@ -577,7 +588,9 @@ pub(crate) fn collect_attribute_messages_storage(
             filter_registry,
             remaining,
             max_attrs,
+            max_header_bytes,
             security,
+            &mut resolve_sohm,
         )?);
     }
 
@@ -586,9 +599,9 @@ pub(crate) fn collect_attribute_messages_storage(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "loads dense attributes from fractal heap with optional security limits"
+    reason = "loads dense attributes from fractal heap with shared-message and security resolution"
 )]
-fn load_dense_attribute_messages_storage(
+fn load_dense_attribute_messages_storage<F>(
     info: &AttributeInfoMessage,
     storage: &dyn Storage,
     offset_size: u8,
@@ -596,8 +609,13 @@ fn load_dense_attribute_messages_storage(
     filter_registry: Option<&FilterRegistry>,
     remaining_attrs: usize,
     total_limit: usize,
+    max_header_bytes: usize,
     security: Option<(&SecurityLimits, &SecurityState)>,
-) -> Result<Vec<AttributeMessage>> {
+    resolve_sohm: &mut F,
+) -> Result<Vec<AttributeMessage>>
+where
+    F: FnMut(&[u8], u16) -> Result<Option<(HdfMessage, Option<messages::datatype::BitLayoutTree>)>>,
+{
     if Cursor::is_undefined_offset(info.fractal_heap_address, offset_size) {
         return Ok(Vec::new());
     }
@@ -634,12 +652,24 @@ fn load_dense_attribute_messages_storage(
         )?;
 
         let mut attr_cursor = Cursor::new(&managed_bytes);
-        let attr = messages::attribute::parse(
+        let mut attr = messages::attribute::parse(
             &mut attr_cursor,
             offset_size,
             length_size,
             managed_bytes.len(),
         )?;
+        if attr.has_pending_shared() {
+            ObjectHeader::resolve_attribute_shared(&mut attr, &mut |shared| {
+                ObjectHeader::resolve_one_shared_storage(
+                    shared,
+                    storage,
+                    offset_size,
+                    length_size,
+                    max_header_bytes,
+                    resolve_sohm,
+                )
+            })?;
+        }
         attributes.push(attr);
     }
 
@@ -1252,5 +1282,154 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got_storage, "hello");
+    }
+
+    #[test]
+    fn load_dense_attribute_messages_resolves_shared_refs() {
+        use crate::checksum::jenkins_lookup3;
+        use crate::storage::BytesStorage;
+
+        // Build committed u32 datatype OHDR v2 at offset 0.
+        let mut u32_dt = Vec::new();
+        u32_dt.extend_from_slice(&(0x01u32 << 4).to_le_bytes());
+        u32_dt.extend_from_slice(&4u32.to_le_bytes());
+        u32_dt.extend_from_slice(&0u16.to_le_bytes());
+        u32_dt.extend_from_slice(&32u16.to_le_bytes());
+        let mut ohdr = vec![b'O', b'H', b'D', b'R', 2, 0];
+        let chunk0_len = 4 + u32_dt.len();
+        ohdr.push(chunk0_len as u8);
+        ohdr.push(messages::MSG_DATATYPE as u8);
+        ohdr.extend_from_slice(&(u32_dt.len() as u16).to_le_bytes());
+        ohdr.push(0); // flags
+        ohdr.extend_from_slice(&u32_dt);
+        let ohdr_csum = jenkins_lookup3(&ohdr);
+        ohdr.extend_from_slice(&ohdr_csum.to_le_bytes());
+
+        // Attribute v2 with shared datatype pointing to OHDR at offset 0.
+        let mut attr_bytes = vec![2u8, 0x01];
+        attr_bytes.extend_from_slice(&2u16.to_le_bytes());
+        attr_bytes.extend_from_slice(&10u16.to_le_bytes());
+        attr_bytes.extend_from_slice(&4u16.to_le_bytes());
+        attr_bytes.extend_from_slice(b"s\0");
+        attr_bytes.extend_from_slice(&[2u8, 2]);
+        attr_bytes.extend_from_slice(&0u64.to_le_bytes());
+        attr_bytes.extend_from_slice(&[2u8, 0, 0, 0]);
+        attr_bytes.extend_from_slice(&99u32.to_le_bytes());
+
+        let fhdr_addr = 128u64;
+        let dblk_addr = 384u64;
+        let bthd_addr = 1024u64;
+        let btlf_addr = 1280u64;
+
+        // Direct block (size 256, max_heap_size = 16 -> 2-byte block offset).
+        let mut dblk = vec![0u8; 256];
+        dblk[0..4].copy_from_slice(b"FHDB");
+        dblk[4] = 0; // version
+        dblk[5..13].copy_from_slice(&fhdr_addr.to_le_bytes());
+        dblk[13..15].copy_from_slice(&0u16.to_le_bytes()); // block_offset
+        let obj_off = 19usize; // after 4-byte checksum slot
+        dblk[obj_off..obj_off + attr_bytes.len()].copy_from_slice(&attr_bytes);
+        let dblk_csum = jenkins_lookup3(&dblk);
+        dblk[15..19].copy_from_slice(&dblk_csum.to_le_bytes());
+
+        // Fractal heap header (offset_size=8, length_size=8, flags=0x02 checksum direct blocks).
+        let mut frhp = Vec::new();
+        frhp.extend_from_slice(b"FRHP");
+        frhp.push(0); // version
+        frhp.extend_from_slice(&8u16.to_le_bytes()); // heap_id_len
+        frhp.extend_from_slice(&0u16.to_le_bytes()); // io_filters_len
+        frhp.push(0x02); // flags: checksum direct blocks
+        frhp.extend_from_slice(&128u32.to_le_bytes()); // max_managed_object_size
+        frhp.extend_from_slice(&0u64.to_le_bytes()); // next_huge_id
+        frhp.extend_from_slice(&u64::MAX.to_le_bytes()); // btree_huge
+        frhp.extend_from_slice(&0u64.to_le_bytes()); // free_space
+        frhp.extend_from_slice(&u64::MAX.to_le_bytes()); // free_space_addr
+        for _ in 0..8 {
+            frhp.extend_from_slice(&0u64.to_le_bytes());
+        }
+        frhp.extend_from_slice(&4u16.to_le_bytes()); // table_width
+        frhp.extend_from_slice(&256u64.to_le_bytes()); // starting_block_size
+        frhp.extend_from_slice(&256u64.to_le_bytes()); // max_direct_block_size
+        frhp.extend_from_slice(&16u16.to_le_bytes()); // max_heap_size (bits)
+        frhp.extend_from_slice(&0u16.to_le_bytes()); // starting_row_root_indirect
+        frhp.extend_from_slice(&dblk_addr.to_le_bytes()); // root_block_address
+        frhp.extend_from_slice(&0u16.to_le_bytes()); // current_rows_in_root_indirect (0 => direct)
+        let frhp_csum = jenkins_lookup3(&frhp);
+        frhp.extend_from_slice(&frhp_csum.to_le_bytes());
+
+        // Managed heap ID: flag=0x00, 2-byte offset (19), 2-byte len (attr_bytes.len()), pad.
+        let mut heap_id = [0u8; 8];
+        heap_id[1..3].copy_from_slice(&(obj_off as u16).to_le_bytes());
+        heap_id[3..5].copy_from_slice(&(attr_bytes.len() as u16).to_le_bytes());
+
+        // B-tree v2 type 8 (AttributeNameHash): heap_id(8) + flags(1) + creation_order(4) + hash(4) = 17 bytes.
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&heap_id);
+        rec.push(0);
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&jenkins_lookup3(b"s").to_le_bytes());
+        let mut bthd = Vec::new();
+        bthd.extend_from_slice(b"BTHD");
+        bthd.push(0);
+        bthd.push(8); // AttributeNameHash
+        bthd.extend_from_slice(&128u32.to_le_bytes());
+        bthd.extend_from_slice(&(rec.len() as u16).to_le_bytes());
+        bthd.extend_from_slice(&0u16.to_le_bytes()); // depth
+        bthd.push(100);
+        bthd.push(40);
+        bthd.extend_from_slice(&btlf_addr.to_le_bytes());
+        bthd.extend_from_slice(&1u16.to_le_bytes());
+        bthd.extend_from_slice(&1u64.to_le_bytes());
+        let bthd_csum = jenkins_lookup3(&bthd);
+        bthd.extend_from_slice(&bthd_csum.to_le_bytes());
+
+        let mut btlf = vec![0u8; 128];
+        btlf[0..4].copy_from_slice(b"BTLF");
+        btlf[4] = 0;
+        btlf[5] = 8;
+        let rec_end = 6 + rec.len();
+        btlf[6..rec_end].copy_from_slice(&rec);
+        let btlf_csum = jenkins_lookup3(&btlf[..rec_end]);
+        btlf[rec_end..rec_end + 4].copy_from_slice(&btlf_csum.to_le_bytes());
+
+        let mut img = vec![0u8; 2048];
+        img[..ohdr.len()].copy_from_slice(&ohdr);
+        img[fhdr_addr as usize..fhdr_addr as usize + frhp.len()].copy_from_slice(&frhp);
+        img[dblk_addr as usize..dblk_addr as usize + dblk.len()].copy_from_slice(&dblk);
+        img[bthd_addr as usize..bthd_addr as usize + bthd.len()].copy_from_slice(&bthd);
+        img[btlf_addr as usize..btlf_addr as usize + btlf.len()].copy_from_slice(&btlf);
+
+        let info = AttributeInfoMessage {
+            creation_order_tracked: false,
+            creation_order_indexed: false,
+            max_creation_index: None,
+            fractal_heap_address: fhdr_addr,
+            btree_name_index_address: bthd_addr,
+            btree_creation_order_address: None,
+        };
+        let storage = BytesStorage::new(img);
+        let attrs = load_dense_attribute_messages_storage(
+            &info,
+            &storage,
+            8,
+            8,
+            None,
+            16,
+            16,
+            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            None,
+            &mut |_, _| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(attrs.len(), 1);
+        assert!(
+            !attrs[0].has_pending_shared(),
+            "dense attr must resolve shared refs"
+        );
+        assert!(matches!(
+            attrs[0].datatype,
+            Datatype::FixedPoint { size: 4, .. }
+        ));
+        assert_eq!(attrs[0].raw_data, 99u32.to_le_bytes());
     }
 }

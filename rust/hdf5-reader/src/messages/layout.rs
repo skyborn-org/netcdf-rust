@@ -19,18 +19,39 @@ pub fn parse(
     let version = cursor.read_u8()?;
 
     let layout = match version {
-        1 | 2 => parse_v1_v2(cursor, offset_size, length_size, version)?,
-        3 => parse_v3(cursor, offset_size, length_size)?,
-        4 | 5 => parse_v4_v5(cursor, offset_size, length_size, version)?,
+        1 | 2 => parse_v1_v2(cursor, offset_size, length_size, start, msg_size)?,
+        3 => parse_v3(cursor, offset_size, length_size, start, msg_size)?,
+        4 | 5 => parse_v4_v5(cursor, offset_size, length_size, version, start, msg_size)?,
         v => return Err(Error::UnsupportedLayoutVersion(v)),
     };
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "layout")?;
 
     Ok(DataLayoutMessage { layout })
+}
+
+fn check_compact_data_size(
+    cursor: &Cursor<'_>,
+    start: u64,
+    msg_size: usize,
+    compact_size: usize,
+) -> Result<()> {
+    let consumed = cursor
+        .position()
+        .checked_sub(start)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::InvalidData("layout message length overflow".into()))?;
+    let remaining = msg_size.checked_sub(consumed).ok_or_else(|| {
+        Error::InvalidData(format!(
+            "layout message payload ({consumed} bytes) exceeds declared message size ({msg_size} bytes)"
+        ))
+    })?;
+    if compact_size > remaining {
+        return Err(Error::InvalidData(format!(
+            "compact layout payload ({compact_size} bytes) exceeds remaining message size ({remaining} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -41,19 +62,19 @@ fn parse_v1_v2(
     cursor: &mut Cursor<'_>,
     offset_size: u8,
     _length_size: u8,
-    version: u8,
+    start: u64,
+    msg_size: usize,
 ) -> Result<DataLayout> {
     let dimensionality = cursor.read_u8()?;
     let layout_class = cursor.read_u8()?;
-    let _reserved = cursor.read_bytes(if version == 1 { 5 } else { 3 })?;
+    // Both v1 and v2 reserve 5 bytes before the optional address (H5Olayout.c).
+    let _reserved = cursor.read_bytes(5)?;
 
-    // For v1 there is an optional compact data size field.
-    // data_address is only meaningful for contiguous and chunked.
+    // Compact (class 0) omits data_address in both v1 and v2 (H5Olayout.c).
     let data_address = if layout_class != 0 {
         cursor.read_offset(offset_size)?
     } else {
-        // For compact, there is no address; skip the offset-sized field.
-        cursor.read_offset(offset_size)?
+        0
     };
 
     // Read dimension sizes. Each is 4 bytes. The number of dimensions:
@@ -68,6 +89,7 @@ fn parse_v1_v2(
         0 => {
             // Compact
             let compact_size = cursor.read_u32_le()? as usize;
+            check_compact_data_size(cursor, start, msg_size, compact_size)?;
             let data = cursor.read_bytes(compact_size)?.to_vec();
             Ok(DataLayout::Compact { data })
         }
@@ -116,13 +138,20 @@ fn parse_v1_v2(
 // Version 3
 // ---------------------------------------------------------------------------
 
-fn parse_v3(cursor: &mut Cursor<'_>, offset_size: u8, length_size: u8) -> Result<DataLayout> {
+fn parse_v3(
+    cursor: &mut Cursor<'_>,
+    offset_size: u8,
+    length_size: u8,
+    start: u64,
+    msg_size: usize,
+) -> Result<DataLayout> {
     let layout_class = cursor.read_u8()?;
 
     match layout_class {
         0 => {
             // Compact
             let size = cursor.read_u16_le()? as usize;
+            check_compact_data_size(cursor, start, msg_size, size)?;
             let data = cursor.read_bytes(size)?.to_vec();
             Ok(DataLayout::Compact { data })
         }
@@ -178,6 +207,8 @@ fn parse_v4_v5(
     offset_size: u8,
     length_size: u8,
     version: u8,
+    start: u64,
+    msg_size: usize,
 ) -> Result<DataLayout> {
     let layout_class = cursor.read_u8()?;
 
@@ -185,6 +216,7 @@ fn parse_v4_v5(
         0 => {
             // Compact
             let size = cursor.read_u16_le()? as usize;
+            check_compact_data_size(cursor, start, msg_size, size)?;
             let data = cursor.read_bytes(size)?.to_vec();
             Ok(DataLayout::Compact { data })
         }
@@ -486,6 +518,37 @@ mod tests {
                 }
             }
             other => panic!("expected Chunked, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_v2_contiguous_and_v1_v2_compact() {
+        // v2 contiguous skips 5 reserved bytes, matching H5Olayout.c.
+        let mut v2 = vec![2, 1, 1, 0, 0, 0, 0, 0];
+        v2.extend_from_slice(&0x1000u64.to_le_bytes());
+        v2.extend_from_slice(&16u32.to_le_bytes());
+        let msg = parse(&mut Cursor::new(&v2), 8, 8, v2.len()).unwrap();
+        assert_eq!(
+            msg.layout,
+            DataLayout::Contiguous {
+                address: 0x1000,
+                size: 16
+            }
+        );
+
+        // v1 and v2 compact omit data_address.
+        for ver in [1u8, 2u8] {
+            let mut compact = vec![ver, 1, 0, 0, 0, 0, 0, 0];
+            compact.extend_from_slice(&4u32.to_le_bytes());
+            compact.extend_from_slice(&4u32.to_le_bytes());
+            compact.extend_from_slice(&[1, 2, 3, 4]);
+            let msg = parse(&mut Cursor::new(&compact), 8, 8, compact.len()).unwrap();
+            assert_eq!(
+                msg.layout,
+                DataLayout::Compact {
+                    data: vec![1, 2, 3, 4]
+                }
+            );
         }
     }
 }

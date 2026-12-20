@@ -20,10 +20,12 @@ pub fn parse(
     cursor: &mut Cursor<'_>,
     offset_size: u8,
     _length_size: u8,
-    _msg_size: usize,
+    msg_size: usize,
 ) -> Result<SymbolTableMessage> {
+    let start = cursor.position();
     let btree_address = cursor.read_offset(offset_size)?;
     let heap_address = cursor.read_offset(offset_size)?;
+    super::finish_message(cursor, start, msg_size, "symbol table")?;
 
     Ok(SymbolTableMessage {
         btree_address,

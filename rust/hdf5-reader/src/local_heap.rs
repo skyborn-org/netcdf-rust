@@ -145,23 +145,49 @@ impl LocalHeap {
             .map(str::to_owned)
             .map_err(|e| Error::InvalidData(format!("invalid UTF-8 in local heap string: {e}")))
     }
-    /// Read a null-terminated string from random-access storage.
+    /// Read a null-terminated string from random-access storage using default security limits.
     pub fn get_string_storage(&self, offset: u64, storage: &dyn Storage) -> Result<String> {
+        self.get_string_storage_with_security(offset, storage, None)
+    }
+
+    /// Read a null-terminated string from random-access storage while clamping
+    /// to EOF (matching [`LocalHeap::get_string`]) and enforcing string/alloc limits.
+    pub(crate) fn get_string_storage_with_security(
+        &self,
+        offset: u64,
+        storage: &dyn Storage,
+        security: Option<(&hdf5_core::SecurityLimits, &hdf5_core::SecurityState)>,
+    ) -> Result<String> {
         if offset >= self.data_segment_size {
             return Err(Error::OffsetOutOfBounds(offset));
         }
 
-        let available = self
-            .data_segment_size
-            .checked_sub(offset)
-            .ok_or(Error::OffsetOutOfBounds(offset))?;
-        let len = usize::try_from(available).map_err(|_| {
-            Error::InvalidData("local heap string region exceeds platform usize capacity".into())
-        })?;
         let abs = self
             .data_segment_address
             .checked_add(offset)
             .ok_or(Error::OffsetOutOfBounds(offset))?;
+        let file_len = storage.len();
+        if abs >= file_len {
+            return Err(Error::OffsetOutOfBounds(abs));
+        }
+
+        let segment_end = self
+            .data_segment_address
+            .saturating_add(self.data_segment_size)
+            .min(file_len);
+        let available = segment_end.saturating_sub(abs);
+        let len = usize::try_from(available).map_err(|_| {
+            Error::InvalidData("local heap string region exceeds platform usize capacity".into())
+        })?;
+        let cap = match security {
+            Some((limits, _)) => limits.max_string_bytes.min(limits.max_total_alloc_bytes),
+            None => hdf5_core::SecurityLimits::default().max_string_bytes,
+        };
+        if len > cap {
+            return Err(Error::ResourceLimit(format!(
+                "local heap string region ({len} bytes) exceeds string limit ({cap})"
+            )));
+        }
         let bytes = storage.read_range(abs, len)?;
         let null_pos = bytes.iter().position(|&b| b == 0).ok_or_else(|| {
             Error::InvalidData("local heap string missing null terminator".into())
@@ -304,5 +330,35 @@ mod segment_tests {
         assert!(h.get_string_segment(5, b"a\0bc\0").is_err());
         assert!(h.get_string_segment(0, b"abcde").is_err());
         assert!(h.get_string_segment(0, b"a").is_err());
+    }
+
+    #[test]
+    fn get_string_storage_enforces_limit_and_clamps_to_eof() {
+        use crate::storage::{BytesStorage, RangeRequestStorage};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        let storage = RangeRequestStorage::new(1 << 30, move |_off, len| {
+            if len > (64 << 20) {
+                called_cb.store(true, Ordering::SeqCst);
+            }
+            Ok(vec![0u8; len.min(64)])
+        });
+        let huge = LocalHeap {
+            data_segment_size: 256 << 20,
+            free_list_offset: 0,
+            data_segment_address: 0,
+        };
+        let err = huge.get_string_storage(0, &storage).unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
+        assert!(!called.load(Ordering::SeqCst));
+
+        // Segment extends past EOF while null-terminated string lies before EOF.
+        let bytes = b"hi\0abcdefg".to_vec();
+        assert_eq!(huge.get_string(0, &bytes).unwrap(), "hi");
+        let small = BytesStorage::new(bytes);
+        assert_eq!(huge.get_string_storage(0, &small).unwrap(), "hi");
     }
 }

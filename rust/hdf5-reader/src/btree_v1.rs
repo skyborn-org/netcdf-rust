@@ -497,6 +497,14 @@ fn collect_recursive_storage(
         .checked_add(usize_to_u64(header_len))
         .ok_or(Error::OffsetOutOfBounds(address))?;
     let tail_len = node_len.saturating_sub(header_len);
+    let available = context.storage.len().saturating_sub(tail_offset);
+    if usize_to_u64(tail_len) > available {
+        return Err(Error::UnexpectedEof {
+            offset: tail_offset,
+            needed: usize_to_u64(tail_len),
+            available,
+        });
+    }
     let mut node_bytes = Vec::with_capacity(node_len);
     node_bytes.extend_from_slice(header.as_ref());
     if tail_len > 0 {
@@ -1105,5 +1113,47 @@ mod tests {
             collect_btree_v1_leaves(&image, 0, 8, 8, Some(1), &[4], Some((&first, &last))).unwrap();
         assert_eq!(mem_hits.len(), 1);
         assert_eq!(mem_hits[0].1, 0x1000);
+    }
+
+    #[test]
+    fn collect_recursive_storage_rejects_oversized_node_before_tail_read() {
+        let mut header = Vec::new();
+        header.extend_from_slice(b"TREE");
+        header.push(1); // raw data chunk node
+        header.push(0); // leaf
+        header.extend_from_slice(&1000u16.to_le_bytes()); // entries_used
+        header.extend_from_slice(&u64::MAX.to_le_bytes());
+        header.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(header.len(), 24);
+
+        struct Spy(Vec<u8>, std::sync::Mutex<usize>);
+        impl Storage for Spy {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
+                let start = offset as usize;
+                Ok(crate::storage::StorageBuffer::from_vec(
+                    self.0[start..start + len].to_vec(),
+                ))
+            }
+            fn read_range_into(&self, _offset: u64, _dst: &mut [u8]) -> Result<()> {
+                *self.1.lock().unwrap() += 1;
+                Err(Error::UnexpectedEof {
+                    offset: 24,
+                    needed: 1,
+                    available: 0,
+                })
+            }
+        }
+        let spy = Spy(header, Default::default());
+        let err =
+            collect_btree_v1_leaves_storage(&spy, 0, 8, 8, Some(255), &[1; 255], None).unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof { .. }), "{err:?}");
+        assert_eq!(
+            *spy.1.lock().unwrap(),
+            0,
+            "must not call read_range_into past EOF"
+        );
     }
 }

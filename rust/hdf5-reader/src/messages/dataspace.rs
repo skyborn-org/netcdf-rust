@@ -26,11 +26,7 @@ pub fn parse(
         v => Err(Error::UnsupportedDataspaceVersion(v)),
     }
     .and_then(|msg| {
-        // Advance past any remaining bytes in the message
-        let consumed = (cursor.position() - start) as usize;
-        if consumed < msg_size {
-            cursor.skip(msg_size - consumed)?;
-        }
+        super::finish_message(cursor, start, msg_size, "dataspace")?;
         Ok(msg)
     })
 }

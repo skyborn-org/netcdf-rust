@@ -1123,10 +1123,12 @@ impl Dataset {
                 context.context.superblock.length_size,
                 Some(context.context.filter_registry.as_ref()),
                 context.context.security_limits.max_attrs_per_object,
+                context.context.max_object_header_bytes,
                 Some((
                     &context.context.security_limits,
                     context.context.security_state.as_ref(),
                 )),
+                |heap_id, msg_type| context.context.resolve_sohm_message(heap_id, msg_type),
             )?;
             if !has_header_fill_value {
                 let fallback = extract_attr_fill_value(
@@ -1752,10 +1754,12 @@ impl Dataset {
             self.length_size(),
             Some(self.context.filter_registry.as_ref()),
             self.context.security_limits.max_attrs_per_object,
+            self.context.max_object_header_bytes,
             Some((
                 &self.context.security_limits,
                 self.context.security_state.as_ref(),
             )),
+            |heap_id, msg_type| self.context.resolve_sohm_message(heap_id, msg_type),
         )?;
         Ok(self.attributes.get_or_init(|| parsed.into()))
     }
@@ -2475,8 +2479,14 @@ impl Dataset {
         let mut logical_offset = 0u64;
         let mut slots = Vec::with_capacity(external_files.slots.len());
         for slot in &external_files.slots {
-            let filename =
-                heap.get_string_storage(slot.name_offset, self.context.storage.as_ref())?;
+            let filename = heap.get_string_storage_with_security(
+                slot.name_offset,
+                self.context.storage.as_ref(),
+                Some((
+                    &self.context.security_limits,
+                    self.context.security_state.as_ref(),
+                )),
+            )?;
             let storage = self
                 .context
                 .resolve_external_file(&filename)?

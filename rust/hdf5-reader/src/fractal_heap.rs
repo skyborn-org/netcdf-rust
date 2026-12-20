@@ -609,8 +609,13 @@ impl FractalHeap {
             return Ok(Vec::new());
         }
 
-        let location =
-            self.find_direct_block_storage(heap_offset, storage, offset_size, length_size)?;
+        let location = self.find_direct_block_storage(
+            heap_offset,
+            storage,
+            offset_size,
+            length_size,
+            security,
+        )?;
         let block = direct_block_cache.get_verified_block_storage(
             self,
             location,
@@ -705,6 +710,12 @@ impl FractalHeap {
         let len = usize::try_from(location.disk_length).map_err(|_| {
             Error::InvalidData("huge fractal heap object exceeds platform usize capacity".into())
         })?;
+        crate::io::check_metadata_read_len(
+            len,
+            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            security,
+            "fractal heap huge object",
+        )?;
         let bytes = storage.read_range(location.address, len)?;
         self.decode_huge_object_bytes(bytes.as_ref(), location, filter_registry, security)
     }
@@ -776,6 +787,12 @@ impl FractalHeap {
         let len = usize::try_from(read_len).map_err(|_| {
             Error::InvalidData("fractal heap direct block size exceeds platform usize".into())
         })?;
+        crate::io::check_metadata_read_len(
+            len,
+            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            security,
+            "fractal heap direct block",
+        )?;
         let bytes = storage.read_range(location.address, len)?;
         self.decode_direct_block_bytes(bytes.as_ref(), location, filter_registry, security)
     }
@@ -915,7 +932,9 @@ impl FractalHeap {
 
         // HDF5 (H5HFhuge.c) keys an indirect huge object by
         // min(id_len - 1, sizeof(hsize_t)) bytes.
-        let key_len = (heap_id.len().saturating_sub(1)).min(8);
+        let key_len = (heap_id.len().saturating_sub(1))
+            .min(usize::from(length_size))
+            .min(8);
         if key_len == 0 {
             return Err(Error::InvalidData(
                 "huge fractal heap ID is too short".into(),
@@ -1131,6 +1150,7 @@ impl FractalHeap {
         storage: &dyn Storage,
         offset_size: u8,
         length_size: u8,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<DirectBlockLocation> {
         if Cursor::is_undefined_offset(self.root_block_address, offset_size) {
             return Err(Error::UndefinedAddress);
@@ -1155,6 +1175,7 @@ impl FractalHeap {
                 self.current_rows_in_root_indirect,
                 MAX_FRACTAL_HEAP_INDIRECT_DEPTH,
                 &mut visited,
+                security,
             )
         }
     }
@@ -1368,12 +1389,19 @@ impl FractalHeap {
         nrows: u16,
         depth_remaining: usize,
         visited: &mut HashSet<u64>,
+        security: Option<(&SecurityLimits, &SecurityState)>,
     ) -> Result<DirectBlockLocation> {
         self.enter_indirect_block(indirect_address, nrows, depth_remaining, visited)?;
 
         let sig = storage.read_range(indirect_address, 4)?;
         check_indirect_signature(sig.as_ref(), indirect_address)?;
         let block_len = self.indirect_block_len_usize(nrows, offset_size, length_size)?;
+        crate::io::check_metadata_read_len(
+            block_len,
+            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            security,
+            "fractal heap indirect block",
+        )?;
         let available = storage.len().saturating_sub(indirect_address);
         if (block_len as u64) > available {
             return Err(Error::UnexpectedEof {
@@ -1503,6 +1531,7 @@ impl FractalHeap {
                         sub_rows,
                         depth_remaining.saturating_sub(1),
                         visited,
+                        security,
                     )?;
                     location.block_offset_in_heap = location
                         .block_offset_in_heap
@@ -1904,7 +1933,7 @@ mod tests {
         assert_eq!(location.address, 1024);
         let storage = crate::storage::BytesStorage::new(file_data.clone());
         assert_eq!(
-            heap.find_direct_block_storage(0, &storage, 8, 8)
+            heap.find_direct_block_storage(0, &storage, 8, 8, None)
                 .unwrap()
                 .address,
             1024
@@ -1918,7 +1947,7 @@ mod tests {
         assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
         let storage = crate::storage::BytesStorage::new(corrupted);
         let err = heap
-            .find_direct_block_storage(0, &storage, 8, 8)
+            .find_direct_block_storage(0, &storage, 8, 8, None)
             .unwrap_err();
         assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err:?}");
     }
@@ -1951,7 +1980,7 @@ mod tests {
         assert!(matches!(err, Error::OffsetOutOfBounds(_)), "{err:?}");
         let storage = crate::storage::BytesStorage::new(file_data);
         let err = heap
-            .find_direct_block_storage(0, &storage, 8, 8)
+            .find_direct_block_storage(0, &storage, 8, 8, None)
             .unwrap_err();
         assert!(matches!(err, Error::UnexpectedEof { .. }), "{err:?}");
     }
@@ -2097,7 +2126,7 @@ mod tests {
 
         let storage = crate::storage::BytesStorage::new(Vec::new());
         let err = heap
-            .find_direct_block_storage(0, &storage, 8, 8)
+            .find_direct_block_storage(0, &storage, 8, 8, None)
             .unwrap_err();
         assert!(
             matches!(err, Error::InvalidData(ref message) if message.contains("limit")),
@@ -2148,7 +2177,7 @@ mod tests {
 
         let storage = crate::storage::BytesStorage::new(file_data);
         let err = heap
-            .find_direct_block_storage(600, &storage, offset_size, length_size)
+            .find_direct_block_storage(600, &storage, offset_size, length_size, None)
             .unwrap_err();
         assert!(
             matches!(err, Error::InvalidData(ref message) if message.contains("revisits block")),
@@ -2807,5 +2836,100 @@ mod tests {
             ),
             Err(Error::ResourceLimit(_))
         ));
+    }
+
+    #[test]
+    fn get_huge_object_storage_enforces_limit_and_indirect_key_len() {
+        use crate::storage::RangeRequestStorage;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        let storage = RangeRequestStorage::new(1 << 30, move |_off, len| {
+            if len > (64 << 20) {
+                called_cb.store(true, Ordering::SeqCst);
+            }
+            Ok(vec![0u8; len.min(64)])
+        });
+        let heap = FractalHeap {
+            heap_id_len: 17,
+            io_filters_len: 0,
+            flags: 0,
+            max_managed_object_size: 4096,
+            next_huge_id: 0,
+            btree_huge_objects_address: u64::MAX,
+            free_space_managed_address: u64::MAX,
+            managed_space_amount: 0,
+            managed_alloc_amount: 0,
+            managed_iter_offset: 0,
+            managed_objects_count: 0,
+            huge_objects_size: 0,
+            huge_objects_count: 0,
+            tiny_objects_size: 0,
+            tiny_objects_count: 0,
+            table_width: 4,
+            starting_block_size: 4096,
+            max_direct_block_size: 4096,
+            max_heap_size: 32,
+            starting_row_root_indirect: 0,
+            root_block_address: u64::MAX,
+            current_rows_in_root_indirect: 0,
+            io_filter_size: None,
+            io_filter_mask: None,
+            io_filter_info: Vec::new(),
+        };
+        // Direct huge object ID: flag=0x10 (huge), addr=0, disk_length=256 MiB.
+        let mut huge_id = vec![0x10u8];
+        huge_id.extend_from_slice(&0u64.to_le_bytes());
+        huge_id.extend_from_slice(&(256u64 << 20).to_le_bytes());
+        let err = heap
+            .get_object_storage(&huge_id, &storage, 8, 8)
+            .unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
+        assert!(!called.load(Ordering::SeqCst));
+
+        // Indirect huge object with length_size = 4 ignores trailing nonzero pad bytes.
+        let mut bt_rec = Vec::new();
+        bt_rec.extend_from_slice(&0x100u64.to_le_bytes()); // address
+        bt_rec.extend_from_slice(&12u32.to_le_bytes()); // length
+        bt_rec.extend_from_slice(&7u32.to_le_bytes()); // object_id = 7
+        let mut bthd = Vec::new();
+        bthd.extend_from_slice(b"BTHD");
+        bthd.push(0); // version
+        bthd.push(1); // type 1: huge indirect non-filtered
+        bthd.extend_from_slice(&128u32.to_le_bytes()); // node_size
+        bthd.extend_from_slice(&(bt_rec.len() as u16).to_le_bytes()); // record_size
+        bthd.extend_from_slice(&0u16.to_le_bytes()); // depth = 0
+        bthd.push(100); // split_percent
+        bthd.push(40); // merge_percent
+        bthd.extend_from_slice(&64u64.to_le_bytes()); // root_node_address
+        bthd.extend_from_slice(&1u16.to_le_bytes()); // num_records_in_root
+        bthd.extend_from_slice(&1u32.to_le_bytes()); // total_records (length_size = 4)
+        let bthd_csum = jenkins_lookup3(&bthd);
+        bthd.extend_from_slice(&bthd_csum.to_le_bytes());
+
+        let mut btlf = vec![0u8; 128];
+        btlf[0..4].copy_from_slice(b"BTLF");
+        btlf[4] = 0;
+        btlf[5] = 1;
+        let rec_end = 6 + bt_rec.len();
+        btlf[6..rec_end].copy_from_slice(&bt_rec);
+        let btlf_csum = jenkins_lookup3(&btlf[..rec_end]);
+        btlf[rec_end..rec_end + 4].copy_from_slice(&btlf_csum.to_le_bytes());
+
+        let mut img = vec![0u8; 512];
+        img[..bthd.len()].copy_from_slice(&bthd);
+        img[64..64 + btlf.len()].copy_from_slice(&btlf);
+        let mut indirect_heap = heap;
+        indirect_heap.heap_id_len = 9;
+        indirect_heap.btree_huge_objects_address = 0;
+        let mut indirect_id = vec![0x10u8];
+        indirect_id.extend_from_slice(&7u32.to_le_bytes()); // 4-byte ID
+        indirect_id.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // trailing pad
+        let loc = indirect_heap
+            .resolve_huge_object_location(&indirect_id, Some(&img), None, 8, 4)
+            .unwrap();
+        assert_eq!(loc.address, 0x100);
+        assert_eq!(loc.disk_length, 12);
     }
 }

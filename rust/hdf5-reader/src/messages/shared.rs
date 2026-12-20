@@ -106,10 +106,7 @@ pub fn parse(
         }
     };
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "shared")?;
 
     Ok(msg)
 }

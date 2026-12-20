@@ -56,10 +56,7 @@ pub fn parse(
         (None, None)
     };
 
-    let consumed = (cursor.position() - start) as usize;
-    if consumed < msg_size {
-        cursor.skip(msg_size - consumed)?;
-    }
+    super::finish_message(cursor, start, msg_size, "group info")?;
 
     Ok(GroupInfoMessage {
         max_compact_links,
