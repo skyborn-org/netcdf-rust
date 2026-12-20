@@ -335,6 +335,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "netcdf-dap"
+version = "0.1.0"
+dependencies = [
+ "netcdf-core",
+ "thiserror",
+]
+
+[[package]]
 name = "netcdf-nczarr"
 version = "0.1.0"
 dependencies = [
