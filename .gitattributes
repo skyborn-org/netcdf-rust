@@ -1,0 +1,11 @@
+# Exclude tests, tooling, benchmarks, examples, fuzz targets, and fixtures
+# from GitHub Linguist language statistics so only core library code is counted.
+tests/** linguist-vendored
+tools/** linguist-vendored
+fuzz/** linguist-vendored
+testdata/** linguist-vendored
+benchmarks/** linguist-vendored
+rust/*/tests/** linguist-vendored
+rust/*/benches/** linguist-vendored
+rust/*/examples/** linguist-vendored
+docs/** linguist-documentation
