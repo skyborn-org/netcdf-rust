@@ -73,7 +73,14 @@ def chunk_manifest(
     return result
 
 
+_PRIMITIVE_ZARR_DTYPES = frozenset(
+    {"i1", "u1", "S1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "string"}
+)
+
+
 def _zarr_dtype_string(dtype_tag: str, byte_order: str | None) -> str:
+    if dtype_tag not in _PRIMITIVE_ZARR_DTYPES:
+        raise ValueError(f"Unsupported Zarr v2 dtype for Kerchunk export: {dtype_tag!r}")
     if dtype_tag in ("i1", "u1", "S1"):
         return f"|{dtype_tag}"
     if dtype_tag == "string":
@@ -89,8 +96,13 @@ def _fill_value_for_json(manifest: dict[str, Any]) -> Any:
     dt = np.dtype(_zarr_dtype_string(str(manifest["dtype"]), manifest.get("byte_order")))
     if len(raw) == dt.itemsize and dt.kind in ("i", "u", "f"):
         val = np.frombuffer(raw, dtype=dt)[0].item()
-        if isinstance(val, float) and np.isnan(val):
-            return "NaN"
+        if isinstance(val, float):
+            if np.isnan(val):
+                return "NaN"
+            if np.isposinf(val):
+                return "Infinity"
+            if np.isneginf(val):
+                return "-Infinity"
         return val
     return base64.b64encode(raw).decode("ascii")
 
@@ -150,12 +162,15 @@ def to_kerchunk_refs(
             }
             var_key = f"{file_prefix}{var_name}"
             refs[f"{var_key}/.zarray"] = json.dumps(zarray)
-            refs[f"{var_key}/.zattrs"] = json.dumps({"_ARRAY_DIMENSIONS": []})
+            dim_names = [str(d) for d in m.get("dimensions", ())]
+            refs[f"{var_key}/.zattrs"] = json.dumps({"_ARRAY_DIMENSIONS": dim_names})
 
             inline_data = m.get("inline_data")
             if inline_data is not None:
                 coord_key = "0" if not shape else ".".join("0" for _ in shape)
-                refs[f"{var_key}/{coord_key}"] = base64.b64encode(inline_data).decode("ascii")
+                refs[f"{var_key}/{coord_key}"] = (
+                    "base64:" + base64.b64encode(inline_data).decode("ascii")
+                )
                 continue
 
             coords = m["chunk_coords"]
@@ -201,7 +216,6 @@ class NetcdfRustParser:
         refs = self.to_refs(url)
         try:
             from virtualizarr.parsers.kerchunk import KerchunkJSONParser  # type: ignore[import-not-found]
-
-            return KerchunkJSONParser()(refs)
-        except Exception:
+        except (ImportError, ModuleNotFoundError):
             return refs
+        return KerchunkJSONParser()(refs)

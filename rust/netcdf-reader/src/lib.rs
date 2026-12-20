@@ -883,7 +883,8 @@ impl NcFile {
             NcFileInner::Nc4(n) => {
                 let var = self.variable(name)?;
                 let h5 = n.chunk_manifest(name)?;
-                Ok(NcChunkManifest::from_hdf5(&h5, var.dtype.clone()))
+                let dims = var.dimensions.iter().map(|d| d.name.clone()).collect();
+                Ok(NcChunkManifest::from_hdf5(&h5, var.dtype.clone(), dims))
             }
         }
     }
@@ -904,16 +905,38 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => {
-                let raw = n.chunk_manifests()?;
-                let mut out = Vec::with_capacity(raw.len());
-                for (path, h5) in raw {
-                    let trimmed = path.trim_start_matches('/');
-                    let dtype = self
-                        .variable(trimmed)
-                        .map(|v| v.dtype.clone())
-                        .unwrap_or(NcType::Double);
-                    out.push((path, NcChunkManifest::from_hdf5(&h5, dtype)));
+                fn collect_nc4_manifests(
+                    n: &nc4::Nc4File,
+                    group: &NcGroup,
+                    prefix: &str,
+                    out: &mut Vec<(String, NcChunkManifest)>,
+                ) -> Result<()> {
+                    for var in &group.variables {
+                        let path = if prefix.is_empty() {
+                            var.name.clone()
+                        } else {
+                            format!("{prefix}/{}", var.name)
+                        };
+                        let h5 = n.chunk_manifest(&path)?;
+                        let dims = var.dimensions.iter().map(|d| d.name.clone()).collect();
+                        out.push((
+                            path,
+                            NcChunkManifest::from_hdf5(&h5, var.dtype.clone(), dims),
+                        ));
+                    }
+                    for sub in &group.groups {
+                        let sub_prefix = if prefix.is_empty() {
+                            sub.name.clone()
+                        } else {
+                            format!("{prefix}/{}", sub.name)
+                        };
+                        collect_nc4_manifests(n, sub, &sub_prefix, out)?;
+                    }
+                    Ok(())
                 }
+                let root = n.root_group()?;
+                let mut out = Vec::new();
+                collect_nc4_manifests(n, root, "", &mut out)?;
                 Ok(out)
             }
         }

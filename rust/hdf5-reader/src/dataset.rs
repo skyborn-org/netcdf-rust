@@ -1355,7 +1355,8 @@ impl Dataset {
     }
 
     /// Decode a preloaded raw chunk through this dataset's filter pipeline,
-    /// enforcing `max_chunk_bytes`, and store the result in the chunk cache.
+    /// enforcing `max_chunk_bytes` and exact decoded chunk byte length, and
+    /// store the post-filter, pre-`bit_layout` bytes in the chunk cache.
     pub fn decode_and_cache_raw_chunk(
         &self,
         raw: &[u8],
@@ -1368,7 +1369,7 @@ impl Dataset {
             dataset_addr: self.data_address,
             chunk_offsets: smallvec::SmallVec::from_slice(chunk_offsets),
         };
-        let (_expected_len, filter_output_limit) =
+        let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
         let decoded = if let Some(ref pipeline) = self.filters {
             let mut out = Vec::new();
@@ -1381,8 +1382,20 @@ impl Dataset {
                 Some(filter_output_limit),
                 &mut out,
             )?;
+            if out.len() != expected_len {
+                return Err(Error::InvalidData(format!(
+                    "decoded chunk has {} bytes, expected {expected_len} bytes",
+                    out.len()
+                )));
+            }
             out
         } else {
+            if raw.len() != expected_len {
+                return Err(Error::InvalidData(format!(
+                    "unfiltered chunk has {} bytes, expected {expected_len} bytes",
+                    raw.len()
+                )));
+            }
             raw.to_vec()
         };
         Ok(self.chunk_cache.insert(cache_key, decoded))
@@ -5040,7 +5053,9 @@ impl Dataset {
         matches!(self.layout, DataLayout::Chunked { .. })
     }
 
-    pub(crate) fn has_bit_layout(&self) -> bool {
+    /// Returns `true` when this dataset uses a non-trivial datatype bit layout
+    /// (bit offset/precision requiring post-cache unpacking).
+    pub fn has_bit_layout(&self) -> bool {
         self.bit_layout.is_some()
     }
 

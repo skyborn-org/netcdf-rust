@@ -125,6 +125,7 @@ pub(crate) fn manifest_to_py_dict<'py>(
 ) -> PyResult<Py<PyDict>> {
     let d = PyDict::new(py);
     d.set_item("variable_name", &manifest.variable_name)?;
+    d.set_item("dimensions", &manifest.dimensions)?;
     d.set_item("layout", manifest.layout.as_str())?;
     d.set_item("dataset_shape", &manifest.dataset_shape)?;
     d.set_item("chunk_grid_shape", &manifest.chunk_grid_shape)?;
@@ -264,7 +265,7 @@ pub(crate) fn read_many_impl<'py>(
             usize::try_from(DEFAULT_COALESCE_MAX_SPAN_BYTES).unwrap_or(usize::MAX)
         }),
         max_memory_bytes: max_memory_bytes.unwrap_or(DEFAULT_BATCH_MAX_MEMORY_BYTES),
-        max_concurrency: 8,
+        max_concurrency: BatchPolicy::default().max_concurrency,
         use_parallel_decode,
     };
 

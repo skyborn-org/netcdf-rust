@@ -14,6 +14,7 @@ import pytest
 
 import netcdfrust
 from netcdfrust import NetcdfRustBackendEntrypoint, NetcdfRustParser, chunk_manifest, to_kerchunk_refs
+from netcdfrust import manifest as manifest_mod
 
 netCDF4 = pytest.importorskip("netCDF4")
 xr = pytest.importorskip("xarray")
@@ -33,6 +34,12 @@ def _make_nc4_fixture(path: Path) -> None:
             var[:] = data
         sc = ds.createVariable("scalar", "i4", ())
         sc.assignValue(19)
+        pinf = ds.createVariable("pinf", "f4", ("x",), fill_value=np.float32(np.inf))
+        pinf[:] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        ninf = ds.createVariable("ninf", "f4", ("x",), fill_value=np.float32(-np.inf))
+        ninf[:] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        nanv = ds.createVariable("nanv", "f4", ("x",), fill_value=np.float32(np.nan))
+        nanv[:] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
 
 
 def _make_classic_fixture(path: Path) -> None:
@@ -73,21 +80,82 @@ def test_chunk_manifest_kerchunk_and_parser_cover_nc4_and_classic(tmp_path: Path
 
     multi = chunk_manifest([nc4, classic], parallel=True, max_open_files=2)
     assert str(nc4) in multi and str(classic) in multi
+    assert "u" in multi[str(nc4)]
+    assert "time" not in multi[str(nc4)]
+    assert "y" not in multi[str(nc4)]
+    assert "x" not in multi[str(nc4)]
     assert multi[str(classic)]["fixed"]["layout"] == "classic_contiguous"
     assert multi[str(classic)]["r0"]["layout"] == "classic_record"
     assert len(multi[str(classic)]["r0"]["chunks"]) == 5
 
-    refs = to_kerchunk_refs(nc4, variables=["u"])
+    refs = to_kerchunk_refs(nc4, variables=["u", "scalar", "pinf", "ninf", "nanv"])
     assert refs["version"] == 1
     assert "u/.zarray" in refs["refs"]
     zarray = json.loads(refs["refs"]["u/.zarray"])
     assert zarray["chunks"] == [2, 2, 2]
     assert zarray["compressor"]["id"] == "zlib"
+    assert json.loads(refs["refs"]["u/.zattrs"]) == {"_ARRAY_DIMENSIONS": ["time", "y", "x"]}
+    assert json.loads(refs["refs"]["scalar/.zattrs"]) == {"_ARRAY_DIMENSIONS": []}
+    assert json.loads(refs["refs"]["pinf/.zarray"])["fill_value"] == "Infinity"
+    assert json.loads(refs["refs"]["ninf/.zarray"])["fill_value"] == "-Infinity"
+    assert json.loads(refs["refs"]["nanv/.zarray"])["fill_value"] == "NaN"
+
+    with pytest.raises(ValueError, match="Unsupported Zarr v2 dtype"):
+        manifest_mod._zarr_dtype_string("Compound { a: i4 }", "<")
 
     parser = NetcdfRustParser(variables=["u"])
     parsed = parser.to_refs(nc4)
     assert parsed["version"] == 1
     assert "u/0.0.0" in parsed["refs"]
+
+
+def test_kerchunk_compact_inline_prefix_and_parser_propagates_runtime_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    nc4 = tmp_path / "compact_and_parser.nc"
+    _make_nc4_fixture(nc4)
+
+    # Compact inline_data must carry the Kerchunk v1 "base64:" prefix.
+    fake_entry = {
+        "scalar": {
+            "variable_name": "scalar",
+            "dimensions": [],
+            "dataset_shape": [],
+            "chunk_shape": [],
+            "dtype": "i4",
+            "byte_order": "<",
+            "fill_value": None,
+            "zarr_codecs": {"filters": [], "compressor": None},
+            "inline_data": (19).to_bytes(4, "little", signed=True),
+            "chunk_coords": [],
+            "offsets": np.array([], dtype="<u8"),
+            "lengths": np.array([], dtype="<u8"),
+            "filter_masks": np.array([], dtype="<u4"),
+            "chunk_count": 0,
+        }
+    }
+    monkeypatch.setattr(manifest_mod, "chunk_manifest", lambda *a, **kw: fake_entry)
+    refs = to_kerchunk_refs(nc4)
+    assert refs["refs"]["scalar/0"] == "base64:EwAAAA=="
+    assert json.loads(refs["refs"]["scalar/.zattrs"]) == {"_ARRAY_DIMENSIONS": []}
+
+    # Runtime failures inside virtualizarr must propagate instead of falling back silently.
+    vz_pkg = types.ModuleType("virtualizarr")
+    vz_parsers = types.ModuleType("virtualizarr.parsers")
+    vz_kerchunk = types.ModuleType("virtualizarr.parsers.kerchunk")
+
+    class _ExplodingParser:
+        def __call__(self, _refs: dict[str, object]) -> None:
+            raise RuntimeError("kerchunk parser boom")
+
+    vz_kerchunk.KerchunkJSONParser = _ExplodingParser  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "virtualizarr", vz_pkg)
+    monkeypatch.setitem(sys.modules, "virtualizarr.parsers", vz_parsers)
+    monkeypatch.setitem(sys.modules, "virtualizarr.parsers.kerchunk", vz_kerchunk)
+    with pytest.raises(RuntimeError, match="kerchunk parser boom"):
+        NetcdfRustParser()(nc4)
 
 
 def test_read_many_matches_serial_and_handles_collect_errors(tmp_path: Path) -> None:

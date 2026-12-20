@@ -40,7 +40,6 @@ pub mod filters;
 
 // Utilities
 pub mod cache;
-pub mod cache;
 pub mod header_cache;
 pub use hdf5_core::float16;
 

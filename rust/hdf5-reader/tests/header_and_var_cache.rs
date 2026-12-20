@@ -248,4 +248,28 @@ fn file_level_and_persistent_var_chunk_cache_api_tracks_hits_without_redecode() 
         .unwrap();
     assert!(auto_cfg.max_bytes <= 4 * 1024 * 1024);
     assert!(auto_cfg.max_slots >= 521);
+
+    // Wrong-length raw chunks must be rejected before populating the cache.
+    let ds_fresh = file.dataset(path).unwrap();
+    let fresh_manifest = ds_fresh.chunk_manifest().unwrap();
+    let first = &fresh_manifest.chunks[0];
+    let ds_isolated = file.dataset(path).unwrap();
+    file.set_var_chunk_cache(path, 8 * 1024 * 1024, 1021, 0.25)
+        .unwrap();
+    let ds_check = file.dataset(path).unwrap();
+    let err = ds_check.decode_and_cache_raw_chunk(
+        &[0u8; 1],
+        &first.offsets,
+        first.filter_mask,
+        &fresh_manifest.chunk_shape,
+        fresh_manifest.element_size,
+    );
+    assert!(err.is_err(), "truncated chunk must fail validation");
+    assert!(
+        ds_check.lookup_cached_chunk(&first.offsets).is_none(),
+        "rejected chunk must not poison the chunk cache"
+    );
+    let after_err = file.var_chunk_cache_stats(path).unwrap();
+    assert_eq!(after_err.inserts, 0);
+    let _ = ds_isolated;
 }

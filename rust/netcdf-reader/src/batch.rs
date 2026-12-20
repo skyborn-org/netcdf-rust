@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 #[cfg(feature = "netcdf4")]
+use std::collections::HashSet;
+#[cfg(feature = "netcdf4")]
 use std::sync::Arc;
 
 use ndarray::{ArrayD, Axis, IxDyn};
@@ -1114,14 +1116,30 @@ fn execute_classic_batch(
                         unsafe { buf.set_len(g.fetch_len) };
                     }
                     for slice in &g.slices {
-                        apply_slice(
-                            &spans[slice.request_index],
-                            &buf[slice.rel_offset..slice.rel_offset + slice.len],
-                        );
+                        let span = spans.get(slice.request_index).ok_or_else(|| {
+                            Error::InvalidData("invalid coalesced span index".into())
+                        })?;
+                        let end = slice.rel_offset.checked_add(slice.len).ok_or_else(|| {
+                            Error::InvalidData("coalesced slice bounds overflow".into())
+                        })?;
+                        let raw = buf.get(slice.rel_offset..end).ok_or_else(|| {
+                            Error::InvalidData("coalesced slice exceeds fetched buffer".into())
+                        })?;
+                        apply_slice(span, raw);
                     }
                 } else {
-                    let mut buffers: Vec<Vec<u8>> =
-                        wave.iter().map(|g| vec![0u8; g.fetch_len]).collect();
+                    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(wave.len());
+                    for g in &wave {
+                        let mut b = Vec::new();
+                        b.try_reserve_exact(g.fetch_len).map_err(|_| {
+                            Error::InvalidData(format!(
+                                "cannot allocate {} bytes for classic batch read",
+                                g.fetch_len
+                            ))
+                        })?;
+                        b.resize(g.fetch_len, 0);
+                        buffers.push(b);
+                    }
                     let mut ops: Vec<(u64, &mut [u8])> = wave
                         .iter()
                         .zip(buffers.iter_mut())
@@ -1130,10 +1148,16 @@ fn execute_classic_batch(
                     classic.storage.read_ranges_into(&mut ops)?;
                     for (group, buf) in wave.iter().zip(buffers.iter()) {
                         for slice in &group.slices {
-                            apply_slice(
-                                &spans[slice.request_index],
-                                &buf[slice.rel_offset..slice.rel_offset + slice.len],
-                            );
+                            let span = spans.get(slice.request_index).ok_or_else(|| {
+                                Error::InvalidData("invalid coalesced span index".into())
+                            })?;
+                            let end = slice.rel_offset.checked_add(slice.len).ok_or_else(|| {
+                                Error::InvalidData("coalesced slice bounds overflow".into())
+                            })?;
+                            let raw = buf.get(slice.rel_offset..end).ok_or_else(|| {
+                                Error::InvalidData("coalesced slice exceeds fetched buffer".into())
+                            })?;
+                            apply_slice(span, raw);
                         }
                     }
                 }
@@ -1154,6 +1178,40 @@ fn execute_classic_batch(
         }
     }
     Ok(out)
+}
+
+#[cfg(feature = "netcdf4")]
+fn insert_unique_leaf_chunk_coord<'a>(
+    seen: &mut HashSet<&'a [u64]>,
+    offsets: &'a [u64],
+    variable: &str,
+) -> Result<()> {
+    if !seen.insert(offsets) {
+        return Err(Error::InvalidData(format!(
+            "duplicate chunk offsets {offsets:?} in manifest for variable '{variable}'"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn collect_uncached_chunk_ranges(
+    entries: &[(bool, u64, usize, &[u64])],
+) -> Result<(Vec<usize>, Vec<(u64, usize)>)> {
+    let mut fetch_chunk_ids = Vec::new();
+    let mut fetch_ranges = Vec::new();
+    for (idx, &(is_cached, file_offset, stored_len, chunk_offsets)) in entries.iter().enumerate() {
+        if !is_cached {
+            if stored_len == 0 {
+                return Err(Error::InvalidData(format!(
+                    "allocated chunk at offsets {chunk_offsets:?} has zero stored length"
+                )));
+            }
+            fetch_chunk_ids.push(idx);
+            fetch_ranges.push((file_offset, stored_len));
+        }
+    }
+    Ok((fetch_chunk_ids, fetch_ranges))
 }
 
 #[cfg(feature = "netcdf4")]
@@ -1246,6 +1304,7 @@ fn execute_nc4_batch(
             }
         };
         let supported_layout = manifest.layout == ManifestLayout::Chunked
+            && !ds.has_bit_layout()
             && manifest.element_size == elem_size
             && is_batch_numeric_dtype(&var.dtype)
             && matches!(
@@ -1278,8 +1337,10 @@ fn execute_nc4_batch(
         let mut sparse_hit = false;
 
         if total_elems > 0 {
-            // Track coverage to fall back cleanly if any intersecting chunk is sparse/unallocated.
+            // Track unique intersecting chunks to detect corrupt duplicate
+            // B-tree entries and fall back cleanly on sparse/unallocated holes.
             let mut covered_chunks = 0usize;
+            let mut seen_leaf_coords: HashSet<&[u64]> = HashSet::new();
             for chunk in &manifest.chunks {
                 let mut intersects = true;
                 for (d, ax) in axes.iter().enumerate() {
@@ -1314,6 +1375,11 @@ fn execute_nc4_batch(
                 if !intersects {
                     continue;
                 }
+                insert_unique_leaf_chunk_coord(
+                    &mut seen_leaf_coords,
+                    chunk.offsets.as_slice(),
+                    &leaf.variable,
+                )?;
                 covered_chunks += 1;
                 let key = UniqueChunkKey {
                     dataset_addr: ds.address(),
@@ -1366,14 +1432,18 @@ fn execute_nc4_batch(
     }
 
     // Build fetch list strictly for uncached unique chunks (each chunk read & decoded at most once).
-    let mut fetch_chunk_ids: Vec<usize> = Vec::new();
-    let mut fetch_ranges: Vec<(u64, usize)> = Vec::new();
-    for (idx, chunk) in unique_chunks.iter().enumerate() {
-        if chunk.decoded.is_none() && chunk.stored_len > 0 {
-            fetch_chunk_ids.push(idx);
-            fetch_ranges.push((chunk.file_offset, chunk.stored_len));
-        }
-    }
+    let chunk_meta: Vec<(bool, u64, usize, &[u64])> = unique_chunks
+        .iter()
+        .map(|c| {
+            (
+                c.decoded.is_some(),
+                c.file_offset,
+                c.stored_len,
+                c.chunk_offsets.as_slice(),
+            )
+        })
+        .collect();
+    let (fetch_chunk_ids, fetch_ranges) = collect_uncached_chunk_ranges(&chunk_meta)?;
 
     if !fetch_ranges.is_empty() {
         let coalesce = CoalescePolicy {
@@ -1385,7 +1455,18 @@ fn execute_nc4_batch(
             .map_err(|e| Error::InvalidData(e.to_string()))?;
         let waves = split_groups_into_waves(groups, policy.max_memory_bytes);
         for wave in waves {
-            let mut buffers: Vec<Vec<u8>> = wave.iter().map(|g| vec![0u8; g.fetch_len]).collect();
+            let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(wave.len());
+            for g in &wave {
+                let mut b = Vec::new();
+                b.try_reserve_exact(g.fetch_len).map_err(|_| {
+                    Error::InvalidData(format!(
+                        "cannot allocate {} bytes for batch chunk read",
+                        g.fetch_len
+                    ))
+                })?;
+                b.resize(g.fetch_len, 0);
+                buffers.push(b);
+            }
             let mut ops: Vec<(u64, &mut [u8])> = wave
                 .iter()
                 .zip(buffers.iter_mut())
@@ -1396,8 +1477,15 @@ fn execute_nc4_batch(
             let mut decode_jobs: Vec<(usize, &[u8])> = Vec::new();
             for (group, buf) in wave.iter().zip(buffers.iter()) {
                 for slice in &group.slices {
-                    let chunk_idx = fetch_chunk_ids[slice.request_index];
-                    let raw = &buf[slice.rel_offset..slice.rel_offset + slice.len];
+                    let chunk_idx = *fetch_chunk_ids.get(slice.request_index).ok_or_else(|| {
+                        Error::InvalidData("invalid coalesced chunk index".into())
+                    })?;
+                    let end = slice.rel_offset.checked_add(slice.len).ok_or_else(|| {
+                        Error::InvalidData("coalesced chunk slice bounds overflow".into())
+                    })?;
+                    let raw = buf.get(slice.rel_offset..end).ok_or_else(|| {
+                        Error::InvalidData("coalesced chunk slice exceeds fetched buffer".into())
+                    })?;
                     decode_jobs.push((chunk_idx, raw));
                 }
             }
@@ -1443,17 +1531,21 @@ fn execute_nc4_batch(
         let mut out_buf = plan.out_buf;
         for chunk_idx in plan.chunk_indices {
             let chunk = &unique_chunks[chunk_idx];
-            if let Some(ref decoded) = chunk.decoded {
-                scatter_chunk_into_output(
-                    decoded.as_slice(),
-                    &chunk.chunk_offsets,
-                    &chunk.chunk_shape,
-                    &plan.axes,
-                    &plan.out_shape,
-                    plan.elem_size,
-                    &mut out_buf,
-                );
-            }
+            let decoded = chunk.decoded.as_ref().ok_or_else(|| {
+                Error::InvalidData(format!(
+                    "missing decoded payload for chunk {:?}",
+                    chunk.chunk_offsets
+                ))
+            })?;
+            scatter_chunk_into_output(
+                decoded.as_slice(),
+                &chunk.chunk_offsets,
+                &chunk.chunk_shape,
+                &plan.axes,
+                &plan.out_shape,
+                plan.elem_size,
+                &mut out_buf,
+            );
         }
         let val = decode_typed_bytes(&plan.dtype, &out_buf, plan.out_shape, plan.big_endian)?;
         out.push(flip_batch_value(val, &leaf.flip_axes)?);
@@ -1545,5 +1637,29 @@ impl NcFile {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "netcdf4"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_chunk_coords_and_zero_length_chunks_fail_explicitly() {
+        let mut seen = HashSet::new();
+        let c0 = [0u64, 0u64];
+        let c1 = [0u64, 0u64];
+        insert_unique_leaf_chunk_coord(&mut seen, &c0, "v").unwrap();
+        let dup = insert_unique_leaf_chunk_coord(&mut seen, &c1, "v");
+        assert!(dup.is_err(), "duplicate chunk offsets must be rejected");
+
+        let zero_err = collect_uncached_chunk_ranges(&[(false, 1024, 0, &c0)]);
+        assert!(zero_err.is_err(), "zero stored_len chunk must be rejected");
+
+        let (ids, ranges) =
+            collect_uncached_chunk_ranges(&[(true, 512, 0, &c0), (false, 2048, 64, &[4, 0])])
+                .unwrap();
+        assert_eq!(ids, vec![1]);
+        assert_eq!(ranges, vec![(2048, 64)]);
     }
 }

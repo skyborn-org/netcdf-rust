@@ -434,3 +434,90 @@ fn string_and_char_attribute_provenance_round_trips_losslessly() {
     assert_eq!(f_meta.raw_type, Some(NcType::Char));
     assert_eq!(f_meta.raw_bytes, Some(vec![0u8]));
 }
+
+#[test]
+fn bit_layout_chunked_dataset_reads_consistently_across_paths_and_cache() {
+    let raw_vals: Vec<u16> = (0u16..16)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0x0fff) << 4)
+        .collect();
+    let mut ds_builder =
+        hdf5_writer::DatasetBuilder::typed_data("packed", vec![4, 4], &raw_vals).unwrap();
+    ds_builder = ds_builder.chunked(vec![2, 2]);
+    let plan = hdf5_writer::Hdf5Builder::new()
+        .dataset(ds_builder)
+        .into_plan()
+        .unwrap();
+    let mut bytes = hdf5_writer::Hdf5Writer::new(
+        std::io::Cursor::new(Vec::new()),
+        hdf5_writer::WriteOptions::default(),
+    )
+    .finish(plan)
+    .unwrap()
+    .into_inner();
+
+    // Patch FixedPoint datatype message (type=0x03, size=12, flags=0x00, v1 LE u16)
+    // to set bit_offset=4, bit_precision=12 and refresh the enclosing OHDR v2 checksum.
+    let needle: [u8; 12] = [
+        0x10, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    ];
+    let mut patched = 0usize;
+    for i in 0..bytes.len().saturating_sub(16) {
+        if bytes[i] == 0x03
+            && bytes[i + 1] == 0x0c
+            && bytes[i + 2] == 0x00
+            && bytes[i + 4..i + 16] == needle
+        {
+            bytes[i + 12..i + 14].copy_from_slice(&4u16.to_le_bytes());
+            bytes[i + 14..i + 16].copy_from_slice(&12u16.to_le_bytes());
+            let ohdr_start = (0..=i)
+                .rev()
+                .find(|&pos| bytes.get(pos..pos + 5) == Some(b"OHDR\x02"))
+                .expect("enclosing OHDR v2 header");
+            let flags = bytes[ohdr_start + 5];
+            let size_width = 1usize << usize::from(flags & 0x03);
+            let mut hdr_end = ohdr_start + 6;
+            if (flags & 0x20) != 0 {
+                hdr_end += 16;
+            }
+            if (flags & 0x10) != 0 {
+                hdr_end += 4;
+            }
+            let mut chunk0_size = 0usize;
+            for b_idx in 0..size_width {
+                chunk0_size |= usize::from(bytes[hdr_end + b_idx]) << (8 * b_idx);
+            }
+            let checksum_pos = hdr_end + size_width + chunk0_size;
+            let new_sum = hdf5_writer::jenkins_lookup3(&bytes[ohdr_start..checksum_pos]);
+            bytes[checksum_pos..checksum_pos + 4].copy_from_slice(&new_sum.to_le_bytes());
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 1, "expected to patch one u16 datatype message");
+
+    let h5 = hdf5_reader::Hdf5File::from_bytes(&bytes).unwrap();
+    let h5_ds = h5.dataset("packed").unwrap();
+    assert!(
+        h5_ds.has_bit_layout(),
+        "patched dataset must report bit_layout"
+    );
+
+    let file = NcFile::from_vec(bytes).unwrap();
+    let expected: Vec<u16> = raw_vals.iter().map(|v| (v >> 4) & 0x0fff).collect();
+    let normal_before = file.read_variable::<u16>("packed").unwrap();
+    assert_eq!(normal_before.as_slice().unwrap(), expected.as_slice());
+
+    let batched = file
+        .read_batch(&[ReadRequest::full("packed")], BatchPolicy::default())
+        .unwrap();
+    let BatchValue::UShort(batch_arr) = &batched[0] else {
+        panic!("expected UShort output");
+    };
+    assert_eq!(batch_arr.as_slice().unwrap(), expected.as_slice());
+
+    let normal_after = file.read_variable::<u16>("packed").unwrap();
+    assert_eq!(normal_after.as_slice().unwrap(), expected.as_slice());
+
+    let manifests = file.all_variable_manifests().unwrap();
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].1.dimensions.len(), 2);
+}

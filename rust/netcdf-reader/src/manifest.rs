@@ -60,6 +60,7 @@ pub struct NcManifestFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NcChunkManifest {
     pub variable_name: String,
+    pub dimensions: Vec<String>,
     pub dataset_shape: Vec<u64>,
     pub chunk_grid_shape: Vec<u64>,
     pub chunk_shape: Vec<u64>,
@@ -104,6 +105,7 @@ impl NcChunkManifest {
             };
             return Ok(Self {
                 variable_name: var.name.clone(),
+                dimensions: var.dimensions.iter().map(|d| d.name.clone()).collect(),
                 chunk_shape: shape.clone(),
                 dataset_shape: shape,
                 chunk_grid_shape,
@@ -162,6 +164,7 @@ impl NcChunkManifest {
         }
         Ok(Self {
             variable_name: var.name.clone(),
+            dimensions: var.dimensions.iter().map(|d| d.name.clone()).collect(),
             dataset_shape: shape,
             chunk_grid_shape,
             chunk_shape,
@@ -179,7 +182,7 @@ impl NcChunkManifest {
 
     /// Convert an HDF5 [`H5ChunkManifest`] into the unified [`NcChunkManifest`].
     #[cfg(feature = "netcdf4")]
-    pub fn from_hdf5(manifest: &H5ChunkManifest, dtype: NcType) -> Self {
+    pub fn from_hdf5(manifest: &H5ChunkManifest, dtype: NcType, dimensions: Vec<String>) -> Self {
         let layout = match manifest.layout {
             H5ManifestLayout::Chunked => NcManifestLayout::Chunked,
             H5ManifestLayout::Contiguous => NcManifestLayout::Contiguous,
@@ -213,6 +216,7 @@ impl NcChunkManifest {
             .collect();
         Self {
             variable_name: manifest.dataset_name.clone(),
+            dimensions,
             dataset_shape: manifest.dataset_shape.clone(),
             chunk_grid_shape: manifest.chunk_grid_shape.clone(),
             chunk_shape: manifest.chunk_shape.clone(),
