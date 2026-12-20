@@ -245,3 +245,37 @@ def test_concurrent_reopen_and_close_never_pins_closed_store(
         assert s._pinned_handle is None
         assert s._handle_key is None
         assert len(xarray_plugin._POOL) == 0
+
+
+def test_reopen_interleaved_with_clear_file_cache_never_pins_evicted_handle(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "evict_race.nc"
+    _write_nc4_layout_a(path, chunksizes=(3, 2))
+    store = xarray_plugin.NetcdfRustDataStore(path)
+    netcdfrust.clear_file_cache()
+    assert store._pinned_handle is None
+
+    real_acquire = xarray_plugin._POOL.acquire_pinned
+
+    def acquire_then_clear(*args: object, **kwargs: object) -> object:
+        result = real_acquire(*args, **kwargs)  # type: ignore[arg-type]
+        # Evict immediately after acquire_pinned returns, before _reopen_handle resumes.
+        netcdfrust.clear_file_cache()
+        return result
+
+    monkeypatch.setattr(xarray_plugin._POOL, "acquire_pinned", acquire_then_clear)
+    handle = store._require_handle()
+    assert handle is not None
+    assert store._pinned_handle is None
+    assert store._handle_key is None
+    assert len(xarray_plugin._POOL) == 0
+
+    monkeypatch.setattr(xarray_plugin._POOL, "acquire_pinned", real_acquire)
+    reopened = store._require_handle()
+    assert reopened is not None
+    assert store._pinned_handle is reopened
+    assert len(xarray_plugin._POOL) == 1
+    store.close()
+    assert len(xarray_plugin._POOL) == 0

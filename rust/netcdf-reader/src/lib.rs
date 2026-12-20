@@ -1639,23 +1639,8 @@ impl NcFile {
         mask_default_fill: bool,
         dst: &mut [f64],
     ) -> Result<()> {
-        let var = self.variable(name)?;
         let mode = CfDecode::from_flags(mask, unpack_values)?;
-        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
-        #[cfg(feature = "netcdf4")]
-        if let NcFileInner::Nc4(n) = &self.inner {
-            if n.try_read_variable_slice_decoded_f64(name, selection, &prepared, dst, false)? {
-                return Ok(());
-            }
-        }
-        let arr = decode_native_array!(
-            &var.dtype,
-            &prepared,
-            decode_int_f64,
-            decode_float_f64,
-            |T| self.read_variable_slice::<T>(name, selection)
-        )?;
-        copy_decoded_into_slice(&arr, dst)
+        self.read_slice_decoded_into_out(name, selection, mode, mask_default_fill, dst)
     }
 
     /// Read a slice with fused CF masking/unpacking directly into `dst` (`f32`).
@@ -1668,22 +1653,27 @@ impl NcFile {
         mask_default_fill: bool,
         dst: &mut [f32],
     ) -> Result<()> {
-        let var = self.variable(name)?;
         let mode = CfDecode::from_flags(mask, unpack_values)?;
+        self.read_slice_decoded_into_out(name, selection, mode, mask_default_fill, dst)
+    }
+
+    fn read_slice_decoded_into_out<Out: CfFloatOut>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mode: CfDecode,
+        mask_default_fill: bool,
+        dst: &mut [Out],
+    ) -> Result<()> {
+        let var = self.variable(name)?;
         let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
         #[cfg(feature = "netcdf4")]
         if let NcFileInner::Nc4(n) = &self.inner {
-            if n.try_read_variable_slice_decoded_f32(name, selection, &prepared, dst, false)? {
+            if n.try_read_variable_slice_decoded(name, selection, &prepared, dst, false)? {
                 return Ok(());
             }
         }
-        let arr = decode_native_array!(
-            &var.dtype,
-            &prepared,
-            decode_int_f32,
-            decode_float_f32,
-            |T| self.read_variable_slice::<T>(name, selection)
-        )?;
+        let arr = self.decode_native_slice_out::<Out>(name, &var.dtype, selection, &prepared)?;
         copy_decoded_into_slice(&arr, dst)
     }
 
@@ -1694,25 +1684,7 @@ impl NcFile {
         mode: CfDecode,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f64>> {
-        let var = self.variable(name)?;
-        let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
-        #[cfg(feature = "netcdf4")]
-        if let NcFileInner::Nc4(n) = &self.inner {
-            let shape = resolve_selection_output_shape(&var.shape(), selection)?;
-            let total = checked_shape_product(&shape)?;
-            let mut buf = vec![0.0f64; total];
-            if n.try_read_variable_slice_decoded_f64(name, selection, &prepared, &mut buf, false)? {
-                return ArrayD::from_shape_vec(ndarray::IxDyn(&shape), buf)
-                    .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
-            }
-        }
-        decode_native_array!(
-            &var.dtype,
-            &prepared,
-            decode_int_f64,
-            decode_float_f64,
-            |T| self.read_variable_slice::<T>(name, selection)
-        )
+        self.decode_slice_out::<f64>(name, selection, mode, mask_default_fill)
     }
 
     fn decode_variable_slice_f32(
@@ -1722,25 +1694,99 @@ impl NcFile {
         mode: CfDecode,
         mask_default_fill: bool,
     ) -> Result<ArrayD<f32>> {
+        self.decode_slice_out::<f32>(name, selection, mode, mask_default_fill)
+    }
+
+    fn decode_slice_out<Out: CfFloatOut>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        mode: CfDecode,
+        mask_default_fill: bool,
+    ) -> Result<ArrayD<Out>> {
         let var = self.variable(name)?;
         let prepared = PreparedCfDecode::from_variable(var, mode, mask_default_fill)?;
         #[cfg(feature = "netcdf4")]
         if let NcFileInner::Nc4(n) = &self.inner {
-            let shape = resolve_selection_output_shape(&var.shape(), selection)?;
-            let total = checked_shape_product(&shape)?;
-            let mut buf = vec![0.0f32; total];
-            if n.try_read_variable_slice_decoded_f32(name, selection, &prepared, &mut buf, false)? {
-                return ArrayD::from_shape_vec(ndarray::IxDyn(&shape), buf)
-                    .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
+            if let Some(arr) =
+                n.try_read_variable_slice_decoded_array::<Out>(name, selection, &prepared, false)?
+            {
+                return Ok(arr);
             }
         }
-        decode_native_array!(
-            &var.dtype,
-            &prepared,
-            decode_int_f32,
-            decode_float_f32,
-            |T| self.read_variable_slice::<T>(name, selection)
-        )
+        self.decode_native_slice_out::<Out>(name, &var.dtype, selection, &prepared)
+    }
+
+    fn decode_native_slice_out<Out: CfFloatOut>(
+        &self,
+        name: &str,
+        dtype: &NcType,
+        selection: &NcSliceInfo,
+        prepared: &PreparedCfDecode,
+    ) -> Result<ArrayD<Out>> {
+        match dtype {
+            NcType::Byte => Ok(self
+                .read_variable_slice::<i8>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UByte => Ok(self
+                .read_variable_slice::<u8>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Short => Ok(self
+                .read_variable_slice::<i16>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UShort => Ok(self
+                .read_variable_slice::<u16>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Int => Ok(self
+                .read_variable_slice::<i32>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UInt => Ok(self
+                .read_variable_slice::<u32>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Int64 => Ok(self
+                .read_variable_slice::<i64>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::UInt64 => Ok(self
+                .read_variable_slice::<u64>(name, selection)?
+                .mapv(|v| Out::decode_int(prepared, i128::from(v)))),
+            NcType::Float => Ok(self
+                .read_variable_slice::<f32>(name, selection)?
+                .mapv(|v| Out::decode_float(prepared, f64::from(v)))),
+            NcType::Double => Ok(self
+                .read_variable_slice::<f64>(name, selection)?
+                .mapv(|v| Out::decode_float(prepared, v))),
+            other => Err(Error::TypeMismatch {
+                expected: "numeric type".to_string(),
+                actual: format!("{other:?}"),
+            }),
+        }
+    }
+}
+
+pub(crate) trait CfFloatOut: Copy + Send + Sync {
+    fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self;
+    fn decode_float(prepared: &PreparedCfDecode, val: f64) -> Self;
+}
+
+impl CfFloatOut for f64 {
+    #[inline(always)]
+    fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self {
+        prepared.decode_int_f64(raw)
+    }
+    #[inline(always)]
+    fn decode_float(prepared: &PreparedCfDecode, val: f64) -> Self {
+        prepared.decode_float_f64(val)
+    }
+}
+
+impl CfFloatOut for f32 {
+    #[inline(always)]
+    fn decode_int(prepared: &PreparedCfDecode, raw: i128) -> Self {
+        prepared.decode_int_f32(raw)
+    }
+    #[inline(always)]
+    fn decode_float(prepared: &PreparedCfDecode, val: f64) -> Self {
+        prepared.decode_float_f32(val)
     }
 }
 
@@ -1760,62 +1806,6 @@ fn copy_decoded_into_slice<T: Copy>(arr: &ArrayD<T>, dst: &mut [T]) -> Result<()
 }
 
 #[cfg(feature = "netcdf4")]
-fn resolve_selection_output_shape(shape: &[u64], selection: &NcSliceInfo) -> Result<Vec<usize>> {
-    if selection.selections.len() != shape.len() {
-        return Err(Error::InvalidData(format!(
-            "slice has {} dimensions but variable has {}",
-            selection.selections.len(),
-            shape.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(shape.len());
-    for (dim, (sel, &dim_size)) in selection.selections.iter().zip(shape.iter()).enumerate() {
-        match sel {
-            NcSliceInfoElem::Index(idx) => {
-                if *idx >= dim_size {
-                    return Err(Error::InvalidData(format!(
-                        "index {idx} out of bounds for dimension {dim} (size {dim_size})"
-                    )));
-                }
-            }
-            NcSliceInfoElem::Slice { start, end, step } => {
-                if *step == 0 {
-                    return Err(Error::InvalidData("slice step cannot be 0".into()));
-                }
-                if *start > dim_size {
-                    return Err(Error::InvalidData(format!(
-                        "slice start {start} out of bounds for dimension {dim} (size {dim_size})"
-                    )));
-                }
-                let actual_end = if *end == u64::MAX {
-                    dim_size
-                } else {
-                    (*end).min(dim_size)
-                };
-                let count = if *start >= actual_end {
-                    0
-                } else {
-                    actual_end.saturating_sub(*start).div_ceil(*step)
-                };
-                out.push(
-                    usize::try_from(count)
-                        .map_err(|_| Error::InvalidData("slice dimension exceeds usize".into()))?,
-                );
-            }
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "netcdf4")]
-fn checked_shape_product(shape: &[usize]) -> Result<usize> {
-    shape.iter().try_fold(1usize, |acc, &d| {
-        acc.checked_mul(d)
-            .ok_or_else(|| Error::InvalidData("decoded slice size overflows usize".into()))
-    })
-}
-
-#[cfg(feature = "netcdf4")]
 fn storage_from_file(file: File, mode: NcStorageMode) -> Result<DynStorage> {
     match mode {
         NcStorageMode::Mmap => {
@@ -1829,6 +1819,19 @@ fn storage_from_file(file: File, mode: NcStorageMode) -> Result<DynStorage> {
             Ok(Arc::new(BlockCacheStorage::with_defaults(inner)))
         }
         NcStorageMode::Auto | NcStorageMode::File => Ok(Arc::new(FileStorage::from_file(file)?)),
+    }
+}
+
+/// Return the active Rayon thread-pool width (`1` when compiled without `rayon`).
+#[inline]
+pub fn active_rayon_threads() -> usize {
+    #[cfg(feature = "rayon")]
+    {
+        rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        1
     }
 }
 

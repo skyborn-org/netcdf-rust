@@ -18,6 +18,7 @@ use crate::dataset::{
 use crate::datatype_api::H5Type;
 use crate::error::{Error, Result};
 use crate::io::Cursor;
+use crate::messages::layout::ChunkIndexing;
 
 pub use crate::dataset::{DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES};
 
@@ -180,15 +181,8 @@ impl ChunkSlicePlan {
         }
     }
 
-    /// Fill an uninitialized typed slice with this dataset's exact fill value (or zero bytes).
-    pub fn fill_uninit_slice<T: H5Type + Copy + Send + Sync>(
-        &self,
-        dst: &mut [MaybeUninit<T>],
-        parallel: bool,
-    ) -> Result<()> {
-        if dst.is_empty() {
-            return Ok(());
-        }
+    /// Decode this dataset's fill value bytes into `T` (or zero bytes when absent).
+    pub fn decode_fill_value<T: H5Type + Copy>(&self) -> T {
         let width = std::mem::size_of::<T>();
         if let Some(fill) = self.fill_bytes.as_deref().filter(|f| f.len() == width) {
             let mut proto = MaybeUninit::<T>::uninit();
@@ -200,13 +194,36 @@ impl ChunkSlicePlan {
                     proto.as_mut_ptr().cast::<u8>(),
                     width,
                 );
+                return proto.assume_init();
             }
-            // SAFETY: `proto` was initialized with `size_of::<T>()` valid raw bytes.
-            let fill_val = unsafe { proto.assume_init() };
-            fill_slice_uninit(dst, fill_val, parallel);
+        }
+        // SAFETY: zero bit pattern is valid for all native-copy numeric `H5Type`s.
+        unsafe { MaybeUninit::<T>::zeroed().assume_init() }
+    }
+
+    /// Fill an uninitialized typed slice with this dataset's exact fill value (or zero bytes).
+    pub fn fill_uninit_slice<T: H5Type + Copy + Send + Sync>(
+        &self,
+        dst: &mut [MaybeUninit<T>],
+        parallel: bool,
+    ) -> Result<()> {
+        if dst.is_empty() {
             return Ok(());
         }
-        fill_zero_uninit(dst, parallel);
+        let width = std::mem::size_of::<T>();
+        if self.fill_bytes.as_deref().is_some_and(|f| f.len() == width) {
+            let fill_val = self.decode_fill_value::<T>();
+            fill_chunks_maybe_par(dst, parallel, 1, |chunk| {
+                chunk.fill(MaybeUninit::new(fill_val));
+            });
+            return Ok(());
+        }
+        fill_chunks_maybe_par(dst, parallel, 1, |chunk| {
+            // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<T>`.
+            unsafe {
+                std::ptr::write_bytes(chunk.as_mut_ptr(), 0, chunk.len());
+            }
+        });
         Ok(())
     }
 
@@ -296,74 +313,38 @@ impl ChunkSlicePlan {
     }
 }
 
-fn fill_slice_uninit<T: Copy + Send + Sync>(dst: &mut [MaybeUninit<T>], value: T, parallel: bool) {
+fn fill_chunks_maybe_par<T: Send>(
+    dst: &mut [T],
+    parallel: bool,
+    elem_scale: usize,
+    fill_chunk: impl Fn(&mut [T]) + Sync,
+) {
     #[cfg(feature = "rayon")]
-    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS {
-        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS)
-            .for_each(|chunk| chunk.fill(MaybeUninit::new(value)));
+    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS.saturating_mul(elem_scale.max(1)) {
+        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS.saturating_mul(elem_scale.max(1)))
+            .for_each(&fill_chunk);
         return;
     }
-    let _ = parallel;
-    dst.fill(MaybeUninit::new(value));
-}
-
-fn fill_zero_uninit<T: Send>(dst: &mut [MaybeUninit<T>], parallel: bool) {
-    #[cfg(feature = "rayon")]
-    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS {
-        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS).for_each(|chunk| {
-            // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<T>`.
-            unsafe {
-                std::ptr::write_bytes(chunk.as_mut_ptr(), 0, chunk.len());
-            }
-        });
-        return;
-    }
-    let _ = parallel;
-    // SAFETY: `dst` is a valid exclusive slice of `MaybeUninit<T>`.
-    unsafe {
-        std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
-    }
+    let _ = (parallel, elem_scale);
+    fill_chunk(dst);
 }
 
 fn fill_bytes_with_pattern(dst: &mut [u8], pattern: &[u8], parallel: bool) {
     let plen = pattern.len();
     if plen == 1 {
         let byte = pattern[0];
-        #[cfg(feature = "rayon")]
-        if parallel && dst.len() >= FILL_PAR_MIN_ELEMS * 4 {
-            dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS * 4)
-                .for_each(|chunk| chunk.fill(byte));
-            return;
+        fill_chunks_maybe_par(dst, parallel, 4, |chunk| chunk.fill(byte));
+        return;
+    }
+    fill_chunks_maybe_par(dst, parallel, plen, |chunk| {
+        for slot in chunk.chunks_exact_mut(plen) {
+            slot.copy_from_slice(pattern);
         }
-        let _ = parallel;
-        dst.fill(byte);
-        return;
-    }
-    #[cfg(feature = "rayon")]
-    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS * plen {
-        let chunk_bytes = FILL_PAR_CHUNK_ELEMS * plen;
-        dst.par_chunks_mut(chunk_bytes).for_each(|chunk| {
-            for slot in chunk.chunks_exact_mut(plen) {
-                slot.copy_from_slice(pattern);
-            }
-        });
-        return;
-    }
-    let _ = parallel;
-    for slot in dst.chunks_exact_mut(plen) {
-        slot.copy_from_slice(pattern);
-    }
+    });
 }
 
 fn fill_slice_init<T: Copy + Send + Sync>(dst: &mut [T], value: T, parallel: bool) {
-    #[cfg(feature = "rayon")]
-    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS {
-        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS)
-            .for_each(|chunk| chunk.fill(value));
-        return;
-    }
-    let _ = parallel;
-    dst.fill(value);
+    fill_chunks_maybe_par(dst, parallel, 1, |chunk| chunk.fill(value));
 }
 
 #[inline]
@@ -556,13 +537,19 @@ unsafe fn scatter_chunk<E: ChunkEmitter>(
     let mut axes = Vec::with_capacity(ndim);
     for d in 0..ndim {
         let c_start = entry.offsets[d];
-        let c_end = (c_start + chunk_shape[d]).min(dataset_shape[d]);
+        let c_end = c_start.saturating_add(chunk_shape[d]).min(dataset_shape[d]);
         let dim = &resolved.dims[d];
         let first = if dim.start >= c_start {
             dim.start
         } else {
             let skip = (c_start - dim.start).div_ceil(dim.step);
-            dim.start + skip * dim.step
+            let Some(idx) = skip
+                .checked_mul(dim.step)
+                .and_then(|off| dim.start.checked_add(off))
+            else {
+                return Ok(());
+            };
+            idx
         };
         let mut pairs = Vec::new();
         let mut sel_idx = first;
@@ -576,7 +563,10 @@ unsafe fn scatter_chunk<E: ChunkEmitter>(
                 _ => r_local,
             };
             pairs.push((c_local, r_mapped));
-            sel_idx += dim.step;
+            let Some(next) = sel_idx.checked_add(dim.step) else {
+                break;
+            };
+            sel_idx = next;
         }
         if pairs.is_empty() {
             return Ok(());
@@ -619,6 +609,43 @@ unsafe fn scatter_chunk<E: ChunkEmitter>(
         increment_odometer(&mut counters, &counts);
     }
     Ok(())
+}
+
+struct PreparedDecodedSlice<'a> {
+    index_address: u64,
+    chunk_dims: &'a [u32],
+    chunk_indexing: Option<&'a ChunkIndexing>,
+    shape: &'a [u64],
+    resolved: ResolvedSelection,
+    elem_size: usize,
+}
+
+fn alloc_uninit_vec<T>(len: usize, context: &str) -> Result<Vec<MaybeUninit<T>>> {
+    let mut buf = Vec::<MaybeUninit<T>>::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        Error::ResourceLimit(format!("failed to allocate {len} elements for {context}"))
+    })?;
+    // SAFETY: `MaybeUninit<T>` requires no initialization; callers populate every
+    // element before converting to `Vec<T>`.
+    unsafe {
+        buf.set_len(len);
+    }
+    Ok(buf)
+}
+
+fn alloc_filled_vec<T: Copy + Send + Sync>(
+    len: usize,
+    value: T,
+    parallel: bool,
+    context: &str,
+) -> Result<Vec<T>> {
+    let mut buf = Vec::<T>::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        Error::ResourceLimit(format!("failed to allocate {len} elements for {context}"))
+    })?;
+    buf.resize(len, value);
+    let _ = parallel;
+    Ok(buf)
 }
 
 impl Dataset {
@@ -807,6 +834,94 @@ impl Dataset {
         Ok(())
     }
 
+    fn prepare_decoded_slice<'a>(
+        &'a self,
+        selection: &SliceInfo,
+        expected_raw_elem_size: usize,
+    ) -> Result<Option<PreparedDecodedSlice<'a>>> {
+        if self.has_bit_layout() {
+            return Ok(None);
+        }
+        let Some((index_address, chunk_dims, chunk_indexing)) = self.chunk_layout_info() else {
+            return Ok(None);
+        };
+        let shape = dataset_shape(self);
+        let resolved = normalize_selection(selection, shape)?;
+        self.check_read_budget(resolved.result_elements as u64)?;
+        let elem_size = self.raw_element_size()?;
+        if elem_size != expected_raw_elem_size {
+            return Err(Error::InvalidData(format!(
+                "raw element width {elem_size} does not match expected {expected_raw_elem_size}"
+            )));
+        }
+        Ok(Some(PreparedDecodedSlice {
+            index_address,
+            chunk_dims,
+            chunk_indexing,
+            shape,
+            resolved,
+            elem_size,
+        }))
+    }
+
+    fn execute_decoded_chunks<Out, F>(
+        &self,
+        prep: &PreparedDecodedSlice<'_>,
+        chunk_plan: &PreparedChunkSliceRead,
+        dst_ptr: SendMutPtr,
+        decode: &F,
+        parallel: bool,
+    ) -> Result<()>
+    where
+        Out: Copy + Send + Sync,
+        F: Fn(&[u8]) -> Out + Sync,
+    {
+        let on_chunk = |entry: &ChunkEntry, chunk_data: &[u8]| {
+            let mut emitter = DecodedEmitter {
+                src_elem_size: prep.elem_size,
+                decode,
+                _marker: std::marker::PhantomData::<Out>,
+            };
+            // SAFETY: `dst_ptr` stays live for the entire visit call and validated
+            // chunk coordinates map to strictly disjoint output regions.
+            unsafe {
+                scatter_chunk(
+                    chunk_data,
+                    dst_ptr,
+                    entry,
+                    &chunk_plan.chunk_shape,
+                    prep.shape,
+                    &prep.resolved,
+                    &chunk_plan.chunk_strides,
+                    &chunk_plan.result_strides,
+                    chunk_plan.use_unit_stride_fast_path,
+                    None,
+                    &mut emitter,
+                )
+            }
+        };
+        #[cfg(feature = "rayon")]
+        if parallel && chunk_plan.overlapping.len() > 1 {
+            return visit_chunks_parallel_pub(
+                self,
+                &chunk_plan.overlapping,
+                prep.index_address,
+                &chunk_plan.chunk_shape,
+                prep.elem_size,
+                on_chunk,
+            );
+        }
+        let _ = parallel;
+        visit_chunks_pub(
+            self,
+            &chunk_plan.overlapping,
+            prep.index_address,
+            &chunk_plan.chunk_shape,
+            prep.elem_size,
+            on_chunk,
+        )
+    }
+
     /// Fused single-pass hyperslab decode directly from chunk buffers into `dst`.
     ///
     /// Returns `Ok(true)` when the fused chunked path handled the read, or
@@ -825,51 +940,31 @@ impl Dataset {
         Out: Copy + Send + Sync,
         F: Fn(&[u8]) -> Out + Sync,
     {
-        if self.has_bit_layout() {
-            return Ok(false);
-        }
-        let Some((index_address, chunk_dims, chunk_indexing)) = self.chunk_layout_info() else {
+        let Some(prep) = self.prepare_decoded_slice(selection, expected_raw_elem_size)? else {
             return Ok(false);
         };
-        let shape = dataset_shape(self);
-        let resolved = normalize_selection(selection, shape)?;
-        self.check_read_budget(resolved.result_elements as u64)?;
-        if dst.len() != resolved.result_elements {
+        if dst.len() != prep.resolved.result_elements {
             return Err(Error::InvalidData(format!(
                 "destination has {} elements, selection requires {}",
                 dst.len(),
-                resolved.result_elements
+                prep.resolved.result_elements
             )));
         }
-        if resolved.result_elements == 0 {
+        if prep.resolved.result_elements == 0 {
             return Ok(true);
         }
-        let elem_size = self.raw_element_size()?;
-        if elem_size != expected_raw_elem_size {
-            return Err(Error::InvalidData(format!(
-                "raw element width {elem_size} does not match expected {expected_raw_elem_size}"
-            )));
-        }
-        if Cursor::is_undefined_offset(index_address, self.offset_size()) {
+        if Cursor::is_undefined_offset(prep.index_address, self.offset_size()) {
             fill_slice_init(dst, fill_decoded, parallel);
             return Ok(true);
         }
-        let PreparedChunkSliceRead {
-            chunk_shape,
-            overlapping,
-            result_total_bytes: _,
-            result_strides,
-            chunk_strides,
-            use_unit_stride_fast_path,
-            fully_covered_unit_stride,
-        } = self.prepare_chunk_slice_read(
-            index_address,
-            chunk_dims,
-            chunk_indexing,
-            elem_size,
-            &resolved,
+        let chunk_plan = self.prepare_chunk_slice_read(
+            prep.index_address,
+            prep.chunk_dims,
+            prep.chunk_indexing,
+            prep.elem_size,
+            &prep.resolved,
         )?;
-        if !fully_covered_unit_stride {
+        if !chunk_plan.fully_covered_unit_stride {
             fill_slice_init(dst, fill_decoded, parallel);
         }
         let dst_byte_len =
@@ -878,72 +973,76 @@ impl Dataset {
             ptr: dst.as_mut_ptr().cast::<u8>(),
             len: dst_byte_len,
         };
-        #[cfg(feature = "rayon")]
-        if parallel && overlapping.len() > 1 {
-            visit_chunks_parallel_pub(
-                self,
-                &overlapping,
-                index_address,
-                &chunk_shape,
-                elem_size,
-                |entry, chunk_data| {
-                    let mut emitter = DecodedEmitter {
-                        src_elem_size: elem_size,
-                        decode: &decode,
-                        _marker: std::marker::PhantomData::<Out>,
-                    };
-                    // SAFETY: `dst` is alive for the parallel call and chunk output regions are disjoint.
-                    unsafe {
-                        scatter_chunk(
-                            chunk_data,
-                            dst_ptr,
-                            entry,
-                            &chunk_shape,
-                            shape,
-                            &resolved,
-                            &chunk_strides,
-                            &result_strides,
-                            use_unit_stride_fast_path,
-                            None,
-                            &mut emitter,
-                        )
-                    }
-                },
-            )?;
-            return Ok(true);
-        }
-        let _ = parallel;
-        let mut emitter = DecodedEmitter {
-            src_elem_size: elem_size,
-            decode: &decode,
-            _marker: std::marker::PhantomData::<Out>,
-        };
-        visit_chunks_pub(
-            self,
-            &overlapping,
-            index_address,
-            &chunk_shape,
-            elem_size,
-            |entry, chunk_data| {
-                // SAFETY: `dst` is exclusively borrowed and chunk output regions are disjoint.
-                unsafe {
-                    scatter_chunk(
-                        chunk_data,
-                        dst_ptr,
-                        entry,
-                        &chunk_shape,
-                        shape,
-                        &resolved,
-                        &chunk_strides,
-                        &result_strides,
-                        use_unit_stride_fast_path,
-                        None,
-                        &mut emitter,
-                    )
-                }
-            },
-        )?;
+        self.execute_decoded_chunks(&prep, &chunk_plan, dst_ptr, &decode, parallel)?;
         Ok(true)
+    }
+
+    /// Fused single-pass hyperslab decode that validates layout eligibility and
+    /// `max_read_bytes` before allocating the output buffer.
+    ///
+    /// Returns `Ok(None)` when the caller should fall back to standard typed
+    /// decoding (e.g., non-chunked or N-bit packed layouts).
+    pub fn try_read_slice_decoded<Out, F>(
+        &self,
+        selection: &SliceInfo,
+        expected_raw_elem_size: usize,
+        fill_decoded: Out,
+        decode: F,
+        parallel: bool,
+    ) -> Result<Option<ndarray::ArrayD<Out>>>
+    where
+        Out: Copy + Send + Sync,
+        F: Fn(&[u8]) -> Out + Sync,
+    {
+        let Some(prep) = self.prepare_decoded_slice(selection, expected_raw_elem_size)? else {
+            return Ok(None);
+        };
+        let total = prep.resolved.result_elements;
+        let shape = prep.resolved.result_shape.clone();
+        if total == 0 {
+            return ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&shape), Vec::new())
+                .map(Some)
+                .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
+        }
+        let dst_byte_len =
+            checked_mul_usize(total, std::mem::size_of::<Out>(), "decoded dst bytes")?;
+        if Cursor::is_undefined_offset(prep.index_address, self.offset_size()) {
+            let buf = alloc_filled_vec(total, fill_decoded, parallel, "decoded slice")?;
+            return ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&shape), buf)
+                .map(Some)
+                .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
+        }
+        let chunk_plan = self.prepare_chunk_slice_read(
+            prep.index_address,
+            prep.chunk_dims,
+            prep.chunk_indexing,
+            prep.elem_size,
+            &prep.resolved,
+        )?;
+        let mut buf = alloc_uninit_vec::<Out>(total, "decoded slice")?;
+        if !chunk_plan.fully_covered_unit_stride {
+            fill_chunks_maybe_par(&mut buf, parallel, 1, |chunk| {
+                chunk.fill(MaybeUninit::new(fill_decoded));
+            });
+        }
+        let dst_ptr = SendMutPtr {
+            ptr: buf.as_mut_ptr().cast::<u8>(),
+            len: dst_byte_len,
+        };
+        self.execute_decoded_chunks(&prep, &chunk_plan, dst_ptr, &decode, parallel)?;
+        let mut raw_buf = std::mem::ManuallyDrop::new(buf);
+        // SAFETY: `MaybeUninit<Out>` has the exact layout of `Out`; every slot was
+        // initialized either by `fill_chunks_maybe_par` or by full chunk coverage.
+        let out = unsafe {
+            Vec::from_raw_parts(
+                raw_buf.as_mut_ptr().cast::<Out>(),
+                total,
+                raw_buf.capacity(),
+            )
+        };
+        ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&shape), out)
+            .map(Some)
+            .map_err(|e| Error::InvalidData(format!("array shape error: {e}")))
     }
 }
 
@@ -1121,5 +1220,91 @@ mod tests {
             out_f32,
             vec![10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5]
         );
+    }
+
+    #[test]
+    fn scatter_chunk_strided_u64_max_step_does_not_overflow_or_loop() {
+        let mut raw = Vec::new();
+        for v in 0i16..8i16 {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let resolved = ResolvedSelection {
+            dims: vec![
+                ResolvedSelectionDim {
+                    start: 1,
+                    end: 10,
+                    step: u64::MAX,
+                    count: 1,
+                },
+                ResolvedSelectionDim {
+                    start: 2,
+                    end: 10,
+                    step: u64::MAX,
+                    count: 1,
+                },
+            ],
+            result_shape: vec![1, 1],
+            result_elements: 1,
+        };
+        // Chunk starting at [0, 0] contains index (1, 2) -> value 6; `sel_idx + u64::MAX` must break.
+        let hit_entry = ChunkEntry {
+            address: 0,
+            size: raw.len() as u64,
+            filter_mask: 0,
+            offsets: vec![0, 0],
+        };
+        let mut out_raw = vec![0u8; 2];
+        let mut emitter = RawBytesEmitter { elem_size: 2 };
+        // SAFETY: `out_raw` is exclusively owned (2 bytes) and disjoint from `raw`.
+        unsafe {
+            scatter_chunk(
+                &raw,
+                SendMutPtr {
+                    ptr: out_raw.as_mut_ptr(),
+                    len: out_raw.len(),
+                },
+                &hit_entry,
+                &[2, 4],
+                &[10, 10],
+                &resolved,
+                &[4, 1],
+                &[1, 1],
+                false,
+                None,
+                &mut emitter,
+            )
+            .unwrap();
+        }
+        assert_eq!(i16::from_le_bytes([out_raw[0], out_raw[1]]), 6);
+
+        // Chunk starting past `dim.start` must return `Ok(())` cleanly when `skip * step + start` overflows.
+        let miss_entry = ChunkEntry {
+            address: 0,
+            size: raw.len() as u64,
+            filter_mask: 0,
+            offsets: vec![2, 0],
+        };
+        let mut untouched = vec![0xAAu8; 2];
+        // SAFETY: `untouched` is exclusively owned (2 bytes) and disjoint from `raw`.
+        unsafe {
+            scatter_chunk(
+                &raw,
+                SendMutPtr {
+                    ptr: untouched.as_mut_ptr(),
+                    len: untouched.len(),
+                },
+                &miss_entry,
+                &[2, 4],
+                &[10, 10],
+                &resolved,
+                &[4, 1],
+                &[1, 1],
+                false,
+                None,
+                &mut emitter,
+            )
+            .unwrap();
+        }
+        assert_eq!(untouched, vec![0xAA, 0xAA]);
     }
 }

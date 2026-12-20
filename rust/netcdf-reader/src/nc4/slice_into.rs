@@ -3,14 +3,13 @@
 
 use hdf5_reader::datatype_api::H5Type;
 use hdf5_reader::{ByteOrder, ChunkSlicePlan, Dataset, Datatype};
-#[cfg(feature = "rayon")]
 use ndarray::ArrayD;
 #[cfg(feature = "rayon")]
 use rayon::ThreadPool;
 
 use crate::error::Result;
 use crate::types::NcSliceInfo;
-use crate::PreparedCfDecode;
+use crate::{CfFloatOut, PreparedCfDecode};
 
 use super::{to_hdf5_slice_info, Nc4File};
 
@@ -182,13 +181,13 @@ impl Nc4File {
         Ok(Some((dataset, plan)))
     }
 
-    /// Fused single-pass CF decode into `dst` (`f64`) inside the HDF5 chunk loop.
-    pub(crate) fn try_read_variable_slice_decoded_f64(
+    /// Fused single-pass CF decode into `dst` inside the HDF5 chunk loop.
+    pub(crate) fn try_read_variable_slice_decoded<Out: CfFloatOut>(
         &self,
         path: &str,
         selection: &NcSliceInfo,
         prepared: &PreparedCfDecode,
-        dst: &mut [f64],
+        dst: &mut [Out],
         parallel: bool,
     ) -> Result<bool> {
         let dataset = self.dataset(path)?;
@@ -196,16 +195,7 @@ impl Nc4File {
             return Ok(false);
         };
         let hdf5_sel = to_hdf5_slice_info(selection);
-        let fill_raw = fill_bytes_or_zero(&dataset, width);
-        let decode = move |raw: &[u8]| match kind {
-            NumericKind::Int { signed, byte_order } => {
-                prepared.decode_int_f64(decode_int_elem(raw, signed, byte_order))
-            }
-            NumericKind::Float { byte_order } => {
-                prepared.decode_float_f64(decode_float_elem(raw, byte_order))
-            }
-        };
-        let fill_decoded = decode(&fill_raw[..width]);
+        let (fill_decoded, decode) = build_cf_decoder::<Out>(&dataset, width, kind, prepared);
         Ok(dataset.try_read_slice_decoded_into(
             &hdf5_sel,
             dst,
@@ -216,37 +206,40 @@ impl Nc4File {
         )?)
     }
 
-    /// Fused single-pass CF decode into `dst` (`f32`) inside the HDF5 chunk loop.
-    pub(crate) fn try_read_variable_slice_decoded_f32(
+    /// Fused single-pass CF decode returning a freshly allocated array only after
+    /// layout eligibility and `max_read_bytes` checks succeed.
+    pub(crate) fn try_read_variable_slice_decoded_array<Out: CfFloatOut>(
         &self,
         path: &str,
         selection: &NcSliceInfo,
         prepared: &PreparedCfDecode,
-        dst: &mut [f32],
         parallel: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<ArrayD<Out>>> {
         let dataset = self.dataset(path)?;
         let Some((width, kind)) = classify_numeric_dtype(dataset.dtype()) else {
-            return Ok(false);
+            return Ok(None);
         };
         let hdf5_sel = to_hdf5_slice_info(selection);
-        let fill_raw = fill_bytes_or_zero(&dataset, width);
-        let decode = move |raw: &[u8]| match kind {
-            NumericKind::Int { signed, byte_order } => {
-                prepared.decode_int_f32(decode_int_elem(raw, signed, byte_order))
-            }
-            NumericKind::Float { byte_order } => {
-                prepared.decode_float_f32(decode_float_elem(raw, byte_order))
-            }
-        };
-        let fill_decoded = decode(&fill_raw[..width]);
-        Ok(dataset.try_read_slice_decoded_into(
-            &hdf5_sel,
-            dst,
-            width,
-            fill_decoded,
-            decode,
-            parallel,
-        )?)
+        let (fill_decoded, decode) = build_cf_decoder::<Out>(&dataset, width, kind, prepared);
+        Ok(dataset.try_read_slice_decoded(&hdf5_sel, width, fill_decoded, decode, parallel)?)
     }
+}
+
+fn build_cf_decoder<'a, Out: CfFloatOut>(
+    dataset: &Dataset,
+    width: usize,
+    kind: NumericKind,
+    prepared: &'a PreparedCfDecode,
+) -> (Out, impl Fn(&[u8]) -> Out + Sync + 'a) {
+    let fill_raw = fill_bytes_or_zero(dataset, width);
+    let decode = move |raw: &[u8]| match kind {
+        NumericKind::Int { signed, byte_order } => {
+            Out::decode_int(prepared, decode_int_elem(raw, signed, byte_order))
+        }
+        NumericKind::Float { byte_order } => {
+            Out::decode_float(prepared, decode_float_elem(raw, byte_order))
+        }
+    };
+    let fill_decoded = decode(&fill_raw[..width]);
+    (fill_decoded, decode)
 }

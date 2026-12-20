@@ -576,7 +576,7 @@ impl ClassicFile {
         // SAFETY: `read_resolved_slice_into` initializes all `resolved.result_elements` slots.
         let values = unsafe { data::assume_init_vec(values) };
         debug_assert_eq!(values.len(), resolved.result_elements);
-        ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), values)
+        ArrayD::from_shape_vec(ndarray::IxDyn(&resolved.result_shape), values)
             .map_err(|e| Error::InvalidData(format!("failed to create array: {e}")))
     }
 

@@ -213,3 +213,89 @@ fn nc4_user_block_reuses_sniffed_handle_across_storage_modes() {
         assert_eq!(dst.as_slice(), expected.as_slice().unwrap());
     }
 }
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn nc4_decoded_slice_enforces_read_budget_and_u64_max_step() {
+    let path = fixture_path("netcdf4", "nc4_compressed.nc");
+    let full_file = NcFile::open(&path).unwrap();
+    let var = full_file
+        .variables()
+        .unwrap()
+        .iter()
+        .find(|v| {
+            matches!(v.dtype(), NcType::Float | NcType::Double) && v.shape().iter().all(|&d| d >= 2)
+        })
+        .unwrap()
+        .clone();
+    let name = var.name().to_string();
+    let shape = var.shape();
+
+    // Strided slice with step = u64::MAX must select exactly one element without overflow or hang.
+    let single_step_sel = NcSliceInfo {
+        selections: shape
+            .iter()
+            .map(|&dim| NcSliceInfoElem::Slice {
+                start: 1,
+                end: dim,
+                step: u64::MAX,
+            })
+            .collect(),
+    };
+    let expected = full_file
+        .read_variable_slice_decoded(&name, &single_step_sel, true, true, true)
+        .unwrap();
+    match expected {
+        CfDecodedArray::Float32(exp) => {
+            assert_eq!(exp.len(), 1);
+            let mut dst = vec![f32::NAN; 1];
+            full_file
+                .read_variable_slice_decoded_into_f32(
+                    &name,
+                    &single_step_sel,
+                    true,
+                    true,
+                    true,
+                    &mut dst,
+                )
+                .unwrap();
+            assert_eq!(dst[0].to_bits(), exp.iter().next().unwrap().to_bits());
+        }
+        CfDecodedArray::Float64(exp) => {
+            assert_eq!(exp.len(), 1);
+            let mut dst = vec![f64::NAN; 1];
+            full_file
+                .read_variable_slice_decoded_into_f64(
+                    &name,
+                    &single_step_sel,
+                    true,
+                    true,
+                    true,
+                    &mut dst,
+                )
+                .unwrap();
+            assert_eq!(dst[0].to_bits(), exp.iter().next().unwrap().to_bits());
+        }
+    }
+
+    // Strict max_read_bytes must fail fast before allocating output buffers.
+    let limited =
+        NcFile::open_with_options(&path, NcOpenOptions::default().with_max_read_bytes(1)).unwrap();
+    let sel = full_sel(shape.len());
+    let err = limited
+        .read_variable_slice_decoded(&name, &sel, true, true, true)
+        .unwrap_err();
+    assert!(
+        matches!(err, netcdf_reader::Error::Hdf5(_)) && err.to_string().contains("read limit"),
+        "unexpected error: {err}"
+    );
+    let mut dst_f64 = vec![0.0f64; 1];
+    let err_into = limited
+        .read_variable_slice_decoded_into_f64(&name, &sel, true, true, true, &mut dst_f64)
+        .unwrap_err();
+    assert!(
+        matches!(err_into, netcdf_reader::Error::Hdf5(_))
+            && err_into.to_string().contains("read limit"),
+        "unexpected error: {err_into}"
+    );
+}

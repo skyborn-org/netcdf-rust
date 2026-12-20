@@ -5365,7 +5365,9 @@ pub(crate) fn unit_stride_chunk_overlap_plan(
 
     for d in 0..ndim {
         let chunk_start = chunk_offsets[d];
-        let chunk_end = (chunk_start + chunk_shape[d]).min(dataset_shape[d]);
+        let chunk_end = chunk_start
+            .saturating_add(chunk_shape[d])
+            .min(dataset_shape[d]);
         let dim = &resolved.dims[d];
         let overlap_start = chunk_start.max(dim.start);
         let overlap_end = chunk_end.min(dim.end);

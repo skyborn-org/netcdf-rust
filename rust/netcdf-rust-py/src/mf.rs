@@ -27,8 +27,9 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::cf::calendar_str;
 use crate::indexing::{
-    basic_slice_info, build_axis_plan, iterate_buckets_outer, parse_outer_axes,
-    read_outer_with_reader, reverse_axis_in_place, AxisSelection,
+    basic_slice_info, build_axis_plan, checked_shape_elems, iterate_buckets_outer,
+    parse_outer_axes, read_outer_with_reader, reverse_axis_in_place, row_major_strides_checked,
+    AxisSelection,
 };
 use crate::planner::{multifile_plan_to_dict, policy_from_py_opt, PlannedSession};
 use crate::{
@@ -114,6 +115,7 @@ struct MfTelemetry {
     shrink_events: u64,
     coalesce_events: u64,
     last_batch_window: usize,
+    last_pool_threads: usize,
     peak_observed_rss_bytes: u64,
 }
 
@@ -354,23 +356,6 @@ enum FlatWorkItem {
     Fallback { job_idx: usize },
 }
 
-fn checked_shape_elems(shape: &[usize]) -> PyResult<usize> {
-    shape.iter().try_fold(1usize, |acc, &d| {
-        acc.checked_mul(d)
-            .ok_or_else(|| PyValueError::new_err("output element count overflows usize"))
-    })
-}
-
-fn row_major_strides_usize(shape: &[usize]) -> PyResult<Vec<usize>> {
-    let mut strides = vec![1usize; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1]
-            .checked_mul(shape[i + 1])
-            .ok_or_else(|| PyValueError::new_err("output stride overflows usize"))?;
-    }
-    Ok(strides)
-}
-
 fn non_concat_reversed_out_axes(axes: &[AxisSelection], concat_axis: usize) -> Vec<usize> {
     let mut rev = Vec::new();
     let mut out_axis = 0usize;
@@ -521,20 +506,6 @@ fn fill_mapped_slots<T: Copy>(
             out[start..start + inner_len].fill(MaybeUninit::new(value));
         }
     }
-}
-
-fn decode_plan_fill_value<T: Copy>(plan: &ChunkSlicePlan) -> T {
-    let width = std::mem::size_of::<T>();
-    if let Some(fill) = plan.fill_bytes().filter(|f| f.len() == width) {
-        let mut proto = MaybeUninit::<T>::uninit();
-        // SAFETY: `fill.len() == size_of::<T>()` and `T` is native-copy-compatible.
-        unsafe {
-            std::ptr::copy_nonoverlapping(fill.as_ptr(), proto.as_mut_ptr().cast::<u8>(), width);
-            return proto.assume_init();
-        }
-    }
-    // SAFETY: zero bit pattern is valid for all numeric `Copy` types used here.
-    unsafe { MaybeUninit::<T>::zeroed().assume_init() }
 }
 
 unsafe fn scatter_piece_into_out<T: Copy>(
@@ -689,7 +660,7 @@ impl MfNcStore {
         }
 
         let out_elems = checked_shape_elems(out_shape)?;
-        let out_strides = row_major_strides_usize(out_shape)?;
+        let out_strides = row_major_strides_checked(out_shape)?;
         let elem_bytes = std::mem::size_of::<T>();
         let out_byte_len = out_elems
             .checked_mul(elem_bytes)
@@ -759,7 +730,7 @@ impl MfNcStore {
                                     }
                                     FileDest::Mapped { out_map, .. } => {
                                         if let Some(c_ax) = out_c_ax {
-                                            let fill_val = decode_plan_fill_value::<T>(&plan);
+                                            let fill_val = plan.decode_fill_value::<T>();
                                             fill_mapped_slots(
                                                 &mut out_uninit,
                                                 out_shape,
@@ -847,7 +818,16 @@ impl MfNcStore {
                     byte_len: out_byte_len,
                 };
 
+                let observed_pool_threads = AtomicUsize::new(1);
                 netcdf_planner::run_with_resolved(Some(flat_threads), || {
+                    observed_pool_threads.store(
+                        if parallel {
+                            netcdf_reader::active_rayon_threads()
+                        } else {
+                            1
+                        },
+                        Ordering::Relaxed,
+                    );
                     netcdf_reader::try_for_each_indexed(work.len(), parallel, |idx| {
                         let out_buf = out_ptr;
                         match &work[idx] {
@@ -954,6 +934,7 @@ impl MfNcStore {
                     .spans_executed
                     .saturating_add(u64::try_from(spans_in_wave).unwrap_or(0));
                 tel.last_batch_window = wave_len;
+                tel.last_pool_threads = observed_pool_threads.load(Ordering::Relaxed);
                 drop(tel);
 
                 if offset < touched.len() {
@@ -1245,11 +1226,12 @@ impl MfNcStore {
             Ok(metas)
         })?;
 
-        let available_for_inner = (plan.budget_cpus / plan.outer_workers.max(1)).max(1);
-        let flat_threads = checked_threads
-            .or(resolved_session.budget().num_threads)
-            .unwrap_or(available_for_inner)
-            .clamp(1, available_for_inner);
+        let max_flat_threads = plan.budget_cpus.max(1);
+        let available_for_inner = (max_flat_threads / plan.outer_workers.max(1)).max(1);
+        let flat_threads = match checked_threads.or(resolved_session.budget().num_threads) {
+            Some(requested) => requested.clamp(1, max_flat_threads),
+            None => available_for_inner,
+        };
 
         let files_scanned = paths.len();
         let cache = HandleCache::new(files_scanned, plan.max_open_files);
@@ -1261,6 +1243,7 @@ impl MfNcStore {
             shrink_events: 0,
             coalesce_events: 0,
             last_batch_window: plan.initial_batch_files,
+            last_pool_threads: 0,
             peak_observed_rss_bytes: sess_tel.peak_observed_rss_bytes,
         };
 
@@ -1420,6 +1403,7 @@ impl MfNcStore {
         d.set_item("waves_executed", tel.waves_executed)?;
         d.set_item("spans_executed", tel.spans_executed)?;
         d.set_item("flat_threads", self.flat_threads)?;
+        d.set_item("last_pool_threads", tel.last_pool_threads)?;
         d.set_item("shrink_events", tel.shrink_events)?;
         d.set_item("coalesce_events", tel.coalesce_events)?;
         d.set_item("last_batch_window", tel.last_batch_window)?;
@@ -1527,7 +1511,7 @@ impl MfNcStore {
                     full_path,
                     shape: &shape,
                     chunk_shape: chunk_shape.as_deref(),
-                    threads: Some(self.plan.inner_rayon_threads.max(1)),
+                    threads: Some(self.flat_threads.max(1)),
                 },
                 &dtype,
                 &parsed_axes,
@@ -1682,7 +1666,7 @@ impl MfNcStore {
                             full_path: full_path.clone(),
                             shape: &lshape,
                             chunk_shape: None,
-                            threads: Some(self.plan.inner_rayon_threads.max(1)),
+                            threads: Some(self.flat_threads.max(1)),
                         },
                         &dtype,
                         &local_axes,

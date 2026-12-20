@@ -317,6 +317,33 @@ def test_mf_concat_respects_session_num_threads_bound(tmp_path: pathlib.Path) ->
                 [("s", None, None, 1), ("s", None, None, 1), ("s", None, None, 1)],
             )
         )
+        assert store.plan_summary()["last_pool_threads"] == 1
         assert out.shape == (8, 4, 4)
         for i in range(4):
             assert np.all(out[i * 2 : (i + 1) * 2] == float(i))
+
+    # Explicit num_threads must not be silently clamped by outer_workers in the flat pool.
+    with netcdfrust.PlannedSession(
+        max_mem="64 MiB",
+        alloc_cpus_override=8,
+        physical_cpus_override=8,
+        available_bytes_override=1024**3,
+        total_bytes_override=2 * 1024**3,
+        process_rss_bytes_override=32 * 1024**2,
+    ) as sess:
+        implicit = ext.MfNcStore.open(paths, outer_workers=4, session=sess.raw)
+        assert implicit.flat_threads == 2
+
+        explicit = ext.MfNcStore.open(paths, outer_workers=4, num_threads=8, session=sess.raw)
+        assert explicit.flat_threads == 8
+        assert explicit.plan_summary()["flat_threads"] == 8
+        out = np.asarray(
+            explicit.read_concat_slice(
+                "field",
+                0,
+                [2, 2, 2, 2],
+                [("s", None, None, 1), ("s", None, None, 1), ("s", None, None, 1)],
+            )
+        )
+        assert explicit.plan_summary()["last_pool_threads"] == 8
+        assert out.shape == (8, 4, 4)
