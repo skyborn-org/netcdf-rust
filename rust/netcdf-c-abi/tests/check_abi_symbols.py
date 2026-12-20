@@ -36,6 +36,13 @@ def parse_header_symbols(header_path: pathlib.Path) -> list[str]:
         for suffix in TYPED_SUFFIXES:
             for prefix in ("nc_get_var_", "nc_get_vara_", "nc_get_vars_", "nc_get_att_"):
                 names.append(f"{prefix}{suffix}")
+    if "NETCDF_RUST_DECL_TYPED_WRITERS(" in text:
+        for suffix in TYPED_SUFFIXES:
+            for prefix in ("nc_put_var_", "nc_put_vara_", "nc_put_vars_", "nc_put_var1_"):
+                names.append(f"{prefix}{suffix}")
+    if "NETCDF_RUST_DECL_TYPED_NUM_ATTR_WRITERS(" in text:
+        for suffix in TYPED_SUFFIXES[:-2]:
+            names.append(f"nc_put_att_{suffix}")
     return sorted(set(names))
 
 

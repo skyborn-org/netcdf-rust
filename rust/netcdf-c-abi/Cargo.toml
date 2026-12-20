@@ -1,6 +1,6 @@
 [package]
 name = "netcdf-c-abi"
-description = "Optional minimal libnetcdf-compatible C-ABI library backed by pure-Rust netcdf-reader"
+description = "Optional minimal libnetcdf-compatible C-ABI library backed by pure-Rust netcdf-reader and netcdf-writer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -35,14 +35,12 @@ undocumented_unsafe_blocks = "deny"
 [dependencies]
 netcdf-core = { path = "../netcdf-core" }
 netcdf-reader = { path = "../netcdf-reader", default-features = false }
-
-[dev-dependencies]
-netcdf-writer = { path = "../netcdf-writer" }
+netcdf-writer = { path = "../netcdf-writer", default-features = false }
 
 [features]
 default = ["netcdf4"]
-netcdf4 = ["netcdf-reader/netcdf4"]
-rayon = ["netcdf-reader/rayon"]
+netcdf4 = ["netcdf-reader/netcdf4", "netcdf-writer/netcdf4"]
+rayon = ["netcdf-reader/rayon", "netcdf-writer/rayon"]
 
 [profile.fast-test]
 inherits = "dev"
