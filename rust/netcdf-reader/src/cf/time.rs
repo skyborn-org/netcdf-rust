@@ -757,6 +757,634 @@ pub fn decode_timedeltas(values: &[f64], unit: CfTimeUnit) -> Result<Vec<i128>> 
     values.iter().map(|&v| decode_timedelta(v, unit)).collect()
 }
 
+/// Target resolution for packed `i64` Unix-epoch arrays (`datetime64[unit]` / `timedelta64[unit]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochTimeUnit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
+}
+
+impl EpochTimeUnit {
+    /// Parse a NumPy/xarray time resolution token (`"s"`, `"ms"`, `"us"`, `"ns"`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "s" | "sec" | "second" | "seconds" => Ok(Self::Seconds),
+            "ms" | "millisecond" | "milliseconds" => Ok(Self::Milliseconds),
+            "us" | "microsecond" | "microseconds" => Ok(Self::Microseconds),
+            "ns" | "nanosecond" | "nanoseconds" => Ok(Self::Nanoseconds),
+            other => Err(Error::InvalidData(format!(
+                "unsupported time_unit '{other}': expected 's', 'ms', 'us', 'ns', or 'auto'"
+            ))),
+        }
+    }
+
+    /// Return the NumPy `datetime64`/`timedelta64` unit suffix (`"s"`, `"ms"`, `"us"`, `"ns"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Seconds => "s",
+            Self::Milliseconds => "ms",
+            Self::Microseconds => "us",
+            Self::Nanoseconds => "ns",
+        }
+    }
+
+    /// Return the number of nanoseconds per tick of this resolution.
+    pub fn nanos(self) -> i128 {
+        match self {
+            Self::Seconds => NANOS_PER_SECOND,
+            Self::Milliseconds => NANOS_PER_MILLI,
+            Self::Microseconds => NANOS_PER_MICRO,
+            Self::Nanoseconds => 1,
+        }
+    }
+}
+
+/// Requested resolution policy for packed `i64` epoch decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochTimeUnitRequest {
+    Fixed(EpochTimeUnit),
+    Auto,
+}
+
+impl EpochTimeUnitRequest {
+    /// Parse `"s"`, `"ms"`, `"us"`, `"ns"`, or `"auto"`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.trim().eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        EpochTimeUnit::parse(raw).map(Self::Fixed)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed(unit) => unit.as_str(),
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Reason why timestamps could not be packed directly into `i64` Unix-epoch ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochFallbackReason {
+    NonGregorianCalendar,
+    CalendarNone,
+    PreReformStandard,
+    OutOfRange,
+    SubUnitPrecisionLoss,
+    NonFiniteValue,
+    VariableDurationUnit,
+}
+
+impl EpochFallbackReason {
+    /// Stable snake_case diagnostic code for callers choosing a fallback decoder.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NonGregorianCalendar => "non_gregorian_calendar",
+            Self::CalendarNone => "calendar_none",
+            Self::PreReformStandard => "pre_reform_standard",
+            Self::OutOfRange => "out_of_range",
+            Self::SubUnitPrecisionLoss => "sub_unit_precision_loss",
+            Self::NonFiniteValue => "non_finite_value",
+            Self::VariableDurationUnit => "variable_duration_unit",
+        }
+    }
+}
+
+/// Structured diagnostic explaining why direct `i64` epoch packing was bypassed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochFallback {
+    pub reason: EpochFallbackReason,
+    pub requested_unit: &'static str,
+    pub calendar: CfCalendar,
+    pub index: Option<usize>,
+    pub detail: String,
+}
+
+/// Output of packed `i64` Unix-epoch decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EpochDecodeOutcome {
+    Packed {
+        unit: EpochTimeUnit,
+        values: Vec<i64>,
+    },
+    Fallback(EpochFallback),
+}
+
+const UNIX_EPOCH_YMD: (i32, u8, u8) = (1970, 1, 1);
+/// `i64::MIN` is reserved by NumPy `datetime64`/`timedelta64` as the `NaT` sentinel.
+const MIN_NON_NAT_I64: i64 = i64::MIN + 1;
+const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+const AUTO_EPOCH_UNITS: [EpochTimeUnit; 4] = [
+    EpochTimeUnit::Seconds,
+    EpochTimeUnit::Milliseconds,
+    EpochTimeUnit::Microseconds,
+    EpochTimeUnit::Nanoseconds,
+];
+
+fn make_fallback(
+    reason: EpochFallbackReason,
+    requested_unit: &'static str,
+    calendar: CfCalendar,
+    index: Option<usize>,
+    detail: impl Into<String>,
+) -> EpochFallback {
+    EpochFallback {
+        reason,
+        requested_unit,
+        calendar,
+        index,
+        detail: detail.into(),
+    }
+}
+
+fn check_epoch_calendar(
+    calendar: CfCalendar,
+    requested_unit: &'static str,
+) -> std::result::Result<Option<i128>, EpochFallback> {
+    match calendar {
+        CfCalendar::ProlepticGregorian => Ok(None),
+        CfCalendar::Standard => {
+            let unix_day =
+                standard_day_number(UNIX_EPOCH_YMD.0, UNIX_EPOCH_YMD.1, UNIX_EPOCH_YMD.2);
+            let reform_day = standard_day_number(
+                STANDARD_FIRST_GREGORIAN.0,
+                STANDARD_FIRST_GREGORIAN.1,
+                STANDARD_FIRST_GREGORIAN.2,
+            );
+            Ok(Some((reform_day - unix_day) * NANOS_PER_DAY))
+        }
+        CfCalendar::None => Err(make_fallback(
+            EpochFallbackReason::CalendarNone,
+            requested_unit,
+            calendar,
+            None,
+            "calendar 'none' does not define date-time arithmetic",
+        )),
+        other => Err(make_fallback(
+            EpochFallbackReason::NonGregorianCalendar,
+            requested_unit,
+            other,
+            None,
+            format!("calendar {other:?} requires cftime fallback"),
+        )),
+    }
+}
+
+fn datetime_to_unix_nanos(dt: CfDateTime, calendar: CfCalendar) -> Result<i128> {
+    let unix_day = day_number_from_date(
+        calendar,
+        UNIX_EPOCH_YMD.0,
+        UNIX_EPOCH_YMD.1,
+        UNIX_EPOCH_YMD.2,
+    )?;
+    let dt_day = day_number_from_date(calendar, dt.year, dt.month, dt.day)?;
+    let tod_nanos = i128::from(dt.hour) * NANOS_PER_HOUR
+        + i128::from(dt.minute) * NANOS_PER_MINUTE
+        + i128::from(dt.second) * NANOS_PER_SECOND
+        + i128::from(dt.nanosecond);
+    (dt_day - unix_day)
+        .checked_mul(NANOS_PER_DAY)
+        .and_then(|d| d.checked_add(tod_nanos))
+        .ok_or_else(|| Error::InvalidData("CF timestamp exceeds i128 nanosecond capacity".into()))
+}
+
+fn ns_to_epoch_tick(
+    total_ns: i128,
+    unit: EpochTimeUnit,
+    allow_rounding: bool,
+    index: usize,
+    calendar: CfCalendar,
+    requested_unit: &'static str,
+) -> std::result::Result<i64, EpochFallback> {
+    let scale = unit.nanos();
+    let ticks = if scale == 1 {
+        total_ns
+    } else {
+        let rem = total_ns % scale;
+        if rem != 0 {
+            if !allow_rounding {
+                return Err(make_fallback(
+                    EpochFallbackReason::SubUnitPrecisionLoss,
+                    requested_unit,
+                    calendar,
+                    Some(index),
+                    format!(
+                        "timestamp at index {index} has sub-{} precision ({rem} ns remainder)",
+                        unit.as_str()
+                    ),
+                ));
+            }
+            let q = total_ns / scale;
+            if rem.abs() * 2 >= scale {
+                q + rem.signum()
+            } else {
+                q
+            }
+        } else {
+            total_ns / scale
+        }
+    };
+    i64::try_from(ticks)
+        .ok()
+        .filter(|&v| v >= MIN_NON_NAT_I64)
+        .ok_or_else(|| {
+            make_fallback(
+                EpochFallbackReason::OutOfRange,
+                requested_unit,
+                calendar,
+                Some(index),
+                format!(
+                    "timestamp at index {index} overflows int64 datetime64[{}]",
+                    unit.as_str()
+                ),
+            )
+        })
+}
+
+fn resolve_with_policy(
+    request: EpochTimeUnitRequest,
+    empty_default: EpochTimeUnit,
+    is_empty: bool,
+    mut attempt: impl FnMut(EpochTimeUnit) -> std::result::Result<Vec<i64>, EpochFallback>,
+) -> EpochDecodeOutcome {
+    match request {
+        EpochTimeUnitRequest::Fixed(unit) => match attempt(unit) {
+            Ok(values) => EpochDecodeOutcome::Packed { unit, values },
+            Err(fallback) => EpochDecodeOutcome::Fallback(fallback),
+        },
+        EpochTimeUnitRequest::Auto => {
+            if is_empty {
+                return EpochDecodeOutcome::Packed {
+                    unit: empty_default,
+                    values: Vec::new(),
+                };
+            }
+            let mut last_err = None;
+            for unit in AUTO_EPOCH_UNITS {
+                match attempt(unit) {
+                    Ok(values) => return EpochDecodeOutcome::Packed { unit, values },
+                    Err(fb) if fb.reason == EpochFallbackReason::SubUnitPrecisionLoss => {
+                        last_err = Some(fb);
+                    }
+                    Err(fb) => return EpochDecodeOutcome::Fallback(fb),
+                }
+            }
+            match last_err {
+                Some(fb) => EpochDecodeOutcome::Fallback(fb),
+                None => EpochDecodeOutcome::Packed {
+                    unit: empty_default,
+                    values: Vec::new(),
+                },
+            }
+        }
+    }
+}
+
+fn empty_default_for_cf_unit(unit: CfTimeUnit) -> EpochTimeUnit {
+    match unit {
+        CfTimeUnit::Nanoseconds => EpochTimeUnit::Nanoseconds,
+        CfTimeUnit::Microseconds => EpochTimeUnit::Microseconds,
+        CfTimeUnit::Milliseconds => EpochTimeUnit::Milliseconds,
+        _ => EpochTimeUnit::Seconds,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal packing kernel avoids duplicating fixed-offset validation across callers"
+)]
+fn pack_fixed_offsets(
+    values: &[f64],
+    epoch_ns: i128,
+    src_scale: i128,
+    calendar: CfCalendar,
+    post_reform_min_ns: Option<i128>,
+    unit: EpochTimeUnit,
+    allow_rounding: bool,
+    requested_unit: &'static str,
+) -> std::result::Result<Vec<i64>, EpochFallback> {
+    let dst_scale = unit.nanos();
+    let mut out = Vec::with_capacity(values.len());
+
+    let fast_params = if src_scale % dst_scale == 0 && epoch_ns % dst_scale == 0 {
+        match (
+            i64::try_from(src_scale / dst_scale),
+            i64::try_from(epoch_ns / dst_scale),
+        ) {
+            (Ok(step), Ok(base)) => Some((step, base, post_reform_min_ns.map(|m| m / dst_scale))),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    for (idx, &val) in values.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(make_fallback(
+                EpochFallbackReason::NonFiniteValue,
+                requested_unit,
+                calendar,
+                Some(idx),
+                format!("time value {val} at index {idx} is not finite"),
+            ));
+        }
+        if let Some((step, base, min_tick)) = fast_params {
+            if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&val) {
+                let n = val as i64;
+                if n as f64 == val {
+                    let tick = n
+                        .checked_mul(step)
+                        .and_then(|d| d.checked_add(base))
+                        .filter(|&t| t >= MIN_NON_NAT_I64)
+                        .ok_or_else(|| {
+                            make_fallback(
+                                EpochFallbackReason::OutOfRange,
+                                requested_unit,
+                                calendar,
+                                Some(idx),
+                                format!(
+                                    "timestamp at index {idx} overflows int64 datetime64[{}]",
+                                    unit.as_str()
+                                ),
+                            )
+                        })?;
+                    if let Some(floor_tick) = min_tick {
+                        if (tick as i128) < floor_tick {
+                            return Err(make_fallback(
+                                EpochFallbackReason::PreReformStandard,
+                                requested_unit,
+                                calendar,
+                                Some(idx),
+                                format!(
+                                    "standard calendar timestamp at index {idx} precedes 1582-10-15"
+                                ),
+                            ));
+                        }
+                    }
+                    out.push(tick);
+                    continue;
+                }
+            }
+        }
+        let offset_ns = scaled_value_to_nanos(val, src_scale, "CF time offset").map_err(|e| {
+            make_fallback(
+                EpochFallbackReason::OutOfRange,
+                requested_unit,
+                calendar,
+                Some(idx),
+                e.to_string(),
+            )
+        })?;
+        let total_ns = epoch_ns.checked_add(offset_ns).ok_or_else(|| {
+            make_fallback(
+                EpochFallbackReason::OutOfRange,
+                requested_unit,
+                calendar,
+                Some(idx),
+                "timestamp exceeds i128 nanosecond capacity",
+            )
+        })?;
+        if let Some(floor_ns) = post_reform_min_ns {
+            if total_ns < floor_ns {
+                return Err(make_fallback(
+                    EpochFallbackReason::PreReformStandard,
+                    requested_unit,
+                    calendar,
+                    Some(idx),
+                    format!("standard calendar timestamp at index {idx} precedes 1582-10-15"),
+                ));
+            }
+        }
+        out.push(ns_to_epoch_tick(
+            total_ns,
+            unit,
+            allow_rounding,
+            idx,
+            calendar,
+            requested_unit,
+        )?);
+    }
+
+    Ok(out)
+}
+
+fn pack_unix_nanos(
+    nanos: &[i128],
+    calendar: CfCalendar,
+    post_reform_min_ns: Option<i128>,
+    unit: EpochTimeUnit,
+    allow_rounding: bool,
+    requested_unit: &'static str,
+) -> std::result::Result<Vec<i64>, EpochFallback> {
+    let mut out = Vec::with_capacity(nanos.len());
+    for (idx, &total_ns) in nanos.iter().enumerate() {
+        if let Some(floor_ns) = post_reform_min_ns {
+            if total_ns < floor_ns {
+                return Err(make_fallback(
+                    EpochFallbackReason::PreReformStandard,
+                    requested_unit,
+                    calendar,
+                    Some(idx),
+                    format!("standard calendar timestamp at index {idx} precedes 1582-10-15"),
+                ));
+            }
+        }
+        out.push(ns_to_epoch_tick(
+            total_ns,
+            unit,
+            allow_rounding,
+            idx,
+            calendar,
+            requested_unit,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Pack decoded [`CfDateTime`] values directly into `i64` Unix-epoch ticks.
+pub fn decode_datetimes_to_epoch(
+    datetimes: &[CfDateTime],
+    calendar: CfCalendar,
+    request: EpochTimeUnitRequest,
+    allow_rounding: bool,
+) -> EpochDecodeOutcome {
+    let req_label = request.as_str();
+    let post_reform_min_ns = match check_epoch_calendar(calendar, req_label) {
+        Ok(floor) => floor,
+        Err(fb) => return EpochDecodeOutcome::Fallback(fb),
+    };
+    let mut nanos = Vec::with_capacity(datetimes.len());
+    for (idx, &dt) in datetimes.iter().enumerate() {
+        if dt.calendar != calendar {
+            return EpochDecodeOutcome::Fallback(make_fallback(
+                EpochFallbackReason::NonGregorianCalendar,
+                req_label,
+                dt.calendar,
+                Some(idx),
+                format!(
+                    "element {idx} calendar {:?} does not match {calendar:?}",
+                    dt.calendar
+                ),
+            ));
+        }
+        match datetime_to_unix_nanos(dt, calendar) {
+            Ok(ns) => nanos.push(ns),
+            Err(e) => {
+                return EpochDecodeOutcome::Fallback(make_fallback(
+                    EpochFallbackReason::OutOfRange,
+                    req_label,
+                    calendar,
+                    Some(idx),
+                    e.to_string(),
+                ));
+            }
+        }
+    }
+    resolve_with_policy(request, EpochTimeUnit::Seconds, nanos.is_empty(), |unit| {
+        pack_unix_nanos(
+            &nanos,
+            calendar,
+            post_reform_min_ns,
+            unit,
+            allow_rounding,
+            req_label,
+        )
+    })
+}
+
+/// Decode numeric CF time offsets directly into packed `i64` Unix-epoch ticks
+/// suitable for zero-copy NumPy `datetime64[unit]` views, returning structured
+/// diagnostics whenever a caller must fall back to `cftime`.
+pub fn decode_times_to_epoch(
+    values: &[f64],
+    time_ref: &CfTimeRef,
+    request: EpochTimeUnitRequest,
+    allow_rounding: bool,
+) -> EpochDecodeOutcome {
+    let req_label = request.as_str();
+    let post_reform_min_ns = match check_epoch_calendar(time_ref.calendar, req_label) {
+        Ok(floor) => floor,
+        Err(fb) => return EpochDecodeOutcome::Fallback(fb),
+    };
+    if let Ok(src_scale) = fixed_unit_nanos(time_ref.unit) {
+        let epoch_ns = match datetime_to_unix_nanos(time_ref.epoch, time_ref.calendar) {
+            Ok(ns) => ns,
+            Err(e) => {
+                return EpochDecodeOutcome::Fallback(make_fallback(
+                    EpochFallbackReason::OutOfRange,
+                    req_label,
+                    time_ref.calendar,
+                    None,
+                    e.to_string(),
+                ));
+            }
+        };
+        let default_unit = empty_default_for_cf_unit(time_ref.unit);
+        return resolve_with_policy(request, default_unit, values.is_empty(), |unit| {
+            pack_fixed_offsets(
+                values,
+                epoch_ns,
+                src_scale,
+                time_ref.calendar,
+                post_reform_min_ns,
+                unit,
+                allow_rounding,
+                req_label,
+            )
+        });
+    }
+    match decode_times_exact(values, time_ref) {
+        Ok(dts) => decode_datetimes_to_epoch(&dts, time_ref.calendar, request, allow_rounding),
+        Err(e) => EpochDecodeOutcome::Fallback(make_fallback(
+            EpochFallbackReason::VariableDurationUnit,
+            req_label,
+            time_ref.calendar,
+            None,
+            e.to_string(),
+        )),
+    }
+}
+
+/// Decode fixed-unit CF duration (`timedelta`) values directly into packed `i64` ticks
+/// suitable for zero-copy NumPy `timedelta64[unit]` views.
+pub fn decode_timedeltas_to_epoch(
+    values: &[f64],
+    unit: CfTimeUnit,
+    request: EpochTimeUnitRequest,
+    allow_rounding: bool,
+) -> EpochDecodeOutcome {
+    let req_label = request.as_str();
+    let src_scale = match fixed_unit_nanos(unit) {
+        Ok(s) => s,
+        Err(e) => {
+            return EpochDecodeOutcome::Fallback(make_fallback(
+                EpochFallbackReason::VariableDurationUnit,
+                req_label,
+                CfCalendar::ProlepticGregorian,
+                None,
+                e.to_string(),
+            ));
+        }
+    };
+    let default_unit = empty_default_for_cf_unit(unit);
+    resolve_with_policy(request, default_unit, values.is_empty(), |dst_unit| {
+        pack_fixed_offsets(
+            values,
+            0,
+            src_scale,
+            CfCalendar::ProlepticGregorian,
+            None,
+            dst_unit,
+            allow_rounding,
+            req_label,
+        )
+    })
+}
+
+/// Decode a slice of CDO `"day as %Y%m%d.%f"` values into exact [`CfDateTime`] values.
+pub fn decode_day_as_formats(values: &[f64], calendar: CfCalendar) -> Result<Vec<CfDateTime>> {
+    values
+        .iter()
+        .map(|&v| decode_day_as_format(v, calendar))
+        .collect()
+}
+
+/// Decode CDO `"day as %Y%m%d.%f"` values directly into packed `i64` Unix-epoch ticks.
+pub fn decode_day_as_format_to_epoch(
+    values: &[f64],
+    calendar: CfCalendar,
+    request: EpochTimeUnitRequest,
+    allow_rounding: bool,
+) -> EpochDecodeOutcome {
+    let req_label = request.as_str();
+    if let Err(fb) = check_epoch_calendar(calendar, req_label) {
+        return EpochDecodeOutcome::Fallback(fb);
+    }
+    let mut dts = Vec::with_capacity(values.len());
+    for (idx, &v) in values.iter().enumerate() {
+        match decode_day_as_format(v, calendar) {
+            Ok(dt) => dts.push(dt),
+            Err(e) => {
+                let reason = if !v.is_finite() {
+                    EpochFallbackReason::NonFiniteValue
+                } else {
+                    EpochFallbackReason::OutOfRange
+                };
+                return EpochDecodeOutcome::Fallback(make_fallback(
+                    reason,
+                    req_label,
+                    calendar,
+                    Some(idx),
+                    e.to_string(),
+                ));
+            }
+        }
+    }
+    decode_datetimes_to_epoch(&dts, calendar, request, allow_rounding)
+}
+
 pub(crate) fn fixed_unit_nanos(unit: CfTimeUnit) -> Result<i128> {
     match unit {
         CfTimeUnit::Nanoseconds => Ok(1),
@@ -1991,5 +2619,98 @@ mod tests {
         let day360_yr = parse_time_units("years since 0001-01-01", CfCalendar::Day360).unwrap();
         let y_exact = decode_time_exact(2_000.25, &day360_yr).unwrap();
         assert_eq!(y_exact, dt(CfCalendar::Day360, (2001, 4, 1), (0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn epoch_packing_supports_wide_years_and_reports_fallbacks() {
+        let greg_days = parse_time_units(
+            "days since 1970-01-01 00:00:00",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
+        let tr_2500 = parse_time_units(
+            "hours since 2500-01-01 00:00:00",
+            CfCalendar::ProlepticGregorian,
+        )
+        .unwrap();
+        match decode_times_to_epoch(
+            &[0.0, 24.0],
+            &tr_2500,
+            EpochTimeUnitRequest::Fixed(EpochTimeUnit::Seconds),
+            false,
+        ) {
+            EpochDecodeOutcome::Packed { unit, values } => {
+                assert_eq!(unit, EpochTimeUnit::Seconds);
+                assert_eq!(values[1] - values[0], 86_400);
+            }
+            other => panic!("expected packed seconds for year 2500, got {other:?}"),
+        }
+        match decode_times_to_epoch(
+            &[0.0],
+            &tr_2500,
+            EpochTimeUnitRequest::Fixed(EpochTimeUnit::Nanoseconds),
+            false,
+        ) {
+            EpochDecodeOutcome::Fallback(fb) => {
+                assert_eq!(fb.reason, EpochFallbackReason::OutOfRange);
+                assert_eq!(fb.index, Some(0));
+            }
+            other => panic!("expected out_of_range for year 2500 in ns, got {other:?}"),
+        }
+        let std_cutover = parse_time_units("days since 1582-10-04", CfCalendar::Standard).unwrap();
+        match decode_times_to_epoch(
+            &[0.0],
+            &std_cutover,
+            EpochTimeUnitRequest::Fixed(EpochTimeUnit::Seconds),
+            false,
+        ) {
+            EpochDecodeOutcome::Fallback(fb) => {
+                assert_eq!(fb.reason, EpochFallbackReason::PreReformStandard);
+            }
+            other => panic!("expected pre_reform_standard for 1582-10-04, got {other:?}"),
+        }
+        match decode_times_to_epoch(
+            &[1.0, 2.0],
+            &std_cutover,
+            EpochTimeUnitRequest::Fixed(EpochTimeUnit::Seconds),
+            false,
+        ) {
+            EpochDecodeOutcome::Packed { unit, values } => {
+                assert_eq!(unit, EpochTimeUnit::Seconds);
+                assert_eq!(values[1] - values[0], 86_400);
+            }
+            other => panic!("expected post-reform 1582-10-15 to pack, got {other:?}"),
+        }
+        let noleap = parse_time_units("days since 2000-01-01", CfCalendar::NoLeap).unwrap();
+        match decode_times_to_epoch(&[0.0], &noleap, EpochTimeUnitRequest::Auto, false) {
+            EpochDecodeOutcome::Fallback(fb) => {
+                assert_eq!(fb.reason, EpochFallbackReason::NonGregorianCalendar);
+            }
+            other => panic!("expected non_gregorian_calendar, got {other:?}"),
+        }
+        match decode_times_to_epoch(
+            &[0.0, 0.001 / 86_400.0],
+            &greg_days,
+            EpochTimeUnitRequest::Auto,
+            false,
+        ) {
+            EpochDecodeOutcome::Packed { unit, values } => {
+                assert_eq!(unit, EpochTimeUnit::Milliseconds);
+                assert_eq!(values, vec![0, 1]);
+            }
+            other => panic!("expected auto promotion to ms, got {other:?}"),
+        }
+        match decode_timedeltas_to_epoch(
+            &[0.0, 1.5, -2.0],
+            CfTimeUnit::Hours,
+            EpochTimeUnitRequest::Auto,
+            false,
+        ) {
+            EpochDecodeOutcome::Packed { unit, values } => {
+                assert_eq!(unit, EpochTimeUnit::Seconds);
+                assert_eq!(values, vec![0, 5_400, -7_200]);
+            }
+            other => panic!("expected packed timedelta seconds, got {other:?}"),
+        }
     }
 }
