@@ -102,3 +102,97 @@ def test_virtualizarr_parser_spec_and_parallel_scan(tmp_path: Path) -> None:
     except ImportError:
         with pytest.raises(ImportError, match="virtualizarr>=2.0"):
             parser(paths[0])
+
+
+def test_zarr_v3_bytes1_fill_and_compact_rejection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import sys
+    import types
+    from netcdfrust.virtualizarr_plugin import _decode_fill_value_v3
+
+    assert _decode_fill_value_v3({"dtype": "S1", "fill_value": None, "byte_order": None}) == b"\x00"
+
+    # Provide minimal virtualizarr stub to verify compact inline_data rejection and 0-D grid_shape.
+    vz_mod = types.ModuleType("virtualizarr")
+    manifests_mod = types.ModuleType("virtualizarr.manifests")
+    utils_mod = types.ModuleType("virtualizarr.manifests.utils")
+
+    captured: dict[str, object] = {}
+
+    class _ChunkManifest:
+        def __init__(self, entries: object, shape: object) -> None:
+            captured["grid_shape"] = shape
+            self.entries = entries
+            self.shape = shape
+
+    class _ManifestArray:
+        def __init__(self, metadata: object, chunkmanifest: object) -> None:
+            self.metadata = metadata
+            self.chunkmanifest = chunkmanifest
+
+    class _ManifestGroup:
+        def __init__(self, arrays: object) -> None:
+            self.arrays = arrays
+
+    class _ManifestStore:
+        def __init__(self, group: object, registry: object = None) -> None:
+            self.group = group
+
+    def _create_meta(**kwargs: object) -> dict[str, object]:
+        return dict(kwargs)
+
+    manifests_mod.ChunkManifest = _ChunkManifest  # type: ignore[attr-defined]
+    manifests_mod.ManifestArray = _ManifestArray  # type: ignore[attr-defined]
+    manifests_mod.ManifestGroup = _ManifestGroup  # type: ignore[attr-defined]
+    manifests_mod.ManifestStore = _ManifestStore  # type: ignore[attr-defined]
+    utils_mod.create_v3_array_metadata = _create_meta  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "virtualizarr", vz_mod)
+    monkeypatch.setitem(sys.modules, "virtualizarr.manifests", manifests_mod)
+    monkeypatch.setitem(sys.modules, "virtualizarr.manifests.utils", utils_mod)
+
+    parser = ncr.NetcdfRustVirtualiZarrParser()
+    monkeypatch.setattr(
+        parser,
+        "extract_manifest_spec",
+        lambda _url: {
+            "path": str(tmp_path / "compact.nc"),
+            "arrays": {
+                "c": {
+                    "shape": [],
+                    "chunk_shape": [],
+                    "chunk_grid_shape": [],
+                    "data_type": "float32",
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": [],
+                    "entries": {},
+                    "inline_data": b"\x00\x00\x00\x00",
+                }
+            },
+        },
+    )
+    with pytest.raises(NotImplementedError, match="compact inline dataset"):
+        parser(tmp_path / "compact.nc")
+
+    monkeypatch.setattr(
+        parser,
+        "extract_manifest_spec",
+        lambda _url: {
+            "path": str(tmp_path / "scalar.nc"),
+            "arrays": {
+                "s": {
+                    "shape": [],
+                    "chunk_shape": [],
+                    "chunk_grid_shape": [],
+                    "data_type": "float32",
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": [],
+                    "entries": {(): {"path": str(tmp_path / "scalar.nc"), "offset": 0, "length": 4}},
+                    "inline_data": None,
+                }
+            },
+        },
+    )
+    parser(tmp_path / "scalar.nc")
+    assert captured["grid_shape"] == ()

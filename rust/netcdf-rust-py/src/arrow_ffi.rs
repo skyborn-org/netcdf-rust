@@ -22,6 +22,7 @@ const ARROW_FLAG_DICTIONARY_ORDERED: i64 = 1;
 const ARROW_FLAG_NULLABLE: i64 = 2;
 
 const ENOMEM_CODE: c_int = 12;
+const EINVAL_CODE: c_int = 22;
 const EIO_CODE: c_int = 5;
 
 static LIVE_ARROW_BUFFERS: AtomicUsize = AtomicUsize::new(0);
@@ -450,7 +451,7 @@ impl OwnedArrowArray {
     }
 }
 
-/// Convert a typed `Vec<T>` into an owned byte slice without extra copying.
+/// Copy a typed `Vec<T>` into an alignment-safe owned byte slice.
 fn vec_into_raw_bytes<T: Copy>(mut values: Vec<T>) -> Result<Box<[u8]>, String> {
     let elem_size = std::mem::size_of::<T>();
     if elem_size == 0 || values.is_empty() {
@@ -776,7 +777,7 @@ unsafe extern "C" fn stream_get_schema(
             unsafe {
                 (*out).release = None;
             }
-            ENOMEM_CODE
+            EINVAL_CODE
         }
     }
 }

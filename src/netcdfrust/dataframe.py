@@ -263,13 +263,16 @@ def to_parquet(
         writer.close()
         writer = None
         if atomic and tmp_path is not None:
-            with open(tmp_path, "rb") as fh:
+            with open(tmp_path, "r+b") as fh:
                 os.fsync(fh.fileno())
             os.replace(tmp_path, out_path)
             tmp_path = None
     except Exception:
         if writer is not None:
-            writer.close()
+            try:
+                writer.close()
+            except Exception:
+                pass
         if tmp_path is not None and os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)

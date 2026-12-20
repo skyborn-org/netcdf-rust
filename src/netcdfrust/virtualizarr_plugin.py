@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Sequence
+from pathlib import Path
 from typing import Any
 
 from ._netcdfrust_rs import extract_chunk_manifests
@@ -121,7 +122,11 @@ def _decode_fill_value_v3(manifest: dict[str, Any]) -> Any:
         strict_v2=False,
     )
     if val is None:
-        return "NaN" if dtype_tag.startswith("f") else 0
+        if dtype_tag.startswith("f"):
+            return "NaN"
+        if dtype_tag == "S1":
+            return b"\x00"
+        return 0
     return val
 
 
@@ -253,10 +258,15 @@ class NetcdfRustVirtualiZarrParser:
         spec = self.extract_manifest_spec(url)
         uri = spec["path"]
         if not uri.startswith(("file://", "http://", "https://", "s3://", "gs://", "az://")):
-            uri = f"file://{os.path.abspath(uri)}"
+            uri = Path(uri).resolve().as_uri()
         manifest_arrays: dict[str, Any] = {}
         for var_name, arr in spec["arrays"].items():
-            grid_shape = tuple(arr["chunk_grid_shape"]) if arr["shape"] else (1,)
+            if arr.get("inline_data") is not None:
+                raise NotImplementedError(
+                    f"HDF5 compact inline dataset {var_name!r} is not supported in VirtualiZarr ManifestStore; "
+                    "use `to_kerchunk_refs()` for base64 inline refs"
+                )
+            grid_shape = tuple(arr["chunk_grid_shape"]) if arr["shape"] else ()
             entries_map: dict[str, dict[str, Any]] = {}
             for coord_key, span in arr["entries"].items():
                 str_key = ".".join(str(c) for c in coord_key) if coord_key else "0"

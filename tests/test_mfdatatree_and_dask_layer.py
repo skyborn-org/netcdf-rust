@@ -85,6 +85,10 @@ def test_open_mfdatatree_strict_and_union_policies(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="group hierarchy mismatch"):
         ncr.open_mfdatatree([p0, p2], concat_dim="time", group_policy="strict")
 
+    # Explicit missing concat_dim raises ValueError instead of silently dropping files.
+    with pytest.raises(ValueError, match="missing from file"):
+        ncr.open_mfdatatree([p0, p1], concat_dim="nonexistent_dim", group_policy="strict")
+
     # Union mode aligns common & optional subgroups and records missing_groups.
     dt_union = ncr.open_mfdatatree([p0, p2], concat_dim="time", group_policy="union")
     assert "/AUXILIARY" in dt_union.groups

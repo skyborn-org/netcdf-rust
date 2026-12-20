@@ -783,10 +783,10 @@ impl ArrowBatchProducer for DsgProducer {
         }
         let start = self.cursor;
         let max_end = (start + self.row_group_rows).min(self.sample_rows.len());
-        // Break window on non-contiguous gaps so skipped instances are never read.
+        // Break window on gaps or duplicate sample indices so child lengths always match.
         let mut end = start + 1;
         while end < max_end {
-            if self.sample_rows[end].0 > self.sample_rows[end - 1].0.saturating_add(1) {
+            if self.sample_rows[end].0 != self.sample_rows[end - 1].0.saturating_add(1) {
                 break;
             }
             end += 1;
@@ -846,17 +846,34 @@ fn take_owned_array(src: &OwnedArrowArray, indices: &[u32]) -> Result<OwnedArrow
         let mut items = Vec::with_capacity(indices.len());
         for &idx in indices {
             let i = usize::try_from(idx).map_err(|_| "take index overflow")?;
-            let s_off = i32::from_le_bytes(
-                off_bytes[i * 4..i * 4 + 4]
-                    .try_into()
-                    .map_err(|_| "offset slice error")?,
-            ) as usize;
-            let e_off = i32::from_le_bytes(
-                off_bytes[(i + 1) * 4..(i + 1) * 4 + 4]
-                    .try_into()
-                    .map_err(|_| "offset slice error")?,
-            ) as usize;
-            items.push(data_bytes[s_off..e_off].to_vec());
+            let off_s_pos = i
+                .checked_mul(4)
+                .ok_or_else(|| "offset byte position overflow".to_string())?;
+            let off_s_end = off_s_pos
+                .checked_add(4)
+                .ok_or_else(|| "offset byte position overflow".to_string())?;
+            let off_e_end = off_s_end
+                .checked_add(4)
+                .ok_or_else(|| "offset byte position overflow".to_string())?;
+            let s_slice = off_bytes
+                .get(off_s_pos..off_s_end)
+                .ok_or_else(|| "Arrow start offset out of bounds".to_string())?;
+            let e_slice = off_bytes
+                .get(off_s_end..off_e_end)
+                .ok_or_else(|| "Arrow end offset out of bounds".to_string())?;
+            let s_i32 = i32::from_le_bytes(s_slice.try_into().map_err(|_| "offset slice error")?);
+            let e_i32 = i32::from_le_bytes(e_slice.try_into().map_err(|_| "offset slice error")?);
+            let s_off = usize::try_from(s_i32)
+                .map_err(|_| format!("negative Arrow start offset {s_i32}"))?;
+            let e_off =
+                usize::try_from(e_i32).map_err(|_| format!("negative Arrow end offset {e_i32}"))?;
+            if s_off > e_off {
+                return Err(format!("inverted Arrow offsets {s_off}..{e_off}"));
+            }
+            let elem = data_bytes
+                .get(s_off..e_off)
+                .ok_or_else(|| "Arrow data offset out of bounds".to_string())?;
+            items.push(elem.to_vec());
         }
         if src.dtype == ArrowType::Utf8 {
             let strs: Vec<String> = items
@@ -881,17 +898,32 @@ fn take_owned_array(src: &OwnedArrowArray, indices: &[u32]) -> Result<OwnedArrow
     let mut out_bytes = Vec::with_capacity(indices.len().saturating_mul(width));
     let src_valid = src.buffers.first().and_then(|o| o.as_deref());
     let (validity, null_count) = if let Some(bm) = src_valid {
+        for &idx in indices {
+            let i = usize::try_from(idx).map_err(|_| "take index overflow")?;
+            if bm.get(i / 8).is_none() {
+                return Err(format!("Arrow validity bitmap index {i} out of bounds"));
+            }
+        }
         build_validity_bitmap(indices.len(), |pos| {
-            let i = indices[pos] as usize;
-            (bm[i / 8] >> (i % 8)) & 1 == 1
+            let i = usize::try_from(indices[pos]).unwrap_or(0);
+            bm.get(i / 8)
+                .is_some_and(|&byte| (byte >> (i % 8)) & 1 == 1)
         })
     } else {
         (None, 0)
     };
     for &idx in indices {
         let i = usize::try_from(idx).map_err(|_| "take index overflow")?;
-        let start = i * width;
-        out_bytes.extend_from_slice(&val_bytes[start..start + width]);
+        let start = i
+            .checked_mul(width)
+            .ok_or_else(|| "take byte offset overflow".to_string())?;
+        let end = start
+            .checked_add(width)
+            .ok_or_else(|| "take byte offset overflow".to_string())?;
+        let slice = val_bytes
+            .get(start..end)
+            .ok_or_else(|| format!("take index {i} out of bounds for values buffer"))?;
+        out_bytes.extend_from_slice(slice);
     }
     Ok(OwnedArrowArray {
         dtype: src.dtype.clone(),
@@ -1343,6 +1375,26 @@ fn build_dsg_producer(
         }
     }
 
+    if let Some(ref req) = req_set {
+        let known_sample: HashSet<&str> = sample_vars
+            .iter()
+            .map(|(_, v, _)| v.name.as_str())
+            .collect();
+        let known_inst: HashSet<&str> = instance_dicts
+            .iter()
+            .map(|(f, _)| f.name.as_str())
+            .collect();
+        let mut missing: Vec<&str> = req
+            .iter()
+            .copied()
+            .filter(|name| !known_sample.contains(name) && !known_inst.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            return Err(format!("requested DSG variable(s) not found: {missing:?}"));
+        }
+    }
+
     let feat_label = match layout.feature_type {
         DsgFeatureType::Point => "point",
         DsgFeatureType::TimeSeries => "timeSeries",
@@ -1426,17 +1478,16 @@ fn build_geometry_producer(
         {
             let vp = qualify_var_path(prefix, &v.name);
             let coding = var_coding(v, cfg.mask_fill, cfg.scale_values);
-            if let Ok(col) = read_variable_arrow_slice(
+            let col = read_variable_arrow_slice(
                 &file,
                 &vp,
                 v,
                 &full_slice(&v.shape()),
                 &coding,
                 cfg.nan_as_null,
-            ) {
-                fields.push(build_var_field(v, &coding)?);
-                attr_cols.push(col);
-            }
+            )?;
+            fields.push(build_var_field(v, &coding)?);
+            attr_cols.push(col);
         }
     }
 

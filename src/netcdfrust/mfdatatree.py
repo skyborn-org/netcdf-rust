@@ -550,19 +550,19 @@ def open_mfdatatree(
         group_vars = metas[0][3]
         resolved_dim: str | None = None
         if len(metas) > 1 and group_vars:
-            try:
-                resolved_dim = _detect_concat_dim(metas, store, concat_dim, combine)
-            except ValueError:
+            if concat_dim is not None:
                 resolved_dim = concat_dim
+            else:
+                try:
+                    resolved_dim = _detect_concat_dim(metas, store, None, combine)
+                except ValueError:
+                    resolved_dim = None
         elif concat_dim is not None and any(dname == concat_dim for dname, _, _ in metas[0][2]):
             resolved_dim = concat_dim
 
         file_lengths: list[int] = []
         if resolved_dim is not None:
-            try:
-                file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
-            except ValueError:
-                resolved_dim = None
+            file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
 
         total_concat = sum(file_lengths) if file_lengths else 0
         vars_dict: dict[Any, xr.Variable] = {}
@@ -592,14 +592,17 @@ def open_mfdatatree(
                 s_tuple = tuple(int(s) for s in vshape)
                 if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
                     grp_arg = None if gpath == "/" else gpath.lstrip("/")
-                    c_arg = chunks if isinstance(chunks, int) else {
-                        d: chunks.get(d, s_tuple[i]) for i, d in enumerate(vdims)
-                    } if isinstance(chunks, dict) else max(1, s_tuple[0] // 2)
-                    c_tuple = (
-                        tuple(int(c_arg[d]) for d in vdims)
-                        if isinstance(c_arg, dict)
-                        else int(c_arg)
-                    )
+                    c_tuple: tuple[int, ...] | int
+                    if isinstance(chunks, int):
+                        c_tuple = chunks
+                    elif isinstance(chunks, dict):
+                        c_tuple = tuple(int(chunks.get(d, s_tuple[i])) for i, d in enumerate(vdims))
+                    elif isinstance(chunks, (tuple, list)):
+                        c_tuple = tuple(int(c) for c in chunks)
+                    elif chunks == "auto":
+                        c_tuple = max(1, s_tuple[0] // 2)
+                    else:
+                        raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
                     dask_arr, _layer = build_coalesced_dask_array(
                         path_list,
                         grp_arg,

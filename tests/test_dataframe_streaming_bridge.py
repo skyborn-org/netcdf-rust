@@ -230,6 +230,68 @@ def test_optional_engines_and_cli_export_parquet(tmp_path: Path) -> None:
         con.close()
 
 
+def test_dsg_indexed_ragged_duplicate_sample_and_unknown_var(tmp_path: Path) -> None:
+    import ctypes
+    import netCDF4
+
+    src = tmp_path / "dsg_idx.nc"
+    with netCDF4.Dataset(src, "w", format="NETCDF4") as ds:
+        ds.featureType = "timeSeries"
+        ds.createDimension("station", 2)
+        ds.createDimension("obs", 2)
+        sid = ds.createVariable("station_id", "i4", ("station",))
+        sid.cf_role = "timeseries_id"
+        sid[:] = np.array([1, 2], dtype=np.int32)
+        idx = ds.createVariable("stationIndex", "i4", ("obs",))
+        idx.instance_dimension = "station"
+        # Two rows mapping to instance 0 and instance 1 (plus test unknown var guard).
+        idx[:] = np.array([0, 1], dtype=np.int32)
+        val = ds.createVariable("temp", "f4", ("obs",))
+        val[:] = np.array([10.0, 20.0], dtype=np.float32)
+
+    with pytest.raises(ValueError, match="not found"):
+        ncr.to_arrow_stream(src, variables=["nonexistent"])
+
+    class ArrowArray(ctypes.Structure):
+        _fields_ = [
+            ("length", ctypes.c_int64),
+            ("null_count", ctypes.c_int64),
+            ("offset", ctypes.c_int64),
+            ("n_buffers", ctypes.c_int64),
+            ("n_children", ctypes.c_int64),
+            ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+            ("children", ctypes.POINTER(ctypes.c_void_p)),
+            ("dictionary", ctypes.c_void_p),
+            ("release", ctypes.CFUNCTYPE(None, ctypes.c_void_p)),
+            ("private_data", ctypes.c_void_p),
+        ]
+
+    class ArrowArrayStream(ctypes.Structure):
+        _fields_ = [
+            ("get_schema", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)),
+            ("get_next", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ArrowArray))),
+            ("get_last_error", ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)),
+            ("release", ctypes.CFUNCTYPE(None, ctypes.c_void_p)),
+            ("private_data", ctypes.c_void_p),
+        ]
+
+    ctypes.pythonapi.PyCapsule_GetPointer.restype = ctypes.c_void_p
+    ctypes.pythonapi.PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    stream = ncr.to_arrow_stream(src, variables=["temp"], row_group_rows=4)
+    cap = stream.__arrow_c_stream__()
+    ptr = ctypes.pythonapi.PyCapsule_GetPointer(cap, b"arrow_array_stream")
+    st_c = ArrowArrayStream.from_address(ptr)
+    while True:
+        ar = ArrowArray()
+        assert st_c.get_next(ptr, ctypes.byref(ar)) == 0
+        if not bool(ar.release):
+            break
+        for ci in range(ar.n_children):
+            child = ArrowArray.from_address(ar.children[ci])
+            assert child.length == ar.length
+        ar.release(ctypes.byref(ar))
+
+
 def test_lazy_import_hygiene_excludes_dataframe_engines() -> None:
     res = subprocess.run(
         [
