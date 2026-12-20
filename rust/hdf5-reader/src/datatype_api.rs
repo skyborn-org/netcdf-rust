@@ -196,16 +196,30 @@ impl H5Type for f32 {
 
     fn from_bytes(bytes: &[u8], dtype: &Datatype) -> Result<Self> {
         match dtype {
-            Datatype::FloatingPoint { size, byte_order } => {
-                if *size != 4 {
-                    return Err(Error::TypeMismatch {
-                        expected: "f32".into(),
-                        actual: format!("FloatingPoint(size={})", size),
-                    });
-                }
+            Datatype::FloatingPoint {
+                size: 4,
+                byte_order,
+            } => {
                 let arr = read_numeric::<4>(bytes, *byte_order)?;
                 Ok(f32::from_ne_bytes(arr))
             }
+            Datatype::FloatingPoint {
+                size: 2,
+                byte_order,
+            } => {
+                let arr = read_numeric::<2>(bytes, *byte_order)?;
+                Ok(hdf5_core::float16::f16_bits_to_f32(u16::from_ne_bytes(arr)))
+            }
+            Datatype::BFloat16 { byte_order } => {
+                let arr = read_numeric::<2>(bytes, *byte_order)?;
+                Ok(hdf5_core::float16::bf16_bits_to_f32(u16::from_ne_bytes(
+                    arr,
+                )))
+            }
+            Datatype::FloatingPoint { size, .. } => Err(Error::TypeMismatch {
+                expected: "f32".into(),
+                actual: format!("FloatingPoint(size={})", size),
+            }),
             _ => Err(Error::TypeMismatch {
                 expected: "f32".into(),
                 actual: format!("{:?}", dtype),
@@ -213,12 +227,50 @@ impl H5Type for f32 {
         }
     }
 
-    fn element_size(_dtype: &Datatype) -> usize {
-        4
+    fn element_size(dtype: &Datatype) -> usize {
+        match dtype {
+            Datatype::FloatingPoint { size: 2, .. } | Datatype::BFloat16 { .. } => 2,
+            _ => 4,
+        }
     }
 
     fn decode_vec(raw: &[u8], dtype: &Datatype, count: usize) -> Option<Result<Vec<Self>>> {
         match dtype {
+            Datatype::FloatingPoint {
+                size: 2,
+                byte_order,
+            } => {
+                let total_bytes = count.checked_mul(2)?;
+                if raw.len() < total_bytes {
+                    return None;
+                }
+                Some(Ok(raw[..total_bytes]
+                    .chunks_exact(2)
+                    .map(|c| {
+                        let bits = match byte_order {
+                            ByteOrder::LittleEndian => u16::from_le_bytes([c[0], c[1]]),
+                            ByteOrder::BigEndian => u16::from_be_bytes([c[0], c[1]]),
+                        };
+                        hdf5_core::float16::f16_bits_to_f32(bits)
+                    })
+                    .collect()))
+            }
+            Datatype::BFloat16 { byte_order } => {
+                let total_bytes = count.checked_mul(2)?;
+                if raw.len() < total_bytes {
+                    return None;
+                }
+                Some(Ok(raw[..total_bytes]
+                    .chunks_exact(2)
+                    .map(|c| {
+                        let bits = match byte_order {
+                            ByteOrder::LittleEndian => u16::from_le_bytes([c[0], c[1]]),
+                            ByteOrder::BigEndian => u16::from_be_bytes([c[0], c[1]]),
+                        };
+                        hdf5_core::float16::bf16_bits_to_f32(bits)
+                    })
+                    .collect()))
+            }
             Datatype::FloatingPoint { size, byte_order } if *size == 4 => {
                 let total_bytes = count.checked_mul(4)?;
                 if raw.len() < total_bytes {
@@ -363,10 +415,13 @@ pub fn dtype_element_size(dtype: &Datatype) -> Result<usize> {
 
 /// Get the element size from a datatype for a file whose addresses are
 /// `offset_size` bytes wide (this sets the size of variable-length references).
+/// Size of an IEEE `binary16` or `bfloat16` value is 2 bytes; `Complex` is `2 * component_size`.
 pub fn dtype_element_size_with_offset(dtype: &Datatype, offset_size: u8) -> Result<usize> {
     match dtype {
         Datatype::FixedPoint { size, .. } => Ok(*size as usize),
         Datatype::FloatingPoint { size, .. } => Ok(*size as usize),
+        Datatype::BFloat16 { .. } => Ok(2),
+        Datatype::Complex { component_size, .. } => Ok(usize::from(*component_size) * 2),
         Datatype::String {
             size: StringSize::Fixed(n),
             ..

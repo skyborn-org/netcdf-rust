@@ -468,6 +468,24 @@ impl Nc4File {
         Ok(self.hdf5.chunk_manifests()?)
     }
 
+    /// Return the HDF5 filter pipeline descriptors configured on a variable,
+    /// paired with canonical HDF Group registered filter names when known.
+    pub fn variable_filters(
+        &self,
+        path: &str,
+    ) -> Result<Vec<(u16, Option<&'static str>, Vec<u32>)>> {
+        let normalized = normalize_dataset_path(path)?;
+        let dataset = self.hdf5.dataset(&normalized)?;
+        Ok(dataset
+            .filters()
+            .iter()
+            .map(|f| {
+                let name = hdf5_reader::filters::registered_filter_name(f.id);
+                (f.id, name, f.client_data.clone())
+            })
+            .collect())
+    }
+
     /// Return metadata-only storage and filter properties for a NetCDF-4 variable
     /// without enumerating chunk B-tree entries.
     pub fn variable_storage_info(&self, path: &str) -> Result<crate::types::NcVariableStorageInfo> {

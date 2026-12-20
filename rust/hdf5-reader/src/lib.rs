@@ -40,6 +40,7 @@ pub mod filters;
 
 // Utilities
 pub mod cache;
+pub use hdf5_core::float16;
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -871,7 +872,7 @@ impl FileContext {
         &self,
         heap_id: &[u8],
         message_type: u16,
-    ) -> Result<Option<(HdfMessage, Option<messages::datatype::BitLayout>)>> {
+    ) -> Result<Option<(HdfMessage, Option<messages::datatype::BitLayoutTree>)>> {
         let Some(table) = self.sohm_table()? else {
             return Ok(None);
         };
@@ -1419,6 +1420,11 @@ impl Hdf5File {
             .file_space_info
             .as_ref()
             .and_then(FileSpaceInfoMessage::effective_page_size)
+    }
+
+    /// Structured consistency status decoded from superblock `consistency_flags`.
+    pub fn consistency_status(&self) -> superblock::ConsistencyStatus {
+        self.context.superblock.consistency_status()
     }
 
     /// Access the underlying random-access storage backend.

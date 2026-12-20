@@ -14,6 +14,7 @@
 //!   diagnostics.
 
 mod common;
+pub mod filters;
 mod nc4_sink;
 pub mod ops;
 pub mod rechunk;
@@ -23,6 +24,10 @@ pub mod virtual_agg;
 pub mod write_api;
 
 pub use common::parse_write_format as common_parse_format;
+pub use filters::{
+    filter_name, parse_compression_spec, supported_filters, write_netcdf_with_encoding,
+    VariableWriteSpec,
+};
 pub use netcdf_writer::{
     FileSpaceStrategy, MissingSourcePolicy, NcWriteFormat, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE,
 };

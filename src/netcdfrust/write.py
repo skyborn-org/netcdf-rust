@@ -31,6 +31,9 @@ def _extract_encoding(
         deflate_level = None
     shuffle = bool(raw.get("shuffle", False))
     fletcher32 = bool(raw.get("fletcher32", False))
+    compression = raw.get("compression")
+    blosc_shuffle = int(raw["blosc_shuffle"]) if raw.get("blosc_shuffle") is not None else None
+    blocksize = int(raw["blocksize"]) if raw.get("blocksize") is not None else None
     fill_raw = raw.get("_FillValue")
     fill_value_le: bytes | None = None
     if fill_raw is not None:
@@ -42,9 +45,16 @@ def _extract_encoding(
         fill_value_le = fill_arr.tobytes()
     return {
         "chunksizes": chunks_list,
+        "zlib": zlib,
         "deflate_level": deflate_level,
+        "complevel": int(complevel) if complevel is not None else None,
         "shuffle": shuffle,
+        "shuffle_opt": bool(raw["shuffle"]) if raw.get("shuffle") is not None else None,
         "fletcher32": fletcher32,
+        "fletcher32_opt": bool(raw["fletcher32"]) if raw.get("fletcher32") is not None else None,
+        "compression": compression,
+        "blosc_shuffle": blosc_shuffle,
+        "blocksize": blocksize,
         "fill_value_le": fill_value_le,
     }
 
@@ -146,9 +156,16 @@ def _collect_dataset_payload(
                 "shape": [int(s) for s in arr_le.shape],
                 "data": arr_le.tobytes(),
                 "chunksizes": enc["chunksizes"],
+                "zlib": enc["zlib"],
                 "deflate_level": enc["deflate_level"],
+                "complevel": enc["complevel"],
                 "shuffle": enc["shuffle"],
+                "shuffle_opt": enc["shuffle_opt"],
                 "fletcher32": enc["fletcher32"],
+                "fletcher32_opt": enc["fletcher32_opt"],
+                "compression": enc["compression"],
+                "blosc_shuffle": enc["blosc_shuffle"],
+                "blocksize": enc["blocksize"],
                 "fill_value_le": enc["fill_value_le"],
                 "attrs": vattrs,
             }
@@ -210,6 +227,72 @@ def to_netcdf(
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
     region_bounds = _normalize_region(region)
+    has_custom_filter = any(
+        v["compression"] is not None or v["blosc_shuffle"] is not None or v["blocksize"] is not None
+        for v in vars_out
+    )
+    if has_custom_filter:
+        if (
+            not is_write
+            or cloud_optimized
+            or file_space_page_size is not None
+            or max_mem_bytes is not None
+        ):
+            raise ValueError(
+                "custom compression filters are supported only with mode='w' and without "
+                "cloud_optimized, file_space_page_size, or max_mem_bytes"
+            )
+        if any(v["fill_value_le"] is not None for v in vars_out):
+            raise ValueError(
+                "custom compression filters cannot yet be combined with _FillValue in to_netcdf"
+            )
+        from ._netcdfrust_rs import write_netcdf_with_encoding
+
+        unlim_set = {str(d) for d in unlimited_dims} if unlimited_dims is not None else set()
+        filter_dims = [(k, v, k in unlim_set) for k, v in dims_out]
+        filter_vars: list[dict[str, Any]] = []
+        for v in vars_out:
+            comp = v["compression"]
+            if v["zlib"] and comp is not None and str(comp).strip().lower() not in {"zlib", "deflate"}:
+                raise ValueError(
+                    f"variable {v['name']!r} specifies conflicting zlib=True and compression={comp!r}"
+                )
+            if comp is None and v["deflate_level"] is not None:
+                comp = "zlib"
+            lvl = v["complevel"]
+            if lvl is None and comp == "zlib":
+                lvl = v["deflate_level"]
+            filter_vars.append(
+                {
+                    "name": v["name"],
+                    "dims": v["dims"],
+                    "dtype": v["dtype"],
+                    "data": v["data"],
+                    "chunks": v["chunksizes"],
+                    "compression": comp,
+                    "complevel": lvl,
+                    "shuffle": v["shuffle_opt"],
+                    "blosc_shuffle": v["blosc_shuffle"],
+                    "blocksize": v["blocksize"],
+                    "fletcher32": v["fletcher32_opt"],
+                    "attrs": v["attrs"],
+                }
+            )
+        write_netcdf_with_encoding(
+            os.fspath(path),
+            filter_dims,
+            filter_vars,
+            global_attrs=global_attrs or None,
+            format=format,
+        )
+        return {
+            "output_path": os.fspath(path),
+            "format": format,
+            "windows_written": len(filter_vars),
+            "file_space_page_size": None,
+            "appended_dim": None,
+            "appended_count": 0,
+        }
     return write_netcdf_dataset(
         os.fspath(path),
         dims_out,

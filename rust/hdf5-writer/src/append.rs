@@ -4543,14 +4543,14 @@ fn parse_layout_with_offsets(
             kind: LayoutKind::Compact,
             dataspace_shape_offset,
         }),
-        DataLayout::Contiguous { address, .. } => Ok(ParsedDatasetLayout {
-            chunk_shape: None,
-            kind: LayoutKind::Contiguous { address },
-            dataspace_shape_offset,
-        }),
         DataLayout::Virtual { .. } => Ok(ParsedDatasetLayout {
             chunk_shape: None,
             kind: LayoutKind::ReadOnly,
+            dataspace_shape_offset,
+        }),
+        DataLayout::Contiguous { address, .. } => Ok(ParsedDatasetLayout {
+            chunk_shape: None,
+            kind: LayoutKind::Contiguous { address },
             dataspace_shape_offset,
         }),
         DataLayout::Chunked {
