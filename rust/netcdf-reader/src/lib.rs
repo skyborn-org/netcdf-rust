@@ -44,10 +44,10 @@ pub use error::{Error, Result};
 pub use hdf5_reader::storage::DynStorage;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
-    BlockCacheStats, BlockCacheStorage, BytesStorage, ChunkCacheStats, DatasetChunk,
-    DatasetChunkIterator, ExternalFileResolver, ExternalLinkResolver, FileStorage,
-    FilesystemExternalFileResolver, FilesystemExternalLinkResolver, MmapStorage,
-    RangeRequestStorage, Storage, StorageBuffer,
+    BlockCacheStats, BlockCacheStorage, BytesStorage, ChunkCacheConfig, ChunkCacheStats,
+    ChunkManifest, DatasetChunk, DatasetChunkIterator, ExternalFileResolver, ExternalLinkResolver,
+    FileStorage, FilesystemExternalFileResolver, FilesystemExternalLinkResolver, ManifestLayout,
+    MmapStorage, RangeRequestStorage, Storage, StorageBuffer,
 };
 pub use types::*;
 pub use unpack::UnpackDtype;
@@ -597,6 +597,88 @@ impl NcFile {
             NcFileInner::Classic(_) => None,
             NcFileInner::Nc4(n) => Some(n.chunk_cache_stats()),
         }
+    }
+
+    /// Return the active chunk-cache configuration for NetCDF-4 files.
+    #[cfg(feature = "netcdf4")]
+    pub fn chunk_cache_config(&self) -> Option<ChunkCacheConfig> {
+        match &self.inner {
+            NcFileInner::Classic(_) => None,
+            NcFileInner::Nc4(n) => Some(n.chunk_cache_config()),
+        }
+    }
+
+    /// Reconfigure the chunk cache for NetCDF-4 files (`nc_set_chunk_cache` equivalent).
+    #[cfg(feature = "netcdf4")]
+    pub fn set_chunk_cache(
+        &self,
+        max_bytes: usize,
+        max_slots: usize,
+        preemption: f64,
+    ) -> Result<()> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Err(Error::UnsupportedFeature(
+                "chunk cache tuning requires a NetCDF-4 file".to_string(),
+            )),
+            NcFileInner::Nc4(n) => n.set_chunk_cache(max_bytes, max_slots, preemption),
+        }
+    }
+
+    /// Extract a metadata-only [`ChunkManifest`] for a NetCDF-4 variable without
+    /// reading chunk payloads. Returns `Ok(None)` for classic files.
+    #[cfg(feature = "netcdf4")]
+    pub fn chunk_manifest(&self, name: &str) -> Result<Option<ChunkManifest>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(None),
+            NcFileInner::Nc4(n) => n.chunk_manifest(name).map(Some),
+        }
+    }
+
+    /// Extract metadata-only [`ChunkManifest`] entries for every dataset in a
+    /// NetCDF-4 file without reading chunk payloads. Returns empty for classic files.
+    #[cfg(feature = "netcdf4")]
+    pub fn chunk_manifests(&self) -> Result<Vec<(String, ChunkManifest)>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(Vec::new()),
+            NcFileInner::Nc4(n) => n.chunk_manifests(),
+        }
+    }
+
+    /// Read a full variable under a [`netcdf_planner::PlannedSession`]'s scoped Rayon pool.
+    #[cfg(feature = "planner")]
+    pub fn read_variable_with_session<T: NcReadable>(
+        &self,
+        name: &str,
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<ArrayD<T>> {
+        let name_owned = name.to_string();
+        let threads = session.budget_cpus();
+        let result = session.execute(Some(threads), || {
+            #[cfg(feature = "rayon")]
+            if threads > 1 {
+                return self.read_variable_parallel::<T>(&name_owned);
+            }
+            self.read_variable::<T>(&name_owned)
+        });
+        result
+    }
+
+    /// Read a hyperslab under a [`netcdf_planner::PlannedSession`]'s scoped Rayon pool.
+    #[cfg(feature = "planner")]
+    pub fn read_variable_slice_with_session<T: NcReadable>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<ArrayD<T>> {
+        let threads = session.budget_cpus();
+        session.execute(Some(threads), || {
+            #[cfg(feature = "rayon")]
+            if threads > 1 {
+                return self.read_variable_slice_parallel::<T>(name, selection);
+            }
+            self.read_variable_slice::<T>(name, selection)
+        })
     }
 
     /// Read a variable using internal chunk-level parallelism when available.
@@ -1573,6 +1655,41 @@ impl NcFile {
         options: NcOpenOptions,
     ) -> Result<Self> {
         Self::open_with_options(path, options.with_storage_mode(storage_mode))
+    }
+
+    /// Open a NetCDF file applying live resource ceilings from a [`netcdf_planner::PlannedSession`].
+    #[cfg(feature = "planner")]
+    pub fn open_with_session(
+        path: impl AsRef<Path>,
+        mut options: NcOpenOptions,
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<Self> {
+        #[cfg(feature = "netcdf4")]
+        let (default_chunk_cap, default_header_cap) = (
+            u64::try_from(options.max_chunk_bytes).unwrap_or(u64::MAX),
+            u64::try_from(options.max_object_header_bytes).unwrap_or(u64::MAX),
+        );
+        #[cfg(not(feature = "netcdf4"))]
+        let (default_chunk_cap, default_header_cap) = (u64::MAX, u64::MAX);
+        let limits = session.open_limits(
+            u64::try_from(options.max_read_bytes).unwrap_or(u64::MAX),
+            default_chunk_cap,
+            default_header_cap,
+        );
+        options.max_read_bytes = options
+            .max_read_bytes
+            .min(usize::try_from(limits.max_read_bytes).unwrap_or(usize::MAX));
+        #[cfg(feature = "netcdf4")]
+        {
+            options.max_chunk_bytes = options
+                .max_chunk_bytes
+                .min(usize::try_from(limits.max_chunk_bytes).unwrap_or(usize::MAX));
+            options.max_object_header_bytes = options
+                .max_object_header_bytes
+                .min(usize::try_from(limits.max_object_header_bytes).unwrap_or(usize::MAX));
+            options.chunk_cache_bytes = options.chunk_cache_bytes.min(options.max_chunk_bytes);
+        }
+        Self::open_with_options(path, options)
     }
 
     /// Open a NetCDF file with custom options.

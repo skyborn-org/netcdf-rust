@@ -3,7 +3,7 @@
 //! host leases, and pure-Rust progress reporting.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use netcdf_planner::{
     adjust_batch_window as rs_adjust_batch_window, adjust_single_axis_window,
@@ -13,9 +13,10 @@ use netcdf_planner::{
     read_cooperative_ledger as rs_read_cooperative_ledger, AdjustedBatchWindow,
     AdjustedSingleAxisWindow, AutoStreamMode, BatchWindowContext,
     CooperativeHostLease as RsCooperativeHostLease, LiveRssGovernor as RsLiveRssGovernor,
-    PlannerError, PlannerPolicy, ProgressMode, ProgressReporter as _, ProgressSnapshot,
-    RechunkStage, StderrProgressReporter, SystemMemoryInfo, WavefrontPlan, WavefrontRequest,
-    WavefrontStrategy, WorkerPoolRequest,
+    MultiFilePlan, MultiFileRequest, PlannedSession as RsPlannedSession, PlannerError,
+    PlannerPolicy, ProgressMode, ProgressReporter as _, ProgressSnapshot, RechunkStage,
+    ResourceBudget as RsResourceBudget, SessionTelemetry, StderrProgressReporter, SystemMemoryInfo,
+    WavefrontPlan, WavefrontRequest, WavefrontStrategy, WorkerPoolPlan, WorkerPoolRequest,
 };
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -156,8 +157,112 @@ fn policy_from_py(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PlannerPolicy> {
         "open_header_fraction",
         &mut policy.open_header_fraction,
     )?;
+    extract_policy_field(
+        &dict,
+        "default_scan_io_workers",
+        &mut policy.default_scan_io_workers,
+    )?;
+    extract_policy_field(
+        &dict,
+        "default_max_open_files",
+        &mut policy.default_max_open_files,
+    )?;
+    extract_policy_field(
+        &dict,
+        "mf_target_chunk_bytes",
+        &mut policy.mf_target_chunk_bytes,
+    )?;
+    extract_policy_field(
+        &dict,
+        "default_write_batch_bytes",
+        &mut policy.default_write_batch_bytes,
+    )?;
     policy.validate().map_err(planner_err_to_py)?;
     Ok(policy)
+}
+
+pub(crate) fn policy_from_py_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PlannerPolicy> {
+    policy_from_py(obj)
+}
+
+pub(crate) fn multifile_plan_to_dict<'py>(
+    py: Python<'py>,
+    plan: &MultiFilePlan,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("budget_cpus", plan.budget_cpus)?;
+    d.set_item("outer_workers", plan.outer_workers)?;
+    d.set_item("scan_workers", plan.scan_workers)?;
+    d.set_item("file_workers", plan.file_workers)?;
+    d.set_item("inner_rayon_threads", plan.inner_rayon_threads)?;
+    d.set_item("max_open_files", plan.max_open_files)?;
+    d.set_item("total_chunk_cache_bytes", plan.total_chunk_cache_bytes)?;
+    d.set_item(
+        "per_file_chunk_cache_bytes",
+        plan.per_file_chunk_cache_bytes,
+    )?;
+    d.set_item(
+        "per_file_chunk_cache_slots",
+        plan.per_file_chunk_cache_slots,
+    )?;
+    d.set_item("initial_batch_files", plan.initial_batch_files)?;
+    d.set_item("oversubscribed", plan.oversubscribed)?;
+    d.set_item("warnings", &plan.warnings)?;
+    Ok(d.unbind())
+}
+
+fn worker_pool_plan_to_dict<'py>(py: Python<'py>, plan: &WorkerPoolPlan) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("probe_source", &plan.probe_source)?;
+    d.set_item("total_bytes", plan.total_bytes)?;
+    d.set_item("available_bytes", plan.available_bytes)?;
+    d.set_item("logical_cpus", plan.logical_cpus)?;
+    d.set_item("allocation_cpus", plan.allocation_cpus)?;
+    d.set_item("physical_cpus", plan.physical_cpus)?;
+    d.set_item("numa_nodes", plan.numa_nodes)?;
+    d.set_item("numa_aligned", plan.numa_aligned)?;
+    d.set_item("num_workers", plan.num_workers)?;
+    d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
+    d.set_item("per_worker_budget_bytes", plan.per_worker_budget_bytes)?;
+    d.set_item("estimated_total_rss_bytes", plan.estimated_total_rss_bytes)?;
+    d.set_item("shared_mmap_bytes", plan.shared_mmap_bytes)?;
+    d.set_item("ledger_reserved_bytes", plan.ledger_reserved_bytes)?;
+    d.set_item("ledger_reserved_cpus", plan.ledger_reserved_cpus)?;
+    d.set_item("prefetch_buffers", plan.prefetch_buffers)?;
+    d.set_item("task_count", plan.task_count)?;
+    d.set_item("waves", plan.waves)?;
+    d.set_item("oversubscribed", plan.oversubscribed)?;
+    d.set_item("low_ram_clamped", plan.low_ram_clamped)?;
+    let env_dict = PyDict::new(py);
+    for (k, v) in &plan.env_recommendations {
+        env_dict.set_item(k, v)?;
+    }
+    d.set_item("env_recommendations", env_dict)?;
+    d.set_item("warnings", &plan.warnings)?;
+    Ok(d.unbind())
+}
+
+fn telemetry_to_dict<'py>(py: Python<'py>, tel: &SessionTelemetry) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("probe_source", &tel.probe_source)?;
+    d.set_item("available_bytes", tel.available_bytes)?;
+    d.set_item("process_rss_bytes", tel.process_rss_bytes)?;
+    d.set_item("peak_observed_rss_bytes", tel.peak_observed_rss_bytes)?;
+    d.set_item("budget_bytes", tel.budget_bytes)?;
+    d.set_item("budget_cpus", tel.budget_cpus)?;
+    d.set_item("ledger_reserved_bytes", tel.ledger_reserved_bytes)?;
+    d.set_item("ledger_reserved_cpus", tel.ledger_reserved_cpus)?;
+    d.set_item("open_calls", tel.open_calls)?;
+    d.set_item("planned_wavefronts", tel.planned_wavefronts)?;
+    d.set_item("planned_multifile_calls", tel.planned_multifile_calls)?;
+    d.set_item("rss_shrink_events", tel.rss_shrink_events)?;
+    d.set_item("rss_coalesce_events", tel.rss_coalesce_events)?;
+    d.set_item("last_batch_window", &tel.last_batch_window)?;
+    d.set_item("last_batch_action", &tel.last_batch_action)?;
+    d.set_item("max_read_bytes_cap", tel.max_read_bytes_cap)?;
+    d.set_item("max_chunk_bytes_cap", tel.max_chunk_bytes_cap)?;
+    d.set_item("max_open_files_cap", tel.max_open_files_cap)?;
+    Ok(d.unbind())
 }
 
 fn mem_info_to_dict<'py>(py: Python<'py>, info: &SystemMemoryInfo) -> PyResult<Py<PyDict>> {
@@ -388,34 +493,7 @@ fn plan_worker_pool(
         rayon_threads_env: None,
     };
     let plan = rs_plan_worker_pool(&req).map_err(planner_err_to_py)?;
-    let d = PyDict::new(py);
-    d.set_item("probe_source", &plan.probe_source)?;
-    d.set_item("total_bytes", plan.total_bytes)?;
-    d.set_item("available_bytes", plan.available_bytes)?;
-    d.set_item("logical_cpus", plan.logical_cpus)?;
-    d.set_item("allocation_cpus", plan.allocation_cpus)?;
-    d.set_item("physical_cpus", plan.physical_cpus)?;
-    d.set_item("numa_nodes", plan.numa_nodes)?;
-    d.set_item("numa_aligned", plan.numa_aligned)?;
-    d.set_item("num_workers", plan.num_workers)?;
-    d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
-    d.set_item("per_worker_budget_bytes", plan.per_worker_budget_bytes)?;
-    d.set_item("estimated_total_rss_bytes", plan.estimated_total_rss_bytes)?;
-    d.set_item("shared_mmap_bytes", plan.shared_mmap_bytes)?;
-    d.set_item("ledger_reserved_bytes", plan.ledger_reserved_bytes)?;
-    d.set_item("ledger_reserved_cpus", plan.ledger_reserved_cpus)?;
-    d.set_item("prefetch_buffers", plan.prefetch_buffers)?;
-    d.set_item("task_count", plan.task_count)?;
-    d.set_item("waves", plan.waves)?;
-    d.set_item("oversubscribed", plan.oversubscribed)?;
-    d.set_item("low_ram_clamped", plan.low_ram_clamped)?;
-    let env_dict = PyDict::new(py);
-    for (k, v) in &plan.env_recommendations {
-        env_dict.set_item(k, v)?;
-    }
-    d.set_item("env_recommendations", env_dict)?;
-    d.set_item("warnings", &plan.warnings)?;
-    Ok(d.unbind())
+    worker_pool_plan_to_dict(py, &plan)
 }
 
 /// Set or clear the calling OS thread's scoped Rayon thread count override.
@@ -1068,6 +1146,347 @@ impl ProgressReporter {
     }
 }
 
+/// Unified resource governor coordinating readers, streaming writers, multi-file
+/// scans, scoped Rayon threads, cooperative host leases, and telemetry.
+#[pyclass(frozen, module = "netcdfrust._netcdfrust_rs")]
+pub(crate) struct PlannedSession {
+    inner: Arc<RsPlannedSession>,
+}
+
+impl PlannedSession {
+    pub(crate) fn inner_arc(&self) -> Arc<RsPlannedSession> {
+        Arc::clone(&self.inner)
+    }
+}
+
+#[pymethods]
+impl PlannedSession {
+    #[new]
+    #[pyo3(signature = (
+        max_mem_bytes=None,
+        num_threads=None,
+        num_workers=None,
+        auto_stream="auto",
+        shared_mmap_bytes=0,
+        extra_private_bytes=0,
+        clamp_low_ram=false,
+        prefer_physical_cores=false,
+        prefetch_buffers=1,
+        ledger_dir=None,
+        policy=None,
+        available_bytes_override=None,
+        total_bytes_override=None,
+        process_rss_bytes_override=None,
+        alloc_cpus_override=None,
+        physical_cpus_override=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ResourceBudget plus optional deterministic test overrides"
+    )]
+    fn new(
+        max_mem_bytes: Option<u128>,
+        num_threads: Option<usize>,
+        num_workers: Option<usize>,
+        auto_stream: &str,
+        shared_mmap_bytes: u64,
+        extra_private_bytes: u64,
+        clamp_low_ram: bool,
+        prefer_physical_cores: bool,
+        prefetch_buffers: usize,
+        ledger_dir: Option<PathBuf>,
+        policy: Option<&Bound<'_, PyAny>>,
+        available_bytes_override: Option<u64>,
+        total_bytes_override: Option<u64>,
+        process_rss_bytes_override: Option<u64>,
+        alloc_cpus_override: Option<usize>,
+        physical_cpus_override: Option<usize>,
+    ) -> PyResult<Self> {
+        let mode = AutoStreamMode::parse(auto_stream).map_err(planner_err_to_py)?;
+        let parsed_policy = policy_from_py(policy)?;
+        let budget = RsResourceBudget {
+            max_mem_bytes,
+            num_threads,
+            num_workers,
+            auto_stream: mode,
+            shared_mmap_bytes,
+            extra_private_bytes,
+            clamp_low_ram,
+            prefer_physical_cores,
+            prefetch_buffers,
+            ledger_dir: ledger_dir.clone(),
+            policy: parsed_policy,
+        };
+        let has_override = available_bytes_override.is_some()
+            || total_bytes_override.is_some()
+            || process_rss_bytes_override.is_some()
+            || alloc_cpus_override.is_some()
+            || physical_cpus_override.is_some();
+        let inner = if has_override {
+            let mut mem = rs_probe_system_memory();
+            if let Some(av) = available_bytes_override {
+                mem.available_bytes = av;
+                if total_bytes_override.is_none() {
+                    mem.total_bytes = mem.total_bytes.max(av);
+                }
+            }
+            if let Some(tot) = total_bytes_override {
+                mem.total_bytes = tot;
+            }
+            if let Some(rss) = process_rss_bytes_override {
+                mem.process_rss_bytes = rss;
+            }
+            if let Some(cpus) = alloc_cpus_override {
+                let c = cpus.max(1);
+                mem.allocation_cpus = c;
+                mem.logical_cpus = c;
+                if physical_cpus_override.is_none() {
+                    mem.physical_cpus = mem.physical_cpus.min(c).max(1);
+                }
+            }
+            if let Some(phys) = physical_cpus_override {
+                mem.physical_cpus = phys.max(1);
+            }
+            mem.probe_source = "override".to_string();
+            let ledger = match ledger_dir.as_deref() {
+                Some(dir) => {
+                    Some(rs_read_cooperative_ledger(Some(dir), None).map_err(planner_err_to_py)?)
+                }
+                None => None,
+            };
+            RsPlannedSession::with_overrides(budget, mem, alloc_cpus_override, ledger)
+                .map_err(planner_err_to_py)?
+        } else {
+            RsPlannedSession::new(budget).map_err(planner_err_to_py)?
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    #[getter]
+    fn budget_cpus(&self) -> usize {
+        self.inner.budget_cpus()
+    }
+
+    #[getter]
+    fn budget_bytes(&self) -> u128 {
+        self.inner.budget_bytes()
+    }
+
+    #[getter]
+    fn max_mem_bytes(&self) -> Option<u128> {
+        self.inner.budget().max_mem_bytes
+    }
+
+    #[getter]
+    fn num_threads(&self) -> Option<usize> {
+        self.inner.budget().num_threads
+    }
+
+    #[getter]
+    fn num_workers(&self) -> Option<usize> {
+        self.inner.budget().num_workers
+    }
+
+    #[getter]
+    fn auto_stream(&self) -> &'static str {
+        self.inner.budget().auto_stream.as_str()
+    }
+
+    #[pyo3(signature = (
+        default_read_cap=DEFAULT_READ_CAP,
+        default_chunk_cap=DEFAULT_CHUNK_CAP,
+        default_header_cap=DEFAULT_HEADER_CAP,
+    ))]
+    fn open_limits<'py>(
+        &self,
+        py: Python<'py>,
+        default_read_cap: u64,
+        default_chunk_cap: u64,
+        default_header_cap: u64,
+    ) -> PyResult<Py<PyDict>> {
+        let lim = self
+            .inner
+            .open_limits(default_read_cap, default_chunk_cap, default_header_cap);
+        let d = PyDict::new(py);
+        d.set_item("max_read_bytes", lim.max_read_bytes)?;
+        d.set_item("max_chunk_bytes", lim.max_chunk_bytes)?;
+        d.set_item("max_object_header_bytes", lim.max_object_header_bytes)?;
+        Ok(d.unbind())
+    }
+
+    #[pyo3(signature = (
+        task_count=None,
+        per_worker_base_bytes=0,
+        per_task_bytes=0,
+        min_worker_budget_bytes=None,
+        max_workers=None,
+        threads_per_worker=None,
+    ))]
+    fn plan_worker_pool<'py>(
+        &self,
+        py: Python<'py>,
+        task_count: Option<usize>,
+        per_worker_base_bytes: u64,
+        per_task_bytes: u64,
+        min_worker_budget_bytes: Option<u64>,
+        max_workers: Option<usize>,
+        threads_per_worker: Option<usize>,
+    ) -> PyResult<Py<PyDict>> {
+        let plan = self
+            .inner
+            .plan_worker_pool(
+                task_count,
+                per_worker_base_bytes,
+                per_task_bytes,
+                min_worker_budget_bytes,
+                max_workers,
+                threads_per_worker,
+            )
+            .map_err(planner_err_to_py)?;
+        worker_pool_plan_to_dict(py, &plan)
+    }
+
+    #[pyo3(signature = (
+        shape,
+        itemsize,
+        source_chunks=None,
+        target_chunks=None,
+        concurrent_vars=1,
+        unlimited_axis=None,
+        explicit_window=None,
+        auto_stream=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors PlannedSession::plan_wavefront keyword surface directly"
+    )]
+    fn plan_streaming_rechunk<'py>(
+        &self,
+        py: Python<'py>,
+        shape: Vec<u64>,
+        itemsize: u64,
+        source_chunks: Option<Vec<u64>>,
+        target_chunks: Option<Vec<u64>>,
+        concurrent_vars: u64,
+        unlimited_axis: Option<usize>,
+        explicit_window: Option<Vec<u64>>,
+        auto_stream: Option<&str>,
+    ) -> PyResult<Py<PyDict>> {
+        let mode_override = auto_stream
+            .map(AutoStreamMode::parse)
+            .transpose()
+            .map_err(planner_err_to_py)?;
+        let plan = self
+            .inner
+            .plan_wavefront(
+                &shape,
+                itemsize,
+                source_chunks.as_deref(),
+                target_chunks.as_deref(),
+                concurrent_vars,
+                unlimited_axis,
+                explicit_window.as_deref(),
+                mode_override,
+            )
+            .map_err(planner_err_to_py)?;
+        wavefront_plan_to_dict(py, &plan)
+    }
+
+    #[pyo3(signature = (
+        file_count,
+        chunk_cache_bytes=67108864,
+        chunk_cache_slots=521,
+        max_open_files=None,
+        rlimit_nofile=None,
+        outer_workers=None,
+        scan_io_cap=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors MultiFileRequest keyword surface directly"
+    )]
+    fn plan_multifile<'py>(
+        &self,
+        py: Python<'py>,
+        file_count: usize,
+        chunk_cache_bytes: usize,
+        chunk_cache_slots: usize,
+        max_open_files: Option<usize>,
+        rlimit_nofile: Option<usize>,
+        outer_workers: Option<usize>,
+        scan_io_cap: Option<usize>,
+    ) -> PyResult<Py<PyDict>> {
+        let req = MultiFileRequest {
+            file_count,
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            max_open_files,
+            rlimit_nofile,
+            outer_workers,
+            scan_io_cap,
+        };
+        let plan = self.inner.plan_multifile(&req).map_err(planner_err_to_py)?;
+        multifile_plan_to_dict(py, &plan)
+    }
+
+    #[pyo3(signature = (virtual_shape, base_chunks, itemsize, concat_axis, max_chunk_bytes=None))]
+    fn plan_mf_chunks(
+        &self,
+        virtual_shape: Vec<u64>,
+        base_chunks: Vec<u64>,
+        itemsize: u64,
+        concat_axis: usize,
+        max_chunk_bytes: Option<u128>,
+    ) -> PyResult<Vec<u64>> {
+        self.inner
+            .plan_mf_chunks(
+                &virtual_shape,
+                &base_chunks,
+                itemsize,
+                concat_axis,
+                max_chunk_bytes,
+            )
+            .map_err(planner_err_to_py)
+    }
+
+    fn bounded_write_batch_bytes(&self) -> u128 {
+        self.inner.bounded_write_batch_bytes()
+    }
+
+    fn bounded_write_batch_chunks(&self, chunk_bytes: usize) -> usize {
+        self.inner.bounded_write_batch_chunks(chunk_bytes)
+    }
+
+    #[pyo3(signature = (reserved_bytes, reserved_cpus=1, ledger_dir=None))]
+    fn acquire_lease(
+        &self,
+        reserved_bytes: u64,
+        reserved_cpus: usize,
+        ledger_dir: Option<PathBuf>,
+    ) -> PyResult<String> {
+        let path = self
+            .inner
+            .acquire_lease(reserved_bytes, reserved_cpus, ledger_dir.as_deref())
+            .map_err(planner_err_to_py)?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    fn release_lease(&self) {
+        self.inner.release_lease();
+    }
+
+    fn refresh_state(&self) {
+        self.inner.refresh_state();
+    }
+
+    fn telemetry<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let tel = self.inner.telemetry();
+        telemetry_to_dict(py, &tel)
+    }
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(probe_system_memory, m)?)?;
     m.add_function(wrap_pyfunction!(probe_system_topology, m)?)?;
@@ -1084,5 +1503,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LiveRssGovernor>()?;
     m.add_class::<CooperativeHostLease>()?;
     m.add_class::<ProgressReporter>()?;
+    m.add_class::<PlannedSession>()?;
     Ok(())
 }

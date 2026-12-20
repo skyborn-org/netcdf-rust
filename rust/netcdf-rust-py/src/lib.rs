@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use netcdf_core::{
-    NcAttrValue, NcDimension, NcFormat, NcGroup, NcSliceInfo, NcSliceInfoElem, NcType, NcValue,
-    NcVariable,
+    NcAttrValue, NcDimension, NcFormat, NcGroup, NcSliceInfo, NcSliceInfoElem, NcStorageMode,
+    NcType, NcValue, NcVariable,
 };
-use netcdf_reader::{NcFile, NcMetadataMode, NcOpenOptions, NcReadable};
+use netcdf_reader::{
+    ChunkManifest, ManifestLayout, NcFile, NcMetadataMode, NcOpenOptions, NcReadable,
+};
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -457,11 +459,115 @@ pub(crate) fn validate_num_threads(num_threads: Option<usize>) -> PyResult<Optio
     Ok(num_threads)
 }
 
+pub(crate) fn parse_storage_mode(raw: &str) -> PyResult<NcStorageMode> {
+    NcStorageMode::parse(raw).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+pub(crate) fn validate_preemption(preemption: Option<f64>) -> PyResult<Option<f64>> {
+    if let Some(w0) = preemption {
+        if !w0.is_finite() || !(0.0..=1.0).contains(&w0) {
+            return Err(PyValueError::new_err(format!(
+                "chunk_cache_preemption must be finite and within [0.0, 1.0], got {w0}"
+            )));
+        }
+    }
+    Ok(preemption)
+}
+
+pub(crate) fn storage_mode_str(mode: NcStorageMode) -> &'static str {
+    match mode {
+        NcStorageMode::Auto => "auto",
+        NcStorageMode::File => "file",
+        NcStorageMode::Mmap => "mmap",
+        NcStorageMode::BlockCache => "block_cache",
+    }
+}
+
+pub(crate) fn manifest_layout_str(layout: ManifestLayout) -> &'static str {
+    match layout {
+        ManifestLayout::Chunked => "chunked",
+        ManifestLayout::Contiguous => "contiguous",
+        ManifestLayout::Compact => "compact",
+        ManifestLayout::External => "external",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ManifestSummary {
+    pub(crate) layout: &'static str,
+    pub(crate) chunk_shape: Vec<u64>,
+    pub(crate) chunk_grid_shape: Vec<u64>,
+    pub(crate) chunk_count: usize,
+    pub(crate) total_stored_bytes: u64,
+    pub(crate) first_offset: Option<u64>,
+    pub(crate) element_size: usize,
+}
+
+impl ManifestSummary {
+    pub(crate) fn from_hdf5(manifest: &ChunkManifest) -> Self {
+        let total_stored_bytes = manifest
+            .chunks
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.length));
+        let first_offset = manifest.chunks.first().map(|c| c.offset);
+        Self {
+            layout: manifest_layout_str(manifest.layout),
+            chunk_shape: manifest.chunk_shape.clone(),
+            chunk_grid_shape: manifest.chunk_grid_shape.clone(),
+            chunk_count: manifest.chunks.len(),
+            total_stored_bytes,
+            first_offset,
+            element_size: manifest.element_size,
+        }
+    }
+
+    pub(crate) fn from_classic_var(var: &NcVariable) -> Self {
+        let shape = var.shape();
+        let element_size = var.dtype.size().unwrap_or(0);
+        let layout = if var.is_record_var {
+            "record"
+        } else {
+            "contiguous"
+        };
+        let total_stored_bytes = if var.is_record_var {
+            shape
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .saturating_mul(var.record_size)
+        } else {
+            var._data_size
+        };
+        Self {
+            layout,
+            chunk_shape: var.chunk_shape.clone().unwrap_or_else(|| shape.clone()),
+            chunk_grid_shape: vec![1; shape.len()],
+            chunk_count: usize::from(total_stored_bytes > 0),
+            total_stored_bytes,
+            first_offset: Some(var.data_offset),
+            element_size,
+        }
+    }
+
+    pub(crate) fn to_py_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("layout", self.layout)?;
+        d.set_item("chunk_shape", &self.chunk_shape)?;
+        d.set_item("chunk_grid_shape", &self.chunk_grid_shape)?;
+        d.set_item("chunk_count", self.chunk_count)?;
+        d.set_item("total_stored_bytes", self.total_stored_bytes)?;
+        d.set_item("first_offset", self.first_offset)?;
+        d.set_item("element_size", self.element_size)?;
+        Ok(d)
+    }
+}
+
 pub(crate) fn make_open_options(
     chunk_cache_bytes: usize,
     chunk_cache_slots: usize,
     lossy_metadata: bool,
     max_read_bytes: Option<usize>,
+    storage_mode: NcStorageMode,
 ) -> NcOpenOptions {
     NcOpenOptions {
         chunk_cache_bytes,
@@ -472,8 +578,24 @@ pub(crate) fn make_open_options(
             NcMetadataMode::Strict
         },
         max_read_bytes: max_read_bytes.unwrap_or(usize::MAX),
+        storage_mode,
         ..Default::default()
     }
+}
+
+pub(crate) fn apply_cache_preemption(
+    file: &NcFile,
+    chunk_cache_bytes: usize,
+    chunk_cache_slots: usize,
+    preemption: Option<f64>,
+) -> PyResult<()> {
+    if let Some(w0) = preemption {
+        if matches!(file.format(), NcFormat::Nc4 | NcFormat::Nc4Classic) {
+            file.set_chunk_cache(chunk_cache_bytes, chunk_cache_slots, w0)
+                .map_err(nc_err_to_py)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn qualify_var_path(group_path: &str, name: &str) -> String {
@@ -665,6 +787,7 @@ struct NcFileHandle {
     file: Arc<NcFile>,
     num_threads: Option<usize>,
     max_read_bytes: Option<usize>,
+    storage_mode: NcStorageMode,
 }
 
 impl NcFileHandle {
@@ -677,7 +800,20 @@ impl NcFileHandle {
 #[pymethods]
 impl NcFileHandle {
     #[staticmethod]
-    #[pyo3(signature = (path, chunk_cache_bytes=67108864, chunk_cache_slots=521, lossy_metadata=false, max_read_bytes=None, num_threads=None))]
+    #[pyo3(signature = (
+        path,
+        chunk_cache_bytes=67108864,
+        chunk_cache_slots=521,
+        lossy_metadata=false,
+        max_read_bytes=None,
+        num_threads=None,
+        storage_mode="auto",
+        chunk_cache_preemption=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exposes reader cache, storage mode, guard, and thread controls directly"
+    )]
     fn open(
         py: Python<'_>,
         path: &str,
@@ -686,27 +822,46 @@ impl NcFileHandle {
         lossy_metadata: bool,
         max_read_bytes: Option<usize>,
         num_threads: Option<usize>,
+        storage_mode: &str,
+        chunk_cache_preemption: Option<f64>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
+        let mode = parse_storage_mode(storage_mode)?;
+        let w0 = validate_preemption(chunk_cache_preemption)?;
         let path_owned = path.to_string();
         let opts = make_open_options(
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
             max_read_bytes,
+            mode,
         );
         let file = py
             .detach(move || NcFile::open_with_options(path_owned, opts))
             .map_err(nc_err_to_py)?;
+        apply_cache_preemption(&file, chunk_cache_bytes, chunk_cache_slots, w0)?;
         Ok(Self {
             file: Arc::new(file),
             num_threads: checked_threads,
             max_read_bytes,
+            storage_mode: mode,
         })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (data, chunk_cache_bytes=67108864, chunk_cache_slots=521, lossy_metadata=false, max_read_bytes=None, num_threads=None))]
+    #[pyo3(signature = (
+        data,
+        chunk_cache_bytes=67108864,
+        chunk_cache_slots=521,
+        lossy_metadata=false,
+        max_read_bytes=None,
+        num_threads=None,
+        chunk_cache_preemption=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors NcFileHandle::open cache, guard, and thread controls"
+    )]
     fn from_bytes(
         py: Python<'_>,
         data: &[u8],
@@ -715,22 +870,27 @@ impl NcFileHandle {
         lossy_metadata: bool,
         max_read_bytes: Option<usize>,
         num_threads: Option<usize>,
+        chunk_cache_preemption: Option<f64>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
+        let w0 = validate_preemption(chunk_cache_preemption)?;
         let owned = data.to_vec();
         let opts = make_open_options(
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
             max_read_bytes,
+            NcStorageMode::Auto,
         );
         let file = py
             .detach(move || NcFile::from_owner(owned, opts))
             .map_err(nc_err_to_py)?;
+        apply_cache_preemption(&file, chunk_cache_bytes, chunk_cache_slots, w0)?;
         Ok(Self {
             file: Arc::new(file),
             num_threads: checked_threads,
             max_read_bytes,
+            storage_mode: NcStorageMode::Auto,
         })
     }
 
@@ -747,6 +907,40 @@ impl NcFileHandle {
     #[getter]
     fn num_threads(&self) -> Option<usize> {
         self.num_threads
+    }
+
+    #[getter]
+    fn storage_mode(&self) -> &'static str {
+        storage_mode_str(self.storage_mode)
+    }
+
+    fn chunk_cache_config<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
+        let Some(cfg) = self.file.chunk_cache_config() else {
+            return Ok(None);
+        };
+        let d = PyDict::new(py);
+        d.set_item("max_bytes", cfg.max_bytes)?;
+        d.set_item("max_slots", cfg.max_slots)?;
+        d.set_item("preemption", cfg.preemption)?;
+        Ok(Some(d.unbind()))
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn chunk_manifest<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let summary = match self.file.chunk_manifest(&full_path).map_err(nc_err_to_py)? {
+            Some(manifest) => ManifestSummary::from_hdf5(&manifest),
+            None => {
+                let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+                ManifestSummary::from_classic_var(var)
+            }
+        };
+        Ok(Some(summary.to_py_dict(py)?.unbind()))
     }
 
     #[pyo3(signature = (group_path=None))]

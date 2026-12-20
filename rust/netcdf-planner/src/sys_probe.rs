@@ -1309,6 +1309,42 @@ pub fn probe_process_rss_bytes() -> u64 {
     }
 }
 
+/// Parse Linux `/proc/self/limits` to extract the soft `Max open files` limit.
+///
+/// Returns `None` when the entry is absent, unparseable, or `"unlimited"`.
+pub fn parse_proc_self_limits_nofile(content: &str) -> Option<usize> {
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("Max open files") else {
+            continue;
+        };
+        let soft = rest.split_whitespace().next()?;
+        if soft.eq_ignore_ascii_case("unlimited") {
+            return None;
+        }
+        let parsed = soft.parse::<usize>().ok()?;
+        return (parsed > 0).then_some(parsed);
+    }
+    None
+}
+
+/// Probe the calling process's soft open-file-descriptor limit (`RLIMIT_NOFILE`).
+///
+/// Uses `/proc/self/limits` on Linux without extra OS bindings; returns `None`
+/// on platforms without procfs or when the limit is unlimited.
+pub fn probe_rlimit_nofile() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/limits")
+            .ok()
+            .as_deref()
+            .and_then(parse_proc_self_limits_nofile)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Probe OS, cgroup v1/v2, HPC scheduler memory limits, CPU/NUMA topology, and live RSS.
 pub fn probe_system_memory() -> SystemMemoryInfo {
     #[cfg(target_os = "linux")]

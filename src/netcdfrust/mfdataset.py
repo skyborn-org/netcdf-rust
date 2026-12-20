@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .xarray_plugin import MfNcBackendArray, open_mfdataset
+    from .xarray_plugin import MfNcBackendArray, MfNcFileBackendArray, open_mfdataset
 
-__all__ = ["MfNcBackendArray", "open_mfdataset"]
+__all__ = ["MfNcBackendArray", "MfNcFileBackendArray", "open_mfdataset"]
 
 
 def __getattr__(name: str) -> Any:

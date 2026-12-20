@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 hdf5-core = { path = "../hdf5-core" }
+netcdf-planner = { workspace = true, optional = true }
 ndarray = { workspace = true }
 thiserror = { workspace = true }
 memmap2 = { workspace = true }
@@ -33,6 +34,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 default = ["rayon", "lz4"]
 lz4 = ["dep:lz4_flex"]
 rayon = ["dep:rayon"]
+planner = ["dep:netcdf-planner"]
 
 [dependencies.lz4_flex]
 version = "0.14"

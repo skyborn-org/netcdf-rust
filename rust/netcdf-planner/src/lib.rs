@@ -6,6 +6,7 @@ pub mod chunk_plan;
 pub mod lease;
 pub mod policy;
 pub mod progress;
+pub mod session;
 pub mod sys_probe;
 pub mod thread_pool;
 
@@ -29,14 +30,18 @@ pub use progress::{
     parse_env_progress_mode, EffectiveMode, NoopProgressReporter, ProgressMode, ProgressReporter,
     ProgressSnapshot, StderrProgressReporter,
 };
+pub use session::{
+    MultiFilePlan, MultiFileRequest, PlannedSession, ResourceBudget, SessionTelemetry,
+};
 pub use sys_probe::{
     allocation_parallelism_full, apply_windows_job_limit, effective_parallelism,
     macos_effective_available_bytes, parse_cgroup_v1_limit, parse_cgroup_v2_value,
     parse_hpc_memory_limit_full, parse_linux_cpuinfo_physical_cores, parse_lsf_mcpu_hosts,
-    parse_lsf_memory_limit, parse_proc_meminfo, parse_proc_self_cgroup, parse_proc_self_status_rss,
-    parse_sge_h_vmem, parse_slurm_cpu_count, parse_sysfs_id_list, probe_allocation_parallelism,
-    probe_process_rss_bytes, probe_system_memory, resolve_nested_cgroup_limits, CgroupLevelSample,
-    SystemMemoryInfo,
+    parse_lsf_memory_limit, parse_proc_meminfo, parse_proc_self_cgroup,
+    parse_proc_self_limits_nofile, parse_proc_self_status_rss, parse_sge_h_vmem,
+    parse_slurm_cpu_count, parse_sysfs_id_list, probe_allocation_parallelism,
+    probe_process_rss_bytes, probe_rlimit_nofile, probe_system_memory,
+    resolve_nested_cgroup_limits, CgroupLevelSample, SystemMemoryInfo,
 };
 pub use thread_pool::{
     active_rayon_threads, cached_pool_count, clear_pool_cache, current_scoped_threads,

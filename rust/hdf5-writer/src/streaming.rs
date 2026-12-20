@@ -831,6 +831,264 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         Ok(())
     }
 
+    /// Compress and stream owned chunks in bounded sub-batches whose cumulative
+    /// uncompressed payload stays at or below `max_batch_bytes` (always flushing
+    /// at least one chunk per sub-batch). Returns the number of flushed batches.
+    pub fn write_chunks_bounded(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: &[(Vec<u64>, Vec<u8>)],
+        max_batch_bytes: usize,
+    ) -> Result<usize> {
+        let refs: Vec<(&[u64], &[u8])> = chunks
+            .iter()
+            .map(|(coords, data)| (coords.as_slice(), data.as_slice()))
+            .collect();
+        self.write_chunk_refs_bounded(id, &refs, max_batch_bytes)
+    }
+
+    /// Zero-copy bounded-batch chunk write keeping peak compression staging
+    /// memory at or below `max_batch_bytes` (minimum one chunk per batch).
+    /// Returns the number of flushed batches.
+    pub fn write_chunk_refs_bounded(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: &[(&[u64], &[u8])],
+        max_batch_bytes: usize,
+    ) -> Result<usize> {
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+        let chunk_bytes = {
+            let state = self.dataset(id)?;
+            if state.chunk_shape.is_none() {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' is not chunked",
+                    state.def.name
+                )));
+            }
+            state.chunk_bytes
+        };
+        let per_batch = if chunk_bytes == 0 || max_batch_bytes == 0 {
+            1
+        } else {
+            (max_batch_bytes / chunk_bytes).max(1)
+        };
+        let mut batches = 0usize;
+        for slice in chunks.chunks(per_batch) {
+            self.write_chunk_refs(id, slice)?;
+            batches = batches.saturating_add(1);
+        }
+        Ok(batches)
+    }
+
+    /// Compress and stream owned chunks in closed-loop bounded batches governed
+    /// by a [`netcdf_planner::PlannedSession`]. Returns the number of flushed batches.
+    #[cfg(feature = "planner")]
+    pub fn write_chunks_with_session(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: &[(Vec<u64>, Vec<u8>)],
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<usize> {
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+        let (chunk_shape, chunk_bytes, element_size, filters, max_shape, base_shape, name) = {
+            let state = self.dataset(id)?;
+            let Some(chunk_shape) = state.chunk_shape.clone() else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' is not chunked",
+                    state.def.name
+                )));
+            };
+            (
+                chunk_shape,
+                state.chunk_bytes,
+                state.element_size,
+                state.filters.clone(),
+                state.def.max_shape.clone(),
+                state.def.shape.clone(),
+                state.def.name.clone(),
+            )
+        };
+        for (coords, raw) in chunks {
+            validate_chunk_coords(
+                &name,
+                coords,
+                &chunk_shape,
+                &base_shape,
+                max_shape.as_deref(),
+            )?;
+            if raw.len() != chunk_bytes {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{name}' chunk byte length mismatch: expected {chunk_bytes}, got {}",
+                    raw.len()
+                )));
+            }
+        }
+        let max_batch_chunks = session.bounded_write_batch_chunks(chunk_bytes).max(1);
+        let chunk_bytes_u128 = u128::try_from(chunk_bytes.max(1)).unwrap_or(u128::MAX);
+        let governor = session
+            .batch_governor(chunks.len(), chunk_bytes_u128, true)
+            .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+
+        let mut cur_batch = max_batch_chunks.min(chunks.len()).max(1);
+        let mut offset = 0usize;
+        let mut batches = 0usize;
+        while offset < chunks.len() {
+            let step = cur_batch.min(chunks.len() - offset).max(1);
+            let slice = &chunks[offset..offset + step];
+            let encoded = if filters.is_empty() {
+                None
+            } else {
+                let raw_slices: Vec<&[u8]> = slice.iter().map(|(_, raw)| raw.as_slice()).collect();
+                Some(session.execute(None, || {
+                    crate::filters::encode_chunk_slice(
+                        &raw_slices,
+                        &filters,
+                        element_size,
+                        chunk_bytes,
+                    )
+                })?)
+            };
+            for (idx, (coords, raw)) in slice.iter().enumerate() {
+                let payload: &[u8] = match &encoded {
+                    Some(enc) => &enc[idx],
+                    None => raw.as_slice(),
+                };
+                self.write_encoded_chunk(id, coords, payload, 0, true)?;
+            }
+            offset = offset.saturating_add(step);
+            batches = batches.saturating_add(1);
+            if offset < chunks.len() {
+                let est_ws = u128::try_from(step)
+                    .unwrap_or(u128::MAX)
+                    .saturating_mul(chunk_bytes_u128);
+                let step_u64 = u64::try_from(step).unwrap_or(u64::MAX);
+                if let Ok(adj) = session.step_governor_live(&governor, &[step_u64], est_ws) {
+                    if let Some(&next) = adj.next_batch.first() {
+                        let next_usize = usize::try_from(next).unwrap_or(max_batch_chunks);
+                        cur_batch = next_usize.clamp(1, max_batch_chunks);
+                    }
+                }
+            }
+        }
+        Ok(batches)
+    }
+
+    /// Stream an N-D hyperslab across bounded leading-axis windows governed by
+    /// a [`netcdf_planner::PlannedSession`]. Returns the number of flushed windows.
+    #[cfg(feature = "planner")]
+    pub fn write_slab_with_session(
+        &mut self,
+        id: StreamingDatasetId,
+        origin: &[u64],
+        slab_shape: &[u64],
+        raw_bytes: &[u8],
+        session: &netcdf_planner::PlannedSession,
+    ) -> Result<usize> {
+        let (chunk_shape, element_size, name) = {
+            let state = self.dataset(id)?;
+            let Some(chunk_shape) = state.chunk_shape.clone() else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' is not chunked; use write_contiguous_at",
+                    state.def.name
+                )));
+            };
+            (chunk_shape, state.element_size, state.def.name.clone())
+        };
+        if slab_shape.is_empty()
+            || origin.len() != chunk_shape.len()
+            || slab_shape.len() != chunk_shape.len()
+        {
+            return Err(Error::InvalidDefinition(format!(
+                "slab rank mismatch for dataset '{name}': expected {}",
+                chunk_shape.len()
+            )));
+        }
+        let expected = expected_data_len(slab_shape, element_size)?;
+        if raw_bytes.len() != expected {
+            return Err(Error::DataLengthMismatch {
+                context: format!("dataset '{name}' slab"),
+                expected,
+                actual: raw_bytes.len(),
+            });
+        }
+        if expected == 0 {
+            return Ok(0);
+        }
+        let row_elems = slab_shape[1..]
+            .iter()
+            .try_fold(1u64, |acc, &d| checked_mul_u64(acc, d, "slab row elements"))?;
+        let row_bytes = checked_mul_usize(
+            checked_usize(row_elems, "slab row elements")?,
+            element_size,
+            "slab row bytes",
+        )?;
+        let elem_u64 = u64::try_from(element_size)
+            .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+        let plan = session
+            .plan_wavefront(
+                slab_shape,
+                elem_u64,
+                Some(&chunk_shape),
+                Some(&chunk_shape),
+                1,
+                Some(0),
+                None,
+                None,
+            )
+            .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+        let mut cur_step = plan
+            .window_shape
+            .first()
+            .copied()
+            .unwrap_or(slab_shape[0])
+            .clamp(1, slab_shape[0]);
+        let align0 = chunk_shape[0].clamp(1, slab_shape[0]);
+        let governor = session
+            .governor_for(&plan, vec![align0], vec![slab_shape[0]], true)
+            .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+
+        let mut pos = 0u64;
+        let mut windows = 0usize;
+        while pos < slab_shape[0] {
+            let step = cur_step.min(slab_shape[0] - pos).max(1);
+            let mut sub_origin = origin.to_vec();
+            sub_origin[0] = checked_add_u64(origin[0], pos, "sub-slab origin")?;
+            let mut sub_shape = slab_shape.to_vec();
+            sub_shape[0] = step;
+            let start_b = checked_mul_usize(
+                checked_usize(pos, "sub-slab start")?,
+                row_bytes,
+                "sub-slab start bytes",
+            )?;
+            let len_b = checked_mul_usize(
+                checked_usize(step, "sub-slab len")?,
+                row_bytes,
+                "sub-slab len bytes",
+            )?;
+            self.write_slab(
+                id,
+                &sub_origin,
+                &sub_shape,
+                &raw_bytes[start_b..start_b + len_b],
+            )?;
+            pos = checked_add_u64(pos, step, "sub-slab advance")?;
+            windows = windows.saturating_add(1);
+            if pos < slab_shape[0] {
+                let est_ws = u128::try_from(len_b).unwrap_or(u128::MAX);
+                if let Ok(adj) = session.step_governor_live(&governor, &[step], est_ws) {
+                    if let Some(&next) = adj.next_batch.first() {
+                        cur_step = next.clamp(1, slab_shape[0]);
+                    }
+                }
+            }
+        }
+        Ok(windows)
+    }
+
     /// Write an already-filtered raw chunk payload with its exact HDF5
     /// `filter_mask` (`H5Dwrite_chunk` equivalent) without re-running filters.
     pub fn write_raw_chunk(

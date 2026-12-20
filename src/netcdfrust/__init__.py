@@ -41,7 +41,8 @@ if TYPE_CHECKING:
         open_datatree,
         open_groups_as_dict,
     )
-    from .mfdataset import MfNcBackendArray, open_mfdataset
+    from .mfdataset import MfNcBackendArray, MfNcFileBackendArray, open_mfdataset
+    from .session import PlannedSession, get_active_session, planned_session
     from .xarray_plugin import (
         FileHandlePool,
         NetcdfRustBackendArray,
@@ -77,7 +78,11 @@ _LAZY: dict[str, str] = {
     "open_datatree": ".dataset",
     "open_groups_as_dict": ".dataset",
     "MfNcBackendArray": ".mfdataset",
+    "MfNcFileBackendArray": ".mfdataset",
     "open_mfdataset": ".mfdataset",
+    "PlannedSession": ".session",
+    "get_active_session": ".session",
+    "planned_session": ".session",
     "FileHandlePool": ".xarray_plugin",
     "NetcdfRustBackendArray": ".xarray_plugin",
     "NetcdfRustBackendEntrypoint": ".xarray_plugin",
@@ -90,6 +95,7 @@ __all__ = [
     "FileHandlePool",
     "LiveRssGovernor",
     "MfNcBackendArray",
+    "MfNcFileBackendArray",
     "MfNcStore",
     "NcFileHandle",
     "NetcdfDataset",
@@ -97,6 +103,7 @@ __all__ = [
     "NetcdfRustBackendEntrypoint",
     "NetcdfRustDataStore",
     "NetcdfVariable",
+    "PlannedSession",
     "ProgressReporter",
     "ResourceBudget",
     "__version__",
@@ -105,6 +112,7 @@ __all__ = [
     "clear_file_cache",
     "consolidate_chunks",
     "decode_cf_times",
+    "get_active_session",
     "get_num_threads",
     "get_resource_budget",
     "open",
@@ -114,6 +122,7 @@ __all__ = [
     "open_mfdataset",
     "plan_streaming_rechunk",
     "plan_worker_pool",
+    "planned_session",
     "probe_system_memory",
     "probe_system_topology",
     "resource_budget",

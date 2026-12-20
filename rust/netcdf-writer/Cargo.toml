@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 netcdf-core = { path = "../netcdf-core" }
+netcdf-planner = { workspace = true, optional = true }
 hdf5-writer = { path = "../hdf5-writer", optional = true }
 thiserror = { workspace = true }
 
@@ -23,6 +24,7 @@ thiserror = { workspace = true }
 default = ["netcdf4"]
 netcdf4 = ["dep:hdf5-writer"]
 rayon = ["hdf5-writer?/rayon"]
+planner = ["dep:netcdf-planner", "hdf5-writer?/planner"]
 
 [dev-dependencies]
 hdf5-reader = { path = "../hdf5-reader" }
