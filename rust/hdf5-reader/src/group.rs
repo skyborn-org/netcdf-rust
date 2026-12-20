@@ -33,6 +33,7 @@ pub struct Group {
     pub(crate) address: u64,
     /// Address of the root group's object header, used for resolving soft links.
     pub(crate) root_address: u64,
+    depth: usize,
     _header_lease: Option<Arc<crate::header_cache::HeaderLease>>,
 }
 
@@ -88,6 +89,7 @@ struct ObjectLocation {
 struct LinkWalk {
     active: RefCell<Vec<(usize, u64, String)>>,
     expansions: Cell<u32>,
+    external_depth: Cell<usize>,
 }
 
 impl LinkWalk {
@@ -99,7 +101,7 @@ impl LinkWalk {
     fn enter(&self, file: usize, base: u64, target: &str, link_kind: &str) -> Result<()> {
         let mut active = self.active.borrow_mut();
         if active.len() as u32 >= Self::MAX_DEPTH {
-            return Err(Error::Other(format!(
+            return Err(Error::ResourceLimit(format!(
                 "{} resolution exceeded maximum depth ({}) — possible cycle at '{}'",
                 link_kind,
                 Self::MAX_DEPTH,
@@ -121,7 +123,7 @@ impl LinkWalk {
         }
         let expansions = self.expansions.get() + 1;
         if expansions > Self::MAX_EXPANSIONS {
-            return Err(Error::Other(format!(
+            return Err(Error::ResourceLimit(format!(
                 "{} resolution exceeded maximum expansions ({}) at '{}'",
                 link_kind,
                 Self::MAX_EXPANSIONS,
@@ -153,9 +155,9 @@ enum SoftLinkOutcome {
 }
 
 fn is_link_limit_error(err: &Error) -> bool {
-    matches!(err, Error::Other(msg) if msg.contains("cycle detected")
-        || msg.contains("exceeded maximum depth")
-        || msg.contains("exceeded maximum expansions"))
+    matches!(err, Error::Other(msg) if msg.contains("cycle detected"))
+        || matches!(err, Error::ResourceLimit(msg) if msg.contains("exceeded maximum depth")
+            || msg.contains("exceeded maximum expansions"))
 }
 
 fn is_dangling_link_error(err: &Error) -> bool {
@@ -170,6 +172,7 @@ impl Group {
         address: u64,
         name: String,
         root_address: u64,
+        depth: usize,
     ) -> Self {
         let header_lease = context.header_cache.lease(address);
         Group {
@@ -177,8 +180,33 @@ impl Group {
             name,
             address,
             root_address,
+            depth,
             _header_lease: header_lease,
         }
+    }
+
+    fn open_child_group(&self, child: &ChildEntry) -> Result<Group> {
+        let next_depth = self
+            .depth
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceLimit("group depth overflow".into()))?;
+        if next_depth > self.context.security_limits.max_group_depth {
+            return Err(Error::ResourceLimit(format!(
+                "group depth {next_depth} exceeds max_group_depth ({})",
+                self.context.security_limits.max_group_depth
+            )));
+        }
+        self.context
+            .security_state
+            .try_record_group(&self.context.security_limits)
+            .map_err(Error::ResourceLimit)?;
+        Ok(Group::new(
+            child.location.context.clone(),
+            child.location.address,
+            child.name.clone(),
+            child.location.root_address,
+            next_depth,
+        ))
     }
 
     /// Group name.
@@ -275,12 +303,7 @@ impl Group {
         for child in &children {
             match self.child_object_kind(child)? {
                 ChildObjectKind::Group => {
-                    groups.push(Group::new(
-                        child.location.context.clone(),
-                        child.location.address,
-                        child.name.clone(),
-                        child.location.root_address,
-                    ));
+                    groups.push(self.open_child_group(child)?);
                 }
                 ChildObjectKind::Dataset => {
                     if let Some(dataset) = self.try_open_child_dataset(child)? {
@@ -327,12 +350,7 @@ impl Group {
     fn group_in_walk(&self, name: &str, walk: &LinkWalk) -> Result<Group> {
         if let Some(child) = self.resolve_child_with_link_depth(name, walk)? {
             return match self.child_object_kind(&child)? {
-                ChildObjectKind::Group => Ok(Group::new(
-                    child.location.context.clone(),
-                    child.location.address,
-                    child.name.clone(),
-                    child.location.root_address,
-                )),
+                ChildObjectKind::Group => self.open_child_group(&child),
                 ChildObjectKind::Dataset => Err(Error::GroupNotFound(format!(
                     "'{}' is a dataset, not a group",
                     name
@@ -381,6 +399,7 @@ impl Group {
             self.offset_size(),
             self.length_size(),
             Some(self.context.filter_registry.as_ref()),
+            self.context.security_limits.max_attrs_per_object,
         )?
         .into_iter()
         .map(|attr| {
@@ -401,12 +420,15 @@ impl Group {
                 } if base.is_vlen_string_base()
                     && matches!(attr.dataspace.num_elements(), Ok(1)) =>
                 {
-                    resolve_vlen_bytes_storage(&attr.raw_data, self.context.as_ref())
-                        .unwrap_or_else(|_| attr.raw_data.clone())
+                    match resolve_vlen_bytes_storage(&attr.raw_data, self.context.as_ref()) {
+                        Ok(bytes) => bytes,
+                        Err(err @ Error::ResourceLimit(_)) => return Err(err),
+                        Err(_) => attr.raw_data.clone(),
+                    }
                 }
                 _ => attr.raw_data.clone(),
             };
-            Attribute {
+            Ok(Attribute {
                 name: attr.name,
                 datatype: attr.datatype,
                 shape: match attr.dataspace.dataspace_type {
@@ -416,9 +438,9 @@ impl Group {
                 },
                 raw_data,
                 decoded_strings,
-            }
+            })
         })
-        .collect())
+        .collect::<Result<Vec<_>>>()?)
     }
 
     /// Find an attribute by name.
@@ -919,6 +941,10 @@ impl Group {
     }
 
     fn child_object_kind(&self, child: &ChildEntry) -> Result<ChildObjectKind> {
+        self.context
+            .security_state
+            .try_record_visited_object(&self.context.security_limits)
+            .map_err(Error::ResourceLimit)?;
         let header = self
             .cached_child_header(child)
             .map_err(|err| err.with_context(self.child_context(child)))?;
@@ -1009,12 +1035,21 @@ impl Group {
         if self.context.external_link_resolver.is_none() {
             return Ok(None);
         }
+        let ext_depth = walk.external_depth.get();
+        let max_ext_depth = self.context.security_limits.max_external_link_depth;
+        if ext_depth >= max_ext_depth {
+            return Err(Error::ResourceLimit(format!(
+                "external link depth {} exceeds max_external_link_depth ({max_ext_depth}) at '{filename}:{path}'",
+                ext_depth.saturating_add(1),
+            )));
+        }
         walk.enter(
             Arc::as_ptr(&self.context) as usize,
             self.address,
             &format!("{filename}:{path}"),
             "external link",
         )?;
+        walk.external_depth.set(ext_depth.saturating_add(1));
         let location = self
             .context
             .resolve_external_link_file(filename)
@@ -1026,6 +1061,7 @@ impl Group {
                 root.resolve_path_location(path, walk, "external link")
                     .map(Some)
             });
+        walk.external_depth.set(ext_depth);
         walk.leave();
         location
     }
@@ -1057,6 +1093,7 @@ impl Group {
             start_addr,
             String::new(),
             self.root_address,
+            self.depth,
         );
 
         // Intermediate components share the walk, so links met here count

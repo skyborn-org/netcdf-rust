@@ -1,4 +1,4 @@
-"""Thin lazy Python wrappers for file operations, rechunking, recovery, and I/O tracing."""
+"""Thin lazy Python wrappers for file operations, rechunking, recovery, validation, and I/O tracing."""
 
 from __future__ import annotations
 
@@ -6,9 +6,181 @@ import contextlib
 import json
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+
+def _parse_json_report(raw: Mapping[str, Any]) -> dict[str, Any]:
+    payload = raw.get("json")
+    if isinstance(payload, str):
+        parsed = json.loads(payload)
+        if isinstance(parsed, dict):
+            return parsed
+    return dict(raw)
+
+
+def repack_netcdf(
+    input_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+    *,
+    format: str | None = None,
+    default_chunks: Sequence[int] | None = None,
+    variable_chunks: Mapping[str, Sequence[int]] | None = None,
+    transpose: Mapping[str, Sequence[int]] | None = None,
+    deflate_level: int | None = None,
+    shuffle: bool | None = None,
+    fletcher32: bool | None = None,
+    fix_all_unlimited: bool = False,
+    max_mem_bytes: int | None = None,
+    temp_dir: str | os.PathLike[str] | None = None,
+    jobs: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Transcode, rechunk, and retune compression/checksums using the pure-Rust engine.
+
+    Dispatches to ``rechunk_netcdf`` when streaming memory bounds, explicit staging
+    ``temp_dir``, per-variable chunks, or axis transpositions are requested, and to
+    ``convert_netcdf_kind`` otherwise. Returns a JSON-serializable report including
+    ``input_bytes``, ``output_bytes``, and ``compression_ratio``.
+    """
+    from ._netcdfrust_rs import NcFileHandle, convert_netcdf_kind, rechunk_netcdf
+
+    in_str = os.fspath(input_path)
+    out_str = os.fspath(output_path)
+    input_bytes = os.path.getsize(in_str)
+
+    use_rechunk = (
+        max_mem_bytes is not None
+        or temp_dir is not None
+        or variable_chunks is not None
+        or transpose is not None
+    )
+    if use_rechunk:
+        var_chunks_dict = (
+            {k: list(v) for k, v in variable_chunks.items()} if variable_chunks is not None else None
+        )
+        transpose_dict = (
+            {k: list(v) for k, v in transpose.items()} if transpose is not None else None
+        )
+        raw = rechunk_netcdf(
+            in_str,
+            out_str,
+            variable_chunks=var_chunks_dict,
+            default_chunks=list(default_chunks) if default_chunks is not None else None,
+            transpose=transpose_dict,
+            deflate_level=deflate_level,
+            shuffle=bool(shuffle) if shuffle is not None else False,
+            fletcher32=bool(fletcher32) if fletcher32 is not None else False,
+            max_mem_bytes=max_mem_bytes,
+            temp_dir=os.fspath(temp_dir) if temp_dir is not None else None,
+            format=format,
+            jobs=jobs,
+            dry_run=dry_run,
+        )
+        engine = "rechunk_netcdf"
+    else:
+        target_format = format
+        if target_format is None:
+            handle = NcFileHandle.open(in_str)
+            target_format = str(handle.format).lower()
+            del handle
+        raw = convert_netcdf_kind(
+            in_str,
+            out_str,
+            target_format,
+            fix_all_unlimited=fix_all_unlimited,
+            default_chunks=list(default_chunks) if default_chunks is not None else None,
+            deflate_level=deflate_level,
+            shuffle=shuffle,
+            fletcher32=fletcher32,
+            jobs=jobs,
+            dry_run=dry_run,
+        )
+        engine = "convert_netcdf_kind"
+
+    report = _parse_json_report(raw)
+    output_bytes: int | None = None
+    if not dry_run and os.path.exists(out_str):
+        output_bytes = os.path.getsize(out_str)
+    ratio = (
+        round(input_bytes / output_bytes, 4)
+        if output_bytes is not None and output_bytes > 0
+        else None
+    )
+    return {
+        "engine": engine,
+        "input_path": in_str,
+        "output_path": out_str,
+        "dry_run": dry_run,
+        "input_bytes": input_bytes,
+        "output_bytes": output_bytes,
+        "compression_ratio": ratio,
+        "plan": report,
+    }
+
+
+def validate_netcdf(
+    path: str | os.PathLike[str],
+    *,
+    verify_decompress: bool = True,
+    max_chunk_bytes: int | None = None,
+    cf_version: str | None = None,
+    strict: bool = False,
+    check_coord_monotonic: bool = False,
+    check_recommended_metadata: bool = True,
+    check_standard_names: bool = True,
+    standard_name_table_xml: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Run structural integrity/checksum scanning plus CF-1.x validation.
+
+    Returns a JSON-serializable dict with ``integrity``, ``cf``, ``valid``,
+    and CI-friendly ``exit_code`` (``0`` pass, ``1`` integrity or CF failure).
+    """
+    from ._netcdfrust_rs import lint_cf, scan_file
+
+    target = os.fspath(path)
+    scan_raw = scan_file(
+        target,
+        verify_decompress=verify_decompress,
+        max_chunk_bytes=max_chunk_bytes,
+    )
+    integrity_exit = int(scan_raw["exit_code"])
+    integrity = _parse_json_report(scan_raw)
+    integrity["exit_code"] = integrity_exit
+    if integrity_exit != 0:
+        return {
+            "path": target,
+            "valid": False,
+            "exit_code": 1,
+            "integrity": integrity,
+            "cf": None,
+        }
+
+    cf_report = lint_cf(
+        target,
+        cf_version=cf_version,
+        strict=strict,
+        check_coord_monotonic=check_coord_monotonic,
+        check_recommended_metadata=check_recommended_metadata,
+        check_standard_names=check_standard_names,
+        standard_name_table_xml=(
+            os.fspath(standard_name_table_xml) if standard_name_table_xml is not None else None
+        ),
+    )
+    cf_exit = int(cf_report.exit_code(strict))
+    cf_payload = json.loads(cf_report.to_json())
+    cf_payload["exit_code"] = cf_exit
+
+    exit_code = 0 if (integrity_exit == 0 and cf_exit == 0) else 1
+    return {
+        "path": target,
+        "valid": exit_code == 0,
+        "exit_code": exit_code,
+        "integrity": integrity,
+        "cf": cf_payload,
+    }
+
 
 _TRACE_LOCK = threading.Lock()
 _TRACE_DEPTH = 0

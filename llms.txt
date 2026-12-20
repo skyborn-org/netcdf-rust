@@ -1,0 +1,32 @@
+# netcdf-rust
+
+> Pure-Rust, zero-C-library NetCDF-3 (CDF-1/2/5) and NetCDF-4 (HDF5) reader, writer, CLI, and xarray backend.
+
+## Key capabilities
+- Zero linkage to `libnetcdf` or `libhdf5`; wheels are stripped and ship no C libraries.
+- Supports Classic CDF-1, 64-bit offset CDF-2, 64-bit data CDF-5, NetCDF-4, and NetCDF-4 Classic.
+- Pure-Rust codecs: deflate/zlib, shuffle, fletcher32, LZ4, Zstd, Bzip2, Blosc/Blosc2, Bitshuffle, SZIP, N-bit, Scale-Offset.
+- Lazy `import netcdfrust` (does not eagerly import NumPy or xarray).
+- Unified `SecurityLimits` with `SecurityLimits::untrusted()` preset for adversarial inputs.
+
+## Primary Python APIs
+- Reading: `netcdfrust.open_dataset`, `netcdfrust.open_mfdataset`, `netcdfrust.open_datatree`, `netcdfrust.open_remote`
+- Writing: `netcdfrust.to_netcdf`, `netcdfrust.to_bytes`
+- Operations: `netcdfrust.repack_netcdf`, `netcdfrust.compare_netcdf`, `netcdfrust.validate_netcdf`, `netcdfrust.subset_netcdf`, `netcdfrust.concat_netcdf`, `netcdfrust.rechunk_netcdf`, `netcdfrust.scan_file`, `netcdfrust.recover_file`
+- CF / CDL / Diagnostics: `netcdfrust.lint_cf`, `netcdfrust.dump_cdl`, `netcdfrust.compile_cdl`, `netcdfrust.doctor`, `netcdfrust.resource_budget`
+- xarray integration: `xr.open_dataset(path, engine="netcdf-rust")`
+
+## CLI commands
+- `netcdf-rust info <file>`
+- `netcdf-rust dump [-h|-c|-s|-t|-k|-x|--json] <file>`
+- `netcdf-rust diff|compare <left> <right> [--json]`
+- `netcdf-rust repack <input> -o <output> [-k <kind>] [-c <chunks>] [-d <level>] [--dry-run] [--json]`
+- `netcdf-rust cf-check <file> [--format text|json|sarif]`
+- `netcdf-rust scan <file> [--json]` / `netcdf-rust recover <input> -o <output>`
+- `netcdf-rust doctor [--json]`
+
+## Documentation
+- `ARCHITECTURE.md`: workspace crate graph, storage modes, streaming planner, and security boundaries.
+- `CONTRIBUTING.md`: build, lint, test, fuzzing, and PR conventions.
+- `AGENTS.md`: contributor and coding-agent invariants.
+- `docs/index.md`: full documentation index.

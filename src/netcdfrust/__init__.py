@@ -93,7 +93,8 @@ if TYPE_CHECKING:
         stringtoarr,
         stringtochar,
     )
-    from .ops import TraceIoReport, trace_io
+    from .diagnostics import doctor
+    from .ops import TraceIoReport, repack_netcdf, trace_io, validate_netcdf
     from .budget import (
         ResourceBudget,
         get_num_threads,
@@ -193,6 +194,7 @@ _LAZY: dict[str, str] = {
     "decode_wrf_times": ".time_decode",
     "dlpack_abi_version": "._netcdfrust_rs",
     "dlpack_live_buffer_count": "._netcdfrust_rs",
+    "doctor": ".diagnostics",
     "dump_cdl": "._netcdfrust_rs",
     "filter_name": "._netcdfrust_rs",
     "get_log_level": "._netcdfrust_rs",
@@ -234,7 +236,9 @@ _LAZY: dict[str, str] = {
     "stringtoarr": ".compat",
     "stringtochar": ".compat",
     "TraceIoReport": ".ops",
+    "repack_netcdf": ".ops",
     "trace_io": ".ops",
+    "validate_netcdf": ".ops",
     "read_dlpack": ".dlpack",
     "read_tensor": ".dlpack",
     "to_dlpack_capsule": ".dlpack",
@@ -364,6 +368,7 @@ __all__ = [
     "default_fillvals",
     "dlpack_abi_version",
     "dlpack_live_buffer_count",
+    "doctor",
     "dump_cdl",
     "filter_name",
     "get_active_session",
@@ -393,6 +398,7 @@ __all__ = [
     "rechunk_netcdf",
     "recover_file",
     "register_duckdb",
+    "repack_netcdf",
     "resource_budget",
     "scan_file",
     "scan_manifests_parallel",
@@ -414,6 +420,7 @@ __all__ = [
     "to_virtual_references_json",
     "trace_io",
     "transpose_netcdf",
+    "validate_netcdf",
     "write_nc_dataset_spec",
 ]
 

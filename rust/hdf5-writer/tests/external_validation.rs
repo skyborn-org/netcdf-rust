@@ -10,13 +10,16 @@
 //!   cargo test -p hdf5-writer --test external_validation -- --ignored
 //! ```
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use hdf5_writer::{
-    AttributeBuilder, ByteOrder, DatasetBuilder, Datatype, FilterDescription, Hdf5Builder,
-    Hdf5Writer, WriteOptions, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE, UNLIMITED,
+    AllocTime, AttributeBuilder, ByteOrder, CompoundField, DatasetBuilder, Datatype, EnumMember,
+    FillTime, FilterDescription, Hdf5Appender, Hdf5Builder, Hdf5Writer, LinkBuilder,
+    StreamingDatasetDef, StreamingHdf5Writer, WriteOptions, FILTER_DEFLATE, FILTER_FLETCHER32,
+    FILTER_SHUFFLE, UNLIMITED,
 };
 use serde_json::{json, Value};
 
@@ -328,6 +331,291 @@ fn fillvalue(dir: &Path) -> Value {
     })
 }
 
+/// Streaming writer with empty unlimited, multi-dim unlimited extend, edge chunks,
+/// followed by two reopen-and-append cycles via `Hdf5Appender`.
+fn streaming_and_appender(dir: &Path) -> Value {
+    let stream_path = dir.join("streaming_append.h5");
+    let defs = vec![
+        StreamingDatasetDef::typed::<i32>("empty_unlim", vec![0, 3])
+            .chunked(vec![2, 3])
+            .max_shape(vec![UNLIMITED, 3]),
+        StreamingDatasetDef::typed::<i32>("grid2d", vec![2, 3])
+            .chunked(vec![2, 2])
+            .max_shape(vec![UNLIMITED, UNLIMITED])
+            .filter(deflate(3)),
+        StreamingDatasetDef::typed::<f32>("no_fill_ds", vec![4])
+            .chunked(vec![2])
+            .no_fill(),
+    ];
+    let file = std::fs::File::create(&stream_path).expect("create streaming file");
+    let mut writer = StreamingHdf5Writer::create(
+        file,
+        defs,
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default().with_creation_order(true),
+    )
+    .expect("create StreamingHdf5Writer");
+    let grid_id = writer.dataset_id("grid2d").unwrap();
+    let initial: Vec<u8> = [1_i32, 2, 3, 4, 5, 6]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    writer
+        .write_slab(grid_id, &[0, 0], &[2, 3], &initial)
+        .unwrap();
+    let nf_id = writer.dataset_id("no_fill_ds").unwrap();
+    let nf_bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    writer.write_slab(nf_id, &[0], &[4], &nf_bytes).unwrap();
+    writer.flush_pending().unwrap();
+    writer.finish().unwrap();
+
+    // First reopen-and-append cycle: extend multi-dim unlimited dataset & add a dataset.
+    {
+        let mut app = Hdf5Appender::open_path(&stream_path).expect("open Hdf5Appender #1");
+        app.extend_dataset_shape("grid2d", &[3, 4]).unwrap();
+        let row: Vec<u8> = [10_i32, 11, 12, 13]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        app.write_slab("grid2d", &[2, 0], &[1, 4], &row).unwrap();
+        let extra = StreamingDatasetDef::typed::<i32>("added", vec![3]).chunked(vec![3]);
+        let extra_bytes: Vec<u8> = [7_i32, 8, 9].iter().flat_map(|v| v.to_le_bytes()).collect();
+        app.add_dataset(&extra, Some(&extra_bytes), &BTreeMap::new())
+            .unwrap();
+        app.finish().unwrap();
+    }
+
+    // Second reopen-and-append cycle: partial slab update on existing chunk.
+    {
+        let mut app = Hdf5Appender::open_path(&stream_path).expect("open Hdf5Appender #2");
+        let patch: Vec<u8> = [99_i32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        app.write_slab("grid2d", &[0, 1], &[1, 1], &patch).unwrap();
+        app.finish().unwrap();
+    }
+
+    json!({
+        "path": "streaming_append.h5",
+        "kind": "hdf5",
+        "datasets": [
+            {
+                "name": "empty_unlim", "dtype": "i4", "shape": [0, 3], "maxshape": [null, 3],
+                "layout": "chunked", "chunks": [2, 3], "values": []
+            },
+            {
+                "name": "grid2d", "dtype": "i4", "shape": [3, 4], "maxshape": [null, null],
+                "layout": "chunked", "chunks": [2, 2],
+                "values": [1, 99, 3, 0, 4, 5, 6, 0, 10, 11, 12, 13]
+            },
+            {
+                "name": "no_fill_ds", "dtype": "f4", "shape": [4],
+                "layout": "chunked", "chunks": [2], "fill_time": "never",
+                "values": [1.0, 2.0, 3.0, 4.0]
+            },
+            {
+                "name": "added", "dtype": "i4", "shape": [3],
+                "layout": "chunked", "chunks": [3], "values": [7, 8, 9]
+            }
+        ]
+    })
+}
+
+/// Specialty datatypes (Opaque tag edge lengths, padded Compound, Enum, Array, Bitfield),
+/// fill/alloc policies, and hard/soft links.
+fn specialty_udts(dir: &Path) -> Value {
+    let i32_le = Datatype::FixedPoint {
+        size: 4,
+        signed: true,
+        byte_order: ByteOrder::LittleEndian,
+    };
+    let enum_dt = Datatype::Enum {
+        base: Box::new(Datatype::FixedPoint {
+            size: 1,
+            signed: false,
+            byte_order: ByteOrder::LittleEndian,
+        }),
+        members: vec![
+            EnumMember {
+                name: "LOW".into(),
+                value: vec![0],
+            },
+            EnumMember {
+                name: "HIGH".into(),
+                value: vec![1],
+            },
+        ],
+    };
+    let opq_tag_max = "t".repeat(247);
+    let comp_dt = Datatype::Compound {
+        size: 12,
+        fields: vec![
+            CompoundField {
+                name: "id".into(),
+                byte_offset: 0,
+                datatype: i32_le.clone(),
+            },
+            CompoundField {
+                name: "tag".into(),
+                byte_offset: 4,
+                datatype: Datatype::Opaque {
+                    size: 3,
+                    tag: "abc".into(),
+                },
+            },
+            CompoundField {
+                name: "val".into(),
+                byte_offset: 8,
+                datatype: i32_le.clone(),
+            },
+        ],
+    };
+    let mut comp_bytes = Vec::new();
+    comp_bytes.extend_from_slice(&7_i32.to_le_bytes());
+    comp_bytes.extend_from_slice(&[0x0a, 0x0b, 0x0c, 0x00]);
+    comp_bytes.extend_from_slice(&42_i32.to_le_bytes());
+
+    let arr_dt = Datatype::Array {
+        base: Box::new(i32_le.clone()),
+        dims: vec![2],
+    };
+    let arr_bytes: Vec<u8> = [11_i32, 22, 33, 44]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+
+    let builder = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::new(
+                "opq0",
+                Datatype::Opaque {
+                    size: 2,
+                    tag: String::new(),
+                },
+                vec![1],
+            )
+            .raw_data(vec![0xaa, 0xbb]),
+        )
+        .dataset(
+            DatasetBuilder::new(
+                "opq7",
+                Datatype::Opaque {
+                    size: 2,
+                    tag: "1234567".into(),
+                },
+                vec![1],
+            )
+            .raw_data(vec![0x01, 0x02]),
+        )
+        .dataset(
+            DatasetBuilder::new(
+                "opq247",
+                Datatype::Opaque {
+                    size: 2,
+                    tag: opq_tag_max,
+                },
+                vec![1],
+            )
+            .raw_data(vec![0xde, 0xad]),
+        )
+        .dataset(DatasetBuilder::new("status", enum_dt, vec![2]).raw_data(vec![0_u8, 1]))
+        .dataset(DatasetBuilder::new("record", comp_dt, vec![1]).raw_data(comp_bytes))
+        .dataset(DatasetBuilder::new("vec2", arr_dt, vec![2]).raw_data(arr_bytes))
+        .dataset(
+            DatasetBuilder::typed_data("early_always", vec![3], &[5_i32, 6, 7])
+                .unwrap()
+                .fill_time(FillTime::Always)
+                .alloc_time(AllocTime::Early),
+        )
+        .dataset(DatasetBuilder::typed_data("target", vec![2], &[10_i32, 20]).unwrap())
+        .link(LinkBuilder::hard("hard_alias", "target"))
+        .link(LinkBuilder::soft("soft_alias", "/target"));
+
+    write_file(dir, "specialty_udts.h5", builder);
+    json!({
+        "path": "specialty_udts.h5",
+        "kind": "hdf5",
+        "datasets": [
+            {"name": "opq0", "dtype": "opaque", "shape": [1], "opaque_hex": ["aabb"]},
+            {"name": "opq7", "dtype": "opaque", "shape": [1], "opaque_hex": ["0102"]},
+            {"name": "opq247", "dtype": "opaque", "shape": [1], "opaque_hex": ["dead"]},
+            {"name": "status", "dtype": "enum", "shape": [2], "values": [0, 1]},
+            {"name": "record", "dtype": "compound", "shape": [1], "check_values": false},
+            {"name": "vec2", "shape": [2, 2], "array_values": [[11, 22], [33, 44]]},
+            {"name": "early_always", "dtype": "i4", "shape": [3], "fill_time": "always", "values": [5, 6, 7]},
+            {"name": "hard_alias", "dtype": "i4", "shape": [2], "values": [10, 20]},
+            {"name": "soft_alias", "dtype": "i4", "shape": [2], "values": [10, 20]}
+        ]
+    })
+}
+
+#[test]
+fn invalid_writer_definitions_are_rejected_before_emitting_bytes() {
+    // Embedded NUL in dataset name.
+    let nul_err = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed::<i32>("bad\0name", vec![2]))
+        .into_plan();
+    assert!(
+        nul_err.is_err(),
+        "NUL byte in dataset name must be rejected"
+    );
+
+    // Rank 33 exceeds HDF5_MAX_RANK (32).
+    let rank_err = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed::<i32>("too_deep", vec![1; 33]))
+        .into_plan();
+    assert!(rank_err.is_err(), "rank 33 must be rejected");
+
+    // Opaque tag > 247 bytes must be rejected before emitting file bytes.
+    let opq_err = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::new(
+                "opq_bad",
+                Datatype::Opaque {
+                    size: 1,
+                    tag: "x".repeat(248),
+                },
+                vec![1],
+            )
+            .raw_data(vec![0]),
+        )
+        .into_plan()
+        .and_then(|plan| plan.encode(WriteOptions::default()));
+    assert!(opq_err.is_err(), "opaque tag > 247 bytes must be rejected");
+
+    // Overlapping compound fields must be rejected before emitting file bytes.
+    let i32_le = Datatype::FixedPoint {
+        size: 4,
+        signed: true,
+        byte_order: ByteOrder::LittleEndian,
+    };
+    let overlap_dt = Datatype::Compound {
+        size: 6,
+        fields: vec![
+            CompoundField {
+                name: "a".into(),
+                byte_offset: 0,
+                datatype: i32_le.clone(),
+            },
+            CompoundField {
+                name: "b".into(),
+                byte_offset: 2,
+                datatype: i32_le,
+            },
+        ],
+    };
+    let overlap_err = Hdf5Builder::new()
+        .dataset(DatasetBuilder::new("overlap", overlap_dt, vec![1]).raw_data(vec![0; 6]))
+        .into_plan()
+        .and_then(|plan| plan.encode(WriteOptions::default()));
+    assert!(
+        overlap_err.is_err(),
+        "overlapping compound fields must be rejected"
+    );
+}
+
 #[test]
 #[ignore = "requires python with h5py; run scripts/validate-writer-output.sh"]
 fn hdf5_files_validate_against_libhdf5() {
@@ -339,6 +627,8 @@ fn hdf5_files_validate_against_libhdf5() {
         strings(dir.path()),
         resizable(dir.path()),
         fillvalue(dir.path()),
+        streaming_and_appender(dir.path()),
+        specialty_udts(dir.path()),
     ];
     run_validator(dir.path(), json!({"files": files}));
 }

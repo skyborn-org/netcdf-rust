@@ -17,13 +17,14 @@ def _nc4_fixtures() -> list[pathlib.Path]:
     nc4_dir = TESTDATA_DIR / "netcdf4"
     if not nc4_dir.is_dir():
         return []
-    # Skip szip / user-defined edge fixtures, legacy nc4_groups.nc, and
-    # nc4_descendant_unlimited.nc (where libnetcdf 4.10.1 reads uninitialized trailing
-    # zero padding on multi-unlimited HDF5 dims differently from HDF5 fill values).
+    # Skip user-defined edge fixtures where netCDF4-python errors or emits
+    # different enum/compound types, legacy nc4_groups.nc (where libnetcdf
+    # 4.10.x resolves root dim as time=3 instead of x=5), and
+    # nc4_descendant_unlimited.nc (multi-unlimited HDF5 fill vs trailing zero
+    # padding in libnetcdf 4.10.x). nc4_szip.nc passes parity directly.
     excluded = {
         "nc4_descendant_unlimited.nc",
         "nc4_groups.nc",
-        "nc4_szip.nc",
         "nc4_user_attribute_values.nc",
         "nc4_user_typed_attributes.nc",
     }

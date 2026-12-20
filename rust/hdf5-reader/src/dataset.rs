@@ -1077,6 +1077,7 @@ impl Dataset {
                 context.context.superblock.offset_size,
                 context.context.superblock.length_size,
                 Some(context.context.filter_registry.as_ref()),
+                context.context.security_limits.max_attrs_per_object,
             )?;
             if !has_header_fill_value {
                 let fallback = extract_attr_fill_value(
@@ -1373,13 +1374,14 @@ impl Dataset {
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
         let decoded = if let Some(ref pipeline) = self.filters {
             let mut out = Vec::new();
-            filters::apply_pipeline_into(
+            filters::apply_pipeline_into_with_security(
                 raw,
                 &pipeline.filters,
                 filter_mask,
                 elem_size,
                 Some(&self.filter_registry),
                 Some(filter_output_limit),
+                Some(&self.context.security_limits),
                 &mut out,
             )?;
             if out.len() != expected_len {
@@ -1691,6 +1693,7 @@ impl Dataset {
             self.offset_size(),
             self.length_size(),
             Some(self.context.filter_registry.as_ref()),
+            self.context.security_limits.max_attrs_per_object,
         )?;
         Ok(self.attributes.get_or_init(|| parsed.into()))
     }
@@ -1793,6 +1796,7 @@ impl Dataset {
                     )));
                 }
 
+                self.check_vlen_element_limit(count)?;
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let start = i * elem_size;
@@ -1820,6 +1824,7 @@ impl Dataset {
                     )));
                 }
 
+                self.check_vlen_element_limit(count)?;
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -1860,6 +1865,7 @@ impl Dataset {
                     )));
                 }
 
+                self.check_vlen_element_limit(count)?;
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -1876,6 +1882,17 @@ impl Dataset {
         }
     }
 
+    fn check_vlen_element_limit(&self, count: usize) -> Result<()> {
+        let max_vlen = self.context.security_limits.max_vlen_elements;
+        if count > max_vlen {
+            return Err(Error::ResourceLimit(format!(
+                "vlen string dataset '{}' has {count} elements, exceeding max_vlen_elements ({max_vlen})",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Total number of elements in the dataset.
     pub fn num_elements(&self) -> Result<u64> {
         Ok(self.dataspace.num_elements()?)
@@ -1884,7 +1901,10 @@ impl Dataset {
     /// Refuse a read of `elements` elements whose decoded bytes exceed the
     /// file's read limit, before anything is allocated for it.
     pub(crate) fn check_read_budget(&self, elements: u64) -> Result<()> {
-        let limit = self.context.max_read_bytes;
+        let limit = self
+            .context
+            .max_read_bytes
+            .min(self.context.security_limits.max_total_alloc_bytes);
         if limit == usize::MAX {
             return Ok(());
         }
@@ -4041,13 +4061,14 @@ impl Dataset {
             if let Some(ref pipeline) = self.filters {
                 return CHUNK_DECODE_BUF.with(|cell| {
                     let mut buf = cell.borrow_mut();
-                    filters::apply_pipeline_into(
+                    filters::apply_pipeline_into_with_security(
                         raw,
                         &pipeline.filters,
                         entry.filter_mask,
                         elem_size,
                         Some(&self.filter_registry),
                         Some(filter_output_limit),
+                        Some(&self.context.security_limits),
                         &mut buf,
                     )?;
                     validate_decoded_chunk_len(entry, chunk_shape, elem_size, buf.len())?;
@@ -4122,17 +4143,26 @@ impl Dataset {
 
             if let Some(ref pipeline) = self.filters {
                 let mut decoded = Vec::new();
-                filters::apply_pipeline_into(
+                filters::apply_pipeline_into_with_security(
                     raw,
                     &pipeline.filters,
                     entry.filter_mask,
                     elem_size,
                     Some(&self.filter_registry),
                     Some(filter_output_limit),
+                    Some(&self.context.security_limits),
                     &mut decoded,
                 )?;
+                self.context
+                    .security_state
+                    .try_reserve_alloc(decoded.len(), &self.context.security_limits)
+                    .map_err(Error::ResourceLimit)?;
                 Ok(decoded)
             } else {
+                self.context
+                    .security_state
+                    .try_reserve_alloc(raw.len(), &self.context.security_limits)
+                    .map_err(Error::ResourceLimit)?;
                 Ok(raw.to_vec())
             }
         })
@@ -6323,6 +6353,8 @@ mod tests {
             file_space_info: None,
             base_dir: None,
             allow_vds_absolute_paths: false,
+            security_limits: crate::SecurityLimits::default(),
+            security_state: Arc::new(crate::SecurityState::new()),
             sohm_table: OnceLock::new(),
             full_file_cache: OnceLock::new(),
         })
