@@ -6,6 +6,7 @@ pub mod advice;
 pub mod consistency;
 pub mod fs_detect;
 pub mod locking;
+pub mod path;
 pub mod reader;
 pub mod registry;
 pub mod retry;
@@ -28,6 +29,13 @@ pub use fs_detect::{
 pub use locking::{
     acquire_advisory_lock, parse_hdf5_file_locking_env, resolve_file_locking_mode,
     AdvisoryLockGuard, FileLockingMode, LockSyscalls, HDF5_USE_FILE_LOCKING_ENV,
+};
+pub use path::{
+    display_clean_path, is_windows_extended_prefix_utf16, is_windows_transient_lock_code,
+    is_windows_transient_lock_error, normalize_open_path, normalize_windows_path_utf16,
+    open_options_for_path, open_readonly_shared, replace_file_with_retry,
+    replace_file_with_retry_fn, strip_windows_extended_prefix_str, AtomicReplacePolicy,
+    WINDOWS_EXTENDED_PATH_THRESHOLD_UTF16, WINDOWS_FILE_SHARE_ALL,
 };
 pub use reader::{guard_mmap_file, FileOpenPolicy, MmapGuards, PositionalReader};
 pub use registry::{

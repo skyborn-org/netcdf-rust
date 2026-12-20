@@ -40,7 +40,8 @@ pub use model::{
     DapEnumDef, DapEnumMember, DapGroup, DapPrimitive, DapStructRecord, DapVar, DapVarKind,
 };
 pub use transport::{
-    AuthConfig, DapRequest, DapResponse, DapTransport, HttpClientConfig, HttpMethod, RetryPolicy,
+    execute_with_retry, parse_content_length_value, parse_content_range_header, AuthConfig,
+    DapRequest, DapResponse, DapTransport, HttpClientConfig, HttpMethod, RetryPolicy,
     RetryingTransport, StdHttpTransport,
 };
 pub use url::{encode_dap2_ce, encode_dap4_ce, DapVersion, ParsedUrl};

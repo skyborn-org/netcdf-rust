@@ -148,6 +148,20 @@ impl StorageBuffer {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Return a zero-copy sub-slice view of `rel_start..rel_start + len` within this buffer.
+    pub fn slice(&self, rel_start: usize, len: usize) -> Result<Self> {
+        check_slice_range(self.len, rel_start, len)?;
+        let start = self
+            .start
+            .checked_add(rel_start)
+            .ok_or(Error::OffsetOutOfBounds(rel_start as u64))?;
+        Ok(Self {
+            backing: self.backing.clone(),
+            start,
+            len,
+        })
+    }
 }
 
 impl AsRef<[u8]> for StorageBuffer {
@@ -362,7 +376,7 @@ fn checked_in_memory_range(total_len: usize, offset: u64, len: usize) -> Result<
     Ok(start)
 }
 
-fn check_storage_range(total_len: u64, offset: u64, len: usize) -> Result<u64> {
+pub(crate) fn check_storage_range(total_len: u64, offset: u64, len: usize) -> Result<u64> {
     let needed = u64::try_from(len).map_err(|_| Error::OffsetOutOfBounds(offset))?;
     let end = offset
         .checked_add(needed)
@@ -1277,14 +1291,114 @@ pub struct BlockCacheStorage {
     state: Mutex<BlockCacheState>,
 }
 
-struct BlockCacheState {
+pub(crate) struct BlockLruCore {
     cache: LruCache<u64, Arc<[u8]>>,
-    in_flight: HashMap<u64, Arc<InFlightSignal>>,
     current_bytes: usize,
     hits: u64,
     misses: u64,
     inserts: u64,
     evictions: u64,
+}
+
+impl BlockLruCore {
+    pub(crate) fn new(max_blocks: NonZeroUsize) -> Self {
+        Self {
+            cache: LruCache::new(max_blocks),
+            current_bytes: 0,
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            evictions: 0,
+        }
+    }
+
+    pub(crate) fn get_hit(&mut self, block_index: u64) -> Option<Arc<[u8]>> {
+        let block = self.cache.get(&block_index).cloned()?;
+        self.hits = self.hits.saturating_add(1);
+        Some(block)
+    }
+
+    pub(crate) fn record_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+    }
+
+    pub(crate) fn insert(&mut self, block_index: u64, block: Arc<[u8]>, max_blocks: usize) {
+        if let Some(replaced) = self.cache.peek(&block_index) {
+            self.current_bytes = self.current_bytes.saturating_sub(replaced.len());
+        } else {
+            while self.cache.len() >= max_blocks && !self.cache.is_empty() {
+                if let Some((_, evicted)) = self.cache.pop_lru() {
+                    self.current_bytes = self.current_bytes.saturating_sub(evicted.len());
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+            }
+        }
+        self.current_bytes = self.current_bytes.saturating_add(block.len());
+        self.inserts = self.inserts.saturating_add(1);
+        self.cache.put(block_index, block);
+    }
+
+    pub(crate) fn stats(&self, block_size: usize, max_blocks: usize) -> BlockCacheStats {
+        BlockCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            inserts: self.inserts,
+            evictions: self.evictions,
+            current_bytes: self.current_bytes,
+            entries: self.cache.len(),
+            block_size,
+            max_blocks,
+        }
+    }
+}
+
+pub(crate) fn block_fetch_range(
+    block_index: u64,
+    block_size: usize,
+    total_len: u64,
+) -> Result<(u64, usize)> {
+    let block_start = block_index
+        .checked_mul(block_size as u64)
+        .ok_or(Error::OffsetOutOfBounds(u64::MAX))?;
+    let remaining = total_len.saturating_sub(block_start);
+    let read_len = block_size.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+    Ok((block_start, read_len))
+}
+
+pub(crate) fn compute_block_copy_span(
+    block_size: u64,
+    block_index: u64,
+    block_len: usize,
+    offset: u64,
+    end: u64,
+    last_block: u64,
+) -> Result<(usize, usize)> {
+    let block_start = block_index
+        .checked_mul(block_size)
+        .ok_or(Error::OffsetOutOfBounds(offset))?;
+    let block_end = block_start
+        .checked_add(block_len as u64)
+        .ok_or(Error::OffsetOutOfBounds(offset))?;
+    let copy_start = offset.max(block_start);
+    let expected_end = end.min(block_start.saturating_add(block_size));
+    let copy_end = expected_end.min(block_end);
+    if copy_end < copy_start || (block_index < last_block && block_end < expected_end) {
+        return Err(Error::UnexpectedEof {
+            offset: block_end,
+            needed: expected_end.saturating_sub(copy_start),
+            available: copy_end.saturating_sub(copy_start),
+        });
+    }
+    let src_start =
+        usize::try_from(copy_start - block_start).map_err(|_| Error::OffsetOutOfBounds(offset))?;
+    let copy_len =
+        usize::try_from(copy_end - copy_start).map_err(|_| Error::OffsetOutOfBounds(offset))?;
+    Ok((src_start, copy_len))
+}
+
+struct BlockCacheState {
+    lru: BlockLruCore,
+    in_flight: HashMap<u64, Arc<InFlightSignal>>,
 }
 
 struct BlockInFlightGuard<'a> {
@@ -1314,13 +1428,8 @@ impl BlockCacheStorage {
             block_size,
             max_blocks,
             state: Mutex::new(BlockCacheState {
-                cache: LruCache::new(max_blocks),
+                lru: BlockLruCore::new(max_blocks),
                 in_flight: HashMap::new(),
-                current_bytes: 0,
-                hits: 0,
-                misses: 0,
-                inserts: 0,
-                evictions: 0,
             }),
         }
     }
@@ -1333,30 +1442,22 @@ impl BlockCacheStorage {
     /// Return current cache statistics.
     pub fn stats(&self) -> BlockCacheStats {
         let state = self.state.lock();
-        BlockCacheStats {
-            hits: state.hits,
-            misses: state.misses,
-            inserts: state.inserts,
-            evictions: state.evictions,
-            current_bytes: state.current_bytes,
-            entries: state.cache.len(),
-            block_size: self.block_size.get(),
-            max_blocks: self.max_blocks.get(),
-        }
+        state
+            .lru
+            .stats(self.block_size.get(), self.max_blocks.get())
     }
 
     fn read_block(&self, block_index: u64) -> Result<Arc<[u8]>> {
         loop {
             let waiter = {
                 let mut state = self.state.lock();
-                if let Some(block) = state.cache.get(&block_index).cloned() {
-                    state.hits += 1;
+                if let Some(block) = state.lru.get_hit(block_index) {
                     return Ok(block);
                 }
                 if let Some(signal) = state.in_flight.get(&block_index) {
                     Arc::clone(signal)
                 } else {
-                    state.misses += 1;
+                    state.lru.record_miss();
                     let signal = Arc::new(InFlightSignal::new());
                     state.in_flight.insert(block_index, Arc::clone(&signal));
                     drop(state);
@@ -1376,30 +1477,22 @@ impl BlockCacheStorage {
     }
 
     fn fetch_and_insert_block(&self, block_index: u64) -> Result<Arc<[u8]>> {
-        let block_size = self.block_size.get();
-        let block_start = block_index
-            .checked_mul(block_size as u64)
-            .ok_or(Error::OffsetOutOfBounds(u64::MAX))?;
-        let remaining = self.inner.len().saturating_sub(block_start);
-        let read_len = block_size.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let (block_start, read_len) =
+            block_fetch_range(block_index, self.block_size.get(), self.inner.len())?;
         let bytes = self.inner.read_range(block_start, read_len)?;
+        if bytes.len() != read_len {
+            return Err(Error::UnexpectedEof {
+                offset: block_start,
+                needed: read_len as u64,
+                available: bytes.len() as u64,
+            });
+        }
         let block = Arc::<[u8]>::from(bytes.as_ref());
 
         let mut state = self.state.lock();
-        if let Some(replaced) = state.cache.peek(&block_index) {
-            state.current_bytes = state.current_bytes.saturating_sub(replaced.len());
-        } else {
-            while state.cache.len() >= self.max_blocks.get() && !state.cache.is_empty() {
-                if let Some((_, evicted)) = state.cache.pop_lru() {
-                    state.current_bytes = state.current_bytes.saturating_sub(evicted.len());
-                    state.evictions += 1;
-                }
-            }
-        }
-
-        state.current_bytes += block.len();
-        state.inserts += 1;
-        state.cache.put(block_index, block.clone());
+        state
+            .lru
+            .insert(block_index, block.clone(), self.max_blocks.get());
         Ok(block)
     }
 }
@@ -1506,28 +1599,14 @@ impl BlockCacheStorage {
         end: u64,
         last_block: u64,
     ) -> Result<(usize, usize)> {
-        let block_size = self.block_size.get() as u64;
-        let block_start = block_index
-            .checked_mul(block_size)
-            .ok_or(Error::OffsetOutOfBounds(offset))?;
-        let block_end = block_start
-            .checked_add(block_len as u64)
-            .ok_or(Error::OffsetOutOfBounds(offset))?;
-        let copy_start = offset.max(block_start);
-        let expected_end = end.min(block_start.saturating_add(block_size));
-        let copy_end = expected_end.min(block_end);
-        if copy_end < copy_start || (block_index < last_block && block_end < expected_end) {
-            return Err(Error::UnexpectedEof {
-                offset: block_end,
-                needed: expected_end.saturating_sub(copy_start),
-                available: copy_end.saturating_sub(copy_start),
-            });
-        }
-        let src_start = usize::try_from(copy_start - block_start)
-            .map_err(|_| Error::OffsetOutOfBounds(offset))?;
-        let copy_len =
-            usize::try_from(copy_end - copy_start).map_err(|_| Error::OffsetOutOfBounds(offset))?;
-        Ok((src_start, copy_len))
+        compute_block_copy_span(
+            self.block_size.get() as u64,
+            block_index,
+            block_len,
+            offset,
+            end,
+            last_block,
+        )
     }
 
     fn verify_complete_read(offset: u64, written: usize, expected: usize) -> Result<()> {

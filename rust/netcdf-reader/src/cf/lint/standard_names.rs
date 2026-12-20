@@ -108,7 +108,7 @@ impl StandardNameTable {
 
     /// Read and parse a CF Standard Name Table XML file from disk.
     pub fn from_xml_path(path: impl AsRef<Path>) -> Result<Self> {
-        let content = fs::read_to_string(path)?;
+        let content = fs::read_to_string(io_guard::normalize_open_path(path.as_ref()))?;
         Self::from_xml(&content)
     }
 

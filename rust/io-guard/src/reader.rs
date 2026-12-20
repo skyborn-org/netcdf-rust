@@ -14,6 +14,7 @@ use crate::fs_detect::{
 use crate::locking::{
     acquire_advisory_lock, resolve_file_locking_mode, AdvisoryLockGuard, FileLockingMode,
 };
+use crate::path::{display_clean_path, open_readonly_shared};
 use crate::registry::{global_registry, AccessMode, FileAccessLease};
 use crate::retry::{
     open_file_with_retry, read_exact_at_uninit_with_policy, read_exact_at_with_policy,
@@ -91,7 +92,7 @@ impl PositionalReader {
             apply_file_open_advice(&file, policy.cache_advice);
         }
         let path_display = path
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(display_clean_path)
             .unwrap_or_else(|| "<fd>".to_string());
         let access_lease =
             global_registry().acquire(meta.file_id, AccessMode::Read, path_display.clone())?;
@@ -253,7 +254,7 @@ impl PositionalReader {
             return Ok(());
         };
         // Single open attempt per callback; `retry_io_with_sleep` owns the unified retry budget.
-        let reopened = Arc::new(File::open(path)?);
+        let reopened = Arc::new(open_readonly_shared(path)?);
         let meta = read_open_metadata(&reopened, Some(path))?;
         // `verify_against` guarantees `(dev, ino)` match, so `self._access_lease` stays valid.
         self.snapshot
@@ -329,7 +330,7 @@ pub fn guard_mmap_file(
     let meta = read_open_metadata(&file, path)?;
     let filesystem_kind = detect_filesystem_for_file(&file, path);
     let display = path
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(display_clean_path)
         .unwrap_or_else(|| "<fd>".to_string());
     let access_lease = global_registry().acquire(meta.file_id, AccessMode::Read, display)?;
     let lock_guard = acquire_advisory_lock(file, locking_mode, false)?;

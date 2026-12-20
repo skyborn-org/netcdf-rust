@@ -274,8 +274,13 @@ class FileHandlePool:
                 self._handles.pop(key, None)
 
     def discard(self, path: str) -> None:
+        norm = os.path.normcase(os.path.normpath(path))
         with self._lock:
-            for key in [k for k in self._handles if k[0] == path]:
+            for key in [
+                k
+                for k in self._handles
+                if k[0] == path or os.path.normcase(os.path.normpath(k[0])) == norm
+            ]:
                 entry = self._handles.pop(key)
                 self._unpin_entry_locked(entry)
 
@@ -523,8 +528,12 @@ class NetcdfRustDataStore(AbstractDataStore):
         identity: _FileIdentity | None
         handle_key: _HandleKey | None
         is_archive_spec = False
+        is_remote = False
         if isinstance(filename_or_obj, (str, os.PathLike)):
+            from .remote import is_remote_url
+
             path_cand = os.fspath(filename_or_obj)
+            is_remote = isinstance(path_cand, str) and is_remote_url(path_cand)
             lower_cand = path_cand.lower()
             is_archive_spec = (
                 member is not None
@@ -533,7 +542,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                 or lower_cand.endswith(_ARCHIVE_SUFFIXES)
                 or ("::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand))
             )
-        if isinstance(filename_or_obj, (str, os.PathLike)) and not is_archive_spec:
+        if isinstance(filename_or_obj, (str, os.PathLike)) and not is_archive_spec and not is_remote:
             source_path = os.fspath(filename_or_obj)
             pool = FileHandlePool(max_open_files=max_open_files) if max_open_files is not None else _POOL
             handle, identity, handle_key = pool.acquire_pinned(
@@ -833,6 +842,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             pos = filename_or_obj.tell()
             with filename_or_obj.getbuffer() as view:
                 return _is_supported_magic(view[pos : pos + 264].tobytes())
+        if callable(getattr(filename_or_obj, "read_range", None)):
+            return any(hasattr(filename_or_obj, attr) for attr in ("total_len", "size", "length", "__len__"))
         if callable(getattr(filename_or_obj, "read", None)):
             if callable(getattr(filename_or_obj, "seek", None)) and callable(
                 getattr(filename_or_obj, "tell", None)
@@ -848,6 +859,16 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         if not isinstance(filename_or_obj, (str, os.PathLike)):
             return False
         path_str = os.fspath(filename_or_obj)
+        from .remote import is_remote_url
+
+        if isinstance(path_str, str) and is_remote_url(path_str):
+            base_url = path_str.split("?", 1)[0].split("#", 1)[0].lower()
+            _, url_ext = os.path.splitext(base_url)
+            return (
+                url_ext in _NETCDF_EXTENSIONS
+                or base_url.endswith(_COMPRESSED_NETCDF_SUFFIXES)
+                or base_url.endswith(_ARCHIVE_SUFFIXES)
+            )
         if "::" in path_str and "://" not in path_str and not os.path.exists(path_str):
             outer_path, _member = path_str.split("::", 1)
             path_str = outer_path

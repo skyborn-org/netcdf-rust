@@ -538,7 +538,7 @@ pub fn list_archive_members(
     max_archive_bytes: Option<usize>,
 ) -> Result<Vec<ArchiveMemberInfo>> {
     let path_ref = path.as_ref();
-    let file = File::open(path_ref)?;
+    let file = io_guard::open_readonly_shared(path_ref)?;
     let storage: DynStorage = Arc::new(FileStorage::from_file(file)?);
     let max_bytes = resolve_max_archive_bytes(max_archive_bytes);
     let kind = detect_storage_container(&storage)?;

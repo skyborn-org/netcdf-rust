@@ -10,10 +10,20 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-/// HTTP method used by DAP requests.
+/// HTTP method used by DAP and range-request operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
+    Head,
+}
+
+impl HttpMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+        }
+    }
 }
 
 /// Outgoing DAP HTTP request.
@@ -29,6 +39,15 @@ impl DapRequest {
     pub fn get(url: impl Into<String>, timeout: Duration) -> Self {
         Self {
             method: HttpMethod::Get,
+            url: url.into(),
+            headers: Vec::new(),
+            timeout,
+        }
+    }
+
+    pub fn head(url: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            method: HttpMethod::Head,
             url: url.into(),
             headers: Vec::new(),
             timeout,
@@ -412,7 +431,11 @@ impl StdHttpTransport {
             }
         }
 
-        let mut raw_req = format!("GET {} HTTP/1.1\r\n", url.request_target());
+        let mut raw_req = format!(
+            "{} {} HTTP/1.1\r\n",
+            request.method.as_str(),
+            url.request_target()
+        );
         for (k, v) in &headers {
             validate_header_pair(k, v)?;
             raw_req.push_str(k);
@@ -425,7 +448,7 @@ impl StdHttpTransport {
         stream.write_all(raw_req.as_bytes())?;
         stream.flush()?;
 
-        read_http_response(&mut stream, limits)
+        read_http_response(&mut stream, limits, request.method == HttpMethod::Head)
     }
 
     fn execute_with_redirects(
@@ -583,7 +606,59 @@ fn validate_header_pair(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_http_response(stream: &mut impl Read, limits: &DapLimits) -> Result<DapResponse> {
+/// Parse an HTTP `Content-Range` header such as `bytes 0-1023/4096`, `bytes 0-0/*`,
+/// or `bytes */4096`.
+///
+/// Returns `Some((range_inclusive, total_len))` when syntactically valid in the
+/// `bytes` unit, or `None` otherwise.
+pub fn parse_content_range_header(value: &str) -> Option<(Option<(u64, u64)>, Option<u64>)> {
+    let trimmed = value.trim();
+    let rest = trimmed.strip_prefix("bytes ")?;
+    let (span_part, total_part) = rest.split_once('/')?;
+    let total_str = total_part.trim();
+    let total = if total_str == "*" {
+        None
+    } else if !total_str.is_empty() && total_str.bytes().all(|b| b.is_ascii_digit()) {
+        Some(total_str.parse::<u64>().ok()?)
+    } else {
+        return None;
+    };
+    let span_str = span_part.trim();
+    let span = if span_str == "*" {
+        None
+    } else {
+        let (start_s, end_s) = span_str.split_once('-')?;
+        if start_s.is_empty()
+            || end_s.is_empty()
+            || !start_s.bytes().all(|b| b.is_ascii_digit())
+            || !end_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let start = start_s.parse::<u64>().ok()?;
+        let end = end_s.parse::<u64>().ok()?;
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    };
+    Some((span, total))
+}
+
+/// Parse an HTTP `Content-Length` header value strictly as ASCII digits.
+pub fn parse_content_length_value(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn read_http_response(
+    stream: &mut impl Read,
+    limits: &DapLimits,
+    skip_body: bool,
+) -> Result<DapResponse> {
     let mut buf = Vec::with_capacity(4096);
     let mut temp = [0u8; 4096];
     let mut scan_from = 0usize;
@@ -665,7 +740,9 @@ fn read_http_response(stream: &mut impl Read, limits: &DapLimits) -> Result<DapR
         inner: stream,
     };
 
-    let body = if is_chunked {
+    let body = if skip_body || matches!(status, 204 | 304) {
+        Vec::new()
+    } else if is_chunked {
         read_chunked_body(&mut reader, limits, headers.len())?
     } else if let Some(len) = content_length {
         limits.check_response_bytes(len)?;
@@ -727,15 +804,8 @@ fn parse_content_length(headers: &[(String, String)]) -> Result<Option<u64>> {
         if !k.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        let s = v.trim();
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::InvalidPayload(format!(
-                "invalid Content-Length header '{v}'"
-            )));
-        }
-        let val = s
-            .parse::<u64>()
-            .map_err(|_| Error::InvalidPayload(format!("invalid Content-Length header '{v}'")))?;
+        let val = parse_content_length_value(v)
+            .ok_or_else(|| Error::InvalidPayload(format!("invalid Content-Length header '{v}'")))?;
         if let Some(prev) = parsed {
             if prev != val {
                 return Err(Error::InvalidPayload(format!(

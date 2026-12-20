@@ -14,6 +14,7 @@ mod streaming;
 pub use chunking::{
     ChunkPlanSummary, ChunkPolicy, ChunkingConfig, NcoChunkMap, NcoChunkPolicy, StorageClass,
 };
+pub use io_guard::{replace_file_with_retry, AtomicReplacePolicy};
 pub use layout::{LayoutHints, LayoutPaddingReport};
 pub use streaming::{StreamingNcSchema, StreamingNetcdfWriter};
 

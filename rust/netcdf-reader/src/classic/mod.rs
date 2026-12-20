@@ -11,6 +11,7 @@ pub mod variable;
 
 use std::fs::File;
 use std::path::Path;
+#[cfg(not(target_os = "windows"))]
 use std::sync::Arc;
 
 use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards};
@@ -33,14 +34,29 @@ pub struct ClassicFile {
 }
 
 impl ClassicFile {
-    /// Open a classic NetCDF file from disk using memory-mapping.
+    /// Open a classic NetCDF file from disk.
+    ///
+    /// On Windows this uses positional reads with `FILE_SHARE_*` flags so
+    /// concurrent atomic overwrites never hit sharing/access violations from an
+    /// active memory mapping.
     pub fn open(path: &Path, format: NcFormat) -> Result<Self> {
-        let file = Arc::new(File::open(path)?);
-        let guards =
-            io_guard::guard_mmap_file(Arc::clone(&file), Some(path), FileOpenPolicy::default())?;
-        // SAFETY: read-only mapping; caller must not modify the file concurrently.
-        let mmap = unsafe { Mmap::map(file.as_ref())? };
-        Self::from_mmap_with_guards(mmap, guards, format)
+        let file = io_guard::open_readonly_shared(path)?;
+        #[cfg(target_os = "windows")]
+        {
+            Self::from_file_with_policy(file, Some(path), format, FileOpenPolicy::default())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let file = Arc::new(file);
+            let guards = io_guard::guard_mmap_file(
+                Arc::clone(&file),
+                Some(path),
+                FileOpenPolicy::default(),
+            )?;
+            // SAFETY: read-only mapping; caller must not modify the file concurrently.
+            let mmap = unsafe { Mmap::map(file.as_ref())? };
+            Self::from_mmap_with_guards(mmap, guards, format)
+        }
     }
 
     /// Open a classic NetCDF file from an existing memory map with access/lock guards.

@@ -130,6 +130,21 @@ def open_handle(
     eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
+        from .remote import is_remote_url, open_remote
+
+        if isinstance(path_str, str) and is_remote_url(path_str):
+            handle = open_remote(
+                path_str,
+                chunk_cache_bytes=eff_cache,
+                chunk_cache_slots=eff_slots,
+                lossy_metadata=eff_lossy,
+                max_read_bytes=eff_max_read,
+                num_threads=eff_threads,
+                chunk_cache_preemption=eff_w0,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
+            )
+            return handle, None
         handle = NcFileHandle.open(
             path_str,
             chunk_cache_bytes=eff_cache,
@@ -153,6 +168,23 @@ def open_handle(
         return (
             NcFileHandle.from_bytes(
                 raw,
+                chunk_cache_bytes=eff_cache,
+                chunk_cache_slots=eff_slots,
+                lossy_metadata=eff_lossy,
+                max_read_bytes=eff_max_read,
+                num_threads=eff_threads,
+                chunk_cache_preemption=eff_w0,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
+            ),
+            None,
+        )
+    from .remote import is_range_reader_obj, open_remote
+
+    if is_range_reader_obj(filename_or_obj):
+        return (
+            open_remote(
+                filename_or_obj,
                 chunk_cache_bytes=eff_cache,
                 chunk_cache_slots=eff_slots,
                 lossy_metadata=eff_lossy,
@@ -511,9 +543,31 @@ class NetcdfDataset:
             io_max_retries=io_max_retries,
             retry_estale=retry_estale,
         )
+        self._init_from_handle(handle, source_path=source_path, group=group)
+
+    @classmethod
+    def _from_handle(
+        cls,
+        handle: NcFileHandle,
+        *,
+        source_path: str | None,
+        group: str | None = None,
+    ) -> NetcdfDataset:
+        ds = cls.__new__(cls)
+        ds._init_from_handle(handle, source_path=source_path, group=group)
+        return ds
+
+    def _init_from_handle(
+        self,
+        handle: NcFileHandle,
+        *,
+        source_path: str | None,
+        group: str | None,
+    ) -> None:
         self._handle: NcFileHandle | None = handle
         self._source_path = source_path
         self._group_path = group
+        self._remote_adapter: Any = None
         dims_list, vars_list, attrs, child_groups = handle.group_metadata(group_path=group)
         self.dimensions: dict[str, int | None] = {
             name: (None if is_unlim else size) for name, size, is_unlim in dims_list
@@ -536,6 +590,12 @@ class NetcdfDataset:
                 chunk_shape=chunk_tuple,
             )
         self.variables = _VariableMapping(self._variables)
+
+    async def read_variable_async(self, name: str, key: Any = slice(None)) -> np.ndarray:
+        """Read a variable slice off the active event loop thread."""
+        import asyncio
+
+        return await asyncio.to_thread(lambda: self._variables[name][key])
 
     @property
     def file_format(self) -> str:
