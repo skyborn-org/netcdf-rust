@@ -939,6 +939,9 @@ impl DlpackTensor {
                 flags,
             );
         }
+        // Shared zero-copy exports from the frozen `DlpackTensor` always advertise READ_ONLY
+        // because multiple Python/framework views may alias the same `Arc` buffer. Use
+        // `read_dlpack(..., read_only=False)` for unique ownership transfer without READ_ONLY.
         let flags = DLPACK_FLAG_BITMASK_READ_ONLY;
         build_dlpack_capsule(
             py,
@@ -983,7 +986,11 @@ impl DlpackTensor {
             ));
         }
         let itemsize = slf.storage.itemsize();
-        let total_bytes = slf.size().saturating_mul(itemsize);
+        let total_bytes = slf
+            .size()
+            .checked_mul(itemsize)
+            .and_then(|n| ffi::Py_ssize_t::try_from(n).ok())
+            .ok_or_else(|| PyBufferError::new_err("buffer byte length overflows Py_ssize_t"))?;
         let ndim = c_int::try_from(slf.shape.len())
             .map_err(|_| PyBufferError::new_err("tensor rank exceeds c_int"))?;
         let obj_ptr = slf.as_ptr();
@@ -994,7 +1001,7 @@ impl DlpackTensor {
             ffi::Py_INCREF(obj_ptr);
             (*view).obj = obj_ptr;
             (*view).buf = slf.effective_ptr().cast_mut().cast::<c_void>();
-            (*view).len = ffi::Py_ssize_t::try_from(total_bytes).unwrap_or(ffi::Py_ssize_t::MAX);
+            (*view).len = total_bytes;
             (*view).readonly = 1;
             (*view).itemsize = ffi::Py_ssize_t::try_from(itemsize).unwrap_or(1);
             (*view).format = if (flags & ffi::PyBUF_FORMAT) != 0 {
@@ -1002,7 +1009,11 @@ impl DlpackTensor {
             } else {
                 ptr::null_mut()
             };
-            (*view).ndim = ndim;
+            (*view).ndim = if (flags & ffi::PyBUF_ND) != 0 {
+                ndim
+            } else {
+                0
+            };
             (*view).shape = if ndim > 0 && (flags & ffi::PyBUF_ND) != 0 {
                 slf.buf_shape.as_ptr().cast_mut()
             } else {

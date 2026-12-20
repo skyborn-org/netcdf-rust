@@ -2,11 +2,14 @@
 
 use std::sync::Arc;
 
+use netcdf_core::NcType;
 use netcdf_reader::cf::{
-    decode_datetimes_to_epoch, decode_day_as_format_to_epoch, decode_day_as_formats,
-    decode_timedeltas_to_epoch, decode_times_exact, decode_times_to_epoch, parse_time_kind,
-    parse_time_units, CfAxisType, CfCalendar, CfCrs, CfDateTime, CfTimeCoordinate, CfTimeKind,
-    CfTimeRef, CfTimeUnit, CfTimeVariable, EpochDecodeOutcome, EpochFallback, EpochTimeUnitRequest,
+    decode_datetimes_to_epoch, decode_day_as_format_i128_to_epoch, decode_day_as_format_to_epoch,
+    decode_day_as_formats, decode_day_as_formats_i128, decode_timedeltas_i128_to_epoch,
+    decode_timedeltas_to_epoch, decode_times_exact, decode_times_i128_exact,
+    decode_times_i128_to_epoch, decode_times_to_epoch, parse_time_kind, parse_time_units,
+    CfAxisType, CfCalendar, CfCrs, CfDateTime, CfTimeCoordinate, CfTimeKind, CfTimeRef, CfTimeUnit,
+    CfTimeVariable, EpochDecodeOutcome, EpochFallback, EpochTimeUnitRequest,
 };
 use netcdf_reader::NcFile;
 use numpy::{PyArray1, PyReadonlyArray1};
@@ -184,28 +187,83 @@ fn axes_to_py_list<'py>(
     Ok(PyList::new(py, items)?.unbind())
 }
 
-fn with_f64_slice<'py, R>(values: &Bound<'py, PyAny>, f: impl FnOnce(&[f64]) -> R) -> PyResult<R> {
-    if let Ok(arr) = values.extract::<PyReadonlyArray1<'py, f64>>() {
-        if let Ok(slice) = arr.as_slice() {
-            return Ok(f(slice));
+enum TimeInput<'py> {
+    F64Slice(PyReadonlyArray1<'py, f64>),
+    F64Vec(Vec<f64>),
+    IntVec(Vec<i128>),
+}
+
+impl TimeInput<'_> {
+    fn dispatch<R>(
+        &self,
+        on_f64: impl FnOnce(&[f64]) -> R,
+        on_int: impl FnOnce(&[i128]) -> R,
+    ) -> R {
+        match self {
+            Self::F64Slice(arr) => match arr.as_slice() {
+                Ok(slice) => on_f64(slice),
+                Err(_) => {
+                    let owned: Vec<f64> = arr.as_array().iter().copied().collect();
+                    on_f64(&owned)
+                }
+            },
+            Self::F64Vec(vec) => on_f64(vec),
+            Self::IntVec(vec) => on_int(vec),
         }
-        let owned: Vec<f64> = arr.as_array().iter().copied().collect();
-        return Ok(f(&owned));
+    }
+}
+
+enum OwnedTimeInput {
+    Float(Vec<f64>),
+    Int(Vec<i128>),
+}
+
+impl OwnedTimeInput {
+    fn dispatch<R>(
+        &self,
+        on_f64: impl FnOnce(&[f64]) -> R,
+        on_int: impl FnOnce(&[i128]) -> R,
+    ) -> R {
+        match self {
+            Self::Float(vec) => on_f64(vec),
+            Self::Int(vec) => on_int(vec),
+        }
+    }
+}
+
+fn extract_time_input<'py>(values: &Bound<'py, PyAny>) -> PyResult<TimeInput<'py>> {
+    if let Ok(arr) = values.extract::<PyReadonlyArray1<'py, f64>>() {
+        return Ok(TimeInput::F64Slice(arr));
     }
     if let Ok(arr) = values.extract::<PyReadonlyArray1<'py, i64>>() {
-        let owned: Vec<f64> = arr.as_array().iter().map(|&v| v as f64).collect();
-        return Ok(f(&owned));
+        return Ok(TimeInput::IntVec(
+            arr.as_array().iter().map(|&v| i128::from(v)).collect(),
+        ));
+    }
+    if let Ok(arr) = values.extract::<PyReadonlyArray1<'py, u64>>() {
+        return Ok(TimeInput::IntVec(
+            arr.as_array().iter().map(|&v| i128::from(v)).collect(),
+        ));
     }
     if let Ok(arr) = values.extract::<PyReadonlyArray1<'py, i32>>() {
-        let owned: Vec<f64> = arr.as_array().iter().map(|&v| f64::from(v)).collect();
-        return Ok(f(&owned));
+        return Ok(TimeInput::IntVec(
+            arr.as_array().iter().map(|&v| i128::from(v)).collect(),
+        ));
+    }
+    if let Ok(arr) = values.extract::<PyReadonlyArray1<'py, u32>>() {
+        return Ok(TimeInput::IntVec(
+            arr.as_array().iter().map(|&v| i128::from(v)).collect(),
+        ));
     }
     if let Ok(arr) = values.extract::<PyReadonlyArray1<'py, f32>>() {
-        let owned: Vec<f64> = arr.as_array().iter().map(|&v| f64::from(v)).collect();
-        return Ok(f(&owned));
+        return Ok(TimeInput::F64Vec(
+            arr.as_array().iter().map(|&v| f64::from(v)).collect(),
+        ));
     }
-    let owned: Vec<f64> = values.extract()?;
-    Ok(f(&owned))
+    if let Ok(ints) = values.extract::<Vec<i128>>() {
+        return Ok(TimeInput::IntVec(ints));
+    }
+    Ok(TimeInput::F64Vec(values.extract()?))
 }
 
 fn pack_i64_to_numpy_temporal<'py>(
@@ -429,24 +487,57 @@ pub(crate) fn variable_time_coordinate<'py>(
     }
 }
 
-fn read_variable_f64_vec(
+fn read_variable_time_input(
     py: Python<'_>,
     file: &Arc<NcFile>,
     full_path: String,
+    dtype: NcType,
     threads: Option<usize>,
-) -> PyResult<Vec<f64>> {
+) -> PyResult<OwnedTimeInput> {
     let file_cloned = Arc::clone(file);
     py.detach(move || {
         netcdf_planner::run_with_threads(threads, move || -> netcdf_reader::Result<_> {
-            let raw = file_cloned.read_variable_as_f64(&full_path)?;
-            Ok(raw.iter().copied().collect::<Vec<f64>>())
+            match dtype {
+                NcType::Int64 => {
+                    let raw = file_cloned.read_variable::<i64>(&full_path)?;
+                    Ok(OwnedTimeInput::Int(
+                        raw.into_iter().map(i128::from).collect(),
+                    ))
+                }
+                NcType::UInt64 => {
+                    let raw = file_cloned.read_variable::<u64>(&full_path)?;
+                    Ok(OwnedTimeInput::Int(
+                        raw.into_iter().map(i128::from).collect(),
+                    ))
+                }
+                NcType::Int => {
+                    let raw = file_cloned.read_variable::<i32>(&full_path)?;
+                    Ok(OwnedTimeInput::Int(
+                        raw.into_iter().map(i128::from).collect(),
+                    ))
+                }
+                NcType::UInt => {
+                    let raw = file_cloned.read_variable::<u32>(&full_path)?;
+                    Ok(OwnedTimeInput::Int(
+                        raw.into_iter().map(i128::from).collect(),
+                    ))
+                }
+                _ => {
+                    let raw = file_cloned.read_variable_as_f64(&full_path)?;
+                    Ok(OwnedTimeInput::Float(raw.iter().copied().collect()))
+                }
+            }
         })
     })
     .map_err(nc_err_to_py)
 }
 
-fn resolve_var_time_kind(file: &NcFile, full_path: &str) -> PyResult<(CfTimeKind, CfCalendar)> {
+fn resolve_var_time_kind(
+    file: &NcFile,
+    full_path: &str,
+) -> PyResult<(CfTimeKind, CfCalendar, NcType)> {
     let var = file.variable(full_path).map_err(nc_err_to_py)?;
+    let dtype = var.dtype.clone();
     let kind = netcdf_reader::cf::time_kind_from_variable(var)
         .map_err(nc_err_to_py)?
         .ok_or_else(|| {
@@ -465,11 +556,11 @@ fn resolve_var_time_kind(file: &NcFile, full_path: &str) -> PyResult<(CfTimeKind
             .map_err(nc_err_to_py)?
             .unwrap_or(CfCalendar::Standard),
     };
-    Ok((kind, calendar))
+    Ok((kind, calendar, dtype))
 }
 
 fn decode_var_kind_to_epoch(
-    vals: &[f64],
+    vals: &OwnedTimeInput,
     kind: &CfTimeKind,
     calendar: CfCalendar,
     req: EpochTimeUnitRequest,
@@ -478,15 +569,24 @@ fn decode_var_kind_to_epoch(
     match kind {
         CfTimeKind::Since(tr) => (
             "datetime64",
-            decode_times_to_epoch(vals, tr, req, allow_rounding),
+            vals.dispatch(
+                |fs| decode_times_to_epoch(fs, tr, req, allow_rounding),
+                |is| decode_times_i128_to_epoch(is, tr, req, allow_rounding),
+            ),
         ),
         CfTimeKind::Duration(unit) => (
             "timedelta64",
-            decode_timedeltas_to_epoch(vals, *unit, req, allow_rounding),
+            vals.dispatch(
+                |fs| decode_timedeltas_to_epoch(fs, *unit, req, allow_rounding),
+                |is| decode_timedeltas_i128_to_epoch(is, *unit, req, allow_rounding),
+            ),
         ),
         CfTimeKind::DayAsFormat => (
             "datetime64",
-            decode_day_as_format_to_epoch(vals, calendar, req, allow_rounding),
+            vals.dispatch(
+                |fs| decode_day_as_format_to_epoch(fs, calendar, req, allow_rounding),
+                |is| decode_day_as_format_i128_to_epoch(is, calendar, req, allow_rounding),
+            ),
         ),
     }
 }
@@ -499,12 +599,12 @@ pub(crate) fn decode_time_variable<'py>(
     time_unit: Option<&str>,
     allow_rounding: bool,
 ) -> PyResult<Py<PyTuple>> {
-    let (kind, calendar) = resolve_var_time_kind(file, &full_path)?;
+    let (kind, calendar, dtype) = resolve_var_time_kind(file, &full_path)?;
     let meta = time_kind_to_dict(py, &kind)?;
     if matches!(kind, CfTimeKind::DayAsFormat) {
         meta.set_item("calendar", calendar_str(calendar))?;
     }
-    let vals = read_variable_f64_vec(py, file, full_path, threads)?;
+    let vals = read_variable_time_input(py, file, full_path, dtype, threads)?;
     if let Some(raw_unit) = time_unit {
         let req = EpochTimeUnitRequest::parse(raw_unit).map_err(nc_err_to_py)?;
         let (prefix, outcome) =
@@ -513,13 +613,17 @@ pub(crate) fn decode_time_variable<'py>(
         return Ok(PyTuple::new(py, [meta.into_any(), arr.into_bound(py)])?.unbind());
     }
     let decoded = match &kind {
-        CfTimeKind::Since(tr) => {
-            let tr_cloned = tr.clone();
-            py.detach(move || decode_times_exact(&vals, &tr_cloned))
-                .map_err(nc_err_to_py)?
-        }
-        CfTimeKind::DayAsFormat => py
-            .detach(move || decode_day_as_formats(&vals, calendar))
+        CfTimeKind::Since(tr) => vals
+            .dispatch(
+                |fs| decode_times_exact(fs, tr),
+                |is| decode_times_i128_exact(is, tr),
+            )
+            .map_err(nc_err_to_py)?,
+        CfTimeKind::DayAsFormat => vals
+            .dispatch(
+                |fs| decode_day_as_formats(fs, calendar),
+                |is| decode_day_as_formats_i128(is, calendar),
+            )
             .map_err(nc_err_to_py)?,
         CfTimeKind::Duration(_) => {
             return Err(PyValueError::new_err(
@@ -545,13 +649,13 @@ pub(crate) fn decode_time_variable_checked<'py>(
     time_unit: &str,
     allow_rounding: bool,
 ) -> PyResult<Py<PyTuple>> {
-    let (kind, calendar) = resolve_var_time_kind(file, &full_path)?;
+    let (kind, calendar, dtype) = resolve_var_time_kind(file, &full_path)?;
     let req = EpochTimeUnitRequest::parse(time_unit).map_err(nc_err_to_py)?;
     let meta = time_kind_to_dict(py, &kind)?;
     if matches!(kind, CfTimeKind::DayAsFormat) {
         meta.set_item("calendar", calendar_str(calendar))?;
     }
-    let vals = read_variable_f64_vec(py, file, full_path, threads)?;
+    let vals = read_variable_time_input(py, file, full_path, dtype, threads)?;
     let (prefix, outcome) = decode_var_kind_to_epoch(&vals, &kind, calendar, req, allow_rounding);
     let pair = outcome_to_py_pair(py, outcome, prefix, calendar)?;
     let pair_bound = pair.bind(py);
@@ -607,14 +711,20 @@ fn decode_cf_times<'py>(
 ) -> PyResult<Py<PyAny>> {
     let cal = CfCalendar::parse(calendar).map_err(nc_err_to_py)?;
     let time_ref = parse_time_units(units, cal).map_err(nc_err_to_py)?;
+    let input = extract_time_input(values)?;
     if let Some(raw_unit) = time_unit {
         let req = EpochTimeUnitRequest::parse(raw_unit).map_err(nc_err_to_py)?;
-        let outcome = with_f64_slice(values, |slice| {
-            decode_times_to_epoch(slice, &time_ref, req, allow_rounding)
-        })?;
+        let outcome = input.dispatch(
+            |fs| decode_times_to_epoch(fs, &time_ref, req, allow_rounding),
+            |is| decode_times_i128_to_epoch(is, &time_ref, req, allow_rounding),
+        );
         return outcome_to_py_array(py, outcome, "datetime64");
     }
-    let decoded = with_f64_slice(values, |slice| decode_times_exact(slice, &time_ref))?
+    let decoded = input
+        .dispatch(
+            |fs| decode_times_exact(fs, &time_ref),
+            |is| decode_times_i128_exact(is, &time_ref),
+        )
         .map_err(nc_err_to_py)?;
     Ok(PyList::new(py, dts_to_tuples(decoded))?.into_any().unbind())
 }
@@ -633,9 +743,11 @@ fn decode_cf_datetime64<'py>(
     let cal = CfCalendar::parse(calendar).map_err(nc_err_to_py)?;
     let req = EpochTimeUnitRequest::parse(time_unit).map_err(nc_err_to_py)?;
     let time_ref = parse_time_units(units, cal).map_err(nc_err_to_py)?;
-    let outcome = with_f64_slice(values, |slice| {
-        decode_times_to_epoch(slice, &time_ref, req, allow_rounding)
-    })?;
+    let input = extract_time_input(values)?;
+    let outcome = input.dispatch(
+        |fs| decode_times_to_epoch(fs, &time_ref, req, allow_rounding),
+        |is| decode_times_i128_to_epoch(is, &time_ref, req, allow_rounding),
+    );
     outcome_to_py_pair(py, outcome, "datetime64", cal)
 }
 
@@ -651,9 +763,11 @@ fn decode_cf_timedeltas<'py>(
 ) -> PyResult<Py<PyAny>> {
     let unit = parse_duration_unit(units, CfCalendar::ProlepticGregorian)?;
     let req = EpochTimeUnitRequest::parse(time_unit).map_err(nc_err_to_py)?;
-    let outcome = with_f64_slice(values, |slice| {
-        decode_timedeltas_to_epoch(slice, unit, req, allow_rounding)
-    })?;
+    let input = extract_time_input(values)?;
+    let outcome = input.dispatch(
+        |fs| decode_timedeltas_to_epoch(fs, unit, req, allow_rounding),
+        |is| decode_timedeltas_i128_to_epoch(is, unit, req, allow_rounding),
+    );
     outcome_to_py_array(py, outcome, "timedelta64")
 }
 
@@ -669,9 +783,11 @@ fn decode_cf_timedelta64<'py>(
 ) -> PyResult<Py<PyTuple>> {
     let unit = parse_duration_unit(units, CfCalendar::ProlepticGregorian)?;
     let req = EpochTimeUnitRequest::parse(time_unit).map_err(nc_err_to_py)?;
-    let outcome = with_f64_slice(values, |slice| {
-        decode_timedeltas_to_epoch(slice, unit, req, allow_rounding)
-    })?;
+    let input = extract_time_input(values)?;
+    let outcome = input.dispatch(
+        |fs| decode_timedeltas_to_epoch(fs, unit, req, allow_rounding),
+        |is| decode_timedeltas_i128_to_epoch(is, unit, req, allow_rounding),
+    );
     outcome_to_py_pair(py, outcome, "timedelta64", CfCalendar::ProlepticGregorian)
 }
 
@@ -686,15 +802,21 @@ fn decode_cf_day_as_format<'py>(
     allow_rounding: bool,
 ) -> PyResult<Py<PyAny>> {
     let cal = CfCalendar::parse(calendar).map_err(nc_err_to_py)?;
+    let input = extract_time_input(values)?;
     if let Some(raw_unit) = time_unit {
         let req = EpochTimeUnitRequest::parse(raw_unit).map_err(nc_err_to_py)?;
-        let outcome = with_f64_slice(values, |slice| {
-            decode_day_as_format_to_epoch(slice, cal, req, allow_rounding)
-        })?;
+        let outcome = input.dispatch(
+            |fs| decode_day_as_format_to_epoch(fs, cal, req, allow_rounding),
+            |is| decode_day_as_format_i128_to_epoch(is, cal, req, allow_rounding),
+        );
         return outcome_to_py_array(py, outcome, "datetime64");
     }
-    let decoded =
-        with_f64_slice(values, |slice| decode_day_as_formats(slice, cal))?.map_err(nc_err_to_py)?;
+    let decoded = input
+        .dispatch(
+            |fs| decode_day_as_formats(fs, cal),
+            |is| decode_day_as_formats_i128(is, cal),
+        )
+        .map_err(nc_err_to_py)?;
     Ok(PyList::new(py, dts_to_tuples(decoded))?.into_any().unbind())
 }
 

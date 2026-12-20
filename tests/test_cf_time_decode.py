@@ -137,6 +137,78 @@ def test_standard_cutover_and_negative_years_match_cftime() -> None:
     np.testing.assert_array_equal(bce_s.view("i8"), _cftime_to_epoch_i64(bce_ref, "s").view("i8"))
 
 
+def test_exact_int64_and_uint64_precision_beyond_f64_mantissa(tmp_path: pathlib.Path) -> None:
+    ns_units = "nanoseconds since 1970-01-01 00:00:00"
+    exact_ns = 1_700_000_000_000_000_001
+
+    # NumPy int64, NumPy uint64, and Python int list all preserve the low nanosecond bit.
+    for payload in (
+        np.array([exact_ns], dtype=np.int64),
+        np.array([exact_ns], dtype=np.uint64),
+        [exact_ns],
+    ):
+        arr = netcdfrust.decode_cf_times(payload, ns_units, "proleptic_gregorian", time_unit="ns")
+        assert arr.dtype == np.dtype("datetime64[ns]")
+        assert int(arr.view("i8")[0]) == exact_ns
+
+        tuples = netcdfrust.decode_cf_times(payload, ns_units, "proleptic_gregorian")
+        assert tuples[0][6] == 1
+
+    # Exact int64 timedelta64[ns] beyond 2^53.
+    td_in = np.array([exact_ns, -exact_ns], dtype=np.int64)
+    td_out = netcdfrust.decode_cf_timedeltas(td_in, "nanoseconds", time_unit="ns")
+    assert td_out.dtype == np.dtype("timedelta64[ns]")
+    np.testing.assert_array_equal(td_out.view("i8"), td_in)
+
+    # Overflow / NaT sentinel checks report out_of_range instead of wrapping or producing NaT.
+    for bad_vals, bad_units in (
+        (np.array([np.iinfo(np.int64).max], dtype=np.int64), "seconds since 1970-01-01 00:00:00"),
+        (np.array([np.iinfo(np.uint64).max], dtype=np.uint64), ns_units),
+        (np.array([np.iinfo(np.int64).min], dtype=np.int64), ns_units),
+    ):
+        bad_arr, bad_diag = netcdfrust.decode_cf_datetime64(
+            bad_vals, bad_units, "proleptic_gregorian", time_unit="ns"
+        )
+        assert bad_arr is None
+        assert bad_diag["ok"] is False
+        assert bad_diag["fallback_reason"] == "out_of_range"
+
+    # Integer standard calendar pre-reform check.
+    pre_int, pre_diag = netcdfrust.decode_cf_datetime64(
+        np.array([0], dtype=np.int64), "days since 1582-10-04 00:00:00", "standard", time_unit="s"
+    )
+    assert pre_int is None and pre_diag["fallback_reason"] == "pre_reform_standard"
+
+    # NetCDF-4 int64 and uint64 file variables bypass f64 conversion in both modes.
+    path = tmp_path / "exact_int64_time.nc"
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 2)
+        t_i8 = nc.createVariable("time_i8", "i8", ("time",))
+        t_i8.units = ns_units
+        t_i8.calendar = "proleptic_gregorian"
+        t_i8[:] = np.array([exact_ns, exact_ns + 7], dtype=np.int64)
+
+        t_u8 = nc.createVariable("time_u8", "u8", ("time",))
+        t_u8.units = ns_units
+        t_u8.calendar = "proleptic_gregorian"
+        t_u8[:] = np.array([exact_ns, exact_ns + 9], dtype=np.uint64)
+
+    handle = netcdfrust.NcFileHandle.open(str(path))
+    _m_i8, arr_i8 = handle.decode_cf_time_variable("time_i8", time_unit="ns")
+    np.testing.assert_array_equal(arr_i8.view("i8"), np.array([exact_ns, exact_ns + 7], dtype=np.int64))
+    _m_i8t, tup_i8 = handle.decode_cf_time_variable("time_i8")
+    assert [t[6] for t in tup_i8] == [1, 8]
+    _m_u8, arr_u8, diag_u8 = handle.decode_cf_time_variable_checked("time_u8", time_unit="ns")
+    assert diag_u8["ok"] is True
+    np.testing.assert_array_equal(arr_u8.view("i8"), np.array([exact_ns, exact_ns + 9], dtype=np.int64))
+
+    # Integer CDO YYYYMMDD path.
+    cdo_int = netcdfrust.decode_cf_day_as_format(
+        np.array([20240115], dtype=np.int64), "proleptic_gregorian", time_unit="s"
+    )
+    assert cdo_int[0] == np.datetime64("2024-01-15T00:00:00", "s")
+
+
 @pytest.mark.parametrize("calendar", ["360_day", "noleap", "all_leap", "julian"])
 def test_non_gregorian_calendars_trigger_cftime_fallback(calendar: str) -> None:
     units = "days since 2000-01-01 00:00:00"

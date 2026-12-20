@@ -1558,13 +1558,7 @@ impl NcFileHandle {
         order: &str,
         read_only: bool,
     ) -> PyResult<dlpack::DlpackTensor> {
-        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let parsed = if let Some(sels) = selections {
-            let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
-            Some(parse_selections(sels, &var.shape(), &full_path)?)
-        } else {
-            None
-        };
+        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
         dlpack::read_tensor(
             py,
             &self.file,
@@ -1592,13 +1586,7 @@ impl NcFileHandle {
         max_version: Option<(i32, i32)>,
         copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
-        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let parsed = if let Some(sels) = selections {
-            let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
-            Some(parse_selections(sels, &var.shape(), &full_path)?)
-        } else {
-            None
-        };
+        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
         dlpack::read_dlpack(
             py,
             &self.file,
@@ -1610,6 +1598,26 @@ impl NcFileHandle {
             copy,
             self.effective_threads(),
         )
+    }
+}
+
+type OptionalSelection = Option<(NcSliceInfo, Vec<usize>)>;
+
+impl NcFileHandle {
+    fn resolve_optional_selections(
+        &self,
+        name: &str,
+        group_path: Option<&str>,
+        selections: Option<Vec<(bool, u64, u64, u64)>>,
+    ) -> PyResult<(String, OptionalSelection)> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let parsed = if let Some(sels) = selections {
+            let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+            Some(parse_selections(sels, &var.shape(), &full_path)?)
+        } else {
+            None
+        };
+        Ok((full_path, parsed))
     }
 }
 

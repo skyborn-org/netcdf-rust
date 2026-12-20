@@ -7,6 +7,7 @@ deterministically falls back to ``cftime`` (imported lazily) otherwise.
 
 from __future__ import annotations
 
+import importlib
 from typing import Any, Literal
 
 from ._netcdfrust_rs import (
@@ -31,9 +32,7 @@ def _resolve_handle(source: Any) -> Any:
 
 
 def _load_cftime() -> Any:
-    import cftime  # type: ignore[import-untyped]
-
-    return cftime
+    return importlib.import_module("cftime")
 
 
 def decode_cf_datetime(
