@@ -1,0 +1,33 @@
+[package]
+name = "netcdf-nczarr"
+description = "Pure-Rust NCZarr v2 and Zarr v2/v3 store, codec, sharding, and dataset reader/writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/netcdf-nczarr"
+keywords = ["netcdf", "nczarr", "zarr", "sharding", "scientific-data"]
+categories = ["science", "encoding", "parser-implementations"]
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = "0.14"
+netcdf-core = { workspace = true }
+netcdf-planner = { workspace = true }
+rayon = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
+
+[features]
+default = ["rayon"]
+rayon = ["dep:rayon"]

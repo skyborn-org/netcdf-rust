@@ -5,6 +5,7 @@ members = [
     "rust/hdf5-reader",
     "rust/hdf5-writer",
     "rust/netcdf-core",
+    "rust/netcdf-nczarr",
     "rust/netcdf-planner",
     "rust/netcdf-reader",
     "rust/netcdf-writer",
