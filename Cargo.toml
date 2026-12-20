@@ -36,6 +36,7 @@ netcdf-ops = { path = "rust/netcdf-ops" }
 ndarray = "0.17"
 thiserror = "2"
 memmap2 = "0.9"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 
