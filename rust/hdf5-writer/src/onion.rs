@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hdf5_core::{
-    fletcher32, DEFAULT_ONION_PAGE_SIZE, ONION_FLAG_PAGE_ALIGNMENT, ONION_FLAG_WRITE_LOCK,
-    ONION_HEADER_SIG, ONION_HEADER_SIZE, ONION_HISTORY_FIXED_SIZE, ONION_HISTORY_SIG,
-    ONION_INDEX_ENTRY_SIZE, ONION_RECORD_FIXED_SIZE, ONION_RECORD_PTR_SIZE, ONION_RECORD_SIG,
-    ONION_VERSION_1,
+    fletcher32, DEFAULT_MAX_ONION_METADATA_BYTES, DEFAULT_ONION_PAGE_SIZE,
+    ONION_FLAG_PAGE_ALIGNMENT, ONION_FLAG_WRITE_LOCK, ONION_HEADER_SIG, ONION_HEADER_SIZE,
+    ONION_HISTORY_FIXED_SIZE, ONION_HISTORY_SIG, ONION_INDEX_ENTRY_SIZE, ONION_RECORD_FIXED_SIZE,
+    ONION_RECORD_PTR_SIZE, ONION_RECORD_SIG, ONION_VERSION_1,
 };
 
 use crate::{AppenderOptions, Error, Hdf5Appender, Result};
@@ -186,6 +186,16 @@ impl OnionWriter {
         origin_path: impl AsRef<Path>,
         onion_path: impl AsRef<Path>,
     ) -> Result<Self> {
+        Self::open_with_paths_and_limit(origin_path, onion_path, DEFAULT_MAX_ONION_METADATA_BYTES)
+    }
+
+    /// Same as [`Self::open_with_paths`] with an explicit ceiling on history
+    /// summary and revision record allocations.
+    pub fn open_with_paths_and_limit(
+        origin_path: impl AsRef<Path>,
+        onion_path: impl AsRef<Path>,
+        max_metadata_bytes: usize,
+    ) -> Result<Self> {
         let origin = File::open(origin_path.as_ref())?;
         let actual_origin_eof = origin.metadata()?.len();
         let mut onion = OpenOptions::new()
@@ -196,16 +206,29 @@ impl OnionWriter {
 
         let (flags, page_size, origin_eof, history_addr, history_size) =
             parse_header(&mut onion, onion_len)?;
+        if (flags & ONION_FLAG_WRITE_LOCK) != 0 {
+            return Err(Error::InvalidDefinition(
+                "onion history write lock is set (unclean prior commit); refusing to reopen".into(),
+            ));
+        }
         if origin_eof != actual_origin_eof {
             return Err(Error::InvalidDefinition(format!(
                 "onion header origin_eof ({origin_eof}) does not match origin file length ({actual_origin_eof})"
             )));
         }
         let page_aligned = (flags & ONION_FLAG_PAGE_ALIGNMENT) != 0;
-        let record_locs = parse_history_summary(&mut onion, onion_len, history_addr, history_size)?;
+        let record_locs = parse_history_summary(
+            &mut onion,
+            onion_len,
+            history_addr,
+            history_size,
+            max_metadata_bytes,
+        )?;
         let (committed_eof, committed_pages) = match record_locs.last().copied() {
             None => (origin_eof, BTreeMap::new()),
-            Some(last) => parse_revision_record(&mut onion, onion_len, last, page_size)?,
+            Some(last) => {
+                parse_revision_record(&mut onion, onion_len, last, page_size, max_metadata_bytes)?
+            }
         };
 
         Ok(Self {
@@ -268,6 +291,27 @@ impl OnionWriter {
         self.position = 0;
     }
 
+    /// Run a closure with the virtual cursor reset to offset `0`, restoring
+    /// `(dirty_pages, logical_eof, position)` if the closure returns `Err`.
+    pub fn with_overlay_rollback<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<R> {
+        let saved_dirty = self.dirty_pages.clone();
+        let saved_eof = self.logical_eof;
+        let saved_pos = self.position;
+        self.position = 0;
+        match f(self) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                self.dirty_pages = saved_dirty;
+                self.logical_eof = saved_eof;
+                self.position = saved_pos;
+                Err(err)
+            }
+        }
+    }
+
     /// Run an incremental [`Hdf5Appender`] mutation session against the current
     /// uncommitted revision overlay, automatically flushing the appender before
     /// returning so [`Self::commit`] captures a clean HDF5 snapshot.
@@ -284,26 +328,12 @@ impl OnionWriter {
         options: AppenderOptions,
         f: impl FnOnce(&mut Hdf5Appender<&mut Self>) -> Result<R>,
     ) -> Result<R> {
-        let was_clean = !self.is_dirty();
-        let saved_pos = self.position;
-        self.position = 0;
-        let mut app = Hdf5Appender::open_with_options(&mut *self, options)?;
-        let res = f(&mut app);
-        match res {
-            Ok(val) => {
-                let _ = app.finish()?;
-                Ok(val)
-            }
-            Err(err) => {
-                drop(app);
-                if was_clean {
-                    self.discard();
-                } else {
-                    self.position = saved_pos;
-                }
-                Err(err)
-            }
-        }
+        self.with_overlay_rollback(|this| {
+            let mut app = Hdf5Appender::open_with_options(&mut *this, options)?;
+            let val = f(&mut app)?;
+            let _ = app.finish()?;
+            Ok(val)
+        })
     }
 
     /// Append-only commit of all dirty pages as a new revision, returning the
@@ -713,7 +743,18 @@ fn encode_revision_record(
     Ok(out)
 }
 
-fn read_exact_checked(file: &mut File, file_len: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+fn read_exact_checked(
+    file: &mut File,
+    file_len: u64,
+    offset: u64,
+    len: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if len > max_bytes {
+        return Err(Error::InvalidDefinition(format!(
+            "onion metadata size {len} bytes exceeds limit {max_bytes} bytes"
+        )));
+    }
     let end = offset
         .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
         .ok_or_else(|| Error::InvalidDefinition("onion read offset overflow".into()))?;
@@ -722,7 +763,13 @@ fn read_exact_checked(file: &mut File, file_len: u64, offset: u64, len: usize) -
             "onion file truncated at {offset:#x} (need {len} bytes, file length {file_len})"
         )));
     }
-    let mut buf = vec![0u8; len];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|err| {
+        Error::InvalidDefinition(format!(
+            "onion metadata allocation failed for {len} bytes: {err}"
+        ))
+    })?;
+    buf.resize(len, 0);
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut buf)?;
     Ok(buf)
@@ -743,7 +790,7 @@ fn read_u64_le(bytes: &[u8]) -> Result<u64> {
 }
 
 fn parse_header(file: &mut File, file_len: u64) -> Result<(u32, u32, u64, u64, u64)> {
-    let buf = read_exact_checked(file, file_len, 0, ONION_HEADER_SIZE)?;
+    let buf = read_exact_checked(file, file_len, 0, ONION_HEADER_SIZE, ONION_HEADER_SIZE)?;
     if &buf[0..4] != ONION_HEADER_SIG {
         return Err(Error::InvalidDefinition(
             "invalid Onion header signature".into(),
@@ -779,6 +826,7 @@ fn parse_history_summary(
     file_len: u64,
     history_addr: u64,
     history_size: u64,
+    max_metadata_bytes: usize,
 ) -> Result<Vec<RecordPointer>> {
     let size = usize::try_from(history_size)
         .map_err(|_| Error::InvalidDefinition("onion history summary size exceeds usize".into()))?;
@@ -787,7 +835,7 @@ fn parse_history_summary(
             "onion history summary smaller than fixed header".into(),
         ));
     }
-    let buf = read_exact_checked(file, file_len, history_addr, size)?;
+    let buf = read_exact_checked(file, file_len, history_addr, size, max_metadata_bytes)?;
     if &buf[0..4] != ONION_HISTORY_SIG || buf[4] != ONION_VERSION_1 {
         return Err(Error::InvalidDefinition(
             "invalid Onion history summary header".into(),
@@ -832,6 +880,7 @@ fn parse_revision_record(
     file_len: u64,
     loc: RecordPointer,
     expected_page_size: u32,
+    max_metadata_bytes: usize,
 ) -> Result<(u64, BTreeMap<u64, u64>)> {
     let size = usize::try_from(loc.record_size)
         .map_err(|_| Error::InvalidDefinition("onion revision record size exceeds usize".into()))?;
@@ -840,7 +889,7 @@ fn parse_revision_record(
             "onion revision record smaller than fixed header".into(),
         ));
     }
-    let buf = read_exact_checked(file, file_len, loc.phys_addr, size)?;
+    let buf = read_exact_checked(file, file_len, loc.phys_addr, size, max_metadata_bytes)?;
     if &buf[0..4] != ONION_RECORD_SIG || buf[4] != ONION_VERSION_1 {
         return Err(Error::InvalidDefinition(
             "invalid Onion revision record header".into(),

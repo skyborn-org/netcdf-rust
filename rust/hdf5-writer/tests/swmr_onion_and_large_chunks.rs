@@ -115,6 +115,24 @@ fn swmr_concurrent_writer_and_multi_reader_stress_v3_btree() {
             while !rdone.load(Ordering::Acquire) {
                 h5.refresh().unwrap();
                 let ds = h5.dataset("series").unwrap();
+                let manifest = ds.chunk_manifest().unwrap();
+                // Stage 2 persists sb.eof_address BEFORE Stage 3 publishes OHDR, so the live
+                // superblock on disk is guaranteed >= every published chunk end.
+                let mut sb_buf = [0u8; 48];
+                std::io::Read::read_exact(&mut std::fs::File::open(&rpath).unwrap(), &mut sb_buf)
+                    .unwrap();
+                let live_sb =
+                    hdf5_reader::superblock::Superblock::parse(&mut ReaderCursor::new(&sb_buf))
+                        .unwrap();
+                for ch in &manifest.chunks {
+                    assert!(
+                        ch.offset + ch.length <= live_sb.eof_address,
+                        "SWMR published chunk {}..{} exceeds live sb.eof_address {}",
+                        ch.offset,
+                        ch.offset + ch.length,
+                        live_sb.eof_address
+                    );
+                }
                 let raw = ds.read_raw_bytes().unwrap();
                 let vals = decode_i32_le(&raw);
                 assert!(
@@ -204,6 +222,12 @@ fn swmr_fixed_array_cow_concurrent_updates_and_v2_rejection() {
     )
     .unwrap();
     writer.enter_swmr_write().unwrap();
+    let initial_chunk_offset = Hdf5File::open_swmr(&fa_path)
+        .unwrap()
+        .chunk_manifest("grid")
+        .unwrap()
+        .chunks[0]
+        .offset;
 
     // Update chunk 0..4 repeatedly; every committed snapshot must be uniform (all equal to `step`).
     let done = Arc::new(AtomicBool::new(false));
@@ -237,6 +261,11 @@ fn swmr_fixed_array_cow_concurrent_updates_and_v2_rejection() {
 
     let h5 = Hdf5File::open(&fa_path).unwrap();
     assert_eq!(h5.consistency_status().raw, 0);
+    let updated_chunk_offset = h5.chunk_manifest("grid").unwrap().chunks[0].offset;
+    assert_ne!(
+        updated_chunk_offset, initial_chunk_offset,
+        "SWMR FixedArray update must copy-on-write to a new chunk address"
+    );
     let vals = decode_i32_le(&h5.dataset("grid").unwrap().read_raw_bytes().unwrap());
     assert_eq!(&vals[..4], &[16, 16, 16, 16]);
     assert_eq!(&vals[4..], &[0; 12]);
@@ -320,13 +349,23 @@ fn onion_revision_writer_round_trip_and_origin_immutability() {
         });
         assert!(err.is_err());
 
-        // Revision 2: append 4 more elements.
+        // Revision 2: append 4 more elements, then verify a failing *dirty*
+        // second with_appender preserves the first uncommitted edit and cursor.
         onion
             .with_appender(|app| {
                 app.write_slab("temps", &[8], &[4], &encode_i32_le(&[18, 19, 20, 21]))?;
                 app.set_attribute("/", &AttributeBuilder::fixed_string("tag", "rev2"))
             })
             .unwrap();
+        let eof_before_fail = onion.logical_eof();
+        let err_dirty = onion.with_appender(|app| {
+            app.write_slab("temps", &[0], &[4], &encode_i32_le(&[77, 77, 77, 77]))?;
+            Err::<(), _>(hdf5_writer::Error::InvalidDefinition(
+                "simulated dirty failure".into(),
+            ))
+        });
+        assert!(err_dirty.is_err());
+        assert_eq!(onion.logical_eof(), eof_before_fail);
         let r2 = onion
             .commit_with_timestamp("20261221T020304Z", "append eight")
             .unwrap();
@@ -649,4 +688,78 @@ fn streaming_writer_rejects_v3_over_4gib_chunk_but_allows_v4_metadata() {
         WriteOptions::default().with_chunk_index_format(WriterChunkFmt::V4BTreeV2),
     )
     .unwrap();
+}
+
+#[test]
+fn onion_rejects_write_locked_header_and_oversized_metadata_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin_path = dir.path().join("origin.h5");
+    let onion_path = dir.path().join("origin.h5.onion");
+    let bytes = Hdf5Writer::new(std::io::Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(build_unlimited_plan(&[1, 2, 3, 4], 4))
+        .unwrap()
+        .into_inner();
+    std::fs::write(&origin_path, &bytes).unwrap();
+
+    let mut onion = OnionWriter::create(&origin_path, OnionWriterOptions::default()).unwrap();
+    onion
+        .with_appender(|app| app.write_slab("series", &[4], &[4], &encode_i32_le(&[5, 6, 7, 8])))
+        .unwrap();
+    let _ = onion.commit("rev1").unwrap();
+    drop(onion.finish().unwrap());
+
+    // Enforce metadata ceiling before allocating.
+    let err_cap = OnionWriter::open_with_paths_and_limit(&origin_path, &onion_path, 16)
+        .err()
+        .unwrap();
+    assert!(
+        err_cap.to_string().contains("limit"),
+        "expected metadata limit error, got {err_cap}"
+    );
+
+    // Assert ONION_FLAG_WRITE_LOCK and recompute Fletcher32 header checksum.
+    let mut raw = std::fs::read(&onion_path).unwrap();
+    raw[5] |= hdf5_core::ONION_FLAG_WRITE_LOCK as u8;
+    let csum = hdf5_core::fletcher32(&raw[..36]);
+    raw[36..40].copy_from_slice(&csum.to_le_bytes());
+    std::fs::write(&onion_path, &raw).unwrap();
+
+    let err_lock = OnionWriter::open_with_paths(&origin_path, &onion_path)
+        .err()
+        .unwrap();
+    assert!(
+        err_lock.to_string().contains("write lock"),
+        "expected write-lock rejection, got {err_lock}"
+    );
+}
+
+#[test]
+fn swmr_rejects_in_place_v4_btree_v2_and_implicit_layouts() {
+    for fmt in [WriterChunkFmt::V4BTreeV2, WriterChunkFmt::V4Implicit] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swmr_reject.h5");
+        let plan = Hdf5Builder::new()
+            .dataset(
+                DatasetBuilder::typed_data("arr", vec![8], &[0_i32; 8])
+                    .unwrap()
+                    .chunked(vec![4]),
+            )
+            .into_plan()
+            .unwrap();
+        let mut writer = Hdf5SwmrWriter::create_from_plan(
+            &path,
+            plan,
+            WriteOptions::default().with_chunk_index_format(fmt),
+        )
+        .unwrap();
+        writer.enter_swmr_write().unwrap();
+        let err = writer
+            .write_slab("arr", &[0], &[4], &encode_i32_le(&[1, 2, 3, 4]))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("SWMR write mode"),
+            "expected SWMR rejection for {fmt:?}, got {err}"
+        );
+        let _ = writer.close().unwrap();
+    }
 }

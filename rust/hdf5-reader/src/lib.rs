@@ -142,32 +142,24 @@ fn open_swmr_storage(path: &Path) -> Result<DynStorage> {
         lock: parking_lot::Mutex<()>,
     }
 
-    impl Storage for SwmrFileStorage {
-        fn len(&self) -> u64 {
-            self.file.metadata().map(|m| m.len()).unwrap_or(0)
-        }
-
-        fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
-            let mut buf = vec![0u8; len];
-            self.read_range_into(offset, &mut buf)?;
-            Ok(StorageBuffer::from_vec(buf))
-        }
-
-        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-            if dst.is_empty() {
-                return Ok(());
-            }
+    impl SwmrFileStorage {
+        fn check_bounds(&self, offset: u64, len: usize) -> Result<()> {
+            let needed = u64::try_from(len).unwrap_or(u64::MAX);
             let available = self.len();
             let end = offset
-                .checked_add(u64::try_from(dst.len()).unwrap_or(u64::MAX))
+                .checked_add(needed)
                 .ok_or(Error::OffsetOutOfBounds(offset))?;
             if end > available {
                 return Err(Error::UnexpectedEof {
                     offset,
-                    needed: u64::try_from(dst.len()).unwrap_or(u64::MAX),
+                    needed,
                     available: available.saturating_sub(offset),
                 });
             }
+            Ok(())
+        }
+
+        fn read_exact_checked(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileExt;
@@ -181,6 +173,36 @@ fn open_swmr_storage(path: &Path) -> Result<DynStorage> {
                 f.seek(SeekFrom::Start(offset))?;
                 f.read_exact(dst).map_err(Error::Io)
             }
+        }
+    }
+
+    impl Storage for SwmrFileStorage {
+        fn len(&self) -> u64 {
+            self.file.metadata().map(|m| m.len()).unwrap_or(0)
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+            if len == 0 {
+                return Ok(StorageBuffer::from_vec(Vec::new()));
+            }
+            self.check_bounds(offset, len)?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len).map_err(|err| {
+                Error::ResourceLimit(format!(
+                    "SWMR read allocation failed for {len} bytes: {err}"
+                ))
+            })?;
+            buf.resize(len, 0);
+            self.read_exact_checked(offset, &mut buf)?;
+            Ok(StorageBuffer::from_vec(buf))
+        }
+
+        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            if dst.is_empty() {
+                return Ok(());
+            }
+            self.check_bounds(offset, dst.len())?;
+            self.read_exact_checked(offset, dst)
         }
     }
 
@@ -2549,5 +2571,21 @@ mod tests {
         Arc::get_mut(&mut ctx).unwrap().max_read_bytes = 8;
         assert_eq!(ctx.read_range(0, 8).unwrap().len(), 8);
         assert!(matches!(ctx.read_range(0, 9), Err(Error::ResourceLimit(_))));
+    }
+
+    #[test]
+    fn swmr_storage_rejects_oob_read_range_without_allocating() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"0123456789abcdef").unwrap();
+        let storage = open_swmr_storage(tmp.path()).unwrap();
+        assert!(matches!(
+            storage.read_range(0, usize::MAX),
+            Err(Error::UnexpectedEof { .. })
+        ));
+        assert!(matches!(
+            storage.read_range(u64::MAX, 16),
+            Err(Error::OffsetOutOfBounds(_))
+        ));
+        assert_eq!(storage.read_range(0, 4).unwrap().as_ref(), b"0123");
     }
 }

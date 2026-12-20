@@ -199,21 +199,39 @@ impl Nc4OnionWriter {
         &mut self,
         f: impl FnOnce(&mut Nc4Appender<&mut OnionWriter>) -> Result<R>,
     ) -> Result<R> {
-        let was_clean = !self.inner.is_dirty();
-        let h5 = Hdf5Appender::open(&mut self.inner).map_err(hdf5_error_to_unsupported)?;
-        let mut nc = Nc4Appender::from_hdf5_appender(h5)?;
-        match f(&mut nc) {
-            Ok(val) => {
-                let _ = nc.finish()?;
-                Ok(val)
-            }
-            Err(err) => {
-                drop(nc);
-                if was_clean {
-                    self.inner.discard();
+        let mut inner_err: Option<crate::Error> = None;
+        let res = self.inner.with_overlay_rollback(|onion| {
+            let h5 = Hdf5Appender::open(&mut *onion)?;
+            let mut nc = match Nc4Appender::from_hdf5_appender(h5) {
+                Ok(nc) => nc,
+                Err(err) => {
+                    inner_err = Some(err);
+                    return Err(hdf5_writer::Error::InvalidDefinition(
+                        "netcdf-4 appender open failed".into(),
+                    ));
                 }
-                Err(err)
+            };
+            let val = match f(&mut nc) {
+                Ok(v) => v,
+                Err(err) => {
+                    inner_err = Some(err);
+                    return Err(hdf5_writer::Error::InvalidDefinition(
+                        "netcdf-4 appender closure failed".into(),
+                    ));
+                }
+            };
+            if let Err(err) = nc.finish() {
+                inner_err = Some(err);
+                return Err(hdf5_writer::Error::InvalidDefinition(
+                    "netcdf-4 appender finish failed".into(),
+                ));
             }
+            Ok(val)
+        });
+        match (res, inner_err) {
+            (Ok(val), _) => Ok(val),
+            (Err(_), Some(err)) => Err(err),
+            (Err(err), None) => Err(hdf5_error_to_unsupported(err)),
         }
     }
 

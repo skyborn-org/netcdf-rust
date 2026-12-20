@@ -138,6 +138,18 @@ fn nc4_onion_writer_preserves_origin_and_snapshots() {
             )
         })
         .unwrap();
+    let eof_before_err = onion.logical_eof();
+    let err = onion.with_appender(|app| {
+        app.append_variable("time", "temp", 2, &[99.0_f32, 100.0])?;
+        Err::<(), _>(netcdf_writer::Error::InvalidDefinition(
+            "simulated nc4 failure".into(),
+        ))
+    });
+    assert!(matches!(
+        err,
+        Err(netcdf_writer::Error::InvalidDefinition(_))
+    ));
+    assert_eq!(onion.logical_eof(), eof_before_err);
     assert_eq!(onion.commit("rev2").unwrap(), 2);
     drop(onion.finish().unwrap());
 

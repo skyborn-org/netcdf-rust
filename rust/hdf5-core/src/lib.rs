@@ -347,6 +347,8 @@ pub const ONION_INDEX_ENTRY_SIZE: usize = 20;
 pub const ONION_FLAG_WRITE_LOCK: u32 = 0x01;
 pub const ONION_FLAG_PAGE_ALIGNMENT: u32 = 0x02;
 pub const DEFAULT_ONION_PAGE_SIZE: u32 = 4096;
+/// Default ceiling on Onion history summary and revision record allocations (64 MiB).
+pub const DEFAULT_MAX_ONION_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
 /// Minimum little-endian byte width (`1..=8`) required to encode `value` (HDF5 2.0 `chunk_size_length`).
 pub fn min_chunk_size_len(value: u64) -> u8 {

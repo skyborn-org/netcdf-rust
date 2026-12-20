@@ -1265,8 +1265,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             this.file.seek(SeekFrom::Start(btree_addr))?;
             this.file.write_all(&btree_bytes)?;
 
-            // SWMR write-before-publish stage 2: persist B-tree nodes before publishing root pointer.
+            // SWMR write-before-publish stage 2: persist B-tree nodes and advance
+            // superblock EOF before publishing the new root pointer in OHDR.
             if this.swmr_active {
+                this.update_eof(this.eof)?;
                 this.flush_or_sync()?;
             }
 
@@ -1396,6 +1398,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &mut pending_frees,
             )?;
             if this.swmr_active {
+                // Persist new chunk payload and advance superblock EOF before OHDR publish.
+                this.update_eof(this.eof)?;
                 this.flush_or_sync()?;
             }
             let mut shape_bytes = Vec::with_capacity(plan.new_shape.len() * 8);
@@ -1452,6 +1456,12 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     }
 
     fn write_slab_v4_implicit(&mut self, plan: &SlabPlan<'_>, base_address: u64) -> Result<()> {
+        if self.swmr_active {
+            return Err(Error::UnsupportedFeature(format!(
+                "SWMR write mode does not support in-place mutation of dataset '{}' v4 Implicit layout; use v3 B-tree, V4SingleChunk, or V4FixedArray",
+                plan.key
+            )));
+        }
         let grid_dims: Vec<u64> = plan
             .entry
             .info
@@ -1580,10 +1590,11 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 plan.key
             )));
         }
-        let entries_per_page = 1usize
-            .checked_shl(u32::from(page_bits))
-            .unwrap_or(usize::MAX);
-        if num_entries > entries_per_page {
+        let is_paged = page_bits != 0
+            && 1usize
+                .checked_shl(u32::from(page_bits))
+                .is_some_and(|per_page| num_entries > per_page);
+        if is_paged {
             return self.write_slab_v4_in_place_indexed(plan);
         }
         let dblk_hdr_len = 4 + 1 + 1 + 8;
@@ -1774,7 +1785,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 new_fahd[header_len - 4..].copy_from_slice(&new_fahd_sum.to_le_bytes());
                 this.file.seek(SeekFrom::Start(new_fahd_addr))?;
                 this.file.write_all(&new_fahd)?;
-                // Stage 2: persist new FAHD + FADB before patching OHDR.
+                // Stage 2: persist new FAHD + FADB and advance superblock EOF before patching OHDR.
+                this.update_eof(this.eof)?;
                 this.flush_or_sync()?;
                 let mut shape_bytes = Vec::with_capacity(plan.new_shape.len() * 8);
                 for &dim in plan.new_shape {
@@ -1835,6 +1847,12 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     }
 
     fn write_slab_v4_in_place_indexed(&mut self, plan: &SlabPlan<'_>) -> Result<()> {
+        if self.swmr_active {
+            return Err(Error::UnsupportedFeature(format!(
+                "SWMR write mode does not support in-place mutation of dataset '{}' v4 chunk index; use v3 B-tree, V4SingleChunk, or V4FixedArray",
+                plan.key
+            )));
+        }
         let storage = self
             .reader_state
             .ensure_storage(&mut self.file, plan.file_len)?;
