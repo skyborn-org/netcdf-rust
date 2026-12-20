@@ -17,8 +17,8 @@ use netcdf_nczarr::store::zip::{
 };
 
 use super::{
-    read_bounded, select_archive_member, validate_member_name, ArchiveMemberInfo, SubRangeStorage,
-    DEFAULT_MAX_ARCHIVE_ENTRIES,
+    max_compressed_bytes, read_bounded, select_archive_member, validate_member_name,
+    ArchiveMemberInfo, SubRangeStorage, DEFAULT_MAX_ARCHIVE_ENTRIES,
 };
 use crate::error::{Error, Result};
 
@@ -134,6 +134,13 @@ pub fn open_zip_member_storage(
                 return Err(Error::InvalidData(format!(
                     "ZIP member '{}' ({} bytes) exceeds max archive limit ({max_bytes} bytes)",
                     selected.name, entry.uncompressed_size
+                )));
+            }
+            let comp_cap = max_compressed_bytes(max_bytes);
+            if entry.compressed_size > u64::try_from(comp_cap).unwrap_or(u64::MAX) {
+                return Err(Error::InvalidData(format!(
+                    "ZIP member '{}' compressed size ({} bytes) exceeds safety limit ({comp_cap} bytes)",
+                    selected.name, entry.compressed_size
                 )));
             }
             let comp_len = usize::try_from(entry.compressed_size).map_err(|_| {

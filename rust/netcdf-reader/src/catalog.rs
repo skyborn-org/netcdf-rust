@@ -246,7 +246,11 @@ fn collect_dir_files(
     Ok(())
 }
 
-fn expand_glob_pattern(pattern: &str, out: &mut BTreeSet<PathBuf>) -> Result<()> {
+fn expand_glob_pattern(
+    pattern: &str,
+    include_archives: bool,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
     let raw_path = Path::new(pattern);
     let mut base = PathBuf::new();
     let mut segs: Vec<String> = Vec::new();
@@ -273,23 +277,28 @@ fn expand_glob_pattern(pattern: &str, out: &mut BTreeSet<PathBuf>) -> Result<()>
         base.push(".");
     }
     if segs.is_empty() {
-        if base.is_file() {
+        if base.is_file() && is_candidate_file(&base, include_archives) {
             out.insert(base);
         }
         return Ok(());
     }
-    walk_glob(&base, &segs, out)
+    walk_glob(&base, &segs, include_archives, out)
 }
 
-fn walk_glob(dir: &Path, segs: &[String], out: &mut BTreeSet<PathBuf>) -> Result<()> {
+fn walk_glob(
+    dir: &Path,
+    segs: &[String],
+    include_archives: bool,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
     let Some((head, tail)) = segs.split_first() else {
-        if dir.is_file() {
+        if dir.is_file() && is_candidate_file(dir, include_archives) {
             out.insert(dir.to_path_buf());
         }
         return Ok(());
     };
     if head == "**" {
-        walk_glob(dir, tail, out)?;
+        walk_glob(dir, tail, include_archives, out)?;
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -297,7 +306,7 @@ fn walk_glob(dir: &Path, segs: &[String], out: &mut BTreeSet<PathBuf>) -> Result
                     .file_type()
                     .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
                 {
-                    walk_glob(&path, segs, out)?;
+                    walk_glob(&path, segs, include_archives, out)?;
                 }
             }
         }
@@ -319,6 +328,7 @@ fn walk_glob(dir: &Path, segs: &[String], out: &mut BTreeSet<PathBuf>) -> Result
             if entry
                 .file_type()
                 .is_ok_and(|ft| ft.is_file() || ft.is_symlink())
+                && is_candidate_file(&path, include_archives)
             {
                 out.insert(path);
             }
@@ -326,7 +336,7 @@ fn walk_glob(dir: &Path, segs: &[String], out: &mut BTreeSet<PathBuf>) -> Result
             .file_type()
             .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
         {
-            walk_glob(&path, tail, out)?;
+            walk_glob(&path, tail, include_archives, out)?;
         }
     }
     Ok(())
@@ -342,7 +352,7 @@ pub fn expand_catalog_paths(
     for input in inputs {
         let text = input.to_string_lossy();
         if has_glob_meta(&text) {
-            expand_glob_pattern(&text, &mut found)?;
+            expand_glob_pattern(&text, include_archives, &mut found)?;
         } else if input.is_dir() {
             collect_dir_files(input, recursive, include_archives, &mut found)?;
         } else {
@@ -452,13 +462,13 @@ fn extract_cf_bounds(file: &NcFile, root: &NcGroup, rec: &mut CatalogFileRecord)
                 selections: vec![NcSliceInfoElem::Index(n - 1)],
             };
             let v0 = file
-                .read_variable_slice_as_f64(&tc.variable.name, &first_sel)
+                .read_variable_slice_masked_with_options(&tc.variable.name, &first_sel, false)
                 .ok()
                 .and_then(|a| a.iter().copied().next());
             let v1 = if n == 1 {
                 v0
             } else {
-                file.read_variable_slice_as_f64(&tc.variable.name, &last_sel)
+                file.read_variable_slice_masked_with_options(&tc.variable.name, &last_sel, false)
                     .ok()
                     .and_then(|a| a.iter().copied().next())
             };
@@ -468,16 +478,23 @@ fn extract_cf_bounds(file: &NcFile, root: &NcGroup, rec: &mut CatalogFileRecord)
                 .attribute("units")
                 .and_then(|a| a.value.as_string());
             rec.time_calendar = Some(format_calendar(tc.time_ref.calendar).to_string());
-            if let (Some(a), Some(b)) = (v0, v1) {
-                if a.is_finite() && b.is_finite() {
-                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                    rec.time_start_num = Some(lo);
-                    rec.time_end_num = Some(hi);
-                    if let Ok(decoded) = decode_times_exact(&[lo, hi], &tc.time_ref) {
-                        if let (Some(dt0), Some(dt1)) = (decoded.first(), decoded.get(1)) {
-                            rec.time_start = Some(dt0.to_string().replacen(' ', "T", 1));
-                            rec.time_end = Some(dt1.to_string().replacen(' ', "T", 1));
-                        }
+            let bounds = match (v0, v1) {
+                (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
+                    Some(if a <= b { (a, b) } else { (b, a) })
+                }
+                _ if n <= MAX_COORD_BBOX_ELEMENTS => file
+                    .read_variable_masked_with_options(&tc.variable.name, false)
+                    .ok()
+                    .and_then(|arr| finite_minmax(arr.iter().copied())),
+                _ => None,
+            };
+            if let Some((lo, hi)) = bounds {
+                rec.time_start_num = Some(lo);
+                rec.time_end_num = Some(hi);
+                if let Ok(decoded) = decode_times_exact(&[lo, hi], &tc.time_ref) {
+                    if let (Some(dt0), Some(dt1)) = (decoded.first(), decoded.get(1)) {
+                        rec.time_start = Some(dt0.to_string().replacen(' ', "T", 1));
+                        rec.time_end = Some(dt1.to_string().replacen(' ', "T", 1));
                     }
                 }
             }
@@ -493,7 +510,8 @@ fn extract_cf_bounds(file: &NcFile, root: &NcGroup, rec: &mut CatalogFileRecord)
         }
         match axis.axis_type {
             CfAxisType::Y if rec.lat_min.is_none() => {
-                if let Ok(arr) = file.read_variable_as_f64(&axis.variable.name) {
+                if let Ok(arr) = file.read_variable_masked_with_options(&axis.variable.name, false)
+                {
                     if let Some((lo, hi)) = finite_minmax(arr.iter().copied()) {
                         rec.lat_min = Some(lo);
                         rec.lat_max = Some(hi);
@@ -501,7 +519,8 @@ fn extract_cf_bounds(file: &NcFile, root: &NcGroup, rec: &mut CatalogFileRecord)
                 }
             }
             CfAxisType::X if rec.lon_min.is_none() => {
-                if let Ok(arr) = file.read_variable_as_f64(&axis.variable.name) {
+                if let Ok(arr) = file.read_variable_masked_with_options(&axis.variable.name, false)
+                {
                     if let Some((lo, hi)) = finite_minmax(arr.iter().copied()) {
                         rec.lon_min = Some(lo);
                         rec.lon_max = Some(hi);
@@ -636,6 +655,9 @@ fn scan_one_file(path: &Path, options: &CatalogOptions) -> Result<FileScanOutcom
 
 /// Scan files, directories, or glob patterns in parallel (when `rayon` is enabled).
 pub fn scan_catalog(inputs: &[PathBuf], options: &CatalogOptions) -> Result<CatalogScanResult> {
+    if options.num_threads == Some(0) {
+        return Err(Error::InvalidData("num_threads must be >= 1".into()));
+    }
     let files = expand_catalog_paths(inputs, options.recursive, options.include_archives)?;
     let seen_paths: Vec<String> = files
         .iter()

@@ -11,7 +11,7 @@ use hdf5_reader::storage::{BytesStorage, DynStorage};
 
 use super::{
     is_netcdf_member_name, read_up_to, select_archive_member, validate_member_name,
-    ArchiveMemberInfo, SubRangeStorage, DEFAULT_MAX_ARCHIVE_ENTRIES,
+    ArchiveMemberInfo, SubRangeStorage, DEFAULT_MAX_ARCHIVE_ENTRIES, TAR_STREAM_BUDGET_FACTOR,
 };
 use crate::error::{Error, Result};
 
@@ -236,7 +236,16 @@ impl TarHeaderCursor {
                     padded: pad_tar_size(raw_size)?,
                 });
             }
-            b'K' | b'5' | b'V' => {
+            b'5' | b'V' => {
+                // Consume local PAX/GNU overrides attached to directory or volume headers so they
+                // cannot leak onto the following regular entry.
+                self.pax_local = PaxOverrides::default();
+                self.gnu_long_name = None;
+                return Ok(TarAction::SkipPayload {
+                    padded: pad_tar_size(raw_size)?,
+                });
+            }
+            b'K' => {
                 return Ok(TarAction::SkipPayload {
                     padded: pad_tar_size(raw_size)?,
                 });
@@ -253,6 +262,8 @@ impl TarHeaderCursor {
             p
         } else if let Some(p) = gnu_name {
             p
+        } else if let Some(global_p) = &self.pax_global.path {
+            global_p.clone()
         } else {
             let name_part = trim_nul_str(&block[..100])?;
             let prefix_part = if &block[257..263] == b"ustar\0" || &block[257..263] == b"ustar " {
@@ -262,8 +273,6 @@ impl TarHeaderCursor {
             };
             if !prefix_part.is_empty() {
                 format!("{prefix_part}/{name_part}")
-            } else if let Some(global_p) = &self.pax_global.path {
-                global_p.clone()
             } else {
                 name_part
             }
@@ -459,7 +468,7 @@ fn walk_tar_stream<R: Read>(
     let mut total_read = 0u64;
     let max_total = u64::try_from(max_member_bytes)
         .unwrap_or(u64::MAX)
-        .saturating_mul(4);
+        .saturating_mul(TAR_STREAM_BUDGET_FACTOR);
     let wanted = match requested {
         Some(name) => Some(validate_member_name(name)?),
         None => None,

@@ -281,3 +281,39 @@ def test_catalog_build_update_query_mfdataset_and_cli(tmp_path: Path) -> None:
         text=True,
     )
     assert json.loads(inf.stdout)["file_count"] == 2
+
+    # Multi-root scoped update(dir_a) preserves dir_b entries and roots.
+    dir_a = tmp_path / "root_a"
+    dir_b = tmp_path / "root_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    fa = dir_a / "a1.nc"
+    fb = dir_b / "b1.nc"
+    _write_cf_cdf1(
+        fa,
+        source_id="A",
+        experiment_id="exp",
+        member_id="r1",
+        times=[0.0],
+        lats=[0.0, 1.0],
+        lons=[0.0, 1.0],
+    )
+    _write_cf_cdf1(
+        fb,
+        source_id="B",
+        experiment_id="exp",
+        member_id="r1",
+        times=[0.0],
+        lats=[0.0, 1.0],
+        lons=[0.0, 1.0],
+    )
+    mr_db = tmp_path / "multi_root.sqlite"
+    with NetcdfCatalog(mr_db) as mr:
+        mr.build([dir_a, dir_b])
+        with pytest.raises(ValueError):
+            mr.update(dir_a, num_threads=0)
+        fa.unlink()
+        upd = mr.update(dir_a)
+        assert upd["removed"] == 1
+        assert mr.query() == [str(fb)]
+        assert mr.info()["roots"] == sorted([str(dir_a), str(dir_b)])

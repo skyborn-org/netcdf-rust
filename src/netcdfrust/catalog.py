@@ -7,6 +7,7 @@ Uses only the Python standard library at import time (no eager NumPy or xarray i
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import sqlite3
@@ -15,7 +16,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 SCHEMA_VERSION = "1"
 _ALLOWED_ORDER_COLUMNS = frozenset({"path", "time_start", "time_end", "size", "mtime_ns", "format"})
@@ -100,6 +100,16 @@ def _normalize_roots(paths: str | os.PathLike[str] | Iterable[str | os.PathLike[
     return [os.fspath(p) for p in paths]
 
 
+def _path_under_root(path_str: str, root: str) -> bool:
+    if any(ch in root for ch in "*?["):
+        return fnmatch.fnmatch(path_str, root) or fnmatch.fnmatch(
+            os.path.normpath(path_str), os.path.normpath(root)
+        )
+    norm_p = os.path.normpath(path_str)
+    norm_r = os.path.normpath(root)
+    return norm_p == norm_r or norm_p.startswith(norm_r.rstrip(os.sep) + os.sep)
+
+
 def _normalize_time_bound(value: str, *, is_end: bool) -> str:
     norm = value.strip().replace(" ", "T", 1)
     if is_end and len(norm) == 10 and norm[4] == "-" and norm[7] == "-":
@@ -153,7 +163,7 @@ class NetcdfCatalog:
             abs_path = Path(db_path).resolve()
             if not abs_path.is_file():
                 raise FileNotFoundError(f"catalog database does not exist: {db_path!r}")
-            uri = f"file:{quote(str(abs_path))}?mode=ro"
+            uri = f"{abs_path.as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True)
         else:
             parent = Path(db_path).parent
@@ -416,13 +426,18 @@ class NetcdfCatalog:
         """Incrementally rescan ``paths``, skipping files with unchanged ``(mtime_ns, size)``."""
         self._require_writable()
         t0 = time.monotonic()
+        raw_roots = self._get_meta("roots")
+        prev_roots: list[str] = json.loads(raw_roots) if raw_roots else []
         if paths is None:
-            raw_roots = self._get_meta("roots")
-            root_list = json.loads(raw_roots) if raw_roots else []
+            root_list = prev_roots
             if not root_list:
                 raise ValueError("no stored catalog roots found; pass paths explicitly")
+            stored_roots = root_list
+            scoped_prune = False
         else:
             root_list = _normalize_roots(paths)
+            stored_roots = sorted(set(prev_roots) | set(root_list))
+            scoped_prune = bool(prev_roots)
 
         eff_attrs: Sequence[str] | None = attrs
         if eff_attrs is None:
@@ -450,11 +465,22 @@ class NetcdfCatalog:
         with self._conn:
             if prune:
                 seen = set(scan["seen_paths"])
-                stale = [p for p in existing if p not in seen]
+                stale = [
+                    p
+                    for p in existing
+                    if p not in seen
+                    and (not scoped_prune or any(_path_under_root(p, r) for r in root_list))
+                ]
                 if stale:
                     self._conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in stale])
                     removed = len(stale)
-            return self._finalize_scan(scan, stored_roots=root_list, attrs=eff_attrs, removed=removed, t0=t0)
+            return self._finalize_scan(
+                scan,
+                stored_roots=stored_roots,
+                attrs=eff_attrs,
+                removed=removed,
+                t0=t0,
+            )
 
     def query(
         self,

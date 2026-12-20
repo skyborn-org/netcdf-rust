@@ -213,6 +213,29 @@ fn scan_extracts_metadata_cf_bounds_and_skips_unchanged() {
         .iter()
         .any(|(k, v)| k == "custom_tag" && v == "alpha"));
 
+    // num_threads=0 must be rejected explicitly.
+    let zero_threads = CatalogOptions {
+        num_threads: Some(0),
+        ..opts.clone()
+    };
+    assert!(scan_catalog(&[tmp.path().to_path_buf()], &zero_threads).is_err());
+
+    // Glob expansion filters by candidate extension and include_archives flag.
+    let filter_tmp = tempfile::tempdir().unwrap();
+    let filter_dir = filter_tmp.path().join("glob_filter");
+    std::fs::create_dir_all(&filter_dir).unwrap();
+    std::fs::write(filter_dir.join("keep.nc"), b"").unwrap();
+    std::fs::write(filter_dir.join("skip.txt"), b"").unwrap();
+    std::fs::write(filter_dir.join("pack.nc.gz"), b"").unwrap();
+    let star_pat = filter_dir.join("*");
+    let no_arch = expand_catalog_paths(std::slice::from_ref(&star_pat), false, false).unwrap();
+    assert_eq!(no_arch, vec![filter_dir.join("keep.nc")]);
+    let with_arch = expand_catalog_paths(&[star_pat], false, true).unwrap();
+    assert_eq!(
+        with_arch,
+        vec![filter_dir.join("keep.nc"), filter_dir.join("pack.nc.gz")]
+    );
+
     // Incremental skip_unchanged skips both valid files without reopening them.
     let mut skip = HashMap::new();
     for rec in &res.records {
@@ -234,4 +257,124 @@ fn scan_extracts_metadata_cf_bounds_and_skips_unchanged() {
     let grp_res = scan_catalog(&[groups_fixture], &CatalogOptions::default()).unwrap();
     assert_eq!(grp_res.records.len(), 1);
     assert!(grp_res.records[0].groups.len() >= 2);
+
+    // Finite _FillValue values in time/lat/lon must be excluded from CF bounds.
+    let fill_path = tmp.path().join("masked_coords.nc");
+    std::fs::write(&fill_path, build_masked_cf_cdf1()).unwrap();
+    let fill_res = scan_catalog(&[fill_path], &CatalogOptions::default()).unwrap();
+    assert_eq!(fill_res.records.len(), 1);
+    #[cfg(feature = "cf")]
+    {
+        let rf = &fill_res.records[0];
+        assert_eq!(rf.lat_min, Some(10.0));
+        assert_eq!(rf.lat_max, Some(20.0));
+        assert_eq!(rf.lon_min, Some(50.0));
+        assert_eq!(rf.lon_max, Some(70.0));
+        assert_eq!(rf.time_start.as_deref(), Some("2000-01-03T00:00:00"));
+        assert_eq!(rf.time_end.as_deref(), Some("2000-01-06T00:00:00"));
+    }
+}
+
+fn build_masked_cf_cdf1() -> Vec<u8> {
+    let mut b = Vec::new();
+    let pad = |buf: &mut Vec<u8>| {
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    };
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        pad(buf);
+    };
+    let push_text_attr = |buf: &mut Vec<u8>, name: &str, val: &str| {
+        push_str(buf, name);
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&(val.len() as u32).to_be_bytes());
+        buf.extend_from_slice(val.as_bytes());
+        pad(buf);
+    };
+    let push_f32_attr = |buf: &mut Vec<u8>, name: &str, val: f32| {
+        push_str(buf, name);
+        buf.extend_from_slice(&5u32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&val.to_be_bytes());
+    };
+    let push_f64_attr = |buf: &mut Vec<u8>, name: &str, val: f64| {
+        push_str(buf, name);
+        buf.extend_from_slice(&6u32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&val.to_be_bytes());
+    };
+
+    b.extend_from_slice(b"CDF\x01");
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&10u32.to_be_bytes());
+    b.extend_from_slice(&3u32.to_be_bytes());
+    push_str(&mut b, "time");
+    b.extend_from_slice(&3u32.to_be_bytes());
+    push_str(&mut b, "lat");
+    b.extend_from_slice(&3u32.to_be_bytes());
+    push_str(&mut b, "lon");
+    b.extend_from_slice(&3u32.to_be_bytes());
+
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&0u32.to_be_bytes());
+
+    b.extend_from_slice(&11u32.to_be_bytes());
+    b.extend_from_slice(&3u32.to_be_bytes());
+    let mut slots = Vec::new();
+
+    push_str(&mut b, "time");
+    b.extend_from_slice(&1u32.to_be_bytes());
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&12u32.to_be_bytes());
+    b.extend_from_slice(&2u32.to_be_bytes());
+    push_text_attr(&mut b, "units", "days since 2000-01-01");
+    push_f64_attr(&mut b, "_FillValue", -9999.0);
+    b.extend_from_slice(&6u32.to_be_bytes());
+    b.extend_from_slice(&24u32.to_be_bytes());
+    slots.push(b.len());
+    b.extend_from_slice(&0u32.to_be_bytes());
+
+    push_str(&mut b, "lat");
+    b.extend_from_slice(&1u32.to_be_bytes());
+    b.extend_from_slice(&1u32.to_be_bytes());
+    b.extend_from_slice(&12u32.to_be_bytes());
+    b.extend_from_slice(&2u32.to_be_bytes());
+    push_text_attr(&mut b, "units", "degrees_north");
+    push_f32_attr(&mut b, "_FillValue", -9999.0);
+    b.extend_from_slice(&5u32.to_be_bytes());
+    b.extend_from_slice(&12u32.to_be_bytes());
+    slots.push(b.len());
+    b.extend_from_slice(&0u32.to_be_bytes());
+
+    push_str(&mut b, "lon");
+    b.extend_from_slice(&1u32.to_be_bytes());
+    b.extend_from_slice(&2u32.to_be_bytes());
+    b.extend_from_slice(&12u32.to_be_bytes());
+    b.extend_from_slice(&2u32.to_be_bytes());
+    push_text_attr(&mut b, "units", "degrees_east");
+    push_f32_attr(&mut b, "missing_value", -999.0);
+    b.extend_from_slice(&5u32.to_be_bytes());
+    b.extend_from_slice(&12u32.to_be_bytes());
+    slots.push(b.len());
+    b.extend_from_slice(&0u32.to_be_bytes());
+
+    let t_off = b.len() as u32;
+    for v in [-9999.0f64, 2.0, 5.0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    let lat_off = b.len() as u32;
+    for v in [-9999.0f32, 10.0, 20.0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    let lon_off = b.len() as u32;
+    for v in [50.0f32, 70.0, -999.0] {
+        b.extend_from_slice(&v.to_be_bytes());
+    }
+    for (slot, off) in slots.into_iter().zip([t_off, lat_off, lon_off]) {
+        b[slot..slot + 4].copy_from_slice(&off.to_be_bytes());
+    }
+    b
 }

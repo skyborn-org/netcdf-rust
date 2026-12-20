@@ -118,13 +118,18 @@ def test_gzip_zstd_and_seekable_zstd_open_and_limits(tmp_path: Path, monkeypatch
         with xr.open_dataset(p, engine="netcdf-rust") as xds:
             np.testing.assert_array_equal(xds["temp"].values, expected)
 
-    # Explicit byte limit and env var guard both reject oversized compressed streams.
+    # Explicit byte limit and env var guard both reject oversized compressed streams,
+    # including through xarray without member= or :: syntax.
     with pytest.raises(ValueError):
         netcdfrust.open(gz_path, max_archive_bytes=16)
+    with pytest.raises(ValueError):
+        xr.open_dataset(gz_path, engine="netcdf-rust", max_archive_bytes=16)
 
     monkeypatch.setenv("NETCDFRUST_MAX_ARCHIVE_BYTES", "16")
     with pytest.raises(ValueError):
         netcdfrust.open(zst_path)
+    with pytest.raises(ValueError):
+        xr.open_dataset(gz_path, engine="netcdf-rust")
 
 
 def test_zip_and_tar_containers_member_selection_and_security(tmp_path: Path) -> None:

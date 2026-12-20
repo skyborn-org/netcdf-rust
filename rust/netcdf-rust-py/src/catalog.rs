@@ -37,12 +37,13 @@ fn scan_catalog<'py>(
     skip_unchanged: Option<HashMap<String, (i64, u64)>>,
     max_archive_bytes: Option<usize>,
 ) -> PyResult<Py<PyDict>> {
+    let checked_threads = crate::validate_num_threads(num_threads)?;
     let inputs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let options = CatalogOptions {
         recursive,
         include_archives,
         attr_keys: attrs,
-        num_threads,
+        num_threads: checked_threads,
         ignore_errors,
         skip_unchanged: skip_unchanged.unwrap_or_default(),
         max_archive_bytes,

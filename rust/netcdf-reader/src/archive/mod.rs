@@ -374,13 +374,16 @@ fn probe_tar_or_single_storage(
     Ok(storage)
 }
 
+pub(crate) const TAR_STREAM_BUDGET_FACTOR: u64 = 4;
+
+/// Maximum compressed input bytes permitted when decoding a member capped at `max_bytes`.
+pub(crate) fn max_compressed_bytes(max_bytes: usize) -> usize {
+    max_bytes.saturating_mul(2).saturating_add(1024 * 1024)
+}
+
 /// Read a bounded gzip input and detect whether its decompressed payload starts with a TAR header.
 fn read_gzip_and_probe_tar(storage: &DynStorage, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
-    let raw = read_storage_bounded(
-        storage,
-        max_bytes.saturating_mul(2).saturating_add(1024 * 1024),
-        "gzip",
-    )?;
+    let raw = read_storage_bounded(storage, max_compressed_bytes(max_bytes), "gzip")?;
     let mut probe_dec = MultiGzDecoder::new(raw.as_slice());
     let mut head = [0u8; 512];
     let n = read_up_to(&mut probe_dec, &mut head)?;
@@ -433,11 +436,7 @@ fn open_gzip_or_tar_storage(
 }
 
 fn decompress_zstd_stream(storage: &DynStorage, max_bytes: usize) -> Result<Vec<u8>> {
-    let raw = read_storage_bounded(
-        storage,
-        max_bytes.saturating_mul(2).saturating_add(1024 * 1024),
-        "zstd",
-    )?;
+    let raw = read_storage_bounded(storage, max_compressed_bytes(max_bytes), "zstd")?;
     nczarr_zstd::decompress(&raw, max_bytes)
         .map_err(|err| Error::InvalidData(format!("zstd decompression failed: {err}")))
 }

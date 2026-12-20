@@ -495,4 +495,56 @@ fn tar_ustar_pax_gnu_and_compressed_tar_streams() {
     std::fs::write(&pref_path, &pref_tar).unwrap();
     let pref_members = list_archive_members(&pref_path, None).unwrap();
     assert_eq!(pref_members[0].name, "deep/prefix/leaf.nc");
+
+    // Local PAX (`x`) and GNU LongName (`L`) attached to directory (`5`) headers must not leak
+    // onto the following regular `.nc` member.
+    let mut dir_leak_tar = Vec::new();
+    push_tar_entry(
+        &mut dir_leak_tar,
+        "PaxHeader/dir",
+        "",
+        b'x',
+        &build_pax_header("very/long/directory/name/with/trailing/slash/"),
+    );
+    push_tar_entry(&mut dir_leak_tar, "shortdir/", "", b'5', &[]);
+    push_tar_entry(
+        &mut dir_leak_tar,
+        "././@LongLink",
+        "",
+        b'L',
+        b"another/gnu/directory/with/trailing/slash/\0",
+    );
+    push_tar_entry(&mut dir_leak_tar, "shortdir2/", "", b'5', &[]);
+    push_tar_entry(&mut dir_leak_tar, "a.nc", "", b'0', &raw);
+    finish_tar(&mut dir_leak_tar);
+    let dir_leak_path = tmp.path().join("dir_overrides.tar");
+    std::fs::write(&dir_leak_path, &dir_leak_tar).unwrap();
+    let dir_members = list_archive_members(&dir_leak_path, None).unwrap();
+    assert_eq!(dir_members.len(), 1);
+    assert_eq!(dir_members[0].name, "a.nc");
+    let nc_after_dirs = NcFile::open(&dir_leak_path).unwrap();
+    assert_eq!(
+        nc_after_dirs
+            .read_variable::<f32>("temp")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[50.0, 51.0, 52.0, 53.0]
+    );
+
+    // Global PAX `path` overrides USTAR `prefix/name`.
+    let mut gpax_tar = Vec::new();
+    push_tar_entry(
+        &mut gpax_tar,
+        "PaxHeader/global",
+        "",
+        b'g',
+        &build_pax_header("global/override.nc"),
+    );
+    push_tar_entry(&mut gpax_tar, "leaf.nc", "ustar/prefix", b'0', &raw);
+    finish_tar(&mut gpax_tar);
+    let gpax_path = tmp.path().join("global_pax.tar");
+    std::fs::write(&gpax_path, &gpax_tar).unwrap();
+    let gpax_members = list_archive_members(&gpax_path, None).unwrap();
+    assert_eq!(gpax_members[0].name, "global/override.nc");
 }

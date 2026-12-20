@@ -493,8 +493,13 @@ class NetcdfRustDataStore(AbstractDataStore):
         is_archive_spec = False
         if isinstance(filename_or_obj, (str, os.PathLike)):
             path_cand = os.fspath(filename_or_obj)
-            is_archive_spec = member is not None or (
-                "::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand)
+            lower_cand = path_cand.lower()
+            is_archive_spec = (
+                member is not None
+                or max_archive_bytes is not None
+                or lower_cand.endswith(_COMPRESSED_NETCDF_SUFFIXES)
+                or lower_cand.endswith(_ARCHIVE_SUFFIXES)
+                or ("::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand))
             )
         if isinstance(filename_or_obj, (str, os.PathLike)) and not is_archive_spec:
             source_path = os.fspath(filename_or_obj)
