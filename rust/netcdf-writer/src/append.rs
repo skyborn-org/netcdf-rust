@@ -855,6 +855,93 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         Ok(())
     }
 
+    /// Create a group (and any missing parent groups) in place without
+    /// rewriting existing variable chunks.
+    pub fn create_group(&mut self, path: &str) -> Result<()> {
+        self.h5
+            .create_group(path)
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Add or replace an attribute on an existing variable or group (`""` / `"/"` for root).
+    pub fn set_attribute(&mut self, path: &str, attr: &NcAttribute) -> Result<()> {
+        let trimmed = path.trim_matches('/');
+        let target = if trimmed.is_empty() {
+            String::new()
+        } else {
+            self.h5_path_for(trimmed).to_string()
+        };
+        let h5_attr = nc_attr_to_hdf5(attr)?;
+        self.h5
+            .set_attribute(&target, &h5_attr)
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Delete an attribute from an existing variable or group (`""` / `"/"` for root).
+    pub fn delete_attribute(&mut self, path: &str, name: &str) -> Result<bool> {
+        let trimmed = path.trim_matches('/');
+        let target = if trimmed.is_empty() {
+            String::new()
+        } else {
+            self.h5_path_for(trimmed).to_string()
+        };
+        self.h5
+            .delete_attribute(&target, name)
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Add a brand-new NetCDF-4 dimension-only scale dataset in place without
+    /// rewriting existing variables or chunks.
+    pub fn add_dimension(&mut self, name: &str, size: u64, is_unlimited: bool) -> Result<()> {
+        let dim_key = validate_path_name(name.to_string(), "dimension")?;
+        if self.dims.contains_key(&dim_key) {
+            return Err(Error::InvalidDefinition(format!(
+                "dimension '{dim_key}' already exists"
+            )));
+        }
+        let next_id = self
+            .dims
+            .values()
+            .map(|d| d.dim_id)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        let dim_id_i32 = i32::try_from(next_id).map_err(|_| {
+            Error::InvalidDefinition("dimension id exceeds signed 32-bit range".into())
+        })?;
+        let mut def =
+            StreamingDatasetDef::new(&dim_key, nc_type_to_hdf5(&NcType::Float)?, vec![size])
+                .fill_time(H5FillTime::Never)
+                .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+                .attribute(H5AttributeBuilder::fixed_string(
+                    "NAME",
+                    format!("This is a netCDF dimension but not a netCDF variable - {size}"),
+                ))
+                .attribute(
+                    H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id_i32)
+                        .map_err(hdf5_error_to_unsupported)?,
+                );
+        if is_unlimited {
+            def = def.max_shape(vec![H5_UNLIMITED]).chunked(vec![1]);
+        }
+        let addr = self
+            .h5
+            .add_dataset(&def, None, &BTreeMap::new())
+            .map_err(hdf5_error_to_unsupported)?;
+        self.dims.insert(
+            dim_key.clone(),
+            DiscoveredDimension {
+                name: dim_key.clone(),
+                dim_id: next_id,
+                size,
+                is_unlimited,
+                scale_path: dim_key,
+                scale_address: addr,
+                is_coordinate_var: false,
+            },
+        );
+        Ok(())
+    }
+
     /// Flush all metadata/EOF updates and return the underlying file.
     pub fn finish(self) -> Result<F> {
         self.h5.finish().map_err(hdf5_error_to_unsupported)

@@ -2029,6 +2029,17 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         })
     }
 
+    /// Create a group path (and any missing intermediate groups) in place without
+    /// modifying existing datasets or chunk payloads.
+    pub fn create_group(&mut self, path: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let key = normalize_path(path);
+        if !key.is_empty() {
+            self.ensure_group_path(&key)?;
+        }
+        Ok(())
+    }
+
     /// Add or replace an attribute on an existing dataset or group (pass `""`
     /// or `"/"` for the root group), preserving existing `OCHK` continuation
     /// blocks and keeping the object's base `OHDR` address fixed.

@@ -6,12 +6,14 @@
 //! from the `DIMENSION_LIST` attribute, which contains object references to the
 //! corresponding dimension-scale datasets.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use hdf5_reader::group::Group;
 
 use crate::error::{Error, Result};
-use crate::types::{NcDimension, NcVariable};
+use crate::types::{
+    NcByteOrder, NcDimension, NcFilterMeta, NcVariable, NcVariableStorageMeta, PhonyDimsMode,
+};
 
 use super::types::hdf5_to_nc_type;
 use super::{attributes, dimensions, leaf_name};
@@ -67,7 +69,176 @@ pub fn extract_variables_from_datasets(
     )
 }
 
-pub(crate) fn extract_variables_from_datasets_with_options(
+pub(crate) fn extract_dataset_storage_meta(ds: &hdf5_reader::Dataset) -> NcVariableStorageMeta {
+    use hdf5_reader::messages::fill_value::FillTime;
+    use hdf5_reader::{ByteOrder, ManifestLayout};
+
+    let layout = match ds.layout_kind() {
+        ManifestLayout::Contiguous => "contiguous",
+        ManifestLayout::Chunked => "chunked",
+        ManifestLayout::Compact => "compact",
+        ManifestLayout::External => "external",
+        ManifestLayout::Virtual => "virtual",
+    };
+    let chunks = ds
+        .chunks()
+        .map(|dims| dims.into_iter().map(u64::from).collect());
+    let filters = ds
+        .filters()
+        .iter()
+        .map(|f| NcFilterMeta {
+            id: f.id,
+            name: hdf5_reader::filters::registered_filter_name(f.id),
+            client_data: f.client_data.clone(),
+        })
+        .collect();
+    let byte_order = ds.byte_order().map(|bo| match bo {
+        ByteOrder::LittleEndian => NcByteOrder::Little,
+        ByteOrder::BigEndian => NcByteOrder::Big,
+    });
+    let no_fill = ds.fill_time() == FillTime::Never;
+    NcVariableStorageMeta {
+        layout,
+        chunks,
+        filters,
+        byte_order,
+        no_fill,
+    }
+}
+
+/// Build the per-group phony dimension lookup for `PhonyDimsMode::Sort`,
+/// allocating `phony_dim_0`, `phony_dim_1`, ... in ascending size order with
+/// multiplicity matching the largest number of axes of each size in any single
+/// unattached dataset.
+fn build_sorted_phony_dims(
+    datasets: &[hdf5_reader::Dataset],
+    group: &Group,
+    dim_addr_map: &HashMap<u64, NcDimension>,
+    dim_id_map: &HashMap<i64, NcDimension>,
+    strict: bool,
+) -> (Vec<NcDimension>, HashMap<u64, Vec<NcDimension>>) {
+    let mut max_counts: BTreeMap<u64, usize> = BTreeMap::new();
+    for ds in datasets {
+        let is_scale = dimensions::is_dimension_scale_checked(ds, strict).unwrap_or(false);
+        if is_scale {
+            if ds.ndim() <= 1
+                || is_dimension_only_scale(ds, strict).unwrap_or(false)
+                || resolve_multidimensional_coordinate_dimensions(ds, dim_id_map).is_ok()
+            {
+                continue;
+            }
+        } else if resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map).is_ok() {
+            continue;
+        }
+        if hdf5_to_nc_type(ds.dtype()).is_err() {
+            continue;
+        }
+        let mut counts: HashMap<u64, usize> = HashMap::new();
+        for &size in ds.shape() {
+            *counts.entry(size).or_insert(0) += 1;
+        }
+        for (size, count) in counts {
+            let slot = max_counts.entry(size).or_insert(0);
+            *slot = (*slot).max(count);
+        }
+    }
+    let mut next_id = 0usize;
+    let mut created: Vec<NcDimension> = Vec::new();
+    let mut by_size: HashMap<u64, Vec<NcDimension>> = HashMap::new();
+    for (size, count) in max_counts {
+        let entry = by_size.entry(size).or_default();
+        for _ in 0..count {
+            let dim = NcDimension {
+                name: format!("phony_dim_{next_id}"),
+                size,
+                is_unlimited: false,
+            };
+            next_id += 1;
+            created.push(dim.clone());
+            entry.push(dim);
+        }
+    }
+    (created, by_size)
+}
+
+fn assign_phony_dims_access(
+    ds: &hdf5_reader::Dataset,
+    existing_phony: &mut Vec<NcDimension>,
+    next_id: &mut usize,
+) -> Vec<NcDimension> {
+    let shape = ds.shape();
+    let mut var_dims = Vec::with_capacity(shape.len());
+    let mut used = vec![false; existing_phony.len()];
+    for &dim_size in shape {
+        if let Some(pos) = existing_phony
+            .iter()
+            .enumerate()
+            .position(|(idx, d)| !used[idx] && d.size == dim_size)
+        {
+            used[pos] = true;
+            var_dims.push(existing_phony[pos].clone());
+        } else {
+            let dim = NcDimension {
+                name: format!("phony_dim_{}", *next_id),
+                size: dim_size,
+                is_unlimited: false,
+            };
+            *next_id += 1;
+            existing_phony.push(dim.clone());
+            used.push(true);
+            var_dims.push(dim);
+        }
+    }
+    mark_unlimited_from_dataspace(ds, &mut var_dims);
+    var_dims
+}
+
+fn assign_phony_dims_sort(
+    ds: &hdf5_reader::Dataset,
+    by_size: &HashMap<u64, Vec<NcDimension>>,
+) -> Result<Vec<NcDimension>> {
+    let shape = ds.shape();
+    let mut var_dims = Vec::with_capacity(shape.len());
+    let mut next_per_size: HashMap<u64, usize> = HashMap::new();
+    for &dim_size in shape {
+        let idx = next_per_size.entry(dim_size).or_insert(0);
+        let dim = by_size
+            .get(&dim_size)
+            .and_then(|pool| pool.get(*idx))
+            .ok_or_else(|| {
+                Error::InvalidData(format!(
+                    "missing sorted phony dimension for dataset '{}' axis size {dim_size}",
+                    ds.name()
+                ))
+            })?;
+        var_dims.push(dim.clone());
+        *idx += 1;
+    }
+    mark_unlimited_from_dataspace(ds, &mut var_dims);
+    Ok(var_dims)
+}
+
+fn mark_unlimited_from_dataspace(ds: &hdf5_reader::Dataset, var_dims: &mut [NcDimension]) {
+    if let Some(max_dims) = ds.max_dims() {
+        for (i, md) in max_dims.iter().enumerate() {
+            if *md == u64::MAX && i < var_dims.len() {
+                var_dims[i].is_unlimited = true;
+            }
+        }
+    }
+}
+
+pub(crate) struct ExtractedGroupVariables {
+    pub(crate) variables: Vec<NcVariable>,
+    pub(crate) storage_meta: Vec<(String, NcVariableStorageMeta)>,
+    pub(crate) phony_dimensions: Vec<NcDimension>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-pass variable extraction carries inherited scopes, phony_dims policy, and storage metadata"
+)]
+pub(crate) fn extract_variables_and_storage(
     datasets: &[hdf5_reader::Dataset],
     group: &Group,
     dimensions: &[NcDimension],
@@ -75,8 +246,18 @@ pub(crate) fn extract_variables_from_datasets_with_options(
     dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
     strip_non_coord_prefix: bool,
-) -> Result<Vec<NcVariable>> {
-    let mut variables = Vec::new();
+    phony_dims: Option<PhonyDimsMode>,
+) -> Result<ExtractedGroupVariables> {
+    let strict = metadata_mode == crate::NcMetadataMode::Strict;
+    let (mut created_phony, sorted_pool) = match phony_dims {
+        Some(PhonyDimsMode::Sort) => {
+            build_sorted_phony_dims(datasets, group, dim_addr_map, dim_id_map, strict)
+        }
+        _ => (Vec::new(), HashMap::new()),
+    };
+    let mut next_phony_id = 0usize;
+    let mut variables = Vec::with_capacity(datasets.len());
+    let mut storage_meta = Vec::with_capacity(datasets.len());
 
     for ds in datasets {
         if let Some(variable) = extract_variable_with_options(
@@ -87,12 +268,43 @@ pub(crate) fn extract_variables_from_datasets_with_options(
             dim_id_map,
             metadata_mode,
             strip_non_coord_prefix,
+            phony_dims,
+            &sorted_pool,
+            &mut created_phony,
+            &mut next_phony_id,
         )? {
+            storage_meta.push((variable.name.clone(), extract_dataset_storage_meta(ds)));
             variables.push(variable);
         }
     }
 
-    Ok(variables)
+    Ok(ExtractedGroupVariables {
+        variables,
+        storage_meta,
+        phony_dimensions: created_phony,
+    })
+}
+
+pub(crate) fn extract_variables_from_datasets_with_options(
+    datasets: &[hdf5_reader::Dataset],
+    group: &Group,
+    dimensions: &[NcDimension],
+    dim_addr_map: &HashMap<u64, NcDimension>,
+    dim_id_map: &HashMap<i64, NcDimension>,
+    metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
+) -> Result<Vec<NcVariable>> {
+    Ok(extract_variables_and_storage(
+        datasets,
+        group,
+        dimensions,
+        dim_addr_map,
+        dim_id_map,
+        metadata_mode,
+        strip_non_coord_prefix,
+        None,
+    )?
+    .variables)
 }
 
 pub fn extract_variable(
@@ -103,6 +315,8 @@ pub fn extract_variable(
     dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
 ) -> Result<Option<NcVariable>> {
+    let mut created_phony = Vec::new();
+    let mut next_phony_id = 0usize;
     extract_variable_with_options(
         ds,
         group,
@@ -111,9 +325,17 @@ pub fn extract_variable(
         dim_id_map,
         metadata_mode,
         true,
+        None,
+        &HashMap::new(),
+        &mut created_phony,
+        &mut next_phony_id,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries dimension scopes, phony_dims pools, and naming flags"
+)]
 fn extract_variable_with_options(
     ds: &hdf5_reader::Dataset,
     group: &Group,
@@ -122,6 +344,10 @@ fn extract_variable_with_options(
     dim_id_map: &HashMap<i64, NcDimension>,
     metadata_mode: crate::NcMetadataMode,
     strip_non_coord_prefix: bool,
+    phony_dims: Option<PhonyDimsMode>,
+    sorted_phony_pool: &HashMap<u64, Vec<NcDimension>>,
+    created_phony: &mut Vec<NcDimension>,
+    next_phony_id: &mut usize,
 ) -> Result<Option<NcVariable>> {
     let strict = metadata_mode == crate::NcMetadataMode::Strict;
 
@@ -145,13 +371,31 @@ fn extract_variable_with_options(
     let var_dims = if is_dim_scale && ds.ndim() > 1 {
         match resolve_multidimensional_coordinate_dimensions(ds, dim_id_map) {
             Ok(dims) => dims,
-            Err(_) if !strict => resolve_variable_dimensions_by_size(ds, dimensions),
+            Err(_) if !strict || phony_dims.is_some() => match phony_dims {
+                Some(PhonyDimsMode::Access) => {
+                    assign_phony_dims_access(ds, created_phony, next_phony_id)
+                }
+                Some(PhonyDimsMode::Sort) => assign_phony_dims_sort(ds, sorted_phony_pool)?,
+                None => resolve_variable_dimensions_by_size(ds, dimensions),
+            },
             Err(err) => return Err(err),
         }
     } else if is_dim_scale {
         resolve_coordinate_variable_dimensions(ds, dim_addr_map, metadata_mode)?
     } else {
-        resolve_variable_dimensions(ds, group, dimensions, dim_addr_map, metadata_mode)?
+        match resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map) {
+            Ok(dims) => dims,
+            Err(_) if phony_dims == Some(PhonyDimsMode::Access) => {
+                assign_phony_dims_access(ds, created_phony, next_phony_id)
+            }
+            Err(_) if phony_dims == Some(PhonyDimsMode::Sort) => {
+                assign_phony_dims_sort(ds, sorted_phony_pool)?
+            }
+            Err(_) if metadata_mode == crate::NcMetadataMode::Lossy => {
+                resolve_variable_dimensions_by_size(ds, dimensions)
+            }
+            Err(err) => return Err(err),
+        }
     };
     let is_unlimited = var_dims.iter().any(|d| d.is_unlimited);
     let shape = ds.shape();
@@ -285,28 +529,6 @@ fn resolve_coordinate_variable_dimensions(
             "coordinate variable '{}' is not registered as a dimension scale",
             ds.name()
         )))
-    }
-}
-
-/// Resolve variable dimensions via the `DIMENSION_LIST` attribute.
-///
-/// `DIMENSION_LIST` is a VLen-of-object-reference attribute. Each entry is a
-/// variable-length sequence of object references pointing to dimension-scale
-/// datasets. We parse the raw attribute data to extract these references.
-///
-fn resolve_variable_dimensions(
-    ds: &hdf5_reader::Dataset,
-    group: &Group,
-    dimensions: &[NcDimension],
-    dim_addr_map: &HashMap<u64, NcDimension>,
-    metadata_mode: crate::NcMetadataMode,
-) -> Result<Vec<NcDimension>> {
-    match resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map) {
-        Ok(dims) => Ok(dims),
-        Err(_err) if metadata_mode == crate::NcMetadataMode::Lossy => {
-            Ok(resolve_variable_dimensions_by_size(ds, dimensions))
-        }
-        Err(err) => Err(err),
     }
 }
 

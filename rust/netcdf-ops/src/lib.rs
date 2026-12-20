@@ -28,6 +28,7 @@ pub use filters::{
     filter_name, parse_compression_spec, supported_filters, write_netcdf_with_encoding,
     VariableWriteSpec,
 };
+pub use netcdf_writer as writer;
 pub use netcdf_writer::{
     FileSpaceStrategy, MissingSourcePolicy, NcWriteFormat, DEFAULT_CLOUD_OPTIMIZED_PAGE_SIZE,
 };

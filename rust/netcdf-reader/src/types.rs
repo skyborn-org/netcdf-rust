@@ -3,8 +3,26 @@
 pub use netcdf_core::{
     NcAttrMeta, NcAttrValue, NcAttribute, NcCompoundField, NcDimension, NcEnumMember, NcFormat,
     NcGroup, NcIntegerValue, NcMetadataMode, NcSliceInfo, NcSliceInfoElem, NcStorageMode,
-    NcStringCharset, NcStringPadding, NcType, NcVariable,
+    NcStringCharset, NcStringPadding, NcType, NcVariable, PhonyDimsMode,
 };
+
+/// Metadata descriptor for one filter in a variable's HDF5 filter pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NcFilterMeta {
+    pub id: u16,
+    pub name: Option<&'static str>,
+    pub client_data: Vec<u32>,
+}
+
+/// Complete metadata-only storage description captured during the initial file scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NcVariableStorageMeta {
+    pub layout: &'static str,
+    pub chunks: Option<Vec<u64>>,
+    pub filters: Vec<NcFilterMeta>,
+    pub byte_order: Option<NcByteOrder>,
+    pub no_fill: bool,
+}
 
 /// On-disk byte order for numeric storage metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
