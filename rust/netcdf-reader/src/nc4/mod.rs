@@ -430,6 +430,53 @@ impl Nc4File {
         Ok(self.hdf5.chunk_manifests()?)
     }
 
+    /// Return metadata-only storage and filter properties for a NetCDF-4 variable
+    /// without enumerating chunk B-tree entries.
+    pub fn variable_storage_info(&self, path: &str) -> Result<crate::types::NcVariableStorageInfo> {
+        use hdf5_reader::messages::fill_value::FillTime;
+        use hdf5_reader::messages::filter_pipeline::{
+            FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
+        };
+        use hdf5_reader::{ByteOrder, ManifestLayout};
+
+        let normalized = normalize_dataset_path(path)?;
+        let dataset = self.resolve_hdf5_dataset(normalized)?;
+        let layout = match dataset.layout_kind() {
+            ManifestLayout::Contiguous => crate::types::NcStorageLayout::Contiguous,
+            ManifestLayout::Chunked => crate::types::NcStorageLayout::Chunked,
+            ManifestLayout::Compact => crate::types::NcStorageLayout::Compact,
+            ManifestLayout::External => crate::types::NcStorageLayout::External,
+        };
+        let chunk_shape = dataset.chunk_shape().map(|c| c.to_vec());
+        let mut deflate_level = None;
+        let mut shuffle = false;
+        let mut fletcher32 = false;
+        for filter in dataset.filters() {
+            match filter.id {
+                FILTER_DEFLATE => {
+                    deflate_level = filter.client_data.first().copied().or(Some(0));
+                }
+                FILTER_SHUFFLE => shuffle = true,
+                FILTER_FLETCHER32 => fletcher32 = true,
+                _ => {}
+            }
+        }
+        let endianness = dataset.byte_order().map(|bo| match bo {
+            ByteOrder::LittleEndian => crate::types::NcByteOrder::Little,
+            ByteOrder::BigEndian => crate::types::NcByteOrder::Big,
+        });
+        let no_fill = dataset.fill_time() == FillTime::Never;
+        Ok(crate::types::NcVariableStorageInfo {
+            layout,
+            chunk_shape,
+            deflate_level,
+            shuffle,
+            fletcher32,
+            endianness,
+            no_fill,
+        })
+    }
+
     /// Read a string variable as a single string.
     pub fn read_variable_as_string(&self, path: &str) -> Result<String> {
         let mut strings = self.read_variable_as_strings(path)?;
