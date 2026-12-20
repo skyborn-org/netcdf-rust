@@ -6,7 +6,7 @@
 //! from the `DIMENSION_LIST` attribute, which contains object references to the
 //! corresponding dimension-scale datasets.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hdf5_reader::group::Group;
 
@@ -106,15 +106,26 @@ pub(crate) fn extract_dataset_storage_meta(ds: &hdf5_reader::Dataset) -> NcVaria
     }
 }
 
+fn next_available_phony_name(next_id: &mut usize, existing_names: &HashSet<String>) -> String {
+    loop {
+        let candidate = format!("phony_dim_{}", *next_id);
+        *next_id += 1;
+        if !existing_names.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// Build the per-group phony dimension lookup for `PhonyDimsMode::Sort`,
 /// allocating `phony_dim_0`, `phony_dim_1`, ... in ascending size order with
 /// multiplicity matching the largest number of axes of each size in any single
-/// unattached dataset.
+/// unattached dataset, skipping names already used by real dimensions.
 fn build_sorted_phony_dims(
     datasets: &[hdf5_reader::Dataset],
     group: &Group,
     dim_addr_map: &HashMap<u64, NcDimension>,
     dim_id_map: &HashMap<i64, NcDimension>,
+    existing_names: &HashSet<String>,
     strict: bool,
 ) -> (Vec<NcDimension>, HashMap<u64, Vec<NcDimension>>) {
     let mut max_counts: BTreeMap<u64, usize> = BTreeMap::new();
@@ -149,11 +160,10 @@ fn build_sorted_phony_dims(
         let entry = by_size.entry(size).or_default();
         for _ in 0..count {
             let dim = NcDimension {
-                name: format!("phony_dim_{next_id}"),
+                name: next_available_phony_name(&mut next_id, existing_names),
                 size,
                 is_unlimited: false,
             };
-            next_id += 1;
             created.push(dim.clone());
             entry.push(dim);
         }
@@ -164,6 +174,7 @@ fn build_sorted_phony_dims(
 fn assign_phony_dims_access(
     ds: &hdf5_reader::Dataset,
     existing_phony: &mut Vec<NcDimension>,
+    existing_names: &HashSet<String>,
     next_id: &mut usize,
 ) -> Vec<NcDimension> {
     let shape = ds.shape();
@@ -179,23 +190,23 @@ fn assign_phony_dims_access(
             var_dims.push(existing_phony[pos].clone());
         } else {
             let dim = NcDimension {
-                name: format!("phony_dim_{}", *next_id),
+                name: next_available_phony_name(next_id, existing_names),
                 size: dim_size,
                 is_unlimited: false,
             };
-            *next_id += 1;
             existing_phony.push(dim.clone());
             used.push(true);
             var_dims.push(dim);
         }
     }
-    mark_unlimited_from_dataspace(ds, &mut var_dims);
+    mark_unlimited_from_dataspace(ds, &mut var_dims, existing_phony);
     var_dims
 }
 
 fn assign_phony_dims_sort(
     ds: &hdf5_reader::Dataset,
     by_size: &HashMap<u64, Vec<NcDimension>>,
+    created_phony: &mut [NcDimension],
 ) -> Result<Vec<NcDimension>> {
     let shape = ds.shape();
     let mut var_dims = Vec::with_capacity(shape.len());
@@ -214,15 +225,25 @@ fn assign_phony_dims_sort(
         var_dims.push(dim.clone());
         *idx += 1;
     }
-    mark_unlimited_from_dataspace(ds, &mut var_dims);
+    mark_unlimited_from_dataspace(ds, &mut var_dims, created_phony);
     Ok(var_dims)
 }
 
-fn mark_unlimited_from_dataspace(ds: &hdf5_reader::Dataset, var_dims: &mut [NcDimension]) {
+fn mark_unlimited_from_dataspace(
+    ds: &hdf5_reader::Dataset,
+    var_dims: &mut [NcDimension],
+    created_phony: &mut [NcDimension],
+) {
     if let Some(max_dims) = ds.max_dims() {
         for (i, md) in max_dims.iter().enumerate() {
             if *md == u64::MAX && i < var_dims.len() {
                 var_dims[i].is_unlimited = true;
+                if let Some(entry) = created_phony
+                    .iter_mut()
+                    .find(|d| d.name == var_dims[i].name)
+                {
+                    entry.is_unlimited = true;
+                }
             }
         }
     }
@@ -249,10 +270,16 @@ pub(crate) fn extract_variables_and_storage(
     phony_dims: Option<PhonyDimsMode>,
 ) -> Result<ExtractedGroupVariables> {
     let strict = metadata_mode == crate::NcMetadataMode::Strict;
+    let existing_names: HashSet<String> = dimensions.iter().map(|d| d.name.clone()).collect();
     let (mut created_phony, sorted_pool) = match phony_dims {
-        Some(PhonyDimsMode::Sort) => {
-            build_sorted_phony_dims(datasets, group, dim_addr_map, dim_id_map, strict)
-        }
+        Some(PhonyDimsMode::Sort) => build_sorted_phony_dims(
+            datasets,
+            group,
+            dim_addr_map,
+            dim_id_map,
+            &existing_names,
+            strict,
+        ),
         _ => (Vec::new(), HashMap::new()),
     };
     let mut next_phony_id = 0usize;
@@ -270,6 +297,7 @@ pub(crate) fn extract_variables_and_storage(
             strip_non_coord_prefix,
             phony_dims,
             &sorted_pool,
+            &existing_names,
             &mut created_phony,
             &mut next_phony_id,
         )? {
@@ -317,6 +345,7 @@ pub fn extract_variable(
 ) -> Result<Option<NcVariable>> {
     let mut created_phony = Vec::new();
     let mut next_phony_id = 0usize;
+    let existing_names = HashSet::new();
     extract_variable_with_options(
         ds,
         group,
@@ -327,6 +356,7 @@ pub fn extract_variable(
         true,
         None,
         &HashMap::new(),
+        &existing_names,
         &mut created_phony,
         &mut next_phony_id,
     )
@@ -346,6 +376,7 @@ fn extract_variable_with_options(
     strip_non_coord_prefix: bool,
     phony_dims: Option<PhonyDimsMode>,
     sorted_phony_pool: &HashMap<u64, Vec<NcDimension>>,
+    existing_names: &HashSet<String>,
     created_phony: &mut Vec<NcDimension>,
     next_phony_id: &mut usize,
 ) -> Result<Option<NcVariable>> {
@@ -373,9 +404,11 @@ fn extract_variable_with_options(
             Ok(dims) => dims,
             Err(_) if !strict || phony_dims.is_some() => match phony_dims {
                 Some(PhonyDimsMode::Access) => {
-                    assign_phony_dims_access(ds, created_phony, next_phony_id)
+                    assign_phony_dims_access(ds, created_phony, existing_names, next_phony_id)
                 }
-                Some(PhonyDimsMode::Sort) => assign_phony_dims_sort(ds, sorted_phony_pool)?,
+                Some(PhonyDimsMode::Sort) => {
+                    assign_phony_dims_sort(ds, sorted_phony_pool, created_phony)?
+                }
                 None => resolve_variable_dimensions_by_size(ds, dimensions),
             },
             Err(err) => return Err(err),
@@ -386,10 +419,10 @@ fn extract_variable_with_options(
         match resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map) {
             Ok(dims) => dims,
             Err(_) if phony_dims == Some(PhonyDimsMode::Access) => {
-                assign_phony_dims_access(ds, created_phony, next_phony_id)
+                assign_phony_dims_access(ds, created_phony, existing_names, next_phony_id)
             }
             Err(_) if phony_dims == Some(PhonyDimsMode::Sort) => {
-                assign_phony_dims_sort(ds, sorted_phony_pool)?
+                assign_phony_dims_sort(ds, sorted_phony_pool, created_phony)?
             }
             Err(_) if metadata_mode == crate::NcMetadataMode::Lossy => {
                 resolve_variable_dimensions_by_size(ds, dimensions)
@@ -743,6 +776,22 @@ mod tests {
         assert_eq!(
             super::variable_logical_name("/_nc4_non_coord_", false, true),
             "_nc4_non_coord_"
+        );
+    }
+
+    #[test]
+    fn phony_dim_names_skip_existing_real_dimensions() {
+        let mut existing = std::collections::HashSet::new();
+        existing.insert("phony_dim_0".to_string());
+        existing.insert("phony_dim_2".to_string());
+        let mut next_id = 0usize;
+        assert_eq!(
+            super::next_available_phony_name(&mut next_id, &existing),
+            "phony_dim_1"
+        );
+        assert_eq!(
+            super::next_available_phony_name(&mut next_id, &existing),
+            "phony_dim_3"
         );
     }
 }

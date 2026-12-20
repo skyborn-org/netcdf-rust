@@ -198,7 +198,9 @@ def chartostring(b: Any, encoding: str = "utf-8") -> Any:
     """Convert trailing-axis ``S1`` character arrays into string arrays matching ``netCDF4``."""
     is_masked = np.ma.isMaskedArray(b)
     arr = np.asarray(b.data if is_masked else b)
-    if arr.dtype.kind != "S" or arr.dtype.itemsize != 1:
+    if arr.dtype.kind == "S" and arr.dtype.itemsize > 1:
+        arr = np.ascontiguousarray(arr).view("S1").reshape((*arr.shape, arr.dtype.itemsize))
+    elif arr.dtype.kind != "S" or arr.dtype.itemsize != 1:
         arr = arr.astype("S1")
     if arr.ndim == 0:
         return arr.item().rstrip(b"\x00").decode(encoding)
@@ -267,10 +269,15 @@ def _make_datetime_object(
     *,
     use_cftime: bool,
     cftime_mod: Any | None,
+    has_year_zero: bool | None = None,
 ) -> Any:
     year, month, day, hour, minute, second, nanos = tup
     usec = int(round(nanos / 1000.0))
     if use_cftime and cftime_mod is not None:
+        if has_year_zero is not None:
+            return cftime_mod.datetime(
+                year, month, day, hour, minute, second, usec, calendar=calendar, has_year_zero=has_year_zero
+            )
         return cftime_mod.datetime(year, month, day, hour, minute, second, usec, calendar=calendar)
     return _dt.datetime(year, month, day, hour, minute, second, usec)
 
@@ -284,18 +291,28 @@ def num2date(
     has_year_zero: bool | None = None,
 ) -> Any:
     """Convert numeric CF time offsets to ``cftime.datetime`` or ``datetime.datetime``."""
-    _ = has_year_zero
     norm_cal = _CALENDAR_ALIASES.get(calendar.strip().lower(), calendar.strip().lower())
     cftime_mod = _load_cftime_optional()
     use_cftime = bool(only_use_cftime_datetimes and not only_use_python_datetimes and cftime_mod is not None)
-    if norm_cal not in {"standard", "proleptic_gregorian"} and only_use_python_datetimes:
-        raise ValueError(f"calendar {calendar!r} cannot be represented with Python datetime")
+    if norm_cal not in {"standard", "proleptic_gregorian"}:
+        if only_use_python_datetimes:
+            raise ValueError(f"calendar {calendar!r} cannot be represented with Python datetime")
+        if not use_cftime:
+            raise ImportError(f"calendar {calendar!r} requires cftime to be installed")
+    if has_year_zero is not None and not use_cftime:
+        raise ImportError("has_year_zero requires cftime to be installed")
     is_scalar = np.ndim(times) == 0
     arr = np.asarray(times, dtype=np.float64)
     shape = arr.shape
     tuples = decode_cf_times(arr.ravel(), units, calendar=norm_cal)
     out = [
-        _make_datetime_object(t, norm_cal, use_cftime=use_cftime, cftime_mod=cftime_mod)
+        _make_datetime_object(
+            t,
+            norm_cal,
+            use_cftime=use_cftime,
+            cftime_mod=cftime_mod,
+            has_year_zero=has_year_zero,
+        )
         for t in tuples
     ]
     if is_scalar:
@@ -346,14 +363,23 @@ def date2num(
     has_year_zero: bool | None = None,
 ) -> Any:
     """Convert date objects into numeric CF offsets matching ``netCDF4.date2num``."""
+    is_seq = isinstance(dates, (list, tuple, np.ndarray))
+    if is_seq:
+        dates_arr = np.asarray(dates, dtype=object)
+        if dates_arr.size == 0:
+            return np.array([], dtype=np.float64).reshape(dates_arr.shape)
+    else:
+        dates_arr = None
     eff_cal = calendar
     if eff_cal is None:
-        sample = dates if not isinstance(dates, (list, tuple, np.ndarray)) else np.asarray(dates, dtype=object).ravel()[0]
+        sample = dates_arr.ravel()[0] if dates_arr is not None else dates
         eff_cal = getattr(sample, "calendar", None) or "standard"
     norm_cal = _CALENDAR_ALIASES.get(str(eff_cal).strip().lower(), str(eff_cal).strip().lower())
     cftime_mod = _load_cftime_optional()
     if cftime_mod is not None:
         return cftime_mod.date2num(dates, units, calendar=norm_cal, has_year_zero=has_year_zero)
+    if has_year_zero is not None:
+        raise ImportError("has_year_zero requires cftime to be installed")
     meta = classify_cf_time_units(units, calendar=norm_cal)
     if meta is None or meta.get("kind") != "since":
         raise ValueError(f"invalid CF time units: {units!r}")
@@ -361,15 +387,14 @@ def date2num(
     if unit_sec is None:
         raise ValueError(f"unsupported time unit {meta['unit']!r} without cftime installed")
     epoch = tuple(int(x) for x in meta["epoch"])
-    is_scalar = not isinstance(dates, (list, tuple, np.ndarray))
-    flat = [dates] if is_scalar else list(np.asarray(dates, dtype=object).ravel())
+    flat = [dates] if dates_arr is None else list(dates_arr.ravel())
     out = np.array(
         [_date_to_seconds_offset(item, epoch, norm_cal) / unit_sec for item in flat],
         dtype=np.float64,
     )
-    if is_scalar:
+    if dates_arr is None:
         return out.item()
-    return out.reshape(np.asarray(dates, dtype=object).shape)
+    return out.reshape(dates_arr.shape)
 
 
 def date2index(
@@ -394,6 +419,8 @@ def date2index(
     time_vals = np.asarray(nctime[:], dtype=np.float64)
     if time_vals.size == 0:
         raise ValueError("time variable is empty")
+    if time_vals.size > 1 and bool(np.any(np.diff(time_vals) < 0)):
+        raise ValueError("time variable values must be sorted in ascending order for date2index")
     indices: list[int] = []
     for val in target_arr.ravel():
         pos = int(np.searchsorted(time_vals, val, side="left"))
@@ -1036,19 +1063,26 @@ class Variable(_AttrObject):
             key_tup = key
         else:
             key_tup = (key,)
-        if self.ndim > 0 and len(key_tup) <= self.ndim:
+        if self.ndim > 0 and len(key_tup) <= self.ndim and Ellipsis not in key_tup:
             new_shape = list(self._staged_data.shape)
-            for ax, elem in enumerate(key_tup):
+            padded_key = key_tup + (slice(None),) * (self.ndim - len(key_tup))
+            non_int_axes = [
+                i for i, e in enumerate(padded_key) if not isinstance(e, (int, np.integer))
+            ]
+            for ax, elem in enumerate(padded_key):
                 dim = self._group._lookup_dimension(self.dimensions[ax])
                 if not dim.isunlimited():
                     continue
                 if isinstance(elem, slice):
                     if elem.stop is not None and elem.stop > new_shape[ax]:
                         new_shape[ax] = int(elem.stop)
-                    elif elem.stop is None and vals.ndim >= self.ndim - ax:
-                        req = int(elem.start or 0) + int(vals.shape[ax])
-                        if req > new_shape[ax]:
-                            new_shape[ax] = req
+                    elif elem.stop is None and vals.ndim > 0:
+                        pos = non_int_axes.index(ax)
+                        val_ax = pos - (len(non_int_axes) - vals.ndim)
+                        if 0 <= val_ax < vals.ndim:
+                            req = int(elem.start or 0) + int(vals.shape[val_ax])
+                            if req > new_shape[ax]:
+                                new_shape[ax] = req
                 elif isinstance(elem, (int, np.integer)) and int(elem) >= new_shape[ax]:
                     new_shape[ax] = int(elem) + 1
             if tuple(new_shape) != self._staged_data.shape:
@@ -1310,7 +1344,19 @@ class Group(_AttrObject):
         compression: str | None = None,
         **kwargs: Any,
     ) -> Variable:
-        _ = (endian, kwargs)
+        _ = kwargs
+        import sys
+
+        if endian not in {"native", "little", "big"}:
+            raise ValueError(f"unsupported endian value {endian!r}")
+        if endian != "native" and endian != sys.byteorder:
+            raise NotImplementedError(
+                f"non-native endian={endian!r} is not supported by Dataset.createVariable"
+            )
+        if compression is not None and compression.lower() not in {"zlib", "deflate"}:
+            raise NotImplementedError(
+                f"compression={compression!r} is not supported by Dataset.createVariable"
+            )
         root = self._root()
         if root._mode == "r":
             raise RuntimeError("Dataset is opened read-only")
@@ -1327,6 +1373,7 @@ class Group(_AttrObject):
                 fletcher32=fletcher32,
                 contiguous=contiguous,
                 chunksizes=chunksizes,
+                endian=endian,
                 least_significant_digit=least_significant_digit,
                 significant_digits=significant_digits,
                 quantize_mode=quantize_mode,
@@ -1712,6 +1759,7 @@ class Dataset(Group):
         self._editor.close()
         object.__setattr__(self, "_editor", None)
         handle: NcFileHandle | None = None
+        orig_exc: BaseException | None = None
         try:
             handle, _ = open_handle(
                 self._filename,
@@ -1724,9 +1772,16 @@ class Dataset(Group):
             result = reader(handle)
             object.__setattr__(self, "_dirty", False)
             return result
+        except BaseException as exc:
+            orig_exc = exc
+            raise
         finally:
             del handle
-            object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
+            try:
+                object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
+            except Exception:
+                if orig_exc is None:
+                    raise
 
     @property
     def data_model(self) -> str:
@@ -1896,8 +1951,12 @@ class MFDataset(_AttrObject):
                 raise OSError(f"no files matched pattern {pat!r}")
         else:
             paths = [os.fspath(p) for p in files]
+        if not paths:
+            raise OSError("no files provided to MFDataset")
         store = MfNcStore.open(paths)
         metas = store.metadata()
+        if not metas:
+            raise OSError("no metadata returned for MFDataset inputs")
         excluded = set(exclude)
         eff_aggdim = aggdim
         if eff_aggdim is None:
@@ -1910,9 +1969,15 @@ class MFDataset(_AttrObject):
             else:
                 eff_aggdim = None
         if eff_aggdim is not None:
-            file_lengths = tuple(
-                next((int(sz) for dname, sz, _u in m[2] if dname == eff_aggdim), 0) for m in metas
-            )
+            lengths: list[int] = []
+            for fidx, m in enumerate(metas):
+                found = next((int(sz) for dname, sz, _u in m[2] if dname == eff_aggdim), None)
+                if found is None:
+                    raise ValueError(
+                        f"aggregation dimension {eff_aggdim!r} not found in file {paths[fidx]!r}"
+                    )
+                lengths.append(found)
+            file_lengths = tuple(lengths)
             total_len = sum(file_lengths)
         else:
             file_lengths = ()

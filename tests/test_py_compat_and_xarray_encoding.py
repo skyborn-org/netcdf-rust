@@ -400,3 +400,137 @@ def test_dropin_dataset_parity_with_netcdf4(tmp_path: pathlib.Path) -> None:
     ):
         assert len(mf_rs.dimensions["time"]) == len(mf_nc.dimensions["time"]) == 4
         np.testing.assert_array_equal(mf_rs.variables["val"][:], mf_nc.variables["val"][:])
+
+
+def test_compat_edge_validation_and_atomic_writes(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import netcdfrust.compat as compat_mod
+
+    # 1. Rank-lowering unlimited-axis growth on 2-D variable
+    grow_path = tmp_path / "grow_second_dim.nc"
+    with netcdfrust.Dataset(grow_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("row", 2)
+        ds.createDimension("col", None)
+        v = ds.createVariable("mat", "f4", ("row", "col"))
+        v[0, :] = np.arange(5, dtype=np.float32)
+        v[1, :3] = np.array([10.0, 20.0, 30.0], dtype=np.float32)
+        assert v.shape == (2, 5)
+    with netCDF4.Dataset(grow_path, "r") as check:
+        assert check["mat"].shape == (2, 5)
+        np.testing.assert_array_equal(check["mat"][0, :], np.arange(5, dtype=np.float32))
+        np.testing.assert_array_equal(check["mat"][1, :3], np.array([10.0, 20.0, 30.0], dtype=np.float32))
+
+    # 2. chartostring preserves multi-byte S>1 strings instead of truncating to S1
+    np.testing.assert_array_equal(
+        netcdfrust.chartostring(np.array([b"hello", b"world"])),
+        np.array(["hello", "world"]),
+    )
+    assert netcdfrust.chartostring(np.bytes_(b"hello")) == "hello"
+
+    # 3. createVariable rejects unsupported compression= and non-native endian=
+    with netcdfrust.Dataset(tmp_path / "unsupported.nc", "w", format="NETCDF4", diskless=True) as ds:
+        ds.createDimension("x", 4)
+        with pytest.raises(NotImplementedError, match="compression"):
+            ds.createVariable("z", "f4", ("x",), compression="zstd")
+        with pytest.raises(NotImplementedError, match="endian"):
+            ds.createVariable("e", "f4", ("x",), endian="big")
+        with pytest.raises(ValueError, match="endian"):
+            ds.createVariable("eb", "f4", ("x",), endian="middle")
+
+    # 4. date2num / num2date / date2index edge cases
+    empty_num = netcdfrust.date2num([], "days since 2020-01-01")
+    assert empty_num.shape == (0,) and empty_num.dtype == np.float64
+
+    unsorted_path = tmp_path / "unsorted_time.nc"
+    with netCDF4.Dataset(unsorted_path, "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 3)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "days since 2020-01-01 00:00:00"
+        tv.calendar = "standard"
+        tv[:] = np.array([0.0, 2.0, 1.0], dtype=np.float64)
+    with netcdfrust.Dataset(unsorted_path, "r") as ds:
+        target_dt = netcdfrust.num2date(1.0, ds["time"].units, ds["time"].calendar)
+        with pytest.raises(ValueError, match="ascending"):
+            netcdfrust.date2index(target_dt, ds["time"])
+
+    monkeypatch.setattr(compat_mod, "_load_cftime_optional", lambda: None)
+    with pytest.raises(ImportError, match="cftime"):
+        netcdfrust.num2date([0.0], "days since 2020-01-01", calendar="360_day")
+    with pytest.raises(ImportError, match="cftime"):
+        netcdfrust.num2date([0.0], "days since 2020-01-01", has_year_zero=True)
+    monkeypatch.undo()
+
+    # 5. MFDataset rejects empty list and files missing aggdim
+    with pytest.raises(OSError, match="no files"):
+        netcdfrust.MFDataset([])
+    f_ok = tmp_path / "mf_ok.nc"
+    f_bad = tmp_path / "mf_bad.nc"
+    with netCDF4.Dataset(f_ok, "w", format="NETCDF4_CLASSIC") as nc:
+        nc.createDimension("time", None)
+        v = nc.createVariable("a", "f4", ("time",))
+        v[:] = [1.0, 2.0]
+    with netCDF4.Dataset(f_bad, "w", format="NETCDF4_CLASSIC") as nc:
+        nc.createDimension("x", 2)
+        v = nc.createVariable("a", "f4", ("x",))
+        v[:] = [3.0, 4.0]
+    with pytest.raises(ValueError, match="aggregation dimension"):
+        netcdfrust.MFDataset([f_ok, f_bad], aggdim="time")
+
+    # 6. Atomic write_nc_dataset_spec preserves existing file on failure
+    sentinel_path = tmp_path / "sentinel.nc"
+    sentinel_bytes = b"keep-existing-file-intact"
+    sentinel_path.write_bytes(sentinel_bytes)
+    with pytest.raises(ValueError):
+        netcdfrust._netcdfrust_rs.write_nc_dataset_spec(
+            str(sentinel_path),
+            {
+                "format": "NETCDF4",
+                "dims": [("x", 2, False)],
+                "vars": [
+                    {
+                        "name": "bad",
+                        "dims": ["missing_dim"],
+                        "dtype": "f4",
+                        "data": np.zeros(2, dtype="<f4").tobytes(),
+                    }
+                ],
+                "attrs": [],
+                "groups": [],
+            },
+            diskless_bytes=False,
+        )
+    assert sentinel_path.read_bytes() == sentinel_bytes
+
+    # 7. Malformed _Quantize* attr does not break xarray open_dataset
+    q_path = tmp_path / "malformed_quantize.nc"
+    with netCDF4.Dataset(q_path, "w", format="NETCDF4") as nc:
+        nc.createDimension("x", 3)
+        qv = nc.createVariable("val", "f4", ("x",))
+        qv[:] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        qv.setncattr("_QuantizeBitGroomNumberOfSignificantDigits", "not-an-int")
+    with xr.open_dataset(q_path, engine="netcdf-rust") as qds:
+        np.testing.assert_array_equal(qds["val"].values, np.array([1.0, 2.0, 3.0], dtype=np.float32))
+        assert "quantize_mode" not in qds["val"].encoding
+
+    # 8. _with_read_handle does not mask the original reader exception
+    err_path = tmp_path / "err_mask.nc"
+    with netCDF4.Dataset(err_path, "w", format="NETCDF4") as nc:
+        nc.createDimension("x", 2)
+        nc.createVariable("v", "f4", ("x",))[:] = [1.0, 2.0]
+    ds_rw = netcdfrust.Dataset(err_path, "r+")
+
+    class _BoomEditor:
+        @staticmethod
+        def open(_path: str) -> object:
+            raise RuntimeError("reopen failed")
+
+    def _raise_original(_h: object) -> object:
+        raise ZeroDivisionError("original")
+
+    monkeypatch.setattr(compat_mod, "Nc4Editor", _BoomEditor)
+    with pytest.raises(ZeroDivisionError, match="original"):
+        ds_rw._with_read_handle(_raise_original)
+    monkeypatch.undo()
+    ds_rw.close()

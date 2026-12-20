@@ -7,10 +7,11 @@ use std::sync::Mutex;
 use netcdf_core::{
     NcAttrValue, NcAttribute, NcCompoundField, NcEnumMember, NcIntegerValue, NcType,
 };
+use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
-    AppendVarSlice, AppendVariableSpec, DimensionId, H5FilterDescription, Nc4Appender,
-    NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeMode,
-    VariableId,
+    replace_file_with_retry, AppendVarSlice, AppendVariableSpec, AtomicReplacePolicy, DimensionId,
+    H5FilterDescription, Nc4Appender, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions,
+    QuantizeConfig, QuantizeMode, VariableId,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -258,7 +259,11 @@ fn set_fill_from_le(
         NcType::UInt64 => set_one!(u64, 8, u64::from_le_bytes),
         NcType::Float => set_one!(f32, 4, f32::from_le_bytes),
         NcType::Double => set_one!(f64, 8, f64::from_le_bytes),
-        _ => Ok(()),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "fill_value_le is not supported for non-primitive type {other:?}"
+            )));
+        }
     }
 }
 
@@ -671,15 +676,52 @@ fn write_nc_dataset_spec<'py>(
         .to_string();
     let out_path_ret = out_path.clone();
     py.detach(move || -> netcdf_ops::writer::Result<()> {
-        let file = File::create(&out_path)?;
+        let target = std::path::Path::new(&out_path);
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let stem = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let tmp_path = unique_temp_path(parent, stem, ".tmp");
+
+        struct CleanupGuard<'a> {
+            path: &'a std::path::Path,
+            committed: bool,
+        }
+        impl Drop for CleanupGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let _ = std::fs::remove_file(self.path);
+                }
+            }
+        }
+        let mut guard = CleanupGuard {
+            path: &tmp_path,
+            committed: false,
+        };
+
+        let file = File::create(&tmp_path)?;
         let _written = builder.write_seek(file, opts)?;
         if is_nc4 && !empty_groups.is_empty() {
-            let mut app = Nc4Appender::open_path(&out_path)?;
+            let mut app = Nc4Appender::open_path(&tmp_path)?;
             for g in &empty_groups {
                 app.create_group(g)?;
             }
             let _ = app.finish()?;
         }
+        let synced = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)?;
+        synced.sync_all()?;
+        drop(synced);
+
+        replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())?;
+        guard.committed = true;
         Ok(())
     })
     .map_err(writer_err_to_py)?;

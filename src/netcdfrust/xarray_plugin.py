@@ -941,8 +941,12 @@ class NetcdfRustDataStore(AbstractDataStore):
             ("_QuantizeBitRoundNumberOfSignificantBits", "bitround"),
         ):
             if attr_key in attrs:
+                try:
+                    sig_digits = int(np.asarray(attrs[attr_key]).item())
+                except (TypeError, ValueError):
+                    continue
                 encoding["quantize_mode"] = mode_name
-                encoding["significant_digits"] = int(np.asarray(attrs[attr_key]).item())
+                encoding["significant_digits"] = sig_digits
                 break
 
     def open_store_variable(

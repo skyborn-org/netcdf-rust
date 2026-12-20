@@ -22,7 +22,7 @@ use crate::{OpsError, Result};
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a collision-free sibling temporary file path inside `dir`.
-pub(crate) fn unique_temp_path(dir: &Path, prefix: &str, suffix: &str) -> PathBuf {
+pub fn unique_temp_path(dir: &Path, prefix: &str, suffix: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     dir.join(format!(".{prefix}_{pid}_{seq}{suffix}"))
