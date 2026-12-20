@@ -1227,7 +1227,15 @@ fn scan_object(
                 }
             }
             HdfMessage::SymbolTable(st) => {
-                collect_symtab_children(storage, sb_off, off_sz, len_sz, st, &mut child_links);
+                collect_symtab_children(
+                    storage,
+                    sb_off,
+                    off_sz,
+                    len_sz,
+                    st,
+                    opts,
+                    &mut child_links,
+                );
             }
             HdfMessage::Attribute(attr) => {
                 if attr.name == "CLASS" {
@@ -1495,6 +1503,7 @@ fn collect_symtab_children(
     off_sz: u8,
     len_sz: u8,
     st: &SymbolTableMessage,
+    opts: &ScanOptions,
     out: &mut Vec<(String, u64)>,
 ) {
     let view = OffsetStorage {
@@ -1518,6 +1527,9 @@ fn collect_symtab_children(
     let Ok(heap_len) = usize::try_from(heap.data_segment_size) else {
         return;
     };
+    if heap_len > opts.max_header_bytes {
+        return;
+    }
     let Ok(heap_buf) = view.read_range(heap.data_segment_address, heap_len) else {
         return;
     };
@@ -2782,7 +2794,7 @@ fn collect_raw_datasets(
                 }
             }
             HdfMessage::SymbolTable(st) => {
-                collect_symtab_children(storage, sb_off, off_sz, len_sz, st, &mut links);
+                collect_symtab_children(storage, sb_off, off_sz, len_sz, st, opts, &mut links);
             }
             HdfMessage::Attribute(attr) => {
                 if attr.name == "CLASS" {

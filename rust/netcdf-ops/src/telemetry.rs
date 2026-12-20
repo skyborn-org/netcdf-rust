@@ -252,8 +252,6 @@ pub struct IoReport {
 impl IoReport {
     /// Serialize this report to strict RFC 8259 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push('{');
         let mut jw = JsonWriter::with_capacity(512);
         jw.ch('{');
         let mut first = true;

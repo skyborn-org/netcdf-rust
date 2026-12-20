@@ -53,6 +53,11 @@ impl JsonWriter {
         self.0.kv_opt_u64(first, name, val);
     }
 
+    #[cfg(feature = "cf")]
+    pub(crate) fn opt_f64(&mut self, val: Option<f64>) {
+        self.0.opt_f64_or_string(val);
+    }
+
     pub(crate) fn kv_opt_f64(&mut self, first: &mut bool, name: &str, val: Option<f64>) {
         self.0.kv_opt_f64_or_string(first, name, val);
     }
