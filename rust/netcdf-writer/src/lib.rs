@@ -165,6 +165,28 @@ pub trait NcWriteType: Copy {
         self.write_one_be(dst);
         dst[start..].reverse();
     }
+
+    /// Borrow `values` directly as little-endian bytes when the host byte order
+    /// matches and the type has no padding.
+    fn native_le_bytes(_values: &[Self]) -> Option<&[u8]> {
+        None
+    }
+
+    /// Bulk-encode `values` in big-endian byte order, appending to `dst`.
+    fn write_slice_be(values: &[Self], dst: &mut Vec<u8>) {
+        dst.reserve(std::mem::size_of_val(values));
+        for &value in values {
+            value.write_one_be(dst);
+        }
+    }
+
+    /// Bulk-encode `values` in little-endian byte order, appending to `dst`.
+    fn write_slice_le(values: &[Self], dst: &mut Vec<u8>) {
+        dst.reserve(std::mem::size_of_val(values));
+        for &value in values {
+            value.write_one_le(dst);
+        }
+    }
 }
 
 /// Rust primitive types that can be used as a NetCDF variable fill value.
@@ -178,14 +200,65 @@ pub trait NcFillValueType: NcWriteType {
 }
 
 macro_rules! impl_write_type {
-    ($ty:ty, $nc_type:expr, $write:expr) => {
+    ($ty:ty, $nc_type:expr, $write_be:expr, $write_le:expr) => {
         impl NcWriteType for $ty {
             fn nc_type() -> NcType {
                 $nc_type
             }
 
             fn write_one_be(self, dst: &mut Vec<u8>) {
-                $write(self, dst)
+                $write_be(self, dst)
+            }
+
+            fn write_one_le(self, dst: &mut Vec<u8>) {
+                $write_le(self, dst)
+            }
+
+            fn native_le_bytes(values: &[Self]) -> Option<&[u8]> {
+                if std::mem::size_of::<Self>() == 1 || cfg!(target_endian = "little") {
+                    // SAFETY: all implementors are primitive numeric scalars with no
+                    // padding bytes, and on little-endian hosts (or 1-byte types) their
+                    // in-memory representation equals little-endian wire format.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            values.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(values),
+                        )
+                    };
+                    Some(bytes)
+                } else {
+                    None
+                }
+            }
+
+            fn write_slice_be(values: &[Self], dst: &mut Vec<u8>) {
+                if std::mem::size_of::<Self>() == 1 || cfg!(target_endian = "big") {
+                    // SAFETY: primitive numeric scalar with no padding bytes; host
+                    // representation matches big-endian wire format.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            values.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(values),
+                        )
+                    };
+                    dst.extend_from_slice(bytes);
+                } else {
+                    dst.reserve(std::mem::size_of_val(values));
+                    for &value in values {
+                        $write_be(value, dst);
+                    }
+                }
+            }
+
+            fn write_slice_le(values: &[Self], dst: &mut Vec<u8>) {
+                if let Some(bytes) = Self::native_le_bytes(values) {
+                    dst.extend_from_slice(bytes);
+                } else {
+                    dst.reserve(std::mem::size_of_val(values));
+                    for &value in values {
+                        $write_le(value, dst);
+                    }
+                }
             }
         }
     };
@@ -201,26 +274,66 @@ macro_rules! impl_fill_value_type {
     };
 }
 
-impl_write_type!(i8, NcType::Byte, |value: i8, dst: &mut Vec<u8>| dst
-    .push(value as u8));
-impl_write_type!(u8, NcType::UByte, |value: u8, dst: &mut Vec<u8>| dst
-    .push(value));
-impl_write_type!(i16, NcType::Short, |value: i16, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
-impl_write_type!(u16, NcType::UShort, |value: u16, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
-impl_write_type!(i32, NcType::Int, |value: i32, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
-impl_write_type!(u32, NcType::UInt, |value: u32, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
-impl_write_type!(i64, NcType::Int64, |value: i64, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
-impl_write_type!(u64, NcType::UInt64, |value: u64, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
-impl_write_type!(f32, NcType::Float, |value: f32, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
-impl_write_type!(f64, NcType::Double, |value: f64, dst: &mut Vec<u8>| dst
-    .extend_from_slice(&value.to_be_bytes()));
+impl_write_type!(
+    i8,
+    NcType::Byte,
+    |value: i8, dst: &mut Vec<u8>| dst.push(value as u8),
+    |value: i8, dst: &mut Vec<u8>| dst.push(value as u8)
+);
+impl_write_type!(
+    u8,
+    NcType::UByte,
+    |value: u8, dst: &mut Vec<u8>| dst.push(value),
+    |value: u8, dst: &mut Vec<u8>| dst.push(value)
+);
+impl_write_type!(
+    i16,
+    NcType::Short,
+    |value: i16, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: i16, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
+impl_write_type!(
+    u16,
+    NcType::UShort,
+    |value: u16, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: u16, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
+impl_write_type!(
+    i32,
+    NcType::Int,
+    |value: i32, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: i32, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
+impl_write_type!(
+    u32,
+    NcType::UInt,
+    |value: u32, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: u32, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
+impl_write_type!(
+    i64,
+    NcType::Int64,
+    |value: i64, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: i64, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
+impl_write_type!(
+    u64,
+    NcType::UInt64,
+    |value: u64, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: u64, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
+impl_write_type!(
+    f32,
+    NcType::Float,
+    |value: f32, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: f32, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
+impl_write_type!(
+    f64,
+    NcType::Double,
+    |value: f64, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_be_bytes()),
+    |value: f64, dst: &mut Vec<u8>| dst.extend_from_slice(&value.to_le_bytes())
+);
 
 impl_fill_value_type!(i8, Bytes);
 impl_fill_value_type!(u8, UBytes);
@@ -597,9 +710,7 @@ impl NcFileBuilder {
                 });
             }
             let mut data = Vec::with_capacity(std::mem::size_of_val(values));
-            for &value in values {
-                value.write_one_le(&mut data);
-            }
+            T::write_slice_le(values, &mut data);
             variable.data = data;
             variable.data_encoding = VariableDataEncoding::Hdf5Native;
             variable.string_values = None;
@@ -623,9 +734,7 @@ impl NcFileBuilder {
                 });
             }
             let mut data = Vec::with_capacity(std::mem::size_of_val(values));
-            for &value in values {
-                value.write_one_be(&mut data);
-            }
+            T::write_slice_be(values, &mut data);
             variable.data = data;
             variable.data_encoding = VariableDataEncoding::ClassicBigEndian;
             variable.string_values = None;
@@ -663,9 +772,7 @@ impl NcFileBuilder {
             elem_size,
             "variable slice byte size",
         )?);
-        for &value in values {
-            value.write_one_be(&mut encoded);
-        }
+        T::write_slice_be(values, &mut encoded);
 
         let strides = row_major_strides(&resolved.shape, "writer slice stride")?;
         let total_elements =
@@ -1004,9 +1111,7 @@ impl NcFileBuilder {
                 });
             }
             let mut data = Vec::with_capacity(std::mem::size_of_val(values));
-            for &value in values {
-                value.write_one_le(&mut data);
-            }
+            T::write_slice_le(values, &mut data);
             let elem_size = variable.dtype.size()?;
             if data.len() % elem_size != 0 {
                 return Err(Error::DataLengthMismatch {
@@ -1052,9 +1157,7 @@ impl NcFileBuilder {
             T::nc_type().size()?,
             "array slice byte size",
         )?);
-        for &value in values {
-            value.write_one_le(&mut data);
-        }
+        T::write_slice_le(values, &mut data);
         self.write_native_variable_slice_bytes(variable, selection, &data, elem_size)
     }
 
@@ -1116,9 +1219,7 @@ impl NcFileBuilder {
             let mut sequences = Vec::with_capacity(values.len());
             for sequence in values {
                 let mut bytes = Vec::with_capacity(std::mem::size_of_val(sequence.as_slice()));
-                for &value in sequence {
-                    value.write_one_le(&mut bytes);
-                }
+                T::write_slice_le(sequence.as_slice(), &mut bytes);
                 sequences.push(bytes);
             }
             variable_def.data.clear();
@@ -1224,9 +1325,7 @@ impl NcFileBuilder {
         let mut sequences = Vec::with_capacity(values.len());
         for sequence in values {
             let mut bytes = Vec::with_capacity(std::mem::size_of_val(sequence.as_slice()));
-            for &value in sequence {
-                value.write_one_le(&mut bytes);
-            }
+            T::write_slice_le(sequence.as_slice(), &mut bytes);
             sequences.push(bytes);
         }
 
@@ -4841,4 +4940,41 @@ pub(crate) fn require_u32(value: u64, context: &str) -> Result<u32> {
 pub(crate) fn require_usize(value: u64, context: &str) -> Result<usize> {
     usize::try_from(value)
         .map_err(|_| Error::InvalidDefinition(format!("{context} exceeds platform usize capacity")))
+}
+
+#[cfg(test)]
+mod endian_encoding_tests {
+    use super::NcWriteType;
+
+    fn check_slice<T: NcWriteType>(values: &[T]) {
+        let mut scalar_be = Vec::new();
+        let mut scalar_le = Vec::new();
+        for &v in values {
+            v.write_one_be(&mut scalar_be);
+            v.write_one_le(&mut scalar_le);
+        }
+        let mut bulk_be = Vec::new();
+        let mut bulk_le = Vec::new();
+        T::write_slice_be(values, &mut bulk_be);
+        T::write_slice_le(values, &mut bulk_le);
+        assert_eq!(bulk_be, scalar_be);
+        assert_eq!(bulk_le, scalar_le);
+        if let Some(native_le) = T::native_le_bytes(values) {
+            assert_eq!(native_le, scalar_le.as_slice());
+        }
+    }
+
+    #[test]
+    fn bulk_endian_encoding_matches_scalar_helpers() {
+        check_slice::<i8>(&[-128, -1, 0, 1, 127]);
+        check_slice::<u8>(&[0, 1, 127, 128, 255]);
+        check_slice::<i16>(&[-30000, -1, 0, 1, 25000]);
+        check_slice::<u16>(&[0, 1, 0x1234, 0xBEEF, u16::MAX]);
+        check_slice::<i32>(&[i32::MIN, -42, 0, 0x0102_0304, i32::MAX]);
+        check_slice::<u32>(&[0, 1, 0xDEAD_BEEF, u32::MAX]);
+        check_slice::<i64>(&[i64::MIN, -1, 0, 0x0102_0304_0506_0708, i64::MAX]);
+        check_slice::<u64>(&[0, 1, 0x0123_4567_89AB_CDEF, u64::MAX]);
+        check_slice::<f32>(&[-1.5, 0.0, 3.25, f32::INFINITY]);
+        check_slice::<f64>(&[-1.5, 0.0, std::f64::consts::PI, f64::NEG_INFINITY]);
+    }
 }

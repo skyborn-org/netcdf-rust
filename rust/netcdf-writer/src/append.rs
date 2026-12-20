@@ -378,9 +378,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         values: &[T],
     ) -> Result<()> {
         let mut le_bytes = Vec::with_capacity(std::mem::size_of_val(values));
-        for &v in values {
-            v.write_one_le(&mut le_bytes);
-        }
+        T::write_slice_le(values, &mut le_bytes);
         let slice = AppendVarSlice::from_le_bytes(var_name, T::nc_type(), &le_bytes);
         self.append_along_dim(dim_name, count, &[slice])
     }
@@ -412,9 +410,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             });
         }
         let mut le_bytes = Vec::with_capacity(std::mem::size_of_val(values));
-        for &v in values {
-            v.write_one_le(&mut le_bytes);
-        }
+        T::write_slice_le(values, &mut le_bytes);
         self.h5
             .write_slab(&var_key, origin, shape, &le_bytes)
             .map_err(hdf5_error_to_unsupported)?;
@@ -462,9 +458,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             });
         }
         let mut le_bytes = Vec::with_capacity(std::mem::size_of_val(values));
-        for &v in values {
-            v.write_one_le(&mut le_bytes);
-        }
+        T::write_slice_le(values, &mut le_bytes);
         self.add_variable_raw_le(spec, Some(&le_bytes))
     }
 

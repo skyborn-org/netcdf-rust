@@ -1361,66 +1361,63 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             })?
         };
 
-        // Phase 3: apply validated partial-chunk merges, flush completed chunks,
-        // emit encoded full chunks, and grow logical shape along unlimited dims.
+        // Phase 3: apply validated partial-chunk merges, batch-encode completed
+        // partial chunks, emit encoded full chunks, and grow unlimited dims.
+        let mut completed_partials: Vec<(Vec<u64>, Vec<u8>)> = Vec::new();
         for touch in partial_touches {
-            let mut flush_now = None;
-            {
-                let state = self.dataset_mut(id)?;
-                let partial = state
-                    .partial_chunks
-                    .entry(touch.coords.clone())
-                    .or_insert_with(|| {
-                        let bytes =
-                            make_fill_buffer(chunk_bytes, fill_value.as_deref(), element_size);
-                        PartialChunkBuffer {
-                            bytes,
-                            written_elements: 0,
-                            regions: Vec::new(),
-                            has_overlap: false,
-                        }
-                    });
-                copy_chunk_rows(
-                    raw_bytes,
-                    &mut partial.bytes,
-                    element_size,
-                    &slab_strides,
-                    &chunk_strides,
-                    &touch.counts,
-                    0,
-                    touch.src_elem,
-                    touch.dst_elem,
-                    0,
-                )?;
-                let reg_end: Vec<u64> = touch
+            let state = self.dataset_mut(id)?;
+            let partial = state
+                .partial_chunks
+                .entry(touch.coords.clone())
+                .or_insert_with(|| {
+                    let bytes = make_fill_buffer(chunk_bytes, fill_value.as_deref(), element_size);
+                    PartialChunkBuffer {
+                        bytes,
+                        written_elements: 0,
+                        regions: Vec::new(),
+                        has_overlap: false,
+                    }
+                });
+            copy_chunk_rows(
+                raw_bytes,
+                &mut partial.bytes,
+                element_size,
+                &slab_strides,
+                &chunk_strides,
+                &touch.counts,
+                0,
+                touch.src_elem,
+                touch.dst_elem,
+                0,
+            )?;
+            let reg_end: Vec<u64> = touch
+                .dst_offsets
+                .iter()
+                .zip(&touch.counts)
+                .map(|(&s, &c)| s.saturating_add(c))
+                .collect();
+            let overlaps = partial.regions.iter().any(|(ps, pe)| {
+                touch
                     .dst_offsets
                     .iter()
-                    .zip(&touch.counts)
-                    .map(|(&s, &c)| s.saturating_add(c))
-                    .collect();
-                let overlaps = partial.regions.iter().any(|(ps, pe)| {
-                    touch
-                        .dst_offsets
-                        .iter()
-                        .zip(&reg_end)
-                        .zip(ps.iter().zip(pe.iter()))
-                        .all(|((&ns, &ne), (&os, &oe))| ns < oe && os < ne)
-                });
-                if overlaps {
-                    partial.has_overlap = true;
-                } else {
-                    partial.written_elements =
-                        partial.written_elements.saturating_add(touch.written_elems);
-                    partial.regions.push((touch.dst_offsets, reg_end));
-                }
-                if !partial.has_overlap && partial.written_elements >= touch.valid_elems {
-                    flush_now = state.partial_chunks.remove(&touch.coords).map(|p| p.bytes);
-                }
+                    .zip(&reg_end)
+                    .zip(ps.iter().zip(pe.iter()))
+                    .all(|((&ns, &ne), (&os, &oe))| ns < oe && os < ne)
+            });
+            if overlaps {
+                partial.has_overlap = true;
+            } else {
+                partial.written_elements =
+                    partial.written_elements.saturating_add(touch.written_elems);
+                partial.regions.push((touch.dst_offsets, reg_end));
             }
-            if let Some(bytes) = flush_now {
-                self.write_chunk(id, &touch.coords, &bytes)?;
+            if !partial.has_overlap && partial.written_elements >= touch.valid_elems {
+                if let Some(done) = state.partial_chunks.remove(&touch.coords) {
+                    completed_partials.push((touch.coords, done.bytes));
+                }
             }
         }
+        self.emit_batched_chunks(id, completed_partials, &filters, element_size, chunk_bytes)?;
 
         for (coords, payload) in full_coords.into_iter().zip(encoded_full) {
             self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
@@ -1441,34 +1438,63 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         Ok(())
     }
 
-    /// Flush all buffered partial chunks straight to the sink.
+    fn emit_batched_chunks(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: Vec<(Vec<u64>, Vec<u8>)>,
+        filters: &[FilterDescription],
+        element_size: usize,
+        chunk_bytes: usize,
+    ) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        if filters.is_empty() {
+            for (coords, payload) in chunks {
+                self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
+            }
+            return Ok(());
+        }
+        let encoded = encode_chunks_indexed(chunks.len(), chunk_bytes, |scratch, idx| {
+            let mut out = Vec::new();
+            scratch.apply_filters_into(&chunks[idx].1, filters, element_size, &mut out)?;
+            Ok(out)
+        })?;
+        for ((coords, _), payload) in chunks.into_iter().zip(encoded) {
+            self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
+        }
+        Ok(())
+    }
+
+    /// Flush all buffered partial chunks straight to the sink, batch-encoding
+    /// each dataset's pending chunks through `encode_chunks_indexed`.
     pub fn flush_pending(&mut self) -> Result<()> {
-        let mut to_flush: Vec<(StreamingDatasetId, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut batches: Vec<(
+            StreamingDatasetId,
+            Vec<FilterDescription>,
+            usize,
+            usize,
+            Vec<(Vec<u64>, Vec<u8>)>,
+        )> = Vec::new();
         for (idx, state) in self.datasets.iter_mut().enumerate() {
             let pending = std::mem::take(&mut state.partial_chunks);
-            for (coords, buf) in pending {
-                to_flush.push((StreamingDatasetId(idx), coords, buf.bytes));
+            if pending.is_empty() {
+                continue;
             }
+            let items: Vec<(Vec<u64>, Vec<u8>)> = pending
+                .into_iter()
+                .map(|(coords, buf)| (coords, buf.bytes))
+                .collect();
+            batches.push((
+                StreamingDatasetId(idx),
+                state.filters.clone(),
+                state.element_size,
+                state.chunk_bytes,
+                items,
+            ));
         }
-        for (id, coords, bytes) in to_flush {
-            let (filters, element_size, chunk_bytes) = {
-                let state = self.dataset(id)?;
-                (state.filters.clone(), state.element_size, state.chunk_bytes)
-            };
-            let payload = if filters.is_empty() {
-                bytes
-            } else {
-                let encoded = crate::filters::encode_chunk_slice(
-                    &[bytes.as_slice()],
-                    &filters,
-                    element_size,
-                    chunk_bytes,
-                )?;
-                encoded.into_iter().next().ok_or_else(|| {
-                    Error::InvalidDefinition("missing encoded chunk output".into())
-                })?
-            };
-            self.write_encoded_chunk(id, &coords, &payload, 0, false)?;
+        for (id, filters, element_size, chunk_bytes, items) in batches {
+            self.emit_batched_chunks(id, items, &filters, element_size, chunk_bytes)?;
         }
         Ok(())
     }

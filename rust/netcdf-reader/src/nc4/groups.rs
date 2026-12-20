@@ -51,108 +51,271 @@ pub(crate) fn storage_id(group: &hdf5_reader::group::Group) -> usize {
     std::ptr::from_ref(group.storage()) as *const () as usize
 }
 
-/// Extents are indexed by scale address, so a child dimension that shadows an
-/// ancestor's name remains independent. Descendant variables can extend an
-/// ancestor dimension before any group's metadata is exposed.
-pub(crate) fn collect_dimension_extents(hdf5: &Hdf5File) -> Result<DimensionExtents> {
-    let mut extents = HashMap::new();
-    collect_group_extents(
-        &hdf5.root_group()?,
-        &HashMap::new(),
-        &mut extents,
-        &mut HashSet::new(),
-        0,
-    )?;
-    Ok(extents)
+pub(crate) struct ScannedGroup {
+    pub(crate) name: String,
+    pub(crate) hdf5_group: hdf5_reader::group::Group,
+    pub(crate) datasets: Vec<hdf5_reader::Dataset>,
+    pub(crate) children: Vec<ScannedGroup>,
 }
 
-fn collect_group_extents(
-    group: &hdf5_reader::group::Group,
+pub(crate) struct FileMetadataScan {
+    pub(crate) extents: DimensionExtents,
+    pub(crate) has_dimension_scale: bool,
+    pub(crate) non_coord_paths: HashMap<String, String>,
+    pub(crate) dim_only_scale_paths: HashSet<String>,
+    pub(crate) root: ScannedGroup,
+}
+
+/// Traverse the HDF5 group tree once, collecting unlimited-dimension extents,
+/// dimension-scale presence, `_nc4_non_coord_` dataset mappings, and member
+/// snapshots so building the full `NcGroup` tree performs zero extra walks.
+pub(crate) fn scan_file_metadata(hdf5: &Hdf5File) -> Result<FileMetadataScan> {
+    let root_group = hdf5.root_group()?;
+    let mut extents = HashMap::new();
+    let mut has_dimension_scale = false;
+    let mut non_coord_paths = HashMap::new();
+    let mut dim_only_scale_paths = HashSet::new();
+    let mut extents_visited = HashSet::new();
+    let root = scan_group(
+        root_group,
+        "/".to_string(),
+        "",
+        &HashMap::new(),
+        &mut extents,
+        &mut extents_visited,
+        &mut has_dimension_scale,
+        &mut non_coord_paths,
+        &mut dim_only_scale_paths,
+        0,
+    )?;
+    Ok(FileMetadataScan {
+        extents,
+        has_dimension_scale,
+        non_coord_paths,
+        dim_only_scale_paths,
+        root,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-pass scan collects extents, scale flags, and path caches together"
+)]
+fn scan_group(
+    group: hdf5_reader::group::Group,
+    name: String,
+    group_prefix: &str,
     inherited_ids: &HashMap<i64, u64>,
     extents: &mut DimensionExtents,
-    visited: &mut HashSet<(usize, u64)>,
+    extents_visited: &mut HashSet<(usize, u64)>,
+    has_dimension_scale: &mut bool,
+    non_coord_paths: &mut HashMap<String, String>,
+    dim_only_scale_paths: &mut HashSet<String>,
     depth: usize,
-) -> Result<()> {
+) -> Result<ScannedGroup> {
     if depth > MAX_GROUP_DEPTH {
         return Err(Error::InvalidData("NetCDF group nesting exceeds 64".into()));
     }
-    if !visited.insert((storage_id(group), group.address())) {
-        return Ok(());
-    }
-    let (children, datasets) = group.members()?;
-    if children.is_empty()
-        && !datasets.iter().any(|dataset| {
-            dataset
-                .max_dims()
-                .is_some_and(|dims| dims.contains(&u64::MAX))
-        })
-    {
-        return Ok(());
-    }
-    let mut ids = inherited_ids.clone();
-    let is_scale = dimensions::is_dimension_scale;
+    let (hdf5_children, datasets) = group.members()?;
+    let sid = storage_id(&group);
+    let record_extents = extents_visited.insert((sid, group.address()));
+    let mut ids = if record_extents {
+        inherited_ids.clone()
+    } else {
+        HashMap::new()
+    };
+
     for dataset in &datasets {
-        if is_scale(dataset) {
-            if let Ok(id) = dataset
-                .attribute("_Netcdf4Dimid")
-                .and_then(|attr| attr.read_scalar::<i32>())
-            {
-                ids.insert(i64::from(id), dataset.address());
+        let is_scale = dimensions::is_dimension_scale(dataset);
+        if is_scale {
+            *has_dimension_scale = true;
+            if record_extents {
+                if let Ok(id) = dataset
+                    .attribute("_Netcdf4Dimid")
+                    .and_then(|attr| attr.read_scalar::<i32>())
+                {
+                    ids.insert(i64::from(id), dataset.address());
+                }
             }
         }
-    }
-    for dataset in &datasets {
-        let Some(max_dims) = dataset.max_dims() else {
-            continue;
+        let raw_leaf = leaf_name(dataset.name());
+        let physical = if group_prefix.is_empty() {
+            raw_leaf.to_string()
+        } else {
+            format!("{group_prefix}/{raw_leaf}")
         };
-        if !max_dims.contains(&u64::MAX) {
-            continue;
+        if !is_scale {
+            if let Some(stripped) = raw_leaf.strip_prefix(variables::NON_COORD_PREPEND) {
+                if !stripped.is_empty() {
+                    let logical = if group_prefix.is_empty() {
+                        stripped.to_string()
+                    } else {
+                        format!("{group_prefix}/{stripped}")
+                    };
+                    non_coord_paths.insert(logical, physical);
+                }
+            }
+        } else if variables::is_dimension_only_scale(dataset, false).unwrap_or(false) {
+            dim_only_scale_paths.insert(physical);
         }
-        let addresses = if is_scale(dataset) {
-            if dataset.ndim() == 1 {
-                vec![dataset.address()]
+    }
+
+    if record_extents {
+        for dataset in &datasets {
+            let Some(max_dims) = dataset.max_dims() else {
+                continue;
+            };
+            if !max_dims.contains(&u64::MAX) {
+                continue;
+            }
+            let addresses = if dimensions::is_dimension_scale(dataset) {
+                if dataset.ndim() == 1 {
+                    vec![dataset.address()]
+                } else {
+                    let Ok(coordinates) = dataset
+                        .attribute("_Netcdf4Coordinates")
+                        .and_then(|attr| attr.read_1d::<i32>())
+                    else {
+                        continue;
+                    };
+                    let Some(addresses) = coordinates
+                        .iter()
+                        .map(|id| ids.get(&i64::from(*id)).copied())
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    addresses
+                }
             } else {
-                let Ok(coordinates) = dataset
-                    .attribute("_Netcdf4Coordinates")
-                    .and_then(|attr| attr.read_1d::<i32>())
-                else {
-                    continue;
-                };
-                let Some(addresses) = coordinates
-                    .iter()
-                    .map(|id| ids.get(&i64::from(*id)).copied())
-                    .collect::<Option<Vec<_>>>()
+                let Ok(addresses) = variables::resolve_dimension_scale_addresses(dataset, &group)
                 else {
                     continue;
                 };
                 addresses
-            }
-        } else {
-            let Ok(addresses) = variables::resolve_dimension_scale_addresses(dataset, group) else {
-                continue;
             };
-            addresses
-        };
-        for ((address, &extent), &max_dim) in addresses.iter().zip(dataset.shape()).zip(max_dims) {
-            if max_dim == u64::MAX {
-                let current = extents
-                    .entry(storage_id(group))
-                    .or_default()
-                    .entry(*address)
-                    .or_default();
-                *current = (*current).max(extent);
+            for ((address, &extent), &max_dim) in
+                addresses.iter().zip(dataset.shape()).zip(max_dims)
+            {
+                if max_dim == u64::MAX {
+                    let current = extents.entry(sid).or_default().entry(*address).or_default();
+                    *current = (*current).max(extent);
+                }
             }
         }
     }
-    for child in children {
-        let inherited = if storage_id(&child) == storage_id(group) {
+
+    let mut children = Vec::with_capacity(hdf5_children.len());
+    for child in hdf5_children {
+        let child_name = leaf_name(child.name()).to_string();
+        let child_prefix = if group_prefix.is_empty() {
+            child_name.clone()
+        } else {
+            format!("{group_prefix}/{child_name}")
+        };
+        let child_inherited = if record_extents && storage_id(&child) == sid {
             &ids
         } else {
             &HashMap::new()
         };
-        collect_group_extents(&child, inherited, extents, visited, depth + 1)?;
+        children.push(scan_group(
+            child,
+            child_name,
+            &child_prefix,
+            child_inherited,
+            extents,
+            extents_visited,
+            has_dimension_scale,
+            non_coord_paths,
+            dim_only_scale_paths,
+            depth + 1,
+        )?);
     }
-    Ok(())
+
+    Ok(ScannedGroup {
+        name,
+        hdf5_group: group,
+        datasets,
+        children,
+    })
+}
+
+pub(crate) fn build_root_group_from_scan(
+    scan: &ScannedGroup,
+    metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
+    extents: &DimensionExtents,
+) -> Result<NcGroup> {
+    build_scanned_group_recursive(
+        scan,
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        metadata_mode,
+        strip_non_coord_prefix,
+        extents,
+    )
+}
+
+fn build_scanned_group_recursive(
+    scanned: &ScannedGroup,
+    inherited_dimensions: &[NcDimension],
+    inherited_dim_addr_map: &HashMap<u64, NcDimension>,
+    inherited_dim_id_map: &HashMap<i64, NcDimension>,
+    metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
+    extents: &DimensionExtents,
+) -> Result<NcGroup> {
+    let index = dimensions::index_dimensions_with_extents(
+        &scanned.datasets,
+        metadata_mode,
+        extents
+            .get(&storage_id(&scanned.hdf5_group))
+            .unwrap_or(&HashMap::new()),
+    )?;
+    let visible_dimensions = visible_dimensions(&index.dimensions, inherited_dimensions);
+    let visible_dim_addr_map = visible_dim_addr_map(index.by_address, inherited_dim_addr_map);
+    let mut visible_dim_id_map = inherited_dim_id_map.clone();
+    visible_dim_id_map.extend(index.by_id);
+
+    let variables = variables::extract_variables_from_datasets_with_options(
+        &scanned.datasets,
+        &scanned.hdf5_group,
+        &visible_dimensions,
+        &visible_dim_addr_map,
+        &visible_dim_id_map,
+        metadata_mode,
+        strip_non_coord_prefix,
+    )?;
+    let nc_attributes = attributes::extract_group_attributes(&scanned.hdf5_group, metadata_mode)?;
+
+    let mut child_groups = Vec::with_capacity(scanned.children.len());
+    for child in &scanned.children {
+        child_groups.push(build_scanned_group_recursive(
+            child,
+            &visible_dimensions,
+            &visible_dim_addr_map,
+            &visible_dim_id_map,
+            metadata_mode,
+            strip_non_coord_prefix,
+            extents,
+        )?);
+    }
+
+    Ok(NcGroup {
+        name: scanned.name.clone(),
+        dimensions: index.dimensions,
+        variables,
+        attributes: nc_attributes,
+        groups: child_groups,
+    })
+}
+
+/// Extents are indexed by scale address, so a child dimension that shadows an
+/// ancestor's name remains independent. Descendant variables can extend an
+/// ancestor dimension before any group's metadata is exposed.
+pub(crate) fn collect_dimension_extents(hdf5: &Hdf5File) -> Result<DimensionExtents> {
+    Ok(scan_file_metadata(hdf5)?.extents)
 }
 
 /// Build the root NcGroup from an HDF5 file.

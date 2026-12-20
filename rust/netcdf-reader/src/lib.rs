@@ -818,6 +818,30 @@ impl NcFile {
         }
     }
 
+    /// Read raw single-byte characters in parallel when supported.
+    #[cfg(feature = "rayon")]
+    pub fn read_char_bytes_parallel(&self, name: &str) -> Result<ArrayD<u8>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_char_bytes(name),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_char_bytes_parallel(name),
+        }
+    }
+
+    /// Read raw single-byte characters from a hyperslab in parallel when supported.
+    #[cfg(feature = "rayon")]
+    pub fn read_char_slice_parallel(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+    ) -> Result<ArrayD<u8>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.read_char_slice(name, selection),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.read_char_slice_parallel(name, selection),
+        }
+    }
+
     /// Read raw byte payloads from a hyperslab of a string or char variable
     /// without materializing chunks outside `selection`.
     pub fn read_variable_string_bytes_slice(

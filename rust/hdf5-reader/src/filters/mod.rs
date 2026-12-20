@@ -15,7 +15,6 @@ use crate::messages::filter_pipeline::FilterDescription;
 
 thread_local! {
     static FILTER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static FILTER_SCRATCH_AUX: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Standard HDF5 filter IDs.
@@ -232,18 +231,23 @@ pub fn apply_pipeline_into(
                 .min(MAX_FILTER_OUTPUT)
         });
         FILTER_SCRATCH.with(|inflated_cell| {
-            FILTER_SCRATCH_AUX.with(|unshuffled_cell| {
-                let mut inflated = inflated_cell.borrow_mut();
-                let mut unshuffled = unshuffled_cell.borrow_mut();
-                deflate::decompress_into(data, deflate_limit, &mut inflated)?;
-                shuffle::unshuffle_into(&inflated, width, &mut unshuffled);
-                let payload = fletcher32::verify_and_strip_slice(&unshuffled)?;
-                validate_output_limit("filter pipeline", payload.len(), max_output_len)?;
+            let mut inflated = inflated_cell.borrow_mut();
+            deflate::decompress_into(data, deflate_limit, &mut inflated)?;
+            shuffle::unshuffle_into(&inflated, width, output);
+            let payload_len = match fletcher32::verify_and_strip_slice(output) {
+                Ok(payload) => payload.len(),
+                Err(err) => {
+                    output.clear();
+                    return Err(err);
+                }
+            };
+            if let Err(err) = validate_output_limit("filter pipeline", payload_len, max_output_len)
+            {
                 output.clear();
-                output.reserve(payload.len());
-                output.extend_from_slice(payload);
-                Result::Ok(())
-            })
+                return Err(err);
+            }
+            output.truncate(payload_len);
+            Result::Ok(())
         })?;
         return Ok(());
     }
@@ -710,5 +714,67 @@ mod tests {
             apply_pipeline_with_limit(&[1, 2, 3, 4], &[filter], 0, 1, None, Some(3)).unwrap_err();
 
         assert!(err.to_string().contains("limit 3"));
+    }
+
+    #[test]
+    fn fletcher32_shuffle_deflate_decodes_in_place_and_clears_on_error() {
+        let payload: Vec<u8> = (0..64u32).flat_map(|v| (v * 17).to_le_bytes()).collect();
+        let checksum = crate::checksum::fletcher32(&payload);
+        let mut with_crc = payload.clone();
+        with_crc.extend_from_slice(&checksum.to_le_bytes());
+
+        // Forward shuffle with width 4.
+        let n = with_crc.len() / 4;
+        let mut shuffled = vec![0u8; with_crc.len()];
+        for i in 0..n {
+            for b in 0..4 {
+                shuffled[b * n + i] = with_crc[i * 4 + b];
+            }
+        }
+        let compressed = zlib(&shuffled);
+        let filters = [
+            FilterDescription {
+                id: FILTER_FLETCHER32,
+                name: None,
+                client_data: Vec::new(),
+            },
+            FilterDescription {
+                id: FILTER_SHUFFLE,
+                name: None,
+                client_data: vec![4],
+            },
+            FilterDescription {
+                id: FILTER_DEFLATE,
+                name: None,
+                client_data: vec![6],
+            },
+        ];
+
+        let mut out = vec![0u8; 512];
+        apply_pipeline_into(
+            &compressed,
+            &filters,
+            0,
+            4,
+            None,
+            Some(payload.len()),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, payload);
+
+        // Corrupt payload byte after unshuffle: checksum fails and output is cleared.
+        let mut bad = with_crc.clone();
+        bad[0] ^= 0xff;
+        let mut bad_shuffled = vec![0u8; bad.len()];
+        for i in 0..n {
+            for b in 0..4 {
+                bad_shuffled[b * n + i] = bad[i * 4 + b];
+            }
+        }
+        let bad_z = zlib(&bad_shuffled);
+        let err = apply_pipeline_into(&bad_z, &filters, 0, 4, None, Some(payload.len()), &mut out);
+        assert!(err.is_err());
+        assert!(out.is_empty());
     }
 }

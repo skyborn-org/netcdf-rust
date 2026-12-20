@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::path::Path;
@@ -181,6 +182,26 @@ pub trait Storage: Send + Sync {
         Ok(())
     }
 
+    /// Read `dst.len()` bytes starting at `offset` into potentially
+    /// uninitialized memory without pre-zeroing when the backend supports it.
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        if dst.is_empty() {
+            check_storage_range(self.len(), offset, 0)?;
+            return Ok(());
+        }
+        dst.fill(MaybeUninit::new(0));
+        // SAFETY: every byte in `dst` was just initialized to zero.
+        let init =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len()) };
+        self.read_range_into(offset, init)
+    }
+
+    /// Whether [`Storage::read_range`] returns a zero-copy view over already
+    /// mapped or in-memory bytes without allocating a fresh buffer.
+    fn is_zero_copy(&self) -> bool {
+        false
+    }
+
     /// Advisory hint that `offset..offset+len` will be read soon.
     ///
     /// Implemented on Linux for [`MmapStorage`] (`MADV_WILLNEED`) and
@@ -226,6 +247,17 @@ impl Storage for OffsetStorage {
             .checked_add(self.base)
             .ok_or(Error::OffsetOutOfBounds(offset))?;
         self.inner.read_range_into(position, dst)
+    }
+
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        let position = offset
+            .checked_add(self.base)
+            .ok_or(Error::OffsetOutOfBounds(offset))?;
+        self.inner.read_range_into_uninit(position, dst)
+    }
+
+    fn is_zero_copy(&self) -> bool {
+        self.inner.is_zero_copy()
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
@@ -343,6 +375,14 @@ impl Storage for BytesStorage {
         dst.copy_from_slice(&bytes[start..start + dst.len()]);
         Ok(())
     }
+
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        copy_slice_to_uninit(self.bytes(), offset, dst)
+    }
+
+    fn is_zero_copy(&self) -> bool {
+        true
+    }
 }
 
 /// In-memory storage backed by a read-only memory map.
@@ -372,6 +412,14 @@ impl Storage for MmapStorage {
         let start = checked_in_memory_range(self.mmap.len(), offset, dst.len())?;
         dst.copy_from_slice(&self.mmap[start..start + dst.len()]);
         Ok(())
+    }
+
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        copy_slice_to_uninit(&self.mmap, offset, dst)
+    }
+
+    fn is_zero_copy(&self) -> bool {
+        true
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
@@ -428,6 +476,15 @@ impl Storage for FileStorage {
             return Ok(());
         }
         read_exact_at(self.file.as_ref(), dst, offset)?;
+        Ok(())
+    }
+
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        check_storage_range(self.len, offset, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        read_exact_at_uninit(self.file.as_ref(), dst, offset)?;
         Ok(())
     }
 
@@ -772,6 +829,40 @@ impl Storage for BlockCacheStorage {
         let last_block = (end - 1) / block_size;
         self.copy_blocks_into(offset, end, first_block, last_block, dst)
     }
+
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        let end = check_storage_range(self.len(), offset, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let block_size = self.block_size.get() as u64;
+        let first_block = offset / block_size;
+        let last_block = (end - 1) / block_size;
+        let mut written = 0usize;
+        for block_index in first_block..=last_block {
+            let block = self.read_block(block_index)?;
+            let block_start = block_index
+                .checked_mul(block_size)
+                .ok_or(Error::OffsetOutOfBounds(offset))?;
+            let copy_start = offset.max(block_start);
+            let copy_end = end.min(block_start + block.len() as u64);
+            let src_start = usize::try_from(copy_start - block_start)
+                .map_err(|_| Error::OffsetOutOfBounds(offset))?;
+            let copy_len = usize::try_from(copy_end - copy_start)
+                .map_err(|_| Error::OffsetOutOfBounds(offset))?;
+            // SAFETY: `written + copy_len <= dst.len()` and `src_start + copy_len <= block.len()`
+            // because `end <= self.len()` and blocks are non-overlapping; buffers are distinct.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    block[src_start..src_start + copy_len].as_ptr(),
+                    dst[written..written + copy_len].as_mut_ptr().cast::<u8>(),
+                    copy_len,
+                );
+            }
+            written += copy_len;
+        }
+        Ok(())
+    }
 }
 
 impl BlockCacheStorage {
@@ -802,6 +893,72 @@ impl BlockCacheStorage {
         }
         Ok(())
     }
+}
+
+fn copy_slice_to_uninit(src: &[u8], offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+    let start = checked_in_memory_range(src.len(), offset, dst.len())?;
+    if !dst.is_empty() {
+        // SAFETY: `checked_in_memory_range` proved `start + dst.len() <= src.len()`,
+        // and shared/mutable borrows prove `src` and `dst` do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr().add(start),
+                dst.as_mut_ptr().cast::<u8>(),
+                dst.len(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at_uninit(
+    file: &File,
+    mut buf: &mut [MaybeUninit<u8>],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    while !buf.is_empty() {
+        let off = libc::off_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        // SAFETY: `fd` is a valid open file descriptor owned by `file`, and `buf`
+        // points to `buf.len()` writable bytes (possibly uninitialized). `pread`
+        // only writes bytes in `0..n` on success without reading uninitialized memory.
+        let rc =
+            unsafe { libc::pread(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), off) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let n = rc as usize;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_uninit(
+    file: &File,
+    buf: &mut [MaybeUninit<u8>],
+    offset: u64,
+) -> std::io::Result<()> {
+    buf.fill(MaybeUninit::new(0));
+    // SAFETY: all bytes were just initialized to zero.
+    let init = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len()) };
+    read_exact_at(file, init, offset)
 }
 
 #[cfg(unix)]
