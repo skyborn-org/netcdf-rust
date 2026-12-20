@@ -155,7 +155,7 @@ jobs:
               if os.environ.get("FULL_MATRIX") == "true"
               else {"cp312-cp312"}
           )
-          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdf_rust-[^/]+\.dist-info/.+)$")
+          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {arch}: {whl.name}"
@@ -165,6 +165,8 @@ jobs:
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
                   assert "netcdfrust/py.typed" in names, f"Missing netcdfrust/py.typed in {whl.name}"
+                  assert "netcdfx/__init__.py" in names, f"Missing netcdfx/__init__.py in {whl.name}"
+                  assert "netcdfx/py.typed" in names, f"Missing netcdfx/py.typed in {whl.name}"
                   for name in names:
                       if name.endswith("/"):
                           continue
@@ -255,7 +257,7 @@ jobs:
           )
           target = os.environ["TARGET"]
           plat_glob = "*macosx_*_arm64*.whl" if target.startswith("aarch64-") else "*macosx_*_x86_64*.whl"
-          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdf_rust-[^/]+\.dist-info/.+)$")
+          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {target}: {whl.name}"
@@ -265,6 +267,8 @@ jobs:
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
                   assert "netcdfrust/py.typed" in names, f"Missing netcdfrust/py.typed in {whl.name}"
+                  assert "netcdfx/__init__.py" in names, f"Missing netcdfx/__init__.py in {whl.name}"
+                  assert "netcdfx/py.typed" in names, f"Missing netcdfx/py.typed in {whl.name}"
                   for name in names:
                       if name.endswith("/"):
                           continue
@@ -338,7 +342,7 @@ jobs:
               if os.environ.get("FULL_MATRIX") == "true"
               else {"cp312-cp312"}
           )
-          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdf_rust-[^/]+\.dist-info/.+)$")
+          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*win_amd64.whl"), f"Unexpected wheel tag: {whl.name}"
@@ -348,6 +352,8 @@ jobs:
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
                   assert "netcdfrust/py.typed" in names, f"Missing netcdfrust/py.typed in {whl.name}"
+                  assert "netcdfx/__init__.py" in names, f"Missing netcdfx/__init__.py in {whl.name}"
+                  assert "netcdfx/py.typed" in names, f"Missing netcdfx/py.typed in {whl.name}"
                   for name in names:
                       if name.endswith("/"):
                           continue
