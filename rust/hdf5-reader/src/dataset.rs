@@ -3335,7 +3335,7 @@ impl Dataset {
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
         if entries.len() == 1 {
-            return self.with_exact_chunk_bytes(
+            let res = self.with_exact_chunk_bytes(
                 &entries[0],
                 None,
                 dataset_addr,
@@ -3345,6 +3345,13 @@ impl Dataset {
                 filter_output_limit,
                 &mut on_chunk,
             );
+            if self.should_release_ranges() {
+                self.release_storage_range(
+                    entries[0].address,
+                    entries[0].address.saturating_add(entries[0].size),
+                );
+            }
+            return res;
         }
         let spans = coalesce_chunk_reads(
             entries,
@@ -3352,12 +3359,10 @@ impl Dataset {
             DEFAULT_COALESCE_MAX_SPAN_BYTES,
         );
         for span in &spans {
-            if let Ok(span_len) = usize::try_from(span.end.saturating_sub(span.start)) {
-                if span_len > 0 {
-                    self.context.storage.prefetch_range(span.start, span_len);
-                }
+            if let Some(span_len) = Self::span_len_nonzero(span.start, span.end) {
+                self.context.storage.prefetch_range(span.start, span_len);
             }
-            self.visit_coalesced_span(
+            let res = self.visit_coalesced_span(
                 entries,
                 span,
                 dataset_addr,
@@ -3366,7 +3371,11 @@ impl Dataset {
                 expected_len,
                 filter_output_limit,
                 &mut on_chunk,
-            )?;
+            );
+            if self.should_release_ranges() {
+                self.release_storage_range(span.start, span.end);
+            }
+            res?;
         }
         Ok(())
     }
@@ -3389,7 +3398,7 @@ impl Dataset {
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
         if entries.len() == 1 {
-            return self.with_exact_chunk_bytes(
+            let res = self.with_exact_chunk_bytes(
                 &entries[0],
                 None,
                 dataset_addr,
@@ -3399,6 +3408,13 @@ impl Dataset {
                 filter_output_limit,
                 &mut |entry, bytes| on_chunk(entry, bytes),
             );
+            if self.should_release_ranges() {
+                self.release_storage_range(
+                    entries[0].address,
+                    entries[0].address.saturating_add(entries[0].size),
+                );
+            }
+            return res;
         }
         let spans = coalesce_chunk_reads(
             entries,
@@ -3406,15 +3422,13 @@ impl Dataset {
             DEFAULT_COALESCE_MAX_SPAN_BYTES,
         );
         for span in &spans {
-            if let Ok(span_len) = usize::try_from(span.end.saturating_sub(span.start)) {
-                if span_len > 0 {
-                    self.context.storage.prefetch_range(span.start, span_len);
-                }
+            if let Some(span_len) = Self::span_len_nonzero(span.start, span.end) {
+                self.context.storage.prefetch_range(span.start, span_len);
             }
         }
         if spans.len() >= rayon::current_num_threads() || entries.len() == spans.len() {
             return spans.par_iter().try_for_each(|span| {
-                self.visit_coalesced_span(
+                let res = self.visit_coalesced_span(
                     entries,
                     span,
                     dataset_addr,
@@ -3423,11 +3437,15 @@ impl Dataset {
                     expected_len,
                     filter_output_limit,
                     &mut |entry, bytes| on_chunk(entry, bytes),
-                )
+                );
+                if self.should_release_ranges() {
+                    self.release_storage_range(span.start, span.end);
+                }
+                res
             });
         }
         for span in &spans {
-            self.visit_coalesced_span_parallel(
+            let res = self.visit_coalesced_span_parallel(
                 entries,
                 span,
                 dataset_addr,
@@ -3436,7 +3454,11 @@ impl Dataset {
                 expected_len,
                 filter_output_limit,
                 &on_chunk,
-            )?;
+            );
+            if self.should_release_ranges() {
+                self.release_storage_range(span.start, span.end);
+            }
+            res?;
         }
         Ok(())
     }
@@ -3658,6 +3680,189 @@ impl Dataset {
         Ok(Some((run_start_addr, span_buf)))
     }
 
+    fn read_single_chunk_raw(
+        &self,
+        entry: &chunk_index::ChunkEntry,
+        expected_len: usize,
+    ) -> Result<crate::storage::StorageBuffer> {
+        let size = if entry.size > 0 {
+            checked_usize(entry.size, "encoded chunk size")?
+        } else {
+            expected_len
+        };
+        self.context.read_range(entry.address, size)
+    }
+
+    fn fetch_miss_run(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        run: &[usize],
+        expected_len: usize,
+        segments: &mut Vec<crate::slice_plan::PrefetchedSegment>,
+        total_bytes: &mut usize,
+    ) -> Result<()> {
+        if run.len() > 1 {
+            if let Some((start_addr, buf)) = self.try_read_contiguous_run(entries, run)? {
+                *total_bytes = total_bytes.saturating_add(buf.len());
+                segments.push(crate::slice_plan::PrefetchedSegment::Contiguous {
+                    start_addr,
+                    buf,
+                    entry_indices: run.to_vec(),
+                });
+                return Ok(());
+            }
+        }
+        for &idx in run {
+            let buf = self.read_single_chunk_raw(&entries[idx], expected_len)?;
+            *total_bytes = total_bytes.saturating_add(buf.len());
+            segments.push(crate::slice_plan::PrefetchedSegment::Individual {
+                entry_idx: idx,
+                buf,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fetch_coalesced_span(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        span: &CoalescedSpan,
+        dataset_addr: u64,
+        expected_len: usize,
+    ) -> Result<crate::slice_plan::PrefetchedSpan> {
+        let mut segments = Vec::new();
+        let mut total_bytes = 0usize;
+        if self.chunk_cache.capacity_bytes() == 0 {
+            self.fetch_miss_run(
+                entries,
+                &span.entries,
+                expected_len,
+                &mut segments,
+                &mut total_bytes,
+            )?;
+        } else {
+            let mut run_start: Option<usize> = None;
+            for (pos, &idx) in span.entries.iter().enumerate() {
+                let key = ChunkKey {
+                    dataset_addr,
+                    chunk_offsets: smallvec::SmallVec::from_slice(&entries[idx].offsets),
+                };
+                if let Some(cached) = self.chunk_cache.get_hit_only(&key) {
+                    if let Some(start) = run_start.take() {
+                        self.fetch_miss_run(
+                            entries,
+                            &span.entries[start..pos],
+                            expected_len,
+                            &mut segments,
+                            &mut total_bytes,
+                        )?;
+                    }
+                    total_bytes = total_bytes.saturating_add(cached.len());
+                    segments.push(crate::slice_plan::PrefetchedSegment::Cached {
+                        entry_idx: idx,
+                        data: cached,
+                    });
+                } else if run_start.is_none() {
+                    run_start = Some(pos);
+                }
+            }
+            if let Some(start) = run_start {
+                self.fetch_miss_run(
+                    entries,
+                    &span.entries[start..],
+                    expected_len,
+                    &mut segments,
+                    &mut total_bytes,
+                )?;
+            }
+        }
+        let release_on_drop = self
+            .should_release_ranges()
+            .then_some((span.start, span.end));
+        Ok(crate::slice_plan::PrefetchedSpan {
+            segments,
+            total_bytes,
+            release_on_drop,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal prefetched span decoder"
+    )]
+    pub(crate) fn decode_prefetched_span<F>(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        prefetched: crate::slice_plan::PrefetchedSpan,
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        expected_len: usize,
+        filter_output_limit: usize,
+        on_chunk: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
+    {
+        let crate::slice_plan::PrefetchedSpan {
+            segments,
+            total_bytes: _,
+            release_on_drop,
+        } = prefetched;
+        let res = (|| {
+            for seg in &segments {
+                match seg {
+                    crate::slice_plan::PrefetchedSegment::Cached { entry_idx, data } => {
+                        let entry = &entries[*entry_idx];
+                        let out =
+                            self.finalize_cached_chunk(entry, chunk_shape, elem_size, data)?;
+                        on_chunk(entry, &out)?;
+                    }
+                    crate::slice_plan::PrefetchedSegment::Contiguous {
+                        start_addr,
+                        buf,
+                        entry_indices,
+                    } => {
+                        let slice = buf.as_ref();
+                        for &idx in entry_indices {
+                            let entry = &entries[idx];
+                            let raw = slice_chunk_from_span(entry, *start_addr, slice)?;
+                            self.with_exact_chunk_bytes(
+                                entry,
+                                Some(raw),
+                                dataset_addr,
+                                chunk_shape,
+                                elem_size,
+                                expected_len,
+                                filter_output_limit,
+                                on_chunk,
+                            )?;
+                        }
+                    }
+                    crate::slice_plan::PrefetchedSegment::Individual { entry_idx, buf } => {
+                        let entry = &entries[*entry_idx];
+                        self.with_exact_chunk_bytes(
+                            entry,
+                            Some(buf.as_ref()),
+                            dataset_addr,
+                            chunk_shape,
+                            elem_size,
+                            expected_len,
+                            filter_output_limit,
+                            on_chunk,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        drop(segments);
+        if let Some((start, end)) = release_on_drop {
+            self.release_storage_range(start, end);
+        }
+        res
+    }
+
     #[expect(clippy::too_many_arguments, reason = "internal uncached run reader")]
     fn visit_uncached_chunk_run<F>(
         &self,
@@ -3733,12 +3938,7 @@ impl Dataset {
             let raw: &[u8] = if let Some(bytes) = preloaded {
                 bytes
             } else {
-                let size = if entry.size > 0 {
-                    checked_usize(entry.size, "encoded chunk size")?
-                } else {
-                    expected_len
-                };
-                owned_raw = self.context.read_range(entry.address, size)?;
+                owned_raw = self.read_single_chunk_raw(entry, expected_len)?;
                 owned_raw.as_ref()
             };
             let needs_mask = self.storage_dims.as_deref().is_some_and(|stored| {
@@ -3822,12 +4022,7 @@ impl Dataset {
             let raw: &[u8] = if let Some(bytes) = preloaded {
                 bytes
             } else {
-                let size = if entry.size > 0 {
-                    checked_usize(entry.size, "encoded chunk size")?
-                } else {
-                    expected_len
-                };
-                owned_raw = self.context.read_range(entry.address, size)?;
+                owned_raw = self.read_single_chunk_raw(entry, expected_len)?;
                 owned_raw.as_ref()
             };
 
@@ -4784,11 +4979,25 @@ impl Dataset {
         self.context.max_chunk_bytes
     }
 
+    fn span_len_nonzero(start: u64, end: u64) -> Option<usize> {
+        usize::try_from(end.saturating_sub(start))
+            .ok()
+            .filter(|&len| len > 0)
+    }
+
     pub(crate) fn prefetch_storage_range(&self, start: u64, end: u64) {
-        if let Ok(len) = usize::try_from(end.saturating_sub(start)) {
-            if len > 0 {
-                self.context.storage.prefetch_range(start, len);
-            }
+        if let Some(len) = Self::span_len_nonzero(start, end) {
+            self.context.storage.prefetch_range(start, len);
+        }
+    }
+
+    pub(crate) fn should_release_ranges(&self) -> bool {
+        self.context.cache_advice.should_release_ranges()
+    }
+
+    pub(crate) fn release_storage_range(&self, start: u64, end: u64) {
+        if let Some(len) = Self::span_len_nonzero(start, end) {
+            self.context.storage.release_range(start, len);
         }
     }
 
@@ -5997,6 +6206,7 @@ mod tests {
             max_read_bytes: crate::DEFAULT_MAX_READ_BYTES,
             max_object_header_bytes: crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
             lazy_metadata: false,
+            cache_advice: crate::CacheAdvice::Default,
             sohm_table: OnceLock::new(),
             full_file_cache: OnceLock::new(),
         })

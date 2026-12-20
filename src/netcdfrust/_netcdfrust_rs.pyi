@@ -208,6 +208,8 @@ class MfNcStore:
         chunk_cache_preemption: float | None = None,
         outer_workers: int | None = None,
         scan_io_cap: int | None = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | None = None,
         rlimit_nofile: int | None = None,
         max_mem_bytes: int | None = None,
         ledger_dir: str | os.PathLike[str] | None = None,
@@ -237,6 +239,10 @@ class MfNcStore:
     def inner_rayon_threads(self) -> int: ...
     @property
     def flat_threads(self) -> int: ...
+    @property
+    def io_concurrency(self) -> int | None: ...
+    @property
+    def io_prefetch_bytes(self) -> int: ...
     @property
     def storage_mode(self) -> str: ...
     def reorder(self, order: list[int]) -> None: ...
@@ -432,6 +438,8 @@ class PlannedSession:
         clamp_low_ram: bool = False,
         prefer_physical_cores: bool = False,
         prefetch_buffers: int = 1,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | None = None,
         ledger_dir: str | os.PathLike[str] | None = None,
         policy: Mapping[str, Any] | Any | None = None,
         available_bytes_override: int | None = None,
@@ -452,6 +460,10 @@ class PlannedSession:
     def num_workers(self) -> int | None: ...
     @property
     def auto_stream(self) -> str: ...
+    @property
+    def io_concurrency(self) -> int | None: ...
+    @property
+    def io_prefetch_bytes(self) -> int | None: ...
     def open_limits(
         self,
         default_read_cap: int = ...,
@@ -487,6 +499,8 @@ class PlannedSession:
         rlimit_nofile: int | None = None,
         outer_workers: int | None = None,
         scan_io_cap: int | None = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | None = None,
     ) -> dict[str, Any]: ...
     def plan_mf_chunks(
         self,

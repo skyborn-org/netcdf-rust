@@ -1,7 +1,7 @@
 //! Filesystem classification for `SIGBUS`-safe storage selection.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Coarse classification of the filesystem backing an opened file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +206,116 @@ pub fn parse_windows_path_root(path: &str) -> (Option<String>, bool) {
         }
     }
     (None, false)
+}
+
+/// Parse a Linux sysfs `queue/rotational` value (`"0"` = non-rotational, `"1"` = rotational).
+pub fn parse_sysfs_rotational(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Candidate `queue/rotational` paths for a canonical `/sys/dev/block/<maj>:<min>`
+/// target, checking both the device itself and its parent (for partitions).
+pub fn sysfs_rotational_candidates(resolved_sysfs_path: &Path) -> [Option<PathBuf>; 2] {
+    [
+        Some(resolved_sysfs_path.join("queue").join("rotational")),
+        resolved_sysfs_path
+            .parent()
+            .map(|parent| parent.join("queue").join("rotational")),
+    ]
+}
+
+/// Recommend a decoupled I/O concurrency ceiling from portable OS storage hints.
+///
+/// Returns `None` when the existing coupled fast path should be preserved (e.g.
+/// NVMe/SSD, local memory FS, parallel cluster FS with `network_cap = None`, or
+/// when `rotational_cap >= compute_threads`).
+pub fn recommend_io_concurrency(
+    fs_kind: FilesystemKind,
+    is_rotational: Option<bool>,
+    compute_threads: usize,
+    rotational_cap: usize,
+    network_cap: Option<usize>,
+) -> Option<usize> {
+    let threads = compute_threads.max(1);
+    if is_rotational == Some(true) {
+        let cap = rotational_cap.max(1);
+        return (cap < threads).then_some(cap);
+    }
+    if matches!(fs_kind, FilesystemKind::Network | FilesystemKind::Fuse) {
+        return network_cap.map(|c| c.max(1)).filter(|&cap| cap < threads);
+    }
+    None
+}
+
+/// Query whether `file`'s backing block device reports rotational media via
+/// Linux sysfs (`/sys/dev/block/<maj>:<min>/queue/rotational`).
+///
+/// Results are cached per `st_dev` so repeated opens on the same filesystem do
+/// not re-read sysfs. Returns `None` on non-Linux targets, virtual/network
+/// filesystems, or when sysfs is unavailable.
+pub fn detect_device_is_rotational(file: &File) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = file.metadata().ok()?.dev();
+        detect_device_is_rotational_for_dev(dev)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// Cached variant of [`detect_device_is_rotational`] reusing an already-fetched
+/// `st_dev` from open-time `fstat`.
+pub fn detect_device_is_rotational_for_dev(dev: u64) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        static DEV_CACHE: OnceLock<Mutex<HashMap<u64, Option<bool>>>> = OnceLock::new();
+        let cache = DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
+            return cached;
+        }
+        let detected = probe_linux_dev_rotational(dev);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dev, detected);
+        detected
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dev;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_dev_rotational(dev: u64) -> Option<bool> {
+    let maj = libc::major(dev);
+    let min = libc::minor(dev);
+    if maj == 0 {
+        // Anonymous/virtual backing devices (tmpfs, network mounts) have major 0.
+        return None;
+    }
+    let dev_link = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+    let resolved = std::fs::canonicalize(&dev_link).ok()?;
+    for candidate in sysfs_rotational_candidates(&resolved).into_iter().flatten() {
+        if let Ok(raw) = std::fs::read_to_string(candidate) {
+            if let Some(flag) = parse_sysfs_rotational(&raw) {
+                return Some(flag);
+            }
+        }
+    }
+    None
 }
 
 /// Detect the filesystem kind backing an already-open [`File`] handle.
@@ -432,5 +542,51 @@ mod tests {
         ] {
             assert_eq!(resolve_auto_storage_kind(kind), ResolvedStorageKind::File);
         }
+    }
+
+    #[test]
+    fn rotational_parsing_and_io_concurrency_recommendation() {
+        assert_eq!(parse_sysfs_rotational("0\n"), Some(false));
+        assert_eq!(parse_sysfs_rotational(" 1 "), Some(true));
+        assert_eq!(parse_sysfs_rotational("2"), None);
+        assert_eq!(parse_sysfs_rotational(""), None);
+
+        let part = Path::new("/sys/devices/pci0000/block/sda/sda1");
+        let [direct, parent] = sysfs_rotational_candidates(part);
+        assert_eq!(
+            direct.as_deref(),
+            Some(Path::new(
+                "/sys/devices/pci0000/block/sda/sda1/queue/rotational"
+            ))
+        );
+        assert_eq!(
+            parent.as_deref(),
+            Some(Path::new("/sys/devices/pci0000/block/sda/queue/rotational"))
+        );
+
+        assert_eq!(
+            recommend_io_concurrency(FilesystemKind::Local, Some(true), 8, 1, None),
+            Some(1)
+        );
+        assert_eq!(
+            recommend_io_concurrency(FilesystemKind::Local, Some(true), 1, 1, None),
+            None
+        );
+        assert_eq!(
+            recommend_io_concurrency(FilesystemKind::Local, Some(false), 8, 1, None),
+            None
+        );
+        assert_eq!(
+            recommend_io_concurrency(FilesystemKind::Network, None, 8, 1, None),
+            None
+        );
+        assert_eq!(
+            recommend_io_concurrency(FilesystemKind::Network, None, 8, 1, Some(2)),
+            Some(2)
+        );
+        assert_eq!(
+            recommend_io_concurrency(FilesystemKind::Fuse, None, 4, 1, Some(8)),
+            None
+        );
     }
 }

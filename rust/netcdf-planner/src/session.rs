@@ -33,6 +33,8 @@ pub struct ResourceBudget {
     pub clamp_low_ram: bool,
     pub prefer_physical_cores: bool,
     pub prefetch_buffers: usize,
+    pub io_concurrency: Option<usize>,
+    pub io_prefetch_bytes: Option<usize>,
     pub ledger_dir: Option<PathBuf>,
     pub policy: PlannerPolicy,
 }
@@ -49,6 +51,8 @@ impl Default for ResourceBudget {
             clamp_low_ram: false,
             prefer_physical_cores: false,
             prefetch_buffers: 1,
+            io_concurrency: None,
+            io_prefetch_bytes: None,
             ledger_dir: None,
             policy: PlannerPolicy::default(),
         }
@@ -79,6 +83,16 @@ impl ResourceBudget {
                 "prefetch_buffers must be positive".to_string(),
             ));
         }
+        if self.io_concurrency == Some(0) {
+            return Err(PlannerError::InvalidArgument(
+                "io_concurrency must be positive when set".to_string(),
+            ));
+        }
+        if self.io_prefetch_bytes == Some(0) {
+            return Err(PlannerError::InvalidArgument(
+                "io_prefetch_bytes must be positive when set".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -93,6 +107,10 @@ pub struct MultiFileRequest {
     pub rlimit_nofile: Option<usize>,
     pub outer_workers: Option<usize>,
     pub scan_io_cap: Option<usize>,
+    pub io_concurrency: Option<usize>,
+    pub io_prefetch_bytes: Option<usize>,
+    pub storage_fs_kind: Option<io_guard::FilesystemKind>,
+    pub storage_is_rotational: Option<bool>,
 }
 
 impl MultiFileRequest {
@@ -107,6 +125,10 @@ impl MultiFileRequest {
             rlimit_nofile: None,
             outer_workers: None,
             scan_io_cap: None,
+            io_concurrency: None,
+            io_prefetch_bytes: None,
+            storage_fs_kind: None,
+            storage_is_rotational: None,
         }
     }
 }
@@ -125,6 +147,8 @@ pub struct MultiFilePlan {
     pub per_file_chunk_cache_bytes: usize,
     pub per_file_chunk_cache_slots: usize,
     pub initial_batch_files: usize,
+    pub io_concurrency: Option<usize>,
+    pub io_prefetch_bytes: usize,
     pub oversubscribed: bool,
     pub warnings: Vec<String>,
 }
@@ -517,9 +541,11 @@ impl PlannedSession {
         if req.max_open_files == Some(0)
             || req.outer_workers == Some(0)
             || req.scan_io_cap == Some(0)
+            || req.io_concurrency == Some(0)
+            || req.io_prefetch_bytes == Some(0)
         {
             return Err(PlannerError::InvalidArgument(
-                "max_open_files, outer_workers, and scan_io_cap must be positive".to_string(),
+                "max_open_files, outer_workers, scan_io_cap, io_concurrency, and io_prefetch_bytes must be positive".to_string(),
             ));
         }
 
@@ -551,11 +577,46 @@ impl PlannedSession {
         let file_workers = requested_threads.min(n_files).max(1);
         let inner_rayon_threads = (requested_threads / file_workers).max(1);
 
-        // Contract 4: isolate metadata-scan I/O concurrency from CPU count.
+        let explicit_or_policy_io = req
+            .io_concurrency
+            .or(self.budget.io_concurrency)
+            .or(self.budget.policy.default_io_concurrency);
+        let io_concurrency = explicit_or_policy_io.or_else(|| {
+            if !self.budget.policy.auto_detect_storage_io {
+                return None;
+            }
+            let fs_kind = req
+                .storage_fs_kind
+                .unwrap_or(io_guard::FilesystemKind::Unknown);
+            io_guard::recommend_io_concurrency(
+                fs_kind,
+                req.storage_is_rotational,
+                requested_threads,
+                self.budget.policy.rotational_io_concurrency,
+                self.budget.policy.network_io_concurrency,
+            )
+        });
+        let budget_cap_usize = usize_from_u128_clamped(st.budget_bytes.max(1));
+        let io_prefetch_bytes = match req.io_prefetch_bytes.or(self.budget.io_prefetch_bytes) {
+            Some(explicit) => explicit.min(budget_cap_usize).max(1),
+            None => self
+                .budget
+                .policy
+                .default_io_prefetch_bytes
+                .min((budget_cap_usize / 4).max(1))
+                .max(1),
+        };
+
+        // Contract 4: isolate metadata-scan I/O concurrency from CPU count,
+        // and cap metadata-scan concurrency when disk I/O concurrency is limited.
         let scan_cap = req
             .scan_io_cap
             .unwrap_or(self.budget.policy.default_scan_io_workers)
             .max(1);
+        let scan_cap = match io_concurrency {
+            Some(io_cap) => scan_cap.min(io_cap.max(1)),
+            None => scan_cap,
+        };
         let scan_workers = scan_cap.min(available_for_inner).min(n_files).max(1);
 
         // Contract 2: clamp open-file LRU capacity below RLIMIT_NOFILE.
@@ -619,9 +680,31 @@ impl PlannedSession {
             per_file_chunk_cache_bytes,
             per_file_chunk_cache_slots,
             initial_batch_files,
+            io_concurrency,
+            io_prefetch_bytes,
             oversubscribed,
             warnings,
         })
+    }
+
+    /// Resolve automatic `io_concurrency` from opened-file OS storage hints
+    /// when neither explicit request arguments nor policy defaults pinned it.
+    pub fn resolve_auto_io_concurrency(
+        &self,
+        fs_kind: io_guard::FilesystemKind,
+        is_rotational: Option<bool>,
+        compute_threads: usize,
+    ) -> Option<usize> {
+        if !self.budget.policy.auto_detect_storage_io {
+            return None;
+        }
+        io_guard::recommend_io_concurrency(
+            fs_kind,
+            is_rotational,
+            compute_threads,
+            self.budget.policy.rotational_io_concurrency,
+            self.budget.policy.network_io_concurrency,
+        )
     }
 
     /// Contract 5: compute consolidated cross-file `preferred_chunks` by

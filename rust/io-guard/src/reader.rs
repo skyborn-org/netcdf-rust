@@ -7,14 +7,17 @@ use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use crate::fs_detect::{detect_filesystem_for_file, FilesystemKind};
+use crate::advice::{apply_file_open_advice, CacheAdvice};
+use crate::fs_detect::{
+    detect_device_is_rotational_for_dev, detect_filesystem_for_file, FilesystemKind,
+};
 use crate::locking::{
     acquire_advisory_lock, resolve_file_locking_mode, AdvisoryLockGuard, FileLockingMode,
 };
 use crate::registry::{global_registry, AccessMode, FileAccessLease};
 use crate::retry::{
     open_file_with_retry, read_exact_at_uninit_with_policy, read_exact_at_with_policy,
-    IoRetryPolicy,
+    read_ranges_preadv_with_policy, IoRetryPolicy,
 };
 use crate::snapshot::{check_snapshot, read_open_metadata, FileSnapshot};
 use crate::Result;
@@ -30,6 +33,8 @@ pub struct FileOpenPolicy {
     /// When `true`, verify file snapshot metadata before every positional read
     /// rather than only on unexpected short reads / EOF.
     pub strict_snapshot: bool,
+    /// Opt-in OS page-cache access-pattern and streaming-eviction advice.
+    pub cache_advice: CacheAdvice,
 }
 
 enum FileSlot {
@@ -51,9 +56,11 @@ pub struct PositionalReader {
     path_display: String,
     snapshot: FileSnapshot,
     filesystem_kind: FilesystemKind,
+    is_rotational: Option<bool>,
     locking_mode: FileLockingMode,
     retry_policy: IoRetryPolicy,
     strict_snapshot: bool,
+    cache_advice: CacheAdvice,
     _access_lease: FileAccessLease,
 }
 
@@ -79,6 +86,10 @@ impl PositionalReader {
     ) -> Result<Self> {
         let meta = read_open_metadata(&file, path)?;
         let filesystem_kind = detect_filesystem_for_file(&file, path);
+        let is_rotational = detect_device_is_rotational_for_dev(meta.snapshot.dev);
+        if policy.cache_advice != CacheAdvice::Default {
+            apply_file_open_advice(&file, policy.cache_advice);
+        }
         let path_display = path
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "<fd>".to_string());
@@ -111,9 +122,11 @@ impl PositionalReader {
             path_display,
             snapshot: meta.snapshot,
             filesystem_kind,
+            is_rotational,
             locking_mode,
             retry_policy: policy.retry,
             strict_snapshot: policy.strict_snapshot,
+            cache_advice: policy.cache_advice,
             _access_lease: access_lease,
         })
     }
@@ -131,6 +144,16 @@ impl PositionalReader {
     /// Classified filesystem kind detected from the open handle.
     pub fn filesystem_kind(&self) -> FilesystemKind {
         self.filesystem_kind
+    }
+
+    /// Cached Linux rotational-device hint (`Some(true)` = HDD, `Some(false)` = SSD/NVMe).
+    pub fn is_rotational_device(&self) -> Option<bool> {
+        self.is_rotational
+    }
+
+    /// Open-time advisory cache policy configured on this reader.
+    pub fn cache_advice(&self) -> CacheAdvice {
+        self.cache_advice
     }
 
     /// Resolved advisory locking mode active for this handle.
@@ -200,6 +223,20 @@ impl PositionalReader {
         )
     }
 
+    /// Fill multiple `(offset, dst)` ranges, coalescing contiguous runs into
+    /// batched Unix `preadv` calls.
+    pub fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        read_ranges_preadv_with_policy(
+            || self.file(),
+            || self.reopen_if_configured(),
+            ops,
+            self.retry_policy,
+            Some(&self.snapshot),
+            self.strict_snapshot,
+            &self.path_display,
+        )
+    }
+
     /// Verify snapshot metadata after a bounds check failure so external
     /// truncation is reported as [`crate::GuardError::FileModifiedExternally`].
     pub fn verify_snapshot_after_eof(&self) -> Result<()> {
@@ -222,6 +259,9 @@ impl PositionalReader {
         self.snapshot
             .verify_against(&meta.snapshot, &self.path_display)?;
         let new_lock = acquire_advisory_lock(Arc::clone(&reopened), *locking, false)?;
+        if self.cache_advice != CacheAdvice::Default {
+            apply_file_open_advice(&reopened, self.cache_advice);
+        }
         let old = {
             let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *guard, (reopened, new_lock))
@@ -253,6 +293,7 @@ mod tests {
                     ..IoRetryPolicy::default()
                 },
                 strict_snapshot: false,
+                cache_advice: CacheAdvice::Default,
             },
         )
         .unwrap();

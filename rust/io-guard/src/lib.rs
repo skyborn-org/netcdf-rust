@@ -2,6 +2,7 @@
 //! isolation, snapshot-drift checks, advisory file locking, SWMR consistency
 //! policies, and bounded transient I/O retry helpers.
 
+pub mod advice;
 pub mod consistency;
 pub mod fs_detect;
 pub mod locking;
@@ -10,13 +11,19 @@ pub mod registry;
 pub mod retry;
 pub mod snapshot;
 
+pub use advice::{
+    advise_file_prefetch, advise_file_release, advise_mmap_open, advise_mmap_prefetch,
+    advise_mmap_release, apply_file_open_advice, page_size, set_file_nocache, CacheAdvice,
+};
 pub use consistency::{
     evaluate_consistency_policy, is_writer_in_progress, ConsistencyPolicy,
     HDF5_CONSISTENCY_SWMR_WRITE, HDF5_CONSISTENCY_WRITE_ACCESS,
 };
 pub use fs_detect::{
     classify_linux_fs_type, classify_macos_fs_name, classify_windows_drive_type,
-    detect_filesystem_for_file, resolve_auto_storage_kind, FilesystemKind, ResolvedStorageKind,
+    detect_device_is_rotational, detect_device_is_rotational_for_dev, detect_filesystem_for_file,
+    parse_sysfs_rotational, recommend_io_concurrency, resolve_auto_storage_kind,
+    sysfs_rotational_candidates, FilesystemKind, ResolvedStorageKind,
 };
 pub use locking::{
     acquire_advisory_lock, parse_hdf5_file_locking_env, resolve_file_locking_mode,
@@ -30,7 +37,8 @@ pub use registry::{
 };
 pub use retry::{
     is_eagain_error, is_eintr_error, is_estale_error, open_file_with_retry,
-    read_exact_at_uninit_with_policy, read_exact_at_with_policy, retry_io, IoRetryPolicy,
+    read_exact_at_uninit_with_policy, read_exact_at_with_policy, read_ranges_preadv_with_policy,
+    retry_io, IoRetryPolicy,
 };
 pub use snapshot::{check_snapshot, FileSnapshot, OpenMetadata};
 

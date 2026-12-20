@@ -280,3 +280,93 @@ impl WriteCapHelper for PlannedSession {
         cap > 0 && cap <= self.budget_bytes() && self.bounded_write_batch_chunks(MIB as usize) >= 1
     }
 }
+
+#[test]
+fn io_concurrency_and_prefetch_bytes_validation_precedence_and_auto_detect() {
+    let bad_policy = PlannerPolicy {
+        default_io_concurrency: Some(0),
+        ..PlannerPolicy::default()
+    };
+    assert!(bad_policy.validate().is_err());
+
+    let bad_rot = PlannerPolicy {
+        rotational_io_concurrency: 0,
+        ..PlannerPolicy::default()
+    };
+    assert!(bad_rot.validate().is_err());
+
+    let bad_prefetch = PlannerPolicy {
+        default_io_prefetch_bytes: 0,
+        ..PlannerPolicy::default()
+    };
+    assert!(bad_prefetch.validate().is_err());
+
+    let bad_budget = ResourceBudget {
+        io_concurrency: Some(0),
+        ..Default::default()
+    };
+    assert!(bad_budget.validate().is_err());
+
+    let bad_budget_pf = ResourceBudget {
+        io_prefetch_bytes: Some(0),
+        ..Default::default()
+    };
+    assert!(bad_budget_pf.validate().is_err());
+
+    let session = PlannedSession::with_overrides(
+        ResourceBudget {
+            max_mem_bytes: Some(u128::from(32 * MIB)),
+            num_threads: Some(8),
+            io_concurrency: Some(2),
+            io_prefetch_bytes: Some(4 * MIB as usize),
+            ..Default::default()
+        },
+        synthetic_mem(16, 12, 8, 64),
+        Some(8),
+        None,
+    )
+    .unwrap();
+    let mut req = MultiFileRequest::new(16, 8 * MIB as usize, 128);
+    let from_budget = session.plan_multifile(&req).unwrap();
+    assert_eq!(from_budget.io_concurrency, Some(2));
+    assert_eq!(from_budget.scan_workers, 2);
+    assert_eq!(from_budget.io_prefetch_bytes, 4 * MIB as usize);
+
+    // Explicit request always overrides budget, and tight prefetch cap is honored.
+    req.io_concurrency = Some(1);
+    req.io_prefetch_bytes = Some(64 * 1024);
+    let explicit = session.plan_multifile(&req).unwrap();
+    assert_eq!(explicit.io_concurrency, Some(1));
+    assert_eq!(explicit.scan_workers, 1);
+    assert_eq!(explicit.io_prefetch_bytes, 64 * 1024);
+
+    // Auto mode detects rotational HDD -> caps to rotational_io_concurrency (1),
+    // while non-rotational SSD/NVMe stays on the fast coupled path (None).
+    let auto_session = PlannedSession::with_overrides(
+        ResourceBudget {
+            max_mem_bytes: Some(u128::from(16 * MIB)),
+            num_threads: Some(8),
+            ..Default::default()
+        },
+        synthetic_mem(16, 12, 8, 64),
+        Some(8),
+        None,
+    )
+    .unwrap();
+    let mut hdd_req = MultiFileRequest::new(12, 4 * MIB as usize, 64);
+    hdd_req.storage_is_rotational = Some(true);
+    let hdd_plan = auto_session.plan_multifile(&hdd_req).unwrap();
+    assert_eq!(hdd_plan.io_concurrency, Some(1));
+    assert_eq!(hdd_plan.scan_workers, 1);
+    // Default 64 MiB prefetch is clamped to 25% of session budget (16 MiB / 4 = 4 MiB).
+    assert_eq!(hdd_plan.io_prefetch_bytes, 4 * MIB as usize);
+
+    let mut nvme_req = MultiFileRequest::new(12, 4 * MIB as usize, 64);
+    nvme_req.storage_is_rotational = Some(false);
+    let nvme_plan = auto_session.plan_multifile(&nvme_req).unwrap();
+    assert_eq!(nvme_plan.io_concurrency, None);
+    assert_eq!(
+        nvme_plan.scan_workers,
+        PlannerPolicy::default().default_scan_io_workers
+    );
+}

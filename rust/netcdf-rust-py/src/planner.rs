@@ -182,6 +182,33 @@ fn policy_from_py(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PlannerPolicy> {
         "default_write_batch_bytes",
         &mut policy.default_write_batch_bytes,
     )?;
+    for (key, dst) in [
+        ("default_io_concurrency", &mut policy.default_io_concurrency),
+        ("network_io_concurrency", &mut policy.network_io_concurrency),
+    ] {
+        if let Some(val) = dict.get_item(key)? {
+            *dst = if val.is_none() {
+                None
+            } else {
+                Some(val.extract::<usize>()?)
+            };
+        }
+    }
+    extract_policy_field(
+        &dict,
+        "rotational_io_concurrency",
+        &mut policy.rotational_io_concurrency,
+    )?;
+    extract_policy_field(
+        &dict,
+        "default_io_prefetch_bytes",
+        &mut policy.default_io_prefetch_bytes,
+    )?;
+    extract_policy_field(
+        &dict,
+        "auto_detect_storage_io",
+        &mut policy.auto_detect_storage_io,
+    )?;
     policy.validate().map_err(planner_err_to_py)?;
     Ok(policy)
 }
@@ -211,6 +238,8 @@ pub(crate) fn multifile_plan_to_dict<'py>(
         plan.per_file_chunk_cache_slots,
     )?;
     d.set_item("initial_batch_files", plan.initial_batch_files)?;
+    d.set_item("io_concurrency", plan.io_concurrency)?;
+    d.set_item("io_prefetch_bytes", plan.io_prefetch_bytes)?;
     d.set_item("oversubscribed", plan.oversubscribed)?;
     d.set_item("warnings", &plan.warnings)?;
     Ok(d.unbind())
@@ -1177,6 +1206,8 @@ impl PlannedSession {
         clamp_low_ram=false,
         prefer_physical_cores=false,
         prefetch_buffers=1,
+        io_concurrency=None,
+        io_prefetch_bytes=None,
         ledger_dir=None,
         policy=None,
         available_bytes_override=None,
@@ -1199,6 +1230,8 @@ impl PlannedSession {
         clamp_low_ram: bool,
         prefer_physical_cores: bool,
         prefetch_buffers: usize,
+        io_concurrency: Option<usize>,
+        io_prefetch_bytes: Option<usize>,
         ledger_dir: Option<PathBuf>,
         policy: Option<&Bound<'_, PyAny>>,
         available_bytes_override: Option<u64>,
@@ -1219,6 +1252,8 @@ impl PlannedSession {
             clamp_low_ram,
             prefer_physical_cores,
             prefetch_buffers,
+            io_concurrency,
+            io_prefetch_bytes,
             ledger_dir: ledger_dir.clone(),
             policy: parsed_policy,
         };
@@ -1297,6 +1332,16 @@ impl PlannedSession {
     #[getter]
     fn auto_stream(&self) -> &'static str {
         self.inner.budget().auto_stream.as_str()
+    }
+
+    #[getter]
+    fn io_concurrency(&self) -> Option<usize> {
+        self.inner.budget().io_concurrency
+    }
+
+    #[getter]
+    fn io_prefetch_bytes(&self) -> Option<usize> {
+        self.inner.budget().io_prefetch_bytes
     }
 
     #[pyo3(signature = (
@@ -1407,6 +1452,8 @@ impl PlannedSession {
         rlimit_nofile=None,
         outer_workers=None,
         scan_io_cap=None,
+        io_concurrency=None,
+        io_prefetch_bytes=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1422,6 +1469,8 @@ impl PlannedSession {
         rlimit_nofile: Option<usize>,
         outer_workers: Option<usize>,
         scan_io_cap: Option<usize>,
+        io_concurrency: Option<usize>,
+        io_prefetch_bytes: Option<usize>,
     ) -> PyResult<Py<PyDict>> {
         let req = MultiFileRequest {
             file_count,
@@ -1431,6 +1480,10 @@ impl PlannedSession {
             rlimit_nofile,
             outer_workers,
             scan_io_cap,
+            io_concurrency,
+            io_prefetch_bytes,
+            storage_fs_kind: None,
+            storage_is_rotational: None,
         };
         let plan = self.inner.plan_multifile(&req).map_err(planner_err_to_py)?;
         multifile_plan_to_dict(py, &plan)

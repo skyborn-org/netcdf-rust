@@ -115,6 +115,7 @@ fn external_truncation_and_modification_trigger_snapshot_drift_errors() {
             locking: Some(FileLockingMode::None),
             retry: IoRetryPolicy::default(),
             strict_snapshot: true,
+            cache_advice: hdf5_reader::CacheAdvice::Default,
         },
     )
     .unwrap();
@@ -150,6 +151,7 @@ fn file_storage_reports_diagnostics_and_releases_registry_lease_on_drop() {
                 ..IoRetryPolicy::default()
             },
             strict_snapshot: false,
+            cache_advice: hdf5_reader::CacheAdvice::Default,
         },
     )
     .unwrap();

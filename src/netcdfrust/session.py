@@ -111,6 +111,8 @@ class PlannedSession:
         clamp_low_ram: bool | None = None,
         prefer_physical_cores: bool | None = None,
         prefetch_buffers: int | None = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
         cooperative_ledger: bool | str | os.PathLike[str] | None = None,
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
         available_bytes_override: int | None = None,
@@ -133,6 +135,8 @@ class PlannedSession:
             clamp_low_ram=clamp_low_ram,
             prefer_physical_cores=prefer_physical_cores,
             prefetch_buffers=prefetch_buffers,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
             cooperative_ledger=cooperative_ledger,
             policy=policy,
         )
@@ -152,6 +156,8 @@ class PlannedSession:
             clamp_low_ram=bool(self.budget.clamp_low_ram),
             prefer_physical_cores=bool(self.budget.prefer_physical_cores),
             prefetch_buffers=self.budget.prefetch_buffers or 1,
+            io_concurrency=self.budget.io_concurrency,
+            io_prefetch_bytes=self.budget.io_prefetch_bytes,
             ledger_dir=ledger_dir,
             policy=policy_dict,
             available_bytes_override=available_bytes_override,
@@ -192,6 +198,14 @@ class PlannedSession:
     @property
     def auto_stream(self) -> str:
         return str(self._raw.auto_stream)
+
+    @property
+    def io_concurrency(self) -> int | None:
+        return self._raw.io_concurrency
+
+    @property
+    def io_prefetch_bytes(self) -> int | None:
+        return self._raw.io_prefetch_bytes
 
     def __enter__(self) -> PlannedSession:
         budget_ctx = resource_budget(self.budget)
@@ -293,9 +307,16 @@ class PlannedSession:
         rlimit_nofile: int | None = None,
         outer_workers: int | None = None,
         scan_io_cap: int | None = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
     ) -> dict[str, Any]:
         eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
         eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
+        eff_prefetch = (
+            parse_memory_size_bytes(io_prefetch_bytes, name="io_prefetch_bytes")
+            if io_prefetch_bytes is not None
+            else None
+        )
         return dict(
             self._raw.plan_multifile(
                 file_count,
@@ -305,6 +326,8 @@ class PlannedSession:
                 rlimit_nofile=eff_rlimit,
                 outer_workers=eff_outer,
                 scan_io_cap=scan_io_cap,
+                io_concurrency=io_concurrency,
+                io_prefetch_bytes=eff_prefetch,
             )
         )
 

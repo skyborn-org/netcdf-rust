@@ -325,6 +325,284 @@ where
     }
 }
 
+#[cfg(unix)]
+fn unix_iov_max() -> usize {
+    use std::sync::OnceLock;
+    static IOV_MAX: OnceLock<usize> = OnceLock::new();
+    *IOV_MAX.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_IOV_MAX)` has no preconditions.
+        let raw = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
+        usize::try_from(raw)
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or(16)
+            .min(1024)
+    })
+}
+
+/// Read multiple `(offset, dst)` ranges, coalescing strictly contiguous
+/// non-overlapping runs into batched Unix `preadv` calls capped to `IOV_MAX`
+/// and `MAX_PREAD_LEN`.
+///
+/// Handles empty `ops`, zero-length buffers, reverse-ordered offsets,
+/// overlapping ranges (split into separate calls), short reads, `EINTR` /
+/// `EAGAIN` / optional `ESTALE` retries, and snapshot-drift checks.
+pub fn read_ranges_preadv_with_policy<FGet, FReopen>(
+    get_file: FGet,
+    mut reopen: FReopen,
+    ops: &mut [(u64, &mut [u8])],
+    policy: IoRetryPolicy,
+    expected_snapshot: Option<&FileSnapshot>,
+    strict_snapshot: bool,
+    path_display: &str,
+) -> Result<()>
+where
+    FGet: Fn() -> std::sync::Arc<File>,
+    FReopen: FnMut() -> Result<()>,
+{
+    #[cfg(unix)]
+    {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if strict_snapshot {
+            if let Some(expected) = expected_snapshot {
+                let file = get_file();
+                check_snapshot(&file, expected, path_display)?;
+            }
+        }
+        let mut sorted: Vec<(u64, *mut u8, usize)> = Vec::with_capacity(ops.len());
+        for (offset, dst) in ops.iter_mut() {
+            if !dst.is_empty() {
+                sorted.push((*offset, dst.as_mut_ptr(), dst.len()));
+            }
+        }
+        if sorted.is_empty() {
+            return Ok(());
+        }
+        sorted.sort_unstable_by_key(|&(off, _, _)| off);
+        let iov_cap = unix_iov_max();
+        let mut iov_buf: Vec<libc::iovec> = Vec::with_capacity(iov_cap.min(sorted.len()));
+        let mut idx = 0usize;
+        while idx < sorted.len() {
+            let group_start = sorted[idx].0;
+            let mut group_end = group_start;
+            let mut total_bytes = 0usize;
+            iov_buf.clear();
+            while idx < sorted.len() && iov_buf.len() < iov_cap {
+                let (off, ptr, len) = sorted[idx];
+                if !iov_buf.is_empty() && off != group_end {
+                    break;
+                }
+                let room = MAX_PREAD_LEN.saturating_sub(total_bytes);
+                if !iov_buf.is_empty() && len > room {
+                    break;
+                }
+                let Some(next_end) = off.checked_add(u64::try_from(len).unwrap_or(u64::MAX)) else {
+                    break;
+                };
+                if len > MAX_PREAD_LEN {
+                    // Single oversized entry falls back to the looping scalar pread path.
+                    break;
+                }
+                iov_buf.push(libc::iovec {
+                    iov_base: ptr.cast::<libc::c_void>(),
+                    iov_len: len,
+                });
+                group_end = next_end;
+                total_bytes = total_bytes.saturating_add(len);
+                idx = idx.saturating_add(1);
+            }
+            if iov_buf.is_empty() {
+                let (off, ptr, len) = sorted[idx];
+                idx = idx.saturating_add(1);
+                // SAFETY: `ptr..ptr+len` originates from an exclusive `&mut [u8]` in `ops`
+                // and is accessed solely by this single call while `ops` is borrowed mutably.
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+                read_exact_at_with_policy(
+                    &get_file,
+                    &mut reopen,
+                    slice,
+                    off,
+                    policy,
+                    expected_snapshot,
+                    false,
+                    path_display,
+                )?;
+                continue;
+            }
+            read_iov_batch(
+                &get_file,
+                &mut reopen,
+                group_start,
+                &mut iov_buf,
+                total_bytes,
+                policy,
+                expected_snapshot,
+                path_display,
+            )?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        for (offset, dst) in ops.iter_mut() {
+            if dst.is_empty() {
+                continue;
+            }
+            read_exact_at_with_policy(
+                &get_file,
+                &mut reopen,
+                dst,
+                *offset,
+                policy,
+                expected_snapshot,
+                strict_snapshot,
+                path_display,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared vectored preadv retry/short-read loop"
+)]
+fn read_iov_batch<FGet, FReopen>(
+    get_file: &FGet,
+    reopen: &mut FReopen,
+    mut offset: u64,
+    iov: &mut [libc::iovec],
+    mut remaining: usize,
+    policy: IoRetryPolicy,
+    expected_snapshot: Option<&FileSnapshot>,
+    path_display: &str,
+) -> Result<()>
+where
+    FGet: Fn() -> std::sync::Arc<File>,
+    FReopen: FnMut() -> Result<()>,
+{
+    use std::os::fd::AsRawFd;
+
+    let mut head = 0usize;
+    while remaining > 0 {
+        let active = &iov[head..];
+        let off = libc::off_t::try_from(offset).map_err(|_| {
+            GuardError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ))
+        })?;
+        let count = libc::c_int::try_from(active.len()).map_err(|_| {
+            GuardError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "iov count overflow",
+            ))
+        })?;
+        let n = run_retryable_read(get_file, reopen, policy, "vectored read", || {
+            let file = get_file();
+            // SAFETY: `file` owns a live descriptor, `active` points to `count` valid
+            // `iovec` entries referencing disjoint writable slices derived from `ops`,
+            // and `remaining <= MAX_PREAD_LEN`.
+            let rc = unsafe { libc::preadv(file.as_raw_fd(), active.as_ptr(), count, off) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                usize::try_from(rc).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "preadv byte count overflow")
+                })
+            }
+        })?;
+        if n == 0 {
+            if let Some(expected) = expected_snapshot {
+                let file = get_file();
+                check_snapshot(&file, expected, path_display)?;
+            }
+            return Err(GuardError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill vectored buffer",
+            )));
+        }
+        if n > remaining {
+            return Err(GuardError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("preadv returned {n} bytes for {remaining}-byte batch"),
+            )));
+        }
+        offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        remaining -= n;
+        let mut advance = n;
+        while advance > 0 && head < iov.len() {
+            let entry = &mut iov[head];
+            if advance >= entry.iov_len {
+                advance -= entry.iov_len;
+                head = head.saturating_add(1);
+            } else {
+                // SAFETY: `advance < entry.iov_len`, so the advanced pointer stays within
+                // the original writable slice bounds.
+                entry.iov_base = unsafe { entry.iov_base.cast::<u8>().add(advance).cast() };
+                entry.iov_len -= advance;
+                advance = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_retryable_read<FGet, FReopen, FOp>(
+    _get_file: &FGet,
+    reopen: &mut FReopen,
+    policy: IoRetryPolicy,
+    label: &str,
+    op: FOp,
+) -> Result<usize>
+where
+    FGet: Fn() -> std::sync::Arc<File>,
+    FReopen: FnMut() -> Result<()>,
+    FOp: FnMut() -> io::Result<usize>,
+{
+    let mut fatal_reopen_err: Option<GuardError> = None;
+    let mut last_lock_mode: Option<crate::locking::FileLockingMode> = None;
+    let read_result = retry_io(label, policy, op, || match reopen() {
+        Ok(()) => {
+            last_lock_mode = None;
+            Ok(())
+        }
+        Err(GuardError::Io(err)) => {
+            last_lock_mode = None;
+            Err(err)
+        }
+        Err(GuardError::LockFailed { mode, source })
+            if is_eintr_error(&source) || is_eagain_error(&source) || is_estale_error(&source) =>
+        {
+            last_lock_mode = Some(mode);
+            Err(source)
+        }
+        Err(other) => {
+            last_lock_mode = None;
+            fatal_reopen_err = Some(other);
+            Err(io::Error::other("guarded reopen aborted"))
+        }
+    });
+    match read_result {
+        Ok(n) => Ok(n),
+        Err(io_err) => {
+            if let Some(err) = fatal_reopen_err {
+                return Err(err);
+            }
+            if let Some(mode) = last_lock_mode {
+                return Err(GuardError::LockFailed {
+                    mode,
+                    source: io_err,
+                });
+            }
+            Err(GuardError::Io(io_err))
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "generic retry and snapshot-drift loop over initialized or uninitialized slices"
@@ -353,54 +631,10 @@ where
     }
 
     while !dst.is_empty() {
-        let mut fatal_reopen_err: Option<GuardError> = None;
-        let mut last_lock_mode: Option<crate::locking::FileLockingMode> = None;
-        let read_result = retry_io(
-            "positional read",
-            policy,
-            || {
-                let file = get_file();
-                read_once(&file, dst, offset)
-            },
-            || match reopen() {
-                Ok(()) => {
-                    last_lock_mode = None;
-                    Ok(())
-                }
-                Err(GuardError::Io(err)) => {
-                    last_lock_mode = None;
-                    Err(err)
-                }
-                Err(GuardError::LockFailed { mode, source })
-                    if is_eintr_error(&source)
-                        || is_eagain_error(&source)
-                        || is_estale_error(&source) =>
-                {
-                    last_lock_mode = Some(mode);
-                    Err(source)
-                }
-                Err(other) => {
-                    last_lock_mode = None;
-                    fatal_reopen_err = Some(other);
-                    Err(io::Error::other("guarded reopen aborted"))
-                }
-            },
-        );
-        let n = match read_result {
-            Ok(n) => n,
-            Err(io_err) => {
-                if let Some(err) = fatal_reopen_err {
-                    return Err(err);
-                }
-                if let Some(mode) = last_lock_mode {
-                    return Err(GuardError::LockFailed {
-                        mode,
-                        source: io_err,
-                    });
-                }
-                return Err(GuardError::Io(io_err));
-            }
-        };
+        let n = run_retryable_read(&get_file, &mut reopen, policy, "positional read", || {
+            let file = get_file();
+            read_once(&file, dst, offset)
+        })?;
         if n == 0 {
             if let Some(expected) = expected_snapshot {
                 let file = get_file();
@@ -706,5 +940,70 @@ mod tests {
         ));
         assert_eq!(op_calls.load(Ordering::SeqCst), 1);
         assert_eq!(reopen_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn read_ranges_preadv_handles_empty_zero_contiguous_overlap_and_reverse() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let data: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        std::fs::write(tmp.path(), &data).unwrap();
+        let file = std::sync::Arc::new(File::open(tmp.path()).unwrap());
+
+        let mut empty_ops: Vec<(u64, &mut [u8])> = Vec::new();
+        read_ranges_preadv_with_policy(
+            || std::sync::Arc::clone(&file),
+            || Ok(()),
+            &mut empty_ops,
+            IoRetryPolicy::default(),
+            None,
+            false,
+            "vec.bin",
+        )
+        .unwrap();
+
+        let mut a = vec![0u8; 16];
+        let mut b = vec![0u8; 24];
+        let mut c = vec![0u8; 12];
+        let mut z = Vec::<u8>::new();
+        let mut d = vec![0u8; 10];
+        let mut ops: Vec<(u64, &mut [u8])> = vec![
+            (100, &mut d),
+            (16, &mut b),
+            (8, &mut c), // overlaps (16, 24)
+            (0, &mut z),
+            (0, &mut a), // contiguous with (16, 24)
+        ];
+        read_ranges_preadv_with_policy(
+            || std::sync::Arc::clone(&file),
+            || Ok(()),
+            &mut ops,
+            IoRetryPolicy::default(),
+            None,
+            false,
+            "vec.bin",
+        )
+        .unwrap();
+        assert_eq!(a, data[0..16]);
+        assert_eq!(b, data[16..40]);
+        assert_eq!(c, data[8..20]);
+        assert_eq!(d, data[100..110]);
+        assert!(z.is_empty());
+
+        let mut past_eof = vec![0u8; 16];
+        let mut eof_ops: Vec<(u64, &mut [u8])> = vec![(1016, &mut past_eof)];
+        let err = read_ranges_preadv_with_policy(
+            || std::sync::Arc::clone(&file),
+            || Ok(()),
+            &mut eof_ops,
+            IoRetryPolicy::default(),
+            None,
+            false,
+            "vec.bin",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            GuardError::Io(ref io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof
+        ));
     }
 }
