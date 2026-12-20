@@ -648,3 +648,126 @@ def scan_catalog(
     skip_unchanged: dict[str, tuple[int, int]] | None = None,
     max_archive_bytes: int | None = None,
 ) -> dict[str, Any]: ...
+
+def concat_netcdf(
+    inputs: list[str],
+    output: str,
+    *,
+    dim: str = "time",
+    mode: str = "record",
+    append_history: bool = False,
+    record_threads: bool = False,
+    jobs: int | None = None,
+    max_mem_bytes: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]: ...
+
+def subset_netcdf(
+    input: str,
+    output: str,
+    *,
+    variables: list[str] | None = None,
+    groups: list[str] | None = None,
+    include_coords: bool = True,
+    hyperslab: dict[str, tuple[int | None, int | None, int | None]] | None = None,
+    fix_unlimited: list[str] | None = None,
+    make_unlimited: list[str] | None = None,
+    fix_all_unlimited: bool = False,
+    append_history: bool = False,
+    jobs: int | None = None,
+    max_mem_bytes: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]: ...
+
+def convert_netcdf_kind(
+    input: str,
+    output: str,
+    kind: str,
+    *,
+    fix_all_unlimited: bool = False,
+    fix_unlimited: list[str] | None = None,
+    make_unlimited: list[str] | None = None,
+    default_chunks: list[int] | None = None,
+    deflate_level: int | None = None,
+    shuffle: bool | None = None,
+    fletcher32: bool | None = None,
+    var_overrides: dict[str, dict[str, Any]] | None = None,
+    append_history: bool = False,
+    jobs: int | None = None,
+    max_mem_bytes: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]: ...
+
+def plan_two_stage_rechunk(
+    shape: list[int],
+    source_chunks: list[int],
+    target_chunks: list[int],
+    element_size: int,
+    max_mem_bytes: int,
+    *,
+    order: list[int] | None = None,
+    compression_ratio_hint: float = 1.0,
+) -> dict[str, Any]: ...
+
+def rechunk_netcdf(
+    input: str,
+    output: str,
+    *,
+    variable_chunks: dict[str, list[int]] | None = None,
+    default_chunks: list[int] | None = None,
+    transpose: dict[str, list[int]] | None = None,
+    deflate_level: int | None = None,
+    shuffle: bool = False,
+    fletcher32: bool = False,
+    max_mem_bytes: int | None = None,
+    temp_dir: str | None = None,
+    format: str | None = None,
+    jobs: int | None = None,
+    dry_run: bool = False,
+    compression_ratio_hint: float = 1.0,
+) -> dict[str, Any]: ...
+
+def transpose_netcdf(
+    input: str,
+    output: str,
+    order: dict[str, list[int]],
+    *,
+    variable_chunks: dict[str, list[int]] | None = None,
+    default_chunks: list[int] | None = None,
+    deflate_level: int | None = None,
+    shuffle: bool = False,
+    fletcher32: bool = False,
+    max_mem_bytes: int | None = None,
+    temp_dir: str | None = None,
+    format: str | None = None,
+    jobs: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]: ...
+
+def scan_file(
+    path: str,
+    *,
+    verify_decompress: bool = True,
+    max_chunk_bytes: int | None = None,
+) -> dict[str, Any]: ...
+
+def recover_file(
+    input: str,
+    output: str,
+    *,
+    report_path: str | None = None,
+    truncate_to_complete_records: bool = False,
+    max_chunk_bytes: int | None = None,
+) -> dict[str, Any]: ...
+
+def set_log_level(level: int | str) -> None: ...
+def get_log_level() -> int: ...
+
+def profile_netcdf_read(
+    path: str,
+    *,
+    variables: list[str] | None = None,
+    level: str = "summary",
+    chunk_cache_bytes: int | None = None,
+    chunk_cache_slots: int | None = None,
+) -> dict[str, Any]: ...

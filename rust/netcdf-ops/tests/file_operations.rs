@@ -1,0 +1,315 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use hdf5_reader::Hdf5File;
+use netcdf_core::NcFormat;
+use netcdf_ops::{
+    concat_netcdf, convert_netcdf_kind, subset_netcdf, ConcatMode, ConcatOptions, ConvertOptions,
+    CopyMode, SlabSpec, SubsetOptions, VarOverride,
+};
+use netcdf_reader::NcFile;
+use netcdf_writer::{NcFileBuilder, NcWriteFormat, NcWriteOptions};
+use tempfile::TempDir;
+
+fn write_nc4_monthly_file(path: &Path, month_idx: i32, nt: u64, ny: u64, nx: u64, chunk_t: u64) {
+    let mut b = NcFileBuilder::new();
+    let t = b.add_unlimited_dimension("time").unwrap();
+    let y = b.add_dimension("y", ny).unwrap();
+    let x = b.add_dimension("x", nx).unwrap();
+    let tv = b.add_variable::<f64>("time", &[t]).unwrap();
+    let yv = b.add_variable::<f64>("y", &[y]).unwrap();
+    let xv = b.add_variable::<f64>("x", &[x]).unwrap();
+    let var = b.add_variable::<f32>("tas", &[t, y, x]).unwrap();
+    b.set_variable_chunking(var, vec![chunk_t, ny, nx]).unwrap();
+    b.set_variable_deflate(var, Some(4), true).unwrap();
+    b.set_variable_fletcher32(var, true).unwrap();
+    b.set_variable_fill_value(var, -9999.0_f32).unwrap();
+
+    let tvals: Vec<f64> = (0..nt)
+        .map(|i| (month_idx as f64) * (nt as f64) + i as f64)
+        .collect();
+    let yvals: Vec<f64> = (0..ny).map(|i| i as f64 * 2.5).collect();
+    let xvals: Vec<f64> = (0..nx).map(|i| i as f64 * 5.0).collect();
+    let mut data = Vec::with_capacity((nt * ny * nx) as usize);
+    for it in 0..nt {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                data.push((month_idx * 1000) as f32 + (it * 100 + iy * 10 + ix) as f32 * 0.25);
+            }
+        }
+    }
+    b.write_variable(tv, &tvals).unwrap();
+    b.write_variable(yv, &yvals).unwrap();
+    b.write_variable(xv, &xvals).unwrap();
+    b.write_variable(var, &data).unwrap();
+    let file = std::fs::File::create(path).unwrap();
+    b.write(
+        file,
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn concat_deflate_shuffle_raw_chunks_are_byte_identical() {
+    let dir = TempDir::new().unwrap();
+    let mut inputs = Vec::new();
+    for m in 0..12 {
+        let p = dir.path().join(format!("m_{m:03}.nc"));
+        write_nc4_monthly_file(&p, m, 2, 8, 8, 1);
+        inputs.push(p);
+    }
+    let out = dir.path().join("concat.nc");
+    let opts = ConcatOptions {
+        dim: "time".into(),
+        mode: ConcatMode::Record,
+        append_history: true,
+        ..ConcatOptions::default()
+    };
+    let dry = concat_netcdf(
+        &inputs,
+        &out,
+        &ConcatOptions {
+            dry_run: true,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert!(!out.exists());
+    let tas_entry = dry
+        .plan
+        .entries
+        .iter()
+        .find(|e| e.variable == "tas")
+        .unwrap();
+    assert_eq!(tas_entry.mode, CopyMode::RawPassthrough);
+
+    let rep = concat_netcdf(&inputs, &out, &opts).unwrap();
+    assert_eq!(rep.chunks_recoded, 0);
+    // 12 files * (1 chunk for `time` + 2 chunks for `tas`) = 36 raw chunks copied.
+    assert_eq!(rep.raw_chunks_copied, 12 * 3);
+
+    // Raw compressed bytes of every chunk must match the source files identically.
+    let dst_h5 = Hdf5File::open(&out).unwrap();
+    let dst_ds = dst_h5.dataset("/tas").unwrap();
+    for (m, src_path) in inputs.iter().enumerate() {
+        let src_h5 = Hdf5File::open(src_path).unwrap();
+        let src_ds = src_h5.dataset("/tas").unwrap();
+        for t in 0..2u64 {
+            let s_raw = src_ds.read_raw_chunk(&[t, 0, 0]).unwrap().unwrap();
+            let d_raw = dst_ds
+                .read_raw_chunk(&[(m as u64) * 2 + t, 0, 0])
+                .unwrap()
+                .unwrap();
+            assert_eq!(s_raw.filter_mask, d_raw.filter_mask);
+            assert_eq!(s_raw.data, d_raw.data);
+        }
+    }
+    let dst_nc = NcFile::open(&out).unwrap();
+    assert_eq!(dst_nc.dimension("time").unwrap().size, 24);
+    assert!(dst_nc.global_attribute("history").is_ok());
+}
+
+#[test]
+fn concat_new_dim_prepends_ensemble_axis_raw() {
+    let dir = TempDir::new().unwrap();
+    let mut inputs = Vec::new();
+    for m in 0..3 {
+        let p = dir.path().join(format!("ens_{m}.nc"));
+        write_nc4_monthly_file(&p, m, 2, 4, 4, 2);
+        inputs.push(p);
+    }
+    let out = dir.path().join("ens.nc");
+    let opts = ConcatOptions {
+        dim: "member".into(),
+        mode: ConcatMode::NewDim,
+        ..ConcatOptions::default()
+    };
+    let rep = concat_netcdf(&inputs, &out, &opts).unwrap();
+    assert!(rep.raw_chunks_copied >= 3);
+    let dst_nc = NcFile::open(&out).unwrap();
+    let tas = dst_nc.variable("tas").unwrap();
+    assert_eq!(tas.shape(), vec![3, 2, 4, 4]);
+}
+
+#[test]
+fn concat_rejects_mismatched_dtype() {
+    let dir = TempDir::new().unwrap();
+    let p1 = dir.path().join("a.nc");
+    let p2 = dir.path().join("b.nc");
+    write_nc4_monthly_file(&p1, 0, 1, 4, 4, 1);
+
+    let mut b = NcFileBuilder::new();
+    let t = b.add_unlimited_dimension("time").unwrap();
+    let y = b.add_dimension("y", 4).unwrap();
+    let x = b.add_dimension("x", 4).unwrap();
+    let tv = b.add_variable::<f64>("time", &[t]).unwrap();
+    let yv = b.add_variable::<f64>("y", &[y]).unwrap();
+    let xv = b.add_variable::<f64>("x", &[x]).unwrap();
+    let var = b.add_variable::<f64>("tas", &[t, y, x]).unwrap();
+    b.write_variable(tv, &[1.0]).unwrap();
+    b.write_variable(yv, &[0.0, 1.0, 2.0, 3.0]).unwrap();
+    b.write_variable(xv, &[0.0, 1.0, 2.0, 3.0]).unwrap();
+    b.write_variable(var, &[0.0_f64; 16]).unwrap();
+    b.write(
+        std::fs::File::create(&p2).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let err = concat_netcdf(
+        &[p1, p2],
+        dir.path().join("bad.nc"),
+        &ConcatOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("dtype mismatch"),
+        "unexpected err: {err}"
+    );
+}
+
+#[test]
+fn subset_aligned_raw_copy_and_negative_stride_selection() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src.nc");
+    write_nc4_monthly_file(&src, 0, 6, 8, 8, 2);
+
+    // Aligned subset copies full chunks raw without decoding.
+    let aligned_out = dir.path().join("aligned.nc");
+    let mut slabs = BTreeMap::new();
+    slabs.insert(
+        "time".into(),
+        SlabSpec {
+            start: Some(2),
+            stop: Some(6),
+            stride: 1,
+        },
+    );
+    let rep = subset_netcdf(
+        &src,
+        &aligned_out,
+        &SubsetOptions {
+            variables: Some(vec!["tas".into()]),
+            hyperslab: slabs,
+            fix_all_unlimited: true,
+            ..SubsetOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(rep.raw_chunks_copied >= 2);
+    let nc = NcFile::open(&aligned_out).unwrap();
+    assert!(!nc.dimension("time").unwrap().is_unlimited);
+    assert_eq!(nc.variable("tas").unwrap().shape(), vec![4, 8, 8]);
+
+    // Stride + negative index falls back cleanly to exact slice values.
+    let strided_out = dir.path().join("strided.nc");
+    let mut slabs2 = BTreeMap::new();
+    slabs2.insert(
+        "time".into(),
+        SlabSpec {
+            start: Some(-4),
+            stop: None,
+            stride: 2,
+        },
+    );
+    slabs2.insert(
+        "y".into(),
+        SlabSpec {
+            start: Some(1),
+            stop: Some(7),
+            stride: 2,
+        },
+    );
+    subset_netcdf(
+        &src,
+        &strided_out,
+        &SubsetOptions {
+            variables: Some(vec!["tas".into()]),
+            hyperslab: slabs2,
+            ..SubsetOptions::default()
+        },
+    )
+    .unwrap();
+    let src_nc = NcFile::open(&src).unwrap();
+    let src_arr = src_nc.read_variable::<f32>("tas").unwrap();
+    let out_nc = NcFile::open(&strided_out).unwrap();
+    let out_arr = out_nc.read_variable::<f32>("tas").unwrap();
+    assert_eq!(out_arr.shape(), &[2, 3, 8]);
+    for (ti, st) in [2usize, 4].iter().enumerate() {
+        for (yi, sy) in [1usize, 3, 5].iter().enumerate() {
+            for ix in 0..8usize {
+                assert_eq!(out_arr[[ti, yi, ix]], src_arr[[*st, *sy, ix]]);
+            }
+        }
+    }
+}
+
+#[test]
+fn convert_format_and_reject_unsigned_in_classic() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src.nc");
+    write_nc4_monthly_file(&src, 0, 4, 4, 4, 2);
+
+    // Same layout NC4 -> NC4 with no overrides copies raw chunks verbatim.
+    let raw_copy = dir.path().join("copy.nc");
+    let rep =
+        convert_netcdf_kind(&src, &raw_copy, &ConvertOptions::new(NcWriteFormat::Nc4)).unwrap();
+    assert!(rep.raw_chunks_copied >= 2);
+    assert_eq!(rep.chunks_recoded, 0);
+
+    // NC4 -> Classic with -u converts unlimited to fixed losslessly.
+    let classic_out = dir.path().join("out_classic.nc");
+    let mut opts = ConvertOptions::new(NcWriteFormat::Classic);
+    opts.fix_all_unlimited = true;
+    convert_netcdf_kind(&src, &classic_out, &opts).unwrap();
+    let c_nc = NcFile::open(&classic_out).unwrap();
+    assert_eq!(c_nc.format(), NcFormat::Classic);
+    assert!(!c_nc.dimension("time").unwrap().is_unlimited);
+    let s_nc = NcFile::open(&src).unwrap();
+    assert_eq!(
+        s_nc.read_variable::<f32>("tas").unwrap(),
+        c_nc.read_variable::<f32>("tas").unwrap()
+    );
+
+    // Override compression level triggers recode.
+    let recoded = dir.path().join("recoded.nc");
+    let mut o_rec = ConvertOptions::new(NcWriteFormat::Nc4);
+    o_rec.default_override = Some(VarOverride {
+        chunk_shape: Some(vec![4, 4, 4]),
+        deflate_level: Some(6),
+        shuffle: Some(true),
+        fletcher32: Some(false),
+    });
+    let r2 = convert_netcdf_kind(&src, &recoded, &o_rec).unwrap();
+    assert!(r2.chunks_recoded > 0);
+
+    // Unsigned variable in Classic must fail with incompatible format error.
+    let u_src = dir.path().join("unsigned.nc");
+    let mut b = NcFileBuilder::new();
+    let d = b.add_dimension("x", 4).unwrap();
+    let v = b.add_variable::<u32>("u", &[d]).unwrap();
+    b.write_variable(v, &[1_u32, 2, 3, 4]).unwrap();
+    b.write(
+        std::fs::File::create(&u_src).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+    let err = convert_netcdf_kind(
+        &u_src,
+        dir.path().join("bad.nc"),
+        &ConvertOptions::new(NcWriteFormat::Classic),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("incompatible target format"),
+        "got: {err}"
+    );
+}

@@ -1,0 +1,382 @@
+//! NetCDF-4 streaming HDF5 sink supporting raw chunk passthrough and dimension scales.
+
+use std::io::{Seek, Write};
+
+use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
+use hdf5_writer::{
+    AttributeBuilder, GroupAttributeBuilder, StreamingDatasetDef, StreamingDatasetId,
+    StreamingHdf5Writer, WriteOptions,
+};
+use netcdf_core::{NcAttribute, NcFormat};
+
+use crate::common::{copy_user_attrs, nc_attr_to_h5, split_parent_leaf};
+use crate::{OpsError, Result};
+
+/// Dimension specification for [`Nc4SinkBuilder`].
+#[derive(Debug, Clone)]
+pub(crate) struct SinkDim {
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) is_unlimited: bool,
+}
+
+/// Variable specification for [`Nc4SinkBuilder`].
+#[derive(Debug, Clone)]
+pub(crate) struct SinkVar {
+    pub(crate) path: String,
+    pub(crate) datatype: Datatype,
+    pub(crate) dims: Vec<usize>,
+    pub(crate) shape: Vec<u64>,
+    pub(crate) chunk_shape: Option<Vec<u64>>,
+    pub(crate) filters: Vec<FilterDescription>,
+    pub(crate) fill_value: Option<Vec<u8>>,
+    pub(crate) fill_time: Option<FillTime>,
+    pub(crate) attributes: Vec<NcAttribute>,
+}
+
+/// Builder producing a NetCDF-4 compliant [`Nc4Sink`] backed by [`StreamingHdf5Writer`].
+pub(crate) struct Nc4SinkBuilder {
+    pub(crate) classic_model: bool,
+    pub(crate) dims: Vec<SinkDim>,
+    pub(crate) vars: Vec<SinkVar>,
+    pub(crate) root_attrs: Vec<NcAttribute>,
+    pub(crate) group_attrs: Vec<(String, Vec<NcAttribute>)>,
+}
+
+impl Nc4SinkBuilder {
+    pub(crate) fn new(format: NcFormat) -> Self {
+        Self {
+            classic_model: matches!(format, NcFormat::Nc4Classic),
+            dims: Vec::new(),
+            vars: Vec::new(),
+            root_attrs: Vec::new(),
+            group_attrs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_dim(
+        &mut self,
+        path: impl Into<String>,
+        size: u64,
+        is_unlimited: bool,
+    ) -> usize {
+        let id = self.dims.len();
+        self.dims.push(SinkDim {
+            path: path.into().trim_matches('/').to_string(),
+            size,
+            is_unlimited,
+        });
+        id
+    }
+
+    pub(crate) fn add_var(&mut self, var: SinkVar) -> usize {
+        let id = self.vars.len();
+        self.vars.push(var);
+        id
+    }
+
+    pub(crate) fn create<W: Write + Seek>(self, sink: W) -> Result<Nc4Sink<W>> {
+        let mut root_attrs = Vec::new();
+        if self.classic_model {
+            root_attrs.push(AttributeBuilder::scalar("_nc3_strict", 1_i32)?);
+        }
+        for attr in &self.root_attrs {
+            if attr.name == "_nc3_strict" || attr.name == "_NCProperties" {
+                continue;
+            }
+            if let Ok(built) = nc_attr_to_h5(attr) {
+                root_attrs.push(built);
+            }
+        }
+
+        let mut group_attrs = Vec::new();
+        for (gp, attrs) in &self.group_attrs {
+            let norm = gp.trim_matches('/');
+            if norm.is_empty() {
+                continue;
+            }
+            for attr in attrs {
+                if let Ok(built) = nc_attr_to_h5(attr) {
+                    group_attrs.push(GroupAttributeBuilder::new(norm, built));
+                }
+            }
+        }
+
+        // Identify which dimension each variable serves as coordinate scale (if any).
+        let mut dim_scale_path: Vec<Option<String>> = vec![None; self.dims.len()];
+        let mut var_is_scale: Vec<Option<usize>> = vec![None; self.vars.len()];
+        let mut h5_var_paths: Vec<String> = self.vars.iter().map(|v| v.path.clone()).collect();
+        for (vidx, var) in self.vars.iter().enumerate() {
+            let (vparent, vleaf) = split_parent_leaf(&var.path);
+            if let Some(&first_dim) = var.dims.first() {
+                let (dparent, dleaf) = split_parent_leaf(&self.dims[first_dim].path);
+                if dparent == vparent && dleaf == vleaf && dim_scale_path[first_dim].is_none() {
+                    dim_scale_path[first_dim] = Some(var.path.clone());
+                    var_is_scale[vidx] = Some(first_dim);
+                }
+            }
+        }
+        // Prefix non-coordinate variables that share a path with a dimension scale
+        // so libnetcdf/HDF5 readers distinguish the dimension scale from the variable.
+        let dim_paths: std::collections::BTreeSet<&str> =
+            self.dims.iter().map(|d| d.path.as_str()).collect();
+        for (vidx, var) in self.vars.iter().enumerate() {
+            if var_is_scale[vidx].is_none() && dim_paths.contains(var.path.as_str()) {
+                let (vparent, vleaf) = split_parent_leaf(&var.path);
+                let prefixed = if vparent.is_empty() {
+                    format!("_nc4_non_coord_{vleaf}")
+                } else {
+                    format!("{vparent}/_nc4_non_coord_{vleaf}")
+                };
+                h5_var_paths[vidx] = prefixed;
+            }
+        }
+
+        // Build per-dimension reference lists pointing to datasets that use each dim.
+        let mut ref_lists: Vec<Vec<(String, u32)>> = vec![Vec::new(); self.dims.len()];
+        for (vidx, var) in self.vars.iter().enumerate() {
+            if var_is_scale[vidx].is_some() && var.dims.len() == 1 {
+                continue;
+            }
+            for (axis, &dim_id) in var.dims.iter().enumerate() {
+                if var_is_scale[vidx] == Some(dim_id) {
+                    continue;
+                }
+                let axis_u32 = u32::try_from(axis).unwrap_or(u32::MAX);
+                ref_lists[dim_id].push((h5_var_paths[vidx].clone(), axis_u32));
+            }
+        }
+
+        let mut defs = Vec::new();
+        for (dim_id, dim) in self.dims.iter().enumerate() {
+            if dim_scale_path[dim_id].is_some() {
+                continue;
+            }
+            let (_, leaf) = split_parent_leaf(&dim.path);
+            let ds_name = dim.path.clone();
+            dim_scale_path[dim_id] = Some(ds_name.clone());
+            let mut def = StreamingDatasetDef::typed::<i32>(&ds_name, vec![dim.size])
+                .fill_time(FillTime::Never)
+                .attribute(AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+                .attribute(AttributeBuilder::fixed_string(
+                    "NAME",
+                    format!("This is a netCDF dimension but not a netCDF variable. {leaf}"),
+                ))
+                .attribute(AttributeBuilder::scalar(
+                    "_Netcdf4Dimid",
+                    i32::try_from(dim_id).unwrap_or(i32::MAX),
+                )?);
+            if dim.is_unlimited {
+                let chunk_len = dim.size.clamp(1, 1024);
+                def = def.max_shape(vec![UNLIMITED]).chunked(vec![chunk_len]);
+            }
+            if !ref_lists[dim_id].is_empty() {
+                def = def.attribute(AttributeBuilder::object_reference_list(
+                    "REFERENCE_LIST",
+                    ref_lists[dim_id].clone(),
+                ));
+            }
+            defs.push(def);
+        }
+
+        let mut var_names = Vec::with_capacity(self.vars.len());
+        let mut var_shapes = Vec::with_capacity(self.vars.len());
+        let mut var_chunk_shapes = Vec::with_capacity(self.vars.len());
+        for (vidx, var) in self.vars.iter().enumerate() {
+            let max_shape: Option<Vec<u64>> = if var.dims.iter().any(|&d| self.dims[d].is_unlimited)
+            {
+                Some(
+                    var.dims
+                        .iter()
+                        .zip(&var.shape)
+                        .map(|(&d, &s)| {
+                            if self.dims[d].is_unlimited {
+                                UNLIMITED
+                            } else {
+                                s
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let mut def = StreamingDatasetDef::new(
+                &h5_var_paths[vidx],
+                var.datatype.clone(),
+                var.shape.clone(),
+            );
+            if let Some(ft) = var.fill_time {
+                def = def.fill_time(ft);
+            }
+            if let Some(fv) = &var.fill_value {
+                def = def.fill_value(fv.clone());
+            }
+            if let Some(ms) = max_shape {
+                def = def.max_shape(ms);
+            }
+            let effective_chunk = match &var.chunk_shape {
+                Some(cs) => Some(cs.clone()),
+                None if var.dims.iter().any(|&d| self.dims[d].is_unlimited)
+                    || !var.filters.is_empty() =>
+                {
+                    Some(var.shape.iter().map(|&s| s.clamp(1, 64)).collect())
+                }
+                None => None,
+            };
+            if let Some(cs) = &effective_chunk {
+                def = def.chunked(cs.clone());
+            }
+            for filter in &var.filters {
+                def = def.filter(filter.clone());
+            }
+
+            if let Some(scale_dim) = var_is_scale[vidx] {
+                let (_, dleaf) = split_parent_leaf(&self.dims[scale_dim].path);
+                def = def
+                    .attribute(AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+                    .attribute(AttributeBuilder::fixed_string("NAME", dleaf))
+                    .attribute(AttributeBuilder::scalar(
+                        "_Netcdf4Dimid",
+                        i32::try_from(scale_dim).unwrap_or(i32::MAX),
+                    )?);
+                if var.dims.len() > 1 {
+                    let dim_ids: Vec<i32> = var
+                        .dims
+                        .iter()
+                        .map(|&d| i32::try_from(d).unwrap_or(i32::MAX))
+                        .collect();
+                    def = def.attribute(AttributeBuilder::vector("_Netcdf4Coordinates", &dim_ids)?);
+                }
+                if !ref_lists[scale_dim].is_empty() {
+                    def = def.attribute(AttributeBuilder::object_reference_list(
+                        "REFERENCE_LIST",
+                        ref_lists[scale_dim].clone(),
+                    ));
+                }
+            } else {
+                let scale_refs: Vec<Vec<String>> = var
+                    .dims
+                    .iter()
+                    .map(|&d| dim_scale_path[d].clone().into_iter().collect::<Vec<_>>())
+                    .collect();
+                def = def.attribute(AttributeBuilder::vlen_object_references(
+                    "DIMENSION_LIST",
+                    scale_refs,
+                ));
+            }
+
+            for attr in copy_user_attrs(&var.attributes) {
+                if let Ok(built) = nc_attr_to_h5(&attr) {
+                    def = def.attribute(built);
+                }
+            }
+
+            var_names.push(h5_var_paths[vidx].clone());
+            var_shapes.push(var.shape.clone());
+            var_chunk_shapes.push(effective_chunk);
+            defs.push(def);
+        }
+
+        let writer = StreamingHdf5Writer::create(
+            sink,
+            defs,
+            root_attrs,
+            group_attrs,
+            WriteOptions::default(),
+        )?;
+
+        let mut var_ids = Vec::with_capacity(var_names.len());
+        for name in &var_names {
+            let id = writer.dataset_id(name).ok_or_else(|| {
+                OpsError::InvalidOption(format!("created dataset '{name}' missing from sink"))
+            })?;
+            var_ids.push(id);
+        }
+
+        Ok(Nc4Sink {
+            writer,
+            var_ids,
+            var_shapes,
+            var_chunk_shapes,
+        })
+    }
+}
+
+/// Active NetCDF-4 streaming HDF5 writer exposing raw-chunk and slab writes.
+pub(crate) struct Nc4Sink<W: Write + Seek> {
+    writer: StreamingHdf5Writer<W>,
+    var_ids: Vec<StreamingDatasetId>,
+    var_shapes: Vec<Vec<u64>>,
+    var_chunk_shapes: Vec<Option<Vec<u64>>>,
+}
+
+impl<W: Write + Seek> Nc4Sink<W> {
+    pub(crate) fn chunk_shape(&self, var_idx: usize) -> Option<&[u64]> {
+        self.var_chunk_shapes
+            .get(var_idx)
+            .and_then(|o| o.as_deref())
+    }
+
+    pub(crate) fn shape(&self, var_idx: usize) -> &[u64] {
+        self.var_shapes.get(var_idx).map_or(&[], Vec::as_slice)
+    }
+
+    /// Write an already-filtered raw chunk payload with its exact HDF5 `filter_mask`.
+    pub(crate) fn write_raw_chunk(
+        &mut self,
+        var_idx: usize,
+        chunk_coords: &[u64],
+        filter_mask: u32,
+        raw_bytes: &[u8],
+    ) -> Result<()> {
+        let id = self.var_ids[var_idx];
+        self.writer
+            .write_raw_chunk(id, chunk_coords, filter_mask, raw_bytes)?;
+        Ok(())
+    }
+
+    /// Compress and write an unfiltered chunk payload in native little-endian order.
+    pub(crate) fn write_chunk(
+        &mut self,
+        var_idx: usize,
+        chunk_coords: &[u64],
+        native_le_bytes: &[u8],
+    ) -> Result<()> {
+        let id = self.var_ids[var_idx];
+        self.writer.write_chunk(id, chunk_coords, native_le_bytes)?;
+        Ok(())
+    }
+
+    /// Stream an N-D hyperslab into a chunked dataset.
+    pub(crate) fn write_slab(
+        &mut self,
+        var_idx: usize,
+        origin: &[u64],
+        slab_shape: &[u64],
+        native_le_bytes: &[u8],
+    ) -> Result<()> {
+        let id = self.var_ids[var_idx];
+        self.writer
+            .write_slab(id, origin, slab_shape, native_le_bytes)?;
+        Ok(())
+    }
+
+    /// Write bytes directly into a contiguous dataset at `byte_offset`.
+    pub(crate) fn write_contiguous_at(
+        &mut self,
+        var_idx: usize,
+        byte_offset: u64,
+        native_le_bytes: &[u8],
+    ) -> Result<()> {
+        let id = self.var_ids[var_idx];
+        self.writer
+            .write_contiguous_at(id, byte_offset, native_le_bytes)?;
+        Ok(())
+    }
+
+    /// Finalize B-tree indexes, headers, and superblock, returning the inner sink.
+    pub(crate) fn finish(self) -> Result<W> {
+        Ok(self.writer.finish()?)
+    }
+}
