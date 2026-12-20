@@ -25,7 +25,9 @@
 //! ```
 
 pub mod classic;
+pub mod diff;
 pub mod error;
+mod json;
 pub mod masked;
 mod text;
 pub mod types;
