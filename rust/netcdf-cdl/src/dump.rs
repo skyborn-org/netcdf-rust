@@ -342,8 +342,11 @@ fn write_variable_data_cdl<W: Write>(
     if options.iso_times {
         if let Some(time_strs) = try_decode_cf_time_strings(file, var, var_path)? {
             let mut emitter = RowEmitter::new(out, indent, &var.name, &var.dimensions, options)?;
-            for s in &time_strs {
-                emitter.push(&format_cdl_string(s))?;
+            for entry in &time_strs {
+                match entry {
+                    Some(s) => emitter.push(&format_cdl_string(s))?,
+                    None => emitter.push("_")?,
+                }
             }
             emitter.finish()?;
             return Ok(());

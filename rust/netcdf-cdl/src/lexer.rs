@@ -420,9 +420,16 @@ impl<'a> Lexer<'a> {
                     ));
                 }
             };
-            let value = raw
-                .parse::<f64>()
-                .map_err(|e| self.err(start, format!("invalid float literal '{full_raw}': {e}")))?;
+            let value = if is_f32 {
+                let parsed = raw.parse::<f32>().map_err(|e| {
+                    self.err(start, format!("invalid float literal '{full_raw}': {e}"))
+                })?;
+                f64::from(parsed)
+            } else {
+                raw.parse::<f64>().map_err(|e| {
+                    self.err(start, format!("invalid float literal '{full_raw}': {e}"))
+                })?
+            };
             return Ok(TokenKind::Float {
                 raw: full_raw,
                 value,

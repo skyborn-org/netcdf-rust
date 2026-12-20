@@ -292,11 +292,14 @@ fn write_variable_data_json<W: Write>(
     if options.iso_times {
         if let Some(times) = try_decode_cf_time_strings(file, var, var_path)? {
             write!(out, "[")?;
-            for (idx, s) in times.iter().enumerate() {
+            for (idx, entry) in times.iter().enumerate() {
                 if idx > 0 {
                     write!(out, ", ")?;
                 }
-                write!(out, "{}", format_json_string(s))?;
+                match entry {
+                    Some(s) => write!(out, "{}", format_json_string(s))?,
+                    None => write!(out, "null")?,
+                }
             }
             write!(out, "]")?;
             return Ok(());

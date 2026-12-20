@@ -23,6 +23,7 @@ const LFH_SIG: u32 = 0x0403_4b50;
 pub const ZIP_METHOD_STORE: u16 = 0;
 pub const ZIP_METHOD_DEFLATE: u16 = 8;
 const MAX_EOCD_SEARCH: usize = 65_535 + 22;
+const ZIP_FLAG_UTF8: u16 = 0x0800;
 
 /// Compression method for [`ZipStoreWriter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -44,16 +45,36 @@ pub struct ZipEntryInfo {
     pub local_header_offset: u64,
 }
 
+fn ensure_read_in_bounds(offset: u64, len: u64, total_len: u64, label: &str) -> Result<()> {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| Error::InvalidArchive(format!("{label}: offset overflow")))?;
+    if end > total_len {
+        return Err(Error::InvalidArchive(format!(
+            "{label}: read [{offset}, {end}) extends past EOF ({total_len})"
+        )));
+    }
+    Ok(())
+}
+
 enum ZipBacking {
-    File(Mutex<File>),
+    File { file: Mutex<File>, total_len: u64 },
     Bytes(Arc<[u8]>),
 }
 
 impl ZipBacking {
+    fn total_len(&self) -> u64 {
+        match self {
+            Self::File { total_len, .. } => *total_len,
+            Self::Bytes(arc) => arc.len() as u64,
+        }
+    }
+
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         match self {
-            Self::File(mutex) => {
-                let mut f = mutex
+            Self::File { file, total_len } => {
+                ensure_read_in_bounds(offset, len as u64, *total_len, "ZIP file read")?;
+                let mut f = file
                     .lock()
                     .map_err(|_| Error::InvalidArchive("ZIP file lock poisoned".into()))?;
                 f.seek(SeekFrom::Start(offset))?;
@@ -89,6 +110,7 @@ impl ZipStore {
         let total_len = file.metadata()?.len();
         let entries = parse_zip_directory(
             |off, len| {
+                ensure_read_in_bounds(off, len as u64, total_len, "ZIP central directory")?;
                 file.seek(SeekFrom::Start(off))?;
                 let mut buf = vec![0u8; len];
                 file.read_exact(&mut buf)?;
@@ -98,7 +120,10 @@ impl ZipStore {
             &limits,
         )?;
         Ok(Self {
-            backing: ZipBacking::File(Mutex::new(file)),
+            backing: ZipBacking::File {
+                file: Mutex::new(file),
+                total_len,
+            },
             entries,
             limits,
         })
@@ -159,7 +184,19 @@ impl ZarrStore for ZipStore {
                 entry.uncompressed_size, self.limits.max_zip_entry_bytes
             )));
         }
+        if entry.method == ZIP_METHOD_STORE && entry.compressed_size != entry.uncompressed_size {
+            return Err(Error::InvalidArchive(format!(
+                "STORE ZIP entry '{valid}' size mismatch: compressed {} != uncompressed {}",
+                entry.compressed_size, entry.uncompressed_size
+            )));
+        }
         let data_off = self.resolve_data_offset(entry)?;
+        ensure_read_in_bounds(
+            data_off,
+            entry.compressed_size,
+            self.backing.total_len(),
+            "ZIP entry payload",
+        )?;
         let comp_len = usize::try_from(entry.compressed_size)
             .map_err(|_| Error::InvalidArchive("ZIP compressed size exceeds usize".into()))?;
         let raw = self.backing.read_at(data_off, comp_len)?;
@@ -206,12 +243,27 @@ impl ZarrStore for ZipStore {
             return Ok(None);
         };
         if entry.method == ZIP_METHOD_STORE {
+            if entry.compressed_size != entry.uncompressed_size {
+                return Err(Error::InvalidArchive(format!(
+                    "STORE ZIP entry '{valid}' size mismatch: compressed {} != uncompressed {}",
+                    entry.compressed_size, entry.uncompressed_size
+                )));
+            }
             let (start, end) = range.resolve(entry.uncompressed_size)?;
             let data_off = self.resolve_data_offset(entry)?;
+            let total_len = self.backing.total_len();
+            ensure_read_in_bounds(
+                data_off,
+                entry.compressed_size,
+                total_len,
+                "ZIP entry payload",
+            )?;
             let abs = data_off
                 .checked_add(start)
                 .ok_or_else(|| Error::InvalidArchive("ZIP range offset overflow".into()))?;
-            let len = usize::try_from(end - start)
+            let span = end - start;
+            ensure_read_in_bounds(abs, span, total_len, "ZIP entry range")?;
+            let len = usize::try_from(span)
                 .map_err(|_| Error::InvalidShape("ZIP range span exceeds usize".into()))?;
             return Ok(Some(self.backing.read_at(abs, len)?));
         }
@@ -510,7 +562,7 @@ impl<W: Write> ZipStoreWriter<W> {
         let extra_len: u16 = if need_z64 { 20 } else { 0 };
         self.write_all(&LFH_SIG.to_le_bytes())?;
         self.write_all(&version_needed.to_le_bytes())?;
-        self.write_all(&0u16.to_le_bytes())?; // flags
+        self.write_all(&ZIP_FLAG_UTF8.to_le_bytes())?; // UTF-8 filename flag (bit 11)
         self.write_all(&method.to_le_bytes())?;
         self.write_all(&0u16.to_le_bytes())?; // mod time
         self.write_all(&0u16.to_le_bytes())?; // mod date
@@ -578,7 +630,7 @@ impl<W: Write> ZipStoreWriter<W> {
             self.write_all(&CD_SIG.to_le_bytes())?;
             self.write_all(&version.to_le_bytes())?;
             self.write_all(&version.to_le_bytes())?;
-            self.write_all(&0u16.to_le_bytes())?; // flags
+            self.write_all(&ZIP_FLAG_UTF8.to_le_bytes())?; // UTF-8 filename flag (bit 11)
             self.write_all(&entry.method.to_le_bytes())?;
             self.write_all(&0u16.to_le_bytes())?;
             self.write_all(&0u16.to_le_bytes())?;

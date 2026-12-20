@@ -674,7 +674,7 @@ fn parse_type_ref(raw: &str) -> CdlTypeRef {
     }
 }
 
-fn parse_special_float(ident: &str) -> Option<(f64, bool)> {
+pub(crate) fn parse_special_float(ident: &str) -> Option<(f64, bool)> {
     match ident {
         "NaN" | "nan" | "NaNd" | "nand" => Some((f64::NAN, false)),
         "NaNf" | "nanf" => Some((f64::NAN, true)),
