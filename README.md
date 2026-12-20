@@ -24,9 +24,9 @@
   <a href="https://github.com/skyborn-org/netcdf-rust/actions/workflows/security.yml"><img src="https://github.com/skyborn-org/netcdf-rust/actions/workflows/security.yml/badge.svg" alt="Security Audit" /></a>
   <a href="https://github.com/skyborn-org/netcdf-rust/actions/workflows/build-wheels.yml"><img src="https://github.com/skyborn-org/netcdf-rust/actions/workflows/build-wheels.yml/badge.svg" alt="Build Wheels" /></a>
   <a href="https://github.com/skyborn-org/netcdf-rust/actions/workflows/external-oracle.yml"><img src="https://github.com/skyborn-org/netcdf-rust/actions/workflows/external-oracle.yml/badge.svg" alt="External Oracle" /></a>
-  <img src="https://img.shields.io/badge/python-3.10%E2%80%933.15_%C2%B7_3.14t-0F766E?style=flat-square" alt="Python 3.10–3.15 · 3.14t" />
+  <img src="https://img.shields.io/badge/python-3.10%E2%80%933.15_%C2%B7_3.14t-1D4ED8?style=flat-square" alt="Python 3.10–3.15 · 3.14t" />
   <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-101014?style=flat-square" alt="macOS · Linux · Windows" />
-  <img src="https://img.shields.io/badge/C_deps-zero-0B5962?style=flat-square" alt="Zero C deps" />
+  <img src="https://img.shields.io/badge/C_deps-zero-0E4D92?style=flat-square" alt="Zero C deps" />
   <a href="https://github.com/skyborn-org/netcdf-rust/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-475569?style=flat-square" alt="Apache-2.0" /></a>
 </p>
 
@@ -54,7 +54,7 @@
 - **Cloud range reads, VirtualiZarr v2, Kerchunk & Icechunk**: Streams over `http://`, `https://`, `s3://`, `gs://`, `az://`, `obstore`, `fsspec`, and custom `read_range` adapters (`open_remote`, `RemoteRangeConfig`). Extracts metadata-only manifests without reading payloads via `chunk_manifest`, `to_kerchunk_refs`, `scan_manifests_parallel`, `NetcdfRustVirtualiZarrParser`, `build_zarr_v3_codecs`, and `commit_to_icechunk`.
 - **Transparent compressed streams & archives**: Opens `.nc.gz`, `.nc.zst`, random-access Zstd Seekable Format, ZIP32/ZIP64 (`STORE` / `DEFLATE`), TAR (`USTAR` / `PAX` / `GNU`), and `.tar.gz`/`.tar.zst` archives directly through magic-byte detection with bounded decompression limits.
 - **Persistent SQLite catalog & scoped resource planner**: Opt-in WAL-mode `NetcdfCatalog` (`build`, `update`, `query`) keeps read-only data directories clean while `resource_budget(...)` scopes `max_mem`, `num_threads`, `auto_stream`, and planner policies across threads and `asyncio` tasks via `contextvars`.
-- **20-command CLI, corruption recovery & hardened security**: Ships pure-Rust `netcdf-rust` CLI (`info`, `stats`, `dump`, `gen`, `diff`, `cf-check`, `validate`, `copy`, `repack`, `cat`, `subset`, `convert`, `rechunk`, `scan`, `recover`, `trace`, `export-parquet`, `catalog`, `capabilities`, `doctor`). Untrusted files are gated by unified `SecurityLimits` with `cargo-fuzz` targets and verified C-oracle parity (``175/175` checks, `max_abs = 0.0`, `nan = 0`, `sha256 = 0``).
+- **20-command CLI, corruption recovery & hardened security**: Ships pure-Rust `netcdf-rust` CLI (`info`, `stats`, `dump`, `gen`, `diff`, `cf-check`, `validate`, `copy`, `repack`, `cat`, `subset`, `convert`, `rechunk`, `scan`, `recover`, `trace`, `export-parquet`, `catalog`, `capabilities`, `doctor`). Untrusted files are gated by unified `SecurityLimits` with `cargo-fuzz` targets and verified C-oracle parity (`175/175` checks, `max_abs = 0.0`, `nan = 0`, `sha256 = 0`).
 
 ---
 
