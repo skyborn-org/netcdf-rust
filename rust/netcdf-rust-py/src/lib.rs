@@ -33,6 +33,7 @@ mod exceptions;
 mod filters;
 mod indexing;
 mod mf;
+mod nczarr_dap;
 mod ops;
 mod planner;
 mod remote;
@@ -49,7 +50,7 @@ pub(crate) fn format_str(fmt: NcFormat) -> &'static str {
     }
 }
 
-fn nc_type_str(dtype: &NcType) -> &'static str {
+pub(crate) fn nc_type_str(dtype: &NcType) -> &'static str {
     match dtype {
         NcType::Byte => "i1",
         NcType::UByte => "u1",
@@ -323,7 +324,7 @@ fn nc_type_to_numpy_descr<'py>(py: Python<'py>, dtype: &NcType) -> PyResult<Opti
     Ok(Some(descr))
 }
 
-fn bytes_to_numpy_array<'py>(
+pub(crate) fn bytes_to_numpy_array<'py>(
     py: Python<'py>,
     raw: &[u8],
     dtype_descr: Py<PyAny>,
@@ -1259,7 +1260,7 @@ where
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
-fn parse_selections(
+pub(crate) fn parse_selections(
     selections: Vec<(bool, u64, u64, u64)>,
     var_shape: &[u64],
     var_name: &str,
@@ -2925,6 +2926,7 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     exceptions::register(m)?;
     filters::register(m)?;
     mf::register(m)?;
+    nczarr_dap::register(m)?;
     ops::register(m)?;
     planner::register(m)?;
     remote::register(m)?;

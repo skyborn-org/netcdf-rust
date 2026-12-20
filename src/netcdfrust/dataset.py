@@ -55,13 +55,21 @@ def normalize_phony_dims(phony_dims: str | None) -> str | None:
     return norm
 
 _SUPPORTED_NUMPY_DTYPES = frozenset(
-    {"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
+    {"b1", "i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
 )
 
 
 def dtype_from_tag(tag: str) -> np.dtype[Any]:
     """Convert internal netcdf-rust type tag to a NumPy dtype."""
     if tag in _SUPPORTED_NUMPY_DTYPES:
+        return np.dtype(tag)
+    if (
+        len(tag) >= 2
+        and (
+            (tag.startswith(("|S", "<U", ">U")) and tag[2:].isdigit())
+            or (tag[0] in ("S", "U") and tag[1:].isdigit())
+        )
+    ):
         return np.dtype(tag)
     raise TypeError(f"Unsupported NetCDF variable dtype for array conversion: {tag!r}")
 
@@ -273,10 +281,21 @@ def _open_handle_resolved(
     }
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
-        from .remote import is_remote_url, open_remote
+        from .remote import is_nczarr_uri_or_path, is_remote_url, open_nczarr, open_remote
 
         if isinstance(path_str, str) and is_remote_url(path_str):
             return open_remote(path_str, **common_kwargs), None
+        if isinstance(path_str, str) and is_nczarr_uri_or_path(path_str):
+            return (
+                open_nczarr(
+                    path_str,
+                    max_chunk_bytes=eff_max_chunk,
+                    max_metadata_cache_bytes=eff_max_meta,
+                    max_archive_bytes=max_archive_bytes,
+                    num_threads=eff_threads,
+                ),
+                None,
+            )
         handle = NcFileHandle.open(
             path_str,
             storage_mode=eff_mode,
