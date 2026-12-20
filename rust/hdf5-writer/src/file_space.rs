@@ -5,6 +5,7 @@
 //! than a page from straddling page boundaries, aligns large chunks to page
 //! boundaries, and pads EOF to a whole page.
 
+use crate::alignment::AlignmentHint;
 use crate::{
     align_u64, checked_add_u64, encode_object_header_v2, Error, HeaderMessage, Result,
     UNDEFINED_ADDRESS,
@@ -156,6 +157,76 @@ pub fn place_paged_allocation(cursor: u64, size: u64, page_size: u64) -> Result<
         checked_add_u64(cursor, remaining, "paged allocation boundary")
     } else {
         Ok(cursor)
+    }
+}
+
+/// Align `cursor` to satisfy both `alignment` and paged aggregation `page_size`
+/// simultaneously without straddling page boundaries.
+pub(crate) fn align_and_place_allocation(
+    cursor: u64,
+    size: u64,
+    alignment: Option<AlignmentHint>,
+    page_size: Option<u64>,
+) -> Result<u64> {
+    let effective_align = alignment
+        .filter(|h| h.is_active() && size >= h.threshold)
+        .map(|h| h.alignment);
+    match (effective_align, page_size) {
+        (None, None) => Ok(cursor),
+        (Some(_), None) => alignment.map_or(Ok(cursor), |h| h.align_address(cursor, size)),
+        (None, Some(ps)) => place_paged_allocation(cursor, size, ps),
+        (Some(align), Some(ps)) => {
+            if size == 0 {
+                return alignment.map_or(Ok(cursor), |h| h.align_address(cursor, size));
+            }
+            let combined_lcm = lcm_u64(align, ps)?;
+            if size >= ps {
+                return align_checked(cursor, combined_lcm);
+            }
+            // Small allocations can land on any aligned offset that does not straddle
+            // a page boundary; fall back to LCM (offset_in_page == 0) in bounded steps.
+            let mut addr = cursor;
+            for _ in 0..16 {
+                let aligned = align_checked(addr, align)?;
+                let placed = place_paged_allocation(aligned, size, ps)?;
+                if placed == aligned {
+                    return Ok(placed);
+                }
+                addr = placed;
+            }
+            align_checked(addr, combined_lcm)
+        }
+    }
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn lcm_u64(a: u64, b: u64) -> Result<u64> {
+    if a == 0 || b == 0 {
+        return Ok(a.max(b));
+    }
+    let g = gcd_u64(a, b);
+    let prod = u128::from(a / g) * u128::from(b);
+    u64::try_from(prod)
+        .map_err(|_| Error::InvalidDefinition("combined alignment and page size overflow".into()))
+}
+
+fn align_checked(addr: u64, alignment: u64) -> Result<u64> {
+    if alignment <= 1 {
+        return Ok(addr);
+    }
+    let rem = addr % alignment;
+    if rem == 0 {
+        Ok(addr)
+    } else {
+        checked_add_u64(addr, alignment - rem, "combined alignment")
     }
 }
 

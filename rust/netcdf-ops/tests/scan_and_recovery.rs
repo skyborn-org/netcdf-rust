@@ -310,3 +310,110 @@ fn fixed_array_or_btree_v2_index_corruption_is_detected() {
         );
     }
 }
+
+#[test]
+fn scan_file_passes_on_valid_dense_link_hdf5_file() {
+    use hdf5_writer::{
+        DatasetBuilder as H5Ds, DenseStorageConfig, Hdf5Builder, Hdf5Writer, WriteOptions,
+    };
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dense_links.h5");
+    let dense_cfg = DenseStorageConfig {
+        max_compact_links: 2,
+        min_dense_links: 1,
+        ..DenseStorageConfig::default()
+    };
+    let mut b = Hdf5Builder::new();
+    for i in 0..4usize {
+        b = b.dataset(H5Ds::typed_data(format!("v{i}"), vec![4], &[i as i32; 4]).unwrap());
+    }
+    let bytes = Hdf5Writer::new(
+        std::io::Cursor::new(Vec::new()),
+        WriteOptions::default().with_dense_storage(Some(dense_cfg)),
+    )
+    .finish(b.into_plan().unwrap())
+    .unwrap()
+    .into_inner();
+    assert!(bytes.windows(4).any(|w| w == b"FRHP"));
+    assert!(bytes.windows(4).any(|w| w == b"BTHD"));
+    fs::write(&path, &bytes).unwrap();
+    let rep = scan_file(&path, &ScanOptions::default());
+    assert_eq!(rep.exit_code, 0, "unexpected scan events: {:?}", rep.events);
+    assert!(
+        rep.events.is_empty(),
+        "unexpected scan events: {:?}",
+        rep.events
+    );
+}
+
+#[test]
+fn frhp_checksum_check_handles_nonzero_io_filters_len() {
+    // Construct a minimal superblock v2 + root OHDR with MSG_LINK_INFO pointing at
+    // an FRHP header with io_filters_len = 6 (146 + 8 + 4 + 6 = 164 bytes).
+    let len_sz = 8usize;
+    let io_filters = [1u8, 2, 3, 4, 5, 6];
+    let mut frhp = Vec::with_capacity(164);
+    frhp.extend_from_slice(b"FRHP");
+    frhp.push(0); // version
+    frhp.extend_from_slice(&8u16.to_le_bytes()); // heap_id_len
+    frhp.extend_from_slice(&(io_filters.len() as u16).to_le_bytes());
+    frhp.push(0); // flags
+    frhp.extend_from_slice(&1024u32.to_le_bytes()); // max_managed_obj
+    for _ in 0..12 {
+        frhp.extend_from_slice(&0u64.to_le_bytes());
+    }
+    for _ in 0..3 {
+        frhp.extend_from_slice(&u64::MAX.to_le_bytes());
+    }
+    frhp.extend_from_slice(&[0u8; 8]); // table_width, max_heap_size, starting_row, current_rows
+    assert_eq!(frhp.len(), 142);
+    frhp.extend_from_slice(&128u64.to_le_bytes()); // filtered root direct block size
+    frhp.extend_from_slice(&0u32.to_le_bytes()); // io_filter_mask
+    frhp.extend_from_slice(&io_filters);
+    let csum = hdf5_core::jenkins_lookup3(&frhp);
+    frhp.extend_from_slice(&csum.to_le_bytes());
+    assert_eq!(frhp.len(), 146 + len_sz + 4 + io_filters.len());
+
+    // Build root OHDR containing MSG_LINK_INFO pointing to FRHP at offset 128.
+    let frhp_addr = 128u64;
+    let mut link_info = vec![0u8; 18];
+    link_info[0] = 0; // version
+    link_info[1] = 0; // flags
+    link_info[2..10].copy_from_slice(&frhp_addr.to_le_bytes());
+    link_info[10..18].copy_from_slice(&u64::MAX.to_le_bytes());
+    let mut ohdr = vec![0u8; 0];
+    ohdr.extend_from_slice(b"OHDR");
+    ohdr.push(2); // version
+    ohdr.push(0); // flags (1-byte chunk0 size)
+    ohdr.push((4 + link_info.len()) as u8);
+    ohdr.push(0x02); // MSG_LINK_INFO
+    ohdr.extend_from_slice(&(link_info.len() as u16).to_le_bytes());
+    ohdr.push(0); // msg flags
+    ohdr.extend_from_slice(&link_info);
+    let ohdr_sum = hdf5_core::jenkins_lookup3(&ohdr);
+    ohdr.extend_from_slice(&ohdr_sum.to_le_bytes());
+
+    let eof = frhp_addr + frhp.len() as u64;
+    let mut file = vec![0u8; eof as usize];
+    // Superblock v2
+    file[..8].copy_from_slice(b"\x89HDF\r\n\x1a\n");
+    file[8] = 2;
+    file[9] = 8;
+    file[10] = 8;
+    file[20..28].copy_from_slice(&u64::MAX.to_le_bytes());
+    file[28..36].copy_from_slice(&eof.to_le_bytes());
+    file[36..44].copy_from_slice(&48u64.to_le_bytes());
+    let sb_sum = hdf5_core::jenkins_lookup3(&file[..44]);
+    file[44..48].copy_from_slice(&sb_sum.to_le_bytes());
+    file[48..48 + ohdr.len()].copy_from_slice(&ohdr);
+    file[frhp_addr as usize..].copy_from_slice(&frhp);
+
+    let rep = scan_bytes(&file, &ScanOptions::default());
+    assert!(
+        !rep.events
+            .iter()
+            .any(|e| e.kind == DamageKind::HeapChecksumMismatch),
+        "valid filtered FRHP falsely flagged: {:?}",
+        rep.events
+    );
+}

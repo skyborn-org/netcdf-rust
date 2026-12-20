@@ -130,12 +130,23 @@ pub fn parse_compression_spec(
         "blosc2_zstd" => vec![make_blosc(FILTER_BLOSC2, BloscCname::Zstd)],
         "szip" => {
             let bits_per_pixel = (elem_size.saturating_mul(8)) as u32;
-            let pixels_per_block = blocksize.unwrap_or(16).clamp(1, 32);
+            let pixels_per_block = blocksize.unwrap_or(16);
+            if !(2..=32).contains(&pixels_per_block) || pixels_per_block % 2 != 0 {
+                return Err(OpsError::InvalidOption(format!(
+                    "SZIP pixels_per_block must be an even integer in 2..=32, got {pixels_per_block}"
+                )));
+            }
+            let pixels_per_scanline = pixels_per_block.saturating_mul(8);
             let options = 32u32 | 8u32; // nearest-neighbor + LSB
             vec![FilterDescription {
                 id: FILTER_SZIP,
                 name: None,
-                client_data: vec![options, pixels_per_block, bits_per_pixel, pixels_per_block],
+                client_data: vec![
+                    options,
+                    pixels_per_block,
+                    bits_per_pixel,
+                    pixels_per_scanline,
+                ],
             }]
         }
         "zfp" => {
@@ -344,7 +355,7 @@ pub fn write_netcdf_with_encoding(
                     spec.blocksize,
                     elem_size.max(1),
                 )?;
-                for f in filters {
+                for mut f in filters {
                     if f.id == FILTER_DEFLATE {
                         let lvl = f.client_data.first().copied().unwrap_or(4) as u8;
                         builder.set_variable_deflate(
@@ -353,6 +364,16 @@ pub fn write_netcdf_with_encoding(
                             spec.shuffle.unwrap_or(false),
                         )?;
                     } else {
+                        if f.id == FILTER_SZIP && f.client_data.len() == 4 {
+                            if let Some(last_chunk) = spec.chunks.as_deref().and_then(|c| c.last())
+                            {
+                                let ppb = f.client_data[1].max(2);
+                                let scanline = u32::try_from(*last_chunk)
+                                    .unwrap_or(ppb.saturating_mul(4096))
+                                    .clamp(ppb, ppb.saturating_mul(4096));
+                                f.client_data[3] = scanline;
+                            }
+                        }
                         builder.add_variable_filter(var_id, f)?;
                     }
                 }

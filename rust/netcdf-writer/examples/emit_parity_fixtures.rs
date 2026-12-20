@@ -70,7 +70,7 @@ fn var_manifest_with_defined<T: LeBytes + Copy>(
     check_slices: bool,
     defined_slice: Option<Vec<[usize; 2]>>,
 ) -> Value {
-    let mut raw = Vec::with_capacity(values.len() * std::mem::size_of::<T>());
+    let mut raw = Vec::with_capacity(std::mem::size_of_val(values));
     for &v in values {
         v.push_le(&mut raw);
     }
@@ -321,7 +321,7 @@ fn emit_nc4_chunked(dir: &Path) -> Result<Value, Box<dyn Error>> {
     b.write_variable_native(tv, &time_vals)?;
 
     let n = 12 * 10 * 14;
-    let f32_vals: Vec<f32> = (0..n as i32)
+    let f32_vals: Vec<f32> = (0..n)
         .map(|i| match i {
             17 | 311 | 1025 | 1611 => f32::NAN,
             43 | 709 | 1299 => -9999.0_f32,
@@ -335,7 +335,7 @@ fn emit_nc4_chunked(dir: &Path) -> Result<Value, Box<dyn Error>> {
     b.set_variable_fill_value(f32_v, -9999.0_f32)?;
     b.write_variable_native(f32_v, &f32_vals)?;
 
-    let f64_vals: Vec<f64> = (0..n as i32)
+    let f64_vals: Vec<f64> = (0..n)
         .map(|i| match i {
             9 | 803 => f64::NAN,
             211 => f64::INFINITY,
@@ -351,7 +351,7 @@ fn emit_nc4_chunked(dir: &Path) -> Result<Value, Box<dyn Error>> {
     b.set_variable_fill_value(f64_v, -1.0e20_f64)?;
     b.write_variable_native(f64_v, &f64_vals)?;
 
-    let i32_vals: Vec<i32> = (0..n as i32)
+    let i32_vals: Vec<i32> = (0..n)
         .map(|i| {
             if i == 101 || i == 777 || i == 1500 {
                 -999_999
@@ -367,7 +367,7 @@ fn emit_nc4_chunked(dir: &Path) -> Result<Value, Box<dyn Error>> {
     b.set_variable_fill_value(i32_v, -999_999_i32)?;
     b.write_variable_native(i32_v, &i32_vals)?;
 
-    let packed_vals: Vec<i16> = (0..n as i32)
+    let packed_vals: Vec<i16> = (0..n)
         .map(|i| {
             if i == 23 || i == 613 || i == 1499 {
                 -32767

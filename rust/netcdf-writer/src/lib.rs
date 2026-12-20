@@ -2139,6 +2139,7 @@ impl NcFileBuilder {
                 .collect::<Vec<_>>();
             let effective_fill = effective_nc4_fill_time(self.fill_mode, variable);
             let is_virtual = variable.virtual_layout.is_some();
+            let target_order = nc_endianness_to_hdf5(variable.storage.endianness);
             let mut dataset = if let Some(vds_spec) = &variable.virtual_layout {
                 H5DatasetBuilder::new(h5_path, nc_type_to_hdf5(&variable.dtype)?, shape.clone())
                     .virtual_layout(vds_spec.clone())
@@ -2169,7 +2170,7 @@ impl NcFileBuilder {
                     };
                     H5DatasetBuilder::vlen_nested_sequences(
                         h5_path,
-                        nc_type_to_hdf5(inner_base)?,
+                        nc_type_to_hdf5_with_order(inner_base, target_order)?,
                         shape.clone(),
                         rows.clone(),
                     )
@@ -2187,37 +2188,38 @@ impl NcFileBuilder {
                     };
                     H5DatasetBuilder::vlen_sequence_data(
                         h5_path,
-                        nc_type_to_hdf5(base)?,
+                        nc_type_to_hdf5_with_order(base, target_order)?,
                         shape.clone(),
                         values,
                     )
                     .map_err(hdf5_error_to_unsupported)?
                 }
             } else {
-                let target_order = match variable.storage.endianness {
-                    NcEndianness::Big => H5ByteOrder::BigEndian,
-                    NcEndianness::Little => H5ByteOrder::LittleEndian,
-                    NcEndianness::Native => {
-                        if cfg!(target_endian = "big") {
-                            H5ByteOrder::BigEndian
-                        } else {
-                            H5ByteOrder::LittleEndian
+                let data = if let Some(ref q) = variable.storage.quantize {
+                    let mut le_data = match variable.data_encoding {
+                        VariableDataEncoding::ClassicBigEndian => {
+                            convert_classic_be_data_to_hdf5_le(&variable.dtype, &variable.data)?
+                        }
+                        VariableDataEncoding::Hdf5Native => variable.data.clone(),
+                    };
+                    apply_nc4_quantize_in_place(variable, q, &mut le_data, 0)?;
+                    if target_order == H5ByteOrder::BigEndian {
+                        convert_classic_be_data_to_hdf5_le(&variable.dtype, &le_data)?
+                    } else {
+                        le_data
+                    }
+                } else {
+                    match (variable.data_encoding, target_order) {
+                        (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::LittleEndian)
+                        | (VariableDataEncoding::Hdf5Native, H5ByteOrder::BigEndian) => {
+                            convert_classic_be_data_to_hdf5_le(&variable.dtype, &variable.data)?
+                        }
+                        (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::BigEndian)
+                        | (VariableDataEncoding::Hdf5Native, H5ByteOrder::LittleEndian) => {
+                            variable.data.clone()
                         }
                     }
                 };
-                let mut data = match (variable.data_encoding, target_order) {
-                    (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::LittleEndian)
-                    | (VariableDataEncoding::Hdf5Native, H5ByteOrder::BigEndian) => {
-                        convert_classic_be_data_to_hdf5_le(&variable.dtype, &variable.data)?
-                    }
-                    (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::BigEndian)
-                    | (VariableDataEncoding::Hdf5Native, H5ByteOrder::LittleEndian) => {
-                        variable.data.clone()
-                    }
-                };
-                if let Some(ref q) = variable.storage.quantize {
-                    apply_nc4_quantize_in_place(variable, q, &mut data, 0)?;
-                }
                 let dataset = H5DatasetBuilder::new(
                     h5_path,
                     nc_type_to_hdf5_with_order(&variable.dtype, target_order)?,
@@ -3462,7 +3464,7 @@ pub(crate) fn encode_classic_var_entry(
     out: &mut Vec<u8>,
     format: NcFormat,
     name: &str,
-    dim_ids: impl Iterator<Item = u64> + ExactSizeIterator,
+    dim_ids: impl ExactSizeIterator<Item = u64>,
     attrs: &[NcAttribute],
     dtype: &NcType,
     vsize: u64,
@@ -3602,6 +3604,21 @@ pub(crate) fn encode_attr_value(value: &NcAttrValue) -> Result<(NcType, u64, Vec
         }
     };
     Ok((dtype, count, out))
+}
+
+#[cfg(feature = "netcdf4")]
+pub(crate) fn nc_endianness_to_hdf5(endianness: NcEndianness) -> H5ByteOrder {
+    match endianness {
+        NcEndianness::Big => H5ByteOrder::BigEndian,
+        NcEndianness::Little => H5ByteOrder::LittleEndian,
+        NcEndianness::Native => {
+            if cfg!(target_endian = "big") {
+                H5ByteOrder::BigEndian
+            } else {
+                H5ByteOrder::LittleEndian
+            }
+        }
+    }
 }
 
 #[cfg(feature = "netcdf4")]
@@ -3761,7 +3778,7 @@ pub(crate) fn nc4_hdf5_element_size(dtype: &NcType) -> Result<usize> {
     }
 }
 
-fn convert_classic_be_data_to_hdf5_le(dtype: &NcType, data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn convert_classic_be_data_to_hdf5_le(dtype: &NcType, data: &[u8]) -> Result<Vec<u8>> {
     let width = dtype.size()?;
     if width == 1 {
         return Ok(data.to_vec());
@@ -5465,12 +5482,10 @@ fn encode_typed_nc_value(
                     Error::InvalidDefinition("compound array end overflow".into())
                 })?;
                 let out_len = out.len();
-                let dst = out
-                    .get_mut(start..end)
-                    .ok_or_else(|| Error::DataLengthMismatch {
-                        expected: end,
-                        actual: out_len,
-                    })?;
+                let dst = out.get_mut(start..end).ok_or(Error::DataLengthMismatch {
+                    expected: end,
+                    actual: out_len,
+                })?;
                 encode_typed_nc_value(base, item, dst)?;
             }
         }

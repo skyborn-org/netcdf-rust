@@ -329,7 +329,8 @@ fn superblock_v3_consistency_flags_and_pre_validation() {
     let v3_clean = encode_superblock_v3_for_test(0, root_addr, eof_addr);
     base[..48].copy_from_slice(&v3_clean);
 
-    // Opening with bit 0x01 or 0x02 set must fail by default, and succeed with override.
+    // Opening with bit 0x01 or 0x04 set must fail by default, and succeed with override.
+    assert_eq!(SB_CONSISTENCY_SWMR_WRITE_ACCESS, 0x04);
     for flag in [
         SB_CONSISTENCY_WRITE_ACCESS,
         SB_CONSISTENCY_SWMR_WRITE_ACCESS,
@@ -547,4 +548,252 @@ fn encode_superblock_v3_for_test(flags: u8, root_addr: u64, eof_addr: u64) -> Ve
     let sum = hdf5_core::jenkins_lookup3(&sb[..44]);
     sb[44..48].copy_from_slice(&sum.to_le_bytes());
     sb
+}
+
+#[test]
+fn streaming_supports_dense_storage_and_modern_chunk_indexes() {
+    use hdf5_writer::{ChunkIndexFormat, DenseStorageConfig, FileSpaceStrategy};
+
+    let dense_cfg = DenseStorageConfig {
+        max_compact_links: 1,
+        min_dense_links: 1,
+        max_compact_attrs: 1,
+        min_dense_attrs: 1,
+        ..DenseStorageConfig::default()
+    };
+    for idx_fmt in [
+        ChunkIndexFormat::V4FixedArray,
+        ChunkIndexFormat::V5FixedArray,
+        ChunkIndexFormat::V4BTreeV2,
+        ChunkIndexFormat::V5BTreeV2,
+        ChunkIndexFormat::V4ExtensibleArray,
+        ChunkIndexFormat::V5ExtensibleArray,
+        ChunkIndexFormat::V4SingleChunk,
+        ChunkIndexFormat::V5SingleChunk,
+    ] {
+        let shape = if matches!(
+            idx_fmt,
+            ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+        ) {
+            vec![4u64, 4]
+        } else {
+            vec![8u64, 8]
+        };
+        let vals: Vec<f32> = (0..(shape[0] * shape[1])).map(|i| i as f32).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut def = StreamingDatasetDef::typed::<f32>("grid", shape.clone())
+            .chunked(vec![4, 4])
+            .attribute(AttributeBuilder::scalar("a0", 1_i32).unwrap())
+            .attribute(AttributeBuilder::scalar("a1", 2_i32).unwrap())
+            .attribute(AttributeBuilder::scalar("a2", 3_i32).unwrap());
+        def = def.filter(FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![3],
+        });
+        let extra = StreamingDatasetDef::typed::<f32>("extra", vec![2]);
+        let opts = WriteOptions::default()
+            .with_dense_storage(Some(dense_cfg))
+            .with_chunk_index_format(idx_fmt);
+        let mut writer = StreamingHdf5Writer::create(
+            Cursor::new(Vec::new()),
+            vec![def, extra],
+            vec![
+                AttributeBuilder::scalar("g0", 10_i32).unwrap(),
+                AttributeBuilder::scalar("g1", 20_i32).unwrap(),
+            ],
+            vec![],
+            opts,
+        )
+        .unwrap();
+        let gid = writer.dataset_id("grid").unwrap();
+        let eid = writer.dataset_id("extra").unwrap();
+        writer.write_slab(gid, &[0, 0], &shape, &bytes).unwrap();
+        writer.write_contiguous_at(eid, 0, &[0u8; 8]).unwrap();
+        let out = writer.finish().unwrap().into_inner();
+        let h5 = Hdf5File::from_bytes(&out).unwrap();
+        assert_eq!(h5.root_group().unwrap().attributes().unwrap().len(), 2);
+        let ds = h5.dataset("/grid").unwrap();
+        assert_eq!(ds.attributes().len(), 3);
+        let got: Vec<f32> = ds.read_array::<f32>().unwrap().iter().copied().collect();
+        assert_eq!(got, vals, "{idx_fmt:?}");
+    }
+
+    // Unsupported implicit streaming index must fail cleanly.
+    let imp_def = StreamingDatasetDef::typed::<f32>("grid", vec![4, 4]).chunked(vec![2, 2]);
+    let err = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![imp_def],
+        vec![],
+        vec![],
+        WriteOptions::default().with_chunk_index_format(ChunkIndexFormat::V4Implicit),
+    );
+    assert!(matches!(
+        err,
+        Err(hdf5_writer::Error::UnsupportedFeature(_))
+    ));
+
+    // AlignmentHint + paged file space must satisfy both constraints simultaneously:
+    // small chunks (< page_size) are aligned without straddling a page boundary,
+    // and large chunks (>= page_size) align to lcm(alignment, page_size).
+    let align_hint = hdf5_writer::AlignmentHint::new(0, 6144).unwrap();
+    let page = FileSpaceStrategy::page(4096).unwrap();
+    let mut b = Hdf5Builder::new();
+    let small_data: Vec<f32> = (0..128).map(|i| i as f32).collect();
+    let large_data: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+    b = b.dataset(
+        DatasetBuilder::typed_data("small_chunk", vec![128], &small_data)
+            .unwrap()
+            .chunked(vec![128]),
+    );
+    b = b.dataset(
+        DatasetBuilder::typed_data("large_chunk", vec![1024], &large_data)
+            .unwrap()
+            .chunked(vec![1024]),
+    );
+    let aligned_bytes = Hdf5Writer::new(
+        Cursor::new(Vec::new()),
+        WriteOptions::default()
+            .with_alignment(Some(align_hint))
+            .with_file_space(page),
+    )
+    .finish(b.into_plan().unwrap())
+    .unwrap()
+    .into_inner();
+    let h5 = Hdf5File::from_bytes(&aligned_bytes).unwrap();
+    let small_ch = &h5.chunk_manifest("/small_chunk").unwrap().chunks[0];
+    assert_eq!(small_ch.offset % 6144, 0);
+    assert_eq!(
+        small_ch.offset / 4096,
+        (small_ch.offset + small_ch.length - 1) / 4096,
+        "small chunk must not straddle a 4096-byte page boundary"
+    );
+    let large_ch = &h5.chunk_manifest("/large_chunk").unwrap().chunks[0];
+    assert_eq!(large_ch.offset % 6144, 0);
+    assert_eq!(large_ch.offset % 4096, 0);
+}
+
+#[test]
+fn fixed_array_layout_message_page_bits_matches_fahd() {
+    use hdf5_writer::ChunkIndexFormat;
+
+    let vals: Vec<f32> = (0..64).map(|i| i as f32).collect();
+    let mut b = Hdf5Builder::new();
+    b = b.dataset(
+        DatasetBuilder::typed_data("arr", vec![8, 8], &vals)
+            .unwrap()
+            .chunked(vec![4, 4])
+            .chunk_index_format(ChunkIndexFormat::V4FixedArray),
+    );
+    let bytes = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(b.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+    let fahd_pos = bytes.windows(4).position(|w| w == b"FAHD").unwrap();
+    let fahd_page_bits = bytes[fahd_pos + 7];
+    assert_eq!(fahd_page_bits, 0);
+    // Layout v4 chunked message (ver=4, class=2, flags=0, ndims=2, dim_bytes=1, dims=4,4, idx_type=3, page_bits)
+    let layout_pos = bytes
+        .windows(9)
+        .position(|w| {
+            w[0] == 4
+                && w[1] == 2
+                && w[2] == 0
+                && w[3] == 2
+                && w[4] == 1
+                && w[5] == 4
+                && w[6] == 4
+                && w[7] == 3
+        })
+        .unwrap();
+    assert_eq!(bytes[layout_pos + 8], fahd_page_bits);
+}
+
+#[test]
+fn group_relocation_refuses_multi_hard_link_group() {
+    let mut b = Hdf5Builder::new();
+    b = b.dataset(DatasetBuilder::typed_data("grp/v", vec![2], &[1_i32, 2]).unwrap());
+    b = b.link(hdf5_writer::LinkBuilder::hard("grp_alias", "grp"));
+    let bytes = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(b.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+    let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+    let new_ds = StreamingDatasetDef::typed::<i32>("grp/extra", vec![2]);
+    let raw: Vec<u8> = [3_i32, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let err = app.add_dataset(&new_ds, Some(&raw), &std::collections::BTreeMap::new());
+    assert!(
+        matches!(err, Err(hdf5_writer::Error::UnsupportedFeature(_))),
+        "expected UnsupportedFeature when relocating multi-linked group, got {err:?}"
+    );
+}
+
+#[test]
+fn ochk_compaction_tracks_shifted_attribute_info_creation_index() {
+    let mut b = Hdf5Builder::new();
+    let mut ds = DatasetBuilder::typed_data("v", vec![4], &[1_i32, 2, 3, 4]).unwrap();
+    ds = ds.attribute(AttributeBuilder::fixed_string("lead_attr", "x".repeat(40)));
+    b = b.dataset(ds);
+    let bytes = Hdf5Writer::new(
+        Cursor::new(Vec::new()),
+        WriteOptions::default().with_creation_order(true),
+    )
+    .finish(b.into_plan().unwrap())
+    .unwrap()
+    .into_inner();
+    let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+    for i in 0..4usize {
+        app.set_attribute(
+            "/v",
+            &AttributeBuilder::fixed_string(format!("extra_{i}"), "y".repeat(32)),
+        )
+        .unwrap();
+    }
+    let out = app.finish().unwrap().into_inner();
+    let h5 = Hdf5File::from_bytes(&out).unwrap();
+    let attrs = h5.dataset("/v").unwrap().attributes();
+    assert_eq!(attrs.len(), 5);
+}
+
+#[test]
+fn v4_in_place_indexed_refuses_stale_nonzero_filter_mask() {
+    use hdf5_writer::ChunkIndexFormat;
+
+    let vals: Vec<i32> = vec![7; 64];
+    let mut b = Hdf5Builder::new();
+    b = b.dataset(
+        DatasetBuilder::typed_data("arr", vec![8, 8], &vals)
+            .unwrap()
+            .chunked(vec![4, 4])
+            .chunk_index_format(ChunkIndexFormat::V4BTreeV2)
+            .filter(FilterDescription {
+                id: FILTER_DEFLATE,
+                name: None,
+                client_data: vec![1],
+            }),
+    );
+    let mut bytes = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(b.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+    // Flip chunk (0, 0)'s filter_mask in the B-tree v2 leaf (BTLF type 11: addr(8)+size(8)+mask(4)+coords(16)).
+    let btlf_pos = bytes.windows(4).position(|w| w == b"BTLF").unwrap();
+    let bthd_pos = bytes.windows(4).position(|w| w == b"BTHD").unwrap();
+    let rec_size =
+        u16::from_le_bytes(bytes[bthd_pos + 10..bthd_pos + 12].try_into().unwrap()) as usize;
+    let num_recs =
+        u16::from_le_bytes(bytes[bthd_pos + 24..bthd_pos + 26].try_into().unwrap()) as usize;
+    let fm_off = btlf_pos + 6 + 8 + 8;
+    bytes[fm_off..fm_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    let csum_pos = btlf_pos + 6 + num_recs * rec_size;
+    let new_sum = hdf5_core::jenkins_lookup3(&bytes[btlf_pos..csum_pos]);
+    bytes[csum_pos..csum_pos + 4].copy_from_slice(&new_sum.to_le_bytes());
+
+    let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+    let slab_bytes: Vec<u8> = [7_i32; 16].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let err = app.write_slab("/arr", &[0, 0], &[4, 4], &slab_bytes);
+    assert!(
+        matches!(err, Err(hdf5_writer::Error::UnsupportedFeature(_))),
+        "expected UnsupportedFeature for non-zero filter_mask, got {err:?}"
+    );
 }
