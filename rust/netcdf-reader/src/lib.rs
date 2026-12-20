@@ -49,16 +49,18 @@ pub use error::{Error, Result};
 pub use hdf5_reader::storage::DynStorage;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
-    BlockCacheStats, BlockCacheStorage, BytesStorage, ChunkCacheConfig, ChunkCacheStats,
-    ChunkManifest, ChunkSlicePlan, Dataset, DatasetChunk, DatasetChunkIterator,
+    normalize_logical_block_size, run_bounded_prefetch_pipeline, BlockCacheStats,
+    BlockCacheStorage, BytesStorage, ChunkCacheConfig, ChunkCacheStats, ChunkManifest,
+    ChunkSlicePlan, Dataset, DatasetChunk, DatasetChunkIterator, DirectFileStorage,
     ExternalFileResolver, ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
-    FilesystemExternalLinkResolver, ManifestLayout, RangeRequestStorage, Storage, StorageBuffer,
-    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    FilesystemExternalLinkResolver, ManifestLayout, PrefetchedSpan, RangeRequestStorage, Storage,
+    StorageBuffer, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    DEFAULT_DIRECT_BOUNCE_BYTES,
 };
 pub use io_guard::{
-    global_registry, AccessMode, ConsistencyPolicy, FileAccessLease, FileAccessRegistry, FileId,
-    FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind, GuardError, IoRetryPolicy,
-    ResolvedStorageKind,
+    global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
+    FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
+    GuardError, IoRetryPolicy, ResolvedStorageKind,
 };
 pub use types::*;
 pub use unpack::UnpackDtype;
@@ -2070,6 +2072,8 @@ pub struct NcOpenOptions {
     /// Check snapshot metadata before every positional read rather than only on
     /// unexpected short reads / EOF.
     pub strict_snapshot: bool,
+    /// Opt-in OS page-cache access-pattern and streaming-eviction policy.
+    pub cache_advice: CacheAdvice,
 }
 
 #[cfg(feature = "netcdf4")]
@@ -2098,6 +2102,7 @@ impl From<NcOpenOptions> for hdf5_reader::OpenOptions {
             consistency_policy: options.consistency_policy,
             retry_policy: options.retry_policy,
             strict_snapshot: options.strict_snapshot,
+            cache_advice: options.cache_advice,
         }
     }
 }
@@ -2133,11 +2138,18 @@ impl NcOpenOptions {
         self
     }
 
+    /// Set [`NcOpenOptions::cache_advice`].
+    pub fn with_cache_advice(mut self, cache_advice: CacheAdvice) -> Self {
+        self.cache_advice = cache_advice;
+        self
+    }
+
     fn file_open_policy(&self) -> FileOpenPolicy {
         FileOpenPolicy {
             locking: self.file_locking,
             retry: self.retry_policy,
             strict_snapshot: self.strict_snapshot,
+            cache_advice: self.cache_advice,
         }
     }
 
@@ -2222,6 +2234,7 @@ impl Default for NcOpenOptions {
             consistency_policy: ConsistencyPolicy::Ignore,
             retry_policy: IoRetryPolicy::default(),
             strict_snapshot: false,
+            cache_advice: CacheAdvice::Default,
         }
     }
 }
@@ -2233,6 +2246,15 @@ impl NcFile {
             NcFileInner::Classic(c) => c.filesystem_kind(),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.filesystem_kind(),
+        }
+    }
+
+    /// Cached OS hint indicating whether the backing block device is rotational.
+    pub fn is_rotational_device(&self) -> Option<bool> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.is_rotational_device(),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.is_rotational_device(),
         }
     }
 
@@ -2364,6 +2386,9 @@ impl NcFile {
                         // SAFETY: caller opted into read-only memory mapping via `NcStorageMode::Mmap`;
                         // file must not be concurrently modified or truncated.
                         let mmap = unsafe { Mmap::map(file_arc.as_ref())? };
+                        if file_policy.cache_advice != CacheAdvice::Default {
+                            io_guard::advise_mmap_open(&mmap, file_policy.cache_advice);
+                        }
                         classic::ClassicFile::from_mmap_with_guards(mmap, guards, format)?
                     }
                     NcStorageMode::BlockCache => {

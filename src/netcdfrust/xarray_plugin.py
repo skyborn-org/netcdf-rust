@@ -1367,6 +1367,8 @@ def open_mfdataset(
     session: PlannedSession | None = None,
     outer_workers: int | None = None,
     scan_io_cap: int | None = None,
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | float | str | None = None,
     rlimit_nofile: int | None = None,
     consolidate_chunks: bool | None = None,
     target_chunk_bytes: int | float | str | None = None,
@@ -1390,6 +1392,15 @@ def open_mfdataset(
     eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
     eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
 
+    from .budget import parse_memory_size_bytes, resolve_budget_value
+
+    eff_io_conc = resolve_budget_value(io_concurrency, active_budget, "io_concurrency")
+    raw_io_prefetch = resolve_budget_value(io_prefetch_bytes, active_budget, "io_prefetch_bytes")
+    eff_io_prefetch = (
+        parse_memory_size_bytes(raw_io_prefetch, name="io_prefetch_bytes")
+        if raw_io_prefetch is not None
+        else None
+    )
     # Plain picklable kwargs for unpickling MfNcBackendArray / MfNcFileBackendArray.
     open_kwargs: dict[str, Any] = {
         "chunk_cache_bytes": eff_cache,
@@ -1402,6 +1413,8 @@ def open_mfdataset(
         "chunk_cache_preemption": eff_w0,
         "outer_workers": eff_outer,
         "scan_io_cap": scan_io_cap,
+        "io_concurrency": eff_io_conc,
+        "io_prefetch_bytes": eff_io_prefetch,
         "rlimit_nofile": eff_rlimit,
         "max_mem_bytes": eff_max_mem,
         "collect_manifests": collect_manifests,

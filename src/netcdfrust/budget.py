@@ -66,6 +66,7 @@ _BYTES_FIELDS: frozenset[str] = frozenset(
         "knee_cap_max_bytes",
         "mf_target_chunk_bytes",
         "default_write_batch_bytes",
+        "default_io_prefetch_bytes",
     }
 )
 _INT_FIELDS: frozenset[str] = frozenset(
@@ -73,8 +74,12 @@ _INT_FIELDS: frozenset[str] = frozenset(
         "default_scan_io_workers",
         "default_max_open_files",
         "nofile_headroom_divisor",
+        "default_io_concurrency",
+        "rotational_io_concurrency",
+        "network_io_concurrency",
     }
 )
+_BOOL_FIELDS: frozenset[str] = frozenset({"auto_detect_storage_io"})
 
 
 def _parse_positive_int(value: Any, name: str) -> int:
@@ -189,6 +194,11 @@ class PlannerPolicy:
     nofile_headroom_divisor: int = 2
     mf_target_chunk_bytes: int = 16 * 1024**2
     default_write_batch_bytes: int = 32 * 1024**2
+    default_io_concurrency: int | None = None
+    rotational_io_concurrency: int = 1
+    network_io_concurrency: int | None = None
+    default_io_prefetch_bytes: int = 64 * 1024**2
+    auto_detect_storage_io: bool = True
 
     def __post_init__(self) -> None:
         for field_name in _RATIO_FIELDS:
@@ -212,8 +222,18 @@ class PlannerPolicy:
             "nofile_headroom_divisor",
             "mf_target_chunk_bytes",
             "default_write_batch_bytes",
+            "rotational_io_concurrency",
+            "default_io_prefetch_bytes",
         ):
             _parse_positive_int(getattr(self, field_name), f"PlannerPolicy.{field_name}")
+        for opt_field in ("default_io_concurrency", "network_io_concurrency"):
+            opt_val = getattr(self, opt_field)
+            if opt_val is not None:
+                _parse_positive_int(opt_val, f"PlannerPolicy.{opt_field}")
+        if not isinstance(self.auto_detect_storage_io, bool):
+            raise ValueError(
+                f"PlannerPolicy.auto_detect_storage_io must be a bool, got {self.auto_detect_storage_io!r}"
+            )
         _parse_positive_int(self.knee_cap_max_bytes, "PlannerPolicy.knee_cap_max_bytes")
         if self.knee_cap_bytes is not None:
             _parse_positive_int(self.knee_cap_bytes, "PlannerPolicy.knee_cap_bytes")
@@ -255,6 +275,10 @@ def coerce_planner_policy(
                 resolved[key] = parse_memory_size_bytes(raw_val, name=f"PlannerPolicy.{key}")
             elif key in _INT_FIELDS:
                 resolved[key] = _parse_positive_int(raw_val, f"PlannerPolicy.{key}")
+            elif key in _BOOL_FIELDS:
+                if not isinstance(raw_val, bool):
+                    raise ValueError(f"PlannerPolicy.{key} must be a bool, got {raw_val!r}")
+                resolved[key] = raw_val
             else:
                 if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Real):
                     raise ValueError(f"PlannerPolicy.{key} must be a real number, got {raw_val!r}")
@@ -278,6 +302,8 @@ class ResourceBudget:
     clamp_low_ram: bool | None = None
     prefer_physical_cores: bool | None = None
     prefetch_buffers: int | None = None
+    io_concurrency: int | None = None
+    io_prefetch_bytes: int | None = None
     cooperative_ledger: bool | str | os.PathLike[str] | None = None
     policy: PlannerPolicy | None = None
 
@@ -309,6 +335,18 @@ class ResourceBudget:
                 self,
                 "prefetch_buffers",
                 _parse_positive_int(self.prefetch_buffers, "prefetch_buffers"),
+            )
+        if self.io_concurrency is not None:
+            object.__setattr__(
+                self,
+                "io_concurrency",
+                _parse_positive_int(self.io_concurrency, "io_concurrency"),
+            )
+        if self.io_prefetch_bytes is not None:
+            object.__setattr__(
+                self,
+                "io_prefetch_bytes",
+                parse_memory_size_bytes(self.io_prefetch_bytes, name="io_prefetch_bytes"),
             )
 
 
@@ -361,10 +399,15 @@ def _extract_budget_mapping(obj: Any) -> dict[str, Any]:
     raw_auto_stream = getter("auto_stream")
     if raw_auto_stream is not None:
         out["auto_stream"] = parse_auto_stream(raw_auto_stream, name="auto_stream")
-    for ikey in ("num_workers", "prefetch_buffers"):
+    for ikey in ("num_workers", "prefetch_buffers", "io_concurrency"):
         ival = getter(ikey)
         if ival is not None:
             out[ikey] = _parse_positive_int(ival, ikey)
+    raw_io_prefetch = getter("io_prefetch_bytes")
+    if raw_io_prefetch is not None:
+        out["io_prefetch_bytes"] = parse_memory_size_bytes(
+            raw_io_prefetch, name="io_prefetch_bytes"
+        )
     for nkey in ("shared_mmap_bytes", "extra_private_bytes"):
         nval = getter(nkey)
         if nval is not None:
@@ -403,6 +446,8 @@ class resource_budget:
         clamp_low_ram: bool | None = None,
         prefer_physical_cores: bool | None = None,
         prefetch_buffers: int | None = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
         cooperative_ledger: bool | str | os.PathLike[str] | None = None,
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> None:
@@ -446,6 +491,14 @@ class resource_budget:
             else None,
             "prefetch_buffers": _parse_positive_int(prefetch_buffers, "prefetch_buffers")
             if prefetch_buffers is not None
+            else None,
+            "io_concurrency": _parse_positive_int(io_concurrency, "io_concurrency")
+            if io_concurrency is not None
+            else None,
+            "io_prefetch_bytes": parse_memory_size_bytes(
+                io_prefetch_bytes, name="io_prefetch_bytes"
+            )
+            if io_prefetch_bytes is not None
             else None,
             "cooperative_ledger": cooperative_ledger,
             "policy": coerce_planner_policy(policy) if policy is not None else None,

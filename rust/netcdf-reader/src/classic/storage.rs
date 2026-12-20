@@ -142,6 +142,16 @@ impl ClassicStorage {
         }
     }
 
+    pub(crate) fn is_rotational_device(&self) -> Option<bool> {
+        match &self.backing {
+            ClassicStorageBacking::Bytes(_) => None,
+            ClassicStorageBacking::Mmap { .. } => None,
+            ClassicStorageBacking::File(reader) => reader.is_rotational_device(),
+            #[cfg(feature = "netcdf4")]
+            ClassicStorageBacking::Range(storage) => storage.is_rotational_device(),
+        }
+    }
+
     pub(crate) fn storage_kind(&self) -> &'static str {
         match &self.backing {
             ClassicStorageBacking::Bytes(_) => "bytes",

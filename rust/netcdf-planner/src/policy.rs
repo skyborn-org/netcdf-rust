@@ -29,6 +29,8 @@ const DEFAULT_MAX_OPEN_FILES: usize = 256;
 const DEFAULT_NOFILE_HEADROOM_DIVISOR: usize = 2;
 const DEFAULT_MF_TARGET_CHUNK_BYTES: u64 = 16 * MIB;
 const DEFAULT_WRITE_BATCH_BYTES: u64 = 32 * MIB;
+const DEFAULT_ROTATIONAL_IO_CONCURRENCY: usize = 1;
+const DEFAULT_IO_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Tunable policy thresholds and byte ceilings for chunk planning, worker-pool
 /// sizing, and closed-loop RSS governance.
@@ -57,6 +59,11 @@ pub struct PlannerPolicy {
     pub nofile_headroom_divisor: usize,
     pub mf_target_chunk_bytes: u64,
     pub default_write_batch_bytes: u64,
+    pub default_io_concurrency: Option<usize>,
+    pub rotational_io_concurrency: usize,
+    pub network_io_concurrency: Option<usize>,
+    pub default_io_prefetch_bytes: usize,
+    pub auto_detect_storage_io: bool,
 }
 
 impl Default for PlannerPolicy {
@@ -85,6 +92,11 @@ impl Default for PlannerPolicy {
             nofile_headroom_divisor: DEFAULT_NOFILE_HEADROOM_DIVISOR,
             mf_target_chunk_bytes: DEFAULT_MF_TARGET_CHUNK_BYTES,
             default_write_batch_bytes: DEFAULT_WRITE_BATCH_BYTES,
+            default_io_concurrency: None,
+            rotational_io_concurrency: DEFAULT_ROTATIONAL_IO_CONCURRENCY,
+            network_io_concurrency: None,
+            default_io_prefetch_bytes: DEFAULT_IO_PREFETCH_BYTES,
+            auto_detect_storage_io: true,
         }
     }
 }
@@ -132,6 +144,8 @@ impl PlannerPolicy {
             ("default_scan_io_workers", self.default_scan_io_workers),
             ("default_max_open_files", self.default_max_open_files),
             ("nofile_headroom_divisor", self.nofile_headroom_divisor),
+            ("rotational_io_concurrency", self.rotational_io_concurrency),
+            ("default_io_prefetch_bytes", self.default_io_prefetch_bytes),
         ] {
             if val == 0 {
                 return Err(PlannerError::InvalidArgument(format!(
@@ -139,10 +153,16 @@ impl PlannerPolicy {
                 )));
             }
         }
-        if self.knee_cap_bytes == Some(0) {
-            return Err(PlannerError::InvalidArgument(
-                "PlannerPolicy.knee_cap_bytes must be >= 1 when set".to_string(),
-            ));
+        for (name, opt) in [
+            ("knee_cap_bytes", self.knee_cap_bytes.map(|v| v as usize)),
+            ("default_io_concurrency", self.default_io_concurrency),
+            ("network_io_concurrency", self.network_io_concurrency),
+        ] {
+            if opt == Some(0) {
+                return Err(PlannerError::InvalidArgument(format!(
+                    "PlannerPolicy.{name} must be >= 1 when set"
+                )));
+            }
         }
         if self.knee_cap_max_bytes < self.knee_cap_min_bytes {
             return Err(PlannerError::InvalidArgument(format!(
