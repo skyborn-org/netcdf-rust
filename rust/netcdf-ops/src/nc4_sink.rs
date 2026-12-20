@@ -4,8 +4,8 @@ use std::io::{Seek, Write};
 
 use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
 use hdf5_writer::{
-    AttributeBuilder, GroupAttributeBuilder, StreamingDatasetDef, StreamingDatasetId,
-    StreamingHdf5Writer, WriteOptions,
+    AttributeBuilder, FileSpaceStrategy, GroupAttributeBuilder, StreamingDatasetDef,
+    StreamingDatasetId, StreamingHdf5Writer, WriteOptions,
 };
 use netcdf_core::{NcAttribute, NcFormat};
 
@@ -41,6 +41,7 @@ pub(crate) struct Nc4SinkBuilder {
     pub(crate) vars: Vec<SinkVar>,
     pub(crate) root_attrs: Vec<NcAttribute>,
     pub(crate) group_attrs: Vec<(String, Vec<NcAttribute>)>,
+    pub(crate) file_space: FileSpaceStrategy,
 }
 
 impl Nc4SinkBuilder {
@@ -51,7 +52,13 @@ impl Nc4SinkBuilder {
             vars: Vec::new(),
             root_attrs: Vec::new(),
             group_attrs: Vec::new(),
+            file_space: FileSpaceStrategy::Default,
         }
+    }
+
+    pub(crate) fn with_file_space(mut self, file_space: FileSpaceStrategy) -> Self {
+        self.file_space = file_space;
+        self
     }
 
     pub(crate) fn add_dim(
@@ -281,7 +288,7 @@ impl Nc4SinkBuilder {
             defs,
             root_attrs,
             group_attrs,
-            WriteOptions::default(),
+            WriteOptions::default().with_file_space(self.file_space),
         )?;
 
         let mut var_ids = Vec::with_capacity(var_names.len());
