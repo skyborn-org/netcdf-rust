@@ -45,8 +45,8 @@ def probe_rlimit_nofile() -> int | None:
     return None
 
 
-def detect_outer_dask_workers() -> int:
-    """Detect active Dask worker/thread concurrency without importing ``dask``."""
+def _detect_explicit_outer_dask_workers() -> int | None:
+    """Detect explicitly configured Dask worker/thread concurrency without importing ``dask``."""
     for mod_name in ("distributed", "dask.distributed"):
         dist_mod = sys.modules.get(mod_name)
         if dist_mod is None:
@@ -83,7 +83,13 @@ def detect_outer_dask_workers() -> int:
             parsed = int(trimmed)
             if parsed > 0:
                 return parsed
-    return 1
+    return None
+
+
+def detect_outer_dask_workers() -> int:
+    """Detect active Dask worker/thread concurrency without importing ``dask``."""
+    detected = _detect_explicit_outer_dask_workers()
+    return detected if detected is not None else 1
 
 
 class PlannedSession:
@@ -154,7 +160,9 @@ class PlannedSession:
             alloc_cpus_override=alloc_cpus_override,
             physical_cpus_override=physical_cpus_override,
         )
-        self._ctx_stack: list[tuple[resource_budget, contextvars.Token[PlannedSession | None]]] = []
+        self._ctx_stack: contextvars.ContextVar[
+            tuple[tuple[resource_budget, contextvars.Token[PlannedSession | None]], ...]
+        ] = contextvars.ContextVar(f"netcdfrust_session_ctx_stack_{id(self)}", default=())
 
     @property
     def raw(self) -> Any:
@@ -193,13 +201,15 @@ class PlannedSession:
         except Exception:
             budget_ctx.__exit__(None, None, None)
             raise
-        self._ctx_stack.append((budget_ctx, session_token))
+        self._ctx_stack.set((*self._ctx_stack.get(), (budget_ctx, session_token)))
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if not self._ctx_stack:
+        stack = self._ctx_stack.get()
+        if not stack:
             return
-        budget_ctx, session_token = self._ctx_stack.pop()
+        budget_ctx, session_token = stack[-1]
+        self._ctx_stack.set(stack[:-1])
         try:
             _ACTIVE_SESSION.reset(session_token)
         finally:
@@ -285,7 +295,7 @@ class PlannedSession:
         scan_io_cap: int | None = None,
     ) -> dict[str, Any]:
         eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
-        eff_outer = outer_workers if outer_workers is not None else detect_outer_dask_workers()
+        eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
         return dict(
             self._raw.plan_multifile(
                 file_count,

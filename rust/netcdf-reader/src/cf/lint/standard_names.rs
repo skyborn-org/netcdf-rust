@@ -73,24 +73,8 @@ impl StandardNameTable {
         let mut entries = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         let mut cursor = xml;
-
-        while let Some(pos) = cursor.find("<entry ") {
-            cursor = &cursor[pos + 7..];
-            let Some(tag_end) = cursor.find('>') else {
-                return Err(Error::InvalidData(
-                    "unclosed <entry> tag in standard_name XML".to_string(),
-                ));
-            };
-            let attrs = &cursor[..tag_end];
-            cursor = &cursor[tag_end + 1..];
-            let Some(body_end) = cursor.find("</entry>") else {
-                return Err(Error::InvalidData(
-                    "missing </entry> in standard_name XML".to_string(),
-                ));
-            };
-            let body = &cursor[..body_end];
-            cursor = &cursor[body_end + 8..];
-
+        while let Some((attrs, body, rest)) = next_xml_element(cursor, "entry")? {
+            cursor = rest;
             if let Some(id) = extract_xml_attr(attrs, "id") {
                 let units = extract_xml_element(body, "canonical_units")
                     .map(|s| decode_xml_entities(s.trim()))
@@ -100,23 +84,8 @@ impl StandardNameTable {
         }
 
         let mut acur = xml;
-        while let Some(pos) = acur.find("<alias ") {
-            acur = &acur[pos + 7..];
-            let Some(tag_end) = acur.find('>') else {
-                return Err(Error::InvalidData(
-                    "unclosed <alias> tag in standard_name XML".to_string(),
-                ));
-            };
-            let attrs = &acur[..tag_end];
-            acur = &acur[tag_end + 1..];
-            let Some(body_end) = acur.find("</alias>") else {
-                return Err(Error::InvalidData(
-                    "missing </alias> in standard_name XML".to_string(),
-                ));
-            };
-            let body = &acur[..body_end];
-            acur = &acur[body_end + 8..];
-
+        while let Some((attrs, body, rest)) = next_xml_element(acur, "alias")? {
+            acur = rest;
             if let (Some(id), Some(target)) = (
                 extract_xml_attr(attrs, "id"),
                 extract_xml_element(body, "entry_id"),
@@ -173,12 +142,77 @@ fn extract_xml_element<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     Some(&body[start..start + end])
 }
 
+fn next_xml_element<'a>(
+    mut src: &'a str,
+    tag: &str,
+) -> Result<Option<(&'a str, &'a str, &'a str)>> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    loop {
+        let Some(pos) = src.find(&open) else {
+            return Ok(None);
+        };
+        let after_name = &src[pos + open.len()..];
+        let Some(delim) = after_name.chars().next() else {
+            return Err(Error::InvalidData(format!(
+                "unclosed <{tag}> tag in standard_name XML"
+            )));
+        };
+        if !(delim.is_ascii_whitespace() || delim == '>' || delim == '/') {
+            src = after_name;
+            continue;
+        }
+        let Some(tag_end) = after_name.find('>') else {
+            return Err(Error::InvalidData(format!(
+                "unclosed <{tag}> tag in standard_name XML"
+            )));
+        };
+        let raw_attrs = &after_name[..tag_end];
+        let rest = &after_name[tag_end + 1..];
+        if let Some(attrs) = raw_attrs.strip_suffix('/') {
+            return Ok(Some((attrs, "", rest)));
+        }
+        let Some(body_end) = rest.find(&close) else {
+            return Err(Error::InvalidData(format!(
+                "missing </{tag}> in standard_name XML"
+            )));
+        };
+        return Ok(Some((
+            raw_attrs,
+            &rest[..body_end],
+            &rest[body_end + close.len()..],
+        )));
+    }
+}
+
 fn decode_xml_entities(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let entity = &rest[pos..];
+        if let Some(tail) = entity.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = entity.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = entity.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = entity.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = entity.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &entity[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// CF Appendix C standard-name modifiers.
@@ -192,11 +226,16 @@ const VALID_MODIFIERS: &[&str] = &[
 ];
 
 /// Split a `standard_name` value into `(base_name, optional_modifier)`.
-pub(crate) fn split_standard_name(raw: &str) -> (&str, Option<&str>) {
+///
+/// Returns `None` when more than two whitespace-separated tokens are present.
+pub(crate) fn split_standard_name(raw: &str) -> Option<(&str, Option<&str>)> {
     let mut parts = raw.split_whitespace();
     let base = parts.next().unwrap_or("");
     let modifier = parts.next();
-    (base, modifier)
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((base, modifier))
 }
 
 pub(crate) fn is_valid_modifier(modifier: &str) -> bool {

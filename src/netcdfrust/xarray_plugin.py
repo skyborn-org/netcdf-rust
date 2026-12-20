@@ -28,7 +28,7 @@ from .dataset import (
 )
 from .session import (
     PlannedSession,
-    detect_outer_dask_workers,
+    _detect_explicit_outer_dask_workers,
     get_active_session,
     probe_rlimit_nofile,
 )
@@ -1343,7 +1343,7 @@ def open_mfdataset(
     eff_max_mem = active_max_mem()
     active_budget = get_active_resource_budget()
     active_sess = session if session is not None else get_active_session()
-    eff_outer = outer_workers if outer_workers is not None else detect_outer_dask_workers()
+    eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
     eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
 
     # Plain picklable kwargs for unpickling MfNcBackendArray / MfNcFileBackendArray.

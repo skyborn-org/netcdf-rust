@@ -155,7 +155,7 @@ fn scan_group(
                     non_coord_paths.insert(logical, physical);
                 }
             }
-        } else if variables::is_dimension_only_scale(dataset, false).unwrap_or(false) {
+        } else if variables::is_dimension_only_scale(dataset, false)? {
             dim_only_scale_paths.insert(physical);
         }
     }

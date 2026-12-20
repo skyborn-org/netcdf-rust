@@ -273,6 +273,7 @@ const KNOWN_UNITS: &[(&str, UnitDim, bool)] = &[
     ("pascals", PRESSURE, true),
     ("bar", PRESSURE, true),
     ("bars", PRESSURE, true),
+    ("mb", PRESSURE, false),
     ("atm", PRESSURE, false),
     ("atmosphere", PRESSURE, false),
     ("torr", PRESSURE, false),
@@ -362,9 +363,9 @@ const SHORT_PREFIXES: &[&str] = &[
 ];
 
 const LONG_PREFIXES: &[&str] = &[
-    "quetta", "ronna", "yotta", "zetta", "exbi", "exa", "peta", "tera", "giga", "mega", "kilo",
-    "hecto", "deca", "deka", "deci", "centi", "milli", "micro", "nano", "pico", "femto", "atto",
-    "zepto", "yocto", "ronto", "quecto",
+    "quetta", "ronna", "yotta", "zetta", "exa", "peta", "tera", "giga", "mega", "kilo", "hecto",
+    "deca", "deka", "deci", "centi", "milli", "micro", "nano", "pico", "femto", "atto", "zepto",
+    "yocto", "ronto", "quecto",
 ];
 
 fn lookup_atom(token: &str) -> Option<UnitDim> {

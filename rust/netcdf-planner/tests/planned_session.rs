@@ -210,6 +210,66 @@ fn tracks_governor_adjustments_open_limits_and_scoped_rayon_threads() {
     assert!(seen_threads.load(Ordering::SeqCst) <= 2);
 }
 
+#[test]
+fn wavefront_and_multifile_respect_net_ledger_ram_cap_and_nofile_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = CooperativeHostLease::acquire(64 * MIB, 6, Some(dir.path())).unwrap();
+    let snap = read_cooperative_ledger(Some(dir.path()), None).unwrap();
+    assert_eq!(snap.reserved_cpus, 6);
+
+    let mut policy = PlannerPolicy {
+        nofile_headroom_divisor: 0,
+        ..PlannerPolicy::default()
+    };
+    assert!(policy.validate().is_err());
+    policy.nofile_headroom_divisor = 4;
+
+    let session = PlannedSession::with_overrides(
+        ResourceBudget {
+            ledger_dir: Some(dir.path().to_path_buf()),
+            policy,
+            ..Default::default()
+        },
+        synthetic_mem(16, 1, 16, 64),
+        Some(16),
+        Some(snap),
+    )
+    .unwrap();
+    assert_eq!(session.budget_cpus(), 10);
+
+    // 16 allocation CPUs minus 6 peer-lease CPUs must yield 10 threads (not 4).
+    let wf = session
+        .plan_wavefront(&[100, 100], 8, None, None, 1, None, None, None)
+        .unwrap();
+    assert_eq!(wf.threads_per_worker, 10);
+
+    // With max_mem unset and available_bytes = 1 GiB, open_chunk_fraction (0.25)
+    // clamps total_chunk_cache_bytes to 256 MiB even when requesting 512 MiB.
+    let mut mf_req = MultiFileRequest::new(100, 512 * MIB as usize, 521);
+    mf_req.rlimit_nofile = Some(80);
+    let mf = session.plan_multifile(&mf_req).unwrap();
+    assert_eq!(mf.max_open_files, 20);
+    assert_eq!(mf.total_chunk_cache_bytes, 256 * MIB as usize);
+    assert_eq!(session.telemetry().max_chunk_bytes_cap, 256 * MIB);
+
+    // acquire_lease refreshes telemetry excluding own lease; dropping ledger dir clears stale snapshot.
+    session
+        .acquire_lease(128 * MIB, 2, Some(dir.path()))
+        .unwrap();
+    assert_eq!(session.telemetry().ledger_reserved_cpus, 6);
+    drop(peer);
+    session.release_lease();
+    drop(dir);
+    session.refresh_state();
+    assert_eq!(session.telemetry().ledger_reserved_cpus, 0);
+    assert_eq!(session.budget_cpus(), 16);
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.execute(Some(0), || ());
+    }));
+    assert!(panicked.is_err());
+}
+
 trait WriteCapHelper {
     fn write_size_check(&self) -> bool;
 }

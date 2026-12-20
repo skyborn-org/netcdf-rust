@@ -26,6 +26,16 @@ pub const DEFAULT_CACHE_SLOT_MULTIPLIER: usize = 100;
 /// Minimum prime slot count produced by [`ChunkCacheAutoPolicy`].
 pub const DEFAULT_MIN_AUTO_CACHE_SLOTS: usize = 521;
 
+/// Default number of independent mutex shards used for caches large enough
+/// that parallel chunk hits benefit from lock striping.
+pub const DEFAULT_CACHE_SHARDS: usize = 16;
+
+/// Default minimum byte budget before [`ChunkCache`] enables lock striping.
+pub const DEFAULT_SHARDED_MIN_BYTES: usize = 64 * 1024;
+
+/// Default minimum slot count before [`ChunkCache`] enables lock striping.
+pub const DEFAULT_SHARDED_MIN_SLOTS: usize = 64;
+
 /// Configuration parameters for a [`ChunkCache`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChunkCacheConfig {
@@ -39,6 +49,13 @@ pub struct ChunkCacheConfig {
     /// fully-read chunks before partially-read chunks; intermediate values
     /// bias eviction toward fully-read chunks proportionally.
     pub preemption: f64,
+    /// Number of independent mutex shards (power of two `>= 1`) when the
+    /// sharding thresholds below are met.
+    pub shard_count: usize,
+    /// Minimum `max_bytes` required to enable multi-shard lock striping.
+    pub sharded_min_bytes: usize,
+    /// Minimum `max_slots` required to enable multi-shard lock striping.
+    pub sharded_min_slots: usize,
 }
 
 impl Default for ChunkCacheConfig {
@@ -47,6 +64,9 @@ impl Default for ChunkCacheConfig {
             max_bytes: crate::DEFAULT_CHUNK_CACHE_BYTES,
             max_slots: crate::DEFAULT_CHUNK_CACHE_SLOTS,
             preemption: DEFAULT_CHUNK_CACHE_PREEMPTION,
+            shard_count: DEFAULT_CACHE_SHARDS,
+            sharded_min_bytes: DEFAULT_SHARDED_MIN_BYTES,
+            sharded_min_slots: DEFAULT_SHARDED_MIN_SLOTS,
         }
     }
 }
@@ -79,6 +99,16 @@ fn validate_preemption(preemption: f64) -> Result<f64> {
     } else {
         Err(Error::InvalidData(format!(
             "chunk cache preemption (rdcc_w0) must be finite and within [0.0, 1.0], got {preemption}"
+        )))
+    }
+}
+
+fn validate_shard_count(shard_count: usize) -> Result<usize> {
+    if shard_count >= 1 && shard_count.is_power_of_two() {
+        Ok(shard_count)
+    } else {
+        Err(Error::InvalidData(format!(
+            "chunk cache shard_count must be a power of two >= 1, got {shard_count}"
         )))
     }
 }
@@ -139,12 +169,6 @@ struct CacheEntry {
     last_seq: u64,
 }
 
-/// Number of independent mutex shards used for caches large enough that
-/// parallel chunk hits benefit from lock striping.
-const DEFAULT_CACHE_SHARDS: usize = 16;
-const SHARDED_MIN_BYTES: usize = 64 * 1024;
-const SHARDED_MIN_SLOTS: usize = 64;
-
 fn hash_chunk_key(key: &ChunkKey) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for byte in key.dataset_addr.to_le_bytes() {
@@ -174,6 +198,9 @@ fn hash_chunk_key(key: &ChunkKey) -> u64 {
 /// share decompressed chunk data without copying.
 pub struct ChunkCache {
     shards: Box<[Mutex<ChunkCacheShard>]>,
+    shard_count: usize,
+    sharded_min_bytes: usize,
+    sharded_min_slots: usize,
     config_lock: Mutex<()>,
     seq: AtomicU64,
     current_bytes: AtomicUsize,
@@ -241,20 +268,41 @@ impl ChunkCacheShard {
         None
     }
 
+    fn peek_evictable<'a>(
+        queue: &'a LruCache<ChunkKey, CacheEntry>,
+        protected: Option<&ChunkKey>,
+    ) -> Option<(&'a ChunkKey, &'a CacheEntry)> {
+        let lru = queue.peek_lru()?;
+        if protected != Some(lru.0) {
+            return Some(lru);
+        }
+        queue.iter().rev().find(|(k, _)| protected != Some(*k))
+    }
+
+    fn pop_evictable(
+        queue: &mut LruCache<ChunkKey, CacheEntry>,
+        protected: Option<&ChunkKey>,
+    ) -> Option<(ChunkKey, CacheEntry)> {
+        let lru_is_protected = queue.peek_lru().is_some_and(|(k, _)| protected == Some(k));
+        if !lru_is_protected {
+            return queue.pop_lru();
+        }
+        let victim = queue
+            .iter()
+            .rev()
+            .find(|(k, _)| protected != Some(*k))
+            .map(|(k, _)| k.clone())?;
+        queue.pop_entry(&victim)
+    }
+
     fn evict_one(
         &mut self,
         now_seq: u64,
         preemption: f64,
         protected: Option<&ChunkKey>,
     ) -> Option<usize> {
-        let partial_lru = self
-            .partial
-            .peek_lru()
-            .filter(|(k, _)| !(self.partial.len() == 1 && protected == Some(*k)));
-        let full_lru = self
-            .full
-            .peek_lru()
-            .filter(|(k, _)| !(self.full.len() == 1 && protected == Some(*k)));
+        let partial_lru = Self::peek_evictable(&self.partial, protected);
+        let full_lru = Self::peek_evictable(&self.full, protected);
         let pick_full = match (partial_lru, full_lru) {
             (None, None) => return None,
             (Some(_), None) => false,
@@ -272,9 +320,9 @@ impl ChunkCacheShard {
             }
         };
         let evicted = if pick_full {
-            self.full.pop_lru()
+            Self::pop_evictable(&mut self.full, protected)
         } else {
-            self.partial.pop_lru()
+            Self::pop_evictable(&mut self.partial, protected)
         };
         evicted.map(|(_, entry)| {
             let len = entry.data.len();
@@ -325,19 +373,30 @@ impl ChunkCache {
     /// - `max_bytes`: maximum total bytes of decompressed data to cache (default 64 MiB)
     /// - `max_slots`: maximum number of entries (default 521)
     pub fn new(max_bytes: usize, max_slots: usize) -> Self {
-        Self::build(max_bytes, max_slots, DEFAULT_CHUNK_CACHE_PREEMPTION)
+        Self::build(ChunkCacheConfig {
+            max_bytes,
+            max_slots,
+            ..ChunkCacheConfig::default()
+        })
     }
 
     /// Create a new chunk cache from a validated [`ChunkCacheConfig`].
     pub fn with_config(config: ChunkCacheConfig) -> Result<Self> {
         let preemption = validate_preemption(config.preemption)?;
-        Ok(Self::build(config.max_bytes, config.max_slots, preemption))
+        let shard_count = validate_shard_count(config.shard_count)?;
+        Ok(Self::build(ChunkCacheConfig {
+            preemption,
+            shard_count,
+            ..config
+        }))
     }
 
-    fn build(max_bytes: usize, max_slots: usize, preemption: f64) -> Self {
-        let slots = NonZeroUsize::new(max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
-        let num_shards = if max_bytes >= SHARDED_MIN_BYTES && slots.get() >= SHARDED_MIN_SLOTS {
-            DEFAULT_CACHE_SHARDS
+    fn build(config: ChunkCacheConfig) -> Self {
+        let slots = NonZeroUsize::new(config.max_slots).unwrap_or(DEFAULT_MAX_SLOTS);
+        let num_shards = if config.max_bytes >= config.sharded_min_bytes
+            && slots.get() >= config.sharded_min_slots
+        {
+            config.shard_count
         } else {
             1
         };
@@ -346,14 +405,17 @@ impl ChunkCache {
             .collect();
         ChunkCache {
             shards,
+            shard_count: config.shard_count,
+            sharded_min_bytes: config.sharded_min_bytes,
+            sharded_min_slots: config.sharded_min_slots,
             config_lock: Mutex::new(()),
             seq: AtomicU64::new(0),
             current_bytes: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
             evict_cursor: AtomicUsize::new(0),
-            max_bytes: AtomicUsize::new(max_bytes),
+            max_bytes: AtomicUsize::new(config.max_bytes),
             max_slots: AtomicUsize::new(slots.get()),
-            preemption_bits: AtomicU64::new(preemption.to_bits()),
+            preemption_bits: AtomicU64::new(config.preemption.to_bits()),
         }
     }
 
@@ -454,6 +516,7 @@ impl ChunkCache {
                 max_bytes: 0,
                 max_slots: next_prime(policy.min_slots.max(1)),
                 preemption,
+                ..ChunkCacheConfig::default()
             });
         }
         let chunk_elems = chunk_shape
@@ -468,6 +531,7 @@ impl ChunkCache {
                 max_bytes: 0,
                 max_slots: next_prime(policy.min_slots.max(1)),
                 preemption,
+                ..ChunkCacheConfig::default()
             });
         }
         let chunks_along_axis = match (
@@ -489,6 +553,7 @@ impl ChunkCache {
             max_bytes,
             max_slots: next_prime(raw_slots),
             preemption,
+            ..ChunkCacheConfig::default()
         })
     }
 
@@ -527,6 +592,9 @@ impl ChunkCache {
             max_bytes: self.max_bytes.load(Ordering::Relaxed),
             max_slots: self.max_slots.load(Ordering::Relaxed),
             preemption: self.preemption(),
+            shard_count: self.shard_count,
+            sharded_min_bytes: self.sharded_min_bytes,
+            sharded_min_slots: self.sharded_min_slots,
         }
     }
 
@@ -1056,5 +1124,56 @@ mod tests {
         assert!(stats.current_bytes <= 256 * 1024);
         assert!(stats.entries <= 128);
         assert!(stats.evictions > 0);
+    }
+
+    #[test]
+    fn protected_key_survives_multi_entry_shard_eviction() {
+        let mut shard = ChunkCacheShard::new();
+        for (n, seq) in [(1u64, 10u64), (2u64, 20u64)] {
+            shard.partial.put(
+                key(n),
+                CacheEntry {
+                    data: Arc::new(vec![n as u8; 8]),
+                    last_seq: seq,
+                },
+            );
+            shard.current_bytes += 8;
+        }
+        // key(1) sits at the LRU tail while key(2) is at MRU; protecting key(1)
+        // must evict key(2) instead of evicting key(1).
+        let freed = shard.evict_one(30, 0.0, Some(&key(1)));
+        assert_eq!(freed, Some(8));
+        assert!(shard.partial.contains(&key(1)));
+        assert!(!shard.partial.contains(&key(2)));
+        // With only the protected entry left, eviction yields None.
+        assert_eq!(shard.evict_one(40, 0.0, Some(&key(1))), None);
+        assert!(shard.partial.contains(&key(1)));
+    }
+
+    #[test]
+    fn chunk_cache_config_exposes_and_validates_shard_thresholds() {
+        assert!(ChunkCache::with_config(ChunkCacheConfig {
+            shard_count: 0,
+            ..ChunkCacheConfig::default()
+        })
+        .is_err());
+        assert!(ChunkCache::with_config(ChunkCacheConfig {
+            shard_count: 3,
+            ..ChunkCacheConfig::default()
+        })
+        .is_err());
+        let custom = ChunkCache::with_config(ChunkCacheConfig {
+            max_bytes: 1024,
+            max_slots: 16,
+            preemption: 0.5,
+            shard_count: 4,
+            sharded_min_bytes: 512,
+            sharded_min_slots: 8,
+        })
+        .unwrap();
+        assert_eq!(custom.shards.len(), 4);
+        assert_eq!(custom.config().shard_count, 4);
+        assert_eq!(custom.config().sharded_min_bytes, 512);
+        assert_eq!(custom.config().sharded_min_slots, 8);
     }
 }

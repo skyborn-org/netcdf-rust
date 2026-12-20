@@ -130,6 +130,13 @@ pub(crate) struct StatsAccumulator {
 }
 
 impl StatsAccumulator {
+    pub(crate) fn truncated() -> Self {
+        Self {
+            truncated: true,
+            ..Self::default()
+        }
+    }
+
     fn add_sq(&mut self, abs_val: f64) {
         if abs_val == 0.0 {
             return;

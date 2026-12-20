@@ -14,7 +14,7 @@ use crate::cf::lint::standard_names::{
 use crate::cf::lint::udunits::parse_unit_with_calendar;
 use crate::cf::lint::{CfVersion, LintDiagnostic, LintLocation, LintOptions, LintReport, Severity};
 use crate::cf::time::{is_char_time_variable, parse_time_kind, CfCalendar, CfTimeKind, CfTimeUnit};
-use crate::cf::{ancestor_groups, read_raw_integer_array, split_whitespace_names};
+use crate::cf::{ancestor_group_paths, read_raw_integer_array, split_whitespace_names};
 use crate::error::Result;
 use crate::types::{NcAttrValue, NcGroup, NcType, NcVariable};
 use crate::NcFile;
@@ -88,10 +88,28 @@ impl<'a> LintCtx<'a> {
         });
     }
 
-    fn var_in_tree(&self, var_path: &str, target: &str) -> Option<&'a NcVariable> {
-        ancestor_groups(self.root, var_path)
+    fn var_in_tree_with_group(
+        &self,
+        var_path: &str,
+        target: &str,
+    ) -> Option<(String, &'a NcVariable)> {
+        ancestor_group_paths(self.root, var_path)
             .into_iter()
-            .find_map(|g| g.variables.iter().find(|v| v.name == target))
+            .find_map(|(gp, g)| {
+                g.variables.iter().find(|v| v.name == target).map(|v| {
+                    let display = if gp.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("/{gp}")
+                    };
+                    (display, v)
+                })
+            })
+    }
+
+    fn var_in_tree(&self, var_path: &str, target: &str) -> Option<&'a NcVariable> {
+        self.var_in_tree_with_group(var_path, target)
+            .map(|(_, v)| v)
     }
 }
 
@@ -144,6 +162,20 @@ fn attr_len(val: &NcAttrValue) -> usize {
         NcAttrValue::Doubles(v) => v.len(),
         NcAttrValue::Strings(v) => v.len(),
         NcAttrValue::UserDefined { values, .. } => values.len(),
+    }
+}
+
+fn attr_has_zero_int(val: &NcAttrValue) -> bool {
+    match val {
+        NcAttrValue::Bytes(v) => v.contains(&0),
+        NcAttrValue::UBytes(v) => v.contains(&0),
+        NcAttrValue::Shorts(v) => v.contains(&0),
+        NcAttrValue::UShorts(v) => v.contains(&0),
+        NcAttrValue::Ints(v) => v.contains(&0),
+        NcAttrValue::UInts(v) => v.contains(&0),
+        NcAttrValue::Int64s(v) => v.contains(&0),
+        NcAttrValue::UInt64s(v) => v.contains(&0),
+        _ => false,
     }
 }
 
@@ -529,8 +561,18 @@ fn check_standard_name_and_units(
         return;
     };
 
-    let (base, modifier) = split_standard_name(&raw_sn);
-    if raw_sn.split_whitespace().count() > 2 || !is_valid_standard_name_syntax(base) {
+    let Some((base, modifier)) = split_standard_name(&raw_sn) else {
+        ctx.emit(
+            "CF-STDNAME-001",
+            CfVersion::CF_1_0,
+            Severity::Error,
+            ctx.loc(group_path, Some(&var.name), Some("standard_name")),
+            format!("invalid standard_name syntax '{raw_sn}'"),
+            Some("use lowercase ASCII letters, digits, and single underscores"),
+        );
+        return;
+    };
+    if !is_valid_standard_name_syntax(base) {
         ctx.emit(
             "CF-STDNAME-001",
             CfVersion::CF_1_0,
@@ -774,7 +816,7 @@ fn check_bounds_shape(
             None,
         );
     }
-    if coord.ndim() == 1 {
+    if coord.ndim() <= 1 {
         if let Some(nv) = bvar.dimensions.last() {
             if nv.size != 2 {
                 ctx.emit(
@@ -783,8 +825,10 @@ fn check_bounds_shape(
                     Severity::Error,
                     ctx.loc(group_path, Some(&coord.name), Some(attr_name)),
                     format!(
-                        "{attr_name} variable '{}' for 1-D coordinate must have trailing vertex size 2, got {}",
-                        bvar.name, nv.size
+                        "{attr_name} variable '{}' for {}-D coordinate must have trailing vertex size 2, got {}",
+                        bvar.name,
+                        coord.ndim(),
+                        nv.size
                     ),
                     None,
                 );
@@ -840,6 +884,40 @@ fn check_flags(ctx: &mut LintCtx<'_>, group_path: &str, var: &NcVariable) {
                 );
             }
         }
+    }
+
+    if let Some(attr) = fm {
+        let dtype_opt = attr_value_dtype(&attr.value);
+        if !dtype_opt.as_ref().is_some_and(is_integer_dtype) {
+            ctx.emit(
+                "CF-FLAG-001",
+                CfVersion::CF_1_0,
+                Severity::Error,
+                ctx.loc(group_path, Some(&var.name), Some("flag_masks")),
+                format!("'flag_masks' must have an integer dtype, got {dtype_opt:?}"),
+                None,
+            );
+        } else if attr_has_zero_int(&attr.value) {
+            ctx.emit(
+                "CF-FLAG-001",
+                CfVersion::CF_1_0,
+                Severity::Error,
+                ctx.loc(group_path, Some(&var.name), Some("flag_masks")),
+                "'flag_masks' entries must be non-zero",
+                None,
+            );
+        }
+    }
+
+    if (fv.is_some() || fm.is_some()) && meanings.is_none() {
+        ctx.emit(
+            "CF-FLAG-001",
+            CfVersion::CF_1_0,
+            Severity::Error,
+            ctx.loc(group_path, Some(&var.name), Some("flag_meanings")),
+            "'flag_values' and/or 'flag_masks' require a companion 'flag_meanings' attribute",
+            None,
+        );
     }
 
     if let Some(m_attr) = meanings {
@@ -923,7 +1001,9 @@ fn check_grid_mapping(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
         return;
     }
     for g_ref in refs {
-        let Some(gm_var) = ctx.var_in_tree(var_path, &g_ref.variable_name) else {
+        let Some((gm_group_path, gm_var)) =
+            ctx.var_in_tree_with_group(var_path, &g_ref.variable_name)
+        else {
             ctx.emit(
                 "CF-GRID-001",
                 CfVersion::CF_1_0,
@@ -942,7 +1022,11 @@ fn check_grid_mapping(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
                 "CF-GRID-002",
                 CfVersion::CF_1_0,
                 Severity::Error,
-                ctx.loc(group_path, Some(&gm_var.name), Some("grid_mapping_name")),
+                ctx.loc(
+                    &gm_group_path,
+                    Some(&gm_var.name),
+                    Some("grid_mapping_name"),
+                ),
                 format!(
                     "grid mapping variable '{}' is missing 'grid_mapping_name'",
                     gm_var.name
@@ -958,7 +1042,11 @@ fn check_grid_mapping(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
                         "CF-GRID-003",
                         CfVersion::CF_1_12,
                         Severity::Warning,
-                        ctx.loc(group_path, Some(&gm_var.name), Some("grid_mapping_name")),
+                        ctx.loc(
+                            &gm_group_path,
+                            Some(&gm_var.name),
+                            Some("grid_mapping_name"),
+                        ),
                         format!(
                             "'healpix' grid_mapping requires CF-1.12+, declared CF-{}",
                             ctx.cf_version
@@ -971,7 +1059,11 @@ fn check_grid_mapping(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
                 "CF-GRID-002",
                 CfVersion::CF_1_0,
                 Severity::Error,
-                ctx.loc(group_path, Some(&gm_var.name), Some("grid_mapping_name")),
+                ctx.loc(
+                    &gm_group_path,
+                    Some(&gm_var.name),
+                    Some("grid_mapping_name"),
+                ),
                 err.to_string(),
                 None,
             ),
@@ -1077,7 +1169,16 @@ fn check_fill_missing_range_pack(ctx: &mut LintCtx<'_>, group_path: &str, var: &
     if let Some(attr) = vr {
         match attr.value.as_f64_vec() {
             Some(vals) if vals.len() == 2 => {
-                if vals[0] > vals[1] {
+                if vals[0].is_nan() || vals[1].is_nan() {
+                    ctx.emit(
+                        "CF-RANGE-001",
+                        CfVersion::CF_1_0,
+                        Severity::Error,
+                        ctx.loc(group_path, Some(&var.name), Some("valid_range")),
+                        "'valid_range' must not contain NaN",
+                        None,
+                    );
+                } else if vals[0] > vals[1] {
                     ctx.emit(
                         "CF-RANGE-001",
                         CfVersion::CF_1_0,
@@ -1098,11 +1199,30 @@ fn check_fill_missing_range_pack(ctx: &mut LintCtx<'_>, group_path: &str, var: &
             ),
         }
     }
-    if let (Some(a), Some(b)) = (
-        vmin.and_then(|x| x.value.as_f64()),
-        vmax.and_then(|x| x.value.as_f64()),
-    ) {
-        if a > b {
+    let vmin_val = vmin.and_then(|x| x.value.as_f64());
+    let vmax_val = vmax.and_then(|x| x.value.as_f64());
+    if vmin_val.is_some_and(f64::is_nan) {
+        ctx.emit(
+            "CF-RANGE-001",
+            CfVersion::CF_1_0,
+            Severity::Error,
+            ctx.loc(group_path, Some(&var.name), Some("valid_min")),
+            "'valid_min' must not be NaN",
+            None,
+        );
+    }
+    if vmax_val.is_some_and(f64::is_nan) {
+        ctx.emit(
+            "CF-RANGE-001",
+            CfVersion::CF_1_0,
+            Severity::Error,
+            ctx.loc(group_path, Some(&var.name), Some("valid_max")),
+            "'valid_max' must not be NaN",
+            None,
+        );
+    }
+    if let (Some(a), Some(b)) = (vmin_val, vmax_val) {
+        if !a.is_nan() && !b.is_nan() && a > b {
             ctx.emit(
                 "CF-RANGE-001",
                 CfVersion::CF_1_0,
@@ -1161,6 +1281,19 @@ fn check_quantization(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
     let q_attr = var.attribute("quantization");
     let nsb = var.attribute("quantization_nsb");
     let nsd = var.attribute("quantization_nsd");
+    if (q_attr.is_some() || nsb.is_some() || nsd.is_some()) && ctx.cf_version < CfVersion::CF_1_12 {
+        ctx.emit(
+            "CF-QUANT-002",
+            CfVersion::CF_1_12,
+            Severity::Warning,
+            ctx.loc(group_path, Some(&var.name), Some("quantization")),
+            format!(
+                "quantization attributes require CF-1.12+, declared CF-{}",
+                ctx.cf_version
+            ),
+            Some("upgrade Conventions to CF-1.12"),
+        );
+    }
     if nsb.is_some() && nsd.is_some() {
         ctx.emit(
             "CF-QUANT-001",
@@ -1202,7 +1335,7 @@ fn check_quantization(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
             );
             return;
         };
-        let Some(qvar) = ctx.var_in_tree(var_path, target.trim()) else {
+        let Some((q_group_path, qvar)) = ctx.var_in_tree_with_group(var_path, target.trim()) else {
             ctx.emit(
                 "CF-QUANT-001",
                 CfVersion::CF_1_12,
@@ -1222,7 +1355,7 @@ fn check_quantization(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
                 "CF-QUANT-001",
                 CfVersion::CF_1_12,
                 Severity::Error,
-                ctx.loc(group_path, Some(&qvar.name), Some("algorithm")),
+                ctx.loc(&q_group_path, Some(&qvar.name), Some("algorithm")),
                 "quantization container variable must declare a valid 'algorithm' (bitgroom, bitround, digitround, or granular_bitround)",
                 None,
             ),
@@ -1232,7 +1365,7 @@ fn check_quantization(ctx: &mut LintCtx<'_>, group_path: &str, var_path: &str, v
                 "CF-QUANT-001",
                 CfVersion::CF_1_12,
                 Severity::Error,
-                ctx.loc(group_path, Some(&qvar.name), Some("implementation")),
+                ctx.loc(&q_group_path, Some(&qvar.name), Some("implementation")),
                 "quantization container variable is missing required 'implementation' attribute",
                 None,
             );
@@ -1335,8 +1468,11 @@ fn check_coord_monotonicity(
     let violation = if is_integer_dtype(&var.dtype) {
         match read_raw_integer_array(ctx.file, var_path) {
             Ok(arr) => {
-                let vals: Vec<i128> = (0..arr.len()).filter_map(|i| arr.get_i128(i)).collect();
-                check_strict_monotonic(&vals, |_| true)
+                let vals: Option<Vec<i128>> = (0..arr.len()).map(|i| arr.get_i128(i)).collect();
+                match vals {
+                    Some(v) => check_strict_monotonic(&v, |_| true),
+                    None => Some("failed to decode integer coordinate value".to_string()),
+                }
             }
             Err(err) => Some(format!("failed to read coordinate values: {err}")),
         }
@@ -1362,6 +1498,71 @@ fn check_coord_monotonicity(
             Some(
                 "sort coordinate values strictly ascending or descending without duplicates or NaN",
             ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::NcAttribute;
+
+    fn make_var(name: &str, dtype: NcType, attributes: Vec<NcAttribute>) -> NcVariable {
+        NcVariable {
+            name: name.to_string(),
+            dimensions: Vec::new(),
+            dtype,
+            attributes,
+            data_offset: 0,
+            _data_size: 0,
+            is_record_var: false,
+            record_size: 0,
+            chunk_shape: None,
+        }
+    }
+
+    #[test]
+    fn ancestor_lookup_reports_defining_group_path_and_split_rejects_extra_tokens() {
+        let gm = make_var("crs", NcType::Int, Vec::new());
+        let quant = make_var("qmeta", NcType::Int, Vec::new());
+        let data = make_var(
+            "tas",
+            NcType::Float,
+            vec![
+                NcAttribute {
+                    name: "grid_mapping".to_string(),
+                    value: NcAttrValue::Chars("crs".to_string()),
+                },
+                NcAttribute {
+                    name: "quantization".to_string(),
+                    value: NcAttrValue::Chars("qmeta".to_string()),
+                },
+            ],
+        );
+        let child = NcGroup {
+            name: "child".to_string(),
+            dimensions: Vec::new(),
+            variables: vec![data],
+            attributes: Vec::new(),
+            groups: Vec::new(),
+        };
+        let root = NcGroup {
+            name: "/".to_string(),
+            dimensions: Vec::new(),
+            variables: vec![gm, quant],
+            attributes: Vec::new(),
+            groups: vec![child],
+        };
+        let pairs = ancestor_group_paths(&root, "child/tas");
+        assert_eq!(pairs[0].0, "child");
+        assert_eq!(pairs[1].0, "");
+        assert_eq!(
+            split_standard_name("air_temperature status_flag"),
+            Some(("air_temperature", Some("status_flag")))
+        );
+        assert_eq!(
+            split_standard_name("air_temperature status_flag extra"),
+            None
         );
     }
 }

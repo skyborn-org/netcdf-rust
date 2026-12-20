@@ -72,6 +72,7 @@ _INT_FIELDS: frozenset[str] = frozenset(
     {
         "default_scan_io_workers",
         "default_max_open_files",
+        "nofile_headroom_divisor",
     }
 )
 
@@ -185,6 +186,7 @@ class PlannerPolicy:
     open_header_fraction: float = 0.125
     default_scan_io_workers: int = 8
     default_max_open_files: int = 256
+    nofile_headroom_divisor: int = 2
     mf_target_chunk_bytes: int = 16 * 1024**2
     default_write_batch_bytes: int = 32 * 1024**2
 
@@ -207,6 +209,7 @@ class PlannerPolicy:
             "knee_cap_min_bytes",
             "default_scan_io_workers",
             "default_max_open_files",
+            "nofile_headroom_divisor",
             "mf_target_chunk_bytes",
             "default_write_batch_bytes",
         ):

@@ -1300,6 +1300,7 @@ impl Dataset {
             max_bytes,
             max_slots,
             preemption,
+            ..ChunkCacheConfig::default()
         })?;
         self.chunk_cache = Arc::new(cache);
         Ok(())
@@ -5293,7 +5294,9 @@ fn unit_stride_chunk_overlap_plan(
 
     for d in 0..ndim {
         let chunk_start = chunk_offsets[d];
-        let chunk_end = (chunk_start + chunk_shape[d]).min(dataset_shape[d]);
+        let chunk_end = chunk_start
+            .saturating_add(chunk_shape[d])
+            .min(dataset_shape[d]);
         let dim = &resolved.dims[d];
         let overlap_start = chunk_start.max(dim.start);
         let overlap_end = chunk_end.min(dim.end);
@@ -5573,7 +5576,7 @@ fn collect_selected_chunk_indices(
         SmallVec::with_capacity(ndim);
     for d in 0..ndim {
         let chunk_start = chunk_offsets[d];
-        let chunk_end = (chunk_start + chunk_shape[d]).min(shape[d]);
+        let chunk_end = chunk_start.saturating_add(chunk_shape[d]).min(shape[d]);
         let dim = &resolved.dims[d];
         let sel_start = dim.start;
         let sel_end = dim.end;
@@ -5581,18 +5584,25 @@ fn collect_selected_chunk_indices(
         let mut indices: SmallVec<[(usize, usize); 8]> = SmallVec::new();
 
         let first_sel = if sel_start >= chunk_start {
-            sel_start
+            Some(sel_start)
         } else {
             let steps_to_skip = (chunk_start - sel_start).div_ceil(sel_step);
-            sel_start + steps_to_skip * sel_step
+            steps_to_skip
+                .checked_mul(sel_step)
+                .and_then(|off| sel_start.checked_add(off))
         };
 
-        let mut sel_idx = first_sel;
-        while sel_idx < sel_end && sel_idx < chunk_end {
-            let chunk_local = checked_usize(sel_idx - chunk_start, "chunk-local index")?;
-            let result_dim_idx = checked_usize((sel_idx - dim.start) / sel_step, "result index")?;
-            indices.push((chunk_local, result_dim_idx));
-            sel_idx += sel_step;
+        if let Some(mut sel_idx) = first_sel {
+            while sel_idx < sel_end && sel_idx < chunk_end {
+                let chunk_local = checked_usize(sel_idx - chunk_start, "chunk-local index")?;
+                let result_dim_idx =
+                    checked_usize((sel_idx - dim.start) / sel_step, "result index")?;
+                indices.push((chunk_local, result_dim_idx));
+                let Some(next) = sel_idx.checked_add(sel_step) else {
+                    break;
+                };
+                sel_idx = next;
+            }
         }
         dim_indices.push(indices);
     }
@@ -6667,5 +6677,52 @@ mod tests {
             out,
             (0u16..8).flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn strided_chunk_overlap_handles_extreme_steps_without_overflow() {
+        let max_step = ResolvedSelection {
+            dims: vec![ResolvedSelectionDim {
+                start: 0,
+                end: 4,
+                step: u64::MAX,
+                count: 1,
+            }],
+            result_shape: vec![1],
+            result_elements: 1,
+        };
+        let first_chunk = collect_selected_chunk_indices(&[0], &[2], &[4], &max_step, 1).unwrap();
+        assert_eq!(first_chunk[0].as_slice(), &[(0, 0)]);
+        let second_chunk = collect_selected_chunk_indices(&[2], &[2], &[4], &max_step, 1).unwrap();
+        assert!(second_chunk[0].is_empty());
+
+        let near_max_step = ResolvedSelection {
+            dims: vec![ResolvedSelectionDim {
+                start: 1,
+                end: 4,
+                step: u64::MAX - 1,
+                count: 1,
+            }],
+            result_shape: vec![1],
+            result_elements: 1,
+        };
+        let skipped = collect_selected_chunk_indices(&[2], &[2], &[4], &near_max_step, 1).unwrap();
+        assert!(skipped[0].is_empty());
+
+        let unit = ResolvedSelection {
+            dims: vec![ResolvedSelectionDim {
+                start: u64::MAX - 2,
+                end: u64::MAX,
+                step: 1,
+                count: 2,
+            }],
+            result_shape: vec![2],
+            result_elements: 2,
+        };
+        let (counts, local_start, result_start) =
+            unit_stride_chunk_overlap_plan(&[u64::MAX - 1], &[4], &[u64::MAX], &unit).unwrap();
+        assert_eq!(counts, vec![1]);
+        assert_eq!(local_start, vec![0]);
+        assert_eq!(result_start, vec![1]);
     }
 }

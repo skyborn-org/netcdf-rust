@@ -169,6 +169,11 @@ fn policy_from_py(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PlannerPolicy> {
     )?;
     extract_policy_field(
         &dict,
+        "nofile_headroom_divisor",
+        &mut policy.nofile_headroom_divisor,
+    )?;
+    extract_policy_field(
+        &dict,
         "mf_target_chunk_bytes",
         &mut policy.mf_target_chunk_bytes,
     )?;

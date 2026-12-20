@@ -841,17 +841,10 @@ impl Storage for BlockCacheStorage {
         let mut written = 0usize;
         for block_index in first_block..=last_block {
             let block = self.read_block(block_index)?;
-            let block_start = block_index
-                .checked_mul(block_size)
-                .ok_or(Error::OffsetOutOfBounds(offset))?;
-            let copy_start = offset.max(block_start);
-            let copy_end = end.min(block_start + block.len() as u64);
-            let src_start = usize::try_from(copy_start - block_start)
-                .map_err(|_| Error::OffsetOutOfBounds(offset))?;
-            let copy_len = usize::try_from(copy_end - copy_start)
-                .map_err(|_| Error::OffsetOutOfBounds(offset))?;
+            let (src_start, copy_len) =
+                self.block_copy_span(block_index, block.len(), offset, end, last_block)?;
             // SAFETY: `written + copy_len <= dst.len()` and `src_start + copy_len <= block.len()`
-            // because `end <= self.len()` and blocks are non-overlapping; buffers are distinct.
+            // because `end <= self.len()`, blocks are non-overlapping, and buffers are distinct.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     block[src_start..src_start + copy_len].as_ptr(),
@@ -861,11 +854,54 @@ impl Storage for BlockCacheStorage {
             }
             written += copy_len;
         }
-        Ok(())
+        Self::verify_complete_read(offset, written, dst.len())
     }
 }
 
 impl BlockCacheStorage {
+    fn block_copy_span(
+        &self,
+        block_index: u64,
+        block_len: usize,
+        offset: u64,
+        end: u64,
+        last_block: u64,
+    ) -> Result<(usize, usize)> {
+        let block_size = self.block_size.get() as u64;
+        let block_start = block_index
+            .checked_mul(block_size)
+            .ok_or(Error::OffsetOutOfBounds(offset))?;
+        let block_end = block_start
+            .checked_add(block_len as u64)
+            .ok_or(Error::OffsetOutOfBounds(offset))?;
+        let copy_start = offset.max(block_start);
+        let expected_end = end.min(block_start.saturating_add(block_size));
+        let copy_end = expected_end.min(block_end);
+        if copy_end < copy_start || (block_index < last_block && block_end < expected_end) {
+            return Err(Error::UnexpectedEof {
+                offset: block_end,
+                needed: expected_end.saturating_sub(copy_start),
+                available: copy_end.saturating_sub(copy_start),
+            });
+        }
+        let src_start = usize::try_from(copy_start - block_start)
+            .map_err(|_| Error::OffsetOutOfBounds(offset))?;
+        let copy_len =
+            usize::try_from(copy_end - copy_start).map_err(|_| Error::OffsetOutOfBounds(offset))?;
+        Ok((src_start, copy_len))
+    }
+
+    fn verify_complete_read(offset: u64, written: usize, expected: usize) -> Result<()> {
+        if written != expected {
+            return Err(Error::UnexpectedEof {
+                offset: offset.saturating_add(written as u64),
+                needed: expected as u64,
+                available: written as u64,
+            });
+        }
+        Ok(())
+    }
+
     fn copy_blocks_into(
         &self,
         offset: u64,
@@ -874,24 +910,16 @@ impl BlockCacheStorage {
         last_block: u64,
         output: &mut [u8],
     ) -> Result<()> {
-        let block_size = self.block_size.get() as u64;
         let mut written = 0usize;
         for block_index in first_block..=last_block {
             let block = self.read_block(block_index)?;
-            let block_start = block_index
-                .checked_mul(block_size)
-                .ok_or(Error::OffsetOutOfBounds(offset))?;
-            let copy_start = offset.max(block_start);
-            let copy_end = end.min(block_start + block.len() as u64);
-            let src_start = usize::try_from(copy_start - block_start)
-                .map_err(|_| Error::OffsetOutOfBounds(offset))?;
-            let copy_len = usize::try_from(copy_end - copy_start)
-                .map_err(|_| Error::OffsetOutOfBounds(offset))?;
+            let (src_start, copy_len) =
+                self.block_copy_span(block_index, block.len(), offset, end, last_block)?;
             output[written..written + copy_len]
                 .copy_from_slice(&block[src_start..src_start + copy_len]);
             written += copy_len;
         }
-        Ok(())
+        Self::verify_complete_read(offset, written, output.len())
     }
 }
 
@@ -1165,5 +1193,41 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(storage.stats().misses, 1);
         assert_eq!(storage.stats().hits, 7);
+    }
+
+    #[test]
+    fn block_cache_rejects_short_backing_block_on_uninit_and_init_reads() {
+        struct ShortBlockStorage {
+            declared_len: u64,
+            returned_len: usize,
+        }
+
+        impl Storage for ShortBlockStorage {
+            fn len(&self) -> u64 {
+                self.declared_len
+            }
+
+            fn read_range(&self, _offset: u64, _len: usize) -> Result<StorageBuffer> {
+                Ok(StorageBuffer::from_vec(vec![0xAB; self.returned_len]))
+            }
+        }
+
+        let inner = Arc::new(ShortBlockStorage {
+            declared_len: 16,
+            returned_len: 4,
+        });
+        let cache = BlockCacheStorage::new(inner, 8, 2);
+        let mut uninit = vec![MaybeUninit::<u8>::uninit(); 12];
+        assert!(matches!(
+            cache.read_range_into_uninit(0, &mut uninit),
+            Err(Error::UnexpectedEof { .. })
+        ));
+        let mut init = vec![0u8; 12];
+        assert!(matches!(
+            cache.read_range_into(0, &mut init),
+            Err(Error::UnexpectedEof { .. })
+        ));
+        assert!(BlockCacheStorage::verify_complete_read(0, 4, 12).is_err());
+        assert!(BlockCacheStorage::verify_complete_read(0, 12, 12).is_ok());
     }
 }

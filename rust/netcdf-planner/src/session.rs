@@ -21,10 +21,6 @@ use crate::sys_probe::{
 use crate::thread_pool::{current_scoped_threads, run_with_resolved};
 use crate::{PlannerError, Result};
 
-/// Fraction of soft `RLIMIT_NOFILE` reserved for pooled NetCDF handles so
-/// Python, Dask, stdout/stderr, and sockets keep ample descriptor headroom.
-const NOFILE_HEADROOM_DIVISOR: usize = 2;
-
 /// Resolved resource budget governing a [`PlannedSession`] scope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourceBudget {
@@ -347,17 +343,13 @@ impl PlannedSession {
         lock_state(&self.state).mem.clone()
     }
 
-    /// Refresh live OS memory and cooperative ledger state (no-op when overrides are pinned).
-    pub fn refresh_state(&self) {
-        let mut st = lock_state(&self.state);
+    fn refresh_locked_state(&self, st: &mut SessionState, ledger_dir_override: Option<&Path>) {
         if self.mem_override.is_none() {
             st.mem = probe_system_memory();
         }
-        if let Some(dir) = self.budget.ledger_dir.as_deref() {
+        if let Some(dir) = ledger_dir_override.or(self.budget.ledger_dir.as_deref()) {
             let exclude = st.lease.as_ref().map(CooperativeHostLease::path);
-            if let Some(snap) = load_ledger_snapshot(Some(dir), exclude) {
-                st.ledger = Some(snap);
-            }
+            st.ledger = load_ledger_snapshot(Some(dir), exclude);
         }
         let ledger_bytes = st.ledger.as_ref().map_or(0, |l| l.reserved_bytes);
         let ledger_cpus = st.ledger.as_ref().map_or(0, |l| l.reserved_cpus);
@@ -382,6 +374,12 @@ impl PlannedSession {
         st.telemetry.ledger_reserved_cpus = ledger_cpus;
     }
 
+    /// Refresh live OS memory and cooperative ledger state (no-op when overrides are pinned).
+    pub fn refresh_state(&self) {
+        let mut st = lock_state(&self.state);
+        self.refresh_locked_state(&mut st, None);
+    }
+
     /// Acquire and retain a cross-process cooperative host lease on this session.
     ///
     /// Own-lease reservations are excluded when refreshing the ledger so the
@@ -397,6 +395,7 @@ impl PlannedSession {
         let path = lease.path().to_path_buf();
         let mut st = lock_state(&self.state);
         st.lease = Some(lease);
+        self.refresh_locked_state(&mut st, dir);
         Ok(path)
     }
 
@@ -444,6 +443,12 @@ impl PlannedSession {
         auto_stream_override: Option<AutoStreamMode>,
     ) -> Result<WavefrontPlan> {
         let mut st = lock_state(&self.state);
+        // `st.budget_cpus` already excludes `ledger.reserved_cpus`, so pass a
+        // zero-CPU ledger clone to preserve byte deductions without subtracting CPUs twice.
+        let net_ledger = st.ledger.as_ref().map(|l| CooperativeLedgerSnapshot {
+            reserved_cpus: 0,
+            ..l.clone()
+        });
         let req = WavefrontRequest {
             shape,
             source_chunks,
@@ -459,7 +464,7 @@ impl PlannedSession {
             num_workers: self.budget.num_workers,
             threads_per_worker: self.budget.num_threads.map(|t| t.min(st.budget_cpus)),
             auto_stream: auto_stream_override.unwrap_or(self.budget.auto_stream),
-            ledger: st.ledger.as_ref(),
+            ledger: net_ledger.as_ref(),
             policy: self.budget.policy,
             mem_override: self.mem_override.as_ref(),
             alloc_cpus_override: Some(st.budget_cpus),
@@ -560,7 +565,8 @@ impl PlannedSession {
             .max(1);
         let mut max_open_files = base_cap.min(n_files).max(1);
         if let Some(soft_nofile) = req.rlimit_nofile.or_else(probe_rlimit_nofile) {
-            let safe_nofile = (soft_nofile / NOFILE_HEADROOM_DIVISOR).max(1);
+            let safe_nofile =
+                (soft_nofile / self.budget.policy.nofile_headroom_divisor.max(1)).max(1);
             if max_open_files > safe_nofile {
                 warnings.push(format!(
                     "Clamping max_open_files from {max_open_files} to {safe_nofile} for RLIMIT_NOFILE ({soft_nofile})."
@@ -579,12 +585,8 @@ impl PlannedSession {
             u64::MAX,
             &self.budget.policy,
         );
-        let total_cache_u128 = if eff_max_mem.is_some() {
-            u128::from(limits.max_chunk_bytes)
-                .min(u128::try_from(req.chunk_cache_bytes).unwrap_or(u128::MAX))
-        } else {
-            u128::try_from(req.chunk_cache_bytes).unwrap_or(u128::MAX)
-        };
+        let total_cache_u128 = u128::from(limits.max_chunk_bytes)
+            .min(u128::try_from(req.chunk_cache_bytes).unwrap_or(u128::MAX));
         let total_chunk_cache_bytes = usize_from_u128_clamped(total_cache_u128);
         let per_file_chunk_cache_bytes = total_chunk_cache_bytes / max_open_files.max(1);
         let per_file_chunk_cache_slots = if per_file_chunk_cache_bytes == 0 {
@@ -818,6 +820,7 @@ impl PlannedSession {
 
     /// Execute `f` inside this session's scoped Rayon pool, clamped to `budget_cpus`.
     pub fn execute<R: Send>(&self, threads: Option<usize>, f: impl FnOnce() -> R + Send) -> R {
+        assert_ne!(threads, Some(0), "threads must be positive");
         let cap = self.budget_cpus().max(1);
         let requested = threads
             .or(self.budget.num_threads)

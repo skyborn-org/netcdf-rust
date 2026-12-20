@@ -26,6 +26,7 @@ const DEFAULT_OPEN_CHUNK_FRACTION: f64 = 0.25;
 const DEFAULT_OPEN_HEADER_FRACTION: f64 = 0.125;
 const DEFAULT_SCAN_IO_WORKERS: usize = 8;
 const DEFAULT_MAX_OPEN_FILES: usize = 256;
+const DEFAULT_NOFILE_HEADROOM_DIVISOR: usize = 2;
 const DEFAULT_MF_TARGET_CHUNK_BYTES: u64 = 16 * MIB;
 const DEFAULT_WRITE_BATCH_BYTES: u64 = 32 * MIB;
 
@@ -53,6 +54,7 @@ pub struct PlannerPolicy {
     pub open_header_fraction: f64,
     pub default_scan_io_workers: usize,
     pub default_max_open_files: usize,
+    pub nofile_headroom_divisor: usize,
     pub mf_target_chunk_bytes: u64,
     pub default_write_batch_bytes: u64,
 }
@@ -80,6 +82,7 @@ impl Default for PlannerPolicy {
             open_header_fraction: DEFAULT_OPEN_HEADER_FRACTION,
             default_scan_io_workers: DEFAULT_SCAN_IO_WORKERS,
             default_max_open_files: DEFAULT_MAX_OPEN_FILES,
+            nofile_headroom_divisor: DEFAULT_NOFILE_HEADROOM_DIVISOR,
             mf_target_chunk_bytes: DEFAULT_MF_TARGET_CHUNK_BYTES,
             default_write_batch_bytes: DEFAULT_WRITE_BATCH_BYTES,
         }
@@ -128,6 +131,7 @@ impl PlannerPolicy {
         for (name, val) in [
             ("default_scan_io_workers", self.default_scan_io_workers),
             ("default_max_open_files", self.default_max_open_files),
+            ("nofile_headroom_divisor", self.nofile_headroom_divisor),
         ] {
             if val == 0 {
                 return Err(PlannerError::InvalidArgument(format!(
