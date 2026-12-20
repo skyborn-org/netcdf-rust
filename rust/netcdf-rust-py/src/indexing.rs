@@ -583,10 +583,13 @@ fn bucket_worker_count(total: usize, threads: Option<usize>) -> usize {
         .min(total)
 }
 
+type SlabReader<'a, T> =
+    dyn Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Sync + 'a;
+
 fn fetch_slabs_bounded<T: Send>(
     selections: &[NcSliceInfo],
     workers: usize,
-    read_slab: &(impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Sync),
+    read_slab: &SlabReader<'_, T>,
     threads: Option<usize>,
 ) -> PyResult<Vec<ArrayD<T>>> {
     if workers <= 1 || selections.len() <= 1 {
@@ -687,19 +690,14 @@ pub(crate) fn iterate_buckets_outer<T: ScatterScalar + Send>(
     plans: &[AxisPlan],
     out: &mut ArrayD<T>,
     threads: Option<usize>,
-    read_slab: &(impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Sync),
+    read_slab: &(dyn Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Sync),
 ) -> PyResult<()> {
     iterate_buckets_outer_with_threads(plans, out, threads, &|sel, t| {
         netcdf_planner::run_with_resolved(t, || read_slab(sel))
     })
 }
 
-fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
-    plans: &[AxisPlan],
-    out: &mut ArrayD<T>,
-    threads: Option<usize>,
-    read_slab: &(impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Sync),
-) -> PyResult<()> {
+fn build_outer_bucket_jobs(plans: &[AxisPlan]) -> PyResult<(Vec<OuterBucketJob>, usize)> {
     let bucket_counts: Vec<usize> = plans.iter().map(|p| p.elem_buckets.len()).collect();
     let total_combos = bucket_counts
         .iter()
@@ -752,7 +750,32 @@ fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
             local_lists,
         });
     }
+    Ok((jobs, kept_count))
+}
 
+fn build_outer_axis_plans(
+    axes: &[AxisSelection],
+    chunk_shape: Option<&[u64]>,
+) -> PyResult<Vec<AxisPlan>> {
+    axes.iter()
+        .enumerate()
+        .map(|(i, sel)| {
+            let chunk_len = chunk_shape
+                .and_then(|cs| cs.get(i))
+                .and_then(|&c| usize::try_from(c).ok());
+            build_axis_plan(sel, chunk_len)
+        })
+        .collect()
+}
+
+#[inline(never)]
+fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
+    plans: &[AxisPlan],
+    out: &mut ArrayD<T>,
+    threads: Option<usize>,
+    read_slab: &SlabReader<'_, T>,
+) -> PyResult<()> {
+    let (jobs, kept_count) = build_outer_bucket_jobs(plans)?;
     let workers = bucket_worker_count(jobs.len(), threads);
     let out_strides = row_major_strides(out.shape());
     let batch_size = workers.max(1);
@@ -804,18 +827,19 @@ pub(crate) fn read_outer_with_reader<'py, T>(
 where
     T: ScatterScalar + Default + Send,
 {
-    read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, |sel, t| {
+    read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, &|sel, t| {
         netcdf_planner::run_with_resolved(t, || read_slab(sel))
     })
 }
 
+#[inline(never)]
 pub(crate) fn read_outer_with_threads<'py, T>(
     py: Python<'py>,
     axes: &[AxisSelection],
     out_shape: &[usize],
     chunk_shape: Option<&[u64]>,
     threads: Option<usize>,
-    read_slab: impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
+    read_slab: &SlabReader<'_, T>,
 ) -> PyResult<ArrayD<T>>
 where
     T: ScatterScalar + Default + Send,
@@ -833,22 +857,13 @@ where
         return Ok(arr);
     }
 
-    let plans: Vec<AxisPlan> = axes
-        .iter()
-        .enumerate()
-        .map(|(i, sel)| {
-            let chunk_len = chunk_shape
-                .and_then(|cs| cs.get(i))
-                .and_then(|&c| usize::try_from(c).ok());
-            build_axis_plan(sel, chunk_len)
-        })
-        .collect::<PyResult<_>>()?;
-
+    let plans = build_outer_axis_plans(axes, chunk_shape)?;
     let mut out = ArrayD::<T>::default(IxDyn(out_shape));
-    py.detach(|| iterate_buckets_outer_with_threads(&plans, &mut out, threads, &read_slab))?;
+    py.detach(|| iterate_buckets_outer_with_threads(&plans, &mut out, threads, read_slab))?;
     Ok(out)
 }
 
+#[inline(never)]
 pub(crate) fn read_outer_typed<'py, T>(
     py: Python<'py>,
     file: &Arc<NcFile>,
@@ -872,9 +887,10 @@ where
     }
     let file_ref = Arc::clone(file);
     let path_ref = full_path;
-    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, move |sel, t| {
+    let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
         read_slab_generic::<T>(&file_ref, &path_ref, sel, t)
-    })?;
+    };
+    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -889,23 +905,27 @@ pub(crate) fn read_outer_char<'py>(
 ) -> PyResult<Py<PyAny>> {
     let file_ref = Arc::clone(file);
     let path_ref = full_path;
-    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, move |sel, t| {
-        read_char_slab(&file_ref, &path_ref, sel, t)
-    })?;
+    let reader =
+        move |sel: &NcSliceInfo, t: Option<usize>| read_char_slab(&file_ref, &path_ref, sel, t);
+    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
-/// Read vectorized selection by grouping points by chunk bucket so each touched chunk is read once.
-fn read_vectorized_with_threads<'py, T>(
-    py: Python<'py>,
-    plan: &VectorizedPlan,
+struct VectorizedDispatch<'a> {
+    vec_spans: Vec<Vec<(usize, usize)>>,
+    vec_raw_axes: Vec<usize>,
+    slice_axes_meta: Vec<(usize, usize, usize, bool)>,
+    vec_strides: Vec<usize>,
+    out_strides: Vec<usize>,
+    slice_total: usize,
+    jobs: Vec<(Vec<usize>, Vec<usize>, NcSliceInfo)>,
+    vec_indices: Vec<&'a [usize]>,
+}
+
+fn prepare_vectorized_dispatch<'a>(
+    plan: &'a VectorizedPlan,
     chunk_shape: Option<&[u64]>,
-    threads: Option<usize>,
-    read_slab: impl Fn(&NcSliceInfo, Option<usize>) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
-) -> PyResult<ArrayD<T>>
-where
-    T: ScatterScalar + Default + Send,
-{
+) -> PyResult<VectorizedDispatch<'a>> {
     let VectorizedPlan {
         axes,
         out_shape,
@@ -915,10 +935,6 @@ where
     } = plan;
     let insert_pos = *insert_pos;
     let vec_len = *vec_len;
-    if out_shape.contains(&0) {
-        return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
-    }
-    // Map each vectorized axis to its chunk spans and each point to a bucket tuple.
     let mut vec_spans: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut vec_raw_axes: Vec<usize> = Vec::new();
     for (ax_i, ax) in axes.iter().enumerate() {
@@ -1019,26 +1035,55 @@ where
         jobs.push((bucket_key, pts, NcSliceInfo { selections: elems }));
     }
 
-    let vec_indices: Vec<&[usize]> = vec_raw_axes
+    let vec_indices: Vec<&'a [usize]> = vec_raw_axes
         .iter()
         .map(|&ax_i| match &axes[ax_i] {
             VecAxis::VecIndex(vals) => Ok(vals.as_slice()),
             _ => Err(PyRuntimeError::new_err("expected vectorized axis")),
         })
         .collect::<PyResult<_>>()?;
-    let mut out = ArrayD::<T>::default(IxDyn(out_shape));
-    let workers = bucket_worker_count(jobs.len(), threads);
+
+    Ok(VectorizedDispatch {
+        vec_spans,
+        vec_raw_axes,
+        slice_axes_meta,
+        vec_strides,
+        out_strides,
+        slice_total,
+        jobs,
+        vec_indices,
+    })
+}
+
+/// Read vectorized selection by grouping points by chunk bucket so each touched chunk is read once.
+#[inline(never)]
+fn read_vectorized_with_threads<'py, T>(
+    py: Python<'py>,
+    plan: &VectorizedPlan,
+    chunk_shape: Option<&[u64]>,
+    threads: Option<usize>,
+    read_slab: &SlabReader<'_, T>,
+) -> PyResult<ArrayD<T>>
+where
+    T: ScatterScalar + Default + Send,
+{
+    if plan.out_shape.contains(&0) {
+        return Ok(ArrayD::<T>::default(IxDyn(&plan.out_shape)));
+    }
+    let dispatch = prepare_vectorized_dispatch(plan, chunk_shape)?;
+    let mut out = ArrayD::<T>::default(IxDyn(&plan.out_shape));
+    let workers = bucket_worker_count(dispatch.jobs.len(), threads);
     let batch_size = workers.max(1);
     let mut sels = Vec::with_capacity(batch_size);
-    let mut vec_span_starts = vec![0usize; vec_raw_axes.len()];
+    let mut vec_span_starts = vec![0usize; dispatch.vec_raw_axes.len()];
     py.detach(|| -> PyResult<()> {
-        for job_batch in jobs.chunks(batch_size) {
+        for job_batch in dispatch.jobs.chunks(batch_size) {
             sels.clear();
             sels.extend(job_batch.iter().map(|(_, _, sel)| sel.clone()));
-            let slabs = fetch_slabs_bounded(&sels, workers, &read_slab, threads)?;
+            let slabs = fetch_slabs_bounded(&sels, workers, read_slab, threads)?;
             for ((bucket_key, pts, _), slab) in job_batch.iter().zip(slabs) {
                 for (k, start_slot) in vec_span_starts.iter_mut().enumerate() {
-                    *start_slot = vec_spans[k][bucket_key[k]].0;
+                    *start_slot = dispatch.vec_spans[k][bucket_key[k]].0;
                 }
                 let slab_strides = row_major_strides(slab.shape());
                 if let (Some(slab_slice), Some(out_slice)) = (slab.as_slice(), out.as_slice_mut()) {
@@ -1046,30 +1091,30 @@ where
                         slab_slice,
                         out_slice,
                         &slab_strides,
-                        &out_strides,
-                        &vec_strides,
-                        insert_pos,
-                        &vec_raw_axes,
-                        &vec_indices,
+                        &dispatch.out_strides,
+                        &dispatch.vec_strides,
+                        plan.insert_pos,
+                        &dispatch.vec_raw_axes,
+                        &dispatch.vec_indices,
                         &vec_span_starts,
                         pts,
-                        &slice_axes_meta,
-                        slice_total,
+                        &dispatch.slice_axes_meta,
+                        dispatch.slice_total,
                     );
                 } else {
                     scatter_vectorized_bucket_indexed(
                         &slab,
                         &mut out,
-                        axes.len(),
-                        out_shape.len(),
-                        &vec_strides,
-                        insert_pos,
-                        &vec_raw_axes,
-                        &vec_indices,
+                        plan.axes.len(),
+                        plan.out_shape.len(),
+                        &dispatch.vec_strides,
+                        plan.insert_pos,
+                        &dispatch.vec_raw_axes,
+                        &dispatch.vec_indices,
                         &vec_span_starts,
                         pts,
-                        &slice_axes_meta,
-                        slice_total,
+                        &dispatch.slice_axes_meta,
+                        dispatch.slice_total,
                     );
                 }
             }
@@ -1079,6 +1124,7 @@ where
     Ok(out)
 }
 
+#[inline(never)]
 pub(crate) fn read_vectorized_typed<'py, T>(
     py: Python<'py>,
     target: VarReadTarget<'_>,
@@ -1090,10 +1136,10 @@ where
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;
     let threads = target.threads;
-    let arr =
-        read_vectorized_with_threads(py, plan, target.chunk_shape, threads, move |sel, t| {
-            read_slab_generic::<T>(&file_ref, &path_ref, sel, t)
-        })?;
+    let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
+        read_slab_generic::<T>(&file_ref, &path_ref, sel, t)
+    };
+    let arr = read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1105,10 +1151,9 @@ pub(crate) fn read_vectorized_char<'py>(
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;
     let threads = target.threads;
-    let arr =
-        read_vectorized_with_threads(py, plan, target.chunk_shape, threads, move |sel, t| {
-            read_char_slab(&file_ref, &path_ref, sel, t)
-        })?;
+    let reader =
+        move |sel: &NcSliceInfo, t: Option<usize>| read_char_slab(&file_ref, &path_ref, sel, t);
+    let arr = read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1127,25 +1172,19 @@ pub(crate) fn read_outer_object<'py>(
     let threads = target.threads;
     match dtype {
         NcType::String => {
-            let arr = read_outer_with_threads(
-                py,
-                axes,
-                out_shape,
-                target.chunk_shape,
-                threads,
-                move |sel, t| read_strings_slab(&file_cloned, &full_path, sel, t),
-            )?;
+            let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
+                read_strings_slab(&file_cloned, &full_path, sel, t)
+            };
+            let arr =
+                read_outer_with_threads(py, axes, out_shape, target.chunk_shape, threads, &reader)?;
             array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
         }
         _ => {
-            let values = read_outer_with_threads(
-                py,
-                axes,
-                out_shape,
-                target.chunk_shape,
-                threads,
-                move |sel, t| read_user_defined_slab(&file_cloned, &full_path, sel, t),
-            )?;
+            let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
+                read_user_defined_slab(&file_cloned, &full_path, sel, t)
+            };
+            let values =
+                read_outer_with_threads(py, axes, out_shape, target.chunk_shape, threads, &reader)?;
             array_to_object_py(py, &values, |v| match v {
                 Some(inner) => typed_value_to_py(py, inner, dtype),
                 None => Err(PyRuntimeError::new_err(
@@ -1170,23 +1209,18 @@ pub(crate) fn read_vectorized_object<'py>(
     let threads = target.threads;
     match dtype {
         NcType::String => {
-            let arr = read_vectorized_with_threads(
-                py,
-                plan,
-                target.chunk_shape,
-                threads,
-                move |sel, t| read_strings_slab(&file_cloned, &full_path, sel, t),
-            )?;
+            let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
+                read_strings_slab(&file_cloned, &full_path, sel, t)
+            };
+            let arr = read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
             array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
         }
         _ => {
-            let values = read_vectorized_with_threads(
-                py,
-                plan,
-                target.chunk_shape,
-                threads,
-                move |sel, t| read_user_defined_slab(&file_cloned, &full_path, sel, t),
-            )?;
+            let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
+                read_user_defined_slab(&file_cloned, &full_path, sel, t)
+            };
+            let values =
+                read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
             array_to_object_py(py, &values, |v| match v {
                 Some(inner) => typed_value_to_py(py, inner, dtype),
                 None => Err(PyRuntimeError::new_err(

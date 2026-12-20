@@ -473,6 +473,249 @@ enum WaveJobKind {
     },
 }
 
+struct ChunkedDest<'a> {
+    ptr: *mut u8,
+    len: usize,
+    strides: Option<&'a [usize]>,
+    remap: Option<(usize, &'a [usize])>,
+}
+
+fn chunked_dest_raw(dest: &FileDest, out_buf: SendOutPtr, elem_bytes: usize) -> ChunkedDest<'_> {
+    match dest {
+        FileDest::Direct {
+            elem_offset,
+            elem_len,
+        } => {
+            let boff = elem_offset * elem_bytes;
+            let blen = elem_len * elem_bytes;
+            ChunkedDest {
+                // SAFETY: bounds checked by `out_elems` calculation.
+                ptr: unsafe { out_buf.ptr.add(boff) },
+                len: blen,
+                strides: None,
+                remap: None,
+            }
+        }
+        FileDest::Mapped {
+            axis,
+            out_map,
+            dst_strides,
+        } => ChunkedDest {
+            ptr: out_buf.ptr,
+            len: out_buf.byte_len,
+            strides: Some(dst_strides.as_slice()),
+            remap: Some((*axis, out_map.as_slice())),
+        },
+    }
+}
+
+struct ConcatTypeOps {
+    elem_bytes: usize,
+    prepare_plan: fn(
+        &NcFile,
+        &str,
+        &NcSliceInfo,
+        u64,
+        u64,
+    ) -> netcdf_reader::Result<Option<(Dataset, ChunkSlicePlan)>>,
+    fill_uninit_direct: fn(&ChunkSlicePlan, SendOutPtr, usize, usize, bool) -> PyResult<()>,
+    fill_slice_default: fn(SendOutPtr, usize, usize),
+    fill_mapped:
+        fn(Option<&ChunkSlicePlan>, SendOutPtr, usize, &[usize], &[usize], usize, &[usize]),
+    read_fallback_direct: fn(&NcFile, &str, &NcSliceInfo, SendOutPtr, usize, usize) -> PyResult<()>,
+    read_fallback_scatter: fn(
+        &NcFile,
+        &str,
+        &[AxisSelection],
+        &[usize],
+        SendOutPtr,
+        &[usize],
+        &[usize],
+        Option<usize>,
+        &[(usize, usize)],
+    ) -> PyResult<()>,
+}
+
+fn concat_type_ops<T>() -> ConcatTypeOps
+where
+    T: NcReadable + ScatterScalar + Copy + Default + Send + Sync,
+{
+    fn fill_uninit_direct<T: NcReadable + Copy + Send + Sync>(
+        plan: &ChunkSlicePlan,
+        out_buf: SendOutPtr,
+        elem_offset: usize,
+        elem_len: usize,
+        parallel: bool,
+    ) -> PyResult<()> {
+        // SAFETY: `out_buf` originates from an aligned `Vec<MaybeUninit<T>>` of length
+        // `out_elems`, and `[elem_offset, elem_offset + elem_len)` is bounds-checked and
+        // disjoint from all other jobs in the wave.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                out_buf.ptr.cast::<MaybeUninit<T>>().add(elem_offset),
+                elem_len,
+            )
+        };
+        plan.fill_uninit_slice(dst, parallel)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn fill_slice_default<T: Copy + Default>(
+        out_buf: SendOutPtr,
+        elem_offset: usize,
+        elem_len: usize,
+    ) {
+        // SAFETY: same alignment, bounds, and disjointness guarantees as `fill_uninit_direct`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                out_buf.ptr.cast::<MaybeUninit<T>>().add(elem_offset),
+                elem_len,
+            )
+        };
+        dst.fill(MaybeUninit::new(T::default()));
+    }
+
+    fn fill_mapped<T: NcReadable + Copy + Default>(
+        plan: Option<&ChunkSlicePlan>,
+        out_buf: SendOutPtr,
+        out_elems: usize,
+        out_shape: &[usize],
+        out_strides: &[usize],
+        c_ax: usize,
+        out_map: &[usize],
+    ) {
+        let fill_val = plan.map_or_else(T::default, ChunkSlicePlan::decode_fill_value::<T>);
+        // SAFETY: `out_buf` originates from an aligned `Vec<MaybeUninit<T>>` of length
+        // `out_elems`, and mapped coordinates are disjoint from all other writers.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(out_buf.ptr.cast::<MaybeUninit<T>>(), out_elems)
+        };
+        fill_mapped_slots(dst, out_shape, out_strides, c_ax, out_map, fill_val);
+    }
+
+    fn read_fallback_direct<T: NcReadable>(
+        file: &NcFile,
+        full_path: &str,
+        sl_info: &NcSliceInfo,
+        out_buf: SendOutPtr,
+        elem_offset: usize,
+        elem_len: usize,
+    ) -> PyResult<()> {
+        // SAFETY: region was pre-initialized with `T::default()` via `fill_slice_default`
+        // and is disjoint from every other job.
+        let dst_slice = unsafe {
+            std::slice::from_raw_parts_mut(out_buf.ptr.cast::<T>().add(elem_offset), elem_len)
+        };
+        file.read_variable_slice_into::<T>(full_path, sl_info, dst_slice)
+            .map_err(nc_err_to_py)
+    }
+
+    fn read_fallback_scatter<T: NcReadable + ScatterScalar + Copy + Default + Send + Sync>(
+        file: &NcFile,
+        full_path: &str,
+        local_axes: &[AxisSelection],
+        local_shape: &[usize],
+        out_buf: SendOutPtr,
+        out_shape: &[usize],
+        out_strides: &[usize],
+        out_c_ax: Option<usize>,
+        mapping: &[(usize, usize)],
+    ) -> PyResult<()> {
+        let piece = MfNcStore::read_local_fallback::<T>(file, full_path, local_axes, local_shape)?;
+        // SAFETY: `mapping` writes strictly disjoint `out_pos` slots.
+        unsafe {
+            scatter_piece_into_ptr(
+                &piece,
+                out_buf.ptr,
+                out_buf.byte_len,
+                out_shape,
+                out_strides,
+                out_c_ax,
+                mapping,
+            )
+        }
+        .map_err(nc_err_to_py)
+    }
+
+    ConcatTypeOps {
+        elem_bytes: std::mem::size_of::<T>(),
+        prepare_plan: NcFile::prepare_chunk_slice_plan::<T>,
+        fill_uninit_direct: fill_uninit_direct::<T>,
+        fill_slice_default: fill_slice_default::<T>,
+        fill_mapped: fill_mapped::<T>,
+        read_fallback_direct: read_fallback_direct::<T>,
+        read_fallback_scatter: read_fallback_scatter::<T>,
+    }
+}
+
+struct ConcatContext {
+    touched: Vec<(usize, Vec<(usize, usize)>)>,
+    out_c_ax: Option<usize>,
+    drop_concat: bool,
+    out_elems: usize,
+    out_strides: Vec<usize>,
+    out_byte_len: usize,
+    rev_non_concat: Vec<usize>,
+    flat_threads: usize,
+    parallel: bool,
+    may_use_pipeline: bool,
+    max_gap_bytes: u64,
+    max_span_bytes: u64,
+    per_file_ws: u128,
+    max_wave_cap: usize,
+    cur_wave: usize,
+}
+
+fn empty_typed_array_py<'py>(
+    py: Python<'py>,
+    dtype: &NcType,
+    out_shape: &[usize],
+) -> PyResult<Py<PyAny>> {
+    macro_rules! empty_arr {
+        ($ty:ty) => {
+            Ok(ArrayD::<$ty>::default(IxDyn(out_shape))
+                .into_pyarray(py)
+                .into_any()
+                .unbind())
+        };
+    }
+    match dtype {
+        NcType::Byte => empty_arr!(i8),
+        NcType::UByte | NcType::Char => empty_arr!(u8),
+        NcType::Short => empty_arr!(i16),
+        NcType::UShort => empty_arr!(u16),
+        NcType::Int => empty_arr!(i32),
+        NcType::UInt => empty_arr!(u32),
+        NcType::Int64 => empty_arr!(i64),
+        NcType::UInt64 => empty_arr!(u64),
+        NcType::Float => empty_arr!(f32),
+        NcType::Double => empty_arr!(f64),
+        _ => empty_object_array_py(py, out_shape),
+    }
+}
+
+fn parse_concat_selection(
+    base_shape: Vec<u64>,
+    concat_axis: usize,
+    file_lengths: &[usize],
+    full_path: &str,
+    axes: Vec<Bound<'_, PyAny>>,
+) -> PyResult<(Vec<AxisSelection>, Vec<usize>)> {
+    if concat_axis >= base_shape.len() {
+        return Err(PyValueError::new_err(format!(
+            "concat_axis {concat_axis} out of range for rank {}",
+            base_shape.len()
+        )));
+    }
+    let mut virtual_shape = base_shape;
+    let total_concat: u64 = file_lengths
+        .iter()
+        .try_fold(0u64, |acc, &l| acc.checked_add(u64::try_from(l).ok()?))
+        .ok_or_else(|| PyValueError::new_err("virtual concat length overflows u64"))?;
+    virtual_shape[concat_axis] = total_concat;
+    parse_outer_axes(axes, &virtual_shape, full_path)
+}
+
 enum FlatWorkItem {
     Span {
         file_idx: usize,
@@ -787,11 +1030,8 @@ impl MfNcStore {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared char-array concat helper across root and explicit group paths"
-    )]
-    fn read_concat_char_mapped<'py>(
+    #[inline(never)]
+    fn read_concat_mapped<'py, T>(
         &self,
         py: Python<'py>,
         full_path: &str,
@@ -801,8 +1041,12 @@ impl MfNcStore {
         touched: &[(usize, Vec<(usize, usize)>)],
         out_c_ax: Option<usize>,
         file_indices: Option<&[usize]>,
-    ) -> PyResult<Py<PyAny>> {
-        let mut out = ArrayD::<u8>::default(IxDyn(out_shape));
+        read_fn: fn(&NcFile, &str, &NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>>,
+    ) -> PyResult<Py<PyAny>>
+    where
+        T: ScatterScalar + Default + Send + Sync + numpy::Element,
+    {
+        let mut out = ArrayD::<T>::default(IxDyn(out_shape));
         for (pos, mapping) in touched {
             let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
             let file = self.open_or_get_detached(py, f_idx)?;
@@ -817,7 +1061,7 @@ impl MfNcStore {
                 &local_shape,
                 cs.as_deref(),
                 Some(self.flat_threads.max(1)),
-                |sl| file.read_char_slice(full_path, sl),
+                |sl| read_fn(&file, full_path, sl),
             )?;
             if let Some(c_ax) = out_c_ax {
                 for (p_i, &(o_i, _)) in mapping.iter().enumerate() {
@@ -897,6 +1141,432 @@ impl MfNcStore {
         Ok(arr.into_pyarray(py).into_any().unbind())
     }
 
+    fn prepare_concat_context(
+        &self,
+        concat_axis: usize,
+        file_lens: &[usize],
+        axes: &[AxisSelection],
+        out_shape: &[usize],
+        elem_bytes: usize,
+    ) -> PyResult<ConcatContext> {
+        let file_starts = prefix_starts(file_lens)?;
+        let global_vals = axis_to_global_indices(&axes[concat_axis]);
+        let touched = map_file_range(&global_vals, &file_starts, file_lens);
+        let out_c_ax = out_concat_position(axes, concat_axis);
+        let drop_concat = out_c_ax.is_none();
+        if drop_concat && touched.is_empty() {
+            return Err(PyRuntimeError::new_err("no file matched concat index"));
+        }
+        let out_elems = checked_shape_elems(out_shape)?;
+        let out_strides = row_major_strides_checked(out_shape)?;
+        let out_byte_len = out_elems
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| PyValueError::new_err("output byte count overflows usize"))?;
+        let rev_non_concat = non_concat_reversed_out_axes(axes, concat_axis);
+        let flat_threads = self.flat_threads.max(1);
+        let parallel = flat_threads > 1;
+        let may_use_pipeline = self.plan.io_concurrency.is_some_and(|c| c < flat_threads);
+        let (max_gap_bytes, max_span_bytes) =
+            coalesce_bounds_for_session(&self.session, flat_threads);
+        let per_file_ws = estimate_single_file_bytes(out_shape, elem_bytes, touched.len());
+        let max_wave_cap = self.plan.max_open_files.min(touched.len().max(1)).max(1);
+        let cur_wave = self.plan.initial_batch_files.clamp(1, max_wave_cap);
+        Ok(ConcatContext {
+            touched,
+            out_c_ax,
+            drop_concat,
+            out_elems,
+            out_strides,
+            out_byte_len,
+            rev_non_concat,
+            flat_threads,
+            parallel,
+            may_use_pipeline,
+            max_gap_bytes,
+            max_span_bytes,
+            per_file_ws,
+            max_wave_cap,
+            cur_wave,
+        })
+    }
+
+    fn run_concat_waves(
+        &self,
+        ctx: &mut ConcatContext,
+        full_path: &str,
+        concat_axis: usize,
+        axes: &[AxisSelection],
+        out_shape: &[usize],
+        out_ptr: SendOutPtr,
+        ops: &ConcatTypeOps,
+    ) -> PyResult<()> {
+        let governor = self
+            .session
+            .batch_governor(ctx.touched.len().max(1), ctx.per_file_ws, true)
+            .ok();
+        let mut covered_concat = ctx.out_c_ax.map(|c_ax| vec![false; out_shape[c_ax]]);
+        let mut offset = 0usize;
+        while offset < ctx.touched.len() {
+            let _wave_guard = lock_unpoisoned(&self.wave_mu);
+            let wave_len = ctx.cur_wave.min(ctx.touched.len() - offset).max(1);
+            let wave = &ctx.touched[offset..offset + wave_len];
+            let mut jobs: Vec<WaveJobKind> = Vec::with_capacity(wave.len());
+            let mut work: Vec<FlatWorkItem> = Vec::new();
+
+            for (f_idx, mapping) in wave {
+                let file = self.open_or_get(*f_idx)?;
+                if let Some(reg) = build_regular_concat_job(
+                    axes,
+                    concat_axis,
+                    mapping,
+                    ctx.out_c_ax,
+                    &ctx.out_strides,
+                    ctx.out_elems,
+                ) {
+                    if let Some((dataset, plan)) = (ops.prepare_plan)(
+                        &file,
+                        full_path,
+                        &reg.sl_info,
+                        ctx.max_gap_bytes,
+                        ctx.max_span_bytes,
+                    )
+                    .map_err(nc_err_to_py)?
+                    {
+                        if !plan.is_fully_covered() {
+                            match &reg.dest {
+                                FileDest::Direct {
+                                    elem_offset,
+                                    elem_len,
+                                } => {
+                                    (ops.fill_uninit_direct)(
+                                        &plan,
+                                        out_ptr,
+                                        *elem_offset,
+                                        *elem_len,
+                                        ctx.parallel,
+                                    )?;
+                                }
+                                FileDest::Mapped { out_map, .. } => {
+                                    if let Some(c_ax) = ctx.out_c_ax {
+                                        (ops.fill_mapped)(
+                                            Some(&plan),
+                                            out_ptr,
+                                            ctx.out_elems,
+                                            out_shape,
+                                            &ctx.out_strides,
+                                            c_ax,
+                                            out_map,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(cov) = covered_concat.as_mut() {
+                            for &(out_pos, _) in mapping {
+                                cov[out_pos] = true;
+                            }
+                        }
+                        if !ctx.may_use_pipeline {
+                            plan.prefetch_all(&dataset);
+                        }
+                        let job_idx = jobs.len();
+                        for span_idx in 0..plan.span_count() {
+                            let span_start = plan.span_bounds(span_idx).map_or(0, |(s, _)| s);
+                            work.push(FlatWorkItem::Span {
+                                file_idx: *f_idx,
+                                span_start,
+                                job_idx,
+                                span_idx,
+                            });
+                        }
+                        jobs.push(WaveJobKind::Chunked {
+                            dataset: Box::new(dataset),
+                            plan: Box::new(plan),
+                            dest: reg.dest,
+                            _lease: file,
+                        });
+                        continue;
+                    }
+                    if let FileDest::Direct {
+                        elem_offset,
+                        elem_len,
+                    } = reg.dest
+                    {
+                        (ops.fill_slice_default)(out_ptr, elem_offset, elem_len);
+                        if let Some(cov) = covered_concat.as_mut() {
+                            for &(out_pos, _) in mapping {
+                                cov[out_pos] = true;
+                            }
+                        }
+                        let job_idx = jobs.len();
+                        work.push(FlatWorkItem::Fallback {
+                            file_idx: *f_idx,
+                            job_idx,
+                        });
+                        jobs.push(WaveJobKind::FallbackDirect {
+                            file,
+                            sl_info: reg.sl_info,
+                            elem_offset,
+                            elem_len,
+                        });
+                        continue;
+                    }
+                }
+
+                let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
+                let (mut local_axes, local_shape) =
+                    build_local_axes(axes, concat_axis, &local_vals, ctx.drop_concat);
+                for (ax_i, sel) in local_axes.iter_mut().enumerate() {
+                    if ax_i != concat_axis {
+                        if let AxisSelection::Slice { reversed, .. } = sel {
+                            *reversed = false;
+                        }
+                    }
+                }
+                if let Some(cov) = covered_concat.as_mut() {
+                    for &(out_pos, _) in mapping {
+                        cov[out_pos] = true;
+                    }
+                }
+                let job_idx = jobs.len();
+                work.push(FlatWorkItem::Fallback {
+                    file_idx: *f_idx,
+                    job_idx,
+                });
+                jobs.push(WaveJobKind::FallbackScatter {
+                    file,
+                    mapping: mapping.clone(),
+                    local_axes,
+                    local_shape,
+                });
+            }
+
+            let spans_in_wave = work
+                .iter()
+                .filter(|item| matches!(item, FlatWorkItem::Span { .. }))
+                .count();
+            let observed_pool_threads = AtomicUsize::new(1);
+            let mut ran_pipeline = false;
+            let run_fallback = |job: &WaveJobKind, out_buf: SendOutPtr| -> PyResult<()> {
+                match job {
+                    WaveJobKind::FallbackDirect {
+                        file,
+                        sl_info,
+                        elem_offset,
+                        elem_len,
+                    } => (ops.read_fallback_direct)(
+                        file,
+                        full_path,
+                        sl_info,
+                        out_buf,
+                        *elem_offset,
+                        *elem_len,
+                    ),
+                    WaveJobKind::FallbackScatter {
+                        file,
+                        mapping,
+                        local_axes,
+                        local_shape,
+                    } => (ops.read_fallback_scatter)(
+                        file,
+                        full_path,
+                        local_axes,
+                        local_shape,
+                        out_buf,
+                        out_shape,
+                        &ctx.out_strides,
+                        ctx.out_c_ax,
+                        mapping,
+                    ),
+                    WaveJobKind::Chunked { .. } => Ok(()),
+                }
+            };
+            let pipeline_io = self
+                .plan
+                .io_concurrency
+                .filter(|&c| c < ctx.flat_threads && work.len() > 1);
+            netcdf_planner::run_with_resolved(Some(ctx.flat_threads), || {
+                observed_pool_threads.store(
+                    if ctx.parallel {
+                        netcdf_reader::active_rayon_threads()
+                    } else {
+                        1
+                    },
+                    Ordering::Relaxed,
+                );
+                if let Some(io_conc) = pipeline_io {
+                    ran_pipeline = true;
+                    let mut order: Vec<usize> = (0..work.len()).collect();
+                    order.sort_unstable_by_key(|&idx| match work[idx] {
+                        FlatWorkItem::Span {
+                            file_idx,
+                            span_start,
+                            ..
+                        } => (file_idx, 0u8, span_start),
+                        FlatWorkItem::Fallback { file_idx, job_idx } => {
+                            (file_idx, 1u8, u64::try_from(job_idx).unwrap_or(0))
+                        }
+                    });
+                    netcdf_reader::run_bounded_prefetch_pipeline(
+                        order.len(),
+                        io_conc,
+                        ctx.flat_threads,
+                        self.plan.io_prefetch_bytes,
+                        |pos| {
+                            let out_buf = out_ptr;
+                            match work[order[pos]] {
+                                FlatWorkItem::Span {
+                                    job_idx, span_idx, ..
+                                } => match &jobs[job_idx] {
+                                    WaveJobKind::Chunked { dataset, plan, .. } => {
+                                        let prefetched = plan
+                                            .fetch_span(dataset, span_idx)
+                                            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                                        let bytes = prefetched.total_bytes();
+                                        Ok(Some(((job_idx, prefetched), bytes)))
+                                    }
+                                    _ => Ok(None),
+                                },
+                                FlatWorkItem::Fallback { job_idx, .. } => {
+                                    run_fallback(&jobs[job_idx], out_buf)?;
+                                    Ok(None)
+                                }
+                            }
+                        },
+                        |(job_idx, prefetched)| {
+                            let out_buf = out_ptr;
+                            if let WaveJobKind::Chunked {
+                                dataset,
+                                plan,
+                                dest,
+                                ..
+                            } = &jobs[job_idx]
+                            {
+                                let target = chunked_dest_raw(dest, out_buf, ops.elem_bytes);
+                                // SAFETY: `out_uninit` outlives the pipeline and disjoint
+                                // file/chunk coordinates prevent concurrent aliasing.
+                                unsafe {
+                                    plan.decode_prefetched_span_into_raw(
+                                        dataset,
+                                        prefetched,
+                                        target.ptr,
+                                        target.len,
+                                        target.strides,
+                                        target.remap,
+                                    )
+                                }
+                                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                            }
+                            Ok(())
+                        },
+                    )
+                } else {
+                    netcdf_reader::try_for_each_indexed(work.len(), ctx.parallel, |idx| {
+                        let out_buf = out_ptr;
+                        match work[idx] {
+                            FlatWorkItem::Span {
+                                job_idx, span_idx, ..
+                            } => match &jobs[job_idx] {
+                                WaveJobKind::Chunked {
+                                    dataset,
+                                    plan,
+                                    dest,
+                                    ..
+                                } => {
+                                    let target = chunked_dest_raw(dest, out_buf, ops.elem_bytes);
+                                    // SAFETY: `out_uninit` outlives the pool call and disjoint
+                                    // file/chunk coordinates prevent concurrent aliasing.
+                                    unsafe {
+                                        plan.execute_span_into_raw(
+                                            dataset,
+                                            span_idx,
+                                            target.ptr,
+                                            target.len,
+                                            target.strides,
+                                            target.remap,
+                                        )
+                                    }
+                                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                                }
+                                _ => Ok(()),
+                            },
+                            FlatWorkItem::Fallback { job_idx, .. } => {
+                                run_fallback(&jobs[job_idx], out_buf)
+                            }
+                        }
+                    })
+                }
+            })?;
+
+            drop(jobs);
+            drop(_wave_guard);
+            offset = offset.saturating_add(wave_len);
+
+            let mut tel = lock_unpoisoned(&self.telemetry);
+            tel.waves_executed = tel.waves_executed.saturating_add(1);
+            tel.spans_executed = tel
+                .spans_executed
+                .saturating_add(u64::try_from(spans_in_wave).unwrap_or(0));
+            if ran_pipeline {
+                tel.decoupled_pipeline_runs = tel.decoupled_pipeline_runs.saturating_add(1);
+            }
+            tel.last_batch_window = wave_len;
+            tel.last_pool_threads = observed_pool_threads.load(Ordering::Relaxed);
+            drop(tel);
+
+            if offset < ctx.touched.len() {
+                if let Some(ref gov) = governor {
+                    let est_ws = u128::try_from(wave_len)
+                        .unwrap_or(u128::MAX)
+                        .saturating_mul(ctx.per_file_ws);
+                    let wave_u64 = u64::try_from(wave_len).unwrap_or(u64::MAX);
+                    if let Ok(adj) = self.session.step_governor_live(gov, &[wave_u64], est_ws) {
+                        let mut tel = lock_unpoisoned(&self.telemetry);
+                        let sess_tel = self.session.telemetry();
+                        tel.peak_observed_rss_bytes = tel
+                            .peak_observed_rss_bytes
+                            .max(sess_tel.peak_observed_rss_bytes);
+                        match adj.action {
+                            netcdf_planner::BatchAction::Shrink => {
+                                tel.shrink_events = tel.shrink_events.saturating_add(1);
+                            }
+                            netcdf_planner::BatchAction::Coalesce => {
+                                tel.coalesce_events = tel.coalesce_events.saturating_add(1);
+                            }
+                            netcdf_planner::BatchAction::Hold => {}
+                        }
+                        drop(tel);
+                        if let Some(&next_w) = adj.next_batch.first() {
+                            let next_usize = usize::try_from(next_w).unwrap_or(ctx.max_wave_cap);
+                            ctx.cur_wave = next_usize.clamp(1, ctx.max_wave_cap);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(c_ax), Some(cov)) = (ctx.out_c_ax, covered_concat.as_deref()) {
+            let missing: Vec<usize> = cov
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &hit)| (!hit).then_some(i))
+                .collect();
+            if !missing.is_empty() {
+                (ops.fill_mapped)(
+                    None,
+                    out_ptr,
+                    ctx.out_elems,
+                    out_shape,
+                    &ctx.out_strides,
+                    c_ax,
+                    &missing,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn read_concat_typed<'py, T>(
         &self,
         py: Python<'py>,
@@ -912,463 +1582,31 @@ impl MfNcStore {
         if out_shape.contains(&0) {
             return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
         }
-        let file_starts = prefix_starts(file_lens)?;
-        let global_vals = axis_to_global_indices(&axes[concat_axis]);
-        let touched = map_file_range(&global_vals, &file_starts, file_lens);
-        let out_c_ax = out_concat_position(axes, concat_axis);
-        let drop_concat = out_c_ax.is_none();
-        if drop_concat && touched.is_empty() {
-            return Err(PyRuntimeError::new_err("no file matched concat index"));
-        }
-
-        let out_elems = checked_shape_elems(out_shape)?;
-        let out_strides = row_major_strides_checked(out_shape)?;
-        let elem_bytes = std::mem::size_of::<T>();
-        let out_byte_len = out_elems
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| PyValueError::new_err("output byte count overflows usize"))?;
-        let rev_non_concat = non_concat_reversed_out_axes(axes, concat_axis);
-        let flat_threads = self.flat_threads.max(1);
-        let parallel = flat_threads > 1;
-        let may_use_pipeline = self.plan.io_concurrency.is_some_and(|c| c < flat_threads);
-        let (max_gap_bytes, max_span_bytes) =
-            coalesce_bounds_for_session(&self.session, flat_threads);
-
-        let per_file_ws = estimate_single_file_bytes(out_shape, elem_bytes, touched.len());
-        let governor = self
-            .session
-            .batch_governor(touched.len().max(1), per_file_ws, true)
-            .ok();
-        let max_wave_cap = self.plan.max_open_files.min(touched.len().max(1)).max(1);
-        let mut cur_wave = self.plan.initial_batch_files.clamp(1, max_wave_cap);
-
+        let ops = concat_type_ops::<T>();
+        let mut ctx =
+            self.prepare_concat_context(concat_axis, file_lens, axes, out_shape, ops.elem_bytes)?;
         let out_arr = py.detach(|| -> PyResult<ArrayD<T>> {
             let mut out_uninit: Vec<MaybeUninit<T>> = Vec::new();
             out_uninit
-                .try_reserve_exact(out_elems)
+                .try_reserve_exact(ctx.out_elems)
                 .map_err(|e| PyRuntimeError::new_err(format!("output allocation failed: {e}")))?;
             // SAFETY: `MaybeUninit<T>` requires no initial bit pattern.
             unsafe {
-                out_uninit.set_len(out_elems);
+                out_uninit.set_len(ctx.out_elems);
             }
-
-            let mut covered_concat = out_c_ax.map(|c_ax| vec![false; out_shape[c_ax]]);
-            let mut offset = 0usize;
-            while offset < touched.len() {
-                let _wave_guard = lock_unpoisoned(&self.wave_mu);
-                let wave_len = cur_wave.min(touched.len() - offset).max(1);
-                let wave = &touched[offset..offset + wave_len];
-                let mut jobs: Vec<WaveJobKind> = Vec::with_capacity(wave.len());
-                let mut work: Vec<FlatWorkItem> = Vec::new();
-
-                for (f_idx, mapping) in wave {
-                    let file = self.open_or_get(*f_idx)?;
-                    if let Some(reg) = build_regular_concat_job(
-                        axes,
-                        concat_axis,
-                        mapping,
-                        out_c_ax,
-                        &out_strides,
-                        out_elems,
-                    ) {
-                        if let Some((dataset, plan)) = file
-                            .prepare_chunk_slice_plan::<T>(
-                                full_path,
-                                &reg.sl_info,
-                                max_gap_bytes,
-                                max_span_bytes,
-                            )
-                            .map_err(nc_err_to_py)?
-                        {
-                            if !plan.is_fully_covered() {
-                                match &reg.dest {
-                                    FileDest::Direct {
-                                        elem_offset,
-                                        elem_len,
-                                    } => {
-                                        plan.fill_uninit_slice(
-                                            &mut out_uninit[*elem_offset..*elem_offset + *elem_len],
-                                            parallel,
-                                        )
-                                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                                    }
-                                    FileDest::Mapped { out_map, .. } => {
-                                        if let Some(c_ax) = out_c_ax {
-                                            let fill_val = plan.decode_fill_value::<T>();
-                                            fill_mapped_slots(
-                                                &mut out_uninit,
-                                                out_shape,
-                                                &out_strides,
-                                                c_ax,
-                                                out_map,
-                                                fill_val,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(cov) = covered_concat.as_mut() {
-                                for &(out_pos, _) in mapping {
-                                    cov[out_pos] = true;
-                                }
-                            }
-                            if !may_use_pipeline {
-                                plan.prefetch_all(&dataset);
-                            }
-                            let job_idx = jobs.len();
-                            for span_idx in 0..plan.span_count() {
-                                let span_start = plan.span_bounds(span_idx).map_or(0, |(s, _)| s);
-                                work.push(FlatWorkItem::Span {
-                                    file_idx: *f_idx,
-                                    span_start,
-                                    job_idx,
-                                    span_idx,
-                                });
-                            }
-                            jobs.push(WaveJobKind::Chunked {
-                                dataset: Box::new(dataset),
-                                plan: Box::new(plan),
-                                dest: reg.dest,
-                                _lease: file,
-                            });
-                            continue;
-                        }
-                        if let FileDest::Direct {
-                            elem_offset,
-                            elem_len,
-                        } = reg.dest
-                        {
-                            out_uninit[elem_offset..elem_offset + elem_len]
-                                .fill(MaybeUninit::new(T::default()));
-                            if let Some(cov) = covered_concat.as_mut() {
-                                for &(out_pos, _) in mapping {
-                                    cov[out_pos] = true;
-                                }
-                            }
-                            let job_idx = jobs.len();
-                            work.push(FlatWorkItem::Fallback {
-                                file_idx: *f_idx,
-                                job_idx,
-                            });
-                            jobs.push(WaveJobKind::FallbackDirect {
-                                file,
-                                sl_info: reg.sl_info,
-                                elem_offset,
-                                elem_len,
-                            });
-                            continue;
-                        }
-                    }
-
-                    let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
-                    let (mut local_axes, local_shape) =
-                        build_local_axes(axes, concat_axis, &local_vals, drop_concat);
-                    for (ax_i, sel) in local_axes.iter_mut().enumerate() {
-                        if ax_i != concat_axis {
-                            if let AxisSelection::Slice { reversed, .. } = sel {
-                                *reversed = false;
-                            }
-                        }
-                    }
-                    if let Some(cov) = covered_concat.as_mut() {
-                        for &(out_pos, _) in mapping {
-                            cov[out_pos] = true;
-                        }
-                    }
-                    let job_idx = jobs.len();
-                    work.push(FlatWorkItem::Fallback {
-                        file_idx: *f_idx,
-                        job_idx,
-                    });
-                    jobs.push(WaveJobKind::FallbackScatter {
-                        file,
-                        mapping: mapping.clone(),
-                        local_axes,
-                        local_shape,
-                    });
-                }
-
-                let spans_in_wave = work
-                    .iter()
-                    .filter(|item| matches!(item, FlatWorkItem::Span { .. }))
-                    .count();
-                let out_ptr = SendOutPtr {
-                    ptr: out_uninit.as_mut_ptr().cast::<u8>(),
-                    byte_len: out_byte_len,
-                };
-
-                let observed_pool_threads = AtomicUsize::new(1);
-                let mut ran_pipeline = false;
-                struct ChunkedDest<'a> {
-                    ptr: *mut u8,
-                    len: usize,
-                    strides: Option<&'a [usize]>,
-                    remap: Option<(usize, &'a [usize])>,
-                }
-                fn chunked_dest_raw(
-                    dest: &FileDest,
-                    out_buf: SendOutPtr,
-                    elem_bytes: usize,
-                ) -> ChunkedDest<'_> {
-                    match dest {
-                        FileDest::Direct {
-                            elem_offset,
-                            elem_len,
-                        } => {
-                            let boff = elem_offset * elem_bytes;
-                            let blen = elem_len * elem_bytes;
-                            ChunkedDest {
-                                // SAFETY: bounds checked by `out_elems` calculation.
-                                ptr: unsafe { out_buf.ptr.add(boff) },
-                                len: blen,
-                                strides: None,
-                                remap: None,
-                            }
-                        }
-                        FileDest::Mapped {
-                            axis,
-                            out_map,
-                            dst_strides,
-                        } => ChunkedDest {
-                            ptr: out_buf.ptr,
-                            len: out_buf.byte_len,
-                            strides: Some(dst_strides.as_slice()),
-                            remap: Some((*axis, out_map.as_slice())),
-                        },
-                    }
-                }
-                let run_fallback = |job: &WaveJobKind, out_buf: SendOutPtr| -> PyResult<()> {
-                    match job {
-                        WaveJobKind::FallbackDirect {
-                            file,
-                            sl_info,
-                            elem_offset,
-                            elem_len,
-                        } => {
-                            let boff = elem_offset * elem_bytes;
-                            // SAFETY: region was pre-initialized with `T::default()`
-                            // and is disjoint from every other job.
-                            let dst_slice = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    out_buf.ptr.add(boff).cast::<T>(),
-                                    *elem_len,
-                                )
-                            };
-                            file.read_variable_slice_into::<T>(full_path, sl_info, dst_slice)
-                                .map_err(nc_err_to_py)
-                        }
-                        WaveJobKind::FallbackScatter {
-                            file,
-                            mapping,
-                            local_axes,
-                            local_shape,
-                        } => {
-                            let piece = Self::read_local_fallback::<T>(
-                                file,
-                                full_path,
-                                local_axes,
-                                local_shape,
-                            )?;
-                            // SAFETY: `mapping` writes strictly disjoint `out_pos` slots.
-                            unsafe {
-                                scatter_piece_into_ptr(
-                                    &piece,
-                                    out_buf.ptr,
-                                    out_buf.byte_len,
-                                    out_shape,
-                                    &out_strides,
-                                    out_c_ax,
-                                    mapping,
-                                )
-                            }
-                            .map_err(nc_err_to_py)
-                        }
-                        WaveJobKind::Chunked { .. } => Ok(()),
-                    }
-                };
-                let pipeline_io = self
-                    .plan
-                    .io_concurrency
-                    .filter(|&c| c < flat_threads && work.len() > 1);
-                netcdf_planner::run_with_resolved(Some(flat_threads), || {
-                    observed_pool_threads.store(
-                        if parallel {
-                            netcdf_reader::active_rayon_threads()
-                        } else {
-                            1
-                        },
-                        Ordering::Relaxed,
-                    );
-                    if let Some(io_conc) = pipeline_io {
-                        ran_pipeline = true;
-                        let mut order: Vec<usize> = (0..work.len()).collect();
-                        order.sort_unstable_by_key(|&idx| match work[idx] {
-                            FlatWorkItem::Span {
-                                file_idx,
-                                span_start,
-                                ..
-                            } => (file_idx, 0u8, span_start),
-                            FlatWorkItem::Fallback { file_idx, job_idx } => {
-                                (file_idx, 1u8, u64::try_from(job_idx).unwrap_or(0))
-                            }
-                        });
-                        netcdf_reader::run_bounded_prefetch_pipeline(
-                            order.len(),
-                            io_conc,
-                            flat_threads,
-                            self.plan.io_prefetch_bytes,
-                            |pos| {
-                                let out_buf = out_ptr;
-                                match work[order[pos]] {
-                                    FlatWorkItem::Span {
-                                        job_idx, span_idx, ..
-                                    } => match &jobs[job_idx] {
-                                        WaveJobKind::Chunked { dataset, plan, .. } => {
-                                            let prefetched =
-                                                plan.fetch_span(dataset, span_idx).map_err(
-                                                    |e| PyRuntimeError::new_err(e.to_string()),
-                                                )?;
-                                            let bytes = prefetched.total_bytes();
-                                            Ok(Some(((job_idx, prefetched), bytes)))
-                                        }
-                                        _ => Ok(None),
-                                    },
-                                    FlatWorkItem::Fallback { job_idx, .. } => {
-                                        run_fallback(&jobs[job_idx], out_buf)?;
-                                        Ok(None)
-                                    }
-                                }
-                            },
-                            |(job_idx, prefetched)| {
-                                let out_buf = out_ptr;
-                                if let WaveJobKind::Chunked {
-                                    dataset,
-                                    plan,
-                                    dest,
-                                    ..
-                                } = &jobs[job_idx]
-                                {
-                                    let target = chunked_dest_raw(dest, out_buf, elem_bytes);
-                                    // SAFETY: `out_uninit` outlives the pipeline and disjoint
-                                    // file/chunk coordinates prevent concurrent aliasing.
-                                    unsafe {
-                                        plan.decode_prefetched_span_into_raw(
-                                            dataset,
-                                            prefetched,
-                                            target.ptr,
-                                            target.len,
-                                            target.strides,
-                                            target.remap,
-                                        )
-                                    }
-                                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                                }
-                                Ok(())
-                            },
-                        )
-                    } else {
-                        netcdf_reader::try_for_each_indexed(work.len(), parallel, |idx| {
-                            let out_buf = out_ptr;
-                            match work[idx] {
-                                FlatWorkItem::Span {
-                                    job_idx, span_idx, ..
-                                } => match &jobs[job_idx] {
-                                    WaveJobKind::Chunked {
-                                        dataset,
-                                        plan,
-                                        dest,
-                                        ..
-                                    } => {
-                                        let target = chunked_dest_raw(dest, out_buf, elem_bytes);
-                                        // SAFETY: `out_uninit` outlives the pool call and disjoint
-                                        // file/chunk coordinates prevent concurrent aliasing.
-                                        unsafe {
-                                            plan.execute_span_into_raw(
-                                                dataset,
-                                                span_idx,
-                                                target.ptr,
-                                                target.len,
-                                                target.strides,
-                                                target.remap,
-                                            )
-                                        }
-                                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
-                                    }
-                                    _ => Ok(()),
-                                },
-                                FlatWorkItem::Fallback { job_idx, .. } => {
-                                    run_fallback(&jobs[job_idx], out_buf)
-                                }
-                            }
-                        })
-                    }
-                })?;
-
-                drop(jobs);
-                drop(_wave_guard);
-                offset = offset.saturating_add(wave_len);
-
-                let mut tel = lock_unpoisoned(&self.telemetry);
-                tel.waves_executed = tel.waves_executed.saturating_add(1);
-                tel.spans_executed = tel
-                    .spans_executed
-                    .saturating_add(u64::try_from(spans_in_wave).unwrap_or(0));
-                if ran_pipeline {
-                    tel.decoupled_pipeline_runs = tel.decoupled_pipeline_runs.saturating_add(1);
-                }
-                tel.last_batch_window = wave_len;
-                tel.last_pool_threads = observed_pool_threads.load(Ordering::Relaxed);
-                drop(tel);
-
-                if offset < touched.len() {
-                    if let Some(ref gov) = governor {
-                        let est_ws = u128::try_from(wave_len)
-                            .unwrap_or(u128::MAX)
-                            .saturating_mul(per_file_ws);
-                        let wave_u64 = u64::try_from(wave_len).unwrap_or(u64::MAX);
-                        if let Ok(adj) = self.session.step_governor_live(gov, &[wave_u64], est_ws) {
-                            let mut tel = lock_unpoisoned(&self.telemetry);
-                            let sess_tel = self.session.telemetry();
-                            tel.peak_observed_rss_bytes = tel
-                                .peak_observed_rss_bytes
-                                .max(sess_tel.peak_observed_rss_bytes);
-                            match adj.action {
-                                netcdf_planner::BatchAction::Shrink => {
-                                    tel.shrink_events = tel.shrink_events.saturating_add(1);
-                                }
-                                netcdf_planner::BatchAction::Coalesce => {
-                                    tel.coalesce_events = tel.coalesce_events.saturating_add(1);
-                                }
-                                netcdf_planner::BatchAction::Hold => {}
-                            }
-                            drop(tel);
-                            if let Some(&next_w) = adj.next_batch.first() {
-                                let next_usize = usize::try_from(next_w).unwrap_or(max_wave_cap);
-                                cur_wave = next_usize.clamp(1, max_wave_cap);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let (Some(c_ax), Some(cov)) = (out_c_ax, covered_concat.as_deref()) {
-                let missing: Vec<usize> = cov
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &hit)| (!hit).then_some(i))
-                    .collect();
-                if !missing.is_empty() {
-                    fill_mapped_slots(
-                        &mut out_uninit,
-                        out_shape,
-                        &out_strides,
-                        c_ax,
-                        &missing,
-                        T::default(),
-                    );
-                }
-            }
-
+            let out_ptr = SendOutPtr {
+                ptr: out_uninit.as_mut_ptr().cast::<u8>(),
+                byte_len: ctx.out_byte_len,
+            };
+            self.run_concat_waves(
+                &mut ctx,
+                full_path,
+                concat_axis,
+                axes,
+                out_shape,
+                out_ptr,
+                &ops,
+            )?;
             let ptr = out_uninit.as_mut_ptr().cast::<T>();
             let len = out_uninit.len();
             let cap = out_uninit.capacity();
@@ -1379,15 +1617,15 @@ impl MfNcStore {
             let out_vec = unsafe { Vec::from_raw_parts(ptr, len, cap) };
             let mut out = ArrayD::from_shape_vec(IxDyn(out_shape), out_vec)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            for r in rev_non_concat {
+            for r in ctx.rev_non_concat {
                 reverse_axis_in_place(&mut out, r);
             }
             Ok(out)
         })?;
-
         Ok(out_arr)
     }
 
+    #[inline(never)]
     fn read_local_fallback<T: NcReadable + ScatterScalar + Default + Send + Sync>(
         file: &NcFile,
         full_path: &str,
@@ -1423,6 +1661,7 @@ impl MfNcStore {
         Ok(local_out)
     }
 
+    #[inline(never)]
     fn read_single_typed<'py, T>(
         &self,
         py: Python<'py>,
@@ -1436,17 +1675,18 @@ impl MfNcStore {
         T: NcReadable + ScatterScalar + Default + Send + Sync + numpy::Element,
     {
         let threads = self.flat_threads.max(1);
+        let reader = |sl: &NcSliceInfo, t: Option<usize>| {
+            let eff_t = t.unwrap_or(1);
+            netcdf_planner::run_with_resolved(Some(eff_t), || {
+                if eff_t > 1 {
+                    file.read_variable_slice_parallel::<T>(full_path, sl)
+                } else {
+                    file.read_variable_slice::<T>(full_path, sl)
+                }
+            })
+        };
         let arr =
-            read_outer_with_threads(py, axes, out_shape, chunk_shape, Some(threads), |sl, t| {
-                let eff_t = t.unwrap_or(1);
-                netcdf_planner::run_with_resolved(Some(eff_t), || {
-                    if eff_t > 1 {
-                        file.read_variable_slice_parallel::<T>(full_path, sl)
-                    } else {
-                        file.read_variable_slice::<T>(full_path, sl)
-                    }
-                })
-            })?;
+            read_outer_with_threads(py, axes, out_shape, chunk_shape, Some(threads), &reader)?;
         Ok(arr.into_pyarray(py).into_any().unbind())
     }
 }
@@ -2215,63 +2455,10 @@ impl MfNcStore {
             let first_var = first_file.variable(&full_path).map_err(nc_err_to_py)?;
             (first_var.shape(), first_var.dtype.clone())
         };
-        if concat_axis >= base_shape.len() {
-            return Err(PyValueError::new_err(format!(
-                "concat_axis {concat_axis} out of range for rank {}",
-                base_shape.len()
-            )));
-        }
-        let mut virtual_shape = base_shape;
-        let total_concat: u64 = file_lengths
-            .iter()
-            .try_fold(0u64, |acc, &l| acc.checked_add(u64::try_from(l).ok()?))
-            .ok_or_else(|| PyValueError::new_err("virtual concat length overflows u64"))?;
-        virtual_shape[concat_axis] = total_concat;
-        let (parsed_axes, out_shape) = parse_outer_axes(axes, &virtual_shape, &full_path)?;
+        let (parsed_axes, out_shape) =
+            parse_concat_selection(base_shape, concat_axis, &file_lengths, &full_path, axes)?;
         if out_shape.contains(&0) {
-            return match dtype {
-                NcType::Byte => Ok(ArrayD::<i8>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::UByte | NcType::Char => Ok(ArrayD::<u8>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::Short => Ok(ArrayD::<i16>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::UShort => Ok(ArrayD::<u16>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::Int => Ok(ArrayD::<i32>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::UInt => Ok(ArrayD::<u32>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::Int64 => Ok(ArrayD::<i64>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::UInt64 => Ok(ArrayD::<u64>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::Float => Ok(ArrayD::<f32>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                NcType::Double => Ok(ArrayD::<f64>::default(IxDyn(&out_shape))
-                    .into_pyarray(py)
-                    .into_any()
-                    .unbind()),
-                _ => empty_object_array_py(py, &out_shape),
-            };
+            return empty_typed_array_py(py, &dtype, &out_shape);
         }
         let file_starts = prefix_starts(&file_lengths)?;
         let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
@@ -2279,39 +2466,19 @@ impl MfNcStore {
         let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
 
         macro_rules! concat_group_typed {
-            ($ty:ty) => {{
-                let mut out = ArrayD::<$ty>::default(IxDyn(&out_shape));
-                for (pos, mapping) in touched {
-                    let f_idx = file_indices[pos];
-                    let file = self.open_or_get_detached(py, f_idx)?;
-                    let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
-                    let (local_axes, local_shape) = build_local_axes(
-                        &parsed_axes,
-                        concat_axis,
-                        &local_vals,
-                        out_c_ax.is_none(),
-                    );
-                    let var = file.variable(&full_path).map_err(nc_err_to_py)?;
-                    let cs = var.chunk_shape().map(|c| c.to_vec());
-                    let piece = read_outer_with_reader(
-                        py,
-                        &local_axes,
-                        &local_shape,
-                        cs.as_deref(),
-                        Some(self.flat_threads.max(1)),
-                        |sl| file.read_variable_slice::<$ty>(&full_path, sl),
-                    )?;
-                    if let Some(c_ax) = out_c_ax {
-                        for (p_i, &(o_i, _)) in mapping.iter().enumerate() {
-                            out.index_axis_mut(ndarray::Axis(c_ax), o_i)
-                                .assign(&piece.index_axis(ndarray::Axis(c_ax), p_i));
-                        }
-                    } else {
-                        return Ok(piece.into_pyarray(py).into_any().unbind());
-                    }
-                }
-                Ok(out.into_pyarray(py).into_any().unbind())
-            }};
+            ($ty:ty) => {
+                self.read_concat_mapped(
+                    py,
+                    &full_path,
+                    concat_axis,
+                    &parsed_axes,
+                    &out_shape,
+                    &touched,
+                    out_c_ax,
+                    Some(&file_indices),
+                    NcFile::read_variable_slice::<$ty>,
+                )
+            };
         }
 
         match dtype {
@@ -2325,7 +2492,7 @@ impl MfNcStore {
             NcType::UInt64 => concat_group_typed!(u64),
             NcType::Float => concat_group_typed!(f32),
             NcType::Double => concat_group_typed!(f64),
-            NcType::Char => self.read_concat_char_mapped(
+            NcType::Char => self.read_concat_mapped(
                 py,
                 &full_path,
                 concat_axis,
@@ -2334,6 +2501,7 @@ impl MfNcStore {
                 &touched,
                 out_c_ax,
                 Some(&file_indices),
+                NcFile::read_char_slice,
             ),
             NcType::String
             | NcType::Enum { .. }
@@ -2378,21 +2546,9 @@ impl MfNcStore {
                 .ok_or_else(|| PyKeyError::new_err(format!("variable '{name}' not found")))?;
             (first_var.shape(), first_var.dtype.clone())
         };
-        if concat_axis >= base_shape.len() {
-            return Err(PyValueError::new_err(format!(
-                "concat_axis {concat_axis} out of range for rank {}",
-                base_shape.len()
-            )));
-        }
-        let mut virtual_shape = base_shape;
-        let total_concat: u64 = file_lengths
-            .iter()
-            .try_fold(0u64, |acc, &l| acc.checked_add(u64::try_from(l).ok()?))
-            .ok_or_else(|| PyValueError::new_err("virtual concat length overflows u64"))?;
-        virtual_shape[concat_axis] = total_concat;
-
         let full_path = qualify_var_path(self.group_path.as_deref().unwrap_or(""), name);
-        let (parsed_axes, out_shape) = parse_outer_axes(axes, &virtual_shape, &full_path)?;
+        let (parsed_axes, out_shape) =
+            parse_concat_selection(base_shape, concat_axis, &file_lengths, &full_path, axes)?;
 
         macro_rules! dispatch {
             ($ty:ty) => {{
@@ -2421,16 +2577,13 @@ impl MfNcStore {
             NcType::Double => dispatch!(f64),
             NcType::Char => {
                 if out_shape.contains(&0) {
-                    return Ok(ArrayD::<u8>::default(IxDyn(&out_shape))
-                        .into_pyarray(py)
-                        .into_any()
-                        .unbind());
+                    return empty_typed_array_py(py, &dtype, &out_shape);
                 }
                 let file_starts = prefix_starts(&file_lengths)?;
                 let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
                 let touched = map_file_range(&global_vals, &file_starts, &file_lengths);
                 let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
-                self.read_concat_char_mapped(
+                self.read_concat_mapped(
                     py,
                     &full_path,
                     concat_axis,
@@ -2439,6 +2592,7 @@ impl MfNcStore {
                     &touched,
                     out_c_ax,
                     None,
+                    NcFile::read_char_slice,
                 )
             }
             NcType::String
