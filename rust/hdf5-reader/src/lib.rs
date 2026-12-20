@@ -31,6 +31,7 @@ pub mod prefetch;
 pub mod reference;
 pub mod slice_plan;
 pub mod storage;
+pub mod storage_async;
 pub mod vfd;
 
 // Filters
@@ -97,6 +98,11 @@ pub use storage::{
     normalize_logical_block_size, BlockCacheStats, BlockCacheStorage, BytesStorage,
     DirectFileStorage, FileStorage, MmapStorage, RangeRequestStorage, Storage, StorageBuffer,
     StorageMode, DEFAULT_DIRECT_BOUNCE_BYTES,
+};
+pub use storage_async::{
+    block_on, plan_coalesced_ranges, scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage,
+    AsyncRangeRequestStorage, AsyncStorage, AsyncToSyncStorage, BoundedJoin, BoxFuture,
+    CoalescePolicy, CoalescedGroup, CoalescedSlice, DynAsyncStorage, SyncToAsyncStorage,
 };
 pub use superblock::{
     DriverInfo, DriverInfoBlock, MemoryType, MultiFileMember, DEFAULT_MAX_DRIVER_INFO_BYTES,
@@ -430,12 +436,13 @@ pub(crate) fn open_external_file_within_base(
     description: &str,
     filename: &str,
 ) -> Result<Option<File>> {
-    let base = match base_dir.canonicalize() {
+    let base_input = io_guard::normalize_open_path(base_dir);
+    let base = match base_input.canonicalize() {
         Ok(path) => path,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let candidate = base.join(relative_path);
+    let candidate = io_guard::normalize_open_path(&base.join(relative_path));
     let resolved = match candidate.canonicalize() {
         Ok(path) => path,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -448,7 +455,7 @@ pub(crate) fn open_external_file_within_base(
         )));
     }
 
-    Ok(Some(File::open(resolved)?))
+    Ok(Some(io_guard::open_readonly_shared(&resolved)?))
 }
 
 #[cfg(unix)]
@@ -1226,6 +1233,21 @@ impl Hdf5File {
     /// Open an HDF5 file from a custom storage backend with deferred attribute parsing.
     pub fn from_storage_lazy(storage: DynStorage, options: OpenOptions) -> Result<Self> {
         Self::from_storage_impl(storage, options, true)
+    }
+
+    /// Asynchronously open an HDF5 file over an [`AsyncStorage`] backend without
+    /// blocking the caller's executor thread during metadata fetching.
+    pub fn open_async(
+        storage: DynAsyncStorage,
+        options: OpenOptions,
+    ) -> BoxFuture<'static, Result<Self>> {
+        Box::pin(async move {
+            spawn_async(move || {
+                let sync_storage: DynStorage = Arc::new(AsyncToSyncStorage::new(storage));
+                Self::from_storage_with_options(sync_storage, options)
+            })
+            .await
+        })
     }
 
     /// Whether per-dataset attributes and `_FillValue` fallback are parsed on demand.

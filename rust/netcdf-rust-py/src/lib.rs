@@ -26,6 +26,7 @@ mod indexing;
 mod mf;
 mod ops;
 mod planner;
+mod remote;
 
 pub(crate) fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
     match &err {
@@ -41,7 +42,10 @@ pub(crate) fn nc_err_to_py(err: netcdf_reader::Error) -> PyErr {
         netcdf_reader::Error::Guard(GuardError::InvalidPolicy(_)) => {
             PyValueError::new_err(err.to_string())
         }
-        netcdf_reader::Error::Guard(
+        netcdf_reader::Error::UnexpectedEof { .. }
+        | netcdf_reader::Error::Hdf5(netcdf_reader::hdf5_error::Error::UnexpectedEof { .. })
+        | netcdf_reader::Error::Io(_)
+        | netcdf_reader::Error::Guard(
             GuardError::FileModifiedExternally { .. }
             | GuardError::LockFailed { .. }
             | GuardError::Io(_),
@@ -641,6 +645,31 @@ pub(crate) fn group_by_path<'a>(
     }
 }
 
+fn group_by_path_detached(
+    py: Python<'_>,
+    file: &Arc<NcFile>,
+    group_path: Option<&str>,
+) -> PyResult<NcGroup> {
+    let raw = group_path.unwrap_or("").trim_matches('/');
+    let file_cloned = Arc::clone(file);
+    let raw_owned = raw.to_string();
+    let res = py.detach(move || {
+        if raw_owned.is_empty() {
+            file_cloned.root_group().cloned()
+        } else {
+            file_cloned.group(&raw_owned).cloned()
+        }
+    });
+    res.map_err(nc_err_to_py)
+}
+
+fn variable_detached(py: Python<'_>, file: &Arc<NcFile>, full_path: &str) -> PyResult<NcVariable> {
+    let file_cloned = Arc::clone(file);
+    let path_owned = full_path.to_string();
+    py.detach(move || file_cloned.variable(&path_owned).cloned())
+        .map_err(nc_err_to_py)
+}
+
 pub(crate) fn read_full_typed<'py, T>(
     py: Python<'py>,
     file: &Arc<NcFile>,
@@ -757,6 +786,8 @@ struct NcFileHandle {
     num_threads: Option<usize>,
     max_read_bytes: Option<usize>,
     storage_mode: NcStorageMode,
+    block_cache: Option<Arc<netcdf_reader::BlockCacheStorage>>,
+    remote_http: Option<Arc<netcdf_reader::HttpRangeStorage>>,
 }
 
 impl NcFileHandle {
@@ -863,6 +894,8 @@ impl NcFileHandle {
             num_threads: checked_threads,
             max_read_bytes,
             storage_mode: mode,
+            block_cache: None,
+            remote_http: None,
         })
     }
 
@@ -915,7 +948,146 @@ impl NcFileHandle {
             num_threads: checked_threads,
             max_read_bytes,
             storage_mode: NcStorageMode::Auto,
+            block_cache: None,
+            remote_http: None,
         })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        url,
+        chunk_cache_bytes=67108864,
+        chunk_cache_slots=521,
+        lossy_metadata=false,
+        max_read_bytes=None,
+        num_threads=None,
+        chunk_cache_preemption=None,
+        block_size=netcdf_reader::DEFAULT_REMOTE_BLOCK_SIZE,
+        max_blocks=netcdf_reader::DEFAULT_REMOTE_MAX_BLOCKS,
+        max_concurrency=8,
+        max_coalesce_gap=netcdf_reader::DEFAULT_COALESCE_MAX_GAP_BYTES,
+        max_coalesce_bytes=None,
+        connect_timeout_s=10.0,
+        read_timeout_s=30.0,
+        max_retries=3,
+        headers=None,
+        follow_redirects=true,
+        member=None,
+        max_archive_bytes=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exposes HTTP transport, retry, coalescing, block cache, and NetCDF open controls"
+    )]
+    fn open_http(
+        py: Python<'_>,
+        url: &str,
+        chunk_cache_bytes: usize,
+        chunk_cache_slots: usize,
+        lossy_metadata: bool,
+        max_read_bytes: Option<usize>,
+        num_threads: Option<usize>,
+        chunk_cache_preemption: Option<f64>,
+        block_size: usize,
+        max_blocks: usize,
+        max_concurrency: usize,
+        max_coalesce_gap: u64,
+        max_coalesce_bytes: Option<usize>,
+        connect_timeout_s: f64,
+        read_timeout_s: f64,
+        max_retries: usize,
+        headers: Option<Vec<(String, String)>>,
+        follow_redirects: bool,
+        member: Option<&str>,
+        max_archive_bytes: Option<usize>,
+    ) -> PyResult<Self> {
+        remote::open_http_impl(
+            py,
+            url,
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes,
+            num_threads,
+            chunk_cache_preemption,
+            block_size,
+            max_blocks,
+            max_concurrency,
+            max_coalesce_gap,
+            max_coalesce_bytes,
+            connect_timeout_s,
+            read_timeout_s,
+            max_retries,
+            headers,
+            follow_redirects,
+            member,
+            max_archive_bytes,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        total_len,
+        reader,
+        chunk_cache_bytes=67108864,
+        chunk_cache_slots=521,
+        lossy_metadata=false,
+        max_read_bytes=None,
+        num_threads=None,
+        chunk_cache_preemption=None,
+        block_size=netcdf_reader::DEFAULT_REMOTE_BLOCK_SIZE,
+        max_blocks=netcdf_reader::DEFAULT_REMOTE_MAX_BLOCKS,
+        member=None,
+        max_archive_bytes=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors open_http controls for custom Python range readers"
+    )]
+    fn from_range_reader(
+        py: Python<'_>,
+        total_len: u64,
+        reader: Py<PyAny>,
+        chunk_cache_bytes: usize,
+        chunk_cache_slots: usize,
+        lossy_metadata: bool,
+        max_read_bytes: Option<usize>,
+        num_threads: Option<usize>,
+        chunk_cache_preemption: Option<f64>,
+        block_size: usize,
+        max_blocks: usize,
+        member: Option<&str>,
+        max_archive_bytes: Option<usize>,
+    ) -> PyResult<Self> {
+        remote::from_range_reader_impl(
+            py,
+            total_len,
+            reader,
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes,
+            num_threads,
+            chunk_cache_preemption,
+            block_size,
+            max_blocks,
+            member,
+            max_archive_bytes,
+        )
+    }
+
+    fn cache_stats<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
+        match &self.block_cache {
+            Some(cache) => Ok(Some(remote::cache_stats_to_dict(py, cache.stats())?)),
+            None => Ok(None),
+        }
+    }
+
+    fn remote_io_stats<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
+        match &self.remote_http {
+            Some(http) => Ok(Some(remote::remote_stats_to_dict(py, http.stats())?)),
+            None => Ok(None),
+        }
     }
 
     #[getter]
@@ -972,13 +1144,19 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Option<Py<PyDict>>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let summary = match self.file.chunk_manifest(&full_path).map_err(nc_err_to_py)? {
-            Some(manifest) => ManifestSummary::from_hdf5(&manifest),
-            None => {
-                let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
-                ManifestSummary::from_classic_var(var)
-            }
-        };
+        let file_cloned = Arc::clone(&self.file);
+        let path_owned = full_path;
+        let summary = py
+            .detach(move || -> netcdf_reader::Result<ManifestSummary> {
+                match file_cloned.chunk_manifest(&path_owned)? {
+                    Some(manifest) => Ok(ManifestSummary::from_hdf5(&manifest)),
+                    None => {
+                        let var = file_cloned.variable(&path_owned)?;
+                        Ok(ManifestSummary::from_classic_var(var))
+                    }
+                }
+            })
+            .map_err(nc_err_to_py)?;
         Ok(Some(summary.to_py_dict(py)?.unbind()))
     }
 
@@ -988,7 +1166,7 @@ impl NcFileHandle {
         py: Python<'py>,
         group_path: Option<&str>,
     ) -> PyResult<Py<PyTuple>> {
-        let group = group_by_path(&self.file, group_path)?;
+        let group = group_by_path_detached(py, &self.file, group_path)?;
         let dims = dims_to_py_list(py, &group.dimensions)?;
         let vars_vec: Vec<Bound<'py, PyTuple>> = group
             .variables
@@ -1019,7 +1197,7 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+        let var = variable_detached(py, &self.file, &full_path)?;
         let dtype = var.dtype.clone();
         let threads = self.effective_threads();
         match dtype {
@@ -1083,7 +1261,7 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+        let var = variable_detached(py, &self.file, &full_path)?;
         let shape = var.shape();
         let dtype = var.dtype.clone();
         let (slice_info, out_shape) = parse_selections(selections, &shape, &full_path)?;
@@ -1206,8 +1384,8 @@ impl NcFileHandle {
     }
 
     #[pyo3(signature = (group_path=None))]
-    fn group_paths(&self, group_path: Option<&str>) -> PyResult<Vec<String>> {
-        let group = group_by_path(&self.file, group_path)?;
+    fn group_paths(&self, py: Python<'_>, group_path: Option<&str>) -> PyResult<Vec<String>> {
+        let group = group_by_path_detached(py, &self.file, group_path)?;
         let root_path = cf::normalize_group_arg(group_path);
         let start = if root_path == "/" {
             "/".to_string()
@@ -1215,7 +1393,7 @@ impl NcFileHandle {
             format!("/{root_path}")
         };
         let mut out = Vec::new();
-        collect_group_paths(group, &start, &mut out);
+        collect_group_paths(&group, &start, &mut out);
         Ok(out)
     }
 
@@ -1225,7 +1403,7 @@ impl NcFileHandle {
         py: Python<'py>,
         group_path: Option<&str>,
     ) -> PyResult<Py<PyList>> {
-        let group = group_by_path(&self.file, group_path)?;
+        let group = group_by_path_detached(py, &self.file, group_path)?;
         let root_path = cf::normalize_group_arg(group_path);
         let start = if root_path == "/" {
             "/".to_string()
@@ -1233,7 +1411,7 @@ impl NcFileHandle {
             format!("/{root_path}")
         };
         let mut out = Vec::new();
-        collect_groups_metadata(py, group, &start, &mut out)?;
+        collect_groups_metadata(py, &group, &start, &mut out)?;
         Ok(PyList::new(py, out)?.unbind())
     }
 
@@ -1246,7 +1424,7 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+        let var = variable_detached(py, &self.file, &full_path)?;
         let shape = var.shape();
         let dtype = var.dtype.clone();
         let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
@@ -1385,7 +1563,7 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+        let var = variable_detached(py, &self.file, &full_path)?;
         let shape = var.shape();
         let dtype = var.dtype.clone();
         let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
@@ -1635,6 +1813,7 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mf::register(m)?;
     ops::register(m)?;
     planner::register(m)?;
+    remote::register(m)?;
     Ok(())
 }
 

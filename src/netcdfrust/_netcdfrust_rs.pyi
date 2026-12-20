@@ -1,5 +1,5 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal, overload
 
 __version__: str
@@ -35,6 +35,45 @@ class NcFileHandle:
         member: str | None = None,
         max_archive_bytes: int | None = None,
     ) -> NcFileHandle: ...
+    @staticmethod
+    def open_http(
+        url: str,
+        chunk_cache_bytes: int = 67108864,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+        chunk_cache_preemption: float | None = None,
+        block_size: int = 1048576,
+        max_blocks: int = 128,
+        max_concurrency: int = 8,
+        max_coalesce_gap: int = 65536,
+        max_coalesce_bytes: int | None = None,
+        connect_timeout_s: float = 10.0,
+        read_timeout_s: float = 30.0,
+        max_retries: int = 3,
+        headers: list[tuple[str, str]] | None = None,
+        follow_redirects: bool = True,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
+    ) -> NcFileHandle: ...
+    @staticmethod
+    def from_range_reader(
+        total_len: int,
+        reader: Callable[[int, int], bytes | bytearray | memoryview],
+        chunk_cache_bytes: int = 67108864,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+        chunk_cache_preemption: float | None = None,
+        block_size: int = 1048576,
+        max_blocks: int = 128,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
+    ) -> NcFileHandle: ...
+    def cache_stats(self) -> dict[str, int] | None: ...
+    def remote_io_stats(self) -> dict[str, int] | None: ...
     @property
     def format(self) -> str: ...
     @property
@@ -909,3 +948,11 @@ def profile_netcdf_read(
     chunk_cache_bytes: int | None = None,
     chunk_cache_slots: int | None = None,
 ) -> dict[str, Any]: ...
+
+def plan_range_coalesce(
+    ranges: list[tuple[int, int]],
+    total_len: int,
+    max_gap_bytes: int = 65536,
+    max_coalesced_bytes: int | None = None,
+    max_concurrency: int = 8,
+) -> list[tuple[int, int, list[tuple[int, int, int]]]]: ...

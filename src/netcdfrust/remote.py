@@ -1,0 +1,901 @@
+"""Remote byte-range and async object-store / fsspec adapters for netcdf-rust.
+
+This module is imported lazily so ``import netcdfrust`` never loads ``urllib``,
+``asyncio``, ``fsspec``, ``obstore``, NumPy, or xarray.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+REMOTE_SCHEMES = frozenset({"http", "https", "s3", "gs", "gcs", "az", "abfs", "abfss"})
+_RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
+_DEFAULT_BLOCK_SIZE = 1024 * 1024
+_DEFAULT_MAX_BLOCKS = 128
+_DEFAULT_MAX_CONCURRENCY = 8
+_DEFAULT_COALESCE_GAP = 64 * 1024
+_DEFAULT_COALESCE_BYTES = 4 * 1024 * 1024
+_DEFAULT_CHUNK_CACHE_BYTES = 64 * 1024 * 1024
+
+
+@dataclasses.dataclass(frozen=True)
+class RemoteRangeConfig:
+    """Configuration for HTTP, HTTPS, object-store, and fsspec range streaming."""
+
+    block_size: int = _DEFAULT_BLOCK_SIZE
+    max_blocks: int = _DEFAULT_MAX_BLOCKS
+    max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
+    max_coalesce_gap: int = _DEFAULT_COALESCE_GAP
+    max_coalesce_bytes: int = _DEFAULT_COALESCE_BYTES
+    connect_timeout: float = 10.0
+    read_timeout: float = 30.0
+    max_retries: int = 3
+    retry_base_backoff: float = 0.1
+    retry_max_backoff: float = 5.0
+    follow_redirects: bool = True
+    headers: Mapping[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.block_size < 1 or self.max_blocks < 1 or self.max_concurrency < 1:
+            raise ValueError("block_size, max_blocks, and max_concurrency must be >= 1")
+        if self.connect_timeout <= 0 or self.read_timeout <= 0:
+            raise ValueError("connect_timeout and read_timeout must be > 0")
+        if self.max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+
+
+def _url_scheme(value: str) -> str | None:
+    if "://" not in value:
+        return None
+    scheme, _rest = value.split("://", 1)
+    low = scheme.lower()
+    if len(low) == 1 and low.isalpha():
+        return None
+    return low
+
+
+def is_remote_url(value: Any) -> bool:
+    """Return ``True`` if ``value`` is a remote URL string (excluding ``file://``)."""
+    if not isinstance(value, str):
+        return False
+    scheme = _url_scheme(value)
+    return scheme is not None and scheme in REMOTE_SCHEMES
+
+
+def is_range_reader_obj(value: Any) -> bool:
+    """Return ``True`` if ``value`` provides a callable ``read_range(offset, length)`` method."""
+    return callable(getattr(value, "read_range", None))
+
+
+def _is_obstore_like(obj: Any) -> bool:
+    return callable(getattr(obj, "head_async", None)) or callable(getattr(obj, "get_range_async", None)) or (
+        type(obj).__module__.startswith("obstore")
+    )
+
+
+def _is_fsspec_fs(obj: Any) -> bool:
+    return callable(getattr(obj, "_cat_ranges", None)) or (
+        callable(getattr(obj, "cat_ranges", None)) and callable(getattr(obj, "cat_file", None))
+    )
+
+
+def _parse_content_range(value: str) -> tuple[tuple[int, int] | None, int | None] | None:
+    trimmed = value.strip()
+    if not trimmed.startswith("bytes "):
+        return None
+    rest = trimmed[6:]
+    if "/" not in rest:
+        return None
+    span_part, total_part = rest.split("/", 1)
+    total_str = total_part.strip()
+    total: int | None
+    if total_str == "*":
+        total = None
+    elif total_str.isdigit():
+        total = int(total_str)
+    else:
+        return None
+    span_str = span_part.strip()
+    span: tuple[int, int] | None
+    if span_str == "*":
+        span = None
+    else:
+        if "-" not in span_str:
+            return None
+        s_str, e_str = span_str.split("-", 1)
+        if not s_str.isdigit() or not e_str.isdigit():
+            return None
+        start, end = int(s_str), int(e_str)
+        if end < start:
+            return None
+        span = (start, end)
+    return span, total
+
+
+def _backoff_delay(config: RemoteRangeConfig, attempt: int, retry_after: str | None) -> float:
+    if retry_after is not None:
+        raw = retry_after.strip()
+        if raw.isdigit():
+            return min(float(int(raw)), config.retry_max_backoff)
+    factor = float(1 << min(attempt, 16))
+    return min(config.retry_base_backoff * factor, config.retry_max_backoff)
+
+
+def _validate_exact_length(data: Any, offset: int, expected: int) -> bytes:
+    raw = data if isinstance(data, bytes) else bytes(data)
+    if len(raw) != expected:
+        raise OSError(
+            f"short remote range read at offset {offset}: expected {expected} bytes, got {len(raw)}"
+        )
+    return raw
+
+
+class _UrllibRangeSource:
+    """Lazy stdlib ``urllib.request`` byte-range backend (zero external TLS dependencies)."""
+
+    def __init__(self, url: str, config: RemoteRangeConfig) -> None:
+        self.url = url
+        self.config = config
+        self._lock = threading.Lock()
+        self.requests = 0
+        self.bytes_fetched = 0
+        self.total_len = self._probe_len()
+
+    def _request_once(self, method: str, extra_headers: Mapping[str, str] | None = None) -> tuple[int, Any, bytes]:
+        import urllib.error
+        import urllib.request
+
+        hdrs: dict[str, str] = {"Accept-Encoding": "identity"}
+        if self.config.headers:
+            hdrs.update(self.config.headers)
+        if extra_headers:
+            hdrs.update(extra_headers)
+        req = urllib.request.Request(self.url, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.read_timeout) as resp:
+                status = int(getattr(resp, "status", resp.getcode()))
+                body = b"" if method == "HEAD" else resp.read()
+                return status, resp.headers, body
+        except urllib.error.HTTPError as err:
+            try:
+                body = b"" if method == "HEAD" else err.read()
+                return int(err.code), err.headers, body
+            finally:
+                err.close()
+
+    def _execute(self, method: str, extra_headers: Mapping[str, str] | None = None) -> tuple[int, Any, bytes]:
+        import urllib.error
+
+        attempt = 0
+        while True:
+            with self._lock:
+                self.requests += 1
+            try:
+                status, headers, body = self._request_once(method, extra_headers)
+            except (urllib.error.URLError, TimeoutError, ConnectionResetError):
+                if attempt >= self.config.max_retries:
+                    raise
+                delay = _backoff_delay(self.config, attempt, None)
+                if delay > 0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            if status in _RETRYABLE_HTTP_STATUS and attempt < self.config.max_retries:
+                retry_after = headers.get("Retry-After") if headers is not None else None
+                delay = _backoff_delay(self.config, attempt, retry_after)
+                if delay > 0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            return status, headers, body
+
+    def _probe_len(self) -> int:
+        status, headers, _body = self._execute("HEAD")
+        if 200 <= status < 300 and headers is not None:
+            cl = headers.get("Content-Length")
+            if cl is not None and cl.strip().isdigit():
+                return int(cl.strip())
+        elif status not in (400, 403, 405, 501):
+            raise OSError(f"HEAD {self.url!r} failed with HTTP {status}")
+
+        status, headers, body = self._execute("GET", {"Range": "bytes=0-0"})
+        with self._lock:
+            self.bytes_fetched += len(body)
+        if status == 206 and headers is not None:
+            parsed = _parse_content_range(headers.get("Content-Range", ""))
+            if parsed is None or parsed[1] is None:
+                raise OSError(f"HTTP 206 probe for {self.url!r} missing valid total Content-Range")
+            return parsed[1]
+        if status == 416 and headers is not None:
+            parsed = _parse_content_range(headers.get("Content-Range", ""))
+            if parsed is not None and parsed[1] == 0:
+                return 0
+        if status == 200 and len(body) <= 1:
+            return len(body)
+        raise OSError(f"remote range probe for {self.url!r} failed (HTTP {status}, {len(body)} bytes)")
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0 or offset + length > self.total_len:
+            raise OSError(f"range {offset}..{offset + length} out of bounds for length {self.total_len}")
+        if length == 0:
+            return b""
+        end_incl = offset + length - 1
+        status, headers, body = self._execute("GET", {"Range": f"bytes={offset}-{end_incl}"})
+        with self._lock:
+            self.bytes_fetched += len(body)
+        if status == 206:
+            if headers is not None and headers.get("Content-Range") is not None:
+                parsed = _parse_content_range(headers.get("Content-Range", ""))
+                if parsed is None:
+                    raise OSError(f"invalid Content-Range header for {self.url!r}")
+                span, total = parsed
+                if span is not None and span != (offset, end_incl):
+                    raise OSError(
+                        f"Content-Range mismatch for {self.url!r}: expected {offset}-{end_incl}, got {span}"
+                    )
+                if total is not None and total != self.total_len:
+                    raise OSError(
+                        f"remote length changed for {self.url!r}: expected {self.total_len}, got {total}"
+                    )
+            return _validate_exact_length(body, offset, length)
+        if status == 200 and offset == 0 and len(body) == length:
+            return body
+        raise OSError(
+            f"HTTP range GET {offset}-{end_incl} for {self.url!r} failed (HTTP {status}, {len(body)} bytes)"
+        )
+
+    def read_ranges(self, ranges: Sequence[tuple[int, int]]) -> list[bytes]:
+        if len(ranges) <= 1:
+            return [self.read_range(off, ln) for off, ln in ranges]
+        workers = min(len(ranges), self.config.max_concurrency)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(lambda pair: self.read_range(pair[0], pair[1]), ranges))
+
+
+def _resolve_obstore_store_and_path(
+    url: str,
+    storage_options: Mapping[str, Any] | None,
+) -> tuple[Any, str] | None:
+    try:
+        import obstore
+    except ImportError:
+        return None
+    opts = dict(storage_options or {})
+    store = obstore.store.from_url(url, **opts)
+    return store, ""
+
+
+def _resolve_fsspec_fs_and_path(
+    url: str,
+    storage_options: Mapping[str, Any] | None,
+) -> tuple[Any, str] | None:
+    try:
+        import fsspec
+    except ImportError:
+        return None
+    opts = dict(storage_options or {})
+    fs, path = fsspec.core.url_to_fs(url, **opts)
+    return fs, str(path)
+
+
+def _obstore_sync_size(store: Any, path: str) -> int:
+    import obstore
+
+    meta = obstore.head(store, path)
+    size = meta["size"] if isinstance(meta, Mapping) else getattr(meta, "size")
+    return int(size)
+
+
+def _obstore_sync_read_range(store: Any, path: str, offset: int, length: int) -> bytes:
+    import obstore
+
+    buf = obstore.get_range(store, path, start=offset, length=length)
+    return _validate_exact_length(buf, offset, length)
+
+
+def _fsspec_sync_size(fs: Any, path: str) -> int:
+    info = fs.info(path)
+    return int(info["size"])
+
+
+def _fsspec_sync_read_range(fs: Any, path: str, offset: int, length: int) -> bytes:
+    if length == 0:
+        return b""
+    buf = fs.cat_file(path, start=offset, end=offset + length)
+    return _validate_exact_length(buf, offset, length)
+
+
+def _custom_range_size(obj: Any) -> int:
+    for attr in ("total_len", "size", "length"):
+        if hasattr(obj, attr):
+            val = getattr(obj, attr)
+            return int(val() if callable(val) else val)
+    if hasattr(obj, "__len__"):
+        return int(len(obj))
+    raise TypeError(
+        "Custom range reader must expose 'total_len', 'size', 'length', or '__len__'"
+    )
+
+
+def _plan_coalesced_groups(
+    ranges: Sequence[tuple[int, int]],
+    total_len: int,
+    config: RemoteRangeConfig,
+) -> list[tuple[int, int, list[tuple[int, int, int]]]]:
+    from ._netcdfrust_rs import plan_range_coalesce
+
+    return plan_range_coalesce(
+        list(ranges),
+        total_len,
+        max_gap_bytes=config.max_coalesce_gap,
+        max_coalesced_bytes=config.max_coalesce_bytes,
+        max_concurrency=config.max_concurrency,
+    )
+
+
+class AsyncRangeAdapter:
+    """Async single-flight coalesced byte-range adapter for ``obstore``, ``fsspec``,
+    HTTP(S) URLs, or custom async/sync range readers.
+    """
+
+    def __init__(
+        self,
+        total_len: int,
+        *,
+        fetch_range: Callable[[int, int], Any],
+        fetch_ranges: Callable[[Sequence[tuple[int, int]]], Any] | None = None,
+        config: RemoteRangeConfig | None = None,
+    ) -> None:
+        self.total_len = int(total_len)
+        self._fetch_range = fetch_range
+        self._fetch_ranges = fetch_ranges
+        self.config = config or RemoteRangeConfig()
+        self._cache: OrderedDict[int, bytes] = OrderedDict()
+        self._in_flight: dict[int, asyncio.Future[bytes]] = {}
+        self._hits = 0
+        self._misses = 0
+        self._remote_requests = 0
+        self._coalesced_groups = 0
+        self._bytes_fetched = 0
+
+    @property
+    def stats(self) -> dict[str, int]:
+        """Return cumulative cache, coalescing, and remote request counters."""
+        return {
+            "hits": self._hits,
+            "misses": self._misses,
+            "remote_requests": self._remote_requests,
+            "coalesced_groups": self._coalesced_groups,
+            "bytes_fetched": self._bytes_fetched,
+            "entries": len(self._cache),
+        }
+
+    def _block_span(self, block_idx: int) -> tuple[int, int]:
+        start = block_idx * self.config.block_size
+        length = min(self.config.block_size, max(0, self.total_len - start))
+        return start, length
+
+    def _insert_cache(self, block_idx: int, data: bytes) -> None:
+        self._cache[block_idx] = data
+        self._cache.move_to_end(block_idx)
+        while len(self._cache) > self.config.max_blocks:
+            self._cache.popitem(last=False)
+
+    async def _fetch_block_batch(self, spans: Sequence[tuple[int, int]]) -> list[bytes]:
+        if not spans:
+            return []
+        if len(spans) == 1:
+            start, length = spans[0]
+            self._remote_requests += 1
+            raw = await self._fetch_range(start, length)
+            data = _validate_exact_length(raw, start, length)
+            self._bytes_fetched += len(data)
+            return [data]
+
+        groups = _plan_coalesced_groups(spans, self.total_len, self.config)
+        self._coalesced_groups += len(groups)
+        group_spans = [(g_off, g_len) for g_off, g_len, _slices in groups]
+
+        if self._fetch_ranges is not None:
+            self._remote_requests += 1
+            raw_list = await self._fetch_ranges(group_spans)
+            if len(raw_list) != len(group_spans):
+                raise OSError(
+                    f"batch range reader returned {len(raw_list)} buffers for {len(group_spans)} requests"
+                )
+            group_bufs = [
+                _validate_exact_length(buf, g_off, g_len)
+                for (g_off, g_len), buf in zip(group_spans, raw_list, strict=True)
+            ]
+        else:
+            sem = asyncio.Semaphore(self.config.max_concurrency)
+
+            async def _limited(off: int, ln: int) -> bytes:
+                async with sem:
+                    self._remote_requests += 1
+                    raw = await self._fetch_range(off, ln)
+                    return _validate_exact_length(raw, off, ln)
+
+            group_bufs = await asyncio.gather(*(_limited(off, ln) for off, ln in group_spans))
+
+        self._bytes_fetched += sum(len(b) for b in group_bufs)
+        results: list[bytes | None] = [None] * len(spans)
+        for (_g_off, _g_len, slices), buf in zip(groups, group_bufs, strict=True):
+            for req_idx, rel_off, ln in slices:
+                results[req_idx] = buf[rel_off : rel_off + ln]
+        return [b if b is not None else b"" for b in results]
+
+    async def _ensure_blocks(self, block_indices: Sequence[int]) -> dict[int, bytes]:
+        loop = asyncio.get_running_loop()
+        resolved: dict[int, bytes] = {}
+        waiters: dict[int, asyncio.Future[bytes]] = {}
+        leaders: list[tuple[int, asyncio.Future[bytes]]] = []
+
+        for idx in dict.fromkeys(block_indices):
+            cached = self._cache.get(idx)
+            if cached is not None:
+                self._cache.move_to_end(idx)
+                self._hits += 1
+                resolved[idx] = cached
+                continue
+            inflight = self._in_flight.get(idx)
+            if inflight is not None:
+                waiters[idx] = inflight
+                continue
+            self._misses += 1
+            fut: asyncio.Future[bytes] = loop.create_future()
+            self._in_flight[idx] = fut
+            leaders.append((idx, fut))
+
+        if leaders:
+            spans = [self._block_span(idx) for idx, _fut in leaders]
+            try:
+                buffers = await self._fetch_block_batch(spans)
+            except BaseException as exc:
+                for idx, fut in leaders:
+                    if self._in_flight.get(idx) is fut:
+                        self._in_flight.pop(idx, None)
+                    if not fut.done():
+                        fut.set_exception(exc)
+                raise
+            for (idx, fut), data in zip(leaders, buffers, strict=True):
+                self._insert_cache(idx, data)
+                if self._in_flight.get(idx) is fut:
+                    self._in_flight.pop(idx, None)
+                if not fut.done():
+                    fut.set_result(data)
+                resolved[idx] = data
+
+        if waiters:
+            waited_vals = await asyncio.gather(*waiters.values())
+            for idx, data in zip(waiters.keys(), waited_vals, strict=True):
+                resolved[idx] = data
+
+        return resolved
+
+    def _assemble(self, offset: int, length: int, blocks: Mapping[int, bytes]) -> bytes:
+        if length == 0:
+            return b""
+        bs = self.config.block_size
+        first = offset // bs
+        last = (offset + length - 1) // bs
+        if first == last:
+            start = offset - first * bs
+            return blocks[first][start : start + length]
+        out = bytearray(length)
+        written = 0
+        for idx in range(first, last + 1):
+            blk = blocks[idx]
+            blk_start = idx * bs
+            copy_start = max(offset, blk_start)
+            copy_end = min(offset + length, blk_start + len(blk))
+            rel = copy_start - blk_start
+            n = copy_end - copy_start
+            out[written : written + n] = blk[rel : rel + n]
+            written += n
+        return bytes(out)
+
+    async def read_range(self, offset: int, length: int) -> bytes:
+        """Read exact bytes for ``offset..offset + length`` with single-flight caching."""
+        if offset < 0 or length < 0 or offset + length > self.total_len:
+            raise OSError(f"range {offset}..{offset + length} out of bounds for length {self.total_len}")
+        if length == 0:
+            return b""
+        bs = self.config.block_size
+        first = offset // bs
+        last = (offset + length - 1) // bs
+        blocks = await self._ensure_blocks(range(first, last + 1))
+        return self._assemble(offset, length, blocks)
+
+    async def read_ranges(self, ranges: Sequence[tuple[int, int]]) -> list[bytes]:
+        """Fetch multiple ranges concurrently with coalescing and single-flight dedup."""
+        needed: list[int] = []
+        bs = self.config.block_size
+        for offset, length in ranges:
+            if offset < 0 or length < 0 or offset + length > self.total_len:
+                raise OSError(f"range {offset}..{offset + length} out of bounds for length {self.total_len}")
+            if length > 0:
+                first = offset // bs
+                last = (offset + length - 1) // bs
+                needed.extend(range(first, last + 1))
+        blocks = await self._ensure_blocks(needed)
+        return [self._assemble(off, ln, blocks) for off, ln in ranges]
+
+    @classmethod
+    async def from_source(
+        cls,
+        source: Any,
+        *,
+        path: str | None = None,
+        config: RemoteRangeConfig | None = None,
+        storage_options: Mapping[str, Any] | None = None,
+    ) -> AsyncRangeAdapter:
+        """Create an :class:`AsyncRangeAdapter` from an ``obstore`` store, ``fsspec``
+        filesystem, HTTP(S)/object-store URL, or custom range-reader object.
+        """
+        cfg = config or RemoteRangeConfig()
+        if _is_obstore_like(source):
+            obj_path = "" if path is None else path
+            return await cls._from_obstore(source, obj_path, cfg)
+        if _is_fsspec_fs(source):
+            if path is None:
+                raise ValueError("path is required when passing an fsspec filesystem object")
+            return await cls._from_fsspec(source, path, cfg)
+        if isinstance(source, str) and is_remote_url(source):
+            scheme = _url_scheme(source)
+            if scheme in ("http", "https"):
+                urllib_src = await asyncio.to_thread(_UrllibRangeSource, source, cfg)
+
+                async def _fetch_one(off: int, ln: int) -> bytes:
+                    return await asyncio.to_thread(urllib_src.read_range, off, ln)
+
+                async def _fetch_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+                    return await asyncio.to_thread(urllib_src.read_ranges, spans)
+
+                return cls(
+                    urllib_src.total_len,
+                    fetch_range=_fetch_one,
+                    fetch_ranges=_fetch_many,
+                    config=cfg,
+                )
+            ob_pair = _resolve_obstore_store_and_path(source, storage_options)
+            if ob_pair is not None:
+                return await cls._from_obstore(ob_pair[0], ob_pair[1], cfg)
+            fs_pair = _resolve_fsspec_fs_and_path(source, storage_options)
+            if fs_pair is not None:
+                return await cls._from_fsspec(fs_pair[0], fs_pair[1], cfg)
+            raise ImportError(
+                f"Remote scheme {scheme!r} requires either 'obstore' or 'fsspec' to be installed, "
+                "or pass an explicit store/filesystem object."
+            )
+        if is_range_reader_obj(source):
+            total_len = _custom_range_size(source)
+
+            async def _fetch_custom(off: int, ln: int) -> bytes:
+                res = source.read_range(off, ln)
+                if asyncio.iscoroutine(res) or isinstance(res, asyncio.Future):
+                    return await res
+                return res
+
+            return cls(total_len, fetch_range=_fetch_custom, config=cfg)
+        raise TypeError(f"Unsupported async remote source: {type(source)!r}")
+
+    @classmethod
+    async def _from_obstore(
+        cls,
+        store: Any,
+        obj_path: str,
+        cfg: RemoteRangeConfig,
+    ) -> AsyncRangeAdapter:
+        if callable(getattr(store, "head_async", None)):
+            meta = await store.head_async(obj_path)
+        else:
+            import obstore
+
+            meta = await obstore.head_async(store, obj_path)
+        size = int(meta["size"] if isinstance(meta, Mapping) else getattr(meta, "size"))
+
+        async def _get_one(off: int, ln: int) -> bytes:
+            if callable(getattr(store, "get_range_async", None)):
+                raw = await store.get_range_async(obj_path, start=off, length=ln)
+            else:
+                import obstore
+
+                raw = await obstore.get_range_async(store, obj_path, start=off, length=ln)
+            return _validate_exact_length(raw, off, ln)
+
+        async def _get_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+            starts = [off for off, _ln in spans]
+            lengths = [ln for _off, ln in spans]
+            if callable(getattr(store, "get_ranges_async", None)):
+                raw_list = await store.get_ranges_async(obj_path, starts=starts, lengths=lengths)
+            else:
+                import obstore
+
+                raw_list = await obstore.get_ranges_async(
+                    store, obj_path, starts=starts, lengths=lengths
+                )
+            return [
+                _validate_exact_length(buf, off, ln)
+                for (off, ln), buf in zip(spans, raw_list, strict=True)
+            ]
+
+        return cls(size, fetch_range=_get_one, fetch_ranges=_get_many, config=cfg)
+
+    @classmethod
+    async def _from_fsspec(
+        cls,
+        fs: Any,
+        obj_path: str,
+        cfg: RemoteRangeConfig,
+    ) -> AsyncRangeAdapter:
+        if callable(getattr(fs, "_info", None)):
+            info = await fs._info(obj_path)
+        else:
+            info = await asyncio.to_thread(fs.info, obj_path)
+        size = int(info["size"])
+
+        async def _get_one(off: int, ln: int) -> bytes:
+            if callable(getattr(fs, "_cat_file", None)):
+                raw = await fs._cat_file(obj_path, start=off, end=off + ln)
+            else:
+                raw = await asyncio.to_thread(fs.cat_file, obj_path, start=off, end=off + ln)
+            return _validate_exact_length(raw, off, ln)
+
+        async def _get_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+            paths = [obj_path] * len(spans)
+            starts = [off for off, _ln in spans]
+            ends = [off + ln for off, ln in spans]
+            if callable(getattr(fs, "_cat_ranges", None)):
+                raw_list = await fs._cat_ranges(paths, starts, ends)
+            else:
+                raw_list = await asyncio.to_thread(fs.cat_ranges, paths, starts, ends)
+            return [
+                _validate_exact_length(buf, off, ln)
+                for (off, ln), buf in zip(spans, raw_list, strict=True)
+            ]
+
+        return cls(size, fetch_range=_get_one, fetch_ranges=_get_many, config=cfg)
+
+
+def _open_from_callable_reader(
+    total_len: int,
+    reader: Callable[[int, int], bytes],
+    *,
+    cfg: RemoteRangeConfig,
+    chunk_cache_bytes: int,
+    chunk_cache_slots: int,
+    lossy_metadata: bool,
+    max_read_bytes: int | None,
+    num_threads: int | None,
+    chunk_cache_preemption: float | None,
+    member: str | None,
+    max_archive_bytes: int | None,
+) -> Any:
+    from ._netcdfrust_rs import NcFileHandle
+
+    return NcFileHandle.from_range_reader(
+        total_len,
+        reader,
+        chunk_cache_bytes=chunk_cache_bytes,
+        chunk_cache_slots=chunk_cache_slots,
+        lossy_metadata=lossy_metadata,
+        max_read_bytes=max_read_bytes,
+        num_threads=num_threads,
+        chunk_cache_preemption=chunk_cache_preemption,
+        block_size=cfg.block_size,
+        max_blocks=cfg.max_blocks,
+        member=member,
+        max_archive_bytes=max_archive_bytes,
+    )
+
+
+def open_remote(
+    source: Any,
+    *,
+    path: str | None = None,
+    config: RemoteRangeConfig | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+    chunk_cache_bytes: int = _DEFAULT_CHUNK_CACHE_BYTES,
+    chunk_cache_slots: int = 521,
+    lossy_metadata: bool = False,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
+    chunk_cache_preemption: float | None = None,
+    member: str | None = None,
+    max_archive_bytes: int | None = None,
+) -> Any:
+    """Open a remote URL, ``obstore`` store, ``fsspec`` filesystem, or custom
+    ``read_range`` object as a range-backed ``NcFileHandle``.
+
+    Plain ``http://`` URLs without extra ``storage_options`` route directly to
+    the pure-Rust ``NcFileHandle.open_http`` client (zero GIL overhead during
+    concurrent chunk fetches and decompression).
+    """
+    from ._netcdfrust_rs import NcFileHandle
+
+    cfg = config or RemoteRangeConfig()
+    headers_list = list(cfg.headers.items()) if cfg.headers else None
+
+    def _open_cb(total_len: int, reader: Callable[[int, int], bytes]) -> Any:
+        return _open_from_callable_reader(
+            total_len,
+            reader,
+            cfg=cfg,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            chunk_cache_preemption=chunk_cache_preemption,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
+        )
+
+    if isinstance(source, str) and is_remote_url(source):
+        scheme = _url_scheme(source)
+        if scheme == "http" and not storage_options:
+            return NcFileHandle.open_http(
+                source,
+                chunk_cache_bytes=chunk_cache_bytes,
+                chunk_cache_slots=chunk_cache_slots,
+                lossy_metadata=lossy_metadata,
+                max_read_bytes=max_read_bytes,
+                num_threads=num_threads,
+                chunk_cache_preemption=chunk_cache_preemption,
+                block_size=cfg.block_size,
+                max_blocks=cfg.max_blocks,
+                max_concurrency=cfg.max_concurrency,
+                max_coalesce_gap=cfg.max_coalesce_gap,
+                max_coalesce_bytes=cfg.max_coalesce_bytes,
+                connect_timeout_s=cfg.connect_timeout,
+                read_timeout_s=cfg.read_timeout,
+                max_retries=cfg.max_retries,
+                headers=headers_list,
+                follow_redirects=cfg.follow_redirects,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
+            )
+        if scheme in ("http", "https"):
+            urllib_src = _UrllibRangeSource(source, cfg)
+            return _open_cb(urllib_src.total_len, urllib_src.read_range)
+        ob_pair = _resolve_obstore_store_and_path(source, storage_options)
+        if ob_pair is not None:
+            store, obj_path = ob_pair
+            return _open_cb(
+                _obstore_sync_size(store, obj_path),
+                lambda off, ln: _obstore_sync_read_range(store, obj_path, off, ln),
+            )
+        fs_pair = _resolve_fsspec_fs_and_path(source, storage_options)
+        if fs_pair is not None:
+            fs, obj_path = fs_pair
+            return _open_cb(
+                _fsspec_sync_size(fs, obj_path),
+                lambda off, ln: _fsspec_sync_read_range(fs, obj_path, off, ln),
+            )
+        raise ImportError(
+            f"Remote scheme {scheme!r} requires either 'obstore' or 'fsspec' to be installed, "
+            "or pass an explicit store/filesystem object."
+        )
+
+    if _is_obstore_like(source):
+        obj_path = "" if path is None else path
+        return _open_cb(
+            _obstore_sync_size(source, obj_path),
+            lambda off, ln: _obstore_sync_read_range(source, obj_path, off, ln),
+        )
+
+    if _is_fsspec_fs(source):
+        if path is None:
+            raise ValueError("path is required when passing an fsspec filesystem object")
+        return _open_cb(
+            _fsspec_sync_size(source, path),
+            lambda off, ln: _fsspec_sync_read_range(source, path, off, ln),
+        )
+
+    if is_range_reader_obj(source):
+        return _open_cb(
+            _custom_range_size(source),
+            lambda off, ln: _validate_exact_length(source.read_range(off, ln), off, ln),
+        )
+
+    raise TypeError(f"Unsupported remote NetCDF source type: {type(source)!r}")
+
+
+async def open_async(
+    source: Any,
+    *,
+    path: str | None = None,
+    group: str | None = None,
+    config: RemoteRangeConfig | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+    chunk_cache_bytes: int = _DEFAULT_CHUNK_CACHE_BYTES,
+    chunk_cache_slots: int = 521,
+    lossy_metadata: bool = False,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
+    chunk_cache_preemption: float | None = None,
+    member: str | None = None,
+    max_archive_bytes: int | None = None,
+) -> Any:
+    """Asynchronously open a remote NetCDF dataset without blocking the event loop.
+
+    Plain ``http://`` URLs route through pure-Rust ``NcFileHandle.open_http`` inside
+    a worker thread; ``https://``, ``obstore``, ``fsspec``, and custom async range
+    sources route through :class:`AsyncRangeAdapter` with single-flight block
+    caching and coalesced batch range reads. When reading variables from an
+    event-loop thread over an ``AsyncRangeAdapter``-backed dataset, use
+    ``await ds.read_variable_async(name)`` (or ``asyncio.to_thread``) so the
+    running loop stays free to service awaited remote fetches.
+    """
+    from .dataset import NetcdfDataset
+
+    cfg = config or RemoteRangeConfig()
+    if isinstance(source, str) and _url_scheme(source) == "http" and not storage_options:
+        handle = await asyncio.to_thread(
+            open_remote,
+            source,
+            path=path,
+            config=cfg,
+            storage_options=storage_options,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            chunk_cache_preemption=chunk_cache_preemption,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
+        )
+        return await asyncio.to_thread(
+            NetcdfDataset._from_handle, handle, source_path=None, group=group
+        )
+
+    loop = asyncio.get_running_loop()
+    adapter = (
+        source
+        if isinstance(source, AsyncRangeAdapter)
+        else await AsyncRangeAdapter.from_source(
+            source, path=path, config=cfg, storage_options=storage_options
+        )
+    )
+
+    def _sync_bridge(off: int, ln: int) -> bytes:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            raise RuntimeError(
+                "Cannot block the active event loop during a synchronous remote read; "
+                "use 'await ds.read_variable_async(name)' or run inside asyncio.to_thread(...)."
+            )
+        fut = asyncio.run_coroutine_threadsafe(adapter.read_range(off, ln), loop)
+        return fut.result(timeout=cfg.read_timeout * max(2, cfg.max_retries + 1))
+
+    handle = await asyncio.to_thread(
+        _open_from_callable_reader,
+        adapter.total_len,
+        _sync_bridge,
+        cfg=cfg,
+        chunk_cache_bytes=chunk_cache_bytes,
+        chunk_cache_slots=chunk_cache_slots,
+        lossy_metadata=lossy_metadata,
+        max_read_bytes=max_read_bytes,
+        num_threads=num_threads,
+        chunk_cache_preemption=chunk_cache_preemption,
+        member=member,
+        max_archive_bytes=max_archive_bytes,
+    )
+    ds = await asyncio.to_thread(
+        NetcdfDataset._from_handle, handle, source_path=None, group=group
+    )
+    ds._remote_adapter = adapter
+    return ds

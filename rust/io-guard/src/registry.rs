@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::locking::{
     acquire_advisory_lock, resolve_file_locking_mode, AdvisoryLockGuard, FileLockingMode,
 };
+use crate::path::{display_clean_path, open_options_for_path};
 use crate::snapshot::read_open_metadata;
 use crate::{GuardError, Result};
 
@@ -197,7 +198,7 @@ pub fn guard_writer_file(
 ) -> Result<WriterGuards> {
     let locking_mode = resolve_file_locking_mode(explicit_locking, true)?;
     let display = path
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(display_clean_path)
         .unwrap_or_else(|| "<fd>".to_string());
     let file_id = file_id_from_file(file, path)?;
     let access_lease = global_registry().acquire(file_id, AccessMode::Write, display)?;
@@ -220,7 +221,8 @@ pub fn open_writer_for_append(
     path: &Path,
     explicit_locking: Option<FileLockingMode>,
 ) -> Result<(File, WriterGuards)> {
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let (normalized, mut opts) = open_options_for_path(path);
+    let file = opts.read(true).write(true).open(normalized)?;
     let guards = guard_writer_file(&file, Some(path), explicit_locking)?;
     Ok((file, guards))
 }
@@ -241,12 +243,13 @@ pub fn open_writer_for_overwrite(
     path: &Path,
     explicit_locking: Option<FileLockingMode>,
 ) -> Result<(File, WriterGuards)> {
-    let file = OpenOptions::new()
+    let (normalized, mut opts) = open_options_for_path(path);
+    let file = opts
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)?;
+        .open(normalized)?;
     let guards = guard_writer_file(&file, Some(path), explicit_locking)?;
     file.set_len(0)?;
     Ok((file, guards))

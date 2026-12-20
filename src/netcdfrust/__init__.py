@@ -72,6 +72,7 @@ if TYPE_CHECKING:
         open_groups_as_dict,
     )
     from .mfdataset import MfNcBackendArray, MfNcFileBackendArray, open_mfdataset
+    from .remote import AsyncRangeAdapter, RemoteRangeConfig, open_async, open_remote
     from .session import PlannedSession, get_active_session, planned_session
     from .xarray_plugin import (
         FileHandlePool,
@@ -144,6 +145,10 @@ _LAZY: dict[str, str] = {
     "MfNcBackendArray": ".mfdataset",
     "MfNcFileBackendArray": ".mfdataset",
     "open_mfdataset": ".mfdataset",
+    "AsyncRangeAdapter": ".remote",
+    "RemoteRangeConfig": ".remote",
+    "open_async": ".remote",
+    "open_remote": ".remote",
     "PlannedSession": ".session",
     "get_active_session": ".session",
     "planned_session": ".session",
@@ -155,6 +160,7 @@ _LAZY: dict[str, str] = {
 }
 
 __all__ = [
+    "AsyncRangeAdapter",
     "CfLintReport",
     "CooperativeHostLease",
     "DiffReport",
@@ -173,6 +179,7 @@ __all__ = [
     "NetcdfVariable",
     "PlannedSession",
     "ProgressReporter",
+    "RemoteRangeConfig",
     "ResourceBudget",
     "TraceIoReport",
     "__version__",
@@ -202,10 +209,12 @@ __all__ = [
     "lint_cf",
     "list_archive_members",
     "open",
+    "open_async",
     "open_dataset",
     "open_datatree",
     "open_groups_as_dict",
     "open_mfdataset",
+    "open_remote",
     "plan_streaming_rechunk",
     "plan_two_stage_rechunk",
     "plan_worker_pool",

@@ -1,0 +1,635 @@
+//! Pure-Rust HTTP byte-range storage reusing `netcdf-dap`'s direct-only
+//! transport, retry/backoff, redirect, auth, and cookie infrastructure.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use hdf5_reader::storage::DynStorage;
+use hdf5_reader::storage_async::{
+    plan_coalesced_ranges, scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage,
+    AsyncStorage, AsyncToSyncStorage, BoxFuture, CoalescePolicy, DynAsyncStorage,
+};
+use hdf5_reader::{BlockCacheStorage, Storage, StorageBuffer};
+use netcdf_dap::limits::DapLimits;
+use netcdf_dap::transport::{
+    parse_content_length_value, parse_content_range_header, DapRequest, DapTransport,
+    HttpClientConfig, StdHttpTransport,
+};
+use netcdf_dap::url::ParsedUrl;
+
+use crate::error::{Error, Result};
+use crate::{NcFile, NcOpenOptions};
+
+/// Default block size for remote block-cached reads (1 MiB).
+pub const DEFAULT_REMOTE_BLOCK_SIZE: usize = 1024 * 1024;
+/// Default number of cached remote blocks (128 MiB at default block size).
+pub const DEFAULT_REMOTE_MAX_BLOCKS: usize = 128;
+
+/// Configuration for [`HttpRangeStorage`] and [`NcFile::open_http_with_config`].
+#[derive(Debug, Clone)]
+pub struct HttpRangeConfig {
+    /// Underlying HTTP/1.1 client config (timeouts, retries, auth, headers, redirects).
+    pub http: HttpClientConfig,
+    /// Safety caps for headers, redirects, and single-response byte size.
+    pub limits: DapLimits,
+    /// Aligned block size for [`BlockCacheStorage`] / [`AsyncBlockCacheStorage`].
+    pub block_size: usize,
+    /// Maximum cached blocks retained in memory.
+    pub max_blocks: usize,
+    /// Range coalescing and bounded concurrency policy.
+    pub coalesce: CoalescePolicy,
+}
+
+impl Default for HttpRangeConfig {
+    fn default() -> Self {
+        Self {
+            http: HttpClientConfig::default(),
+            limits: DapLimits::default(),
+            block_size: DEFAULT_REMOTE_BLOCK_SIZE,
+            max_blocks: DEFAULT_REMOTE_MAX_BLOCKS,
+            coalesce: CoalescePolicy::default(),
+        }
+    }
+}
+
+/// Cumulative request telemetry recorded by an [`HttpRangeStorage`] instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteIoStats {
+    pub head_requests: u64,
+    pub range_requests: u64,
+    pub coalesced_groups: u64,
+    pub bytes_fetched: u64,
+}
+
+struct AtomicRemoteStats {
+    head_requests: AtomicU64,
+    range_requests: AtomicU64,
+    coalesced_groups: AtomicU64,
+    bytes_fetched: AtomicU64,
+}
+
+impl Default for AtomicRemoteStats {
+    fn default() -> Self {
+        Self {
+            head_requests: AtomicU64::new(0),
+            range_requests: AtomicU64::new(0),
+            coalesced_groups: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AtomicRemoteStats {
+    fn snapshot(&self) -> RemoteIoStats {
+        RemoteIoStats {
+            head_requests: self.head_requests.load(Ordering::Relaxed),
+            range_requests: self.range_requests.load(Ordering::Relaxed),
+            coalesced_groups: self.coalesced_groups.load(Ordering::Relaxed),
+            bytes_fetched: self.bytes_fetched.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct ConcurrencyGate {
+    limit: usize,
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ConcurrencyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            active: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> GatePermit<'_> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= self.limit {
+            active = self.ready.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        GatePermit { gate: self }
+    }
+}
+
+struct GatePermit<'a> {
+    gate: &'a ConcurrencyGate,
+}
+
+impl Drop for GatePermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        drop(active);
+        self.gate.ready.notify_one();
+    }
+}
+
+fn map_dap_err(err: netcdf_dap::Error) -> Error {
+    match err {
+        netcdf_dap::Error::Io(io_err) => Error::Io(io_err),
+        netcdf_dap::Error::Unsupported(msg) => Error::UnsupportedFeature(msg),
+        other => Error::InvalidData(other.to_string()),
+    }
+}
+
+fn map_h5_err(err: hdf5_reader::error::Error) -> Error {
+    Error::from(err)
+}
+
+fn probe_remote_len(
+    url: &str,
+    transport: &dyn DapTransport,
+    config: &HttpRangeConfig,
+    stats: &AtomicRemoteStats,
+) -> Result<u64> {
+    stats.head_requests.fetch_add(1, Ordering::Relaxed);
+    let head_req =
+        DapRequest::head(url, config.http.read_timeout).with_header("Accept-Encoding", "identity");
+    let head_resp = transport
+        .execute(&head_req, &config.limits)
+        .map_err(map_dap_err)?;
+    if head_resp.is_success() {
+        if let Some(len) = head_resp
+            .header("content-length")
+            .and_then(parse_content_length_value)
+        {
+            return Ok(len);
+        }
+    } else if !matches!(head_resp.status, 405 | 501 | 400 | 403) {
+        return Err(Error::InvalidData(format!(
+            "HEAD '{url}' failed with HTTP {} {}",
+            head_resp.status, head_resp.reason
+        )));
+    }
+
+    // Fallback: single-byte range GET to learn total resource length without full download.
+    stats.range_requests.fetch_add(1, Ordering::Relaxed);
+    let probe_req = DapRequest::get(url, config.http.read_timeout)
+        .with_header("Accept-Encoding", "identity")
+        .with_header("Range", "bytes=0-0");
+    let resp = transport
+        .execute(&probe_req, &config.limits)
+        .map_err(map_dap_err)?;
+    stats
+        .bytes_fetched
+        .fetch_add(resp.body.len() as u64, Ordering::Relaxed);
+    match resp.status {
+        206 => {
+            let content_range = resp.header("content-range").ok_or_else(|| {
+                Error::InvalidData(format!(
+                    "HTTP 206 probe for '{url}' missing Content-Range header"
+                ))
+            })?;
+            let (_span, total_opt) =
+                parse_content_range_header(content_range).ok_or_else(|| {
+                    Error::InvalidData(format!(
+                        "HTTP 206 probe for '{url}' has invalid Content-Range '{content_range}'"
+                    ))
+                })?;
+            total_opt.ok_or_else(|| {
+                Error::InvalidData(format!(
+                    "HTTP 206 probe for '{url}' omitted total length in Content-Range '{content_range}'"
+                ))
+            })
+        }
+        416 => {
+            if let Some(cr) = resp.header("content-range") {
+                if let Some((None, Some(0))) = parse_content_range_header(cr) {
+                    return Ok(0);
+                }
+            }
+            Err(Error::InvalidData(format!(
+                "range probe for '{url}' returned HTTP 416 Range Not Satisfiable"
+            )))
+        }
+        200 => {
+            if resp.body.len() <= 1 {
+                Ok(resp.body.len() as u64)
+            } else {
+                Err(Error::InvalidData(format!(
+                    "remote server for '{url}' ignored Range: bytes=0-0 and returned HTTP 200 ({} bytes)",
+                    resp.body.len()
+                )))
+            }
+        }
+        status => Err(Error::InvalidData(format!(
+            "range probe for '{url}' failed with HTTP {status} {}",
+            resp.reason
+        ))),
+    }
+}
+
+/// Byte-range storage backed by any [`DapTransport`] (default: direct-only
+/// [`StdHttpTransport`] supporting `http://` with zero TLS/tokio bloat).
+pub struct HttpRangeStorage {
+    url: String,
+    len: u64,
+    transport: Arc<dyn DapTransport>,
+    config: HttpRangeConfig,
+    stats: Arc<AtomicRemoteStats>,
+    gate: Arc<ConcurrencyGate>,
+}
+
+impl HttpRangeStorage {
+    /// Open an `http://` URL using [`StdHttpTransport`], probing length via `HEAD`
+    /// (falling back to `GET Range: bytes=0-0`).
+    ///
+    /// Unsupported schemes such as `https://`, `s3://`, or `gs://` return
+    /// [`Error::UnsupportedFeature`] so callers can plug in a TLS-capable
+    /// [`DapTransport`] or the Python `obstore`/`fsspec`/`urllib` bridge.
+    pub fn open(url: &str, config: HttpRangeConfig) -> Result<Self> {
+        let parsed = ParsedUrl::parse_raw_http(url).map_err(map_dap_err)?;
+        if parsed.scheme != "http" {
+            return Err(Error::UnsupportedFeature(format!(
+                "pure-Rust HttpRangeStorage supports direct http:// only; scheme '{}' requires a custom DapTransport or the Python remote bridge",
+                parsed.scheme
+            )));
+        }
+        let transport: Arc<dyn DapTransport> = Arc::new(StdHttpTransport::new(config.http.clone()));
+        Self::open_with_transport(url, transport, config)
+    }
+
+    /// Open a remote URL using a caller-provided [`DapTransport`] (e.g. TLS or mock).
+    pub fn open_with_transport(
+        url: &str,
+        transport: Arc<dyn DapTransport>,
+        config: HttpRangeConfig,
+    ) -> Result<Self> {
+        let _ = ParsedUrl::parse_raw_http(url).map_err(map_dap_err)?;
+        let stats = Arc::new(AtomicRemoteStats::default());
+        let len = probe_remote_len(url, transport.as_ref(), &config, &stats)?;
+        let gate = Arc::new(ConcurrencyGate::new(config.coalesce.max_concurrency));
+        Ok(Self {
+            url: url.to_string(),
+            len,
+            transport,
+            config,
+            stats,
+            gate,
+        })
+    }
+
+    /// Construct with a pre-verified total length without issuing a `HEAD` probe.
+    pub fn with_known_len(
+        url: &str,
+        len: u64,
+        transport: Arc<dyn DapTransport>,
+        config: HttpRangeConfig,
+    ) -> Result<Self> {
+        let _ = ParsedUrl::parse_raw_http(url).map_err(map_dap_err)?;
+        let gate = Arc::new(ConcurrencyGate::new(config.coalesce.max_concurrency));
+        Ok(Self {
+            url: url.to_string(),
+            len,
+            transport,
+            config,
+            stats: Arc::new(AtomicRemoteStats::default()),
+            gate,
+        })
+    }
+
+    /// Return cumulative HTTP request statistics.
+    pub fn stats(&self) -> RemoteIoStats {
+        self.stats.snapshot()
+    }
+
+    /// Fetch exact bytes for `offset..offset + len` with strict `Content-Range`
+    /// and short-read verification.
+    pub fn fetch_exact_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let needed = u64::try_from(len).map_err(|_| Error::UnexpectedEof {
+            offset,
+            needed: u64::MAX,
+            available: self.len.saturating_sub(offset),
+        })?;
+        let end_exclusive = offset.checked_add(needed).ok_or(Error::UnexpectedEof {
+            offset,
+            needed,
+            available: self.len.saturating_sub(offset),
+        })?;
+        if end_exclusive > self.len {
+            return Err(Error::UnexpectedEof {
+                offset,
+                needed,
+                available: self.len.saturating_sub(offset),
+            });
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end_inclusive = end_exclusive - 1;
+        let _permit = self.gate.acquire();
+        self.stats.range_requests.fetch_add(1, Ordering::Relaxed);
+        let req = DapRequest::get(&self.url, self.config.http.read_timeout)
+            .with_header("Accept-Encoding", "identity")
+            .with_header("Range", format!("bytes={offset}-{end_inclusive}"));
+        let resp = self
+            .transport
+            .execute(&req, &self.config.limits)
+            .map_err(map_dap_err)?;
+        self.stats
+            .bytes_fetched
+            .fetch_add(resp.body.len() as u64, Ordering::Relaxed);
+
+        match resp.status {
+            206 => {
+                if let Some(cr) = resp.header("content-range") {
+                    let (span_opt, total_opt) =
+                        parse_content_range_header(cr).ok_or_else(|| {
+                            Error::InvalidData(format!(
+                                "HTTP 206 response for '{}' had invalid Content-Range '{cr}'",
+                                self.url
+                            ))
+                        })?;
+                    if let Some((start, end)) = span_opt {
+                        if start != offset || end != end_inclusive {
+                            return Err(Error::InvalidData(format!(
+                                "HTTP 206 Content-Range '{cr}' did not match requested {offset}-{end_inclusive}"
+                            )));
+                        }
+                    }
+                    if let Some(total) = total_opt {
+                        if total != self.len {
+                            return Err(Error::InvalidData(format!(
+                                "remote resource length changed ({} -> {total}) for '{}'",
+                                self.len, self.url
+                            )));
+                        }
+                    }
+                }
+                if resp.body.len() != len {
+                    return Err(Error::UnexpectedEof {
+                        offset,
+                        needed,
+                        available: resp.body.len() as u64,
+                    });
+                }
+                Ok(resp.body)
+            }
+            200 => {
+                if offset == 0 && resp.body.len() == len {
+                    Ok(resp.body)
+                } else {
+                    Err(Error::InvalidData(format!(
+                        "remote server for '{}' returned HTTP 200 ({} bytes) instead of HTTP 206 for Range {offset}-{end_inclusive}",
+                        self.url,
+                        resp.body.len()
+                    )))
+                }
+            }
+            status => Err(Error::InvalidData(format!(
+                "HTTP range GET {offset}-{end_inclusive} for '{}' failed with HTTP {status} {}",
+                self.url, resp.reason
+            ))),
+        }
+    }
+
+    /// Fetch multiple byte ranges concurrently using gap/overlap coalescing and
+    /// bounded worker threads (no async runtime required).
+    pub fn read_ranges_concurrent(&self, ranges: &[(u64, usize)]) -> Result<Vec<StorageBuffer>> {
+        let groups =
+            plan_coalesced_ranges(ranges, self.len, self.config.coalesce).map_err(map_h5_err)?;
+        if groups.is_empty() {
+            return Ok((0..ranges.len())
+                .map(|_| StorageBuffer::from_vec(Vec::new()))
+                .collect());
+        }
+        self.stats
+            .coalesced_groups
+            .fetch_add(groups.len() as u64, Ordering::Relaxed);
+
+        let group_bufs: Vec<StorageBuffer> = if groups.len() == 1 {
+            let g = &groups[0];
+            vec![StorageBuffer::from_vec(
+                self.fetch_exact_range(g.fetch_offset, g.fetch_len)?,
+            )]
+        } else {
+            let workers = groups
+                .len()
+                .min(self.config.coalesce.max_concurrency.max(1));
+            let next_idx = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let out_slots: Mutex<Vec<Option<StorageBuffer>>> = Mutex::new(vec![None; groups.len()]);
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(group) = groups.get(idx) else {
+                            break;
+                        };
+                        match self.fetch_exact_range(group.fetch_offset, group.fetch_len) {
+                            Ok(bytes) => {
+                                let mut slots = out_slots.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(slot) = slots.get_mut(idx) {
+                                    *slot = Some(StorageBuffer::from_vec(bytes));
+                                }
+                            }
+                            Err(err) => {
+                                failed.store(true, Ordering::Release);
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
+            }
+            let slots = out_slots.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut collected = Vec::with_capacity(groups.len());
+            for opt in slots {
+                collected.push(opt.ok_or_else(|| {
+                    Error::InvalidData("concurrent range fetch omitted a group result".to_string())
+                })?);
+            }
+            collected
+        };
+
+        let mut results: Vec<Option<StorageBuffer>> = vec![None; ranges.len()];
+        for (group, buf) in groups.iter().zip(group_bufs.iter()) {
+            for (req_idx, slice_buf) in scatter_coalesced_group(group, buf).map_err(map_h5_err)? {
+                if let Some(slot) = results.get_mut(req_idx) {
+                    *slot = Some(slice_buf);
+                }
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|opt| opt.unwrap_or_else(|| StorageBuffer::from_vec(Vec::new())))
+            .collect())
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            url: self.url.clone(),
+            len: self.len,
+            transport: Arc::clone(&self.transport),
+            config: self.config.clone(),
+            stats: Arc::clone(&self.stats),
+            gate: Arc::clone(&self.gate),
+        }
+    }
+}
+
+fn to_h5_storage_err(err: Error) -> hdf5_reader::error::Error {
+    match err {
+        Error::UnexpectedEof {
+            offset,
+            needed,
+            available,
+        } => hdf5_reader::error::Error::UnexpectedEof {
+            offset,
+            needed,
+            available,
+        },
+        Error::Io(io_err) => hdf5_reader::error::Error::Io(io_err),
+        Error::Hdf5(h5) => h5,
+        other => hdf5_reader::error::Error::InvalidData(other.to_string()),
+    }
+}
+
+impl Storage for HttpRangeStorage {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
+        self.fetch_exact_range(offset, len)
+            .map(StorageBuffer::from_vec)
+            .map_err(to_h5_storage_err)
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        "http_range"
+    }
+}
+
+impl AsyncStorage for HttpRangeStorage {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn coalesce_policy(&self) -> CoalescePolicy {
+        self.config.coalesce
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, hdf5_reader::error::Result<StorageBuffer>> {
+        let cloned = self.clone_handle();
+        Box::pin(async move {
+            spawn_async(move || {
+                cloned
+                    .fetch_exact_range(offset, len)
+                    .map(StorageBuffer::from_vec)
+                    .map_err(to_h5_storage_err)
+            })
+            .await
+        })
+    }
+
+    fn read_ranges<'a>(
+        &'a self,
+        ranges: &'a [(u64, usize)],
+    ) -> BoxFuture<'a, hdf5_reader::error::Result<Vec<StorageBuffer>>> {
+        let cloned = self.clone_handle();
+        let owned = ranges.to_vec();
+        Box::pin(async move {
+            spawn_async(move || {
+                cloned
+                    .read_ranges_concurrent(&owned)
+                    .map_err(to_h5_storage_err)
+            })
+            .await
+        })
+    }
+
+    fn storage_kind(&self) -> &'static str {
+        "http_range"
+    }
+}
+
+impl NcFile {
+    /// Open an `http://` NetCDF file (CDF-1/2/5 or NetCDF-4) via range requests
+    /// and a default 1 MiB × 128 [`BlockCacheStorage`].
+    pub fn open_http(url: &str, options: NcOpenOptions) -> Result<Self> {
+        Self::open_http_with_config(url, HttpRangeConfig::default(), options)
+    }
+
+    /// Open an `http://` NetCDF file with explicit [`HttpRangeConfig`].
+    pub fn open_http_with_config(
+        url: &str,
+        config: HttpRangeConfig,
+        options: NcOpenOptions,
+    ) -> Result<Self> {
+        let (file, _cache, _http) = Self::open_http_with_handles(url, config, options)?;
+        Ok(file)
+    }
+
+    /// Open an `http://` NetCDF file returning handles to the underlying
+    /// [`BlockCacheStorage`] and [`HttpRangeStorage`] for stats inspection.
+    pub fn open_http_with_handles(
+        url: &str,
+        config: HttpRangeConfig,
+        options: NcOpenOptions,
+    ) -> Result<(Self, Arc<BlockCacheStorage>, Arc<HttpRangeStorage>)> {
+        let http = Arc::new(HttpRangeStorage::open(url, config.clone())?);
+        let cache = Arc::new(BlockCacheStorage::new(
+            Arc::clone(&http) as DynStorage,
+            config.block_size,
+            config.max_blocks,
+        ));
+        let file = Self::from_storage_with_options(Arc::clone(&cache) as DynStorage, options)?;
+        Ok((file, cache, http))
+    }
+
+    /// Asynchronously open a NetCDF file over any [`AsyncStorage`] without
+    /// blocking the caller's executor thread.
+    pub fn open_async(
+        storage: DynAsyncStorage,
+        options: NcOpenOptions,
+    ) -> BoxFuture<'static, Result<Self>> {
+        Box::pin(async move {
+            spawn_async(move || {
+                let sync_storage: DynStorage = Arc::new(AsyncToSyncStorage::new(storage));
+                Self::from_storage_with_options(sync_storage, options)
+            })
+            .await
+        })
+    }
+
+    /// Asynchronously open an `http://` NetCDF file backed by
+    /// [`AsyncBlockCacheStorage`] and [`HttpRangeStorage`].
+    pub fn open_http_async(
+        url: String,
+        config: HttpRangeConfig,
+        options: NcOpenOptions,
+    ) -> BoxFuture<'static, Result<Self>> {
+        Box::pin(async move {
+            let http = spawn_async(move || {
+                HttpRangeStorage::open(&url, config.clone()).map(|s| (Arc::new(s), config))
+            })
+            .await?;
+            let (raw, cfg) = http;
+            let cache: DynAsyncStorage = Arc::new(AsyncBlockCacheStorage::new(
+                raw as DynAsyncStorage,
+                cfg.block_size,
+                cfg.max_blocks,
+            ));
+            Self::open_async(cache, options).await
+        })
+    }
+}

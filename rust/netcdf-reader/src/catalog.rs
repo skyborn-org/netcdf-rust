@@ -225,7 +225,7 @@ fn collect_dir_files(
     include_archives: bool,
     out: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
-    let entries = match fs::read_dir(dir) {
+    let entries = match fs::read_dir(io_guard::normalize_open_path(dir)) {
         Ok(it) => it,
         Err(err) => return Err(Error::Io(err)),
     };
@@ -299,7 +299,7 @@ fn walk_glob(
     };
     if head == "**" {
         walk_glob(dir, tail, include_archives, out)?;
-        if let Ok(entries) = fs::read_dir(dir) {
+        if let Ok(entries) = fs::read_dir(io_guard::normalize_open_path(dir)) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if entry
@@ -312,7 +312,7 @@ fn walk_glob(
         }
         return Ok(());
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(io_guard::normalize_open_path(dir)) else {
         return Ok(());
     };
     for entry in entries.flatten() {
@@ -553,8 +553,8 @@ enum FileScanOutcome {
 }
 
 fn scan_one_file(path: &Path, options: &CatalogOptions) -> Result<FileScanOutcome> {
-    let path_str = path.to_string_lossy().into_owned();
-    let meta = match fs::metadata(path) {
+    let path_str = io_guard::display_clean_path(path);
+    let meta = match fs::metadata(io_guard::normalize_open_path(path)) {
         Ok(m) => m,
         Err(err) => {
             if options.ignore_errors {
