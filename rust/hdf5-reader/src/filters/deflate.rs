@@ -56,15 +56,14 @@ fn decompress_into_bounded_slice(
     cap: usize,
     output: &mut Vec<u8>,
 ) -> Result<()> {
-    output.resize(cap, 0);
-
+    // `output.clear()` ran in `decompress_into`, and `output.capacity() > max_output_len >= cap`.
     INFLATE_STATE.with(|state| {
         let mut decoder = state.borrow_mut();
         decoder.reset(true);
         let mut remaining = data;
         let mut written = 0usize;
         loop {
-            let Some(dst) = output.get_mut(written..cap) else {
+            let Some(dst) = output.spare_capacity_mut().get_mut(written..cap) else {
                 output.clear();
                 return Err(Error::DecompressionError(
                     "DEFLATE decompression failed: output cursor out of bounds".into(),
@@ -73,7 +72,7 @@ fn decompress_into_bounded_slice(
             let dst_len = dst.len();
             let before_in = decoder.total_in();
             let before_out = decoder.total_out();
-            let status = match decoder.decompress(remaining, dst, FlushDecompress::Finish) {
+            let status = match decoder.decompress_uninit(remaining, dst, FlushDecompress::Finish) {
                 Ok(status) => status,
                 Err(e) => {
                     output.clear();
@@ -88,7 +87,9 @@ fn decompress_into_bounded_slice(
                 usize::try_from(decoder.total_out().saturating_sub(before_out)).unwrap_or(dst_len);
             written = written.saturating_add(produced).min(cap);
             if matches!(status, Status::StreamEnd) || written == max_output_len {
-                output.truncate(written);
+                // SAFETY: `decompress_uninit` initialized every byte in `0..written`
+                // and `written <= cap <= output.capacity()`.
+                unsafe { output.set_len(written) };
                 return Ok(());
             }
             remaining = remaining.get(consumed..).unwrap_or(&[]);

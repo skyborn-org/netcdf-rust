@@ -221,10 +221,10 @@ impl FlatBufferPtr {
 
     #[cfg(feature = "rayon")]
     #[inline(always)]
-    unsafe fn copy_selected(
+    unsafe fn copy_selected<C: AsRef<[(usize, usize)]>>(
         self,
         chunk_data: &[u8],
-        dim_indices: &[Vec<(usize, usize)>],
+        dim_indices: &[C],
         chunk_strides: &[usize],
         result_strides: &[usize],
         elem_size: usize,
@@ -2084,6 +2084,37 @@ impl Dataset {
 
         let sz = checked_usize(size, "contiguous dataset size")?;
         self.validate_allocated_raw_data_len("contiguous", sz)?;
+        if !self.context.storage.is_zero_copy() {
+            let elem_size = self.raw_element_size()?;
+            if self.can_copy_native::<T>(elem_size) {
+                let total_elements = checked_usize(self.num_elements()?, "dataset element count")?;
+                let total_bytes =
+                    checked_mul_usize(total_elements, elem_size, "dataset size in bytes")?;
+                if total_bytes == sz {
+                    let mut values: Vec<MaybeUninit<T>> = try_uninit_vec::<T>(total_elements)?;
+                    // SAFETY: `MaybeUninit<u8>` has alignment 1 and `values` covers
+                    // `total_elements * size_of::<T>() == total_bytes` contiguous bytes.
+                    let raw_dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            values.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                            total_bytes,
+                        )
+                    };
+                    self.context
+                        .storage
+                        .read_range_into_uninit(address, raw_dst)?;
+                    let mut shape = Vec::with_capacity(self.dataspace.dims.len());
+                    for &dim in &self.dataspace.dims {
+                        shape.push(checked_usize(dim, "dataset dimension")?);
+                    }
+                    // SAFETY: `read_range_into_uninit` initialized all `total_bytes`,
+                    // and `can_copy_native::<T>` guarantees native-endian valid bit patterns.
+                    let values = unsafe { assume_init_vec(values) };
+                    return ArrayD::from_shape_vec(IxDyn(&shape), values)
+                        .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
+                }
+            }
+        }
         let raw = self.context.read_range(address, sz)?;
         self.decode_raw_data::<T>(raw.as_ref())
     }
@@ -2112,24 +2143,17 @@ impl Dataset {
         self.context.storage.read_range_into(address, dst)
     }
 
-    fn read_contiguous_logical_range(
-        &self,
-        address: u64,
-        logical_offset: usize,
-        len: usize,
-    ) -> Result<Vec<u8>> {
-        if self.external_files.is_some() {
-            return self.read_external_range(logical_offset, len);
+    fn cache_full_dataset_ptr(&self, ptr: *const u8, total_bytes: usize) -> Result<()> {
+        let mut cached_bytes = try_uninit_vec::<u8>(total_bytes)?;
+        // SAFETY: caller proved full chunk coverage initialized all `total_bytes`
+        // at `ptr`, and both allocations are live and distinct.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, cached_bytes.as_mut_ptr().cast::<u8>(), total_bytes);
         }
-
-        let file_offset = checked_add_u64(
-            address,
-            u64::try_from(logical_offset).map_err(|_| {
-                Error::InvalidData("contiguous logical offset exceeds u64 capacity".to_string())
-            })?,
-            "contiguous read file offset",
-        )?;
-        Ok(self.context.read_range(file_offset, len)?.to_vec())
+        // SAFETY: `copy_nonoverlapping` just initialized all `total_bytes` elements.
+        let cached_bytes = unsafe { assume_init_u8_vec(cached_bytes) };
+        let _ = self.full_dataset_bytes.set(Arc::new(cached_bytes));
+        Ok(())
     }
 
     fn read_external_range(&self, logical_offset: usize, len: usize) -> Result<Vec<u8>> {
@@ -2469,18 +2493,7 @@ impl Dataset {
                 )?;
 
                 if self.hot_full_dataset_fits(total_bytes) {
-                    let mut cached_bytes = try_zeroed_bytes(total_bytes)?;
-                    // SAFETY: full chunk coverage initialized all
-                    // `total_bytes` at `result_ptr`, and both allocations are
-                    // live and distinct.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            result_ptr,
-                            cached_bytes.as_mut_ptr(),
-                            total_bytes,
-                        );
-                    }
-                    let _ = self.full_dataset_bytes.set(Arc::new(cached_bytes));
+                    self.cache_full_dataset_ptr(result_ptr, total_bytes)?;
                 }
 
                 let mut result_shape = Vec::with_capacity(shape.len());
@@ -2593,16 +2606,19 @@ impl Dataset {
             full_chunk_coverage,
         } = self.prepare_full_chunk_read(index_address, chunk_dims, chunk_indexing, elem_size)?;
 
-        self.fill_output_buffer(dst);
-        self.visit_chunks(
-            &entries,
-            index_address,
-            &chunk_shape,
-            elem_size,
-            |entry, chunk_data| {
-                copy_chunk_to_flat_with_strides(
+        if !full_chunk_coverage {
+            self.fill_output_buffer(dst);
+        }
+        let copy_one = |entry: &chunk_index::ChunkEntry,
+                        chunk_data: &[u8],
+                        buf: FlatBufferPtr|
+         -> Result<()> {
+            // SAFETY: validated chunk offsets are unique, so concurrent calls
+            // write disjoint ranges; `dst` remains live through completion.
+            unsafe {
+                copy_chunk_to_flat_with_strides_ptr(
                     chunk_data,
-                    dst,
+                    buf,
                     ChunkCopyLayout {
                         chunk_offsets: &entry.offsets,
                         chunk_shape: &chunk_shape,
@@ -2612,14 +2628,34 @@ impl Dataset {
                         elem_size,
                     },
                 )?;
-                if self.chunk_cache.capacity_bytes() > 0 {
-                    self.chunk_cache.mark_fully_read(&ChunkKey {
-                        dataset_addr: index_address,
-                        chunk_offsets: SmallVec::from_slice(&entry.offsets),
-                    });
-                }
-                Ok(())
-            },
+            }
+            if self.chunk_cache.capacity_bytes() > 0 {
+                self.chunk_cache.mark_fully_read(&ChunkKey {
+                    dataset_addr: index_address,
+                    chunk_offsets: SmallVec::from_slice(&entry.offsets),
+                });
+            }
+            Ok(())
+        };
+        let flat = FlatBufferPtr {
+            ptr: dst.as_mut_ptr(),
+            len: dst.len(),
+        };
+        #[cfg(feature = "rayon")]
+        self.visit_chunks_parallel(
+            &entries,
+            index_address,
+            &chunk_shape,
+            elem_size,
+            |entry, chunk_data| copy_one(entry, chunk_data, flat),
+        )?;
+        #[cfg(not(feature = "rayon"))]
+        self.visit_chunks(
+            &entries,
+            index_address,
+            &chunk_shape,
+            elem_size,
+            |entry, chunk_data| copy_one(entry, chunk_data, flat),
         )?;
 
         if full_chunk_coverage && self.hot_full_dataset_fits(dst.len()) {
@@ -2692,18 +2728,7 @@ impl Dataset {
                     result_shape.push(checked_usize(dim, "dataset dimension")?);
                 }
                 if self.hot_full_dataset_fits(total_bytes) {
-                    let mut cached_bytes = try_zeroed_bytes(total_bytes)?;
-                    // SAFETY: full chunk coverage initialized all
-                    // `total_bytes` at `flat.ptr`, and both allocations are
-                    // live and distinct.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            flat.ptr,
-                            cached_bytes.as_mut_ptr(),
-                            total_bytes,
-                        );
-                    }
-                    let _ = self.full_dataset_bytes.set(Arc::new(cached_bytes));
+                    self.cache_full_dataset_ptr(flat.ptr, total_bytes)?;
                 }
                 // SAFETY: exact, duplicate-free chunk-grid coverage was
                 // validated above and all parallel copies completed.
@@ -3344,8 +3369,22 @@ impl Dataset {
                 }
             }
         }
-        spans.par_iter().try_for_each(|span| {
-            self.visit_coalesced_span(
+        if spans.len() >= rayon::current_num_threads() || entries.len() == spans.len() {
+            return spans.par_iter().try_for_each(|span| {
+                self.visit_coalesced_span(
+                    entries,
+                    span,
+                    dataset_addr,
+                    chunk_shape,
+                    elem_size,
+                    expected_len,
+                    filter_output_limit,
+                    &mut |entry, bytes| on_chunk(entry, bytes),
+                )
+            });
+        }
+        for span in &spans {
+            self.visit_coalesced_span_parallel(
                 entries,
                 span,
                 dataset_addr,
@@ -3353,7 +3392,133 @@ impl Dataset {
                 elem_size,
                 expected_len,
                 filter_output_limit,
-                &mut |entry, bytes| on_chunk(entry, bytes),
+                &on_chunk,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rayon")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal parallel coalesced span reader"
+    )]
+    fn visit_coalesced_span_parallel<F>(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        span: &CoalescedSpan,
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        expected_len: usize,
+        filter_output_limit: usize,
+        on_chunk: &F,
+    ) -> Result<()>
+    where
+        F: Fn(&chunk_index::ChunkEntry, &[u8]) -> Result<()> + Sync,
+    {
+        if self.chunk_cache.capacity_bytes() == 0 {
+            return self.visit_uncached_chunk_run_parallel(
+                entries,
+                &span.entries,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                on_chunk,
+            );
+        }
+
+        let mut hits: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
+        let mut miss_runs: Vec<&[usize]> = Vec::new();
+        let mut run_start: Option<usize> = None;
+        for (pos, &idx) in span.entries.iter().enumerate() {
+            let key = ChunkKey {
+                dataset_addr,
+                chunk_offsets: smallvec::SmallVec::from_slice(&entries[idx].offsets),
+            };
+            if let Some(cached) = self.chunk_cache.get_hit_only(&key) {
+                if let Some(start) = run_start.take() {
+                    miss_runs.push(&span.entries[start..pos]);
+                }
+                hits.push((idx, cached));
+            } else if run_start.is_none() {
+                run_start = Some(pos);
+            }
+        }
+        if let Some(start) = run_start {
+            miss_runs.push(&span.entries[start..]);
+        }
+
+        hits.par_iter().try_for_each(|(idx, cached)| {
+            let entry = &entries[*idx];
+            let data = self.finalize_cached_chunk(entry, chunk_shape, elem_size, cached)?;
+            on_chunk(entry, &data)
+        })?;
+        for run in miss_runs {
+            self.visit_uncached_chunk_run_parallel(
+                entries,
+                run,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                on_chunk,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rayon")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal parallel uncached run reader"
+    )]
+    fn visit_uncached_chunk_run_parallel<F>(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        run: &[usize],
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        expected_len: usize,
+        filter_output_limit: usize,
+        on_chunk: &F,
+    ) -> Result<()>
+    where
+        F: Fn(&chunk_index::ChunkEntry, &[u8]) -> Result<()> + Sync,
+    {
+        if run.len() > 1 {
+            if let Some((run_start_addr, span_buf)) = self.try_read_contiguous_run(entries, run)? {
+                let slice = span_buf.as_ref();
+                return run.par_iter().try_for_each(|&idx| {
+                    let entry = &entries[idx];
+                    let raw = slice_chunk_from_span(entry, run_start_addr, slice)?;
+                    self.with_exact_chunk_bytes(
+                        entry,
+                        Some(raw),
+                        dataset_addr,
+                        chunk_shape,
+                        elem_size,
+                        expected_len,
+                        filter_output_limit,
+                        &mut |e, bytes| on_chunk(e, bytes),
+                    )
+                });
+            }
+        }
+        run.par_iter().try_for_each(|&idx| {
+            self.with_exact_chunk_bytes(
+                &entries[idx],
+                None,
+                dataset_addr,
+                chunk_shape,
+                elem_size,
+                expected_len,
+                filter_output_limit,
+                &mut |e, bytes| on_chunk(e, bytes),
             )
         })
     }
@@ -3386,15 +3551,15 @@ impl Dataset {
             );
         }
 
-        // Split the span around resident chunks so adjacent uncached chunks
-        // remain coalesced into minimal range reads.
+        // Split the span around resident chunks with a single cache lookup per
+        // entry so hits skip the second lock and misses stay coalesced.
         let mut run_start: Option<usize> = None;
         for (pos, &idx) in span.entries.iter().enumerate() {
             let key = ChunkKey {
                 dataset_addr,
                 chunk_offsets: smallvec::SmallVec::from_slice(&entries[idx].offsets),
             };
-            if self.chunk_cache.contains(&key) {
+            if let Some(cached) = self.chunk_cache.get_hit_only(&key) {
                 if let Some(start) = run_start.take() {
                     self.visit_uncached_chunk_run(
                         entries,
@@ -3407,16 +3572,9 @@ impl Dataset {
                         on_chunk,
                     )?;
                 }
-                self.with_exact_chunk_bytes(
-                    &entries[idx],
-                    None,
-                    dataset_addr,
-                    chunk_shape,
-                    elem_size,
-                    expected_len,
-                    filter_output_limit,
-                    on_chunk,
-                )?;
+                let entry = &entries[idx];
+                let data = self.finalize_cached_chunk(entry, chunk_shape, elem_size, &cached)?;
+                on_chunk(entry, &data)?;
             } else if run_start.is_none() {
                 run_start = Some(pos);
             }
@@ -3436,6 +3594,27 @@ impl Dataset {
         Ok(())
     }
 
+    fn try_read_contiguous_run(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        run: &[usize],
+    ) -> Result<Option<(u64, crate::storage::StorageBuffer)>> {
+        let run_start_addr = entries[run[0]].address;
+        let run_end_addr = run.iter().try_fold(run_start_addr, |acc, &idx| {
+            let entry = &entries[idx];
+            if entry.size == 0 || entry.address < run_start_addr {
+                return None;
+            }
+            entry.address.checked_add(entry.size).map(|e| acc.max(e))
+        });
+        let Some(sub_end) = run_end_addr.filter(|&end| end > run_start_addr) else {
+            return Ok(None);
+        };
+        let span_len = checked_usize(sub_end - run_start_addr, "coalesced chunk span length")?;
+        let span_buf = self.context.read_range(run_start_addr, span_len)?;
+        Ok(Some((run_start_addr, span_buf)))
+    }
+
     #[expect(clippy::too_many_arguments, reason = "internal uncached run reader")]
     fn visit_uncached_chunk_run<F>(
         &self,
@@ -3452,28 +3631,11 @@ impl Dataset {
         F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
     {
         if run.len() > 1 {
-            let run_start_addr = entries[run[0]].address;
-            let run_end_addr = run.iter().try_fold(run_start_addr, |acc, &idx| {
-                let entry = &entries[idx];
-                if entry.size == 0 || entry.address < run_start_addr {
-                    return None;
-                }
-                entry.address.checked_add(entry.size).map(|e| acc.max(e))
-            });
-            if let Some(sub_end) = run_end_addr.filter(|&end| end > run_start_addr) {
-                let span_len =
-                    checked_usize(sub_end - run_start_addr, "coalesced chunk span length")?;
-                let span_buf = self.context.read_range(run_start_addr, span_len)?;
+            if let Some((run_start_addr, span_buf)) = self.try_read_contiguous_run(entries, run)? {
                 let slice = span_buf.as_ref();
                 for &idx in run {
                     let entry = &entries[idx];
-                    let rel_start =
-                        checked_usize(entry.address - run_start_addr, "coalesced chunk offset")?;
-                    let size = checked_usize(entry.size, "encoded chunk size")?;
-                    let rel_end = checked_add_usize(rel_start, size, "coalesced chunk end")?;
-                    let raw = slice.get(rel_start..rel_end).ok_or_else(|| {
-                        Error::InvalidData("coalesced chunk span out of bounds".into())
-                    })?;
+                    let raw = slice_chunk_from_span(entry, run_start_addr, slice)?;
                     self.with_exact_chunk_bytes(
                         entry,
                         Some(raw),
@@ -3521,8 +3683,9 @@ impl Dataset {
     where
         F: FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
     {
-        // Zero-allocation steady-state path for uncached, unpadded chunk reads.
-        if self.chunk_cache.capacity_bytes() == 0 && self.storage_dims.is_none() {
+        // Zero-allocation steady-state path for uncached chunk reads, including
+        // unlimited datasets (edge chunks are masked in place inside scratch).
+        if self.chunk_cache.capacity_bytes() == 0 {
             let owned_raw;
             let raw: &[u8] = if let Some(bytes) = preloaded {
                 bytes
@@ -3535,6 +3698,9 @@ impl Dataset {
                 owned_raw = self.context.read_range(entry.address, size)?;
                 owned_raw.as_ref()
             };
+            let needs_mask = self.storage_dims.as_deref().is_some_and(|stored| {
+                chunk_exceeds_storage_dims(&entry.offsets, chunk_shape, stored)
+            });
             if let Some(ref pipeline) = self.filters {
                 return CHUNK_DECODE_BUF.with(|cell| {
                     let mut buf = cell.borrow_mut();
@@ -3548,10 +3714,38 @@ impl Dataset {
                         &mut buf,
                     )?;
                     validate_decoded_chunk_len(entry, chunk_shape, elem_size, buf.len())?;
+                    if needs_mask {
+                        if let Some(stored) = self.storage_dims.as_deref() {
+                            self.mask_edge_chunk_in_place(
+                                &mut buf,
+                                &entry.offsets,
+                                chunk_shape,
+                                stored,
+                                elem_size,
+                            )?;
+                        }
+                    }
                     on_chunk(entry, &buf)
                 });
             }
             validate_decoded_chunk_len(entry, chunk_shape, elem_size, raw.len())?;
+            if needs_mask {
+                if let Some(stored) = self.storage_dims.as_deref() {
+                    return CHUNK_DECODE_BUF.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        buf.clear();
+                        buf.extend_from_slice(raw);
+                        self.mask_edge_chunk_in_place(
+                            &mut buf,
+                            &entry.offsets,
+                            chunk_shape,
+                            stored,
+                            elem_size,
+                        )?;
+                        on_chunk(entry, &buf)
+                    });
+                }
+            }
             return on_chunk(entry, raw);
         }
 
@@ -3595,14 +3789,17 @@ impl Dataset {
             };
 
             if let Some(ref pipeline) = self.filters {
-                filters::apply_pipeline_with_limit(
+                let mut decoded = Vec::new();
+                filters::apply_pipeline_into(
                     raw,
                     &pipeline.filters,
                     entry.filter_mask,
                     elem_size,
                     Some(&self.filter_registry),
                     Some(filter_output_limit),
-                )
+                    &mut decoded,
+                )?;
+                Ok(decoded)
             } else {
                 Ok(raw.to_vec())
             }
@@ -3634,39 +3831,62 @@ impl Dataset {
             elem_size,
             preloaded,
         )?;
+        self.finalize_cached_chunk(entry, chunk_shape, elem_size, &data)
+    }
+
+    fn finalize_cached_chunk(
+        &self,
+        entry: &chunk_index::ChunkEntry,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        data: &Arc<Vec<u8>>,
+    ) -> Result<Arc<Vec<u8>>> {
         validate_decoded_chunk_len(entry, chunk_shape, elem_size, data.len())?;
         let Some(stored) = self.storage_dims.as_deref() else {
-            return Ok(data);
+            return Ok(Arc::clone(data));
         };
-        if stored
-            .iter()
-            .enumerate()
-            .all(|(axis, &extent)| entry.offsets[axis].saturating_add(chunk_shape[axis]) <= extent)
-        {
-            return Ok(data);
+        if !chunk_exceeds_storage_dims(&entry.offsets, chunk_shape, stored) {
+            return Ok(Arc::clone(data));
         }
         // A physical edge chunk can contain old bytes beyond its dataspace.
         // Never expose those bytes when the logical extent grows.
         let mut padded = data.as_ref().clone();
-        let fill = self.make_output_buffer(elem_size)?;
-        let mut indices = vec![0u64; stored.len()];
-        for element in padded.chunks_exact_mut(elem_size) {
-            if stored
-                .iter()
-                .enumerate()
-                .any(|(axis, &extent)| entry.offsets[axis].saturating_add(indices[axis]) >= extent)
-            {
-                element.copy_from_slice(&fill);
-            }
-            for axis in (0..indices.len()).rev() {
-                indices[axis] += 1;
-                if indices[axis] < chunk_shape[axis] {
-                    break;
-                }
-                indices[axis] = 0;
-            }
-        }
+        self.mask_edge_chunk_in_place(&mut padded, &entry.offsets, chunk_shape, stored, elem_size)?;
         Ok(Arc::new(padded))
+    }
+
+    fn mask_edge_chunk_in_place(
+        &self,
+        data: &mut [u8],
+        offsets: &[u64],
+        chunk_shape: &[u64],
+        stored: &[u64],
+        elem_size: usize,
+    ) -> Result<()> {
+        if elem_size == 0 || stored.is_empty() {
+            return Ok(());
+        }
+        let mut strides: SmallVec<[usize; 4]> = SmallVec::from_elem(1usize, stored.len());
+        for axis in (0..stored.len().saturating_sub(1)).rev() {
+            strides[axis] = checked_mul_usize(
+                strides[axis + 1],
+                checked_usize(chunk_shape[axis + 1], "edge mask chunk dim")?,
+                "edge mask stride",
+            )?;
+        }
+        let fill = self.make_output_buffer(elem_size)?;
+        mask_edge_subslab(
+            data,
+            offsets,
+            chunk_shape,
+            &strides,
+            stored,
+            &fill,
+            elem_size,
+            0,
+            0,
+        );
+        Ok(())
     }
 
     /// Chunked slice: only read chunks that overlap the selection.
@@ -3840,36 +4060,13 @@ impl Dataset {
 
             // For each dimension, compute which elements within this chunk fall
             // within the selection.
-            let mut dim_indices: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ndim);
-            for d in 0..ndim {
-                let chunk_start = entry.offsets[d];
-                let chunk_end = (chunk_start + chunk_shape[d]).min(shape[d]);
-                let dim = &resolved.dims[d];
-                let sel_start = dim.start;
-                let sel_end = dim.end;
-                let sel_step = dim.step;
-                let mut indices = Vec::new();
-
-                // Find first selected index >= chunk_start
-                let first_sel = if sel_start >= chunk_start {
-                    sel_start
-                } else {
-                    let steps_to_skip = (chunk_start - sel_start).div_ceil(sel_step);
-                    sel_start + steps_to_skip * sel_step
-                };
-
-                let mut sel_idx = first_sel;
-                while sel_idx < sel_end && sel_idx < chunk_end {
-                    let chunk_local = checked_usize(sel_idx - chunk_start, "chunk-local index")?;
-                    // Compute result-space index for this dimension.
-                    let result_dim_idx =
-                        checked_usize((sel_idx - dim.start) / sel_step, "result index")?;
-                    indices.push((chunk_local, result_dim_idx));
-                    sel_idx += sel_step;
-                }
-
-                dim_indices.push(indices);
-            }
+            let dim_indices = collect_selected_chunk_indices(
+                &entry.offsets,
+                &chunk_shape,
+                shape,
+                resolved,
+                ndim,
+            )?;
 
             // Iterate over the cartesian product of matching indices.
             copy_selected_elements(
@@ -4208,35 +4405,13 @@ impl Dataset {
 
                 // For each dimension, compute which elements within this chunk fall
                 // within the selection.
-                let mut dim_indices: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ndim);
-                for d in 0..ndim {
-                    let chunk_start = entry.offsets[d];
-                    let chunk_end = (chunk_start + chunk_shape[d]).min(shape[d]);
-                    let dim = &resolved.dims[d];
-                    let sel_start = dim.start;
-                    let sel_end = dim.end;
-                    let sel_step = dim.step;
-                    let mut indices = Vec::new();
-
-                    let first_sel = if sel_start >= chunk_start {
-                        sel_start
-                    } else {
-                        let steps_to_skip = (chunk_start - sel_start).div_ceil(sel_step);
-                        sel_start + steps_to_skip * sel_step
-                    };
-
-                    let mut sel_idx = first_sel;
-                    while sel_idx < sel_end && sel_idx < chunk_end {
-                        let chunk_local =
-                            checked_usize(sel_idx - chunk_start, "chunk-local index")?;
-                        let result_dim_idx =
-                            checked_usize((sel_idx - dim.start) / sel_step, "result index")?;
-                        indices.push((chunk_local, result_dim_idx));
-                        sel_idx += sel_step;
-                    }
-
-                    dim_indices.push(indices);
-                }
+                let dim_indices = collect_selected_chunk_indices(
+                    &entry.offsets,
+                    &chunk_shape,
+                    shape,
+                    resolved,
+                    ndim,
+                )?;
 
                 // SAFETY: each chunk writes to disjoint output positions because
                 // chunks occupy non-overlapping regions of the dataset grid and
@@ -4353,8 +4528,7 @@ impl Dataset {
             layout.elem_size,
             "contiguous slice block size in bytes",
         )?;
-        let mut result_buf = self.make_output_buffer(layout.result_total_bytes)?;
-
+        let is_external = self.external_files.is_some();
         let prefix_blocks =
             resolved.dims[..tail_start]
                 .iter()
@@ -4362,6 +4536,16 @@ impl Dataset {
                     checked_mul_usize(acc, dim.count, "contiguous slice block count")
                 })?;
         let mut counters = vec![0usize; tail_start];
+        let mut blocks: Vec<(u64, usize)> = if is_external {
+            Vec::new()
+        } else {
+            Vec::with_capacity(prefix_blocks)
+        };
+        let mut external_buf = if is_external {
+            self.make_output_buffer(layout.result_total_bytes)?
+        } else {
+            Vec::new()
+        };
 
         for _ in 0..prefix_blocks {
             let mut source_elem = 0usize;
@@ -4435,24 +4619,25 @@ impl Dataset {
                 block_bytes,
                 "contiguous slice destination byte end",
             )?;
-            if dst_end > result_buf.len() {
+            if dst_end > layout.result_total_bytes {
                 return Err(Error::InvalidData(format!(
                     "contiguous slice destination range {}..{} exceeds result size {}",
-                    dst_start,
-                    dst_end,
-                    result_buf.len()
+                    dst_start, dst_end, layout.result_total_bytes
                 )));
             }
 
-            let block = self.read_contiguous_logical_range(address, source_start, block_bytes)?;
-            if block.len() != block_bytes {
-                return Err(Error::InvalidData(format!(
-                    "contiguous slice read returned {} bytes, expected {}",
-                    block.len(),
-                    block_bytes
-                )));
+            if is_external {
+                self.read_external_range_into(source_start, &mut external_buf[dst_start..dst_end])?;
+            } else {
+                let file_offset = checked_add_u64(
+                    address,
+                    u64::try_from(source_start).map_err(|_| {
+                        Error::InvalidData("contiguous logical offset exceeds u64 capacity".into())
+                    })?,
+                    "contiguous read file offset",
+                )?;
+                blocks.push((file_offset, dst_start));
             }
-            result_buf[dst_start..dst_end].copy_from_slice(&block);
 
             let mut carry = true;
             for d in (0..tail_start).rev() {
@@ -4467,7 +4652,56 @@ impl Dataset {
             }
         }
 
-        Ok(result_buf)
+        if is_external {
+            return Ok(external_buf);
+        }
+
+        let mut result_buf = try_uninit_vec::<u8>(layout.result_total_bytes)?;
+        #[cfg(feature = "rayon")]
+        let use_parallel = blocks.len() >= 2
+            && layout.result_total_bytes >= 64 * 1024
+            && !self.context.storage.is_zero_copy();
+        #[cfg(feature = "rayon")]
+        if use_parallel {
+            let base_ptr = result_buf.as_mut_ptr() as usize;
+            let total_len = result_buf.len();
+            blocks
+                .par_iter()
+                .try_for_each(|&(file_offset, dst_start)| {
+                    let dst_end = checked_add_usize(
+                        dst_start,
+                        block_bytes,
+                        "contiguous slice destination byte end",
+                    )?;
+                    if dst_end > total_len {
+                        return Err(Error::InvalidData(
+                            "contiguous slice destination out of bounds".into(),
+                        ));
+                    }
+                    // SAFETY: each block writes a disjoint `dst_start..dst_end` span
+                    // inside `result_buf`, which outlives the parallel iteration.
+                    let slot = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (base_ptr as *mut MaybeUninit<u8>).add(dst_start),
+                            block_bytes,
+                        )
+                    };
+                    self.context
+                        .storage
+                        .read_range_into_uninit(file_offset, slot)
+                })?;
+            // SAFETY: every destination range partitioning `result_buf` was filled.
+            return Ok(unsafe { assume_init_u8_vec(result_buf) });
+        }
+
+        for (file_offset, dst_start) in blocks {
+            self.context.storage.read_range_into_uninit(
+                file_offset,
+                &mut result_buf[dst_start..dst_start + block_bytes],
+            )?;
+        }
+        // SAFETY: every destination range partitioning `result_buf` was filled.
+        Ok(unsafe { assume_init_u8_vec(result_buf) })
     }
 
     fn read_compact_slice<T: H5Type>(
@@ -4556,24 +4790,37 @@ impl Dataset {
         self.decode_buffer_with_shape::<T>(&fill, element_count, shape)
     }
 
+    fn tiling_fill_bytes(&self, len: usize) -> Option<&[u8]> {
+        let fill_bytes = self.fill_value()?.value.as_deref()?;
+        (!fill_bytes.is_empty() && len % fill_bytes.len() == 0).then_some(fill_bytes)
+    }
+
     fn make_output_buffer(&self, total_bytes: usize) -> Result<Vec<u8>> {
-        let mut buf = try_zeroed_bytes(total_bytes)?;
-        self.fill_output_buffer(&mut buf);
-        Ok(buf)
+        if let Some(fill_bytes) = self.tiling_fill_bytes(total_bytes) {
+            let mut buf = try_uninit_vec::<u8>(total_bytes)?;
+            for slot in buf.chunks_exact_mut(fill_bytes.len()) {
+                // SAFETY: `slot.len() == fill_bytes.len()`, distinct allocations.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        fill_bytes.as_ptr(),
+                        slot.as_mut_ptr().cast::<u8>(),
+                        fill_bytes.len(),
+                    );
+                }
+            }
+            // SAFETY: every `fill_bytes.len()` chunk covering `total_bytes` was written.
+            return Ok(unsafe { assume_init_u8_vec(buf) });
+        }
+        try_zeroed_bytes(total_bytes)
     }
 
     fn fill_output_buffer(&self, buf: &mut [u8]) {
-        buf.fill(0);
-        if let Some(fv) = self.fill_value() {
-            if let Some(ref fill_bytes) = fv.value {
-                // Only stamp the fill value when it tiles the buffer exactly;
-                // a mis-sized fill would otherwise straddle element boundaries.
-                if !fill_bytes.is_empty() && buf.len() % fill_bytes.len() == 0 {
-                    for chunk in buf.chunks_exact_mut(fill_bytes.len()) {
-                        chunk.copy_from_slice(fill_bytes);
-                    }
-                }
+        if let Some(fill_bytes) = self.tiling_fill_bytes(buf.len()) {
+            for chunk in buf.chunks_exact_mut(fill_bytes.len()) {
+                chunk.copy_from_slice(fill_bytes);
             }
+        } else {
+            buf.fill(0);
         }
     }
 
@@ -5212,15 +5459,116 @@ unsafe fn copy_unit_stride_chunk_overlap_ptr(
     Ok(())
 }
 
+fn slice_chunk_from_span<'a>(
+    entry: &chunk_index::ChunkEntry,
+    run_start_addr: u64,
+    slice: &'a [u8],
+) -> Result<&'a [u8]> {
+    let rel_start = checked_usize(entry.address - run_start_addr, "coalesced chunk offset")?;
+    let size = checked_usize(entry.size, "encoded chunk size")?;
+    let rel_end = checked_add_usize(rel_start, size, "coalesced chunk end")?;
+    slice
+        .get(rel_start..rel_end)
+        .ok_or_else(|| Error::InvalidData("coalesced chunk span out of bounds".into()))
+}
+
+fn chunk_exceeds_storage_dims(offsets: &[u64], chunk_shape: &[u64], stored: &[u64]) -> bool {
+    stored
+        .iter()
+        .enumerate()
+        .any(|(axis, &extent)| offsets[axis].saturating_add(chunk_shape[axis]) > extent)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recursive edge-chunk masker"
+)]
+fn mask_edge_subslab(
+    data: &mut [u8],
+    offsets: &[u64],
+    chunk_shape: &[u64],
+    strides: &[usize],
+    stored: &[u64],
+    fill: &[u8],
+    elem_size: usize,
+    axis: usize,
+    base_elem: usize,
+) {
+    if (axis..stored.len()).all(|d| offsets[d].saturating_add(chunk_shape[d]) <= stored[d]) {
+        return;
+    }
+    let dim_len = chunk_shape[axis];
+    let stride = strides[axis];
+    for idx in 0..dim_len {
+        let elem_base = base_elem + (idx as usize) * stride;
+        if offsets[axis].saturating_add(idx) >= stored[axis] {
+            let start = elem_base * elem_size;
+            let end = start + stride * elem_size;
+            for slot in data[start..end].chunks_exact_mut(elem_size) {
+                slot.copy_from_slice(fill);
+            }
+        } else if axis + 1 < stored.len() {
+            mask_edge_subslab(
+                data,
+                offsets,
+                chunk_shape,
+                strides,
+                stored,
+                fill,
+                elem_size,
+                axis + 1,
+                elem_base,
+            );
+        }
+    }
+}
+
+fn collect_selected_chunk_indices(
+    chunk_offsets: &[u64],
+    chunk_shape: &[u64],
+    shape: &[u64],
+    resolved: &ResolvedSelection,
+    ndim: usize,
+) -> Result<SmallVec<[SmallVec<[(usize, usize); 8]>; 4]>> {
+    let mut dim_indices: SmallVec<[SmallVec<[(usize, usize); 8]>; 4]> =
+        SmallVec::with_capacity(ndim);
+    for d in 0..ndim {
+        let chunk_start = chunk_offsets[d];
+        let chunk_end = (chunk_start + chunk_shape[d]).min(shape[d]);
+        let dim = &resolved.dims[d];
+        let sel_start = dim.start;
+        let sel_end = dim.end;
+        let sel_step = dim.step;
+        let mut indices: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+
+        let first_sel = if sel_start >= chunk_start {
+            sel_start
+        } else {
+            let steps_to_skip = (chunk_start - sel_start).div_ceil(sel_step);
+            sel_start + steps_to_skip * sel_step
+        };
+
+        let mut sel_idx = first_sel;
+        while sel_idx < sel_end && sel_idx < chunk_end {
+            let chunk_local = checked_usize(sel_idx - chunk_start, "chunk-local index")?;
+            let result_dim_idx = checked_usize((sel_idx - dim.start) / sel_step, "result index")?;
+            indices.push((chunk_local, result_dim_idx));
+            sel_idx += sel_step;
+        }
+        dim_indices.push(indices);
+    }
+    Ok(dim_indices)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Copy selected elements from a chunk into the result buffer.
 ///
 /// `dim_indices[d]` is a list of `(chunk_local_idx, result_dim_idx)` pairs for dimension `d`.
 #[inline(always)]
-fn copy_selected_elements(
+fn copy_selected_elements<C: AsRef<[(usize, usize)]>>(
     chunk_data: &[u8],
     result_buf: &mut [u8],
-    dim_indices: &[Vec<(usize, usize)>],
+    dim_indices: &[C],
     chunk_strides: &[usize],
     result_strides: &[usize],
     elem_size: usize,
@@ -5233,12 +5581,12 @@ fn copy_selected_elements(
     }
 
     // Check for empty selection
-    if dim_indices.iter().any(|v| v.is_empty()) {
+    if dim_indices.iter().any(|v| v.as_ref().is_empty()) {
         return Ok(());
     }
 
     // Recursive cartesian-product iteration, but unrolled iteratively.
-    let counts: Vec<usize> = dim_indices.iter().map(|v| v.len()).collect();
+    let counts: Vec<usize> = dim_indices.iter().map(|v| v.as_ref().len()).collect();
     let total = checked_product_usize(&counts, "selected-element copy count")?;
     let mut counters = vec![0usize; ndim];
 
@@ -5246,7 +5594,7 @@ fn copy_selected_elements(
         let mut chunk_flat = 0;
         let mut result_flat = 0;
         for d in 0..ndim {
-            let (cl, ri) = dim_indices[d][counters[d]];
+            let (cl, ri) = dim_indices[d].as_ref()[counters[d]];
             let chunk_term = checked_mul_usize(cl, chunk_strides[d], "selected chunk offset")?;
             let result_term = checked_mul_usize(ri, result_strides[d], "selected result offset")?;
             chunk_flat = checked_add_usize(chunk_flat, chunk_term, "selected chunk offset")?;
@@ -5277,7 +5625,7 @@ fn copy_selected_elements(
         for d in (0..ndim).rev() {
             if carry {
                 counters[d] += 1;
-                if counters[d] < dim_indices[d].len() {
+                if counters[d] < dim_indices[d].as_ref().len() {
                     carry = false;
                 } else {
                     counters[d] = 0;
@@ -5301,11 +5649,11 @@ fn copy_selected_elements(
 #[cfg(feature = "rayon")]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn copy_selected_elements_ptr(
+unsafe fn copy_selected_elements_ptr<C: AsRef<[(usize, usize)]>>(
     chunk_data: &[u8],
     result_ptr: *mut u8,
     result_len: usize,
-    dim_indices: &[Vec<(usize, usize)>],
+    dim_indices: &[C],
     chunk_strides: &[usize],
     result_strides: &[usize],
     elem_size: usize,
@@ -5317,11 +5665,11 @@ unsafe fn copy_selected_elements_ptr(
         )));
     }
 
-    if dim_indices.iter().any(|v| v.is_empty()) {
+    if dim_indices.iter().any(|v| v.as_ref().is_empty()) {
         return Ok(());
     }
 
-    let counts: Vec<usize> = dim_indices.iter().map(|v| v.len()).collect();
+    let counts: Vec<usize> = dim_indices.iter().map(|v| v.as_ref().len()).collect();
     let total = checked_product_usize(&counts, "selected-element copy count")?;
     let mut counters = vec![0usize; ndim];
 
@@ -5329,7 +5677,7 @@ unsafe fn copy_selected_elements_ptr(
         let mut chunk_flat = 0;
         let mut result_flat = 0;
         for d in 0..ndim {
-            let (cl, ri) = dim_indices[d][counters[d]];
+            let (cl, ri) = dim_indices[d].as_ref()[counters[d]];
             let chunk_term = checked_mul_usize(cl, chunk_strides[d], "selected chunk offset")?;
             let result_term = checked_mul_usize(ri, result_strides[d], "selected result offset")?;
             chunk_flat = checked_add_usize(chunk_flat, chunk_term, "selected chunk offset")?;
@@ -5367,7 +5715,7 @@ unsafe fn copy_selected_elements_ptr(
         for d in (0..ndim).rev() {
             if carry {
                 counters[d] += 1;
-                if counters[d] < dim_indices[d].len() {
+                if counters[d] < dim_indices[d].as_ref().len() {
                     carry = false;
                 } else {
                     counters[d] = 0;

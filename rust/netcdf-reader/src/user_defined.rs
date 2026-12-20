@@ -310,8 +310,32 @@ where
 }
 
 /// Single raw 1-byte element used for chunk-scoped `NC_CHAR` hyperslab reads.
+#[repr(transparent)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawCharByte(pub(crate) u8);
+
+/// Convert a contiguous `ArrayD<RawCharByte>` to `ArrayD<u8>` without copying.
+pub(crate) fn raw_char_array_to_u8(raw: ArrayD<RawCharByte>) -> ArrayD<u8> {
+    if raw.is_standard_layout() {
+        let shape = raw.shape().to_vec();
+        let (mut vec, offset) = raw.into_raw_vec_and_offset();
+        if offset == Some(0) && vec.len() == shape.iter().product::<usize>() {
+            let ptr = vec.as_mut_ptr().cast::<u8>();
+            let len = vec.len();
+            let cap = vec.capacity();
+            std::mem::forget(vec);
+            // SAFETY: `RawCharByte` is `#[repr(transparent)]` over `u8`, so
+            // layout, alignment, and validity match identically.
+            let bytes = unsafe { Vec::from_raw_parts(ptr, len, cap) };
+            if let Ok(arr) = ArrayD::from_shape_vec(IxDyn(&shape), bytes) {
+                return arr;
+            }
+        }
+        return ArrayD::from_shape_vec(IxDyn(&shape), Vec::new())
+            .unwrap_or_else(|_| ArrayD::zeros(IxDyn(&shape)));
+    }
+    raw.mapv(|b| b.0)
+}
 
 impl H5Type for RawCharByte {
     fn hdf5_type() -> Datatype {
