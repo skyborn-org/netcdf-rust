@@ -39,6 +39,8 @@ planner = ["dep:netcdf-planner"]
 
 [dependencies.lz4_flex]
 version = "0.14"
+default-features = false
+features = ["std", "safe-encode", "safe-decode", "checked-decode"]
 optional = true
 
 [dependencies.rayon]

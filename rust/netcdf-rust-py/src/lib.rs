@@ -1497,7 +1497,7 @@ impl NcFileHandle {
     }
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NcFileHandle>()?;

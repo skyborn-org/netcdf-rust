@@ -4,8 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ndarray::{ArrayD, Axis, IxDyn};
+use ndarray::{ArrayD, IxDyn};
 use netcdf_core::{NcSliceInfo, NcSliceInfoElem, NcType, NcValue};
+use netcdf_reader::scatter::{
+    reverse_axis_in_place, row_major_strides, scatter_slab_recursive, scatter_slab_strided,
+    scatter_vectorized_bucket_indexed, scatter_vectorized_bucket_strided,
+};
 use netcdf_reader::{NcFile, NcReadable};
 use numpy::{IntoPyArray, PyArray1, PyArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -386,23 +390,6 @@ pub(crate) fn parse_vectorized_axes(
     })
 }
 
-/// Reverse `axis` of `arr` in place with zero heap allocation.
-pub(crate) fn reverse_axis_in_place<T>(arr: &mut ArrayD<T>, axis: usize) {
-    let len = arr.shape()[axis];
-    if len <= 1 {
-        return;
-    }
-    for mut lane in arr.lanes_mut(Axis(axis)) {
-        let mut lo = 0;
-        let mut hi = len - 1;
-        while lo < hi {
-            lane.swap(lo, hi);
-            lo += 1;
-            hi -= 1;
-        }
-    }
-}
-
 /// Group sorted unique indices into minimal `[start, end)` read spans.
 ///
 /// When a chunk length is known, indices sharing the same `idx / chunk_len`
@@ -586,14 +573,6 @@ pub(crate) fn row_major_strides_checked(shape: &[usize]) -> PyResult<Vec<usize>>
     Ok(strides)
 }
 
-fn row_major_strides(shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1usize; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1].saturating_mul(shape[i + 1]);
-    }
-    strides
-}
-
 fn bucket_worker_count(total: usize, threads: Option<usize>) -> usize {
     if total <= 1 || threads == Some(1) {
         return 1;
@@ -696,76 +675,6 @@ fn read_user_defined_slab(
         file.read_variable_user_defined_slice(path, sel)
     })?;
     Ok(values.mapv(Some))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal recursive flat-stride scatter"
-)]
-fn scatter_slab_strided<T: Clone>(
-    slab: &[T],
-    out: &mut [T],
-    slab_strides: &[usize],
-    out_strides: &[usize],
-    axis_maps: &[Vec<usize>],
-    local_lists: &[Vec<usize>],
-    depth: usize,
-    slab_base: usize,
-    out_base: usize,
-) {
-    if depth == axis_maps.len() {
-        out[out_base] = slab[slab_base].clone();
-        return;
-    }
-    let s_stride = slab_strides[depth];
-    let o_stride = out_strides[depth];
-    if depth + 1 == axis_maps.len() && s_stride == 1 && o_stride == 1 {
-        for (&o, &l) in axis_maps[depth].iter().zip(local_lists[depth].iter()) {
-            out[out_base + o] = slab[slab_base + l].clone();
-        }
-        return;
-    }
-    for (&o, &l) in axis_maps[depth].iter().zip(local_lists[depth].iter()) {
-        scatter_slab_strided(
-            slab,
-            out,
-            slab_strides,
-            out_strides,
-            axis_maps,
-            local_lists,
-            depth + 1,
-            slab_base + l * s_stride,
-            out_base + o * o_stride,
-        );
-    }
-}
-
-fn scatter_slab_recursive<T: Clone>(
-    slab: &ArrayD<T>,
-    out: &mut ArrayD<T>,
-    axis_maps: &[Vec<usize>],
-    local_lists: &[Vec<usize>],
-    depth: usize,
-    slab_idx: &mut Vec<usize>,
-    out_idx: &mut Vec<usize>,
-) {
-    if depth == axis_maps.len() {
-        out[out_idx.as_slice()] = slab[slab_idx.as_slice()].clone();
-        return;
-    }
-    for (&o, &l) in axis_maps[depth].iter().zip(local_lists[depth].iter()) {
-        out_idx[depth] = o;
-        slab_idx[depth] = l;
-        scatter_slab_recursive(
-            slab,
-            out,
-            axis_maps,
-            local_lists,
-            depth + 1,
-            slab_idx,
-            out_idx,
-        );
-    }
 }
 
 struct OuterBucketJob {
@@ -1065,7 +974,6 @@ where
         }
     }
 
-    let vec_rank = vec_shape.len();
     let vec_strides = row_major_strides(vec_shape);
     let out_strides = row_major_strides(out_shape);
     let slice_total = slice_axes_meta
@@ -1107,82 +1015,58 @@ where
         jobs.push((bucket_key, pts, NcSliceInfo { selections: elems }));
     }
 
+    let vec_indices: Vec<&[usize]> = vec_raw_axes
+        .iter()
+        .map(|&ax_i| match &axes[ax_i] {
+            VecAxis::VecIndex(vals) => Ok(vals.as_slice()),
+            _ => Err(PyRuntimeError::new_err("expected vectorized axis")),
+        })
+        .collect::<PyResult<_>>()?;
     let mut out = ArrayD::<T>::default(IxDyn(out_shape));
     let workers = bucket_worker_count(jobs.len(), threads);
     let batch_size = workers.max(1);
     let mut sels = Vec::with_capacity(batch_size);
+    let mut vec_span_starts = vec![0usize; vec_raw_axes.len()];
     py.detach(|| -> PyResult<()> {
         for job_batch in jobs.chunks(batch_size) {
             sels.clear();
             sels.extend(job_batch.iter().map(|(_, _, sel)| sel.clone()));
             let slabs = fetch_slabs_bounded(&sels, workers, &read_slab, threads)?;
             for ((bucket_key, pts, _), slab) in job_batch.iter().zip(slabs) {
-                let slab_strides = row_major_strides(slab.shape());
-                let (Some(slab_slice), Some(out_slice)) = (slab.as_slice(), out.as_slice_mut())
-                else {
-                    let mut slab_idx = vec![0usize; axes.len()];
-                    let mut out_idx = vec![0usize; out_shape.len()];
-                    for &pt in pts {
-                        let mut rem_pt = pt;
-                        for d in 0..vec_rank {
-                            out_idx[insert_pos + d] = rem_pt / vec_strides[d];
-                            rem_pt %= vec_strides[d];
-                        }
-                        for (k, &ax_i) in vec_raw_axes.iter().enumerate() {
-                            let VecAxis::VecIndex(vals) = &axes[ax_i] else {
-                                return Err(PyRuntimeError::new_err("expected vectorized axis"));
-                            };
-                            slab_idx[ax_i] = vals[pt] - vec_spans[k][bucket_key[k]].0;
-                        }
-                        for s_i in 0..slice_total {
-                            let mut rem_s = s_i;
-                            for &(ax_i, out_ax, len, rev) in &slice_axes_meta {
-                                let coord = rem_s % len;
-                                rem_s /= len;
-                                slab_idx[ax_i] = if rev { len - 1 - coord } else { coord };
-                                out_idx[out_ax] = coord;
-                            }
-                            out[out_idx.as_slice()] = slab[slab_idx.as_slice()].clone();
-                        }
-                    }
-                    continue;
-                };
-
-                // Precompute flat slice offsets once per bucket instead of recomputing per point.
-                let mut slice_offsets: Vec<(usize, usize)> = Vec::with_capacity(slice_total);
-                for s_i in 0..slice_total {
-                    let mut rem_s = s_i;
-                    let mut s_off = 0usize;
-                    let mut o_off = 0usize;
-                    for &(ax_i, out_ax, len, rev) in &slice_axes_meta {
-                        let coord = rem_s % len;
-                        rem_s /= len;
-                        let slab_c = if rev { len - 1 - coord } else { coord };
-                        s_off += slab_c * slab_strides[ax_i];
-                        o_off += coord * out_strides[out_ax];
-                    }
-                    slice_offsets.push((s_off, o_off));
+                for (k, start_slot) in vec_span_starts.iter_mut().enumerate() {
+                    *start_slot = vec_spans[k][bucket_key[k]].0;
                 }
-
-                for &pt in pts {
-                    let mut rem_pt = pt;
-                    let mut out_pt_base = 0usize;
-                    for d in 0..vec_rank {
-                        let coord = rem_pt / vec_strides[d];
-                        rem_pt %= vec_strides[d];
-                        out_pt_base += coord * out_strides[insert_pos + d];
-                    }
-                    let mut slab_pt_base = 0usize;
-                    for (k, &ax_i) in vec_raw_axes.iter().enumerate() {
-                        let VecAxis::VecIndex(vals) = &axes[ax_i] else {
-                            return Err(PyRuntimeError::new_err("expected vectorized axis"));
-                        };
-                        slab_pt_base +=
-                            (vals[pt] - vec_spans[k][bucket_key[k]].0) * slab_strides[ax_i];
-                    }
-                    for &(s_off, o_off) in &slice_offsets {
-                        out_slice[out_pt_base + o_off] = slab_slice[slab_pt_base + s_off].clone();
-                    }
+                let slab_strides = row_major_strides(slab.shape());
+                if let (Some(slab_slice), Some(out_slice)) = (slab.as_slice(), out.as_slice_mut()) {
+                    scatter_vectorized_bucket_strided(
+                        slab_slice,
+                        out_slice,
+                        &slab_strides,
+                        &out_strides,
+                        &vec_strides,
+                        insert_pos,
+                        &vec_raw_axes,
+                        &vec_indices,
+                        &vec_span_starts,
+                        pts,
+                        &slice_axes_meta,
+                        slice_total,
+                    );
+                } else {
+                    scatter_vectorized_bucket_indexed(
+                        &slab,
+                        &mut out,
+                        axes.len(),
+                        out_shape.len(),
+                        &vec_strides,
+                        insert_pos,
+                        &vec_raw_axes,
+                        &vec_indices,
+                        &vec_span_starts,
+                        pts,
+                        &slice_axes_meta,
+                        slice_total,
+                    );
                 }
             }
         }

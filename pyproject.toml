@@ -34,6 +34,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
     "Programming Language :: Rust",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -71,6 +72,7 @@ netcdf-rust = "netcdfrust.cli:main"
 module-name = "netcdfrust._netcdfrust_rs"
 manifest-path = "rust/netcdf-rust-py/Cargo.toml"
 python-source = "src"
+strip = true
 exclude = [
     "docs/**",
     "tools/**",

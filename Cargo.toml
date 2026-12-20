@@ -60,13 +60,44 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 16
-incremental = true
+codegen-units = 4
+incremental = false
 strip = "symbols"
+
+# Cold non-kernel crates tuned for binary size; all compute, I/O, compression,
+# and SIMD crates (hdf5-core, netcdf-core, hdf5-reader, hdf5-writer,
+# netcdf-reader, netcdf-writer, netcdf-nczarr, netcdf-ops, flate2, zlib-rs,
+# lz4_flex, ndarray) stay at opt-level = 3. Inherited by [profile.dist].
+[profile.release.package.serde]
+opt-level = "s"
+
+[profile.release.package.serde_json]
+opt-level = "s"
+
+[profile.release.package.thiserror]
+opt-level = "s"
+
+[profile.release.package.netcdf-planner]
+opt-level = "s"
+
+[profile.release.package.io-guard]
+opt-level = "s"
+
+[profile.release.package.netcdf-cdl]
+opt-level = "s"
+
+[profile.release.package.pyo3]
+opt-level = "z"
+
+[profile.release.package.numpy]
+opt-level = "z"
+
+[profile.release.package.netcdf-rust-py]
+opt-level = "z"
 
 [profile.dist]
 inherits = "release"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 incremental = false
 strip = "symbols"

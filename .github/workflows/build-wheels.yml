@@ -114,12 +114,16 @@ jobs:
               export PATH="$HOME/.cargo/bin:$PATH"
               /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
               if [ "$FULL_MATRIX" = "true" ]; then
-                TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
+                PROFILE="dist"
+                REQUIRED_TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315 cp314-cp314t"
+                OPTIONAL_TAGS="cp313-cp313t"
               else
-                TAGS="cp312-cp312"
+                PROFILE="release"
+                REQUIRED_TAGS="cp312-cp312"
+                OPTIONAL_TAGS=""
               fi
               INTERPS=()
-              for tag in $TAGS; do
+              for tag in $REQUIRED_TAGS; do
                 if [ -x "/opt/python/${tag}/bin/python" ]; then
                   INTERPS+=("/opt/python/${tag}/bin/python")
                 else
@@ -127,7 +131,14 @@ jobs:
                   exit 1
                 fi
               done
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              for tag in $OPTIONAL_TAGS; do
+                if [ -x "/opt/python/${tag}/bin/python" ]; then
+                  INTERPS+=("/opt/python/${tag}/bin/python")
+                else
+                  echo "Skipping unavailable optional free-threaded interpreter: /opt/python/${tag}/bin/python"
+                fi
+              done
+              /opt/python/cp312-cp312/bin/maturin build --profile "$PROFILE" --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
             '
 
@@ -147,17 +158,19 @@ jobs:
           plat_glob = f"*manylinux2014_{arch}*.whl"
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
-          expected_tags = (
-              {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+          required_tags = (
+              {"cp310-cp310", "cp311-cp311", "cp312-cp312", "cp313-cp313", "cp314-cp314", "cp315-cp315", "cp314-cp314t"}
               if os.environ.get("FULL_MATRIX") == "true"
-              else {"cp312"}
+              else {"cp312-cp312"}
           )
+          optional_tags = {"cp313-cp313t"} if os.environ.get("FULL_MATRIX") == "true" else set()
           allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdf_rust-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {arch}: {whl.name}"
               assert whl.stat().st_size <= 6291456, f"Wheel exceeds 6 MiB: {whl.name} ({whl.stat().st_size} bytes)"
-              built_tags.add(whl.name.split("-")[2])
+              parts = whl.name.split("-")
+              built_tags.add(f"{parts[2]}-{parts[3]}")
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
                   assert "netcdfrust/py.typed" in names, f"Missing netcdfrust/py.typed in {whl.name}"
@@ -166,10 +179,11 @@ jobs:
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
-          assert built_tags == expected_tags and len(whls) == len(expected_tags), (
-              f"Linux ({arch}) wheel matrix parity mismatch: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+          allowed_tags = required_tags | optional_tags
+          assert required_tags.issubset(built_tags) and built_tags.issubset(allowed_tags) and len(whls) == len(built_tags), (
+              f"Linux ({arch}) wheel matrix parity mismatch: required {sorted(required_tags)}, optional {sorted(optional_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
           )
-          print(f"Linux ({arch}) wheel allowlist & parity verified ({len(whls)} wheels)")
+          print(f"Linux ({arch}) wheel allowlist & parity verified ({len(whls)} wheels: {sorted(built_tags)})")
           PY
           WHL=$(find dist -name "*-cp312-*manylinux2014_${ARCH}*.whl" | head -n 1)
           pip install --no-deps "$WHL"
@@ -216,17 +230,28 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$FULL_MATRIX" = "true" ]; then
-            VERS="3.10 3.11 3.12 3.13 3.14 3.15"
+            PROFILE="dist"
+            REQUIRED_VERS="3.10 3.11 3.12 3.13 3.14 3.15 3.14t"
+            OPTIONAL_VERS="3.13t"
           else
-            VERS="3.12"
+            PROFILE="release"
+            REQUIRED_VERS="3.12"
+            OPTIONAL_VERS=""
           fi
           INTERPS=()
-          for v in $VERS; do
+          for v in $REQUIRED_VERS; do
             uv python install --managed-python "$v"
             INTERPS+=("$(uv python find --managed-python "$v")")
           done
+          for v in $OPTIONAL_VERS; do
+            if uv python install --managed-python "$v"; then
+              INTERPS+=("$(uv python find --managed-python "$v")")
+            else
+              echo "Skipping unavailable optional free-threaded Python $v"
+            fi
+          done
           uv tool install "maturin>=1.0,<2.0"
-          maturin build --profile dist --out dist --target "${{ matrix.target }}" -i "${INTERPS[@]}"
+          maturin build --profile "$PROFILE" --strip --out dist --target "${{ matrix.target }}" -i "${INTERPS[@]}"
       - name: Smoke test macOS wheel
         shell: bash
         env:
@@ -242,11 +267,12 @@ jobs:
           import fnmatch, os, pathlib, re, zipfile
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
-          expected_tags = (
-              {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+          required_tags = (
+              {"cp310-cp310", "cp311-cp311", "cp312-cp312", "cp313-cp313", "cp314-cp314", "cp315-cp315", "cp314-cp314t"}
               if os.environ.get("FULL_MATRIX") == "true"
-              else {"cp312"}
+              else {"cp312-cp312"}
           )
+          optional_tags = {"cp313-cp313t"} if os.environ.get("FULL_MATRIX") == "true" else set()
           target = os.environ["TARGET"]
           plat_glob = "*macosx_*_arm64*.whl" if target.startswith("aarch64-") else "*macosx_*_x86_64*.whl"
           allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdf_rust-[^/]+\.dist-info/.+)$")
@@ -254,7 +280,8 @@ jobs:
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {target}: {whl.name}"
               assert whl.stat().st_size <= 6291456, f"Wheel exceeds 6 MiB: {whl.name} ({whl.stat().st_size} bytes)"
-              built_tags.add(whl.name.split("-")[2])
+              parts = whl.name.split("-")
+              built_tags.add(f"{parts[2]}-{parts[3]}")
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
                   assert "netcdfrust/py.typed" in names, f"Missing netcdfrust/py.typed in {whl.name}"
@@ -263,10 +290,11 @@ jobs:
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
-          assert built_tags == expected_tags and len(whls) == len(expected_tags), (
-              f"macOS wheel matrix parity mismatch for {target}: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+          allowed_tags = required_tags | optional_tags
+          assert required_tags.issubset(built_tags) and built_tags.issubset(allowed_tags) and len(whls) == len(built_tags), (
+              f"macOS wheel matrix parity mismatch for {target}: required {sorted(required_tags)}, optional {sorted(optional_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
           )
-          print(f"macOS wheel allowlist & parity verified ({len(whls)} wheels)")
+          print(f"macOS wheel allowlist & parity verified ({len(whls)} wheels: {sorted(built_tags)})")
           PY
           SO=$("$RUNNER_TEMP/smoke-venv/bin/python" -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
           if otool -L "$SO" | grep -iE "lib(netcdf|hdf5)"; then
@@ -300,17 +328,28 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$FULL_MATRIX" = "true" ]; then
-            VERS="3.10 3.11 3.12 3.13 3.14 3.15"
+            PROFILE="dist"
+            REQUIRED_VERS="3.10 3.11 3.12 3.13 3.14 3.15 3.14t"
+            OPTIONAL_VERS="3.13t"
           else
-            VERS="3.12"
+            PROFILE="release"
+            REQUIRED_VERS="3.12"
+            OPTIONAL_VERS=""
           fi
           INTERPS=()
-          for v in $VERS; do
+          for v in $REQUIRED_VERS; do
             uv python install --managed-python "$v"
             INTERPS+=("$(uv python find --managed-python "$v")")
           done
+          for v in $OPTIONAL_VERS; do
+            if uv python install --managed-python "$v"; then
+              INTERPS+=("$(uv python find --managed-python "$v")")
+            else
+              echo "Skipping unavailable optional free-threaded Python $v"
+            fi
+          done
           uv tool install "maturin>=1.0,<2.0"
-          maturin build --profile dist --out dist -i "${INTERPS[@]}"
+          maturin build --profile "$PROFILE" --strip --out dist -i "${INTERPS[@]}"
       - name: Smoke test Windows wheel
         shell: bash
         run: |
@@ -324,17 +363,19 @@ jobs:
           import fnmatch, os, pathlib, re, zipfile
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
-          expected_tags = (
-              {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+          required_tags = (
+              {"cp310-cp310", "cp311-cp311", "cp312-cp312", "cp313-cp313", "cp314-cp314", "cp315-cp315", "cp314-cp314t"}
               if os.environ.get("FULL_MATRIX") == "true"
-              else {"cp312"}
+              else {"cp312-cp312"}
           )
+          optional_tags = {"cp313-cp313t"} if os.environ.get("FULL_MATRIX") == "true" else set()
           allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdf_rust-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*win_amd64.whl"), f"Unexpected wheel tag: {whl.name}"
               assert whl.stat().st_size <= 6291456, f"Wheel exceeds 6 MiB: {whl.name} ({whl.stat().st_size} bytes)"
-              built_tags.add(whl.name.split("-")[2])
+              parts = whl.name.split("-")
+              built_tags.add(f"{parts[2]}-{parts[3]}")
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
                   assert "netcdfrust/py.typed" in names, f"Missing netcdfrust/py.typed in {whl.name}"
@@ -343,10 +384,11 @@ jobs:
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
-          assert built_tags == expected_tags and len(whls) == len(expected_tags), (
-              f"Windows wheel matrix parity mismatch: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+          allowed_tags = required_tags | optional_tags
+          assert required_tags.issubset(built_tags) and built_tags.issubset(allowed_tags) and len(whls) == len(built_tags), (
+              f"Windows wheel matrix parity mismatch: required {sorted(required_tags)}, optional {sorted(optional_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
           )
-          print(f"Windows wheel allowlist & parity verified ({len(whls)} wheels)")
+          print(f"Windows wheel allowlist & parity verified ({len(whls)} wheels: {sorted(built_tags)})")
           PY
           "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -B - <<'PY'
           import xarray as xr, netcdfrust
@@ -380,14 +422,24 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify full 30-wheel cross-platform matrix parity
+      - name: Verify cross-platform wheel matrix parity
         shell: bash
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
           import fnmatch, pathlib
           whls = sorted(pathlib.Path("artifacts").glob("*.whl"))
-          expected_tags = {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+          required_tags = {
+              "cp310-cp310",
+              "cp311-cp311",
+              "cp312-cp312",
+              "cp313-cp313",
+              "cp314-cp314",
+              "cp315-cp315",
+              "cp314-cp314t",
+          }
+          optional_tags = {"cp313-cp313t"}
+          allowed_tags = required_tags | optional_tags
           platforms = {
               "linux_x86_64": "*manylinux2014_x86_64*.whl",
               "linux_aarch64": "*manylinux2014_aarch64*.whl",
@@ -395,14 +447,18 @@ jobs:
               "macos_x86_64": "*macosx_*_x86_64*.whl",
               "win_amd64": "*win_amd64.whl",
           }
+          total = 0
           for plat, pat in platforms.items():
               matched = [w for w in whls if fnmatch.fnmatch(w.name, pat)]
-              tags = {w.name.split("-")[2] for w in matched}
-              assert tags == expected_tags and len(matched) == len(expected_tags), (
-                  f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
+              tags = {f"{w.name.split('-')[2]}-{w.name.split('-')[3]}" for w in matched}
+              assert required_tags.issubset(tags) and tags.issubset(allowed_tags) and len(matched) == len(tags), (
+                  f"Publish matrix mismatch for {plat}: required {sorted(required_tags)}, optional {sorted(optional_tags)}, got {sorted(tags)} ({len(matched)} files)"
               )
-          assert len(whls) == 30, f"Expected 30 wheels, found {len(whls)}"
-          print("Publish matrix parity verified (30 wheels across 5 platforms x cp310-cp315)")
+              total += len(matched)
+          assert len(whls) == total and 35 <= len(whls) <= 40, (
+              f"Expected 35-40 wheels across 5 platforms, found {len(whls)}"
+          )
+          print(f"Publish matrix parity verified ({len(whls)} wheels across 5 platforms)")
           PY
 
       - uses: pypa/gh-action-pypi-publish@release/v1
