@@ -21,6 +21,7 @@ pub mod bounds;
 pub mod crs;
 pub mod dsg;
 pub mod grids;
+pub mod lint;
 pub mod time;
 
 pub use axes::{

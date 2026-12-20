@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ._netcdfrust_rs import (
+        CfLintReport,
         CooperativeHostLease,
+        DiffReport,
         LiveRssGovernor,
         MfNcStore,
         NcFileHandle,
@@ -19,8 +21,10 @@ if TYPE_CHECKING:
         __version__,
         adjust_batch_window,
         adjust_vertical_chunk_levels,
+        compare_netcdf,
         consolidate_chunks,
         decode_cf_times,
+        lint_cf,
         plan_streaming_rechunk,
         plan_worker_pool,
         probe_system_memory,
@@ -52,7 +56,9 @@ if TYPE_CHECKING:
     )
 
 _LAZY: dict[str, str] = {
+    "CfLintReport": "._netcdfrust_rs",
     "CooperativeHostLease": "._netcdfrust_rs",
+    "DiffReport": "._netcdfrust_rs",
     "LiveRssGovernor": "._netcdfrust_rs",
     "MfNcStore": "._netcdfrust_rs",
     "NcFileHandle": "._netcdfrust_rs",
@@ -60,8 +66,10 @@ _LAZY: dict[str, str] = {
     "__version__": "._netcdfrust_rs",
     "adjust_batch_window": "._netcdfrust_rs",
     "adjust_vertical_chunk_levels": "._netcdfrust_rs",
+    "compare_netcdf": "._netcdfrust_rs",
     "consolidate_chunks": "._netcdfrust_rs",
     "decode_cf_times": "._netcdfrust_rs",
+    "lint_cf": "._netcdfrust_rs",
     "plan_streaming_rechunk": "._netcdfrust_rs",
     "plan_worker_pool": "._netcdfrust_rs",
     "probe_system_memory": "._netcdfrust_rs",
@@ -91,7 +99,9 @@ _LAZY: dict[str, str] = {
 }
 
 __all__ = [
+    "CfLintReport",
     "CooperativeHostLease",
+    "DiffReport",
     "FileHandlePool",
     "LiveRssGovernor",
     "MfNcBackendArray",
@@ -110,11 +120,13 @@ __all__ = [
     "adjust_batch_window",
     "adjust_vertical_chunk_levels",
     "clear_file_cache",
+    "compare_netcdf",
     "consolidate_chunks",
     "decode_cf_times",
     "get_active_session",
     "get_num_threads",
     "get_resource_budget",
+    "lint_cf",
     "open",
     "open_dataset",
     "open_datatree",
