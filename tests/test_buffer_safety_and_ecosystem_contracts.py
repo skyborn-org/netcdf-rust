@@ -320,6 +320,60 @@ def test_compat_inplace_mask_slices_broadcast_and_quantize(tmp_path: Path) -> No
         assert float(vf.getncattr("_FillValue")) == -999.0
 
 
+def test_compat_inplace_compound_dict_and_opaque_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "inplace_udt.nc"
+    rec_dt = np.dtype([("id", "<i4"), ("val", "<f4")])
+    opaque_spec = {"kind": "opaque", "size": 3, "tag": "raw"}
+    write_nc_dataset_spec(
+        str(path),
+        {
+            "format": "NETCDF4",
+            "dims": [("n", 3, False)],
+            "attrs": [],
+            "groups": [],
+            "vars": [
+                {
+                    "name": "obs",
+                    "dims": ["n"],
+                    "dtype": {
+                        "kind": "compound",
+                        "size": int(rec_dt.itemsize),
+                        "fields": [
+                            {"name": "id", "offset": 0, "dtype": "i4"},
+                            {"name": "val", "offset": 4, "dtype": "f4"},
+                        ],
+                    },
+                    "data": np.zeros(3, dtype=rec_dt).tobytes(),
+                },
+                {
+                    "name": "blob",
+                    "dims": ["n"],
+                    "dtype": opaque_spec,
+                    "data": b"\x00" * 9,
+                },
+            ],
+        },
+    )
+    with compat.Dataset(path, "r+") as ds:
+        ct = ds.createCompoundType(rec_dt, "rec_t")
+        vo = ds.variables["obs"]
+        object.__setattr__(vo, "_write_spec", {"dtype_spec": ct._to_spec()})
+        object.__setattr__(vo, "dtype", rec_dt)
+        vo[1] = {"id": 42, "val": 3.5}
+        vo[0:0] = {"id": 99, "val": 9.0}
+
+        vb = ds.variables["blob"]
+        object.__setattr__(vb, "_write_spec", {"dtype_spec": opaque_spec})
+        vb[2] = b"xyz"
+
+    with compat.Dataset(path, "r") as ds:
+        recs = ds.variables["obs"][:]
+        assert int(recs[1]["id"]) == 42
+        assert float(recs[1]["val"]) == 3.5
+        blobs = ds.variables["blob"][:]
+        assert bytes(blobs[2]) == b"xyz"
+
+
 def test_compat_fast_path_nan_valid_range_and_unsigned_fill(tmp_path: Path) -> None:
     path = tmp_path / "mask_parity.nc"
     with compat.Dataset(path, "w") as ds:

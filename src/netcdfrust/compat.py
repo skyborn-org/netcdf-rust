@@ -1197,6 +1197,21 @@ class Variable(_AttrObject):
                     object.__setattr__(var, "_staged_data", resized)
             stack.extend(grp.groups.values())
 
+    def _value_shape(self, value: Any, spec: Any) -> tuple[int, ...]:
+        is_compound = isinstance(spec, dict) and spec.get("kind") == "compound"
+        is_vlen = isinstance(spec, dict) and spec.get("kind") == "vlen"
+        if isinstance(value, (Mapping, bytes, bytearray, memoryview)) or value is None:
+            return ()
+        if is_vlen and isinstance(value, (list, tuple)):
+            if value and all(isinstance(el, (list, tuple, np.ndarray)) or el is None for el in value):
+                return (len(value),)
+        if is_compound or self._dtype_tag == "object":
+            try:
+                return np.asarray(value).shape
+            except (TypeError, ValueError):
+                return ()
+        return np.asarray(value).shape
+
     def __setitem__(self, key: Any, value: Any) -> None:
         root = self._group._root()
         if root._mode == "r":
@@ -1211,15 +1226,7 @@ class Variable(_AttrObject):
         assert self._staged_data is not None
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
         is_compound = isinstance(spec, dict) and spec.get("kind") == "compound"
-        if isinstance(value, Mapping):
-            val_shape: tuple[int, ...] = ()
-        elif is_compound or self._dtype_tag == "object":
-            try:
-                val_shape = np.asarray(value).shape
-            except (TypeError, ValueError):
-                val_shape = ()
-        else:
-            val_shape = np.asarray(value).shape
+        val_shape = self._value_shape(value, spec)
         key_tup = key if isinstance(key, tuple) else (key,)
         # Expand Ellipsis so unlimited-dimension growth also applies to `var[..., i]`.
         if self.ndim > 0:
@@ -1286,6 +1293,10 @@ class Variable(_AttrObject):
         if dtype_spec == "string" or (isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "vlen"):
             raise NotImplementedError("in-place writes for variable-length string/vlen variables are not supported")
         normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape)
+        is_udt_fixed = isinstance(dtype_spec, dict) and dtype_spec.get("kind") in {
+            "opaque",
+            "compound",
+        }
         if bool_full is not None:
             if not bool(np.any(bool_full)):
                 return
@@ -1300,18 +1311,26 @@ class Variable(_AttrObject):
             if root._editor is None:
                 raise RuntimeError("Dataset editor is unavailable after read")
             editor = root._editor
-            full[bool_full] = value
+            if isinstance(dtype_spec, dict) and dtype_spec.get("kind") == "compound" and isinstance(value, Mapping) and full.dtype.kind == "V":
+                for fname, fval in value.items():
+                    full[fname][bool_full] = fval
+            else:
+                full[bool_full] = value
             origin = [0] * len(cur_shape)
             slab_shape = list(cur_shape)
             target_arr = full
         elif len(cur_shape) == 0:
             origin = []
             slab_shape = []
-            target_arr = np.asarray(value, dtype=self.dtype).reshape(())
+            if is_udt_fixed:
+                target_arr = np.empty((), dtype=object)
+                target_arr[()] = value
+            else:
+                target_arr = np.asarray(value, dtype=self.dtype).reshape(())
         else:
             origin = []
             slab_shape = []
-            arr_in = np.asarray(value)
+            val_shape = self._value_shape(value, dtype_spec)
             scalar_set = set(scalar_axes)
             non_scalar_axes = [ax for ax in range(len(cur_shape)) if ax not in scalar_set]
             for ax, elem in enumerate(normalized):
@@ -1329,11 +1348,11 @@ class Variable(_AttrObject):
                         start = max(0, raw_start + dim_len) if raw_start < 0 else raw_start
                         if elem.stop is None:
                             stop = dim_len
-                            if arr_in.ndim > 0:
+                            if len(val_shape) > 0:
                                 pos = non_scalar_axes.index(ax)
-                                val_ax = pos - (len(non_scalar_axes) - arr_in.ndim)
-                                if 0 <= val_ax < arr_in.ndim:
-                                    stop = max(stop, start + int(arr_in.shape[val_ax]))
+                                val_ax = pos - (len(non_scalar_axes) - len(val_shape))
+                                if 0 <= val_ax < len(val_shape):
+                                    stop = max(stop, start + int(val_shape[val_ax]))
                         else:
                             stop = int(elem.stop)
                     else:
@@ -1342,10 +1361,25 @@ class Variable(_AttrObject):
                     slab_shape.append(max(0, stop - start))
                 else:
                     raise NotImplementedError("in-place fancy slice writes are not supported")
+            if any(s == 0 for s in slab_shape):
+                return
             bcast_shape = tuple(slab_shape[ax] for ax in non_scalar_axes)
-            bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
+            if is_udt_fixed:
+                if isinstance(value, (Mapping, bytes, bytearray, memoryview)) or value is None:
+                    bcast_arr = np.empty(bcast_shape, dtype=object)
+                    bcast_arr.fill(value)
+                elif isinstance(value, np.ndarray) and value.dtype != object:
+                    bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
+                elif len(bcast_shape) == 1 and isinstance(value, (list, tuple)) and len(value) == bcast_shape[0]:
+                    bcast_arr = np.empty(bcast_shape, dtype=object)
+                    for i, item in enumerate(value):
+                        bcast_arr[i] = item
+                else:
+                    bcast_arr = np.broadcast_to(np.asarray(value, dtype=object), bcast_shape)
+            else:
+                bcast_arr = np.broadcast_to(np.asarray(value, dtype=self.dtype), bcast_shape)
             target_arr = bcast_arr.reshape(tuple(slab_shape))
-        if isinstance(dtype_spec, dict) and dtype_spec.get("kind") in {"opaque", "compound"}:
+        if is_udt_fixed:
             raw_le = _encode_udt_payload(
                 target_arr,
                 dtype_spec,

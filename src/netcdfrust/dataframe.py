@@ -126,7 +126,7 @@ def _require_duckdb() -> Any:
 
 def _wkt_to_projjson(crs_wkt: str) -> dict[str, Any] | None:
     try:
-        import pyproj  # noqa: TID251
+        import pyproj  # type: ignore[import-not-found,unused-ignore]  # noqa: TID251
 
         return dict(pyproj.CRS.from_wkt(crs_wkt).to_json_dict())
     except Exception:

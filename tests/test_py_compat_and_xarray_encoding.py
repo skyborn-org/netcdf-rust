@@ -452,7 +452,7 @@ def test_compat_edge_validation_and_atomic_writes(
         tv[:] = np.array([0.0, 2.0, 1.0], dtype=np.float64)
     with netcdfrust.Dataset(unsorted_path, "r") as ds:
         target_dt = netcdfrust.num2date(1.0, ds["time"].units, ds["time"].calendar)
-        with pytest.raises(ValueError, match="ascending"):
+        with pytest.raises(ValueError, match="monotonic"):
             netcdfrust.date2index(target_dt, ds["time"])
 
     monkeypatch.setattr(compat_mod, "_load_cftime_optional", lambda: None)

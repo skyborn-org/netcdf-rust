@@ -1104,13 +1104,13 @@ struct GridProducer {
 fn build_inner_gather(
     axis_matches: &[AxisMatch],
     axis_ranges: &[(usize, usize)],
-) -> Option<Vec<u32>> {
+) -> Result<Option<Vec<u32>>, String> {
     if axis_matches.len() <= 1
         || axis_matches[1..]
             .iter()
             .all(|m| matches!(m, AxisMatch::Contiguous(..)))
     {
-        return None;
+        return Ok(None);
     }
     let rel_axes: Vec<Vec<usize>> = axis_matches[1..]
         .iter()
@@ -1122,28 +1122,56 @@ fn build_inner_gather(
         let dim_span = axis_ranges[ax_pos + 1]
             .1
             .saturating_sub(axis_ranges[ax_pos + 1].0);
-        let mut next = Vec::with_capacity(idxs.len().saturating_mul(rel.len()));
+        let next_cap = idxs
+            .len()
+            .checked_mul(rel.len())
+            .ok_or_else(|| "inner gather index count overflows usize".to_string())?;
+        let mut next = Vec::with_capacity(next_cap);
         for prefix in idxs {
-            let scaled = prefix.saturating_mul(dim_span);
+            let scaled = prefix
+                .checked_mul(dim_span)
+                .ok_or_else(|| "inner gather offset overflows usize".to_string())?;
             for &r in rel {
-                next.push(scaled.saturating_add(r));
+                next.push(
+                    scaled
+                        .checked_add(r)
+                        .ok_or_else(|| "inner gather index overflows usize".to_string())?,
+                );
             }
         }
         idxs = next;
     }
-    idxs.into_iter().map(|i| u32::try_from(i).ok()).collect()
+    let out: Vec<u32> = idxs
+        .into_iter()
+        .map(|i| u32::try_from(i).map_err(|_| format!("inner gather index {i} overflows u32")))
+        .collect::<Result<_, _>>()?;
+    Ok(Some(out))
 }
 
-fn expand_gather_indices(base_inner: &[u32], outer_len: usize, read_inner: usize) -> Vec<u32> {
-    let mut out = Vec::with_capacity(outer_len.saturating_mul(base_inner.len()));
-    let stride = u32::try_from(read_inner).unwrap_or(0);
+fn expand_gather_indices(
+    base_inner: &[u32],
+    outer_len: usize,
+    read_inner: usize,
+) -> Result<Vec<u32>, String> {
+    let total = outer_len
+        .checked_mul(base_inner.len())
+        .ok_or_else(|| "gather index count overflows usize".to_string())?;
+    let stride = u32::try_from(read_inner)
+        .map_err(|_| format!("inner slab element count {read_inner} overflows u32"))?;
+    let mut out = Vec::with_capacity(total);
     for o in 0..outer_len {
-        let off = u32::try_from(o).unwrap_or(0).saturating_mul(stride);
+        let o_u32 = u32::try_from(o).map_err(|_| format!("outer batch index {o} overflows u32"))?;
+        let off = o_u32
+            .checked_mul(stride)
+            .ok_or_else(|| "gather outer offset overflows u32".to_string())?;
         for &idx in base_inner {
-            out.push(off.saturating_add(idx));
+            out.push(
+                off.checked_add(idx)
+                    .ok_or_else(|| "gather element index overflows u32".to_string())?,
+            );
         }
     }
-    out
+    Ok(out)
 }
 
 impl ArrowBatchProducer for GridProducer {
@@ -1209,7 +1237,8 @@ impl ArrowBatchProducer for GridProducer {
         let gather_opt = self
             .inner_gather
             .as_deref()
-            .map(|inner| expand_gather_indices(inner, outer_len, read_inner));
+            .map(|inner| expand_gather_indices(inner, outer_len, read_inner))
+            .transpose()?;
 
         for (full_path, var, coding) in &self.var_specs {
             let col = read_variable_arrow_slice(
@@ -1291,14 +1320,23 @@ impl ArrowBatchProducer for DsgProducer {
         let inst_map: HashMap<u32, u32> = unique_insts
             .iter()
             .enumerate()
-            .filter_map(|(local, &orig)| {
-                Some((u32::try_from(orig).ok()?, u32::try_from(local).ok()?))
+            .map(|(local, &orig)| {
+                let orig_u32 = u32::try_from(orig)
+                    .map_err(|_| format!("DSG instance id {orig} overflows u32"))?;
+                let local_u32 = u32::try_from(local)
+                    .map_err(|_| format!("DSG local dictionary index {local} overflows u32"))?;
+                Ok((orig_u32, local_u32))
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         let local_inst_ids: Vec<u32> = window
             .iter()
-            .map(|&(_, id)| *inst_map.get(&id).unwrap_or(&0))
-            .collect();
+            .map(|&(_, id)| {
+                inst_map
+                    .get(&id)
+                    .copied()
+                    .ok_or_else(|| format!("missing DSG dictionary entry for instance id {id}"))
+            })
+            .collect::<Result<_, String>>()?;
         let first_s = window[0].0;
         let last_s = window[window.len() - 1].0;
 
@@ -1763,7 +1801,7 @@ fn build_grid_producer(
     let inner_gather = if empty {
         None
     } else {
-        build_inner_gather(&axis_matches, &axis_ranges)
+        build_inner_gather(&axis_matches, &axis_ranges)?
     };
     let cursor = match &outer_match {
         AxisMatch::Contiguous(s, _e) if !empty => *s,
