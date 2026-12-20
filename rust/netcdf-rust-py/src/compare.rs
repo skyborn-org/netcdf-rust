@@ -10,7 +10,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::nc_err_to_py;
 
 /// Structured result returned by [`compare_netcdf`].
-#[pyclass(name = "DiffReport", from_py_object)]
+#[pyclass(frozen, name = "DiffReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyDiffReport {
     inner: RsDiffReport,

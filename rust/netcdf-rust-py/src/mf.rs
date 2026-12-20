@@ -16,6 +16,9 @@ use netcdf_planner::{
     AutoStreamMode, MultiFilePlan, MultiFileRequest, PlannedSession as RsPlannedSession,
     ResourceBudget as RsResourceBudget,
 };
+use netcdf_reader::scatter::{
+    fill_mapped_slots, reverse_axis_in_place, scatter_piece_into_ptr, ScatterScalar,
+};
 use netcdf_reader::{
     ChunkSlicePlan, Dataset, NcFile, NcReadable, DEFAULT_COALESCE_MAX_GAP_BYTES,
     DEFAULT_COALESCE_MAX_SPAN_BYTES,
@@ -28,8 +31,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use crate::cf::calendar_str;
 use crate::indexing::{
     basic_slice_info, build_axis_plan, checked_shape_elems, iterate_buckets_outer,
-    parse_outer_axes, read_outer_with_reader, reverse_axis_in_place, row_major_strides_checked,
-    AxisSelection,
+    parse_outer_axes, read_outer_with_reader, row_major_strides_checked, AxisSelection,
 };
 use crate::planner::{multifile_plan_to_dict, policy_from_py_opt, PlannedSession};
 use crate::{
@@ -493,100 +495,6 @@ fn build_regular_concat_job(
     })
 }
 
-fn fill_mapped_slots<T: Copy>(
-    out: &mut [MaybeUninit<T>],
-    out_shape: &[usize],
-    out_strides: &[usize],
-    out_c_ax: usize,
-    out_map: &[usize],
-    value: T,
-) {
-    let outer_count = out_shape[..out_c_ax]
-        .iter()
-        .copied()
-        .product::<usize>()
-        .max(1);
-    let inner_len = out_strides[out_c_ax];
-    let outer_stride = out_shape[out_c_ax].saturating_mul(inner_len);
-    for outer in 0..outer_count {
-        let base = outer.saturating_mul(outer_stride);
-        for &out_pos in out_map {
-            let start = base.saturating_add(out_pos.saturating_mul(inner_len));
-            out[start..start + inner_len].fill(MaybeUninit::new(value));
-        }
-    }
-}
-
-unsafe fn scatter_piece_into_out<T: Copy>(
-    piece: &ArrayD<T>,
-    out: SendOutPtr,
-    out_shape: &[usize],
-    out_strides: &[usize],
-    out_c_ax: Option<usize>,
-    mapping: &[(usize, usize)],
-) -> PyResult<()> {
-    let elem_bytes = std::mem::size_of::<T>();
-    let src_slice = piece
-        .as_slice_memory_order()
-        .ok_or_else(|| PyRuntimeError::new_err("decoded piece is not contiguous"))?;
-    let Some(c_ax) = out_c_ax else {
-        let byte_len = src_slice
-            .len()
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| PyValueError::new_err("piece byte count overflows usize"))?;
-        if byte_len > out.byte_len {
-            return Err(PyRuntimeError::new_err(
-                "piece scatter exceeds output buffer",
-            ));
-        }
-        // SAFETY: caller guarantees disjoint writable output slice.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src_slice.as_ptr().cast::<u8>(), out.ptr, byte_len);
-        }
-        return Ok(());
-    };
-
-    let piece_shape = piece.shape();
-    let outer_count = piece_shape[..c_ax]
-        .iter()
-        .copied()
-        .product::<usize>()
-        .max(1);
-    let inner_len = out_strides[c_ax];
-    let src_outer_stride = piece_shape[c_ax].saturating_mul(inner_len);
-    let dst_outer_stride = out_shape[c_ax].saturating_mul(inner_len);
-    let inner_bytes = inner_len
-        .checked_mul(elem_bytes)
-        .ok_or_else(|| PyValueError::new_err("inner scatter byte count overflows usize"))?;
-
-    for outer in 0..outer_count {
-        let src_base = outer.saturating_mul(src_outer_stride);
-        let dst_base = outer.saturating_mul(dst_outer_stride);
-        for (piece_pos, &(out_pos, _)) in mapping.iter().enumerate() {
-            let src_start = src_base.saturating_add(piece_pos.saturating_mul(inner_len));
-            let dst_start_bytes = dst_base
-                .saturating_add(out_pos.saturating_mul(inner_len))
-                .checked_mul(elem_bytes)
-                .ok_or_else(|| PyValueError::new_err("scatter dst offset overflows usize"))?;
-            let dst_end = dst_start_bytes
-                .checked_add(inner_bytes)
-                .ok_or_else(|| PyValueError::new_err("scatter dst end overflows usize"))?;
-            if dst_end > out.byte_len || src_start + inner_len > src_slice.len() {
-                return Err(PyRuntimeError::new_err("piece scatter out of bounds"));
-            }
-            // SAFETY: distinct `out_pos` entries guarantee disjoint writes across tasks.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src_slice.as_ptr().add(src_start).cast::<u8>(),
-                    out.ptr.add(dst_start_bytes),
-                    inner_bytes,
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 fn coalesce_bounds_for_session(session: &RsPlannedSession, workers: usize) -> (u64, u64) {
     let budget_bytes = session.budget_bytes();
     let per_worker = (budget_bytes / (u128::try_from(workers.max(1)).unwrap_or(1) * 4))
@@ -654,7 +562,7 @@ impl MfNcStore {
         out_shape: &[usize],
     ) -> PyResult<ArrayD<T>>
     where
-        T: NcReadable + Copy + Default + Send + Sync,
+        T: NcReadable + ScatterScalar + Copy + Default + Send + Sync,
     {
         if out_shape.contains(&0) {
             return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
@@ -916,15 +824,17 @@ impl MfNcStore {
                             )?;
                             // SAFETY: `mapping` writes strictly disjoint `out_pos` slots.
                             unsafe {
-                                scatter_piece_into_out(
+                                scatter_piece_into_ptr(
                                     &piece,
-                                    out_buf,
+                                    out_buf.ptr,
+                                    out_buf.byte_len,
                                     out_shape,
                                     &out_strides,
                                     out_c_ax,
                                     mapping,
                                 )
                             }
+                            .map_err(nc_err_to_py)
                         }
                         WaveJobKind::Chunked { .. } => Ok(()),
                     }
@@ -1128,7 +1038,7 @@ impl MfNcStore {
         Ok(out_arr)
     }
 
-    fn read_local_fallback<T: NcReadable + Clone + Default + Send + Sync>(
+    fn read_local_fallback<T: NcReadable + ScatterScalar + Default + Send + Sync>(
         file: &NcFile,
         full_path: &str,
         local_axes: &[AxisSelection],
@@ -1173,7 +1083,7 @@ impl MfNcStore {
         out_shape: &[usize],
     ) -> PyResult<Py<PyAny>>
     where
-        T: NcReadable + Clone + Default + Send + Sync + numpy::Element,
+        T: NcReadable + ScatterScalar + Default + Send + Sync + numpy::Element,
     {
         let threads = self.flat_threads.max(1);
         let arr = read_outer_with_reader(py, axes, out_shape, chunk_shape, |sl| {

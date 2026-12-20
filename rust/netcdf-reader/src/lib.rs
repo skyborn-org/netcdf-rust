@@ -32,6 +32,7 @@ pub mod diff;
 pub mod error;
 mod json;
 pub mod masked;
+pub mod scatter;
 mod text;
 pub mod types;
 pub mod unpack;

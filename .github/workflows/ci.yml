@@ -137,7 +137,7 @@ jobs:
   rust-test:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +169,7 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -218,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip maturin numpy xarray pytest
-          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
@@ -229,11 +230,13 @@ jobs:
             if ldd "$SO" | grep -iE "lib(netcdf|hdf5)"; then
               exit 1
             fi
+            nm -D "$SO" | grep -q "PyInit__netcdfrust_rs"
           elif [ "${{ runner.os }}" = "macOS" ]; then
             SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
             if otool -L "$SO" | grep -iE "lib(netcdf|hdf5)"; then
               exit 1
             fi
+            nm -gU "$SO" | grep -q "PyInit__netcdfrust_rs"
           fi
 
       - name: Run zero-C-library pytest suite
@@ -279,10 +282,67 @@ jobs:
           set -euo pipefail
           WRITER_DIR="$RUNNER_TEMP/writer-parity"
           cargo run --release -p netcdf-writer --example emit_parity_fixtures -- "$WRITER_DIR"
-          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           NETCDF_RUST_WRITER_PARITY_DIR="$WRITER_DIR" python -B -m pytest -p no:cacheprovider -v tests/
+
+  free-threaded-test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # PyO3 0.30+ supports free-threaded CPython >= 3.14t (3.13t is rejected at build time).
+        python-version: ["3.14t"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: false
+          cache: pip
+
+      - name: Build stripped release wheel and verify GIL stays disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip maturin numpy xarray pytest
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
+          if ldd "$SO" | grep -iE "lib(netcdf|hdf5)"; then
+            exit 1
+          fi
+          nm -D "$SO" | grep -q "PyInit__netcdfrust_rs"
+          python -B - <<'PY'
+          import sys, warnings
+          warnings.simplefilter("error", RuntimeWarning)
+          import netcdfrust
+          import netcdfrust._netcdfrust_rs
+          assert sys._is_gil_enabled() is False, "GIL was re-enabled after importing _netcdfrust_rs"
+          print(f"FREE_THREADED_OK version={sys.version} gil_enabled={sys._is_gil_enabled()}")
+          PY
+
+      - name: Run free-threaded concurrency & core test suite
+        shell: bash
+        run: >
+          python -B -m pytest -p no:cacheprovider -v
+          tests/test_free_threading_safety.py
+          tests/test_imports.py
+          tests/test_reader_and_xarray.py
+          tests/test_slicing_and_dtypes.py
+          tests/test_xarray_store_and_pool.py
 
   hygiene-check:
     runs-on: ubuntu-24.04
@@ -368,7 +428,7 @@ jobs:
           WRITER_DIR="$RUNNER_TEMP/writer-parity"
           python -m pip install --upgrade pip maturin numpy xarray netCDF4
           cargo run --release -p netcdf-writer --example emit_parity_fixtures -- "$WRITER_DIR"
-          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           python -B tools/check_regression.py --require-oracle --writer-dir "$WRITER_DIR"
