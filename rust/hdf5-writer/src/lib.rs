@@ -27,11 +27,18 @@
 
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
+pub mod alignment;
 mod append;
 mod filters;
+pub mod quantize;
 mod streaming;
 
+pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentHint};
 pub use append::{ExistingAttribute, ExistingDatasetInfo, Hdf5Appender};
+pub use quantize::{
+    quantize_f32_le_in_place, quantize_f64_le_in_place, QuantizeConfig, QuantizeFloatType,
+    QuantizeMode,
+};
 pub use streaming::{StreamingDatasetDef, StreamingDatasetId, StreamingHdf5Writer};
 
 pub use hdf5_core::{
@@ -155,6 +162,12 @@ pub enum Hdf5Variant {
 pub struct WriteOptions {
     pub byte_order: ByteOrder,
     pub variant: Hdf5Variant,
+    /// Optional `H5Pset_alignment(threshold, alignment)` layout hint.
+    pub alignment: Option<AlignmentHint>,
+    /// Optional `H5Pset_meta_block_size` metadata region boundary.
+    pub meta_block_size: Option<u64>,
+    /// Enable link and attribute creation-order tracking (`H5P_CRT_ORDER_TRACKED`).
+    pub track_creation_order: bool,
 }
 
 impl Default for WriteOptions {
@@ -162,7 +175,27 @@ impl Default for WriteOptions {
         Self {
             byte_order: ByteOrder::LittleEndian,
             variant: Hdf5Variant::Modern,
+            alignment: None,
+            meta_block_size: None,
+            track_creation_order: false,
         }
+    }
+}
+
+impl WriteOptions {
+    pub fn with_alignment(mut self, alignment: Option<AlignmentHint>) -> Self {
+        self.alignment = alignment;
+        self
+    }
+
+    pub fn with_meta_block_size(mut self, meta_block_size: Option<u64>) -> Self {
+        self.meta_block_size = meta_block_size;
+        self
+    }
+
+    pub fn with_creation_order(mut self, enabled: bool) -> Self {
+        self.track_creation_order = enabled;
+        self
     }
 }
 
@@ -1422,6 +1455,7 @@ struct DatasetEmission<'a> {
     data_address: u64,
     header: Vec<u8>,
     chunk_index: Option<ChunkIndexEmission>,
+    aligned_chunks: Vec<(u64, usize, u64)>,
 }
 
 #[derive(Debug)]
@@ -1580,6 +1614,12 @@ fn write_hdf5_plan<W: Write + Seek>(
         )));
     }
 
+    if let Some(hint) = options.alignment {
+        hint.validate()?;
+    }
+    let track_order = options.track_creation_order;
+    let active_alignment = options.alignment.filter(AlignmentHint::is_active);
+
     let mut prepared = prepare_datasets(plan, options)?;
     let groups =
         plan_group_hierarchy(&prepared, &plan.committed_datatypes, &plan.group_attributes)?;
@@ -1599,13 +1639,14 @@ fn write_hdf5_plan<W: Write + Seek>(
         &placeholder_group_addresses,
     );
     let placeholder_attributes = plan_attributes(plan, &groups, &placeholder_targets)?;
-    let root_header_size = encode_group_header_from_plan(
+    let root_header_size = encode_group_header_from_plan_ordered(
         &groups.root_links,
         &placeholder_group_addresses,
         &placeholder_dataset_addresses,
         &placeholder_datatype_addresses,
         &placeholder_attributes.root,
         HeapLayout::PLACEHOLDER,
+        track_order,
     )?
     .len();
     let mut next_address = align_u64(SUPERBLOCK_V2_SIZE as u64, 8);
@@ -1626,13 +1667,14 @@ fn write_hdf5_plan<W: Write + Seek>(
         .zip(&placeholder_attributes.groups)
     {
         group_addresses.push(next_address);
-        let placeholder = encode_group_header_from_plan(
+        let placeholder = encode_group_header_from_plan_ordered(
             group_links,
             &placeholder_group_addresses,
             &placeholder_dataset_addresses,
             &placeholder_datatype_addresses,
             attributes,
             HeapLayout::PLACEHOLDER,
+            track_order,
         )?;
         next_address = align_u64(
             checked_add_u64(
@@ -1672,12 +1714,13 @@ fn write_hdf5_plan<W: Write + Seek>(
             .as_deref()
             .and_then(|name| committed_index_by_name.get(name))
             .map(|&idx| committed_datatype_addresses[idx]);
-        let placeholder = encode_dataset_header(
+        let placeholder = encode_dataset_header_ordered(
             prepared_dataset,
             attributes,
             0,
             committed_addr,
             HeapLayout::PLACEHOLDER,
+            track_order,
         )?;
         next_address = align_u64(
             checked_add_u64(
@@ -1705,7 +1748,8 @@ fn write_hdf5_plan<W: Write + Seek>(
         }
     }
 
-    let data_start_address = next_address;
+    let data_start_address =
+        AlignmentHint::align_metadata_end(next_address, options.meta_block_size)?;
 
     let target_addresses = target_addresses(
         &prepared,
@@ -1720,6 +1764,7 @@ fn write_hdf5_plan<W: Write + Seek>(
     let global_heap = encode_global_heap(&planned_attributes.heap_objects)?;
     let DataHeapLayout {
         data_addresses,
+        chunk_addresses,
         heap_address,
         eof_address,
     } = stabilize_vlen_dataset_storage(
@@ -1727,16 +1772,18 @@ fn write_hdf5_plan<W: Write + Seek>(
         &planned_attributes,
         data_start_address,
         &global_heap,
+        active_alignment,
     )?;
     let heap = global_heap.layout(heap_address);
 
-    let root_header = encode_group_header_from_plan(
+    let root_header = encode_group_header_from_plan_ordered(
         &groups.root_links,
         &group_addresses,
         &header_addresses,
         &committed_datatype_addresses,
         &planned_attributes.root,
         heap,
+        track_order,
     )?;
 
     let mut group_emissions = Vec::with_capacity(groups.paths.len());
@@ -1746,13 +1793,14 @@ fn write_hdf5_plan<W: Write + Seek>(
         .zip(&planned_attributes.groups)
         .zip(group_addresses.iter().copied())
     {
-        let header = encode_group_header_from_plan(
+        let header = encode_group_header_from_plan_ordered(
             group_links,
             &group_addresses,
             &header_addresses,
             &committed_datatype_addresses,
             attributes,
             heap,
+            track_order,
         )?;
         group_emissions.push(GroupEmission {
             header_address,
@@ -1763,13 +1811,16 @@ fn write_hdf5_plan<W: Write + Seek>(
     let mut emissions = Vec::with_capacity(prepared.len());
     // Consume `prepared` so each dataset's storage bytes move into the emission
     // instead of being cloned.
-    for ((((prepared_dataset, attributes), header_address), data_address), chunk_index_address) in
-        prepared
-            .into_iter()
-            .zip(&planned_attributes.datasets)
-            .zip(header_addresses.iter().copied())
-            .zip(data_addresses.iter().copied())
-            .zip(chunk_index_addresses.iter().copied())
+    for (
+        ((((prepared_dataset, attributes), header_address), data_address), chunk_index_address),
+        ds_chunk_addrs,
+    ) in prepared
+        .into_iter()
+        .zip(&planned_attributes.datasets)
+        .zip(header_addresses.iter().copied())
+        .zip(data_addresses.iter().copied())
+        .zip(chunk_index_addresses.iter().copied())
+        .zip(chunk_addresses)
     {
         // A chunked dataset's layout message points at its B-tree root, which
         // is the first node written at the index address.
@@ -1780,22 +1831,38 @@ fn write_hdf5_plan<W: Write + Seek>(
             .as_deref()
             .and_then(|name| committed_index_by_name.get(name))
             .map(|&idx| committed_datatype_addresses[idx]);
-        let header = encode_dataset_header(
+        let header = encode_dataset_header_ordered(
             &prepared_dataset,
             attributes,
             layout_address,
             committed_addr,
             heap,
+            track_order,
         )?;
-        let chunk_index = if let (Some(chunk_index), Some(address)) =
+        let (chunk_index, aligned_chunks) = if let (Some(chunk_index), Some(address)) =
             (&prepared_dataset.chunk_index, chunk_index_address)
         {
-            Some(ChunkIndexEmission {
-                address,
-                nodes: encode_btree_v1_chunk_index(chunk_index, address, data_address)?,
-            })
+            if let Some(abs_addrs) = ds_chunk_addrs {
+                let nodes =
+                    encode_btree_v1_chunk_index_with_addrs(chunk_index, address, &abs_addrs)?;
+                let spans = chunk_index
+                    .chunks
+                    .iter()
+                    .zip(abs_addrs)
+                    .map(|(entry, addr)| (entry.relative_address, entry.size as usize, addr))
+                    .collect();
+                (Some(ChunkIndexEmission { address, nodes }), spans)
+            } else {
+                (
+                    Some(ChunkIndexEmission {
+                        address,
+                        nodes: encode_btree_v1_chunk_index(chunk_index, address, data_address)?,
+                    }),
+                    Vec::new(),
+                )
+            }
         } else {
-            None
+            (None, Vec::new())
         };
         emissions.push(DatasetEmission {
             dataset: prepared_dataset.dataset,
@@ -1804,6 +1871,7 @@ fn write_hdf5_plan<W: Write + Seek>(
             data_address,
             header,
             chunk_index,
+            aligned_chunks,
         });
     }
 
@@ -1873,14 +1941,30 @@ fn write_hdf5_plan<W: Write + Seek>(
 
     for emission in &emissions {
         if !matches!(emission.dataset.layout, PlannedLayout::Compact) {
-            written = pad_sink_to(sink, written, emission.data_address)?;
-            sink.write_all(&emission.raw_data)?;
-            written = checked_add_u64(
-                written,
-                u64::try_from(emission.raw_data.len())
-                    .map_err(|_| Error::InvalidDefinition("dataset data length overflow".into()))?,
-                "dataset data end",
-            )?;
+            if !emission.aligned_chunks.is_empty() {
+                for &(raw_offset, len, abs_addr) in &emission.aligned_chunks {
+                    let start = checked_usize(raw_offset, "aligned chunk offset")?;
+                    written = pad_sink_to(sink, written, abs_addr)?;
+                    sink.write_all(&emission.raw_data[start..start + len])?;
+                    written = checked_add_u64(
+                        written,
+                        u64::try_from(len).map_err(|_| {
+                            Error::InvalidDefinition("aligned chunk length overflow".into())
+                        })?,
+                        "aligned chunk end",
+                    )?;
+                }
+            } else {
+                written = pad_sink_to(sink, written, emission.data_address)?;
+                sink.write_all(&emission.raw_data)?;
+                written = checked_add_u64(
+                    written,
+                    u64::try_from(emission.raw_data.len()).map_err(|_| {
+                        Error::InvalidDefinition("dataset data length overflow".into())
+                    })?,
+                    "dataset data end",
+                )?;
+            }
         }
     }
 
@@ -1939,6 +2023,7 @@ struct PreparedChunkIndexEntry {
 #[derive(Debug, Clone)]
 struct DataHeapLayout {
     data_addresses: Vec<u64>,
+    chunk_addresses: Vec<Option<Vec<u64>>>,
     heap_address: u64,
     eof_address: u64,
 }
@@ -2144,19 +2229,40 @@ fn stabilize_vlen_dataset_storage(
     planned_attributes: &PlannedAttributes,
     data_start_address: u64,
     heap: &EncodedGlobalHeap,
+    alignment: Option<AlignmentHint>,
 ) -> Result<DataHeapLayout> {
-    // Dataset regions only ever grow: a compressed VLen dataset whose size
-    // oscillates with the (address-dependent) heap references keeps the
-    // largest region seen, so the iteration is monotone and terminates.
+    // Dataset regions and aligned per-chunk slots only ever grow: a compressed
+    // VLen dataset whose size oscillates with the (address-dependent) heap
+    // references keeps the largest region/chunk seen, so iteration is monotone
+    // and guaranteed non-overlapping even when one chunk grows while another shrinks.
     let mut reserved: Vec<usize> = prepared.iter().map(|p| p.raw_data.len()).collect();
-    let mut layout =
-        compute_data_heap_layout(prepared, &reserved, data_start_address, &heap.bytes)?;
+    let mut chunk_reserved: Vec<Option<Vec<u32>>> = if alignment.is_some() {
+        prepared
+            .iter()
+            .map(|p| {
+                p.chunk_index
+                    .as_ref()
+                    .map(|ci| ci.chunks.iter().map(|c| c.size).collect())
+            })
+            .collect()
+    } else {
+        vec![None; prepared.len()]
+    };
+    let mut layout = compute_data_heap_layout(
+        prepared,
+        &reserved,
+        &chunk_reserved,
+        data_start_address,
+        &heap.bytes,
+        alignment,
+    )?;
     for _ in 0..STABILIZE_MAX_ITERATIONS {
         let mut region_grew = false;
-        for ((prepared_dataset, refs), reserve) in prepared
+        for (((prepared_dataset, refs), reserve), c_reserve) in prepared
             .iter_mut()
             .zip(&planned_attributes.dataset_vlen_refs)
             .zip(reserved.iter_mut())
+            .zip(chunk_reserved.iter_mut())
         {
             let Some(refs) = refs else {
                 continue;
@@ -2186,6 +2292,14 @@ fn stabilize_vlen_dataset_storage(
                     prepared_dataset.dataset.name
                 )));
             }
+            if let (Some(slots), Some(ci)) = (c_reserve.as_mut(), chunk_index.as_ref()) {
+                for (slot, chunk) in slots.iter_mut().zip(&ci.chunks) {
+                    if chunk.size > *slot {
+                        *slot = chunk.size;
+                        region_grew = true;
+                    }
+                }
+            }
             prepared_dataset.raw_data = raw_data;
             prepared_dataset.data_size = data_size;
             prepared_dataset.chunk_index = chunk_index;
@@ -2198,7 +2312,14 @@ fn stabilize_vlen_dataset_storage(
         if !region_grew {
             return Ok(layout);
         }
-        layout = compute_data_heap_layout(prepared, &reserved, data_start_address, &heap.bytes)?;
+        layout = compute_data_heap_layout(
+            prepared,
+            &reserved,
+            &chunk_reserved,
+            data_start_address,
+            &heap.bytes,
+            alignment,
+        )?;
     }
 
     Err(Error::InvalidDefinition(
@@ -2213,16 +2334,51 @@ const STABILIZE_MAX_ITERATIONS: usize = 64;
 fn compute_data_heap_layout(
     prepared: &[PreparedDataset<'_>],
     reserved: &[usize],
+    chunk_reserved: &[Option<Vec<u32>>],
     data_start_address: u64,
     heap: &[u8],
+    alignment: Option<AlignmentHint>,
 ) -> Result<DataHeapLayout> {
     let mut next_address = data_start_address;
     let mut data_addresses = Vec::with_capacity(prepared.len());
-    for (prepared_dataset, &region_len) in prepared.iter().zip(reserved) {
-        data_addresses.push(next_address);
-        if !matches!(prepared_dataset.dataset.layout, PlannedLayout::Compact) {
+    let mut chunk_addresses = Vec::with_capacity(prepared.len());
+    for ((prepared_dataset, &region_len), c_reserve) in
+        prepared.iter().zip(reserved).zip(chunk_reserved)
+    {
+        if matches!(prepared_dataset.dataset.layout, PlannedLayout::Compact) {
+            data_addresses.push(next_address);
+            chunk_addresses.push(None);
+            continue;
+        }
+        if let (Some(hint), Some(chunk_index)) = (alignment, &prepared_dataset.chunk_index) {
+            let mut addrs = Vec::with_capacity(chunk_index.chunks.len());
+            let mut ds_addr = next_address;
+            for (idx, chunk) in chunk_index.chunks.iter().enumerate() {
+                let slot_size = c_reserve
+                    .as_deref()
+                    .and_then(|s| s.get(idx).copied())
+                    .unwrap_or(chunk.size);
+                let chunk_addr = hint.align_address(next_address, u64::from(slot_size))?;
+                if idx == 0 {
+                    ds_addr = chunk_addr;
+                }
+                addrs.push(chunk_addr);
+                next_address = align_u64(
+                    checked_add_u64(chunk_addr, u64::from(slot_size), "aligned chunk end")?,
+                    8,
+                );
+            }
+            data_addresses.push(ds_addr);
+            chunk_addresses.push(Some(addrs));
+        } else {
+            let start = match alignment {
+                Some(hint) => hint.align_address(next_address, region_len as u64)?,
+                None => next_address,
+            };
+            data_addresses.push(start);
+            chunk_addresses.push(None);
             next_address = align_u64(
-                checked_add_u64(next_address, region_len as u64, "dataset raw data end")?,
+                checked_add_u64(start, region_len as u64, "dataset raw data end")?,
                 8,
             );
         }
@@ -2235,6 +2391,7 @@ fn compute_data_heap_layout(
     );
     Ok(DataHeapLayout {
         data_addresses,
+        chunk_addresses,
         heap_address,
         eof_address,
     })
@@ -2578,24 +2735,34 @@ fn encode_btree_v1_chunk_index(
     index_address: u64,
     data_address: u64,
 ) -> Result<Vec<u8>> {
+    let abs_addrs = chunk_index
+        .chunks
+        .iter()
+        .map(|chunk| checked_add_u64(data_address, chunk.relative_address, "chunk address"))
+        .collect::<Result<Vec<_>>>()?;
+    encode_btree_v1_chunk_index_with_addrs(chunk_index, index_address, &abs_addrs)
+}
+
+fn encode_btree_v1_chunk_index_with_addrs(
+    chunk_index: &PreparedChunkIndex,
+    index_address: u64,
+    abs_addresses: &[u64],
+) -> Result<Vec<u8>> {
     let entries = chunk_index
         .chunks
         .iter()
-        .map(|chunk| {
-            Ok((
+        .zip(abs_addresses.iter().copied())
+        .map(|(chunk, address)| {
+            (
                 chunk.scaled_offsets.clone(),
                 ChunkLocation {
-                    address: checked_add_u64(
-                        data_address,
-                        chunk.relative_address,
-                        "chunk address",
-                    )?,
+                    address,
                     size: chunk.size,
                     filter_mask: chunk.filter_mask,
                 },
-            ))
+            )
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     encode_btree_v1_chunk_index_abs(&chunk_index.chunk_shape, &entries, index_address)
 }
 
@@ -3096,13 +3263,14 @@ pub(crate) fn encode_superblock_with_version(
     bytes
 }
 
-pub(crate) fn encode_group_header_from_plan(
+pub(crate) fn encode_group_header_from_plan_ordered(
     links: &[PlannedLink],
     group_addresses: &[u64],
     dataset_addresses: &[u64],
     datatype_addresses: &[u64],
     attributes: &[PlannedAttribute],
     heap: HeapLayout<'_>,
+    track_creation_order: bool,
 ) -> Result<Vec<u8>> {
     let resolved_links = resolve_planned_links(
         links,
@@ -3110,32 +3278,38 @@ pub(crate) fn encode_group_header_from_plan(
         dataset_addresses,
         datatype_addresses,
     )?;
-    encode_group_header_from_links(&resolved_links, attributes, heap)
+    encode_group_header_from_links(&resolved_links, attributes, heap, track_creation_order)
 }
 
 fn encode_group_header_from_links(
     links: &[(String, u64)],
     attributes: &[PlannedAttribute],
     heap: HeapLayout<'_>,
+    track_creation_order: bool,
 ) -> Result<Vec<u8>> {
     // New-style groups must carry a Link Info message so readers can resolve
     // the link storage style (libhdf5 rejects group headers without one).
     let mut messages = vec![
-        HeaderMessage::new(MSG_LINK_INFO, encode_link_info_message()),
+        HeaderMessage::new(
+            MSG_LINK_INFO,
+            encode_link_info_message_with_order(track_creation_order, links.len() as u64),
+        ),
         HeaderMessage::new(MSG_GROUP_INFO, encode_group_info_message()),
     ];
     messages.extend(encode_attribute_header_messages(attributes, heap)?);
     let link_messages: Result<Vec<_>> = links
         .iter()
-        .map(|(name, address)| {
+        .enumerate()
+        .map(|(idx, (name, address))| {
+            let co = track_creation_order.then_some(idx as u64);
             Ok(HeaderMessage::new(
                 MSG_LINK,
-                encode_hard_link_message(name.as_str(), *address)?,
+                encode_hard_link_message_with_order(name.as_str(), *address, co)?,
             ))
         })
         .collect();
     messages.extend(link_messages?);
-    encode_object_header_v2(&messages)
+    encode_object_header_v2_with_order(&messages, track_creation_order)
 }
 
 fn encode_committed_datatype_header(datatype: &Datatype) -> Result<Vec<u8>> {
@@ -3159,15 +3333,24 @@ fn encode_shared_datatype_message(committed_address: u64) -> HeaderMessage {
     }
 }
 
-/// Link Info message: version 0, no creation-order tracking. Links are stored
-/// compactly in the header, so the fractal heap and name-index B-tree
-/// addresses are undefined.
-pub(crate) fn encode_link_info_message() -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(18);
+/// Link Info message: version 0. Links are stored compactly in the header,
+/// so the fractal heap and name/creation-order B-tree addresses are undefined.
+pub(crate) fn encode_link_info_message_with_order(
+    track_creation_order: bool,
+    max_creation_index: u64,
+) -> Vec<u8> {
+    let capacity = if track_creation_order { 34 } else { 18 };
+    let mut bytes = Vec::with_capacity(capacity);
     bytes.push(0);
-    bytes.push(0);
+    bytes.push(if track_creation_order { 0x03 } else { 0x00 });
+    if track_creation_order {
+        bytes.extend_from_slice(&max_creation_index.to_le_bytes());
+    }
     bytes.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes());
     bytes.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes());
+    if track_creation_order {
+        bytes.extend_from_slice(&UNDEFINED_ADDRESS.to_le_bytes());
+    }
     bytes
 }
 
@@ -3176,12 +3359,13 @@ pub(crate) fn encode_group_info_message() -> Vec<u8> {
     vec![0, 0]
 }
 
-fn encode_dataset_header(
+fn encode_dataset_header_ordered(
     dataset: &PreparedDataset<'_>,
     attributes: &[PlannedAttribute],
     data_address: u64,
     committed_datatype_addr: Option<u64>,
     heap: HeapLayout<'_>,
+    track_creation_order: bool,
 ) -> Result<Vec<u8>> {
     let is_chunked = matches!(dataset.dataset.layout, PlannedLayout::Chunked { .. });
     let layout_address = if (dataset.data_size == 0 && !is_chunked)
@@ -3206,6 +3390,7 @@ fn encode_dataset_header(
         layout_address,
         attributes,
         heap,
+        track_creation_order,
     )
 }
 
@@ -3243,6 +3428,46 @@ pub(crate) fn encode_dataset_header_raw(
         layout_address,
         attributes,
         heap,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared dataset header encoder supporting inline or committed datatypes and optional creation-order tracking"
+)]
+pub(crate) fn encode_dataset_header_raw_ordered(
+    datatype: &Datatype,
+    shape: &[u64],
+    max_shape: Option<&[u64]>,
+    layout: &PlannedLayout,
+    filters: &[FilterDescription],
+    fill_value: Option<&[u8]>,
+    fill_time: FillTime,
+    alloc_time: AllocTime,
+    contiguous_size: u64,
+    compact_data: &[u8],
+    layout_address: u64,
+    attributes: &[PlannedAttribute],
+    heap: HeapLayout<'_>,
+    track_creation_order: bool,
+) -> Result<Vec<u8>> {
+    encode_dataset_header_raw_with_committed(
+        datatype,
+        None,
+        shape,
+        max_shape,
+        layout,
+        filters,
+        fill_value,
+        fill_time,
+        alloc_time,
+        contiguous_size,
+        compact_data,
+        layout_address,
+        attributes,
+        heap,
+        track_creation_order,
     )
 }
 
@@ -3265,6 +3490,7 @@ fn encode_dataset_header_raw_with_committed(
     layout_address: u64,
     attributes: &[PlannedAttribute],
     heap: HeapLayout<'_>,
+    track_creation_order: bool,
 ) -> Result<Vec<u8>> {
     let mut messages = Vec::new();
     messages.push(HeaderMessage::new(
@@ -3307,7 +3533,7 @@ fn encode_dataset_header_raw_with_committed(
     };
     messages.push(HeaderMessage::new(MSG_DATA_LAYOUT, layout_payload));
     messages.extend(encode_attribute_header_messages(attributes, heap)?);
-    encode_object_header_v2(&messages)
+    encode_object_header_v2_with_order(&messages, track_creation_order)
 }
 
 /// Byte width of one dataset element as stored in chunked data, appended as
@@ -3335,7 +3561,15 @@ fn encode_attribute_header_messages(
 }
 
 pub(crate) fn encode_object_header_v2(messages: &[HeaderMessage]) -> Result<Vec<u8>> {
+    encode_object_header_v2_with_order(messages, false)
+}
+
+pub(crate) fn encode_object_header_v2_with_order(
+    messages: &[HeaderMessage],
+    track_attr_creation_order: bool,
+) -> Result<Vec<u8>> {
     let mut message_bytes = Vec::new();
+    let mut attr_order: u16 = 0;
     for message in messages {
         if message.payload.len() > u16::MAX as usize {
             return Err(Error::UnsupportedFeature(
@@ -3345,14 +3579,29 @@ pub(crate) fn encode_object_header_v2(messages: &[HeaderMessage]) -> Result<Vec<
         message_bytes.push(message.type_id);
         message_bytes.extend_from_slice(&(message.payload.len() as u16).to_le_bytes());
         message_bytes.push(message.flags);
+        if track_attr_creation_order {
+            let co = if message.type_id == MSG_ATTRIBUTE {
+                let current = attr_order;
+                attr_order = attr_order.checked_add(1).ok_or_else(|| {
+                    Error::UnsupportedFeature(
+                        "attribute creation-order index exceeded u16 capacity".into(),
+                    )
+                })?;
+                current
+            } else {
+                0
+            };
+            message_bytes.extend_from_slice(&co.to_le_bytes());
+        }
         message_bytes.extend_from_slice(&message.payload);
     }
 
     let (size_flag, size_width) = size_width_for(message_bytes.len() as u64)?;
+    let flags = size_flag | if track_attr_creation_order { 0x04 } else { 0 };
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"OHDR");
     bytes.push(2);
-    bytes.push(size_flag);
+    bytes.push(flags);
     write_uvar(message_bytes.len() as u64, size_width, &mut bytes);
     bytes.extend_from_slice(&message_bytes);
     let checksum = jenkins_lookup3(&bytes);
@@ -3360,13 +3609,21 @@ pub(crate) fn encode_object_header_v2(messages: &[HeaderMessage]) -> Result<Vec<
     Ok(bytes)
 }
 
-pub(crate) fn encode_hard_link_message(name: &str, address: u64) -> Result<Vec<u8>> {
+pub(crate) fn encode_hard_link_message_with_order(
+    name: &str,
+    address: u64,
+    creation_order: Option<u64>,
+) -> Result<Vec<u8>> {
     let name_bytes = name.as_bytes();
     let (name_len_flag, name_len_width) = size_width_for(name_bytes.len() as u64)?;
     let utf8_flag = if name.is_ascii() { 0 } else { 0x10 };
+    let co_flag = if creation_order.is_some() { 0x04 } else { 0 };
     let mut bytes = Vec::new();
     bytes.push(1);
-    bytes.push(name_len_flag | utf8_flag);
+    bytes.push(name_len_flag | utf8_flag | co_flag);
+    if let Some(co) = creation_order {
+        bytes.extend_from_slice(&co.to_le_bytes());
+    }
     if utf8_flag != 0 {
         bytes.push(1);
     }
