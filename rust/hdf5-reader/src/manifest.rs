@@ -83,6 +83,16 @@ impl ZarrCodec {
             ZarrCodec::Lz4 { .. } => "lz4",
         }
     }
+
+    /// Return the numcodecs JSON-compatible `(key, integer_value)` parameter list.
+    pub fn params(&self) -> Vec<(&'static str, u64)> {
+        match self {
+            ZarrCodec::Zlib { level } => vec![("level", u64::from(*level))],
+            ZarrCodec::Shuffle { elementsize } => vec![("elementsize", *elementsize as u64)],
+            ZarrCodec::Fletcher32 => Vec::new(),
+            ZarrCodec::Lz4 { acceleration } => vec![("acceleration", u64::from(*acceleration))],
+        }
+    }
 }
 
 /// Ordered Zarr / numcodecs filter and compressor mapping for an HDF5 pipeline.

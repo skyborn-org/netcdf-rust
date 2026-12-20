@@ -1,0 +1,207 @@
+"""Zero-data-read chunk manifests, Kerchunk v1 refs, and VirtualiZarr parser."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+import numpy as np
+
+from ._netcdfrust_rs import extract_chunk_manifests
+
+
+def _to_structured_chunks(entry: dict[str, Any]) -> dict[str, Any]:
+    """Attach a NumPy structured ``chunks`` array with ``(path, offset, length)``."""
+    offsets = np.asarray(entry["offsets"], dtype="<u8")
+    lengths = np.asarray(entry["lengths"], dtype="<u8")
+    path_val = str(entry.get("path", ""))
+    path_dtype = f"U{max(1, len(path_val))}"
+    structured = np.empty(
+        len(offsets),
+        dtype=[("path", path_dtype), ("offset", "<u8"), ("length", "<u8")],
+    )
+    if len(offsets) > 0:
+        structured["path"] = path_val
+        structured["offset"] = offsets
+        structured["length"] = lengths
+    out = dict(entry)
+    out["chunks"] = structured
+    out["filter_masks"] = np.asarray(entry["filter_masks"], dtype="<u4")
+    return out
+
+
+def chunk_manifest(
+    path_or_paths: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+    variables: Iterable[str] | None = None,
+    *,
+    parallel: bool = True,
+    max_open_files: int | None = None,
+) -> dict[str, dict[str, Any]] | dict[str, dict[str, dict[str, Any]]]:
+    """Extract metadata-only chunk manifests without reading payload bytes.
+
+    When given a single path, returns ``{var_name: manifest_dict}``.
+    When given a sequence of paths, returns ``{path: {var_name: manifest_dict}}``.
+    Each manifest dictionary includes a structured NumPy array ``chunks`` with
+    fields ``("path", "offset", "length")`` plus ``filter_masks``, ``chunk_shape``,
+    ``chunk_grid_shape``, ``dtype``, ``byte_order``, ``fill_value``, ``filters``,
+    ``zarr_codecs``, ``layout``, and optional ``inline_data`` / ``record_stride``.
+    """
+    if max_open_files is not None and max_open_files < 1:
+        raise ValueError(f"max_open_files must be >= 1, got {max_open_files}")
+    var_list = list(variables) if variables is not None else None
+    is_single = isinstance(path_or_paths, (str, os.PathLike))
+    if isinstance(path_or_paths, (str, os.PathLike)):
+        paths = [os.fspath(path_or_paths)]
+    else:
+        paths = [os.fspath(p) for p in path_or_paths]
+    raw = extract_chunk_manifests(
+        paths,
+        variables=var_list,
+        parallel=parallel,
+        max_open_files=max_open_files,
+    )
+    result: dict[str, dict[str, dict[str, Any]]] = {}
+    for file_path, per_var in raw:
+        result[file_path] = {
+            name: _to_structured_chunks(manifest) for name, manifest in per_var.items()
+        }
+    if is_single:
+        return result[paths[0]] if paths else {}
+    return result
+
+
+def _zarr_dtype_string(dtype_tag: str, byte_order: str | None) -> str:
+    if dtype_tag in ("i1", "u1", "S1"):
+        return f"|{dtype_tag}"
+    if dtype_tag == "string":
+        return "|O"
+    prefix = byte_order if byte_order in ("<", ">") else "<"
+    return f"{prefix}{dtype_tag}"
+
+
+def _fill_value_for_json(manifest: dict[str, Any]) -> Any:
+    raw = manifest.get("fill_value")
+    if raw is None:
+        return None
+    dt = np.dtype(_zarr_dtype_string(str(manifest["dtype"]), manifest.get("byte_order")))
+    if len(raw) == dt.itemsize and dt.kind in ("i", "u", "f"):
+        val = np.frombuffer(raw, dtype=dt)[0].item()
+        if isinstance(val, float) and np.isnan(val):
+            return "NaN"
+        return val
+    return base64.b64encode(raw).decode("ascii")
+
+
+def to_kerchunk_refs(
+    path_or_paths: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+    variables: Iterable[str] | None = None,
+    *,
+    parallel: bool = True,
+    max_open_files: int | None = None,
+) -> dict[str, Any]:
+    """Build a Kerchunk v1 reference dictionary without reading payload bytes.
+
+    Supports HDF5 chunked, contiguous, and compact layouts as well as Classic
+    CDF-1/2/5 fixed contiguous and interleaved record variables.
+    """
+    is_single = isinstance(path_or_paths, (str, os.PathLike))
+    manifests_raw = chunk_manifest(
+        path_or_paths,
+        variables=variables,
+        parallel=parallel,
+        max_open_files=max_open_files,
+    )
+    per_file: dict[str, dict[str, dict[str, Any]]]
+    if isinstance(path_or_paths, (str, os.PathLike)):
+        per_file = {os.fspath(path_or_paths): manifests_raw}
+    else:
+        assert not is_single
+        per_file = manifests_raw
+
+    refs: dict[str, Any] = {".zgroup": json.dumps({"zarr_format": 2})}
+    multiple_files = len(per_file) > 1
+    for file_idx, (file_path, var_map) in enumerate(per_file.items()):
+        file_prefix = f"file_{file_idx}/" if multiple_files else ""
+        if multiple_files:
+            refs[f"{file_prefix}.zgroup"] = json.dumps({"zarr_format": 2})
+        for var_name, m in var_map.items():
+            codecs_err = m.get("zarr_codecs_error")
+            if codecs_err is not None:
+                raise ValueError(
+                    f"Cannot map filter pipeline for variable {var_name!r} to Zarr/numcodecs: {codecs_err}"
+                )
+            zarr_codecs = m.get("zarr_codecs") or {"filters": [], "compressor": None}
+            shape = [int(d) for d in m["dataset_shape"]]
+            chunks = [int(c) for c in m["chunk_shape"]]
+            if not shape:
+                chunks = []
+            zarray = {
+                "zarr_format": 2,
+                "shape": shape,
+                "chunks": chunks,
+                "dtype": _zarr_dtype_string(str(m["dtype"]), m.get("byte_order")),
+                "compressor": zarr_codecs["compressor"],
+                "fill_value": _fill_value_for_json(m),
+                "order": "C",
+                "filters": zarr_codecs["filters"] or None,
+            }
+            var_key = f"{file_prefix}{var_name}"
+            refs[f"{var_key}/.zarray"] = json.dumps(zarray)
+            refs[f"{var_key}/.zattrs"] = json.dumps({"_ARRAY_DIMENSIONS": []})
+
+            inline_data = m.get("inline_data")
+            if inline_data is not None:
+                coord_key = "0" if not shape else ".".join("0" for _ in shape)
+                refs[f"{var_key}/{coord_key}"] = base64.b64encode(inline_data).decode("ascii")
+                continue
+
+            coords = m["chunk_coords"]
+            offsets = m["offsets"]
+            lengths = m["lengths"]
+            for i in range(int(m["chunk_count"])):
+                coord = coords[i]
+                key_suffix = ".".join(str(int(c)) for c in coord) if coord else "0"
+                refs[f"{var_key}/{key_suffix}"] = [file_path, int(offsets[i]), int(lengths[i])]
+
+    return {"version": 1, "refs": refs}
+
+
+class NetcdfRustParser:
+    """VirtualiZarr-compatible metadata-only parser backed by ``netcdf-rust``.
+
+    Works without ``h5py`` or ``libnetcdf``. Returns a Kerchunk v1 reference
+    dict from :meth:`to_refs` and implements ``__call__(url, registry=None)``
+    returning a VirtualiZarr ``ManifestStore`` when ``virtualizarr`` is installed
+    (falling back to the Kerchunk v1 reference dict otherwise).
+    """
+
+    def __init__(
+        self,
+        *,
+        variables: Iterable[str] | None = None,
+        max_open_files: int | None = None,
+    ) -> None:
+        self._variables = list(variables) if variables is not None else None
+        self._max_open_files = max_open_files
+
+    def to_refs(self, url: str | os.PathLike[str]) -> dict[str, Any]:
+        """Parse ``url`` into a Kerchunk v1 reference dictionary."""
+        return to_kerchunk_refs(
+            url,
+            variables=self._variables,
+            parallel=False,
+            max_open_files=self._max_open_files,
+        )
+
+    def __call__(self, url: str | os.PathLike[str], registry: Any = None) -> Any:
+        _ = registry
+        refs = self.to_refs(url)
+        try:
+            from virtualizarr.parsers.kerchunk import KerchunkJSONParser  # type: ignore[import-not-found]
+
+            return KerchunkJSONParser()(refs)
+        except Exception:
+            return refs

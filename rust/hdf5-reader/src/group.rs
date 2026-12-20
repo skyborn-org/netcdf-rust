@@ -33,6 +33,7 @@ pub struct Group {
     pub(crate) address: u64,
     /// Address of the root group's object header, used for resolving soft links.
     pub(crate) root_address: u64,
+    _header_lease: Option<Arc<crate::header_cache::HeaderLease>>,
 }
 
 /// Target of a symbol table entry in an old-style group.
@@ -169,11 +170,13 @@ impl Group {
         name: String,
         root_address: u64,
     ) -> Self {
+        let header_lease = context.header_cache.lease(address);
         Group {
             context,
             name,
             address,
             root_address,
+            _header_lease: header_lease,
         }
     }
 
@@ -1106,7 +1109,6 @@ mod tests {
         }
         root.context
             .header_cache
-            .lock()
             .insert(root.address, Arc::new(header));
 
         let children = root.resolve_children().unwrap();
@@ -1147,7 +1149,6 @@ mod tests {
         }));
         root.context
             .header_cache
-            .lock()
             .insert(root.address, Arc::new(header));
 
         let children = root.resolve_children().unwrap();
@@ -1233,6 +1234,6 @@ mod tests {
         let names = root.child_names().unwrap();
         assert!(!names.is_empty());
         // Only the root group's header should have been parsed.
-        assert_eq!(file.context.header_cache.lock().len(), 1);
+        assert_eq!(file.context.header_cache.len(), 1);
     }
 }

@@ -17,6 +17,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyTuple};
 
 mod archive;
+mod batch_manifest;
 mod catalog;
 mod cdl;
 mod cf;
@@ -1144,6 +1145,61 @@ fn apply_io_options(
     Ok(opts)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies safety caps, bounded header cache, and safe opt-in filesystem resolvers"
+)]
+fn apply_safety_and_resolver_options(
+    mut opts: NcOpenOptions,
+    source_path: Option<&str>,
+    preemption: Option<f64>,
+    max_chunk_bytes: Option<usize>,
+    max_object_header_bytes: Option<usize>,
+    max_metadata_cache_bytes: Option<usize>,
+    evict_on_close: bool,
+    allow_external_files: bool,
+    allow_external_links: bool,
+    external_base_dir: Option<&str>,
+) -> PyResult<NcOpenOptions> {
+    if let Some(w0) = preemption {
+        opts.chunk_cache_preemption = w0;
+    }
+    if let Some(cap) = max_chunk_bytes {
+        opts.max_chunk_bytes = cap;
+    }
+    if let Some(cap) = max_object_header_bytes {
+        opts.max_object_header_bytes = cap;
+    }
+    opts.max_metadata_cache_bytes = max_metadata_cache_bytes;
+    opts.evict_on_close = evict_on_close;
+    if allow_external_files || allow_external_links {
+        let base_dir = if let Some(dir) = external_base_dir {
+            std::path::PathBuf::from(dir)
+        } else if let Some(path) = source_path {
+            std::path::Path::new(path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+        } else {
+            return Err(PyValueError::new_err(
+                "external_base_dir is required when enabling external file/link resolution on in-memory data",
+            ));
+        };
+        if allow_external_files {
+            opts.external_file_resolver = Some(Arc::new(
+                netcdf_reader::FilesystemExternalFileResolver::new(&base_dir),
+            ));
+        }
+        if allow_external_links {
+            opts.external_link_resolver = Some(Arc::new(
+                netcdf_reader::FilesystemExternalLinkResolver::new(&base_dir),
+            ));
+        }
+    }
+    Ok(opts)
+}
+
 #[pymethods]
 impl NcFileHandle {
     #[staticmethod]
@@ -1163,10 +1219,17 @@ impl NcFileHandle {
         consistency_policy=None,
         io_max_retries=0,
         retry_estale=false,
+        max_chunk_bytes=None,
+        max_object_header_bytes=None,
+        max_metadata_cache_bytes=None,
+        evict_on_close=false,
+        allow_external_files=false,
+        allow_external_links=false,
+        external_base_dir=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, and thread controls"
+        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, safety caps, resolvers, and thread controls"
     )]
     fn open(
         py: Python<'_>,
@@ -1185,6 +1248,13 @@ impl NcFileHandle {
         consistency_policy: Option<&str>,
         io_max_retries: usize,
         retry_estale: bool,
+        max_chunk_bytes: Option<usize>,
+        max_object_header_bytes: Option<usize>,
+        max_metadata_cache_bytes: Option<usize>,
+        evict_on_close: bool,
+        allow_external_files: bool,
+        allow_external_links: bool,
+        external_base_dir: Option<&str>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
@@ -1197,13 +1267,25 @@ impl NcFileHandle {
             max_read_bytes,
             mode,
         );
-        let mut opts = apply_io_options(
+        let opts = apply_io_options(
             base_opts,
             strict_snapshot,
             file_locking,
             consistency_policy,
             io_max_retries,
             retry_estale,
+        )?;
+        let mut opts = apply_safety_and_resolver_options(
+            opts,
+            Some(path),
+            w0,
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            evict_on_close,
+            allow_external_files,
+            allow_external_links,
+            external_base_dir,
         )?;
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
@@ -1218,7 +1300,6 @@ impl NcFileHandle {
         let file = py
             .detach(move || NcFile::open_with_options(path_owned, opts))
             .map_err(nc_err_to_py)?;
-        apply_cache_preemption(&file, chunk_cache_bytes, chunk_cache_slots, w0)?;
         Ok(Self {
             file: Arc::new(file),
             num_threads: checked_threads,
@@ -1240,10 +1321,17 @@ impl NcFileHandle {
         chunk_cache_preemption=None,
         member=None,
         max_archive_bytes=None,
+        max_chunk_bytes=None,
+        max_object_header_bytes=None,
+        max_metadata_cache_bytes=None,
+        evict_on_close=false,
+        allow_external_files=false,
+        allow_external_links=false,
+        external_base_dir=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors NcFileHandle::open cache, guard, archive, and thread controls"
+        reason = "mirrors NcFileHandle::open cache, guard, safety cap, resolver, archive, and thread controls"
     )]
     fn from_bytes(
         py: Python<'_>,
@@ -1256,23 +1344,41 @@ impl NcFileHandle {
         chunk_cache_preemption: Option<f64>,
         member: Option<&str>,
         max_archive_bytes: Option<usize>,
+        max_chunk_bytes: Option<usize>,
+        max_object_header_bytes: Option<usize>,
+        max_metadata_cache_bytes: Option<usize>,
+        evict_on_close: bool,
+        allow_external_files: bool,
+        allow_external_links: bool,
+        external_base_dir: Option<&str>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
         let owned = data.to_vec();
-        let mut opts = make_open_options(
+        let base_opts = make_open_options(
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
             max_read_bytes,
             NcStorageMode::Auto,
         );
+        let mut opts = apply_safety_and_resolver_options(
+            base_opts,
+            None,
+            w0,
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            evict_on_close,
+            allow_external_files,
+            allow_external_links,
+            external_base_dir,
+        )?;
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
         let file = py
             .detach(move || NcFile::from_owner(owned, opts))
             .map_err(nc_err_to_py)?;
-        apply_cache_preemption(&file, chunk_cache_bytes, chunk_cache_slots, w0)?;
         Ok(Self {
             file: Arc::new(file),
             num_threads: checked_threads,
@@ -1465,11 +1571,251 @@ impl NcFileHandle {
         let Some(cfg) = self.file.chunk_cache_config() else {
             return Ok(None);
         };
-        let d = PyDict::new(py);
-        d.set_item("max_bytes", cfg.max_bytes)?;
-        d.set_item("max_slots", cfg.max_slots)?;
-        d.set_item("preemption", cfg.preemption)?;
-        Ok(Some(d.unbind()))
+        Ok(Some(batch_manifest::cache_config_to_py_dict(py, cfg)?))
+    }
+
+    fn get_chunk_cache(&self) -> Option<(usize, usize, f64)> {
+        self.file.get_chunk_cache()
+    }
+
+    #[pyo3(signature = (size=None, nelems=None, preemption=None))]
+    fn set_chunk_cache(
+        &self,
+        size: Option<usize>,
+        nelems: Option<usize>,
+        preemption: Option<f64>,
+    ) -> PyResult<()> {
+        let Some((cur_size, cur_nelems, cur_w0)) = self.file.get_chunk_cache() else {
+            return Err(nc_err_to_py(netcdf_reader::Error::UnsupportedFeature(
+                "chunk cache tuning requires a NetCDF-4 file".into(),
+            )));
+        };
+        let eff_w0 = validate_preemption(preemption)?.unwrap_or(cur_w0);
+        self.file
+            .set_chunk_cache(
+                size.unwrap_or(cur_size),
+                nelems.unwrap_or(cur_nelems),
+                eff_w0,
+            )
+            .map_err(nc_err_to_py)
+    }
+
+    fn chunk_cache_stats<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
+        let Some(stats) = self.file.chunk_cache_stats() else {
+            return Ok(None);
+        };
+        Ok(Some(batch_manifest::cache_stats_to_py_dict(py, stats)?))
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn get_var_chunk_cache(
+        &self,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Option<(usize, usize, f64)>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let cfg = self
+            .file
+            .get_var_chunk_cache(&full_path)
+            .map_err(nc_err_to_py)?;
+        Ok(cfg.map(|c| (c.max_bytes, c.max_slots, c.preemption)))
+    }
+
+    #[pyo3(signature = (name, size=None, nelems=None, preemption=None, group_path=None))]
+    fn set_var_chunk_cache(
+        &self,
+        name: &str,
+        size: Option<usize>,
+        nelems: Option<usize>,
+        preemption: Option<f64>,
+        group_path: Option<&str>,
+    ) -> PyResult<()> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let Some(cur) = self
+            .file
+            .get_var_chunk_cache(&full_path)
+            .map_err(nc_err_to_py)?
+        else {
+            return Err(nc_err_to_py(netcdf_reader::Error::UnsupportedFeature(
+                "per-variable chunk cache requires a NetCDF-4 file".into(),
+            )));
+        };
+        let eff_w0 = validate_preemption(preemption)?.unwrap_or(cur.preemption);
+        self.file
+            .set_var_chunk_cache(
+                &full_path,
+                size.unwrap_or(cur.max_bytes),
+                nelems.unwrap_or(cur.max_slots),
+                eff_w0,
+            )
+            .map_err(nc_err_to_py)
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn var_chunk_cache_stats<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let Some(stats) = self
+            .file
+            .var_chunk_cache_stats(&full_path)
+            .map_err(nc_err_to_py)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(batch_manifest::cache_stats_to_py_dict(py, stats)?))
+    }
+
+    #[pyo3(signature = (
+        name,
+        fastest_axis,
+        budget_bytes,
+        *,
+        slot_multiplier=netcdf_reader::DEFAULT_CACHE_SLOT_MULTIPLIER,
+        min_slots=netcdf_reader::DEFAULT_MIN_AUTO_CACHE_SLOTS,
+        preemption=netcdf_reader::DEFAULT_CHUNK_CACHE_PREEMPTION,
+        group_path=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ChunkCacheAutoPolicy fields and dataset selector"
+    )]
+    fn auto_size_var_chunk_cache<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        fastest_axis: usize,
+        budget_bytes: usize,
+        slot_multiplier: usize,
+        min_slots: usize,
+        preemption: f64,
+        group_path: Option<&str>,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let policy = netcdf_reader::ChunkCacheAutoPolicy {
+            slot_multiplier,
+            min_slots,
+            preemption,
+        };
+        let Some(cfg) = self
+            .file
+            .auto_size_var_chunk_cache(&full_path, fastest_axis, budget_bytes, policy)
+            .map_err(nc_err_to_py)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(batch_manifest::cache_config_to_py_dict(py, cfg)?))
+    }
+
+    fn header_cache_stats<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
+        let Some(stats) = self.file.header_cache_stats() else {
+            return Ok(None);
+        };
+        Ok(Some(batch_manifest::header_cache_stats_to_py_dict(
+            py, stats,
+        )?))
+    }
+
+    #[pyo3(signature = (name, group_path=None))]
+    fn variable_manifest<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyDict>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let file_cloned = Arc::clone(&self.file);
+        let path_owned = full_path;
+        let manifest = py
+            .detach(move || file_cloned.variable_manifest(&path_owned))
+            .map_err(nc_err_to_py)?;
+        batch_manifest::manifest_to_py_dict(py, &manifest, None)
+    }
+
+    fn all_variable_manifests<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let file_cloned = Arc::clone(&self.file);
+        let entries = py
+            .detach(move || file_cloned.all_variable_manifests())
+            .map_err(nc_err_to_py)?;
+        let out = PyDict::new(py);
+        for (name, manifest) in &entries {
+            let key = name.trim_start_matches('/');
+            out.set_item(
+                key,
+                batch_manifest::manifest_to_py_dict(py, manifest, None)?,
+            )?;
+        }
+        Ok(out.unbind())
+    }
+
+    #[pyo3(signature = (attr_name, var_name=None, group_path=None))]
+    fn attribute_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        attr_name: &str,
+        var_name: Option<&str>,
+        group_path: Option<&str>,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let meta = match var_name {
+            Some(v) => {
+                let full_path = qualify_var_path(group_path.unwrap_or(""), v);
+                self.file
+                    .variable_attribute_meta(&full_path, attr_name)
+                    .map_err(nc_err_to_py)?
+            }
+            None => self
+                .file
+                .group_attribute_meta(group_path.unwrap_or(""), attr_name)
+                .map_err(nc_err_to_py)?,
+        };
+        batch_manifest::attr_meta_to_py_dict(py, meta)
+    }
+
+    #[pyo3(signature = (
+        requests,
+        *,
+        group_path=None,
+        on_error="raise",
+        max_gap_bytes=netcdf_reader::DEFAULT_COALESCE_MAX_GAP_BYTES,
+        max_coalesced_bytes=None,
+        max_memory_bytes=None,
+        use_parallel_decode=true,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        reason = "exposes cross-variable batch read planner controls and Python selection tuples"
+    )]
+    fn read_many<'py>(
+        &self,
+        py: Python<'py>,
+        requests: Vec<(
+            String,
+            Option<Vec<(bool, u64, u64, u64)>>,
+            Vec<usize>,
+            Option<Vec<(Vec<(bool, u64, u64, u64)>, Vec<usize>)>>,
+        )>,
+        group_path: Option<&str>,
+        on_error: &str,
+        max_gap_bytes: u64,
+        max_coalesced_bytes: Option<usize>,
+        max_memory_bytes: Option<usize>,
+        use_parallel_decode: bool,
+    ) -> PyResult<Py<PyList>> {
+        batch_manifest::read_many_impl(
+            py,
+            &self.file,
+            requests,
+            group_path,
+            on_error,
+            max_gap_bytes,
+            max_coalesced_bytes,
+            max_memory_bytes,
+            use_parallel_decode,
+        )
     }
 
     #[pyo3(signature = (name, group_path=None))]
@@ -2179,6 +2525,7 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NcFileHandle>()?;
     archive::register(m)?;
+    batch_manifest::register(m)?;
     catalog::register(m)?;
     cdl::register(m)?;
     cf::register(m)?;

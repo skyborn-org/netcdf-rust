@@ -116,6 +116,7 @@ ignore = ["E501"]
 # that legitimately need NumPy/xarray at import time are exempt.
 [tool.ruff.lint.per-file-ignores]
 "src/netcdfrust/dataset.py" = ["TID251"]
+"src/netcdfrust/manifest.py" = ["TID251"]
 "src/netcdfrust/xarray_plugin.py" = ["TID251"]
 "tests/**" = ["TID251"]
 "tools/**" = ["TID251"]

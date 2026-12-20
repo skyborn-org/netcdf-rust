@@ -880,6 +880,7 @@ pub struct Dataset {
     external_slots: Arc<OnceLock<Arc<Vec<ResolvedExternalRawSlot>>>>,
     raw_datatype: Arc<OnceLock<Vec<u8>>>,
     pub(crate) filter_registry: Arc<FilterRegistry>,
+    _header_lease: Option<Arc<crate::header_cache::HeaderLease>>,
 }
 
 /// Raw, unfiltered chunk payload and filter mask as stored on disk.
@@ -974,8 +975,10 @@ pub(crate) struct DatasetTemplate {
 
 impl Dataset {
     pub(crate) fn from_template(context: Arc<FileContext>, template: Arc<DatasetTemplate>) -> Self {
+        let chunk_cache = context.chunk_cache_for_dataset(template.data_address);
+        let header_lease = context.header_cache.lease(template.data_address);
         Dataset {
-            chunk_cache: context.chunk_cache.clone(),
+            chunk_cache,
             filter_registry: context.filter_registry.clone(),
             context,
             name: template.name.clone(),
@@ -996,6 +999,7 @@ impl Dataset {
             full_dataset_bytes: template.full_dataset_bytes.clone(),
             external_slots: template.external_slots.clone(),
             raw_datatype: template.raw_datatype.clone(),
+            _header_lease: header_lease,
         }
     }
 
@@ -1085,6 +1089,8 @@ impl Dataset {
             let _ = attributes_cell.set(attributes.into());
         }
 
+        let chunk_cache = context.context.chunk_cache_for_dataset(address);
+        let header_lease = context.context.header_cache.lease(address);
         Ok(Dataset {
             context: context.context.clone(),
             name,
@@ -1100,13 +1106,14 @@ impl Dataset {
             filters: filter_pipeline,
             external_files,
             attributes: attributes_cell,
-            chunk_cache: context.context.chunk_cache.clone(),
+            chunk_cache,
             chunk_entry_cache: Arc::new(Mutex::new(LruCache::new(CHUNK_ENTRY_CACHE_SLOTS))),
             full_chunk_entries: Arc::new(OnceLock::new()),
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
             raw_datatype: Arc::new(OnceLock::new()),
             filter_registry: context.context.filter_registry.clone(),
+            _header_lease: header_lease,
         })
     }
 
@@ -1336,6 +1343,49 @@ impl Dataset {
         )?;
         self.chunk_cache = Arc::new(ChunkCache::with_config(config)?);
         Ok(config)
+    }
+
+    /// Look up a decoded chunk in this dataset's chunk cache without recording a miss.
+    pub fn lookup_cached_chunk(&self, chunk_offsets: &[u64]) -> Option<Arc<Vec<u8>>> {
+        let key = ChunkKey {
+            dataset_addr: self.data_address,
+            chunk_offsets: smallvec::SmallVec::from_slice(chunk_offsets),
+        };
+        self.chunk_cache.get_hit_only(&key)
+    }
+
+    /// Decode a preloaded raw chunk through this dataset's filter pipeline,
+    /// enforcing `max_chunk_bytes`, and store the result in the chunk cache.
+    pub fn decode_and_cache_raw_chunk(
+        &self,
+        raw: &[u8],
+        chunk_offsets: &[u64],
+        filter_mask: u32,
+        chunk_shape: &[u64],
+        elem_size: usize,
+    ) -> Result<Arc<Vec<u8>>> {
+        let cache_key = ChunkKey {
+            dataset_addr: self.data_address,
+            chunk_offsets: smallvec::SmallVec::from_slice(chunk_offsets),
+        };
+        let (_expected_len, filter_output_limit) =
+            check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+        let decoded = if let Some(ref pipeline) = self.filters {
+            let mut out = Vec::new();
+            filters::apply_pipeline_into(
+                raw,
+                &pipeline.filters,
+                filter_mask,
+                elem_size,
+                Some(&self.filter_registry),
+                Some(filter_output_limit),
+                &mut out,
+            )?;
+            out
+        } else {
+            raw.to_vec()
+        };
+        Ok(self.chunk_cache.insert(cache_key, decoded))
     }
 
     /// Read the raw on-disk bytes and filter mask for a single chunk at grid
@@ -6239,7 +6289,8 @@ mod tests {
             },
             driver_info: None,
             chunk_cache: Arc::new(ChunkCache::new(1024, 8)),
-            header_cache: Arc::new(Mutex::new(HashMap::new())),
+            var_chunk_caches: Mutex::new(HashMap::new()),
+            header_cache: crate::HeaderCache::unbounded(),
             old_groups: Default::default(),
             global_heaps: Default::default(),
             dataset_path_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -6308,6 +6359,7 @@ mod tests {
             external_slots: Arc::new(OnceLock::new()),
             raw_datatype: Arc::new(OnceLock::new()),
             filter_registry: context.filter_registry.clone(),
+            _header_lease: None,
         }
     }
 
@@ -6356,6 +6408,7 @@ mod tests {
             external_slots: Arc::new(OnceLock::new()),
             raw_datatype: Arc::new(OnceLock::new()),
             filter_registry: context.filter_registry.clone(),
+            _header_lease: None,
         }
     }
 

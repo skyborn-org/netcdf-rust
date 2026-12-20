@@ -77,6 +77,14 @@ def resolve_open_options(
 _VALID_STORAGE_MODES = frozenset({"auto", "file", "mmap", "block_cache"})
 
 
+def _validate_optional_non_negative_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
 def _normalize_storage_and_preemption(
     storage_mode: str = "auto",
     chunk_cache_preemption: float | None = None,
@@ -117,6 +125,13 @@ def open_handle(
     consistency_policy: str | None = None,
     io_max_retries: int = 0,
     retry_estale: bool = False,
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
+    evict_on_close: bool = False,
+    allow_external_files: bool = False,
+    allow_external_links: bool = False,
+    external_base_dir: str | os.PathLike[str] | None = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``.
 
@@ -135,6 +150,10 @@ def open_handle(
         num_threads=num_threads,
     )
     eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
+    eff_max_chunk = _validate_optional_non_negative_int(max_chunk_bytes, "max_chunk_bytes")
+    eff_max_hdr = _validate_optional_non_negative_int(max_object_header_bytes, "max_object_header_bytes")
+    eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
+    eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
         from .remote import is_remote_url, open_remote
@@ -168,6 +187,13 @@ def open_handle(
             consistency_policy=consistency_policy,
             io_max_retries=io_max_retries,
             retry_estale=retry_estale,
+            max_chunk_bytes=eff_max_chunk,
+            max_object_header_bytes=eff_max_hdr,
+            max_metadata_cache_bytes=eff_max_meta,
+            evict_on_close=bool(evict_on_close),
+            allow_external_files=bool(allow_external_files),
+            allow_external_links=bool(allow_external_links),
+            external_base_dir=eff_ext_dir,
         )
         return handle, path_str
     if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
@@ -183,6 +209,13 @@ def open_handle(
                 chunk_cache_preemption=eff_w0,
                 member=member,
                 max_archive_bytes=max_archive_bytes,
+                max_chunk_bytes=eff_max_chunk,
+                max_object_header_bytes=eff_max_hdr,
+                max_metadata_cache_bytes=eff_max_meta,
+                evict_on_close=bool(evict_on_close),
+                allow_external_files=bool(allow_external_files),
+                allow_external_links=bool(allow_external_links),
+                external_base_dir=eff_ext_dir,
             ),
             None,
         )
@@ -226,6 +259,13 @@ def open_handle(
                 chunk_cache_preemption=eff_w0,
                 member=member,
                 max_archive_bytes=max_archive_bytes,
+                max_chunk_bytes=eff_max_chunk,
+                max_object_header_bytes=eff_max_hdr,
+                max_metadata_cache_bytes=eff_max_meta,
+                evict_on_close=bool(evict_on_close),
+                allow_external_files=bool(allow_external_files),
+                allow_external_links=bool(allow_external_links),
+                external_base_dir=eff_ext_dir,
             ),
             None,
         )
@@ -543,6 +583,64 @@ class NetcdfVariable:
             group_path=self._group_path,
         )
 
+    def set_var_chunk_cache(
+        self,
+        size: int | None = None,
+        nelems: int | None = None,
+        preemption: float | None = None,
+    ) -> None:
+        """Configure a persistent per-variable chunk cache (``netCDF4`` parity)."""
+        self._handle.set_var_chunk_cache(
+            self.name,
+            size=size,
+            nelems=nelems,
+            preemption=preemption,
+            group_path=self._group_path,
+        )
+
+    def get_var_chunk_cache(self) -> tuple[int, int, float] | None:
+        """Return ``(size, nelems, preemption)`` for this variable's chunk cache."""
+        return self._handle.get_var_chunk_cache(self.name, group_path=self._group_path)
+
+    def chunk_cache_stats(self) -> dict[str, int] | None:
+        """Return hit/miss/eviction counters for this variable's chunk cache."""
+        return self._handle.var_chunk_cache_stats(self.name, group_path=self._group_path)
+
+    def auto_size_chunk_cache(
+        self,
+        fastest_axis: int,
+        budget_bytes: int,
+        *,
+        slot_multiplier: int = 100,
+        min_slots: int = 521,
+        preemption: float = 0.75,
+    ) -> dict[str, Any] | None:
+        """Auto-size and install a per-variable chunk cache for ``fastest_axis``."""
+        return self._handle.auto_size_var_chunk_cache(
+            self.name,
+            fastest_axis,
+            budget_bytes,
+            slot_multiplier=slot_multiplier,
+            min_slots=min_slots,
+            preemption=preemption,
+            group_path=self._group_path,
+        )
+
+    def chunk_manifest(self) -> dict[str, Any]:
+        """Return the zero-data-read chunk manifest for this variable."""
+        from .manifest import _to_structured_chunks
+
+        raw = self._handle.variable_manifest(self.name, group_path=self._group_path)
+        return _to_structured_chunks(raw)
+
+    def attribute_metadata(self, attr_name: str) -> dict[str, Any] | None:
+        """Return preserved on-disk encoding provenance for ``attr_name``."""
+        return self._handle.attribute_metadata(
+            attr_name,
+            var_name=self.name,
+            group_path=self._group_path,
+        )
+
     def __repr__(self) -> str:
         return f"<NetcdfVariable {self.name!r} dims={self.dimensions} shape={self.shape} dtype={self.dtype}>"
 
@@ -585,6 +683,13 @@ class NetcdfDataset:
         retry_estale: bool = False,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         if compound_mode not in {"dict", "structured"}:
             raise ValueError(
@@ -606,6 +711,13 @@ class NetcdfDataset:
             consistency_policy=consistency_policy,
             io_max_retries=io_max_retries,
             retry_estale=retry_estale,
+            max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
         )
         self._init_from_handle(
             handle,
@@ -717,6 +829,113 @@ class NetcdfDataset:
             raise RuntimeError("NetcdfDataset is closed")
         return self._handle.file_locking
 
+    def _require_open_handle(self) -> NcFileHandle:
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return self._handle
+
+    def set_chunk_cache(
+        self,
+        size: int | None = None,
+        nelems: int | None = None,
+        preemption: float | None = None,
+    ) -> None:
+        """Reconfigure the file-level chunk cache (``netCDF4`` parity)."""
+        self._require_open_handle().set_chunk_cache(size=size, nelems=nelems, preemption=preemption)
+
+    def get_chunk_cache(self) -> tuple[int, int, float] | None:
+        """Return ``(size, nelems, preemption)`` for the file-level chunk cache."""
+        return self._require_open_handle().get_chunk_cache()
+
+    def chunk_cache_stats(self) -> dict[str, int] | None:
+        """Return hit/miss/eviction counters for the file-level chunk cache."""
+        return self._require_open_handle().chunk_cache_stats()
+
+    def header_cache_stats(self) -> dict[str, Any] | None:
+        """Return residency and eviction counters for the object-header LRU cache."""
+        return self._require_open_handle().header_cache_stats()
+
+    def chunk_manifest(self, name: str) -> dict[str, Any]:
+        """Return the zero-data-read chunk manifest for variable ``name``."""
+        from .manifest import _to_structured_chunks
+
+        raw = self._require_open_handle().variable_manifest(name, group_path=self._group_path)
+        return _to_structured_chunks(raw)
+
+    def chunk_manifests(self) -> dict[str, dict[str, Any]]:
+        """Return zero-data-read chunk manifests for every variable in this file."""
+        from .manifest import _to_structured_chunks
+
+        raw = self._require_open_handle().all_variable_manifests()
+        return {k: _to_structured_chunks(v) for k, v in raw.items()}
+
+    def attribute_metadata(
+        self,
+        attr_name: str,
+        var_name: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return preserved on-disk encoding provenance for a global or variable attribute."""
+        return self._require_open_handle().attribute_metadata(
+            attr_name,
+            var_name=var_name,
+            group_path=self._group_path,
+        )
+
+    def read_many(
+        self,
+        requests: list[tuple[str, Any]] | list[str],
+        *,
+        on_error: str = "raise",
+        max_gap_bytes: int = 65536,
+        max_coalesced_bytes: int | None = None,
+        max_memory_bytes: int | None = None,
+        use_parallel_decode: bool = True,
+    ) -> list[Any]:
+        """Read multiple variables/selections in one offset-sorted coalesced batch.
+
+        Each request may be a variable name ``"u"`` (full read), a pair
+        ``("u", key)`` (single basic hyperslab), or ``("u", [key1, key2, ...])``
+        (``get_varn`` multi-hyperslab read).
+        """
+        handle = self._require_open_handle()
+        normalized: list[
+            tuple[
+                str,
+                list[tuple[bool, int, int, int]] | None,
+                list[int],
+                list[tuple[list[tuple[bool, int, int, int]], list[int]]] | None,
+            ]
+        ] = []
+        for req in requests:
+            if isinstance(req, str):
+                normalized.append((req, None, [], None))
+                continue
+            name, key = req
+            if name not in self._variables:
+                normalized.append((name, None, [], None))
+                continue
+            shape = self._variables[name].shape
+            if isinstance(key, list):
+                subs: list[tuple[list[tuple[bool, int, int, int]], list[int]]] = []
+                for sub_key in key:
+                    sels, flips, _ = normalize_basic_key(sub_key, shape)
+                    subs.append((sels, list(flips)))
+                normalized.append((name, None, [], subs))
+            elif key is None:
+                normalized.append((name, None, [], None))
+            else:
+                sels, flips, _ = normalize_basic_key(key, shape)
+                normalized.append((name, sels, list(flips), None))
+        return handle.read_many(
+            normalized,
+            group_path=self._group_path,
+            on_error=on_error,
+            max_gap_bytes=max_gap_bytes,
+            max_coalesced_bytes=max_coalesced_bytes,
+            max_memory_bytes=max_memory_bytes,
+            use_parallel_decode=use_parallel_decode,
+        )
+
     def __getitem__(self, key: str) -> NetcdfVariable:
         return self._variables[key]
 
@@ -761,6 +980,13 @@ def open(
     retry_estale: bool = False,
     decode_complex: bool = True,
     compound_mode: str = "dict",
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
+    evict_on_close: bool = False,
+    allow_external_files: bool = False,
+    allow_external_links: bool = False,
+    external_base_dir: str | os.PathLike[str] | None = None,
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
 
@@ -786,6 +1012,13 @@ def open(
         retry_estale=retry_estale,
         decode_complex=decode_complex,
         compound_mode=compound_mode,
+        max_chunk_bytes=max_chunk_bytes,
+        max_object_header_bytes=max_object_header_bytes,
+        max_metadata_cache_bytes=max_metadata_cache_bytes,
+        evict_on_close=evict_on_close,
+        allow_external_files=allow_external_files,
+        allow_external_links=allow_external_links,
+        external_base_dir=external_base_dir,
     )
 
 
