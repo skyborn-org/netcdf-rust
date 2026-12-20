@@ -335,6 +335,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "netcdf-nczarr"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "lz4_flex",
+ "netcdf-core",
+ "netcdf-planner",
+ "proptest",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "netcdf-planner"
 version = "0.1.0"
 dependencies = [
@@ -716,6 +732,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]

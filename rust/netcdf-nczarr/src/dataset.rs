@@ -1,0 +1,1238 @@
+//! High-level NCZarr v2 and Zarr v2/v3 dataset reader and writer bridging to `netcdf-core`.
+
+use crate::codec::{
+    decode_pipeline, encode_pipeline, transpose_bytes, CodecLimits, CodecRegistry, CodecSpec,
+};
+use crate::dtype::{Endian, ZarrDType};
+use crate::error::{Error, Result};
+use crate::io_util::{
+    checked_div_ceil_u64, checked_product_usize, row_major_strides, unravel_index,
+};
+use crate::key::{join_key, parse_nczarr_uri, validate_store_prefix, StoreKind};
+use crate::metadata::v2::{self, ZARRAY_KEY, ZATTRS_KEY, ZGROUP_KEY, ZMETADATA_KEY};
+use crate::metadata::v3::{self, ZARR_JSON_KEY};
+use crate::metadata::{ArrayMetadata, ArrayOrder, ChunkKeyEncoding, GroupMetadata, ZarrFormat};
+use crate::sharding::ShardingConfig;
+use crate::store::{DirectoryStore, ZarrStore, ZipStore};
+use netcdf_core::{NcAttribute, NcDimension, NcGroup, NcSliceInfo, NcSliceInfoElem, NcVariable};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Options controlling how an NCZarr/Zarr store is opened and decoded.
+#[derive(Clone)]
+pub struct OpenOptions {
+    /// Attempt a single-request `.zmetadata` open before probing individual metadata keys.
+    pub try_consolidated: bool,
+    /// Resource limits enforced against untrusted metadata, chunks, and ZIP archives.
+    pub limits: CodecLimits,
+    /// Custom codec registry for non-built-in filters/compressors.
+    pub registry: CodecRegistry,
+    /// Optional thread cap forwarded to `netcdf-planner` (requires `rayon` feature).
+    pub num_threads: Option<usize>,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            try_consolidated: true,
+            limits: CodecLimits::default(),
+            registry: CodecRegistry::new(),
+            num_threads: None,
+        }
+    }
+}
+
+/// Opened NCZarr v2 or Zarr v2/v3 dataset backed by any [`ZarrStore`].
+pub struct NczarrDataset {
+    store: Arc<dyn ZarrStore>,
+    format: ZarrFormat,
+    groups: BTreeMap<String, GroupMetadata>,
+    arrays: BTreeMap<String, ArrayMetadata>,
+    root_nc_group: NcGroup,
+    options: OpenOptions,
+}
+
+impl NczarrDataset {
+    /// Open an NCZarr/Zarr dataset from a URI (`file:///...#mode=nczarr,file|zip` or bare path).
+    pub fn open_uri(uri: &str, options: OpenOptions) -> Result<Self> {
+        let parsed = parse_nczarr_uri(uri)?;
+        match parsed.store_kind {
+            StoreKind::File => {
+                let store = DirectoryStore::open(&parsed.target)?;
+                Self::open(Arc::new(store), options)
+            }
+            StoreKind::Zip => {
+                let store = ZipStore::open_with_limits(&parsed.target, options.limits)?;
+                Self::open(Arc::new(store), options)
+            }
+            other => Err(Error::InvalidUri(format!(
+                "URI backend {other:?} requires passing a custom ObjectStoreAdapter or MemoryStore to NczarrDataset::open"
+            ))),
+        }
+    }
+
+    /// Open an NCZarr/Zarr dataset from any [`ZarrStore`].
+    ///
+    /// When `options.try_consolidated` is `true` and `.zmetadata` exists, metadata loading
+    /// performs strictly one store `get(".zmetadata")` call.
+    pub fn open(store: Arc<dyn ZarrStore>, options: OpenOptions) -> Result<Self> {
+        if options.try_consolidated {
+            if let Some(raw_meta) = store.get(ZMETADATA_KEY)? {
+                let hier =
+                    v2::parse_consolidated_metadata(&raw_meta, &options.limits, &options.registry)?;
+                let root_nc_group = build_nc_group_tree("", &hier.groups, &hier.arrays);
+                return Ok(Self {
+                    store,
+                    format: hier.format,
+                    groups: hier.groups,
+                    arrays: hier.arrays,
+                    root_nc_group,
+                    options,
+                });
+            }
+        }
+
+        if let Some(raw_v3) = store.get(ZARR_JSON_KEY)? {
+            let hier = v3::load_hierarchy_from_store(
+                store.as_ref(),
+                &raw_v3,
+                &options.limits,
+                &options.registry,
+            )?;
+            let root_nc_group = build_nc_group_tree("", &hier.groups, &hier.arrays);
+            return Ok(Self {
+                store,
+                format: ZarrFormat::ZarrV3,
+                groups: hier.groups,
+                arrays: hier.arrays,
+                root_nc_group,
+                options,
+            });
+        }
+
+        let hier =
+            v2::load_hierarchy_from_store(store.as_ref(), &options.limits, &options.registry)?;
+        let root_nc_group = build_nc_group_tree("", &hier.groups, &hier.arrays);
+        Ok(Self {
+            store,
+            format: hier.format,
+            groups: hier.groups,
+            arrays: hier.arrays,
+            root_nc_group,
+            options,
+        })
+    }
+
+    /// Detected store format flavor.
+    pub fn format(&self) -> ZarrFormat {
+        self.format
+    }
+
+    /// Access the unified `netcdf-core` root group tree.
+    pub fn root_group(&self) -> &NcGroup {
+        &self.root_nc_group
+    }
+
+    /// Look up raw parsed group metadata by normalized path (`""` for root).
+    pub fn group_metadata(&self, path: &str) -> Option<&GroupMetadata> {
+        let norm = path.trim_matches('/');
+        self.groups.get(norm)
+    }
+
+    /// Look up raw parsed array metadata by normalized path (e.g. `"temp"` or `"sub/v"`).
+    pub fn array_metadata(&self, path: &str) -> Option<&ArrayMetadata> {
+        let norm = path.trim_matches('/');
+        self.arrays.get(norm)
+    }
+
+    /// Read a single unsharded chunk or a single inner chunk of a sharded Zarr v3 array.
+    ///
+    /// For `sharding_indexed` arrays, this issues only the shard index range fetch and
+    /// the target inner chunk byte range fetch.
+    pub fn read_chunk_bytes(&self, var_path: &str, chunk_coords: &[u64]) -> Result<Vec<u8>> {
+        let meta = self.require_array(var_path)?;
+        let elem_size = require_fixed_elem_size(&meta.dtype)?;
+        if let Some(shard) = &meta.sharding {
+            let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
+            if chunk_coords.len() != inners_per_shard.len() {
+                return Err(Error::InvalidShape(format!(
+                    "chunk coords rank {} != array rank {}",
+                    chunk_coords.len(),
+                    inners_per_shard.len()
+                )));
+            }
+            let mut shard_coords = Vec::with_capacity(chunk_coords.len());
+            let mut local_coords = Vec::with_capacity(chunk_coords.len());
+            for (&c, &per_shard) in chunk_coords.iter().zip(inners_per_shard.iter()) {
+                let ps = per_shard as u64;
+                shard_coords.push(c / ps);
+                local_coords.push((c % ps) as usize);
+            }
+            let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
+            let inner_elems = checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
+            let maybe = shard.fetch_inner_chunk(
+                self.store.as_ref(),
+                &shard_key,
+                &meta.chunk_shape,
+                &local_coords,
+                elem_size,
+                &self.options.limits,
+                &self.options.registry,
+            )?;
+            return Ok(match maybe {
+                Some(bytes) => bytes,
+                None => fill_buffer(&meta.fill_value, inner_elems),
+            });
+        }
+
+        let key = meta.key_encoding.chunk_key(&meta.path, chunk_coords);
+        let chunk_elems = checked_product_usize(&meta.chunk_shape, "chunk elements")?;
+        let Some(raw) = self.store.get(&key)? else {
+            return Ok(fill_buffer(&meta.fill_value, chunk_elems));
+        };
+        decode_v2_or_v3_chunk(meta, raw, elem_size, &self.options)
+    }
+
+    /// Read an entire variable as native little-endian C-order bytes.
+    pub fn read_variable_bytes(&self, var_path: &str) -> Result<Vec<u8>> {
+        let meta = self.require_array(var_path)?;
+        let slice = NcSliceInfo::all(meta.shape.len());
+        self.read_variable_slice_bytes(var_path, &slice)
+    }
+
+    /// Read a hyperslab slice of a variable as native little-endian C-order bytes.
+    pub fn read_variable_slice_bytes(
+        &self,
+        var_path: &str,
+        slice: &NcSliceInfo,
+    ) -> Result<Vec<u8>> {
+        let meta = self.require_array(var_path)?;
+        let elem_size = require_fixed_elem_size(&meta.dtype)?;
+        let ndim = meta.shape.len();
+        if slice.selections.len() != ndim {
+            return Err(Error::InvalidShape(format!(
+                "slice rank {} != variable rank {ndim}",
+                slice.selections.len()
+            )));
+        }
+
+        // Resolve each axis into (start, count, step) over the array shape.
+        let mut ranges = Vec::with_capacity(ndim);
+        let mut out_shape = Vec::with_capacity(ndim);
+        for (&dim_len, sel) in meta.shape.iter().zip(slice.selections.iter()) {
+            match *sel {
+                NcSliceInfoElem::Index(idx) => {
+                    if idx >= dim_len {
+                        return Err(Error::InvalidShape(format!(
+                            "slice index {idx} out of bounds for dim length {dim_len}"
+                        )));
+                    }
+                    ranges.push((idx, 1u64, 1u64));
+                    out_shape.push(1usize);
+                }
+                NcSliceInfoElem::Slice { start, end, step } => {
+                    if step == 0 {
+                        return Err(Error::InvalidArgument("slice step must be positive".into()));
+                    }
+                    let clamped_end = end.min(dim_len);
+                    let count = if start >= clamped_end {
+                        0u64
+                    } else {
+                        (clamped_end - start - 1) / step + 1
+                    };
+                    ranges.push((start, count, step));
+                    out_shape.push(usize::try_from(count).map_err(|_| {
+                        Error::InvalidShape("output slice extent exceeds usize".into())
+                    })?);
+                }
+            }
+        }
+
+        let total_out_elems = out_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::InvalidShape("output slice element count overflow".into()))?;
+        let mut output = fill_buffer(&meta.fill_value, total_out_elems);
+        if total_out_elems == 0 {
+            return Ok(output);
+        }
+
+        let tile_shape: &[u64] = meta
+            .sharding
+            .as_ref()
+            .map(|s| s.chunk_shape.as_slice())
+            .unwrap_or(&meta.chunk_shape);
+        let tile_shape_usize: Vec<usize> = tile_shape
+            .iter()
+            .map(|&d| {
+                usize::try_from(d)
+                    .map_err(|_| Error::InvalidShape("tile extent exceeds usize".into()))
+            })
+            .collect::<Result<_>>()?;
+
+        // Determine tile index intervals intersecting the requested slice.
+        let mut tile_ranges = Vec::with_capacity(ndim);
+        for (&(start, count, step), &tlen) in ranges.iter().zip(tile_shape.iter()) {
+            let last = start + (count - 1) * step;
+            let t0 = start / tlen;
+            let t1 = last / tlen;
+            tile_ranges.push((t0, t1));
+        }
+        let tile_counts: Vec<usize> = tile_ranges
+            .iter()
+            .map(|&(t0, t1)| (t1 - t0 + 1) as usize)
+            .collect();
+        let n_tiles = tile_counts
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::InvalidShape("overlapping tile count overflow".into()))?;
+
+        let out_strides = row_major_strides(&out_shape)?;
+        let tile_strides = row_major_strides(&tile_shape_usize)?;
+
+        let mut tile_coords_list = Vec::with_capacity(n_tiles);
+        for flat in 0..n_tiles {
+            let rel = unravel_index(flat, &tile_counts);
+            let coords: Vec<u64> = rel
+                .iter()
+                .zip(tile_ranges.iter())
+                .map(|(&r, &(t0, _))| t0 + (r as u64))
+                .collect();
+            tile_coords_list.push(coords);
+        }
+
+        // Fetch tiles (batch/parallel for unsharded, cached-index targeted range fetch for sharded).
+        let tile_buffers = if let Some(shard) = &meta.sharding {
+            let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
+            let inner_elems = checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
+            let mut index_cache: HashMap<String, Option<Vec<Option<(u64, u64)>>>> = HashMap::new();
+            let mut out_bufs = Vec::with_capacity(n_tiles);
+            for coords in &tile_coords_list {
+                let mut shard_coords = Vec::with_capacity(coords.len());
+                let mut local_coords = Vec::with_capacity(coords.len());
+                for (&c, &per_shard) in coords.iter().zip(inners_per_shard.iter()) {
+                    let ps = per_shard as u64;
+                    shard_coords.push(c / ps);
+                    local_coords.push((c % ps) as usize);
+                }
+                let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
+                let cached_idx = match index_cache.get(&shard_key) {
+                    Some(v) => v,
+                    None => {
+                        let loaded = shard.fetch_index(
+                            self.store.as_ref(),
+                            &shard_key,
+                            &meta.chunk_shape,
+                            &self.options.limits,
+                            &self.options.registry,
+                        )?;
+                        index_cache.entry(shard_key.clone()).or_insert(loaded)
+                    }
+                };
+                let maybe = match cached_idx {
+                    Some(idx) => shard.fetch_inner_chunk_with_index(
+                        self.store.as_ref(),
+                        &shard_key,
+                        &meta.chunk_shape,
+                        idx,
+                        &local_coords,
+                        elem_size,
+                        &self.options.limits,
+                        &self.options.registry,
+                    )?,
+                    None => None,
+                };
+                out_bufs.push(match maybe {
+                    Some(b) => b,
+                    None => fill_buffer(&meta.fill_value, inner_elems),
+                });
+            }
+            out_bufs
+        } else {
+            let keys: Vec<String> = tile_coords_list
+                .iter()
+                .map(|c| meta.key_encoding.chunk_key(&meta.path, c))
+                .collect();
+            let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let raw_items = self.store.get_many(&key_refs)?;
+            let chunk_elems = checked_product_usize(tile_shape, "chunk elements")?;
+            let decode_one = |raw_opt: Option<Vec<u8>>| -> Result<Vec<u8>> {
+                match raw_opt {
+                    Some(raw) => decode_v2_or_v3_chunk(meta, raw, elem_size, &self.options),
+                    None => Ok(fill_buffer(&meta.fill_value, chunk_elems)),
+                }
+            };
+            #[cfg(feature = "rayon")]
+            {
+                if raw_items.len() >= 4 && netcdf_planner::should_parallelize(raw_items.len(), 4) {
+                    use rayon::prelude::*;
+                    let threads = self.options.num_threads;
+                    netcdf_planner::run_with_threads(threads, || {
+                        raw_items
+                            .into_par_iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>>>()
+                    })?
+                } else {
+                    raw_items
+                        .into_iter()
+                        .map(decode_one)
+                        .collect::<Result<Vec<_>>>()?
+                }
+            }
+            #[cfg(not(feature = "rayon"))]
+            {
+                raw_items
+                    .into_iter()
+                    .map(decode_one)
+                    .collect::<Result<Vec<_>>>()?
+            }
+        };
+
+        // Scatter overlapping elements from each tile into `output`.
+        for (coords, buf) in tile_coords_list.iter().zip(tile_buffers.iter()) {
+            copy_tile_into_slice(
+                buf,
+                coords,
+                tile_shape,
+                &tile_strides,
+                &ranges,
+                &out_strides,
+                elem_size,
+                &mut output,
+            )?;
+        }
+
+        Ok(output)
+    }
+
+    fn require_array(&self, var_path: &str) -> Result<&ArrayMetadata> {
+        let norm = var_path.trim_matches('/');
+        self.arrays
+            .get(norm)
+            .ok_or_else(|| Error::NotFound(format!("variable '{norm}' not found")))
+    }
+}
+
+fn decode_v2_or_v3_chunk(
+    meta: &ArrayMetadata,
+    raw: Vec<u8>,
+    elem_size: usize,
+    options: &OpenOptions,
+) -> Result<Vec<u8>> {
+    let chunk_shape_usize: Vec<usize> = meta
+        .chunk_shape
+        .iter()
+        .map(|&d| {
+            usize::try_from(d).map_err(|_| Error::InvalidShape("chunk extent exceeds usize".into()))
+        })
+        .collect::<Result<_>>()?;
+    let chunk_elems = checked_product_usize(&meta.chunk_shape, "chunk elements")?;
+    let expected_bytes = chunk_elems
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::InvalidShape("chunk byte size overflow".into()))?;
+    let mut decoded = decode_pipeline(
+        raw,
+        &meta.codecs,
+        &chunk_shape_usize,
+        elem_size,
+        Some(expected_bytes),
+        &options.limits,
+        &options.registry,
+    )?;
+    if decoded.len() != expected_bytes {
+        return Err(Error::Codec(format!(
+            "decoded chunk length {} != expected {expected_bytes}",
+            decoded.len()
+        )));
+    }
+    if meta.order == ArrayOrder::F && chunk_shape_usize.len() > 1 {
+        let rev_shape: Vec<usize> = chunk_shape_usize.iter().copied().rev().collect();
+        let rev_perm: Vec<usize> = (0..chunk_shape_usize.len()).rev().collect();
+        decoded = transpose_bytes(&decoded, &rev_shape, elem_size, &rev_perm)?;
+    }
+    Ok(decoded)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_tile_into_slice(
+    tile_buf: &[u8],
+    tile_coords: &[u64],
+    tile_shape: &[u64],
+    tile_strides: &[usize],
+    ranges: &[(u64, u64, u64)],
+    out_strides: &[usize],
+    elem_size: usize,
+    output: &mut [u8],
+) -> Result<()> {
+    let ndim = ranges.len();
+    if ndim == 0 {
+        output[..elem_size].copy_from_slice(&tile_buf[..elem_size]);
+        return Ok(());
+    }
+
+    // Compute per-axis (first_out_idx, last_out_idx_exclusive) intersecting this tile.
+    let mut axis_spans = Vec::with_capacity(ndim);
+    let mut overlap_counts = Vec::with_capacity(ndim);
+    for d in 0..ndim {
+        let (start, count, step) = ranges[d];
+        let tile_lo = tile_coords[d] * tile_shape[d];
+        let tile_hi = tile_lo + tile_shape[d];
+        let first_k = if start >= tile_lo {
+            0
+        } else {
+            (tile_lo - start).div_ceil(step)
+        };
+        let end_val = tile_hi.saturating_sub(1);
+        let last_k = if end_val < start {
+            return Ok(());
+        } else {
+            ((end_val - start) / step + 1).min(count)
+        };
+        if first_k >= last_k {
+            return Ok(());
+        }
+        axis_spans.push((first_k, last_k, tile_lo, start, step));
+        overlap_counts.push((last_k - first_k) as usize);
+    }
+    if axis_spans.len() != ndim {
+        return Ok(());
+    }
+
+    // Fast path for contiguous innermost axis copies.
+    let total_rows = overlap_counts[..ndim - 1]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidShape("copy row count overflow".into()))?;
+    let last_ax = ndim - 1;
+    let (lk0, lk1, l_tile_lo, l_start, l_step) = axis_spans[last_ax];
+    let last_len = (lk1 - lk0) as usize;
+    let is_last_contig = l_step == 1;
+
+    for row_flat in 0..total_rows {
+        let row_rel = unravel_index(row_flat, &overlap_counts[..ndim - 1]);
+        let mut base_src = 0usize;
+        let mut base_dst = 0usize;
+        for d in 0..last_ax {
+            let (fk, _, t_lo, s, st) = axis_spans[d];
+            let k = fk + (row_rel[d] as u64);
+            let global_idx = s + k * st;
+            let local_idx = (global_idx - t_lo) as usize;
+            base_src += local_idx * tile_strides[d];
+            base_dst += (k as usize) * out_strides[d];
+        }
+        if is_last_contig {
+            let g0 = l_start + lk0;
+            let src_off = (base_src + ((g0 - l_tile_lo) as usize)) * elem_size;
+            let dst_off = (base_dst + (lk0 as usize)) * elem_size;
+            let span = last_len * elem_size;
+            output[dst_off..dst_off + span].copy_from_slice(&tile_buf[src_off..src_off + span]);
+        } else {
+            for j in 0..last_len {
+                let k = lk0 + (j as u64);
+                let g = l_start + k * l_step;
+                let src_off = (base_src + ((g - l_tile_lo) as usize)) * elem_size;
+                let dst_off = (base_dst + (k as usize)) * elem_size;
+                output[dst_off..dst_off + elem_size]
+                    .copy_from_slice(&tile_buf[src_off..src_off + elem_size]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_fixed_elem_size(dtype: &ZarrDType) -> Result<usize> {
+    let sz = dtype.byte_size();
+    if sz == 0 {
+        return Err(Error::UnsupportedType(
+            "variable-length string chunk decoding is not supported yet".into(),
+        ));
+    }
+    Ok(sz)
+}
+
+fn fill_buffer(fill_elem: &[u8], count: usize) -> Vec<u8> {
+    if fill_elem.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(fill_elem.len() * count);
+    for _ in 0..count {
+        out.extend_from_slice(fill_elem);
+    }
+    out
+}
+
+fn build_nc_group_tree(
+    path: &str,
+    groups: &BTreeMap<String, GroupMetadata>,
+    arrays: &BTreeMap<String, ArrayMetadata>,
+) -> NcGroup {
+    let Some(gmeta) = groups.get(path) else {
+        return NcGroup {
+            name: "/".to_string(),
+            dimensions: Vec::new(),
+            variables: Vec::new(),
+            attributes: Vec::new(),
+            groups: Vec::new(),
+        };
+    };
+
+    let name = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.rsplit('/').next().unwrap_or(path).to_string()
+    };
+
+    let mut variables = Vec::with_capacity(gmeta.array_names.len());
+    for arr_name in &gmeta.array_names {
+        let ap = if path.is_empty() {
+            arr_name.clone()
+        } else {
+            format!("{path}/{arr_name}")
+        };
+        let Some(ameta) = arrays.get(&ap) else {
+            continue;
+        };
+        let dims: Vec<NcDimension> = if ameta.is_scalar {
+            Vec::new()
+        } else {
+            ameta
+                .shape
+                .iter()
+                .enumerate()
+                .map(|(i, &sz)| {
+                    let dname = ameta
+                        .dim_names
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| format!("dim_{i}"));
+                    let is_unlim =
+                        find_dim_in_ancestors(groups, path, &dname).is_some_and(|d| d.is_unlimited);
+                    NcDimension {
+                        name: dname,
+                        size: sz,
+                        is_unlimited: is_unlim,
+                    }
+                })
+                .collect()
+        };
+        variables.push(NcVariable {
+            name: arr_name.clone(),
+            dimensions: dims,
+            dtype: ameta.dtype.to_nc_type(),
+            attributes: ameta.attributes.clone(),
+            data_offset: 0,
+            _data_size: 0,
+            is_record_var: false,
+            record_size: 0,
+            chunk_shape: Some(ameta.chunk_shape.clone()),
+        });
+    }
+
+    let mut children = Vec::with_capacity(gmeta.child_group_names.len());
+    for child_name in &gmeta.child_group_names {
+        let cp = if path.is_empty() {
+            child_name.clone()
+        } else {
+            format!("{path}/{child_name}")
+        };
+        if groups.contains_key(&cp) {
+            children.push(build_nc_group_tree(&cp, groups, arrays));
+        }
+    }
+
+    NcGroup {
+        name,
+        dimensions: gmeta.dimensions.clone(),
+        variables,
+        attributes: gmeta.attributes.clone(),
+        groups: children,
+    }
+}
+
+fn find_dim_in_ancestors<'a>(
+    groups: &'a BTreeMap<String, GroupMetadata>,
+    mut group_path: &'a str,
+    dim_name: &str,
+) -> Option<&'a NcDimension> {
+    loop {
+        if let Some(g) = groups.get(group_path) {
+            if let Some(d) = g.dimensions.iter().find(|d| d.name == dim_name) {
+                return Some(d);
+            }
+        }
+        if group_path.is_empty() {
+            return None;
+        }
+        group_path = group_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    }
+}
+
+/// Options controlling how [`NczarrWriter`] emits metadata and chunks.
+#[derive(Clone)]
+pub struct WriteOptions {
+    /// Emit consolidated `.zmetadata` for Zarr v2 / NCZarr v2 stores on `finish()`.
+    pub consolidate: bool,
+    /// Dimension separator for Zarr v2 / NCZarr v2 (`'.'` or `'/'`) and Zarr v3 (`'/'` or `'.'`).
+    pub separator: char,
+    /// Custom codec registry for non-built-in encoders.
+    pub registry: CodecRegistry,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            consolidate: true,
+            separator: '.',
+            registry: CodecRegistry::new(),
+        }
+    }
+}
+
+/// Variable creation specification for [`NczarrWriter::define_variable`].
+#[derive(Debug, Clone)]
+pub struct VariableSpec {
+    pub name: String,
+    pub dtype: ZarrDType,
+    pub endian: Endian,
+    pub dim_names: Vec<String>,
+    pub chunk_shape: Vec<u64>,
+    pub fill_value: Option<Vec<u8>>,
+    pub order: ArrayOrder,
+    pub codecs: Vec<CodecSpec>,
+    /// Optional Zarr v3 sharding configuration (`chunk_shape` becomes the shard shape).
+    pub sharding: Option<ShardingConfig>,
+    pub is_scalar: bool,
+    pub attributes: Vec<NcAttribute>,
+}
+
+impl VariableSpec {
+    /// Construct a standard C-order little-endian variable specification.
+    pub fn new(
+        name: impl Into<String>,
+        dtype: ZarrDType,
+        dim_names: Vec<String>,
+        chunk_shape: Vec<u64>,
+    ) -> Self {
+        let fill_value = Some(dtype.default_nc_fill_bytes());
+        Self {
+            name: name.into(),
+            dtype,
+            endian: Endian::Little,
+            dim_names,
+            chunk_shape,
+            fill_value,
+            order: ArrayOrder::C,
+            codecs: Vec::new(),
+            sharding: None,
+            is_scalar: false,
+            attributes: Vec::new(),
+        }
+    }
+}
+
+/// Writer producing NCZarr v2, Zarr v2, or Zarr v3 stores (including `sharding_indexed`).
+pub struct NczarrWriter {
+    store: Arc<dyn ZarrStore>,
+    format: ZarrFormat,
+    options: WriteOptions,
+    groups: BTreeMap<String, GroupMetadata>,
+    arrays: BTreeMap<String, ArrayMetadata>,
+    dim_registry: BTreeMap<String, String>,
+}
+
+impl NczarrWriter {
+    /// Initialize a new NCZarr/Zarr writer over any writable [`ZarrStore`].
+    pub fn new(
+        store: Arc<dyn ZarrStore>,
+        format: ZarrFormat,
+        options: WriteOptions,
+    ) -> Result<Self> {
+        if !store.supports_write() {
+            return Err(Error::ReadOnlyStore("target store is read-only".into()));
+        }
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            String::new(),
+            GroupMetadata {
+                path: String::new(),
+                format,
+                dimensions: Vec::new(),
+                attributes: Vec::new(),
+                array_names: Vec::new(),
+                child_group_names: Vec::new(),
+                superblock_version: if format == ZarrFormat::NczarrV2 {
+                    Some(v2::NCZARR_VERSION.to_string())
+                } else {
+                    None
+                },
+            },
+        );
+        Ok(Self {
+            store,
+            format,
+            options,
+            groups,
+            arrays: BTreeMap::new(),
+            dim_registry: BTreeMap::new(),
+        })
+    }
+
+    /// Create a nested group (and any missing parent groups).
+    pub fn create_group(&mut self, path: &str) -> Result<()> {
+        let norm = validate_store_prefix(path)?;
+        if norm.is_empty() {
+            return Ok(());
+        }
+        let mut cur = String::new();
+        for seg in norm.split('/') {
+            let parent = cur.clone();
+            cur = if cur.is_empty() {
+                seg.to_string()
+            } else {
+                format!("{cur}/{seg}")
+            };
+            if !self.groups.contains_key(&cur) {
+                self.groups.insert(
+                    cur.clone(),
+                    GroupMetadata {
+                        path: cur.clone(),
+                        format: self.format,
+                        dimensions: Vec::new(),
+                        attributes: Vec::new(),
+                        array_names: Vec::new(),
+                        child_group_names: Vec::new(),
+                        superblock_version: None,
+                    },
+                );
+                if let Some(pg) = self.groups.get_mut(&parent) {
+                    if !pg.child_group_names.iter().any(|n| n == seg) {
+                        pg.child_group_names.push(seg.to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Define a dimension in `group_path` (`""` for root).
+    pub fn define_dimension(
+        &mut self,
+        group_path: &str,
+        name: impl Into<String>,
+        size: u64,
+        is_unlimited: bool,
+    ) -> Result<()> {
+        let norm = validate_store_prefix(group_path)?;
+        if !self.groups.contains_key(&norm) {
+            return Err(Error::NotFound(format!("group '{norm}' not found")));
+        }
+        let dim_name = name.into();
+        let full_ref = if norm.is_empty() {
+            format!("/{dim_name}")
+        } else {
+            format!("/{norm}/{dim_name}")
+        };
+        if let Some(g) = self.groups.get_mut(&norm) {
+            if let Some(existing) = g.dimensions.iter_mut().find(|d| d.name == dim_name) {
+                existing.size = size;
+                existing.is_unlimited = is_unlimited;
+            } else {
+                g.dimensions.push(NcDimension {
+                    name: dim_name.clone(),
+                    size,
+                    is_unlimited,
+                });
+            }
+        }
+        self.dim_registry
+            .insert(format!("{norm}:{dim_name}"), full_ref);
+        Ok(())
+    }
+
+    /// Attach or replace a group attribute.
+    pub fn set_group_attribute(&mut self, group_path: &str, attr: NcAttribute) -> Result<()> {
+        let norm = validate_store_prefix(group_path)?;
+        let g = self
+            .groups
+            .get_mut(&norm)
+            .ok_or_else(|| Error::NotFound(format!("group '{norm}' not found")))?;
+        if let Some(existing) = g.attributes.iter_mut().find(|a| a.name == attr.name) {
+            existing.value = attr.value;
+        } else {
+            g.attributes.push(attr);
+        }
+        Ok(())
+    }
+
+    /// Define a variable inside `group_path`.
+    pub fn define_variable(&mut self, group_path: &str, spec: VariableSpec) -> Result<String> {
+        let norm = validate_store_prefix(group_path)?;
+        if !self.groups.contains_key(&norm) {
+            return Err(Error::NotFound(format!("group '{norm}' not found")));
+        }
+        let full_path = if norm.is_empty() {
+            spec.name.clone()
+        } else {
+            format!("{norm}/{}", spec.name)
+        };
+        let shape: Vec<u64> = if spec.is_scalar {
+            vec![1]
+        } else {
+            let mut dims = Vec::with_capacity(spec.dim_names.len());
+            for dn in &spec.dim_names {
+                let d = find_dim_in_ancestors(&self.groups, &norm, dn).ok_or_else(|| {
+                    Error::InvalidMetadata(format!(
+                        "dimension '{dn}' referenced by '{full_path}' is not defined in scope"
+                    ))
+                })?;
+                dims.push(d.size);
+            }
+            dims
+        };
+        let chunk_shape = if spec.is_scalar {
+            vec![1]
+        } else if spec.chunk_shape.is_empty() {
+            shape.iter().map(|&d| d.max(1)).collect()
+        } else {
+            spec.chunk_shape.clone()
+        };
+        if chunk_shape.len() != shape.len() || chunk_shape.contains(&0) {
+            return Err(Error::InvalidShape(format!(
+                "invalid chunk_shape {chunk_shape:?} for variable '{full_path}' shape {shape:?}"
+            )));
+        }
+        let key_encoding = match self.format {
+            ZarrFormat::ZarrV2 | ZarrFormat::NczarrV2 => ChunkKeyEncoding::V2 {
+                separator: self.options.separator,
+            },
+            ZarrFormat::ZarrV3 => ChunkKeyEncoding::V3Default {
+                separator: if self.options.separator == '.' {
+                    '/'
+                } else {
+                    self.options.separator
+                },
+            },
+        };
+        let fill_value = spec
+            .fill_value
+            .unwrap_or_else(|| spec.dtype.default_nc_fill_bytes());
+        let meta = ArrayMetadata {
+            path: full_path.clone(),
+            format: self.format,
+            shape,
+            chunk_shape,
+            dtype: spec.dtype,
+            endian: spec.endian,
+            order: spec.order,
+            fill_value,
+            key_encoding,
+            codecs: spec.codecs,
+            sharding: spec.sharding,
+            dim_names: if spec.is_scalar {
+                Vec::new()
+            } else {
+                spec.dim_names
+            },
+            is_scalar: spec.is_scalar,
+            attributes: spec.attributes,
+            raw_attributes: BTreeMap::new(),
+        };
+        self.arrays.insert(full_path.clone(), meta);
+        if let Some(g) = self.groups.get_mut(&norm) {
+            if !g.array_names.iter().any(|n| n == &spec.name) {
+                g.array_names.push(spec.name);
+            }
+        }
+        Ok(full_path)
+    }
+
+    /// Resize an unlimited dimension and update every variable referencing it.
+    pub fn resize_dimension(
+        &mut self,
+        group_path: &str,
+        dim_name: &str,
+        new_size: u64,
+    ) -> Result<()> {
+        let norm = validate_store_prefix(group_path)?;
+        let g = self
+            .groups
+            .get_mut(&norm)
+            .ok_or_else(|| Error::NotFound(format!("group '{norm}' not found")))?;
+        let dim = g
+            .dimensions
+            .iter_mut()
+            .find(|d| d.name == dim_name)
+            .ok_or_else(|| Error::NotFound(format!("dimension '{dim_name}' not found")))?;
+        if !dim.is_unlimited {
+            return Err(Error::InvalidArgument(format!(
+                "dimension '{dim_name}' is not unlimited"
+            )));
+        }
+        dim.size = new_size;
+        let scope_prefix = if norm.is_empty() {
+            String::new()
+        } else {
+            format!("{norm}/")
+        };
+        for (ap, ameta) in &mut self.arrays {
+            if norm.is_empty() || ap.starts_with(&scope_prefix) {
+                for (i, dn) in ameta.dim_names.iter().enumerate() {
+                    if dn == dim_name {
+                        ameta.shape[i] = new_size;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a full variable buffer (native little-endian C-order bytes), chunking or sharding automatically.
+    pub fn write_variable_bytes(&mut self, var_path: &str, data: &[u8]) -> Result<()> {
+        let meta = self
+            .arrays
+            .get(var_path.trim_matches('/'))
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("variable '{var_path}' not found")))?;
+        let elem_size = require_fixed_elem_size(&meta.dtype)?;
+        let total_elems = checked_product_usize(&meta.shape, "variable elements")?;
+        let expected_bytes = total_elems
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidShape("variable byte size overflow".into()))?;
+        if data.len() != expected_bytes {
+            return Err(Error::InvalidShape(format!(
+                "variable '{var_path}' expects {expected_bytes} bytes, got {}",
+                data.len()
+            )));
+        }
+
+        let ndim = meta.shape.len();
+        let shape_usize: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
+        let data_strides = row_major_strides(&shape_usize)?;
+        let outer_counts: Vec<usize> = meta
+            .shape
+            .iter()
+            .zip(meta.chunk_shape.iter())
+            .map(|(&s, &c)| checked_div_ceil_u64(s, c, "outer chunk grid").map(|v| v as usize))
+            .collect::<Result<_>>()?;
+        let n_outer = outer_counts
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::InvalidShape("outer chunk count overflow".into()))?;
+
+        for flat in 0..n_outer {
+            let coords_usize = unravel_index(flat, &outer_counts);
+            let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
+            let key = meta.key_encoding.chunk_key(&meta.path, &coords);
+            let encoded = if let Some(shard) = &meta.sharding {
+                let grid = shard.chunks_per_shard(&meta.chunk_shape)?;
+                let n_inner = grid
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| Error::InvalidShape("inner chunk count overflow".into()))?;
+                let mut inner_bufs = Vec::with_capacity(n_inner);
+                for iflat in 0..n_inner {
+                    let icoords = unravel_index(iflat, &grid);
+                    let global_origin: Vec<u64> = (0..ndim)
+                        .map(|d| {
+                            coords[d] * meta.chunk_shape[d]
+                                + (icoords[d] as u64) * shard.chunk_shape[d]
+                        })
+                        .collect();
+                    let overlaps = (0..ndim).all(|d| global_origin[d] < meta.shape[d]);
+                    if !overlaps {
+                        inner_bufs.push(None);
+                    } else {
+                        let tile = extract_tile(
+                            data,
+                            &meta.shape,
+                            &data_strides,
+                            &global_origin,
+                            &shard.chunk_shape,
+                            &meta.fill_value,
+                            elem_size,
+                        )?;
+                        inner_bufs.push(Some(tile));
+                    }
+                }
+                shard.encode_shard(
+                    &meta.chunk_shape,
+                    &inner_bufs,
+                    elem_size,
+                    &self.options.registry,
+                )?
+            } else {
+                let global_origin: Vec<u64> =
+                    (0..ndim).map(|d| coords[d] * meta.chunk_shape[d]).collect();
+                let mut tile = extract_tile(
+                    data,
+                    &meta.shape,
+                    &data_strides,
+                    &global_origin,
+                    &meta.chunk_shape,
+                    &meta.fill_value,
+                    elem_size,
+                )?;
+                let chunk_usize: Vec<usize> =
+                    meta.chunk_shape.iter().map(|&d| d as usize).collect();
+                if meta.order == ArrayOrder::F && ndim > 1 {
+                    let rev_perm: Vec<usize> = (0..ndim).rev().collect();
+                    tile = transpose_bytes(&tile, &chunk_usize, elem_size, &rev_perm)?;
+                }
+                encode_pipeline(
+                    tile,
+                    &meta.codecs,
+                    &chunk_usize,
+                    elem_size,
+                    &self.options.registry,
+                )?
+            };
+            self.store.put(&key, &encoded)?;
+        }
+        Ok(())
+    }
+
+    /// Flush all metadata files (`.zgroup`/`.zarray`/`.zattrs`/`.zmetadata` or `zarr.json`).
+    pub fn finish(&self) -> Result<()> {
+        match self.format {
+            ZarrFormat::ZarrV2 | ZarrFormat::NczarrV2 => {
+                let is_nczarr = self.format == ZarrFormat::NczarrV2;
+                let mut consolidated = BTreeMap::<String, Value>::new();
+                for (path, gmeta) in &self.groups {
+                    let zg_key = if path.is_empty() {
+                        ZGROUP_KEY.to_string()
+                    } else {
+                        join_key(path, ZGROUP_KEY)?
+                    };
+                    let zg_val = v2::encode_zgroup();
+                    self.store.put(&zg_key, &serde_json::to_vec(&zg_val)?)?;
+                    consolidated.insert(zg_key, zg_val);
+
+                    let za_key = if path.is_empty() {
+                        ZATTRS_KEY.to_string()
+                    } else {
+                        join_key(path, ZATTRS_KEY)?
+                    };
+                    let za_val = v2::encode_group_zattrs(gmeta, path.is_empty(), is_nczarr);
+                    self.store.put(&za_key, &serde_json::to_vec(&za_val)?)?;
+                    consolidated.insert(za_key, za_val);
+                }
+                for (path, ameta) in &self.arrays {
+                    let zarr_key = if path.is_empty() {
+                        ZARRAY_KEY.to_string()
+                    } else {
+                        join_key(path, ZARRAY_KEY)?
+                    };
+                    let zarr_val = v2::encode_zarray(ameta)?;
+                    self.store.put(&zarr_key, &serde_json::to_vec(&zarr_val)?)?;
+                    consolidated.insert(zarr_key, zarr_val);
+
+                    let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    let dim_refs: Vec<String> = if ameta.is_scalar {
+                        Vec::new()
+                    } else {
+                        ameta
+                            .dim_names
+                            .iter()
+                            .map(|dn| self.resolve_dim_ref(parent, dn))
+                            .collect()
+                    };
+                    let za_key = if path.is_empty() {
+                        ZATTRS_KEY.to_string()
+                    } else {
+                        join_key(path, ZATTRS_KEY)?
+                    };
+                    let za_val = v2::encode_array_zattrs(ameta, &dim_refs, is_nczarr);
+                    self.store.put(&za_key, &serde_json::to_vec(&za_val)?)?;
+                    consolidated.insert(za_key, za_val);
+                }
+                if self.options.consolidate {
+                    let cm = v2::encode_consolidated_metadata(&consolidated);
+                    self.store.put(ZMETADATA_KEY, &serde_json::to_vec(&cm)?)?;
+                }
+                Ok(())
+            }
+            ZarrFormat::ZarrV3 => {
+                for (path, gmeta) in &self.groups {
+                    let key = if path.is_empty() {
+                        ZARR_JSON_KEY.to_string()
+                    } else {
+                        join_key(path, ZARR_JSON_KEY)?
+                    };
+                    let doc = v3::encode_group_json(gmeta);
+                    self.store.put(&key, &serde_json::to_vec(&doc)?)?;
+                }
+                for (path, ameta) in &self.arrays {
+                    let key = if path.is_empty() {
+                        ZARR_JSON_KEY.to_string()
+                    } else {
+                        join_key(path, ZARR_JSON_KEY)?
+                    };
+                    let doc = v3::encode_array_json(ameta)?;
+                    self.store.put(&key, &serde_json::to_vec(&doc)?)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn resolve_dim_ref(&self, mut group_path: &str, dim_name: &str) -> String {
+        loop {
+            let k = format!("{group_path}:{dim_name}");
+            if let Some(r) = self.dim_registry.get(&k) {
+                return r.clone();
+            }
+            if group_path.is_empty() {
+                return format!("/{dim_name}");
+            }
+            group_path = group_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        }
+    }
+}
+
+fn extract_tile(
+    data: &[u8],
+    array_shape: &[u64],
+    data_strides: &[usize],
+    origin: &[u64],
+    tile_shape: &[u64],
+    fill_elem: &[u8],
+    elem_size: usize,
+) -> Result<Vec<u8>> {
+    let ndim = array_shape.len();
+    let tile_elems = checked_product_usize(tile_shape, "tile elements")?;
+    let mut tile = fill_buffer(fill_elem, tile_elems);
+    if ndim == 0 {
+        tile[..elem_size].copy_from_slice(&data[..elem_size]);
+        return Ok(tile);
+    }
+    let tile_usize: Vec<usize> = tile_shape.iter().map(|&d| d as usize).collect();
+    let tile_strides = row_major_strides(&tile_usize)?;
+    let valid_extents: Vec<usize> = (0..ndim)
+        .map(|d| array_shape[d].saturating_sub(origin[d]).min(tile_shape[d]) as usize)
+        .collect();
+    if valid_extents.contains(&0) {
+        return Ok(tile);
+    }
+    let total_rows = valid_extents[..ndim - 1]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidShape("extract row count overflow".into()))?;
+    let last_len = valid_extents[ndim - 1];
+    let span = last_len * elem_size;
+    for row_flat in 0..total_rows {
+        let row_rel = unravel_index(row_flat, &valid_extents[..ndim - 1]);
+        let mut src_off = 0usize;
+        let mut dst_off = 0usize;
+        for d in 0..ndim - 1 {
+            let g = (origin[d] as usize) + row_rel[d];
+            src_off += g * data_strides[d];
+            dst_off += row_rel[d] * tile_strides[d];
+        }
+        src_off = (src_off + (origin[ndim - 1] as usize)) * elem_size;
+        dst_off *= elem_size;
+        tile[dst_off..dst_off + span].copy_from_slice(&data[src_off..src_off + span]);
+    }
+    Ok(tile)
+}
