@@ -259,11 +259,9 @@ fn set_fill_from_le(
         NcType::UInt64 => set_one!(u64, 8, u64::from_le_bytes),
         NcType::Float => set_one!(f32, 4, f32::from_le_bytes),
         NcType::Double => set_one!(f64, 8, f64::from_le_bytes),
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "fill_value_le is not supported for non-primitive type {other:?}"
-            )));
-        }
+        other => Err(PyValueError::new_err(format!(
+            "fill_value_le is not supported for non-primitive type {other:?}"
+        ))),
     }
 }
 

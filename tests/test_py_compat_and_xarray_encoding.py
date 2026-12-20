@@ -529,6 +529,36 @@ def test_compat_edge_validation_and_atomic_writes(
     def _raise_original(_h: object) -> object:
         raise ZeroDivisionError("original")
 
+    # 9. S1 (NC_CHAR) variable with explicit fill_value round-trips cleanly
+    s1_path = tmp_path / "char_fill.nc"
+    with netcdfrust.Dataset(s1_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        cv = ds.createVariable("flag", "S1", ("x",), fill_value=b" ")
+        cv[:] = np.array([b"a", b" ", b"z"], dtype="S1")
+    with (
+        netcdfrust.Dataset(s1_path, "r") as ds_rs,
+        netCDF4.Dataset(s1_path, "r") as ds_nc,
+    ):
+        assert ds_nc["flag"].getncattr("_FillValue") == b" "
+        np.testing.assert_array_equal(ds_rs["flag"]._read_raw(slice(None)), np.array([b"a", b" ", b"z"], dtype="S1"))
+
+    # 10. date2index rejects NaN time values and num2date raises ValueError when cftime is disabled
+    nan_path = tmp_path / "nan_time.nc"
+    with netCDF4.Dataset(nan_path, "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 3)
+        tv = nc.createVariable("time", "f8", ("time",))
+        tv.units = "days since 2020-01-01 00:00:00"
+        tv.calendar = "standard"
+        tv[:] = np.array([0.0, np.nan, 2.0], dtype=np.float64)
+    with netcdfrust.Dataset(nan_path, "r") as ds:
+        with pytest.raises(ValueError, match="ascending"):
+            netcdfrust.date2index(
+                netcdfrust.num2date(0.0, ds["time"].units, ds["time"].calendar),
+                ds["time"],
+            )
+    with pytest.raises(ValueError, match="Python datetime"):
+        netcdfrust.num2date([0.0], "days since 2020-01-01", calendar="360_day", only_use_cftime_datetimes=False)
+
     monkeypatch.setattr(compat_mod, "Nc4Editor", _BoomEditor)
     with pytest.raises(ZeroDivisionError, match="original"):
         ds_rw._with_read_handle(_raise_original)

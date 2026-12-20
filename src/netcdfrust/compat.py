@@ -295,11 +295,13 @@ def num2date(
     cftime_mod = _load_cftime_optional()
     use_cftime = bool(only_use_cftime_datetimes and not only_use_python_datetimes and cftime_mod is not None)
     if norm_cal not in {"standard", "proleptic_gregorian"}:
-        if only_use_python_datetimes:
+        if only_use_python_datetimes or (cftime_mod is not None and not use_cftime):
             raise ValueError(f"calendar {calendar!r} cannot be represented with Python datetime")
         if not use_cftime:
             raise ImportError(f"calendar {calendar!r} requires cftime to be installed")
     if has_year_zero is not None and not use_cftime:
+        if cftime_mod is not None:
+            raise ValueError("has_year_zero requires cftime datetime output")
         raise ImportError("has_year_zero requires cftime to be installed")
     is_scalar = np.ndim(times) == 0
     arr = np.asarray(times, dtype=np.float64)
@@ -419,7 +421,7 @@ def date2index(
     time_vals = np.asarray(nctime[:], dtype=np.float64)
     if time_vals.size == 0:
         raise ValueError("time variable is empty")
-    if time_vals.size > 1 and bool(np.any(np.diff(time_vals) < 0)):
+    if time_vals.size > 1 and not bool(np.all(np.diff(time_vals) >= 0)):
         raise ValueError("time variable values must be sorted in ascending order for date2index")
     indices: list[int] = []
     for val in target_arr.ravel():
@@ -520,6 +522,24 @@ def _attr_value_and_tag(value: Any) -> tuple[str | None, Any]:
 def _to_le_bytes(data: Any, dtype: np.dtype[Any]) -> bytes:
     arr = np.ascontiguousarray(data, dtype=dtype.newbyteorder("<"))
     return arr.tobytes()
+
+
+def _var_attr_tuples(
+    attrs: Mapping[str, Any],
+    dtype_spec: Any,
+    fill_le: bytes | None,
+) -> list[tuple[str, str | None, Any]]:
+    out: list[tuple[str, str | None, Any]] = []
+    for ak, av in attrs.items():
+        if ak == "_FillValue" and fill_le is not None:
+            continue
+        if ak == "_FillValue" and dtype_spec == "S1":
+            char_val = av.decode("latin-1") if isinstance(av, (bytes, np.bytes_)) else str(av)
+            out.append((ak, "chars", char_val))
+            continue
+        at, aval = _attr_value_and_tag(av)
+        out.append((ak, at, aval))
+    return out
 
 
 def _qualify_path(group_path: str, name: str) -> str:
@@ -1399,7 +1419,7 @@ class Group(_AttrObject):
         attrs: dict[str, Any] = {}
         if fill_value is not None and fill_value is not False:
             attrs["_FillValue"] = np_dtype.type(fill_value) if dtype_tag not in {"string", "object"} else fill_value
-            if isinstance(dtype_spec, str) and dtype_spec != "string":
+            if isinstance(dtype_spec, str) and dtype_spec not in {"string", "S1"}:
                 fill_le = np.asarray(fill_value, dtype=np_dtype.newbyteorder("<")).tobytes()
 
         write_spec: dict[str, Any] = {
@@ -1444,6 +1464,8 @@ class Group(_AttrObject):
                 if total_elems > 0:
                     if fill_le is not None:
                         elem_fill = fill_le
+                    elif dtype_spec == "S1" and fill_value is not None and fill_value is not False:
+                        elem_fill = np.asarray(fill_value, dtype="S1").tobytes()
                     elif not no_fill and dtype_tag != "S1" and dtype_tag in default_fillvals:
                         elem_fill = np.asarray(
                             default_fillvals[dtype_tag],
@@ -1452,12 +1474,7 @@ class Group(_AttrObject):
                     else:
                         elem_fill = bytes(np_dtype.itemsize)
                     init_raw = elem_fill * total_elems
-            attr_tuples = []
-            for ak, av in attrs.items():
-                if ak == "_FillValue" and fill_le is not None:
-                    continue
-                at, aval = _attr_value_and_tag(av)
-                attr_tuples.append((ak, at, aval))
+            attr_tuples = _var_attr_tuples(attrs, dtype_spec, fill_le)
             root._editor.add_variable(
                 _qualify_path(self.path, varname),
                 dim_paths,
@@ -1616,13 +1633,7 @@ class Group(_AttrObject):
                     data_payload = np.ascontiguousarray(staged).tobytes()
                 else:
                     data_payload = _to_le_bytes(staged, var.dtype)
-            var_attrs = []
-            fill_le_spec = spec.get("fill_value_le")
-            for ak, av in var._attrs.items():
-                if ak == "_FillValue" and fill_le_spec is not None:
-                    continue
-                at, aval = _attr_value_and_tag(av)
-                var_attrs.append((ak, at, aval))
+            var_attrs = _var_attr_tuples(var._attrs, dtype_spec, spec.get("fill_value_le"))
             dim_paths = [_qualify_path(self._lookup_dimension(dn).group().path, dn) for dn in var.dimensions]
             vars_out.append(
                 {
