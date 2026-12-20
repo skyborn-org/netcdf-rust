@@ -27,11 +27,11 @@ pub use security::{
     SecurityLimits, SecurityState, DEFAULT_MAX_ATTRS_PER_OBJECT, DEFAULT_MAX_EXTERNAL_FILE_OPENS,
     DEFAULT_MAX_EXTERNAL_LINK_DEPTH, DEFAULT_MAX_FILTER_EXPANSION_RATIO, DEFAULT_MAX_GROUPS,
     DEFAULT_MAX_GROUP_DEPTH, DEFAULT_MAX_STRING_BYTES, DEFAULT_MAX_TOTAL_ALLOC_BYTES,
-    DEFAULT_MAX_VISITED_OBJECTS, DEFAULT_MAX_VLEN_ELEMENTS, UNTRUSTED_MAX_ATTRS_PER_OBJECT,
-    UNTRUSTED_MAX_EXTERNAL_FILE_OPENS, UNTRUSTED_MAX_EXTERNAL_LINK_DEPTH,
-    UNTRUSTED_MAX_FILTER_EXPANSION_RATIO, UNTRUSTED_MAX_GROUPS, UNTRUSTED_MAX_GROUP_DEPTH,
-    UNTRUSTED_MAX_STRING_BYTES, UNTRUSTED_MAX_TOTAL_ALLOC_BYTES, UNTRUSTED_MAX_VISITED_OBJECTS,
-    UNTRUSTED_MAX_VLEN_ELEMENTS,
+    DEFAULT_MAX_VISITED_OBJECTS, DEFAULT_MAX_VLEN_ELEMENTS, DEFAULT_SECURITY_MAX_CHUNK_BYTES,
+    UNTRUSTED_MAX_ATTRS_PER_OBJECT, UNTRUSTED_MAX_CHUNK_BYTES, UNTRUSTED_MAX_EXTERNAL_FILE_OPENS,
+    UNTRUSTED_MAX_EXTERNAL_LINK_DEPTH, UNTRUSTED_MAX_FILTER_EXPANSION_RATIO, UNTRUSTED_MAX_GROUPS,
+    UNTRUSTED_MAX_GROUP_DEPTH, UNTRUSTED_MAX_STRING_BYTES, UNTRUSTED_MAX_TOTAL_ALLOC_BYTES,
+    UNTRUSTED_MAX_VISITED_OBJECTS, UNTRUSTED_MAX_VLEN_ELEMENTS,
 };
 pub use vds::{
     decode_virtual_mappings, encode_virtual_layout_message, encode_virtual_mappings,
@@ -325,6 +325,60 @@ pub struct DatatypeMessage {
 
 /// Unlimited dimension sentinel value.
 pub const UNLIMITED: u64 = u64::MAX;
+
+/// Superblock v2/v3 status flag marking active write access (`H5F_SUPER_WRITE_ACCESS`).
+pub const SB_CONSISTENCY_WRITE_ACCESS: u8 = 0x01;
+/// Superblock v3 status flag marking SWMR write access (`H5F_SUPER_SWMR_WRITE_ACCESS`).
+pub const SB_CONSISTENCY_SWMR_WRITE_ACCESS: u8 = 0x04;
+/// Mask combining active write and SWMR write consistency flag bits.
+pub const SB_CONSISTENCY_DIRTY_MASK: u8 =
+    SB_CONSISTENCY_WRITE_ACCESS | SB_CONSISTENCY_SWMR_WRITE_ACCESS;
+
+/// Shared HDF5 1.14 Onion VFD (`H5FDonion`) wire-format constants.
+pub const ONION_HEADER_SIG: &[u8; 4] = b"OHDH";
+pub const ONION_HISTORY_SIG: &[u8; 4] = b"OWHS";
+pub const ONION_RECORD_SIG: &[u8; 4] = b"ORRS";
+pub const ONION_VERSION_1: u8 = 1;
+pub const ONION_HEADER_SIZE: usize = 40;
+pub const ONION_HISTORY_FIXED_SIZE: usize = 20;
+pub const ONION_RECORD_PTR_SIZE: usize = 20;
+pub const ONION_RECORD_FIXED_SIZE: usize = 68;
+pub const ONION_INDEX_ENTRY_SIZE: usize = 20;
+pub const ONION_FLAG_WRITE_LOCK: u32 = 0x01;
+pub const ONION_FLAG_PAGE_ALIGNMENT: u32 = 0x02;
+pub const DEFAULT_ONION_PAGE_SIZE: u32 = 4096;
+
+/// Minimum little-endian byte width (`1..=8`) required to encode `value` (HDF5 2.0 `chunk_size_length`).
+pub fn min_chunk_size_len(value: u64) -> u8 {
+    if value <= 0xff {
+        1
+    } else if value <= 0xffff {
+        2
+    } else if value <= 0xff_ffff {
+        3
+    } else if value <= 0xffff_ffff {
+        4
+    } else if value <= 0xff_ffff_ffff {
+        5
+    } else if value <= 0xffff_ffff_ffff {
+        6
+    } else if value <= 0xff_ffff_ffff_ffff {
+        7
+    } else {
+        8
+    }
+}
+
+/// Maximum unsigned value representable in `width` little-endian bytes (`1..=8`).
+pub fn max_value_for_width(width: u8) -> std::result::Result<u64, String> {
+    match width {
+        1..=7 => Ok((1u64 << (u32::from(width) * 8)).saturating_sub(1)),
+        8 => Ok(u64::MAX),
+        other => Err(format!(
+            "chunk size field width {other} is outside valid range 1..=8"
+        )),
+    }
+}
 
 /// HDF5 dataspace kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

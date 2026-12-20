@@ -15,6 +15,9 @@ use hdf5_core::{
     jenkins_lookup3, ChunkIndexing, DataLayout, DataspaceType, Datatype, FillTime,
     FilterDescription, ReferenceType, StringSize, VarLenKind, UNLIMITED,
 };
+pub use hdf5_core::{
+    SB_CONSISTENCY_DIRTY_MASK, SB_CONSISTENCY_SWMR_WRITE_ACCESS, SB_CONSISTENCY_WRITE_ACCESS,
+};
 use hdf5_reader::io::Cursor as HdfCursor;
 use hdf5_reader::messages::{
     attribute as reader_attr, dataspace as reader_ds, datatype as reader_dt,
@@ -52,15 +55,6 @@ const MSG_FILTER_PIPELINE: u8 = 0x0b;
 const MSG_ATTRIBUTE: u8 = 0x0c;
 const MSG_CONTINUATION: u8 = 0x10;
 const MSG_SHARED_MSG_TABLE: u8 = 0x0f;
-
-/// Superblock v3 status flag marking active write access (`H5F_SUPER_WRITE_ACCESS`).
-pub const SB_CONSISTENCY_WRITE_ACCESS: u8 = 0x01;
-
-/// Superblock v3 status flag marking SWMR write access (`H5F_SUPER_SWMR_WRITE_ACCESS`).
-pub const SB_CONSISTENCY_SWMR_WRITE_ACCESS: u8 = 0x04;
-
-const SB_CONSISTENCY_DIRTY_MASK: u8 =
-    SB_CONSISTENCY_WRITE_ACCESS | SB_CONSISTENCY_SWMR_WRITE_ACCESS;
 
 /// Default maximum file byte size snapshotted into memory when a generic
 /// non-`File` sink needs `hdf5-reader` storage access for superblock v0/v1,
@@ -227,6 +221,7 @@ enum LayoutKind {
     },
     V4FixedArray {
         address: u64,
+        address_offset: u64,
         chunk_size_len: u8,
     },
     V4ExtensibleArray,
@@ -385,6 +380,8 @@ pub struct Hdf5Appender<F: Read + Write + Seek> {
     sync_fn: Option<fn(&mut F) -> std::io::Result<()>>,
     read_only_reason: Option<String>,
     mutation_failed: bool,
+    swmr_active: bool,
+    swmr_deferred_frees: Vec<(u64, u64)>,
     reader_state: ReaderState<F>,
 }
 
@@ -426,6 +423,14 @@ impl Hdf5Appender<File> {
     /// snapshot, no reader-lease self-conflict) and wiring `File::sync_all`
     /// for [`AppenderOptions::sync_on_mutation`].
     pub fn open_file_with_options(file: File, options: AppenderOptions) -> Result<Self> {
+        Self::open_file_guarded(file, options, None)
+    }
+
+    /// Open an existing HDF5 file path for SWMR write mode without acquiring an
+    /// in-process exclusive `io-guard` lease (allowing concurrent
+    /// `Hdf5File::open_swmr` readers in the same or separate processes).
+    pub fn open_file_swmr(file: File, mut options: AppenderOptions) -> Result<Self> {
+        options.sync_on_mutation = true;
         Self::open_file_guarded(file, options, None)
     }
 
@@ -513,6 +518,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     "incremental mutation requires HDF5 superblock v2 or v3 (opened v{version} file for read-only metadata inspection)",
                 )),
                 mutation_failed: false,
+                swmr_active: false,
+                swmr_deferred_frees: Vec::new(),
                 reader_state,
             });
         }
@@ -550,6 +557,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             sync_fn: None,
             read_only_reason,
             mutation_failed: false,
+            swmr_active: false,
+            swmr_deferred_frees: Vec::new(),
             reader_state,
         })
     }
@@ -606,6 +615,83 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only_reason.is_some()
+    }
+
+    /// Returns `true` when this appender is actively in SWMR write mode.
+    pub fn is_swmr_active(&self) -> bool {
+        self.swmr_active
+    }
+
+    /// Upgrade a newly created superblock v2 file to v3 in place (identical
+    /// 48-byte wire layout; required before entering SWMR write mode).
+    pub fn promote_superblock_v2_to_v3(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        if self.sb.version == 3 {
+            return Ok(());
+        }
+        if self.sb.version != 2 {
+            return Err(Error::UnsupportedFeature(format!(
+                "cannot promote HDF5 superblock v{} to v3 for SWMR write mode",
+                self.sb.version
+            )));
+        }
+        self.sb.version = 3;
+        self.write_superblock()?;
+        self.flush_or_sync()?;
+        Ok(())
+    }
+
+    /// Transition an HDF5 superblock v3 file into SWMR write mode: sets
+    /// `consistency_flags = 0x01 | 0x04`, updates the `jenkins_lookup3`
+    /// checksum, syncs, and enables strict copy-on-write write-before-publish
+    /// ordering with deferred free-space reclamation until [`Self::exit_swmr_write`].
+    pub fn enter_swmr_write(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        if self.swmr_active {
+            return Ok(());
+        }
+        if self.sb.version != 3 {
+            return Err(Error::UnsupportedFeature(format!(
+                "SWMR write mode requires HDF5 superblock v3 (found v{})",
+                self.sb.version
+            )));
+        }
+        self.options.sync_on_mutation = true;
+        self.sb.consistency_flags |= SB_CONSISTENCY_DIRTY_MASK;
+        self.write_superblock()?;
+        self.flush_or_sync()?;
+        self.swmr_active = true;
+        Ok(())
+    }
+
+    /// Flush buffered metadata/data and update superblock EOF while keeping
+    /// SWMR consistency flags (`0x01 | 0x04`) asserted.
+    pub fn swmr_flush(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        self.update_eof(self.eof)?;
+        self.flush_or_sync()?;
+        Ok(())
+    }
+
+    /// Exit SWMR write mode cleanly: sync pending writes, release deferred
+    /// free-space spans, clear `consistency_flags` (`0x01 | 0x04`) with an
+    /// updated `jenkins_lookup3` checksum, and sync the superblock.
+    pub fn exit_swmr_write(&mut self) -> Result<()> {
+        if !self.swmr_active {
+            return Ok(());
+        }
+        self.flush_or_sync()?;
+        let deferred = std::mem::take(&mut self.swmr_deferred_frees);
+        self.swmr_active = false;
+        for (addr, len) in deferred {
+            self.free_span(addr, len);
+        }
+        if !self.mutation_failed {
+            self.sb.consistency_flags &= !SB_CONSISTENCY_DIRTY_MASK;
+        }
+        self.update_eof(self.eof)?;
+        self.flush_or_sync()?;
+        Ok(())
     }
 
     /// Update the bounded-window compression batch settings for subsequent writes.
@@ -875,8 +961,9 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
             LayoutKind::V4FixedArray {
                 address,
+                address_offset,
                 chunk_size_len,
-            } => self.write_slab_v4_fixed_array(&plan, address, chunk_size_len),
+            } => self.write_slab_v4_fixed_array(&plan, address, address_offset, chunk_size_len),
             LayoutKind::V4ExtensibleArray | LayoutKind::V4BTreeV2 => {
                 self.write_slab_v4_in_place_indexed(&plan)
             }
@@ -1155,6 +1242,11 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &mut pending_frees,
             )?;
 
+            // SWMR write-before-publish stage 1: persist all new chunk payloads before index nodes.
+            if this.swmr_active {
+                this.flush_or_sync()?;
+            }
+
             // Allocate and write updated v1 B-tree index (disjoint from old nodes).
             let btree_entries: Vec<(Vec<u64>, ChunkLocation)> = chunk_map.into_iter().collect();
             let node_size = crate::btree_v1_chunk_node_size(plan.chunk_shape.len())?;
@@ -1173,12 +1265,22 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             this.file.seek(SeekFrom::Start(btree_addr))?;
             this.file.write_all(&btree_bytes)?;
 
+            // SWMR write-before-publish stage 2: persist B-tree nodes before publishing root pointer.
+            if this.swmr_active {
+                this.flush_or_sync()?;
+            }
+
             this.patch_dataset_shape_and_btree(
                 plan.key,
                 plan.new_shape,
                 btree_address_offset,
                 btree_addr,
             )?;
+
+            // SWMR write-before-publish stage 3: persist published OHDR before updating EOF.
+            if this.swmr_active {
+                this.flush_or_sync()?;
+            }
 
             // Defer freeing superseded chunks and B-tree nodes until after the
             // header pointer patch commits successfully.
@@ -1225,12 +1327,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let zero_coords = vec![0u64; plan.chunk_shape.len()];
         if existing_addr != UNDEFINED_ADDRESS {
             let stored_len = if filtered_size_offset.is_some() {
-                u32::try_from(filtered_size).map_err(|_| {
-                    Error::InvalidDefinition("single chunk filtered size exceeds u32".into())
-                })?
+                filtered_size
             } else {
-                u32::try_from(plan.chunk_bytes)
-                    .map_err(|_| Error::InvalidDefinition("single chunk size exceeds u32".into()))?
+                u64::try_from(plan.chunk_bytes)
+                    .map_err(|_| Error::InvalidDefinition("single chunk size exceeds u64".into()))?
             };
             chunk_map.insert(
                 zero_coords.clone(),
@@ -1295,29 +1395,37 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &payload,
                 &mut pending_frees,
             )?;
-            this.file.seek(SeekFrom::Start(plan.shape_offset))?;
-            for &dim in plan.new_shape {
-                this.file.write_all(&dim.to_le_bytes())?;
+            if this.swmr_active {
+                this.flush_or_sync()?;
             }
-            this.file.seek(SeekFrom::Start(address_offset))?;
-            this.file.write_all(&loc.address.to_le_bytes())?;
+            let mut shape_bytes = Vec::with_capacity(plan.new_shape.len() * 8);
+            for &dim in plan.new_shape {
+                shape_bytes.extend_from_slice(&dim.to_le_bytes());
+            }
+            let addr_bytes = loc.address.to_le_bytes();
+            let size_bytes = loc.size.to_le_bytes();
+            let mask_bytes = loc.filter_mask.to_le_bytes();
+            let mut patches: Vec<(u64, &[u8])> = vec![
+                (plan.shape_offset, &shape_bytes),
+                (address_offset, &addr_bytes),
+            ];
             let mut touched_chunks = BTreeSet::new();
             touched_chunks.insert(find_header_chunk_index(plan.header, plan.shape_offset)?);
             touched_chunks.insert(find_header_chunk_index(plan.header, address_offset)?);
             if let Some(fs_off) = filtered_size_offset {
                 let width = usize::from(chunk_size_len);
-                let size_bytes = u64::from(loc.size).to_le_bytes();
-                this.file.seek(SeekFrom::Start(fs_off))?;
-                this.file.write_all(&size_bytes[..width])?;
+                patches.push((fs_off, &size_bytes[..width]));
                 touched_chunks.insert(find_header_chunk_index(plan.header, fs_off)?);
             }
             if let Some(fm_off) = filter_mask_offset {
-                this.file.seek(SeekFrom::Start(fm_off))?;
-                this.file.write_all(&loc.filter_mask.to_le_bytes())?;
+                patches.push((fm_off, &mask_bytes));
                 touched_chunks.insert(find_header_chunk_index(plan.header, fm_off)?);
             }
             for idx in touched_chunks {
-                this.recompute_chunk_checksum(&plan.header.chunks[idx])?;
+                this.write_header_chunk_atomic(&plan.header.chunks[idx], &patches)?;
+            }
+            if this.swmr_active {
+                this.flush_or_sync()?;
             }
             for (addr, len) in pending_frees {
                 this.free_span(addr, len);
@@ -1334,7 +1442,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     } = ds.layout.kind
                     {
                         *a = loc.address;
-                        *fs = u64::from(loc.size);
+                        *fs = loc.size;
                         *fm = loc.filter_mask;
                     }
                 }
@@ -1385,8 +1493,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 coords,
                 ChunkLocation {
                     address: addr,
-                    size: u32::try_from(plan.chunk_bytes).map_err(|_| {
-                        Error::InvalidDefinition("implicit chunk size exceeds u32".into())
+                    size: u64::try_from(plan.chunk_bytes).map_err(|_| {
+                        Error::InvalidDefinition("implicit chunk size exceeds u64".into())
                     })?,
                     filter_mask: 0,
                 },
@@ -1449,6 +1557,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         &mut self,
         plan: &SlabPlan<'_>,
         fahd_addr: u64,
+        fahd_address_offset: u64,
         chunk_size_len: u8,
     ) -> Result<()> {
         let header_len = 4 + 1 + 1 + 1 + 1 + 8 + 8 + 4;
@@ -1537,14 +1646,9 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             let (size, filter_mask) = if is_filtered {
                 let sz = read_uvar_le(&dblk[off + 8..off + 8 + size_width])?;
                 let fm = read_u32_le(&dblk[off + 8 + size_width..off + 12 + size_width])?;
-                let size_u32 = u32::try_from(sz).map_err(|_| {
-                    Error::InvalidDefinition(format!(
-                        "filtered FADB chunk size {sz} exceeds u32::MAX"
-                    ))
-                })?;
-                (size_u32, fm)
+                (sz, fm)
             } else {
-                (u32::try_from(plan.chunk_bytes).unwrap_or(0), 0)
+                (u64::try_from(plan.chunk_bytes).unwrap_or(0), 0)
             };
             let coords = unlinearize(u64::try_from(linear).unwrap_or(0), &grid_strides);
             chunk_map.insert(
@@ -1642,33 +1746,84 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     } else {
                         (1u64 << (size_width * 8)) - 1
                     };
-                    if u64::from(loc.size) > max_val {
+                    if loc.size > max_val {
                         return Err(Error::UnsupportedFeature(format!(
                             "filtered chunk size {} exceeds {size_width}-byte FADB field",
                             loc.size
                         )));
                     }
-                    let sz_bytes = u64::from(loc.size).to_le_bytes();
+                    let sz_bytes = loc.size.to_le_bytes();
                     dblk[off + 8..off + 8 + size_width].copy_from_slice(&sz_bytes[..size_width]);
                     dblk[off + 8 + size_width..off + 12 + size_width]
                         .copy_from_slice(&loc.filter_mask.to_le_bytes());
                 }
             }
-            let new_sum = jenkins_lookup3(&dblk[..dblk_chk_pos]);
-            dblk[dblk_chk_pos..].copy_from_slice(&new_sum.to_le_bytes());
-            this.file.seek(SeekFrom::Start(dblk_addr))?;
-            this.file.write_all(&dblk)?;
-
-            if plan.new_shape != plan.entry.info.shape.as_slice() {
-                this.file.seek(SeekFrom::Start(plan.shape_offset))?;
+            if this.swmr_active {
+                // Stage 1: persist all newly written chunks before publishing index nodes.
+                this.flush_or_sync()?;
+                let new_fahd_addr = this.alloc_space(u64::try_from(header_len).unwrap_or(28))?;
+                let new_dblk_addr = this.alloc_space(u64::try_from(dblk_total).unwrap_or(0))?;
+                dblk[6..14].copy_from_slice(&new_fahd_addr.to_le_bytes());
+                let new_dblk_sum = jenkins_lookup3(&dblk[..dblk_chk_pos]);
+                dblk[dblk_chk_pos..].copy_from_slice(&new_dblk_sum.to_le_bytes());
+                this.file.seek(SeekFrom::Start(new_dblk_addr))?;
+                this.file.write_all(&dblk)?;
+                let mut new_fahd = fahd;
+                new_fahd[16..24].copy_from_slice(&new_dblk_addr.to_le_bytes());
+                let new_fahd_sum = jenkins_lookup3(&new_fahd[..header_len - 4]);
+                new_fahd[header_len - 4..].copy_from_slice(&new_fahd_sum.to_le_bytes());
+                this.file.seek(SeekFrom::Start(new_fahd_addr))?;
+                this.file.write_all(&new_fahd)?;
+                // Stage 2: persist new FAHD + FADB before patching OHDR.
+                this.flush_or_sync()?;
+                let mut shape_bytes = Vec::with_capacity(plan.new_shape.len() * 8);
                 for &dim in plan.new_shape {
-                    this.file.write_all(&dim.to_le_bytes())?;
+                    shape_bytes.extend_from_slice(&dim.to_le_bytes());
                 }
-                this.recompute_chunk_checksum_for_offset(plan.header, plan.shape_offset)?;
+                let addr_bytes = new_fahd_addr.to_le_bytes();
+                let mut touched = BTreeSet::new();
+                touched.insert(find_header_chunk_index(plan.header, plan.shape_offset)?);
+                touched.insert(find_header_chunk_index(plan.header, fahd_address_offset)?);
+                let patches: [(u64, &[u8]); 2] = [
+                    (plan.shape_offset, &shape_bytes),
+                    (fahd_address_offset, &addr_bytes),
+                ];
+                for idx in touched {
+                    this.write_header_chunk_atomic(&plan.header.chunks[idx], &patches)?;
+                }
+                // Stage 3: persist published OHDR before deferring old blocks.
+                this.flush_or_sync()?;
+                this.free_span(fahd_addr, u64::try_from(header_len).unwrap_or(28));
+                this.free_span(dblk_addr, u64::try_from(dblk_total).unwrap_or(0));
                 let ds_addr = plan.entry.info.address;
                 for ds in this.datasets.values_mut() {
                     if ds.info.address == ds_addr {
                         ds.info.shape = plan.new_shape.to_vec();
+                        if let LayoutKind::V4FixedArray {
+                            address: ref mut a, ..
+                        } = ds.layout.kind
+                        {
+                            *a = new_fahd_addr;
+                        }
+                    }
+                }
+            } else {
+                let new_sum = jenkins_lookup3(&dblk[..dblk_chk_pos]);
+                dblk[dblk_chk_pos..].copy_from_slice(&new_sum.to_le_bytes());
+                this.file.seek(SeekFrom::Start(dblk_addr))?;
+                this.file.write_all(&dblk)?;
+
+                if plan.new_shape != plan.entry.info.shape.as_slice() {
+                    this.file.seek(SeekFrom::Start(plan.shape_offset))?;
+                    for &dim in plan.new_shape {
+                        this.file.write_all(&dim.to_le_bytes())?;
+                    }
+                    this.recompute_chunk_checksum_for_offset(plan.header, plan.shape_offset)?;
+                    let ds_addr = plan.entry.info.address;
+                    for ds in this.datasets.values_mut() {
+                        if ds.info.address == ds_addr {
+                            ds.info.shape = plan.new_shape.to_vec();
+                        }
                     }
                 }
             }
@@ -1692,9 +1847,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 ch.chunk_coords,
                 ChunkLocation {
                     address: ch.offset,
-                    size: u32::try_from(ch.length).map_err(|_| {
-                        Error::InvalidDefinition("indexed chunk length exceeds u32".into())
-                    })?,
+                    size: ch.length,
                     filter_mask: ch.filter_mask,
                 },
             );
@@ -1726,7 +1879,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &slab_strides,
                 &chunk_strides,
             )?;
-            if u64::try_from(payload.len()).ok() != Some(u64::from(prev.size)) {
+            if u64::try_from(payload.len()).ok() != Some(prev.size) {
                 return Err(Error::UnsupportedFeature(format!(
                     "resizing filtered chunk in dataset '{}' v4 chunk index is not yet supported",
                     plan.key
@@ -1749,7 +1902,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &slab_strides,
                 &chunk_strides,
             )?;
-            if u64::try_from(payload.len()).ok() != Some(u64::from(job.existing.size)) {
+            if u64::try_from(payload.len()).ok() != Some(job.existing.size) {
                 return Err(Error::UnsupportedFeature(format!(
                     "resizing filtered chunk in dataset '{}' v4 chunk index is not yet supported",
                     plan.key
@@ -1853,7 +2006,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         slab_strides: &[u64],
         chunk_strides: &[u64],
     ) -> Result<Vec<u8>> {
-        let stored_len = checked_usize(u64::from(job.existing.size), "existing chunk size")?;
+        let stored_len = checked_usize(job.existing.size, "existing chunk size")?;
         let stored = read_exact_at(
             &mut self.file,
             plan.file_len,
@@ -1918,30 +2071,23 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         payload: &[u8],
         pending_frees: &mut Vec<(u64, u64)>,
     ) -> Result<ChunkLocation> {
-        let size = u32::try_from(payload.len()).map_err(|_| {
-            Error::UnsupportedFeature(
-                "encoded chunk byte length exceeds the 4-byte chunk index size field".into(),
-            )
+        let size = u64::try_from(payload.len()).map_err(|_| {
+            Error::InvalidDefinition("encoded chunk byte length exceeds u64 capacity".into())
         })?;
         let target_addr = match prev {
             Some(p)
-                if filters.is_empty()
+                if !self.swmr_active
+                    && filters.is_empty()
                     && p.filter_mask == filter_mask
                     && usize::try_from(p.size).ok() == Some(payload.len()) =>
             {
                 p.address
             }
             Some(p) => {
-                let len = u64::try_from(payload.len())
-                    .map_err(|_| Error::InvalidDefinition("chunk length overflow".into()))?;
-                pending_frees.push((p.address, u64::from(p.size)));
-                self.alloc_space(len)?
+                pending_frees.push((p.address, p.size));
+                self.alloc_space(size)?
             }
-            None => {
-                let len = u64::try_from(payload.len())
-                    .map_err(|_| Error::InvalidDefinition("chunk length overflow".into()))?;
-                self.alloc_space(len)?
-            }
+            None => self.alloc_space(size)?,
         };
         self.file.seek(SeekFrom::Start(target_addr))?;
         self.file.write_all(payload)?;
@@ -3291,14 +3437,18 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     /// Flush all changes and return the underlying file/sink.
     pub fn finish(mut self) -> Result<F> {
         if self.read_only_reason.is_none() {
-            if self.options.toggle_consistency_flags
-                && self.sb.version == 3
-                && !self.mutation_failed
-            {
-                self.sb.consistency_flags &= !SB_CONSISTENCY_WRITE_ACCESS;
+            if self.swmr_active {
+                self.exit_swmr_write()?;
+            } else {
+                if self.options.toggle_consistency_flags
+                    && self.sb.version == 3
+                    && !self.mutation_failed
+                {
+                    self.sb.consistency_flags &= !SB_CONSISTENCY_WRITE_ACCESS;
+                }
+                self.update_eof(self.eof)?;
+                self.flush_or_sync()?;
             }
-            self.update_eof(self.eof)?;
-            self.flush_or_sync()?;
         }
         Ok(self.file)
     }
@@ -3320,11 +3470,16 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
 
     fn free_span(&mut self, addr: u64, fallback_len: u64) {
         let len = self.session_allocs.remove(&addr).unwrap_or(fallback_len);
-        self.free_space.free(addr, len);
+        if self.swmr_active {
+            self.swmr_deferred_frees.push((addr, len));
+        } else {
+            self.free_space.free(addr, len);
+        }
     }
 
     fn with_mutation_guard<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let toggle = self.options.toggle_consistency_flags && self.sb.version == 3;
+        let toggle =
+            !self.swmr_active && self.options.toggle_consistency_flags && self.sb.version == 3;
         if toggle {
             self.sb.consistency_flags |= SB_CONSISTENCY_WRITE_ACCESS;
             self.write_superblock()?;
@@ -3341,7 +3496,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     self.mutation_failed = true;
                     return Err(err);
                 }
-                if toggle {
+                if toggle || self.swmr_active {
                     if let Err(err) = self.flush_or_sync() {
                         self.mutation_failed = true;
                         return Err(err);
@@ -3933,17 +4088,18 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "dataset '{key}' has no patchable dataspace shape field"
             ))
         })?;
-        self.file.seek(SeekFrom::Start(shape_offset))?;
-        for &dim in new_shape {
-            self.file.write_all(&dim.to_le_bytes())?;
-        }
-        self.file.seek(SeekFrom::Start(btree_offset))?;
-        self.file.write_all(&btree_addr.to_le_bytes())?;
         let shape_chunk = find_header_chunk_index(hdr, shape_offset)?;
         let btree_chunk = find_header_chunk_index(hdr, btree_offset)?;
-        self.recompute_chunk_checksum(&hdr.chunks[shape_chunk])?;
+        let mut shape_bytes = Vec::with_capacity(new_shape.len() * 8);
+        for &dim in new_shape {
+            shape_bytes.extend_from_slice(&dim.to_le_bytes());
+        }
+        let btree_bytes = btree_addr.to_le_bytes();
+        let patches: [(u64, &[u8]); 2] =
+            [(shape_offset, &shape_bytes), (btree_offset, &btree_bytes)];
+        self.write_header_chunk_atomic(&hdr.chunks[shape_chunk], &patches)?;
         if btree_chunk != shape_chunk {
-            self.recompute_chunk_checksum(&hdr.chunks[btree_chunk])?;
+            self.write_header_chunk_atomic(&hdr.chunks[btree_chunk], &patches)?;
         }
         let ds_addr = entry.info.address;
         for ds in self.datasets.values_mut() {
@@ -3984,23 +4140,44 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.recompute_chunk_checksum(&header.chunks[idx])
     }
 
-    fn recompute_chunk_checksum(&mut self, chunk: &ParsedHeaderChunk) -> Result<()> {
+    fn write_header_chunk_atomic(
+        &mut self,
+        chunk: &ParsedHeaderChunk,
+        patches: &[(u64, &[u8])],
+    ) -> Result<()> {
+        let total_len = chunk
+            .header_body_len
+            .checked_add(4)
+            .ok_or_else(|| Error::InvalidDefinition("header chunk length overflow".into()))?;
         let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
-        let body = read_exact_at(
-            &mut self.file,
-            file_len,
-            chunk.address,
-            chunk.header_body_len,
-        )?;
-        let checksum = jenkins_lookup3(&body);
-        self.file.seek(SeekFrom::Start(checked_add_u64(
+        let mut buf = read_exact_at(&mut self.file, file_len, chunk.address, total_len)?;
+        let chunk_end = checked_add_u64(
             chunk.address,
             u64::try_from(chunk.header_body_len)
                 .map_err(|_| Error::InvalidDefinition("header length overflow".into()))?,
-            "header checksum offset",
-        )?))?;
-        self.file.write_all(&checksum.to_le_bytes())?;
+            "header chunk end",
+        )?;
+        for &(abs_off, bytes) in patches {
+            let patch_len = u64::try_from(bytes.len())
+                .map_err(|_| Error::InvalidDefinition("header patch length overflow".into()))?;
+            let patch_end = checked_add_u64(abs_off, patch_len, "header patch end")?;
+            if abs_off >= chunk.address && patch_end <= chunk_end {
+                let start = checked_usize(abs_off - chunk.address, "header patch offset")?;
+                let end = start
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| Error::InvalidDefinition("header patch end overflow".into()))?;
+                buf[start..end].copy_from_slice(bytes);
+            }
+        }
+        let checksum = jenkins_lookup3(&buf[..chunk.header_body_len]);
+        buf[chunk.header_body_len..total_len].copy_from_slice(&checksum.to_le_bytes());
+        self.file.seek(SeekFrom::Start(chunk.address))?;
+        self.file.write_all(&buf)?;
         Ok(())
+    }
+
+    fn recompute_chunk_checksum(&mut self, chunk: &ParsedHeaderChunk) -> Result<()> {
+        self.write_header_chunk_atomic(chunk, &[])
     }
 
     fn write_superblock(&mut self) -> Result<()> {
@@ -5677,8 +5854,18 @@ fn parse_layout_with_offsets(
                         base_address: address,
                     },
                     Some(ChunkIndexing::FixedArray { chunk_size_len, .. }) => {
+                        let addr_len = 8u64;
+                        let payload_len = u64::try_from(p.len()).unwrap_or(0);
+                        let rel = payload_len.checked_sub(addr_len).ok_or_else(|| {
+                            Error::InvalidDefinition(
+                                "v4 fixed-array layout message shorter than address field".into(),
+                            )
+                        })?;
+                        let address_offset =
+                            checked_add_u64(msg.payload_offset, rel, "fixed array address offset")?;
                         LayoutKind::V4FixedArray {
                             address,
+                            address_offset,
                             chunk_size_len,
                         }
                     }
@@ -5837,7 +6024,7 @@ fn read_btree_v1_chunks<F: Read + Seek>(
                     scaled,
                     ChunkLocation {
                         address: child_addr,
-                        size: chunk_bytes,
+                        size: u64::from(chunk_bytes),
                         filter_mask,
                     },
                 );

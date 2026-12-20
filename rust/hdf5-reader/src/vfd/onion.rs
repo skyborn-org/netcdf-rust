@@ -15,7 +15,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use hdf5_core::{SecurityLimits, SecurityState};
+use hdf5_core::{
+    SecurityLimits, SecurityState, ONION_HEADER_SIG, ONION_HEADER_SIZE, ONION_HISTORY_FIXED_SIZE,
+    ONION_HISTORY_SIG, ONION_INDEX_ENTRY_SIZE, ONION_RECORD_FIXED_SIZE, ONION_RECORD_PTR_SIZE,
+    ONION_RECORD_SIG, ONION_VERSION_1,
+};
 
 use crate::checksum::fletcher32;
 use crate::error::{Error, Result};
@@ -29,18 +33,6 @@ use crate::{Hdf5File, OpenOptions};
 
 /// Default ceiling on Onion history summary and revision record allocations (64 MiB).
 pub const DEFAULT_MAX_ONION_METADATA_BYTES: usize = 64 * 1024 * 1024;
-
-const ONION_HEADER_SIG: &[u8; 4] = b"OHDH";
-const ONION_HISTORY_SIG: &[u8; 4] = b"OWHS";
-const ONION_RECORD_SIG: &[u8; 4] = b"ORRS";
-
-const ONION_HEADER_SIZE: usize = 40;
-const ONION_HISTORY_FIXED_SIZE: usize = 20;
-const ONION_RECORD_PTR_SIZE: usize = 20;
-const ONION_RECORD_FIXED_SIZE: usize = 68;
-const ONION_INDEX_ENTRY_SIZE: usize = 20;
-
-const ONION_VERSION_1: u8 = 1;
 
 /// Selector for opening a specific revision in an Onion VFD history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
