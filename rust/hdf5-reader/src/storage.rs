@@ -1339,6 +1339,10 @@ impl BlockLruCore {
         }
     }
 
+    pub(crate) fn contains(&self, block_index: u64) -> bool {
+        self.cache.contains(&block_index)
+    }
+
     pub(crate) fn get_hit(&mut self, block_index: u64) -> Option<Arc<[u8]>> {
         let block = self.cache.get(&block_index).cloned()?;
         self.hits = self.hits.saturating_add(1);
@@ -1516,7 +1520,7 @@ impl BlockCacheStorage {
 
     fn has_any_cached_block(&self, first_block: u64, last_block: u64) -> bool {
         let state = self.state.lock();
-        (first_block..=last_block).any(|idx| state.cache.contains(&idx))
+        (first_block..=last_block).any(|idx| state.lru.contains(idx))
     }
 
     /// Return current cache statistics.
