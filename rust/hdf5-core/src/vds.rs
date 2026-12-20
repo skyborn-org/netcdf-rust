@@ -208,6 +208,30 @@ pub fn has_printf_block_token(path: &str) -> bool {
     false
 }
 
+/// Return `true` when `path` is absolute, rooted (`/` or `\`), or carries a
+/// drive/UNC prefix (e.g. `C:\...`, `C:/...`, `\\server\share`) on any host OS.
+pub fn is_absolute_or_rooted_vds_path(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    std::path::Path::new(path).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+/// Return `true` when `path` contains a `..` parent-directory segment using
+/// either POSIX `/` or Windows `\` separators.
+pub fn has_parent_dir_traversal(path: &str) -> bool {
+    path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 /// Substitute unescaped `%b` tokens in `template` with decimal `block_index`
 /// and unescape `%%` to `%`.
 pub fn expand_vds_block_template(template: &str, block_index: u64) -> Result<String> {

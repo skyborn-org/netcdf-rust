@@ -151,8 +151,22 @@ fn vds_validates_shape_paths_and_extent_mismatch() {
     ];
     assert!(VirtualLayoutSpec::concat_along_axis(&[4, 4], 0, &mismatched_inner, false).is_err());
 
+    for bad_path in [
+        "/abs/a.h5",
+        r"\abs\a.h5",
+        r"C:\abs\a.h5",
+        "C:/abs/a.h5",
+        r"\\server\share\a.h5",
+        "../escape.h5",
+        r"..\escape.h5",
+    ] {
+        let bad_src = vec![VirtualConcatSource::new(bad_path, "/x", vec![2, 4])];
+        assert!(
+            VirtualLayoutSpec::concat_along_axis(&[2, 4], 0, &bad_src, false).is_err(),
+            "expected '{bad_path}' to be rejected when allow_absolute_paths=false"
+        );
+    }
     let abs_src = vec![VirtualConcatSource::new("/abs/a.h5", "/x", vec![2, 4])];
-    assert!(VirtualLayoutSpec::concat_along_axis(&[2, 4], 0, &abs_src, false).is_err());
     assert!(VirtualLayoutSpec::concat_along_axis(&[2, 4], 0, &abs_src, true).is_ok());
 
     assert!(

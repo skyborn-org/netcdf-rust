@@ -415,18 +415,24 @@ impl Dataset {
             }));
         }
         let path = Path::new(source_file);
-        if path.is_absolute() && !self.context.allow_vds_absolute_paths {
+        let is_abs = hdf5_core::vds::is_absolute_or_rooted_vds_path(source_file);
+        if is_abs && !self.context.allow_vds_absolute_paths {
             return Ok(None);
         }
         if let Some(resolver) = self.context.external_link_resolver.as_ref() {
             return resolver.resolve_external_link(source_file);
         }
-        if path.is_absolute() {
-            if !path.exists() {
+        if is_abs {
+            if !path.is_absolute() || !path.exists() {
                 return Ok(None);
             }
             let opts = OpenOptions::default().with_allow_vds_absolute_paths(true);
             return Hdf5File::open_with_options(path, opts).map(Some);
+        }
+        if hdf5_core::vds::has_parent_dir_traversal(source_file) {
+            return Err(Error::InvalidData(format!(
+                "virtual dataset source path must stay within the resolver base directory: {source_file}"
+            )));
         }
         let Some(base_dir) = self.context.base_dir.as_deref() else {
             return Ok(None);

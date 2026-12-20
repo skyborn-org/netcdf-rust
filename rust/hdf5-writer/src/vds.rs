@@ -1,7 +1,6 @@
 //! HDF5 Virtual Dataset (VDS) write-side layout builders and validators.
 
-use std::path::Path;
-
+use hdf5_core::vds::{has_parent_dir_traversal, is_absolute_or_rooted_vds_path};
 pub use hdf5_core::vds::{MissingSourcePolicy, VdsView, VirtualMapping, VirtualSelection};
 use hdf5_core::{has_printf_block_token, UNLIMITED};
 
@@ -214,10 +213,10 @@ impl VirtualLayoutSpec {
         for m in &self.mappings {
             m.validate()
                 .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
-            let is_abs = Path::new(&m.source_file).is_absolute();
-            if is_abs && !self.allow_absolute_paths {
+            let is_abs = is_absolute_or_rooted_vds_path(&m.source_file);
+            if !self.allow_absolute_paths && (is_abs || has_parent_dir_traversal(&m.source_file)) {
                 return Err(Error::InvalidDefinition(format!(
-                    "VDS source path '{}' is absolute; pass allow_absolute_paths=true to permit it",
+                    "VDS source path '{}' is absolute or traverses parent directories; pass allow_absolute_paths=true to permit it",
                     m.source_file
                 )));
             }
