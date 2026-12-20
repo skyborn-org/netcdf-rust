@@ -26,9 +26,13 @@ def test_public_exports() -> None:
 
 
 def test_typing_artifacts_present() -> None:
+    import netcdfx
+
     pkg_dir = pathlib.Path(netcdfrust.__file__).resolve().parent
+    alias_dir = pathlib.Path(netcdfx.__file__).resolve().parent
     assert (pkg_dir / "py.typed").is_file()
     assert (pkg_dir / "_netcdfrust_rs.pyi").is_file()
+    assert (alias_dir / "py.typed").is_file()
 
 
 def test_cli_version_and_info() -> None:
