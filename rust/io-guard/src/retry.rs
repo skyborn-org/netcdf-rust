@@ -15,6 +15,7 @@ const MAX_EINTR_RETRIES: usize = 64;
 
 /// Maximum transfer length passed to a single Unix `pread` call (Linux caps
 /// transfers at `0x7fff_f000`; macOS fails with `EINVAL` for lengths >= 2 GiB).
+#[cfg(any(unix, test))]
 const MAX_PREAD_LEN: usize = 0x7fff_f000;
 
 /// Policy governing retries of transient `EINTR`, `EAGAIN`, and `ESTALE` I/O errors.
