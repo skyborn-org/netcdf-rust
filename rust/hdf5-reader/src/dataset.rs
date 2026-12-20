@@ -6191,6 +6191,7 @@ mod tests {
                 root_object_header_address: Some(0),
                 extension_address: None,
             },
+            driver_info: None,
             chunk_cache: Arc::new(ChunkCache::new(1024, 8)),
             header_cache: Arc::new(Mutex::new(HashMap::new())),
             old_groups: Default::default(),

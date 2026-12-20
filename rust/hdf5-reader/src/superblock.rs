@@ -17,6 +17,137 @@ use crate::symbol_table::SymbolTableEntry;
 /// HDF5 magic bytes: `\x89HDF\r\n\x1a\n`
 pub const HDF5_MAGIC: [u8; 8] = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a];
 
+/// Maximum Driver Information Block payload size accepted by default (1 MiB).
+pub const DEFAULT_MAX_DRIVER_INFO_BYTES: usize = 1024 * 1024;
+
+/// Eight-byte ASCII driver identifier for the HDF5 Family VFD.
+pub const DRIVER_NAME_FAMILY: &[u8; 8] = b"NCSAfami";
+/// Eight-byte ASCII driver identifier for the HDF5 Multi/Split VFD.
+pub const DRIVER_NAME_MULTI: &[u8; 8] = b"NCSAmult";
+
+const DRIVER_INFO_PREFIX_LEN: usize = 16;
+const DRIVER_INFO_VERSION_0: u8 = 0;
+const MULTI_MEM_TYPE_COUNT: usize = 6;
+
+/// HDF5 file memory allocation classes (`H5F_mem_t`, values 1..=6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MemoryType {
+    /// Superblock and driver info metadata (`H5FD_MEM_SUPER`).
+    Super = 1,
+    /// B-tree nodes (`H5FD_MEM_BTREE`).
+    BTree = 2,
+    /// Raw dataset payload (`H5FD_MEM_DRAW`).
+    Draw = 3,
+    /// Global heap collections (`H5FD_MEM_GHEAP`).
+    GHeap = 4,
+    /// Local heap blocks (`H5FD_MEM_LHEAP`).
+    LHeap = 5,
+    /// Object headers (`H5FD_MEM_OHDR`).
+    OHdr = 6,
+}
+
+impl MemoryType {
+    /// All six HDF5 memory classes in specification order.
+    pub const ALL: [MemoryType; MULTI_MEM_TYPE_COUNT] = [
+        MemoryType::Super,
+        MemoryType::BTree,
+        MemoryType::Draw,
+        MemoryType::GHeap,
+        MemoryType::LHeap,
+        MemoryType::OHdr,
+    ];
+
+    fn from_raw(value: u8, fallback: MemoryType) -> Result<Self> {
+        match value {
+            0 => Ok(fallback),
+            1 => Ok(MemoryType::Super),
+            2 => Ok(MemoryType::BTree),
+            3 => Ok(MemoryType::Draw),
+            4 => Ok(MemoryType::GHeap),
+            5 => Ok(MemoryType::LHeap),
+            6 => Ok(MemoryType::OHdr),
+            other => Err(Error::InvalidData(format!(
+                "invalid HDF5 multi-file memory type mapping {other}"
+            ))),
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            MemoryType::Super => 0,
+            MemoryType::BTree => 1,
+            MemoryType::Draw => 2,
+            MemoryType::GHeap => 3,
+            MemoryType::LHeap => 4,
+            MemoryType::OHdr => 5,
+        }
+    }
+}
+
+/// One unique backing file entry from a `NCSAmult` driver info block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiFileMember {
+    /// Effective HDF5 memory class owning this backing file.
+    pub memory_type: MemoryType,
+    /// Starting virtual address mapped to byte 0 of this backing file.
+    pub start_address: u64,
+    /// End-of-allocated address recorded for this backing file.
+    pub eoa: u64,
+    /// NUL-terminated template string from the driver info block (e.g. `"%s-m.h5"`).
+    pub name_template: String,
+}
+
+/// Parsed payload of an HDF5 Superblock v0/v1 Driver Information Block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverInfo {
+    /// `H5FD_FAMILY` (`NCSAfami`): uniform member file size in bytes.
+    Family { member_size: u64 },
+    /// `H5FD_MULTI` / `H5FD_SPLIT` (`NCSAmult`): memory-class routing table and members.
+    Multi {
+        /// Effective target memory class for each of the 6 `MemoryType` classes.
+        member_map: [MemoryType; MULTI_MEM_TYPE_COUNT],
+        /// Unique member definitions in specification order (`SUPER`..=`OHDR`).
+        members: Vec<MultiFileMember>,
+    },
+}
+
+impl DriverInfo {
+    /// Returns `true` when this `NCSAmult` mapping represents a split file layout
+    /// (raw data isolated in one member and all five metadata classes in another).
+    pub fn is_split(&self) -> bool {
+        let DriverInfo::Multi {
+            member_map,
+            members,
+        } = self
+        else {
+            return false;
+        };
+        if members.len() != 2 {
+            return false;
+        }
+        let [meta, btree, raw, gheap, lheap, ohdr] = *member_map;
+        // `H5FD_split_populate_config` maps both `DRAW` and `GHEAP` to the raw
+        // member; also accept layouts that keep `GHEAP` with metadata.
+        meta != raw
+            && btree == meta
+            && lheap == meta
+            && ohdr == meta
+            && (gheap == raw || gheap == meta)
+    }
+}
+
+/// Parsed Superblock v0/v1 Driver Information Block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverInfoBlock {
+    /// Block format version (specification defines version `0`).
+    pub version: u8,
+    /// Raw 8-byte ASCII driver identifier (not NUL-terminated).
+    pub driver_name: [u8; 8],
+    /// Parsed driver-specific metadata.
+    pub info: DriverInfo,
+}
+
 /// Parsed HDF5 superblock.
 #[derive(Debug, Clone)]
 pub struct Superblock {
@@ -224,6 +355,169 @@ impl Superblock {
             .as_ref()
             .and_then(|e| e.local_heap_address())
     }
+
+    /// Returns `true` if this v0/v1 superblock points to a Driver Information Block.
+    pub fn has_driver_info(&self) -> bool {
+        self.version <= 1
+            && !Cursor::is_undefined_offset(self.driver_info_address, self.offset_size)
+    }
+
+    /// Parse the Superblock v0/v1 Driver Information Block from `OffsetStorage`-aligned storage.
+    ///
+    /// Returns `Ok(None)` when the superblock has no driver info address (all v2/v3 files
+    /// and v0/v1 files whose `driver_info_address` is undefined). Unknown driver names
+    /// return [`Error::UnsupportedEncoding`] naming the driver.
+    pub fn parse_driver_info(&self, storage: &dyn Storage) -> Result<Option<DriverInfoBlock>> {
+        self.parse_driver_info_with_limit(storage, DEFAULT_MAX_DRIVER_INFO_BYTES)
+    }
+
+    /// Parse the Driver Information Block with an explicit payload size ceiling.
+    pub fn parse_driver_info_with_limit(
+        &self,
+        storage: &dyn Storage,
+        max_payload_bytes: usize,
+    ) -> Result<Option<DriverInfoBlock>> {
+        if !self.has_driver_info() {
+            return Ok(None);
+        }
+        let prefix = storage.read_range(self.driver_info_address, DRIVER_INFO_PREFIX_LEN)?;
+        let mut cursor = Cursor::new(prefix.as_ref());
+        let version = cursor.read_u8()?;
+        if version != DRIVER_INFO_VERSION_0 {
+            return Err(Error::InvalidData(format!(
+                "unsupported HDF5 driver info block version {version}"
+            )));
+        }
+        let _reserved = cursor.read_bytes(3)?;
+        let payload_len = u64_to_usize(u64::from(cursor.read_u32_le()?))?;
+        if payload_len > max_payload_bytes {
+            return Err(Error::ResourceLimit(format!(
+                "driver info block size {payload_len} exceeds limit {max_payload_bytes}"
+            )));
+        }
+        let name_slice = cursor.read_bytes(8)?;
+        let driver_name: [u8; 8] = name_slice
+            .try_into()
+            .map_err(|_| Error::InvalidData("truncated driver info name".into()))?;
+
+        let payload_addr = self
+            .driver_info_address
+            .checked_add(u64::try_from(DRIVER_INFO_PREFIX_LEN).unwrap_or(16))
+            .ok_or(Error::OffsetOutOfBounds(self.driver_info_address))?;
+
+        let info = if &driver_name == DRIVER_NAME_FAMILY {
+            let payload = storage.read_range(payload_addr, payload_len)?;
+            parse_family_driver_info(payload.as_ref())?
+        } else if &driver_name == DRIVER_NAME_MULTI {
+            let payload = storage.read_range(payload_addr, payload_len)?;
+            parse_multi_driver_info(payload.as_ref())?
+        } else {
+            let printable = format_driver_name(&driver_name);
+            return Err(Error::UnsupportedEncoding(format!(
+                "HDF5 file driver '{printable}' is not supported"
+            )));
+        };
+
+        Ok(Some(DriverInfoBlock {
+            version,
+            driver_name,
+            info,
+        }))
+    }
+}
+
+fn format_driver_name(raw: &[u8; 8]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = raw.get(..end).unwrap_or(raw);
+    let mut out = String::with_capacity(slice.len());
+    for &byte in slice {
+        if byte.is_ascii_graphic() || byte == b' ' {
+            out.push(char::from(byte));
+        } else {
+            out.push('?');
+        }
+    }
+    out
+}
+
+fn parse_family_driver_info(payload: &[u8]) -> Result<DriverInfo> {
+    if payload.len() < 8 {
+        return Err(Error::InvalidData(format!(
+            "family driver info payload too short: need 8 bytes, got {}",
+            payload.len()
+        )));
+    }
+    let mut cursor = Cursor::new(payload);
+    let member_size = cursor.read_u64_le()?;
+    if member_size == 0 {
+        return Err(Error::InvalidData(
+            "family driver member size must be greater than zero".into(),
+        ));
+    }
+    Ok(DriverInfo::Family { member_size })
+}
+
+fn parse_multi_driver_info(payload: &[u8]) -> Result<DriverInfo> {
+    if payload.len() < 8 {
+        return Err(Error::InvalidData(format!(
+            "multi driver info payload too short: need at least 8 bytes, got {}",
+            payload.len()
+        )));
+    }
+    let mut cursor = Cursor::new(payload);
+    let raw_map = cursor.read_bytes(MULTI_MEM_TYPE_COUNT)?;
+    let _reserved = cursor.read_bytes(2)?;
+
+    let mut member_map = [MemoryType::Super; MULTI_MEM_TYPE_COUNT];
+    let mut seen = [false; MULTI_MEM_TYPE_COUNT];
+    let mut unique_types = Vec::with_capacity(MULTI_MEM_TYPE_COUNT);
+    for (idx, (&raw, &default_mt)) in raw_map.iter().zip(MemoryType::ALL.iter()).enumerate() {
+        let mapped = MemoryType::from_raw(raw, default_mt)?;
+        if let Some(slot) = member_map.get_mut(idx) {
+            *slot = mapped;
+        }
+        let m_idx = mapped.index();
+        if let Some(flag) = seen.get_mut(m_idx) {
+            if !*flag {
+                *flag = true;
+                unique_types.push(mapped);
+            }
+        }
+    }
+
+    let mut ranges = Vec::with_capacity(unique_types.len());
+    for _ in &unique_types {
+        let start_address = cursor.read_u64_le()?;
+        let eoa = cursor.read_u64_le()?;
+        ranges.push((start_address, eoa));
+    }
+
+    let mut members = Vec::with_capacity(unique_types.len());
+    for (memory_type, (start_address, eoa)) in unique_types.into_iter().zip(ranges) {
+        let start_pos = cursor.position();
+        let name_template = cursor.read_null_terminated_string()?;
+        if name_template.is_empty() {
+            return Err(Error::InvalidData(
+                "multi driver member name template must not be empty".into(),
+            ));
+        }
+        let name_len_with_nul = cursor.position().saturating_sub(start_pos);
+        let pad = (8u64.saturating_sub(name_len_with_nul & 7)) & 7;
+        if pad > 0 {
+            cursor.skip(u64_to_usize(pad)?)?;
+        }
+        members.push(MultiFileMember {
+            memory_type,
+            start_address,
+            eoa,
+            name_template,
+        });
+    }
+
+    Ok(DriverInfo::Multi {
+        member_map,
+        members,
+    })
 }
 
 /// Search for the HDF5 magic bytes. Per spec, the superblock can appear at

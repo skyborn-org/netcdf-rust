@@ -2104,6 +2104,7 @@ impl From<NcOpenOptions> for hdf5_reader::OpenOptions {
             retry_policy: options.retry_policy,
             strict_snapshot: options.strict_snapshot,
             cache_advice: options.cache_advice,
+            legacy_fletcher32_fallback: false,
         }
     }
 }

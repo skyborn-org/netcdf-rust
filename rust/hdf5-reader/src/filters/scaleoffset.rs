@@ -125,7 +125,9 @@ fn decompress_inner(
         .ok_or_else(|| filter_error("scaleoffset datatype width overflowed"))?;
 
     if params.class == CLASS_FLOAT && params.scale_type == SCALE_FLOAT_ESCALE {
-        return Err(Error::UnsupportedFilter("scaleoffset float E-scale".into()));
+        return Err(Error::UnsupportedFilter(
+            "scaleoffset float E-scale (unimplemented in upstream HDF5 H5Zscaleoffset.c)".into(),
+        ));
     }
 
     if params.scale_type != SCALE_FLOAT_DSCALE
@@ -386,7 +388,9 @@ fn postprocess_floats(
     minval: u64,
 ) -> Result<()> {
     if params.scale_type != SCALE_FLOAT_DSCALE {
-        return Err(Error::UnsupportedFilter("scaleoffset float E-scale".into()));
+        return Err(Error::UnsupportedFilter(
+            "scaleoffset float E-scale (unimplemented in upstream HDF5 H5Zscaleoffset.c)".into(),
+        ));
     }
 
     let scale = 10f64.powi(params.scale_factor);
