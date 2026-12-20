@@ -69,14 +69,17 @@ virtualizarr = ["virtualizarr>=2.0", "zarr>=3.0"]
 [project.entry-points."xarray.backends"]
 netcdf-rust = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
 netcdfrust = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
+netcdfx = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
 
 [project.scripts]
 netcdf-rust = "netcdfrust.cli:main"
+netcdfx = "netcdfrust.cli:main"
 
 [tool.maturin]
 module-name = "netcdfrust._netcdfrust_rs"
 manifest-path = "rust/netcdf-rust-py/Cargo.toml"
 python-source = "src"
+python-packages = ["netcdfrust", "netcdfx"]
 strip = true
 exclude = [
     "docs/**",
@@ -110,7 +113,7 @@ select = ["E", "F", "W", "UP", "TID251"]
 ignore = ["E501"]
 
 # Heavy optional dependencies must stay lazy in the import-light entry modules
-# (`import netcdfrust` and `netcdf-rust --version` must not import them).
+# (`import netcdfrust`, `import netcdfx`, and `netcdf-rust`/`netcdfx --version` must not import them).
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "numpy".msg = "Import numpy lazily inside functions in __init__.py / cli.py (startup hygiene)."
 "xarray".msg = "Import xarray lazily inside functions in __init__.py / cli.py (startup hygiene)."
@@ -130,7 +133,7 @@ ignore = ["E501"]
 
 [tool.mypy]
 python_version = "3.10"
-files = ["src/netcdfrust"]
+files = ["src/netcdfrust", "src/netcdfx"]
 warn_unused_ignores = true
 warn_redundant_casts = true
 show_error_codes = true

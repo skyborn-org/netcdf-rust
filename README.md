@@ -47,9 +47,9 @@
 ## Highlights
 
 - **Zero C runtime dependencies & PEP 561 typed**: Self-contained prebuilt wheels (`4.98 MiB` wheel, `4.72 MiB` gzipped stripped `.so` on Linux `x86_64`) for **Linux (`manylinux2014 x86_64 / aarch64`)**, **macOS (`arm64 / x86_64`)**, and **Windows (`win_amd64`)** across **Python `3.10–3.15` and free-threaded `3.14t`**. Requires only `numpy` and `xarray`, ships `py.typed` and `_netcdfrust_rs.pyi` stubs, and passes `ldd` / `otool -L` zero-C checks via `netcdfrust.doctor()`.
-- **Lazy imports & GIL-free parallel I/O**: `import netcdfrust` and `netcdf-rust --version` do not import NumPy or xarray. Heavy reads release the Python GIL and decode HDF5 chunks concurrently via Rayon without `libhdf5` global mutex serialization, supporting `auto`, `file` (`pread`/`seek_read`), `mmap`, `block_cache`, and zero-copy in-memory `bytes` storage modes.
+- **Lazy imports & GIL-free parallel I/O**: `import netcdfrust`, `import netcdfx`, `netcdf-rust --version`, and `netcdfx --version` do not import NumPy or xarray. Heavy reads release the Python GIL and decode HDF5 chunks concurrently via Rayon without `libhdf5` global mutex serialization, supporting `auto`, `file` (`pread`/`seek_read`), `mmap`, `block_cache`, and zero-copy in-memory `bytes` storage modes.
 - **Full format & pure-Rust codec stack**: Reads and writes Classic `CDF-1`, `CDF-2` (64-bit offset), `CDF-5` (64-bit data), `NETCDF4`, and `NETCDF4_CLASSIC` with pure-Rust `Deflate`, `Shuffle`, `Fletcher32`, `Zstd`, `LZ4`, `Blosc1`/`Blosc2`, `Bitshuffle`, `BZip2`, `SZIP`/CCSDS, `N-Bit`, and `ScaleOffset` codecs, plus `BitGroom` / `GranularBitRound` / `BitRound` quantization and cloud-optimized paged file-space allocation.
-- **Drop-in `xarray`, `DataTree` & `netCDF4` compatibility**: Registers `engine="netcdf-rust"` (alias `"netcdfrust"`) via `xarray.backends` entrypoints alongside `open_mfdataset`, `open_datatree`, `open_mfdatatree` (with optional coalesced Dask HLG fusion), and a `netCDF4`-style `compat` API (`Dataset`, `Group`, `MFDataset`, `createCompoundType`, `createEnumType`, `createVLType`, `num2date`/`date2num`, `chartostring`/`stringtoarr`).
+- **Drop-in `xarray`, `DataTree` & `netCDF4` compatibility**: Registers `engine="netcdf-rust"` (aliases `"netcdfrust"`, `"netcdfx"`) via `xarray.backends` entrypoints alongside `open_mfdataset`, `open_datatree`, `open_mfdatatree` (with optional coalesced Dask HLG fusion), and a `netCDF4`-style `compat` API (`Dataset`, `Group`, `MFDataset`, `createCompoundType`, `createEnumType`, `createVLType`, `num2date`/`date2num`, `chartostring`/`stringtoarr`).
 - **Zero-copy Arrow, Parquet/GeoParquet, Polars, DuckDB & DLPack**: Streams bounded-memory Arrow C Stream / C Data capsules (`to_arrow_stream`, `to_arrow_table`), atomic Parquet / GeoParquet exports (`to_parquet`), `polars.DataFrame` ingestion (`to_polars`), zero-copy SQL views (`register_duckdb`), and DLPack v1.0 / PEP 3118 CPU tensors (`read_tensor`, `read_dlpack`, `to_dlpack_capsule`).
 - **Cloud range reads, VirtualiZarr v2, Kerchunk & Icechunk**: Streams over `http://`, `https://`, `s3://`, `gs://`, `az://`, `obstore`, `fsspec`, and custom `read_range` adapters (`open_remote`, `RemoteRangeConfig`). Extracts metadata-only manifests without reading payloads via `chunk_manifest`, `to_kerchunk_refs`, `scan_manifests_parallel`, `NetcdfRustVirtualiZarrParser`, `build_zarr_v3_codecs`, and `commit_to_icechunk`.
 - **Transparent compressed streams & archives**: Opens `.nc.gz`, `.nc.zst`, random-access Zstd Seekable Format, ZIP32/ZIP64 (`STORE` / `DEFLATE`), TAR (`USTAR` / `PAX` / `GNU`), and `.tar.gz`/`.tar.zst` archives directly through magic-byte detection with bounded decompression limits.
@@ -105,10 +105,10 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
 ### `xarray`, `DataTree` & Writing
 
 ```python
-import netcdfrust as ncr
+import netcdfrust as ncr  # or concise alias: import netcdfx as ncr
 import xarray as xr
 
-# Drop-in xarray backend (also registered under engine="netcdfrust")
+# Drop-in xarray backend (also registered under engine="netcdfrust" and engine="netcdfx")
 with xr.open_dataset("sample.nc", engine="netcdf-rust") as ds:
     t2m = ds["t2m"].isel(time=slice(0, 12)).load()
 
@@ -250,6 +250,7 @@ diag = ncr.doctor()
 
 ```bash
 # Inspect, dump, compile, diff, and CF-check (ncdump / ncgen / nccopy / nco parity)
+# All commands are also available via the concise `netcdfx` CLI alias.
 netcdf-rust info sample.nc --values
 netcdf-rust stats sample.nc -v t2m --json
 netcdf-rust dump sample.nc -s -h
