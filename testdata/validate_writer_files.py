@@ -7,78 +7,90 @@ Usage: validate_writer_files.py <dir>
 produced, plus the files themselves. Each file is opened with netCDF4-python
 (kind "netcdf") or h5py (kind "hdf5") -- both backed by the canonical C
 libraries -- and every dimension, variable/dataset, attribute, filter, layout,
-and dimension-scale attachment listed in the manifest is verified. Exits
-nonzero with a readable diff on any mismatch.
-
-Manifest schema (informal):
-{
-  "files": [
-    {
-      "path": "cdf1_single_record.nc",
-      "kind": "netcdf",
-      "data_model": "NETCDF3_CLASSIC",
-      "dimensions": [{"name": "time", "size": 3, "unlimited": true}, ...],
-      "groups": ["forecast"],                       # optional
-      "attributes": {"title": "..."},               # optional, global
-      "variables": [
-        {
-          "name": "temp",                           # may be "group/temp"
-          "dtype": "f4",                            # numpy dtype string
-          "shape": [2, 3],
-          "dimensions": ["y", "x"],
-          "values": [280.0, ...],                   # flattened, exactly one of
-          "strings": ["a", "b"],                    #   values/strings/
-          "char_strings": ["ab", "cd"],             #   char_strings/vlen
-          "vlen": [[1, 2], [3]],
-          "attributes": {"units": "K"}              # optional
-        }
-      ],
-      "scales": [                                   # optional, NC4 only
-        {"variable": "temp", "dim_index": 0, "scale": "time"}
-      ]
-    },
-    {
-      "path": "layouts.h5",
-      "kind": "hdf5",
-      "groups": ["outer/inner"],                    # optional
-      "attributes": {...},                          # optional, root group
-      "datasets": [
-        {
-          "name": "grid",
-          "dtype": "<i4",                           # or "str" for vlen str
-          "shape": [4, 5],
-          "maxshape": [null, 5],                    # optional, null=unlimited
-          "layout": "chunked",                      # optional
-          "chunks": [2, 5],                         # optional
-          "filters": {"deflate": 6, "shuffle": true, "fletcher32": true},
-          "fillvalue": -1,                          # optional
-          "values": [...],                          # as for variables
-          "attributes": {...}
-        }
-      ]
-    }
-  ]
-}
+fill mode, UDT payload, superblock EOF address, and dimension-scale attachment
+listed in the manifest is verified. Optional CLI tools (ncdump, h5dump, h5ls,
+h5stat) and xarray are invoked when available and skipped gracefully when
+absent; non-zero exits fail hard.
 """
 
+from __future__ import annotations
+
 import json
+import os
+import shutil
+import struct
+import subprocess
 import sys
 import traceback
 from pathlib import Path
 
 import numpy as np
 
-failures = []
+HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+failures: list[str] = []
 
 
 def fail(path, what, expected, actual):
     failures.append(f"{path}: {what}\n    expected: {expected!r}\n    actual:   {actual!r}")
 
 
+def _run_cli_tool(path, args, *, check_stderr=False):
+    exe = shutil.which(args[0])
+    if exe is None:
+        return None
+    proc = subprocess.run([exe, *args[1:]], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        fail(
+            path,
+            f"{args[0]} exited with {proc.returncode}",
+            0,
+            f"stdout={proc.stdout.strip()!r} stderr={proc.stderr.strip()!r}",
+        )
+        return None
+    if check_stderr and proc.stderr.strip():
+        fail(path, f"{args[0]} emitted stderr", "", proc.stderr.strip())
+    return proc.stdout
+
+
+def _read_hdf5_eof_address(path: Path) -> int | None:
+    raw = path.read_bytes()
+    if len(raw) < 48 or raw[:8] != HDF5_MAGIC:
+        return None
+    ver = raw[8]
+    if ver in (0, 1):
+        off_sz = raw[13]
+        len_sz = raw[14]
+        base_pos = 24
+        eof_pos = base_pos + off_sz * 2
+        if off_sz == 8 and eof_pos + 8 <= len(raw) and len_sz in (4, 8):
+            return int(struct.unpack_from("<Q", raw, eof_pos)[0])
+        if off_sz == 4 and eof_pos + 4 <= len(raw):
+            return int(struct.unpack_from("<I", raw, eof_pos)[0])
+    elif ver in (2, 3):
+        off_sz = raw[9]
+        eof_pos = 12 + off_sz * 2
+        if off_sz == 8 and eof_pos + 8 <= len(raw):
+            return int(struct.unpack_from("<Q", raw, eof_pos)[0])
+        if off_sz == 4 and eof_pos + 4 <= len(raw):
+            return int(struct.unpack_from("<I", raw, eof_pos)[0])
+    return None
+
+
+def _check_hdf5_eof(path: Path, entry: dict) -> None:
+    if entry.get("check_eof") is False:
+        return
+    eof = _read_hdf5_eof_address(path)
+    if eof is None:
+        return
+    size = os.path.getsize(path)
+    if size != eof:
+        fail(path, "file size != superblock.eof_address", eof, size)
+
+
 def normalize_attr(value):
     """Normalize an attribute value read by netCDF4/h5py for comparison."""
     if isinstance(value, bytes):
-        return value.decode("utf-8")
+        return value.decode("utf-8", errors="replace")
     if isinstance(value, np.ndarray):
         if value.dtype.kind in ("S", "U", "O"):
             return [normalize_attr(v) for v in value.tolist()]
@@ -103,8 +115,6 @@ def attrs_equal(expected, actual):
         a = np.float64(actual)
         if np.isnan(e) and np.isnan(a):
             return True
-        # Attribute floats may be stored at f32 precision; compare at the
-        # coarser precision of the two.
         return e == a or np.float32(e) == np.float32(a)
     return expected == actual
 
@@ -120,6 +130,19 @@ def check_attributes(path, owner, expected_attrs, read_attr):
             fail(path, f"{owner}: attribute {name!r} mismatch", expected, normalize_attr(actual))
 
 
+def _compare_float_arrays(path, owner, expected, actual, spec):
+    rtol = float(spec.get("rtol", 0.0))
+    atol = float(spec.get("atol", 0.0))
+    if expected.shape != actual.shape:
+        fail(path, f"{owner}: shape mismatch", expected.shape, actual.shape)
+        return
+    if rtol == 0.0 and atol == 0.0:
+        if not np.array_equal(expected, actual, equal_nan=True):
+            fail(path, f"{owner}: data mismatch", expected.tolist(), actual.tolist())
+    elif not np.allclose(actual, expected, rtol=rtol, atol=atol, equal_nan=True):
+        fail(path, f"{owner}: data mismatch (rtol={rtol}, atol={atol})", expected.tolist(), actual.tolist())
+
+
 def check_values(path, owner, spec, data):
     """Compare dataset/variable payload against the manifest spec."""
     if "values" in spec:
@@ -129,23 +152,22 @@ def check_values(path, owner, spec, data):
             return
         actual = actual.ravel()
         if actual.dtype.kind in ("i", "u"):
-            # Compare integers as Python ints. Building the expected array by
-            # inferring a dtype first (which yields float64 for large values)
-            # and casting to the actual dtype cannot represent the full 64-bit
-            # range exactly, so u64::MAX would round to 0 -- and NumPy changed
-            # that out-of-range cast behaviour between releases.
             actual_list = [int(v) for v in actual.tolist()]
             expected_list = [int(v) for v in spec["values"]]
             if expected_list != actual_list:
                 fail(path, f"{owner}: data mismatch", expected_list, actual_list)
+        elif actual.dtype.kind == "f":
+            expected = np.asarray(spec["values"], dtype=actual.dtype).ravel()
+            _compare_float_arrays(path, owner, expected, actual, spec)
         else:
             expected = np.asarray(spec["values"], dtype=actual.dtype).ravel()
-            if expected.shape != actual.shape or not np.array_equal(
-                expected, actual, equal_nan=True
-            ):
+            if expected.shape != actual.shape or not np.array_equal(expected, actual):
                 fail(path, f"{owner}: data mismatch", expected.tolist(), actual.tolist())
     elif "strings" in spec:
-        actual = [v.decode("utf-8") if isinstance(v, bytes) else str(v) for v in np.asarray(data, dtype=object).ravel()]
+        actual = [
+            v.decode("utf-8") if isinstance(v, bytes) else str(v)
+            for v in np.asarray(data, dtype=object).ravel()
+        ]
         if actual != spec["strings"]:
             fail(path, f"{owner}: string data mismatch", spec["strings"], actual)
     elif "char_strings" in spec:
@@ -160,10 +182,32 @@ def check_values(path, owner, spec, data):
         actual = [np.asarray(v).tolist() for v in np.asarray(data, dtype=object).ravel()]
         if actual != spec["vlen"]:
             fail(path, f"{owner}: vlen data mismatch", spec["vlen"], actual)
+    elif "opaque_hex" in spec:
+        actual = [bytes(v).hex() for v in np.asarray(data, dtype=object).ravel()]
+        expected = [s.lower() for s in spec["opaque_hex"]]
+        if actual != expected:
+            fail(path, f"{owner}: opaque payload mismatch", expected, actual)
+    elif "compound_rows" in spec:
+        arr = np.asarray(data).ravel()
+        expected_rows = spec["compound_rows"]
+        if len(arr) != len(expected_rows):
+            fail(path, f"{owner}: compound row count", len(expected_rows), len(arr))
+            return
+        for idx, (row, exp) in enumerate(zip(arr, expected_rows)):
+            for field, exp_val in exp.items():
+                got_val = normalize_attr(row[field])
+                if not attrs_equal(exp_val, got_val):
+                    fail(path, f"{owner}[{idx}].{field}", exp_val, got_val)
+    elif "array_values" in spec:
+        actual = np.asarray(data)
+        expected = np.asarray(spec["array_values"], dtype=actual.dtype)
+        if actual.dtype.kind == "f":
+            _compare_float_arrays(path, owner, expected, actual, spec)
+        elif not np.array_equal(expected, actual):
+            fail(path, f"{owner}: array data mismatch", expected.tolist(), actual.tolist())
 
 
 def resolve_nc_group(ds, name):
-    """Split "a/b/var" into the owning netCDF4 group and the leaf name."""
     parts = name.split("/")
     group = ds
     for part in parts[:-1]:
@@ -171,8 +215,41 @@ def resolve_nc_group(ds, name):
     return group, parts[-1]
 
 
-def validate_netcdf(path, entry):
+def _check_xarray_roundtrip(path: Path, entry: dict) -> None:
+    if not entry.get("xarray_check"):
+        return
+    try:
+        import xarray as xr
+    except ImportError:
+        return
+    group = entry.get("xarray_group")
+    with xr.open_dataset(path, engine="netcdf4", group=group) as ds:
+        for spec in entry.get("variables", []):
+            leaf = spec["name"].split("/")[-1]
+            if group is None and "/" in spec["name"]:
+                continue
+            if leaf not in ds.variables:
+                fail(path, f"xarray missing variable {leaf!r}", leaf, "<absent>")
+                continue
+            if "shape" in spec and list(ds[leaf].shape) != spec["shape"]:
+                fail(path, f"xarray variable {leaf!r} shape", spec["shape"], list(ds[leaf].shape))
+
+
+def validate_netcdf(path: Path, entry: dict) -> None:
     import netCDF4
+
+    _check_hdf5_eof(path, entry)
+
+    if entry.get("cli_checks", True):
+        if entry.get("data_model", "").startswith("NETCDF4"):
+            ncdump_out = _run_cli_tool(path, ["ncdump", "-s", "-h", str(path)])
+            _run_cli_tool(path, ["h5dump", "-p", "-H", str(path)])
+        else:
+            ncdump_out = _run_cli_tool(path, ["ncdump", "-h", str(path)])
+        if ncdump_out is not None:
+            for token in entry.get("ncdump_contains", []):
+                if token not in ncdump_out:
+                    fail(path, f"ncdump output missing {token!r}", token, ncdump_out[:400])
 
     ds = netCDF4.Dataset(path, "r")
     ds.set_auto_maskandscale(False)
@@ -198,6 +275,11 @@ def validate_netcdf(path, entry):
             except KeyError:
                 fail(path, f"missing group {group!r}", group, "<absent>")
 
+        if "var_order" in entry:
+            actual_order = list(ds.variables.keys())
+            if actual_order != entry["var_order"]:
+                fail(path, "variable creation order mismatch", entry["var_order"], actual_order)
+
         check_attributes(path, "global", entry.get("attributes", {}), lambda n: ds.getncattr(n))
 
         for spec in entry.get("variables", []):
@@ -211,13 +293,15 @@ def validate_netcdf(path, entry):
             if "dtype" in spec:
                 expected_dtype = spec["dtype"]
                 actual_dtype = "str" if var.dtype is str else np.dtype(var.dtype).str.lstrip("<>=|")
-                if expected_dtype not in (actual_dtype, np.dtype(var.dtype).str if var.dtype is not str else "str"):
+                raw_dtype = "str" if var.dtype is str else np.dtype(var.dtype).str
+                if expected_dtype not in (actual_dtype, raw_dtype):
                     fail(path, f"variable {spec['name']!r} dtype", expected_dtype, actual_dtype)
             if "shape" in spec and list(var.shape) != spec["shape"]:
                 fail(path, f"variable {spec['name']!r} shape", spec["shape"], list(var.shape))
             if "dimensions" in spec and list(var.dimensions) != spec["dimensions"]:
                 fail(path, f"variable {spec['name']!r} dimensions", spec["dimensions"], list(var.dimensions))
-            check_values(path, f"variable {spec['name']!r}", spec, var[...])
+            if spec.get("check_values", True):
+                check_values(path, f"variable {spec['name']!r}", spec, var[...])
             check_attributes(
                 path,
                 f"variable {spec['name']!r}",
@@ -229,10 +313,21 @@ def validate_netcdf(path, entry):
 
     if entry.get("scales"):
         validate_scales(path, entry["scales"])
+    _check_xarray_roundtrip(path, entry)
 
 
-def validate_scales(path, checks):
-    import h5py
+def validate_scales(path: Path, checks: list[dict]) -> None:
+    try:
+        import h5py
+    except ImportError:
+        out = _run_cli_tool(path, ["h5dump", "-p", "-H", str(path)])
+        if out is None:
+            return
+        for check in checks:
+            scale_leaf = check["scale"].split("/")[-1]
+            if scale_leaf not in out:
+                fail(path, f"h5dump missing scale {check['scale']!r}", scale_leaf, "<absent>")
+        return
 
     with h5py.File(path, "r") as f:
         for check in checks:
@@ -252,8 +347,14 @@ def validate_scales(path, checks):
                 )
 
 
-def validate_hdf5(path, entry):
+def validate_hdf5(path: Path, entry: dict) -> None:
     import h5py
+
+    _check_hdf5_eof(path, entry)
+    if entry.get("cli_checks", True):
+        _run_cli_tool(path, ["h5dump", "-pH", str(path)])
+        _run_cli_tool(path, ["h5ls", "-r", str(path)])
+        _run_cli_tool(path, ["h5stat", str(path)])
 
     with h5py.File(path, "r") as f:
         for group in entry.get("groups", []):
@@ -276,9 +377,17 @@ def validate_hdf5(path, entry):
             ds = f[name]
             if "dtype" in spec:
                 if spec["dtype"] == "str":
-                    ok = h5py.check_string_dtype(ds.dtype) is not None
-                    if not ok:
+                    if h5py.check_string_dtype(ds.dtype) is None:
                         fail(path, f"dataset {name!r} dtype", "str", str(ds.dtype))
+                elif spec["dtype"] == "enum":
+                    if h5py.check_enum_dtype(ds.dtype) is None:
+                        fail(path, f"dataset {name!r} dtype", "enum", str(ds.dtype))
+                elif spec["dtype"] == "opaque":
+                    if ds.dtype.kind != "V":
+                        fail(path, f"dataset {name!r} dtype", "opaque(V)", str(ds.dtype))
+                elif spec["dtype"] == "compound":
+                    if ds.dtype.names is None:
+                        fail(path, f"dataset {name!r} dtype", "compound", str(ds.dtype))
                 elif str(ds.dtype) != str(np.dtype(spec["dtype"])):
                     fail(path, f"dataset {name!r} dtype", str(np.dtype(spec["dtype"])), str(ds.dtype))
             if "shape" in spec and list(ds.shape) != spec["shape"]:
@@ -297,6 +406,16 @@ def validate_hdf5(path, entry):
                 }.get(plist.get_layout(), "unknown")
                 if layout != spec["layout"]:
                     fail(path, f"dataset {name!r} layout", spec["layout"], layout)
+            if "fill_time" in spec:
+                plist = ds.id.get_create_plist()
+                ft_map = {
+                    h5py.h5d.FILL_TIME_NEVER: "never",
+                    h5py.h5d.FILL_TIME_IFSET: "ifset",
+                    h5py.h5d.FILL_TIME_ALLOC: "always",
+                }
+                actual_ft = ft_map.get(plist.get_fill_time(), "unknown")
+                if actual_ft != spec["fill_time"]:
+                    fail(path, f"dataset {name!r} fill_time", spec["fill_time"], actual_ft)
             if "chunks" in spec and (ds.chunks is None or list(ds.chunks) != spec["chunks"]):
                 fail(path, f"dataset {name!r} chunks", spec["chunks"], None if ds.chunks is None else list(ds.chunks))
             filters = spec.get("filters")
@@ -317,8 +436,12 @@ def validate_hdf5(path, entry):
                 actual = ds.fillvalue
                 if not attrs_equal(spec["fillvalue"], actual):
                     fail(path, f"dataset {name!r} fillvalue", spec["fillvalue"], normalize_attr(actual))
-            check_values(path, f"dataset {name!r}", spec, ds[...] if ds.shape != () else ds[()])
+            if spec.get("check_values", True):
+                check_values(path, f"dataset {name!r}", spec, ds[...] if ds.shape != () else ds[()])
             check_attributes(path, f"dataset {name!r}", spec.get("attributes", {}), lambda n, d=ds: d.attrs[n])
+
+    if entry.get("scales"):
+        validate_scales(path, entry["scales"])
 
 
 def main():
@@ -330,7 +453,7 @@ def main():
     if not manifest_path.is_file():
         print(f"manifest not found: {manifest_path}", file=sys.stderr)
         return 2
-    manifest = json.loads(manifest_path.read_text())
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     checked = 0
     for entry in manifest["files"]:
@@ -345,7 +468,7 @@ def main():
                 validate_hdf5(path, entry)
             else:
                 fail(entry["path"], "unknown kind", "netcdf|hdf5", entry["kind"])
-        except Exception as exc:  # noqa: BLE001 - a crash while opening IS the finding
+        except Exception as exc:  # noqa: BLE001
             detail = f"{exc}\n{traceback.format_exc()}"
             fail(entry["path"], f"reference library raised {type(exc).__name__}", "clean open/read", detail)
         checked += 1

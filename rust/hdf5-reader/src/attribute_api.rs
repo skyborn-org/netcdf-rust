@@ -484,6 +484,7 @@ pub(crate) fn collect_raw_attributes(
         context.superblock.offset_size,
         context.superblock.length_size,
         Some(context.filter_registry.as_ref()),
+        context.security_limits.max_attrs_per_object,
     )?;
     raw.extend(capture.finish().attributes);
 
@@ -514,25 +515,36 @@ pub(crate) fn collect_attribute_messages_storage(
     offset_size: u8,
     length_size: u8,
     filter_registry: Option<&FilterRegistry>,
+    max_attrs: usize,
 ) -> Result<Vec<AttributeMessage>> {
     let mut attributes = Vec::new();
     let mut attribute_info = None;
 
     for msg in &header.messages {
         match msg {
-            HdfMessage::Attribute(attr) => attributes.push(attr.clone()),
+            HdfMessage::Attribute(attr) => {
+                if attributes.len() >= max_attrs {
+                    return Err(Error::ResourceLimit(format!(
+                        "object attribute count exceeds max_attrs_per_object ({max_attrs})"
+                    )));
+                }
+                attributes.push(attr.clone());
+            }
             HdfMessage::AttributeInfo(info) => attribute_info = Some(info.clone()),
             _ => {}
         }
     }
 
     if let Some(info) = attribute_info {
+        let remaining = max_attrs.saturating_sub(attributes.len());
         attributes.extend(load_dense_attribute_messages_storage(
             &info,
             storage,
             offset_size,
             length_size,
             filter_registry,
+            remaining,
+            max_attrs,
         )?);
     }
 
@@ -545,6 +557,8 @@ fn load_dense_attribute_messages_storage(
     offset_size: u8,
     length_size: u8,
     filter_registry: Option<&FilterRegistry>,
+    remaining_attrs: usize,
+    total_limit: usize,
 ) -> Result<Vec<AttributeMessage>> {
     if Cursor::is_undefined_offset(info.fractal_heap_address, offset_size) {
         return Ok(Vec::new());
@@ -558,6 +572,11 @@ fn load_dense_attribute_messages_storage(
     )?;
 
     let records = load_dense_attribute_records_storage(info, storage, offset_size, length_size)?;
+    if records.len() > remaining_attrs {
+        return Err(Error::ResourceLimit(format!(
+            "object dense attribute count exceeds max_attrs_per_object ({total_limit})"
+        )));
+    }
 
     let mut attributes = Vec::new();
     for record in records {
@@ -708,11 +727,19 @@ pub(crate) fn read_one_vlen_string_storage(
     }
 
     let collection = context.global_heap(heap_addr)?;
-    decode_string(
-        &heap_object(&collection, heap_addr, obj_index)?.data,
-        padding,
-        encoding,
-    )
+    let data = &heap_object(&collection, heap_addr, obj_index)?.data;
+    if data.len() > context.security_limits.max_string_bytes {
+        return Err(Error::ResourceLimit(format!(
+            "string attribute length {} exceeds max_string_bytes ({})",
+            data.len(),
+            context.security_limits.max_string_bytes
+        )));
+    }
+    context
+        .security_state
+        .try_reserve_alloc(data.len(), &context.security_limits)
+        .map_err(Error::ResourceLimit)?;
+    decode_string(data, padding, encoding)
 }
 
 fn heap_object(
@@ -880,7 +907,18 @@ pub(crate) fn resolve_vlen_bytes_storage(
 
     let collection = context.global_heap(heap_addr)?;
     let object = heap_object(&collection, heap_addr, obj_index)?;
-    Ok(object.data[..object.data.len().min(seq_len)].to_vec())
+    let out_len = object.data.len().min(seq_len);
+    if out_len > context.security_limits.max_string_bytes {
+        return Err(Error::ResourceLimit(format!(
+            "vlen string length {out_len} exceeds max_string_bytes ({})",
+            context.security_limits.max_string_bytes
+        )));
+    }
+    context
+        .security_state
+        .try_reserve_alloc(out_len, &context.security_limits)
+        .map_err(Error::ResourceLimit)?;
+    Ok(object.data[..out_len].to_vec())
 }
 
 #[cfg(test)]

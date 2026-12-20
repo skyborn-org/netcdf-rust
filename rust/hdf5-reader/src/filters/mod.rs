@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 use crate::messages::filter_pipeline::FilterDescription;
+use crate::SecurityLimits;
 pub use hdf5_core::{
     format_filter_id, registered_filter_name, FilterCapability, FILTER_BITSHUFFLE, FILTER_BLOSC,
     FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZ4, FILTER_NBIT,
@@ -257,19 +258,86 @@ pub fn apply_pipeline_into(
     max_output_len: Option<usize>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    apply_pipeline_into_with_security(
+        data,
+        filters,
+        filter_mask,
+        element_size,
+        registry,
+        max_output_len,
+        None,
+        output,
+    )
+}
+
+fn check_expansion(
+    security: Option<&SecurityLimits>,
+    input_len: usize,
+    output_len: usize,
+    context: &str,
+) -> Result<()> {
+    if let Some(limits) = security {
+        limits
+            .check_filter_expansion(input_len, output_len, context)
+            .map_err(Error::ResourceLimit)?;
+    }
+    Ok(())
+}
+
+fn cap_stage_limit(
+    base_limit: Option<usize>,
+    security: Option<&SecurityLimits>,
+    input_len: usize,
+) -> Option<usize> {
+    // Allow one byte past the ratio ceiling so decoders that stop silently at
+    // `max_output_len` trigger `check_expansion` -> `Error::ResourceLimit`.
+    let ratio_cap = security
+        .and_then(|s| s.filter_stage_byte_cap(input_len))
+        .map(|cap| cap.saturating_add(1));
+    match (base_limit, ratio_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Apply the filter pipeline in reverse into `output`, enforcing optional
+/// `max_output_len` and [`SecurityLimits::max_filter_expansion_ratio`] at
+/// every stage so chained zip bombs fail before large allocations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches apply_pipeline_into plus optional SecurityLimits guard"
+)]
+pub fn apply_pipeline_into_with_security(
+    data: &[u8],
+    filters: &[FilterDescription],
+    filter_mask: u32,
+    element_size: usize,
+    registry: Option<&FilterRegistry>,
+    max_output_len: Option<usize>,
+    security: Option<&SecurityLimits>,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     let legacy_fletcher32 = registry.is_some_and(FilterRegistry::legacy_fletcher32_fallback);
 
     // Fast path: all-builtin `[fletcher32, shuffle, deflate]` with none skipped.
     if is_builtin_fletcher32_shuffle_deflate(filters, filter_mask, registry) {
         let width = resolve_shuffle_width(&filters[1], element_size)?;
-        let deflate_limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| {
-            encoded_size_bound(FILTER_FLETCHER32, n)
-                .unwrap_or(MAX_FILTER_OUTPUT)
-                .min(MAX_FILTER_OUTPUT)
-        });
+        let deflate_limit = cap_stage_limit(
+            max_output_len.map(|n| {
+                encoded_size_bound(FILTER_FLETCHER32, n)
+                    .unwrap_or(MAX_FILTER_OUTPUT)
+                    .min(MAX_FILTER_OUTPUT)
+            }),
+            security,
+            data.len(),
+        )
+        .unwrap_or(MAX_FILTER_OUTPUT);
         FILTER_SCRATCH.with(|inflated_cell| {
             let mut inflated = inflated_cell.borrow_mut();
             deflate::decompress_into(data, deflate_limit, &mut inflated)?;
+            check_expansion(security, data.len(), inflated.len(), "deflate stage")?;
             shuffle::unshuffle_into(&inflated, width, output);
             let payload_len =
                 match fletcher32::verify_and_strip_slice_with_fallback(output, legacy_fletcher32) {
@@ -287,37 +355,46 @@ pub fn apply_pipeline_into(
             output.truncate(payload_len);
             Result::Ok(())
         })?;
+        check_expansion(security, data.len(), output.len(), "filter pipeline")?;
         return Ok(());
     }
 
     // Fast path: all-builtin `[shuffle, deflate, fletcher32]` with none skipped.
     if is_builtin_shuffle_deflate_fletcher32(filters, filter_mask, registry) {
         let width = resolve_shuffle_width(&filters[0], element_size)?;
-        let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
         let verified = fletcher32::verify_and_strip_slice_with_fallback(data, legacy_fletcher32)?;
+        let limit = cap_stage_limit(max_output_len, security, verified.len())
+            .unwrap_or(MAX_FILTER_OUTPUT)
+            .min(MAX_FILTER_OUTPUT);
         FILTER_SCRATCH.with(|scratch| {
             let mut inflated = scratch.borrow_mut();
             deflate::decompress_into(verified, limit, &mut inflated)?;
+            check_expansion(security, verified.len(), inflated.len(), "deflate stage")?;
             validate_output_limit("filter pipeline", inflated.len(), max_output_len)?;
             shuffle::unshuffle_into(&inflated, width, output);
             Result::Ok(())
         })?;
         validate_output_limit("filter pipeline", output.len(), max_output_len)?;
+        check_expansion(security, data.len(), output.len(), "filter pipeline")?;
         return Ok(());
     }
 
     // Fast path: all-builtin `[shuffle, deflate]` with neither skipped.
     if is_builtin_shuffle_deflate(filters, filter_mask, registry) {
         let width = resolve_shuffle_width(&filters[0], element_size)?;
-        let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
+        let limit = cap_stage_limit(max_output_len, security, data.len())
+            .unwrap_or(MAX_FILTER_OUTPUT)
+            .min(MAX_FILTER_OUTPUT);
         FILTER_SCRATCH.with(|scratch| {
             let mut inflated = scratch.borrow_mut();
             deflate::decompress_into(data, limit, &mut inflated)?;
+            check_expansion(security, data.len(), inflated.len(), "deflate stage")?;
             validate_output_limit("filter pipeline", inflated.len(), max_output_len)?;
             shuffle::unshuffle_into(&inflated, width, output);
             Result::Ok(())
         })?;
         validate_output_limit("filter pipeline", output.len(), max_output_len)?;
+        check_expansion(security, data.len(), output.len(), "filter pipeline")?;
         return Ok(());
     }
 
@@ -325,8 +402,11 @@ pub fn apply_pipeline_into(
     if filters.len() == 1
         && is_builtin_filter_active(&filters[0], filter_mask, 0, FILTER_DEFLATE, registry)
     {
-        let limit = max_output_len.map_or(MAX_FILTER_OUTPUT, |n| n.min(MAX_FILTER_OUTPUT));
+        let limit = cap_stage_limit(max_output_len, security, data.len())
+            .unwrap_or(MAX_FILTER_OUTPUT)
+            .min(MAX_FILTER_OUTPUT);
         deflate::decompress_into(data, limit, output)?;
+        check_expansion(security, data.len(), output.len(), "deflate stage")?;
         validate_output_limit("filter pipeline", output.len(), max_output_len)?;
         return Ok(());
     }
@@ -360,6 +440,7 @@ pub fn apply_pipeline_into(
         element_size,
         registry,
         max_output_len,
+        security,
     )?;
     output.clear();
     output.extend_from_slice(&decoded);
@@ -402,6 +483,7 @@ pub fn apply_pipeline_with_limit(
         element_size,
         registry,
         max_output_len,
+        None,
     )
 }
 
@@ -412,6 +494,7 @@ fn apply_pipeline_general(
     element_size: usize,
     registry: Option<&FilterRegistry>,
     max_output_len: Option<usize>,
+    security: Option<&SecurityLimits>,
 ) -> Result<Vec<u8>> {
     // Count active filters so an all-skipped pipeline can avoid the loop.
     let active_count = filters
@@ -432,11 +515,13 @@ fn apply_pipeline_general(
             if filter_skipped(filter_mask, i) {
                 continue;
             }
+            let stage_limit = cap_stage_limit(max_output_len, security, data.len());
             let output = if let Some(reg) = registry {
-                reg.apply_with_limit(filter, data, element_size, max_output_len)?
+                reg.apply_with_limit(filter, data, element_size, stage_limit)?
             } else {
-                apply_builtin_filter_with_limit(filter, data, element_size, max_output_len)?
+                apply_builtin_filter_with_limit(filter, data, element_size, stage_limit)?
             };
+            check_expansion(security, data.len(), output.len(), "filter stage")?;
             validate_output_limit("filter pipeline", output.len(), max_output_len)?;
             return Ok(output);
         }
@@ -483,14 +568,18 @@ fn apply_pipeline_general(
                     }
                 })
         });
-        owned = Some(if let Some(reg) = registry {
-            reg.apply_with_limit(filter, input, element_size, stage_limit)?
+        let effective_limit = cap_stage_limit(stage_limit, security, input.len());
+        let stage_out = if let Some(reg) = registry {
+            reg.apply_with_limit(filter, input, element_size, effective_limit)?
         } else {
-            apply_builtin_filter_with_limit(filter, input, element_size, stage_limit)?
-        });
+            apply_builtin_filter_with_limit(filter, input, element_size, effective_limit)?
+        };
+        check_expansion(security, input.len(), stage_out.len(), "filter stage")?;
+        owned = Some(stage_out);
     }
 
     let output = owned.unwrap_or_else(|| data.to_vec());
+    check_expansion(security, data.len(), output.len(), "filter pipeline")?;
     validate_output_limit("filter pipeline", output.len(), max_output_len)?;
     Ok(output)
 }

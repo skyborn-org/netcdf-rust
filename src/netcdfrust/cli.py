@@ -675,6 +675,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     gen_parser.add_argument("-o", "--output", dest="output", default=None, help="Output NetCDF file path.")
     _add_ops_parsers(sub)
+
+    doc_parser = sub.add_parser(
+        "doctor",
+        help="Report runtime version, zero-C linkage, CPU/NUMA/memory probes, budget, and xarray status.",
+    )
+    doc_parser.add_argument("--json", action="store_true", help="Emit JSON diagnostics report.")
+
+    repack_parser = sub.add_parser(
+        "repack",
+        help="Transcode, rechunk, and retune compression/checksums with compression-ratio reporting.",
+    )
+    repack_parser.add_argument("input", help="Input NetCDF file.")
+    repack_parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    repack_parser.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
+    repack_parser.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
+    repack_parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
+    repack_parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
+    repack_parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter.")
+    repack_parser.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert unlimited dims to fixed.")
+    repack_parser.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    repack_parser.add_argument("--temp-dir", default=None, help="Explicit staging directory for streaming rechunk.")
+    repack_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    repack_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
+    repack_parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     return parser
 
 
@@ -1130,6 +1154,30 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_dump(args)
         if args.command == "gen":
             return _cmd_gen(args)
+        if args.command == "doctor":
+            from .diagnostics import doctor, format_doctor_report
+
+            sys.stdout.write(format_doctor_report(doctor(), as_json=bool(args.json)))
+            return 0
+        if args.command == "repack":
+            from .ops import repack_netcdf
+
+            rep = repack_netcdf(
+                args.input,
+                args.output,
+                format=args.format,
+                default_chunks=_parse_chunk_spec(args.chunks),
+                deflate_level=args.deflate,
+                shuffle=args.shuffle,
+                fletcher32=args.fletcher32,
+                fix_all_unlimited=bool(args.fix_all_unlimited),
+                max_mem_bytes=args.max_mem,
+                temp_dir=args.temp_dir,
+                jobs=args.jobs,
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))
+            return 0
         if args.command in ("cat", "subset", "convert", "rechunk", "scan", "recover", "trace"):
             return _cmd_ops(args)
     except BrokenPipeError:

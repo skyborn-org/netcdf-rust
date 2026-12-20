@@ -63,3 +63,9 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
 - Heavy builds and numerical test runs belong on dedicated compute resources,
   not on a laptop SSD; `tools/with_ramdisk.sh` provides a RAM-backed target dir
   for light local checks on macOS.
+
+## Documentation & diagnostics
+
+- See `ARCHITECTURE.md`, `CONTRIBUTING.md`, `llms.txt`, and `docs/index.md`.
+- Run `netcdf-rust doctor --json` (or `netcdfrust.doctor()`) to inspect
+  linkage, active `resource_budget`, CPU/NUMA/memory probes, and xarray setup.
