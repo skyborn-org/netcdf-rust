@@ -17,7 +17,40 @@ pub(crate) struct MatchedVariable {
     pub(crate) data_comparable: bool,
 }
 
-/// Iterative glob matcher supporting `*` and `?` (no regex crate dependency).
+fn match_char_class(pat: &[char], ch: char) -> Option<usize> {
+    if pat.first() != Some(&'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let negated = pat.get(i).is_some_and(|&c| c == '!' || c == '^');
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    while i < pat.len() {
+        if pat[i] == ']' && i > usize::from(negated) + 1 {
+            return if matched != negated {
+                Some(i + 1)
+            } else {
+                None
+            };
+        }
+        if pat.get(i + 1) == Some(&'-') && i + 2 < pat.len() && pat[i + 2] != ']' {
+            if (pat[i]..=pat[i + 2]).contains(&ch) {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if pat[i] == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Iterative UTF-8 glob matcher supporting `*`, `?`, and `[...]` character classes.
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -29,6 +62,17 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
+        } else if pi < p.len() && p[pi] == '[' {
+            if let Some(consumed) = match_char_class(&p[pi..], t[ti]) {
+                pi += consumed;
+                ti += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
         } else if pi < p.len() && p[pi] == '*' {
             star_pi = Some(pi);
             pi += 1;

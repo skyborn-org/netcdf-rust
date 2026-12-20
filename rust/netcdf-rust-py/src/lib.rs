@@ -14,6 +14,8 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
+mod archive;
+mod catalog;
 mod cdl;
 mod cf;
 mod cf_lint;
@@ -765,10 +767,12 @@ impl NcFileHandle {
         num_threads=None,
         storage_mode="auto",
         chunk_cache_preemption=None,
+        member=None,
+        max_archive_bytes=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "exposes reader cache, storage mode, guard, and thread controls directly"
+        reason = "exposes reader cache, storage mode, guard, archive, and thread controls directly"
     )]
     fn open(
         py: Python<'_>,
@@ -780,18 +784,22 @@ impl NcFileHandle {
         num_threads: Option<usize>,
         storage_mode: &str,
         chunk_cache_preemption: Option<f64>,
+        member: Option<&str>,
+        max_archive_bytes: Option<usize>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
         let path_owned = path.to_string();
-        let opts = make_open_options(
+        let mut opts = make_open_options(
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
             max_read_bytes,
             mode,
         );
+        opts.archive_member = member.map(str::to_string);
+        opts.max_archive_bytes = max_archive_bytes;
         let file = py
             .detach(move || NcFile::open_with_options(path_owned, opts))
             .map_err(nc_err_to_py)?;
@@ -813,10 +821,12 @@ impl NcFileHandle {
         max_read_bytes=None,
         num_threads=None,
         chunk_cache_preemption=None,
+        member=None,
+        max_archive_bytes=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors NcFileHandle::open cache, guard, and thread controls"
+        reason = "mirrors NcFileHandle::open cache, guard, archive, and thread controls"
     )]
     fn from_bytes(
         py: Python<'_>,
@@ -827,17 +837,21 @@ impl NcFileHandle {
         max_read_bytes: Option<usize>,
         num_threads: Option<usize>,
         chunk_cache_preemption: Option<f64>,
+        member: Option<&str>,
+        max_archive_bytes: Option<usize>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
         let owned = data.to_vec();
-        let opts = make_open_options(
+        let mut opts = make_open_options(
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
             max_read_bytes,
             NcStorageMode::Auto,
         );
+        opts.archive_member = member.map(str::to_string);
+        opts.max_archive_bytes = max_archive_bytes;
         let file = py
             .detach(move || NcFile::from_owner(owned, opts))
             .map_err(nc_err_to_py)?;
@@ -1419,6 +1433,8 @@ impl NcFileHandle {
 fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NcFileHandle>()?;
+    archive::register(m)?;
+    catalog::register(m)?;
     cdl::register(m)?;
     cf::register(m)?;
     cf_lint::register(m)?;

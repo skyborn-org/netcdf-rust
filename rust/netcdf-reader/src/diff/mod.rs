@@ -9,7 +9,7 @@
 mod engine;
 mod numeric;
 mod report;
-mod schema;
+pub(crate) mod schema;
 
 use std::path::Path;
 

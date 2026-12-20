@@ -15,6 +15,8 @@ class NcFileHandle:
         num_threads: int | None = None,
         storage_mode: str = "auto",
         chunk_cache_preemption: float | None = None,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_bytes(
@@ -25,6 +27,8 @@ class NcFileHandle:
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
         chunk_cache_preemption: float | None = None,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
     ) -> NcFileHandle: ...
     @property
     def format(self) -> str: ...
@@ -626,3 +630,21 @@ def lint_cf(
     check_standard_names: bool = True,
     standard_name_table_xml: str | None = None,
 ) -> CfLintReport: ...
+
+def list_archive_members(
+    path: str,
+    *,
+    max_archive_bytes: int | None = None,
+) -> list[dict[str, Any]]: ...
+
+def scan_catalog(
+    paths: list[str],
+    *,
+    recursive: bool = True,
+    attrs: list[str] | None = None,
+    num_threads: int | None = None,
+    include_archives: bool = True,
+    ignore_errors: bool = False,
+    skip_unchanged: dict[str, tuple[int, int]] | None = None,
+    max_archive_bytes: int | None = None,
+) -> dict[str, Any]: ...
