@@ -157,6 +157,22 @@ fn skip_dmr_delimiters(stream: &[u8], dmr_end: usize, max_delims: usize) -> (usi
     (data_start, consumed)
 }
 
+/// Skip trailing CRLF/LF delimiters within a single chunk boundary separating DMR XML
+/// from binary variable data.
+///
+/// For a DMR-only chunk (only newlines follow `dmr_end`), up to two delimiters are consumed
+/// strictly inside that chunk so subsequent binary chunks are never trimmed. When DMR and
+/// binary payload share one chunk, at most one CRLF/LF delimiter is consumed so leading
+/// `0x0A` or `0x0D 0x0A` payload bytes are preserved.
+fn skip_dmr_delimiters_in_chunk(chunk: &[u8], dmr_end: usize) -> usize {
+    let (after_two, _) = skip_dmr_delimiters(chunk, dmr_end, 2);
+    if after_two == chunk.len() {
+        after_two
+    } else {
+        skip_dmr_delimiters(chunk, dmr_end, 1).0
+    }
+}
+
 fn split_chunks_owned(chunks: &[&[u8]], total_payload: u64) -> Result<(String, Vec<u8>)> {
     // Fast path: when the first chunk contains the complete DMR, copy only the
     // post-DMR payload bytes once (avoiding a 2x joined + split copy).
@@ -165,7 +181,7 @@ fn split_chunks_owned(chunks: &[&[u8]], total_payload: u64) -> Result<(String, V
             let dmr_xml = std::str::from_utf8(first.get(..dmr_end).unwrap_or(&[]))
                 .map_err(|_| Error::InvalidDmr("DAP4 DMR chunk is not valid UTF-8".to_string()))?
                 .to_string();
-            let (first_start, consumed) = skip_dmr_delimiters(first, dmr_end, 2);
+            let first_start = skip_dmr_delimiters_in_chunk(first, dmr_end);
             let first_data = first.get(first_start..).unwrap_or(&[]);
             let data_len = chunks
                 .iter()
@@ -176,26 +192,28 @@ fn split_chunks_owned(chunks: &[&[u8]], total_payload: u64) -> Result<(String, V
             for chunk in chunks.iter().skip(1) {
                 data.extend_from_slice(chunk);
             }
-            if first_data.is_empty() && consumed < 2 {
-                let (trim, _) = skip_dmr_delimiters(&data, 0, 2 - consumed);
-                if trim > 0 {
-                    data.drain(..trim);
-                }
-            }
             return Ok((dmr_xml, data));
         }
     }
 
-    // Fallback when DMR itself spans multiple chunks: join once and drain DMR prefix in-place.
+    // Fallback when DMR itself spans multiple chunks: join once, track chunk boundaries,
+    // and drain only up to the end of the DMR chunk so subsequent binary chunks stay intact.
     let mut joined = Vec::with_capacity(usize::try_from(total_payload).unwrap_or(0));
+    let mut chunk_ends = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         joined.extend_from_slice(chunk);
+        chunk_ends.push(joined.len());
     }
     let dmr_end = find_root_xml_end(&joined)?;
     let dmr_xml = std::str::from_utf8(joined.get(..dmr_end).unwrap_or(&[]))
         .map_err(|_| Error::InvalidDmr("DAP4 DMR chunk is not valid UTF-8".to_string()))?
         .to_string();
-    let (data_start, _) = skip_dmr_delimiters(&joined, dmr_end, 2);
+    let dmr_chunk_end = chunk_ends
+        .into_iter()
+        .find(|&end| end >= dmr_end)
+        .unwrap_or(joined.len());
+    let data_start =
+        skip_dmr_delimiters_in_chunk(joined.get(..dmr_chunk_end).unwrap_or(&[]), dmr_end);
     joined.drain(..data_start);
     Ok((dmr_xml, joined))
 }
@@ -362,7 +380,7 @@ pub fn decode_dap4_response(
         let dmr_end = find_root_xml_end(single)?;
         let dmr_xml = std::str::from_utf8(single.get(..dmr_end).unwrap_or(&[]))
             .map_err(|_| Error::InvalidDmr("DAP4 DMR chunk is not valid UTF-8".to_string()))?;
-        let (data_start, _) = skip_dmr_delimiters(single, dmr_end, 2);
+        let data_start = skip_dmr_delimiters_in_chunk(single, dmr_end);
         let data = single.get(data_start..).unwrap_or(&[]);
         let meta = parse_dmr(dmr_xml, limits)?;
         return decode_dap4_data(meta, data, byte_order, checksum_mode, limits);

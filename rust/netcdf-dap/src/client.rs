@@ -7,7 +7,7 @@ use crate::limits::DapLimits;
 use crate::model::{DapArray, DapDatasetMeta, DapVar};
 use crate::transport::{DapRequest, DapTransport, StdHttpTransport};
 use crate::url::{encode_dap2_ce, encode_dap4_ce, DapVersion, ParsedUrl};
-use netcdf_core::{NcGroup, NcSliceInfo};
+use netcdf_core::{NcGroup, NcSliceInfo, NcSliceInfoElem};
 use std::time::Duration;
 
 /// Client configuration shared across DAP2 and DAP4 remote dataset sessions.
@@ -186,8 +186,8 @@ fn collect_and_verify_shapes(
     expected_shapes: &[Vec<u64>],
 ) -> Result<Vec<DapArray>> {
     let mut out = Vec::with_capacity(requests.len());
-    for (&(path, _), expected_shape) in requests.iter().zip(expected_shapes.iter()) {
-        let arr = decoded.variable(path).cloned().ok_or_else(|| {
+    for (&(path, opt_slice), expected_shape) in requests.iter().zip(expected_shapes.iter()) {
+        let mut arr = decoded.variable(path).cloned().ok_or_else(|| {
             Error::InvalidPayload(format!(
                 "constrained DAP response did not contain requested variable '{path}'"
             ))
@@ -197,6 +197,22 @@ fn collect_and_verify_shapes(
                 "variable '{path}' returned shape {:?}, expected requested subset shape {:?}",
                 arr.shape, expected_shape
             )));
+        }
+        // Spec-compliant DAP2/DAP4 servers keep length-1 axes for `[idx]`; squeeze them out
+        // to match the caller's logical selection rank.
+        if let Some(slice) = opt_slice {
+            arr.shape = arr
+                .shape
+                .into_iter()
+                .zip(slice.selections.iter())
+                .filter_map(|(len, sel)| {
+                    if matches!(sel, NcSliceInfoElem::Index(_)) {
+                        None
+                    } else {
+                        Some(len)
+                    }
+                })
+                .collect();
         }
         out.push(arr);
     }
