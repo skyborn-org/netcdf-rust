@@ -1,0 +1,190 @@
+//! Typed Python exception hierarchy and lossless error conversion from
+//! `netcdf-reader` / `hdf5-reader` errors.
+
+use std::io::ErrorKind;
+
+use netcdf_reader::{Error as NcError, GuardError};
+use pyo3::create_exception;
+use pyo3::exceptions::{
+    PyException, PyFileNotFoundError, PyIndexError, PyKeyError, PyOSError, PyPermissionError,
+    PyRuntimeError, PyTypeError, PyValueError,
+};
+use pyo3::prelude::*;
+
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    NetcdfError,
+    PyException,
+    "Base exception for netcdf-rust specific errors."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    UnsupportedFilterError,
+    NetcdfError,
+    "Raised when an HDF5 filter or Zarr codec mapping is unsupported."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    UnsupportedEncodingError,
+    NetcdfError,
+    "Raised when a valid HDF5 or NetCDF encoding is not supported."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    ChecksumError,
+    NetcdfError,
+    "Raised when a Fletcher-32 or container checksum validation fails."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    ResourceLimitError,
+    NetcdfError,
+    "Raised when a file request exceeds configured memory or cardinality limits."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    SliceOutOfBoundsError,
+    PyIndexError,
+    "Raised when a requested hyperslab or element index lies outside dataset bounds."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    DatasetNotFoundError,
+    PyKeyError,
+    "Raised when a requested dataset or variable does not exist."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    GroupNotFoundError,
+    PyKeyError,
+    "Raised when a requested group path does not exist."
+);
+create_exception!(
+    netcdfrust._netcdfrust_rs,
+    AttributeNotFoundError,
+    PyKeyError,
+    "Raised when a requested attribute does not exist."
+);
+
+fn io_err_to_py(io_err: &std::io::Error, msg: String) -> PyErr {
+    match io_err.kind() {
+        ErrorKind::NotFound => PyFileNotFoundError::new_err(msg),
+        ErrorKind::PermissionDenied => PyPermissionError::new_err(msg),
+        _ => PyOSError::new_err(msg),
+    }
+}
+
+fn hdf5_err_to_py(err: &netcdf_reader::hdf5_error::Error, full_msg: String) -> PyErr {
+    use netcdf_reader::hdf5_error::Error as H5Error;
+    match err {
+        H5Error::Context { source, .. } => hdf5_err_to_py(source, full_msg),
+        H5Error::Io(io_err) => io_err_to_py(io_err, full_msg),
+        H5Error::UnexpectedEof { .. } => PyOSError::new_err(full_msg),
+        H5Error::Guard(guard) => guard_err_to_py(guard, full_msg),
+        H5Error::DatasetNotFound(_) => DatasetNotFoundError::new_err(full_msg),
+        H5Error::GroupNotFound(_) => GroupNotFoundError::new_err(full_msg),
+        H5Error::AttributeNotFound(_) => AttributeNotFoundError::new_err(full_msg),
+        H5Error::TypeMismatch { .. } => PyTypeError::new_err(full_msg),
+        H5Error::UnsupportedFilter(_) => UnsupportedFilterError::new_err(full_msg),
+        H5Error::UnsupportedEncoding(_) => UnsupportedEncodingError::new_err(full_msg),
+        H5Error::ChecksumMismatch { .. } => ChecksumError::new_err(full_msg),
+        H5Error::ResourceLimit(_) => ResourceLimitError::new_err(full_msg),
+        H5Error::SliceOutOfBounds { .. } => SliceOutOfBoundsError::new_err(full_msg),
+        H5Error::InvalidMagic
+        | H5Error::InvalidBTreeSignature
+        | H5Error::InvalidSymbolTableNodeSignature
+        | H5Error::InvalidLocalHeapSignature
+        | H5Error::InvalidGlobalHeapSignature
+        | H5Error::InvalidFractalHeapSignature
+        | H5Error::InvalidObjectHeaderSignature
+        | H5Error::InvalidBTreeV2Signature { .. }
+        | H5Error::InvalidFixedArraySignature { .. }
+        | H5Error::InvalidExtensibleArraySignature { .. }
+        | H5Error::InvalidData(_)
+        | H5Error::OffsetOutOfBounds(_)
+        | H5Error::UndefinedAddress
+        | H5Error::UnsupportedSuperblockVersion(_)
+        | H5Error::UnsupportedObjectHeaderVersion(_)
+        | H5Error::UnsupportedBTreeVersion(_)
+        | H5Error::UnsupportedSymbolTableNodeVersion(_)
+        | H5Error::UnsupportedLocalHeapVersion(_)
+        | H5Error::UnsupportedGlobalHeapVersion(_)
+        | H5Error::UnsupportedFractalHeapVersion(_)
+        | H5Error::UnsupportedDataspaceVersion(_)
+        | H5Error::UnsupportedDatatypeClass(_)
+        | H5Error::UnsupportedLayoutClass(_)
+        | H5Error::UnsupportedLayoutVersion(_)
+        | H5Error::UnsupportedFilterPipelineVersion(_)
+        | H5Error::UnsupportedFillValueVersion(_)
+        | H5Error::UnsupportedLinkVersion(_)
+        | H5Error::UnsupportedLinkType(_)
+        | H5Error::UnsupportedAttributeVersion(_)
+        | H5Error::UnsupportedBTreeV2RecordType(_)
+        | H5Error::UnsupportedChunkIndexType(_)
+        | H5Error::UnsupportedOffsetSize(_)
+        | H5Error::UnsupportedLengthSize(_) => PyValueError::new_err(full_msg),
+        H5Error::DecompressionError(_) | H5Error::FilterError(_) => NetcdfError::new_err(full_msg),
+        H5Error::Other(_) => PyRuntimeError::new_err(full_msg),
+    }
+}
+
+fn guard_err_to_py(guard: &GuardError, msg: String) -> PyErr {
+    match guard {
+        GuardError::InvalidPolicy(_) => PyValueError::new_err(msg),
+        GuardError::Io(io_err) => io_err_to_py(io_err, msg),
+        GuardError::FileModifiedExternally { .. } | GuardError::LockFailed { .. } => {
+            PyOSError::new_err(msg)
+        }
+        _ => PyOSError::new_err(msg),
+    }
+}
+
+/// Convert a [`netcdf_reader::Error`] into the most specific Python exception.
+pub(crate) fn nc_err_to_py(err: NcError) -> PyErr {
+    let msg = err.to_string();
+    match &err {
+        NcError::Io(io_err) => io_err_to_py(io_err, msg),
+        NcError::UnexpectedEof { .. } => PyOSError::new_err(msg),
+        NcError::VariableNotFound(_) => DatasetNotFoundError::new_err(msg),
+        NcError::GroupNotFound(_) => GroupNotFoundError::new_err(msg),
+        NcError::DimensionNotFound(_) => PyKeyError::new_err(msg),
+        NcError::AttributeNotFound(_) => AttributeNotFoundError::new_err(msg),
+        NcError::TypeMismatch { .. } => PyTypeError::new_err(msg),
+        NcError::InvalidData(_)
+        | NcError::InvalidMagic
+        | NcError::UnsupportedVersion(_)
+        | NcError::UnsupportedFeature(_) => PyValueError::new_err(msg),
+        NcError::Guard(guard) => guard_err_to_py(guard, msg),
+        NcError::Nc4NotEnabled => UnsupportedEncodingError::new_err(msg),
+        NcError::Hdf5(h5_err) => hdf5_err_to_py(h5_err, msg),
+    }
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add("NetcdfError", py.get_type::<NetcdfError>())?;
+    m.add(
+        "UnsupportedFilterError",
+        py.get_type::<UnsupportedFilterError>(),
+    )?;
+    m.add(
+        "UnsupportedEncodingError",
+        py.get_type::<UnsupportedEncodingError>(),
+    )?;
+    m.add("ChecksumError", py.get_type::<ChecksumError>())?;
+    m.add("ResourceLimitError", py.get_type::<ResourceLimitError>())?;
+    m.add(
+        "SliceOutOfBoundsError",
+        py.get_type::<SliceOutOfBoundsError>(),
+    )?;
+    m.add(
+        "DatasetNotFoundError",
+        py.get_type::<DatasetNotFoundError>(),
+    )?;
+    m.add("GroupNotFoundError", py.get_type::<GroupNotFoundError>())?;
+    m.add(
+        "AttributeNotFoundError",
+        py.get_type::<AttributeNotFoundError>(),
+    )?;
+    Ok(())
+}

@@ -1,0 +1,305 @@
+"""Streaming NetCDF to Arrow / Parquet / GeoParquet / Polars / DuckDB bridge.
+
+All heavy optional engines (``pyarrow``, ``polars``, ``duckdb``) are imported
+lazily inside functions so ``import netcdfrust`` incurs zero dependency bloat.
+"""
+
+from __future__ import annotations
+
+import glob as _glob
+import json
+import os
+import tempfile
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+from ._netcdfrust_rs import open_arrow_stream
+from .budget import active_max_mem
+
+
+def _effective_max_mem(max_mem_bytes: int | None) -> int | None:
+    if max_mem_bytes is not None and max_mem_bytes < 1:
+        raise ValueError(f"max_mem_bytes must be >= 1, got {max_mem_bytes}")
+    return active_max_mem(max_mem_bytes)
+
+
+def _normalize_filters(
+    filters: Sequence[tuple[str, float, float]] | None,
+) -> list[tuple[str, float, float]] | None:
+    if not filters:
+        return None
+    out: list[tuple[str, float, float]] = []
+    for dim, lo, hi in filters:
+        if lo > hi:
+            raise ValueError(f"filter range for {dim!r} has min > max ({lo} > {hi})")
+        out.append((str(dim), float(lo), float(hi)))
+    return out
+
+
+def _normalize_bbox(
+    bbox: tuple[float, float, float, float] | None,
+) -> tuple[float, float, float, float] | None:
+    if bbox is None:
+        return None
+    min_lon, min_lat, max_lon, max_lat = (float(x) for x in bbox)
+    if min_lon > max_lon or min_lat > max_lat:
+        raise ValueError(f"invalid bbox {bbox!r}: min must be <= max")
+    return (min_lon, min_lat, max_lon, max_lat)
+
+
+def to_arrow_stream(
+    path: str | os.PathLike[str],
+    *,
+    variables: Iterable[str] | None = None,
+    group: str | None = None,
+    mode: str = "auto",
+    row_group_rows: int = 65_536,
+    max_mem_bytes: int | None = None,
+    filters: Sequence[tuple[str, float, float]] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
+    time_range: tuple[str, str] | None = None,
+    mask_fill: bool = True,
+    scale_values: bool = True,
+    nan_as_null: bool = False,
+    include_coords: bool = True,
+    include_geometry: bool = True,
+) -> Any:
+    """Open a bounded-memory pure-Rust Arrow C Stream over a NetCDF file.
+
+    The returned ``ArrowTableStream`` implements ``__arrow_c_schema__`` and
+    ``__arrow_c_stream__`` for zero-copy handoff to PyArrow, Polars, DuckDB,
+    and DataFusion without importing those libraries at module load time.
+    """
+    eff_mem = _effective_max_mem(max_mem_bytes)
+    var_list = list(variables) if variables is not None else None
+    norm_filters = _normalize_filters(filters)
+    norm_bbox = _normalize_bbox(bbox)
+    norm_time = (str(time_range[0]), str(time_range[1])) if time_range is not None else None
+    return open_arrow_stream(
+        os.fspath(path),
+        variables=var_list,
+        group_path=group,
+        mode=mode,
+        row_group_rows=row_group_rows,
+        max_mem_bytes=eff_mem,
+        filters=norm_filters,
+        bbox=norm_bbox,
+        time_range=norm_time,
+        mask_fill=mask_fill,
+        scale_values=scale_values,
+        nan_as_null=nan_as_null,
+        include_coords=include_coords,
+        include_geometry=include_geometry,
+    )
+
+
+def _require_pyarrow() -> Any:
+    try:
+        import pyarrow as pa
+    except ImportError as exc:
+        raise ImportError(
+            "pyarrow is required for Arrow Table / Parquet export; install with `pip install netcdf-rust[parquet]`"
+        ) from exc
+    return pa
+
+
+def _require_polars() -> Any:
+    try:
+        import polars as pl
+    except ImportError as exc:
+        raise ImportError(
+            "polars is required for `to_polars`; install with `pip install netcdf-rust[polars]`"
+        ) from exc
+    return pl
+
+
+def _require_duckdb() -> Any:
+    try:
+        import duckdb
+    except ImportError as exc:
+        raise ImportError(
+            "duckdb is required for `register_duckdb`; install with `pip install netcdf-rust[duckdb]`"
+        ) from exc
+    return duckdb
+
+
+def _build_geoparquet_meta(schema_metadata: dict[str, str]) -> dict[bytes, bytes] | None:
+    geom_type = schema_metadata.get("geo:geometry_type")
+    if not geom_type:
+        return None
+    col_meta: dict[str, Any] = {
+        "encoding": "WKB",
+        "geometry_types": [geom_type],
+    }
+    crs_wkt = schema_metadata.get("geo:crs_wkt")
+    if crs_wkt:
+        col_meta["crs"] = crs_wkt
+    geo_payload = {
+        "version": "1.0.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": col_meta},
+    }
+    return {b"geo": json.dumps(geo_payload).encode("utf-8")}
+
+
+def to_arrow_table(
+    path: str | os.PathLike[str],
+    **kwargs: Any,
+) -> Any:
+    """Materialize a NetCDF stream into a ``pyarrow.Table`` via ``__arrow_c_stream__``."""
+    pa = _require_pyarrow()
+    stream = to_arrow_stream(path, **kwargs)
+    reader = pa.RecordBatchReader.from_stream(stream)
+    return reader.read_all()
+
+
+def to_polars(
+    path: str | os.PathLike[str],
+    **kwargs: Any,
+) -> Any:
+    """Read a NetCDF file into a ``polars.DataFrame`` via Arrow C Stream PyCapsules."""
+    pl = _require_polars()
+    stream = to_arrow_stream(path, **kwargs)
+    return pl.from_arrow(stream)
+
+
+def _expand_paths(
+    path_or_paths: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+) -> list[str]:
+    if isinstance(path_or_paths, (str, os.PathLike)):
+        raw = os.fspath(path_or_paths)
+        if _glob.has_magic(raw):
+            matched = sorted(_glob.glob(raw, recursive=True))
+            if not matched:
+                raise FileNotFoundError(f"no files matched pattern {raw!r}")
+            return matched
+        return [raw]
+    out = [os.fspath(p) for p in path_or_paths]
+    if not out:
+        raise ValueError("paths must be non-empty")
+    return out
+
+
+def register_duckdb(
+    conn: Any,
+    name: str,
+    path_or_paths: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+    **kwargs: Any,
+) -> Any:
+    """Register one or more NetCDF files in DuckDB for zero-copy SQL querying.
+
+    Single files are registered directly through the Arrow C Stream interface;
+    multiple files are registered as per-file relations combined via a SQL
+    ``UNION ALL`` view named ``name``.
+    """
+    _require_duckdb()
+    if not name or not name.replace("_", "").isalnum() or name[0].isdigit():
+        raise ValueError(f"invalid DuckDB relation identifier: {name!r}")
+    paths = _expand_paths(path_or_paths)
+    if len(paths) == 1:
+        stream = to_arrow_stream(paths[0], **kwargs)
+        conn.register(name, stream)
+        return conn
+    part_names: list[str] = []
+    for idx, p in enumerate(paths):
+        part_name = f"__nc_part_{name}_{idx}"
+        conn.register(part_name, to_arrow_stream(p, **kwargs))
+        part_names.append(f'SELECT * FROM "{part_name}"')
+    union_sql = " UNION ALL ".join(part_names)
+    conn.execute(f'CREATE OR REPLACE TEMP VIEW "{name}" AS {union_sql}')
+    return conn
+
+
+def to_parquet(
+    path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+    *,
+    compression: str | None = "zstd",
+    row_group_size: int | None = None,
+    atomic: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Stream a NetCDF file directly to Parquet (or GeoParquet) row-group by row-group.
+
+    Never materializes the full table in memory. When ``atomic=True``, writes to
+    a sibling temporary file, calls ``fsync``, and replaces ``output_path``
+    atomically via ``os.replace``.
+    """
+    pa = _require_pyarrow()
+    import pyarrow.parquet as pq
+
+    out_path = os.fspath(output_path)
+    parent_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    stream = to_arrow_stream(path, **kwargs)
+    schema_meta = stream.schema_metadata
+    geo_meta = _build_geoparquet_meta(schema_meta)
+    reader = pa.RecordBatchReader.from_stream(stream)
+    schema = reader.schema
+    if geo_meta:
+        merged = dict(schema.metadata or {})
+        merged.update(geo_meta)
+        schema = schema.with_metadata(merged)
+
+    comp_arg = None if (compression is None or compression.lower() == "none") else compression
+    tmp_path: str | None = None
+    target_path = out_path
+    if atomic:
+        fd, tmp_path = tempfile.mkstemp(prefix=".nc_parquet_", suffix=".tmp", dir=parent_dir)
+        os.close(fd)
+        target_path = tmp_path
+
+    rows_written = 0
+    row_groups = 0
+    writer: Any = None
+    try:
+        writer = pq.ParquetWriter(target_path, schema, compression=comp_arg)
+        for batch in reader:
+            if batch.num_rows == 0:
+                continue
+            writer.write_batch(batch, row_group_size=row_group_size)
+            rows_written += batch.num_rows
+            row_groups += 1
+        writer.close()
+        writer = None
+        if atomic and tmp_path is not None:
+            with open(tmp_path, "r+b") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, out_path)
+            tmp_path = None
+    except Exception:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+    stats = stream.pushdown_stats()
+    bytes_written = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+    return {
+        "output_path": out_path,
+        "rows_written": rows_written,
+        "row_groups": row_groups,
+        "bytes_written": bytes_written,
+        "geoparquet": bool(geo_meta),
+        "mode": stats["mode"],
+        "skipped_chunks": stats["skipped_chunks"],
+        "read_chunks": stats["read_chunks"],
+        "skipped_windows": stats["skipped_windows"],
+        "read_windows": stats["read_windows"],
+    }
+
+
+__all__ = [
+    "register_duckdb",
+    "to_arrow_stream",
+    "to_arrow_table",
+    "to_parquet",
+    "to_polars",
+]

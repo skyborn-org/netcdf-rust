@@ -1138,33 +1138,6 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             .map_err(hdf5_error_to_unsupported)
     }
 
-    /// Add or replace an attribute on an existing variable or group (`""` / `"/"` for root).
-    pub fn set_attribute(&mut self, path: &str, attr: &NcAttribute) -> Result<()> {
-        let trimmed = path.trim_matches('/');
-        let target = if trimmed.is_empty() {
-            String::new()
-        } else {
-            self.h5_path_for(trimmed).to_string()
-        };
-        let h5_attr = nc_attr_to_hdf5(attr)?;
-        self.h5
-            .set_attribute(&target, &h5_attr)
-            .map_err(hdf5_error_to_unsupported)
-    }
-
-    /// Delete an attribute from an existing variable or group (`""` / `"/"` for root).
-    pub fn delete_attribute(&mut self, path: &str, name: &str) -> Result<bool> {
-        let trimmed = path.trim_matches('/');
-        let target = if trimmed.is_empty() {
-            String::new()
-        } else {
-            self.h5_path_for(trimmed).to_string()
-        };
-        self.h5
-            .delete_attribute(&target, name)
-            .map_err(hdf5_error_to_unsupported)
-    }
-
     /// Add a brand-new NetCDF-4 dimension-only scale dataset in place without
     /// rewriting existing variables or chunks.
     pub fn add_dimension(&mut self, name: &str, size: u64, is_unlimited: bool) -> Result<()> {
