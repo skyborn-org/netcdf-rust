@@ -47,8 +47,8 @@ def test_stub_matches_extension_module() -> None:
 def test_import_does_not_load_numpy_or_xarray() -> None:
     code = (
         "import sys\n"
-        "import netcdfrust, netcdfrust.cli\n"
-        "bad = [m for m in ('numpy', 'xarray') if m in sys.modules]\n"
+        "import netcdfrust, netcdfrust.cli, netcdfx, netcdfx.cli\n"
+        "bad = [m for m in ('numpy', 'xarray', 'dask', 'pandas') if m in sys.modules]\n"
         "assert not bad, bad\n"
     )
     res = subprocess.run(
