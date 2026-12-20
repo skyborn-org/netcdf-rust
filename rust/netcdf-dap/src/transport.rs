@@ -687,7 +687,8 @@ impl StdHttpTransport {
         request: &DapRequest,
         include_auth: bool,
         keep_alive: bool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, bool)> {
+        let mut req_keep_alive = keep_alive;
         let conn_val = if keep_alive { "keep-alive" } else { "close" };
         let mut headers = vec![
             ("Host".to_string(), url.host_header()),
@@ -696,27 +697,54 @@ impl StdHttpTransport {
             ("Connection".to_string(), conn_val.to_string()),
         ];
 
+        let mut push_dedup = |k: &str, v: &str| {
+            if k.eq_ignore_ascii_case("host") {
+                return;
+            }
+            if k.eq_ignore_ascii_case("connection") {
+                if v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                {
+                    req_keep_alive = false;
+                    upsert_header(&mut headers, "Connection", "close");
+                } else {
+                    upsert_header(&mut headers, "Connection", conn_val);
+                }
+                return;
+            }
+            upsert_header(&mut headers, k, v);
+        };
+
         if include_auth {
             if let Some(auth) = &self.config.auth {
-                headers.push(auth.to_header()?);
+                let (ak, av) = auth.to_header()?;
+                push_dedup(&ak, &av);
             }
             for (k, v) in &self.config.extra_headers {
-                headers.push((k.clone(), v.clone()));
+                push_dedup(k, v);
             }
             for (k, v) in &request.headers {
-                headers.push((k.clone(), v.clone()));
+                push_dedup(k, v);
             }
         } else {
             // On cross-origin redirects, forward only safe non-credential headers.
             for (k, v) in &request.headers {
                 if is_safe_cross_origin_header(k) {
-                    headers.push((k.clone(), v.clone()));
+                    push_dedup(k, v);
                 }
             }
         }
         if include_auth && self.config.use_cookies {
             if let Some(cookie_val) = self.cookies.cookie_header(url) {
-                headers.push(("Cookie".to_string(), cookie_val));
+                if let Some((_, existing)) = headers
+                    .iter_mut()
+                    .find(|(hk, _)| hk.eq_ignore_ascii_case("cookie"))
+                {
+                    existing.push_str("; ");
+                    existing.push_str(&cookie_val);
+                } else {
+                    headers.push(("Cookie".to_string(), cookie_val));
+                }
             }
         }
 
@@ -733,7 +761,7 @@ impl StdHttpTransport {
             raw_req.push_str("\r\n");
         }
         raw_req.push_str("\r\n");
-        Ok(raw_req.into_bytes())
+        Ok((raw_req.into_bytes(), req_keep_alive))
     }
 
     fn execute_once(
@@ -748,13 +776,14 @@ impl StdHttpTransport {
         } else {
             request.timeout
         };
-        let keep_alive = self.config.pool.is_active();
-        let raw_req = self.build_request_bytes(url, request, include_auth, keep_alive)?;
+        let pool_active = self.config.pool.is_active();
+        let (raw_req, keep_alive) =
+            self.build_request_bytes(url, request, include_auth, pool_active)?;
         let origin_key: OriginKey = (url.scheme.clone(), url.host.to_ascii_lowercase(), url.port);
 
         let mut retried_stale = false;
         loop {
-            let pooled = if keep_alive && !retried_stale {
+            let pooled = if pool_active && !retried_stale {
                 self.pool
                     .lock()
                     .ok()
@@ -764,8 +793,15 @@ impl StdHttpTransport {
             };
             let reused = pooled.is_some();
             let mut stream = match pooled {
-                Some(s) => {
-                    s.set_timeouts(io_timeout)?;
+                Some(mut s) => {
+                    if let Err(err) = s.set_timeouts(io_timeout) {
+                        s.close_gracefully();
+                        if !retried_stale {
+                            retried_stale = true;
+                            continue;
+                        }
+                        return Err(Error::Io(err));
+                    }
                     s
                 }
                 None => self.connect_stream(url, io_timeout)?,
@@ -773,6 +809,7 @@ impl StdHttpTransport {
 
             let write_res = stream.write_all(&raw_req).and_then(|()| stream.flush());
             if let Err(err) = write_res {
+                stream.close_gracefully();
                 if reused && !retried_stale && is_stale_io_error(&err) {
                     retried_stale = true;
                     continue;
@@ -943,6 +980,17 @@ where
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        *existing = value.to_string();
+    } else {
+        headers.push((name.to_string(), value.to_string()));
     }
 }
 
@@ -1165,7 +1213,9 @@ fn read_http_response_inner(
         (data, false)
     };
 
-    let reusable = framed_clean && response_allows_keep_alive(version, &headers);
+    let has_dual_framing = is_chunked && content_length.is_some();
+    let reusable =
+        !has_dual_framing && framed_clean && response_allows_keep_alive(version, &headers);
     Ok((
         DapResponse {
             status,
@@ -1565,5 +1615,115 @@ mod tests {
         assert_eq!(resp.status, 200);
         t1.join().unwrap();
         t2.join().unwrap();
+    }
+
+    #[test]
+    fn pool_handles_dual_framing_stale_set_timeout_and_header_dedup() {
+        // 1) Dual Transfer-Encoding: chunked + Content-Length forces reusable=false.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert_eq!(req.matches("\nhost:").count(), 1);
+            assert_eq!(req.matches("\nconnection:").count(), 1);
+            assert!(req.contains("\nconnection: close\r\n"));
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        });
+        let transport = StdHttpTransport::default();
+        let req = DapRequest::get(
+            format!("http://127.0.0.1:{port}/df"),
+            Duration::from_secs(2),
+        )
+        .with_header("Host", "spoof.invalid")
+        .with_header("connection", "close");
+        let resp = transport.execute(&req, &DapLimits::default()).unwrap();
+        assert_eq!(resp.body, b"ok");
+        assert_eq!(transport.pool_idle_count(), 0);
+        srv.join().unwrap();
+
+        // 2) Stale set_read_timeout failure on pooled TLS stream evicts and reconnects.
+        struct FailSecondTimeoutTls {
+            inner: TcpStream,
+            set_calls: AtomicUsize,
+        }
+        impl Read for FailSecondTimeoutTls {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Write for FailSecondTimeoutTls {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl TlsStream for FailSecondTimeoutTls {
+            fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+                if self.set_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "stale"));
+                }
+                self.inner.set_read_timeout(timeout)
+            }
+            fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+                self.inner.set_write_timeout(timeout)
+            }
+        }
+        struct FlakyTimeoutConnector(AtomicUsize);
+        impl TlsConnector for FlakyTimeoutConnector {
+            fn connect(&self, _server_name: &str, stream: TcpStream) -> Result<Box<dyn TlsStream>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(FailSecondTimeoutTls {
+                    inner: stream,
+                    set_calls: AtomicUsize::new(0),
+                }))
+            }
+        }
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener2.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).unwrap();
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                )
+                .unwrap();
+            }
+        });
+        let conn = Arc::new(FlakyTimeoutConnector(AtomicUsize::new(0)));
+        let t2 = StdHttpTransport::new(HttpClientConfig {
+            tls_connector: Some(conn.clone()),
+            retry: RetryPolicy {
+                max_retries: 0,
+                ..RetryPolicy::default()
+            },
+            ..HttpClientConfig::default()
+        });
+        let url2 = format!("https://127.0.0.1:{port2}/item");
+        let limits = DapLimits::default();
+        assert_eq!(
+            t2.execute(&DapRequest::get(&url2, Duration::from_secs(2)), &limits)
+                .unwrap()
+                .body,
+            b"ok"
+        );
+        assert_eq!(
+            t2.execute(&DapRequest::get(&url2, Duration::from_secs(2)), &limits)
+                .unwrap()
+                .body,
+            b"ok"
+        );
+        assert_eq!(conn.0.load(Ordering::SeqCst), 2);
+        srv2.join().unwrap();
     }
 }

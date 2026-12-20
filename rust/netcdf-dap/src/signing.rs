@@ -496,12 +496,44 @@ pub struct SigV4Artifacts {
     pub authorization: String,
 }
 
+fn decode_percent_once(input: &str) -> Result<String> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let h1 = bytes.get(i + 1).copied().and_then(hex_val);
+            let h2 = bytes.get(i + 2).copied().and_then(hex_val);
+            if let (Some(hi), Some(lo)) = (h1, h2) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            return Err(Error::InvalidUrl(format!(
+                "invalid percent-encoding in '{input}'"
+            )));
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .map_err(|_| Error::InvalidUrl(format!("non-UTF-8 percent-encoded value in '{input}'")))
+}
+
 fn encode_uri_path(path: &str) -> String {
     let base = if path.is_empty() { "/" } else { path };
     percent_encode_with(base, |b| b == b'/')
 }
 
-fn canonical_query_string(raw_query: &str) -> String {
+fn canonical_query_string_inner(raw_query: &str, decode_first: bool) -> String {
     if raw_query.is_empty() {
         return String::new();
     }
@@ -509,10 +541,20 @@ fn canonical_query_string(raw_query: &str) -> String {
         .split('&')
         .filter(|part| !part.is_empty())
         .map(|part| {
-            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            let (k_raw, v_raw) = part.split_once('=').unwrap_or((part, ""));
+            let k_src = if decode_first {
+                decode_percent_once(k_raw).unwrap_or_else(|_| k_raw.to_string())
+            } else {
+                k_raw.to_string()
+            };
+            let v_src = if decode_first {
+                decode_percent_once(v_raw).unwrap_or_else(|_| v_raw.to_string())
+            } else {
+                v_raw.to_string()
+            };
             (
-                percent_encode_with(k, |_| false),
-                percent_encode_with(v, |_| false),
+                percent_encode_with(&k_src, |_| false),
+                percent_encode_with(&v_src, |_| false),
             )
         })
         .collect();
@@ -522,6 +564,10 @@ fn canonical_query_string(raw_query: &str) -> String {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+fn canonical_query_string(raw_query: &str) -> String {
+    canonical_query_string_inner(raw_query, false)
 }
 
 fn normalize_header_value(raw: &str) -> String {
@@ -541,12 +587,14 @@ fn normalize_header_value(raw: &str) -> String {
     out
 }
 
-/// Compute full AWS SigV4 signing artifacts for `req`.
-pub fn compute_aws_sigv4(
+/// Compute full AWS SigV4 signing artifacts for `req` (with optional flag when
+/// `req.uri` and `req.query` are already percent-encoded for the HTTP wire).
+fn compute_aws_sigv4_inner(
     req: &SigV4Request<'_>,
     creds: &S3Credentials,
     region: &str,
     service: &str,
+    already_encoded: bool,
 ) -> Result<SigV4Artifacts> {
     if req.amz_date.len() < 8 {
         return Err(Error::InvalidPayload(format!(
@@ -604,8 +652,20 @@ pub fn compute_aws_sigv4(
         signed_names.push(name);
     }
     let signed_headers = signed_names.join(";");
-    let canonical_uri = encode_uri_path(req.uri);
-    let canonical_query = canonical_query_string(req.query);
+    let canonical_uri = if already_encoded {
+        if req.uri.is_empty() {
+            "/".to_string()
+        } else {
+            req.uri.to_string()
+        }
+    } else {
+        encode_uri_path(req.uri)
+    };
+    let canonical_query = if already_encoded {
+        canonical_query_string_inner(req.query, true)
+    } else {
+        canonical_query_string(req.query)
+    };
     let canonical_request = format!(
         "{}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{}",
         req.method.to_ascii_uppercase(),
@@ -635,14 +695,24 @@ pub fn compute_aws_sigv4(
     })
 }
 
-/// Produce the HTTP headers required to authorize `req` using AWS SigV4.
-pub fn sign_aws_sigv4(
+/// Compute full AWS SigV4 signing artifacts for `req` (raw unencoded `uri` and `query`).
+pub fn compute_aws_sigv4(
     req: &SigV4Request<'_>,
     creds: &S3Credentials,
     region: &str,
     service: &str,
+) -> Result<SigV4Artifacts> {
+    compute_aws_sigv4_inner(req, creds, region, service, false)
+}
+
+fn sign_aws_sigv4_inner(
+    req: &SigV4Request<'_>,
+    creds: &S3Credentials,
+    region: &str,
+    service: &str,
+    already_encoded: bool,
 ) -> Result<Vec<(String, String)>> {
-    let art = compute_aws_sigv4(req, creds, region, service)?;
+    let art = compute_aws_sigv4_inner(req, creds, region, service, already_encoded)?;
     let mut headers = vec![
         ("x-amz-date".to_string(), req.amz_date.to_string()),
         ("Authorization".to_string(), art.authorization),
@@ -657,6 +727,16 @@ pub fn sign_aws_sigv4(
         headers.push(("x-amz-security-token".to_string(), tok.clone()));
     }
     Ok(headers)
+}
+
+/// Produce the HTTP headers required to authorize `req` using AWS SigV4.
+pub fn sign_aws_sigv4(
+    req: &SigV4Request<'_>,
+    creds: &S3Credentials,
+    region: &str,
+    service: &str,
+) -> Result<Vec<(String, String)>> {
+    sign_aws_sigv4_inner(req, creds, region, service, false)
 }
 
 /// Configuration for `gs://` / `gcs://` URI resolution and Bearer authentication.
@@ -845,12 +925,28 @@ pub fn resolve_object_store_uri(
         } => {
             let enc_path = encode_uri_path(&path);
             let enc_path = enc_path.trim_start_matches('/');
+            let shared_acct = match &config.azure.auth {
+                AzureAuth::SharedKey { account_name, .. } => Some(account_name.as_str()),
+                _ => None,
+            };
+            if let (Some(uri_acct), Some(sk_acct)) = (account.as_deref(), shared_acct) {
+                if !uri_acct.eq_ignore_ascii_case(sk_acct) {
+                    return Err(Error::InvalidUrl(format!(
+                        "Azure URI account '{uri_acct}' does not match SharedKey account '{sk_acct}'"
+                    )));
+                }
+            }
+            if let (Some(cfg_acct), Some(sk_acct)) = (config.azure.account.as_deref(), shared_acct)
+            {
+                if !cfg_acct.eq_ignore_ascii_case(sk_acct) {
+                    return Err(Error::InvalidUrl(format!(
+                        "AzureConfig account '{cfg_acct}' does not match SharedKey account '{sk_acct}'"
+                    )));
+                }
+            }
             let resolved_acct = account
                 .or_else(|| config.azure.account.clone())
-                .or_else(|| match &config.azure.auth {
-                    AzureAuth::SharedKey { account_name, .. } => Some(account_name.clone()),
-                    _ => None,
-                });
+                .or_else(|| shared_acct.map(str::to_string));
             let sas = match &config.azure.auth {
                 AzureAuth::SasToken(tok) => Some(tok.as_str()),
                 _ => None,
@@ -929,11 +1025,10 @@ pub fn sign_azure_shared_key(
     if let Some(q) = query.filter(|q| !q.is_empty()) {
         let mut params: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for pair in q.split('&').filter(|p| !p.is_empty()) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            params
-                .entry(k.to_ascii_lowercase())
-                .or_default()
-                .push(v.to_string());
+            let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = decode_percent_once(k_raw)?.to_ascii_lowercase();
+            let v = decode_percent_once(v_raw)?;
+            params.entry(k).or_default().push(v);
         }
         for (k, mut vals) in params {
             vals.sort();
@@ -1032,7 +1127,7 @@ impl<T: DapTransport> DapTransport for SigningTransport<T> {
                     amz_date: &amz_date,
                     include_content_sha256_header: true,
                 };
-                sign_aws_sigv4(&sig_req, creds, region, service)?
+                sign_aws_sigv4_inner(&sig_req, creds, region, service, true)?
             }
             ResolvedAuth::AzureSharedKey {
                 account_name,
@@ -1211,5 +1306,104 @@ mod tests {
         assert!(signed
             .iter()
             .any(|(k, v)| k == "x-ms-version" && v == "2023-11-03"));
+    }
+
+    #[test]
+    fn signing_transport_avoids_double_encoding_and_rejects_azure_account_mismatch() {
+        let mut s3_cfg = ObjectStoreConfig::default();
+        s3_cfg.s3.endpoint = Some("http://127.0.0.1:9000".to_string());
+        s3_cfg.s3.path_style = true;
+        let creds = S3Credentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "SECRETEXAMPLE".to_string(),
+            session_token: None,
+        };
+        s3_cfg.s3.credentials = Some(creds.clone());
+        let resolved = resolve_object_store_uri("s3://bucket/dir/my file+1.nc", &s3_cfg).unwrap();
+        assert_eq!(resolved.parsed.path, "/bucket/dir/my%20file%2B1.nc");
+
+        let direct_art = compute_aws_sigv4_inner(
+            &SigV4Request {
+                method: "GET",
+                uri: "/bucket/dir/my%20file%2B1.nc",
+                query: "versionId=foo%2Bbar&a=1",
+                host: "127.0.0.1:9000",
+                headers: &[],
+                payload_hash: EMPTY_SHA256_HEX,
+                amz_date: "20130524T000000Z",
+                include_content_sha256_header: true,
+            },
+            &creds,
+            "us-east-1",
+            "s3",
+            true,
+        )
+        .unwrap();
+        assert!(direct_art
+            .canonical_request
+            .contains("\n/bucket/dir/my%20file%2B1.nc\n"));
+        assert!(direct_art
+            .canonical_request
+            .contains("\na=1&versionId=foo%2Bbar\n"));
+        assert!(!direct_art.canonical_request.contains("%2520"));
+        assert!(!direct_art.canonical_request.contains("%252B"));
+
+        // Verify SigningTransport produces the exact same non-double-encoded signature.
+        struct CaptureTransport(std::sync::Mutex<Option<String>>);
+        impl DapTransport for CaptureTransport {
+            fn execute(&self, req: &DapRequest, _limits: &DapLimits) -> Result<DapResponse> {
+                if let Some((_, v)) = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                {
+                    *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
+                }
+                Ok(DapResponse {
+                    status: 200,
+                    reason: "OK".to_string(),
+                    headers: vec![],
+                    body: vec![],
+                })
+            }
+        }
+        let expected_art = compute_aws_sigv4_inner(
+            &SigV4Request {
+                method: "GET",
+                uri: "/bucket/dir/my%20file%2B1.nc",
+                query: "",
+                host: "127.0.0.1:9000",
+                headers: &[],
+                payload_hash: EMPTY_SHA256_HEX,
+                amz_date: "20130524T000000Z",
+                include_content_sha256_header: true,
+            },
+            &creds,
+            "us-east-1",
+            "s3",
+            true,
+        )
+        .unwrap();
+        let cap = Arc::new(CaptureTransport(std::sync::Mutex::new(None)));
+        let st =
+            SigningTransport::with_clock(cap.clone(), resolved.clone(), Arc::new(|| 1_369_353_600));
+        st.execute(
+            &DapRequest::get(&resolved.url, std::time::Duration::from_secs(1)),
+            &DapLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            cap.0.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+            Some(expected_art.authorization.as_str())
+        );
+
+        let mut az_cfg = ObjectStoreConfig::default();
+        az_cfg.azure.auth = AzureAuth::SharedKey {
+            account_name: "acct2".to_string(),
+            account_key_b64: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_string(),
+        };
+        let mismatch =
+            resolve_object_store_uri("abfss://data@acct1.dfs.core.windows.net/x.nc", &az_cfg);
+        assert!(matches!(mismatch, Err(Error::InvalidUrl(_))));
     }
 }

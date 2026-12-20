@@ -340,3 +340,107 @@ def test_remote_range_config_validates_pool_knobs() -> None:
         RemoteRangeConfig(pool_idle_timeout=-0.5)
     with pytest.raises(ValueError, match="pool_idle_timeout"):
         RemoteRangeConfig(pool_idle_timeout=float("nan"))
+
+
+def test_pool_evicts_stale_settimeout_and_rejects_dual_framing_3xx_4xx() -> None:
+    from netcdfrust.remote import _HttpConnectionPool
+
+    # 1) Stale sock.settimeout failure on checkout evicts and opens a fresh connection.
+    class _BadSock:
+        def settimeout(self, timeout: float) -> None:
+            raise OSError("stale descriptor")
+
+    class _BadConn:
+        def __init__(self) -> None:
+            self.sock = _BadSock()
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    fresh_marker = object()
+    pool = _HttpConnectionPool(RemoteRangeConfig(pool_max_idle_per_origin=2, pool_idle_timeout=30.0))
+    bad = _BadConn()
+    pool.checkin(("http", "127.0.0.1", 80), bad)
+    pool._open_conn = lambda origin: fresh_marker  # type: ignore[method-assign]
+    conn, reused = pool.checkout(("http", "127.0.0.1", 80))
+    assert conn is fresh_marker
+    assert not reused
+    assert bad.closed
+    assert pool.idle_count == 0
+
+    # 2) Dual Transfer-Encoding: chunked + Content-Length on 302/404 never poisons pool,
+    #    and lowercase connection/accept-encoding/Host headers do not emit duplicates.
+    seen_raw_reqs: list[str] = []
+
+    class DualFramingHandler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            while True:
+                raw = self.rfile.read1(4096) if hasattr(self.rfile, "read1") else self.request.recv(4096)
+                if not raw:
+                    return
+                seen_raw_reqs.append(raw.decode("ascii", errors="replace").lower())
+                if raw.startswith(b"HEAD "):
+                    self.wfile.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: keep-alive\r\n\r\n"
+                    )
+                    self.wfile.flush()
+                    continue
+                if b" /redir " in raw:
+                    self.wfile.write(
+                        b"HTTP/1.1 302 Found\r\nLocation: /notfound\r\nContent-Length: 0\r\n"
+                        b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n0\r\n\r\n"
+                    )
+                else:
+                    self.wfile.write(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n"
+                        b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nno\r\n0\r\n\r\n"
+                    )
+                self.wfile.flush()
+                return
+
+    class _Srv(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    with _Srv(("127.0.0.1", 0), DualFramingHandler) as httpd:
+        port = int(httpd.server_address[1])
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            # (a) Keep-alive mode: clean HEAD pools 1 conn, dual-framing 302/404 MUST NOT re-pool it.
+            cfg_ka = RemoteRangeConfig(max_retries=0, pool_max_idle_per_origin=2)
+            with _UrllibRangeSource(f"http://127.0.0.1:{port}/redir", cfg_ka) as src_ka:
+                assert src_ka._pool.idle_count == 1
+                with pytest.raises(OSError, match="HTTP 404"):
+                    src_ka.read_range(0, 4)
+                assert src_ka.pool_reuses == 1
+                assert src_ka._pool.idle_count == 0
+            # (b) Lowercase host/connection/accept-encoding do not emit duplicate wire headers.
+            seen_raw_reqs.clear()
+            cfg = RemoteRangeConfig(
+                max_retries=0,
+                headers={
+                    "host": "spoof.invalid",
+                    "connection": "close",
+                    "accept-encoding": "identity",
+                },
+            )
+            with _UrllibRangeSource(f"http://127.0.0.1:{port}/redir", cfg) as src:
+                assert src._pool.idle_count == 0
+                with pytest.raises(OSError, match="HTTP 404"):
+                    src.read_range(0, 4)
+                assert src._pool.idle_count == 0
+            assert seen_raw_reqs
+            for raw_req in seen_raw_reqs:
+                lines = [ln for ln in raw_req.split("\r\n") if ":" in ln]
+                names = [ln.split(":", 1)[0].strip() for ln in lines]
+                assert names.count("host") == 1
+                assert names.count("connection") == 1
+                assert names.count("accept-encoding") == 1
+                assert "spoof.invalid" not in raw_req
+                assert "connection: close" in raw_req
+        finally:
+            httpd.shutdown()
+            t.join(timeout=5)
+

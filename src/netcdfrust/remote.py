@@ -486,21 +486,29 @@ class _HttpConnectionPool:
     def checkout(self, origin: tuple[str, str, int]) -> tuple[Any, bool]:
         if self.active:
             now = time.monotonic()
-            with self._lock:
-                entries = self._by_origin.get(origin)
-                while entries:
+            while True:
+                with self._lock:
+                    entries = self._by_origin.get(origin)
+                    if not entries:
+                        if entries is not None:
+                            self._by_origin.pop(origin, None)
+                        break
                     conn, idle_since = entries.pop()
                     self._total_idle = max(0, self._total_idle - 1)
-                    if (now - idle_since) < self._idle_timeout:
-                        self.reused += 1
-                        if not entries:
-                            self._by_origin.pop(origin, None)
-                        if conn.sock is not None:
-                            conn.sock.settimeout(self._read_timeout)
-                        return conn, True
+                    if not entries:
+                        self._by_origin.pop(origin, None)
+                if (now - idle_since) >= self._idle_timeout:
                     _safe_close_conn(conn)
-                if entries is not None:
-                    self._by_origin.pop(origin, None)
+                    continue
+                try:
+                    if conn.sock is not None:
+                        conn.sock.settimeout(self._read_timeout)
+                except OSError:
+                    _safe_close_conn(conn)
+                    continue
+                with self._lock:
+                    self.reused += 1
+                return conn, True
         return self._open_conn(origin), False
 
     def _open_conn(self, origin: tuple[str, str, int]) -> Any:
@@ -513,12 +521,16 @@ class _HttpConnectionPool:
         else:
             conn = http.client.HTTPConnection(host, port, timeout=self._connect_timeout)
         conn.connect()
-        if conn.sock is not None:
-            try:
-                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            conn.sock.settimeout(self._read_timeout)
+        try:
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                conn.sock.settimeout(self._read_timeout)
+        except Exception:
+            _safe_close_conn(conn)
+            raise
         with self._lock:
             self.opened += 1
         return conn
@@ -612,18 +624,30 @@ class _UrllibRangeSource:
         *,
         same_origin: bool,
         extra_headers: Mapping[str, str] | None,
-    ) -> dict[str, str]:
-        merged: dict[str, str] = {"Accept-Encoding": "identity"}
+    ) -> tuple[dict[str, str], bool]:
+        by_low: dict[str, tuple[str, str]] = {
+            "accept-encoding": ("Accept-Encoding", "identity")
+        }
+        req_keep_alive = self._pool.active
+        sources: list[Mapping[str, str]] = []
         if self.config.headers:
-            merged.update(self.config.headers)
+            sources.append(self.config.headers)
         if extra_headers:
-            merged.update(extra_headers)
-        if not same_origin:
-            merged = {
-                k: v for k, v in merged.items() if k.lower() in _SAFE_CROSS_ORIGIN_HEADERS
-            }
-        merged["Connection"] = "keep-alive" if self._pool.active else "close"
-        return merged
+            sources.append(extra_headers)
+        for src in sources:
+            for k, v in src.items():
+                low = k.lower()
+                if low == "host":
+                    continue
+                if not same_origin and low not in _SAFE_CROSS_ORIGIN_HEADERS:
+                    continue
+                if low == "connection":
+                    if any(tok.strip().lower() == "close" for tok in v.split(",")):
+                        req_keep_alive = False
+                    continue
+                by_low[low] = (k, v)
+        by_low["connection"] = ("Connection", "keep-alive" if req_keep_alive else "close")
+        return {orig_k: val for orig_k, val in by_low.values()}, req_keep_alive
 
     def _exchange_once(
         self,
@@ -632,6 +656,7 @@ class _UrllibRangeSource:
         headers: Mapping[str, str],
         *,
         max_body_bytes: int,
+        keep_alive: bool,
     ) -> tuple[int, Any, bytes]:
         import http.client
 
@@ -651,33 +676,45 @@ class _UrllibRangeSource:
                     reusable = not resp.will_close
                 elif status in _REDIRECT_STATUSES:
                     cl = _parse_strict_cl(resp_headers)
-                    if cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
+                    if not resp.chunked and cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
                         body = resp.read(cl)
-                        reusable = not resp.will_close and len(body) == cl
-                    elif cl is None and not resp.chunked:
-                        body = b""
-                        reusable = False
+                        reusable = (
+                            not resp.will_close
+                            and not resp.chunked
+                            and len(body) == cl
+                            and resp.length == 0
+                        )
                     else:
                         body = b""
                         reusable = False
                 elif 200 <= status < 300:
                     cl = _parse_strict_cl(resp_headers)
-                    if cl is not None and cl <= max_body_bytes:
+                    if not resp.chunked and cl is not None and cl <= max_body_bytes:
                         body = resp.read(cl)
-                        reusable = not resp.will_close and len(body) == cl and resp.length == 0
+                        reusable = (
+                            not resp.will_close
+                            and not resp.chunked
+                            and len(body) == cl
+                            and resp.length == 0
+                        )
                     else:
                         body = resp.read(max_body_bytes)
                         reusable = False
                 else:
                     cl = _parse_strict_cl(resp_headers)
-                    if cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
+                    if not resp.chunked and cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
                         body = resp.read(cl)
-                        reusable = not resp.will_close and len(body) == cl
+                        reusable = (
+                            not resp.will_close
+                            and not resp.chunked
+                            and len(body) == cl
+                            and resp.length == 0
+                        )
                     else:
                         body = resp.read(_MAX_ERROR_BODY_BYTES)
                         reusable = False
                 resp.close()
-                if reusable and self._pool.active:
+                if keep_alive and reusable and self._pool.active:
                     self._pool.checkin(origin, conn)
                 else:
                     _safe_close_conn(conn)
@@ -720,9 +757,15 @@ class _UrllibRangeSource:
         current_url = self.url
         for hop in range(self.config.max_redirects + 1):
             same_origin = _url_origin(current_url) == initial_origin
-            hdrs = self._headers_for_hop(same_origin=same_origin, extra_headers=extra_headers)
+            hdrs, keep_alive = self._headers_for_hop(
+                same_origin=same_origin, extra_headers=extra_headers
+            )
             status, resp_headers, body = self._exchange_once(
-                current_url, method, hdrs, max_body_bytes=max_body_bytes
+                current_url,
+                method,
+                hdrs,
+                max_body_bytes=max_body_bytes,
+                keep_alive=keep_alive,
             )
             if status not in _REDIRECT_STATUSES:
                 return status, resp_headers, body
