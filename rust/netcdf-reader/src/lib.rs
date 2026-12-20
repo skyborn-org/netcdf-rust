@@ -90,7 +90,11 @@ pub use manifest::{NcChunkManifest, NcManifestChunk, NcManifestFilter, NcManifes
 #[cfg(feature = "netcdf4")]
 pub use nc4::types::{complex_compound_kind, ComplexKind};
 #[cfg(feature = "remote")]
+pub use netcdf_dap;
+#[cfg(feature = "remote")]
 pub use netcdf_dap::transport::{AuthConfig, HttpClientConfig, RetryPolicy};
+#[cfg(feature = "archive")]
+pub use netcdf_nczarr;
 #[cfg(feature = "remote")]
 pub use remote::{
     HttpRangeConfig, HttpRangeStorage, RemoteIoStats, DEFAULT_REMOTE_BLOCK_SIZE,

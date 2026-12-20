@@ -641,7 +641,9 @@ class NetcdfRustBackendArray(BackendArray):
                 key.tuple,
                 group_path=self.group_path,
             )
-        if isinstance(key, xr.core.indexing.VectorizedIndexer):
+        if isinstance(key, xr.core.indexing.VectorizedIndexer) and hasattr(
+            handle, "read_vectorized"
+        ):
             return read_var_vectorized(
                 handle,
                 self.var_name,
@@ -731,20 +733,34 @@ class NetcdfRustDataStore(AbstractDataStore):
         handle_key: _HandleKey | None
         is_archive_spec = False
         is_remote = False
+        is_nczarr = False
         if isinstance(filename_or_obj, (str, os.PathLike)):
-            from .remote import is_remote_url
+            from .remote import is_nczarr_uri_or_path, is_remote_url
 
             path_cand = os.fspath(filename_or_obj)
             is_remote = isinstance(path_cand, str) and is_remote_url(path_cand)
+            is_nczarr = (
+                not is_remote
+                and isinstance(path_cand, str)
+                and is_nczarr_uri_or_path(path_cand)
+            )
             lower_cand = path_cand.lower()
             is_archive_spec = (
-                member is not None
-                or max_archive_bytes is not None
-                or lower_cand.endswith(_COMPRESSED_NETCDF_SUFFIXES)
-                or lower_cand.endswith(_ARCHIVE_SUFFIXES)
-                or ("::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand))
+                not is_nczarr
+                and (
+                    member is not None
+                    or max_archive_bytes is not None
+                    or lower_cand.endswith(_COMPRESSED_NETCDF_SUFFIXES)
+                    or lower_cand.endswith(_ARCHIVE_SUFFIXES)
+                    or ("::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand))
+                )
             )
-        if isinstance(filename_or_obj, (str, os.PathLike)) and not is_archive_spec and not is_remote:
+        if (
+            isinstance(filename_or_obj, (str, os.PathLike))
+            and not is_archive_spec
+            and not is_remote
+            and not is_nczarr
+        ):
             source_path = os.fspath(filename_or_obj)
             pool = FileHandlePool(max_open_files=max_open_files) if max_open_files is not None else _POOL
             handle, identity, handle_key = pool.acquire_pinned(
@@ -1332,9 +1348,11 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         if not isinstance(filename_or_obj, (str, os.PathLike)):
             return False
         path_str = os.fspath(filename_or_obj)
-        from .remote import is_remote_url
+        from .remote import is_dap_url, is_nczarr_mode_uri, is_nczarr_uri_or_path, is_remote_url
 
         if isinstance(path_str, str) and is_remote_url(path_str):
+            if is_dap_url(path_str) or is_nczarr_mode_uri(path_str):
+                return True
             base_url = path_str.split("?", 1)[0].split("#", 1)[0].lower()
             _, url_ext = os.path.splitext(base_url)
             return (
@@ -1353,9 +1371,18 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             try:
                 from ._netcdfrust_rs import list_archive_members
 
-                return bool(list_archive_members(path_str))
+                if list_archive_members(path_str):
+                    return True
             except Exception:
-                return False
+                pass
+            if lower.endswith(".zip"):
+                try:
+                    return is_nczarr_uri_or_path(path_str)
+                except Exception:
+                    return False
+            return False
+        if is_nczarr_uri_or_path(path_str):
+            return True
         try:
             with open(path_str, "rb") as f:
                 if _is_supported_magic(f.read(264)):

@@ -1355,3 +1355,198 @@ def extract_chunk_manifests(
     virtual_chunk_bytes: int | None = None,
     max_entries: int | None = None,
 ) -> list[tuple[str, dict[str, dict[str, Any]]]]: ...
+
+# ---------------------------------------------------------------------------
+# NCZarr v2 / Zarr v2 / Zarr v3 and DAP2 / DAP4 bindings
+# ---------------------------------------------------------------------------
+
+def is_nczarr_store(path: str) -> bool: ...
+
+class NczarrDatasetHandle:
+    @staticmethod
+    def open_uri(
+        uri: str,
+        *,
+        try_consolidated: bool = True,
+        max_chunk_bytes: int | None = None,
+        max_metadata_bytes: int | None = None,
+        max_zip_entry_bytes: int | None = None,
+        max_zip_entries: int | None = None,
+        num_threads: int | None = None,
+        timeout_s: float = 30.0,
+    ) -> NczarrDatasetHandle: ...
+    @staticmethod
+    def open_directory(
+        path: str,
+        *,
+        try_consolidated: bool = True,
+        max_chunk_bytes: int | None = None,
+        max_metadata_bytes: int | None = None,
+        num_threads: int | None = None,
+    ) -> NczarrDatasetHandle: ...
+    @staticmethod
+    def open_zip(
+        path: str,
+        *,
+        try_consolidated: bool = True,
+        max_chunk_bytes: int | None = None,
+        max_metadata_bytes: int | None = None,
+        max_zip_entry_bytes: int | None = None,
+        max_zip_entries: int | None = None,
+        num_threads: int | None = None,
+    ) -> NczarrDatasetHandle: ...
+    @property
+    def format(self) -> str: ...
+    @property
+    def storage_mode(self) -> str: ...
+    @property
+    def resolved_storage_mode(self) -> str: ...
+    @property
+    def filesystem_kind(self) -> str: ...
+    @property
+    def file_locking(self) -> str: ...
+    def group_metadata(
+        self,
+        group_path: str | None = None,
+        schema_version: int = 1,
+    ) -> tuple[list[tuple[str, int, bool]], list[Any], dict[str, Any], list[str]]: ...
+    def walk_groups_metadata(
+        self,
+        group_path: str | None = None,
+        schema_version: int = 1,
+    ) -> list[tuple[str, list[tuple[str, int, bool]], list[Any], dict[str, Any], list[str]]]: ...
+    def array_metadata(self, var_path: str) -> dict[str, Any]: ...
+    def variable_filters(self, name: str, group_path: str | None = None) -> list[dict[str, Any]]: ...
+    def read_chunk(self, var_path: str, chunk_coords: list[int]) -> Any: ...
+    def read_variable(
+        self,
+        name: str,
+        group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+    ) -> Any: ...
+    def read_slice(
+        self,
+        name: str,
+        selections: list[tuple[bool, int, int, int]],
+        group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+    ) -> Any: ...
+    def read_outer(
+        self,
+        name: str,
+        axes: list[tuple[Any, ...]],
+        group_path: str | None = None,
+    ) -> Any: ...
+
+class NczarrWriterHandle:
+    @staticmethod
+    def create(
+        path: str,
+        *,
+        format: str = "nczarr_v2",
+        consolidate: bool = True,
+        separator: str = ".",
+        zip_compression: str = "store",
+    ) -> NczarrWriterHandle: ...
+    def create_group(self, path: str) -> None: ...
+    def define_dimension(
+        self,
+        group_path: str,
+        name: str,
+        size: int,
+        is_unlimited: bool = False,
+    ) -> None: ...
+    def resize_dimension(self, group_path: str, dim_name: str, new_size: int) -> None: ...
+    def set_group_attribute(self, group_path: str, name: str, value: Any) -> None: ...
+    def define_variable(
+        self,
+        group_path: str,
+        name: str,
+        dtype: str,
+        dim_names: list[str],
+        *,
+        chunk_shape: list[int] | None = None,
+        fill_value: bytes | None = None,
+        codecs: list[dict[str, Any]] | None = None,
+        shard_shape: list[int] | None = None,
+        shard_index_location: str = "end",
+        is_scalar: bool = False,
+        attrs: dict[str, Any] | None = None,
+    ) -> str: ...
+    def write_variable(self, var_path: str, data: bytes) -> None: ...
+    def finish(self) -> None: ...
+
+class DapDatasetHandle:
+    @staticmethod
+    def open(
+        url: str,
+        *,
+        version: str | None = None,
+        timeout_s: float = 30.0,
+        connect_timeout_s: float = 10.0,
+        read_timeout_s: float = 30.0,
+        max_retries: int = 3,
+        retry_base_backoff_s: float = 0.1,
+        retry_max_backoff_s: float = 5.0,
+        headers: list[tuple[str, str]] | None = None,
+        follow_redirects: bool = True,
+        max_redirects: int | None = None,
+        fetch_dap2_das: bool = True,
+        dap4_checksum: str = "verify",
+        send_dap4_checksum_param: bool = False,
+        max_response_bytes: int | None = None,
+        max_read_bytes: int | None = None,
+        max_elements: int | None = None,
+    ) -> DapDatasetHandle: ...
+    @property
+    def protocol(self) -> str: ...
+    @property
+    def base_url(self) -> str: ...
+    @property
+    def format(self) -> str: ...
+    @property
+    def storage_mode(self) -> str: ...
+    @property
+    def resolved_storage_mode(self) -> str: ...
+    @property
+    def filesystem_kind(self) -> str: ...
+    @property
+    def file_locking(self) -> str: ...
+    def group_metadata(
+        self,
+        group_path: str | None = None,
+        schema_version: int = 1,
+    ) -> tuple[list[tuple[str, int, bool]], list[Any], dict[str, Any], list[str]]: ...
+    def walk_groups_metadata(
+        self,
+        group_path: str | None = None,
+        schema_version: int = 1,
+    ) -> list[tuple[str, list[tuple[str, int, bool]], list[Any], dict[str, Any], list[str]]]: ...
+    def variable_filters(self, name: str, group_path: str | None = None) -> list[dict[str, Any]]: ...
+    def read_variable(
+        self,
+        name: str,
+        group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+    ) -> Any: ...
+    def read_slice(
+        self,
+        name: str,
+        selections: list[tuple[bool, int, int, int]],
+        group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+    ) -> Any: ...
+    def read_outer(
+        self,
+        name: str,
+        axes: list[tuple[Any, ...]],
+        group_path: str | None = None,
+    ) -> Any: ...
+    def read_variables(
+        self,
+        requests: list[tuple[str, list[tuple[bool, int, int, int]] | None]],
+    ) -> list[Any]: ...
