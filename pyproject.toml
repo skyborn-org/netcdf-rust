@@ -137,5 +137,9 @@ module = [
     "h5netcdf.*",
     "dask",
     "dask.*",
+    "fsspec",
+    "fsspec.*",
+    "obstore",
+    "obstore.*",
 ]
 ignore_missing_imports = true

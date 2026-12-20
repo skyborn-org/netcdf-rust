@@ -20,7 +20,7 @@ netcdf-cdl = { workspace = true, features = ["netcdf4", "cf", "rayon"] }
 netcdf-ops = { workspace = true }
 netcdf-core = { workspace = true }
 netcdf-planner = { workspace = true }
-netcdf-reader = { workspace = true, features = ["netcdf4", "rayon", "cf"] }
+netcdf-reader = { workspace = true, features = ["netcdf4", "rayon", "cf", "remote"] }
 ndarray = { workspace = true }
 numpy = { workspace = true }
 pyo3 = { workspace = true }

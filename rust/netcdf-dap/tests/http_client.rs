@@ -1,8 +1,9 @@
 use netcdf_core::{NcSliceInfo, NcSliceInfoElem};
 use netcdf_dap::{
-    crc32_dap4, AuthConfig, ChecksumMode, DapClientOptions, DapData, DapDataset, DapLimits,
-    DapRequest, DapResponse, DapTransport, DapVersion, Error, HttpClientConfig, ParsedUrl,
-    RetryPolicy, RetryingTransport, StdHttpTransport, CHUNK_END, CHUNK_LITTLE_ENDIAN,
+    crc32_dap4, parse_content_length_value, parse_content_range_header, AuthConfig, ChecksumMode,
+    DapClientOptions, DapData, DapDataset, DapLimits, DapRequest, DapResponse, DapTransport,
+    DapVersion, Error, HttpClientConfig, ParsedUrl, RetryPolicy, RetryingTransport,
+    StdHttpTransport, CHUNK_END, CHUNK_LITTLE_ENDIAN,
 };
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -568,4 +569,51 @@ fn http_hardening_rejects_spoofed_cookies_bad_content_length_and_trailer_flood()
         DapDataset::open("dap2://mock.local/d", spy, opts),
         Err(Error::LimitExceeded { .. })
     ));
+}
+
+#[test]
+fn head_request_skips_body_and_parses_content_range() {
+    assert_eq!(
+        parse_content_range_header("bytes 0-15/128"),
+        Some((Some((0, 15)), Some(128)))
+    );
+    assert_eq!(
+        parse_content_range_header("bytes 0-0/*"),
+        Some((Some((0, 0)), None))
+    );
+    assert_eq!(
+        parse_content_range_header("bytes */0"),
+        Some((None, Some(0)))
+    );
+    assert_eq!(parse_content_range_header("bytes 10-5/100"), None);
+    assert_eq!(parse_content_range_header("items 0-1/2"), None);
+    assert_eq!(parse_content_length_value(" 4096 "), Some(4096));
+    assert_eq!(parse_content_length_value("+4096"), None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("HEAD /probe.nc HTTP/1.1\r\n"));
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let transport = StdHttpTransport::default();
+    let resp = transport
+        .execute(
+            &DapRequest::head(
+                format!("http://127.0.0.1:{port}/probe.nc"),
+                Duration::from_secs(2),
+            ),
+            &DapLimits::default(),
+        )
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.is_empty());
+    assert_eq!(resp.header("content-length"), Some("4096"));
+    server.join().unwrap();
 }

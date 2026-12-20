@@ -43,14 +43,16 @@ impl Default for IoRetryPolicy {
     }
 }
 
+pub(crate) fn exp_backoff(initial: Duration, max: Duration, attempt: usize) -> Duration {
+    let shift = u32::try_from(attempt.min(31)).unwrap_or(31);
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    initial.saturating_mul(factor).min(max)
+}
+
 impl IoRetryPolicy {
     /// Compute the bounded exponential backoff delay for zero-based `attempt`.
     pub fn backoff_for_attempt(self, attempt: usize) -> Duration {
-        let shift = u32::try_from(attempt.min(31)).unwrap_or(31);
-        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-        self.initial_backoff
-            .saturating_mul(factor)
-            .min(self.max_backoff)
+        exp_backoff(self.initial_backoff, self.max_backoff, attempt)
     }
 }
 
@@ -185,9 +187,15 @@ where
     }
 }
 
-/// Open a read-only file with transient `EINTR` / `EAGAIN` / optional `ESTALE` retry.
+/// Open a read-only file with Windows extended-length path normalization,
+/// `FILE_SHARE_*` flags, and transient `EINTR` / `EAGAIN` / optional `ESTALE` retry.
 pub fn open_file_with_retry(path: &Path, policy: IoRetryPolicy) -> io::Result<File> {
-    retry_io("file open", policy, || File::open(path), || Ok(()))
+    retry_io(
+        "file open",
+        policy,
+        || crate::path::open_readonly_shared(path),
+        || Ok(()),
+    )
 }
 
 /// Perform a single positional read chunk without advancing the file cursor.

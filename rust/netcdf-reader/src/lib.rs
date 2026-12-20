@@ -39,6 +39,8 @@ pub mod unpack;
 
 #[cfg(feature = "netcdf4")]
 pub mod nc4;
+#[cfg(feature = "remote")]
+pub mod remote;
 #[cfg(feature = "netcdf4")]
 pub mod user_defined;
 
@@ -47,21 +49,32 @@ pub mod cf;
 
 pub use error::{Error, Result};
 #[cfg(feature = "netcdf4")]
+pub use hdf5_reader::error as hdf5_error;
+#[cfg(feature = "netcdf4")]
 pub use hdf5_reader::storage::DynStorage;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
-    normalize_logical_block_size, run_bounded_prefetch_pipeline, BlockCacheStats,
-    BlockCacheStorage, BytesStorage, ChunkCacheConfig, ChunkCacheStats, ChunkManifest,
-    ChunkSlicePlan, Dataset, DatasetChunk, DatasetChunkIterator, DirectFileStorage,
-    ExternalFileResolver, ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
-    FilesystemExternalLinkResolver, ManifestLayout, PrefetchedSpan, RangeRequestStorage, Storage,
-    StorageBuffer, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
-    DEFAULT_DIRECT_BOUNCE_BYTES,
+    block_on, normalize_logical_block_size, plan_coalesced_ranges, run_bounded_prefetch_pipeline,
+    scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage, AsyncRangeRequestStorage,
+    AsyncStorage, AsyncToSyncStorage, BlockCacheStats, BlockCacheStorage, BoundedJoin, BoxFuture,
+    BytesStorage, ChunkCacheConfig, ChunkCacheStats, ChunkManifest, ChunkSlicePlan, CoalescePolicy,
+    CoalescedGroup, CoalescedSlice, Dataset, DatasetChunk, DatasetChunkIterator, DirectFileStorage,
+    DynAsyncStorage, ExternalFileResolver, ExternalLinkResolver, FileStorage,
+    FilesystemExternalFileResolver, FilesystemExternalLinkResolver, ManifestLayout, PrefetchedSpan,
+    RangeRequestStorage, Storage, StorageBuffer, SyncToAsyncStorage,
+    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES,
 };
 pub use io_guard::{
     global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
     FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
     GuardError, IoRetryPolicy, ResolvedStorageKind,
+};
+#[cfg(feature = "remote")]
+pub use netcdf_dap::transport::{AuthConfig, HttpClientConfig, RetryPolicy};
+#[cfg(feature = "remote")]
+pub use remote::{
+    HttpRangeConfig, HttpRangeStorage, RemoteIoStats, DEFAULT_REMOTE_BLOCK_SIZE,
+    DEFAULT_REMOTE_MAX_BLOCKS,
 };
 pub use types::*;
 pub use unpack::UnpackDtype;
@@ -183,7 +196,7 @@ fn read_slice_vec_at(data: &[u8], offset: u64, len: usize) -> Result<Vec<u8>> {
 /// Detect the NetCDF format and superblock/magic byte offset in a file on disk
 /// (checking HDF5 user-block offsets 0, 512, 1024, ... with a single open).
 pub fn detect_format_with_offset(path: impl AsRef<Path>) -> Result<(NcFormat, u64)> {
-    let mut file = File::open(path)?;
+    let mut file = io_guard::open_readonly_shared(path.as_ref())?;
     let (magic, n) = read_magic_prefix(&mut file)?;
     let len = file.metadata()?.len();
     #[cfg(feature = "archive")]
