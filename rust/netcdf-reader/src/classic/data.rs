@@ -517,20 +517,26 @@ pub fn read_record_variable<T: NcReadType>(
         .map_err(|e| Error::InvalidData(format!("failed to create array: {}", e)))
 }
 
-/// Read the entire data for a record variable from range-backed storage.
-pub(crate) fn read_record_variable_from_storage<T: NcReadType>(
+struct PreparedRecordRead {
+    shape: Vec<usize>,
+    total_elements: usize,
+    #[cfg(feature = "rayon")]
+    elements_per_record: usize,
+    #[cfg(feature = "rayon")]
+    bytes_per_record: usize,
+    #[cfg(feature = "rayon")]
+    numrecs_usize: usize,
+    #[cfg(feature = "rayon")]
+    logical_bytes: usize,
+}
+
+fn prepare_record_variable_read<T: NcReadType>(
     storage: &ClassicStorage,
     var: &NcVariable,
     numrecs: u64,
     record_stride: u64,
     max_read_bytes: usize,
-) -> Result<ArrayD<T>> {
-    if !var.is_record_var {
-        return Err(Error::InvalidData(
-            "use read_non_record_variable_from_storage for non-record variables".to_string(),
-        ));
-    }
-
+) -> Result<PreparedRecordRead> {
     let shape = checked_record_shape(var, numrecs)?;
     let elements_per_record = checked_record_elements_per_record(var)?;
     let bytes_per_record = variable_data_bytes::<T>(var.name.as_str(), elements_per_record)?;
@@ -562,10 +568,41 @@ pub(crate) fn read_record_variable_from_storage<T: NcReadType>(
         storage.len(),
     )?;
 
-    let mut values = vec![T::default(); total_elements];
+    Ok(PreparedRecordRead {
+        shape,
+        total_elements,
+        #[cfg(feature = "rayon")]
+        elements_per_record,
+        #[cfg(feature = "rayon")]
+        bytes_per_record,
+        #[cfg(feature = "rayon")]
+        numrecs_usize,
+        #[cfg(feature = "rayon")]
+        logical_bytes,
+    })
+}
+
+/// Read the entire data for a record variable from range-backed storage.
+pub(crate) fn read_record_variable_from_storage<T: NcReadType>(
+    storage: &ClassicStorage,
+    var: &NcVariable,
+    numrecs: u64,
+    record_stride: u64,
+    max_read_bytes: usize,
+) -> Result<ArrayD<T>> {
+    if !var.is_record_var {
+        return Err(Error::InvalidData(
+            "use read_non_record_variable_from_storage for non-record variables".to_string(),
+        ));
+    }
+
+    let plan =
+        prepare_record_variable_read::<T>(storage, var, numrecs, record_stride, max_read_bytes)?;
+
+    let mut values = vec![T::default(); plan.total_elements];
     read_record_variable_into_from_storage(storage, var, numrecs, record_stride, &mut values)?;
 
-    ArrayD::from_shape_vec(IxDyn(&shape), values)
+    ArrayD::from_shape_vec(IxDyn(&plan.shape), values)
         .map_err(|e| Error::InvalidData(format!("failed to create array: {}", e)))
 }
 
@@ -585,45 +622,20 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
         ));
     }
 
-    let shape = checked_record_shape(var, numrecs)?;
-    let elements_per_record = checked_record_elements_per_record(var)?;
-    let bytes_per_record = variable_data_bytes::<T>(var.name.as_str(), elements_per_record)?;
-    let numrecs_usize = crate::types::checked_usize_from_u64(numrecs, "record count")?;
-    let total_elements = numrecs_usize
-        .checked_mul(elements_per_record)
-        .ok_or_else(|| {
-            Error::InvalidData(format!(
-                "record variable '{}' element count exceeds platform usize",
-                var.name
-            ))
-        })?;
-    let logical_bytes = numrecs_usize.checked_mul(bytes_per_record).ok_or_else(|| {
-        Error::InvalidData(format!(
-            "record variable '{}' logical byte count exceeds platform usize",
-            var.name
-        ))
-    })?;
-    check_read_budget(
+    let PreparedRecordRead {
+        shape,
+        total_elements,
+        elements_per_record,
+        bytes_per_record,
+        numrecs_usize,
         logical_bytes,
-        max_read_bytes,
-        &format!("record variable '{}'", var.name),
-    )?;
-    validate_record_span(
-        var,
-        numrecs,
-        record_stride,
-        bytes_per_record as u64,
-        storage.len(),
-    )?;
+    } = prepare_record_variable_read::<T>(storage, var, numrecs, record_stride, max_read_bytes)?;
     let policy = storage.parallel_read_policy();
     if logical_bytes < policy.min_bytes || numrecs_usize <= 1 {
-        return read_record_variable_from_storage(
-            storage,
-            var,
-            numrecs,
-            record_stride,
-            max_read_bytes,
-        );
+        let mut values = vec![T::default(); total_elements];
+        read_record_variable_into_from_storage(storage, var, numrecs, record_stride, &mut values)?;
+        return ArrayD::from_shape_vec(IxDyn(&shape), values)
+            .map_err(|e| Error::InvalidData(format!("failed to create array: {}", e)));
     }
 
     let records_per_chunk = policy

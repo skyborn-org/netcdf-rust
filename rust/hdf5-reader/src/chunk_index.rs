@@ -19,8 +19,78 @@
     )
 )]
 
+use crate::checksum::jenkins_lookup3;
 use crate::error::{Error, Result};
 use crate::storage::Storage;
+
+/// Bytes `[from, to)` of `data`, or an end-of-file error.
+#[inline]
+pub(crate) fn span(data: &[u8], from: u64, to: u64) -> Result<&[u8]> {
+    let eof = || Error::UnexpectedEof {
+        offset: from,
+        needed: to.saturating_sub(from),
+        available: u64::try_from(data.len())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(from),
+    };
+    let from_idx = usize::try_from(from).map_err(|_| eof())?;
+    let to_idx = usize::try_from(to).map_err(|_| eof())?;
+    data.get(from_idx..to_idx).ok_or_else(eof)
+}
+
+#[inline]
+pub(crate) fn verify_checksum(covered: &[u8], stored: u32) -> Result<()> {
+    let computed = jenkins_lookup3(covered);
+    if stored != computed {
+        return Err(Error::ChecksumMismatch {
+            expected: stored,
+            actual: computed,
+        });
+    }
+    Ok(())
+}
+
+/// Verify a block whose last four bytes are the checksum of all the others.
+#[inline]
+pub(crate) fn verify_trailing_checksum(block: &[u8], label: &str) -> Result<()> {
+    let split = block
+        .len()
+        .checked_sub(4)
+        .ok_or_else(|| Error::InvalidData(format!("{label} is shorter than its checksum")))?;
+    let (covered, tail) = block.split_at(split);
+    let stored = <[u8; 4]>::try_from(tail)
+        .map(u32::from_le_bytes)
+        .map_err(|_| Error::InvalidData(format!("{label} checksum is truncated")))?;
+    verify_checksum(covered, stored)
+}
+
+/// Advance `chunk_indices` to the next coordinate inside `[first_chunk, last_chunk]`
+/// in row-major order, returning `false` when already at `last_chunk`.
+#[inline]
+pub(crate) fn advance_chunk_indices(
+    chunk_indices: &mut [u64],
+    first_chunk: &[u64],
+    last_chunk: &[u64],
+) -> bool {
+    for dim in (0..chunk_indices.len()).rev() {
+        let can_advance = matches!(
+            (chunk_indices.get(dim), last_chunk.get(dim)),
+            (Some(current), Some(last)) if current < last
+        );
+        if !can_advance {
+            continue;
+        }
+        if let Some(current) = chunk_indices.get_mut(dim) {
+            *current = current.saturating_add(1);
+        }
+        let next = dim.saturating_add(1);
+        if let (Some(dst), Some(src)) = (chunk_indices.get_mut(next..), first_chunk.get(next..)) {
+            dst.copy_from_slice(src);
+        }
+        return true;
+    }
+    false
+}
 
 /// A resolved chunk location within the file.
 #[derive(Debug, Clone)]

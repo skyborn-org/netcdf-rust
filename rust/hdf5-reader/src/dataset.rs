@@ -8,6 +8,36 @@ thread_local! {
     static CHUNK_DECODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+struct PreparedChunkRead {
+    chunk_shape: Vec<u64>,
+    dataset_strides: Vec<usize>,
+    chunk_strides: Vec<usize>,
+    entries: Vec<chunk_index::ChunkEntry>,
+    full_chunk_coverage: bool,
+}
+
+struct FullChunkReadPlan {
+    elem_size: usize,
+    total_elements: usize,
+    total_bytes: usize,
+    prepared: PreparedChunkRead,
+}
+
+enum FullChunkReadStart<T> {
+    Done(ArrayD<T>),
+    Ready(FullChunkReadPlan),
+}
+
+struct PreparedChunkSliceRead {
+    chunk_shape: Vec<u64>,
+    overlapping: Vec<chunk_index::ChunkEntry>,
+    result_total_bytes: usize,
+    result_strides: Vec<usize>,
+    chunk_strides: Vec<usize>,
+    use_unit_stride_fast_path: bool,
+    fully_covered_unit_stride: bool,
+}
+
 /// Default maximum gap between adjacent physical chunk offsets to coalesce into one read (64 KiB).
 pub(crate) const DEFAULT_COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 /// Default maximum span length for a single coalesced physical chunk read (4 MiB).
@@ -2212,29 +2242,15 @@ impl Dataset {
         Ok(slots)
     }
 
-    fn read_chunked<T: H5Type>(
+    fn prepare_full_chunk_read(
         &self,
         index_address: u64,
         chunk_dims: &[u32],
-        _element_size: u32,
         chunk_indexing: Option<&ChunkIndexing>,
-    ) -> Result<ArrayD<T>> {
-        if Cursor::is_undefined_offset(index_address, self.offset_size()) {
-            return self.make_fill_array::<T>();
-        }
-
+        elem_size: usize,
+    ) -> Result<PreparedChunkRead> {
         let ndim = self.ndim();
         let shape = &self.dataspace.dims;
-        let elem_size = self.raw_element_size()?;
-        let total_elements = checked_usize(self.num_elements()?, "dataset element count")?;
-        let total_bytes = checked_mul_usize(total_elements, elem_size, "dataset size in bytes")?;
-
-        if self.hot_full_dataset_fits(total_bytes) {
-            if let Some(cached_bytes) = self.full_dataset_bytes.get() {
-                return self.decode_raw_data::<T>(cached_bytes);
-            }
-        }
-
         let chunk_shape: Vec<u64> = chunk_dims.iter().map(|&d| d as u64).collect();
         validate_chunk_shape(shape, &chunk_shape)?;
         let dataset_strides = row_major_strides(shape, "dataset stride")?;
@@ -2267,12 +2283,155 @@ impl Dataset {
                 ))
             }
         };
-        if full_chunk_coverage {
-            if self.bit_layout.is_none()
-                && T::native_copy_compatible(&self.datatype)
-                && std::mem::size_of::<T>() == elem_size
-            {
-                let mut result_values: Vec<MaybeUninit<T>> = try_uninit_vec::<T>(total_elements)?;
+
+        Ok(PreparedChunkRead {
+            chunk_shape,
+            dataset_strides,
+            chunk_strides,
+            entries,
+            full_chunk_coverage,
+        })
+    }
+
+    fn prepare_chunk_slice_read(
+        &self,
+        index_address: u64,
+        chunk_dims: &[u32],
+        chunk_indexing: Option<&ChunkIndexing>,
+        elem_size: usize,
+        resolved: &ResolvedSelection,
+    ) -> Result<PreparedChunkSliceRead> {
+        let ndim = self.ndim();
+        let shape = &self.dataspace.dims;
+        let chunk_shape: Vec<u64> = chunk_dims.iter().map(|&d| d as u64).collect();
+        validate_chunk_shape(shape, &chunk_shape)?;
+        let mut first_chunk = vec![0u64; ndim];
+        let mut last_chunk = vec![0u64; ndim];
+        for d in 0..ndim {
+            let (first, last) = resolved.dims[d]
+                .chunk_index_range(chunk_shape[d])
+                .ok_or_else(|| {
+                    Error::InvalidData("chunk index range for empty selection".to_string())
+                })?;
+            first_chunk[d] = first;
+            last_chunk[d] = last;
+        }
+
+        let mut overlapping = self.collect_chunk_entries(
+            index_address,
+            chunk_dims,
+            chunk_indexing,
+            ChunkEntrySelection {
+                shape,
+                ndim,
+                elem_size,
+                chunk_bounds: Some((&first_chunk, &last_chunk)),
+            },
+        )?;
+        let fully_covered_grid = validate_chunk_grid_coverage(
+            &mut overlapping,
+            shape,
+            &chunk_shape,
+            &first_chunk,
+            &last_chunk,
+        )?;
+
+        let result_total_bytes = checked_mul_usize(
+            resolved.result_elements,
+            elem_size,
+            "slice result size in bytes",
+        )?;
+        // Compute result strides (including collapsed dims — they have count=1).
+        let result_dims = resolved.result_dims_with_collapsed();
+        let mut result_strides = vec![1usize; ndim];
+        for d in (0..ndim.saturating_sub(1)).rev() {
+            result_strides[d] =
+                checked_mul_usize(result_strides[d + 1], result_dims[d + 1], "result stride")?;
+        }
+        let mut chunk_strides = vec![1usize; ndim];
+        for d in (0..ndim.saturating_sub(1)).rev() {
+            chunk_strides[d] = checked_mul_usize(
+                chunk_strides[d + 1],
+                chunk_shape[d + 1] as usize,
+                "chunk stride",
+            )?;
+        }
+        let use_unit_stride_fast_path = resolved.is_unit_stride();
+        let fully_covered_unit_stride = use_unit_stride_fast_path && fully_covered_grid;
+
+        Ok(PreparedChunkSliceRead {
+            chunk_shape,
+            overlapping,
+            result_total_bytes,
+            result_strides,
+            chunk_strides,
+            use_unit_stride_fast_path,
+            fully_covered_unit_stride,
+        })
+    }
+
+    #[inline]
+    fn can_copy_native<T: H5Type>(&self, elem_size: usize) -> bool {
+        self.bit_layout.is_none()
+            && T::native_copy_compatible(&self.datatype)
+            && std::mem::size_of::<T>() == elem_size
+    }
+
+    fn begin_typed_full_chunk_read<T: H5Type>(
+        &self,
+        index_address: u64,
+        chunk_dims: &[u32],
+        chunk_indexing: Option<&ChunkIndexing>,
+    ) -> Result<FullChunkReadStart<T>> {
+        if Cursor::is_undefined_offset(index_address, self.offset_size()) {
+            return self.make_fill_array::<T>().map(FullChunkReadStart::Done);
+        }
+
+        let elem_size = self.raw_element_size()?;
+        let total_elements = checked_usize(self.num_elements()?, "dataset element count")?;
+        let total_bytes = checked_mul_usize(total_elements, elem_size, "dataset size in bytes")?;
+
+        if self.hot_full_dataset_fits(total_bytes) {
+            if let Some(cached_bytes) = self.full_dataset_bytes.get() {
+                return self
+                    .decode_raw_data::<T>(cached_bytes)
+                    .map(FullChunkReadStart::Done);
+            }
+        }
+
+        let prepared =
+            self.prepare_full_chunk_read(index_address, chunk_dims, chunk_indexing, elem_size)?;
+        Ok(FullChunkReadStart::Ready(FullChunkReadPlan {
+            elem_size,
+            total_elements,
+            total_bytes,
+            prepared,
+        }))
+    }
+
+    fn read_chunked<T: H5Type>(
+        &self,
+        index_address: u64,
+        chunk_dims: &[u32],
+        _element_size: u32,
+        chunk_indexing: Option<&ChunkIndexing>,
+    ) -> Result<ArrayD<T>> {
+        let plan = match self.begin_typed_full_chunk_read::<T>(
+            index_address,
+            chunk_dims,
+            chunk_indexing,
+        )? {
+            FullChunkReadStart::Done(array) => return Ok(array),
+            FullChunkReadStart::Ready(plan) => plan,
+        };
+        let shape = &self.dataspace.dims;
+        let prep = &plan.prepared;
+        let elem_size = plan.elem_size;
+        let total_bytes = plan.total_bytes;
+        if prep.full_chunk_coverage {
+            if self.can_copy_native::<T>(elem_size) {
+                let mut result_values: Vec<MaybeUninit<T>> =
+                    try_uninit_vec::<T>(plan.total_elements)?;
                 let result_ptr = result_values.as_mut_ptr() as *mut u8;
                 let result_len = checked_mul_usize(
                     result_values.len(),
@@ -2281,9 +2440,9 @@ impl Dataset {
                 )?;
 
                 self.visit_chunks(
-                    &entries,
+                    &prep.entries,
                     index_address,
-                    &chunk_shape,
+                    &prep.chunk_shape,
                     elem_size,
                     |entry, chunk_data| {
                         // SAFETY: the validated chunk grid has no duplicate
@@ -2298,10 +2457,10 @@ impl Dataset {
                                 },
                                 ChunkCopyLayout {
                                     chunk_offsets: &entry.offsets,
-                                    chunk_shape: &chunk_shape,
+                                    chunk_shape: &prep.chunk_shape,
                                     dataset_shape: shape,
-                                    dataset_strides: &dataset_strides,
-                                    chunk_strides: &chunk_strides,
+                                    dataset_strides: &prep.dataset_strides,
+                                    chunk_strides: &prep.chunk_strides,
                                     elem_size,
                                 },
                             )
@@ -2340,9 +2499,9 @@ impl Dataset {
             let flat_len = flat_data.len();
 
             self.visit_chunks(
-                &entries,
+                &prep.entries,
                 index_address,
-                &chunk_shape,
+                &prep.chunk_shape,
                 elem_size,
                 |entry, chunk_data| {
                     // SAFETY: the validated chunk grid has no duplicate offsets,
@@ -2357,10 +2516,10 @@ impl Dataset {
                             },
                             ChunkCopyLayout {
                                 chunk_offsets: &entry.offsets,
-                                chunk_shape: &chunk_shape,
+                                chunk_shape: &prep.chunk_shape,
                                 dataset_shape: shape,
-                                dataset_strides: &dataset_strides,
-                                chunk_strides: &chunk_strides,
+                                dataset_strides: &prep.dataset_strides,
+                                chunk_strides: &prep.chunk_strides,
                                 elem_size,
                             },
                         )
@@ -2379,9 +2538,9 @@ impl Dataset {
 
         let mut flat_data = self.make_output_buffer(total_bytes)?;
         self.visit_chunks(
-            &entries,
+            &prep.entries,
             index_address,
-            &chunk_shape,
+            &prep.chunk_shape,
             elem_size,
             |entry, chunk_data| {
                 copy_chunk_to_flat_with_strides(
@@ -2389,10 +2548,10 @@ impl Dataset {
                     &mut flat_data,
                     ChunkCopyLayout {
                         chunk_offsets: &entry.offsets,
-                        chunk_shape: &chunk_shape,
+                        chunk_shape: &prep.chunk_shape,
                         dataset_shape: shape,
-                        dataset_strides: &dataset_strides,
-                        chunk_strides: &chunk_strides,
+                        dataset_strides: &prep.dataset_strides,
+                        chunk_strides: &prep.chunk_strides,
                         elem_size,
                     },
                 )
@@ -2414,7 +2573,6 @@ impl Dataset {
             return Ok(());
         }
 
-        let ndim = self.ndim();
         let shape = &self.dataspace.dims;
         let elem_size = self.raw_element_size()?;
 
@@ -2427,38 +2585,13 @@ impl Dataset {
             }
         }
 
-        let chunk_shape: Vec<u64> = chunk_dims.iter().map(|&d| d as u64).collect();
-        validate_chunk_shape(shape, &chunk_shape)?;
-        let dataset_strides = row_major_strides(shape, "dataset stride")?;
-        let chunk_strides = row_major_strides(&chunk_shape, "chunk stride")?;
-
-        let mut entries = self.collect_chunk_entries(
-            index_address,
-            chunk_dims,
-            chunk_indexing,
-            ChunkEntrySelection {
-                shape,
-                ndim,
-                elem_size,
-                chunk_bounds: None,
-            },
-        )?;
-
-        let full_chunk_coverage = match full_dataset_chunk_bounds(shape, &chunk_shape)? {
-            Some((first_chunk, last_chunk)) => validate_chunk_grid_coverage(
-                &mut entries,
-                shape,
-                &chunk_shape,
-                &first_chunk,
-                &last_chunk,
-            )?,
-            None if entries.is_empty() => true,
-            None => {
-                return Err(Error::InvalidData(
-                    "chunk index contains entries for an empty dataset".into(),
-                ))
-            }
-        };
+        let PreparedChunkRead {
+            chunk_shape,
+            dataset_strides,
+            chunk_strides,
+            entries,
+            full_chunk_coverage,
+        } = self.prepare_full_chunk_read(index_address, chunk_dims, chunk_indexing, elem_size)?;
 
         self.fill_output_buffer(dst);
         self.visit_chunks(
@@ -2504,60 +2637,22 @@ impl Dataset {
         _element_size: u32,
         chunk_indexing: Option<&ChunkIndexing>,
     ) -> Result<ArrayD<T>> {
-        if Cursor::is_undefined_offset(index_address, self.offset_size()) {
-            return self.make_fill_array::<T>();
-        }
-
-        let ndim = self.ndim();
-        let shape = &self.dataspace.dims;
-        let elem_size = self.raw_element_size()?;
-        let total_elements = checked_usize(self.num_elements()?, "dataset element count")?;
-        let total_bytes = checked_mul_usize(total_elements, elem_size, "dataset size in bytes")?;
-
-        if self.hot_full_dataset_fits(total_bytes) {
-            if let Some(cached_bytes) = self.full_dataset_bytes.get() {
-                return self.decode_raw_data::<T>(cached_bytes);
-            }
-        }
-
-        let chunk_shape: Vec<u64> = chunk_dims.iter().map(|&d| d as u64).collect();
-        validate_chunk_shape(shape, &chunk_shape)?;
-        let dataset_strides = row_major_strides(shape, "dataset stride")?;
-        let chunk_strides = row_major_strides(&chunk_shape, "chunk stride")?;
-
-        let mut entries = self.collect_chunk_entries(
+        let plan = match self.begin_typed_full_chunk_read::<T>(
             index_address,
             chunk_dims,
             chunk_indexing,
-            ChunkEntrySelection {
-                shape,
-                ndim,
-                elem_size,
-                chunk_bounds: None,
-            },
-        )?;
-
-        let full_chunk_coverage = match full_dataset_chunk_bounds(shape, &chunk_shape)? {
-            Some((first_chunk, last_chunk)) => validate_chunk_grid_coverage(
-                &mut entries,
-                shape,
-                &chunk_shape,
-                &first_chunk,
-                &last_chunk,
-            )?,
-            None if entries.is_empty() => true,
-            None => {
-                return Err(Error::InvalidData(
-                    "chunk index contains entries for an empty dataset".into(),
-                ))
-            }
+        )? {
+            FullChunkReadStart::Done(array) => return Ok(array),
+            FullChunkReadStart::Ready(plan) => plan,
         };
-        if full_chunk_coverage {
-            if self.bit_layout.is_none()
-                && T::native_copy_compatible(&self.datatype)
-                && std::mem::size_of::<T>() == elem_size
-            {
-                let mut result_values: Vec<MaybeUninit<T>> = try_uninit_vec::<T>(total_elements)?;
+        let shape = &self.dataspace.dims;
+        let prep = &plan.prepared;
+        let elem_size = plan.elem_size;
+        let total_bytes = plan.total_bytes;
+        if prep.full_chunk_coverage {
+            if self.can_copy_native::<T>(elem_size) {
+                let mut result_values: Vec<MaybeUninit<T>> =
+                    try_uninit_vec::<T>(plan.total_elements)?;
                 let flat = FlatBufferPtr {
                     ptr: result_values.as_mut_ptr() as *mut u8,
                     len: checked_mul_usize(
@@ -2568,9 +2663,9 @@ impl Dataset {
                 };
 
                 self.visit_chunks_parallel(
-                    &entries,
+                    &prep.entries,
                     index_address,
-                    &chunk_shape,
+                    &prep.chunk_shape,
                     elem_size,
                     |entry, data| {
                         // SAFETY: validated chunk offsets are unique,
@@ -2581,10 +2676,10 @@ impl Dataset {
                                 data,
                                 ChunkCopyLayout {
                                     chunk_offsets: &entry.offsets,
-                                    chunk_shape: &chunk_shape,
+                                    chunk_shape: &prep.chunk_shape,
                                     dataset_shape: shape,
-                                    dataset_strides: &dataset_strides,
-                                    chunk_strides: &chunk_strides,
+                                    dataset_strides: &prep.dataset_strides,
+                                    chunk_strides: &prep.chunk_strides,
                                     elem_size,
                                 },
                             )
@@ -2624,9 +2719,9 @@ impl Dataset {
             };
 
             self.visit_chunks_parallel(
-                &entries,
+                &prep.entries,
                 index_address,
-                &chunk_shape,
+                &prep.chunk_shape,
                 elem_size,
                 |entry, data| {
                     // SAFETY: validated chunk offsets are unique, so
@@ -2637,10 +2732,10 @@ impl Dataset {
                             data,
                             ChunkCopyLayout {
                                 chunk_offsets: &entry.offsets,
-                                chunk_shape: &chunk_shape,
+                                chunk_shape: &prep.chunk_shape,
                                 dataset_shape: shape,
-                                dataset_strides: &dataset_strides,
-                                chunk_strides: &chunk_strides,
+                                dataset_strides: &prep.dataset_strides,
+                                chunk_strides: &prep.chunk_strides,
                                 elem_size,
                             },
                         )
@@ -2664,9 +2759,9 @@ impl Dataset {
         };
 
         self.visit_chunks_parallel(
-            &entries,
+            &prep.entries,
             index_address,
-            &chunk_shape,
+            &prep.chunk_shape,
             elem_size,
             |entry, data| {
                 // SAFETY: validated chunk offsets are unique, so
@@ -2677,10 +2772,10 @@ impl Dataset {
                         data,
                         ChunkCopyLayout {
                             chunk_offsets: &entry.offsets,
-                            chunk_shape: &chunk_shape,
+                            chunk_shape: &prep.chunk_shape,
                             dataset_shape: shape,
-                            dataset_strides: &dataset_strides,
-                            chunk_strides: &chunk_strides,
+                            dataset_strides: &prep.dataset_strides,
+                            chunk_strides: &prep.chunk_strides,
                             elem_size,
                         },
                     )
@@ -3611,68 +3706,24 @@ impl Dataset {
             return Ok(array);
         }
 
-        let chunk_shape: Vec<u64> = chunk_dims.iter().map(|&d| d as u64).collect();
-        validate_chunk_shape(shape, &chunk_shape)?;
-        let mut first_chunk = vec![0u64; ndim];
-        let mut last_chunk = vec![0u64; ndim];
-        for d in 0..ndim {
-            let (first, last) = resolved.dims[d]
-                .chunk_index_range(chunk_shape[d])
-                .ok_or_else(|| {
-                    Error::InvalidData("chunk index range for empty selection".to_string())
-                })?;
-            first_chunk[d] = first;
-            last_chunk[d] = last;
-        }
-
-        // Collect all chunk entries.
-        let mut overlapping = self.collect_chunk_entries(
+        let PreparedChunkSliceRead {
+            chunk_shape,
+            overlapping,
+            result_total_bytes,
+            result_strides,
+            chunk_strides,
+            use_unit_stride_fast_path,
+            fully_covered_unit_stride,
+        } = self.prepare_chunk_slice_read(
             index_address,
             chunk_dims,
             chunk_indexing,
-            ChunkEntrySelection {
-                shape,
-                ndim,
-                elem_size,
-                chunk_bounds: Some((&first_chunk, &last_chunk)),
-            },
-        )?;
-        let fully_covered_grid = validate_chunk_grid_coverage(
-            &mut overlapping,
-            shape,
-            &chunk_shape,
-            &first_chunk,
-            &last_chunk,
-        )?;
-
-        let result_total_bytes = checked_mul_usize(
-            resolved.result_elements,
             elem_size,
-            "slice result size in bytes",
+            resolved,
         )?;
-        // Compute result strides (including collapsed dims — they have count=1).
-        let result_dims = resolved.result_dims_with_collapsed();
-        let mut result_strides = vec![1usize; ndim];
-        for d in (0..ndim.saturating_sub(1)).rev() {
-            result_strides[d] =
-                checked_mul_usize(result_strides[d + 1], result_dims[d + 1], "result stride")?;
-        }
-        let mut chunk_strides = vec![1usize; ndim];
-        for d in (0..ndim.saturating_sub(1)).rev() {
-            chunk_strides[d] = checked_mul_usize(
-                chunk_strides[d + 1],
-                chunk_shape[d + 1] as usize,
-                "chunk stride",
-            )?;
-        }
-        let use_unit_stride_fast_path = resolved.is_unit_stride();
-        let fully_covered_unit_stride = use_unit_stride_fast_path && fully_covered_grid;
 
         if fully_covered_unit_stride {
-            if self.bit_layout.is_none()
-                && T::native_copy_compatible(&self.datatype)
-                && std::mem::size_of::<T>() == elem_size
-            {
+            if self.can_copy_native::<T>(elem_size) {
                 let mut result_values: Vec<MaybeUninit<T>> =
                     try_uninit_vec::<T>(resolved.result_elements)?;
                 let result_ptr = result_values.as_mut_ptr() as *mut u8;
@@ -4017,69 +4068,24 @@ impl Dataset {
         let ndim = self.ndim();
         let shape = &self.dataspace.dims;
         let elem_size = self.raw_element_size()?;
-        let chunk_shape: Vec<u64> = chunk_dims.iter().map(|&d| d as u64).collect();
-        validate_chunk_shape(shape, &chunk_shape)?;
-        let mut first_chunk = vec![0u64; ndim];
-        let mut last_chunk = vec![0u64; ndim];
-        for d in 0..ndim {
-            let (first, last) = resolved.dims[d]
-                .chunk_index_range(chunk_shape[d])
-                .ok_or_else(|| {
-                    Error::InvalidData("chunk index range for empty selection".to_string())
-                })?;
-            first_chunk[d] = first;
-            last_chunk[d] = last;
-        }
-
-        // Collect all chunk entries.
-        let mut overlapping = self.collect_chunk_entries(
+        let PreparedChunkSliceRead {
+            chunk_shape,
+            overlapping,
+            result_total_bytes,
+            result_strides,
+            chunk_strides,
+            use_unit_stride_fast_path,
+            fully_covered_unit_stride,
+        } = self.prepare_chunk_slice_read(
             index_address,
             chunk_dims,
             chunk_indexing,
-            ChunkEntrySelection {
-                shape,
-                ndim,
-                elem_size,
-                chunk_bounds: Some((&first_chunk, &last_chunk)),
-            },
-        )?;
-        let fully_covered_grid = validate_chunk_grid_coverage(
-            &mut overlapping,
-            shape,
-            &chunk_shape,
-            &first_chunk,
-            &last_chunk,
-        )?;
-
-        // Allocate result buffer (raw bytes) initialized from fill value.
-        let result_total_bytes = checked_mul_usize(
-            resolved.result_elements,
             elem_size,
-            "slice result size in bytes",
+            resolved,
         )?;
-        // Compute result strides (including collapsed dims — they have count=1).
-        let result_dims = resolved.result_dims_with_collapsed();
-        let mut result_strides = vec![1usize; ndim];
-        for d in (0..ndim.saturating_sub(1)).rev() {
-            result_strides[d] =
-                checked_mul_usize(result_strides[d + 1], result_dims[d + 1], "result stride")?;
-        }
-        let mut chunk_strides = vec![1usize; ndim];
-        for d in (0..ndim.saturating_sub(1)).rev() {
-            chunk_strides[d] = checked_mul_usize(
-                chunk_strides[d + 1],
-                chunk_shape[d + 1] as usize,
-                "chunk stride",
-            )?;
-        }
-        let use_unit_stride_fast_path = resolved.is_unit_stride();
-        let fully_covered_unit_stride = use_unit_stride_fast_path && fully_covered_grid;
 
         if fully_covered_unit_stride {
-            if self.bit_layout.is_none()
-                && T::native_copy_compatible(&self.datatype)
-                && std::mem::size_of::<T>() == elem_size
-            {
+            if self.can_copy_native::<T>(elem_size) {
                 let mut result_values: Vec<MaybeUninit<T>> =
                     try_uninit_vec::<T>(resolved.result_elements)?;
                 let flat = FlatBufferPtr {
