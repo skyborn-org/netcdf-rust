@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
-#[cfg(not(unix))]
+#[cfg(any(test, not(unix)))]
 use std::time::UNIX_EPOCH;
 
 use crate::registry::FileId;
@@ -182,25 +182,34 @@ fn windows_open_metadata(file: &File, fallback_path: Option<&Path>) -> io::Resul
     })
 }
 
+#[cfg(any(test, not(unix)))]
+fn unix_secs_nanos(ts: std::time::SystemTime) -> (i64, u32) {
+    match ts.duration_since(UNIX_EPOCH) {
+        Ok(d) => (
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            d.subsec_nanos(),
+        ),
+        Err(e) => {
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            let subsec = d.subsec_nanos();
+            if subsec == 0 {
+                (secs.saturating_neg(), 0)
+            } else {
+                (
+                    secs.saturating_neg().saturating_sub(1),
+                    1_000_000_000 - subsec,
+                )
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "windows", not(any(unix, target_os = "windows"))))]
 fn generic_open_metadata(file: &File, fallback_path: Option<&Path>) -> io::Result<OpenMetadata> {
     let meta = file.metadata()?;
     let size = meta.len();
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .map(|ts| match ts.duration_since(UNIX_EPOCH) {
-            Ok(d) => (
-                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-                d.subsec_nanos(),
-            ),
-            Err(e) => {
-                let d = e.duration();
-                let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-                (secs.saturating_neg(), d.subsec_nanos())
-            }
-        })
-        .unwrap_or((0, 0));
+    let (mtime_secs, mtime_nanos) = meta.modified().ok().map(unix_secs_nanos).unwrap_or((0, 0));
     Ok(OpenMetadata {
         file_id: fallback_file_id(fallback_path),
         snapshot: FileSnapshot {
@@ -273,5 +282,27 @@ mod tests {
         assert_eq!(meta.size, 10);
         assert_eq!(meta.snapshot.size, 10);
         assert!(check_snapshot(&file, &meta.snapshot, "tmp").is_ok());
+    }
+
+    #[test]
+    fn epoch_conversion_handles_pre_epoch_fractional_timestamps() {
+        use std::time::Duration;
+
+        assert_eq!(
+            unix_secs_nanos(UNIX_EPOCH + Duration::new(1, 250_000_000)),
+            (1, 250_000_000)
+        );
+        assert_eq!(
+            unix_secs_nanos(UNIX_EPOCH - Duration::from_secs(1)),
+            (-1, 0)
+        );
+        assert_eq!(
+            unix_secs_nanos(UNIX_EPOCH - Duration::from_millis(250)),
+            (-1, 750_000_000)
+        );
+        assert_eq!(
+            unix_secs_nanos(UNIX_EPOCH - Duration::new(1, 250_000_000)),
+            (-2, 750_000_000)
+        );
     }
 }

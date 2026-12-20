@@ -13,6 +13,10 @@ use crate::{GuardError, Result};
 /// signal storms cannot loop indefinitely.
 const MAX_EINTR_RETRIES: usize = 64;
 
+/// Maximum transfer length passed to a single Unix `pread` call (Linux caps
+/// transfers at `0x7fff_f000`; macOS fails with `EINVAL` for lengths >= 2 GiB).
+const MAX_PREAD_LEN: usize = 0x7fff_f000;
+
 /// Policy governing retries of transient `EINTR`, `EAGAIN`, and `ESTALE` I/O errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IoRetryPolicy {
@@ -151,13 +155,27 @@ where
                 }
                 sleep_fn(policy.backoff_for_attempt(transient_count));
                 transient_count = transient_count.saturating_add(1);
-                if let Err(reopen_err) = on_estale() {
-                    if transient_count >= policy.max_retries
-                        || (!is_eintr_error(&reopen_err)
-                            && !is_eagain_error(&reopen_err)
-                            && !is_estale_error(&reopen_err))
-                    {
-                        return Err(contextual_io_error(label, attempts, reopen_err));
+                loop {
+                    match on_estale() {
+                        Ok(()) => break,
+                        Err(reopen_err) if is_eintr_error(&reopen_err) => {
+                            if eintr_count >= eintr_limit {
+                                return Err(contextual_io_error(label, attempts, reopen_err));
+                            }
+                            eintr_count = eintr_count.saturating_add(1);
+                        }
+                        Err(reopen_err)
+                            if is_eagain_error(&reopen_err) || is_estale_error(&reopen_err) =>
+                        {
+                            if transient_count >= policy.max_retries {
+                                return Err(contextual_io_error(label, attempts, reopen_err));
+                            }
+                            sleep_fn(policy.backoff_for_attempt(transient_count));
+                            transient_count = transient_count.saturating_add(1);
+                        }
+                        Err(reopen_err) => {
+                            return Err(contextual_io_error(label, attempts, reopen_err));
+                        }
                     }
                 }
             }
@@ -198,14 +216,15 @@ fn read_at_once_uninit(file: &File, dst: &mut [MaybeUninit<u8>], offset: u64) ->
 
     let off = libc::off_t::try_from(offset)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+    let len = dst.len().min(MAX_PREAD_LEN);
     // SAFETY: `file` owns a live descriptor and `dst` points to `dst.len()` writable
-    // bytes (possibly uninitialized). `pread` only writes `0..n` on success without
-    // reading uninitialized memory.
+    // bytes (possibly uninitialized), so `len <= dst.len()` is always in bounds.
+    // `pread` only writes `0..n` on success without reading uninitialized memory.
     let rc = unsafe {
         libc::pread(
             file.as_raw_fd(),
             dst.as_mut_ptr().cast::<libc::c_void>(),
-            dst.len(),
+            len,
             off,
         )
     };
@@ -237,7 +256,7 @@ pub fn read_exact_at_with_policy<FGet, FReopen>(
 ) -> Result<()>
 where
     FGet: Fn() -> std::sync::Arc<File>,
-    FReopen: FnMut() -> io::Result<()>,
+    FReopen: FnMut() -> Result<()>,
 {
     read_loop_with_policy(
         get_file,
@@ -270,7 +289,7 @@ pub fn read_exact_at_uninit_with_policy<FGet, FReopen>(
 ) -> Result<()>
 where
     FGet: Fn() -> std::sync::Arc<File>,
-    FReopen: FnMut() -> io::Result<()>,
+    FReopen: FnMut() -> Result<()>,
 {
     #[cfg(unix)]
     {
@@ -322,7 +341,7 @@ fn read_loop_with_policy<T, FGet, FReopen, FRead>(
 ) -> Result<()>
 where
     FGet: Fn() -> std::sync::Arc<File>,
-    FReopen: FnMut() -> io::Result<()>,
+    FReopen: FnMut() -> Result<()>,
     FRead: FnMut(&File, &mut [T], u64) -> io::Result<usize>,
 {
     if strict_snapshot {
@@ -333,15 +352,54 @@ where
     }
 
     while !dst.is_empty() {
-        let n = retry_io(
+        let mut fatal_reopen_err: Option<GuardError> = None;
+        let mut last_lock_mode: Option<crate::locking::FileLockingMode> = None;
+        let read_result = retry_io(
             "positional read",
             policy,
             || {
                 let file = get_file();
                 read_once(&file, dst, offset)
             },
-            &mut reopen,
-        )?;
+            || match reopen() {
+                Ok(()) => {
+                    last_lock_mode = None;
+                    Ok(())
+                }
+                Err(GuardError::Io(err)) => {
+                    last_lock_mode = None;
+                    Err(err)
+                }
+                Err(GuardError::LockFailed { mode, source })
+                    if is_eintr_error(&source)
+                        || is_eagain_error(&source)
+                        || is_estale_error(&source) =>
+                {
+                    last_lock_mode = Some(mode);
+                    Err(source)
+                }
+                Err(other) => {
+                    last_lock_mode = None;
+                    fatal_reopen_err = Some(other);
+                    Err(io::Error::other("guarded reopen aborted"))
+                }
+            },
+        );
+        let n = match read_result {
+            Ok(n) => n,
+            Err(io_err) => {
+                if let Some(err) = fatal_reopen_err {
+                    return Err(err);
+                }
+                if let Some(mode) = last_lock_mode {
+                    return Err(GuardError::LockFailed {
+                        mode,
+                        source: io_err,
+                    });
+                }
+                return Err(GuardError::Io(io_err));
+            }
+        };
         if n == 0 {
             if let Some(expected) = expected_snapshot {
                 let file = get_file();
@@ -350,6 +408,12 @@ where
             return Err(GuardError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "failed to fill whole buffer",
+            )));
+        }
+        if n > dst.len() {
+            return Err(GuardError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("read returned {n} bytes for a {}-byte buffer", dst.len()),
             )));
         }
         offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
@@ -468,5 +532,178 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, GuardError::FileModifiedExternally { .. }));
+    }
+
+    #[test]
+    fn pread_chunk_limit_matches_cross_platform_cap() {
+        assert_eq!(MAX_PREAD_LEN, 0x7fff_f000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn estale_reopen_retries_transient_errors_before_retrying_op() {
+        let op_calls = AtomicUsize::new(0);
+        let reopen_calls = AtomicUsize::new(0);
+        let mut sleeps = Vec::new();
+        let policy = IoRetryPolicy {
+            max_retries: 4,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(10),
+            retry_estale: true,
+        };
+        let value = retry_io_with_sleep(
+            "estale read",
+            policy,
+            || {
+                let n = op_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(io::Error::from_raw_os_error(libc::ESTALE))
+                } else {
+                    Ok(99usize)
+                }
+            },
+            || {
+                let n = reopen_calls.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")),
+                    1 => Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN")),
+                    2 => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+                    _ => Ok(()),
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+
+        assert_eq!(value, 99);
+        assert_eq!(op_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reopen_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn estale_reopen_exhaustion_stops_without_retrying_stale_handle() {
+        let op_calls = AtomicUsize::new(0);
+        let reopen_calls = AtomicUsize::new(0);
+        let policy = IoRetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            retry_estale: true,
+        };
+        let err = retry_io_with_sleep(
+            "estale read",
+            policy,
+            || -> io::Result<usize> {
+                op_calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::from_raw_os_error(libc::ESTALE))
+            },
+            || {
+                reopen_calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "busy"))
+            },
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(op_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reopen_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn read_loop_rejects_oversized_byte_count() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let file = std::sync::Arc::new(File::open(tmp.path()).unwrap());
+        let mut buf = [0u8; 4];
+        let err = read_loop_with_policy(
+            || std::sync::Arc::clone(&file),
+            || Ok(()),
+            &mut buf,
+            0,
+            IoRetryPolicy::default(),
+            None,
+            false,
+            "oversize.bin",
+            |_, _, _| Ok(8),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            GuardError::Io(ref io_err) if io_err.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_loop_preserves_fatal_and_retryable_reopen_errors() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let file = std::sync::Arc::new(File::open(tmp.path()).unwrap());
+        let policy = IoRetryPolicy {
+            max_retries: 2,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            retry_estale: true,
+        };
+        let mut buf = [0u8; 4];
+        let fatal = read_loop_with_policy(
+            || std::sync::Arc::clone(&file),
+            || {
+                Err(GuardError::FileModifiedExternally {
+                    path: "swap.bin".into(),
+                    reason: "inode changed".into(),
+                })
+            },
+            &mut buf,
+            0,
+            policy,
+            None,
+            false,
+            "swap.bin",
+            |_, _, _| Err(io::Error::from_raw_os_error(libc::ESTALE)),
+        )
+        .unwrap_err();
+        assert!(matches!(fatal, GuardError::FileModifiedExternally { .. }));
+
+        let op_calls = AtomicUsize::new(0);
+        let reopen_calls = AtomicUsize::new(0);
+        let lock_err = read_loop_with_policy(
+            || std::sync::Arc::clone(&file),
+            || {
+                reopen_calls.fetch_add(1, Ordering::SeqCst);
+                Err(GuardError::LockFailed {
+                    mode: crate::locking::FileLockingMode::AdvisoryShared,
+                    source: io::Error::new(io::ErrorKind::WouldBlock, "locked"),
+                })
+            },
+            &mut buf,
+            0,
+            policy,
+            None,
+            false,
+            "locked.bin",
+            |_, _, _| {
+                op_calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::from_raw_os_error(libc::ESTALE))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            lock_err,
+            GuardError::LockFailed {
+                mode: crate::locking::FileLockingMode::AdvisoryShared,
+                ref source,
+            } if source.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(op_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reopen_calls.load(Ordering::SeqCst), 2);
     }
 }

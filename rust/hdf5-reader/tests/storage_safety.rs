@@ -1,10 +1,11 @@
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hdf5_reader::checksum::jenkins_lookup3;
-use hdf5_reader::storage::{FileStorage, Storage};
+use hdf5_reader::storage::{FileStorage, Storage, StorageBuffer};
 use hdf5_reader::superblock::HDF5_MAGIC;
 use hdf5_reader::{
     global_registry, AccessMode, ConsistencyPolicy, FileLockingMode, FileOpenPolicy,
@@ -170,4 +171,52 @@ fn file_storage_reports_diagnostics_and_releases_registry_lease_on_drop() {
         .unwrap();
     drop(writer_lease);
     let _ = Arc::new(0u8);
+}
+
+struct FailOnReloadStorage {
+    data: Vec<u8>,
+    reads: AtomicUsize,
+}
+
+impl Storage for FailOnReloadStorage {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
+        let idx = self.reads.fetch_add(1, Ordering::SeqCst);
+        if idx >= 2 {
+            return Err(hdf5_reader::error::Error::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "injected reload read failure",
+            )));
+        }
+        let start = usize::try_from(offset).unwrap_or(self.data.len());
+        let end = start.saturating_add(len).min(self.data.len());
+        Ok(StorageBuffer::from_vec(self.data[start..end].to_vec()))
+    }
+}
+
+#[test]
+fn consistency_policy_retry_preserves_storage_error_kind() {
+    let storage = Arc::new(FailOnReloadStorage {
+        data: build_v3_header_with_flags(0x05),
+        reads: AtomicUsize::new(0),
+    });
+    let storage_ref = Arc::clone(&storage);
+    let err = match Hdf5File::from_storage_with_options(
+        storage,
+        H5OpenOptions::default().with_consistency_policy(ConsistencyPolicy::Retry {
+            max_attempts: 2,
+            initial_backoff: Duration::ZERO,
+        }),
+    ) {
+        Ok(_) => panic!("expected original Io error during superblock reload"),
+        Err(err) => err,
+    };
+    assert_eq!(storage_ref.reads.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        err,
+        hdf5_reader::error::Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::BrokenPipe
+    ));
 }

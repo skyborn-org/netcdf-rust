@@ -964,18 +964,29 @@ impl Hdf5File {
         let mut superblock = Superblock::parse_from_storage(storage.as_ref())?;
         let policy = options.consistency_policy;
         if policy != ConsistencyPolicy::Ignore {
-            io_guard::evaluate_consistency_policy(
+            let mut reload_err: Option<Error> = None;
+            let eval = io_guard::evaluate_consistency_policy(
                 policy,
                 superblock.version,
                 superblock.consistency_flags,
-                || {
-                    let reparsed = Superblock::parse_from_storage(storage.as_ref())
-                        .map_err(|err| GuardError::InvalidPolicy(err.to_string()))?;
-                    let pair = (reparsed.version, reparsed.consistency_flags);
-                    superblock = reparsed;
-                    Ok(pair)
+                || match Superblock::parse_from_storage(storage.as_ref()) {
+                    Ok(reparsed) => {
+                        let pair = (reparsed.version, reparsed.consistency_flags);
+                        superblock = reparsed;
+                        Ok(pair)
+                    }
+                    Err(err) => {
+                        reload_err = Some(err);
+                        Err(GuardError::InvalidPolicy("superblock reload failed".into()))
+                    }
                 },
-            )?;
+            );
+            if let Err(guard_err) = eval {
+                if let Some(original) = reload_err {
+                    return Err(original);
+                }
+                return Err(guard_err.into());
+            }
         }
         let storage: DynStorage = match superblock.base_address {
             0 => storage,

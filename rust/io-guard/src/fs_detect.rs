@@ -186,6 +186,14 @@ pub fn parse_windows_path_root(path: &str) -> (Option<String>, bool) {
                 return (Some(format!("{}:\\", drive.to_ascii_uppercase())), false);
             }
         }
+        if rest
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("volume{"))
+        {
+            if let Some(end) = rest.find("}\\") {
+                return (Some(format!("\\\\?\\{}", &rest[..=end + 1])), false);
+            }
+        }
         return (None, false);
     }
     if normalized.starts_with("\\\\") {
@@ -296,17 +304,18 @@ fn detect_windows_drive(path: &Path) -> FilesystemKind {
     if is_unc {
         return FilesystemKind::Network;
     }
-    let root_wide: Option<Vec<u16>> = root_opt.map(|r| {
-        let mut wide: Vec<u16> = std::ffi::OsStr::new(&r).encode_wide().collect();
-        wide.push(0);
-        wide
-    });
-    let ptr = match &root_wide {
-        Some(buf) => buf.as_ptr(),
-        None => std::ptr::null(),
+    let Some(root) = root_opt else {
+        if raw.starts_with(r"\\?\") {
+            return FilesystemKind::Unknown;
+        }
+        // SAFETY: null requests the drive type of the current working directory's root.
+        let drive_type = unsafe { GetDriveTypeW(std::ptr::null()) };
+        return classify_windows_drive_type(drive_type, false);
     };
-    // SAFETY: `ptr` is either null (current root) or points to a NUL-terminated UTF-16 string.
-    let drive_type = unsafe { GetDriveTypeW(ptr) };
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&root).encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
     classify_windows_drive_type(drive_type, false)
 }
 
@@ -374,6 +383,18 @@ mod tests {
         assert_eq!(
             parse_windows_path_root(r"\\?\c:\data\a.nc"),
             (Some("C:\\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"\\?\Volume{1234-5678}\data.nc"),
+            (Some(r"\\?\Volume{1234-5678}\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"\\?\volume{1234-5678}\data.nc"),
+            (Some(r"\\?\volume{1234-5678}\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"\\?\Volume{1234-5678}"),
+            (None, false)
         );
         assert_eq!(
             parse_windows_path_root(r"d:/data/a.nc"),

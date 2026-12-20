@@ -3,7 +3,6 @@
 //! locks, snapshot-drift checks, and transient I/O retries.
 
 use std::fs::File;
-use std::io;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -41,7 +40,6 @@ enum FileSlot {
     Reopenable {
         path: PathBuf,
         locking: FileLockingMode,
-        retry: IoRetryPolicy,
         inner: RwLock<(Arc<File>, Option<AdvisoryLockGuard>)>,
     },
 }
@@ -93,7 +91,6 @@ impl PositionalReader {
                 FileSlot::Reopenable {
                     path: p.to_path_buf(),
                     locking: locking_mode,
-                    retry: policy.retry,
                     inner: RwLock::new((file, lock_guard)),
                 }
             } else {
@@ -209,25 +206,66 @@ impl PositionalReader {
         self.check_snapshot()
     }
 
-    fn reopen_if_configured(&self) -> io::Result<()> {
+    fn reopen_if_configured(&self) -> Result<()> {
         let FileSlot::Reopenable {
             path,
             locking,
-            retry,
             inner,
         } = &self.slot
         else {
             return Ok(());
         };
-        let reopened = Arc::new(open_file_with_retry(path, *retry)?);
-        let new_lock = acquire_advisory_lock(Arc::clone(&reopened), *locking, false)
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        // Single open attempt per callback; `retry_io_with_sleep` owns the unified retry budget.
+        let reopened = Arc::new(File::open(path)?);
+        let meta = read_open_metadata(&reopened, Some(path))?;
+        // `verify_against` guarantees `(dev, ino)` match, so `self._access_lease` stays valid.
+        self.snapshot
+            .verify_against(&meta.snapshot, &self.path_display)?;
+        let new_lock = acquire_advisory_lock(Arc::clone(&reopened), *locking, false)?;
         let old = {
             let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *guard, (reopened, new_lock))
         };
         drop(old);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GuardError;
+
+    #[test]
+    fn reopen_rejects_replaced_file_with_snapshot_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.bin");
+        let replacement = dir.path().join("replacement.bin");
+        std::fs::write(&target, b"original-content").unwrap();
+
+        let reader = PositionalReader::open(
+            &target,
+            FileOpenPolicy {
+                locking: Some(FileLockingMode::None),
+                retry: IoRetryPolicy {
+                    max_retries: 2,
+                    retry_estale: true,
+                    ..IoRetryPolicy::default()
+                },
+                strict_snapshot: false,
+            },
+        )
+        .unwrap();
+
+        std::fs::write(&replacement, b"replaced-with-new-inode").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+
+        let err = reader.reopen_if_configured().unwrap_err();
+        assert!(matches!(err, GuardError::FileModifiedExternally { .. }));
+
+        let mut buf = [0u8; 8];
+        reader.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"original");
     }
 }
 

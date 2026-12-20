@@ -237,13 +237,18 @@ fn os_lock_nb(file: &File, exclusive: bool) -> io::Result<()> {
     } else {
         libc::LOCK_SH | libc::LOCK_NB
     };
-    // SAFETY: `file` owns a live descriptor for the duration of this call.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    for _ in 0..64 {
+        // SAFETY: `file` owns a live descriptor for the duration of this call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
     }
+    Err(io::Error::from_raw_os_error(libc::EINTR))
 }
 
 #[cfg(unix)]
