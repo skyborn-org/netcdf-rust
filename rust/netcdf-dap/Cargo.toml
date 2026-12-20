@@ -1,0 +1,19 @@
+[package]
+name = "netcdf-dap"
+description = "Pure-Rust DAP2 and DAP4 (OPeNDAP/THREDDS/ERDDAP) remote dataset reader with server-side subsetting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/netcdf-dap"
+keywords = ["netcdf", "opendap", "dap2", "dap4", "thredds"]
+categories = ["science", "network-programming", "parser-implementations"]
+
+[lints]
+workspace = true
+
+[dependencies]
+netcdf-core = { workspace = true }
+thiserror = { workspace = true }
