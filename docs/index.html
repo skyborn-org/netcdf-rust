@@ -38,6 +38,7 @@
           <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
           <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
           <a href="#reference" class="nav-link hud-label" data-section="reference" data-i18n="nav.ref">API &amp; INSTALL</a>
+          <a href="atlas.html" class="nav-link hud-label" data-i18n="nav.atlas">ATLAS</a>
         </nav>
       </div>
 
@@ -49,6 +50,10 @@
         <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
+        <a class="github-cta hud-label" href="atlas.html">
+          <span data-i18n="nav.atlas">ATLAS</span>
+          <span aria-hidden="true">↗</span>
+        </a>
         <a class="github-cta hud-label" href="https://github.com/skyborn-org/netcdf-rust" target="_blank" rel="noopener noreferrer">
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
@@ -59,7 +64,7 @@
 
   <main>
     <!-- 01 / NETCDF-RUST (HERO) -->
-    <section id="netcdf-rust" class="section-band section-band--hero" data-anchor-label="NETCDF-RUST">
+    <section id="netcdf-rust" class="section-band section-band--hero" data-anchor-label="NETCDF-RUST" data-anchor-label-zh="NETCDF-RUST">
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.hero">01 / NETCDF-RUST</span>
@@ -84,7 +89,7 @@
 
           <div class="hero-actions">
             <a href="#reference" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">PIP INSTALL NETCDF-RUST</a>
-            <button type="button" id="open-video-modal" class="invert-block hud-label" data-i18n="hero.ctaVideo">▶ WATCH 1080P60 REEL</button>
+            <a href="atlas.html" class="invert-block hud-label" data-i18n="hero.ctaAtlas">ARCHITECTURE ATLAS ↗</a>
             <a href="https://github.com/skyborn-org/netcdf-rust" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
           </div>
 
@@ -95,25 +100,30 @@
             <span class="spec-pill hud-label" data-i18n="pill.py">Python 3.10–3.15 · 3.14t</span>
           </div>
 
-          <figure class="promo-stage">
+          <div class="promo-stage" id="promo-film" data-reveal>
             <div class="promo-stage__bar">
-              <span class="hud-label" data-i18n="hero.reelLabel">OVERVIEW DEMO · 20 FPS</span>
-              <div class="promo-stage__controls">
-                <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">1024×576 PREVIEW · 1080P60 SOUNDTRACK IN MODAL</span>
-                <button type="button" id="stage-open-modal" class="stage-mini-btn hud-label" data-i18n="hero.reelBtn">▶ 1080P60 WITH AUDIO</button>
-              </div>
+              <span class="hud-label" data-i18n="promo.label">OVERVIEW FILM · 1080P60 ARCHITECTURE WALKTHROUGH</span>
+              <span class="promo-stage__meta hud-label" data-i18n="promo.meta">1080P · 60 FPS · 00:26 · SOUNDTRACK</span>
             </div>
-            <img class="promo-gif" src="assets/netcdf-rust-demo.gif?v=0.1.0" alt="netcdf-rust overview demo animation" width="1024" height="576" />
-            <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
+            <video
+              class="promo-video"
+              controls
+              playsinline
+              preload="metadata"
+              poster="assets/netcdf-rust-promo-poster.jpg?v=0.1.0"
+            >
+              <source src="assets/netcdf-rust-promo.mp4?v=0.1.0" type="video/mp4" />
+            </video>
+            <p class="promo-stage__cap" data-i18n="promo.cap">
               14 pure-Rust codecs (including FILTER_ZFP 32013 &amp; FILTER_SZ3 32024), dynamic StorageMedium probing (SSD fast path vs HDD/Tape sequential protection), streaming to_netcdf + SWMR + Onion VFD + DataTree, SecurityLimits.untrusted(), cloud range reads, Arrow/Parquet/DuckDB/DLPack, and 20-command CLI.
-            </figcaption>
-          </figure>
+            </p>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- 02 / HIGHLIGHTS -->
-    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS">
+    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS" data-anchor-label-zh="核心特性" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -125,38 +135,38 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="hl.title">Engineered for <span class="accent">zero friction.</span></h2>
             <p class="section-lead" data-i18n="hl.lead">Eliminates external libnetcdf/libhdf5 builds, global HDF5 lock contention, and fragile C filter plugins.</p>
           </div>
 
           <div class="hairline-grid">
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">Zero C Runtime &amp; Lazy Imports</h3>
               <p class="cell-desc" data-i18n="hl.c1Desc">Self-contained ~5.61 MiB wheel with zero libnetcdf/libhdf5 linkage (verified by doctor()), PEP 561 stubs, Python 3.10–3.15 &amp; free-threaded 3.14t wheels, and 44.9 ms import without eager NumPy/xarray loads.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">02</span>
               <h3 class="cell-title" data-i18n="hl.c2Title">14 Built-In Pure-Rust Codecs</h3>
               <p class="cell-desc" data-i18n="hl.c2Desc">Bundles Deflate (zlib-rs), Shuffle, Fletcher32, Zstd, LZ4, Blosc1/2, Bitshuffle, BZip2, SZIP/CCSDS, N-Bit, ScaleOffset, plus pure-Rust FILTER_ZFP (32013) &amp; FILTER_SZ3 (32024), float16/bfloat16, and CF-1.12 lossy quantization.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">03</span>
               <h3 class="cell-title" data-i18n="hl.c3Title">Dynamic StorageMedium Probing</h3>
               <p class="cell-desc" data-i18n="hl.c3Desc">Probes Linux sysfs/dm, macOS IOKit, and Windows seek penalties: zero-overhead parallel fast path on SolidState (NVMe/SSD) vs decoupled sequential protection on Rotational (HDD/RAID) and TapeOrOffline/HSM media.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">04</span>
               <h3 class="cell-title" data-i18n="hl.c4Title">Streaming, SWMR, Onion &amp; DataTree</h3>
               <p class="cell-desc" data-i18n="hl.c4Desc">Unified streaming to_netcdf (1 MiB cloud-optimized paged space), HDF5 v3 SWMR &amp; Onion VFD revision layers, open_datatree / open_mfdatatree with Dask HLG fusion, and SecurityLimits.untrusted().</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Cloud Range &amp; Virtual Lakehouse</h3>
               <p class="cell-desc" data-i18n="hl.c5Desc">Direct range reads over http/s3/gs/az with pluggable TLS and SigV4/GCS/Azure signing, VirtualiZarr v2 ManifestStore, Kerchunk refs, Icechunk commits, NCZarr, OPeNDAP, and .gz/.zst/.zip/.tar archives.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">06</span>
               <h3 class="cell-title" data-i18n="hl.c6Title">Arrow, DuckDB, DLPack &amp; 20-CLI</h3>
               <p class="cell-desc" data-i18n="hl.c6Desc">Zero-copy Arrow C Stream, streaming Parquet/GeoParquet, Polars, DuckDB SQL views, DLPack v1.0 CPU tensors, SQLite NetcdfCatalog, resource_budget(), and 20 pure-Rust netcdf-rust / netcdfx CLI commands.</p>
@@ -167,7 +177,7 @@
     </section>
 
     <!-- 03 / ARCHITECTURE & DEEP-DIVE GUIDES -->
-    <section id="architecture" class="section-band" data-anchor-label="ARCHITECTURE">
+    <section id="architecture" class="section-band" data-anchor-label="ARCHITECTURE" data-anchor-label-zh="架构体系" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -179,16 +189,16 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="arch.title">Zero-C <span class="accent">architecture.</span></h2>
             <p class="section-lead" data-i18n="arch.lead">14 pure-Rust crates separating storage guards, resource planning, format codecs, file operations, and GIL-releasing PyO3 bindings.</p>
           </div>
 
-          <figure class="plate-frame">
+          <figure class="plate-frame" data-reveal>
             <img id="arch-plate" src="assets/architecture.svg" alt="netcdf-rust Zero-C Architecture across 14 Rust crates and 21 Python/typing files" width="880" height="420" loading="lazy" />
           </figure>
 
-          <div class="guide-grid" aria-label="Deep-dive markdown guides">
+          <div class="guide-grid" aria-label="Deep-dive markdown guides" data-reveal>
             <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">
               <div class="guide-card__top hud-label"><span>GUIDE 01</span><span>↗</span></div>
               <div>
@@ -214,7 +224,7 @@
               <div class="guide-card__top hud-label"><span>GUIDE 04</span><span>↗</span></div>
               <div>
                 <div class="guide-card__title">fuzzing.md</div>
-                <p class="guide-card__desc" data-i18n="guide.fuzz">SecurityLimits.untrusted() caps and 5 cargo-fuzz differential targets.</p>
+                <p class="guide-card__desc" data-i18n="guide.fuzz">SecurityLimits.untrusted() caps and 7 cargo-fuzz differential targets.</p>
               </div>
             </a>
             <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/lossy-codecs.md" target="_blank" rel="noopener noreferrer">
@@ -246,12 +256,23 @@
               </div>
             </a>
           </div>
+
+          <div class="atlas-banner" data-reveal>
+            <div>
+              <span class="hud-label" data-i18n="arch.atlasEyebrow">INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS</span>
+              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="arch.atlasTitle">Explore all 14 Rust crates, 14 built-in codecs, VFDs &amp; Python bridges</h3>
+              <p class="cell-desc" data-i18n="arch.atlasDesc">Inspect crate dependencies, StorageMedium probing, SecurityLimits, and 20 CLI commands on an interactive zoomable blueprint canvas.</p>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 10px; flex-shrink: 0;">
+              <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="arch.atlasBtn">OPEN ARCHITECTURE ATLAS ↗</a>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- 04 / BENCHMARKS -->
-    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS">
+    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS" data-anchor-label-zh="性能基准" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -263,17 +284,17 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="bench.title">Up to 21.75× faster. <span class="accent">Bit-exact parity.</span></h2>
             <p class="section-lead" data-i18n="bench.lead">Multi-file 4D compressed NetCDF-4 datasets (float32, Linux x86_64, [profile.dist] stripped) and synthetic deflated microbenchmarks.</p>
           </div>
 
-          <figure class="plate-frame">
+          <figure class="plate-frame" data-reveal>
             <img id="bench-plate" src="assets/benchmarks.svg" alt="netcdf-rust vs netCDF4 4D compressed NetCDF-4 multi-file benchmarks" width="820" height="440" loading="lazy" />
           </figure>
 
           <!-- Interactive Benchmark Explorer -->
-          <div class="explorer-shell" id="bench-explorer">
+          <div class="explorer-shell" id="bench-explorer" data-reveal>
             <div class="explorer-bar">
               <span class="hud-label explorer-title" data-i18n="bexp.title">INTERACTIVE BENCHMARK EXPLORER</span>
               <div class="seg-group" role="group" aria-label="Benchmark view mode">
@@ -284,7 +305,7 @@
             <div id="bench-bars" class="bench-bars"></div>
           </div>
 
-          <div class="table-wrap">
+          <div class="table-wrap" data-reveal>
             <table class="data-table">
               <thead>
                 <tr>
@@ -337,7 +358,7 @@
               </tbody>
             </table>
           </div>
-          <div class="parity-strip">
+          <div class="parity-strip" data-reveal>
             <span><strong>175/175</strong> <span data-i18n="parity.checks">cross-engine C-oracle checks passed</span></span>
             <span><code>worst_max_abs = 0.0</code></span>
             <span><code>nan_mask_mismatches = 0</code></span>
@@ -348,7 +369,7 @@
     </section>
 
     <!-- 05 / CODE -->
-    <section id="code" class="section-band" data-anchor-label="CODE">
+    <section id="code" class="section-band" data-anchor-label="CODE" data-anchor-label-zh="代码示例" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -360,12 +381,12 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="code.title">Familiar APIs, <span class="accent">modern primitives.</span></h2>
             <p class="section-lead" data-i18n="code.lead">Switch examples below for netcdfx quickstart, xarray multi-file, netCDF4 compat, streaming to_netcdf, remote + SecurityLimits, and the 20-command CLI.</p>
           </div>
 
-          <div class="code-shell">
+          <div class="code-shell" data-reveal>
             <div class="code-tabs-bar">
               <div class="code-tabs" role="tablist" aria-label="Code examples">
                 <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="quickstart" data-i18n="tab.quickstart">netcdfx Quick Start</button>
@@ -386,7 +407,7 @@
     </section>
 
     <!-- 06 / API & INSTALL -->
-    <section id="reference" class="section-band" data-anchor-label="API & INSTALL">
+    <section id="reference" class="section-band" data-anchor-label="API & INSTALL" data-anchor-label-zh="API 与安装" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -398,13 +419,13 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="ref.title">Codecs, CLI &amp; <span class="accent">installation.</span></h2>
             <p class="section-lead" data-i18n="ref.lead">Self-contained ~5.61 MiB wheels for macOS, Linux, and Windows across Python 3.10–3.15 &amp; 3.14t.</p>
           </div>
 
           <div class="split-grid" style="margin-bottom: 1px;">
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="ref.fmtHead">FORMATS &amp; 14 BUILT-IN PURE-RUST CODECS</h3>
               <div class="spec-list">
                 <div class="spec-row">
@@ -430,7 +451,7 @@
               </div>
             </div>
 
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="ref.cliHead">20 PURE-RUST CLI SUBCOMMANDS (NETCDF-RUST / NETCDFX)</h3>
               <p class="cell-desc" data-i18n="ref.cliDesc">
                 Zero-subprocess binary entrypoints installed alongside the Python wheel for inspection, validation, transcoding, recovery, and Parquet export:
@@ -461,7 +482,7 @@
           </div>
 
           <div class="split-grid">
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="get.pkgHead">PYTHON PACKAGE &amp; EXTRAS</h3>
               <div class="install-box">
                 <code id="install-cmd" class="install-cmd">pip install netcdf-rust</code>
@@ -474,13 +495,14 @@ pip install "netcdf-rust[duckdb]"       # DuckDB zero-copy SQL views
 pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStore</code></pre>
             </div>
 
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="get.resHead">RESOURCES &amp; LINKS</h3>
               <p class="cell-desc" data-i18n="get.resDesc">
-                Explore guides, release wheels, security policy, and source crates across GitHub and Read the Docs.
+                Explore the interactive Architecture Atlas, deep-dive guides, release wheels, security policy, and source crates across GitHub and Read the Docs.
               </p>
               <div class="get-links">
-                <a href="https://netcdf-rust.readthedocs.io/en/latest/" class="invert-block invert-block--primary hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.docsBtn">READ THE DOCS ↗</a>
+                <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
+                <a href="https://netcdf-rust.readthedocs.io/en/latest/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.docsBtn">READ THE DOCS ↗</a>
                 <a href="https://github.com/skyborn-org/netcdf-rust" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
                 <a href="https://github.com/skyborn-org/netcdf-rust/blob/main/SECURITY.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">SECURITY.MD ↗</a>
                 <a href="https://github.com/skyborn-org/netcdf-rust/blob/main/LICENSE" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">APACHE-2.0 ↗</a>
@@ -502,6 +524,7 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
       <div class="footer-inner">
         <span class="hud-label" data-i18n="foot.copy">NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG</span>
         <div class="footer-links hud-label">
+          <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
           <a href="https://netcdf-rust.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
           <a href="https://github.com/skyborn-org/netcdf-rust" target="_blank" rel="noopener noreferrer">GITHUB</a>
           <a href="https://github.com/skyborn-org/netcdf-rust/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">ISSUES</a>
@@ -510,21 +533,8 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
     </div>
   </footer>
 
-  <!-- Interactive 1080p60 MP4 Video Modal -->
-  <div id="promo-modal" class="video-modal" role="dialog" aria-modal="true" aria-labelledby="promo-modal-title" hidden>
-    <div class="video-modal__backdrop" data-close-modal="true"></div>
-    <div class="video-modal__dialog">
-      <div class="video-modal__bar">
-        <span id="promo-modal-title" class="hud-label" data-i18n="modal.title">NETCDF-RUST · 1080P60 LAUNCH FILM (26.25 S · SOUNDTRACK)</span>
-        <button type="button" id="close-video-modal" class="modal-close hud-label" aria-label="Close video modal">ESC ×</button>
-      </div>
-      <video id="promo-modal-video" class="promo-video" controls playsinline preload="metadata" poster="assets/netcdf-rust-promo-poster.jpg">
-        <source src="assets/netcdf-rust-promo.mp4?v=0.1.0" type="video/mp4" />
-      </video>
-    </div>
-  </div>
-
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
+  <div class="ruler-frost" aria-hidden="true"></div>
   <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
   <div
     id="scroll-ruler"

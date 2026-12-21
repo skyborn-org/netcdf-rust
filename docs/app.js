@@ -1,20 +1,26 @@
 /* ==========================================================================
    netcdf-rust Docs — Theme Switcher, Bilingual EN/中文, Benchmark Explorer,
-   6-Tab Code Switcher, Video Modal & Interactive Scroll Ruler
+   6-Tab Code Switcher & Interactive Right-Hand Vertical Scroll Ruler
    Apache-2.0
    ========================================================================== */
 
 (function () {
   'use strict';
 
-  var SECTIONS = [
-    { id: 'netcdf-rust', en: 'NETCDF-RUST', zh: 'NETCDF-RUST' },
-    { id: 'highlights', en: 'HIGHLIGHTS', zh: '核心特性' },
-    { id: 'architecture', en: 'ARCHITECTURE', zh: '架构与指南' },
-    { id: 'benchmarks', en: 'BENCHMARKS', zh: '性能基准' },
-    { id: 'code', en: 'CODE', zh: '代码示例' },
-    { id: 'reference', en: 'API & INSTALL', zh: '编解码与安装' }
-  ];
+  var SECTIONS = [];
+
+  function collectSections() {
+    SECTIONS = [];
+    var els = document.querySelectorAll('main section[id][data-anchor-label]');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      SECTIONS.push({
+        id: el.id,
+        en: el.getAttribute('data-anchor-label') || el.id.toUpperCase(),
+        zh: el.getAttribute('data-anchor-label-zh') || el.getAttribute('data-anchor-label') || el.id.toUpperCase()
+      });
+    }
+  }
 
   var BENCH_MODES = {
     mf4d: [
@@ -136,7 +142,7 @@
         '    max_filter_expansion_ratio=32,',
         ')',
         'with xr.open_dataset("untrusted.nc", engine="netcdf-rust", security=limits) as ds:',
-        '    ... ',
+        '    ...',
         '',
         '# Direct range reads over HTTP(S) / S3 / GS / Azure + VirtualiZarr v2 / Kerchunk',
         'cfg = ncr.RemoteRangeConfig(block_size=1024 * 1024, max_concurrency=8, max_retries=3)',
@@ -183,21 +189,21 @@
       'nav.benchmarks': 'BENCHMARKS',
       'nav.code': 'CODE',
       'nav.ref': 'API & INSTALL',
+      'nav.atlas': 'ATLAS',
       'eye.hero': '01 / NETCDF-RUST',
       'eye.heroMeta': 'PURE RUST · ZERO LIBNETCDF / LIBHDF5 · V0.1.0',
       'hero.title': 'NetCDF-3/4, <span class="accent">decoded &amp; streamed</span> in pure Rust.',
       'hero.sub': 'Zero-C-dependency NetCDF-3 (CDF-1/2/5) and NetCDF-4 (HDF5) reader, writer, CLI, and xarray backend for Python—delivering lock-free Rayon chunk decoding, 14 built-in codecs, dynamic StorageMedium probing, and 175/175 bit-exact C-oracle parity.',
       'hero.ctaInstall': 'PIP INSTALL NETCDF-RUST',
-      'hero.ctaVideo': '▶ WATCH 1080P60 REEL',
+      'hero.ctaAtlas': 'ARCHITECTURE ATLAS ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'pill.license': 'Apache-2.0',
       'pill.wheel': '~5.61 MiB Wheel',
       'pill.cdeps': 'Zero C Deps',
       'pill.py': 'Python 3.10–3.15 · 3.14t',
-      'hero.reelLabel': 'OVERVIEW DEMO · 20 FPS',
-      'hero.reelMeta': '1024×576 PREVIEW · 1080P60 SOUNDTRACK IN MODAL',
-      'hero.reelBtn': '▶ 1080P60 WITH AUDIO',
-      'hero.reelCap': '14 pure-Rust codecs (including FILTER_ZFP 32013 & FILTER_SZ3 32024), dynamic StorageMedium probing (SSD fast path vs HDD/Tape sequential protection), streaming to_netcdf + SWMR + Onion VFD + DataTree, SecurityLimits.untrusted(), cloud range reads, Arrow/Parquet/DuckDB/DLPack, and 20-command CLI.',
+      'promo.label': 'OVERVIEW FILM · 1080P60 ARCHITECTURE WALKTHROUGH',
+      'promo.meta': '1080P · 60 FPS · 00:26 · SOUNDTRACK',
+      'promo.cap': '14 pure-Rust codecs (including FILTER_ZFP 32013 &amp; FILTER_SZ3 32024), dynamic StorageMedium probing (SSD fast path vs HDD/Tape sequential protection), streaming to_netcdf + SWMR + Onion VFD + DataTree, SecurityLimits.untrusted(), cloud range reads, Arrow/Parquet/DuckDB/DLPack, and 20-command CLI.',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · 14 CODECS · 20 CLI COMMANDS',
       'hl.title': 'Engineered for <span class="accent">zero friction.</span>',
@@ -221,11 +227,15 @@
       'guide.arch': '14-crate workspace layering, storage modes, lazy imports, and io-guard.',
       'guide.bench': 'Environment specs, median latencies, and reproducible bench_vs_c.py suite.',
       'guide.doctor': 'Zero-C ldd/otool probes, CPU/NUMA/cgroup telemetry, and runtime overrides.',
-      'guide.fuzz': 'SecurityLimits.untrusted() caps and 5 cargo-fuzz differential targets.',
-      'guide.lossy': 'Pure-Rust FILTER_ZFP (32013) & FILTER_SZ3 (32024) modes and cd_values.',
+      'guide.fuzz': 'SecurityLimits.untrusted() caps and 7 cargo-fuzz differential targets.',
+      'guide.lossy': 'Pure-Rust FILTER_ZFP (32013) &amp; FILTER_SZ3 (32024) modes and cd_values.',
       'guide.tls': 'Pluggable rustls TLS, keep-alive range pooling, and S3/GCS/Azure signing.',
       'guide.oracle': '175/175 C-oracle validation against libnetcdf/libhdf5 and cross-mode parity.',
       'guide.crates': 'Full crate map across 13 workspace crates plus optional netcdf-c-abi.',
+      'arch.atlasEyebrow': 'INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS',
+      'arch.atlasTitle': 'Explore all 14 Rust crates, 14 built-in codecs, VFDs &amp; Python bridges',
+      'arch.atlasDesc': 'Inspect crate dependencies, StorageMedium probing, SecurityLimits, and 20 CLI commands on an interactive zoomable blueprint canvas.',
+      'arch.atlasBtn': 'OPEN ARCHITECTURE ATLAS ↗',
       'eye.benchmarks': '04 / BENCHMARKS',
       'eye.benchmarksMeta': '11.70×–21.75× · 175/175 BIT-EXACT PARITY',
       'bench.title': 'Up to 21.75× faster. <span class="accent">Bit-exact parity.</span>',
@@ -233,7 +243,7 @@
       'bexp.title': 'INTERACTIVE BENCHMARK EXPLORER',
       'bexp.mf4d': '4D MULTI-FILE (11.7×–21.8×)',
       'bexp.micro': 'MICROBENCHMARKS (2.8×–99×)',
-      'btab.workload': 'Files & Logical Shape',
+      'btab.workload': 'Files &amp; Logical Shape',
       'btab.payload': 'Payload',
       'btab.nr': 'netcdf-rust',
       'btab.nc4': 'netCDF4',
@@ -246,52 +256,53 @@
       'code.title': 'Familiar APIs, <span class="accent">modern primitives.</span>',
       'code.lead': 'Switch examples below for netcdfx quickstart, xarray multi-file, netCDF4 compat, streaming to_netcdf, remote + SecurityLimits, and the 20-command CLI.',
       'tab.quickstart': 'netcdfx Quick Start',
-      'tab.xarray': 'xarray & mfdataset',
+      'tab.xarray': 'xarray &amp; mfdataset',
       'tab.compat': 'netCDF4 compat',
       'tab.streaming': 'Streaming to_netcdf',
-      'tab.remote': 'Remote & SecurityLimits',
+      'tab.remote': 'Remote &amp; SecurityLimits',
       'tab.cli': '20 CLI Subcommands',
-      'eye.ref': '06 / API & INSTALL',
+      'eye.ref': '06 / API &amp; INSTALL',
       'eye.refMeta': '14 FILTERS · 20 CLI COMMANDS · APACHE-2.0',
       'ref.title': 'Codecs, CLI &amp; <span class="accent">installation.</span>',
-      'ref.lead': 'Self-contained ~5.61 MiB wheels for macOS, Linux, and Windows across Python 3.10–3.15 & 3.14t.',
-      'ref.fmtHead': 'FORMATS & 14 BUILT-IN PURE-RUST CODECS',
+      'ref.lead': 'Self-contained ~5.61 MiB wheels for macOS, Linux, and Windows across Python 3.10–3.15 &amp; 3.14t.',
+      'ref.fmtHead': 'FORMATS &amp; 14 BUILT-IN PURE-RUST CODECS',
       'ref.cliHead': '20 PURE-RUST CLI SUBCOMMANDS (NETCDF-RUST / NETCDFX)',
       'ref.cliDesc': 'Zero-subprocess binary entrypoints installed alongside the Python wheel for inspection, validation, transcoding, recovery, and Parquet export:',
-      'get.pkgHead': 'PYTHON PACKAGE & EXTRAS',
-      'get.resHead': 'RESOURCES & LINKS',
-      'get.resDesc': 'Explore guides, release wheels, security policy, and source crates across GitHub and Read the Docs.',
+      'get.pkgHead': 'PYTHON PACKAGE &amp; EXTRAS',
+      'get.resHead': 'RESOURCES &amp; LINKS',
+      'get.resDesc': 'Explore the interactive Architecture Atlas, deep-dive guides, release wheels, security policy, and source crates across GitHub and Read the Docs.',
+      'get.atlasBtn': 'ARCHITECTURE ATLAS ↗',
       'get.docsBtn': 'READ THE DOCS ↗',
       'get.repoBtn': 'GITHUB REPO ↗',
       'foot.copy': 'NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG',
+      'foot.atlas': 'ATLAS',
       'foot.docs': 'DOCS',
       'foot.issues': 'ISSUES',
-      'modal.title': 'NETCDF-RUST · 1080P60 LAUNCH FILM (26.25 S · SOUNDTRACK)',
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED ✓'
     },
     zh: {
       'nav.hero': 'NETCDF-RUST',
       'nav.highlights': '核心特性',
-      'nav.arch': '架构与指南',
+      'nav.arch': '架构体系',
       'nav.benchmarks': '性能基准',
       'nav.code': '代码示例',
-      'nav.ref': '编解码与安装',
+      'nav.ref': 'API 与安装',
+      'nav.atlas': '架构图谱',
       'eye.hero': '01 / NETCDF-RUST',
       'eye.heroMeta': '纯 RUST · 零 LIBNETCDF / LIBHDF5 · V0.1.0',
       'hero.title': 'NetCDF-3/4，<span class="accent">纯 Rust 无锁解码与流式写入</span>。',
       'hero.sub': '零 C 依赖的 NetCDF-3（CDF-1/2/5）与 NetCDF-4（HDF5）读写引擎、CLI 及 xarray 后端：支持 Rayon 无锁并行块解码、14 种内置纯 Rust 编解码器、跨平台 StorageMedium 介质自适应防护与 175/175 比特级对拍校验。',
       'hero.ctaInstall': 'PIP INSTALL NETCDF-RUST',
-      'hero.ctaVideo': '▶ 观看 1080P60 宣传片',
+      'hero.ctaAtlas': '交互架构图谱 ↗',
       'hero.ctaGithub': 'GITHUB 仓库 ↗',
       'pill.license': 'Apache-2.0',
       'pill.wheel': '~5.61 MiB Wheel',
       'pill.cdeps': '零 C 运行时依赖',
       'pill.py': 'Python 3.10–3.15 · 3.14t',
-      'hero.reelLabel': '演示预览 · 20 FPS',
-      'hero.reelMeta': '1024×576 预览 · 弹窗播放 1080P60 带音轨',
-      'hero.reelBtn': '▶ 1080P60 音画完整版',
-      'hero.reelCap': '内置 14 种纯 Rust 编解码器（含 FILTER_ZFP 32013 与 FILTER_SZ3 32024）、动态 StorageMedium 介质探测（SSD 零开销快路径 vs HDD/磁带顺序防护）、流式 to_netcdf + SWMR + Onion VFD + DataTree、SecurityLimits.untrusted()、云端 Range 读取、Arrow/Parquet/DuckDB/DLPack 及 20 条 CLI 命令。',
+      'promo.label': '宣传演示片 · 1080P60 全景架构导览',
+      'promo.meta': '1080P · 60 FPS · 00:26 · 原创音轨',
+      'promo.cap': '内置 14 种纯 Rust 编解码器（含 FILTER_ZFP 32013 与 FILTER_SZ3 32024）、动态 StorageMedium 介质探测（SSD 零开销快路径 vs HDD/磁带顺序防护）、流式 to_netcdf + SWMR + Onion VFD + DataTree、SecurityLimits.untrusted()、云端 Range 读取、Arrow/Parquet/DuckDB/DLPack 及 20 条 CLI 命令。',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 库依赖 · 14 种编解码器 · 20 条 CLI 命令',
       'hl.title': '为<span class="accent">零摩擦</span>科学计算而生。',
@@ -308,18 +319,22 @@
       'hl.c5Desc': '原生支持 http/s3/gs/az 范围读取（可插拔 TLS 与纯 Rust SigV4/GCS/Azure 签名）、VirtualiZarr v2 ManifestStore、Kerchunk、Icechunk、NCZarr、OPeNDAP 及 .gz/.zst/.zip/.tar 归档直读。',
       'hl.c6Title': 'Arrow、DuckDB、DLPack 与 20 条 CLI',
       'hl.c6Desc': '支持零拷贝 Arrow C Stream、流式 Parquet/GeoParquet、Polars、DuckDB SQL 视图、DLPack v1.0 CPU 张量、SQLite NetcdfCatalog、resource_budget() 与 20 条 netcdf-rust / netcdfx CLI 命令。',
-      'eye.arch': '03 / 架构与指南',
+      'eye.arch': '03 / 架构体系',
       'eye.archMeta': '14 个 RUST CRATE · 7 篇深度指南',
       'arch.title': '零 C 依赖<span class="accent">分层架构。</span>',
       'arch.lead': '14 个纯 Rust Crate 清晰解耦存储防护、资源规划、格式编解码、文件运维与释放 GIL 的 PyO3 绑定。',
       'guide.arch': '14 个 Rust Crate 分层、存储模式、惰性导入与 io-guard 防护设计。',
       'guide.bench': '测试环境说明、延迟中位数与可复现 bench_vs_c.py 基准套件。',
       'guide.doctor': '零 C 链接检测（ldd/otool）、CPU/NUMA/cgroup 探测与环境变量覆盖。',
-      'guide.fuzz': 'SecurityLimits.untrusted() 资源上限与 5 个 cargo-fuzz 差分目标。',
+      'guide.fuzz': 'SecurityLimits.untrusted() 资源上限与 7 个 cargo-fuzz 差分目标。',
       'guide.lossy': '纯 Rust FILTER_ZFP (32013) 与 FILTER_SZ3 (32024) 模式及 cd_values 布局。',
       'guide.tls': '可插拔 rustls TLS、长连接池与 S3/GCS/Azure 签名安全不变量。',
       'guide.oracle': '针对 libnetcdf/libhdf5 的 175/175 跨引擎与跨模式比特级验证。',
       'guide.crates': '13 个工作区 Crate 与可选 netcdf-c-abi 的完整模块地图。',
+      'arch.atlasEyebrow': '交互式架构全景图谱',
+      'arch.atlasTitle': '在交互式蓝图中探索 14 个 Rust Crate、14 种编解码器、VFD 与生态桥接',
+      'arch.atlasDesc': '在可缩放迷宫蓝图中检视 Crate 依赖通路、StorageMedium 介质探测、SecurityLimits 与 20 条 CLI 命令。',
+      'arch.atlasBtn': '打开交互架构图谱 ↗',
       'eye.benchmarks': '04 / 性能基准',
       'eye.benchmarksMeta': '11.70×–21.75× · 175/175 比特级对拍',
       'bench.title': '最高提速 21.75×。<span class="accent">比特级零误差。</span>',
@@ -345,7 +360,7 @@
       'tab.streaming': '流式 to_netcdf',
       'tab.remote': '远程与安全边界',
       'tab.cli': '20 条 CLI 命令',
-      'eye.ref': '06 / 编解码与安装',
+      'eye.ref': '06 / API 与安装',
       'eye.refMeta': '14 种滤镜 · 20 条 CLI 命令 · APACHE-2.0',
       'ref.title': '编解码器、CLI 与<span class="accent">快速安装。</span>',
       'ref.lead': '为 macOS、Linux 与 Windows 提供自包含 ~5.61 MiB 预编译包，覆盖 Python 3.10–3.15 与 3.14t。',
@@ -354,21 +369,31 @@
       'ref.cliDesc': '随 Python Wheel 一并安装的零子进程原生命令行工具，覆盖检视、校验、转码、损坏恢复与 Parquet 导出：',
       'get.pkgHead': 'PYTHON 安装与可选生态扩展',
       'get.resHead': '文档与源码资源',
-      'get.resDesc': '在 Read the Docs 与 GitHub 浏览完整指南、预编译 Wheel、安全策略与 Rust 源码。',
+      'get.resDesc': '前往交互架构图谱、Read the Docs 与 GitHub 浏览完整指南、预编译 Wheel、安全策略与 Rust 源码。',
+      'get.atlasBtn': '交互架构图谱 ↗',
       'get.docsBtn': 'READ THE DOCS ↗',
       'get.repoBtn': 'GITHUB 仓库 ↗',
       'foot.copy': 'NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG',
+      'foot.atlas': '架构图谱',
       'foot.docs': '在线文档',
       'foot.issues': '问题反馈',
-      'modal.title': 'NETCDF-RUST · 1080P60 宣传片（26.25 秒 · 原创音轨）',
       'btn.copy': '复制',
       'btn.copied': '已复制 ✓'
     }
   };
 
+  function getSavedLang() {
+    try {
+      var saved = localStorage.getItem('netcdf-rust-lang');
+      return saved === 'zh' ? 'zh' : 'en';
+    } catch (e) {
+      return 'en';
+    }
+  }
+
   var state = {
-    lang: 'en',
-    theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
+    lang: getSavedLang(),
+    theme: document.documentElement.getAttribute('data-theme') || 'light',
     tab: 'quickstart',
     benchMode: 'mf4d',
     activeSectionIdx: 0
@@ -475,6 +500,9 @@
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+    try {
+      localStorage.setItem('netcdf-rust-lang', state.lang);
+    } catch (e) {}
 
     var nodes = document.querySelectorAll('[data-i18n]');
     var dict = I18N[state.lang];
@@ -494,6 +522,8 @@
 
     renderCodeTab(state.tab);
     updateRulerLabelsLanguage();
+    updateSectionMarks();
+    updateRuler();
   }
 
   function renderCodeTab(tabName) {
@@ -539,35 +569,6 @@
     }
   }
 
-  function openVideoModal() {
-    var modal = document.getElementById('promo-modal');
-    var video = document.getElementById('promo-modal-video');
-    if (!modal) {
-      return;
-    }
-    modal.hidden = false;
-    if (video && video.play) {
-      try {
-        video.currentTime = 0;
-        var p = video.play();
-        if (p && p.catch) {
-          p.catch(function () {});
-        }
-      } catch (e) {}
-    }
-  }
-
-  function closeVideoModal() {
-    var modal = document.getElementById('promo-modal');
-    var video = document.getElementById('promo-modal-video');
-    if (video && video.pause) {
-      video.pause();
-    }
-    if (modal) {
-      modal.hidden = true;
-    }
-  }
-
   /* ========================================================================
      Interactive Right-Hand Vertical Scroll Ruler
      ======================================================================== */
@@ -579,6 +580,10 @@
     pad: 14,
     topbarH: 48,
     zoomRaf: 0,
+    dragLerpRaf: 0,
+    dragTargetScrollY: 0,
+    dragCurrentScrollY: 0,
+    dragPointerY: null,
     scrollIdleTimer: 0,
     isScrubbing: false,
     activePointerId: null,
@@ -771,6 +776,9 @@
   }
 
   function updateActiveSection() {
+    if (SECTIONS.length === 0) {
+      return;
+    }
     var probe = window.scrollY + 140;
     var activeIdx = 0;
     for (var i = 0; i < SECTIONS.length; i++) {
@@ -785,7 +793,7 @@
     }
     state.activeSectionIdx = activeIdx;
 
-    var navLinks = document.querySelectorAll('.nav-link');
+    var navLinks = document.querySelectorAll('.nav-link[data-section]');
     for (var n = 0; n < navLinks.length; n++) {
       var isMatch = navLinks[n].getAttribute('data-section') === SECTIONS[activeIdx].id;
       navLinks[n].classList.toggle('is-active', isMatch);
@@ -801,114 +809,145 @@
   function getOverviewPxPerPct() {
     var track = document.getElementById('ruler-track');
     var H = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
-    return Math.max(2, (H - 2 * rulerState.pad) / 100);
-  }
-
-  function stepRulerZoom() {
-    rulerState.zoomRaf = 0;
-    rulerState.targetPxPerPct = rulerState.isScrubbing
-      ? getOverviewPxPerPct()
-      : rulerState.normalPxPerPct;
-    var diff = rulerState.targetPxPerPct - rulerState.currentPxPerPct;
-    if (Math.abs(diff) < 0.08) {
-      rulerState.currentPxPerPct = rulerState.targetPxPerPct;
-    } else {
-      rulerState.currentPxPerPct += diff * 0.42;
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
-    }
-    updateRuler();
-  }
-
-  function enterScrubMode(pointerId, captureTarget) {
-    if (!rulerState.isScrubbing) {
-      rulerState.isScrubbing = true;
-      isDraggingRuler = true;
-      document.documentElement.setAttribute('data-ruler-scrub', 'on');
-      updateSectionMarks();
-    }
-    if (pointerId !== undefined && captureTarget && captureTarget.setPointerCapture) {
-      rulerState.activePointerId = pointerId;
-      try {
-        captureTarget.setPointerCapture(pointerId);
-      } catch (err) {}
-    }
-    if (!rulerState.zoomRaf) {
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
-    }
-  }
-
-  function exitScrubMode(captureTarget) {
-    if (!rulerState.isScrubbing && !isDraggingRuler) {
-      return;
-    }
-    rulerState.isScrubbing = false;
-    isDraggingRuler = false;
-    document.documentElement.removeAttribute('data-ruler-scrub');
-    window.clearTimeout(rulerState.scrollIdleTimer);
-    document.documentElement.removeAttribute('data-ruler-scrolling');
-    if (rulerState.activePointerId !== null && captureTarget && captureTarget.releasePointerCapture) {
-      try {
-        captureTarget.releasePointerCapture(rulerState.activePointerId);
-      } catch (err) {}
-    }
-    rulerState.activePointerId = null;
-    if (!rulerState.zoomRaf) {
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
-    }
+    return Math.max(2.0, (H - 2 * rulerState.pad) / 100);
   }
 
   function updateRuler() {
     var isDesktop = desktopMQ ? desktopMQ.matches : window.innerWidth >= 1024;
     document.documentElement.setAttribute('data-ruler', isDesktop ? 'on' : 'off');
     if (!isDesktop) {
+      updateActiveSection();
       return;
     }
 
     var track = document.getElementById('ruler-track');
-    var tape = document.getElementById('ruler-tape');
     var needle = document.getElementById('ruler-needle');
     var scrubBar = document.getElementById('ruler-scrub-bar');
+    var tape = document.getElementById('ruler-tape');
     var band = document.getElementById('ruler-viewport-band');
     var rulerEl = document.getElementById('scroll-ruler');
-    if (!track || !tape || !needle || !band || !rulerEl) {
+    if (!track || !needle || !tape || !band || !rulerEl) {
+      updateActiveSection();
       return;
     }
 
-    var H = track.clientHeight || 600;
-    var pad = rulerState.pad;
-    var usable = Math.max(1, H - 2 * pad);
     var maxScroll = getMaxScroll();
-    var progress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
-    var pxPerPct = rulerState.currentPxPerPct;
-    var needleY = pad + progress * usable;
-    var tapeY = needleY - progress * 100 * pxPerPct;
+    var p = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+    var trackH = track.clientHeight || Math.max(240, window.innerHeight - rulerState.topbarH);
+    var usable = Math.max(1, trackH - 2 * rulerState.pad);
 
-    tape.style.setProperty('--ruler-step', pxPerPct.toFixed(3) + 'px');
-    tape.style.height = (100 * pxPerPct + 40).toFixed(1) + 'px';
-    tape.style.transform = 'translateY(' + tapeY.toFixed(2) + 'px)';
+    var y = rulerState.pad + p * usable;
+    needle.style.top = y.toFixed(1) + 'px';
 
-    if (scrubBar) {
-      scrubBar.style.top = needleY.toFixed(2) + 'px';
-    }
-    needle.style.top = (needleY + (rulerState.isScrubbing ? 2 : 0)).toFixed(2) + 'px';
+    var step = rulerState.currentPxPerPct;
+    tape.style.setProperty('--ruler-step', step.toFixed(3) + 'px');
+    tape.style.height = (100 * step + 40) + 'px';
+    tape.style.transform = 'translateY(' + (y - 100 * p * step).toFixed(2) + 'px)';
 
-    var docH = Math.max(window.innerHeight, document.documentElement.scrollHeight);
-    var bandH = Math.max(22, Math.min(H * 0.45, (window.innerHeight / docH) * (100 * pxPerPct)));
-    var bandTop;
-    if (rulerState.isScrubbing) {
-      bandTop = pad + (window.scrollY / docH) * (100 * pxPerPct);
-    } else {
-      bandTop = Math.max(0, Math.min(H - bandH, needleY - bandH * 0.5));
-    }
-    bandTop = Math.max(0, Math.min(H - bandH, bandTop));
+    var viewFrac = Math.min(1, window.innerHeight / Math.max(window.innerHeight, document.documentElement.scrollHeight));
+    var bandH = Math.max(32, Math.min(usable * 0.42, viewFrac * usable));
+    var bandTop = Math.max(0, Math.min(trackH - bandH, y - bandH * p));
     band.style.top = bandTop.toFixed(1) + 'px';
     band.style.height = bandH.toFixed(1) + 'px';
 
-    var pctInt = Math.round(progress * 100);
+    if (scrubBar) {
+      var barY = rulerState.isScrubbing && rulerState.dragPointerY !== null
+        ? rulerState.dragPointerY
+        : Math.min(trackH - 2, bandTop + bandH);
+      scrubBar.style.top = Math.max(2, Math.min(trackH - 2, barY)).toFixed(1) + 'px';
+    }
+
+    var pctInt = Math.round(p * 100);
     setOdometer(pctInt);
     rulerEl.setAttribute('aria-valuenow', String(pctInt));
-
     updateActiveSection();
+  }
+
+  function stepZoom() {
+    var diff = rulerState.targetPxPerPct - rulerState.currentPxPerPct;
+    if (Math.abs(diff) < 0.08) {
+      rulerState.currentPxPerPct = rulerState.targetPxPerPct;
+      rulerState.zoomRaf = 0;
+      updateRuler();
+      return;
+    }
+    rulerState.currentPxPerPct += diff * 0.28;
+    updateRuler();
+    rulerState.zoomRaf = window.requestAnimationFrame(stepZoom);
+  }
+
+  function animateZoomTo(target) {
+    rulerState.targetPxPerPct = target;
+    if (!rulerState.zoomRaf) {
+      rulerState.zoomRaf = window.requestAnimationFrame(stepZoom);
+    }
+  }
+
+  function enterScrubMode(pointerId, captureEl) {
+    if (rulerState.isScrubbing) {
+      return;
+    }
+    rulerState.isScrubbing = true;
+    isDraggingRuler = true;
+    rulerState.dragTargetScrollY = window.scrollY;
+    rulerState.dragCurrentScrollY = window.scrollY;
+    rulerState.dragPointerY = null;
+    rulerState.activePointerId = pointerId;
+    if (captureEl && captureEl.setPointerCapture && pointerId != null) {
+      try { captureEl.setPointerCapture(pointerId); } catch (e) {}
+    }
+    document.documentElement.setAttribute('data-ruler-scrub', 'on');
+    document.documentElement.classList.add('is-ruler-scrubbing');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (rulerEl) {
+      rulerEl.classList.add('is-dragging');
+    }
+    updateSectionMarks();
+    animateZoomTo(getOverviewPxPerPct());
+  }
+
+  function exitScrubMode(captureEl) {
+    if (!rulerState.isScrubbing) {
+      return;
+    }
+    rulerState.isScrubbing = false;
+    isDraggingRuler = false;
+    rulerState.dragPointerY = null;
+    if (rulerState.dragLerpRaf) {
+      window.cancelAnimationFrame(rulerState.dragLerpRaf);
+      rulerState.dragLerpRaf = 0;
+    }
+    if (captureEl && captureEl.releasePointerCapture && rulerState.activePointerId != null) {
+      try { captureEl.releasePointerCapture(rulerState.activePointerId); } catch (e) {}
+    }
+    rulerState.activePointerId = null;
+    document.documentElement.removeAttribute('data-ruler-scrub');
+    document.documentElement.classList.remove('is-ruler-scrubbing');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (rulerEl) {
+      rulerEl.classList.remove('is-dragging');
+    }
+    animateZoomTo(rulerState.normalPxPerPct);
+  }
+
+  function stepDragLerp() {
+    rulerState.dragLerpRaf = 0;
+    if (!rulerState.isScrubbing) {
+      return;
+    }
+    var target = rulerState.dragTargetScrollY;
+    var diff = target - rulerState.dragCurrentScrollY;
+    if (Math.abs(diff) < 0.75) {
+      rulerState.dragCurrentScrollY = target;
+    } else {
+      rulerState.dragCurrentScrollY += diff * 0.24;
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
+    window.scrollTo({
+      top: rulerState.dragCurrentScrollY,
+      behavior: 'auto'
+    });
+    updateRuler();
   }
 
   function scrollFromPointer(clientY) {
@@ -920,10 +959,11 @@
     var pad = rulerState.pad;
     var usable = Math.max(1, rect.height - 2 * pad);
     var rel = Math.max(0, Math.min(1, (clientY - rect.top - pad) / usable));
-    window.scrollTo({
-      top: rel * getMaxScroll(),
-      behavior: 'auto'
-    });
+    rulerState.dragPointerY = clientY - rect.top;
+    rulerState.dragTargetScrollY = rel * getMaxScroll();
+    if (!rulerState.dragLerpRaf) {
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
     updateRuler();
   }
 
@@ -932,6 +972,15 @@
     if (!rulerEl) {
       return;
     }
+
+    rulerEl.addEventListener('pointerenter', function () {
+      document.documentElement.setAttribute('data-ruler-hover', 'on');
+    });
+    rulerEl.addEventListener('pointerleave', function () {
+      if (!rulerState.isScrubbing) {
+        document.documentElement.removeAttribute('data-ruler-hover');
+      }
+    });
 
     rulerEl.addEventListener('pointerdown', function (e) {
       if (e.button !== 0) {
@@ -959,11 +1008,15 @@
 
     rulerEl.addEventListener('keydown', function (e) {
       var step = 0;
-      if (e.key === 'ArrowDown') step = 120;
-      else if (e.key === 'ArrowUp') step = -120;
-      else if (e.key === 'PageDown') step = window.innerHeight * 0.85;
-      else if (e.key === 'PageUp') step = -window.innerHeight * 0.85;
-      else if (e.key === 'Home') {
+      if (e.key === 'ArrowDown') {
+        step = 120;
+      } else if (e.key === 'ArrowUp') {
+        step = -120;
+      } else if (e.key === 'PageDown') {
+        step = window.innerHeight * 0.85;
+      } else if (e.key === 'PageUp') {
+        step = -window.innerHeight * 0.85;
+      } else if (e.key === 'Home') {
         window.scrollTo({ top: 0, behavior: 'smooth' });
         e.preventDefault();
         return;
@@ -979,12 +1032,85 @@
     });
   }
 
+  function revealVisibleElements() {
+    var vh = window.innerHeight || 900;
+    var items = document.querySelectorAll('[data-reveal]:not(.is-revealed)');
+    for (var i = 0; i < items.length; i++) {
+      var rect = items[i].getBoundingClientRect();
+      if (rect.top < vh * 0.96) {
+        items[i].classList.add('is-revealed');
+      }
+    }
+    var lines = document.querySelectorAll('.section-band[data-reveal-line]:not(.is-line-revealed)');
+    for (var l = 0; l < lines.length; l++) {
+      var lRect = lines[l].getBoundingClientRect();
+      if (lRect.top < vh * 0.96) {
+        lines[l].classList.add('is-line-revealed');
+      }
+    }
+  }
+
+  function initReveal() {
+    var cells = document.querySelectorAll('.hairline-grid [data-reveal], .split-grid [data-reveal]');
+    for (var c = 0; c < cells.length; c++) {
+      cells[c].style.setProperty('--reveal-delay', ((c % 3) * 70) + 'ms');
+    }
+
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || !('IntersectionObserver' in window)) {
+      var all = document.querySelectorAll('[data-reveal]');
+      for (var i = 0; i < all.length; i++) {
+        all[i].classList.add('is-revealed');
+      }
+      var allLines = document.querySelectorAll('.section-band[data-reveal-line]');
+      for (var l = 0; l < allLines.length; l++) {
+        allLines[l].classList.add('is-line-revealed');
+      }
+      return;
+    }
+
+    var io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting) {
+          var t = entries[i].target;
+          if (t.hasAttribute('data-reveal')) {
+            t.classList.add('is-revealed');
+          }
+          if (t.hasAttribute('data-reveal-line')) {
+            t.classList.add('is-line-revealed');
+          }
+          io.unobserve(t);
+        }
+      }
+    }, { threshold: 0.06, rootMargin: '0px 0px -32px 0px' });
+
+    var items = document.querySelectorAll('[data-reveal], .section-band[data-reveal-line]');
+    for (var j = 0; j < items.length; j++) {
+      io.observe(items[j]);
+    }
+    revealVisibleElements();
+  }
+
+  function ensureRulerFrost() {
+    if (!document.querySelector('.ruler-frost')) {
+      var labels = document.getElementById('ruler-labels');
+      if (labels && labels.parentNode) {
+        var frost = document.createElement('div');
+        frost.className = 'ruler-frost';
+        frost.setAttribute('aria-hidden', 'true');
+        labels.parentNode.insertBefore(frost, labels);
+      }
+    }
+  }
+
   function init() {
+    collectSections();
+    ensureRulerFrost();
     applyTheme(state.theme);
     buildOdometer();
     buildRulerTape();
     buildRulerLabels();
-    renderBenchExplorer('mf4d');
+    renderBenchExplorer(state.benchMode);
     applyLanguage(state.lang);
 
     var themeBtn = document.getElementById('theme-toggle');
@@ -996,14 +1122,20 @@
 
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
-    if (enBtn) enBtn.addEventListener('click', function () { applyLanguage('en'); });
-    if (zhBtn) zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
+    if (enBtn) {
+      enBtn.addEventListener('click', function () { applyLanguage('en'); });
+    }
+    if (zhBtn) {
+      zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
+    }
 
     var codeTabs = document.querySelectorAll('.code-tab');
     for (var i = 0; i < codeTabs.length; i++) {
       (function (btn) {
         btn.addEventListener('click', function () {
           renderCodeTab(btn.getAttribute('data-tab'));
+          updateSectionMarks();
+          updateRuler();
         });
       })(codeTabs[i]);
     }
@@ -1013,6 +1145,8 @@
       (function (btn) {
         btn.addEventListener('click', function () {
           renderBenchExplorer(btn.getAttribute('data-bench-mode'));
+          updateSectionMarks();
+          updateRuler();
         });
       })(benchBtns[b]);
     }
@@ -1033,34 +1167,20 @@
       });
     }
 
-    var openModalBtn = document.getElementById('open-video-modal');
-    var stageOpenBtn = document.getElementById('stage-open-modal');
-    var closeModalBtn = document.getElementById('close-video-modal');
-    var modalEl = document.getElementById('promo-modal');
-    if (openModalBtn) openModalBtn.addEventListener('click', openVideoModal);
-    if (stageOpenBtn) stageOpenBtn.addEventListener('click', openVideoModal);
-    if (closeModalBtn) closeModalBtn.addEventListener('click', closeVideoModal);
-    if (modalEl) {
-      modalEl.addEventListener('click', function (e) {
-        if (e.target && e.target.getAttribute('data-close-modal') === 'true') {
-          closeVideoModal();
-        }
-      });
-    }
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') closeVideoModal();
-    });
-
     bindRulerEvents();
     updateSectionMarks();
     updateRuler();
+    initReveal();
 
     var rafPending = false;
     function scheduleUpdate() {
-      if (rafPending) return;
+      if (rafPending) {
+        return;
+      }
       rafPending = true;
       window.requestAnimationFrame(function () {
         rafPending = false;
+        revealVisibleElements();
         updateRuler();
       });
     }
@@ -1076,6 +1196,10 @@
       scheduleUpdate();
     }, { passive: true });
     window.addEventListener('resize', function () {
+      updateSectionMarks();
+      scheduleUpdate();
+    }, { passive: true });
+    window.addEventListener('load', function () {
       updateSectionMarks();
       scheduleUpdate();
     }, { passive: true });
