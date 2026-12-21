@@ -657,7 +657,8 @@ fn write_encoding_via_unified_pipeline(
     atomic: bool,
 ) -> Result<()> {
     use crate::write_api::{
-        write_dataset, VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions, WriteVarInput,
+        write_dataset_refs_ext, VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions,
+        WriteVarRef,
     };
 
     let dim_sizes: BTreeMap<&str, u64> = dims.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
@@ -667,7 +668,8 @@ fn write_encoding_via_unified_pipeline(
         .filter(|(_, _, is_u)| *is_u)
         .map(|(n, _, _)| n.clone())
         .collect();
-    let mut write_vars = Vec::with_capacity(vars.len());
+    let mut shapes = Vec::with_capacity(vars.len());
+    let mut fill_values = Vec::with_capacity(vars.len());
     let mut var_encodings = BTreeMap::new();
     for spec in vars {
         let shape: Vec<u64> = spec
@@ -685,20 +687,8 @@ fn write_encoding_via_unified_pipeline(
         let elem_size = spec.dtype.size()?;
         let fill_value_le =
             crate::common::extract_fill_bytes_le(&spec.attrs, &spec.dtype, elem_size);
-        write_vars.push(WriteVarInput {
-            name: spec.name.clone(),
-            dim_names: spec.dims.clone(),
-            dtype: spec.dtype.clone(),
-            shape,
-            data_le: spec.data_le.clone(),
-            chunk_shape: spec.chunks.clone(),
-            deflate_level: None,
-            shuffle: spec.shuffle.unwrap_or(false),
-            fletcher32: spec.fletcher32.unwrap_or(false),
-            fill_value_le,
-            attributes: spec.attrs.clone(),
-            packing: None,
-        });
+        shapes.push(shape);
+        fill_values.push(fill_value_le);
         let comp_norm = spec
             .compression
             .as_deref()
@@ -719,6 +709,24 @@ fn write_encoding_via_unified_pipeline(
             },
         );
     }
+    let write_refs: Vec<WriteVarRef<'_>> = vars
+        .iter()
+        .enumerate()
+        .map(|(idx, spec)| WriteVarRef {
+            name: &spec.name,
+            dim_names: &spec.dims,
+            dtype: &spec.dtype,
+            shape: &shapes[idx],
+            data_le: &spec.data_le,
+            chunk_shape: spec.chunks.as_deref(),
+            deflate_level: None,
+            shuffle: spec.shuffle.unwrap_or(false),
+            fletcher32: spec.fletcher32.unwrap_or(false),
+            fill_value_le: fill_values[idx].as_deref(),
+            attributes: &spec.attrs,
+            packing: None,
+        })
+        .collect();
     let opts = WriteDatasetOptions {
         mode: WriteDatasetMode::Overwrite,
         format,
@@ -731,7 +739,7 @@ fn write_encoding_via_unified_pipeline(
         atomic,
         var_encodings,
     };
-    let _ = write_dataset(path, &plain_dims, &write_vars, &opts)?;
+    let _ = write_dataset_refs_ext(path, &plain_dims, &write_refs, &BTreeMap::new(), &opts)?;
     Ok(())
 }
 

@@ -250,16 +250,14 @@ fn apply_one_filter(
                 false,
             )
             .map_err(|e| Error::InvalidDefinition(format!("Zstd encode failed: {e}")))?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_BZIP2 => {
             let level = filter.client_data.first().copied().unwrap_or(9);
             let encoded = hdf5_core::bzip2::compress(src, level)
                 .map_err(|e| Error::InvalidDefinition(format!("BZip2 encode failed: {e}")))?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         #[cfg(feature = "lz4")]
@@ -269,8 +267,7 @@ fn apply_one_filter(
                 lz4_flex::compress(blk)
             })
             .map_err(|e| Error::InvalidDefinition(format!("LZ4 encode failed: {e}")))?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_BLOSC | FILTER_BLOSC2 => {
@@ -285,8 +282,7 @@ fn apply_one_filter(
                 core_blosc::compress(src, cname, clevel, shuffle, typesize, blocksize, &codecs)
             }
             .map_err(map_codec_err)?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_BITSHUFFLE => {
@@ -306,40 +302,34 @@ fn apply_one_filter(
                 lz4_opt,
             )
             .map_err(map_codec_err)?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_SZIP => {
             let encoded = crate::filters_ccsds::compress(src, &filter.client_data)?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_NBIT => {
             let encoded = crate::filters_packed::compress_nbit(src, &filter.client_data)?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_SCALEOFFSET => {
             let encoded = crate::filters_packed::compress_scaleoffset(src, &filter.client_data)?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_ZFP => {
             let encoded = hdf5_core::zfp::compress_filter(src, &filter.client_data, element_size)
                 .map_err(map_codec_err)?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         FILTER_SZ3 => {
             let encoded = hdf5_core::sz3::compress_filter(src, &filter.client_data, element_size)
                 .map_err(map_codec_err)?;
-            dst.clear();
-            dst.extend_from_slice(&encoded);
+            *dst = encoded;
             Ok(())
         }
         other => Err(Error::UnsupportedFeature(format!(
@@ -481,18 +471,17 @@ fn deflate_into(
             Error::InvalidDefinition("deflate filter requires compression level in 0..=9".into())
         })?;
     let slot = &mut encoders[level_idx];
+    let mut buf = std::mem::take(dst);
+    buf.clear();
+    if buf.capacity() == 0 && !src.is_empty() {
+        buf.reserve((src.len() / 2).clamp(256, 64 * 1024));
+    }
     let encoder = match slot.as_mut() {
         Some(existing) => {
-            let mut buf = std::mem::take(dst);
-            buf.clear();
             let _ = existing.reset(buf);
             existing
         }
-        None => {
-            let mut buf = std::mem::take(dst);
-            buf.clear();
-            slot.insert(ZlibEncoder::new(buf, Compression::new(level)))
-        }
+        None => slot.insert(ZlibEncoder::new(buf, Compression::new(level))),
     };
     let write_res = encoder.write_all(src).and_then(|()| encoder.try_finish());
     let finish_buf = encoder.reset(Vec::new());
@@ -601,6 +590,7 @@ where
 /// [`FilterScratch`]) when `rayon` is enabled, `count > 1`, and the total
 /// estimated byte workload exceeds [`DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES`].
 /// Preserves exact input order deterministically.
+#[cfg(feature = "planner")]
 pub(crate) fn encode_chunks_indexed<F>(
     count: usize,
     chunk_bytes: usize,

@@ -340,6 +340,27 @@ impl<'a> ByteCursor<'a> {
         decode_u64(self.read_bytes(8, context)?, order)
     }
 
+    /// Read `count` packed scalar elements in `order` into a native-endian
+    /// `Vec<T>` using portable SIMD byte-swapping.
+    pub fn read_packed_vec<T: netcdf_core::byteswap::EndianScalar>(
+        &mut self,
+        count: usize,
+        order: ByteOrder,
+        limits: &DapLimits,
+        context: &str,
+    ) -> Result<Vec<T>> {
+        let total_bytes = checked_byte_len(count, std::mem::size_of::<T>(), limits, context)?;
+        if total_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.read_bytes(total_bytes, context)?;
+        Ok(netcdf_core::byteswap::decode_packed_scalar_vec::<T>(
+            raw,
+            count,
+            order == ByteOrder::Big,
+        ))
+    }
+
     pub fn read_array_packed<T>(
         &mut self,
         count: usize,

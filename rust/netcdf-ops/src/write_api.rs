@@ -3,6 +3,7 @@
 //! - cloud-optimized paged aggregation (`FileSpaceStrategy::Page`),
 //! - incremental `append_dim` and `region` updates (`Nc4Appender`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,7 @@ use crate::filters::{
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::{OpsError, Result};
 
-fn validate_var_payload(var: &WriteVarInput) -> Result<usize> {
+fn validate_var_payload(var: &WriteVarRef<'_>) -> Result<usize> {
     if var.dim_names.len() != var.shape.len() {
         return Err(OpsError::SchemaMismatch(format!(
             "variable '{}' has {} dim name(s) but shape rank {}",
@@ -112,6 +113,42 @@ pub struct WriteVarInput {
     pub fill_value_le: Option<Vec<u8>>,
     pub attributes: Vec<NcAttribute>,
     pub packing: Option<CfPackingInput>,
+}
+
+/// Borrowed variable payload view supplied to zero-copy [`write_dataset_refs_ext`].
+#[derive(Debug, Clone, Copy)]
+pub struct WriteVarRef<'a> {
+    pub name: &'a str,
+    pub dim_names: &'a [String],
+    pub dtype: &'a NcType,
+    pub shape: &'a [u64],
+    pub data_le: &'a [u8],
+    pub chunk_shape: Option<&'a [u64]>,
+    pub deflate_level: Option<u8>,
+    pub shuffle: bool,
+    pub fletcher32: bool,
+    pub fill_value_le: Option<&'a [u8]>,
+    pub attributes: &'a [NcAttribute],
+    pub packing: Option<&'a CfPackingInput>,
+}
+
+impl<'a> From<&'a WriteVarInput> for WriteVarRef<'a> {
+    fn from(var: &'a WriteVarInput) -> Self {
+        Self {
+            name: &var.name,
+            dim_names: &var.dim_names,
+            dtype: &var.dtype,
+            shape: &var.shape,
+            data_le: &var.data_le,
+            chunk_shape: var.chunk_shape.as_deref(),
+            deflate_level: var.deflate_level,
+            shuffle: var.shuffle,
+            fletcher32: var.fletcher32,
+            fill_value_le: var.fill_value_le.as_deref(),
+            attributes: &var.attributes,
+            packing: var.packing.as_ref(),
+        }
+    }
 }
 
 /// Per-variable codec and quantization settings applied uniformly across
@@ -202,8 +239,15 @@ struct CfQuantContainer {
 }
 
 #[derive(Debug, Clone)]
-struct PreparedWriteVar {
-    var: WriteVarInput,
+struct PreparedWriteVar<'a> {
+    name: &'a str,
+    dim_names: &'a [String],
+    dtype: NcType,
+    shape: &'a [u64],
+    data_le: Cow<'a, [u8]>,
+    chunk_shape: Option<&'a [u64]>,
+    fill_value_le: Option<Cow<'a, [u8]>>,
+    attributes: Cow<'a, [NcAttribute]>,
     effective_chunk: Option<Vec<u64>>,
     filters: Vec<FilterDescription>,
     builder_quantize: Option<QuantizeConfig>,
@@ -212,12 +256,12 @@ struct PreparedWriteVar {
     raw_fill_attr: Option<AttributeBuilder>,
 }
 
-fn is_extended_or_compound(var: &WriteVarInput, ext: Option<&ExtendedVarOptions>) -> bool {
+fn is_extended_or_compound(var: &WriteVarRef<'_>, ext: Option<&ExtendedVarOptions>) -> bool {
     ext.is_some_and(|e| {
         e.float_kind.is_some()
             || e.byte_order == ByteOrder::BigEndian
             || e.complex_storage == ComplexStorageKind::Hdf5Complex
-    }) || complex_compound_component_size(&var.dtype).is_some()
+    }) || complex_compound_component_size(var.dtype).is_some()
         || matches!(var.dtype, NcType::Compound { .. })
 }
 
@@ -326,7 +370,7 @@ fn resolve_extended_h5_dtype(
 }
 
 fn resolve_region_origin(
-    var: &WriteVarInput,
+    var: &WriteVarRef<'_>,
     region: &BTreeMap<String, RegionSliceSpec>,
 ) -> Result<Vec<u64>> {
     let mut origin = vec![0u64; var.dim_names.len()];
@@ -359,12 +403,12 @@ fn resolve_region_origin(
     Ok(origin)
 }
 
-fn prepare_write_batch(
-    vars: &[WriteVarInput],
+fn prepare_write_batch<'a>(
+    vars: &[WriteVarRef<'a>],
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     format: NcWriteFormat,
     options: &WriteDatasetOptions,
-) -> Result<(Vec<PreparedWriteVar>, PlannedSession)> {
+) -> Result<(Vec<PreparedWriteVar<'a>>, PlannedSession)> {
     let mut reserved_names: BTreeSet<String> = vars
         .iter()
         .map(|v| v.name.trim_matches('/').to_string())
@@ -376,14 +420,14 @@ fn prepare_write_batch(
                 .as_deref()
                 .is_some_and(|a| a.trim_matches('/') == dname.trim_matches('/'))
     };
-    let prepared: Vec<PreparedWriteVar> = vars
+    let prepared: Vec<PreparedWriteVar<'a>> = vars
         .iter()
         .map(|rv| {
             let is_u = rv.dim_names.iter().any(|d| is_dim_unlim(d));
             prepare_write_var(
                 rv,
-                options.var_encodings.get(&rv.name),
-                ext_dtypes.get(&rv.name),
+                options.var_encodings.get(rv.name),
+                ext_dtypes.get(rv.name),
                 format,
                 is_u,
                 true,
@@ -407,20 +451,20 @@ fn is_lossy_or_int_only_filter(comp: Option<&str>) -> bool {
     })
 }
 
-fn has_custom_filter_or_quantize(vars: &[WriteVarInput], options: &WriteDatasetOptions) -> bool {
+fn has_custom_filter_or_quantize(vars: &[WriteVarRef<'_>], options: &WriteDatasetOptions) -> bool {
     vars.iter().any(|v| {
-        options.var_encodings.get(&v.name).is_some_and(|enc| {
+        options.var_encodings.get(v.name).is_some_and(|enc| {
             is_custom_compression(enc.compression.as_deref()) || enc.quantize.is_some()
         })
     })
 }
 
 fn has_extended_vars(
-    vars: &[WriteVarInput],
+    vars: &[WriteVarRef<'_>],
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
 ) -> bool {
     vars.iter()
-        .any(|v| is_extended_or_compound(v, ext_dtypes.get(&v.name)))
+        .any(|v| is_extended_or_compound(v, ext_dtypes.get(v.name)))
 }
 
 fn resolve_fill_attr(dtype: &NcType, bytes: &[u8]) -> Result<NcAttribute> {
@@ -661,20 +705,20 @@ fn ensure_quantize_attrs(
     })
 }
 
-fn prepare_write_var(
-    raw_var: &WriteVarInput,
+fn prepare_write_var<'a>(
+    raw_var: &WriteVarRef<'a>,
     enc: Option<&VarEncodingOptions>,
     ext: Option<&ExtendedVarOptions>,
     format: NcWriteFormat,
     is_unlimited: bool,
     pre_quantize: bool,
     reserved_names: &mut BTreeSet<String>,
-) -> Result<PreparedWriteVar> {
+) -> Result<PreparedWriteVar<'a>> {
     validate_var_payload(raw_var)?;
     let is_nc4 = is_nc4_write_format(format);
-    let (h5_datatype, byte_order) = resolve_extended_h5_dtype(&raw_var.name, &raw_var.dtype, ext)?;
+    let (h5_datatype, byte_order) = resolve_extended_h5_dtype(raw_var.name, raw_var.dtype, ext)?;
     let is_ext_float_or_complex = ext.is_some_and(|e| e.float_kind.is_some())
-        || complex_compound_component_size(&raw_var.dtype).is_some();
+        || complex_compound_component_size(raw_var.dtype).is_some();
     let has_non_default_ext = ext.is_some_and(|e| {
         e.float_kind.is_some()
             || e.byte_order == ByteOrder::BigEndian
@@ -689,14 +733,14 @@ fn prepare_write_var(
             ),
         });
     }
-    if let Some(cs) = &raw_var.chunk_shape {
+    if let Some(cs) = raw_var.chunk_shape {
         if !is_nc4 {
             return Err(OpsError::IncompatibleFormat {
                 target: format,
                 reason: format!("chunking requires NETCDF4, got {format:?}"),
             });
         }
-        check_chunk_nonzero(cs, &raw_var.name)?;
+        check_chunk_nonzero(cs, raw_var.name)?;
     }
     let comp = enc.and_then(|e| e.compression.as_deref());
     let quant_cfg = enc.and_then(|e| e.quantize.as_ref());
@@ -724,98 +768,115 @@ fn prepare_write_var(
         });
     }
 
-    let mut working = raw_var.clone();
+    let mut dtype = raw_var.dtype.clone();
+    let mut data_le: Cow<'a, [u8]> = Cow::Borrowed(raw_var.data_le);
+    let mut fill_value_le: Option<Cow<'a, [u8]>> = raw_var.fill_value_le.map(Cow::Borrowed);
+    let mut attributes: Cow<'a, [NcAttribute]> = Cow::Borrowed(raw_var.attributes);
     let mut builder_quantize = None;
     let mut cf_container = None;
     if let Some(qcfg) = quant_cfg {
-        let qtype = quantize_float_type_for(&working.dtype)?;
+        let qtype = quantize_float_type_for(&dtype)?;
         qcfg.validate(qtype)?;
-        if pre_quantize || working.packing.is_some() {
+        if pre_quantize || raw_var.packing.is_some() {
             quantize_bytes_slab(
-                &working.dtype,
-                &mut working.data_le,
+                &dtype,
+                data_le.to_mut(),
                 qcfg,
                 QuantizeSliceCtx {
-                    full_shape: &working.shape,
+                    full_shape: raw_var.shape,
                     origin: None,
-                    slab_shape: &working.shape,
-                    fill_le: working.fill_value_le.as_deref(),
-                    attrs: &working.attributes,
+                    slab_shape: raw_var.shape,
+                    fill_le: fill_value_le.as_deref(),
+                    attrs: &attributes,
                 },
             )?;
-            cf_container = ensure_quantize_attrs(&mut working.attributes, qcfg, reserved_names);
+            cf_container = ensure_quantize_attrs(attributes.to_mut(), qcfg, reserved_names);
         } else {
             builder_quantize = Some(qcfg.clone());
         }
     }
 
-    let mut var = apply_cf_packing_if_requested(&working)?;
+    if let Some(pack) = raw_var.packing {
+        let packed = apply_cf_packing_parts(raw_var.name, &dtype, &data_le, pack, &attributes)?;
+        dtype = packed.dtype;
+        data_le = Cow::Owned(packed.data_le);
+        fill_value_le = packed.fill_value_le.map(Cow::Owned);
+        attributes = Cow::Owned(packed.attributes);
+    }
+
     if byte_order == ByteOrder::BigEndian {
-        swap_ext_bytes_in_place(&var.dtype, &mut var.data_le, &var.name)?;
-        if let Some(fv) = var.fill_value_le.as_mut() {
-            swap_ext_bytes_in_place(&var.dtype, fv, &var.name)?;
+        swap_ext_bytes_in_place(&dtype, data_le.to_mut(), raw_var.name)?;
+        if let Some(fv) = fill_value_le.as_mut() {
+            swap_ext_bytes_in_place(&dtype, fv.to_mut(), raw_var.name)?;
         }
     }
-    if has_filters && var.shape.is_empty() {
+    if has_filters && raw_var.shape.is_empty() {
         return Err(OpsError::InvalidOption(format!(
             "scalar (0-D) variable '{}' cannot use compression filters",
-            var.name
+            raw_var.name
         )));
     }
-    let effective_chunk = match &var.chunk_shape {
-        Some(cs) => Some(cs.clone()),
-        None if is_nc4 && !var.shape.is_empty() && (has_filters || is_unlimited) => {
-            Some(var.shape.iter().map(|&s| s.clamp(1, 64)).collect())
+    let effective_chunk = match raw_var.chunk_shape {
+        Some(cs) => Some(cs.to_vec()),
+        None if is_nc4 && !raw_var.shape.is_empty() && (has_filters || is_unlimited) => {
+            Some(raw_var.shape.iter().map(|&s| s.clamp(1, 64)).collect())
         }
         None => None,
     };
     let (eff_comp, eff_lvl) = if let Some(c) = comp {
         (Some(c), enc.and_then(|e| e.complevel))
-    } else if let Some(lvl) = var.deflate_level {
+    } else if let Some(lvl) = raw_var.deflate_level {
         (Some("deflate"), Some(u32::from(lvl)))
     } else {
         (None, None)
     };
     let filters = if is_nc4 {
         resolve_var_filters(
-            &var.dtype,
+            &dtype,
             effective_chunk.as_deref(),
-            var.fill_value_le.as_deref(),
+            fill_value_le.as_deref(),
             VarFilterOptions {
                 compression: eff_comp,
                 complevel: eff_lvl,
-                shuffle: var.shuffle,
+                shuffle: raw_var.shuffle,
                 blosc_shuffle: enc.and_then(|e| e.blosc_shuffle),
                 blocksize: enc.and_then(|e| e.blocksize),
-                fletcher32: var.fletcher32,
+                fletcher32: raw_var.fletcher32,
             },
         )?
     } else {
         Vec::new()
     };
     let mut raw_fill_attr = None;
-    if let Some(fv) = &var.fill_value_le {
+    if let Some(fv) = fill_value_le.as_deref() {
         if let Some(ref h5_dt) = h5_datatype {
-            let expected = var.dtype.size()?;
+            let expected = dtype.size()?;
             if fv.len() != expected {
                 return Err(OpsError::InvalidOption(format!(
                     "fill value byte length {} incompatible with dtype {:?}",
                     fv.len(),
-                    var.dtype
+                    dtype
                 )));
             }
             raw_fill_attr = Some(AttributeBuilder::new(
                 "_FillValue",
                 h5_dt.clone(),
                 Vec::new(),
-                fv.clone(),
+                fv.to_vec(),
             ));
-        } else if !var.attributes.iter().any(|a| a.name == "_FillValue") {
-            var.attributes.push(resolve_fill_attr(&var.dtype, fv)?);
+        } else if !attributes.iter().any(|a| a.name == "_FillValue") {
+            attributes.to_mut().push(resolve_fill_attr(&dtype, fv)?);
         }
     }
     Ok(PreparedWriteVar {
-        var,
+        name: raw_var.name,
+        dim_names: raw_var.dim_names,
+        dtype,
+        shape: raw_var.shape,
+        data_le,
+        chunk_shape: raw_var.chunk_shape,
+        fill_value_le,
+        attributes,
         effective_chunk,
         filters,
         builder_quantize,
@@ -854,6 +915,18 @@ pub fn write_dataset_ext(
     path: impl AsRef<Path>,
     dims: &[(String, u64)],
     vars: &[WriteVarInput],
+    ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
+    options: &WriteDatasetOptions,
+) -> Result<WriteDatasetReport> {
+    let refs: Vec<WriteVarRef<'_>> = vars.iter().map(WriteVarRef::from).collect();
+    write_dataset_refs_ext(path, dims, &refs, ext_dtypes, options)
+}
+
+/// Zero-copy borrowed-slice counterpart to [`write_dataset_ext`].
+pub fn write_dataset_refs_ext<'a>(
+    path: impl AsRef<Path>,
+    dims: &[(String, u64)],
+    vars: &[WriteVarRef<'a>],
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     options: &WriteDatasetOptions,
 ) -> Result<WriteDatasetReport> {
@@ -1000,7 +1073,7 @@ fn expand_region_to_chunks(
 
 fn write_region_update(
     path: &Path,
-    vars: &[WriteVarInput],
+    vars: &[WriteVarRef<'_>],
     region: &BTreeMap<String, RegionSliceSpec>,
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     options: &WriteDatasetOptions,
@@ -1013,7 +1086,7 @@ fn write_region_update(
     reject_append_packing(vars, "region update")?;
     if has_extended_vars(vars, ext_dtypes)
         && vars.iter().any(|v| {
-            ext_dtypes.get(&v.name).is_some_and(|e| {
+            ext_dtypes.get(v.name).is_some_and(|e| {
                 e.float_kind.is_some()
                     || e.byte_order == ByteOrder::BigEndian
                     || e.complex_storage == ComplexStorageKind::Hdf5Complex
@@ -1022,12 +1095,12 @@ fn write_region_update(
     {
         return write_region_update_h5_ext(path, vars, region, ext_dtypes);
     }
-    let mut staged: Vec<(String, NcType, Vec<u64>, Vec<u64>, Vec<u8>)> =
+    let mut staged: Vec<(String, NcType, Vec<u64>, Vec<u64>, Cow<'_, [u8]>)> =
         Vec::with_capacity(vars.len());
     let need_reader = vars.iter().any(|v| {
         options
             .var_encodings
-            .get(&v.name)
+            .get(v.name)
             .and_then(|e| e.quantize.as_ref())
             .is_some()
     }) || has_custom_filter_or_quantize(vars, options)
@@ -1040,39 +1113,39 @@ fn write_region_update(
     for var in vars {
         validate_var_payload(var)?;
         let origin = resolve_region_origin(var, region)?;
-        let mut payload = var.data_le.clone();
+        let mut payload: Cow<'_, [u8]> = Cow::Borrowed(var.data_le);
         let mut write_origin = origin;
-        let mut write_shape = var.shape.clone();
+        let mut write_shape = var.shape.to_vec();
         if let Some(nc) = &existing_nc {
-            let meta = nc.variable(&var.name)?;
+            let meta = nc.variable(var.name)?;
             let full_shape: Vec<u64> = meta.shape();
             if let Some(qcfg) = options
                 .var_encodings
-                .get(&var.name)
+                .get(var.name)
                 .and_then(|e| e.quantize.as_ref())
             {
                 quantize_bytes_slab(
-                    &var.dtype,
-                    &mut payload,
+                    var.dtype,
+                    payload.to_mut(),
                     qcfg,
                     QuantizeSliceCtx {
                         full_shape: &full_shape,
                         origin: Some(&write_origin),
                         slab_shape: &write_shape,
-                        fill_le: var.fill_value_le.as_deref(),
+                        fill_le: var.fill_value_le,
                         attrs: &meta.attributes,
                     },
                 )?;
             }
-            if let Ok(sm) = nc.variable_storage_meta(&var.name) {
+            if let Ok(sm) = nc.variable_storage_meta(var.name) {
                 if var_has_non_reversible_chunk_filter(&sm.filters) {
                     if let Some(cs) = sm.chunks.as_deref() {
                         if !is_box_chunk_aligned(&write_origin, &write_shape, cs, &full_shape) {
                             let (ao, ash, merged) = expand_region_to_chunks(
                                 nc,
                                 RegionExpandReq {
-                                    var_name: &var.name,
-                                    dtype: &var.dtype,
+                                    var_name: var.name,
+                                    dtype: var.dtype,
                                     origin: &write_origin,
                                     shape: &write_shape,
                                     chunk_shape: cs,
@@ -1082,14 +1155,14 @@ fn write_region_update(
                             )?;
                             write_origin = ao;
                             write_shape = ash;
-                            payload = merged;
+                            payload = Cow::Owned(merged);
                         }
                     }
                 }
             }
         }
         staged.push((
-            var.name.clone(),
+            var.name.to_string(),
             var.dtype.clone(),
             write_origin,
             write_shape,
@@ -1114,7 +1187,7 @@ fn write_region_update(
 
 fn write_region_update_h5_ext(
     path: &Path,
-    vars: &[WriteVarInput],
+    vars: &[WriteVarRef<'_>],
     region: &BTreeMap<String, RegionSliceSpec>,
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
 ) -> Result<WriteDatasetReport> {
@@ -1122,7 +1195,7 @@ fn write_region_update_h5_ext(
     for var in vars {
         validate_var_payload(var)?;
         let (expected_h5, byte_order) =
-            resolve_extended_h5_dtype(&var.name, &var.dtype, ext_dtypes.get(&var.name))?;
+            resolve_extended_h5_dtype(var.name, var.dtype, ext_dtypes.get(var.name))?;
         let key = var.name.trim_matches('/');
         let info = appender
             .dataset_info(key)
@@ -1130,7 +1203,7 @@ fn write_region_update_h5_ext(
             .clone();
         let exp = match expected_h5 {
             Some(dt) => dt,
-            None => nc_type_to_h5(&var.dtype)?,
+            None => nc_type_to_h5(var.dtype)?,
         };
         if info.datatype != exp {
             return Err(OpsError::SchemaMismatch(format!(
@@ -1139,11 +1212,11 @@ fn write_region_update_h5_ext(
             )));
         }
         let origin = resolve_region_origin(var, region)?;
-        let mut payload = var.data_le.clone();
+        let mut payload: Cow<'_, [u8]> = Cow::Borrowed(var.data_le);
         if byte_order == ByteOrder::BigEndian {
-            swap_ext_bytes_in_place(&var.dtype, &mut payload, &var.name)?;
+            swap_ext_bytes_in_place(var.dtype, payload.to_mut(), var.name)?;
         }
-        appender.write_slab(key, &origin, &var.shape, &payload)?;
+        appender.write_slab(key, &origin, var.shape, &payload)?;
     }
     appender.finish()?;
     Ok(WriteDatasetReport {
@@ -1158,7 +1231,7 @@ fn write_region_update_h5_ext(
 
 fn write_append_dim_update(
     path: &Path,
-    vars: &[WriteVarInput],
+    vars: &[WriteVarRef<'_>],
     append_dim: &str,
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     options: &WriteDatasetOptions,
@@ -1166,7 +1239,7 @@ fn write_append_dim_update(
     let dim_key = append_dim.trim_matches('/');
     reject_append_packing(vars, "append_dim update")?;
     if vars.iter().any(|v| {
-        ext_dtypes.get(&v.name).is_some_and(|e| {
+        ext_dtypes.get(v.name).is_some_and(|e| {
             e.float_kind.is_some() || e.complex_storage == ComplexStorageKind::Hdf5Complex
         })
     }) {
@@ -1177,7 +1250,7 @@ fn write_append_dim_update(
     let need_quant = vars.iter().any(|v| {
         options
             .var_encodings
-            .get(&v.name)
+            .get(v.name)
             .and_then(|e| e.quantize.as_ref())
             .is_some()
     });
@@ -1187,7 +1260,7 @@ fn write_append_dim_update(
         None
     };
     let mut append_count: Option<u64> = None;
-    let mut owned_slices: Vec<(String, NcType, Vec<u8>)> = Vec::new();
+    let mut slice_bufs: Vec<(&str, NcType, Cow<'_, [u8]>)> = Vec::new();
     for var in vars {
         validate_var_payload(var)?;
         let Some(axis) = var
@@ -1208,39 +1281,39 @@ fn write_append_dim_update(
         } else {
             append_count = Some(count);
         }
-        let mut payload = var.data_le.clone();
+        let mut payload: Cow<'_, [u8]> = Cow::Borrowed(var.data_le);
         if let (Some(nc), Some(qcfg)) = (
             &existing_nc,
             options
                 .var_encodings
-                .get(&var.name)
+                .get(var.name)
                 .and_then(|e| e.quantize.as_ref()),
         ) {
-            let meta = nc.variable(&var.name)?;
+            let meta = nc.variable(var.name)?;
             let mut full_shape: Vec<u64> = meta.shape();
             let mut origin = vec![0u64; var.shape.len()];
             origin[axis] = full_shape[axis];
             full_shape[axis] = full_shape[axis].saturating_add(count);
             quantize_bytes_slab(
-                &var.dtype,
-                &mut payload,
+                var.dtype,
+                payload.to_mut(),
                 qcfg,
                 QuantizeSliceCtx {
                     full_shape: &full_shape,
                     origin: Some(&origin),
-                    slab_shape: &var.shape,
-                    fill_le: var.fill_value_le.as_deref(),
+                    slab_shape: var.shape,
+                    fill_le: var.fill_value_le,
                     attrs: &meta.attributes,
                 },
             )?;
         }
-        owned_slices.push((var.name.clone(), var.dtype.clone(), payload));
+        slice_bufs.push((var.name, var.dtype.clone(), payload));
     }
     drop(existing_nc);
     let count = append_count.ok_or_else(|| {
         OpsError::SchemaMismatch(format!("no input variable spans append_dim '{dim_key}'"))
     })?;
-    let slices: Vec<AppendVarSlice<'_>> = owned_slices
+    let slices: Vec<AppendVarSlice<'_>> = slice_bufs
         .iter()
         .map(|(name, dtype, bytes)| AppendVarSlice::from_le_bytes(name, dtype.clone(), bytes))
         .collect();
@@ -1257,7 +1330,7 @@ fn write_append_dim_update(
     })
 }
 
-fn reject_append_packing(vars: &[WriteVarInput], context: &str) -> Result<()> {
+fn reject_append_packing(vars: &[WriteVarRef<'_>], context: &str) -> Result<()> {
     for var in vars {
         if var.packing.is_some() {
             return Err(OpsError::Unsupported(format!(
@@ -1288,7 +1361,7 @@ fn add_cf_quant_container_to_appender(
 
 fn write_add_new_vars(
     path: &Path,
-    vars: &[WriteVarInput],
+    vars: &[WriteVarRef<'_>],
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     options: &WriteDatasetOptions,
 ) -> Result<WriteDatasetReport> {
@@ -1297,25 +1370,52 @@ fn write_add_new_vars(
     }
     let mut appender = Nc4Appender::open_path(path)?;
     for raw_var in vars {
-        let var = apply_cf_packing_if_requested(raw_var)?;
-        validate_var_payload(&var)?;
+        validate_var_payload(raw_var)?;
+        let (eff_dtype, eff_data, eff_fill, eff_attrs): (
+            NcType,
+            Cow<'_, [u8]>,
+            Option<Vec<u8>>,
+            Vec<NcAttribute>,
+        ) = if let Some(pack) = raw_var.packing {
+            let packed = apply_cf_packing_parts(
+                raw_var.name,
+                raw_var.dtype,
+                raw_var.data_le,
+                pack,
+                raw_var.attributes,
+            )?;
+            (
+                packed.dtype,
+                Cow::Owned(packed.data_le),
+                packed.fill_value_le,
+                packed.attributes,
+            )
+        } else {
+            (
+                raw_var.dtype.clone(),
+                Cow::Borrowed(raw_var.data_le),
+                raw_var.fill_value_le.map(|f| f.to_vec()),
+                raw_var.attributes.to_vec(),
+            )
+        };
+        let has_fill = eff_fill.is_some();
         let mut spec = AppendVariableSpec {
-            name: var.name.clone(),
-            dim_names: var.dim_names.clone(),
-            dtype: var.dtype.clone(),
-            chunk_shape: var.chunk_shape.clone(),
-            shuffle: var.shuffle,
-            deflate_level: var.deflate_level,
-            fletcher32: var.fletcher32,
+            name: raw_var.name.to_string(),
+            dim_names: raw_var.dim_names.to_vec(),
+            dtype: eff_dtype,
+            chunk_shape: raw_var.chunk_shape.map(|c| c.to_vec()),
+            shuffle: raw_var.shuffle,
+            deflate_level: raw_var.deflate_level,
+            fletcher32: raw_var.fletcher32,
             fill_mode: netcdf_writer::NcFillMode::Fill,
             fill_time: None,
-            fill_value_le: var.fill_value_le.clone(),
-            attributes: var.attributes.clone(),
+            fill_value_le: eff_fill,
+            attributes: eff_attrs,
         };
-        if var.fill_value_le.is_some() {
+        if has_fill {
             spec.fill_time = Some(netcdf_writer::NcFillTime::IfSet);
         }
-        appender.add_variable_raw_le(&spec, Some(&var.data_le))?;
+        appender.add_variable_raw_le(&spec, Some(&eff_data))?;
     }
     appender.finish()?;
     Ok(WriteDatasetReport {
@@ -1330,7 +1430,7 @@ fn write_add_new_vars(
 
 fn write_add_new_vars_filtered(
     path: &Path,
-    vars: &[WriteVarInput],
+    vars: &[WriteVarRef<'_>],
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     options: &WriteDatasetOptions,
 ) -> Result<WriteDatasetReport> {
@@ -1349,7 +1449,7 @@ fn write_add_new_vars_filtered(
         let mut scale_addrs = BTreeMap::new();
         let mut scale_paths = Vec::with_capacity(raw_var.dim_names.len());
         let mut hidden_collision = false;
-        for dname in &raw_var.dim_names {
+        for dname in raw_var.dim_names {
             let dkey = dname.trim_matches('/');
             let info = appender
                 .dataset_info(dkey)
@@ -1376,8 +1476,8 @@ fn write_add_new_vars_filtered(
         }
         let prep = prepare_write_var(
             raw_var,
-            options.var_encodings.get(&raw_var.name),
-            ext_dtypes.get(&raw_var.name),
+            options.var_encodings.get(raw_var.name),
+            ext_dtypes.get(raw_var.name),
             NcWriteFormat::Nc4,
             has_unlimited,
             true,
@@ -1386,7 +1486,7 @@ fn write_add_new_vars_filtered(
         if let Some(container) = &prep.cf_container {
             add_cf_quant_container_to_appender(&mut appender, container)?;
         }
-        let var_key = prep.var.name.trim_matches('/');
+        let var_key = prep.name.trim_matches('/');
         let h5_path = if hidden_collision {
             format!("_nc4_non_coord_{var_key}")
         } else {
@@ -1394,18 +1494,17 @@ fn write_add_new_vars_filtered(
         };
         let var_h5_dt = match &prep.h5_datatype {
             Some(dt) => dt.clone(),
-            None => nc_type_to_h5(&prep.var.dtype)?,
+            None => nc_type_to_h5(&prep.dtype)?,
         };
-        let mut def = StreamingDatasetDef::new(&h5_path, var_h5_dt, prep.var.shape.clone());
-        if let Some(fv) = &prep.var.fill_value_le {
-            def = def.fill_value(fv.clone()).fill_time(FillTime::IfSet);
+        let mut def = StreamingDatasetDef::new(&h5_path, var_h5_dt, prep.shape.to_vec());
+        if let Some(fv) = prep.fill_value_le.as_deref() {
+            def = def.fill_value(fv.to_vec()).fill_time(FillTime::IfSet);
         }
         if has_unlimited {
             let max_shape: Vec<u64> = prep
-                .var
                 .dim_names
                 .iter()
-                .zip(&prep.var.shape)
+                .zip(prep.shape)
                 .map(|(dn, &sz)| {
                     let is_u = appender
                         .dataset_info(dn.trim_matches('/'))
@@ -1429,7 +1528,7 @@ fn write_add_new_vars_filtered(
             "DIMENSION_LIST",
             target_refs,
         ));
-        for attr in copy_user_attrs(&prep.var.attributes) {
+        for attr in copy_user_attrs(&prep.attributes) {
             if prep
                 .raw_fill_attr
                 .as_ref()
@@ -1442,7 +1541,7 @@ fn write_add_new_vars_filtered(
         if let Some(raw_fill) = &prep.raw_fill_attr {
             def = def.attribute(raw_fill.clone());
         }
-        let var_addr = appender.add_dataset(&def, Some(&prep.var.data_le), &scale_addrs)?;
+        let var_addr = appender.add_dataset(&def, Some(&prep.data_le), &scale_addrs)?;
         for (dim_idx, scale_path) in scale_paths.iter().enumerate() {
             if h5_path == scale_path.trim_matches('/') {
                 continue;
@@ -1493,6 +1592,17 @@ pub fn write_dataset_bytes_ext(
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     options: &WriteDatasetOptions,
 ) -> Result<(String, Vec<u8>)> {
+    let refs: Vec<WriteVarRef<'_>> = vars.iter().map(WriteVarRef::from).collect();
+    write_dataset_bytes_refs_ext(dims, &refs, ext_dtypes, options)
+}
+
+/// Zero-copy borrowed-slice counterpart to [`write_dataset_bytes_ext`].
+pub fn write_dataset_bytes_refs_ext<'a>(
+    dims: &[(String, u64)],
+    vars: &[WriteVarRef<'a>],
+    ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
+    options: &WriteDatasetOptions,
+) -> Result<(String, Vec<u8>)> {
     options.file_space.validate()?;
     let format = match options.format {
         NcWriteFormat::AutoClassic => NcWriteFormat::Nc4,
@@ -1533,27 +1643,33 @@ pub fn write_dataset_bytes_ext(
             .any(|d| options.unlimited_dims.contains(d));
         let prep = prepare_write_var(
             raw_var,
-            options.var_encodings.get(&raw_var.name),
-            ext_dtypes.get(&raw_var.name),
+            options.var_encodings.get(raw_var.name),
+            ext_dtypes.get(raw_var.name),
             format,
             is_unlim,
             false,
             &mut reserved_names,
         )?;
-        let var = &prep.var;
-        let vdims: Vec<_> = var
+        let vdims: Vec<_> = prep
             .dim_names
             .iter()
             .map(|d| {
                 dim_ids.get(d).copied().ok_or_else(|| {
                     OpsError::SchemaMismatch(format!(
                         "variable '{}' references unknown dimension '{d}'",
-                        var.name
+                        prep.name
                     ))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let vid = builder_add_var_bytes(&mut builder, var, &vdims, format)?;
+        let vid = builder_add_var_bytes(
+            &mut builder,
+            prep.name,
+            &prep.dtype,
+            &prep.data_le,
+            &vdims,
+            format,
+        )?;
         if let Some(cs) = &prep.effective_chunk {
             builder.set_variable_chunking(vid, cs.clone())?;
         }
@@ -1580,10 +1696,10 @@ pub fn write_dataset_bytes_ext(
                 builder.set_variable_quantize(vid, qcfg)?;
             }
         }
-        if let Some(fv) = &var.fill_value_le {
-            set_fill_value_from_le!(&mut builder, vid, &var.dtype, fv);
+        if let Some(fv) = prep.fill_value_le.as_deref() {
+            set_fill_value_from_le!(&mut builder, vid, &prep.dtype, fv);
         }
-        for attr in &var.attributes {
+        for attr in prep.attributes.as_ref() {
             if attr.name != "_FillValue" {
                 builder.add_variable_attribute(vid, attr.name.clone(), attr.value.clone())?;
             }
@@ -1605,66 +1721,62 @@ pub fn write_dataset_bytes_ext(
             )?;
         }
     }
-    let (actual_fmt, bytes) = builder.to_vec(NcWriteOptions { format })?;
+    let (actual_fmt, bytes) = builder.into_vec(NcWriteOptions { format })?;
     Ok((format!("{actual_fmt:?}"), bytes))
 }
 
 fn builder_add_var_bytes(
     builder: &mut NcFileBuilder,
-    var: &WriteVarInput,
+    name: &str,
+    dtype: &NcType,
+    data_le: &[u8],
     vdims: &[netcdf_writer::DimensionId],
     format: NcWriteFormat,
 ) -> Result<netcdf_writer::VariableId> {
     let is_nc4 = is_nc4_write_format(format);
-    macro_rules! add_typed {
-        ($T:ty, $width:expr) => {{
-            let vid = builder.add_variable::<$T>(&var.name, vdims)?;
-            let mut vals = Vec::with_capacity(var.data_le.len() / $width);
-            for c in var.data_le.chunks_exact($width) {
-                let arr: [u8; $width] = c
-                    .try_into()
-                    .map_err(|_| OpsError::InvalidOption("invalid element byte slice".into()))?;
-                vals.push(<$T>::from_le_bytes(arr));
-            }
-            if is_nc4 {
-                builder.write_variable_native(vid, &vals)?;
-            } else {
-                builder.write_variable(vid, &vals)?;
-            }
-            Ok(vid)
-        }};
-    }
-    match var.dtype {
-        NcType::Byte => add_typed!(i8, 1),
-        NcType::UByte => add_typed!(u8, 1),
-        NcType::Short => add_typed!(i16, 2),
-        NcType::UShort => add_typed!(u16, 2),
-        NcType::Int => add_typed!(i32, 4),
-        NcType::UInt => add_typed!(u32, 4),
-        NcType::Int64 => add_typed!(i64, 8),
-        NcType::UInt64 => add_typed!(u64, 8),
-        NcType::Float => add_typed!(f32, 4),
-        NcType::Double => add_typed!(f64, 8),
+    let vid = match dtype {
+        NcType::Byte => builder.add_variable::<i8>(name, vdims)?,
+        NcType::UByte => builder.add_variable::<u8>(name, vdims)?,
+        NcType::Short => builder.add_variable::<i16>(name, vdims)?,
+        NcType::UShort => builder.add_variable::<u16>(name, vdims)?,
+        NcType::Int => builder.add_variable::<i32>(name, vdims)?,
+        NcType::UInt => builder.add_variable::<u32>(name, vdims)?,
+        NcType::Int64 => builder.add_variable::<i64>(name, vdims)?,
+        NcType::UInt64 => builder.add_variable::<u64>(name, vdims)?,
+        NcType::Float => builder.add_variable::<f32>(name, vdims)?,
+        NcType::Double => builder.add_variable::<f64>(name, vdims)?,
         NcType::Char => {
-            let vid = builder.add_char_variable(&var.name, vdims)?;
-            builder.write_char_variable(vid, &var.data_le)?;
-            Ok(vid)
+            let vid = builder.add_char_variable(name, vdims)?;
+            builder.write_char_variable(vid, data_le)?;
+            return Ok(vid);
         }
-        ref other => Err(OpsError::InvalidOption(format!(
-            "unsupported variable dtype {other:?} for in-memory write"
-        ))),
-    }
+        other => {
+            return Err(OpsError::InvalidOption(format!(
+                "unsupported variable dtype {other:?} for in-memory write"
+            )));
+        }
+    };
+    builder.write_variable_le_bytes(vid, dtype, data_le, is_nc4)?;
+    Ok(vid)
 }
 
-fn apply_cf_packing_if_requested(var: &WriteVarInput) -> Result<WriteVarInput> {
-    let Some(ref pack) = var.packing else {
-        return Ok(var.clone());
-    };
-    validate_var_payload(var)?;
-    let (packed_bytes, cfg) = match var.dtype {
+struct PackedVarParts {
+    dtype: NcType,
+    data_le: Vec<u8>,
+    fill_value_le: Option<Vec<u8>>,
+    attributes: Vec<NcAttribute>,
+}
+
+fn apply_cf_packing_parts(
+    name: &str,
+    dtype: &NcType,
+    data_le: &[u8],
+    pack: &CfPackingInput,
+    attributes: &[NcAttribute],
+) -> Result<PackedVarParts> {
+    let (packed_bytes, cfg) = match dtype {
         NcType::Double => {
-            let vals: Vec<f64> = var
-                .data_le
+            let vals: Vec<f64> = data_le
                 .chunks_exact(8)
                 .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
                 .collect();
@@ -1684,8 +1796,7 @@ fn apply_cf_packing_if_requested(var: &WriteVarInput) -> Result<WriteVarInput> {
             (pack_f64_to_le_bytes(&vals, &cfg)?, cfg)
         }
         NcType::Float => {
-            let vals: Vec<f32> = var
-                .data_le
+            let vals: Vec<f32> = data_le
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
@@ -1704,10 +1815,9 @@ fn apply_cf_packing_if_requested(var: &WriteVarInput) -> Result<WriteVarInput> {
             cfg.allow_saturate = pack.allow_saturate;
             (pack_f32_to_le_bytes(&vals, &cfg)?, cfg)
         }
-        ref other => {
+        other => {
             return Err(OpsError::InvalidOption(format!(
-                "CF linear packing expects Float or Double input variable '{}', got {other:?}",
-                var.name
+                "CF linear packing expects Float or Double input variable '{name}', got {other:?}"
             )))
         }
     };
@@ -1723,8 +1833,7 @@ fn apply_cf_packing_if_requested(var: &WriteVarInput) -> Result<WriteVarInput> {
             netcdf_core::NcAttrValue::Ints(v) => Some(v[0].to_le_bytes().to_vec()),
             _ => None,
         });
-    let mut attrs: Vec<NcAttribute> = var
-        .attributes
+    let mut attrs: Vec<NcAttribute> = attributes
         .iter()
         .filter(|a| {
             !matches!(
@@ -1735,25 +1844,17 @@ fn apply_cf_packing_if_requested(var: &WriteVarInput) -> Result<WriteVarInput> {
         .cloned()
         .collect();
     attrs.extend(cf_attrs);
-    Ok(WriteVarInput {
-        name: var.name.clone(),
-        dim_names: var.dim_names.clone(),
+    Ok(PackedVarParts {
         dtype: pack.target_dtype.clone(),
-        shape: var.shape.clone(),
         data_le: packed_bytes,
-        chunk_shape: var.chunk_shape.clone(),
-        deflate_level: var.deflate_level,
-        shuffle: var.shuffle,
-        fletcher32: var.fletcher32,
         fill_value_le,
         attributes: attrs,
-        packing: None,
     })
 }
 
 fn write_chunked_via_planner<F>(
     session: &PlannedSession,
-    var: &WriteVarInput,
+    var: &PreparedWriteVar<'_>,
     chunk_shape: &[u64],
     mut write_slab: F,
 ) -> Result<usize>
@@ -1799,7 +1900,7 @@ where
         let step = cur_step.min(var.shape[0] - pos).max(1);
         let mut sub_origin = vec![0u64; var.shape.len()];
         sub_origin[0] = pos;
-        let mut sub_shape = var.shape.clone();
+        let mut sub_shape = var.shape.to_vec();
         sub_shape[0] = step;
         let start_b = usize::try_from(pos)
             .map_err(|_| OpsError::InvalidOption("window start overflow".into()))?
@@ -1837,7 +1938,7 @@ where
 fn write_new_streaming_file(
     path: &Path,
     dims: &[(String, u64)],
-    raw_vars: &[WriteVarInput],
+    raw_vars: &[WriteVarRef<'_>],
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
     options: &WriteDatasetOptions,
 ) -> Result<WriteDatasetReport> {
@@ -1957,33 +2058,32 @@ fn write_nc4_sink_to_writer<W: std::io::Write + std::io::Seek>(
     let mut emitted_containers = BTreeSet::new();
     for p in prepared {
         let vdims: Vec<usize> = p
-            .var
             .dim_names
             .iter()
             .map(|d| {
                 dim_ids.get(d).copied().ok_or_else(|| {
                     OpsError::SchemaMismatch(format!(
                         "variable '{}' references unknown dimension '{d}'",
-                        p.var.name
+                        p.name
                     ))
                 })
             })
             .collect::<Result<_>>()?;
-        let fill_time = p.var.fill_value_le.as_ref().map(|_| FillTime::IfSet);
+        let fill_time = p.fill_value_le.as_ref().map(|_| FillTime::IfSet);
         let datatype = match &p.h5_datatype {
             Some(dt) => dt.clone(),
-            None => nc_type_to_h5(&p.var.dtype)?,
+            None => nc_type_to_h5(&p.dtype)?,
         };
         let vidx = sb.add_var(SinkVar {
-            path: p.var.name.clone(),
+            path: p.name.to_string(),
             datatype,
             dims: vdims,
-            shape: p.var.shape.clone(),
+            shape: p.shape.to_vec(),
             chunk_shape: p.effective_chunk.clone(),
             filters: p.filters.clone(),
-            fill_value: p.var.fill_value_le.clone(),
+            fill_value: p.fill_value_le.as_deref().map(|f| f.to_vec()),
             fill_time,
-            attributes: p.var.attributes.clone(),
+            attributes: p.attributes.as_ref().to_vec(),
         });
         if let Some(raw_fill) = &p.raw_fill_attr {
             sb.add_var_raw_attr(vidx, raw_fill.clone());
@@ -2017,16 +2117,15 @@ fn write_nc4_sink_to_writer<W: std::io::Write + std::io::Seek>(
     let mut sink = sb.create(writer)?;
     let mut windows_written = 0usize;
     for (vidx, p) in prepared.iter().enumerate() {
-        let var = &p.var;
-        if var.data_le.is_empty() || var.shape.first() == Some(&0) {
+        if p.data_le.is_empty() || p.shape.first() == Some(&0) {
             continue;
         }
         if let Some(cs) = &p.effective_chunk {
-            windows_written += write_chunked_via_planner(session, var, cs, |orig, sh, slice| {
+            windows_written += write_chunked_via_planner(session, p, cs, |orig, sh, slice| {
                 sink.write_slab(vidx, orig, sh, slice)
             })?;
         } else {
-            sink.write_contiguous_at(vidx, 0, &var.data_le)?;
+            sink.write_contiguous_at(vidx, 0, &p.data_le)?;
             windows_written += 1;
         }
     }
@@ -2564,14 +2663,19 @@ mod extended_dtype_tests {
 
         // Omitting byte_order in write_region_update_h5_ext must fail SchemaMismatch.
         assert!(matches!(
-            write_region_update_h5_ext(&be_path, &[f4_patch.clone()], &y_reg, &BTreeMap::new()),
+            write_region_update_h5_ext(
+                &be_path,
+                &[WriteVarRef::from(&f4_patch)],
+                &y_reg,
+                &BTreeMap::new()
+            ),
             Err(OpsError::SchemaMismatch(_))
         ));
         // Inverted region slice consistently returns InvalidOption.
         let mut bad_reg = BTreeMap::new();
         bad_reg.insert("y".into(), RegionSliceSpec { start: 2, stop: 1 });
         assert!(matches!(
-            resolve_region_origin(&f4_patch, &bad_reg),
+            resolve_region_origin(&WriteVarRef::from(&f4_patch), &bad_reg),
             Err(OpsError::InvalidOption(_))
         ));
         let _ = std::fs::remove_file(&be_path);
@@ -2609,22 +2713,21 @@ fn write_classic_or_default_nc4(
     }
     let mut var_ids = Vec::with_capacity(prepared.len());
     for p in prepared {
-        let var = &p.var;
-        let vdims: Vec<_> = var
+        let vdims: Vec<_> = p
             .dim_names
             .iter()
             .map(|d| {
                 dim_ids.get(d).copied().ok_or_else(|| {
                     OpsError::SchemaMismatch(format!(
                         "variable '{}' references unknown dimension '{d}'",
-                        var.name
+                        p.name
                     ))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let vid = schema_add_variable(&mut schema, &var.name, &var.dtype, &vdims)?;
-        if let Some(cs) = &var.chunk_shape {
-            schema.set_variable_chunking(vid, cs.clone())?;
+        let vid = schema_add_variable(&mut schema, p.name, &p.dtype, &vdims)?;
+        if let Some(cs) = p.chunk_shape {
+            schema.set_variable_chunking(vid, cs.to_vec())?;
         } else if is_nc4_write_format(format) && !p.filters.is_empty() {
             if let Some(cs) = &p.effective_chunk {
                 schema.set_variable_chunking(vid, cs.clone())?;
@@ -2637,10 +2740,10 @@ fn write_classic_or_default_nc4(
         if has_fletcher {
             schema.set_variable_fletcher32(vid, true)?;
         }
-        if let Some(fv) = &var.fill_value_le {
-            set_fill_value_from_le!(&mut schema, vid, &var.dtype, fv);
+        if let Some(fv) = p.fill_value_le.as_deref() {
+            set_fill_value_from_le!(&mut schema, vid, &p.dtype, fv);
         }
-        for attr in &var.attributes {
+        for attr in p.attributes.as_ref() {
             if attr.name != "_FillValue" {
                 schema.add_variable_attribute(vid, attr.name.clone(), attr.value.clone())?;
             }
@@ -2651,36 +2754,27 @@ fn write_classic_or_default_nc4(
         StreamingNetcdfWriter::create_path(target_path, schema, NcWriteOptions { format })?;
     let mut windows_written = 0usize;
     for (p, &vid) in prepared.iter().zip(&var_ids) {
-        let var = &p.var;
-        if var.data_le.is_empty() {
+        if p.data_le.is_empty() {
             continue;
         }
-        if var.shape.is_empty() {
-            classic_write_scalar_bytes(&mut writer, vid, &var.dtype, &var.data_le)?;
+        if p.shape.is_empty() {
+            classic_write_scalar_bytes(&mut writer, vid, &p.dtype, &p.data_le)?;
             windows_written += 1;
             continue;
         }
-        if var.shape[0] == 0 {
+        if p.shape[0] == 0 {
             continue;
         }
         if is_nc4_write_format(format) {
-            if let Some(cs) = var.chunk_shape.as_deref() {
-                windows_written +=
-                    write_chunked_via_planner(session, var, cs, |orig, sh, slice| {
-                        classic_write_slab_bytes(&mut writer, vid, &var.dtype, orig, sh, slice)
-                    })?;
+            if let Some(cs) = p.effective_chunk.as_deref() {
+                windows_written += write_chunked_via_planner(session, p, cs, |orig, sh, slice| {
+                    classic_write_slab_bytes(&mut writer, vid, &p.dtype, orig, sh, slice)
+                })?;
                 continue;
             }
         }
-        let origin0 = vec![0u64; var.shape.len()];
-        classic_write_slab_bytes(
-            &mut writer,
-            vid,
-            &var.dtype,
-            &origin0,
-            &var.shape,
-            &var.data_le,
-        )?;
+        let origin0 = vec![0u64; p.shape.len()];
+        classic_write_slab_bytes(&mut writer, vid, &p.dtype, &origin0, p.shape, &p.data_le)?;
         windows_written += 1;
     }
     writer.finish()?;

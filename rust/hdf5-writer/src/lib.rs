@@ -27,6 +27,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
 pub mod alignment;
@@ -2085,9 +2086,35 @@ pub(crate) fn validate_group_attributes(group_attributes: &[GroupAttributeBuilde
 }
 
 #[derive(Debug)]
+enum PreparedStorage<'a> {
+    Buffered(Cow<'a, [u8]>),
+    StreamUnfilteredChunks {
+        raw_data: Cow<'a, [u8]>,
+        element_size: usize,
+        total_bytes: usize,
+    },
+}
+
+impl<'a> PreparedStorage<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Buffered(buf) => buf.len(),
+            Self::StreamUnfilteredChunks { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    fn buffered_slice(&self) -> &[u8] {
+        match self {
+            Self::Buffered(buf) => buf.as_ref(),
+            Self::StreamUnfilteredChunks { .. } => &[],
+        }
+    }
+}
+
+#[derive(Debug)]
 struct DatasetEmission<'a> {
     dataset: &'a DatasetBuilder,
-    raw_data: Vec<u8>,
+    storage: PreparedStorage<'a>,
     header_address: u64,
     data_address: u64,
     header: Vec<u8>,
@@ -2796,7 +2823,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         };
         emissions.push(DatasetEmission {
             dataset: prepared_dataset.dataset,
-            raw_data: prepared_dataset.raw_data,
+            storage: prepared_dataset.storage,
             header_address,
             data_address,
             header,
@@ -2913,29 +2940,52 @@ fn write_hdf5_plan<W: Write + Seek>(
             emission.dataset.layout,
             PlannedLayout::Compact | PlannedLayout::Virtual(_)
         ) {
-            if !emission.aligned_chunks.is_empty() {
-                for &(raw_offset, len, abs_addr) in &emission.aligned_chunks {
-                    let start = checked_usize(raw_offset, "aligned chunk offset")?;
-                    written = pad_sink_to(sink, written, abs_addr)?;
-                    sink.write_all(&emission.raw_data[start..start + len])?;
-                    written = checked_add_u64(
-                        written,
-                        u64::try_from(len).map_err(|_| {
-                            Error::InvalidDefinition("aligned chunk length overflow".into())
-                        })?,
-                        "aligned chunk end",
-                    )?;
+            match &emission.storage {
+                PreparedStorage::Buffered(raw_data) => {
+                    if !emission.aligned_chunks.is_empty() {
+                        for &(raw_offset, len, abs_addr) in &emission.aligned_chunks {
+                            let start = checked_usize(raw_offset, "aligned chunk offset")?;
+                            written = pad_sink_to(sink, written, abs_addr)?;
+                            sink.write_all(&raw_data[start..start + len])?;
+                            written = checked_add_u64(
+                                written,
+                                u64::try_from(len).map_err(|_| {
+                                    Error::InvalidDefinition("aligned chunk length overflow".into())
+                                })?,
+                                "aligned chunk end",
+                            )?;
+                        }
+                    } else {
+                        written = pad_sink_to(sink, written, emission.data_address)?;
+                        sink.write_all(raw_data)?;
+                        written = checked_add_u64(
+                            written,
+                            u64::try_from(raw_data.len()).map_err(|_| {
+                                Error::InvalidDefinition("dataset data length overflow".into())
+                            })?,
+                            "dataset data end",
+                        )?;
+                    }
                 }
-            } else {
-                written = pad_sink_to(sink, written, emission.data_address)?;
-                sink.write_all(&emission.raw_data)?;
-                written = checked_add_u64(
-                    written,
-                    u64::try_from(emission.raw_data.len()).map_err(|_| {
-                        Error::InvalidDefinition("dataset data length overflow".into())
-                    })?,
-                    "dataset data end",
-                )?;
+                PreparedStorage::StreamUnfilteredChunks {
+                    raw_data,
+                    element_size,
+                    ..
+                } => {
+                    if let PlannedLayout::Chunked { chunk_shape } = &emission.dataset.layout {
+                        written = stream_unfiltered_chunks_to_sink(
+                            sink,
+                            written,
+                            emission.data_address,
+                            &emission.aligned_chunks,
+                            raw_data,
+                            &emission.dataset.shape,
+                            chunk_shape,
+                            *element_size,
+                            emission.dataset.fill_value.as_deref(),
+                        )?;
+                    }
+                }
             }
         }
     }
@@ -2959,7 +3009,7 @@ fn write_hdf5_plan<W: Write + Seek>(
 struct PreparedDataset<'a> {
     dataset: &'a DatasetBuilder,
     filters: Vec<FilterDescription>,
-    raw_data: Vec<u8>,
+    storage: PreparedStorage<'a>,
     data_size: u64,
     chunk_index: Option<PreparedChunkIndex>,
     fill_time: FillTime,
@@ -3016,8 +3066,8 @@ fn prepare_datasets(
             PlannedLayout::Chunked { .. } | PlannedLayout::Virtual(_) => AllocTime::Incremental,
         });
         let expected = expected_data_len(&dataset.shape, element_size)?;
-        let (storage_data, chunk_index) = if matches!(dataset.layout, PlannedLayout::Virtual(_)) {
-            (Vec::new(), None)
+        let (storage, chunk_index) = if matches!(dataset.layout, PlannedLayout::Virtual(_)) {
+            (PreparedStorage::Buffered(Cow::Owned(Vec::new())), None)
         } else if let Some(values) = &dataset.vlen_string_values {
             let refs = vlen_string_heap_references(&dataset.name, values, None)?;
             let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
@@ -3029,7 +3079,7 @@ fn prepare_datasets(
                 )));
             }
             prepare_raw_dataset_storage(
-                &raw_data,
+                Cow::Owned(raw_data),
                 &dataset.shape,
                 &dataset.layout,
                 &filters,
@@ -3060,7 +3110,7 @@ fn prepare_datasets(
                 )));
             }
             prepare_raw_dataset_storage(
-                &raw_data,
+                Cow::Owned(raw_data),
                 &dataset.shape,
                 &dataset.layout,
                 &filters,
@@ -3071,7 +3121,7 @@ fn prepare_datasets(
             let refs = nested_vlen_string_heap_references(&dataset.name, rows, None)?;
             let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
             prepare_raw_dataset_storage(
-                &raw_data,
+                Cow::Owned(raw_data),
                 &dataset.shape,
                 &dataset.layout,
                 &filters,
@@ -3098,7 +3148,7 @@ fn prepare_datasets(
             let refs = nested_vlen_sequence_heap_references(&dataset.name, rows, inner_size, None)?;
             let raw_data = encode_vlen_heap_references(&refs, HeapLayout::PLACEHOLDER);
             prepare_raw_dataset_storage(
-                &raw_data,
+                Cow::Owned(raw_data),
                 &dataset.shape,
                 &dataset.layout,
                 &filters,
@@ -3114,7 +3164,7 @@ fn prepare_datasets(
             }
             let raw_data = vec![0u8; targets.len().saturating_mul(8)];
             prepare_raw_dataset_storage(
-                &raw_data,
+                Cow::Owned(raw_data),
                 &dataset.shape,
                 &dataset.layout,
                 &filters,
@@ -3130,7 +3180,7 @@ fn prepare_datasets(
             }
             let raw_data = vec![0u8; targets.len().saturating_mul(12)];
             prepare_raw_dataset_storage(
-                &raw_data,
+                Cow::Owned(raw_data),
                 &dataset.shape,
                 &dataset.layout,
                 &filters,
@@ -3146,7 +3196,7 @@ fn prepare_datasets(
                 )));
             }
             prepare_raw_dataset_storage(
-                raw_data,
+                Cow::Borrowed(raw_data),
                 &dataset.shape,
                 &dataset.layout,
                 &filters,
@@ -3165,7 +3215,7 @@ fn prepare_datasets(
                     element_size,
                 );
                 prepare_raw_dataset_storage(
-                    &filled,
+                    Cow::Owned(filled),
                     &dataset.shape,
                     &dataset.layout,
                     &filters,
@@ -3173,7 +3223,7 @@ fn prepare_datasets(
                     element_size,
                 )?
             } else {
-                (Vec::new(), None)
+                (PreparedStorage::Buffered(Cow::Owned(Vec::new())), None)
             }
         } else {
             return Err(Error::InvalidDefinition(format!(
@@ -3181,7 +3231,7 @@ fn prepare_datasets(
                 dataset.name
             )));
         };
-        let data_size = u64::try_from(storage_data.len()).map_err(|_| {
+        let data_size = u64::try_from(storage.len()).map_err(|_| {
             Error::InvalidDefinition(format!(
                 "dataset '{}' storage byte length exceeds u64 capacity",
                 dataset.name
@@ -3191,7 +3241,7 @@ fn prepare_datasets(
         prepared.push(PreparedDataset {
             dataset,
             filters,
-            raw_data: storage_data,
+            storage,
             data_size,
             chunk_index,
             fill_time,
@@ -3201,33 +3251,40 @@ fn prepare_datasets(
     Ok(prepared)
 }
 
-fn prepare_raw_dataset_storage(
-    raw_data: &[u8],
+fn prepare_raw_dataset_storage<'a>(
+    raw_data: Cow<'a, [u8]>,
     shape: &[u64],
     layout: &PlannedLayout,
     filters: &[FilterDescription],
     fill_value: Option<&[u8]>,
     element_size: usize,
-) -> Result<(Vec<u8>, Option<PreparedChunkIndex>)> {
+) -> Result<(PreparedStorage<'a>, Option<PreparedChunkIndex>)> {
     match layout {
         PlannedLayout::Contiguous | PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
-            Ok((raw_data.to_vec(), None))
+            Ok((PreparedStorage::Buffered(raw_data), None))
         }
         PlannedLayout::Chunked { chunk_shape } => {
             if filters.is_empty() {
-                let storage =
-                    chunked_storage_data(raw_data, shape, chunk_shape, element_size, fill_value)?;
+                let total_bytes = unfiltered_chunked_total_bytes(shape, chunk_shape, element_size)?;
                 let index = unfiltered_chunk_index(shape, chunk_shape, element_size)?;
-                Ok((storage, index))
+                Ok((
+                    PreparedStorage::StreamUnfilteredChunks {
+                        raw_data,
+                        element_size,
+                        total_bytes,
+                    },
+                    index,
+                ))
             } else {
-                filtered_chunk_storage_data(
-                    raw_data,
+                let (storage, index) = filtered_chunk_storage_data(
+                    raw_data.as_ref(),
                     shape,
                     chunk_shape,
                     element_size,
                     filters,
                     fill_value,
-                )
+                )?;
+                Ok((PreparedStorage::Buffered(Cow::Owned(storage)), index))
             }
         }
     }
@@ -3246,7 +3303,7 @@ fn stabilize_vlen_dataset_storage(
     // VLen dataset whose size oscillates with the (address-dependent) heap
     // references keeps the largest region/chunk seen, so iteration is monotone
     // and guaranteed non-overlapping even when one chunk grows while another shrinks.
-    let mut reserved: Vec<usize> = prepared.iter().map(|p| p.raw_data.len()).collect();
+    let mut reserved: Vec<usize> = prepared.iter().map(|p| p.storage.len()).collect();
     let per_chunk_placement = alignment.is_some() || file_space.is_page();
     let mut chunk_reserved: Vec<Option<Vec<u64>>> = if per_chunk_placement {
         prepared
@@ -3279,7 +3336,7 @@ fn stabilize_vlen_dataset_storage(
             .zip(reserved.iter_mut())
             .zip(chunk_reserved.iter_mut())
         {
-            let (raw_data, chunk_index) = if let Some(refs) = refs {
+            let (storage, chunk_index) = if let Some(refs) = refs {
                 dataset_vlen_storage_data(
                     prepared_dataset.dataset,
                     refs,
@@ -3293,7 +3350,7 @@ fn stabilize_vlen_dataset_storage(
                 );
                 let element_size = datatype_element_size(&prepared_dataset.dataset.datatype)?;
                 prepare_raw_dataset_storage(
-                    &raw,
+                    Cow::Owned(raw),
                     &prepared_dataset.dataset.shape,
                     &prepared_dataset.dataset.layout,
                     &prepared_dataset.filters,
@@ -3307,7 +3364,7 @@ fn stabilize_vlen_dataset_storage(
                 .chunk_index
                 .as_ref()
                 .map(|chunk_index| chunk_index.chunks.len());
-            let data_size = u64::try_from(raw_data.len()).map_err(|_| {
+            let data_size = u64::try_from(storage.len()).map_err(|_| {
                 Error::InvalidDefinition(format!(
                     "dataset '{}' storage byte length exceeds u64 capacity",
                     prepared_dataset.dataset.name
@@ -3330,10 +3387,10 @@ fn stabilize_vlen_dataset_storage(
                     }
                 }
             }
-            prepared_dataset.raw_data = raw_data;
+            prepared_dataset.storage = storage;
             prepared_dataset.data_size = data_size;
             prepared_dataset.chunk_index = chunk_index;
-            let new_len = prepared_dataset.raw_data.len();
+            let new_len = prepared_dataset.storage.len();
             if new_len > *reserve {
                 *reserve = new_len;
                 region_grew = true;
@@ -3758,21 +3815,21 @@ fn resolve_object_reference_datasets(
             raw.extend_from_slice(&addr.to_le_bytes());
         }
         let element_size = datatype_element_size(&prepared_dataset.dataset.datatype)?;
-        let (storage_data, chunk_index) = prepare_raw_dataset_storage(
-            &raw,
+        let (storage, chunk_index) = prepare_raw_dataset_storage(
+            Cow::Owned(raw),
             &prepared_dataset.dataset.shape,
             &prepared_dataset.dataset.layout,
             &prepared_dataset.filters,
             None,
             element_size,
         )?;
-        prepared_dataset.data_size = u64::try_from(storage_data.len()).map_err(|_| {
+        prepared_dataset.data_size = u64::try_from(storage.len()).map_err(|_| {
             Error::InvalidDefinition(format!(
                 "dataset '{}' storage byte length exceeds u64 capacity",
                 prepared_dataset.dataset.name
             ))
         })?;
-        prepared_dataset.raw_data = storage_data;
+        prepared_dataset.storage = storage;
         prepared_dataset.chunk_index = chunk_index;
     }
     Ok(())
@@ -4636,11 +4693,11 @@ fn dataset_vlen_storage_data(
     refs: &[VLenHeapReference],
     heap: HeapLayout<'_>,
     filters: &[FilterDescription],
-) -> Result<(Vec<u8>, Option<PreparedChunkIndex>)> {
+) -> Result<(PreparedStorage<'static>, Option<PreparedChunkIndex>)> {
     let element_size = datatype_element_size(&dataset.datatype)?;
     let raw_data = encode_vlen_heap_references(refs, heap);
     prepare_raw_dataset_storage(
-        &raw_data,
+        Cow::Owned(raw_data),
         &dataset.shape,
         &dataset.layout,
         filters,
@@ -5143,7 +5200,7 @@ fn encode_dataset_header_with_options(
         dataset.fill_time,
         dataset.alloc_time,
         dataset.data_size,
-        &dataset.raw_data,
+        dataset.storage.buffered_slice(),
         layout_address,
         vds_heap_obj,
         attributes,
@@ -6603,13 +6660,11 @@ pub(crate) fn chunk_count(shape: &[u64], chunk_shape: &[u64]) -> Result<u64> {
         })
 }
 
-fn chunked_storage_data(
-    raw_data: &[u8],
+fn validate_chunk_grid(
     shape: &[u64],
     chunk_shape: &[u64],
     element_size: usize,
-    fill_value: Option<&[u8]>,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u64>, usize, u64)> {
     if shape.is_empty() {
         return Err(Error::InvalidDefinition(
             "chunked scalar HDF5 datasets are not supported".into(),
@@ -6633,10 +6688,6 @@ fn chunked_storage_data(
         })?;
         chunks_per_dim.push(dim.div_ceil(chunk_dim));
     }
-    if shape.contains(&0) {
-        return Ok(Vec::new());
-    }
-
     let chunk_elements = chunk_shape.iter().try_fold(1u64, |acc, &dim| {
         checked_mul_u64(acc, dim, "chunk element count")
     })?;
@@ -6645,24 +6696,72 @@ fn chunked_storage_data(
     })?;
     let chunk_bytes_u64 = checked_mul_u64(chunk_elements, element_size_u64, "chunk byte length")?;
     let chunk_bytes = checked_usize(chunk_bytes_u64, "chunk byte length")?;
-    let total_chunks = chunks_per_dim.iter().try_fold(1u64, |acc, &count| {
-        checked_mul_u64(acc, count, "chunk count")
-    })?;
-    let storage_bytes_u64 = checked_mul_u64(total_chunks, chunk_bytes_u64, "chunked data length")?;
-    let storage_bytes = checked_usize(storage_bytes_u64, "chunked data length")?;
-    let mut storage = vec![0u8; storage_bytes];
+    let total_chunks = if shape.contains(&0) {
+        0
+    } else {
+        chunks_per_dim.iter().try_fold(1u64, |acc, &count| {
+            checked_mul_u64(acc, count, "chunk count")
+        })?
+    };
+    Ok((chunks_per_dim, chunk_bytes, total_chunks))
+}
+
+fn unfiltered_chunked_total_bytes(
+    shape: &[u64],
+    chunk_shape: &[u64],
+    element_size: usize,
+) -> Result<usize> {
+    let (_chunks_per_dim, chunk_bytes, total_chunks) =
+        validate_chunk_grid(shape, chunk_shape, element_size)?;
+    if total_chunks == 0 {
+        return Ok(0);
+    }
+    let total_u64 = checked_mul_u64(
+        total_chunks,
+        u64::try_from(chunk_bytes).unwrap_or(u64::MAX),
+        "chunked data length",
+    )?;
+    checked_usize(total_u64, "chunked data length")
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streams unfiltered chunks straight to a seekable sink without materializing a duplicate full-dataset buffer"
+)]
+fn stream_unfiltered_chunks_to_sink<W: Write + Seek>(
+    sink: &mut W,
+    mut written: u64,
+    data_address: u64,
+    aligned_chunks: &[(u64, usize, u64)],
+    raw_data: &[u8],
+    shape: &[u64],
+    chunk_shape: &[u64],
+    element_size: usize,
+    fill_value: Option<&[u8]>,
+) -> Result<u64> {
+    let (chunks_per_dim, chunk_bytes, total_chunks) =
+        validate_chunk_grid(shape, chunk_shape, element_size)?;
+    if total_chunks == 0 {
+        if aligned_chunks.is_empty() {
+            written = pad_sink_to(sink, written, data_address)?;
+        }
+        return Ok(written);
+    }
+    if aligned_chunks.is_empty() {
+        written = pad_sink_to(sink, written, data_address)?;
+    }
 
     let dataset_strides = row_major_strides(shape, "dataset stride")?;
     let chunk_strides = row_major_strides(chunk_shape, "chunk stride")?;
     let mut chunk_indices = vec![0u64; shape.len()];
+    let mut chunk_buf = vec![0u8; chunk_bytes];
+    let mut starts = Vec::with_capacity(shape.len());
+    let mut counts = Vec::with_capacity(shape.len());
+    let total_usize = checked_usize(total_chunks, "chunk count")?;
 
-    for chunk_linear in 0..total_chunks {
-        let chunk_base = checked_usize(
-            checked_mul_u64(chunk_linear, chunk_bytes_u64, "chunk byte offset")?,
-            "chunk byte offset",
-        )?;
-        let mut starts = Vec::with_capacity(shape.len());
-        let mut counts = Vec::with_capacity(shape.len());
+    for chunk_linear in 0..total_usize {
+        starts.clear();
+        counts.clear();
         let mut is_full = true;
         for ((&chunk_index, &chunk_dim), &dim) in chunk_indices.iter().zip(chunk_shape).zip(shape) {
             let start = checked_mul_u64(chunk_index, chunk_dim, "chunk start")?;
@@ -6673,12 +6772,8 @@ fn chunked_storage_data(
             starts.push(start);
             counts.push(count);
         }
-        if !is_full && fill_value.is_some() {
-            streaming::fill_slice_in_place(
-                &mut storage[chunk_base..chunk_base + chunk_bytes],
-                fill_value,
-                element_size,
-            );
+        if !is_full {
+            streaming::fill_slice_in_place(&mut chunk_buf, fill_value, element_size);
         }
         let src_start =
             starts
@@ -6693,7 +6788,7 @@ fn chunked_storage_data(
                 })?;
         copy_chunk_rows(
             raw_data,
-            &mut storage,
+            &mut chunk_buf,
             element_size,
             &dataset_strides,
             &chunk_strides,
@@ -6701,12 +6796,22 @@ fn chunked_storage_data(
             0,
             src_start,
             0,
-            chunk_base,
+            0,
+        )?;
+        if let Some(&(_, _, abs_addr)) = aligned_chunks.get(chunk_linear) {
+            written = pad_sink_to(sink, written, abs_addr)?;
+        }
+        sink.write_all(&chunk_buf)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(chunk_bytes)
+                .map_err(|_| Error::InvalidDefinition("unfiltered chunk length overflow".into()))?,
+            "unfiltered chunk end",
         )?;
         increment_row_major_index(&mut chunk_indices, &chunks_per_dim);
     }
 
-    Ok(storage)
+    Ok(written)
 }
 
 fn filtered_chunk_storage_data(
@@ -6761,54 +6866,29 @@ pub(crate) fn encode_chunked_raw_abs(
     fill_value: Option<&[u8]>,
     base_address: u64,
 ) -> Result<(Vec<u8>, ChunkEntryList)> {
-    if shape.is_empty() {
-        return Err(Error::InvalidDefinition(
-            "chunked scalar HDF5 datasets are not supported".into(),
-        ));
-    }
-    if chunk_shape.len() != shape.len() {
-        return Err(Error::InvalidDefinition(
-            "chunk shape rank must match dataset rank".into(),
-        ));
-    }
-
-    let mut chunks_per_dim = Vec::with_capacity(shape.len());
-    for (&dim, &chunk_dim) in shape.iter().zip(chunk_shape) {
-        if chunk_dim == 0 {
-            return Err(Error::InvalidDefinition(
-                "chunk dimensions must be non-zero".into(),
-            ));
-        }
-        u32::try_from(chunk_dim).map_err(|_| {
-            Error::InvalidDefinition("chunk dimension exceeds HDF5 layout message capacity".into())
-        })?;
-        chunks_per_dim.push(dim.div_ceil(chunk_dim));
-    }
-    if shape.contains(&0) {
+    let (chunks_per_dim, chunk_bytes, total_chunks) =
+        validate_chunk_grid(shape, chunk_shape, element_size)?;
+    if total_chunks == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-
-    let chunk_elements = chunk_shape.iter().try_fold(1u64, |acc, &dim| {
-        checked_mul_u64(acc, dim, "chunk element count")
-    })?;
-    let element_size_u64 = u64::try_from(element_size).map_err(|_| {
-        Error::InvalidDefinition("datatype element size exceeds u64 capacity".into())
-    })?;
-    let chunk_bytes_u64 = checked_mul_u64(chunk_elements, element_size_u64, "chunk byte length")?;
-    let chunk_bytes = checked_usize(chunk_bytes_u64, "chunk byte length")?;
-    let total_chunks = chunks_per_dim.iter().try_fold(1u64, |acc, &count| {
-        checked_mul_u64(acc, count, "chunk count")
-    })?;
     let total_chunks_usize = checked_usize(total_chunks, "chunk count")?;
 
     let dataset_strides = row_major_strides(shape, "dataset stride")?;
     let chunk_strides = row_major_strides(chunk_shape, "chunk stride")?;
     let grid_strides = row_major_strides(&chunks_per_dim, "chunk grid stride")?;
 
-    // Encode every chunk independently in parallel with reusable per-worker
-    // scratch buffers, preserving exact deterministic row-major chunk order.
-    let encoded_chunks =
-        filters::encode_chunks_indexed(total_chunks_usize, chunk_bytes, |scratch, linear_idx| {
+    // Encode chunks in bounded parallel batches, draining each batch directly
+    // into `storage` so transient Vec<Vec<u8>> allocations stay window-bounded.
+    let mut storage = Vec::new();
+    let mut entries = Vec::with_capacity(total_chunks_usize);
+    let mut chunk_indices = vec![0u64; shape.len()];
+    let batch_config = filters::CompressionBatchConfig::default();
+
+    let _ = filters::encode_chunks_batched(
+        total_chunks_usize,
+        chunk_bytes,
+        &batch_config,
+        |scratch, linear_idx| {
             let mut rem = u64::try_from(linear_idx)
                 .map_err(|_| Error::InvalidDefinition("chunk index overflow".into()))?;
             let mut starts = Vec::with_capacity(shape.len());
@@ -6857,34 +6937,32 @@ pub(crate) fn encode_chunked_raw_abs(
             let mut out = Vec::new();
             scratch.apply_raw_chunk_into(filters, element_size, &mut out)?;
             Ok(out)
-        })?;
-
-    let total_encoded_bytes = encoded_chunks.iter().try_fold(0usize, |acc, c| {
-        checked_add_usize(acc, c.len(), "encoded chunk storage size")
-    })?;
-    let mut storage = Vec::with_capacity(total_encoded_bytes);
-    let mut entries = Vec::with_capacity(total_chunks_usize);
-    let mut chunk_indices = vec![0u64; shape.len()];
-
-    for encoded in encoded_chunks {
-        let rel = u64::try_from(storage.len()).map_err(|_| {
-            Error::InvalidDefinition("filtered chunk storage exceeds u64 capacity".into())
-        })?;
-        let address = checked_add_u64(base_address, rel, "chunk address")?;
-        let size = u64::try_from(encoded.len()).map_err(|_| {
-            Error::InvalidDefinition("encoded chunk byte length exceeds u64 capacity".into())
-        })?;
-        storage.extend_from_slice(&encoded);
-        entries.push((
-            chunk_indices.clone(),
-            ChunkLocation {
-                address,
-                size,
-                filter_mask: 0,
-            },
-        ));
-        increment_row_major_index(&mut chunk_indices, &chunks_per_dim);
-    }
+        },
+        |_start, encoded_batch| {
+            for encoded in encoded_batch {
+                let rel = u64::try_from(storage.len()).map_err(|_| {
+                    Error::InvalidDefinition("filtered chunk storage exceeds u64 capacity".into())
+                })?;
+                let address = checked_add_u64(base_address, rel, "chunk address")?;
+                let size = u64::try_from(encoded.len()).map_err(|_| {
+                    Error::InvalidDefinition(
+                        "encoded chunk byte length exceeds u64 capacity".into(),
+                    )
+                })?;
+                storage.extend_from_slice(&encoded);
+                entries.push((
+                    chunk_indices.clone(),
+                    ChunkLocation {
+                        address,
+                        size,
+                        filter_mask: 0,
+                    },
+                ));
+                increment_row_major_index(&mut chunk_indices, &chunks_per_dim);
+            }
+            Ok(())
+        },
+    )?;
 
     Ok((storage, entries))
 }

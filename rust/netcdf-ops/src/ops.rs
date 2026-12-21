@@ -437,14 +437,40 @@ fn filters_match(a: &[FilterDescription], b: &[FilterDescription]) -> bool {
         .all(|(x, y)| x.id == y.id && (x.id == FILTER_SHUFFLE || x.client_data == y.client_data))
 }
 
-fn open_h5_if_nc4(path: &Path, fmt: NcFormat, limits: OpenLimits) -> Result<Option<Hdf5File>> {
-    if is_classic_format(fmt) {
-        Ok(None)
+const CONCAT_HANDLE_CACHE_LIMIT: usize = 32;
+
+enum ConcatNcHandle<'a> {
+    Cached(&'a NcFile),
+    Owned(Box<NcFile>),
+}
+
+impl std::ops::Deref for ConcatNcHandle<'_> {
+    type Target = NcFile;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Cached(nc) => nc,
+            Self::Owned(nc) => nc,
+        }
+    }
+}
+
+fn resolve_concat_file<'a>(
+    file_idx: usize,
+    path: &Path,
+    first_nc: &'a NcFile,
+    cached_rest: &'a [NcFile],
+    limits: OpenLimits,
+) -> Result<ConcatNcHandle<'a>> {
+    if file_idx == 0 {
+        Ok(ConcatNcHandle::Cached(first_nc))
+    } else if let Some(nc) = cached_rest.get(file_idx - 1) {
+        Ok(ConcatNcHandle::Cached(nc))
     } else {
-        Ok(Some(Hdf5File::open_with_options(
+        Ok(ConcatNcHandle::Owned(Box::new(NcFile::open_with_options(
             path,
-            limits.to_h5_open_options(),
-        )?))
+            limits.to_nc_open_options(),
+        )?)))
     }
 }
 
@@ -587,7 +613,7 @@ fn concat_netcdf_inner(
 ) -> Result<OperationReport> {
     let first_nc = NcFile::open_with_options(&inputs[0], opts.open_limits.to_nc_open_options())?;
     let target_fmt = first_nc.format();
-    let first_h5 = open_h5_if_nc4(&inputs[0], target_fmt, opts.open_limits)?;
+    let first_h5 = first_nc.hdf5_file();
     let first_root = first_nc.root_group()?;
     let first_vars = discover_variables(first_root, None);
     let first_dims = discover_dims(first_root);
@@ -626,9 +652,9 @@ fn concat_netcdf_inner(
         per_var_est_log.insert(lv.rel_path.clone(), log_b);
         per_var_est_raw.insert(
             lv.rel_path.clone(),
-            estimate_var_raw_bytes(first_h5.as_ref(), &lv.rel_path, log_b),
+            estimate_var_raw_bytes(first_h5, &lv.rel_path, log_b),
         );
-        if let Some(h5) = first_h5.as_ref() {
+        if let Some(h5) = first_h5 {
             let ds = h5.dataset(&h5_path(&lv.rel_path))?;
             let cs = ds.chunk_shape().map(|c| c.to_vec());
             if let Some(ref c) = cs {
@@ -659,9 +685,15 @@ fn concat_netcdf_inner(
         }
     }
 
+    let mut cached_rest: Vec<NcFile> = if inputs.len() <= CONCAT_HANDLE_CACHE_LIMIT {
+        Vec::with_capacity(inputs.len().saturating_sub(1))
+    } else {
+        Vec::new()
+    };
+
     for (file_pos, path) in inputs.iter().enumerate().skip(1) {
         let nc = NcFile::open_with_options(path, opts.open_limits.to_nc_open_options())?;
-        let h5 = open_h5_if_nc4(path, nc.format(), opts.open_limits)?;
+        let h5 = nc.hdf5_file();
         let root = nc.root_group()?;
         let vars = discover_variables(root, None);
         let dims = discover_dims(root);
@@ -733,9 +765,9 @@ fn concat_netcdf_inner(
                 *acc = acc.saturating_add(log_b);
             }
             if let Some(acc) = per_var_est_raw.get_mut(&lv.rel_path) {
-                *acc = acc.saturating_add(estimate_var_raw_bytes(h5.as_ref(), &lv.rel_path, log_b));
+                *acc = acc.saturating_add(estimate_var_raw_bytes(h5, &lv.rel_path, log_b));
             }
-            if let (Some(f_h5), Some(c_h5)) = (first_h5.as_ref(), h5.as_ref()) {
+            if let (Some(f_h5), Some(c_h5)) = (first_h5, h5) {
                 let ds = c_h5.dataset(&h5_path(&lv.rel_path))?;
                 let first_ds = f_h5.dataset(&h5_path(&lv.rel_path))?;
                 let cs = ds.chunk_shape().map(|c| c.to_vec());
@@ -772,6 +804,9 @@ fn concat_netcdf_inner(
             } else {
                 per_var_raw_ok.insert(lv.rel_path.clone(), false);
             }
+        }
+        if inputs.len() <= CONCAT_HANDLE_CACHE_LIMIT {
+            cached_rest.push(nc);
         }
     }
 
@@ -836,6 +871,8 @@ fn concat_netcdf_inner(
             &first_dim_names,
             &root_attrs,
             &agg_lengths,
+            &first_nc,
+            &cached_rest,
         )?
     } else {
         concat_nc4(
@@ -853,7 +890,8 @@ fn concat_netcdf_inner(
             &per_var_raw_ok,
             &per_var_chunk,
             &per_var_filters,
-            first_h5.as_ref(),
+            &first_nc,
+            &cached_rest,
         )?
     };
 
@@ -892,6 +930,8 @@ fn concat_classic(
     first_dim_names: &BTreeSet<String>,
     root_attrs: &[NcAttribute],
     agg_lengths: &[u64],
+    first_nc: &NcFile,
+    cached_rest: &[NcFile],
 ) -> Result<(u64, u64)> {
     atomic_write_file(output, |writer| {
         let mut schema = StreamingNcSchema::new();
@@ -953,7 +993,9 @@ fn concat_classic(
         let mut agg_cursor = 0u64;
         let mut recoded = 0u64;
         for (file_idx, path) in inputs.iter().enumerate() {
-            let nc = NcFile::open_with_options(path, opts.open_limits.to_nc_open_options())?;
+            let nc_guard =
+                resolve_concat_file(file_idx, path, first_nc, cached_rest, opts.open_limits)?;
+            let nc = &*nc_guard;
             let step_len = if opts.mode == ConcatMode::NewDim {
                 1
             } else {
@@ -1021,8 +1063,10 @@ fn concat_nc4(
     per_var_raw_ok: &BTreeMap<String, bool>,
     per_var_chunk: &BTreeMap<String, Option<Vec<u64>>>,
     per_var_filters: &BTreeMap<String, Vec<FilterDescription>>,
-    first_h5: Option<&Hdf5File>,
+    first_nc: &NcFile,
+    cached_rest: &[NcFile],
 ) -> Result<(u64, u64)> {
+    let first_h5 = first_nc.hdf5_file();
     atomic_write_file(output, |writer| {
         let mut sink_builder = Nc4SinkBuilder::new(target_fmt);
         sink_builder.root_attrs = root_attrs.to_vec();
@@ -1103,8 +1147,10 @@ fn concat_nc4(
         let mut agg_cursor = 0u64;
 
         for (file_idx, path) in inputs.iter().enumerate() {
-            let nc = NcFile::open_with_options(path, opts.open_limits.to_nc_open_options())?;
-            let h5 = open_h5_if_nc4(path, nc.format(), opts.open_limits)?;
+            let nc_guard =
+                resolve_concat_file(file_idx, path, first_nc, cached_rest, opts.open_limits)?;
+            let nc = &*nc_guard;
+            let h5 = nc.hdf5_file();
             let step_len = if opts.mode == ConcatMode::NewDim {
                 1
             } else {
@@ -1118,7 +1164,7 @@ fn concat_nc4(
                 }
                 let raw_ok = var_raw_flags[vidx];
                 if raw_ok {
-                    if let Some(h5_file) = h5.as_ref() {
+                    if let Some(h5_file) = h5 {
                         let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
                         let manifest = ds.chunk_manifest()?;
                         let out_cs = sink.chunk_shape(vidx).unwrap_or(&manifest.chunk_shape);
@@ -1224,7 +1270,7 @@ fn subset_netcdf_inner(
 ) -> Result<OperationReport> {
     let nc = NcFile::open_with_options(input, opts.open_limits.to_nc_open_options())?;
     let fmt = nc.format();
-    let h5 = open_h5_if_nc4(input, fmt, opts.open_limits)?;
+    let h5 = nc.hdf5_file();
     let root = nc.root_group()?;
 
     let group_filter: Option<BTreeSet<String>> = opts
@@ -1329,8 +1375,8 @@ fn subset_netcdf_inner(
         let log_b = checked_product_u64(&out_shape)
             .unwrap_or(0)
             .saturating_mul(elem_sz);
-        let raw_b = estimate_var_raw_bytes(h5.as_ref(), &lv.rel_path, log_b);
-        let can_raw = if let Some(h5_file) = h5.as_ref() {
+        let raw_b = estimate_var_raw_bytes(h5, &lv.rel_path, log_b);
+        let can_raw = if let Some(h5_file) = h5 {
             let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
             if let Some(cs) = ds.chunk_shape() {
                 check_chunk_nonzero(cs, &lv.rel_path)?;
@@ -1401,7 +1447,7 @@ fn subset_netcdf_inner(
     } else {
         subset_write_nc4(
             &nc,
-            h5.as_ref(),
+            h5,
             output,
             fmt,
             root,
@@ -1766,8 +1812,7 @@ fn convert_netcdf_inner(
     opts: &ConvertOptions,
 ) -> Result<OperationReport> {
     let nc = NcFile::open_with_options(input, opts.open_limits.to_nc_open_options())?;
-    let src_fmt = nc.format();
-    let h5 = open_h5_if_nc4(input, src_fmt, opts.open_limits)?;
+    let h5 = nc.hdf5_file();
     let root = nc.root_group()?;
     let vars = discover_variables(root, None);
     let mut dims = discover_dims(root);
@@ -1825,9 +1870,9 @@ fn convert_netcdf_inner(
         let log_b = checked_product_u64(&lv.var.shape())
             .unwrap_or(0)
             .saturating_mul(elem_sz as u64);
-        let raw_b = estimate_var_raw_bytes(h5.as_ref(), &lv.rel_path, log_b);
+        let raw_b = estimate_var_raw_bytes(h5, &lv.rel_path, log_b);
 
-        let (src_cs, src_filters) = if let Some(h5_file) = h5.as_ref() {
+        let (src_cs, src_filters) = if let Some(h5_file) = h5 {
             let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
             (ds.chunk_shape().map(|c| c.to_vec()), ds.filters().to_vec())
         } else {
@@ -1877,7 +1922,6 @@ fn convert_netcdf_inner(
             out_cs = Some(var_shape.iter().map(|&s| s.clamp(1, 64)).collect());
         }
         let le_ok = h5
-            .as_ref()
             .and_then(|f| f.dataset(&h5_path(&lv.rel_path)).ok())
             .is_some_and(|ds| is_little_endian_datatype(ds.dtype()));
         let can_raw = is_nc4_write_format(opts.kind)
@@ -1970,7 +2014,6 @@ fn convert_netcdf_inner(
                     filters: target_filters[vidx].clone(),
                     fill_value,
                     fill_time: h5
-                        .as_ref()
                         .and_then(|f| f.dataset(&h5_path(&lv.rel_path)).ok())
                         .map(|ds| ds.fill_time()),
                     attributes: lv.var.attributes.clone(),
@@ -1981,7 +2024,7 @@ fn convert_netcdf_inner(
             let mut rec = 0u64;
             for (vidx, lv) in vars.iter().enumerate() {
                 if raw_flags[vidx] {
-                    if let Some(h5_file) = h5.as_ref() {
+                    if let Some(h5_file) = h5 {
                         let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
                         let manifest = ds.chunk_manifest()?;
                         for chunk in &manifest.chunks {

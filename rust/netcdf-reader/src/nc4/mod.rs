@@ -852,7 +852,7 @@ impl Nc4File {
             NcType::Char => {
                 let arr = self.read_char_slice(path, selection)?;
                 let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
-                let bytes: Vec<u8> = arr.iter().copied().collect();
+                let bytes = crate::array_as_cow_slice(&arr);
                 split_char_bytes_by_shape(path, &shape, &bytes)
             }
             _ => Err(Error::TypeMismatch {
@@ -892,7 +892,7 @@ impl Nc4File {
             NcType::Char => {
                 let arr = self.read_char_slice(path, selection)?;
                 let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
-                let bytes: Vec<u8> = arr.iter().copied().collect();
+                let bytes = crate::array_as_cow_slice(&arr);
                 decode_char_bytes_by_shape(variable, &shape, &bytes)
             }
             _ => Err(Error::TypeMismatch {

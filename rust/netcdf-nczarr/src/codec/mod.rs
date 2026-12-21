@@ -6,7 +6,7 @@ pub mod zstd;
 use crate::checksum::{crc32c, fletcher32};
 use crate::dtype::Endian;
 use crate::error::{Error, Result};
-use crate::io_util::{ravel_with_strides, row_major_strides, swap_endian_in_place, unravel_index};
+use crate::io_util::{row_major_strides, swap_endian_in_place};
 use blosc::{BloscCname, BloscShuffle};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
@@ -601,18 +601,32 @@ pub fn transpose_bytes(
     }
     let out_shape: Vec<usize> = order.iter().map(|&ax| in_shape[ax]).collect();
     let in_strides = row_major_strides(in_shape)?;
-    let out_strides = row_major_strides(&out_shape)?;
+    let mapped_in_strides: Vec<usize> = order.iter().map(|&ax| in_strides[ax]).collect();
     let mut out = vec![0u8; expected_bytes];
+    let mut out_coords = [0usize; 32];
+    let mut out_coords_heap;
+    let coords: &mut [usize] = if ndim <= out_coords.len() {
+        &mut out_coords[..ndim]
+    } else {
+        out_coords_heap = vec![0usize; ndim];
+        &mut out_coords_heap
+    };
+    let mut in_flat = 0usize;
     for out_flat in 0..total_elems {
-        let out_coords = unravel_index(out_flat, &out_shape);
-        let mut in_coords = vec![0usize; ndim];
-        for (dst_ax, &src_ax) in order.iter().enumerate() {
-            in_coords[src_ax] = out_coords[dst_ax];
-        }
-        let in_flat = ravel_with_strides(&in_coords, &in_strides)?;
-        let dst_off = ravel_with_strides(&out_coords, &out_strides)? * elem_size;
+        let dst_off = out_flat * elem_size;
         let src_off = in_flat * elem_size;
         out[dst_off..dst_off + elem_size].copy_from_slice(&input[src_off..src_off + elem_size]);
+        if out_flat + 1 < total_elems {
+            for ax in (0..ndim).rev() {
+                coords[ax] += 1;
+                if coords[ax] < out_shape[ax] {
+                    in_flat += mapped_in_strides[ax];
+                    break;
+                }
+                in_flat -= (out_shape[ax] - 1) * mapped_in_strides[ax];
+                coords[ax] = 0;
+            }
+        }
     }
     Ok(out)
 }

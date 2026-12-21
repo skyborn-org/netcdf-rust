@@ -169,6 +169,95 @@ pub fn copy_be_to_native(src: &[u8], dst: &mut [u8], elem_size: usize) -> usize 
     }
 }
 
+/// Marker trait for fixed-width primitive numeric scalars that can be
+/// decoded directly from packed big- or little-endian bytes.
+pub trait EndianScalar: Copy + sealed::Sealed {}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for i8 {}
+    impl Sealed for i16 {}
+    impl Sealed for u16 {}
+    impl Sealed for i32 {}
+    impl Sealed for u32 {}
+    impl Sealed for i64 {}
+    impl Sealed for u64 {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
+impl EndianScalar for i8 {}
+impl EndianScalar for i16 {}
+impl EndianScalar for u16 {}
+impl EndianScalar for i32 {}
+impl EndianScalar for u32 {}
+impl EndianScalar for i64 {}
+impl EndianScalar for u64 {}
+impl EndianScalar for f32 {}
+impl EndianScalar for f64 {}
+
+fn copy_ordered_to_native_uninit(
+    src: &[u8],
+    dst: &mut [MaybeUninit<u8>],
+    elem_size: usize,
+    big_endian: bool,
+) {
+    let n = src.len().min(dst.len());
+    if n == 0 {
+        return;
+    }
+    let needs_swap = if big_endian {
+        cfg!(target_endian = "little")
+    } else {
+        cfg!(target_endian = "big")
+    };
+    if needs_swap && elem_size > 1 {
+        copy_swap_endian_uninit(src, dst, elem_size);
+    } else {
+        // SAFETY: `src` has at least `n` readable bytes and `dst` has at least
+        // `n` non-overlapping writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
+        }
+    }
+}
+
+/// Decode `count` packed elements of `T` from `src` in `big_endian` byte order
+/// into native-endian `Vec<T>`, bypassing redundant zero-initialization.
+pub fn decode_packed_scalar_vec<T: EndianScalar>(
+    src: &[u8],
+    count: usize,
+    big_endian: bool,
+) -> Vec<T> {
+    let elem_size = std::mem::size_of::<T>();
+    let Some(byte_len) = count.checked_mul(elem_size) else {
+        return Vec::new();
+    };
+    if byte_len == 0 || src.len() < byte_len {
+        return Vec::new();
+    }
+    let mut out = Vec::<T>::with_capacity(count);
+    // SAFETY: `out.spare_capacity_mut()` has capacity for at least `count`
+    // values of `T` (`byte_len` bytes), and `MaybeUninit<u8>` has align 1.
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(
+            out.spare_capacity_mut()
+                .as_mut_ptr()
+                .cast::<MaybeUninit<u8>>(),
+            byte_len,
+        )
+    };
+    if let Some(raw) = src.get(..byte_len) {
+        copy_ordered_to_native_uninit(raw, dst, elem_size, big_endian);
+        // SAFETY: `copy_ordered_to_native_uninit` initialized all `byte_len`
+        // bytes (`count` valid `T` values for `EndianScalar` primitives).
+        unsafe {
+            out.set_len(count);
+        }
+    }
+    out
+}
+
 /// Copy big-endian elements from `src` into uninitialized `dst`, converting to
 /// native endianness. Returns the number of initialized bytes written.
 #[inline]

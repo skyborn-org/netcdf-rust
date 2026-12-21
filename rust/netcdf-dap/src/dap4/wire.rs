@@ -2,8 +2,8 @@
 
 use crate::dap4::dmr::{parse_dap4_error, parse_dmr};
 use crate::dap_common::{
-    bounded_capacity, check_min_remaining, checked_element_count, crc32_dap4, decode_u16,
-    decode_u32, decode_u64, min_var_wire_bytes, ByteCursor, ByteOrder,
+    bounded_capacity, check_min_remaining, checked_element_count, crc32_dap4, min_var_wire_bytes,
+    ByteCursor, ByteOrder,
 };
 use crate::error::{Error, Result};
 use crate::limits::DapLimits;
@@ -626,64 +626,36 @@ fn decode_primitive_vec(
     name: &str,
 ) -> Result<DapData> {
     match prim {
-        DapPrimitive::Int8 => {
-            let raw = cursor.read_bytes(count, name)?;
-            Ok(DapData::Int8(
-                raw.iter().map(|&b| i8::from_ne_bytes([b])).collect(),
-            ))
-        }
+        DapPrimitive::Int8 => Ok(DapData::Int8(
+            cursor.read_packed_vec::<i8>(count, order, limits, name)?,
+        )),
         DapPrimitive::UInt8 | DapPrimitive::Byte | DapPrimitive::Char => {
             Ok(DapData::UInt8(cursor.read_bytes(count, name)?.to_vec()))
         }
-        DapPrimitive::Int16 => Ok(DapData::Int16(cursor.read_array_packed(
-            count,
-            2,
-            order,
-            limits,
-            name,
-            |c, o| Ok(i16::from_ne_bytes(decode_u16(c, o)?.to_ne_bytes())),
-        )?)),
+        DapPrimitive::Int16 => Ok(DapData::Int16(
+            cursor.read_packed_vec::<i16>(count, order, limits, name)?,
+        )),
         DapPrimitive::UInt16 => Ok(DapData::UInt16(
-            cursor.read_array_packed(count, 2, order, limits, name, decode_u16)?,
+            cursor.read_packed_vec::<u16>(count, order, limits, name)?,
         )),
-        DapPrimitive::Int32 => Ok(DapData::Int32(cursor.read_array_packed(
-            count,
-            4,
-            order,
-            limits,
-            name,
-            |c, o| Ok(i32::from_ne_bytes(decode_u32(c, o)?.to_ne_bytes())),
-        )?)),
+        DapPrimitive::Int32 => Ok(DapData::Int32(
+            cursor.read_packed_vec::<i32>(count, order, limits, name)?,
+        )),
         DapPrimitive::UInt32 => Ok(DapData::UInt32(
-            cursor.read_array_packed(count, 4, order, limits, name, decode_u32)?,
+            cursor.read_packed_vec::<u32>(count, order, limits, name)?,
         )),
-        DapPrimitive::Int64 => Ok(DapData::Int64(cursor.read_array_packed(
-            count,
-            8,
-            order,
-            limits,
-            name,
-            |c, o| Ok(i64::from_ne_bytes(decode_u64(c, o)?.to_ne_bytes())),
-        )?)),
+        DapPrimitive::Int64 => Ok(DapData::Int64(
+            cursor.read_packed_vec::<i64>(count, order, limits, name)?,
+        )),
         DapPrimitive::UInt64 => Ok(DapData::UInt64(
-            cursor.read_array_packed(count, 8, order, limits, name, decode_u64)?,
+            cursor.read_packed_vec::<u64>(count, order, limits, name)?,
         )),
-        DapPrimitive::Float32 => Ok(DapData::Float32(cursor.read_array_packed(
-            count,
-            4,
-            order,
-            limits,
-            name,
-            |c, o| Ok(f32::from_bits(decode_u32(c, o)?)),
-        )?)),
-        DapPrimitive::Float64 => Ok(DapData::Float64(cursor.read_array_packed(
-            count,
-            8,
-            order,
-            limits,
-            name,
-            |c, o| Ok(f64::from_bits(decode_u64(c, o)?)),
-        )?)),
+        DapPrimitive::Float32 => Ok(DapData::Float32(
+            cursor.read_packed_vec::<f32>(count, order, limits, name)?,
+        )),
+        DapPrimitive::Float64 => Ok(DapData::Float64(
+            cursor.read_packed_vec::<f64>(count, order, limits, name)?,
+        )),
         DapPrimitive::String | DapPrimitive::Url => {
             check_min_remaining(cursor, count, 8, name)?;
             let mut out = Vec::with_capacity(bounded_capacity(count, cursor.remaining(), 8));

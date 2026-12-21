@@ -338,7 +338,7 @@ where
 }
 
 fn array_to_vec<T: Clone>(arr: ArrayD<T>) -> Vec<T> {
-    arr.into_iter().collect()
+    crate::array_to_vec(arr)
 }
 
 fn read_typed_slab<T: NcReadable>(

@@ -2,8 +2,8 @@
 
 use crate::dap2::dds::parse_dds;
 use crate::dap_common::{
-    bounded_capacity, check_min_remaining, checked_byte_len, checked_element_count, decode_u32,
-    decode_u64, min_var_wire_bytes, ByteCursor, ByteOrder,
+    bounded_capacity, check_min_remaining, checked_byte_len, checked_element_count,
+    min_var_wire_bytes, ByteCursor, ByteOrder,
 };
 use crate::error::{Error, Result};
 use crate::limits::DapLimits;
@@ -302,55 +302,66 @@ fn decode_primitive_array(
         }
         DapPrimitive::Int16 => {
             let count = read_double_length(cursor, expected, name)?;
-            let out =
-                cursor.read_array_packed(count, 4, ByteOrder::Big, limits, name, |c, o| {
-                    let word = i32::from_ne_bytes(decode_u32(c, o)?.to_ne_bytes());
-                    i16::try_from(word).map_err(|_| {
-                        Error::InvalidPayload(format!("Int16 element out of range: {word}"))
-                    })
+            let total_bytes = checked_byte_len(count, 4, limits, name)?;
+            let raw = cursor.read_bytes(total_bytes, name)?;
+            let mut out = Vec::with_capacity(count);
+            for chunk in raw.chunks_exact(4) {
+                let word = i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let val = i16::try_from(word).map_err(|_| {
+                    Error::InvalidPayload(format!("{name}: Int16 element out of range: {word}"))
                 })?;
+                out.push(val);
+            }
             Ok(DapData::Int16(out))
         }
         DapPrimitive::UInt16 => {
             let count = read_double_length(cursor, expected, name)?;
-            let out =
-                cursor.read_array_packed(count, 4, ByteOrder::Big, limits, name, |c, o| {
-                    let word = decode_u32(c, o)?;
-                    u16::try_from(word).map_err(|_| {
-                        Error::InvalidPayload(format!("UInt16 element out of range: {word}"))
-                    })
+            let total_bytes = checked_byte_len(count, 4, limits, name)?;
+            let raw = cursor.read_bytes(total_bytes, name)?;
+            let mut out = Vec::with_capacity(count);
+            for chunk in raw.chunks_exact(4) {
+                let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let val = u16::try_from(word).map_err(|_| {
+                    Error::InvalidPayload(format!("{name}: UInt16 element out of range: {word}"))
                 })?;
+                out.push(val);
+            }
             Ok(DapData::UInt16(out))
         }
-        DapPrimitive::Int32 => {
+        DapPrimitive::Int32
+        | DapPrimitive::UInt32
+        | DapPrimitive::Float32
+        | DapPrimitive::Float64 => {
             let count = read_double_length(cursor, expected, name)?;
-            let out =
-                cursor.read_array_packed(count, 4, ByteOrder::Big, limits, name, |c, o| {
-                    Ok(i32::from_ne_bytes(decode_u32(c, o)?.to_ne_bytes()))
-                })?;
-            Ok(DapData::Int32(out))
-        }
-        DapPrimitive::UInt32 => {
-            let count = read_double_length(cursor, expected, name)?;
-            let out =
-                cursor.read_array_packed(count, 4, ByteOrder::Big, limits, name, decode_u32)?;
-            Ok(DapData::UInt32(out))
-        }
-        DapPrimitive::Float32 => {
-            let count = read_double_length(cursor, expected, name)?;
-            let out =
-                cursor.read_array_packed(count, 4, ByteOrder::Big, limits, name, |c, o| {
-                    Ok(f32::from_bits(decode_u32(c, o)?))
-                })?;
-            Ok(DapData::Float32(out))
-        }
-        DapPrimitive::Float64 => {
-            let count = read_double_length(cursor, expected, name)?;
-            let out =
-                cursor.read_array_packed(count, 8, ByteOrder::Big, limits, name, |c, o| {
-                    Ok(f64::from_bits(decode_u64(c, o)?))
-                })?;
-            Ok(DapData::Float64(out))
+            match prim {
+                DapPrimitive::Int32 => Ok(DapData::Int32(cursor.read_packed_vec::<i32>(
+                    count,
+                    ByteOrder::Big,
+                    limits,
+                    name,
+                )?)),
+                DapPrimitive::UInt32 => Ok(DapData::UInt32(cursor.read_packed_vec::<u32>(
+                    count,
+                    ByteOrder::Big,
+                    limits,
+                    name,
+                )?)),
+                DapPrimitive::Float32 => Ok(DapData::Float32(cursor.read_packed_vec::<f32>(
+                    count,
+                    ByteOrder::Big,
+                    limits,
+                    name,
+                )?)),
+                DapPrimitive::Float64 => Ok(DapData::Float64(cursor.read_packed_vec::<f64>(
+                    count,
+                    ByteOrder::Big,
+                    limits,
+                    name,
+                )?)),
+                other => Err(Error::Unsupported(format!(
+                    "type {other:?} is not supported in DAP2"
+                ))),
+            }
         }
         other => Err(Error::Unsupported(format!(
             "type {other:?} is not supported in DAP2"

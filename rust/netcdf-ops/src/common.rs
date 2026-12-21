@@ -633,44 +633,9 @@ pub(crate) fn classic_write_slab_bytes<W: Write + std::io::Seek>(
     shape: &[u64],
     le_bytes: &[u8],
 ) -> Result<()> {
-    macro_rules! dispatch {
-        ($ty:ty, $from:ident) => {{
-            let size = std::mem::size_of::<$ty>();
-            if le_bytes.len() % size != 0 {
-                return Err(OpsError::InvalidOption(format!(
-                    "byte buffer length {} is not divisible by element size {size}",
-                    le_bytes.len()
-                )));
-            }
-            let vals: Vec<$ty> = le_bytes
-                .chunks_exact(size)
-                .map(|b| {
-                    let arr: [u8; std::mem::size_of::<$ty>()] =
-                        b.try_into().unwrap_or([0; std::mem::size_of::<$ty>()]);
-                    <$ty>::$from(arr)
-                })
-                .collect();
-            writer.write_slab(var_id, origin, shape, &vals)?;
-        }};
-    }
-    match dtype {
-        NcType::Byte => dispatch!(i8, from_le_bytes),
-        NcType::UByte | NcType::Char => dispatch!(u8, from_le_bytes),
-        NcType::Short => dispatch!(i16, from_le_bytes),
-        NcType::UShort => dispatch!(u16, from_le_bytes),
-        NcType::Int => dispatch!(i32, from_le_bytes),
-        NcType::UInt => dispatch!(u32, from_le_bytes),
-        NcType::Int64 => dispatch!(i64, from_le_bytes),
-        NcType::UInt64 => dispatch!(u64, from_le_bytes),
-        NcType::Float => dispatch!(f32, from_le_bytes),
-        NcType::Double => dispatch!(f64, from_le_bytes),
-        other => {
-            return Err(OpsError::Unsupported(format!(
-                "classic slab write with type {other:?} is unsupported"
-            )));
-        }
-    }
-    Ok(())
+    writer
+        .write_slab_bytes(var_id, origin, shape, dtype, le_bytes)
+        .map_err(OpsError::from)
 }
 
 /// Convert native little-endian bytes of a typed `ArrayD` read into a flat `Vec<u8>`.
