@@ -1,0 +1,1318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>netcdf-rust — Promo Film Canvas</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #060a14;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: 'Geist Mono', ui-monospace, Menlo, monospace;
+      color: #f2f1ee;
+    }
+    #stage {
+      width: 100vw;
+      height: 100vh;
+      max-width: 177.78vh;
+      max-height: 56.25vw;
+      display: block;
+      background: #090e1a;
+    }
+    #hud {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      padding: 8px 14px;
+      background: rgba(9, 14, 26, 0.90);
+      border: 1px solid rgba(56, 189, 248, 0.40);
+      font-size: 12px;
+      z-index: 10;
+    }
+    #hud button {
+      background: #131c2e;
+      color: #f2f1ee;
+      border: 1px solid rgba(242, 241, 238, 0.25);
+      padding: 4px 10px;
+      cursor: pointer;
+      font: inherit;
+    }
+    #hud button:hover { border-color: #38bdf8; color: #38bdf8; }
+    #hud input[type="range"] { width: 260px; accent-color: #38bdf8; }
+    body.is-render #hud { display: none !important; }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="1920" height="1080"></canvas>
+  <div id="hud">
+    <button id="play-btn">PLAY</button>
+    <input id="scrub" type="range" min="0" max="26.25" step="0.01" value="0" />
+    <span id="time-readout">0.00s / 26.25s · BAR 0</span>
+  </div>
+
+  <script>
+  (() => {
+    'use strict';
+
+    const W = 1920;
+    const H = 1080;
+    const BPM = 128.0;
+    const BEAT = 60.0 / BPM;     // 0.46875 s
+    const BAR = 4.0 * BEAT;      // 1.875 s
+    const DURATION = 14.0 * BAR; // 26.25 s
+
+    window.NETCDF_RUST_TIMELINE = { bpm: BPM, beat: BEAT, bar: BAR, duration: DURATION };
+
+    const PAL = {
+      ink: '#090E1A',
+      panel: '#10182B',
+      panelAlt: '#152039',
+      panelBorder: 'rgba(96, 165, 250, 0.28)',
+      ash: '#94A3B8',
+      faintLight: 'rgba(242, 241, 238, 0.14)',
+      bone: '#F2F1EE',
+      boneCard: '#FAF9F7',
+      boneInk: '#0F172A',
+      boneMuted: 'rgba(15, 23, 42, 0.64)',
+      boneLine: 'rgba(15, 23, 42, 0.16)',
+      cobalt: '#2563EB',
+      cobaltDeep: '#1D4ED8',
+      ocean: '#0E4D92',
+      cyan: '#38BDF8',
+      sky: '#7DD3FC',
+      teal: '#2DD4BF',
+      emerald: '#10B981',
+      red: '#E11D48',
+      amber: '#F59E0B',
+      white: '#FFFFFF',
+    };
+
+    const DISPLAY_FONT = "'Archivo', 'Helvetica Neue', 'SF Pro Display', Arial, sans-serif";
+    const MONO_FONT = "'Geist Mono', 'SF Mono', Menlo, Monaco, monospace";
+
+    const stage = document.getElementById('stage');
+    const stageCtx = stage.getContext('2d', { alpha: false });
+
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = W;
+    workCanvas.height = H;
+    const workCtx = workCanvas.getContext('2d', { alpha: false });
+
+    // Deterministic cinema film grain tile (256x256)
+    const grainCanvas = document.createElement('canvas');
+    grainCanvas.width = 256;
+    grainCanvas.height = 256;
+    (() => {
+      const gctx = grainCanvas.getContext('2d');
+      const img = gctx.createImageData(256, 256);
+      let s = 42019877;
+      for (let i = 0; i < img.data.length; i += 4) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        const v = (s >>> 24) & 0xff;
+        img.data[i] = v;
+        img.data[i + 1] = v;
+        img.data[i + 2] = v;
+        img.data[i + 3] = 255;
+      }
+      gctx.putImageData(img, 0, 0);
+    })();
+
+    const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const mapRange = (v, a, b) => clamp((v - a) / (b - a), 0, 1);
+    const outExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(x, 0, 1)));
+    const inOutQuart = (x) => {
+      const t = clamp(x, 0, 1);
+      return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
+    };
+    const outBack = (x) => {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      const t = clamp(x, 0, 1) - 1;
+      return 1 + c3 * t * t * t + c1 * t * t;
+    };
+
+    function kickPulse(t, decay = 7.5) {
+      return Math.exp(-(t % BEAT) * decay);
+    }
+
+    function strokeLine(ctx, x1, y1, x2, y2, color, lw = 1) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+
+    function drawCropMarks(ctx, marginX, marginY, len = 40, color = 'rgba(56, 189, 248, 0.72)', lw = 2.2) {
+      const x0 = marginX;
+      const y0 = marginY;
+      const x1 = W - marginX;
+      const y1 = H - marginY;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      const corners = [
+        [x0, y0, 1, 1],
+        [x1, y0, -1, 1],
+        [x0, y1, 1, -1],
+        [x1, y1, -1, -1],
+      ];
+      for (const [cx, cy, dx, dy] of corners) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy + dy * len);
+        ctx.lineTo(cx, cy);
+        ctx.lineTo(cx + dx * len, cy);
+        ctx.stroke();
+      }
+    }
+
+    function drawEyebrow(ctx, leftText, rightText, dark = true) {
+      const y = 74;
+      const mx = 96;
+      const lineCol = dark ? 'rgba(148, 163, 184, 0.24)' : 'rgba(15, 23, 42, 0.20)';
+      const txtCol = dark ? '#94A3B8' : 'rgba(15, 23, 42, 0.64)';
+      strokeLine(ctx, mx, y + 18, W - mx, y + 18, lineCol, 1.5);
+      ctx.font = `600 15px ${MONO_FONT}`;
+      ctx.fillStyle = txtCol;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(leftText, mx, y);
+      ctx.textAlign = 'right';
+      ctx.fillText(rightText, W - mx, y);
+    }
+
+    function drawSpark(ctx, x, y, trailPts, color = PAL.cyan) {
+      ctx.save();
+      if (trailPts && trailPts.length >= 2) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 18;
+        ctx.beginPath();
+        ctx.moveTo(trailPts[0][0], trailPts[0][1]);
+        for (let i = 1; i < trailPts.length; i++) {
+          ctx.lineTo(trailPts[i][0], trailPts[i][1]);
+        }
+        ctx.stroke();
+      }
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 28;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(x, y, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Exact isometric cobalt data-cube emblem geometry from docs/assets/netcdf-rust-logo.svg
+    const CUBE_POLYGONS = [
+      // coord-x
+      [[152.82,25.77,177.43,39.98,165.55,46.84,140.94,32.63], '#38BDF8', 0],
+      [[181.11,42.10,205.71,56.31,193.83,63.17,169.23,48.96], '#60A5FA', 0],
+      [[209.39,58.43,234.00,72.64,222.12,79.50,197.51,65.29], '#93C5FD', 0],
+      // coord-y
+      [[105.02,25.77,116.90,32.63,92.29,46.84,80.41,39.98], '#60A5FA', 0],
+      [[76.73,42.10,88.61,48.96,64.00,63.17,52.12,56.31], '#3B82F6', 0],
+      [[48.45,58.43,60.33,65.29,35.72,79.50,23.84,72.64], '#2563EB', 0],
+      // coord-z
+      [[22.00,169.56,33.88,176.42,33.88,148.01,22.00,141.15], '#1E3A8A', 0],
+      [[22.00,136.90,33.88,143.76,33.88,115.34,22.00,108.48], '#1D4ED8', 0],
+      [[22.00,104.24,33.88,111.10,33.88,82.68,22.00,75.82], '#2563EB', 0],
+      // top face
+      [[128.92,39.57,153.53,53.78,128.92,67.98,104.31,53.78], '#93C5FD', 1],
+      [[100.63,55.90,125.24,70.11,100.63,84.32,76.03,70.11], '#7DD3FC', 1],
+      [[72.35,72.23,96.96,86.44,72.35,100.65,47.74,86.44], '#60A5FA', 1],
+      [[157.20,55.90,181.81,70.11,157.20,84.32,132.60,70.11], '#7DD3FC', 1],
+      [[128.92,72.23,153.53,86.44,128.92,100.65,104.31,86.44], '#60A5FA', 1],
+      [[100.63,88.56,125.24,102.77,100.63,116.98,76.03,102.77], '#38BDF8', 1],
+      [[185.49,72.23,210.10,86.44,185.49,100.65,160.88,86.44], '#60A5FA', 1],
+      [[157.20,88.56,181.81,102.77,157.20,116.98,132.60,102.77], '#38BDF8', 1],
+      [[128.92,104.89,153.53,119.10,128.92,133.31,104.31,119.10], '#BAE6FD', 1],
+      // left face
+      [[45.90,183.36,70.51,197.57,70.51,169.15,45.90,154.95], '#1D4ED8', 2],
+      [[74.19,199.69,98.80,213.90,98.80,185.48,74.19,171.28], '#2563EB', 2],
+      [[102.47,216.02,127.08,230.23,127.08,201.81,102.47,187.61], '#3B82F6', 2],
+      [[45.90,150.70,70.51,164.91,70.51,136.49,45.90,122.28], '#2563EB', 2],
+      [[74.19,167.03,98.80,181.24,98.80,152.82,74.19,138.61], '#3B82F6', 2],
+      [[102.47,183.36,127.08,197.57,127.08,169.15,102.47,154.95], '#60A5FA', 2],
+      [[45.90,118.04,70.51,132.25,70.51,103.83,45.90,89.62], '#3B82F6', 2],
+      [[74.19,134.37,98.80,148.58,98.80,120.16,74.19,105.95], '#2563EB', 2],
+      [[102.47,150.70,127.08,164.91,127.08,136.49,102.47,122.28], '#38BDF8', 2],
+      // right face
+      [[211.94,183.36,187.33,197.57,187.33,169.15,211.94,154.95], '#1E3A8A', 3],
+      [[183.65,199.69,159.04,213.90,159.04,185.48,183.65,171.28], '#1E40AF', 3],
+      [[155.37,216.02,130.76,230.23,130.76,201.81,155.37,187.61], '#1D4ED8', 3],
+      [[211.94,150.70,187.33,164.91,187.33,136.49,211.94,122.28], '#1E40AF', 3],
+      [[183.65,167.03,159.04,181.24,159.04,152.82,183.65,138.61], '#1D4ED8', 3],
+      [[155.37,183.36,130.76,197.57,130.76,169.15,155.37,154.95], '#2563EB', 3],
+      [[211.94,118.04,187.33,132.25,187.33,103.83,211.94,89.62], '#1D4ED8', 3],
+      [[183.65,134.37,159.04,148.58,159.04,120.16,183.65,105.95], '#2563EB', 3],
+      [[155.37,150.70,130.76,164.91,130.76,136.49,155.37,122.28], '#3B82F6', 3],
+    ];
+
+    function drawCubeEmblem(ctx, cx, cy, scale, pulsePhase = 0, glowBoost = 0) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(scale, scale);
+
+      // Soft cobalt aura behind cube
+      const aura = ctx.createRadialGradient(0, 0, 14, 0, 0, 170);
+      aura.addColorStop(0, `rgba(56, 189, 248, ${0.28 + glowBoost * 0.25})`);
+      aura.addColorStop(0.55, 'rgba(37, 99, 235, 0.14)');
+      aura.addColorStop(1, 'rgba(9, 14, 26, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(0, 0, 170, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle orbiting coordinate ring
+      ctx.save();
+      ctx.rotate(pulsePhase * 0.35);
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.26)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([60, 28, 60, 28]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 142, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      ctx.lineJoin = 'round';
+      for (let i = 0; i < CUBE_POLYGONS.length; i++) {
+        const [pts, col, grp] = CUBE_POLYGONS[i];
+        const wave = grp === 0 ? Math.sin(pulsePhase * 3.0 + i * 0.5) * 0.5 + 0.5 : 0;
+        ctx.save();
+        if (grp === 0 && glowBoost > 0.05) {
+          ctx.shadowColor = col;
+          ctx.shadowBlur = 10 * (glowBoost + wave * 0.4);
+        }
+        ctx.fillStyle = col;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(pts[0] - 128, pts[1] - 128);
+        ctx.lineTo(pts[2] - 128, pts[3] - 128);
+        ctx.lineTo(pts[4] - 128, pts[5] - 128);
+        ctx.lineTo(pts[6] - 128, pts[7] - 128);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 1: 0.00 - 3.75 s (Bars 0-2, Ocean Obsidian) — Cube & Core Specs
+    // -----------------------------------------------------------------------
+    function renderPlate1(ctx, t) {
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.045)';
+      ctx.lineWidth = 1;
+      for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
+      for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+
+      const pDrop = outExpo(mapRange(t, BAR, BAR + 0.38));
+      const beatPulse = kickPulse(t, 8.0);
+
+      const flyOut = inOutQuart(mapRange(t, BAR - 0.04, BAR + 0.34));
+      const cmX = lerp(96, -120, flyOut);
+      const cmY = lerp(72, -120, flyOut);
+      if (cmX > -110) {
+        drawCropMarks(ctx, cmX, cmY, 44, 'rgba(56, 189, 248, 0.72)', 2.2);
+      }
+
+      const pSpark = inOutQuart(mapRange(t, 0.02, 1.15));
+      if (t < BAR + 0.2) {
+        const sx = lerp(180, W / 2, pSpark);
+        const sy = lerp(880, H / 2 - (t < BAR ? 40 : 140 * pDrop), pSpark);
+        const trail = [];
+        for (let k = 0; k <= 12; k++) {
+          const u = Math.max(0, pSpark - k * 0.035);
+          trail.push([
+            lerp(180, W / 2, u),
+            lerp(880, H / 2 - 40, u) - Math.sin(u * Math.PI) * 140,
+          ]);
+        }
+        drawSpark(ctx, sx, sy, trail, PAL.cyan);
+      }
+
+      const emblemScale = lerp(0.24, 1.18, outBack(mapRange(t, 0.30, 1.40))) * lerp(1.0, 0.72, pDrop);
+      const emblemY = lerp(H / 2 - 40, 260, pDrop);
+      drawCubeEmblem(ctx, W / 2, emblemY, emblemScale, t * 0.75, beatPulse * 0.65);
+
+      if (t < BAR + 0.15) {
+        ctx.save();
+        ctx.globalAlpha = 1 - pDrop;
+        ctx.font = `500 18px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.textAlign = 'center';
+        ctx.fillText('PURE-RUST NETCDF-3 (CDF-1/2/5) & NETCDF-4 (HDF5) ENGINE', W / 2, H / 2 + 195);
+        ctx.fillText('IMPORT NETCDFRUST  ·  IMPORT NETCDFX', W / 2, H / 2 + 230);
+        ctx.restore();
+      }
+
+      if (t >= BAR - 0.03) {
+        drawEyebrow(ctx, 'NETCDF-RUST / NETCDFX', 'PURE RUST · ZERO LIBNETCDF / LIBHDF5', true);
+        const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
+        const sc = lerp(1.14, 1.0, slam) + beatPulse * 0.012;
+        ctx.save();
+        ctx.translate(W / 2, 520);
+        ctx.scale(sc, sc);
+        ctx.font = `900 144px ${DISPLAY_FONT}`;
+        const wLeft = ctx.measureText('NETCDF-').width;
+        const wRight = ctx.measureText('RUST').width;
+        const totalW = wLeft + wRight;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('NETCDF-', -totalW / 2, 0);
+        ctx.fillStyle = PAL.cyan;
+        ctx.shadowColor = 'rgba(56, 189, 248, 0.55)';
+        ctx.shadowBlur = 30;
+        ctx.fillText('RUST', -totalW / 2 + wLeft - 2, 0);
+        ctx.restore();
+
+        const subA = outExpo(mapRange(t, BAR + 0.14, BAR + 0.50));
+        ctx.save();
+        ctx.globalAlpha = subA;
+
+        // import netcdfx alias pill
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.18)';
+        ctx.fillRect(W / 2 - 270, 566, 540, 44);
+        ctx.strokeStyle = PAL.cyan;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(W / 2 - 270, 566, 540, 44);
+        ctx.textAlign = 'center';
+        ctx.font = `600 19px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.sky;
+        ctx.fillText('import netcdfx  ·  engine="netcdf-rust"', W / 2, 595);
+
+        ctx.font = `700 28px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.bone;
+        ctx.fillText('LOCK-FREE CHUNK DECODE, STREAMING WRITES & C-ORACLE PARITY.', W / 2, 682);
+
+        const specs = [
+          ['~5.61 MiB WHEEL', 'ZERO C DEPS · PYTHON 3.10–3.15 · 3.14T'],
+          ['14 BUILT-IN CODECS', 'ZFP (32013) · SZ3 (32024) · ZSTD · ZLIB-RS'],
+          ['11.7×–21.8× FASTER', '175/175 BIT-EXACT · APACHE-2.0'],
+        ];
+        const cardW = 470;
+        const gap = 28;
+        const startX = W / 2 - (cardW * 3 + gap * 2) / 2;
+        for (let i = 0; i < 3; i++) {
+          const cx = startX + i * (cardW + gap);
+          const cy = 758 + (1 - outExpo(mapRange(t, BAR + 0.22 + i * 0.14, BAR + 0.58 + i * 0.14))) * 28;
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(cx, cy, cardW, 136);
+          ctx.strokeStyle = i === 1 ? PAL.cyan : PAL.panelBorder;
+          ctx.lineWidth = i === 1 ? 2 : 1.2;
+          ctx.strokeRect(cx, cy, cardW, 136);
+
+          ctx.textAlign = 'left';
+          ctx.font = `700 27px ${DISPLAY_FONT}`;
+          ctx.fillStyle = i === 1 ? PAL.cyan : PAL.white;
+          ctx.fillText(specs[i][0], cx + 26, cy + 56);
+
+          ctx.font = `500 15px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(specs[i][1], cx + 26, cy + 96);
+        }
+        ctx.restore();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 2: 3.75 - 7.50 s (Bars 2-4, Bone Paper) — Legacy C-Stack Audit + Cut
+    // -----------------------------------------------------------------------
+    function renderPlate2(ctx, t) {
+      const localT = t - 2 * BAR;
+      let shakeX = 0, shakeY = 0;
+      for (const st of [2 * BEAT, 3 * BEAT, 4 * BEAT]) {
+        const dt = localT - st;
+        if (dt >= 0 && dt < 0.22) {
+          const mag = Math.exp(-dt * 28) * 14;
+          shakeX += Math.sin(dt * 190) * mag;
+          shakeY += Math.cos(dt * 230) * mag;
+        }
+      }
+
+      ctx.save();
+      ctx.translate(shakeX, shakeY);
+      ctx.fillStyle = PAL.bone;
+      ctx.fillRect(-30, -30, W + 60, H + 60);
+
+      ctx.strokeStyle = PAL.boneLine;
+      ctx.lineWidth = 1;
+      for (let x = 96; x <= W - 96; x += 144) strokeLine(ctx, x, 110, x, H - 80, ctx.strokeStyle, 1);
+      for (let y = 140; y <= H - 80; y += 120) strokeLine(ctx, 96, y, W - 96, y, ctx.strokeStyle, 1);
+
+      drawEyebrow(ctx, 'LEGACY C-STACK DIAGNOSTIC', '6,480 MiB 4D DEFLATED NETCDF-4', false);
+
+      const headSlide = outExpo(mapRange(localT, 0.0, 0.35));
+      ctx.fillStyle = PAL.boneInk;
+      ctx.textAlign = 'left';
+      ctx.font = `900 70px ${DISPLAY_FONT}`;
+      ctx.fillText('WHY C-BACKED PIPELINES STALL.', 96, 208 + (1 - headSlide) * 24);
+
+      const bx = 96, by = 258, bw = 1040, bh = 682;
+      ctx.fillStyle = PAL.boneCard;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      const lines = [
+        [0.05, '$ xr.open_mfdataset("runs/model_*.nc", engine="netcdf4")', false],
+        [0.24, '-> probing dynamic shared libraries...', false],
+        [0.44, '   [ERR] libnetcdf.so / libhdf5.so: C stack mismatch', true],
+        [0.66, '   [ERR] hdf5plugin ZFP/SZ3: missing external filters', true],
+        [0.90, '-> spawning parallel chunk workers on HDF5 handle...', false],
+        [1.14, '   [LOCK] H5_LOCK global mutex: threads serialized', true],
+        [1.40, '-> cold seek + deflate decode across 8 NetCDF-4 files:', false],
+        [1.68, '   [WARN] HDD/Tape random seek storm unmitigated', true],
+        [1.96, '-> elapsed end-to-end wall-clock:', false],
+        [2.22, '   246.98 s   (Peak RSS: 14,228.2 MiB · GIL stalled)', true],
+      ];
+
+      ctx.font = `500 22px ${MONO_FONT}`;
+      lines.forEach(([appearT, text, isErr], idx) => {
+        if (localT < appearT) return;
+        const a = outExpo(mapRange(localT, appearT, appearT + 0.16));
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.fillStyle = isErr ? PAL.red : PAL.boneInk;
+        ctx.fillText(text, bx + 40, by + 76 + idx * 58);
+        ctx.restore();
+      });
+
+      const rx = 1184, ry = 258, rw = 640, rh = 682;
+      ctx.fillStyle = '#E6E4DF';
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.30)';
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.boneMuted;
+      ctx.fillText('PIPELINE BOTTLENECKS', rx + 36, ry + 54);
+      strokeLine(ctx, rx + 36, ry + 76, rx + rw - 36, ry + 76, 'rgba(15, 23, 42, 0.2)', 1.5);
+
+      const stamps = [
+        [2 * BEAT, 'C DEPS', 'LIBNETCDF / LIBHDF5 ABI LOCK-IN', rx + 320, ry + 195, -0.06],
+        [3 * BEAT, 'HDF5 LOCK', 'GLOBAL MUTEX SERIALIZES WORKERS', rx + 320, ry + 380, 0.05],
+        [4 * BEAT, '246.98 s', '8-FILE 4D WORKLOAD WALL-CLOCK', rx + 320, ry + 565, -0.04],
+      ];
+      for (const [st, label, sub, cx, cy, rot] of stamps) {
+        if (localT < st) continue;
+        const p = outBack(mapRange(localT, st, st + 0.18));
+        const sc = lerp(1.9, 1.0, p);
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(rot);
+        ctx.scale(sc, sc);
+        ctx.strokeStyle = PAL.red;
+        ctx.lineWidth = 6;
+        ctx.fillStyle = 'rgba(225, 29, 72, 0.08)';
+        ctx.fillRect(-250, -64, 500, 128);
+        ctx.strokeRect(-250, -64, 500, 128);
+
+        ctx.textAlign = 'center';
+        ctx.font = `900 58px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.red;
+        ctx.fillText(label, 0, 10);
+
+        ctx.font = `600 13.5px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText(sub, 0, 44);
+        ctx.restore();
+      }
+      ctx.restore();
+
+      const slashT = mapRange(localT, 3.25, 3.75);
+      if (slashT > 0) {
+        const bx1 = lerp(-100, W + 100, outExpo(slashT * 1.35));
+        const by1 = lerp(H + 100, -100, outExpo(slashT * 1.35));
+        ctx.save();
+        const reveal = mapRange(slashT, 0.25, 1.0);
+        if (reveal > 0) {
+          ctx.fillStyle = `rgba(9, 14, 26, ${reveal})`;
+          ctx.fillRect(0, 0, W, H);
+        }
+        drawSpark(ctx, bx1, by1, [[-40, H + 40], [bx1, by1]], PAL.cyan);
+        ctx.restore();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 3: 7.50 - 11.25 s (Bars 4-6, Obsidian) — Rayon + StorageMedium
+    // -----------------------------------------------------------------------
+    function renderPlate3(ctx, t) {
+      const localT = t - 4 * BAR;
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+
+      drawEyebrow(ctx, 'LOCK-FREE PARALLEL DECODE & STORAGE GUARD', 'RAYON + STORAGEMEDIUM PROBING', true);
+
+      const headP = outExpo(mapRange(localT, 0.0, 0.35));
+      ctx.textAlign = 'left';
+      ctx.font = `900 64px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.white;
+      ctx.fillText('ZERO MUTEX. ', 96, 198 + (1 - headP) * 20);
+      const wZero = ctx.measureText('ZERO MUTEX. ').width;
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('MEDIUM-AWARE I/O.', 96 + wZero, 198 + (1 - headP) * 20);
+
+      // Left panel: Lock-Free Rayon Parallel Chunk Decoding Grid
+      const lx = 96, ly = 248, lw = 840, lh = 710;
+      ctx.fillStyle = PAL.panel;
+      ctx.fillRect(lx, ly, lw, lh);
+      ctx.strokeStyle = PAL.panelBorder;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(lx, ly, lw, lh);
+
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('RAYON PARALLEL CHUNK DECODE (GIL RELEASED)', lx + 32, ly + 46);
+      ctx.font = `500 14px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.ash;
+      ctx.fillText('MODES: AUTO · FILE (PREAD) · MMAP · BLOCK_CACHE · BYTES', lx + 32, ly + 74);
+
+      const cols = 4, rows = 4;
+      const tileW = 176, tileH = 112, tGap = 18;
+      const gridX = lx + 40, gridY = ly + 112;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const idx = r * cols + c;
+          const tx = gridX + c * (tileW + tGap);
+          const ty = gridY + r * (tileH + tGap);
+          const wave = Math.sin(localT * 5.0 - idx * 0.42) * 0.5 + 0.5;
+          const active = localT > 0.2 + idx * 0.08;
+          const fillP = active ? outExpo(mapRange(localT, 0.2 + idx * 0.08, 0.65 + idx * 0.08)) : 0;
+
+          ctx.fillStyle = '#0C1424';
+          ctx.fillRect(tx, ty, tileW, tileH);
+          if (fillP > 0) {
+            ctx.fillStyle = `rgba(37, 99, 235, ${0.22 + wave * 0.24})`;
+            ctx.fillRect(tx, ty, tileW * fillP, tileH);
+          }
+          ctx.strokeStyle = active ? (wave > 0.65 ? PAL.cyan : PAL.cobalt) : 'rgba(148, 163, 184, 0.2)';
+          ctx.lineWidth = wave > 0.65 ? 2 : 1.2;
+          ctx.strokeRect(tx, ty, tileW, tileH);
+
+          ctx.font = `600 14px ${MONO_FONT}`;
+          ctx.fillStyle = active ? PAL.white : PAL.ash;
+          ctx.fillText(`CHUNK [${r},${c}]`, tx + 16, ty + 38);
+          ctx.font = `500 12.5px ${MONO_FONT}`;
+          ctx.fillStyle = active ? PAL.teal : PAL.ash;
+          ctx.fillText(active ? `T${(idx % 8)} · ${(98 + idx * 7) % 140 + 40} MiB/s` : 'QUEUED', tx + 16, ty + 74);
+        }
+      }
+
+      // Bottom summary bar inside left panel
+      ctx.fillStyle = '#0B1220';
+      ctx.fillRect(lx + 32, ly + lh - 86, lw - 64, 54);
+      ctx.strokeStyle = PAL.teal;
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(lx + 32, ly + lh - 86, lw - 64, 54);
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.teal;
+      ctx.fillText('NO GLOBAL HDF5 MUTEX · 16 CHUNKS DECODED CONCURRENTLY', lx + 54, ly + lh - 53);
+
+      // Right panel: Dynamic Cross-Platform StorageMedium Probing
+      const rx = 976, ry = 248, rw = 848, rh = 710;
+      ctx.fillStyle = PAL.panel;
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = PAL.panelBorder;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(rx, ry, rw, rh);
+
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('DYNAMIC STORAGEMEDIUM PROBING (IO-GUARD)', rx + 32, ry + 46);
+      ctx.font = `500 14px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.ash;
+      ctx.fillText('LINUX SYSFS/DM · MACOS IOKIT · WINDOWS SEEK PENALTY', rx + 32, ry + 74);
+
+      const media = [
+        {
+          appear: 0.35,
+          badge: 'SOLID STATE (NVMe / SSD)',
+          policy: 'ZERO-OVERHEAD FAST PATH',
+          detail: 'Full parallel chunk prefetch · zero lock serialization',
+          color: PAL.cyan,
+          barPct: 0.94,
+        },
+        {
+          appear: 1.05,
+          badge: 'ROTATIONAL (HDD / RAID)',
+          policy: 'DECOUPLED SEQUENTIAL PROTECTION',
+          detail: 'Coalesced contiguous spans · eliminates seek thrash',
+          color: PAL.teal,
+          barPct: 0.72,
+        },
+        {
+          appear: 1.75,
+          badge: 'TAPE / OFFLINE (LTFS / HSM)',
+          policy: 'SERIALIZED STUB-SAFE GUARD',
+          detail: 'Detects SF_DATALESS / OFFLINE attrs · avoids recall storms',
+          color: PAL.amber,
+          barPct: 0.56,
+        },
+      ];
+
+      media.forEach((m, i) => {
+        const p = outExpo(mapRange(localT, m.appear, m.appear + 0.40));
+        const cy = ry + 114 + i * 194;
+        ctx.save();
+        ctx.globalAlpha = p;
+        ctx.fillStyle = '#0B1220';
+        ctx.fillRect(rx + 32, cy + (1 - p) * 20, rw - 64, 168);
+        ctx.strokeStyle = m.color;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(rx + 32, cy + (1 - p) * 20, rw - 64, 168);
+
+        const y0 = cy + (1 - p) * 20;
+        ctx.font = `700 22px ${DISPLAY_FONT}`;
+        ctx.fillStyle = m.color;
+        ctx.fillText(m.badge, rx + 58, y0 + 46);
+
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText(m.policy, rx + 58, y0 + 80);
+
+        ctx.font = `500 14px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText(m.detail, rx + 58, y0 + 110);
+
+        // Throughput / safety meter bar
+        const trackW = rw - 116;
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+        ctx.fillRect(rx + 58, y0 + 132, trackW, 12);
+        ctx.fillStyle = m.color;
+        ctx.fillRect(rx + 58, y0 + 132, trackW * m.barPct * p, 12);
+        ctx.restore();
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 4: 11.25 - 15.00 s (Bars 6-8, Bone Paper) — 14 Pure-Rust Codecs
+    // -----------------------------------------------------------------------
+    function renderPlate4(ctx, t) {
+      const localT = t - 6 * BAR;
+      ctx.fillStyle = PAL.bone;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.strokeStyle = PAL.boneLine;
+      ctx.lineWidth = 1;
+      for (let x = 96; x <= W - 96; x += 144) strokeLine(ctx, x, 110, x, H - 80, ctx.strokeStyle, 1);
+
+      drawEyebrow(ctx, '14 BUILT-IN PURE-RUST FILTERS & SCIENTIFIC CODECS', 'ZFP 32013 · SZ3 32024 · ZSTD · ZLIB-RS · F16/BF16', false);
+
+      const headP = outExpo(mapRange(localT, 0.0, 0.35));
+      ctx.textAlign = 'left';
+      ctx.font = `900 66px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.boneInk;
+      ctx.fillText('14 CODECS. ', 96, 200 + (1 - headP) * 20);
+      const wC = ctx.measureText('14 CODECS. ').width;
+      ctx.fillStyle = PAL.cobaltDeep;
+      ctx.fillText('ZERO C PLUGINS.', 96 + wC, 200 + (1 - headP) * 20);
+
+      // Left plate: ZFP 4x4 Transform + SZ3 Lorenzo + Float16/BFloat16 pipeline
+      const lx = 96, ly = 248, lw = 720, lh = 710;
+      ctx.fillStyle = PAL.boneCard;
+      ctx.fillRect(lx, ly, lw, lh);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.28)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(lx, ly, lw, lh);
+
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.cobaltDeep;
+      ctx.fillText('SCIENTIFIC FLOATING-POINT PIPELINE', lx + 32, ly + 46);
+
+      // Visual 4x4 ZFP orthogonal transform matrix
+      const matX = lx + 36, matY = ly + 86, cell = 64, gap = 8;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          const cx = matX + c * (cell + gap);
+          const cy = matY + r * (cell + gap);
+          const energy = Math.exp(-(r + c) * 0.55);
+          const pulse = Math.sin(localT * 4.5 - (r + c) * 0.6) * 0.5 + 0.5;
+          ctx.fillStyle = `rgba(29, 78, 216, ${0.15 + energy * 0.70})`;
+          ctx.fillRect(cx, cy, cell, cell);
+          ctx.strokeStyle = energy > 0.45 ? PAL.cobaltDeep : 'rgba(15, 23, 42, 0.22)';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(cx, cy, cell, cell);
+          ctx.font = `700 13px ${MONO_FONT}`;
+          ctx.fillStyle = energy > 0.45 ? PAL.white : PAL.boneInk;
+          ctx.textAlign = 'center';
+          ctx.fillText(`c${r}${c}`, cx + cell / 2, cy + 36);
+        }
+      }
+      ctx.textAlign = 'left';
+      ctx.font = `700 22px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.boneInk;
+      ctx.fillText('FILTER_ZFP (ID 32013)', lx + 344, ly + 132);
+      ctx.font = `500 15px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.boneMuted;
+      ctx.fillText('4^d lifted orthogonal transform', lx + 344, ly + 166);
+      ctx.fillText('reversible · accuracy · precision', lx + 344, ly + 194);
+      ctx.fillText('rate · expert · NaN/Inf exact', lx + 344, ly + 222);
+
+      strokeLine(ctx, lx + 32, ly + 404, lx + lw - 32, ly + 404, 'rgba(15, 23, 42, 0.16)', 1.5);
+
+      // SZ3 + float16/bfloat16 block
+      ctx.font = `700 22px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.cobaltDeep;
+      ctx.fillText('FILTER_SZ3 (ID 32024)', lx + 36, ly + 454);
+      ctx.font = `500 15px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.boneInk;
+      ctx.fillText('1D–4D closed-loop Lorenzo predictor · ABS / REL / ABS_AND_REL', lx + 36, ly + 490);
+      ctx.fillText('Exact outlier preservation + in-repo RFC 8878 Zstd stage', lx + 36, ly + 520);
+
+      // Quantization & precision pills
+      const pills = ['float16', 'bfloat16', 'BitRound', 'BitGroom', 'GranularBitRound'];
+      let px = lx + 36;
+      const py = ly + 572;
+      ctx.font = `600 14px ${MONO_FONT}`;
+      for (const pLabel of pills) {
+        const pw = ctx.measureText(pLabel).width + 24;
+        ctx.fillStyle = '#E2E8F0';
+        ctx.fillRect(px, py, pw, 38);
+        ctx.strokeStyle = PAL.cobaltDeep;
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(px, py, pw, 38);
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText(pLabel, px + 12, py + 24);
+        px += pw + 10;
+      }
+
+      ctx.font = `600 14px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.emerald;
+      ctx.fillText('100% SAFE RUST · ZERO UNSAFE · FALLIBLE SECURITYLIMITS ALLOC', lx + 36, ly + 662);
+
+      // Right grid: All 14 built-in codecs
+      const codecs = [
+        ['01 · DEFLATE', 'ID 1 · zlib-rs'],
+        ['02 · SHUFFLE', 'ID 2 · SIMD byte'],
+        ['03 · FLETCHER32', 'ID 3 · checksum'],
+        ['04 · SZIP / AEC', 'ID 4 · CCSDS'],
+        ['05 · N-BIT', 'ID 5 · packed'],
+        ['06 · SCALEOFFSET', 'ID 6 · INT/FLOAT'],
+        ['07 · BZIP2', 'ID 307 · pure Rust'],
+        ['08 · BLOSC1', 'ID 32001 · multi'],
+        ['09 · LZ4', 'ID 32004 · framed'],
+        ['10 · BITSHUFFLE', 'ID 32008 · SWAR'],
+        ['11 · ZFP', 'ID 32013 · lossy/rev'],
+        ['12 · ZSTD', 'ID 32015 · RFC 8878'],
+        ['13 · SZ3', 'ID 32024 · Lorenzo'],
+        ['14 · BLOSC2', 'ID 32026 · v2'],
+      ];
+
+      const gx0 = 852, gy0 = 248, cw = 472, ch = 90, cgx = 24, cgy = 13;
+      codecs.forEach(([name, meta], idx) => {
+        const col = idx % 2;
+        const row = Math.floor(idx / 2);
+        const appear = 0.08 + idx * 0.09;
+        const p = outExpo(mapRange(localT, appear, appear + 0.30));
+        const x = gx0 + col * (cw + cgx);
+        const y = gy0 + row * (ch + cgy) + (1 - p) * 16;
+        const isSci = idx === 10 || idx === 12 || idx === 11;
+
+        ctx.save();
+        ctx.globalAlpha = p;
+        ctx.fillStyle = isSci ? '#0F172A' : PAL.boneCard;
+        ctx.fillRect(x, y, cw, ch);
+        ctx.strokeStyle = isSci ? PAL.cobalt : 'rgba(15, 23, 42, 0.25)';
+        ctx.lineWidth = isSci ? 2 : 1.2;
+        ctx.strokeRect(x, y, cw, ch);
+
+        ctx.font = `700 20px ${DISPLAY_FONT}`;
+        ctx.fillStyle = isSci ? PAL.cyan : PAL.boneInk;
+        ctx.fillText(name, x + 22, y + 40);
+
+        ctx.font = `500 14px ${MONO_FONT}`;
+        ctx.fillStyle = isSci ? PAL.sky : PAL.boneMuted;
+        ctx.fillText(meta, x + 22, y + 68);
+        ctx.restore();
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 5: 15.00 - 18.75 s (Bars 8-10, Obsidian) — Streaming, SWMR, Onion, Security
+    // -----------------------------------------------------------------------
+    function renderPlate5(ctx, t) {
+      const localT = t - 8 * BAR;
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+
+      drawEyebrow(ctx, 'STREAMING WRITES · SWMR · ONION VFD · DATATREE · SECURITY', 'PRODUCTION DATA LIFECYCLE', true);
+
+      const headP = outExpo(mapRange(localT, 0.0, 0.35));
+      ctx.textAlign = 'left';
+      ctx.font = `900 66px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.white;
+      ctx.fillText('STREAM, VERSION & ', 96, 200 + (1 - headP) * 20);
+      const wA = ctx.measureText('STREAM, VERSION & ').width;
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('HARDEN.', 96 + wA, 200 + (1 - headP) * 20);
+
+      const cards = [
+        {
+          appear: 0.15,
+          tag: '01 / UNIFIED STREAMING WRITER',
+          title: 'to_netcdf · Nc4Writer',
+          lines: [
+            'CDF-1 / CDF-2 / CDF-5 / NETCDF4 / CLASSIC',
+            'cloud_optimized=True (1 MiB paged space)',
+            'Bounded-memory slab streaming & append',
+          ],
+          accent: PAL.cyan,
+        },
+        {
+          appear: 0.55,
+          tag: '02 / CONCURRENT & REVISION STORAGE',
+          title: 'SWMR · Onion VFD',
+          lines: [
+            'HDF5 v3 SWMR write-before-publish flags',
+            'Nc4OnionWriter immutable base + revision deltas',
+            'Family / Multi / Split / Subfiling VFD read',
+          ],
+          accent: PAL.teal,
+        },
+        {
+          appear: 0.95,
+          tag: '03 / HIERARCHICAL & MULTI-FILE',
+          title: 'DataTree · open_mfdatatree',
+          lines: [
+            'Nested HDF5 groups & strict/union group policy',
+            'Optional coalesced Dask HLG graph fusion',
+            'Full netCDF4 compat (UDTs: Enum/Compound/VLen)',
+          ],
+          accent: PAL.sky,
+        },
+        {
+          appear: 1.35,
+          tag: '04 / HARDENED BOUNDARIES',
+          title: 'SecurityLimits.untrusted()',
+          lines: [
+            '64× max filter expansion (anti-zip-bomb)',
+            '64 MiB chunk & total allocation ceiling',
+            '5 cargo-fuzz targets + differential C-oracle',
+          ],
+          accent: PAL.emerald,
+        },
+      ];
+
+      const cw = 846, ch = 330, gx = 36, gy = 32;
+      cards.forEach((card, i) => {
+        const col = i % 2;
+        const row = Math.floor(i / 2);
+        const p = outBack(mapRange(localT, card.appear, card.appear + 0.42));
+        const x = 96 + col * (cw + gx);
+        const y = 262 + row * (ch + gy) + (1 - p) * 28;
+
+        ctx.save();
+        ctx.globalAlpha = clamp(p, 0, 1);
+        ctx.fillStyle = PAL.panel;
+        ctx.fillRect(x, y, cw, ch);
+        ctx.strokeStyle = card.accent;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x, y, cw, ch);
+
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = card.accent;
+        ctx.fillText(card.tag, x + 36, y + 52);
+
+        ctx.font = `800 38px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText(card.title, x + 36, y + 114);
+
+        strokeLine(ctx, x + 36, y + 144, x + cw - 36, y + 144, 'rgba(148, 163, 184, 0.22)', 1.5);
+
+        ctx.font = `500 20px ${MONO_FONT}`;
+        card.lines.forEach((ln, li) => {
+          ctx.fillStyle = li === 0 ? PAL.bone : PAL.ash;
+          ctx.fillText(`▸ ${ln}`, x + 36, y + 196 + li * 44);
+        });
+        ctx.restore();
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 6: 18.75 - 22.50 s (Bars 10-12, Bone -> Obsidian) — Race & Climax
+    // -----------------------------------------------------------------------
+    function renderPlate6(ctx, t) {
+      const localT = t - 10 * BAR;
+
+      if (localT < BAR) {
+        // Bar 10 (Bone Paper): Wall-Clock Benchmark Race
+        ctx.fillStyle = PAL.bone;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, '4D COMPRESSED NETCDF-4 BENCHMARK', 'OPEN_MFDATASET · LINUX X86_64 · FLOAT32', false);
+
+        ctx.textAlign = 'left';
+        ctx.font = `900 68px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText('MULTI-FILE WALL-CLOCK RACE.', 96, 206);
+
+        const raceP = outExpo(mapRange(localT, 0.12, BAR - 0.18));
+        const rows = [
+          {
+            label: 'N = 8  (6,480 MiB · [960, 32, 192, 288])',
+            nrTime: '21.10 s',
+            ncTime: '246.98 s',
+            speed: '11.70×',
+            nrPct: 21.10 / 246.98,
+            ncPct: 1.0,
+            y: 300,
+          },
+          {
+            label: 'N = 2  (1,620 MiB · [240, 32, 192, 288])',
+            nrTime: '10.46 s',
+            ncTime: '227.57 s',
+            speed: '21.75×',
+            nrPct: 10.46 / 246.98,
+            ncPct: 227.57 / 246.98,
+            y: 610,
+          },
+        ];
+
+        for (const row of rows) {
+          ctx.font = `700 26px ${DISPLAY_FONT}`;
+          ctx.fillStyle = PAL.boneInk;
+          ctx.fillText(row.label, 96, row.y);
+
+          const barX = 96, maxW = 1360;
+
+          // netcdf-rust bar
+          const nrW = Math.max(24, maxW * row.nrPct * raceP);
+          ctx.fillStyle = PAL.cobalt;
+          ctx.fillRect(barX, row.y + 32, nrW, 64);
+          ctx.font = `800 28px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.cobaltDeep;
+          ctx.fillText(`netcdf-rust  ${row.nrTime}  (${row.speed} faster)`, barX + nrW + 24, row.y + 74);
+
+          // netCDF4 bar
+          const ncW = maxW * row.ncPct * raceP;
+          ctx.fillStyle = '#94A3B8';
+          ctx.fillRect(barX, row.y + 114, ncW, 64);
+          ctx.font = `600 26px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.boneMuted;
+          ctx.fillText(`netCDF4  ${row.ncTime}`, barX + ncW + 24, row.y + 156);
+        }
+
+        ctx.font = `600 17px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.emerald;
+        ctx.fillText('PEAK RSS (N=8): 13,932 vs 14,228 MiB (−296 MiB) · MAX_ABS = 0.0 · NAN_MISMATCHES = 0', 96, 956);
+      } else {
+        // Bar 11 (Ocean Obsidian): Kinetic Speedup & 175/175 Parity Climax
+        const ct = localT - BAR;
+        const beatP = kickPulse(t, 7.5);
+        ctx.fillStyle = PAL.ink;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, 'END-TO-END PARITY & THROUGHPUT CLIMAX', '175 / 175 C-ORACLE CHECKS PASSED', true);
+
+        const slam = outExpo(mapRange(ct, 0.0, 0.34));
+        const sc = lerp(1.18, 1.0, slam) + beatP * 0.016;
+        ctx.save();
+        ctx.translate(W / 2, 326);
+        ctx.scale(sc, sc);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `900 218px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.cyan;
+        ctx.shadowColor = 'rgba(56, 189, 248, 0.55)';
+        ctx.shadowBlur = 44;
+        ctx.fillText('11.7× – 21.8×', 0, 0);
+        ctx.restore();
+
+        ctx.textAlign = 'center';
+        ctx.font = `700 28px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.bone;
+        ctx.fillText('END-TO-END XARRAY + DASK SPEEDUP WITH BIT-EXACT ORACLE PARITY', W / 2, 504);
+
+        const slabs = [
+          ['175 / 175', 'C-ORACLE PARITY CHECKS', PAL.cyan],
+          ['0.0', 'WORST MAX_ABS ERROR', PAL.teal],
+          ['0 / 0', 'NAN & SHA256 MISMATCHES', PAL.emerald],
+          ['44.9 ms', 'LAZY IMPORT (0 NUMPY)', PAL.white],
+        ];
+        const sw = 414, gap = 24;
+        const sx0 = W / 2 - (sw * 4 + gap * 3) / 2;
+        for (let i = 0; i < 4; i++) {
+          const trigger = i * BEAT * 0.45;
+          if (ct < trigger) continue;
+          const p = outBack(mapRange(ct, trigger, trigger + 0.22));
+          const sx = sx0 + i * (sw + gap);
+          const sy = 602 + (1 - p) * 36;
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(sx, sy, sw, 268);
+          ctx.strokeStyle = i === 0 ? PAL.cyan : PAL.panelBorder;
+          ctx.lineWidth = i === 0 ? 2.5 : 1.5;
+          ctx.strokeRect(sx, sy, sw, 268);
+
+          ctx.textAlign = 'left';
+          ctx.font = `900 58px ${DISPLAY_FONT}`;
+          ctx.fillStyle = slabs[i][2];
+          ctx.fillText(slabs[i][0], sx + 30, sy + 122);
+
+          ctx.font = `600 16px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(slabs[i][1], sx + 30, sy + 186);
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 7: 22.50 - 24.375 s (Bar 12, Obsidian <-> Bone) — 4-Beat Ecosystem
+    // -----------------------------------------------------------------------
+    function renderPlate7(ctx, t) {
+      const localT = t - 12 * BAR;
+      const beatIdx = Math.min(3, Math.floor(localT / BEAT));
+      const bt = (localT % BEAT) / BEAT;
+      const cards = [
+        ['CLOUD RANGE & PLUGGABLE TLS', 'HTTP · S3 · GS · AZURE', 'KEEP-ALIVE RANGE READS · PURE-RUST SIGV4 / GCS / AZURE', 'PLUGGABLE RUSTLS CONNECTOR · OBSTORE & FSSPEC FALLBACK'],
+        ['VIRTUAL LAKEHOUSE & PROTOCOLS', 'VIRTUALIZARR V2 · KERCHUNK', 'METADATA-ONLY MANIFESTSTORE · COMMIT TO ICECHUNK', 'PURE-RUST NCZARR V2 / ZARR V2-V3 · OPENDAP DAP2 / DAP4'],
+        ['ZERO-COPY DATA INTEROP', 'ARROW · PARQUET · POLARS', 'BOUNDED-MEMORY ARROW C STREAM · ATOMIC GEOPARQUET', 'DUCKDB ZERO-COPY SQL VIEWS · DLPACK V1.0 CPU TENSORS'],
+        ['20-COMMAND PURE-RUST CLI', 'NETCDF-RUST / NETCDFX CLI', 'INFO · STATS · DUMP · GEN · DIFF · CF-CHECK · VALIDATE · COPY', 'REPACK · CAT · SUBSET · CONVERT · RECHUNK · SCAN · RECOVER · DOCTOR'],
+      ];
+      const [eyebrow, headline, sub1, sub2] = cards[beatIdx];
+      const dark = beatIdx % 2 === 0;
+      ctx.fillStyle = dark ? PAL.ink : PAL.bone;
+      ctx.fillRect(0, 0, W, H);
+      drawEyebrow(ctx, 'ECOSYSTEM & CLI', eyebrow, dark);
+
+      const slam = outExpo(mapRange(bt, 0, 0.45));
+      ctx.save();
+      ctx.translate(W / 2, H / 2 - 20);
+      const sc = lerp(1.12, 1.0, slam);
+      ctx.scale(sc, sc);
+      ctx.textAlign = 'center';
+
+      ctx.font = `600 22px ${MONO_FONT}`;
+      ctx.fillStyle = dark ? PAL.cyan : PAL.cobaltDeep;
+      ctx.fillText(eyebrow, 0, -134);
+
+      let headSize = 76;
+      ctx.font = `900 ${headSize}px ${DISPLAY_FONT}`;
+      const maxHeadW = 1600;
+      const hw = ctx.measureText(headline).width;
+      if (hw > maxHeadW) {
+        headSize = Math.floor(headSize * (maxHeadW / hw));
+        ctx.font = `900 ${headSize}px ${DISPLAY_FONT}`;
+      }
+      ctx.fillStyle = dark ? PAL.white : PAL.boneInk;
+      ctx.fillText(headline, 0, 0);
+
+      ctx.font = `600 23px ${MONO_FONT}`;
+      ctx.fillStyle = dark ? PAL.teal : PAL.boneMuted;
+      ctx.fillText(sub1, 0, 96);
+      ctx.fillText(sub2, 0, 140);
+      ctx.restore();
+
+      const pBar = (localT / BAR) * (W - 192);
+      strokeLine(ctx, 96, H - 96, W - 96, H - 96, dark ? PAL.faintLight : PAL.boneLine, 2);
+      strokeLine(ctx, 96, H - 96, 96 + pBar, H - 96, PAL.cyan, 4);
+      drawSpark(ctx, 96 + pBar, H - 96, null, PAL.cyan);
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 8: 24.375 - 26.25 s (Bar 13, Obsidian) — Rewind Flash & Loop Bookend
+    // -----------------------------------------------------------------------
+    function renderPlate8(ctx, t) {
+      const localT = t - 13 * BAR;
+      if (localT < 0.48) {
+        const slot = Math.floor(localT / 0.12);
+        const rewindTimes = [11.3 * BAR, 8.8 * BAR, 6.8 * BAR, 3.1 * BAR];
+        renderPlateDirect(ctx, rewindTimes[Math.min(3, slot)]);
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+        ctx.fillRect(0, 0, W, H);
+        ctx.font = `700 28px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cyan;
+        ctx.textAlign = 'right';
+        ctx.fillText('<< REWIND', W - 96, 110);
+        return;
+      }
+
+      const p = outExpo(mapRange(localT, 0.48, 1.35));
+      const settle = inOutQuart(mapRange(localT, 1.45, BAR));
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.045)';
+      ctx.lineWidth = 1;
+      for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
+      for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+
+      const cmX = lerp(-120, 96, p);
+      const cmY = lerp(-120, 72, p);
+      drawCropMarks(ctx, cmX, cmY, 44, 'rgba(56, 189, 248, 0.72)', 2.2);
+
+      const emblemScale = lerp(1.24, 1.18, settle);
+      const emblemY = lerp(350, H / 2 - 40, settle);
+      drawCubeEmblem(ctx, W / 2, emblemY, emblemScale, lerp(0.55, 0, settle), 0.35 * (1 - settle));
+
+      const uiAlpha = p * (1 - settle);
+      if (uiAlpha > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = uiAlpha;
+        ctx.textAlign = 'center';
+
+        ctx.fillStyle = PAL.panel;
+        ctx.fillRect(W / 2 - 300, 610, 600, 86);
+        ctx.strokeStyle = PAL.cyan;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(W / 2 - 300, 610, 600, 86);
+
+        ctx.font = `700 32px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('$ pip install netcdf-rust', W / 2, 664);
+
+        ctx.font = `600 20px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.sky;
+        ctx.fillText('import netcdfx  ·  github.com/skyborn-org/netcdf-rust  ·  APACHE-2.0', W / 2, 756);
+        ctx.restore();
+      }
+
+      if (settle > 0.05) {
+        drawSpark(ctx, lerp(W / 2, 180, settle), lerp(H / 2 - 40, 880, settle), null, PAL.cyan);
+      }
+    }
+
+    function renderPlateDirect(ctx, rawT) {
+      const t = clamp(rawT, 0, DURATION);
+      if (t < 2 * BAR) renderPlate1(ctx, t);
+      else if (t < 4 * BAR) renderPlate2(ctx, t);
+      else if (t < 6 * BAR) renderPlate3(ctx, t);
+      else if (t < 8 * BAR) renderPlate4(ctx, t);
+      else if (t < 10 * BAR) renderPlate5(ctx, t);
+      else if (t < 12 * BAR) renderPlate6(ctx, t);
+      else if (t < 13 * BAR) renderPlate7(ctx, t);
+      else renderPlate8(ctx, t);
+    }
+
+    function motionBlurSamplesFor(t) {
+      const hotspots = [
+        [BAR - 0.05, BAR + 0.36],
+        [3.70, 3.95],
+        [4 * BAR - 0.55, 4 * BAR + 0.25],
+        [5.85 * BAR, 6.20 * BAR],
+        [10.90 * BAR, 11.30 * BAR],
+        [12 * BAR, 13 * BAR],
+        [13 * BAR, 13.30 * BAR],
+      ];
+      for (const [a, b] of hotspots) {
+        if (t >= a && t <= b) return 4;
+      }
+      return 1;
+    }
+
+    window.renderAt = function renderAt(tRaw) {
+      const t = ((tRaw % DURATION) + DURATION) % DURATION;
+      const nSub = motionBlurSamplesFor(t);
+
+      if (nSub === 1) {
+        renderPlateDirect(stageCtx, t);
+      } else {
+        const shutter = 0.009;
+        for (let k = 0; k < nSub; k++) {
+          const ts = Math.max(0, t - shutter * (k / nSub));
+          renderPlateDirect(workCtx, ts);
+          stageCtx.save();
+          stageCtx.globalAlpha = 1 / (k + 1);
+          stageCtx.drawImage(workCanvas, 0, 0);
+          stageCtx.restore();
+        }
+      }
+
+      if (!NO_GRAIN) {
+        stageCtx.save();
+        stageCtx.globalAlpha = 0.018;
+        const pat = stageCtx.createPattern(grainCanvas, 'repeat');
+        stageCtx.fillStyle = pat;
+        stageCtx.fillRect(0, 0, W, H);
+        stageCtx.restore();
+      }
+    };
+
+    window.renderFrameDataUrl = function renderFrameDataUrl(tRaw) {
+      window.renderAt(tRaw);
+      return stage.toDataURL('image/png');
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    const NO_GRAIN = params.get('nograin') === '1';
+    window.__PROMO_READY__ = Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))]);
+
+    if (params.get('render') === '1') {
+      document.body.classList.add('is-render');
+      window.renderAt(parseFloat(params.get('t') || '0'));
+      return;
+    }
+
+    let curT = parseFloat(params.get('t') || '0');
+    let playing = false;
+    let lastTs = 0;
+    const playBtn = document.getElementById('play-btn');
+    const scrub = document.getElementById('scrub');
+    const readout = document.getElementById('time-readout');
+
+    function updateUi() {
+      scrub.value = curT.toFixed(2);
+      const bar = Math.floor(curT / BAR);
+      readout.textContent = `${curT.toFixed(2)}s / ${DURATION.toFixed(2)}s · BAR ${bar}`;
+    }
+
+    function tick(ts) {
+      if (playing) {
+        if (lastTs) curT = (curT + (ts - lastTs) / 1000) % DURATION;
+        lastTs = ts;
+        window.renderAt(curT);
+        updateUi();
+        requestAnimationFrame(tick);
+      }
+    }
+
+    const togglePlay = () => {
+      playing = !playing;
+      playBtn.textContent = playing ? 'PAUSE' : 'PLAY';
+      lastTs = 0;
+      if (playing) requestAnimationFrame(tick);
+    };
+
+    playBtn.addEventListener('click', togglePlay);
+    scrub.addEventListener('input', () => {
+      curT = parseFloat(scrub.value);
+      window.renderAt(curT);
+      updateUi();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+      if (e.code === 'ArrowRight') { curT = (curT + 1.0) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.code === 'ArrowLeft') { curT = (curT - 1.0 + DURATION) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.key === ']') { curT = (curT + BAR) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.key === '[') { curT = (curT - BAR + DURATION) % DURATION; window.renderAt(curT); updateUi(); }
+    });
+
+    window.__PROMO_READY__.then(() => {
+      window.renderAt(curT);
+      updateUi();
+    });
+  })();
+  </script>
+</body>
+</html>
