@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use netcdf_core::{NcAttrValue, NcAttribute, NcType};
+use netcdf_core::{nc_complex128_type, nc_complex64_type, NcAttrValue, NcAttribute, NcType};
 use netcdf_ops::filters::{
     filter_name as rs_filter_name, supported_filters as rs_supported_filters,
     write_netcdf_with_encoding_mode as rs_write_netcdf_mode, VariableWriteSpec,
@@ -29,9 +29,10 @@ use netcdf_ops::virtual_agg::{
     create_virtual_variable_file as rs_create_virtual_var, VirtualAggOptions, VirtualSourceInput,
 };
 use netcdf_ops::write_api::{
-    write_dataset as rs_write_dataset, write_dataset_bytes as rs_write_dataset_bytes,
-    CfPackingInput, RegionSliceSpec, VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions,
-    WriteVarInput,
+    write_dataset_bytes_ext as rs_write_dataset_bytes_ext,
+    write_dataset_ext as rs_write_dataset_ext, ByteOrder, CfPackingInput, ComplexStorageKind,
+    ExtendedFloatKind, ExtendedVarOptions, RegionSliceSpec, VarEncodingOptions, WriteDatasetMode,
+    WriteDatasetOptions, WriteVarInput,
 };
 use netcdf_ops::writer::{QuantizeConfig, QuantizeMode};
 use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
@@ -884,8 +885,38 @@ pub(crate) fn parse_nc_type_name(raw: &str) -> PyResult<NcType> {
         "f4" | "float32" | "float" => Ok(NcType::Float),
         "f8" | "float64" | "double" => Ok(NcType::Double),
         "s1" | "char" => Ok(NcType::Char),
+        "c8" | "complex64" => Ok(nc_complex64_type()),
+        "c16" | "complex128" => Ok(nc_complex128_type()),
         other => Err(PyValueError::new_err(format!(
             "unsupported NetCDF dtype '{other}'"
+        ))),
+    }
+}
+
+fn parse_write_var_dtype(raw: &str) -> PyResult<(NcType, Option<ExtendedFloatKind>)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "f2" | "float16" | "half" => Ok((NcType::UShort, Some(ExtendedFloatKind::Float16))),
+        "bf16" | "bfloat16" => Ok((NcType::UShort, Some(ExtendedFloatKind::BFloat16))),
+        _ => parse_nc_type_name(raw).map(|dt| (dt, None)),
+    }
+}
+
+fn parse_byte_order(raw: &str) -> PyResult<ByteOrder> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "little" | "le" | "<" => Ok(ByteOrder::LittleEndian),
+        "big" | "be" | ">" => Ok(ByteOrder::BigEndian),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported byte_order '{other}'; expected 'little' or 'big'"
+        ))),
+    }
+}
+
+fn parse_complex_storage(raw: &str) -> PyResult<ComplexStorageKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compound" => Ok(ComplexStorageKind::Compound),
+        "hdf5_complex" | "complex" => Ok(ComplexStorageKind::Hdf5Complex),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported complex_storage '{other}'; expected 'compound' or 'hdf5_complex'"
         ))),
     }
 }
@@ -1030,11 +1061,16 @@ fn aggregate_netcdf<'py>(
     }
 }
 
-fn extract_write_vars(
-    vars: Vec<Bound<'_, PyDict>>,
-) -> PyResult<(Vec<WriteVarInput>, BTreeMap<String, VarEncodingOptions>)> {
+type ExtractedWriteVars = (
+    Vec<WriteVarInput>,
+    BTreeMap<String, VarEncodingOptions>,
+    BTreeMap<String, ExtendedVarOptions>,
+);
+
+fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<ExtractedWriteVars> {
     let mut parsed_vars = Vec::with_capacity(vars.len());
     let mut var_encodings = BTreeMap::new();
+    let mut ext_dtypes = BTreeMap::new();
     for vd in vars {
         let name: String = vd
             .get_item("name")?
@@ -1192,10 +1228,41 @@ fn extract_write_vars(
                 },
             );
         }
+        let byte_order_str: Option<String> = vd
+            .get_item("byte_order")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let complex_storage_str: Option<String> = vd
+            .get_item("complex_storage")?
+            .filter(|o| !o.is_none())
+            .map(|o| o.extract())
+            .transpose()?;
+        let (parsed_dtype, float_kind) = parse_write_var_dtype(&dtype_str)?;
+        if float_kind.is_some() || byte_order_str.is_some() || complex_storage_str.is_some() {
+            let byte_order = byte_order_str
+                .as_deref()
+                .map(parse_byte_order)
+                .transpose()?
+                .unwrap_or(ByteOrder::LittleEndian);
+            let complex_storage = complex_storage_str
+                .as_deref()
+                .map(parse_complex_storage)
+                .transpose()?
+                .unwrap_or(ComplexStorageKind::Compound);
+            ext_dtypes.insert(
+                name.clone(),
+                ExtendedVarOptions {
+                    float_kind,
+                    complex_storage,
+                    byte_order,
+                },
+            );
+        }
         parsed_vars.push(WriteVarInput {
             name,
             dim_names,
-            dtype: parse_nc_type_name(&dtype_str)?,
+            dtype: parsed_dtype,
             shape,
             data_le,
             chunk_shape,
@@ -1207,7 +1274,7 @@ fn extract_write_vars(
             packing,
         });
     }
-    Ok((parsed_vars, var_encodings))
+    Ok((parsed_vars, var_encodings, ext_dtypes))
 }
 
 #[pyfunction]
@@ -1268,7 +1335,7 @@ fn write_netcdf_dataset<'py>(
     } else {
         None
     };
-    let (parsed_vars, var_encodings) = extract_write_vars(vars)?;
+    let (parsed_vars, var_encodings, ext_dtypes) = extract_write_vars(vars)?;
     let opts = WriteDatasetOptions {
         mode: write_mode,
         format: parsed_format,
@@ -1283,7 +1350,7 @@ fn write_netcdf_dataset<'py>(
     };
     let out_path = path.to_string();
     let rep = py
-        .detach(move || rs_write_dataset(&out_path, &dims, &parsed_vars, &opts))
+        .detach(move || rs_write_dataset_ext(&out_path, &dims, &parsed_vars, &ext_dtypes, &opts))
         .map_err(|err| match &err {
             OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
             _ => ops_err_to_py(err),
@@ -1324,7 +1391,7 @@ fn write_netcdf_bytes<'py>(
     file_space_page_size: Option<u64>,
 ) -> PyResult<(String, Py<PyBytes>)> {
     let parsed_format = common_parse_format(format).map_err(ops_err_to_py)?;
-    let (parsed_vars, var_encodings) = extract_write_vars(vars)?;
+    let (parsed_vars, var_encodings, ext_dtypes) = extract_write_vars(vars)?;
     let opts = WriteDatasetOptions {
         mode: WriteDatasetMode::Overwrite,
         format: parsed_format,
@@ -1338,7 +1405,7 @@ fn write_netcdf_bytes<'py>(
         var_encodings,
     };
     let (actual_fmt, bytes) = py
-        .detach(move || rs_write_dataset_bytes(&dims, &parsed_vars, &opts))
+        .detach(move || rs_write_dataset_bytes_ext(&dims, &parsed_vars, &ext_dtypes, &opts))
         .map_err(|err| match &err {
             OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
             _ => ops_err_to_py(err),

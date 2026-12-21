@@ -98,6 +98,20 @@ def _extract_encoding(
     fill_value_le: bytes | None = None
 
     if has_scale or has_offset or auto_pack:
+        raw_dtype_key = (
+            raw_dtype.strip().lower()
+            if isinstance(raw_dtype, str)
+            else (str(np_mod.dtype(raw_dtype)).lower() if raw_dtype is not None else "")
+        )
+        if (
+            dtype.name == "bfloat16"
+            or (dtype.kind == "f" and dtype.itemsize == 2)
+            or dtype.kind == "c"
+            or raw_dtype_key in {"float16", "f2", "half", "bfloat16", "bf16", "complex64", "c8", "complex128", "c16"}
+        ):
+            raise ValueError(
+                f"variable {var_name!r} CF packing does not support float16/bfloat16/complex dtype {dtype}"
+            )
         if dtype.kind != "f":
             raise ValueError(
                 f"variable {var_name!r} CF packing requires floating-point input data, got {dtype}"
@@ -126,12 +140,67 @@ def _extract_encoding(
             "allow_saturate": bool(raw.get("allow_saturate", False)),
         }
     elif fill_raw is not None:
-        fill_arr = np_mod.asarray(fill_raw, dtype=dtype.newbyteorder("<"))
+        fill_target_dtype = dtype.newbyteorder("<")
+        if (
+            dtype.kind == "u"
+            and dtype.itemsize == 2
+            and getattr(getattr(fill_raw, "dtype", None), "name", None) == "bfloat16"
+        ):
+            fill_arr = np_mod.asarray(fill_raw).reshape(()).view("<u2")
+        else:
+            fill_arr = np_mod.asarray(fill_raw, dtype=fill_target_dtype)
         if fill_arr.size != 1:
             raise ValueError(
                 f"variable {var_name!r} _FillValue must be a scalar, got shape {fill_arr.shape}"
             )
         fill_value_le = fill_arr.tobytes()
+
+    byte_order_raw = raw.get("byte_order")
+    byte_order: str | None = None
+    if byte_order_raw is not None:
+        bo_norm = str(byte_order_raw).strip().lower()
+        if bo_norm in {"little", "le", "<"}:
+            byte_order = "little"
+        elif bo_norm in {"big", "be", ">"}:
+            byte_order = "big"
+        else:
+            raise ValueError(
+                f"variable {var_name!r} invalid byte_order {byte_order_raw!r}; expected 'little' or 'big'"
+            )
+
+    complex_storage_raw = raw.get("complex_storage")
+    complex_storage: str | None = None
+    if complex_storage_raw is not None:
+        cs_norm = str(complex_storage_raw).strip().lower()
+        if cs_norm not in {"compound", "hdf5_complex"}:
+            raise ValueError(
+                f"variable {var_name!r} invalid complex_storage {complex_storage_raw!r}; "
+                "expected 'compound' or 'hdf5_complex'"
+            )
+        complex_storage = cs_norm
+
+    dtype_override: str | None = None
+    if not (has_scale or has_offset or auto_pack) and raw_dtype is not None:
+        cand = (
+            raw_dtype.strip().lower()
+            if isinstance(raw_dtype, str)
+            else str(np_mod.dtype(raw_dtype)).lower()
+        )
+        if cand in {"bfloat16", "bf16"}:
+            if not (dtype.name == "bfloat16" or (dtype.kind == "u" and dtype.itemsize == 2)):
+                raise ValueError(
+                    f"variable {var_name!r} dtype='bfloat16' requires ml_dtypes.bfloat16 or uint16 raw bit view, got {dtype}"
+                )
+            dtype_override = "bfloat16"
+        elif cand in {"float16", "f2", "half"}:
+            if not (
+                (dtype.kind == "f" and dtype.itemsize == 2)
+                or (dtype.kind == "u" and dtype.itemsize == 2)
+            ):
+                raise ValueError(
+                    f"variable {var_name!r} dtype='float16' requires float16 or uint16 raw bit view, got {dtype}"
+                )
+            dtype_override = "f2"
 
     return {
         "chunksizes": chunks_list,
@@ -148,6 +217,9 @@ def _extract_encoding(
         "quantize": quantize,
         "fill_value_le": fill_value_le,
         "packing": packing,
+        "byte_order": byte_order,
+        "complex_storage": complex_storage,
+        "dtype_override": dtype_override,
     }
 
 
@@ -447,12 +519,27 @@ def _collect_dataset_payload(
     vars_out: list[dict[str, Any]] = []
     for name, vdims, values, vattrs in raw_vars:
         arr = values if values.ndim == 0 else np.ascontiguousarray(values)
-        le_dtype = arr.dtype.newbyteorder("<")
-        arr_le = arr.astype(le_dtype, copy=False) if arr.ndim == 0 else np.ascontiguousarray(arr, dtype=le_dtype)
-        enc = _extract_encoding(name, encoding, arr_le.dtype, np)
-        dtype_tag = f"{arr_le.dtype.kind}{arr_le.dtype.itemsize}"
-        if arr_le.dtype.kind == "S" and arr_le.dtype.itemsize == 1:
-            dtype_tag = "S1"
+        if arr.dtype.name == "bfloat16" and arr.dtype.itemsize == 2:
+            raw_order = ">u2" if arr.dtype.byteorder == ">" else "<u2"
+            raw_u16 = arr.view(raw_order)
+            arr_le = (
+                raw_u16.astype("<u2", copy=False)
+                if raw_u16.ndim == 0
+                else np.ascontiguousarray(raw_u16, dtype="<u2")
+            )
+            enc = _extract_encoding(name, encoding, arr.dtype, np)
+            dtype_tag = "bfloat16"
+        else:
+            le_dtype = arr.dtype.newbyteorder("<")
+            arr_le = (
+                arr.astype(le_dtype, copy=False)
+                if arr.ndim == 0
+                else np.ascontiguousarray(arr, dtype=le_dtype)
+            )
+            enc = _extract_encoding(name, encoding, arr_le.dtype, np)
+            dtype_tag = enc["dtype_override"] or f"{arr_le.dtype.kind}{arr_le.dtype.itemsize}"
+            if arr_le.dtype.kind == "S" and arr_le.dtype.itemsize == 1:
+                dtype_tag = "S1"
         var_spec = {
             "name": name,
             "dims": list(vdims),
@@ -473,6 +560,8 @@ def _collect_dataset_payload(
             "quantize": enc["quantize"],
             "fill_value_le": enc["fill_value_le"],
             "packing": enc["packing"],
+            "byte_order": enc["byte_order"],
+            "complex_storage": enc["complex_storage"],
             "attrs": vattrs,
         }
         _normalize_builtin_compression(var_spec)

@@ -538,7 +538,7 @@ pub fn discover_variable_time_coordinate<'a>(
     Ok(None)
 }
 
-fn split_time_units(units: &str) -> Result<(&str, &str)> {
+pub(crate) fn split_time_units(units: &str) -> Result<(&str, &str)> {
     let trimmed = units.trim();
     let lower = trimmed.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -1689,7 +1689,7 @@ fn split_epoch_date_time(s: &str) -> (&str, Option<&str>) {
 
 /// Split a trailing timezone designator off the time-of-day field and return
 /// `(time_without_tz, offset_east_of_utc_in_nanoseconds)`.
-fn split_time_and_tz(s: &str) -> Result<(&str, i128)> {
+pub(crate) fn split_time_and_tz(s: &str) -> Result<(&str, i128)> {
     let trimmed = s.trim();
     if let Some((head, tail)) = trimmed.rsplit_once(char::is_whitespace) {
         let offset = parse_tz_suffix(tail)?;

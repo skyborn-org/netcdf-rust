@@ -1,10 +1,11 @@
-//! CF Conventions (1.0–1.12) compliance rules reusing `netcdf-reader::cf` parsers.
+//! CF Conventions (1.0–1.13) compliance rules reusing `netcdf-reader::cf` parsers.
 
 use crate::cf::axes::{identify_axis, parse_coordinates_attribute, CfAxisType};
 use crate::cf::bounds::{
     find_ancillary_variables_in_tree, find_bounds_variable_in_tree,
     find_climatology_variable_in_tree, parse_cell_methods, parse_formula_terms,
 };
+use crate::cf::cfa::{is_cfa_aggregation_variable, parse_aggregated_dimensions};
 use crate::cf::crs::{parse_grid_mapping_attr, parse_grid_mapping_checked};
 use crate::cf::dsg::DsgFeatureType;
 use crate::cf::grids::{discover_sgrid_topologies, discover_ugrid_topologies};
@@ -13,7 +14,10 @@ use crate::cf::lint::standard_names::{
 };
 use crate::cf::lint::udunits::parse_unit_with_calendar;
 use crate::cf::lint::{CfVersion, LintDiagnostic, LintLocation, LintOptions, LintReport, Severity};
-use crate::cf::time::{is_char_time_variable, parse_time_kind, CfCalendar, CfTimeKind, CfTimeUnit};
+use crate::cf::time::{
+    is_char_time_variable, parse_time_kind, split_time_and_tz, split_time_units, CfCalendar,
+    CfTimeKind, CfTimeUnit,
+};
 use crate::cf::{ancestor_group_paths, read_raw_integer_array, split_whitespace_names};
 use crate::error::Result;
 use crate::types::{NcAttrValue, NcGroup, NcType, NcVariable};
@@ -270,8 +274,8 @@ fn check_global_conventions(
             CfVersion::CF_1_0,
             Severity::Warning,
             ctx.loc("/", None, Some("Conventions")),
-            format!("global 'Conventions' value '{raw}' does not contain a supported CF-1.0..1.12 token"),
-            Some("include a token such as 'CF-1.12' in Conventions"),
+            format!("global 'Conventions' value '{raw}' does not contain a supported CF-1.0..1.13 token"),
+            Some("include a token such as 'CF-1.13' in Conventions"),
         ),
         (Some(_), Some(_)) => {}
     }
@@ -365,6 +369,8 @@ fn lint_variable(ctx: &mut LintCtx<'_>, group_path: &str, var: &NcVariable) {
     check_fill_missing_range_pack(ctx, group_path, var);
     check_quantization(ctx, group_path, &var_path, var);
     check_cell_methods(ctx, group_path, var);
+    check_cfa_aggregation(ctx, group_path, &var_path, var);
+    check_anomaly_reference_epoch(ctx, group_path, var);
 
     if ctx.opts.check_coord_monotonic && var.is_coordinate_variable() {
         check_coord_monotonicity(ctx, group_path, &var_path, var);
@@ -413,20 +419,31 @@ fn check_calendar_and_time(
     axis_type: CfAxisType,
 ) -> CfCalendar {
     let mut calendar = CfCalendar::Standard;
+    let mut is_utc_or_tai_cf113 = false;
     let has_calendar_attr = var.attribute("calendar").is_some();
     if let Some(attr) = var.attribute("calendar") {
         match attr.value.as_string() {
-            Some(raw) => match CfCalendar::parse(&raw) {
-                Ok(cal) => calendar = cal,
-                Err(err) => ctx.emit(
-                    "CF-TIME-002",
-                    CfVersion::CF_1_0,
-                    Severity::Error,
-                    ctx.loc(group_path, Some(&var.name), Some("calendar")),
-                    err.to_string(),
-                    Some("use a CF calendar such as 'standard', 'proleptic_gregorian', 'noleap', 'all_leap', '360_day', 'julian', or 'none'"),
-                ),
-            },
+            Some(raw) => {
+                let cal_norm = raw.trim().to_ascii_lowercase();
+                if matches!(cal_norm.as_str(), "utc" | "tai")
+                    && ctx.cf_version >= CfVersion::CF_1_13
+                {
+                    calendar = CfCalendar::ProlepticGregorian;
+                    is_utc_or_tai_cf113 = true;
+                } else {
+                    match CfCalendar::parse(&raw) {
+                        Ok(cal) => calendar = cal,
+                        Err(err) => ctx.emit(
+                            "CF-TIME-002",
+                            CfVersion::CF_1_0,
+                            Severity::Error,
+                            ctx.loc(group_path, Some(&var.name), Some("calendar")),
+                            err.to_string(),
+                            Some("use a CF calendar such as 'standard', 'proleptic_gregorian', 'noleap', 'all_leap', '360_day', 'julian', 'none', 'utc', or 'tai'"),
+                        ),
+                    }
+                }
+            }
             None => ctx.emit(
                 "CF-TIME-002",
                 CfVersion::CF_1_0,
@@ -458,6 +475,31 @@ fn check_calendar_and_time(
 
     if let Some(units) = units_str.as_deref() {
         if has_since {
+            if is_utc_or_tai_cf113 {
+                if let Ok((_, epoch_raw)) = split_time_units(units) {
+                    let time_part = epoch_raw
+                        .split_once('T')
+                        .or_else(|| epoch_raw.split_once('t'))
+                        .or_else(|| epoch_raw.split_once(char::is_whitespace))
+                        .map(|(_, t)| t);
+                    if let Some(tpart) = time_part {
+                        if let Ok((_, tz_nanos)) = split_time_and_tz(tpart) {
+                            if tz_nanos != 0 {
+                                ctx.emit(
+                                    "CF-TIME-004",
+                                    CfVersion::CF_1_13,
+                                    Severity::Error,
+                                    ctx.loc(group_path, Some(&var.name), Some("units")),
+                                    format!(
+                                        "CF-1.13 disallows non-zero time-zone offset in reference datetime '{epoch_raw}' for 'utc'/'tai' calendar"
+                                    ),
+                                    Some("express the reference epoch in UTC using 'Z' or '+00:00'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             match parse_time_kind(units, calendar) {
                 Ok(Some(CfTimeKind::Since(tr))) => {
                     if matches!(
@@ -1412,12 +1454,18 @@ fn check_cell_methods(ctx: &mut LintCtx<'_>, group_path: &str, var: &NcVariable)
         return;
     };
     let Some(raw) = attr.value.as_string() else {
+        let msg = match &attr.value {
+            crate::types::NcAttrValue::Strings(vals) if vals.len() > 1 => {
+                "'cell_methods' must be a single string, not a multi-element string array"
+            }
+            _ => "'cell_methods' attribute must be a string",
+        };
         ctx.emit(
             "CF-CELL-001",
             CfVersion::CF_1_0,
             Severity::Error,
             ctx.loc(group_path, Some(&var.name), Some("cell_methods")),
-            "'cell_methods' attribute must be a string",
+            msg,
             None,
         );
         return;
@@ -1445,6 +1493,118 @@ fn check_cell_methods(ctx: &mut LintCtx<'_>, group_path: &str, var: &NcVariable)
                 }
             }
         }
+    }
+}
+
+fn check_cfa_aggregation(
+    ctx: &mut LintCtx<'_>,
+    group_path: &str,
+    var_path: &str,
+    var: &NcVariable,
+) {
+    if !is_cfa_aggregation_variable(var) {
+        return;
+    }
+    if ctx.cf_version < CfVersion::CF_1_13 {
+        ctx.emit(
+            "CF-CFA-002",
+            CfVersion::CF_1_13,
+            Severity::Warning,
+            ctx.loc(group_path, Some(&var.name), Some("aggregated_dimensions")),
+            format!(
+                "CFA aggregation variables require CF-1.13+, declared CF-{}",
+                ctx.cf_version
+            ),
+            Some("upgrade Conventions to CF-1.13"),
+        );
+    }
+    if var.ndim() != 0 {
+        ctx.emit(
+            "CF-CFA-001",
+            CfVersion::CF_1_13,
+            Severity::Error,
+            ctx.loc(group_path, Some(&var.name), None),
+            format!(
+                "CF-1.13 aggregation variable '{}' must be scalar (0-D), got rank {}",
+                var.name,
+                var.ndim()
+            ),
+            None,
+        );
+    }
+    if let Some(data_attr) = var.attribute("aggregated_data") {
+        if data_attr
+            .value
+            .as_string()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            ctx.emit(
+                "CF-CFA-001",
+                CfVersion::CF_1_13,
+                Severity::Error,
+                ctx.loc(group_path, Some(&var.name), Some("aggregated_data")),
+                "'aggregated_data' attribute must be a non-empty string",
+                None,
+            );
+        }
+    }
+    if var.attribute("aggregated_dimensions").is_none() {
+        return;
+    }
+    match parse_aggregated_dimensions(var) {
+        Err(err) => ctx.emit(
+            "CF-CFA-001",
+            CfVersion::CF_1_13,
+            Severity::Error,
+            ctx.loc(group_path, Some(&var.name), Some("aggregated_dimensions")),
+            err.to_string(),
+            None,
+        ),
+        Ok(dims) => {
+            let ancestors = ancestor_group_paths(ctx.root, var_path);
+            for dname in dims {
+                let found = ancestors
+                    .iter()
+                    .any(|(_, g)| g.dimensions.iter().any(|d| d.name == dname));
+                if !found {
+                    ctx.emit(
+                        "CF-CFA-001",
+                        CfVersion::CF_1_13,
+                        Severity::Error,
+                        ctx.loc(group_path, Some(&var.name), Some("aggregated_dimensions")),
+                        format!("aggregated_dimensions references missing dimension '{dname}'"),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_anomaly_reference_epoch(ctx: &mut LintCtx<'_>, group_path: &str, var: &NcVariable) {
+    if ctx.cf_version < CfVersion::CF_1_13 {
+        return;
+    }
+    let is_ref_epoch = var
+        .attribute("standard_name")
+        .and_then(|a| a.value.as_string())
+        .is_some_and(|s| s.trim() == "reference_epoch");
+    if !is_ref_epoch {
+        return;
+    }
+    let total_elems: u64 = var.dimensions.iter().map(|d| d.size).product();
+    if total_elems != 1 {
+        ctx.emit(
+            "CF-ANOM-001",
+            CfVersion::CF_1_13,
+            Severity::Error,
+            ctx.loc(group_path, Some(&var.name), Some("standard_name")),
+            format!(
+                "CF-1.13 'reference_epoch' coordinate '{}' must have size 1 (scalar or length-1 dimension), got {total_elems}",
+                var.name
+            ),
+            None,
+        );
     }
 }
 
@@ -1598,5 +1758,148 @@ mod tests {
             split_standard_name("air_temperature status_flag extra"),
             None
         );
+    }
+
+    #[test]
+    fn cf113_parses_and_validates_utc_tai_cfa_cell_methods_and_reference_epoch() {
+        assert_eq!(CfVersion::parse("CF-1.13").unwrap(), CfVersion::CF_1_13);
+        assert_eq!(CfVersion::parse("1.13").unwrap(), CfVersion::CF_1_13);
+        assert!(CfVersion::parse("CF-1.14").is_err());
+
+        let mut opts = LintOptions::default();
+        opts.cf_version = Some(CfVersion::CF_1_13);
+        let dummy_file = NcFile::from_bytes(&build_minimal_cdf1()).unwrap();
+        fn make_ctx<'a>(
+            file: &'a NcFile,
+            root: &'a NcGroup,
+            opts: &'a LintOptions,
+            cf_version: CfVersion,
+        ) -> LintCtx<'a> {
+            LintCtx {
+                file,
+                root,
+                opts,
+                cf_version,
+                table: StandardNameTable::builtin_snapshot(),
+                diagnostics: Vec::new(),
+            }
+        }
+
+        let t_bad = make_var(
+            "time_bad",
+            NcType::Double,
+            vec![
+                NcAttribute {
+                    name: "calendar".into(),
+                    value: NcAttrValue::Chars("utc".into()),
+                },
+                NcAttribute {
+                    name: "units".into(),
+                    value: NcAttrValue::Chars("seconds since 2025-01-01T00:00:00+02:00".into()),
+                },
+            ],
+        );
+        let t_ok = make_var(
+            "time_ok",
+            NcType::Double,
+            vec![
+                NcAttribute {
+                    name: "calendar".into(),
+                    value: NcAttrValue::Chars("tai".into()),
+                },
+                NcAttribute {
+                    name: "units".into(),
+                    value: NcAttrValue::Chars("seconds since 2025-01-01T00:00:00Z".into()),
+                },
+            ],
+        );
+        let cfa_bad = make_var(
+            "agg_var",
+            NcType::Float,
+            vec![
+                NcAttribute {
+                    name: "aggregated_dimensions".into(),
+                    value: NcAttrValue::Chars("missing_dim".into()),
+                },
+                NcAttribute {
+                    name: "aggregated_data".into(),
+                    value: NcAttrValue::Chars(" ".into()),
+                },
+            ],
+        );
+        let cm_multi = make_var(
+            "tas",
+            NcType::Float,
+            vec![NcAttribute {
+                name: "cell_methods".into(),
+                value: NcAttrValue::Strings(vec!["time: mean".into(), "area: mean".into()]),
+            }],
+        );
+        let mut ref_epoch_bad = make_var(
+            "ref_epoch",
+            NcType::Double,
+            vec![NcAttribute {
+                name: "standard_name".into(),
+                value: NcAttrValue::Chars("reference_epoch".into()),
+            }],
+        );
+        ref_epoch_bad.dimensions.push(crate::types::NcDimension {
+            name: "b".into(),
+            size: 2,
+            is_unlimited: false,
+        });
+        let root = NcGroup {
+            name: "/".into(),
+            dimensions: vec![crate::types::NcDimension {
+                name: "b".into(),
+                size: 2,
+                is_unlimited: false,
+            }],
+            variables: vec![
+                t_bad.clone(),
+                t_ok.clone(),
+                cfa_bad.clone(),
+                cm_multi.clone(),
+                ref_epoch_bad.clone(),
+            ],
+            attributes: Vec::new(),
+            groups: Vec::new(),
+        };
+        let mut ctx = make_ctx(&dummy_file, &root, &opts, CfVersion::CF_1_13);
+        let _ = check_calendar_and_time(&mut ctx, "/", &t_bad, CfAxisType::T);
+        let _ = check_calendar_and_time(&mut ctx, "/", &t_ok, CfAxisType::T);
+        check_cfa_aggregation(&mut ctx, "/", "agg_var", &cfa_bad);
+        check_cell_methods(&mut ctx, "/", &cm_multi);
+        check_anomaly_reference_epoch(&mut ctx, "/", &ref_epoch_bad);
+
+        let has_rule = |id: &str, var: &str| {
+            ctx.diagnostics
+                .iter()
+                .any(|d| d.rule_id == id && d.location.variable.as_deref() == Some(var))
+        };
+        assert!(has_rule("CF-TIME-004", "time_bad"));
+        assert!(!has_rule("CF-TIME-004", "time_ok"));
+        assert!(!has_rule("CF-TIME-002", "time_ok"));
+        assert!(has_rule("CF-CFA-001", "agg_var"));
+        assert!(has_rule("CF-CELL-001", "tas"));
+        assert!(has_rule("CF-ANOM-001", "ref_epoch"));
+
+        // Verify CF-1.12 emits CF-CFA-002 warning instead of silently accepting CFA.
+        let opts12 = LintOptions::default();
+        let mut ctx12 = make_ctx(&dummy_file, &root, &opts12, CfVersion::CF_1_12);
+        check_cfa_aggregation(&mut ctx12, "/", "agg_var", &cfa_bad);
+        assert!(ctx12.diagnostics.iter().any(|d| d.rule_id == "CF-CFA-002"));
+    }
+
+    fn build_minimal_cdf1() -> Vec<u8> {
+        let mut buf = b"CDF\x01".to_vec();
+        buf.extend_from_slice(&0u32.to_be_bytes()); // numrecs
+        buf.extend_from_slice(&0u32.to_be_bytes()); // dim_list absent
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes()); // gatt_list absent
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes()); // var_list absent
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf
     }
 }

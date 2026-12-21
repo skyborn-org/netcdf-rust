@@ -1,4 +1,4 @@
-//! Pure-Rust CF Conventions (1.0–1.12) compliance linter and rule engine.
+//! Pure-Rust CF Conventions (1.0–1.13) compliance linter and rule engine.
 //!
 //! Reuses `netcdf-reader::cf` parsers (`axes`, `bounds`, `crs`, `dsg`,
 //! `grids`, `time`) with zero runtime network calls and zero data-chunk reads
@@ -18,7 +18,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::NcFile;
 
-/// CF Conventions version profile (1.0 through 1.12).
+/// CF Conventions version profile (1.0 through 1.13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CfVersion {
     pub major: u8,
@@ -39,8 +39,12 @@ impl CfVersion {
         major: 1,
         minor: 12,
     };
+    pub const CF_1_13: Self = Self {
+        major: 1,
+        minor: 13,
+    };
 
-    /// Parse a CF version string such as `"1.12"` or `"CF-1.12"`.
+    /// Parse a CF version string such as `"1.13"` or `"CF-1.13"`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let body = trimmed
@@ -49,7 +53,7 @@ impl CfVersion {
             .unwrap_or(trimmed);
         let Some((maj_s, min_s)) = body.split_once('.') else {
             return Err(Error::InvalidData(format!(
-                "invalid CF version '{raw}': expected '1.0'..'1.12'"
+                "invalid CF version '{raw}': expected '1.0'..'1.13'"
             )));
         };
         let major: u8 = maj_s
@@ -58,9 +62,9 @@ impl CfVersion {
         let minor: u8 = min_s
             .parse()
             .map_err(|_| Error::InvalidData(format!("invalid CF minor version in '{raw}'")))?;
-        if major != 1 || minor > 12 {
+        if major != 1 || minor > 13 {
             return Err(Error::InvalidData(format!(
-                "unsupported CF version '{raw}': supported range is 1.0..=1.12"
+                "unsupported CF version '{raw}': supported range is 1.0..=1.13"
             )));
         }
         Ok(Self { major, minor })
