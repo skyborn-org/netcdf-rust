@@ -38,6 +38,15 @@ use crate::{
     var_to_py_tuple,
 };
 
+fn is_nczarr_limit_msg(msg: &str) -> bool {
+    msg.contains("exceeds max_chunk_bytes")
+        || msg.contains("exceeds max_metadata_bytes")
+        || msg.contains("exceeds max_zip_entry_bytes")
+        || msg.contains("exceeds max_zip_entries")
+        || msg.contains("exceeds limit (")
+        || msg.contains("exceeds safety limit")
+}
+
 fn nczarr_err_to_py(err: netcdf_nczarr::Error) -> PyErr {
     let msg = err.to_string();
     match err {
@@ -61,6 +70,13 @@ fn nczarr_err_to_py(err: netcdf_nczarr::Error) -> PyErr {
             } else {
                 PyValueError::new_err(msg)
             }
+        }
+        netcdf_nczarr::Error::InvalidMetadata(_)
+        | netcdf_nczarr::Error::Codec(_)
+        | netcdf_nczarr::Error::InvalidArchive(_)
+            if is_nczarr_limit_msg(&msg) =>
+        {
+            ResourceLimitError::new_err(msg)
         }
         netcdf_nczarr::Error::InvalidUri(_)
         | netcdf_nczarr::Error::InvalidKey(_)
@@ -1130,6 +1146,27 @@ impl ObjectStoreAdapter for HttpZarrAdapter {
     }
 }
 
+fn build_http_zarr_limits(
+    eff_chunk: Option<usize>,
+    eff_meta: Option<usize>,
+) -> (DapLimits, DapLimits) {
+    let base_dap_limits = DapLimits::default();
+    let mut chunk_limits = base_dap_limits.clone();
+    if let Some(cap) = eff_chunk {
+        let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+        chunk_limits.max_response_bytes = chunk_limits.max_response_bytes.min(cap_u64);
+        chunk_limits.max_read_bytes = chunk_limits.max_read_bytes.min(cap_u64);
+        chunk_limits.max_chunk_bytes = chunk_limits.max_chunk_bytes.min(cap_u64);
+    }
+    let mut metadata_limits = base_dap_limits;
+    if let Some(cap) = eff_meta {
+        let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+        metadata_limits.max_response_bytes = metadata_limits.max_response_bytes.min(cap_u64);
+        metadata_limits.max_read_bytes = metadata_limits.max_read_bytes.min(cap_u64);
+    }
+    (chunk_limits, metadata_limits)
+}
+
 fn build_codec_limits(
     max_chunk_bytes: Option<usize>,
     max_metadata_bytes: Option<usize>,
@@ -1295,19 +1332,7 @@ impl NczarrDatasetHandle {
             registry: Default::default(),
             num_threads: checked_threads,
         };
-        let base_dap_limits = DapLimits::default();
-        let mut chunk_limits = base_dap_limits.clone();
-        if let Some(cap) = eff_chunk {
-            let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
-            chunk_limits.max_response_bytes = cap_u64;
-            chunk_limits.max_read_bytes = cap_u64;
-        }
-        let mut metadata_limits = base_dap_limits;
-        if let Some(cap) = eff_meta {
-            let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
-            metadata_limits.max_response_bytes = cap_u64;
-            metadata_limits.max_read_bytes = cap_u64;
-        }
+        let (chunk_limits, metadata_limits) = build_http_zarr_limits(eff_chunk, eff_meta);
         let ds = py
             .detach(move || {
                 if is_http_backend {
@@ -2189,14 +2214,17 @@ impl DapDatasetHandle {
             ));
         }
         let checksum_mode = parse_checksum_mode(dap4_checksum)?;
-        let (eff_resp, eff_read) =
+        let (eff_resp, eff_read, eff_chunk) =
             crate::security::merge_dap_limits(parsed_security, max_response_bytes, max_read_bytes);
         let mut limits = DapLimits::default();
         if let Some(v) = eff_resp {
-            limits.max_response_bytes = v;
+            limits.max_response_bytes = limits.max_response_bytes.min(v);
         }
         if let Some(v) = eff_read {
-            limits.max_read_bytes = v;
+            limits.max_read_bytes = limits.max_read_bytes.min(v);
+        }
+        if let Some(v) = eff_chunk {
+            limits.max_chunk_bytes = limits.max_chunk_bytes.min(v);
         }
         if let Some(v) = max_elements {
             limits.max_elements = v;
@@ -2608,5 +2636,53 @@ mod tests {
         assert_eq!(parse_head_content_length("k", Some("42")).ok(), Some(42));
         assert!(parse_head_content_length("k", None).is_err());
         assert!(parse_head_content_length("k", Some("abc")).is_err());
+    }
+
+    #[test]
+    fn http_zarr_and_nczarr_limits_clamp_without_raising_defaults() {
+        let base = DapLimits::default();
+        let (chunk_lim, meta_lim) =
+            build_http_zarr_limits(Some(512 * 1024 * 1024), Some(512 * 1024 * 1024));
+        assert_eq!(chunk_lim.max_response_bytes, base.max_response_bytes);
+        assert_eq!(chunk_lim.max_read_bytes, base.max_read_bytes);
+        assert_eq!(chunk_lim.max_chunk_bytes, base.max_chunk_bytes);
+        assert_eq!(meta_lim.max_response_bytes, base.max_response_bytes);
+        assert_eq!(meta_lim.max_read_bytes, base.max_read_bytes);
+
+        let (tight_chunk, tight_meta) = build_http_zarr_limits(Some(64), Some(128));
+        assert_eq!(tight_chunk.max_response_bytes, 64);
+        assert_eq!(tight_chunk.max_read_bytes, 64);
+        assert_eq!(tight_chunk.max_chunk_bytes, 64);
+        assert_eq!(tight_meta.max_response_bytes, 128);
+        assert_eq!(tight_meta.max_read_bytes, 128);
+
+        let mut sec = crate::security::PySecurityLimits::base_default();
+        sec.inner.max_total_alloc_bytes = 8;
+        assert_eq!(
+            crate::security::merge_nczarr_limits(Some(sec), None, None, None),
+            (Some(8), Some(8), Some(8))
+        );
+        assert_eq!(
+            crate::security::merge_dap_limits(Some(sec), None, None),
+            (Some(8), Some(8), Some(8))
+        );
+        assert!(is_nczarr_limit_msg(
+            "chunk (32 bytes) exceeds max_chunk_bytes (8)"
+        ));
+        assert!(is_nczarr_limit_msg(
+            "meta (17 bytes) exceeds max_metadata_bytes (8)"
+        ));
+        assert!(is_nczarr_limit_msg(
+            "ZIP entry 'a' (32 bytes) exceeds max_zip_entry_bytes (8)"
+        ));
+        assert!(is_nczarr_limit_msg(
+            "ZIP entry count 9 exceeds max_zip_entries (8)"
+        ));
+        assert!(is_nczarr_limit_msg(
+            "decompressed Blosc chunk (64 bytes) exceeds limit (8)"
+        ));
+        assert!(is_nczarr_limit_msg(
+            "Zstd frame window size exceeds safety limit"
+        ));
     }
 }

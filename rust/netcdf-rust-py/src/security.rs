@@ -64,7 +64,7 @@ where
     })?;
     T::try_from(raw)
         .map(Some)
-        .map_err(|_| PyOverflowError::new_err(format!("{name} exceeds platform usize limit")))
+        .map_err(|_| PyOverflowError::new_err(format!("{name} exceeds target integer limit")))
 }
 
 macro_rules! set_usize_field {
@@ -540,14 +540,7 @@ pub(crate) fn parse_security_arg(
     )))
 }
 
-fn tighten_opt_usize(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
-    }
-}
-
-fn tighten_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+fn tighten_opt<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, y) => x.or(y),
@@ -562,25 +555,20 @@ pub(crate) fn apply_security_opt(
     max_object_header_bytes: Option<usize>,
     max_metadata_cache_bytes: Option<usize>,
 ) {
-    if let Some(lim) = sec {
-        let eff_hdr = tighten_opt_usize(lim.max_object_header_bytes, max_object_header_bytes);
-        let eff_meta = tighten_opt_usize(lim.max_metadata_cache_bytes, max_metadata_cache_bytes);
-        opts.apply_security_and_caps(lim.inner, max_chunk_bytes, eff_hdr, eff_meta);
+    let (security_limits, eff_hdr, eff_meta) = if let Some(lim) = sec {
+        (
+            lim.inner,
+            tighten_opt(lim.max_object_header_bytes, max_object_header_bytes),
+            tighten_opt(lim.max_metadata_cache_bytes, max_metadata_cache_bytes),
+        )
     } else {
-        if let Some(cap) = max_chunk_bytes {
-            opts.max_chunk_bytes = cap;
-            opts.security_limits.max_chunk_bytes = opts
-                .security_limits
-                .max_chunk_bytes
-                .min(u64::try_from(cap).unwrap_or(u64::MAX));
-        }
-        if let Some(cap) = max_object_header_bytes {
-            opts.max_object_header_bytes = cap;
-        }
-        if max_metadata_cache_bytes.is_some() {
-            opts.max_metadata_cache_bytes = max_metadata_cache_bytes;
-        }
-    }
+        (
+            opts.security_limits,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+        )
+    };
+    opts.apply_security_and_caps(security_limits, max_chunk_bytes, eff_hdr, eff_meta);
 }
 
 /// Build `NcOpenOptions` with optional `PySecurityLimits` applied.
@@ -618,9 +606,12 @@ pub(crate) fn merge_nczarr_limits(
     let sec_alloc =
         (lim.inner.max_total_alloc_bytes != usize::MAX).then_some(lim.inner.max_total_alloc_bytes);
     (
-        tighten_opt_usize(max_chunk_bytes, sec_chunk),
-        tighten_opt_usize(max_metadata_bytes, lim.max_metadata_cache_bytes),
-        tighten_opt_usize(max_zip_entry_bytes, sec_alloc),
+        tighten_opt(tighten_opt(max_chunk_bytes, sec_chunk), sec_alloc),
+        tighten_opt(
+            tighten_opt(max_metadata_bytes, lim.max_metadata_cache_bytes),
+            sec_alloc,
+        ),
+        tighten_opt(max_zip_entry_bytes, sec_alloc),
     )
 }
 
@@ -629,16 +620,17 @@ pub(crate) fn merge_dap_limits(
     sec: Option<PySecurityLimits>,
     max_response_bytes: Option<u64>,
     max_read_bytes: Option<u64>,
-) -> (Option<u64>, Option<u64>) {
+) -> (Option<u64>, Option<u64>, Option<u64>) {
     let Some(lim) = sec else {
-        return (max_response_bytes, max_read_bytes);
+        return (max_response_bytes, max_read_bytes, None);
     };
     let sec_alloc = (lim.inner.max_total_alloc_bytes != usize::MAX)
         .then(|| u64::try_from(lim.inner.max_total_alloc_bytes).unwrap_or(u64::MAX));
     let sec_chunk = (lim.inner.max_chunk_bytes != u64::MAX).then_some(lim.inner.max_chunk_bytes);
-    let eff_resp = tighten_opt_u64(max_response_bytes, sec_alloc);
-    let eff_read = tighten_opt_u64(tighten_opt_u64(max_read_bytes, sec_alloc), sec_chunk);
-    (eff_resp, eff_read)
+    let eff_resp = tighten_opt(max_response_bytes, sec_alloc);
+    let eff_read = tighten_opt(tighten_opt(max_read_bytes, sec_alloc), sec_chunk);
+    let eff_chunk = tighten_opt(sec_alloc, sec_chunk);
+    (eff_resp, eff_read, eff_chunk)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -254,6 +254,7 @@ fn apply_security_to_scan_opts(
     sec: Option<crate::security::PySecurityLimits>,
     max_chunk_bytes: Option<usize>,
 ) {
+    let sec_set_chunk = sec.is_some_and(|lim| lim.inner.max_chunk_bytes != u64::MAX);
     if let Some(lim) = sec {
         opts.security_limits = lim.inner;
         if lim.inner.max_chunk_bytes != u64::MAX {
@@ -265,7 +266,11 @@ fn apply_security_to_scan_opts(
         opts.max_tree_depth = opts.max_tree_depth.min(lim.inner.max_group_depth);
     }
     if let Some(cap) = max_chunk_bytes {
-        opts.max_chunk_bytes = opts.max_chunk_bytes.min(cap);
+        opts.max_chunk_bytes = if sec_set_chunk {
+            opts.max_chunk_bytes.min(cap)
+        } else {
+            cap
+        };
         opts.security_limits.max_chunk_bytes = opts
             .security_limits
             .max_chunk_bytes
@@ -1490,4 +1495,27 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write_netcdf_with_encoding, m)?)?;
     m.add_function(wrap_pyfunction!(write_netcdf_bytes, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_security_to_scan_opts_preserves_explicit_large_cap_without_preset() {
+        let big = 128 * 1024 * 1024;
+        let mut opts = ScanOptions::default();
+        apply_security_to_scan_opts(&mut opts, None, Some(big));
+        assert_eq!(opts.max_chunk_bytes, big);
+        assert_eq!(u64::try_from(big), Ok(opts.security_limits.max_chunk_bytes));
+
+        let mut opts_untrusted = ScanOptions::default();
+        let untrusted = crate::security::PySecurityLimits::base_untrusted();
+        apply_security_to_scan_opts(&mut opts_untrusted, Some(untrusted), Some(big));
+        assert_eq!(opts_untrusted.max_chunk_bytes, 64 * 1024 * 1024);
+
+        let mut opts_tight = ScanOptions::default();
+        apply_security_to_scan_opts(&mut opts_tight, Some(untrusted), Some(1024));
+        assert_eq!(opts_tight.max_chunk_bytes, 1024);
+    }
 }

@@ -506,10 +506,29 @@ def test_remote_nczarr_and_dap_security_forwarding(tmp_path: Path) -> None:
         str(zdir),
         security=SecurityLimits(max_chunk_bytes=8),
     )
-    with pytest.raises(ValueError, match="max_chunk_bytes"):
+    with pytest.raises(ResourceLimitError, match="max_chunk_bytes"):
         z_lim.read_variable("temp")
 
-    with pytest.raises(ValueError, match="max_metadata_bytes"):
+    with pytest.raises(ResourceLimitError, match="max_metadata_bytes"):
+        NczarrDatasetHandle.open_directory(
+            str(zdir),
+            security=SecurityLimits(max_total_alloc_bytes=8),
+        )
+
+    zdir_big = tmp_path / "store_big.zarr"
+    wb = NczarrWriterHandle.create(str(zdir_big), format="nczarr_v2", consolidate=False)
+    wb.define_dimension("", "x", 512, is_unlimited=False)
+    wb.define_variable("", "big", "<f4", ["x"], chunk_shape=[512])
+    wb.write_variable("big", np.arange(512, dtype="<f4").tobytes())
+    wb.finish()
+    z_alloc_chunk = NczarrDatasetHandle.open_directory(
+        str(zdir_big),
+        security=SecurityLimits(max_total_alloc_bytes=1024),
+    )
+    with pytest.raises(ResourceLimitError, match="max_chunk_bytes"):
+        z_alloc_chunk.read_variable("big")
+
+    with pytest.raises(ResourceLimitError, match="max_metadata_bytes"):
         open_nczarr(str(zdir), security=SecurityLimits(max_metadata_cache_bytes=8))
 
     z_zip = tmp_path / "store.zarr.zip"
@@ -518,7 +537,7 @@ def test_remote_nczarr_and_dap_security_forwarding(tmp_path: Path) -> None:
     zw.define_variable("", "temp", "<f4", ["x"], chunk_shape=[8])
     zw.write_variable("temp", np.arange(8, dtype="<f4").tobytes())
     zw.finish()
-    with pytest.raises(ValueError, match="max_zip_entry_bytes"):
+    with pytest.raises(ResourceLimitError, match="max_zip_entry_bytes"):
         NczarrDatasetHandle.open_zip(
             str(z_zip),
             security=SecurityLimits(max_total_alloc_bytes=8),
