@@ -446,7 +446,7 @@ def test_adversarial_fixtures_across_local_mf_xarray_and_ops(tmp_path: Path) -> 
     # Custom tight limits.
     tight_attr = SecurityLimits(max_attrs_per_object=4)
     with pytest.raises(ResourceLimitError):
-        NcFileHandle.open(str(dense), security=tight_attr)
+        NcFileHandle.open(str(dense), security=tight_attr).group_metadata()
 
     tight_chunk = SecurityLimits(max_chunk_bytes=128)
     with pytest.raises(ResourceLimitError):
@@ -454,11 +454,11 @@ def test_adversarial_fixtures_across_local_mf_xarray_and_ops(tmp_path: Path) -> 
 
     tight_hdr = SecurityLimits(max_object_header_bytes=16)
     with pytest.raises(ResourceLimitError):
-        NcFileHandle.open(str(deep), security=tight_hdr)
+        NcFileHandle.open(str(deep), security=tight_hdr).group_metadata()
 
     tight_alloc = SecurityLimits(max_total_alloc_bytes=32)
     with pytest.raises(ResourceLimitError):
-        NcFileHandle.open(str(dense), security=tight_alloc)
+        NcFileHandle.open(str(bomb), security=tight_alloc).read_variable("zeros")
 
     # scan_file reports zip-bomb decompression rejection with non-zero exit code.
     scan_rep = scan_file(str(bomb), security="untrusted")
