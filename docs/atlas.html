@@ -1820,7 +1820,7 @@
         'origin.all': '全部域',
         'insp.what': '职责与解决的核心痛点',
         'insp.math': '底层机制与工程实现',
-        'insp.fullpos': 'Crate 落位与接口契约',
+        'insp.placement': 'Crate 落位与接口契约',
         'insp.code': '调用示例 / CLI 用法',
         'insp.links': '关联上下游模块（点击跳转定位）',
         'insp.upstreamDir': '上游依赖',
@@ -1878,7 +1878,7 @@
         'origin.all': 'All Domains',
         'insp.what': 'Responsibility & Engineering Pain Points Solved',
         'insp.math': 'Under-the-Hood Mechanism & Guarantees',
-        'insp.fullpos': 'Crate Placement & Interface Contract',
+        'insp.placement': 'Crate Placement & Interface Contract',
         'insp.code': 'Usage Example / CLI Invocation',
         'insp.links': 'Connected Upstream & Downstream Chambers',
         'insp.upstreamDir': 'Upstream',
@@ -1964,7 +1964,7 @@
         upstream: 'Workspace crate #1 (rust/io-guard)',
         rust: 'rust/io-guard/src/{lib,reader,fs_detect,lock,retry}.rs',
         api: 'StorageMedium, OfflineStoragePolicy, CacheAdvice, GuardedReader',
-        code: 'import netcdfx as ncr\n\nwith ncr.open("shared_model.nc", storage="file") as ds:\n    print(ncr.doctor()["zero_c_linkage"])',
+        code: 'import netcdfx as ncr\n\nwith ncr.open("shared_model.nc", storage_mode="file") as ds:\n    print(ncr.doctor()["zero_c_linkage"])',
         keywords: 'io-guard crate lock snapshot drift retry CacheAdvice pread SIGBUS'
       },
       {
@@ -1980,7 +1980,7 @@
         upstream: 'PR #284 · rust/io-guard/src/fs_detect.rs',
         rust: 'rust/io-guard/src/fs_detect.rs (probe_sysfs_medium_at, parse_macos_medium_type, parse_windows_seek_penalty)',
         api: 'StorageMedium::{SolidState, Rotational, TapeOrOffline, Unknown}, OfflineStoragePolicy',
-        code: 'import netcdfrust as ncr\n\n# Automatically adapts concurrency & prefetch to NVMe vs HDD/Tape\nmf = ncr.open_mfdataset("archive/era5_*.nc", parallel=True)',
+        code: 'import netcdfrust as ncr\n\n# Automatically adapts concurrency & prefetch to NVMe vs HDD/Tape\nmf = ncr.open_mfdataset("archive/field_*.nc", parallel=True)',
         keywords: 'StorageMedium sysfs slaves IOKit SF_DATALESS SeekPenalty SolidState Rotational TapeOrOffline HSM'
       },
       {
@@ -1996,7 +1996,7 @@
         upstream: 'Workspace crate #4 (rust/netcdf-planner)',
         rust: 'rust/netcdf-planner/src/{lib,chunk_plan,system,budget}.rs · src/netcdfrust/budget.py',
         api: 'resource_budget(max_mem="2GiB", num_threads=4, auto_stream="auto")',
-        code: 'import netcdfrust as ncr\n\nwith ncr.resource_budget(max_mem="2GiB", num_threads=4, auto_stream="auto"):\n    ncr.rechunk_netcdf("in.nc", "out.nc", chunksizes=(1, 128, 128))',
+        code: 'import netcdfrust as ncr\n\nwith ncr.resource_budget(max_mem="2GiB", num_threads=4, auto_stream="auto"):\n    ncr.rechunk_netcdf("in.nc", "out.nc", default_chunks=[1, 128, 128])',
         keywords: 'netcdf-planner crate CPU NUMA cgroup RAM resource_budget contextvars rechunk wavefront'
       },
       {
@@ -2210,7 +2210,7 @@
         upstream: 'Workspace crate #5 (rust/hdf5-reader)',
         rust: 'rust/hdf5-reader/src/',
         api: 'Hdf5File, Dataset, VirtualDataset, ChunkIndex',
-        code: '# Multi-threaded chunk decode with zero libhdf5 global mutex:\nwith xr.open_dataset("era5_4d.nc", engine="netcdf-rust") as ds:\n    slab = ds["t2m"][:, :, ::2, ::2].load()',
+        code: '# Multi-threaded chunk decode with zero libhdf5 global mutex:\nwith xr.open_dataset("grid_4d.nc", engine="netcdf-rust") as ds:\n    slab = ds["t2m"][:, :, ::2, ::2].load()',
         keywords: 'hdf5-reader crate Rayon parallel decode B-tree fractal heap VDS'
       },
       {
@@ -2314,16 +2314,16 @@
         status: 'implemented', origin: 'formats_codecs',
         titleZh: '5 种零 SIGBUS I/O 存储模式',
         titleEn: '5 Safe Storage & Memory Modes',
-        shortTag: 'auto · file (pread) · mmap · block_cache · bytes',
-        whatZh: '提供 auto、file（安全位置读 pread/seek_read 杜绝 Lustre/GPFS 并行文件系统 SIGBUS）、mmap（只读零拷贝）、block_cache（固定大小 LRU 块缓存）与 bytes（内存零拷贝）。',
-        whatEn: 'Supports auto, file (positional pread/seek_read preventing SIGBUS on Lustre/GPFS), mmap, fixed LRU block_cache, and zero-copy in-memory bytes.',
+        shortTag: 'auto · file (pread) · mmap · block_cache · in-memory bytes',
+        whatZh: '提供 auto、file（安全位置读 pread/seek_read 杜绝并行文件系统 SIGBUS）、mmap（只读零拷贝）、block_cache（固定大小 LRU 块缓存）与内存字节流零拷贝打开。',
+        whatEn: 'Supports storage_mode="auto" | "file" (positional pread/seek_read preventing SIGBUS on parallel filesystems) | "mmap" | "block_cache" (fixed LRU cache) plus in-memory bytes.',
         mathZh: '基于 FileExt::read_exact_at / pread 实现无状态偏移读取，多线程共享同一文件句柄无光标竞争。',
         mathEn: 'Stateless offset reads allow concurrent worker threads to share a single open handle without seek cursor contention.',
         upstream: 'docs/architecture.md · StorageMode',
         rust: 'rust/io-guard/src/reader.rs · rust/netcdf-core/src/storage.rs',
-        api: 'storage="auto" | "file" | "mmap" | "block_cache" | "bytes", from_owner()',
-        code: 'with ncr.open("lustre_era5.nc", storage="file") as ds:\n    pass  # Safe positional pread across parallel HPC filesystems',
-        keywords: 'storage mode pread mmap block_cache bytes from_owner SIGBUS Lustre GPFS'
+        api: 'storage_mode="auto" | "file" | "mmap" | "block_cache"',
+        code: 'with ncr.open("cluster_sample.nc", storage_mode="file") as ds:\n    pass  # Safe positional pread across parallel HPC filesystems',
+        keywords: 'storage_mode pread mmap block_cache bytes SIGBUS parallel filesystem'
       },
       {
         id: 'feat_gpu_rdma', zone: 'z2', r: 4, c: 0, span: 1,
@@ -2353,7 +2353,7 @@
         mathEn: 'Gated strictly behind StorageMedium::SolidState while Rotational/TapeOrOffline stay on sequential protection.',
         upstream: 'Explorable candidate · gates on StorageMedium::SolidState',
         rust: 'Candidate Linux backend in rust/io-guard',
-        api: 'Proposed: storage="io_uring" (Linux NVMe fast path)',
+        api: 'Proposed: storage_mode="io_uring" (Linux NVMe fast path)',
         code: '# Proposed future extension gated by StorageMedium::SolidState',
         keywords: 'io_uring async NVMe prefetch SolidState candidate explorable'
       },
@@ -2404,7 +2404,7 @@
         upstream: 'Workspace crate #11 (rust/netcdf-nczarr)',
         rust: 'rust/netcdf-nczarr/src/',
         api: 'NczarrStore, build_zarr_v3_codecs',
-        code: 'codecs = ncr.build_zarr_v3_codecs("sample.nc", variable="t2m")',
+        code: 'manifests = ncr.chunk_manifest("sample.nc", variables=["t2m"])\ncodecs = ncr.build_zarr_v3_codecs(manifests["t2m"])',
         keywords: 'netcdf-nczarr crate NCZarr Zarr v2 v3 codecs'
       },
       {
@@ -2451,8 +2451,8 @@
         mathEn: 'Enforces bounded decompression budgets per archive entry while supporting random access on Zstd Seekable frames.',
         upstream: 'rust/netcdf-reader/src/archive/',
         rust: 'rust/netcdf-reader/src/archive/{mod,zip,tar,zstd_seek}.rs',
-        api: 'ncr.open("era5.nc.zst"), ncr.open("bundle.tar.gz")',
-        code: 'with ncr.open("era5_bundle.zip") as ds:\n    print(list(ds.variables))',
+        api: 'ncr.open("sample.nc.zst"), ncr.open("bundle.tar.gz")',
+        code: 'with ncr.open("sample_bundle.zip") as ds:\n    print(list(ds.variables))',
         keywords: 'archive gz zst zip tar Zstd Seekable ZIP64 PAX USTAR decompression'
       },
       {
@@ -2532,7 +2532,7 @@
         upstream: 'rust/netcdf-ops/src/trace.rs',
         rust: 'rust/netcdf-ops/src/trace.rs · src/netcdfrust/diagnostics.py',
         api: 'with ncr.trace_io("summary") as tr: · CLI: netcdfx trace --chrome-trace io.jsonl',
-        code: 'with ncr.trace_io("summary") as tr:\n    _ = ncr.open_dataset("packed.nc")\nprint(tr.report())',
+        code: 'with ncr.trace_io("summary") as tr:\n    _ = ncr.open_dataset("packed.nc")\nprint(tr.to_dict())',
         keywords: 'trace_io telemetry chrome-trace Perfetto io.jsonl'
       },
       {
@@ -3801,7 +3801,7 @@
         + '  <p class="insp-text">' + escapeHtml(state.lang === 'zh' ? m.mathZh : m.mathEn) + '</p>'
         + '</div>'
         + '<div class="insp-sec">'
-        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.fullpos')) + '</h3>'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.placement')) + '</h3>'
         + '  <div class="kv-list">'
         + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.upstreamSrc')) + '</span><span class="kv-val">' + escapeHtml(m.upstream) + '</span></div>'
         + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.rustCrate')) + '</span><span class="kv-val">' + escapeHtml(m.rust) + '</span></div>'
