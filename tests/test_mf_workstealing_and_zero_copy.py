@@ -347,3 +347,48 @@ def test_mf_concat_respects_session_num_threads_bound(tmp_path: pathlib.Path) ->
         )
         assert explicit.plan_summary()["last_pool_threads"] == 8
         assert out.shape == (8, 4, 4)
+
+
+def test_mf_leased_nc_file_concurrent_eviction_no_deadlock(tmp_path: pathlib.Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths: list[str] = []
+    for i in range(5):
+        p = tmp_path / f"lease_{i}.nc"
+        data = np.full((2, 4, 4), float(i + 1), dtype=np.float32)
+        _write_nc4_chunked(
+            p,
+            data,
+            time_vals=np.arange(i * 2, (i + 1) * 2, dtype=np.float64),
+            chunksizes=(1, 2, 2),
+        )
+        paths.append(str(p))
+
+    with netcdfrust.PlannedSession(
+        max_mem="64 MiB",
+        alloc_cpus_override=8,
+        available_bytes_override=1024**3,
+        total_bytes_override=2 * 1024**3,
+        process_rss_bytes_override=32 * 1024**2,
+    ) as sess:
+        store = ext.MfNcStore.open(paths, max_open_files=1, num_threads=4, session=sess.raw)
+
+        def worker(tid: int) -> None:
+            for it in range(25):
+                f_idx = (tid + it) % 5
+                t0 = f_idx * 2
+                arr = np.asarray(
+                    store.read_concat_slice(
+                        "field",
+                        0,
+                        [2, 2, 2, 2, 2],
+                        [("s", t0, t0 + 2, 1), ("s", None, None, 1), ("s", None, None, 1)],
+                    )
+                )
+                assert arr.shape == (2, 4, 4)
+                assert np.all(arr == float(f_idx + 1))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(worker, tid) for tid in range(4)]
+            for fut in futs:
+                fut.result(timeout=30)

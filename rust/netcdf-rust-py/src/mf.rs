@@ -97,6 +97,7 @@ impl Drop for FdReservation {
 
 struct TrackedNcFile {
     file: Arc<NcFile>,
+    leases: AtomicUsize,
     // Declaration order guarantees `file` closes before `_slot` releases the FD slot.
     _slot: FdReservation,
 }
@@ -109,14 +110,17 @@ impl std::ops::Deref for TrackedNcFile {
 }
 
 struct LeasedNcFile {
-    inner: std::mem::ManuallyDrop<Arc<TrackedNcFile>>,
+    inner: Arc<TrackedNcFile>,
 }
 
 impl LeasedNcFile {
-    fn new(arc: Arc<TrackedNcFile>) -> Self {
-        Self {
-            inner: std::mem::ManuallyDrop::new(arc),
-        }
+    fn from_initial(arc: Arc<TrackedNcFile>) -> Self {
+        Self { inner: arc }
+    }
+
+    fn acquire(arc: Arc<TrackedNcFile>) -> Self {
+        arc.leases.fetch_add(1, Ordering::AcqRel);
+        Self { inner: arc }
     }
 
     fn file_arc(&self) -> &Arc<NcFile> {
@@ -133,13 +137,8 @@ impl std::ops::Deref for LeasedNcFile {
 
 impl Drop for LeasedNcFile {
     fn drop(&mut self) {
-        let tracker = Arc::clone(&self.inner._slot.tracker);
-        let maybe_evictable = Arc::strong_count(&self.inner) <= 2;
-        // SAFETY: `self.inner` is dropped exactly once here before notifying waiters.
-        unsafe {
-            std::mem::ManuallyDrop::drop(&mut self.inner);
-        }
-        if maybe_evictable {
+        if self.inner.leases.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let tracker = &self.inner._slot.tracker;
             let mut st = lock_unpoisoned(&tracker.state);
             st.release_epoch = st.release_epoch.wrapping_add(1);
             tracker.cv.notify_all();
@@ -188,7 +187,7 @@ impl HandleCache {
         let pos = self.lru.iter().position(|&slot_idx| {
             self.slots[slot_idx]
                 .as_ref()
-                .is_some_and(|h| Arc::strong_count(h) == 1)
+                .is_some_and(|h| h.leases.load(Ordering::Acquire) == 0)
         })?;
         let slot_idx = self.lru.remove(pos)?;
         self.slots[slot_idx].take()
@@ -215,10 +214,13 @@ impl HandleCache {
         dropped
     }
 
-    fn get(&mut self, idx: usize) -> Option<Arc<TrackedNcFile>> {
+    fn get_leased(&mut self, idx: usize) -> Option<LeasedNcFile> {
         let found = self.slots[idx].clone()?;
+        // Increment lease count while holding `MfState` lock so `evict_one_unleased`
+        // can never observe `leases == 0` for a handle about to be returned.
+        let leased = LeasedNcFile::acquire(found);
         self.touch(idx);
-        Some(found)
+        Some(leased)
     }
 }
 
@@ -915,8 +917,8 @@ impl MfNcStore {
                     guard.paths.len()
                 )));
             }
-            if let Some(h) = guard.cache.get(idx) {
-                return Ok(LeasedNcFile::new(h));
+            if let Some(leased) = guard.cache.get_leased(idx) {
+                return Ok(leased);
             }
             (guard.paths[idx].clone(), guard.generation)
         };
@@ -925,8 +927,8 @@ impl MfNcStore {
             let evicted = {
                 let mut guard = lock_unpoisoned(&self.state);
                 if guard.generation == gen {
-                    if let Some(h) = guard.cache.get(idx) {
-                        return Ok(LeasedNcFile::new(h));
+                    if let Some(leased) = guard.cache.get_leased(idx) {
+                        return Ok(leased);
                     }
                 }
                 guard.cache.evict_one_unleased()
@@ -950,6 +952,7 @@ impl MfNcStore {
         let nc_file = self.open_spec.open_file(&path)?;
         let tracked = Arc::new(TrackedNcFile {
             file: Arc::new(nc_file),
+            leases: AtomicUsize::new(1),
             _slot: reservation,
         });
         self.handles_opened_after_scan
@@ -966,7 +969,7 @@ impl MfNcStore {
             }
         };
         drop(evicted_on_insert);
-        Ok(LeasedNcFile::new(tracked))
+        Ok(LeasedNcFile::from_initial(tracked))
     }
 
     fn open_or_get_detached(&self, py: Python<'_>, idx: usize) -> PyResult<LeasedNcFile> {
@@ -2741,4 +2744,129 @@ impl MfNcStore {
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MfNcStore>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_classic_file() -> Arc<NcFile> {
+        let mut bytes = vec![0u8; 32];
+        bytes[..4].copy_from_slice(b"CDF\x01");
+        Arc::new(NcFile::from_bytes(&bytes).expect("minimal classic file"))
+    }
+
+    struct TestLeasePool {
+        tracker: Arc<FdTracker>,
+        cache: Mutex<HandleCache>,
+        dummy_file: Arc<NcFile>,
+    }
+
+    impl TestLeasePool {
+        fn new(n_files: usize, cap: usize) -> Self {
+            Self {
+                tracker: FdTracker::new(cap),
+                cache: Mutex::new(HandleCache::new(n_files, cap)),
+                dummy_file: minimal_classic_file(),
+            }
+        }
+
+        fn acquire(&self, idx: usize) -> LeasedNcFile {
+            {
+                let mut cache = lock_unpoisoned(&self.cache);
+                if let Some(leased) = cache.get_leased(idx) {
+                    return leased;
+                }
+            }
+            let reservation = loop {
+                let epoch = lock_unpoisoned(&self.tracker.state).release_epoch;
+                let evicted = {
+                    let mut cache = lock_unpoisoned(&self.cache);
+                    if let Some(leased) = cache.get_leased(idx) {
+                        return leased;
+                    }
+                    cache.evict_one_unleased()
+                };
+                let evicted_none = evicted.is_none();
+                drop(evicted);
+                let mut st = lock_unpoisoned(&self.tracker.state);
+                if st.live < self.tracker.cap {
+                    st.live += 1;
+                    if st.live > st.peak {
+                        st.peak = st.live;
+                    }
+                    break FdReservation {
+                        tracker: Arc::clone(&self.tracker),
+                    };
+                }
+                if evicted_none && st.release_epoch == epoch {
+                    drop(self.tracker.cv.wait(st).unwrap_or_else(|e| e.into_inner()));
+                }
+            };
+            let tracked = Arc::new(TrackedNcFile {
+                file: Arc::clone(&self.dummy_file),
+                leases: AtomicUsize::new(1),
+                _slot: reservation,
+            });
+            let evicted = {
+                let mut cache = lock_unpoisoned(&self.cache);
+                cache.insert(idx, Arc::clone(&tracked))
+            };
+            drop(evicted);
+            LeasedNcFile::from_initial(tracked)
+        }
+    }
+
+    #[test]
+    fn leased_nc_file_simultaneous_drop_wakes_waiter_without_deadlock() {
+        for _ in 0..256 {
+            let pool = Arc::new(TestLeasePool::new(2, 1));
+            let l1 = pool.acquire(0);
+            let l2 = pool.acquire(0);
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+
+            let b1 = Arc::clone(&barrier);
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                drop(l1);
+            });
+            let b2 = Arc::clone(&barrier);
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                drop(l2);
+            });
+            let p3 = Arc::clone(&pool);
+            let b3 = Arc::clone(&barrier);
+            let t3 = std::thread::spawn(move || {
+                b3.wait();
+                let l3 = p3.acquire(1);
+                drop(l3);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            t3.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn leased_nc_file_concurrent_stress_10000_iterations_no_deadlock() {
+        let pool = Arc::new(TestLeasePool::new(4, 1));
+        let threads: Vec<_> = (0..4)
+            .map(|tid| {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    for iter in 0..2_500 {
+                        let idx = (tid + iter) % 4;
+                        let lease = pool.acquire(idx);
+                        assert_eq!(lease.format(), netcdf_core::NcFormat::Classic);
+                        drop(lease);
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+    }
 }

@@ -608,3 +608,37 @@ def test_cli_security_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
         rc = cli.main(argv)
         captured = capsys.readouterr()
         assert rc != 0, f"expected non-zero exit for {argv}, got stdout={captured.out!r}"
+
+
+def test_vds_security_limits_caching_and_slice_skip(tmp_path: Path) -> None:
+    f0 = _write_simple_file(tmp_path / "vds_s0.nc", time_len=2)
+    f1 = _write_simple_file(tmp_path / "vds_s1.nc", time_len=2)
+    vds = tmp_path / "vds_agg.nc"
+    netcdfrust.aggregate_netcdf([str(f0), str(f1)], str(vds), dim="time", mode="virtual")
+
+    # Slicing only f0's time range must skip f1 and succeed with max_external_file_opens=1.
+    with netcdfrust.open(vds, security=SecurityLimits(max_external_file_opens=1)) as ds:
+        sub = ds.variables["temp"][0:2, :]
+        assert sub.shape == (2, 4)
+
+    # Tight max_total_alloc_bytes must reject VDS slice read with ResourceLimitError.
+    with pytest.raises(ResourceLimitError):
+        with netcdfrust.open(vds, security=SecurityLimits(max_total_alloc_bytes=8)) as ds:
+            _ = ds.variables["temp"][0:2, :]
+
+
+def test_phony_dims_propagates_resource_limit(tmp_path: Path) -> None:
+    h5py = pytest.importorskip("h5py")
+    p = tmp_path / "phony_vlen.h5"
+    with h5py.File(p, "w") as hf:
+        ds = hf.create_dataset("data", data=np.arange(4, dtype=np.int32))
+        ds.attrs["long_vlen"] = np.array(["x" * 256, "y" * 256], dtype=object)
+
+    for mode in ("sort", "access"):
+        with pytest.raises(ResourceLimitError):
+            with netcdfrust.open(
+                p,
+                phony_dims=mode,
+                security=SecurityLimits(max_total_alloc_bytes=16),
+            ) as _:
+                pass

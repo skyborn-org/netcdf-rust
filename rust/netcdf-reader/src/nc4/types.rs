@@ -42,19 +42,9 @@ pub enum ComplexKind {
 /// complex floating-point pair (`Compound` with fields `("r", f32|f64)` and
 /// `("i", f32|f64)` at contiguous offsets `0` and `4|8`).
 pub fn complex_compound_kind(dtype: &NcType) -> Option<ComplexKind> {
-    let NcType::Compound { size, fields } = dtype else {
-        return None;
-    };
-    if fields.len() != 2 {
-        return None;
-    }
-    let (r, i) = (&fields[0], &fields[1]);
-    if r.name != "r" || i.name != "i" {
-        return None;
-    }
-    match (*size, r.offset, i.offset, &r.dtype, &i.dtype) {
-        (8, 0, 4, NcType::Float, NcType::Float) => Some(ComplexKind::C64),
-        (16, 0, 8, NcType::Double, NcType::Double) => Some(ComplexKind::C128),
+    match netcdf_core::complex_compound_component_size(dtype)? {
+        4 => Some(ComplexKind::C64),
+        8 => Some(ComplexKind::C128),
         _ => None,
     }
 }
@@ -86,36 +76,8 @@ pub fn hdf5_to_nc_type(dtype: &Datatype) -> Result<NcType> {
         },
         Datatype::BFloat16 { .. } => Ok(NcType::Float),
         Datatype::Complex { component_size, .. } => match component_size {
-            2 | 4 => Ok(NcType::Compound {
-                size: 8,
-                fields: vec![
-                    NcCompoundField {
-                        name: "r".to_string(),
-                        offset: 0,
-                        dtype: NcType::Float,
-                    },
-                    NcCompoundField {
-                        name: "i".to_string(),
-                        offset: 4,
-                        dtype: NcType::Float,
-                    },
-                ],
-            }),
-            8 => Ok(NcType::Compound {
-                size: 16,
-                fields: vec![
-                    NcCompoundField {
-                        name: "r".to_string(),
-                        offset: 0,
-                        dtype: NcType::Double,
-                    },
-                    NcCompoundField {
-                        name: "i".to_string(),
-                        offset: 8,
-                        dtype: NcType::Double,
-                    },
-                ],
-            }),
+            2 | 4 => Ok(netcdf_core::nc_complex64_type()),
+            8 => Ok(netcdf_core::nc_complex128_type()),
             other => Err(Error::InvalidData(format!(
                 "unsupported HDF5 complex component size {other}"
             ))),

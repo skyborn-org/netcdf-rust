@@ -178,7 +178,8 @@ pub fn advise_mmap_open(bytes: &[u8], advice: CacheAdvice) {
             CacheAdvice::Sequential | CacheAdvice::StreamEvict => libc::MADV_SEQUENTIAL,
             CacheAdvice::Random => libc::MADV_RANDOM,
         };
-        advise_mmap_span(bytes, 0, bytes.len(), flag);
+        // SAFETY: `MADV_SEQUENTIAL` and `MADV_RANDOM` are purely advisory and do not discard pages.
+        unsafe { advise_mmap_span(bytes, 0, bytes.len(), flag) };
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -190,7 +191,8 @@ pub fn advise_mmap_open(bytes: &[u8], advice: CacheAdvice) {
 pub fn advise_mmap_prefetch(bytes: &[u8], offset: u64, len: usize) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        advise_mmap_span(bytes, offset, len, libc::MADV_WILLNEED);
+        // SAFETY: `MADV_WILLNEED` is purely advisory and does not discard or mutate pages.
+        unsafe { advise_mmap_span(bytes, offset, len, libc::MADV_WILLNEED) };
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -200,14 +202,23 @@ pub fn advise_mmap_prefetch(bytes: &[u8], offset: u64, len: usize) {
 
 /// Issue an advisory page-release hint on `offset..offset+len` of a mapping
 /// (`MADV_DONTNEED` on Linux, `MADV_FREE` on macOS).
-pub fn advise_mmap_release(bytes: &[u8], offset: u64, len: usize) {
+///
+/// # Safety
+/// `bytes` must back a read-only file-backed memory mapping (not anonymous
+/// heap, stack, or writable memory). On Linux `MADV_DONTNEED` zeroes
+/// anonymous pages and on macOS `MADV_FREE` discards dirty anonymous pages,
+/// which violates `&[u8]` immutability and corrupts memory if called on
+/// non-file-backed slices.
+pub unsafe fn advise_mmap_release(bytes: &[u8], offset: u64, len: usize) {
     #[cfg(target_os = "linux")]
     {
-        advise_mmap_span(bytes, offset, len, libc::MADV_DONTNEED);
+        // SAFETY: caller guarantees `bytes` backs a read-only file-backed mapping.
+        unsafe { advise_mmap_span(bytes, offset, len, libc::MADV_DONTNEED) };
     }
     #[cfg(target_os = "macos")]
     {
-        advise_mmap_span(bytes, offset, len, libc::MADV_FREE);
+        // SAFETY: caller guarantees `bytes` backs a read-only file-backed mapping.
+        unsafe { advise_mmap_span(bytes, offset, len, libc::MADV_FREE) };
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -268,8 +279,11 @@ fn advise_macos_rdadvise(file: &File, total_len: u64, offset: u64, len: usize) {
     }
 }
 
+/// # Safety
+/// For discarding advice (`MADV_DONTNEED` / `MADV_FREE`), `bytes` must back a
+/// read-only file-backed mapping whose contents remain immutable across the call.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn advise_mmap_span(bytes: &[u8], offset: u64, len: usize, advice: libc::c_int) {
+unsafe fn advise_mmap_span(bytes: &[u8], offset: u64, len: usize, advice: libc::c_int) {
     if len == 0 {
         return;
     }
@@ -284,13 +298,17 @@ fn advise_mmap_span(bytes: &[u8], offset: u64, len: usize, advice: libc::c_int) 
         return;
     };
     let page = page_size();
+    if page == 0 || (bytes.as_ptr() as usize) % page != 0 {
+        return;
+    }
     let aligned_start = start & !(page.saturating_sub(1));
     let aligned_len = end.saturating_sub(aligned_start);
     if aligned_len == 0 {
         return;
     }
-    // SAFETY: `aligned_start` is page-aligned and `aligned_start + aligned_len <= bytes.len()`
-    // within a live read-only mapping; these `madvise` flags are advisory and preserve content.
+    // SAFETY: `bytes.as_ptr()` and `aligned_start` are both page-aligned,
+    // `aligned_start + aligned_len <= bytes.len()`, and the caller upholds the
+    // mapping's immutability contract for `advice`.
     unsafe {
         let ptr = bytes
             .as_ptr()
@@ -331,5 +349,18 @@ mod tests {
         let page = page_size();
         assert!(page >= 512);
         assert!(page.is_power_of_two());
+    }
+
+    #[test]
+    fn advise_mmap_span_ignores_unaligned_heap_slice() {
+        let page = page_size();
+        let buf = vec![0xAAu8; page * 3];
+        // Unaligned subslice (`+1`) must be rejected by the virtual alignment guard.
+        let unaligned = &buf[1..];
+        // SAFETY: `unaligned` fails the `(as_ptr() as usize) % page == 0` guard before any `madvise`.
+        unsafe {
+            advise_mmap_release(unaligned, 0, unaligned.len());
+        }
+        assert!(buf.iter().all(|&b| b == 0xAA));
     }
 }

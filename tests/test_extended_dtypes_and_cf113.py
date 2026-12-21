@@ -423,3 +423,25 @@ def test_cf113_lint_conventions_and_utc_tai_timezone_rule(tmp_path: Path) -> Non
     rep_bad = lint_cf(str(bad_tz_path))
     rule_ids = {d["rule_id"] for d in rep_bad.to_dict()["diagnostics"]}
     assert "CF-TIME-004" in rule_ids, rep_bad.to_text()
+
+
+def test_bfloat16_fill_value_decodes_as_float_attr(tmp_path: Path) -> None:
+    import netcdfrust
+
+    out_path = tmp_path / "bf16_fill.nc"
+    data = np.array([0x3F80, 0x4000, 0x3FC0], dtype=np.uint16)
+    to_netcdf(
+        {"dims": {"n": 3}, "vars": {"x": (("n",), data)}},
+        out_path,
+        encoding={"x": {"dtype": "bfloat16", "_FillValue": 1.5}},
+    )
+    with netcdfrust.open(out_path) as ds:
+        fill = ds.variables["x"].attrs["_FillValue"]
+        assert isinstance(fill, (float, np.floating)), (
+            f"unexpected _FillValue type: {type(fill)} ({fill!r})"
+        )
+        assert float(fill) == pytest.approx(1.5)
+    with netcdfrust.Dataset(out_path, "r") as ds_compat:
+        compat_fill = ds_compat.variables["x"].getncattr("_FillValue")
+        assert isinstance(compat_fill, (float, np.floating))
+        assert float(compat_fill) == pytest.approx(1.5)

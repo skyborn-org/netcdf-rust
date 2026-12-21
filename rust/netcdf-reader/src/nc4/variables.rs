@@ -127,19 +127,25 @@ fn build_sorted_phony_dims(
     dim_id_map: &HashMap<i64, NcDimension>,
     existing_names: &HashSet<String>,
     strict: bool,
-) -> (Vec<NcDimension>, HashMap<u64, Vec<NcDimension>>) {
+) -> Result<(Vec<NcDimension>, HashMap<u64, Vec<NcDimension>>)> {
     let mut max_counts: BTreeMap<u64, usize> = BTreeMap::new();
     for ds in datasets {
-        let is_scale = dimensions::is_dimension_scale_checked(ds, strict).unwrap_or(false);
+        let is_scale = dimensions::is_dimension_scale_checked(ds, strict)?;
         if is_scale {
-            if ds.ndim() <= 1
-                || is_dimension_only_scale(ds, strict).unwrap_or(false)
-                || resolve_multidimensional_coordinate_dimensions(ds, dim_id_map).is_ok()
-            {
+            if ds.ndim() <= 1 || is_dimension_only_scale(ds, strict)? {
                 continue;
             }
-        } else if resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map).is_ok() {
-            continue;
+            match resolve_multidimensional_coordinate_dimensions(ds, dim_id_map) {
+                Ok(_) => continue,
+                Err(err) if err.is_resource_limit() => return Err(err),
+                Err(_) => {}
+            }
+        } else {
+            match resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map) {
+                Ok(_) => continue,
+                Err(err) if err.is_resource_limit() => return Err(err),
+                Err(_) => {}
+            }
         }
         if hdf5_to_nc_type(ds.dtype()).is_err() {
             continue;
@@ -168,7 +174,7 @@ fn build_sorted_phony_dims(
             entry.push(dim);
         }
     }
-    (created, by_size)
+    Ok((created, by_size))
 }
 
 fn assign_phony_dims_access(
@@ -279,7 +285,7 @@ pub(crate) fn extract_variables_and_storage(
             dim_id_map,
             &existing_names,
             strict,
-        ),
+        )?,
         _ => (Vec::new(), HashMap::new()),
     };
     let mut next_phony_id = 0usize;
@@ -402,6 +408,7 @@ fn extract_variable_with_options(
     let var_dims = if is_dim_scale && ds.ndim() > 1 {
         match resolve_multidimensional_coordinate_dimensions(ds, dim_id_map) {
             Ok(dims) => dims,
+            Err(err) if err.is_resource_limit() => return Err(err),
             Err(_) if !strict || phony_dims.is_some() => match phony_dims {
                 Some(PhonyDimsMode::Access) => {
                     assign_phony_dims_access(ds, created_phony, existing_names, next_phony_id)
@@ -418,6 +425,7 @@ fn extract_variable_with_options(
     } else {
         match resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map) {
             Ok(dims) => dims,
+            Err(err) if err.is_resource_limit() => return Err(err),
             Err(_) if phony_dims == Some(PhonyDimsMode::Access) => {
                 assign_phony_dims_access(ds, created_phony, existing_names, next_phony_id)
             }
@@ -477,12 +485,14 @@ pub(crate) fn is_dimension_only_scale(ds: &hdf5_reader::Dataset, strict: bool) -
     match ds.attribute("NAME") {
         Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
             Ok(value) => Ok(dimensions::is_dimension_without_variable_name(&value)),
+            Err(err) if err.is_resource_limit() => Err(err),
             Err(err) if strict => Err(Error::InvalidData(format!(
                 "dimension scale '{}' has unreadable NAME attribute: {err}",
                 ds.name()
             ))),
             Err(_) => Ok(false),
         },
+        Err(err) if err.is_resource_limit() => Err(err.into()),
         Err(_) => Ok(false),
     }
 }
@@ -492,16 +502,8 @@ pub(crate) fn is_dimension_only_scale(ds: &hdf5_reader::Dataset, strict: bool) -
 /// netCDF-C makes any variable named after its first dimension that dimension's scale, and a
 /// dimension scale can't carry `DIMENSION_LIST`, so it lists the ids of its dimensions in
 /// `_Netcdf4Coordinates` instead.
-fn is_h5_resource_limit(err: &hdf5_reader::error::Error) -> bool {
-    match err {
-        hdf5_reader::error::Error::ResourceLimit(_) => true,
-        hdf5_reader::error::Error::Context { source, .. } => is_h5_resource_limit(source),
-        _ => false,
-    }
-}
-
 fn preserve_resource_limit(err: hdf5_reader::error::Error, fallback: String) -> Error {
-    if is_h5_resource_limit(&err) {
+    if err.is_resource_limit() {
         Error::Hdf5(err)
     } else {
         Error::InvalidData(fallback)
@@ -624,11 +626,14 @@ pub(crate) fn resolve_dimension_scale_addresses(
         return Ok(Vec::new());
     }
 
-    let attr = ds.attribute("DIMENSION_LIST").map_err(|_| {
-        Error::InvalidData(format!(
-            "dataset '{}' is missing required DIMENSION_LIST metadata",
-            ds.name()
-        ))
+    let attr = ds.attribute("DIMENSION_LIST").map_err(|err| {
+        preserve_resource_limit(
+            err,
+            format!(
+                "dataset '{}' is missing required DIMENSION_LIST metadata",
+                ds.name()
+            ),
+        )
     })?;
     let raw_data = &attr.raw_data;
     let offset_size = group.offset_size();

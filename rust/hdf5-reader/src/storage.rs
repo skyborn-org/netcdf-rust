@@ -505,6 +505,7 @@ impl Storage for BytesStorage {
 pub struct MmapStorage {
     mmap: Arc<Mmap>,
     guards: Option<MmapGuards>,
+    file_backed_ro: bool,
 }
 
 impl MmapStorage {
@@ -512,6 +513,7 @@ impl MmapStorage {
         Self {
             mmap: Arc::new(mmap),
             guards: None,
+            file_backed_ro: false,
         }
     }
 
@@ -520,7 +522,26 @@ impl MmapStorage {
         Self {
             mmap: Arc::new(mmap),
             guards: Some(guards),
+            file_backed_ro: false,
         }
+    }
+
+    /// Wrap a verified read-only file-backed memory map created via `Mmap::map`.
+    ///
+    /// # Safety
+    /// `mmap` must back an immutable read-only file mapping (never anonymous memory),
+    /// allowing `release_range` to issue `advise_mmap_release`.
+    pub(crate) unsafe fn with_file_backed_guards(mmap: Mmap, guards: MmapGuards) -> Self {
+        Self {
+            mmap: Arc::new(mmap),
+            guards: Some(guards),
+            file_backed_ro: true,
+        }
+    }
+
+    /// Returns whether `release_range` is enabled for this read-only file-backed mapping.
+    pub fn is_file_backed_ro(&self) -> bool {
+        self.file_backed_ro
     }
 }
 
@@ -557,7 +578,12 @@ impl Storage for MmapStorage {
     }
 
     fn release_range(&self, offset: u64, len: usize) {
-        advise_mmap_release(&self.mmap, offset, len);
+        if self.file_backed_ro {
+            // SAFETY: `file_backed_ro` is only set for read-only file-backed `Mmap::map` instances.
+            unsafe {
+                advise_mmap_release(&self.mmap, offset, len);
+            }
+        }
     }
 
     fn filesystem_kind(&self) -> FilesystemKind {

@@ -245,7 +245,10 @@ pub fn open_storage_from_file(
             if policy.cache_advice != CacheAdvice::Default {
                 io_guard::advise_mmap_open(&mmap, policy.cache_advice);
             }
-            Ok(Arc::new(MmapStorage::with_guards(mmap, guards)))
+            // SAFETY: `mmap` was just created read-only from an open file via `Mmap::map`.
+            Ok(Arc::new(unsafe {
+                MmapStorage::with_file_backed_guards(mmap, guards)
+            }))
         }
         StorageMode::BlockCache => {
             let inner: DynStorage =

@@ -201,6 +201,7 @@ fn convert_attribute_value_with_meta(
 
     let read_attr = |result: hdf5_reader::error::Result<NcAttrValue>| match result {
         Ok(value) => Ok(Some((value, NcAttrMeta::default()))),
+        Err(err) if err.is_resource_limit() => Err(err.into()),
         Err(err) if strict => Err(Error::InvalidData(format!(
             "attribute '{}' could not be decoded: {err}",
             attr.name
@@ -221,12 +222,19 @@ fn convert_attribute_value_with_meta(
             _ if strict => Err(unsupported()),
             _ => Ok(None),
         },
-        Datatype::FloatingPoint { size, .. } => match size {
-            2 | 4 => read_attr(attr.read_1d::<f32>().map(NcAttrValue::Floats)),
-            8 => read_attr(attr.read_1d::<f64>().map(NcAttrValue::Doubles)),
-            _ if strict => Err(unsupported()),
-            _ => Ok(None),
-        },
+        Datatype::FloatingPoint { size: 2 | 4, .. } | Datatype::BFloat16 { .. } => {
+            read_attr(attr.read_1d::<f32>().map(NcAttrValue::Floats))
+        }
+        Datatype::FloatingPoint { size: 8, .. } => {
+            read_attr(attr.read_1d::<f64>().map(NcAttrValue::Doubles))
+        }
+        Datatype::FloatingPoint { .. } => {
+            if strict {
+                Err(unsupported())
+            } else {
+                Ok(None)
+            }
+        }
         Datatype::String {
             size,
             padding,
@@ -261,6 +269,7 @@ fn convert_attribute_value_with_meta(
                     meta,
                 ))),
                 Ok(values) => Ok(Some((NcAttrValue::Strings(values), meta))),
+                Err(err) if err.is_resource_limit() => Err(err),
                 Err(err) if strict => Err(Error::InvalidData(format!(
                     "attribute '{}' could not be decoded: {err}",
                     attr.name
@@ -287,6 +296,7 @@ fn convert_attribute_value_with_meta(
             };
             match decoded {
                 Ok(values) => Ok(Some((NcAttrValue::Strings(values), meta))),
+                Err(err) if err.is_resource_limit() => Err(err),
                 Err(err) if strict => Err(Error::InvalidData(format!(
                     "attribute '{}' could not be decoded: {err}",
                     attr.name
@@ -310,7 +320,13 @@ fn convert_attribute_value_with_meta(
                         NcAttrMeta::default(),
                     ))
                 })
-                .or_else(|err| if strict { Err(err) } else { Ok(None) })
+                .or_else(|err| {
+                    if strict || err.is_resource_limit() {
+                        Err(err)
+                    } else {
+                        Ok(None)
+                    }
+                })
         }
         _ if strict => Err(unsupported()),
         _ => Ok(None),
@@ -439,7 +455,7 @@ fn read_vlen_string_attribute_lossless(
                         &raw, padding, encoding, None,
                     )]);
                 }
-                Err(err) if strict => return Err(err),
+                Err(err) if strict || err.is_resource_limit() => return Err(err),
                 Err(_) => {}
             }
         }
@@ -667,5 +683,25 @@ mod tests {
             ValueSource::Group(&group),
         )
         .is_err());
+    }
+
+    #[test]
+    fn bfloat16_attribute_converts_to_floats() {
+        let attr = Attribute {
+            name: "_FillValue".to_string(),
+            datatype: Datatype::BFloat16 {
+                byte_order: ByteOrder::LittleEndian,
+            },
+            shape: vec![2],
+            raw_data: [0x3FC0u16, 0xC010u16] // 1.5, -2.25
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            decoded_strings: None,
+        };
+        let decoded = convert_attribute_value(&attr, crate::NcMetadataMode::Strict)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, NcAttrValue::Floats(vec![1.5, -2.25]));
     }
 }

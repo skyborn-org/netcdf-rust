@@ -242,7 +242,7 @@ fn ops_err_to_py(err: OpsError) -> PyErr {
             crate::exceptions::resource_limit_override(nc_err, &msg)
                 .unwrap_or_else(|| PyRuntimeError::new_err(msg))
         }
-        OpsError::Hdf5Reader(h5_err) if crate::exceptions::is_h5_resource_limit(h5_err) => {
+        OpsError::Hdf5Reader(h5_err) if h5_err.is_resource_limit() => {
             crate::exceptions::ResourceLimitError::new_err(err.to_string())
         }
         OpsError::InvalidOption(_)

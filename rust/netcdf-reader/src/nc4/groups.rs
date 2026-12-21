@@ -126,7 +126,7 @@ fn scan_group(
     };
 
     for dataset in &datasets {
-        let is_scale = dimensions::is_dimension_scale(dataset);
+        let is_scale = dimensions::is_dimension_scale_checked(dataset, false)?;
         if is_scale {
             *has_dimension_scale = true;
             if record_extents {
@@ -168,15 +168,17 @@ fn scan_group(
             if !max_dims.contains(&u64::MAX) {
                 continue;
             }
-            let addresses = if dimensions::is_dimension_scale(dataset) {
+            let addresses = if dimensions::is_dimension_scale_checked(dataset, false)? {
                 if dataset.ndim() == 1 {
                     vec![dataset.address()]
                 } else {
-                    let Ok(coordinates) = dataset
+                    let coordinates = match dataset
                         .attribute("_Netcdf4Coordinates")
                         .and_then(|attr| attr.read_1d::<i32>())
-                    else {
-                        continue;
+                    {
+                        Ok(coords) => coords,
+                        Err(err) if err.is_resource_limit() => return Err(err.into()),
+                        Err(_) => continue,
                     };
                     let Some(addresses) = coordinates
                         .iter()
@@ -188,11 +190,11 @@ fn scan_group(
                     addresses
                 }
             } else {
-                let Ok(addresses) = variables::resolve_dimension_scale_addresses(dataset, &group)
-                else {
-                    continue;
-                };
-                addresses
+                match variables::resolve_dimension_scale_addresses(dataset, &group) {
+                    Ok(addresses) => addresses,
+                    Err(err) if err.is_resource_limit() => return Err(err),
+                    Err(_) => continue,
+                }
             };
             for ((address, &extent), &max_dim) in
                 addresses.iter().zip(dataset.shape()).zip(max_dims)

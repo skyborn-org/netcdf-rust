@@ -32,12 +32,14 @@ pub(crate) fn is_dimension_scale_checked(ds: &hdf5_reader::Dataset, strict: bool
     match ds.attribute("CLASS") {
         Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
             Ok(value) => Ok(value == "DIMENSION_SCALE"),
+            Err(err) if err.is_resource_limit() => Err(err),
             Err(err) if strict => Err(Error::InvalidData(format!(
                 "dataset '{}' has unreadable CLASS attribute: {err}",
                 ds.name()
             ))),
             Err(_) => Ok(false),
         },
+        Err(err) if err.is_resource_limit() => Err(err.into()),
         Err(_) => Ok(false),
     }
 }
@@ -58,11 +60,14 @@ fn resolve_scale_axis(
     let Some(id) = dimid else {
         return Ok(0);
     };
-    let Ok(attr) = ds.attribute("_Netcdf4Coordinates") else {
-        return Ok(0);
+    let attr = match ds.attribute("_Netcdf4Coordinates") {
+        Ok(attr) => attr,
+        Err(err) if err.is_resource_limit() => return Err(err.into()),
+        Err(_) => return Ok(0),
     };
     let coords = match attr.read_1d::<i32>() {
         Ok(coords) => coords,
+        Err(err) if err.is_resource_limit() => return Err(err.into()),
         Err(err) if strict => {
             return Err(Error::InvalidData(format!(
                 "dimension scale '{}' has unreadable _Netcdf4Coordinates attribute: {err}",
@@ -182,6 +187,7 @@ fn extract_dimension_entry(
                     value
                 }
             }
+            Err(err) if err.is_resource_limit() => return Err(err),
             Err(err) if strict => {
                 return Err(Error::InvalidData(format!(
                     "dimension scale '{}' has unreadable NAME attribute: {err}",
@@ -190,12 +196,14 @@ fn extract_dimension_entry(
             }
             Err(_) => leaf_name(ds.name()).to_string(),
         },
+        Err(err) if err.is_resource_limit() => return Err(err.into()),
         Err(_) => leaf_name(ds.name()).to_string(),
     };
 
     let dimid = match ds.attribute("_Netcdf4Dimid") {
         Ok(attr) => match attr.read_scalar::<i32>() {
             Ok(id) => Some(id as i64),
+            Err(err) if err.is_resource_limit() => return Err(err.into()),
             Err(err) if strict => {
                 return Err(Error::InvalidData(format!(
                     "dimension scale '{}' has unreadable _Netcdf4Dimid attribute: {err}",
@@ -204,6 +212,7 @@ fn extract_dimension_entry(
             }
             Err(_) => None,
         },
+        Err(err) if err.is_resource_limit() => return Err(err.into()),
         Err(_) => None,
     };
 

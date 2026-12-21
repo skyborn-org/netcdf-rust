@@ -1456,9 +1456,9 @@ fn execute_nc4_batch(
                 let idx = if let Some(&existing) = unique_map.get(&key) {
                     existing
                 } else {
-                    let stored_len = usize::try_from(chunk.length).map_err(|_| {
-                        Error::InvalidData("chunk stored length exceeds usize".into())
-                    })?;
+                    let stored_len =
+                        ds.check_encoded_chunk_budget(chunk.length, "batch encoded chunk read")?;
+                    let _ = ds.check_decoded_chunk_budget(&manifest.chunk_shape, elem_size)?;
                     let cached = ds.lookup_cached_chunk(&chunk.offsets);
                     let new_idx = unique_chunks.len();
                     unique_chunks.push(UniqueChunkPlan {
@@ -1525,12 +1525,22 @@ fn execute_nc4_batch(
         for wave in waves {
             let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(wave.len());
             for g in &wave {
+                if g.fetch_len > nc4.hdf5.max_read_bytes() {
+                    return Err(Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(
+                        format!(
+                            "batch chunk span ({} bytes) exceeds max_read_bytes ({})",
+                            g.fetch_len,
+                            nc4.hdf5.max_read_bytes()
+                        ),
+                    )));
+                }
+                nc4.hdf5.try_reserve_alloc(g.fetch_len)?;
                 let mut b = Vec::new();
                 b.try_reserve_exact(g.fetch_len).map_err(|_| {
-                    Error::InvalidData(format!(
+                    Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(format!(
                         "cannot allocate {} bytes for batch chunk read",
                         g.fetch_len
-                    ))
+                    )))
                 })?;
                 b.resize(g.fetch_len, 0);
                 buffers.push(b);
@@ -1807,5 +1817,21 @@ mod tests {
             overflow_file.read_batch(&[ReadRequest::full("v")], BatchPolicy::default()),
             Err(Error::InvalidData(_))
         ));
+    }
+
+    #[cfg(feature = "netcdf4")]
+    #[test]
+    fn nc4_chunked_read_enforces_security_limits() {
+        let bytes = include_bytes!("../../../testdata/netcdf4/nc4_compressed.nc");
+        let probe = NcFile::from_bytes(bytes).unwrap();
+        let var_name = probe.variables().unwrap()[0].name().to_string();
+
+        let opts = crate::NcOpenOptions::default()
+            .with_security_limits(crate::SecurityLimits::untrusted().with_max_chunk_bytes(1));
+        let nc = NcFile::from_bytes_with_options(bytes, opts).unwrap();
+        let err = nc
+            .read_batch(&[ReadRequest::full(&var_name)], BatchPolicy::default())
+            .unwrap_err();
+        assert!(err.is_resource_limit(), "expected ResourceLimit, got {err}");
     }
 }

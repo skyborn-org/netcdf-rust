@@ -247,9 +247,10 @@ pub(crate) fn nc_attr_to_h5(attr: &NcAttribute) -> Result<H5AttrBuilder> {
 pub(crate) fn is_little_endian_datatype(dt: &Datatype) -> bool {
     match dt {
         Datatype::FixedPoint { size: 1, .. } => true,
-        Datatype::FixedPoint { byte_order, .. } | Datatype::FloatingPoint { byte_order, .. } => {
-            *byte_order == ByteOrder::LittleEndian
-        }
+        Datatype::FixedPoint { byte_order, .. }
+        | Datatype::FloatingPoint { byte_order, .. }
+        | Datatype::BFloat16 { byte_order }
+        | Datatype::Complex { byte_order, .. } => *byte_order == ByteOrder::LittleEndian,
         Datatype::String { .. } | Datatype::Opaque { .. } | Datatype::Reference { .. } => true,
         Datatype::Array { base, .. } | Datatype::Enum { base, .. } => {
             is_little_endian_datatype(base)

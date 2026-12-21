@@ -564,6 +564,8 @@ unsafe fn capsule_matches_name(capsule: *mut ffi::PyObject, expected: &CStr) -> 
     // SAFETY: `capsule` is a live `PyCapsule` passed by CPython during capsule finalization.
     let name_ptr = unsafe { ffi::PyCapsule_GetName(capsule) };
     if name_ptr.is_null() {
+        // SAFETY: Clear any Python error set by `PyCapsule_GetName` when name lookup fails.
+        unsafe { ffi::PyErr_Clear() };
         return false;
     }
     // SAFETY: `PyCapsule_GetName` returns a NUL-terminated C string owned by the capsule.
@@ -579,12 +581,15 @@ unsafe extern "C" fn versioned_capsule_destructor(capsule: *mut ffi::PyObject) {
         let ptr =
             unsafe { ffi::PyCapsule_GetPointer(capsule, DLPACK_VERSIONED_CAPSULE_NAME.as_ptr()) }
                 .cast::<DLManagedTensorVersioned>();
-        if !ptr.is_null() {
-            // SAFETY: `ptr` is non-null and points to a valid unconsumed `DLManagedTensorVersioned`.
-            if let Some(deleter) = unsafe { (*ptr).deleter } {
-                // SAFETY: transferring final ownership of unconsumed managed tensor to `deleter`.
-                unsafe { deleter(ptr) };
-            }
+        if ptr.is_null() {
+            // SAFETY: Clear any error set when pointer lookup fails on an invalid/consumed capsule.
+            unsafe { ffi::PyErr_Clear() };
+            return;
+        }
+        // SAFETY: `ptr` is non-null and points to a valid unconsumed `DLManagedTensorVersioned`.
+        if let Some(deleter) = unsafe { (*ptr).deleter } {
+            // SAFETY: transferring final ownership of unconsumed managed tensor to `deleter`.
+            unsafe { deleter(ptr) };
         }
     }
 }
@@ -597,12 +602,15 @@ unsafe extern "C" fn legacy_capsule_destructor(capsule: *mut ffi::PyObject) {
         // a `Box<DLManagedTensor>` allocated by `build_legacy_capsule`.
         let ptr = unsafe { ffi::PyCapsule_GetPointer(capsule, DLPACK_CAPSULE_NAME.as_ptr()) }
             .cast::<DLManagedTensor>();
-        if !ptr.is_null() {
-            // SAFETY: `ptr` is non-null and points to a valid unconsumed `DLManagedTensor`.
-            if let Some(deleter) = unsafe { (*ptr).deleter } {
-                // SAFETY: transferring final ownership of unconsumed managed tensor to `deleter`.
-                unsafe { deleter(ptr) };
-            }
+        if ptr.is_null() {
+            // SAFETY: Clear any error set when pointer lookup fails on an invalid/consumed capsule.
+            unsafe { ffi::PyErr_Clear() };
+            return;
+        }
+        // SAFETY: `ptr` is non-null and points to a valid unconsumed `DLManagedTensor`.
+        if let Some(deleter) = unsafe { (*ptr).deleter } {
+            // SAFETY: transferring final ownership of unconsumed managed tensor to `deleter`.
+            unsafe { deleter(ptr) };
         }
     }
 }

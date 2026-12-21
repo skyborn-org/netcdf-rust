@@ -602,3 +602,258 @@ fn single_file_decoupled_read_orders_spans_and_suppresses_tape_prefetch() {
     assert!(!used_coupled_pipeline);
     assert_eq!(coupled, expected);
 }
+
+#[test]
+fn coalesced_chunk_span_enforces_security_limits_before_storage_read() {
+    use hdf5_reader::SecurityLimits;
+
+    let path = fixture_path("large_chunked.h5");
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let probe_file = Hdf5File::from_bytes(&bytes).unwrap();
+    let (name, shape) = find_chunked_dataset_name(&probe_file);
+    let probe_ds = probe_file.dataset(&name).unwrap();
+    let expected = probe_ds.read_array::<i32>().unwrap();
+    let sel = SliceInfo {
+        selections: shape
+            .iter()
+            .map(|&d| SliceInfoElem::Slice {
+                start: 0,
+                end: d,
+                step: 1,
+            })
+            .collect(),
+    };
+
+    // Prepare a valid plan, then verify prepare/execute_span_into_raw/fetch_span
+    // all enforce tight max_chunk_bytes with ResourceLimit BEFORE storage.read_range.
+    let file_plan = Hdf5File::from_storage_with_options(
+        SpyStorage::single(bytes.clone()),
+        OpenOptions::default()
+            .with_chunk_cache_bytes(0)
+            .with_security_limits(SecurityLimits::untrusted()),
+    )
+    .unwrap();
+    let ds_plan = file_plan.dataset(&name).unwrap();
+    let slice_plan = ds_plan
+        .prepare_chunk_slice_plan::<i32>(
+            &sel,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+
+    let spy = SpyStorage::single(bytes.clone());
+    let file = Hdf5File::from_storage_with_options(
+        spy.clone(),
+        OpenOptions::default()
+            .with_chunk_cache_bytes(0)
+            .with_security_limits(SecurityLimits::untrusted().with_max_chunk_bytes(16)),
+    )
+    .unwrap();
+    let ds = file.dataset(&name).unwrap();
+    spy.read_log.lock().clear();
+
+    let Err(err_plan) = ds.prepare_chunk_slice_plan::<i32>(
+        &sel,
+        DEFAULT_COALESCE_MAX_GAP_BYTES,
+        DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    ) else {
+        panic!("expected ResourceLimit");
+    };
+    assert!(
+        err_plan.is_resource_limit(),
+        "expected ResourceLimit, got {err_plan}"
+    );
+    spy.read_log.lock().clear();
+
+    let mut dst = vec![0i32; expected.len()];
+    let byte_len = dst.len() * std::mem::size_of::<i32>();
+    // SAFETY: `dst` is exclusively owned and has `byte_len` writable bytes.
+    let err = unsafe {
+        slice_plan.execute_span_into_raw(
+            &ds,
+            0,
+            dst.as_mut_ptr().cast::<u8>(),
+            byte_len,
+            None,
+            None,
+        )
+    }
+    .unwrap_err();
+    assert!(err.is_resource_limit(), "expected ResourceLimit, got {err}");
+    assert!(
+        spy.read_log.lock().is_empty(),
+        "storage.read_range must not be called for oversized chunks: {:?}",
+        spy.read_log.lock()
+    );
+
+    let Err(err_fetch) = slice_plan.fetch_span(&ds, 0) else {
+        panic!("expected ResourceLimit");
+    };
+    assert!(
+        err_fetch.is_resource_limit(),
+        "expected ResourceLimit, got {err_fetch}"
+    );
+    assert!(spy.read_log.lock().is_empty());
+
+    // Valid spans under generous limits remain bit-exact and coalesced.
+    let spy_ok = SpyStorage::single(bytes);
+    let file_ok = Hdf5File::from_storage_with_options(
+        spy_ok.clone(),
+        OpenOptions::default()
+            .with_chunk_cache_bytes(0)
+            .with_security_limits(SecurityLimits::untrusted()),
+    )
+    .unwrap();
+    let ds_ok = file_ok.dataset(&name).unwrap();
+    let plan_ok = ds_ok
+        .prepare_chunk_slice_plan::<i32>(
+            &sel,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+    spy_ok.read_log.lock().clear();
+    let mut out_ok = vec![0i32; expected.len()];
+    for span_idx in 0..plan_ok.span_count() {
+        // SAFETY: `out_ok` is exclusively owned and spans write disjoint regions.
+        unsafe {
+            plan_ok
+                .execute_span_into_raw(
+                    &ds_ok,
+                    span_idx,
+                    out_ok.as_mut_ptr().cast::<u8>(),
+                    out_ok.len() * std::mem::size_of::<i32>(),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(out_ok.as_slice(), expected.as_slice().unwrap());
+    assert!(!spy_ok.read_log.lock().is_empty());
+}
+
+#[test]
+fn chunk_slice_plan_rejects_wrong_rank_and_matches_strided_col_major() {
+    let path = fixture_path("large_chunked.h5");
+    if !path.exists() {
+        return;
+    }
+    let file = Hdf5File::open(&path).unwrap();
+    let (name, shape) = find_chunked_dataset_name(&file);
+    assert!(shape.len() >= 2);
+    let ds = file.dataset(&name).unwrap();
+    let rows = shape[0].min(4) as usize;
+    let cols = shape[1].min(5) as usize;
+    let mut selections: Vec<SliceInfoElem> = vec![
+        SliceInfoElem::Slice {
+            start: 0,
+            end: rows as u64,
+            step: 1,
+        },
+        SliceInfoElem::Slice {
+            start: 0,
+            end: cols as u64,
+            step: 1,
+        },
+    ];
+    for _ in 2..shape.len() {
+        selections.push(SliceInfoElem::Slice {
+            start: 0,
+            end: 1,
+            step: 1,
+        });
+    }
+    let sel = SliceInfo { selections };
+    let ref_arr = ds.read_slice::<i32>(&sel).unwrap();
+    let slice_plan = ds
+        .prepare_chunk_slice_plan::<i32>(
+            &sel,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+
+    // Wrong rank dst_strides must return Err(InvalidData).
+    let total = rows * cols;
+    let mut col_dst = vec![0i32; total];
+    let byte_len = col_dst.len() * std::mem::size_of::<i32>();
+    // SAFETY: `col_dst` is exclusively owned and sized to `byte_len`.
+    let rank_err = unsafe {
+        slice_plan.execute_span_into_raw(
+            &ds,
+            0,
+            col_dst.as_mut_ptr().cast::<u8>(),
+            byte_len,
+            Some(&[1]),
+            None,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(rank_err, Error::InvalidData(_)));
+
+    // Column-major dst_strides across leading 2 axes (trailing dims size 1).
+    let mut col_strides = vec![1usize; shape.len()];
+    col_strides[0] = 1;
+    col_strides[1] = rows;
+    for span_idx in 0..slice_plan.span_count() {
+        // SAFETY: `col_dst` is exclusively owned and sized to `byte_len`.
+        unsafe {
+            slice_plan
+                .execute_span_into_raw(
+                    &ds,
+                    span_idx,
+                    col_dst.as_mut_ptr().cast::<u8>(),
+                    byte_len,
+                    Some(&col_strides),
+                    None,
+                )
+                .unwrap();
+        }
+    }
+    let ref_slice = ref_arr.as_slice().unwrap();
+    for r in 0..rows {
+        for c in 0..cols {
+            assert_eq!(col_dst[r + c * rows], ref_slice[r * cols + c]);
+        }
+    }
+
+    // Column-major via fetch_span + decode_prefetched_span_into_raw.
+    let mut col_pref = vec![0i32; total];
+    for span_idx in 0..slice_plan.span_count() {
+        let prefetched = slice_plan.fetch_span(&ds, span_idx).unwrap();
+        // SAFETY: `col_pref` is exclusively owned and sized to `byte_len`.
+        unsafe {
+            slice_plan
+                .decode_prefetched_span_into_raw(
+                    &ds,
+                    prefetched,
+                    col_pref.as_mut_ptr().cast::<u8>(),
+                    byte_len,
+                    Some(&col_strides),
+                    None,
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(col_pref, col_dst);
+}
+
+#[test]
+fn mmap_storage_new_is_not_file_backed_ro_and_preserves_anon_pages() {
+    let mut anon = memmap2::MmapMut::map_anon(4096).unwrap();
+    anon.fill(0x5A);
+    let ro = anon.make_read_only().unwrap();
+    let store = MmapStorage::new(ro);
+    assert!(!store.is_file_backed_ro());
+    store.release_range(0, 4096);
+    let buf = store.read_range(0, 64).unwrap();
+    assert!(buf.as_ref().iter().all(|&b| b == 0x5A));
+}

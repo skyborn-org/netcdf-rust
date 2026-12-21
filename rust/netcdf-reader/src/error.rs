@@ -63,6 +63,17 @@ impl From<hdf5_reader::error::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// Return `true` if this error represents an enforced resource limit.
+    pub fn is_resource_limit(&self) -> bool {
+        match self {
+            #[cfg(feature = "netcdf4")]
+            Error::Hdf5(err) => err.is_resource_limit(),
+            _ => false,
+        }
+    }
+}
+
 impl From<netcdf_core::Error> for Error {
     fn from(err: netcdf_core::Error) -> Self {
         match err {

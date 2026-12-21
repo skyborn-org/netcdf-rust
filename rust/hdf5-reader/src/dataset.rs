@@ -2212,6 +2212,194 @@ impl Dataset {
         self.decode_raw_data::<T>(data)
     }
 
+    /// Check an encoded chunk byte length against `max_chunk_bytes` and `SecurityLimits`.
+    pub fn check_encoded_chunk_budget(&self, raw_len: u64, context: &str) -> Result<usize> {
+        check_encoded_chunk_budget(
+            raw_len,
+            self.context.max_chunk_bytes,
+            &self.context.security_limits,
+            context,
+        )
+    }
+
+    /// Check a decoded chunk shape against `max_chunk_bytes` and `SecurityLimits`.
+    pub fn check_decoded_chunk_budget(
+        &self,
+        chunk_shape: &[u64],
+        elem_size: usize,
+    ) -> Result<usize> {
+        let (expected_len, _) =
+            check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
+        self.context
+            .security_limits
+            .check_chunk_bytes(
+                u64::try_from(expected_len).unwrap_or(u64::MAX),
+                "decoded chunk",
+            )
+            .map_err(Error::ResourceLimit)?;
+        Ok(expected_len)
+    }
+
+    #[inline]
+    pub(crate) fn chunk_cache_capacity_bytes(&self) -> usize {
+        self.chunk_cache.capacity_bytes()
+    }
+
+    #[inline]
+    pub(crate) fn reserve_alloc(&self, bytes: usize) -> Result<()> {
+        self.context
+            .security_state
+            .try_reserve_alloc(bytes, &self.context.security_limits)
+            .map_err(Error::ResourceLimit)
+    }
+
+    /// Read a hyperslab as raw on-disk element bytes without datatype conversion.
+    pub fn read_raw_slice_bytes(&self, selection: &SliceInfo) -> Result<Vec<u8>> {
+        let result: Result<Vec<u8>> = (|| {
+            let shape = &self.dataspace.dims;
+            let resolved = normalize_selection(selection, shape)?;
+            self.check_read_budget(resolved.result_elements as u64)?;
+            let elem_size = self.raw_element_size()?;
+            let result_total_bytes = checked_mul_usize(
+                resolved.result_elements,
+                elem_size,
+                "raw slice result size in bytes",
+            )?;
+            if resolved.result_elements == 0 {
+                return Ok(Vec::new());
+            }
+            if selection_covers_full_dataset(&resolved, shape) {
+                return self.read_raw_bytes();
+            }
+            match &self.layout {
+                DataLayout::Compact { data } => {
+                    self.validate_allocated_raw_data_len("compact", data.len())?;
+                    self.reserve_alloc(result_total_bytes)?;
+                    self.gather_compact_slice_bytes(data, &resolved, elem_size, result_total_bytes)
+                }
+                DataLayout::Contiguous { address, size } => {
+                    if self.external_files.is_none()
+                        && (Cursor::is_undefined_offset(*address, self.offset_size()) || *size == 0)
+                    {
+                        self.reserve_alloc(result_total_bytes)?;
+                        return self.make_output_buffer(result_total_bytes);
+                    }
+                    if self.external_files.is_none() {
+                        self.validate_allocated_raw_data_len(
+                            "contiguous",
+                            checked_usize(*size, "contiguous dataset size")?,
+                        )?;
+                    }
+                    self.reserve_alloc(result_total_bytes)?;
+                    let dataset_strides = row_major_strides(shape, "contiguous dataset stride")?;
+                    let result_dims = resolved.result_dims_with_collapsed();
+                    let result_strides = result_strides_for_dims(&result_dims)?;
+                    self.read_contiguous_slice_bytes_direct(
+                        *address,
+                        *size,
+                        &resolved,
+                        ContiguousSliceDirectLayout {
+                            dataset_strides: &dataset_strides,
+                            result_strides: &result_strides,
+                            elem_size,
+                            result_total_bytes,
+                        },
+                    )
+                }
+                DataLayout::Chunked {
+                    address,
+                    dims,
+                    chunk_indexing,
+                    ..
+                } => {
+                    if Cursor::is_undefined_offset(*address, self.offset_size()) {
+                        self.reserve_alloc(result_total_bytes)?;
+                        return self.make_output_buffer(result_total_bytes);
+                    }
+                    let prep = self.prepare_chunk_slice_read(
+                        *address,
+                        dims,
+                        chunk_indexing.as_ref(),
+                        elem_size,
+                        &resolved,
+                    )?;
+                    self.reserve_alloc(result_total_bytes)?;
+                    self.read_chunked_slice_bytes_from_prep(*address, elem_size, &resolved, &prep)
+                }
+                DataLayout::Virtual {
+                    heap_address,
+                    heap_index,
+                } => self.read_virtual_slice_raw_bytes(*heap_address, *heap_index, &resolved),
+            }
+        })();
+        result.map_err(|e| e.with_context(&self.name))
+    }
+
+    fn gather_compact_slice_bytes(
+        &self,
+        data: &[u8],
+        resolved: &ResolvedSelection,
+        elem_size: usize,
+        result_total_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let shape = &self.dataspace.dims;
+        let ndim = shape.len();
+        if ndim == 0 {
+            return Ok(data[..elem_size].to_vec());
+        }
+        let dataset_strides = row_major_strides(shape, "compact dataset stride")?;
+        let result_dims = resolved.result_dims_with_collapsed();
+        let result_strides = result_strides_for_dims(&result_dims)?;
+        let mut out = self.make_output_buffer(result_total_bytes)?;
+        let mut coords = vec![0usize; ndim];
+        for _ in 0..resolved.result_elements {
+            let mut src_elem = 0usize;
+            let mut dst_elem = 0usize;
+            for d in 0..ndim {
+                let c = coords[d];
+                let s_idx = checked_add_u64(
+                    resolved.dims[d].start,
+                    checked_mul_u64(
+                        u64::try_from(c).map_err(|_| {
+                            Error::InvalidData("compact slice coord exceeds u64".into())
+                        })?,
+                        resolved.dims[d].step,
+                        "compact slice coord",
+                    )?,
+                    "compact slice coord",
+                )?;
+                let s_idx = checked_usize(s_idx, "compact slice index")?;
+                src_elem = checked_add_usize(
+                    src_elem,
+                    checked_mul_usize(s_idx, dataset_strides[d], "compact src")?,
+                    "compact src",
+                )?;
+                dst_elem = checked_add_usize(
+                    dst_elem,
+                    checked_mul_usize(c, result_strides[d], "compact dst")?,
+                    "compact dst",
+                )?;
+            }
+            let src_start = checked_mul_usize(src_elem, elem_size, "compact src byte")?;
+            let dst_start = checked_mul_usize(dst_elem, elem_size, "compact dst byte")?;
+            let src = data
+                .get(src_start..src_start + elem_size)
+                .ok_or_else(|| Error::InvalidData("compact slice source out of bounds".into()))?;
+            let dst = out
+                .get_mut(dst_start..dst_start + elem_size)
+                .ok_or_else(|| Error::InvalidData("compact slice dst out of bounds".into()))?;
+            dst.copy_from_slice(src);
+            for d in (0..ndim).rev() {
+                coords[d] += 1;
+                if coords[d] < resolved.dims[d].count {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        Ok(out)
+    }
+
     /// Read the dataset as logical element bytes.
     ///
     /// The returned bytes are after layout handling, chunk decompression, filter
@@ -3928,6 +4116,17 @@ impl Dataset {
         entries: &[chunk_index::ChunkEntry],
         run: &[usize],
     ) -> Result<Option<(u64, crate::storage::StorageBuffer)>> {
+        for &idx in run {
+            let entry = &entries[idx];
+            if entry.size > 0 {
+                check_encoded_chunk_budget(
+                    entry.size,
+                    self.context.max_chunk_bytes,
+                    &self.context.security_limits,
+                    "encoded chunk read",
+                )?;
+            }
+        }
         let run_start_addr = entries[run[0]].address;
         let run_end_addr = run.iter().try_fold(run_start_addr, |acc, &idx| {
             let entry = &entries[idx];
@@ -3940,13 +4139,16 @@ impl Dataset {
             return Ok(None);
         };
         let span_len = checked_usize(sub_end - run_start_addr, "coalesced chunk span length")?;
-        if span_len
-            > self
-                .context
-                .max_chunk_bytes
-                .max(self.context.max_read_bytes)
-        {
+        let chunk_cap = self.context.max_chunk_bytes.min(
+            usize::try_from(self.context.security_limits.effective_max_chunk_bytes())
+                .unwrap_or(usize::MAX),
+        );
+        let span_cap = chunk_cap.min(self.context.max_read_bytes);
+        if span_len > span_cap {
             return Ok(None);
+        }
+        if !self.context.storage.is_zero_copy() {
+            self.reserve_alloc(span_len)?;
         }
         let span_buf = self.context.storage.read_range(run_start_addr, span_len)?;
         Ok(Some((run_start_addr, span_buf)))
@@ -3957,22 +4159,26 @@ impl Dataset {
         entry: &chunk_index::ChunkEntry,
         expected_len: usize,
     ) -> Result<crate::storage::StorageBuffer> {
-        let size = if entry.size > 0 {
-            check_encoded_chunk_budget(
-                entry.size,
-                self.context.max_chunk_bytes,
-                &self.context.security_limits,
-                "encoded chunk read",
-            )?
+        let raw_len = if entry.size > 0 {
+            entry.size
         } else {
-            expected_len
+            u64::try_from(expected_len).unwrap_or(u64::MAX)
         };
-        self.context.read_range_with_limit(
-            entry.address,
-            size,
+        let size = check_encoded_chunk_budget(
+            raw_len,
             self.context.max_chunk_bytes,
+            &self.context.security_limits,
             "encoded chunk read",
-        )
+        )?;
+        if !self.context.storage.is_zero_copy() {
+            self.reserve_alloc(size)?;
+        }
+        let chunk_limit = self.context.max_chunk_bytes.min(
+            usize::try_from(self.context.security_limits.effective_max_chunk_bytes())
+                .unwrap_or(usize::MAX),
+        );
+        self.context
+            .read_range_with_limit(entry.address, size, chunk_limit, "encoded chunk read")
     }
 
     fn fetch_miss_run(
@@ -4450,7 +4656,6 @@ impl Dataset {
                 .make_fill_array_from_shape::<T>(resolved.result_elements, &resolved.result_shape);
         }
 
-        let ndim = self.ndim();
         let shape = &self.dataspace.dims;
         let elem_size = self.raw_element_size()?;
 
@@ -4465,15 +4670,7 @@ impl Dataset {
             return Ok(array);
         }
 
-        let PreparedChunkSliceRead {
-            chunk_shape,
-            overlapping,
-            result_total_bytes,
-            result_strides,
-            chunk_strides,
-            use_unit_stride_fast_path,
-            fully_covered_unit_stride,
-        } = self.prepare_chunk_slice_read(
+        let prep = self.prepare_chunk_slice_read(
             index_address,
             chunk_dims,
             chunk_indexing,
@@ -4481,62 +4678,81 @@ impl Dataset {
             resolved,
         )?;
 
-        if fully_covered_unit_stride {
-            if self.can_copy_native::<T>(elem_size) {
-                let mut result_values: Vec<MaybeUninit<T>> =
-                    try_uninit_vec::<T>(resolved.result_elements)?;
-                let result_ptr = result_values.as_mut_ptr() as *mut u8;
-                let result_len = checked_mul_usize(
-                    result_values.len(),
-                    std::mem::size_of::<T>(),
-                    "typed slice result size in bytes",
-                )?;
+        if prep.fully_covered_unit_stride && self.can_copy_native::<T>(elem_size) {
+            let mut result_values: Vec<MaybeUninit<T>> =
+                try_uninit_vec::<T>(resolved.result_elements)?;
+            let result_ptr = result_values.as_mut_ptr() as *mut u8;
+            let result_len = checked_mul_usize(
+                result_values.len(),
+                std::mem::size_of::<T>(),
+                "typed slice result size in bytes",
+            )?;
 
-                self.visit_chunks(
-                    &overlapping,
-                    index_address,
-                    &chunk_shape,
-                    elem_size,
-                    |entry, chunk_data| {
-                        // SAFETY: validated chunk offsets are unique, the overlap
-                        // helper checks every range, and the output allocation
-                        // remains live for the duration of the copy.
-                        unsafe {
-                            copy_unit_stride_chunk_overlap_ptr(
-                                chunk_data,
-                                FlatBufferPtr {
-                                    ptr: result_ptr,
-                                    len: result_len,
-                                },
-                                UnitStrideCopyLayout {
-                                    chunk_offsets: &entry.offsets,
-                                    chunk_shape: &chunk_shape,
-                                    dataset_shape: shape,
-                                    resolved,
-                                    chunk_strides: &chunk_strides,
-                                    result_strides: &result_strides,
-                                    elem_size,
-                                },
-                            )
-                        }
-                    },
-                )?;
+            self.visit_chunks(
+                &prep.overlapping,
+                index_address,
+                &prep.chunk_shape,
+                elem_size,
+                |entry, chunk_data| {
+                    // SAFETY: validated chunk offsets are unique, the overlap
+                    // helper checks every range, and the output allocation
+                    // remains live for the duration of the copy.
+                    unsafe {
+                        copy_unit_stride_chunk_overlap_ptr(
+                            chunk_data,
+                            FlatBufferPtr {
+                                ptr: result_ptr,
+                                len: result_len,
+                            },
+                            UnitStrideCopyLayout {
+                                chunk_offsets: &entry.offsets,
+                                chunk_shape: &prep.chunk_shape,
+                                dataset_shape: shape,
+                                resolved,
+                                chunk_strides: &prep.chunk_strides,
+                                result_strides: &prep.result_strides,
+                                elem_size,
+                            },
+                        )
+                    }
+                },
+            )?;
 
-                // SAFETY: the fully-covered selection gate proves that the
-                // successful overlap copies initialized every result element.
-                let result_values = unsafe { assume_init_vec(result_values) };
-                return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), result_values)
-                    .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
-            }
+            // SAFETY: the fully-covered selection gate proves that the
+            // successful overlap copies initialized every result element.
+            let result_values = unsafe { assume_init_vec(result_values) };
+            return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), result_values)
+                .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
+        }
 
-            let mut result_buf = try_uninit_vec::<u8>(result_total_bytes)?;
+        let result_buf =
+            self.read_chunked_slice_bytes_from_prep(index_address, elem_size, resolved, &prep)?;
+        self.decode_buffer_with_shape::<T>(
+            &result_buf,
+            resolved.result_elements,
+            &resolved.result_shape,
+        )
+    }
+
+    fn read_chunked_slice_bytes_from_prep(
+        &self,
+        index_address: u64,
+        elem_size: usize,
+        resolved: &ResolvedSelection,
+        prep: &PreparedChunkSliceRead,
+    ) -> Result<Vec<u8>> {
+        let ndim = self.ndim();
+        let shape = &self.dataspace.dims;
+
+        if prep.fully_covered_unit_stride {
+            let mut result_buf = try_uninit_vec::<u8>(prep.result_total_bytes)?;
             let result_ptr = result_buf.as_mut_ptr() as *mut u8;
             let result_len = result_buf.len();
 
             self.visit_chunks(
-                &overlapping,
+                &prep.overlapping,
                 index_address,
-                &chunk_shape,
+                &prep.chunk_shape,
                 elem_size,
                 |entry, chunk_data| {
                     // SAFETY: validated chunk offsets are unique, the overlap
@@ -4551,11 +4767,11 @@ impl Dataset {
                             },
                             UnitStrideCopyLayout {
                                 chunk_offsets: &entry.offsets,
-                                chunk_shape: &chunk_shape,
+                                chunk_shape: &prep.chunk_shape,
                                 dataset_shape: shape,
                                 resolved,
-                                chunk_strides: &chunk_strides,
-                                result_strides: &result_strides,
+                                chunk_strides: &prep.chunk_strides,
+                                result_strides: &prep.result_strides,
                                 elem_size,
                             },
                         )
@@ -4565,32 +4781,27 @@ impl Dataset {
 
             // SAFETY: the fully-covered selection gate proves that the
             // successful overlap copies initialized every result byte.
-            let result_buf = unsafe { assume_init_u8_vec(result_buf) };
-            return self.decode_buffer_with_shape::<T>(
-                &result_buf,
-                resolved.result_elements,
-                &resolved.result_shape,
-            );
+            return Ok(unsafe { assume_init_u8_vec(result_buf) });
         }
 
-        let mut result_buf = self.make_output_buffer(result_total_bytes)?;
+        let mut result_buf = self.make_output_buffer(prep.result_total_bytes)?;
 
         // For each overlapping chunk: decompress and copy matching elements.
-        for entry in &overlapping {
+        for entry in &prep.overlapping {
             let chunk_data =
-                self.load_exact_chunk_data(entry, index_address, &chunk_shape, elem_size)?;
+                self.load_exact_chunk_data(entry, index_address, &prep.chunk_shape, elem_size)?;
 
-            if use_unit_stride_fast_path {
+            if prep.use_unit_stride_fast_path {
                 copy_unit_stride_chunk_overlap(
                     &chunk_data,
                     &mut result_buf,
                     UnitStrideCopyLayout {
                         chunk_offsets: &entry.offsets,
-                        chunk_shape: &chunk_shape,
+                        chunk_shape: &prep.chunk_shape,
                         dataset_shape: shape,
                         resolved,
-                        chunk_strides: &chunk_strides,
-                        result_strides: &result_strides,
+                        chunk_strides: &prep.chunk_strides,
+                        result_strides: &prep.result_strides,
                         elem_size,
                     },
                 )?;
@@ -4601,7 +4812,7 @@ impl Dataset {
             // within the selection.
             let dim_indices = collect_selected_chunk_indices(
                 &entry.offsets,
-                &chunk_shape,
+                &prep.chunk_shape,
                 shape,
                 resolved,
                 ndim,
@@ -4612,18 +4823,14 @@ impl Dataset {
                 &chunk_data,
                 &mut result_buf,
                 &dim_indices,
-                &chunk_strides,
-                &result_strides,
+                &prep.chunk_strides,
+                &prep.result_strides,
                 elem_size,
                 ndim,
             )?;
         }
 
-        self.decode_buffer_with_shape::<T>(
-            &result_buf,
-            resolved.result_elements,
-            &resolved.result_shape,
-        )
+        Ok(result_buf)
     }
 
     fn try_read_single_chunk_unit_stride_2d<T: H5Type>(

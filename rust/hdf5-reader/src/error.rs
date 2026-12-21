@@ -164,6 +164,15 @@ impl Error {
             source: Box::new(self),
         }
     }
+
+    /// Return `true` if this error (or its wrapped `Context` source) is [`Error::ResourceLimit`].
+    pub fn is_resource_limit(&self) -> bool {
+        match self {
+            Error::ResourceLimit(_) => true,
+            Error::Context { source, .. } => source.is_resource_limit(),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
