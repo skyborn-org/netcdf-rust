@@ -390,10 +390,10 @@ def test_adversarial_fixtures_across_local_mf_xarray_and_ops(tmp_path: Path) -> 
     with pytest.raises(ResourceLimitError):
         profile_netcdf_read(str(deep), security="untrusted")
 
-    # recover_file respects security limits (falls back cleanly or rejects).
+    # recover_file enforces security limits as well.
     rec_out = tmp_path / "rec.nc"
-    rec = recover_file(str(deep), str(rec_out), security="untrusted")
-    assert "json" in rec
+    with pytest.raises(ResourceLimitError):
+        recover_file(str(deep), str(rec_out), security="untrusted")
 
     # Zip-bomb chunk exceeds untrusted expansion ratio (64x).
     bomb_bytes = bomb.read_bytes()
@@ -433,7 +433,7 @@ def test_adversarial_fixtures_across_local_mf_xarray_and_ops(tmp_path: Path) -> 
     # Multi-file paths enforce security.
     mf_store = MfNcStore.open([str(bomb)], security="untrusted")
     with pytest.raises(ResourceLimitError):
-        mf_store.read_file_slice(0, "zeros", [(True, 0, 16384, 1)])
+        mf_store.read_file_slice(0, "zeros", [("s", 0, 16384, 1)])
 
     with compat.MFDataset([str(bomb)], security="untrusted") as mfd:
         with pytest.raises(ResourceLimitError):
@@ -528,12 +528,12 @@ def test_remote_nczarr_and_dap_security_forwarding(tmp_path: Path) -> None:
     with _SimpleDap2Server(n=8) as dap_srv:
         d_ok = open_dap(dap_srv.url, version="dap2", security="default")
         assert d_ok.read_variable("temp").shape == (8,)
-        d_lim = DapDatasetHandle.open(
-            dap_srv.url,
-            version="dap2",
-            security=SecurityLimits(max_total_alloc_bytes=8),
-        )
         with pytest.raises(ResourceLimitError):
+            d_lim = DapDatasetHandle.open(
+                dap_srv.url,
+                version="dap2",
+                security=SecurityLimits(max_total_alloc_bytes=8),
+            )
             d_lim.read_variable("temp")
 
 
