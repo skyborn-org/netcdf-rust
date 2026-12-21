@@ -179,6 +179,15 @@ pub(crate) fn is_h5_resource_limit(err: &netcdf_reader::hdf5_error::Error) -> bo
     }
 }
 
+pub(crate) fn h5_err_to_limit_or_runtime(err: &netcdf_reader::hdf5_error::Error) -> PyErr {
+    let msg = err.to_string();
+    if is_h5_resource_limit(err) {
+        ResourceLimitError::new_err(msg)
+    } else {
+        PyRuntimeError::new_err(msg)
+    }
+}
+
 pub(crate) fn resource_limit_override(err: &NcError, msg: &str) -> Option<PyErr> {
     match err {
         NcError::Hdf5(h5_err) if is_h5_resource_limit(h5_err) => {

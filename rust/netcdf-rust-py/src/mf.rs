@@ -568,7 +568,7 @@ where
             )
         };
         plan.fill_uninit_slice(dst, parallel)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            .map_err(|e| crate::exceptions::h5_err_to_limit_or_runtime(&e))
     }
 
     fn fill_slice_default<T: Copy + Default>(
@@ -1430,9 +1430,10 @@ impl MfNcStore {
                                     job_idx, span_idx, ..
                                 } => match &jobs[job_idx] {
                                     WaveJobKind::Chunked { dataset, plan, .. } => {
-                                        let prefetched = plan
-                                            .fetch_span(dataset, span_idx)
-                                            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                                        let prefetched =
+                                            plan.fetch_span(dataset, span_idx).map_err(|e| {
+                                                crate::exceptions::h5_err_to_limit_or_runtime(&e)
+                                            })?;
                                         let bytes = prefetched.total_bytes();
                                         Ok(Some(((job_idx, prefetched), bytes)))
                                     }
@@ -1466,7 +1467,7 @@ impl MfNcStore {
                                         target.remap,
                                     )
                                 }
-                                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                                .map_err(|e| crate::exceptions::h5_err_to_limit_or_runtime(&e))?;
                             }
                             Ok(())
                         },
@@ -1497,7 +1498,7 @@ impl MfNcStore {
                                             target.remap,
                                         )
                                     }
-                                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                                    .map_err(|e| crate::exceptions::h5_err_to_limit_or_runtime(&e))
                                 }
                                 _ => Ok(()),
                             },
