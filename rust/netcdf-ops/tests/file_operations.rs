@@ -623,3 +623,76 @@ fn ops_preserve_empty_nested_subgroups() {
         );
     }
 }
+
+#[test]
+fn ops_history_entry_and_basename_sanitization() {
+    use netcdf_ops::{rechunk_netcdf, RechunkOptions};
+
+    let dir = TempDir::new().unwrap();
+    let nested = dir.path().join("private_dir").join("sub_dir");
+    std::fs::create_dir_all(&nested).unwrap();
+    let src = nested.join("sample_src.nc");
+    write_nc4_monthly_file(&src, 0, 4, 4, 4, 2);
+
+    let sub_out = dir.path().join("sub_hist.nc");
+    subset_netcdf(
+        &src,
+        &sub_out,
+        &SubsetOptions {
+            append_history: true,
+            ..SubsetOptions::default()
+        },
+    )
+    .unwrap();
+    let sub_nc = NcFile::open(&sub_out).unwrap();
+    assert_eq!(
+        sub_nc
+            .global_attribute("history")
+            .unwrap()
+            .value
+            .as_string()
+            .as_deref(),
+        Some("netcdfrust subset sample_src.nc")
+    );
+
+    let conv_out = dir.path().join("conv_hist.nc");
+    let mut conv_opts = ConvertOptions::new(NcWriteFormat::Nc4);
+    conv_opts.append_history = true;
+    convert_netcdf_kind(&src, &conv_out, &conv_opts).unwrap();
+    let conv_nc = NcFile::open(&conv_out).unwrap();
+    let conv_h = conv_nc
+        .global_attribute("history")
+        .unwrap()
+        .value
+        .as_string()
+        .unwrap();
+    assert!(
+        conv_h.ends_with("sample_src.nc"),
+        "unexpected history: {conv_h}"
+    );
+    assert!(!conv_h.contains("private_dir"), "dir leaked: {conv_h}");
+
+    let rch_out = dir.path().join("rch_hist.nc");
+    let default_ropts = RechunkOptions::default();
+    assert!(!default_ropts.append_history);
+    assert!(default_ropts.history_entry.is_none());
+    let ropts = RechunkOptions {
+        default_chunks: Some(vec![2, 4, 4]),
+        append_history: true,
+        history_entry: Some(
+            "2026-12-21T00:00:00Z: ncx rechunk sample_src.nc -o rch_hist.nc".into(),
+        ),
+        ..RechunkOptions::default()
+    };
+    rechunk_netcdf(&src, &rch_out, &ropts).unwrap();
+    let rch_nc = NcFile::open(&rch_out).unwrap();
+    assert_eq!(
+        rch_nc
+            .global_attribute("history")
+            .unwrap()
+            .value
+            .as_string()
+            .as_deref(),
+        Some("2026-12-21T00:00:00Z: ncx rechunk sample_src.nc -o rch_hist.nc")
+    );
+}

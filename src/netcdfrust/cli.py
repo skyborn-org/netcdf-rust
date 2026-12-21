@@ -641,6 +641,9 @@ def _build_parser() -> argparse.ArgumentParser:
     info_parser.add_argument("path", help="Path to the NetCDF file.")
     info_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     info_parser.add_argument("--values", action="store_true", help="Compute summary statistics per variable.")
+    info_parser.add_argument("--plain", action="store_true", help="Render plain ASCII output without ANSI color or Unicode box borders.")
+    info_parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output.")
+    info_parser.add_argument("--width", type=int, default=None, help="Override terminal width in columns.")
     info_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     info_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
     _add_security_args(info_parser)
@@ -678,6 +681,7 @@ def _build_parser() -> argparse.ArgumentParser:
     copy_parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     copy_parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter.")
     copy_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    copy_parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     copy_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
     copy_parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
     _add_security_args(copy_parser)
@@ -730,6 +734,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     dump_parser.add_argument(
         "-tc",
+        "-ct",
         dest="iso_times_coords",
         action="store_true",
         help="Format coordinate CF times as ISO-8601 (equivalent to -t -c).",
@@ -800,6 +805,7 @@ def _build_parser() -> argparse.ArgumentParser:
     repack_parser.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
     repack_parser.add_argument("--temp-dir", default=None, help="Explicit staging directory for streaming rechunk.")
     repack_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    repack_parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     repack_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
     repack_parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_security_args(repack_parser)
@@ -833,7 +839,8 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     cat_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     cat_p.add_argument("--dim", default="time", help="Aggregation dimension name.")
     cat_p.add_argument("--mode", choices=("record", "new_dim"), default="record", help="Concatenation mode.")
-    cat_p.add_argument("--append-history", action="store_true", help="Append provenance to history attribute.")
+    cat_p.add_argument("--append-history", action="store_true", help="Append provenance to history attribute (enabled by default).")
+    cat_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     cat_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     cat_p.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
     cat_p.add_argument("--dry-run", action="store_true", help="Print planned copy-vs-recode report without writing.")
@@ -849,6 +856,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     sub_p.add_argument("--mk-rec-dmn", dest="make_unlimited", action="append", default=[], help="Convert fixed dim to unlimited.")
     sub_p.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert all unlimited dims to fixed.")
     sub_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    sub_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     sub_p.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
     _add_security_args(sub_p)
 
@@ -862,6 +870,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     conv_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     conv_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
     conv_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    conv_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     conv_p.add_argument("--dry-run", action="store_true", help="Print plan and compression ratio without writing.")
     _add_security_args(conv_p)
 
@@ -875,6 +884,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rch_p.add_argument("-s", "--shuffle", action="store_true", help="Enable shuffle filter.")
     rch_p.add_argument("--fletcher32", action="store_true", help="Enable Fletcher-32 filter.")
     rch_p.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
+    rch_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     rch_p.add_argument("--dry-run", action="store_true", help="Print stage plan without writing.")
     _add_security_args(rch_p)
 
@@ -900,6 +910,174 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     _add_security_args(tr_p)
 
 
+_KNOWN_COMMANDS = frozenset(
+    {
+        "info",
+        "stats",
+        "validate",
+        "copy",
+        "export-parquet",
+        "capabilities",
+        "diff",
+        "compare",
+        "cf-check",
+        "catalog",
+        "dump",
+        "gen",
+        "doctor",
+        "repack",
+        "cat",
+        "subset",
+        "convert",
+        "rechunk",
+        "scan",
+        "recover",
+        "trace",
+    }
+)
+_TRANSFORM_COMMANDS = frozenset({"cat", "subset", "convert", "rechunk", "copy", "repack"})
+_NCDUMP_SHORTCUT_BOOL_FLAGS = frozenset(
+    {"-c", "--coords", "-k", "--kind", "-s", "--special", "-x", "--ncml", "-t", "--iso-times", "-tc", "-ct"}
+)
+_NCDUMP_SHORTCUT_VAL_FLAGS = frozenset(
+    {"-v", "--vars", "-g", "--groups", "-p", "--precision", "-l", "--line-length", "-b", "--brief", "-f", "--full"}
+)
+_SHARED_VAL_FLAGS = frozenset(
+    {
+        "-o",
+        "--output",
+        "--group",
+        "--width",
+        "--color",
+        "--max-chunk-bytes",
+        "--max-object-header-bytes",
+        "--max-metadata-cache-bytes",
+        "--max-total-alloc-bytes",
+        "--max-external-file-opens",
+        "--max-filter-expansion-ratio",
+    }
+)
+_PATH_VALUE_FLAGS = frozenset({"-o", "--output", "--temp-dir", "--report"})
+_NONPATH_VALUE_FLAGS = frozenset(
+    {
+        "--dim",
+        "--mode",
+        "-v",
+        "--vars",
+        "-g",
+        "--groups",
+        "-d",
+        "--fix-rec-dmn",
+        "--mk-rec-dmn",
+        "-k",
+        "--kind",
+        "-c",
+        "--chunks",
+        "--deflate",
+        "--jobs",
+        "--max-mem",
+        "--max-chunk-bytes",
+        "--max-object-header-bytes",
+        "--max-metadata-cache-bytes",
+        "--max-total-alloc-bytes",
+        "--max-external-file-opens",
+        "--max-filter-expansion-ratio",
+    }
+)
+
+
+def _rewrite_shortcut_argv(argv: list[str]) -> list[str]:
+    if not argv:
+        return argv
+    first = argv[0]
+    if first in _KNOWN_COMMANDS or "--help" in argv or first == "--version" or argv == ["-h"]:
+        return argv
+    has_ncdump_flag = False
+    has_dash_h = False
+    has_positional = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            if i + 1 < len(argv):
+                has_positional = True
+            break
+        if tok == "-h":
+            has_dash_h = True
+            i += 1
+            continue
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in _NCDUMP_SHORTCUT_BOOL_FLAGS:
+            has_ncdump_flag = True
+            i += 1
+            continue
+        if flag_name in _NCDUMP_SHORTCUT_VAL_FLAGS:
+            has_ncdump_flag = True
+            i += 1 if "=" in tok else 2
+            continue
+        if flag_name in _SHARED_VAL_FLAGS:
+            i += 1 if "=" in tok else 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        has_positional = True
+        i += 1
+    if has_ncdump_flag or (has_dash_h and has_positional):
+        return ["dump", *argv]
+    if has_positional:
+        return ["info", *argv]
+    return argv
+
+
+def _sanitize_history_path(raw: str) -> str:
+    cleaned = raw.split("#", 1)[0].split("?", 1)[0].rstrip("/\\")
+    if not cleaned:
+        return raw
+    return cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
+def _build_cli_history_entry(subcommand: str, sub_argv: list[str]) -> str:
+    from .write import _utc_iso_timestamp
+
+    sanitized: list[str] = []
+    i = 0
+    while i < len(sub_argv):
+        tok = sub_argv[i]
+        if tok in ("--no-history", "--append-history"):
+            i += 1
+            continue
+        flag_name, has_eq, eq_val = tok.partition("=")
+        if flag_name in _PATH_VALUE_FLAGS:
+            if has_eq:
+                sanitized.append(f"{flag_name}={_sanitize_history_path(eq_val)}")
+                i += 1
+            else:
+                sanitized.append(tok)
+                if i + 1 < len(sub_argv):
+                    sanitized.append(_sanitize_history_path(sub_argv[i + 1]))
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if flag_name in _NONPATH_VALUE_FLAGS:
+            sanitized.append(tok)
+            if not has_eq and i + 1 < len(sub_argv):
+                sanitized.append(sub_argv[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-"):
+            sanitized.append(tok)
+            i += 1
+            continue
+        sanitized.append(_sanitize_history_path(tok))
+        i += 1
+    cmd_tail = " ".join([subcommand, *sanitized]) if sanitized else subcommand
+    return f"{_utc_iso_timestamp()}: ncx {cmd_tail}"
+
+
 def _cmd_ops(args: argparse.Namespace) -> int:
     from ._netcdfrust_rs import (
         concat_netcdf,
@@ -912,13 +1090,16 @@ def _cmd_ops(args: argparse.Namespace) -> int:
     )
 
     sec = _security_from_args(args)
+    append_hist = not bool(getattr(args, "no_history", False))
+    hist_entry = getattr(args, "_cli_history_entry", None) if append_hist else None
     if args.command == "cat":
         rep = concat_netcdf(
             args.inputs,
             args.output,
             dim=args.dim,
             mode=args.mode,
-            append_history=args.append_history,
+            append_history=append_hist,
+            history_entry=hist_entry,
             jobs=args.jobs,
             max_mem_bytes=args.max_mem,
             dry_run=args.dry_run,
@@ -935,6 +1116,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
                 variables=_parse_csv(args.variables),
                 groups=_parse_csv(args.groups),
                 hyperslab=slabs,
+                history_entry=hist_entry,
                 dry_run=args.dry_run,
                 security=sec,
             )
@@ -949,6 +1131,8 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             fix_unlimited=args.fix_unlimited or None,
             make_unlimited=args.make_unlimited or None,
             fix_all_unlimited=args.fix_all_unlimited,
+            append_history=append_hist,
+            history_entry=hist_entry,
             jobs=args.jobs,
             dry_run=args.dry_run,
             security=sec,
@@ -965,6 +1149,8 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             deflate_level=args.deflate,
             shuffle=args.shuffle,
             fletcher32=args.fletcher32,
+            append_history=append_hist,
+            history_entry=hist_entry,
             jobs=args.jobs,
             dry_run=args.dry_run,
             security=sec,
@@ -982,6 +1168,8 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             shuffle=args.shuffle,
             fletcher32=args.fletcher32,
             format=args.format,
+            append_history=append_hist,
+            history_entry=hist_entry,
             dry_run=args.dry_run,
             security=sec,
         )
@@ -1016,7 +1204,80 @@ def _cmd_ops(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_byte_size(num_bytes: int) -> str:
+    val = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _describe_var_storage(var: Any) -> str:
+    parts: list[str] = []
+    chunk_fn = getattr(var, "chunking", None)
+    if callable(chunk_fn):
+        try:
+            chunks = chunk_fn()
+            if isinstance(chunks, list):
+                parts.append(f"chunked [{', '.join(str(c) for c in chunks)}]")
+            elif chunks:
+                parts.append(str(chunks))
+        except Exception:
+            pass
+    filt_fn = getattr(var, "filters", None)
+    if callable(filt_fn):
+        try:
+            filters = filt_fn()
+            if filters:
+                f_names: list[str] = []
+                for flt in filters:
+                    fname = str(flt.get("name") or f"id={flt.get('id')}")
+                    if "level" in flt and flt["level"] is not None:
+                        f_names.append(f"{fname}({flt['level']})")
+                    else:
+                        f_names.append(fname)
+                parts.append("+".join(f_names))
+        except Exception:
+            pass
+    return " | ".join(parts) if parts else "contiguous"
+
+
+def _format_attr_value(val: Any) -> str:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    if hasattr(val, "tolist") and not isinstance(val, (str, bytes)):
+        return repr(val.tolist())
+    return str(val)
+
+
+def _format_var_attrs(attrs: dict[str, Any]) -> str:
+    if not attrs:
+        return ""
+    priority = ("units", "long_name", "standard_name", "calendar", "_FillValue")
+    ordered_keys = [k for k in priority if k in attrs] + [k for k in attrs if k not in priority]
+    return " | ".join(f"{k}={_format_attr_value(attrs[k])}" for k in ordered_keys)
+
+
+def _build_group_tree_nodes(group_map: dict[str, Any]) -> tuple[list[Any], int]:
+    from ._console import Text, TreeNode
+
+    nodes: list[TreeNode] = []
+    total = 0
+    for name, grp in group_map.items():
+        total += 1
+        children, sub_count = _build_group_tree_nodes(getattr(grp, "groups", {}))
+        total += sub_count
+        lbl = Text(f"/{name}", "group").append(
+            f"  dims={len(grp.dimensions)}, vars={len(grp.variables)}, attrs={len(grp.attrs)}",
+            "dim",
+        )
+        nodes.append(TreeNode(lbl, children))
+    return nodes, total
+
+
 def _cmd_info(args: argparse.Namespace) -> int:
+    from ._console import Column, Console, Panel, Table, Text, Tree
     from .dataset import open as open_nc
 
     with open_nc(args.path, group=args.group, security=_security_from_args(args)) as ds:
@@ -1028,46 +1289,209 @@ def _cmd_info(args: argparse.Namespace) -> int:
             name: int(dim.size) for name, dim in ds.dimensions.items() if dim.isunlimited()
         }
         vars_info: dict[str, dict[str, Any]] = {}
+        aux_coords: set[str] = set()
+        for var in ds.variables.values():
+            coord_attr = getattr(var, "attrs", {}).get("coordinates")
+            if isinstance(coord_attr, str):
+                aux_coords.update(coord_attr.split())
+
         for name, var in ds.variables.items():
             entry: dict[str, Any] = {
                 "dimensions": list(var.dimensions),
                 "dtype": str(var.dtype),
                 "shape": [int(d) for d in var.shape],
+                "storage": _describe_var_storage(var),
+                "attrs": dict(getattr(var, "attrs", {}) or {}),
+                "is_coord": (len(var.dimensions) == 1 and var.dimensions[0] == name) or (name in aux_coords),
             }
             if args.values:
                 entry["stats"] = _compute_var_stats(ds, name)
             vars_info[name] = entry
         groups_list = list(ds.groups)
+        group_nodes, total_groups = _build_group_tree_nodes(ds.groups)
+        global_attrs = dict(getattr(ds, "attrs", {}) or {})
         file_format = ds.file_format
+        group_label = getattr(ds, "path", "/")
 
     if args.json:
         payload = {
             "path": args.path,
             "format": file_format,
             "dimensions": dims_info,
-            "variables": vars_info,
+            "variables": {
+                name: {
+                    k: v
+                    for k, v in entry.items()
+                    if k in ("dimensions", "dtype", "shape", "stats")
+                }
+                for name, entry in vars_info.items()
+            },
             "groups": groups_list,
         }
         _emit_output(json.dumps(payload, indent=2), args.output)
         return 0
 
-    lines = [f"Format: {file_format}", "Dimensions:"]
-    for name, size in dims_info.items():
-        label = f"UNLIMITED ({unlim_sizes[name]})" if size is None else str(size)
-        lines.append(f"  {name}: {label}")
-    lines.append("Variables:")
-    for name, entry in vars_info.items():
-        dims_str = "(" + ", ".join(entry["dimensions"]) + ")"
-        lines.append(f"  {name}{dims_str}: {entry['dtype']} shape={tuple(entry['shape'])}")
-        if "stats" in entry:
-            st = entry["stats"]
-            lines.append(
-                f"    min={st['min']} max={st['max']} mean={st['mean']} "
-                f"std={st['std']} finite={st['finite_count']} nan={st['nan_count']} fill={st['fill_count']}"
+    is_plain = bool(getattr(args, "plain", False) or args.output is not None)
+    color_mode = "never" if is_plain else getattr(args, "color", "auto")
+    console = Console(
+        file=sys.stdout,
+        width=getattr(args, "width", None),
+        color_mode=color_mode,
+        plain=is_plain,
+    )
+
+    file_size = _format_byte_size(os.path.getsize(args.path)) if os.path.isfile(args.path) else "stream"
+    coord_entries = [(n, e) for n, e in vars_info.items() if e["is_coord"]]
+    data_entries = [(n, e) for n, e in vars_info.items() if not e["is_coord"]]
+
+    summary_line = (
+        Text("Path: ", "dim")
+        .append(str(args.path), "body")
+        .append("  Size: ", "dim")
+        .append(file_size, "body")
+        .append("  Group: ", "dim")
+        .append(str(group_label), "group")
+    )
+    counts_line = (
+        Text("Summary: ", "dim")
+        .append(f"{len(dims_info)} dims", "dim_axis")
+        .append(" | ", "border")
+        .append(f"{len(coord_entries)} coords", "coord")
+        .append(" | ", "border")
+        .append(f"{len(data_entries)} data vars", "data_var")
+        .append(" | ", "border")
+        .append(f"{total_groups} groups", "group")
+        .append(" | ", "border")
+        .append(f"{len(global_attrs)} global attrs", "attr")
+    )
+    legend_line = (
+        Text("Legend: ", "dim")
+        .append("dims/axes", "dim_axis")
+        .append("  ", "body")
+        .append("coords/dtypes/shapes", "coord")
+        .append("  ", "body")
+        .append("data/storage", "data_var")
+        .append("  ", "body")
+        .append("attrs/UNLIMITED/CF", "attr")
+        .append("  ", "body")
+        .append("groups", "group")
+    )
+    panels: list[Panel] = [
+        Panel(
+            [summary_line, counts_line, legend_line],
+            title=os.path.basename(args.path) or args.path,
+            badge=file_format,
+            badge_style="healthy",
+        )
+    ]
+
+    dim_rows = [
+        [
+            Text(name, "dim_axis"),
+            Text(str(unlim_sizes[name] if size is None else size), "shape"),
+            Text("UNLIMITED", "unlimited") if size is None else Text("fixed", "dim"),
+        ]
+        for name, size in dims_info.items()
+    ]
+    panels.append(
+        Panel(
+            [
+                Table(
+                    [
+                        Column("Dimension", no_wrap=True),
+                        Column("Size", no_wrap=True),
+                        Column("Kind", no_wrap=True),
+                    ],
+                    dim_rows,
+                )
+            ],
+            title=f"Dimensions ({len(dims_info)})",
+        )
+    )
+
+    def _var_table(entries: list[tuple[str, dict[str, Any]]], name_style: str) -> Table:
+        rows: list[list[Text]] = []
+        for vname, entry in entries:
+            sig = f"{vname}({', '.join(entry['dimensions'])})"
+            rows.append(
+                [
+                    Text(sig, name_style),
+                    Text(entry["dtype"], "dtype"),
+                    Text(str(tuple(entry["shape"])), "shape"),
+                    Text(entry["storage"], "storage"),
+                    Text(_format_var_attrs(entry["attrs"]), "attr"),
+                ]
             )
-    if groups_list:
-        lines.append(f"Groups: {', '.join(groups_list)}")
-    _emit_output("\n".join(lines) + "\n", args.output, end="")
+        return Table(
+            [
+                Column("Variable", no_wrap=True),
+                Column("Dtype", no_wrap=True),
+                Column("Shape", no_wrap=True),
+                Column("Storage", min_width=12),
+                Column("Attributes", min_width=16),
+            ],
+            rows,
+        )
+
+    if coord_entries:
+        panels.append(
+            Panel(
+                [_var_table(coord_entries, "coord")],
+                title=f"Coordinates ({len(coord_entries)})",
+            )
+        )
+
+    data_body: list[Any] = [_var_table(data_entries, "data_var")]
+    if args.values:
+        stat_rows: list[list[Text]] = []
+        for vname, entry in vars_info.items():
+            if "stats" not in entry:
+                continue
+            st = entry["stats"]
+            stat_rows.append(
+                [
+                    Text(vname, "coord" if entry["is_coord"] else "data_var"),
+                    Text(str(st["min"]), "body"),
+                    Text(str(st["max"]), "body"),
+                    Text(f"{st['mean']:.6g}" if isinstance(st["mean"], float) else str(st["mean"]), "body"),
+                    Text(f"{st['std']:.6g}" if isinstance(st["std"], float) else str(st["std"]), "body"),
+                    Text(
+                        f"finite={st['finite_count']} nan={st['nan_count']} fill={st['fill_count']}",
+                        "dim",
+                    ),
+                ]
+            )
+        if stat_rows:
+            data_body.append(Text())
+            data_body.append(Text("Value Statistics:", "heading"))
+            data_body.append(
+                Table(
+                    [
+                        Column("Variable", no_wrap=True),
+                        Column("Min", no_wrap=True),
+                        Column("Max", no_wrap=True),
+                        Column("Mean", no_wrap=True),
+                        Column("Std", no_wrap=True),
+                        Column("Counts", min_width=16),
+                    ],
+                    stat_rows,
+                )
+            )
+    panels.append(Panel(data_body, title=f"Data Variables ({len(data_entries)})"))
+
+    if group_nodes:
+        panels.append(Panel([Tree(group_nodes)], title=f"Groups ({total_groups})"))
+
+    if global_attrs:
+        attr_lines = [
+            Text(f"{k}", "cf" if k in ("Conventions", "history") else "attr")
+            .append(" = ", "dim")
+            .append(_format_attr_value(v), "body")
+            for k, v in global_attrs.items()
+        ]
+        panels.append(Panel(attr_lines, title=f"Global Attributes ({len(global_attrs)})"))
+
+    _emit_output(console.render(*panels), args.output, end="")
     return 0
 
 
@@ -1200,8 +1624,13 @@ def _write_virtual_dataset(
     deflate: int | None = None,
     shuffle: bool = False,
     fletcher32: bool = False,
+    history_entry: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
+    if history_entry is not None:
+        from .write import _prepend_history_attr
+
+        _prepend_history_attr(global_attrs, history_entry)
     plan = {
         "output": output_path,
         "format": kind or ("nczarr_v2" if _is_nczarr_write_path(output_path) else "NETCDF4"),
@@ -1320,6 +1749,7 @@ def _transfer_virtual_dataset(
     deflate: int | None = None,
     shuffle: bool = False,
     fletcher32: bool = False,
+    history_entry: str | None = None,
     dry_run: bool = False,
     security: Any = None,
 ) -> dict[str, Any]:
@@ -1386,6 +1816,7 @@ def _transfer_virtual_dataset(
             deflate=deflate,
             shuffle=shuffle,
             fletcher32=fletcher32,
+            history_entry=history_entry,
             dry_run=dry_run,
         )
 
@@ -1499,6 +1930,8 @@ def _cmd_copy(args: argparse.Namespace) -> int:
 
     chunks = _parse_chunk_spec(args.chunks)
     sec = _security_from_args(args)
+    append_hist = not bool(getattr(args, "no_history", False))
+    hist_entry = getattr(args, "_cli_history_entry", None) if append_hist else None
     if _is_virtual_target(args.input) or _is_nczarr_write_path(args.output):
         rep = _transfer_virtual_dataset(
             args.input,
@@ -1508,6 +1941,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             deflate=args.deflate,
             shuffle=bool(args.shuffle),
             fletcher32=bool(args.fletcher32),
+            history_entry=hist_entry,
             dry_run=args.dry_run,
             security=sec,
         )
@@ -1522,6 +1956,8 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             deflate_level=args.deflate,
             shuffle=args.shuffle,
             fletcher32=args.fletcher32,
+            append_history=append_hist,
+            history_entry=hist_entry,
             jobs=args.jobs,
             dry_run=args.dry_run,
             security=sec,
@@ -1534,6 +1970,8 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             deflate_level=args.deflate,
             shuffle=bool(args.shuffle),
             fletcher32=bool(args.fletcher32),
+            append_history=append_hist,
+            history_entry=hist_entry,
             jobs=args.jobs,
             dry_run=args.dry_run,
             security=sec,
@@ -1648,8 +2086,14 @@ def _cmd_gen(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    eff_argv = _rewrite_shortcut_argv(raw_argv)
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(eff_argv)
+    if args.command in _TRANSFORM_COMMANDS and not bool(getattr(args, "no_history", False)):
+        args._cli_history_entry = _build_cli_history_entry(args.command, eff_argv[1:])
+    else:
+        args._cli_history_entry = None
     wants_json = bool(getattr(args, "json", False) or getattr(args, "format", None) == "json")
     try:
         if args.command == "info":
@@ -1682,6 +2126,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "repack":
             from .ops import repack_netcdf
 
+            append_hist = not bool(getattr(args, "no_history", False))
             rep = repack_netcdf(
                 args.input,
                 args.output,
@@ -1695,6 +2140,8 @@ def main(argv: list[str] | None = None) -> int:
                 temp_dir=args.temp_dir,
                 jobs=args.jobs,
                 dry_run=bool(args.dry_run),
+                append_history=append_hist,
+                history_entry=getattr(args, "_cli_history_entry", None) if append_hist else None,
                 security=_security_from_args(args),
             )
             print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))

@@ -72,6 +72,7 @@ netcdfrust = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
 netcdfx = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
 
 [project.scripts]
+ncx = "netcdfrust.cli:main"
 netcdf-rust = "netcdfrust.cli:main"
 netcdfx = "netcdfrust.cli:main"
 

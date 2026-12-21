@@ -2,11 +2,40 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import importlib
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any
+
+_ENV_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _utc_iso_timestamp() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _resolve_append_history(
+    append_history: bool | str | None,
+    default_label: str,
+) -> str | None:
+    if append_history is None:
+        raw_env = os.environ.get("NETCDFRUST_APPEND_HISTORY", "").strip().lower()
+        return f"{_utc_iso_timestamp()}: {default_label}" if raw_env in _ENV_TRUTHY else None
+    if isinstance(append_history, bool):
+        return f"{_utc_iso_timestamp()}: {default_label}" if append_history else None
+    if isinstance(append_history, str):
+        return append_history if append_history.strip() else None
+    raise TypeError(f"append_history must be bool, str, or None, got {type(append_history).__name__}")
+
+
+def _prepend_history_attr(attrs: MutableMapping[str, Any], entry: str) -> None:
+    prev = attrs.get("history")
+    if prev is not None and str(prev):
+        attrs["history"] = f"{entry}\n{prev}"
+    else:
+        attrs["history"] = entry
 
 _PACK_DTYPE_MAP: dict[str, str] = {
     "int8": "byte",
@@ -759,10 +788,14 @@ def _execute_write(
     file_space_page_size: int | None,
     max_mem_bytes: int | None,
     atomic: bool,
+    append_history: bool | str | None = None,
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import write_netcdf_bytes, write_netcdf_dataset
 
     dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
+    history_entry = _resolve_append_history(append_history, "netcdfrust.to_netcdf")
+    if history_entry is not None:
+        _prepend_history_attr(global_attrs, history_entry)
     unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
     if _is_writable_stream(path):
         actual_fmt, payload = write_netcdf_bytes(
@@ -835,6 +868,7 @@ def to_netcdf(
     max_mem_bytes: int | None = None,
     atomic: bool = True,
     compute: bool = True,
+    append_history: bool | str | None = None,
 ) -> Any:
     """Write or incrementally update a NetCDF file or binary stream via the pure-Rust engine.
 
@@ -872,6 +906,7 @@ def to_netcdf(
         "file_space_page_size": file_space_page_size,
         "max_mem_bytes": max_mem_bytes,
         "atomic": atomic,
+        "append_history": append_history,
     }
     if not compute:
         dask_mod = importlib.import_module("dask")
