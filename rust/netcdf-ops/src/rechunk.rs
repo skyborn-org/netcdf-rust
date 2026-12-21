@@ -9,7 +9,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use hdf5_core::FilterDescription;
-use hdf5_reader::Hdf5File;
 use netcdf_core::json::JsonWriter;
 use netcdf_core::{NcFormat, NcVariable};
 use netcdf_planner::chunk_plan::lcm_u128_capped;
@@ -22,11 +21,10 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_bytes_usize,
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
-    extract_fill_bytes_le, for_each_box_row, h5_path, increment_coords, is_classic_format,
-    is_nc4_write_format, join_path, maybe_append_history_attr, nc_format_to_write, nc_type_to_h5,
-    normalize_rel_path, path_basename, read_var_slab_bytes_le, resolve_dim_path_in_ancestors,
-    schema_add_variable, slice_for_box, split_parent_leaf, transpose_bytes, unique_temp_path,
-    validate_permutation,
+    extract_fill_bytes_le, for_each_box_row, h5_path, increment_coords, is_nc4_write_format,
+    join_path, maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
+    path_basename, read_var_slab_bytes_le, resolve_dim_path_in_ancestors, schema_add_variable,
+    slice_for_box, split_parent_leaf, transpose_bytes, unique_temp_path, validate_permutation,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::ops::{validate_schema_for_format, SchemaVar};
@@ -593,14 +591,7 @@ fn rechunk_inner(
 ) -> Result<RechunkReport> {
     let nc = NcFile::open_with_options(input, opts.open_limits.to_nc_open_options())?;
     let src_fmt = nc.format();
-    let h5 = if is_classic_format(src_fmt) {
-        None
-    } else {
-        Some(Hdf5File::open_with_options(
-            input,
-            opts.open_limits.to_h5_open_options(),
-        )?)
-    };
+    let h5 = nc.hdf5_file();
     let root = nc.root_group()?;
 
     let mut groups = Vec::new();

@@ -31,16 +31,103 @@ use netcdf_ops::virtual_agg::{
     create_virtual_variable_file as rs_create_virtual_var, VirtualAggOptions, VirtualSourceInput,
 };
 use netcdf_ops::write_api::{
-    write_dataset_bytes_ext as rs_write_dataset_bytes_ext,
-    write_dataset_ext as rs_write_dataset_ext, ByteOrder, CfPackingInput, ComplexStorageKind,
-    ExtendedFloatKind, ExtendedVarOptions, RegionSliceSpec, VarEncodingOptions, WriteDatasetMode,
-    WriteDatasetOptions, WriteVarInput,
+    write_dataset_bytes_refs_ext as rs_write_dataset_bytes_refs_ext,
+    write_dataset_refs_ext as rs_write_dataset_refs_ext, ByteOrder, CfPackingInput,
+    ComplexStorageKind, ExtendedFloatKind, ExtendedVarOptions, RegionSliceSpec, VarEncodingOptions,
+    WriteDatasetMode, WriteDatasetOptions, WriteVarRef,
 };
 use netcdf_ops::writer::{QuantizeConfig, QuantizeMode};
 use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
+
+/// Owns a strong reference to an immutable Python `bytes` object so its raw
+/// buffer slice can be read across detached Rust execution without copying.
+pub(crate) struct PyBytesOwner {
+    _obj: Py<PyBytes>,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `Py<PyBytes>` keeps the Python `bytes` object alive, and `PyBytes`
+// buffer contents are strictly immutable after construction, making concurrent
+// read-only access from detached Rust threads safe on both GIL and 3.14t builds.
+unsafe impl Send for PyBytesOwner {}
+// SAFETY: `PyBytes` backing storage is immutable for the lifetime of `_obj`.
+unsafe impl Sync for PyBytesOwner {}
+
+impl PyBytesOwner {
+    fn from_bound(bytes: &Bound<'_, PyBytes>) -> Self {
+        let slice = bytes.as_bytes();
+        Self {
+            ptr: slice.as_ptr(),
+            len: slice.len(),
+            _obj: bytes.clone().unbind(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `_obj` holds a strong reference keeping the immutable
+            // `PyBytes` buffer alive, and `(ptr, len)` came from `as_bytes()`.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+/// Variable payload extracted on the attached Python thread: zero-copy for exact
+/// immutable `bytes`, or a single contiguous snapshot copy for mutable buffers.
+pub(crate) enum PyBytePayload {
+    Bytes(PyBytesOwner),
+    Owned(Vec<u8>),
+}
+
+impl PyBytePayload {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(owner) => owner.as_slice(),
+            Self::Owned(buf) => buf.as_slice(),
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        if let Self::Bytes(owner) = self {
+            let owned = owner.as_slice().to_vec();
+            *self = Self::Owned(owned);
+        }
+        match self {
+            Self::Owned(buf) => buf.as_mut_slice(),
+            Self::Bytes(_) => &mut [],
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(owner) => owner.as_slice().to_vec(),
+            Self::Owned(buf) => buf,
+        }
+    }
+}
+
+/// Extract raw byte payload with zero copies for exact `bytes` and at most one
+/// pre-detach contiguous snapshot copy for buffer-protocol objects (`memoryview`,
+/// `bytearray`, NumPy arrays), avoiding data races under free-threaded Python.
+pub(crate) fn extract_byte_payload(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<PyBytePayload> {
+    if let Ok(bytes) = obj.cast_exact::<PyBytes>() {
+        return Ok(PyBytePayload::Bytes(PyBytesOwner::from_bound(bytes)));
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(obj) {
+        return buf.to_vec(py).map(PyBytePayload::Owned);
+    }
+    obj.extract::<Vec<u8>>().map(PyBytePayload::Owned)
+}
 
 pub(crate) fn extract_untagged_attr_value(obj: &Bound<'_, PyAny>) -> PyResult<NcAttrValue> {
     if let Ok(s) = obj.extract::<String>() {
@@ -169,7 +256,7 @@ fn write_netcdf_with_encoding(
         let data_obj = vd
             .get_item("data")?
             .ok_or_else(|| PyValueError::new_err("variable spec missing 'data'"))?;
-        let data_le: Vec<u8> = data_obj.extract()?;
+        let data_le = extract_byte_payload(py, &data_obj)?.into_vec();
         let chunks: Option<Vec<u64>> = vd
             .get_item("chunks")?
             .filter(|o| !o.is_none())
@@ -1146,13 +1233,50 @@ fn aggregate_netcdf<'py>(
     }
 }
 
+struct PyWriteVarInput {
+    name: String,
+    dim_names: Vec<String>,
+    dtype: NcType,
+    shape: Vec<u64>,
+    data_le: PyBytePayload,
+    chunk_shape: Option<Vec<u64>>,
+    deflate_level: Option<u8>,
+    shuffle: bool,
+    fletcher32: bool,
+    fill_value_le: Option<Vec<u8>>,
+    attributes: Vec<NcAttribute>,
+    packing: Option<CfPackingInput>,
+}
+
+impl PyWriteVarInput {
+    fn as_ref(&self) -> WriteVarRef<'_> {
+        WriteVarRef {
+            name: &self.name,
+            dim_names: &self.dim_names,
+            dtype: &self.dtype,
+            shape: &self.shape,
+            data_le: self.data_le.as_slice(),
+            chunk_shape: self.chunk_shape.as_deref(),
+            deflate_level: self.deflate_level,
+            shuffle: self.shuffle,
+            fletcher32: self.fletcher32,
+            fill_value_le: self.fill_value_le.as_deref(),
+            attributes: &self.attributes,
+            packing: self.packing.as_ref(),
+        }
+    }
+}
+
 type ExtractedWriteVars = (
-    Vec<WriteVarInput>,
+    Vec<PyWriteVarInput>,
     BTreeMap<String, VarEncodingOptions>,
     BTreeMap<String, ExtendedVarOptions>,
 );
 
-fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<ExtractedWriteVars> {
+fn extract_write_vars(
+    py: Python<'_>,
+    vars: Vec<Bound<'_, PyDict>>,
+) -> PyResult<ExtractedWriteVars> {
     let mut parsed_vars = Vec::with_capacity(vars.len());
     let mut var_encodings = BTreeMap::new();
     let mut ext_dtypes = BTreeMap::new();
@@ -1173,10 +1297,10 @@ fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<ExtractedWriteVa
             .get_item("shape")?
             .ok_or_else(|| PyValueError::new_err("variable dict missing 'shape'"))?
             .extract()?;
-        let data_le: Vec<u8> = vd
+        let data_obj = vd
             .get_item("data")?
-            .ok_or_else(|| PyValueError::new_err("variable dict missing 'data'"))?
-            .extract()?;
+            .ok_or_else(|| PyValueError::new_err("variable dict missing 'data'"))?;
+        let data_le = extract_byte_payload(py, &data_obj)?;
         let chunk_shape: Option<Vec<u64>> = vd
             .get_item("chunksizes")?
             .map(|o| o.extract())
@@ -1344,7 +1468,7 @@ fn extract_write_vars(vars: Vec<Bound<'_, PyDict>>) -> PyResult<ExtractedWriteVa
                 },
             );
         }
-        parsed_vars.push(WriteVarInput {
+        parsed_vars.push(PyWriteVarInput {
             name,
             dim_names,
             dtype: parsed_dtype,
@@ -1420,7 +1544,7 @@ fn write_netcdf_dataset<'py>(
     } else {
         None
     };
-    let (parsed_vars, var_encodings, ext_dtypes) = extract_write_vars(vars)?;
+    let (parsed_vars, var_encodings, ext_dtypes) = extract_write_vars(py, vars)?;
     let opts = WriteDatasetOptions {
         mode: write_mode,
         format: parsed_format,
@@ -1434,8 +1558,9 @@ fn write_netcdf_dataset<'py>(
         var_encodings,
     };
     let out_path = path.to_string();
+    let var_refs: Vec<WriteVarRef<'_>> = parsed_vars.iter().map(PyWriteVarInput::as_ref).collect();
     let rep = detach_scoped(py, None, move || {
-        rs_write_dataset_ext(&out_path, &dims, &parsed_vars, &ext_dtypes, &opts)
+        rs_write_dataset_refs_ext(&out_path, &dims, &var_refs, &ext_dtypes, &opts)
     })
     .map_err(|err| match &err {
         OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
@@ -1477,7 +1602,7 @@ fn write_netcdf_bytes<'py>(
     file_space_page_size: Option<u64>,
 ) -> PyResult<(String, Py<PyBytes>)> {
     let parsed_format = common_parse_format(format).map_err(ops_err_to_py)?;
-    let (parsed_vars, var_encodings, ext_dtypes) = extract_write_vars(vars)?;
+    let (parsed_vars, var_encodings, ext_dtypes) = extract_write_vars(py, vars)?;
     let opts = WriteDatasetOptions {
         mode: WriteDatasetMode::Overwrite,
         format: parsed_format,
@@ -1490,8 +1615,9 @@ fn write_netcdf_bytes<'py>(
         atomic: false,
         var_encodings,
     };
+    let var_refs: Vec<WriteVarRef<'_>> = parsed_vars.iter().map(PyWriteVarInput::as_ref).collect();
     let (actual_fmt, bytes) = detach_scoped(py, None, move || {
-        rs_write_dataset_bytes_ext(&dims, &parsed_vars, &ext_dtypes, &opts)
+        rs_write_dataset_bytes_refs_ext(&dims, &var_refs, &ext_dtypes, &opts)
     })
     .map_err(|err| match &err {
         OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),

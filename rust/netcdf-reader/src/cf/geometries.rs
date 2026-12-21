@@ -550,7 +550,7 @@ fn read_node_coords(
             Some(sel) => file.read_variable_slice_as_f64(name, sel)?,
             None => file.read_variable_as_f64(name)?,
         };
-        Ok(arr.into_iter().collect())
+        Ok(crate::array_to_vec(arr))
     };
     let x = read_one(&schema.node_coordinates[0])?;
     let y = read_one(&schema.node_coordinates[1])?;

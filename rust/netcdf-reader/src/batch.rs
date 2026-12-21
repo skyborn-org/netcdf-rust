@@ -482,21 +482,48 @@ fn read_leaf_fallback(file: &NcFile, leaf: &LeafRequest) -> Result<BatchValue> {
 
 fn decode_typed_bytes(
     dtype: &NcType,
-    raw: &[u8],
+    raw: Vec<u8>,
     shape: Vec<usize>,
     big_endian: bool,
 ) -> Result<BatchValue> {
     macro_rules! decode_num {
         ($ty:ty, $variant:ident, $width:expr) => {{
-            let mut out = Vec::with_capacity(raw.len() / $width);
-            for chunk in raw.chunks_exact($width) {
-                let mut arr = [0u8; $width];
-                arr.copy_from_slice(chunk);
-                out.push(if big_endian {
-                    <$ty>::from_be_bytes(arr)
+            let count = raw.len() / $width;
+            let byte_len = count * $width;
+            let mut out = Vec::<$ty>::with_capacity(count);
+            if byte_len > 0 {
+                // SAFETY: `out.spare_capacity_mut()` has capacity for `count` elements
+                // (`byte_len` bytes) and `MaybeUninit<u8>` matches byte layout.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out.spare_capacity_mut()
+                            .as_mut_ptr()
+                            .cast::<std::mem::MaybeUninit<u8>>(),
+                        byte_len,
+                    )
+                };
+                let needs_swap = if big_endian {
+                    cfg!(target_endian = "little")
                 } else {
-                    <$ty>::from_le_bytes(arr)
-                });
+                    cfg!(target_endian = "big")
+                };
+                if needs_swap {
+                    netcdf_core::byteswap::copy_swap_endian_uninit(&raw[..byte_len], dst, $width);
+                } else {
+                    // SAFETY: `raw[..byte_len]` has `byte_len` readable bytes and `dst`
+                    // is non-overlapping and valid for writing `byte_len` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            raw.as_ptr(),
+                            dst.as_mut_ptr().cast::<u8>(),
+                            byte_len,
+                        );
+                    }
+                }
+                // SAFETY: all `count` elements in `out` were initialized above.
+                unsafe {
+                    out.set_len(count);
+                }
             }
             let array = ArrayD::from_shape_vec(IxDyn(&shape), out)
                 .map_err(|e| Error::InvalidData(format!("batch shape error: {e}")))?;
@@ -505,18 +532,30 @@ fn decode_typed_bytes(
     }
     match dtype {
         NcType::Byte => {
-            let out: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
+            let count = raw.len();
+            let mut out = Vec::<i8>::with_capacity(count);
+            if count > 0 {
+                // SAFETY: `i8` and `u8` have identical layout and `out` has capacity `count`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        raw.as_ptr(),
+                        out.as_mut_ptr().cast::<u8>(),
+                        count,
+                    );
+                    out.set_len(count);
+                }
+            }
             let array = ArrayD::from_shape_vec(IxDyn(&shape), out)
                 .map_err(|e| Error::InvalidData(format!("batch shape error: {e}")))?;
             Ok(BatchValue::Byte(array))
         }
         NcType::UByte => {
-            let array = ArrayD::from_shape_vec(IxDyn(&shape), raw.to_vec())
+            let array = ArrayD::from_shape_vec(IxDyn(&shape), raw)
                 .map_err(|e| Error::InvalidData(format!("batch shape error: {e}")))?;
             Ok(BatchValue::UByte(array))
         }
         NcType::Char => {
-            let array = ArrayD::from_shape_vec(IxDyn(&shape), raw.to_vec())
+            let array = ArrayD::from_shape_vec(IxDyn(&shape), raw)
                 .map_err(|e| Error::InvalidData(format!("batch shape error: {e}")))?;
             Ok(BatchValue::Char(array))
         }
@@ -893,20 +932,30 @@ impl ClassicDirectBuf {
         macro_rules! decode_at {
             ($vec:expr, $ty:ty, $width:expr) => {{
                 let dst = &mut $vec[elem_offset..elem_offset + count];
-                for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact($width)) {
-                    let mut arr = [0u8; $width];
-                    arr.copy_from_slice(chunk);
-                    *out = <$ty>::from_be_bytes(arr);
+                let byte_len = count.saturating_mul($width);
+                if byte_len > 0 && raw.len() >= byte_len {
+                    // SAFETY: `$ty` is a primitive numeric scalar with no padding, and `dst`
+                    // contains `count` initialized elements (`byte_len` bytes).
+                    let dst_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len)
+                    };
+                    netcdf_core::byteswap::copy_be_to_native(&raw[..byte_len], dst_bytes, $width);
                 }
             }};
         }
         match self {
             Self::Byte(v) => {
-                for (out, &b) in v[elem_offset..elem_offset + count]
-                    .iter_mut()
-                    .zip(raw.iter())
-                {
-                    *out = b as i8;
+                if count > 0 {
+                    // SAFETY: `i8` and `u8` have identical layout and `raw` has at least `count` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            raw.as_ptr(),
+                            v[elem_offset..elem_offset + count]
+                                .as_mut_ptr()
+                                .cast::<u8>(),
+                            count,
+                        );
+                    }
                 }
             }
             Self::UByte(v) | Self::Char(v) => {
@@ -1151,28 +1200,34 @@ fn execute_classic_batch(
             let groups = plan_coalesced_ranges(&ranges, classic.storage.len(), coalesce)
                 .map_err(|e| Error::InvalidData(e.to_string()))?;
             let waves = split_groups_into_waves(groups, policy.max_memory_bytes);
+            let mut single_buf = Vec::new();
+            let mut wave_buffers: Vec<Vec<u8>> = Vec::new();
             for wave in waves {
                 if wave.len() == 1 {
                     let g = &wave[0];
-                    let mut buf = Vec::new();
-                    buf.try_reserve_exact(g.fetch_len).map_err(|_| {
-                        Error::InvalidData(format!(
-                            "cannot allocate {} bytes for classic batch read",
-                            g.fetch_len
-                        ))
-                    })?;
+                    single_buf.clear();
+                    if single_buf.capacity() < g.fetch_len {
+                        single_buf
+                            .try_reserve_exact(g.fetch_len - single_buf.capacity())
+                            .map_err(|_| {
+                                Error::InvalidData(format!(
+                                    "cannot allocate {} bytes for classic batch read",
+                                    g.fetch_len
+                                ))
+                            })?;
+                    }
                     if g.fetch_len > 0 {
-                        let spare =
-                            buf.spare_capacity_mut()
-                                .get_mut(..g.fetch_len)
-                                .ok_or_else(|| {
-                                    Error::InvalidData("classic batch buffer too small".into())
-                                })?;
+                        let spare = single_buf
+                            .spare_capacity_mut()
+                            .get_mut(..g.fetch_len)
+                            .ok_or_else(|| {
+                                Error::InvalidData("classic batch buffer too small".into())
+                            })?;
                         classic
                             .storage
                             .read_range_into_uninit(g.fetch_offset, spare)?;
                         // SAFETY: `read_range_into_uninit` filled all `g.fetch_len` bytes on `Ok(())`.
-                        unsafe { buf.set_len(g.fetch_len) };
+                        unsafe { single_buf.set_len(g.fetch_len) };
                     }
                     for slice in &g.slices {
                         let span = spans.get(slice.request_index).ok_or_else(|| {
@@ -1181,31 +1236,35 @@ fn execute_classic_batch(
                         let end = slice.rel_offset.checked_add(slice.len).ok_or_else(|| {
                             Error::InvalidData("coalesced slice bounds overflow".into())
                         })?;
-                        let raw = buf.get(slice.rel_offset..end).ok_or_else(|| {
+                        let raw = single_buf.get(slice.rel_offset..end).ok_or_else(|| {
                             Error::InvalidData("coalesced slice exceeds fetched buffer".into())
                         })?;
                         apply_slice(span, raw);
                     }
                 } else {
-                    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(wave.len());
-                    for g in &wave {
-                        let mut b = Vec::new();
-                        b.try_reserve_exact(g.fetch_len).map_err(|_| {
-                            Error::InvalidData(format!(
-                                "cannot allocate {} bytes for classic batch read",
-                                g.fetch_len
-                            ))
-                        })?;
+                    if wave_buffers.len() < wave.len() {
+                        wave_buffers.resize_with(wave.len(), Vec::new);
+                    }
+                    for (b, g) in wave_buffers.iter_mut().zip(wave.iter()) {
+                        b.clear();
+                        if b.capacity() < g.fetch_len {
+                            b.try_reserve_exact(g.fetch_len - b.capacity())
+                                .map_err(|_| {
+                                    Error::InvalidData(format!(
+                                        "cannot allocate {} bytes for classic batch read",
+                                        g.fetch_len
+                                    ))
+                                })?;
+                        }
                         b.resize(g.fetch_len, 0);
-                        buffers.push(b);
                     }
                     let mut ops: Vec<(u64, &mut [u8])> = wave
                         .iter()
-                        .zip(buffers.iter_mut())
+                        .zip(wave_buffers.iter_mut())
                         .map(|(g, b)| (g.fetch_offset, b.as_mut_slice()))
                         .collect();
                     classic.storage.read_ranges_into(&mut ops)?;
-                    for (group, buf) in wave.iter().zip(buffers.iter()) {
+                    for (group, buf) in wave.iter().zip(wave_buffers.iter()) {
                         for slice in &group.slices {
                             let span = spans.get(slice.request_index).ok_or_else(|| {
                                 Error::InvalidData("invalid coalesced span index".into())
@@ -1232,7 +1291,7 @@ fn execute_classic_batch(
             let val = direct.into_batch_value(st.out_shape)?;
             out.push(flip_batch_value(val, &leaf.flip_axes)?);
         } else {
-            let val = decode_typed_bytes(&st.var.dtype, &st.out_buf, st.out_shape, true)?;
+            let val = decode_typed_bytes(&st.var.dtype, st.out_buf, st.out_shape, true)?;
             out.push(flip_batch_value(val, &leaf.flip_axes)?);
         }
     }
@@ -1398,9 +1457,6 @@ fn execute_nc4_batch(
             &mut reserved_out_bytes,
             nc4.hdf5.max_read_bytes(),
         )?;
-        nc4.hdf5.try_reserve_alloc(out_bytes)?;
-        let mut out_buf =
-            alloc_zeroed_checked(out_bytes, nc4.hdf5.max_read_bytes(), "batch output")?;
         let mut chunk_indices = Vec::new();
         let mut sparse_hit = false;
 
@@ -1483,10 +1539,13 @@ fn execute_nc4_batch(
                 sparse_hit = true;
             }
         }
-        if sparse_hit {
-            out_buf.clear();
+        let out_buf = if sparse_hit {
             chunk_indices.clear();
-        }
+            Vec::new()
+        } else {
+            nc4.hdf5.try_reserve_alloc(out_bytes)?;
+            alloc_zeroed_checked(out_bytes, nc4.hdf5.max_read_bytes(), "batch output")?
+        };
         leaf_plans.push(LeafPlan {
             dtype: var.dtype.clone(),
             big_endian,
@@ -1522,9 +1581,12 @@ fn execute_nc4_batch(
         let groups = plan_coalesced_ranges(&fetch_ranges, nc4.hdf5.storage_len(), coalesce)
             .map_err(|e| Error::InvalidData(e.to_string()))?;
         let waves = split_groups_into_waves(groups, policy.max_memory_bytes);
+        let mut wave_buffers: Vec<Vec<u8>> = Vec::new();
         for wave in waves {
-            let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(wave.len());
-            for g in &wave {
+            if wave_buffers.len() < wave.len() {
+                wave_buffers.resize_with(wave.len(), Vec::new);
+            }
+            for (b, g) in wave_buffers.iter_mut().zip(wave.iter()) {
                 if g.fetch_len > nc4.hdf5.max_read_bytes() {
                     return Err(Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(
                         format!(
@@ -1535,25 +1597,27 @@ fn execute_nc4_batch(
                     )));
                 }
                 nc4.hdf5.try_reserve_alloc(g.fetch_len)?;
-                let mut b = Vec::new();
-                b.try_reserve_exact(g.fetch_len).map_err(|_| {
-                    Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(format!(
-                        "cannot allocate {} bytes for batch chunk read",
-                        g.fetch_len
-                    )))
-                })?;
+                b.clear();
+                if b.capacity() < g.fetch_len {
+                    b.try_reserve_exact(g.fetch_len - b.capacity())
+                        .map_err(|_| {
+                            Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(format!(
+                                "cannot allocate {} bytes for batch chunk read",
+                                g.fetch_len
+                            )))
+                        })?;
+                }
                 b.resize(g.fetch_len, 0);
-                buffers.push(b);
             }
             let mut ops: Vec<(u64, &mut [u8])> = wave
                 .iter()
-                .zip(buffers.iter_mut())
+                .zip(wave_buffers.iter_mut())
                 .map(|(g, b)| (g.fetch_offset, b.as_mut_slice()))
                 .collect();
             nc4.hdf5.read_ranges_into(&mut ops)?;
 
             let mut decode_jobs: Vec<(usize, &[u8])> = Vec::new();
-            for (group, buf) in wave.iter().zip(buffers.iter()) {
+            for (group, buf) in wave.iter().zip(wave_buffers.iter()) {
                 for slice in &group.slices {
                     let chunk_idx = *fetch_chunk_ids.get(slice.request_index).ok_or_else(|| {
                         Error::InvalidData("invalid coalesced chunk index".into())
@@ -1625,7 +1689,7 @@ fn execute_nc4_batch(
                 &mut out_buf,
             );
         }
-        let val = decode_typed_bytes(&plan.dtype, &out_buf, plan.out_shape, plan.big_endian)?;
+        let val = decode_typed_bytes(&plan.dtype, out_buf, plan.out_shape, plan.big_endian)?;
         out.push(flip_batch_value(val, &leaf.flip_axes)?);
     }
     Ok(out)

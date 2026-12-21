@@ -1468,6 +1468,23 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
     where
         F: FnMut(&[u64], &[u64]) -> Result<Vec<u8>>,
     {
+        self.write_slab_streaming_impl(id, origin, total_shape, session, |sub_origin, sub_shape| {
+            produce(sub_origin, sub_shape).map(std::borrow::Cow::Owned)
+        })
+    }
+
+    #[cfg(feature = "planner")]
+    fn write_slab_streaming_impl<'a, F>(
+        &mut self,
+        id: StreamingDatasetId,
+        origin: &[u64],
+        total_shape: &[u64],
+        session: &netcdf_planner::PlannedSession,
+        mut produce: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&[u64], &[u64]) -> Result<std::borrow::Cow<'a, [u8]>>,
+    {
         let (chunk_shape, element_size, name) = {
             let state = self.dataset(id)?;
             let Some(chunk_shape) = state.chunk_shape.clone() else {
@@ -1585,28 +1602,24 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             "slab row bytes",
         )?;
         let origin0 = origin[0];
-        self.write_slab_streaming_with_session(
-            id,
-            origin,
-            slab_shape,
-            session,
-            |sub_origin, sub_shape| {
-                let rel = sub_origin[0].checked_sub(origin0).ok_or_else(|| {
-                    Error::InvalidDefinition("streamed window origin underflow".into())
-                })?;
-                let start_b = checked_mul_usize(
-                    checked_usize(rel, "sub-slab start")?,
-                    row_bytes,
-                    "sub-slab start bytes",
-                )?;
-                let len_b = checked_mul_usize(
-                    checked_usize(sub_shape[0], "sub-slab len")?,
-                    row_bytes,
-                    "sub-slab len bytes",
-                )?;
-                Ok(raw_bytes[start_b..start_b + len_b].to_vec())
-            },
-        )
+        self.write_slab_streaming_impl(id, origin, slab_shape, session, |sub_origin, sub_shape| {
+            let rel = sub_origin[0].checked_sub(origin0).ok_or_else(|| {
+                Error::InvalidDefinition("streamed window origin underflow".into())
+            })?;
+            let start_b = checked_mul_usize(
+                checked_usize(rel, "sub-slab start")?,
+                row_bytes,
+                "sub-slab start bytes",
+            )?;
+            let len_b = checked_mul_usize(
+                checked_usize(sub_shape[0], "sub-slab len")?,
+                row_bytes,
+                "sub-slab len bytes",
+            )?;
+            Ok(std::borrow::Cow::Borrowed(
+                &raw_bytes[start_b..start_b + len_b],
+            ))
+        })
     }
 
     /// Write an already-filtered raw chunk payload with its exact HDF5
@@ -1973,7 +1986,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
     fn emit_batched_chunks(
         &mut self,
         id: StreamingDatasetId,
-        chunks: Vec<(Vec<u64>, Vec<u8>)>,
+        mut chunks: Vec<(Vec<u64>, Vec<u8>)>,
         filters: &[FilterDescription],
         element_size: usize,
         chunk_bytes: usize,
@@ -1988,22 +2001,45 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             return Ok(());
         }
         let batch_config = self.batch_config;
-        let _ = encode_chunks_batched(
-            chunks.len(),
-            chunk_bytes,
-            &batch_config,
-            |scratch, idx| {
-                let mut out = Vec::new();
-                scratch.apply_filters_into(&chunks[idx].1, filters, element_size, &mut out)?;
-                Ok(out)
-            },
-            |start, encoded| {
-                for (rel, payload) in encoded.into_iter().enumerate() {
-                    self.write_encoded_chunk(id, &chunks[start + rel].0, &payload, 0, false)?;
-                }
-                Ok(())
-            },
-        )?;
+        batch_config.validate()?;
+        let batch_size = batch_config.resolve_batch_size(chunk_bytes)?;
+        let mut cursor = 0usize;
+        while cursor < chunks.len() {
+            let end = cursor.saturating_add(batch_size).min(chunks.len());
+            let batch_len = end - cursor;
+            let _ = encode_chunks_batched(
+                batch_len,
+                chunk_bytes,
+                &batch_config,
+                |scratch, rel| {
+                    let mut out = Vec::new();
+                    scratch.apply_filters_into(
+                        &chunks[cursor + rel].1,
+                        filters,
+                        element_size,
+                        &mut out,
+                    )?;
+                    Ok(out)
+                },
+                |start, encoded| {
+                    for (rel, payload) in encoded.into_iter().enumerate() {
+                        self.write_encoded_chunk(
+                            id,
+                            &chunks[cursor + start + rel].0,
+                            &payload,
+                            0,
+                            false,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            // Release raw uncompressed chunk buffers immediately once this batch is flushed.
+            for item in &mut chunks[cursor..end] {
+                item.1 = Vec::new();
+            }
+            cursor = end;
+        }
         Ok(())
     }
 
@@ -2436,8 +2472,20 @@ pub(crate) fn fill_slice_in_place(buf: &mut [u8], fill_value: Option<&[u8]>, ele
         Some(fill)
             if !fill.is_empty() && fill.len() == element_size && buf.len() % fill.len() == 0 =>
         {
-            for slot in buf.chunks_exact_mut(fill.len()) {
-                slot.copy_from_slice(fill);
+            if fill.len() == 1 {
+                buf.fill(fill[0]);
+                return;
+            }
+            if buf.is_empty() {
+                return;
+            }
+            let plen = fill.len();
+            buf[..plen].copy_from_slice(fill);
+            let mut filled = plen;
+            while filled < buf.len() {
+                let step = filled.min(buf.len() - filled);
+                buf.copy_within(..step, filled);
+                filled += step;
             }
         }
         _ => buf.fill(0),

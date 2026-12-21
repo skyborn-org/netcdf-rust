@@ -16,8 +16,8 @@ use io_guard::snapshot::read_open_metadata;
 use io_guard::{
     acquire_advisory_lock, apply_file_open_advice, check_snapshot,
     detect_storage_for_open_file_linux, global_registry, open_readonly_shared, page_size,
-    read_exact_at_with_policy, resolve_file_locking_mode, retry_io, AccessMode, AdvisoryLockGuard,
-    FileAccessLease, FileSnapshot, IoRetryPolicy,
+    read_exact_at_uninit_with_policy, resolve_file_locking_mode, retry_io, AccessMode,
+    AdvisoryLockGuard, FileAccessLease, FileSnapshot, IoRetryPolicy,
 };
 use io_guard::{
     advise_file_prefetch, advise_file_release, advise_mmap_prefetch, advise_mmap_release,
@@ -992,8 +992,8 @@ impl DirectInner {
         }
     }
 
-    fn read_buffered_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-        read_exact_at_with_policy(
+    fn read_buffered_exact_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        read_exact_at_uninit_with_policy(
             || self.file(),
             || {
                 let _ = self.reopen_with_mode(false, &mut Self::open_direct_file)?;
@@ -1010,7 +1010,21 @@ impl DirectInner {
     }
 
     fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.read_range_into_impl(
+        // SAFETY: `&mut [u8]` and `&mut [MaybeUninit<u8>]` have identical layout, and
+        // `read_range_into_uninit_impl` only writes initialized bytes into `dst`.
+        let dst_uninit = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), dst.len())
+        };
+        self.read_range_into_uninit_impl(
+            offset,
+            dst_uninit,
+            |ptr, len, off| self.pread_once_raw(ptr, len, off),
+            Self::open_direct_file,
+        )
+    }
+
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        self.read_range_into_uninit_impl(
             offset,
             dst,
             |ptr, len, off| self.pread_once_raw(ptr, len, off),
@@ -1018,10 +1032,26 @@ impl DirectInner {
         )
     }
 
+    #[cfg(test)]
     fn read_range_into_impl(
         &self,
         offset: u64,
         dst: &mut [u8],
+        read_once: impl FnMut(*mut u8, usize, u64) -> std::io::Result<usize>,
+        open_direct: impl FnMut(&Path) -> std::io::Result<File>,
+    ) -> Result<()> {
+        // SAFETY: `&mut [u8]` and `&mut [MaybeUninit<u8>]` have identical layout, and
+        // `read_range_into_uninit_impl` only writes initialized bytes into `dst`.
+        let dst_uninit = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), dst.len())
+        };
+        self.read_range_into_uninit_impl(offset, dst_uninit, read_once, open_direct)
+    }
+
+    fn read_range_into_uninit_impl(
+        &self,
+        offset: u64,
+        dst: &mut [MaybeUninit<u8>],
         mut read_once: impl FnMut(*mut u8, usize, u64) -> std::io::Result<usize>,
         mut open_direct: impl FnMut(&Path) -> std::io::Result<File>,
     ) -> Result<()> {
@@ -1041,7 +1071,7 @@ impl DirectInner {
         let direct_guard = self.is_direct.read();
         if !*direct_guard {
             drop(direct_guard);
-            return self.read_buffered_exact(offset, dst);
+            return self.read_buffered_exact_uninit(offset, dst);
         }
 
         let end = offset + dst.len() as u64;
@@ -1065,7 +1095,7 @@ impl DirectInner {
             drop(bounce);
             drop(direct_guard);
             self.disable_direct_and_fallback();
-            return self.read_buffered_exact(offset, dst);
+            return self.read_buffered_exact_uninit(offset, dst);
         }
 
         let mut cur = aligned_start;
@@ -1099,9 +1129,9 @@ impl DirectInner {
                 drop(direct_guard);
                 self.disable_direct_and_fallback();
                 return match read_res {
-                    Ok(_) => self.read_buffered_exact(offset, dst),
+                    Ok(_) => self.read_buffered_exact_uninit(offset, dst),
                     Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                        self.read_buffered_exact(offset, dst)
+                        self.read_buffered_exact_uninit(offset, dst)
                     }
                     Err(err) => Err(Error::from(err)),
                 };
@@ -1112,7 +1142,7 @@ impl DirectInner {
                     drop(bounce);
                     drop(direct_guard);
                     self.disable_direct_and_fallback();
-                    return self.read_buffered_exact(offset, dst);
+                    return self.read_buffered_exact_uninit(offset, dst);
                 }
                 Err(err) => return Err(Error::from(err)),
             };
@@ -1142,9 +1172,13 @@ impl DirectInner {
                     .map_err(|_| Error::OffsetOutOfBounds(copy_start))?;
                 // SAFETY: `pread` initialized `bounce_ptr[..n]`, `src_off + copy_len <= n`,
                 // and `dst_off + copy_len <= dst.len()`; bounce and `dst` never alias.
-                let src_slice =
-                    unsafe { std::slice::from_raw_parts(bounce_ptr.add(src_off), copy_len) };
-                dst[dst_off..dst_off + copy_len].copy_from_slice(src_slice);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bounce_ptr.add(src_off),
+                        dst.as_mut_ptr().add(dst_off).cast::<u8>(),
+                        copy_len,
+                    );
+                }
             }
             if chunk_end >= end {
                 break;
@@ -1156,7 +1190,7 @@ impl DirectInner {
                 drop(bounce);
                 drop(direct_guard);
                 self.disable_direct_and_fallback();
-                return self.read_buffered_exact(
+                return self.read_buffered_exact_uninit(
                     offset.saturating_add(done_len as u64),
                     &mut dst[done_len..],
                 );
@@ -1339,8 +1373,17 @@ impl Storage for DirectFileStorage {
                     check_snapshot(&file, &inner.snapshot, &inner.path_display)?;
                     return Err(err);
                 }
-                let mut buf = vec![0u8; len];
-                inner.read_range_into(offset, &mut buf)?;
+                let mut buf = Vec::with_capacity(len);
+                if len > 0 {
+                    let spare = buf.spare_capacity_mut().get_mut(..len).ok_or_else(|| {
+                        Error::InvalidData("direct storage allocation too small".into())
+                    })?;
+                    inner.read_range_into_uninit(offset, spare)?;
+                    // SAFETY: `read_range_into_uninit` initialized all `len` bytes on `Ok(())`.
+                    unsafe {
+                        buf.set_len(len);
+                    }
+                }
                 Ok(StorageBuffer::from_vec(buf))
             }
             DirectBackend::Buffered(file) => file.read_range(offset, len),
@@ -1352,6 +1395,14 @@ impl Storage for DirectFileStorage {
             #[cfg(target_os = "linux")]
             DirectBackend::Direct(inner) => inner.read_range_into(offset, dst),
             DirectBackend::Buffered(file) => file.read_range_into(offset, dst),
+        }
+    }
+
+    fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.read_range_into_uninit(offset, dst),
+            DirectBackend::Buffered(file) => file.read_range_into_uninit(offset, dst),
         }
     }
 

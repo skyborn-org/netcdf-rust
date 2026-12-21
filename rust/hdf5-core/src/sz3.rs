@@ -373,8 +373,7 @@ pub fn compress(
             src.len()
         )));
     }
-    let vals = decode_le_floats_to_f64(src, kind, "SZ3")?;
-    let effective_eb = compute_effective_bound(&vals, src, kind, config);
+    let effective_eb = compute_effective_bound_from_bytes(src, kind, config);
     let use_lossless = match effective_eb {
         None => true,
         Some(eb) => eb == 0.0,
@@ -416,6 +415,8 @@ pub fn compress(
         out.extend_from_slice(&compressed);
         return Ok(out);
     }
+
+    let vals = decode_le_floats_to_f64(src, kind, "SZ3")?;
 
     let strides = row_major_strides(dims, "SZ3")?;
     let radius = i64::from(config.quant_bin_count / 2);
@@ -736,8 +737,7 @@ fn decompress_checked(
 /// Compute the effective absolute bound, excluding non-finite values and NetCDF-4 default
 /// fill sentinels so padded partial edge chunks never inflate value-range relative bounds.
 /// Returns `None` when value-range overflow requires falling back to lossless encoding.
-fn compute_effective_bound(
-    vals: &[f64],
+fn compute_effective_bound_from_bytes(
     raw_src: &[u8],
     kind: FloatElemKind,
     config: &Sz3Config,
@@ -747,15 +747,39 @@ fn compute_effective_bound(
     }
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
-    for (idx, &v) in vals.iter().enumerate() {
-        let is_fill = read_raw_bits_u64(raw_src, idx, kind, "SZ3")
-            .is_ok_and(|bits| is_nc_fill_bits(bits, kind));
-        if v.is_finite() && !is_fill {
-            if v < min_v {
-                min_v = v;
+    match kind {
+        FloatElemKind::F32 => {
+            for chunk in raw_src.chunks_exact(4) {
+                let Ok(bytes) = <[u8; 4]>::try_from(chunk) else {
+                    continue;
+                };
+                let bits = u32::from_le_bytes(bytes);
+                let v = f64::from(f32::from_bits(bits));
+                if v.is_finite() && !is_nc_fill_bits(u64::from(bits), kind) {
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
             }
-            if v > max_v {
-                max_v = v;
+        }
+        FloatElemKind::F64 => {
+            for chunk in raw_src.chunks_exact(8) {
+                let Ok(bytes) = <[u8; 8]>::try_from(chunk) else {
+                    continue;
+                };
+                let bits = u64::from_le_bytes(bytes);
+                let v = f64::from_bits(bits);
+                if v.is_finite() && !is_nc_fill_bits(bits, kind) {
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
             }
         }
     }

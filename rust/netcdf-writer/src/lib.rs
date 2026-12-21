@@ -5,6 +5,7 @@
 //! NetCDF-4 emission is intentionally strict about metadata it cannot yet
 //! represent losslessly.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 
@@ -335,6 +336,22 @@ macro_rules! impl_write_type {
                         )
                     };
                     dst.extend_from_slice(bytes);
+                } else if let Some(le_bytes) = Self::native_le_bytes(values) {
+                    if le_bytes.is_empty() {
+                        return;
+                    }
+                    let byte_len = le_bytes.len();
+                    dst.reserve(byte_len);
+                    let old_len = dst.len();
+                    let written = netcdf_core::byteswap::copy_swap_endian_uninit(
+                        le_bytes,
+                        &mut dst.spare_capacity_mut()[..byte_len],
+                        std::mem::size_of::<Self>(),
+                    );
+                    // SAFETY: `copy_swap_endian_uninit` initializes all `written == byte_len` bytes.
+                    unsafe {
+                        dst.set_len(old_len + written);
+                    }
                 } else {
                     dst.reserve(std::mem::size_of_val(values));
                     for &value in values {
@@ -1156,6 +1173,60 @@ impl NcFileBuilder {
 
     /// Write typed values in native little-endian HDF5 byte order directly,
     /// avoiding an intermediate big-endian conversion pass for NetCDF-4 files.
+    /// Write raw little-endian bytes for a primitive or `Char` variable without
+    /// allocating an intermediate typed `Vec<T>`.
+    pub fn write_variable_le_bytes(
+        &mut self,
+        variable: VariableId,
+        dtype: &NcType,
+        le_bytes: &[u8],
+        native_nc4: bool,
+    ) -> Result<()> {
+        let elem_count = {
+            let variable = self.variable_mut(variable)?;
+            if variable.dtype != *dtype {
+                return Err(Error::TypeMismatch {
+                    expected: format!("{:?}", variable.dtype),
+                    actual: format!("{dtype:?}"),
+                });
+            }
+            let elem_size = dtype.size()?;
+            if elem_size == 0 || le_bytes.len() % elem_size != 0 {
+                return Err(Error::InvalidDefinition(format!(
+                    "variable '{}' data byte length {} is not divisible by element size {elem_size}",
+                    variable.name,
+                    le_bytes.len()
+                )));
+            }
+            let count = le_bytes.len() / elem_size;
+            if native_nc4 || elem_size == 1 {
+                variable.data = le_bytes.to_vec();
+                variable.data_encoding = if native_nc4 {
+                    VariableDataEncoding::Hdf5Native
+                } else {
+                    VariableDataEncoding::ClassicBigEndian
+                };
+            } else {
+                let mut data = Vec::with_capacity(le_bytes.len());
+                let written = netcdf_core::byteswap::copy_swap_endian_uninit(
+                    le_bytes,
+                    &mut data.spare_capacity_mut()[..le_bytes.len()],
+                    elem_size,
+                );
+                // SAFETY: `copy_swap_endian_uninit` initializes all `written == le_bytes.len()` bytes.
+                unsafe {
+                    data.set_len(written);
+                }
+                variable.data = data;
+                variable.data_encoding = VariableDataEncoding::ClassicBigEndian;
+            }
+            variable.string_values = None;
+            variable.vlen_values = None;
+            count as u64
+        };
+        self.update_unlimited_extents_from_element_count(variable, elem_count)
+    }
+
     pub fn write_variable_native<T: NcWriteType>(
         &mut self,
         variable: VariableId,
@@ -1962,6 +2033,41 @@ impl NcFileBuilder {
         Ok((format, data))
     }
 
+    /// Consume the builder and serialize directly to bytes, moving variable
+    /// buffers into the writer plan without cloning large payloads.
+    pub fn into_vec(mut self, options: NcWriteOptions) -> Result<(NcFormat, Vec<u8>)> {
+        let mut data = Vec::new();
+        if options.format == NcWriteFormat::AutoClassic {
+            let format = self.write_auto_classic(&mut data)?;
+            return Ok((format, data));
+        }
+        let format = self.select_format(options)?;
+        match format {
+            NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
+                let fmt = self.write_classic_with_promotion(&mut data, format)?;
+                Ok((fmt, data))
+            }
+            NcFormat::Nc4 | NcFormat::Nc4Classic => {
+                #[cfg(feature = "netcdf4")]
+                {
+                    self.validate_for_nc4_bridge(format)?;
+                    let hdf5_plan = self.build_hdf5_plan_with_mode(format, true)?;
+                    let bytes = hdf5_plan
+                        .encode(self.hdf5_write_options())
+                        .map_err(hdf5_error_to_unsupported)?;
+                    Ok((format, bytes))
+                }
+                #[cfg(not(feature = "netcdf4"))]
+                {
+                    let _ = &mut self;
+                    Err(Error::UnsupportedFeature(
+                        "NetCDF-4 writing requires the netcdf4 feature".into(),
+                    ))
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "netcdf4")]
     fn hdf5_write_options(&self) -> H5WriteOptions {
         H5WriteOptions::default()
@@ -2061,6 +2167,33 @@ impl NcFileBuilder {
 
     #[cfg(feature = "netcdf4")]
     fn build_hdf5_plan(&self, format: NcFormat) -> Result<hdf5_writer::Hdf5WritePlan> {
+        self.build_hdf5_plan_inner(format, None)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    fn build_hdf5_plan_with_mode(
+        &mut self,
+        format: NcFormat,
+        consume_data: bool,
+    ) -> Result<hdf5_writer::Hdf5WritePlan> {
+        if consume_data {
+            let taken: Vec<Vec<u8>> = self
+                .variables
+                .iter_mut()
+                .map(|v| std::mem::take(&mut v.data))
+                .collect();
+            self.build_hdf5_plan_inner(format, Some(taken))
+        } else {
+            self.build_hdf5_plan_inner(format, None)
+        }
+    }
+
+    #[cfg(feature = "netcdf4")]
+    fn build_hdf5_plan_inner(
+        &self,
+        format: NcFormat,
+        mut consumed_data: Option<Vec<Vec<u8>>>,
+    ) -> Result<hdf5_writer::Hdf5WritePlan> {
         let mut builder = Hdf5Builder::new();
         let dimension_sizes = self.nc4_dimension_sizes()?;
         if !self
@@ -2222,23 +2355,48 @@ impl NcFileBuilder {
                     .map_err(hdf5_error_to_unsupported)?
                 }
             } else {
+                let raw_src = consumed_data
+                    .as_mut()
+                    .and_then(|v| v.get_mut(var_idx))
+                    .map(std::mem::take);
                 let data = if let Some(ref q) = variable.storage.quantize {
-                    let mut le_data = match variable.data_encoding {
-                        VariableDataEncoding::ClassicBigEndian => {
+                    let mut le_data = match (variable.data_encoding, raw_src) {
+                        (VariableDataEncoding::ClassicBigEndian, Some(mut owned)) => {
+                            swap_nc4_bytes_in_place(&variable.dtype, &mut owned)?;
+                            owned
+                        }
+                        (VariableDataEncoding::ClassicBigEndian, None) => {
                             convert_classic_be_data_to_hdf5_le(&variable.dtype, &variable.data)?
                         }
-                        VariableDataEncoding::Hdf5Native => variable.data.clone(),
+                        (VariableDataEncoding::Hdf5Native, Some(owned)) => owned,
+                        (VariableDataEncoding::Hdf5Native, None) => variable.data.clone(),
                     };
                     apply_nc4_quantize_in_place(variable, q, &mut le_data, 0)?;
                     if target_order == H5ByteOrder::BigEndian {
-                        swap_nc4_le_to_order(&variable.dtype, target_order, &le_data)?.into_owned()
-                    } else {
-                        le_data
+                        swap_nc4_bytes_in_place(&variable.dtype, &mut le_data)?;
                     }
+                    le_data
                 } else {
-                    match (variable.data_encoding, target_order) {
-                        (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::LittleEndian)
-                        | (VariableDataEncoding::Hdf5Native, H5ByteOrder::BigEndian) => {
+                    match (variable.data_encoding, target_order, raw_src) {
+                        (
+                            VariableDataEncoding::ClassicBigEndian,
+                            H5ByteOrder::LittleEndian,
+                            Some(mut owned),
+                        )
+                        | (
+                            VariableDataEncoding::Hdf5Native,
+                            H5ByteOrder::BigEndian,
+                            Some(mut owned),
+                        ) => {
+                            swap_nc4_bytes_in_place(&variable.dtype, &mut owned)?;
+                            owned
+                        }
+                        (
+                            VariableDataEncoding::ClassicBigEndian,
+                            H5ByteOrder::LittleEndian,
+                            None,
+                        )
+                        | (VariableDataEncoding::Hdf5Native, H5ByteOrder::BigEndian, None) => {
                             swap_nc4_le_to_order(
                                 &variable.dtype,
                                 H5ByteOrder::BigEndian,
@@ -2246,8 +2404,18 @@ impl NcFileBuilder {
                             )?
                             .into_owned()
                         }
-                        (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::BigEndian)
-                        | (VariableDataEncoding::Hdf5Native, H5ByteOrder::LittleEndian) => {
+                        (
+                            VariableDataEncoding::ClassicBigEndian,
+                            H5ByteOrder::BigEndian,
+                            Some(owned),
+                        )
+                        | (
+                            VariableDataEncoding::Hdf5Native,
+                            H5ByteOrder::LittleEndian,
+                            Some(owned),
+                        ) => owned,
+                        (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::BigEndian, None)
+                        | (VariableDataEncoding::Hdf5Native, H5ByteOrder::LittleEndian, None) => {
                             variable.data.clone()
                         }
                     }
@@ -3137,8 +3305,8 @@ impl NcFileBuilder {
 }
 
 #[derive(Debug, Clone)]
-struct PlannedVar {
-    def: VariableDef,
+struct PlannedVar<'a> {
+    def: Cow<'a, VariableDef>,
     is_record: bool,
     /// Header `vsize` field: the per-record (or fixed) byte size, always
     /// rounded up to a multiple of 4 as the classic spec requires.
@@ -3153,18 +3321,32 @@ struct PlannedVar {
     record_slab_len: u64,
 }
 
+impl PlannedVar<'_> {
+    fn into_owned(self) -> PlannedVar<'static> {
+        PlannedVar {
+            def: Cow::Owned(self.def.into_owned()),
+            is_record: self.is_record,
+            header_vsize: self.header_vsize,
+            layout_vsize: self.layout_vsize,
+            begin: self.begin,
+            fixed_data_len: self.fixed_data_len,
+            record_slab_len: self.record_slab_len,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct ClassicWritePlan {
+struct ClassicWritePlan<'a> {
     num_records: u64,
     header: Vec<u8>,
     data_start: u64,
-    fixed_vars: Vec<PlannedVar>,
-    record_vars: Vec<PlannedVar>,
+    fixed_vars: Vec<PlannedVar<'a>>,
+    record_vars: Vec<PlannedVar<'a>>,
     file_fill_mode: NcFillMode,
 }
 
-impl ClassicWritePlan {
-    fn build(builder: &NcFileBuilder, format: NcFormat) -> Result<Self> {
+impl<'a> ClassicWritePlan<'a> {
+    fn build(builder: &'a NcFileBuilder, format: NcFormat) -> Result<Self> {
         builder.validate_for_format(format)?;
         let num_records = infer_num_records(builder)?;
         let (planned, header) =
@@ -3175,8 +3357,15 @@ impl ClassicWritePlan {
         let header_len = u64::try_from(header.len())
             .map_err(|_| Error::InvalidDefinition("classic header length overflow".into()))?;
         let data_start = builder.layout_hints.classic_data_start(header_len)?;
-        let fixed_vars = planned.iter().filter(|v| !v.is_record).cloned().collect();
-        let record_vars = planned.iter().filter(|v| v.is_record).cloned().collect();
+        let mut fixed_vars = Vec::new();
+        let mut record_vars = Vec::new();
+        for v in planned {
+            if v.is_record {
+                record_vars.push(v);
+            } else {
+                fixed_vars.push(v);
+            }
+        }
         Ok(Self {
             num_records,
             header,
@@ -3316,16 +3505,16 @@ pub(crate) fn plan_classic_layout(
     builder: &NcFileBuilder,
     format: NcFormat,
     num_records: u64,
-) -> Result<(Vec<PlannedVar>, Vec<u8>)> {
+) -> Result<(Vec<PlannedVar<'_>>, Vec<u8>)> {
     plan_classic_layout_with_hints(builder, format, num_records, &builder.layout_hints)
 }
 
-pub(crate) fn plan_classic_layout_with_hints(
-    builder: &NcFileBuilder,
+pub(crate) fn plan_classic_layout_with_hints<'a>(
+    builder: &'a NcFileBuilder,
     format: NcFormat,
     num_records: u64,
     hints: &LayoutHints,
-) -> Result<(Vec<PlannedVar>, Vec<u8>)> {
+) -> Result<(Vec<PlannedVar<'a>>, Vec<u8>)> {
     let mut planned = plan_variables_with_hints(builder, 0, hints)?;
     let header_without_offsets = encode_header(builder, format, num_records, &planned)?;
     let data_start_1 = hints.classic_data_start(header_without_offsets.len() as u64)?;
@@ -3343,11 +3532,11 @@ pub(crate) fn plan_classic_layout_with_hints(
     Ok((planned, header))
 }
 
-fn plan_variables_with_hints(
-    builder: &NcFileBuilder,
+fn plan_variables_with_hints<'a>(
+    builder: &'a NcFileBuilder,
     data_start: u64,
     hints: &LayoutHints,
-) -> Result<Vec<PlannedVar>> {
+) -> Result<Vec<PlannedVar<'a>>> {
     let mut fixed_offset = data_start;
     let mut planned = Vec::with_capacity(builder.variables.len());
     for def in &builder.variables {
@@ -3377,7 +3566,7 @@ fn plan_variables_with_hints(
             aligned
         };
         planned.push(PlannedVar {
-            def: def.clone(),
+            def: Cow::Borrowed(def),
             is_record,
             header_vsize,
             layout_vsize: header_vsize,
@@ -3418,7 +3607,7 @@ fn encode_header(
     builder: &NcFileBuilder,
     format: NcFormat,
     num_records: u64,
-    planned: &[PlannedVar],
+    planned: &[PlannedVar<'_>],
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(match format {
@@ -3530,7 +3719,7 @@ fn encode_variables(
     out: &mut Vec<u8>,
     builder: &NcFileBuilder,
     format: NcFormat,
-    planned: &[PlannedVar],
+    planned: &[PlannedVar<'_>],
 ) -> Result<()> {
     if planned.is_empty() {
         out.extend_from_slice(&ABSENT.to_be_bytes());
@@ -3817,22 +4006,28 @@ pub(crate) fn convert_classic_be_data_to_hdf5_le(dtype: &NcType, data: &[u8]) ->
     }
 
     match dtype {
-        NcType::Short | NcType::UShort => Ok(data
-            .chunks_exact(2)
-            .flat_map(|chunk| [chunk[1], chunk[0]])
-            .collect()),
-        NcType::Int | NcType::UInt | NcType::Float => Ok(data
-            .chunks_exact(4)
-            .flat_map(|chunk| [chunk[3], chunk[2], chunk[1], chunk[0]])
-            .collect()),
-        NcType::Int64 | NcType::UInt64 | NcType::Double => Ok(data
-            .chunks_exact(8)
-            .flat_map(|chunk| {
-                [
-                    chunk[7], chunk[6], chunk[5], chunk[4], chunk[3], chunk[2], chunk[1], chunk[0],
-                ]
-            })
-            .collect()),
+        NcType::Short
+        | NcType::UShort
+        | NcType::Int
+        | NcType::UInt
+        | NcType::Float
+        | NcType::Int64
+        | NcType::UInt64
+        | NcType::Double => {
+            let mut out = Vec::with_capacity(data.len());
+            if !data.is_empty() {
+                let written = netcdf_core::byteswap::copy_swap_endian_uninit(
+                    data,
+                    &mut out.spare_capacity_mut()[..data.len()],
+                    width,
+                );
+                // SAFETY: `copy_swap_endian_uninit` initializes all `written == data.len()` bytes.
+                unsafe {
+                    out.set_len(written);
+                }
+            }
+            Ok(out)
+        }
         other => Err(Error::UnsupportedFeature(format!(
             "NetCDF-4 data conversion is not implemented for {other:?}"
         ))),
@@ -4737,6 +4932,25 @@ fn copy_reshaped_values<T: Clone>(
     Ok(())
 }
 
+pub(crate) fn fill_slice_repeating(buf: &mut [u8], pattern: &[u8]) {
+    if pattern.is_empty() || buf.is_empty() {
+        return;
+    }
+    if pattern.len() == 1 {
+        buf.fill(pattern[0]);
+        return;
+    }
+    let plen = pattern.len();
+    let first = buf.len().min(plen);
+    buf[..first].copy_from_slice(&pattern[..first]);
+    let mut filled = first;
+    while filled < buf.len() {
+        let step = filled.min(buf.len() - filled);
+        buf.copy_within(..step, filled);
+        filled += step;
+    }
+}
+
 fn filled_data_buffer(len: usize, elem_size: usize, fill_pattern: &[u8]) -> Result<Vec<u8>> {
     if elem_size == 0 {
         return if len == 0 {
@@ -4758,10 +4972,14 @@ fn filled_data_buffer(len: usize, elem_size: usize, fill_pattern: &[u8]) -> Resu
             fill_pattern.len()
         )));
     }
-    let mut data = Vec::with_capacity(len);
-    for _ in 0..len / elem_size {
-        data.extend_from_slice(fill_pattern);
+    if len == 0 {
+        return Ok(Vec::new());
     }
+    if fill_pattern.len() == 1 {
+        return Ok(vec![fill_pattern[0]; len]);
+    }
+    let mut data = vec![0u8; len];
+    fill_slice_repeating(&mut data, fill_pattern);
     Ok(data)
 }
 
