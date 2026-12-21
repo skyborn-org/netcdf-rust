@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from netcdfrust import NcFileHandle, lint_cf, to_bytes, to_netcdf
+from netcdfrust.write import _extract_encoding
 
 
 def _f16_bits_to_f32_bits(bits: np.ndarray) -> np.ndarray:
@@ -177,6 +178,123 @@ def test_ml_dtypes_bfloat16_when_installed(tmp_path: Path) -> None:
     to_netcdf({"dims": {"n": 6}, "vars": {"w": (("n",), bf_arr)}}, path)
     nc_ml = NcFileHandle.open(str(path))
     np.testing.assert_array_equal(_read_var_raw_u32(nc_ml, "w"), raw_bits.astype(np.uint32) << 16)
+
+    # Big-endian bfloat16 scalar _FillValue on uint16 raw bit-view preserves exact LE bits.
+    be_bf16 = np.dtype(ml_dtypes.bfloat16).newbyteorder(">")
+    be_fill = np.uint16(0x3FC0).view(ml_dtypes.bfloat16).astype(be_bf16)
+    enc = _extract_encoding(
+        "w",
+        {"w": {"dtype": "bfloat16", "_FillValue": be_fill}},
+        np.dtype("<u2"),
+        np,
+    )
+    assert enc["fill_value_le"] == np.uint16(0x3FC0).astype("<u2").tobytes()
+
+
+def test_raw_bit_view_fill_value_and_classic_big_endian_rejection(tmp_path: Path) -> None:
+    enc_f16 = _extract_encoding(
+        "x",
+        {"x": {"dtype": "float16", "_FillValue": np.float16(1.5)}},
+        np.dtype("<u2"),
+        np,
+    )
+    assert enc_f16["fill_value_le"] == np.uint16(0x3E00).astype("<u2").tobytes()
+
+    enc_f16_be = _extract_encoding(
+        "x",
+        {"x": {"dtype": "float16", "_FillValue": np.float16(1.5).astype(">f2")}},
+        np.dtype("<u2"),
+        np,
+    )
+    assert enc_f16_be["fill_value_le"] == np.uint16(0x3E00).astype("<u2").tobytes()
+
+    enc_f16_py = _extract_encoding(
+        "x",
+        {"x": {"dtype": "float16", "_FillValue": 1.5}},
+        np.dtype("<u2"),
+        np,
+    )
+    assert enc_f16_py["fill_value_le"] == np.uint16(0x3E00).astype("<u2").tobytes()
+
+    enc_f16_raw = _extract_encoding(
+        "x",
+        {"x": {"dtype": "float16", "_FillValue": np.uint16(0x7E11)}},
+        np.dtype("<u2"),
+        np,
+    )
+    assert enc_f16_raw["fill_value_le"] == np.uint16(0x7E11).astype("<u2").tobytes()
+
+    enc_bf16_py = _extract_encoding(
+        "x",
+        {"x": {"dtype": "bfloat16", "_FillValue": 1.5}},
+        np.dtype("<u2"),
+        np,
+    )
+    assert enc_bf16_py["fill_value_le"] == np.uint16(0x3FC0).astype("<u2").tobytes()
+
+    enc_bf16_f32 = _extract_encoding(
+        "x",
+        {"x": {"dtype": "bfloat16", "_FillValue": np.float32(-2.25)}},
+        np.dtype("<u2"),
+        np,
+    )
+    assert enc_bf16_f32["fill_value_le"] == np.uint16(0xC010).astype("<u2").tobytes()
+
+    # End-to-end uint16 raw bit-view float16 with np.float16(1.5) _FillValue.
+    raw_u16 = np.array([0x0000, 0x3C00, 0x3E00, 0x7C00], dtype=np.uint16)
+    f16_bytes = to_bytes(
+        {"dims": {"n": 4}, "vars": {"x": (("n",), raw_u16)}},
+        encoding={"x": {"dtype": "float16", "_FillValue": np.float16(1.5)}},
+    )
+    nc_f16 = NcFileHandle.from_bytes(f16_bytes)
+    np.testing.assert_array_equal(_read_var_raw_u32(nc_f16, "x"), _f16_bits_to_f32_bits(raw_u16))
+
+    # Classic and CDF5 reject explicit big-endian byte_order and Hdf5Complex.
+    for fmt in ("NETCDF3_CLASSIC", "NETCDF3_64BIT_DATA"):
+        with pytest.raises(ValueError, match="NETCDF4"):
+            to_bytes(
+                {"dims": {"n": 2}, "vars": {"a": (("n",), np.array([1.0, 2.0], dtype=np.float32))}},
+                format=fmt,
+                encoding={"a": {"byte_order": "big"}},
+            )
+        with pytest.raises(ValueError, match="NETCDF4"):
+            to_netcdf(
+                {"dims": {"n": 2}, "vars": {"a": (("n",), np.array([1.0, 2.0], dtype=np.float32))}},
+                tmp_path / f"bad_{fmt}.nc",
+                format=fmt,
+                encoding={"a": {"byte_order": "big"}},
+            )
+        with pytest.raises(ValueError, match="NETCDF4"):
+            to_bytes(
+                {"dims": {"n": 2}, "vars": {"z": (("n",), np.array([1 + 2j, 3 + 4j], dtype=np.complex64))}},
+                format=fmt,
+                encoding={"z": {"complex_storage": "hdf5_complex"}},
+            )
+
+    # Big-endian float32/int32 region update round-trips both updated and untouched rows.
+    be_path = tmp_path / "be_f4_i4.nc"
+    f4_init = np.array([[1.25, 2.5], [3.75, 4.0]], dtype=np.float32)
+    i4_init = np.array([[10, -20], [30, -40]], dtype=np.int32)
+    to_netcdf(
+        {"dims": {"y": 2, "x": 2}, "vars": {"f": (("y", "x"), f4_init), "i": (("y", "x"), i4_init)}},
+        be_path,
+        encoding={
+            "f": {"chunksizes": (1, 2), "byte_order": "big"},
+            "i": {"chunksizes": (1, 2), "byte_order": "big"},
+        },
+    )
+    f4_patch = np.array([[9.5, -11.25]], dtype=np.float32)
+    i4_patch = np.array([[99, -777]], dtype=np.int32)
+    to_netcdf(
+        {"dims": {"y": 1, "x": 2}, "vars": {"f": (("y", "x"), f4_patch), "i": (("y", "x"), i4_patch)}},
+        be_path,
+        mode="a",
+        region={"y": slice(1, 2)},
+        encoding={"f": {"byte_order": "big"}, "i": {"byte_order": "big"}},
+    )
+    nc_be = NcFileHandle.open(str(be_path))
+    np.testing.assert_array_equal(np.asarray(nc_be.read_variable("f")), np.vstack([f4_init[:1], f4_patch]))
+    np.testing.assert_array_equal(np.asarray(nc_be.read_variable("i")), np.vstack([i4_init[:1], i4_patch]))
 
 
 def test_extended_dtypes_validation_and_append_region(tmp_path: Path) -> None:

@@ -221,10 +221,75 @@ fn is_extended_or_compound(var: &WriteVarInput, ext: Option<&ExtendedVarOptions>
         || matches!(var.dtype, NcType::Compound { .. })
 }
 
+fn validate_big_endian_swap(dtype: &NcType, var_name: &str) -> Result<()> {
+    match dtype {
+        NcType::Byte
+        | NcType::UByte
+        | NcType::Char
+        | NcType::String
+        | NcType::Opaque { .. }
+        | NcType::Short
+        | NcType::UShort
+        | NcType::Int
+        | NcType::UInt
+        | NcType::Float
+        | NcType::Int64
+        | NcType::UInt64
+        | NcType::Double => Ok(()),
+        NcType::Enum { base, .. } | NcType::Array { base, .. } => {
+            validate_big_endian_swap(base, var_name)
+        }
+        NcType::Compound { .. } if complex_compound_component_size(dtype).is_some() => Ok(()),
+        NcType::Compound { .. } => Err(OpsError::Unsupported(format!(
+            "big-endian swap unsupported for generic compound variable '{var_name}'"
+        ))),
+        NcType::VLen { .. } => Err(OpsError::Unsupported(format!(
+            "big-endian swap unsupported for VLen variable '{var_name}'"
+        ))),
+    }
+}
+
+fn swap_ext_bytes_in_place(dtype: &NcType, bytes: &mut [u8], var_name: &str) -> Result<()> {
+    match dtype {
+        NcType::Byte | NcType::UByte | NcType::Char | NcType::String | NcType::Opaque { .. } => {
+            Ok(())
+        }
+        NcType::Short | NcType::UShort => {
+            netcdf_core::byteswap::swap_endian_in_place(bytes, 2);
+            Ok(())
+        }
+        NcType::Int | NcType::UInt | NcType::Float => {
+            netcdf_core::byteswap::swap_endian_in_place(bytes, 4);
+            Ok(())
+        }
+        NcType::Int64 | NcType::UInt64 | NcType::Double => {
+            netcdf_core::byteswap::swap_endian_in_place(bytes, 8);
+            Ok(())
+        }
+        NcType::Enum { base, .. } | NcType::Array { base, .. } => {
+            swap_ext_bytes_in_place(base, bytes, var_name)
+        }
+        NcType::Compound { .. } => {
+            if let Some(comp_size) = complex_compound_component_size(dtype) {
+                netcdf_core::byteswap::swap_endian_in_place(bytes, usize::from(comp_size));
+                Ok(())
+            } else {
+                Err(OpsError::Unsupported(format!(
+                    "big-endian swap unsupported for generic compound variable '{var_name}'"
+                )))
+            }
+        }
+        NcType::VLen { .. } => Err(OpsError::Unsupported(format!(
+            "big-endian swap unsupported for VLen variable '{var_name}'"
+        ))),
+    }
+}
+
 fn resolve_extended_h5_dtype(
+    var_name: &str,
     dtype: &NcType,
     ext: Option<&ExtendedVarOptions>,
-) -> Result<(Option<Datatype>, usize, ByteOrder)> {
+) -> Result<(Option<Datatype>, ByteOrder)> {
     let order = ext.map_or(ByteOrder::LittleEndian, |e| e.byte_order);
     if let Some(fk) = ext.and_then(|e| e.float_kind) {
         if *dtype != NcType::UShort {
@@ -237,7 +302,7 @@ fn resolve_extended_h5_dtype(
             ExtendedFloatKind::Float16 => ieee_float16_datatype(order),
             ExtendedFloatKind::BFloat16 => bfloat16_datatype(order),
         };
-        return Ok((Some(h5_dt), 2, order));
+        return Ok((Some(h5_dt), order));
     }
     if let Some(comp_size) = complex_compound_component_size(dtype) {
         let storage = ext.map_or(ComplexStorageKind::Compound, |e| e.complex_storage);
@@ -245,19 +310,92 @@ fn resolve_extended_h5_dtype(
             ComplexStorageKind::Compound => complex_compound_datatype(comp_size, order)?,
             ComplexStorageKind::Hdf5Complex => complex_datatype(comp_size, order)?,
         };
-        return Ok((Some(h5_dt), usize::from(comp_size), order));
+        return Ok((Some(h5_dt), order));
     }
     if order == ByteOrder::BigEndian {
+        validate_big_endian_swap(dtype, var_name)?;
         return Ok((
             Some(netcdf_writer::nc_type_to_hdf5_with_order(
                 dtype,
                 hdf5_core::ByteOrder::BigEndian,
             )?),
-            dtype.size()?,
             order,
         ));
     }
-    Ok((None, 1, order))
+    Ok((None, order))
+}
+
+fn resolve_region_origin(
+    var: &WriteVarInput,
+    region: &BTreeMap<String, RegionSliceSpec>,
+) -> Result<Vec<u64>> {
+    let mut origin = vec![0u64; var.dim_names.len()];
+    let mut matched_region_dim = false;
+    for (axis, dname) in var.dim_names.iter().enumerate() {
+        if let Some(slice) = region.get(dname.trim_matches('/')) {
+            if slice.stop < slice.start {
+                return Err(OpsError::InvalidOption(format!(
+                    "region slice stop ({}) < start ({}) for dim '{dname}'",
+                    slice.stop, slice.start
+                )));
+            }
+            let expected = slice.stop - slice.start;
+            if var.shape[axis] != expected {
+                return Err(OpsError::SchemaMismatch(format!(
+                    "variable '{}' dim '{dname}' length {} does not match region length {expected}",
+                    var.name, var.shape[axis]
+                )));
+            }
+            origin[axis] = slice.start;
+            matched_region_dim = true;
+        }
+    }
+    if !matched_region_dim {
+        return Err(OpsError::InvalidOption(format!(
+            "variable '{}' does not span any dimension in region",
+            var.name
+        )));
+    }
+    Ok(origin)
+}
+
+fn prepare_write_batch(
+    vars: &[WriteVarInput],
+    ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
+    format: NcWriteFormat,
+    options: &WriteDatasetOptions,
+) -> Result<(Vec<PreparedWriteVar>, PlannedSession)> {
+    let mut reserved_names: BTreeSet<String> = vars
+        .iter()
+        .map(|v| v.name.trim_matches('/').to_string())
+        .collect();
+    let is_dim_unlim = |dname: &str| {
+        options.unlimited_dims.contains(dname)
+            || options
+                .append_dim
+                .as_deref()
+                .is_some_and(|a| a.trim_matches('/') == dname.trim_matches('/'))
+    };
+    let prepared: Vec<PreparedWriteVar> = vars
+        .iter()
+        .map(|rv| {
+            let is_u = rv.dim_names.iter().any(|d| is_dim_unlim(d));
+            prepare_write_var(
+                rv,
+                options.var_encodings.get(&rv.name),
+                ext_dtypes.get(&rv.name),
+                format,
+                is_u,
+                true,
+                &mut reserved_names,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let session = PlannedSession::new(ResourceBudget {
+        max_mem_bytes: options.max_mem_bytes,
+        ..Default::default()
+    })?;
+    Ok((prepared, session))
 }
 
 fn is_lossy_or_int_only_filter(comp: Option<&str>) -> bool {
@@ -534,14 +672,19 @@ fn prepare_write_var(
 ) -> Result<PreparedWriteVar> {
     validate_var_payload(raw_var)?;
     let is_nc4 = is_nc4_write_format(format);
-    let (h5_datatype, swap_width, byte_order) = resolve_extended_h5_dtype(&raw_var.dtype, ext)?;
+    let (h5_datatype, byte_order) = resolve_extended_h5_dtype(&raw_var.name, &raw_var.dtype, ext)?;
     let is_ext_float_or_complex = ext.is_some_and(|e| e.float_kind.is_some())
         || complex_compound_component_size(&raw_var.dtype).is_some();
-    if is_ext_float_or_complex && format != NcWriteFormat::Nc4 {
+    let has_non_default_ext = ext.is_some_and(|e| {
+        e.float_kind.is_some()
+            || e.byte_order == ByteOrder::BigEndian
+            || e.complex_storage == ComplexStorageKind::Hdf5Complex
+    });
+    if (is_ext_float_or_complex || has_non_default_ext) && format != NcWriteFormat::Nc4 {
         return Err(OpsError::IncompatibleFormat {
             target: format,
             reason: format!(
-                "variable '{}' extended float/complex dtype requires NETCDF4, got {format:?}",
+                "variable '{}' extended float/complex, big-endian byte_order, or H5T_COMPLEX storage requires NETCDF4, got {format:?}",
                 raw_var.name
             ),
         });
@@ -607,18 +750,10 @@ fn prepare_write_var(
     }
 
     let mut var = apply_cf_packing_if_requested(&working)?;
-    if byte_order == ByteOrder::BigEndian && swap_width > 1 {
-        if matches!(var.dtype, NcType::Compound { .. })
-            && complex_compound_component_size(&var.dtype).is_none()
-        {
-            return Err(OpsError::Unsupported(format!(
-                "big-endian swap unsupported for generic compound variable '{}'",
-                var.name
-            )));
-        }
-        netcdf_core::byteswap::swap_endian_in_place(&mut var.data_le, swap_width);
+    if byte_order == ByteOrder::BigEndian {
+        swap_ext_bytes_in_place(&var.dtype, &mut var.data_le, &var.name)?;
         if let Some(fv) = var.fill_value_le.as_mut() {
-            netcdf_core::byteswap::swap_endian_in_place(fv, swap_width);
+            swap_ext_bytes_in_place(&var.dtype, fv, &var.name)?;
         }
     }
     if has_filters && var.shape.is_empty() {
@@ -879,7 +1014,9 @@ fn write_region_update(
     if has_extended_vars(vars, ext_dtypes)
         && vars.iter().any(|v| {
             ext_dtypes.get(&v.name).is_some_and(|e| {
-                e.float_kind.is_some() || e.complex_storage == ComplexStorageKind::Hdf5Complex
+                e.float_kind.is_some()
+                    || e.byte_order == ByteOrder::BigEndian
+                    || e.complex_storage == ComplexStorageKind::Hdf5Complex
             })
         })
     {
@@ -902,34 +1039,7 @@ fn write_region_update(
     };
     for var in vars {
         validate_var_payload(var)?;
-        let rank = var.dim_names.len();
-        let mut origin = vec![0u64; rank];
-        let mut matched_region_dim = false;
-        for (axis, dname) in var.dim_names.iter().enumerate() {
-            if let Some(slice) = region.get(dname.trim_matches('/')) {
-                if slice.stop < slice.start {
-                    return Err(OpsError::InvalidOption(format!(
-                        "region slice stop ({}) < start ({}) for dim '{dname}'",
-                        slice.stop, slice.start
-                    )));
-                }
-                let expected = slice.stop - slice.start;
-                if var.shape[axis] != expected {
-                    return Err(OpsError::SchemaMismatch(format!(
-                        "variable '{}' dim '{dname}' length {} does not match region length {expected}",
-                        var.name, var.shape[axis]
-                    )));
-                }
-                origin[axis] = slice.start;
-                matched_region_dim = true;
-            }
-        }
-        if !matched_region_dim {
-            return Err(OpsError::InvalidOption(format!(
-                "variable '{}' does not span any dimension in region",
-                var.name
-            )));
-        }
+        let origin = resolve_region_origin(var, region)?;
         let mut payload = var.data_le.clone();
         let mut write_origin = origin;
         let mut write_shape = var.shape.clone();
@@ -1011,44 +1121,27 @@ fn write_region_update_h5_ext(
     let mut appender = Hdf5Appender::open_path(path)?;
     for var in vars {
         validate_var_payload(var)?;
-        let (expected_h5, swap_width, byte_order) =
-            resolve_extended_h5_dtype(&var.dtype, ext_dtypes.get(&var.name))?;
+        let (expected_h5, byte_order) =
+            resolve_extended_h5_dtype(&var.name, &var.dtype, ext_dtypes.get(&var.name))?;
         let key = var.name.trim_matches('/');
         let info = appender
             .dataset_info(key)
             .ok_or_else(|| OpsError::SchemaMismatch(format!("variable '{key}' not found")))?
             .clone();
-        if let Some(exp) = expected_h5 {
-            if info.datatype != exp {
-                return Err(OpsError::SchemaMismatch(format!(
-                    "variable '{key}' on-disk datatype {:?} does not match expected {exp:?}",
-                    info.datatype
-                )));
-            }
-        }
-        let mut origin = vec![0u64; var.dim_names.len()];
-        let mut matched = false;
-        for (axis, dname) in var.dim_names.iter().enumerate() {
-            if let Some(slice) = region.get(dname.trim_matches('/')) {
-                if slice.stop < slice.start || var.shape[axis] != slice.stop - slice.start {
-                    return Err(OpsError::SchemaMismatch(format!(
-                        "variable '{}' dim '{dname}' length {} does not match region [{}, {})",
-                        var.name, var.shape[axis], slice.start, slice.stop
-                    )));
-                }
-                origin[axis] = slice.start;
-                matched = true;
-            }
-        }
-        if !matched {
-            return Err(OpsError::InvalidOption(format!(
-                "variable '{}' does not span any dimension in region",
-                var.name
+        let exp = match expected_h5 {
+            Some(dt) => dt,
+            None => nc_type_to_h5(&var.dtype)?,
+        };
+        if info.datatype != exp {
+            return Err(OpsError::SchemaMismatch(format!(
+                "variable '{key}' on-disk datatype {:?} does not match expected {exp:?}",
+                info.datatype
             )));
         }
+        let origin = resolve_region_origin(var, region)?;
         let mut payload = var.data_le.clone();
-        if byte_order == ByteOrder::BigEndian && swap_width > 1 {
-            netcdf_core::byteswap::swap_endian_in_place(&mut payload, swap_width);
+        if byte_order == ByteOrder::BigEndian {
+            swap_ext_bytes_in_place(&var.dtype, &mut payload, &var.name)?;
         }
         appender.write_slab(key, &origin, &var.shape, &payload)?;
     }
@@ -1407,36 +1500,7 @@ pub fn write_dataset_bytes_ext(
     };
     let is_nc4 = is_nc4_write_format(format);
     if is_nc4 && has_extended_vars(vars, ext_dtypes) {
-        let mut reserved_names: BTreeSet<String> = vars
-            .iter()
-            .map(|v| v.name.trim_matches('/').to_string())
-            .collect();
-        let is_dim_unlim = |dname: &str| {
-            options.unlimited_dims.contains(dname)
-                || options
-                    .append_dim
-                    .as_deref()
-                    .is_some_and(|a| a.trim_matches('/') == dname.trim_matches('/'))
-        };
-        let prepared: Vec<PreparedWriteVar> = vars
-            .iter()
-            .map(|rv| {
-                let is_u = rv.dim_names.iter().any(|d| is_dim_unlim(d));
-                prepare_write_var(
-                    rv,
-                    options.var_encodings.get(&rv.name),
-                    ext_dtypes.get(&rv.name),
-                    format,
-                    is_u,
-                    true,
-                    &mut reserved_names,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let session = PlannedSession::new(ResourceBudget {
-            max_mem_bytes: options.max_mem_bytes,
-            ..Default::default()
-        })?;
+        let (prepared, session) = prepare_write_batch(vars, ext_dtypes, format, options)?;
         let mut cursor = std::io::Cursor::new(Vec::new());
         let _ = write_nc4_sink_to_writer(&mut cursor, dims, &prepared, format, options, &session)?;
         return Ok((format!("{format:?}"), cursor.into_inner()));
@@ -1787,41 +1851,10 @@ fn write_new_streaming_file(
         other => other,
     };
     let is_nc4 = is_nc4_write_format(format);
-    let mut reserved_names: BTreeSet<String> = raw_vars
-        .iter()
-        .map(|v| v.name.trim_matches('/').to_string())
-        .collect();
-    let is_dim_unlim = |dname: &str| {
-        options.unlimited_dims.contains(dname)
-            || options
-                .append_dim
-                .as_deref()
-                .is_some_and(|a| a.trim_matches('/') == dname.trim_matches('/'))
-    };
     let use_custom_nc4_sink = is_nc4
         && (has_custom_filter_or_quantize(raw_vars, options)
             || has_extended_vars(raw_vars, ext_dtypes));
-    let prepared: Vec<PreparedWriteVar> = raw_vars
-        .iter()
-        .map(|rv| {
-            let is_u = rv.dim_names.iter().any(|d| is_dim_unlim(d));
-            prepare_write_var(
-                rv,
-                options.var_encodings.get(&rv.name),
-                ext_dtypes.get(&rv.name),
-                format,
-                is_u,
-                true,
-                &mut reserved_names,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let budget = ResourceBudget {
-        max_mem_bytes: options.max_mem_bytes,
-        ..Default::default()
-    };
-    let session = PlannedSession::new(budget)?;
+    let (prepared, session) = prepare_write_batch(raw_vars, ext_dtypes, format, options)?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -2229,6 +2262,319 @@ mod extended_dtype_tests {
         let bad_path = tmp_nc_path("bad_zfp");
         assert!(write_dataset_ext(&bad_path, &dims, &vars[..1], &ext, &bad_opts).is_err());
         let _ = std::fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn big_endian_swap_handles_array_opaque_rejects_generic_compound_vlen_and_classic() {
+        let dims = vec![("n".to_string(), 2u64)];
+        let f_vals: [f32; 8] = [1.0, -2.5, 3.25, 0.5, -0.0, f32::INFINITY, 7.0, 8.0];
+        let opaque_bytes: Vec<u8> = vec![
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ];
+        let arr_dtype = NcType::Array {
+            base: Box::new(NcType::Float),
+            dims: vec![4],
+        };
+        let opq_dtype = NcType::Opaque {
+            size: 6,
+            tag: "raw".into(),
+        };
+        let vars = vec![
+            WriteVarInput {
+                name: "arr_be".into(),
+                dim_names: vec!["n".into()],
+                dtype: arr_dtype.clone(),
+                shape: vec![2],
+                data_le: f_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                chunk_shape: None,
+                deflate_level: None,
+                shuffle: false,
+                fletcher32: false,
+                fill_value_le: None,
+                attributes: Vec::new(),
+                packing: None,
+            },
+            WriteVarInput {
+                name: "opq_be".into(),
+                dim_names: vec!["n".into()],
+                dtype: opq_dtype.clone(),
+                shape: vec![2],
+                data_le: opaque_bytes.clone(),
+                chunk_shape: None,
+                deflate_level: None,
+                shuffle: false,
+                fletcher32: false,
+                fill_value_le: None,
+                attributes: Vec::new(),
+                packing: None,
+            },
+        ];
+        let be_opt = ExtendedVarOptions {
+            float_kind: None,
+            complex_storage: ComplexStorageKind::Compound,
+            byte_order: ByteOrder::BigEndian,
+        };
+        let mut ext = BTreeMap::new();
+        ext.insert("arr_be".into(), be_opt);
+        ext.insert("opq_be".into(), be_opt);
+        let opts = WriteDatasetOptions::default();
+        let (_fmt, bytes) = write_dataset_bytes_ext(&dims, &vars, &ext, &opts).unwrap();
+        let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+        let arr_raw = h5.dataset("/arr_be").unwrap().read_raw_bytes().unwrap();
+        let arr_back: Vec<u32> = arr_raw
+            .chunks_exact(4)
+            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let arr_expected: Vec<u32> = f_vals.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(arr_back, arr_expected);
+        let opq_raw = h5.dataset("/opq_be").unwrap().read_raw_bytes().unwrap();
+        assert_eq!(opq_raw, opaque_bytes);
+
+        // Generic Compound and VLen are rejected under BigEndian in both write and region update.
+        let generic_cmpd = NcType::Compound {
+            size: 6,
+            fields: vec![
+                netcdf_core::NcCompoundField {
+                    name: "a".into(),
+                    offset: 0,
+                    dtype: NcType::Short,
+                },
+                netcdf_core::NcCompoundField {
+                    name: "b".into(),
+                    offset: 2,
+                    dtype: NcType::Float,
+                },
+            ],
+        };
+        let cmpd_var = WriteVarInput {
+            name: "cmpd".into(),
+            dim_names: vec!["n".into()],
+            dtype: generic_cmpd,
+            shape: vec![2],
+            data_le: vec![0u8; 12],
+            chunk_shape: None,
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let vlen_var = WriteVarInput {
+            name: "vlen".into(),
+            dim_names: vec!["n".into()],
+            dtype: NcType::VLen {
+                base: Box::new(NcType::Int),
+            },
+            shape: vec![2],
+            data_le: vec![0u8; 32],
+            chunk_shape: None,
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let mut bad_ext = BTreeMap::new();
+        bad_ext.insert("cmpd".into(), be_opt);
+        bad_ext.insert("vlen".into(), be_opt);
+        let mut region = BTreeMap::new();
+        region.insert("n".into(), RegionSliceSpec { start: 0, stop: 1 });
+        let cmpd_path = tmp_nc_path("be_cmpd_region");
+        let _ = write_dataset_ext(
+            &cmpd_path,
+            &dims,
+            &[cmpd_var.clone()],
+            &BTreeMap::new(),
+            &opts,
+        )
+        .unwrap();
+        assert!(matches!(
+            write_dataset_bytes_ext(&dims, &[cmpd_var.clone()], &bad_ext, &opts),
+            Err(OpsError::Unsupported(_))
+        ));
+        assert!(matches!(
+            resolve_extended_h5_dtype("vlen", &vlen_var.dtype, Some(&be_opt)),
+            Err(OpsError::Unsupported(_))
+        ));
+        assert!(write_dataset_bytes_ext(&dims, &[vlen_var], &bad_ext, &opts).is_err());
+        let mut app_opts = WriteDatasetOptions::default();
+        app_opts.mode = WriteDatasetMode::Append;
+        app_opts.region = Some(region);
+        let mut cmpd_patch = cmpd_var;
+        cmpd_patch.shape = vec![1];
+        cmpd_patch.data_le = vec![0u8; 6];
+        assert!(matches!(
+            write_dataset_ext(&cmpd_path, &dims, &[cmpd_patch], &bad_ext, &app_opts),
+            Err(OpsError::Unsupported(_))
+        ));
+        let _ = std::fs::remove_file(&cmpd_path);
+
+        // Classic / CDF5 reject BigEndian byte_order and Hdf5Complex in both bytes & file APIs.
+        let scalar_f4 = WriteVarInput {
+            name: "f4".into(),
+            dim_names: vec!["n".into()],
+            dtype: NcType::Float,
+            shape: vec![2],
+            data_le: [1.5f32, -2.5f32]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            chunk_shape: None,
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: Some(9.0f32.to_le_bytes().to_vec()),
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let mut f4_ext = BTreeMap::new();
+        f4_ext.insert("f4".into(), be_opt);
+        let mut h5c_ext = BTreeMap::new();
+        h5c_ext.insert(
+            "f4".into(),
+            ExtendedVarOptions {
+                float_kind: None,
+                complex_storage: ComplexStorageKind::Hdf5Complex,
+                byte_order: ByteOrder::LittleEndian,
+            },
+        );
+        for fmt in [NcWriteFormat::Classic, NcWriteFormat::Cdf5] {
+            let mut fmt_opts = WriteDatasetOptions::default();
+            fmt_opts.format = fmt;
+            for ext_case in [&f4_ext, &h5c_ext] {
+                assert!(matches!(
+                    write_dataset_bytes_ext(&dims, &[scalar_f4.clone()], ext_case, &fmt_opts),
+                    Err(OpsError::IncompatibleFormat { .. })
+                ));
+                let f_path = tmp_nc_path(&format!("reject_{fmt:?}"));
+                assert!(matches!(
+                    write_dataset_ext(&f_path, &dims, &[scalar_f4.clone()], ext_case, &fmt_opts),
+                    Err(OpsError::IncompatibleFormat { .. })
+                ));
+                let _ = std::fs::remove_file(&f_path);
+            }
+        }
+
+        // BigEndian f4 & i4 region update round-trips, and missing byte_order in h5 ext fails SchemaMismatch.
+        let be_path = tmp_nc_path("be_f4_i4_region");
+        let f4_init = [1.25f32, 2.5, 3.75, 4.0];
+        let i4_init = [10i32, -20, 30, -40];
+        let rdims = vec![("y".to_string(), 2u64), ("x".to_string(), 2u64)];
+        let rvars = vec![
+            WriteVarInput {
+                name: "f4_be".into(),
+                dim_names: vec!["y".into(), "x".into()],
+                dtype: NcType::Float,
+                shape: vec![2, 2],
+                data_le: f4_init.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                chunk_shape: Some(vec![1, 2]),
+                deflate_level: None,
+                shuffle: false,
+                fletcher32: false,
+                fill_value_le: None,
+                attributes: Vec::new(),
+                packing: None,
+            },
+            WriteVarInput {
+                name: "i4_be".into(),
+                dim_names: vec!["y".into(), "x".into()],
+                dtype: NcType::Int,
+                shape: vec![2, 2],
+                data_le: i4_init.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                chunk_shape: Some(vec![1, 2]),
+                deflate_level: None,
+                shuffle: false,
+                fletcher32: false,
+                fill_value_le: None,
+                attributes: Vec::new(),
+                packing: None,
+            },
+        ];
+        let mut rext = BTreeMap::new();
+        rext.insert("f4_be".into(), be_opt);
+        rext.insert("i4_be".into(), be_opt);
+        let _ = write_dataset_ext(&be_path, &rdims, &rvars, &rext, &opts).unwrap();
+
+        let mut y_reg = BTreeMap::new();
+        y_reg.insert("y".into(), RegionSliceSpec { start: 1, stop: 2 });
+        let f4_patch = WriteVarInput {
+            name: "f4_be".into(),
+            dim_names: vec!["y".into(), "x".into()],
+            dtype: NcType::Float,
+            shape: vec![1, 2],
+            data_le: [9.5f32, -11.25]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            chunk_shape: None,
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let i4_patch = WriteVarInput {
+            name: "i4_be".into(),
+            dim_names: vec!["y".into(), "x".into()],
+            dtype: NcType::Int,
+            shape: vec![1, 2],
+            data_le: [99i32, -777].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            chunk_shape: None,
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let mut r_app = WriteDatasetOptions::default();
+        r_app.mode = WriteDatasetMode::Append;
+        r_app.region = Some(y_reg.clone());
+        let _ = write_dataset_ext(
+            &be_path,
+            &rdims,
+            &[f4_patch.clone(), i4_patch],
+            &rext,
+            &r_app,
+        )
+        .unwrap();
+        let reopened = Hdf5File::open(&be_path).unwrap();
+        let f4_back: Vec<f32> = reopened
+            .dataset("/f4_be")
+            .unwrap()
+            .read_raw_bytes()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let i4_back: Vec<i32> = reopened
+            .dataset("/i4_be")
+            .unwrap()
+            .read_raw_bytes()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(f4_back, [1.25, 2.5, 9.5, -11.25]);
+        assert_eq!(i4_back, [10, -20, 99, -777]);
+        drop(reopened);
+
+        // Omitting byte_order in write_region_update_h5_ext must fail SchemaMismatch.
+        assert!(matches!(
+            write_region_update_h5_ext(&be_path, &[f4_patch.clone()], &y_reg, &BTreeMap::new()),
+            Err(OpsError::SchemaMismatch(_))
+        ));
+        // Inverted region slice consistently returns InvalidOption.
+        let mut bad_reg = BTreeMap::new();
+        bad_reg.insert("y".into(), RegionSliceSpec { start: 2, stop: 1 });
+        assert!(matches!(
+            resolve_region_origin(&f4_patch, &bad_reg),
+            Err(OpsError::InvalidOption(_))
+        ));
+        let _ = std::fs::remove_file(&be_path);
     }
 }
 

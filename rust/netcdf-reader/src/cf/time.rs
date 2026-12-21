@@ -1674,7 +1674,7 @@ struct CalendarOffset {
     nanoseconds: i128,
 }
 
-fn split_epoch_date_time(s: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_epoch_date_time(s: &str) -> (&str, Option<&str>) {
     let Some(idx) = s.find(|c: char| c.is_whitespace() || c == 'T' || c == 't') else {
         return (s.trim(), None);
     };

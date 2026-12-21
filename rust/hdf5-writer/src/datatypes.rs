@@ -70,15 +70,20 @@ pub fn complex_compound_datatype(component_size: u8, byte_order: ByteOrder) -> R
     })
 }
 
+#[inline]
+fn push_u16_ordered(out: &mut Vec<u8>, bits: u16, byte_order: ByteOrder) {
+    let pair = match byte_order {
+        ByteOrder::LittleEndian => bits.to_le_bytes(),
+        ByteOrder::BigEndian => bits.to_be_bytes(),
+    };
+    out.extend_from_slice(&pair);
+}
+
 /// Encode raw 16-bit bit patterns into bytes using `byte_order`.
 pub fn encode_u16_bits_slice(bits: &[u16], byte_order: ByteOrder) -> Vec<u8> {
     let mut out = Vec::with_capacity(bits.len().saturating_mul(2));
     for &b in bits {
-        let pair = match byte_order {
-            ByteOrder::LittleEndian => b.to_le_bytes(),
-            ByteOrder::BigEndian => b.to_be_bytes(),
-        };
-        out.extend_from_slice(&pair);
+        push_u16_ordered(&mut out, b, byte_order);
     }
     out
 }
@@ -88,12 +93,7 @@ pub fn encode_u16_bits_slice(bits: &[u16], byte_order: ByteOrder) -> Vec<u8> {
 pub fn encode_f16_slice(values: &[f32], byte_order: ByteOrder) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len().saturating_mul(2));
     for &v in values {
-        let b = f32_bits_to_f16_bits(v.to_bits());
-        let pair = match byte_order {
-            ByteOrder::LittleEndian => b.to_le_bytes(),
-            ByteOrder::BigEndian => b.to_be_bytes(),
-        };
-        out.extend_from_slice(&pair);
+        push_u16_ordered(&mut out, f32_bits_to_f16_bits(v.to_bits()), byte_order);
     }
     out
 }
@@ -103,12 +103,7 @@ pub fn encode_f16_slice(values: &[f32], byte_order: ByteOrder) -> Vec<u8> {
 pub fn encode_bf16_slice(values: &[f32], byte_order: ByteOrder) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len().saturating_mul(2));
     for &v in values {
-        let b = f32_bits_to_bf16_bits(v.to_bits());
-        let pair = match byte_order {
-            ByteOrder::LittleEndian => b.to_le_bytes(),
-            ByteOrder::BigEndian => b.to_be_bytes(),
-        };
-        out.extend_from_slice(&pair);
+        push_u16_ordered(&mut out, f32_bits_to_bf16_bits(v.to_bits()), byte_order);
     }
     out
 }
@@ -448,5 +443,37 @@ mod tests {
                 [0x3e00, 0xbe00, 0x0002, 0x7c00]
             );
         }
+    }
+
+    #[test]
+    fn encode_narrow_slices_and_swap_component_bytes() {
+        let vals = [-0.0f32, 1.5, -2.25, f32::INFINITY];
+        let f16_le = encode_f16_slice(&vals, ByteOrder::LittleEndian);
+        let f16_be = encode_f16_slice(&vals, ByteOrder::BigEndian);
+        assert_eq!(
+            raw_u16_from_slice(&f16_le, ByteOrder::LittleEndian),
+            [0x8000, 0x3e00, 0xc080, 0x7c00]
+        );
+        assert_eq!(
+            raw_u16_from_slice(&f16_be, ByteOrder::BigEndian),
+            [0x8000, 0x3e00, 0xc080, 0x7c00]
+        );
+
+        let bf16_le = encode_bf16_slice(&vals, ByteOrder::LittleEndian);
+        let bf16_be = encode_bf16_slice(&vals, ByteOrder::BigEndian);
+        assert_eq!(
+            raw_u16_from_slice(&bf16_le, ByteOrder::LittleEndian),
+            [0x8000, 0x3fc0, 0xc010, 0x7f80]
+        );
+        assert_eq!(
+            raw_u16_from_slice(&bf16_be, ByteOrder::BigEndian),
+            [0x8000, 0x3fc0, 0xc010, 0x7f80]
+        );
+
+        let mut swapped = f16_le.clone();
+        swap_component_bytes_in_place(&mut swapped, 2).unwrap();
+        assert_eq!(swapped, f16_be);
+        assert!(swap_component_bytes_in_place(&mut swapped, 0).is_err());
+        assert!(swap_component_bytes_in_place(&mut swapped[..3], 2).is_err());
     }
 }

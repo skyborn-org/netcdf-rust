@@ -15,8 +15,8 @@ use crate::cf::lint::standard_names::{
 use crate::cf::lint::udunits::parse_unit_with_calendar;
 use crate::cf::lint::{CfVersion, LintDiagnostic, LintLocation, LintOptions, LintReport, Severity};
 use crate::cf::time::{
-    is_char_time_variable, parse_time_kind, split_time_and_tz, split_time_units, CfCalendar,
-    CfTimeKind, CfTimeUnit,
+    is_char_time_variable, parse_time_kind, split_epoch_date_time, split_time_and_tz,
+    split_time_units, CfCalendar, CfTimeKind, CfTimeUnit,
 };
 use crate::cf::{ancestor_group_paths, read_raw_integer_array, split_whitespace_names};
 use crate::error::Result;
@@ -477,11 +477,7 @@ fn check_calendar_and_time(
         if has_since {
             if is_utc_or_tai_cf113 {
                 if let Ok((_, epoch_raw)) = split_time_units(units) {
-                    let time_part = epoch_raw
-                        .split_once('T')
-                        .or_else(|| epoch_raw.split_once('t'))
-                        .or_else(|| epoch_raw.split_once(char::is_whitespace))
-                        .map(|(_, t)| t);
+                    let (_, time_part) = split_epoch_date_time(epoch_raw);
                     if let Some(tpart) = time_part {
                         if let Ok((_, tz_nanos)) = split_time_and_tz(tpart) {
                             if tz_nanos != 0 {
@@ -1592,15 +1588,20 @@ fn check_anomaly_reference_epoch(ctx: &mut LintCtx<'_>, group_path: &str, var: &
     if !is_ref_epoch {
         return;
     }
-    let total_elems: u64 = var.dimensions.iter().map(|d| d.size).product();
-    if total_elems != 1 {
+    let total_elems: Option<u64> = var
+        .dimensions
+        .iter()
+        .try_fold(1u64, |acc, d| acc.checked_mul(d.size));
+    if total_elems != Some(1) {
+        let count_desc =
+            total_elems.map_or_else(|| "overflow".to_string(), |count| count.to_string());
         ctx.emit(
             "CF-ANOM-001",
             CfVersion::CF_1_13,
             Severity::Error,
             ctx.loc(group_path, Some(&var.name), Some("standard_name")),
             format!(
-                "CF-1.13 'reference_epoch' coordinate '{}' must have size 1 (scalar or length-1 dimension), got {total_elems}",
+                "CF-1.13 'reference_epoch' coordinate '{}' must have size 1 (scalar or length-1 dimension), got {count_desc}",
                 var.name
             ),
             None,

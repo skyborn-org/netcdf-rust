@@ -38,6 +38,74 @@ def _is_writable_stream(path: Any) -> bool:
     )
 
 
+def _normalize_raw_dtype(raw_dtype: Any, np_mod: Any) -> str:
+    if raw_dtype is None:
+        return ""
+    if isinstance(raw_dtype, str):
+        return raw_dtype.strip().lower()
+    return str(np_mod.dtype(raw_dtype)).lower()
+
+
+def _is_floating_fill_scalar(fill_raw: Any) -> bool:
+    if isinstance(fill_raw, float):
+        return True
+    fill_dt = getattr(fill_raw, "dtype", None)
+    return fill_dt is not None and getattr(fill_dt, "kind", None) == "f"
+
+
+def _f32_to_bf16_u16_bits(fill_raw: Any, np_mod: Any, var_name: str) -> Any:
+    f32_arr = np_mod.asarray(fill_raw, dtype="<f4")
+    if f32_arr.size != 1:
+        raise ValueError(
+            f"variable {var_name!r} _FillValue must be a scalar, got shape {f32_arr.shape}"
+        )
+    u32 = int(f32_arr.reshape(()).view("<u4"))
+    if (u32 & 0x7F80_0000) == 0x7F80_0000 and (u32 & 0x007F_FFFF) != 0:
+        hi = (u32 >> 16) & 0xFFFF
+        bf16 = (hi | 0x0040) if (hi & 0x007F) == 0 else hi
+    else:
+        lsb = (u32 >> 16) & 1
+        bf16 = ((u32 + 0x7FFF + lsb) >> 16) & 0xFFFF
+    return np_mod.asarray(bf16, dtype="<u2")
+
+
+def _encode_fill_value_le(
+    var_name: str,
+    fill_raw: Any,
+    dtype: Any,
+    dtype_override: str | None,
+    np_mod: Any,
+) -> bytes:
+    fill_dt_name = getattr(getattr(fill_raw, "dtype", None), "name", None)
+    if dtype.kind == "u" and dtype.itemsize == 2:
+        if fill_dt_name == "bfloat16":
+            f_arr = np_mod.asarray(fill_raw)
+            if f_arr.size != 1:
+                raise ValueError(
+                    f"variable {var_name!r} _FillValue must be a scalar, got shape {f_arr.shape}"
+                )
+            f_le = f_arr.astype(f_arr.dtype.newbyteorder("<"), copy=False)
+            fill_arr = f_le.reshape(()).view("<u2")
+        elif dtype_override == "f2" and _is_floating_fill_scalar(fill_raw):
+            f_arr = np_mod.asarray(fill_raw, dtype="<f2")
+            if f_arr.size != 1:
+                raise ValueError(
+                    f"variable {var_name!r} _FillValue must be a scalar, got shape {f_arr.shape}"
+                )
+            fill_arr = f_arr.reshape(()).view("<u2")
+        elif dtype_override == "bfloat16" and _is_floating_fill_scalar(fill_raw):
+            fill_arr = _f32_to_bf16_u16_bits(fill_raw, np_mod, var_name)
+        else:
+            fill_arr = np_mod.asarray(fill_raw, dtype="<u2")
+    else:
+        fill_arr = np_mod.asarray(fill_raw, dtype=dtype.newbyteorder("<"))
+    if fill_arr.size != 1:
+        raise ValueError(
+            f"variable {var_name!r} _FillValue must be a scalar, got shape {fill_arr.shape}"
+        )
+    return bytes(fill_arr.tobytes())
+
+
 def _extract_encoding(
     var_name: str,
     encoding: Mapping[str, Mapping[str, Any]] | None,
@@ -93,21 +161,29 @@ def _extract_encoding(
     has_offset = "add_offset" in raw and raw["add_offset"] is not None
     auto_pack = bool(raw.get("auto_pack", False))
     raw_dtype = raw.get("dtype")
+    raw_dtype_key = _normalize_raw_dtype(raw_dtype, np_mod)
     packing: dict[str, Any] | None = None
     fill_raw = raw.get("_FillValue")
     fill_value_le: bytes | None = None
+    dtype_override: str | None = None
 
     if has_scale or has_offset or auto_pack:
-        raw_dtype_key = (
-            raw_dtype.strip().lower()
-            if isinstance(raw_dtype, str)
-            else (str(np_mod.dtype(raw_dtype)).lower() if raw_dtype is not None else "")
-        )
         if (
             dtype.name == "bfloat16"
             or (dtype.kind == "f" and dtype.itemsize == 2)
             or dtype.kind == "c"
-            or raw_dtype_key in {"float16", "f2", "half", "bfloat16", "bf16", "complex64", "c8", "complex128", "c16"}
+            or raw_dtype_key
+            in {
+                "float16",
+                "f2",
+                "half",
+                "bfloat16",
+                "bf16",
+                "complex64",
+                "c8",
+                "complex128",
+                "c16",
+            }
         ):
             raise ValueError(
                 f"variable {var_name!r} CF packing does not support float16/bfloat16/complex dtype {dtype}"
@@ -139,21 +215,27 @@ def _extract_encoding(
             "auto_pack": auto_pack,
             "allow_saturate": bool(raw.get("allow_saturate", False)),
         }
-    elif fill_raw is not None:
-        fill_target_dtype = dtype.newbyteorder("<")
-        if (
-            dtype.kind == "u"
-            and dtype.itemsize == 2
-            and getattr(getattr(fill_raw, "dtype", None), "name", None) == "bfloat16"
-        ):
-            fill_arr = np_mod.asarray(fill_raw).reshape(()).view("<u2")
-        else:
-            fill_arr = np_mod.asarray(fill_raw, dtype=fill_target_dtype)
-        if fill_arr.size != 1:
-            raise ValueError(
-                f"variable {var_name!r} _FillValue must be a scalar, got shape {fill_arr.shape}"
+    else:
+        if raw_dtype is not None:
+            if raw_dtype_key in {"bfloat16", "bf16"}:
+                if not (dtype.name == "bfloat16" or (dtype.kind == "u" and dtype.itemsize == 2)):
+                    raise ValueError(
+                        f"variable {var_name!r} dtype='bfloat16' requires ml_dtypes.bfloat16 or uint16 raw bit view, got {dtype}"
+                    )
+                dtype_override = "bfloat16"
+            elif raw_dtype_key in {"float16", "f2", "half"}:
+                if not (
+                    (dtype.kind == "f" and dtype.itemsize == 2)
+                    or (dtype.kind == "u" and dtype.itemsize == 2)
+                ):
+                    raise ValueError(
+                        f"variable {var_name!r} dtype='float16' requires float16 or uint16 raw bit view, got {dtype}"
+                    )
+                dtype_override = "f2"
+        if fill_raw is not None:
+            fill_value_le = _encode_fill_value_le(
+                var_name, fill_raw, dtype, dtype_override, np_mod
             )
-        fill_value_le = fill_arr.tobytes()
 
     byte_order_raw = raw.get("byte_order")
     byte_order: str | None = None
@@ -178,29 +260,6 @@ def _extract_encoding(
                 "expected 'compound' or 'hdf5_complex'"
             )
         complex_storage = cs_norm
-
-    dtype_override: str | None = None
-    if not (has_scale or has_offset or auto_pack) and raw_dtype is not None:
-        cand = (
-            raw_dtype.strip().lower()
-            if isinstance(raw_dtype, str)
-            else str(np_mod.dtype(raw_dtype)).lower()
-        )
-        if cand in {"bfloat16", "bf16"}:
-            if not (dtype.name == "bfloat16" or (dtype.kind == "u" and dtype.itemsize == 2)):
-                raise ValueError(
-                    f"variable {var_name!r} dtype='bfloat16' requires ml_dtypes.bfloat16 or uint16 raw bit view, got {dtype}"
-                )
-            dtype_override = "bfloat16"
-        elif cand in {"float16", "f2", "half"}:
-            if not (
-                (dtype.kind == "f" and dtype.itemsize == 2)
-                or (dtype.kind == "u" and dtype.itemsize == 2)
-            ):
-                raise ValueError(
-                    f"variable {var_name!r} dtype='float16' requires float16 or uint16 raw bit view, got {dtype}"
-                )
-            dtype_override = "f2"
 
     return {
         "chunksizes": chunks_list,

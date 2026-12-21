@@ -230,9 +230,27 @@ impl GeoZarrMetadata {
                         message: "spatial:bbox entries must all be finite numbers".into(),
                     });
                 } else {
+                    let is_geographic_crs = self
+                        .proj
+                        .as_ref()
+                        .and_then(|p| p.code.as_deref())
+                        .is_some_and(|code| {
+                            let norm = code.trim().to_ascii_uppercase();
+                            matches!(
+                                norm.as_str(),
+                                "EPSG:4326"
+                                    | "EPSG:4979"
+                                    | "OGC:CRS84"
+                                    | "URN:OGC:DEF:CRS:OGC:1.3:CRS84"
+                            )
+                        });
                     let half = bbox.len() / 2;
                     for i in 0..half {
-                        if bbox[i] > bbox[i + half] {
+                        let antimeridian_lon = i == 0
+                            && is_geographic_crs
+                            && (-180.0..=180.0).contains(&bbox[0])
+                            && (-180.0..=180.0).contains(&bbox[half]);
+                        if bbox[i] > bbox[i + half] && !antimeridian_lon {
                             diags.push(GeoZarrDiagnostic {
                                 code: "GEOZARR-SPATIAL-003",
                                 message: format!(
@@ -296,7 +314,15 @@ impl GeoZarrMetadata {
             }
             for entry in &ms.layout {
                 if let Some(parent) = &entry.derived_from {
-                    if !seen.contains(parent.as_str()) {
+                    if parent == &entry.asset {
+                        diags.push(GeoZarrDiagnostic {
+                            code: "GEOZARR-MULTI-003",
+                            message: format!(
+                                "multiscales.layout asset '{}' cannot derive from itself",
+                                entry.asset
+                            ),
+                        });
+                    } else if !seen.contains(parent.as_str()) {
                         diags.push(GeoZarrDiagnostic {
                             code: "GEOZARR-MULTI-003",
                             message: format!(
@@ -664,6 +690,32 @@ mod tests {
         assert!(codes.contains(&"GEOZARR-SPATIAL-004"), "{codes:?}");
         assert!(codes.contains(&"GEOZARR-SPATIAL-005"), "{codes:?}");
         assert!(codes.contains(&"GEOZARR-MULTI-003"), "{codes:?}");
+
+        // Valid antimeridian-crossing lon bbox under EPSG:4326 passes; self-derived asset fails.
+        let mut am_attrs = BTreeMap::new();
+        am_attrs.insert("proj:code".to_string(), json!("EPSG:4326"));
+        am_attrs.insert(
+            "spatial:bbox".to_string(),
+            json!([170.0, -10.0, -170.0, 10.0]),
+        );
+        am_attrs.insert(
+            "multiscales".to_string(),
+            json!({"layout": [{"asset": "0", "derived_from": "0"}]}),
+        );
+        let am = GeoZarrMetadata::from_json_attrs(&am_attrs)
+            .unwrap()
+            .unwrap();
+        let am_diags = am.validate();
+        assert!(
+            !am_diags.iter().any(|d| d.code == "GEOZARR-SPATIAL-003"),
+            "{am_diags:?}"
+        );
+        assert!(
+            am_diags
+                .iter()
+                .any(|d| d.code == "GEOZARR-MULTI-003" && d.message.contains("itself")),
+            "{am_diags:?}"
+        );
     }
 
     #[test]
