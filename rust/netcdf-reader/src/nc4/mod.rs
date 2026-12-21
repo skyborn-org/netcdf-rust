@@ -221,6 +221,7 @@ impl Nc4File {
         } else {
             match groups::scan_file_metadata(&hdf5) {
                 Ok(scan) => (!scan.has_dimension_scale, Some(scan)),
+                Err(err) if err.is_resource_limit() => return Err(err),
                 Err(_) => (false, None),
             }
         };

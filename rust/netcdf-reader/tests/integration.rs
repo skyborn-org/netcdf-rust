@@ -964,3 +964,32 @@ fn reads_szip_compressed_variables() {
     let expected: Vec<f32> = (0..1200).map(|i| i as f32 * 0.25).collect();
     assert_eq!(grid.iter().copied().collect::<Vec<_>>(), expected);
 }
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn phony_dims_and_lossy_mode_propagate_resource_limit() {
+    use netcdf_reader::{NcFile, NcMetadataMode, NcOpenOptions, PhonyDimsMode, SecurityLimits};
+
+    // nc4_user_attribute_values.nc contains vlen string attributes that trigger
+    // max_total_alloc_bytes=4 under both Strict and Lossy and all phony_dims modes.
+    let path = required_fixture("netcdf4", "nc4_user_attribute_values.nc");
+    let bytes = std::fs::read(&path).unwrap();
+
+    for mode in [NcMetadataMode::Strict, NcMetadataMode::Lossy] {
+        for phony in [None, Some(PhonyDimsMode::Access), Some(PhonyDimsMode::Sort)] {
+            let mut opts = NcOpenOptions::default()
+                .with_security_limits(SecurityLimits::untrusted().with_max_total_alloc_bytes(4));
+            opts.metadata_mode = mode;
+            opts.phony_dims = phony;
+            let res = NcFile::from_bytes_with_options(&bytes, opts).and_then(|f| {
+                let _ = f.variables()?;
+                Ok(())
+            });
+            let err = res.expect_err("expected ResourceLimit to propagate");
+            assert!(
+                err.is_resource_limit(),
+                "mode={mode:?}, phony={phony:?} swallowed ResourceLimit: {err}"
+            );
+        }
+    }
+}

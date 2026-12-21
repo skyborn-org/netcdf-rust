@@ -14,7 +14,10 @@ use hdf5_core::{
 };
 use ndarray::{ArrayD, IxDyn};
 
-use crate::dataset::{row_major_strides, Dataset, SliceInfo, SliceInfoElem};
+use crate::dataset::{
+    normalize_selection, row_major_strides, Dataset, ResolvedSelection, ResolvedSelectionDim,
+    SliceInfo, SliceInfoElem,
+};
 use crate::datatype_api::H5Type;
 use crate::error::{Error, Result};
 use crate::{open_external_file_within_base, Hdf5File};
@@ -99,15 +102,11 @@ impl Dataset {
             acc.checked_mul(d)
                 .ok_or_else(|| Error::InvalidData("VDS element count overflows usize".into()))
         })?;
+        self.check_read_budget(total_elems as u64)?;
         let total_bytes = total_elems
             .checked_mul(elem_size)
             .ok_or_else(|| Error::InvalidData("VDS byte size overflows usize".into()))?;
-        if total_bytes > self.context.max_read_bytes {
-            return Err(Error::ResourceLimit(format!(
-                "VDS read size ({total_bytes} bytes) exceeds max_read_bytes ({})",
-                self.context.max_read_bytes
-            )));
-        }
+        self.reserve_alloc(total_bytes)?;
         let mut raw = Vec::new();
         raw.try_reserve_exact(total_bytes)
             .map_err(|_| Error::ResourceLimit("failed to allocate VDS read buffer".into()))?;
@@ -122,81 +121,44 @@ impl Dataset {
         }
     }
 
-    /// Read a slice of a virtual dataset by reading the full logical slice window.
+    pub(crate) fn read_virtual_slice_raw_bytes(
+        &self,
+        heap_address: u64,
+        heap_index: u32,
+        resolved: &ResolvedSelection,
+    ) -> Result<Vec<u8>> {
+        self.check_read_budget(resolved.result_elements as u64)?;
+        if resolved.result_elements == 0 {
+            return Ok(Vec::new());
+        }
+        let elem_size = self.raw_element_size()?;
+        let total_bytes = resolved
+            .result_elements
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS slice byte size overflows usize".into()))?;
+        self.reserve_alloc(total_bytes)?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(total_bytes)
+            .map_err(|_| Error::ResourceLimit("failed to allocate VDS slice buffer".into()))?;
+        raw.resize(total_bytes, 0);
+        self.read_virtual_slice_bytes_into(heap_address, heap_index, resolved, &mut raw)?;
+        Ok(raw)
+    }
+
+    /// Read a slice of a virtual dataset by reading only intersecting source hyperslabs.
     pub(crate) fn read_virtual_slice<T: H5Type>(
         &self,
         heap_address: u64,
         heap_index: u32,
         selection: &SliceInfo,
     ) -> Result<ArrayD<T>> {
-        let full = self.read_virtual_array::<T>(heap_address, heap_index)?;
-        let rank = full.ndim();
-        let mut idx_ranges = Vec::with_capacity(rank);
-        for (d, elem) in selection.selections.iter().enumerate() {
-            let dim_len = full.shape()[d];
-            match *elem {
-                SliceInfoElem::Index(i) => {
-                    let pos = usize::try_from(i).map_err(|_| {
-                        Error::InvalidData("VDS slice index overflows usize".into())
-                    })?;
-                    if pos >= dim_len {
-                        return Err(Error::InvalidData(format!(
-                            "VDS slice index {pos} out of bounds for dim length {dim_len}"
-                        )));
-                    }
-                    idx_ranges.push(vec![pos]);
-                }
-                SliceInfoElem::Slice { start, end, step } => {
-                    if step == 0 {
-                        return Err(Error::InvalidData("VDS slice step must be non-zero".into()));
-                    }
-                    let st = usize::try_from(start).unwrap_or(dim_len).min(dim_len);
-                    let en = usize::try_from(end).unwrap_or(dim_len).min(dim_len);
-                    let sp = usize::try_from(step).unwrap_or(usize::MAX).max(1);
-                    let mut v = Vec::new();
-                    let mut cur = st;
-                    while cur < en {
-                        v.push(cur);
-                        cur = cur.saturating_add(sp);
-                    }
-                    idx_ranges.push(v);
-                }
-            }
+        let resolved = normalize_selection(selection, &self.dataspace.dims)?;
+        if resolved.result_elements == 0 {
+            self.check_read_budget(0)?;
+            return self.decode_buffer_with_shape::<T>(&[], 0, &resolved.result_shape);
         }
-        let out_shape: Vec<usize> = selection
-            .selections
-            .iter()
-            .zip(&idx_ranges)
-            .filter_map(|(sel, r)| matches!(sel, SliceInfoElem::Slice { .. }).then_some(r.len()))
-            .collect();
-        let out_elems = out_shape.iter().copied().product::<usize>();
-        let mut out = Vec::with_capacity(out_elems);
-        let mut coords = vec![0usize; rank];
-        let mut pos = vec![0usize; rank];
-        if out_elems > 0 {
-            loop {
-                for d in 0..rank {
-                    pos[d] = idx_ranges[d][coords[d]];
-                }
-                out.push(full[IxDyn(&pos)].clone());
-                let mut carry = true;
-                for d in (0..rank).rev() {
-                    if carry {
-                        coords[d] += 1;
-                        if coords[d] < idx_ranges[d].len() {
-                            carry = false;
-                        } else {
-                            coords[d] = 0;
-                        }
-                    }
-                }
-                if carry {
-                    break;
-                }
-            }
-        }
-        ArrayD::from_shape_vec(IxDyn(&out_shape), out)
-            .map_err(|e| Error::InvalidData(format!("VDS slice reshape failed: {e}")))
+        let raw = self.read_virtual_slice_raw_bytes(heap_address, heap_index, &resolved)?;
+        self.decode_buffer_with_shape::<T>(&raw, resolved.result_elements, &resolved.result_shape)
     }
 
     /// Gather raw logical bytes for an entire virtual dataset into `dst`.
@@ -207,6 +169,39 @@ impl Dataset {
         heap_index: u32,
         dst: &mut [u8],
     ) -> Result<()> {
+        let vshape = &self.dataspace.dims;
+        let mut dims = Vec::with_capacity(vshape.len());
+        let mut result_shape = Vec::with_capacity(vshape.len());
+        let mut result_elements = 1usize;
+        for &d in vshape {
+            let count = usize::try_from(d)
+                .map_err(|_| Error::InvalidData("VDS dimension overflows usize".into()))?;
+            result_elements = result_elements
+                .checked_mul(count)
+                .ok_or_else(|| Error::InvalidData("VDS element count overflows usize".into()))?;
+            dims.push(ResolvedSelectionDim {
+                start: 0,
+                end: d,
+                step: 1,
+                count,
+            });
+            result_shape.push(count);
+        }
+        let resolved = ResolvedSelection {
+            dims,
+            result_shape,
+            result_elements,
+        };
+        self.read_virtual_slice_bytes_into(heap_address, heap_index, &resolved, dst)
+    }
+
+    fn read_virtual_slice_bytes_into(
+        &self,
+        heap_address: u64,
+        heap_index: u32,
+        resolved: &ResolvedSelection,
+        dst: &mut [u8],
+    ) -> Result<()> {
         let _guard = VdsDepthGuard::enter()?;
         let elem_size = self.raw_element_size()?;
         let fv_msg = self.fill_value();
@@ -214,11 +209,16 @@ impl Dataset {
         fill_raw_buffer(dst, fill, elem_size)?;
 
         let vshape = &self.dataspace.dims;
-        if vshape.contains(&0) || dst.is_empty() {
+        if vshape.contains(&0) || dst.is_empty() || resolved.result_elements == 0 {
             return Ok(());
         }
         let mappings = self.load_virtual_mappings(heap_address, heap_index)?;
-        let v_strides = row_major_strides(vshape, "VDS stride")?;
+        let dst_dims: Vec<u64> = resolved
+            .dims
+            .iter()
+            .map(|d| u64::try_from(d.count).unwrap_or(u64::MAX))
+            .collect();
+        let dst_strides = row_major_strides(&dst_dims, "VDS slice stride")?;
 
         for mapping in &mappings {
             if let Some(unlim_axis) = mapping.virtual_selection.unlimited_axis() {
@@ -237,6 +237,19 @@ impl Dataset {
                         if v_start >= vshape[unlim_axis] {
                             break;
                         }
+                        let block_len = block[unlim_axis].min(vshape[unlim_axis] - v_start);
+                        let v_end = v_start.saturating_add(block_len);
+                        let sel_dim = &resolved.dims[unlim_axis];
+                        if stride[unlim_axis] > 0 && v_start >= sel_dim.end {
+                            break;
+                        }
+                        if !axis_range_intersects_selection(v_start, v_end, sel_dim) {
+                            let Some(next_idx) = block_idx.checked_add(1) else {
+                                break;
+                            };
+                            block_idx = next_idx;
+                            continue;
+                        }
                         let expanded_file =
                             expand_vds_block_template(&mapping.source_file, block_idx)
                                 .map_err(|e| Error::InvalidData(e.to_string()))?;
@@ -245,8 +258,7 @@ impl Dataset {
                         let mut concrete_count = count.clone();
                         concrete_count[unlim_axis] = 1;
                         let mut concrete_block = block.clone();
-                        concrete_block[unlim_axis] =
-                            concrete_block[unlim_axis].min(vshape[unlim_axis] - v_start);
+                        concrete_block[unlim_axis] = block_len;
                         let expanded_sel = VirtualSelection::Hyperslab {
                             start: concrete_start,
                             stride: stride.clone(),
@@ -259,7 +271,8 @@ impl Dataset {
                             &mapping.source_selection,
                             &expanded_sel,
                             vshape,
-                            &v_strides,
+                            resolved,
+                            &dst_strides,
                             elem_size,
                             dst,
                         )?;
@@ -280,7 +293,8 @@ impl Dataset {
                 &mapping.source_selection,
                 &mapping.virtual_selection,
                 vshape,
-                &v_strides,
+                resolved,
+                &dst_strides,
                 elem_size,
                 dst,
             )?;
@@ -299,10 +313,19 @@ impl Dataset {
         source_selection: &VirtualSelection,
         virtual_selection: &VirtualSelection,
         vshape: &[u64],
-        v_strides: &[usize],
+        resolved: &ResolvedSelection,
+        dst_strides: &[usize],
         elem_size: usize,
         dst: &mut [u8],
     ) -> Result<()> {
+        let (v_start, v_stride, v_count, v_block) = expand_selection(virtual_selection, vshape)?;
+        let rank = vshape.len();
+        if !selection_bbox_intersects_virtual(
+            &v_start, &v_stride, &v_count, &v_block, vshape, resolved,
+        ) {
+            return Ok(());
+        }
+
         let Some(src_h5) = self.open_vds_source(source_file)? else {
             return Ok(());
         };
@@ -329,34 +352,51 @@ impl Dataset {
             )));
         }
         let sshape = src_ds.shape();
-        let src_bytes = src_ds.read_raw_bytes()?;
-        let s_strides = row_major_strides(sshape, "VDS source stride")?;
-
-        let (v_start, v_stride, v_count, v_block) = expand_selection(virtual_selection, vshape)?;
         let (s_start, s_stride, s_count, s_block) = expand_selection(source_selection, sshape)?;
 
-        let rank = vshape.len();
         if s_start.len() != rank {
             return Err(Error::InvalidData(format!(
                 "VDS source '{source_file}:{ds_path}' rank {} does not match virtual rank {rank}",
                 s_start.len()
             )));
         }
-        // Fast path: single contiguous block copy when both selections are single full-inner blocks.
+
+        // Fast path: single contiguous block mapping reads only the exact intersecting source slice.
         if v_count.iter().all(|&c| c == 1) && s_count.iter().all(|&c| c == 1) && v_block == s_block
         {
             validate_single_block_bounds(&v_start, &v_block, vshape, "virtual")?;
             validate_single_block_bounds(&s_start, &s_block, sshape, "source")?;
-            if !v_block.contains(&0) {
-                copy_strided_block(
-                    &src_bytes, &s_start, &s_strides, dst, &v_start, v_strides, &v_block, elem_size,
-                )?;
+            if v_block.contains(&0) {
+                return Ok(());
             }
+            let Some((dst_start, hit_counts, src_sels)) =
+                intersect_single_block_mapping(&v_start, &s_start, &v_block, resolved)
+            else {
+                return Ok(());
+            };
+            let src_bytes = src_ds.read_raw_slice_bytes(&SliceInfo {
+                selections: src_sels,
+            })?;
+            let src_slice_strides = row_major_strides(&hit_counts, "VDS source slice stride")?;
+            copy_strided_block(
+                &src_bytes,
+                &vec![0u64; rank],
+                &src_slice_strides,
+                dst,
+                &dst_start,
+                dst_strides,
+                &hit_counts,
+                elem_size,
+            )?;
             return Ok(());
         }
 
-        // General regular-hyperslab element-wise copy fallback.
-        let max_elems = self.context.max_read_bytes / elem_size.max(1);
+        // General regular-hyperslab path: read only the bounding source hyperslab.
+        let max_elems = self
+            .context
+            .max_read_bytes
+            .min(self.context.security_limits.max_total_alloc_bytes)
+            / elem_size.max(1);
         let v_coords =
             collect_hyperslab_coords(&v_start, &v_stride, &v_count, &v_block, vshape, max_elems)?;
         let s_coords =
@@ -368,9 +408,44 @@ impl Dataset {
                 v_coords.len()
             )));
         }
-        for i in 0..v_coords.len() {
-            let s_idx = linear_index(&s_coords[i], &s_strides)?;
-            let v_idx = linear_index(&v_coords[i], v_strides)?;
+        let mut matched_pairs: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
+        for (vc, sc) in v_coords.into_iter().zip(s_coords.into_iter()) {
+            if let Some(dst_coord) = map_virtual_coord_to_dst(&vc, resolved) {
+                matched_pairs.push((sc, dst_coord));
+            }
+        }
+        if matched_pairs.is_empty() {
+            return Ok(());
+        }
+        let mut s_min = vec![u64::MAX; rank];
+        let mut s_max = vec![0u64; rank];
+        for (sc, _) in &matched_pairs {
+            for d in 0..rank {
+                s_min[d] = s_min[d].min(sc[d]);
+                s_max[d] = s_max[d].max(sc[d]);
+            }
+        }
+        let mut src_sels = Vec::with_capacity(rank);
+        let mut src_box_dims = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let end = s_max[d]
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidData("VDS source bbox overflows u64".into()))?;
+            src_box_dims.push(end - s_min[d]);
+            src_sels.push(SliceInfoElem::Slice {
+                start: s_min[d],
+                end,
+                step: 1,
+            });
+        }
+        let src_bytes = src_ds.read_raw_slice_bytes(&SliceInfo {
+            selections: src_sels,
+        })?;
+        let s_strides = row_major_strides(&src_box_dims, "VDS source bbox stride")?;
+        for (sc, dst_coord) in matched_pairs {
+            let rel_s: Vec<u64> = (0..rank).map(|d| sc[d] - s_min[d]).collect();
+            let s_idx = linear_index(&rel_s, &s_strides)?;
+            let v_idx = linear_index(&dst_coord, dst_strides)?;
             let sb = s_idx
                 .checked_mul(elem_size)
                 .ok_or_else(|| Error::InvalidData("VDS source offset overflow".into()))?;
@@ -407,12 +482,31 @@ impl Dataset {
                 context: Arc::clone(&self.context),
             }));
         }
-        let path = Path::new(source_file);
         let is_abs = hdf5_core::vds::is_absolute_or_rooted_vds_path(source_file);
         if is_abs && !self.context.allow_vds_absolute_paths {
             return Ok(None);
         }
-        if let Some(resolver) = self.context.external_link_resolver.as_ref() {
+        if !is_abs
+            && self.context.external_link_resolver.is_none()
+            && hdf5_core::vds::has_parent_dir_traversal(source_file)
+        {
+            return Err(Error::InvalidData(format!(
+                "virtual dataset source path must stay within the resolver base directory: {source_file}"
+            )));
+        }
+        let cache_key = format!("vds:{source_file}");
+        if let Some(cached) = self
+            .context
+            .external_link_cache
+            .lock()
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
+        let opened: Option<Hdf5File> = if let Some(resolver) =
+            self.context.external_link_resolver.as_ref()
+        {
             if resolver.filesystem_base_dir().is_some() {
                 return self.context.resolve_external_link_file(source_file);
             }
@@ -424,9 +518,9 @@ impl Dataset {
                 return Ok(None);
             };
             self.record_external_file_open()?;
-            return Ok(Some(file));
-        }
-        if is_abs {
+            Some(file)
+        } else if is_abs {
+            let path = Path::new(source_file);
             if !path.is_absolute() || !path.exists() {
                 return Ok(None);
             }
@@ -436,31 +530,170 @@ impl Dataset {
                 .map_err(Error::ResourceLimit)?;
             let file = io_guard::open_file_with_retry(path, self.context.file_open_policy.retry)?;
             self.record_external_file_open()?;
-            return self
-                .context
-                .open_child_file_at_path(file, path, Path::new("."))
-                .map(Some);
-        }
-        if hdf5_core::vds::has_parent_dir_traversal(source_file) {
-            return Err(Error::InvalidData(format!(
-                "virtual dataset source path must stay within the resolver base directory: {source_file}"
-            )));
-        }
-        let Some(base_dir) = self.context.base_dir.as_deref() else {
-            return Ok(None);
+            Some(
+                self.context
+                    .open_child_file_at_path(file, path, Path::new("."))?,
+            )
+        } else {
+            let Some(base_dir) = self.context.base_dir.as_deref() else {
+                return Ok(None);
+            };
+            let rel = crate::normalize_resolver_path(source_file, "virtual dataset source")?;
+            let Some(file) = open_external_file_within_base(
+                base_dir,
+                &rel,
+                "virtual dataset source",
+                source_file,
+            )?
+            else {
+                return Ok(None);
+            };
+            self.record_external_file_open()?;
+            let target_path = base_dir.join(&rel);
+            Some(
+                self.context
+                    .open_child_file_at_path(file, &target_path, base_dir)?,
+            )
         };
-        let rel = crate::normalize_resolver_path(source_file, "virtual dataset source")?;
-        let Some(file) =
-            open_external_file_within_base(base_dir, &rel, "virtual dataset source", source_file)?
-        else {
-            return Ok(None);
-        };
-        self.record_external_file_open()?;
-        let target_path = base_dir.join(&rel);
-        self.context
-            .open_child_file_at_path(file, &target_path, base_dir)
-            .map(Some)
+        if let Some(ref file) = opened {
+            self.context
+                .external_link_cache
+                .lock()
+                .insert(cache_key, file.clone());
+        }
+        Ok(opened)
     }
+}
+
+fn axis_range_intersects_selection(
+    range_start: u64,
+    range_end: u64,
+    dim: &ResolvedSelectionDim,
+) -> bool {
+    if dim.count == 0 || range_start >= range_end {
+        return false;
+    }
+    let ov_start = range_start.max(dim.start);
+    let ov_end = range_end.min(dim.end);
+    if ov_start >= ov_end {
+        return false;
+    }
+    let skip = if dim.start >= ov_start {
+        0
+    } else {
+        (ov_start - dim.start).div_ceil(dim.step)
+    };
+    if skip >= dim.count as u64 {
+        return false;
+    }
+    let Some(hit) = skip
+        .checked_mul(dim.step)
+        .and_then(|off| dim.start.checked_add(off))
+    else {
+        return false;
+    };
+    hit < ov_end
+}
+
+fn selection_bbox_intersects_virtual(
+    v_start: &[u64],
+    v_stride: &[u64],
+    v_count: &[u64],
+    v_block: &[u64],
+    vshape: &[u64],
+    resolved: &ResolvedSelection,
+) -> bool {
+    if v_start.len() != vshape.len() || resolved.dims.len() != vshape.len() {
+        return true;
+    }
+    for d in 0..vshape.len() {
+        if v_count[d] == 0 || v_block[d] == 0 {
+            return false;
+        }
+        let span_end = v_count[d]
+            .saturating_sub(1)
+            .saturating_mul(v_stride[d])
+            .saturating_add(v_block[d]);
+        let Some(map_end) = v_start[d].checked_add(span_end) else {
+            return true;
+        };
+        if !axis_range_intersects_selection(v_start[d], map_end.min(vshape[d]), &resolved.dims[d]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn intersect_single_block_mapping(
+    v_start: &[u64],
+    s_start: &[u64],
+    block: &[u64],
+    resolved: &ResolvedSelection,
+) -> Option<(Vec<u64>, Vec<u64>, Vec<SliceInfoElem>)> {
+    let rank = v_start.len();
+    let mut dst_start = Vec::with_capacity(rank);
+    let mut hit_counts = Vec::with_capacity(rank);
+    let mut src_sels = Vec::with_capacity(rank);
+    for d in 0..rank {
+        let dim = &resolved.dims[d];
+        if dim.count == 0 || block[d] == 0 {
+            return None;
+        }
+        let map_start = v_start[d];
+        let map_end = map_start.checked_add(block[d])?;
+        let ov_start = map_start.max(dim.start);
+        let ov_end = map_end.min(dim.end);
+        if ov_start >= ov_end {
+            return None;
+        }
+        let first_sel_idx = if dim.start >= ov_start {
+            0
+        } else {
+            (ov_start - dim.start).div_ceil(dim.step)
+        };
+        if first_sel_idx >= dim.count as u64 {
+            return None;
+        }
+        let first_v = dim
+            .start
+            .checked_add(first_sel_idx.checked_mul(dim.step)?)?;
+        if first_v >= ov_end {
+            return None;
+        }
+        let last_sel_idx = ((ov_end - 1 - dim.start) / dim.step).min((dim.count - 1) as u64);
+        let count = last_sel_idx - first_sel_idx + 1;
+        let last_v = dim.start + last_sel_idx * dim.step;
+        let src_first = s_start[d].checked_add(first_v - map_start)?;
+        let src_last = s_start[d].checked_add(last_v - map_start)?;
+        dst_start.push(first_sel_idx);
+        hit_counts.push(count);
+        src_sels.push(SliceInfoElem::Slice {
+            start: src_first,
+            end: src_last.checked_add(1)?,
+            step: dim.step,
+        });
+    }
+    Some((dst_start, hit_counts, src_sels))
+}
+
+fn map_virtual_coord_to_dst(vc: &[u64], resolved: &ResolvedSelection) -> Option<Vec<u64>> {
+    let mut dst_coord = Vec::with_capacity(vc.len());
+    for (d, &v) in vc.iter().enumerate() {
+        let dim = &resolved.dims[d];
+        if v < dim.start || v >= dim.end {
+            return None;
+        }
+        let off = v - dim.start;
+        if off % dim.step != 0 {
+            return None;
+        }
+        let idx = off / dim.step;
+        if idx >= dim.count as u64 {
+            return None;
+        }
+        dst_coord.push(idx);
+    }
+    Some(dst_coord)
 }
 
 fn fill_raw_buffer(dst: &mut [u8], fill_value: Option<&[u8]>, elem_size: usize) -> Result<()> {
@@ -787,5 +1020,143 @@ mod tests {
                 Err(Error::ResourceLimit(_))
             ));
         }
+    }
+
+    #[test]
+    fn vds_caches_valid_sources_skips_non_intersecting_and_enforces_alloc_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src_data.h5");
+        std::fs::write(
+            &src_path,
+            include_bytes!("../../../testdata/hdf5/simple_contiguous.h5"),
+        )
+        .unwrap();
+
+        let make_vds = |limits: hdf5_core::SecurityLimits| {
+            let mut ctx = crate::FileContext::new_for_test(
+                Arc::new(crate::storage::BytesStorage::new(Vec::new())),
+                8,
+            );
+            let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+            ctx_mut.base_dir = Some(dir.path().to_path_buf());
+            ctx_mut.security_limits = limits;
+            Dataset::new_for_test(
+                ctx,
+                "v",
+                crate::messages::datatype::Datatype::FloatingPoint {
+                    size: 8,
+                    byte_order: crate::error::ByteOrder::LittleEndian,
+                },
+                vec![8, 5],
+                crate::messages::layout::DataLayout::Compact { data: Vec::new() },
+            )
+        };
+
+        // simple_contiguous.h5 holds `/data` with shape [4, 5] of f64.
+        // Two mappings pointing to `src_data.h5` with `max_external_file_opens=1`:
+        // caching the valid handle allows repeated mappings without exhausting external opens.
+        let mappings = vec![
+            VirtualMapping {
+                source_file: "src_data.h5".to_string(),
+                source_dataset: "/data".to_string(),
+                source_selection: VirtualSelection::All,
+                virtual_selection: VirtualSelection::Hyperslab {
+                    start: vec![0, 0],
+                    stride: vec![1, 1],
+                    count: vec![1, 1],
+                    block: vec![4, 5],
+                },
+            },
+            VirtualMapping {
+                source_file: "src_data.h5".to_string(),
+                source_dataset: "/data".to_string(),
+                source_selection: VirtualSelection::All,
+                virtual_selection: VirtualSelection::Hyperslab {
+                    start: vec![4, 0],
+                    stride: vec![1, 1],
+                    count: vec![1, 1],
+                    block: vec![4, 5],
+                },
+            },
+        ];
+
+        let ds_ok =
+            make_vds(hdf5_core::SecurityLimits::untrusted().with_max_external_file_opens(1));
+        assert!(ds_ok.open_vds_source("src_data.h5").unwrap().is_some());
+        assert!(ds_ok.open_vds_source("src_data.h5").unwrap().is_some());
+
+        // Bbox intersection skips mapping 0 when slicing rows [4..8, 0..5] and reads [4, 5] f64s.
+        let resolved_hi = ResolvedSelection {
+            dims: vec![
+                ResolvedSelectionDim {
+                    start: 4,
+                    end: 8,
+                    step: 1,
+                    count: 4,
+                },
+                ResolvedSelectionDim {
+                    start: 0,
+                    end: 5,
+                    step: 1,
+                    count: 5,
+                },
+            ],
+            result_shape: vec![4, 5],
+            result_elements: 20,
+        };
+        assert!(!selection_bbox_intersects_virtual(
+            &[0, 0],
+            &[1, 1],
+            &[1, 1],
+            &[4, 5],
+            &[8, 5],
+            &resolved_hi
+        ));
+        assert!(selection_bbox_intersects_virtual(
+            &[4, 0],
+            &[1, 1],
+            &[1, 1],
+            &[4, 5],
+            &[8, 5],
+            &resolved_hi
+        ));
+
+        let mut dst = vec![0u8; 20 * 8];
+        for m in &mappings {
+            ds_ok
+                .apply_virtual_mapping(
+                    &m.source_file,
+                    &m.source_dataset,
+                    &m.source_selection,
+                    &m.virtual_selection,
+                    &[8, 5],
+                    &resolved_hi,
+                    &[5, 1],
+                    8,
+                    &mut dst,
+                )
+                .unwrap();
+        }
+        let vals: Vec<f64> = dst
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let src_h5 = Hdf5File::open(&src_path).unwrap();
+        let expected: Vec<f64> = src_h5
+            .dataset("/data")
+            .unwrap()
+            .read_array::<f64>()
+            .unwrap()
+            .into_raw_vec_and_offset()
+            .0;
+        assert_eq!(vals, expected);
+
+        // Tight max_total_alloc_bytes rejects VDS buffer allocation via reserve_alloc.
+        let ds_tight =
+            make_vds(hdf5_core::SecurityLimits::untrusted().with_max_total_alloc_bytes(16));
+        let err = ds_tight
+            .read_virtual_slice_raw_bytes(0, 1, &resolved_hi)
+            .unwrap_err();
+        assert!(err.is_resource_limit(), "expected ResourceLimit, got {err}");
     }
 }

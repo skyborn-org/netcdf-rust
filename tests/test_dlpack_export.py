@@ -376,3 +376,21 @@ def test_dlpack_module_lazy_imports() -> None:
         [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_dlpack_unconsumed_capsule_destructor_clears_errors(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "dlpack_unconsumed.nc"
+    _write_sample_nc(path)
+    handle = netcdfrust.NcFileHandle.open(str(path))
+    baseline = netcdfrust.dlpack_live_buffer_count()
+
+    # Export unconsumed capsules (both legacy and versioned) and drop without consuming.
+    for ver in (None, (1, 0)):
+        t = netcdfrust.read_tensor(handle, "v_f32")
+        cap = t.__dlpack__(max_version=ver) if ver is not None else t.__dlpack__()
+        del cap, t
+
+    gc.collect()
+    # Ensure no dangling CPython exception was left by capsule destructors.
+    assert int("123") == 123
+    assert netcdfrust.dlpack_live_buffer_count() == baseline
