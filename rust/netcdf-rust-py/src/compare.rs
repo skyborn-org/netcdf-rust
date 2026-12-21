@@ -1,7 +1,7 @@
 //! PyO3 bindings for `netcdf_reader::diff` (`compare_netcdf` and `DiffReport`).
 
 use netcdf_reader::diff::{
-    compare_paths, DiffOptions, DiffReport as RsDiffReport, DEFAULT_RECORD_SAMPLES,
+    compare_paths_with_options, DiffOptions, DiffReport as RsDiffReport, DEFAULT_RECORD_SAMPLES,
     DEFAULT_SLAB_BUDGET_BYTES,
 };
 use pyo3::prelude::*;
@@ -178,6 +178,7 @@ impl PyDiffReport {
     slab_budget_bytes=DEFAULT_SLAB_BUDGET_BYTES,
     num_threads=None,
     record_samples=DEFAULT_RECORD_SAMPLES,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -211,7 +212,9 @@ fn compare_netcdf(
     slab_budget_bytes: usize,
     num_threads: Option<usize>,
     record_samples: usize,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyDiffReport> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let opts = DiffOptions {
         compare_metadata,
         compare_data,
@@ -241,7 +244,11 @@ fn compare_netcdf(
         right_label: Some(right.clone()),
     };
     let report = py
-        .detach(move || compare_paths(&left, &right, &opts))
+        .detach(move || {
+            compare_paths_with_options(&left, &right, &opts, || {
+                crate::security::open_options_from_security(parsed_security)
+            })
+        })
         .map_err(nc_err_to_py)?;
     Ok(PyDiffReport { inner: report })
 }

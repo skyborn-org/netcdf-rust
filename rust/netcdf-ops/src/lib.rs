@@ -59,6 +59,41 @@ pub use write_api::{
     WriteDatasetReport, WriteVarInput,
 };
 
+/// Optional safety limits forwarded to `netcdf-reader` and `hdf5-reader` open options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenLimits {
+    pub security_limits: netcdf_reader::SecurityLimits,
+    pub max_chunk_bytes: Option<usize>,
+    pub max_object_header_bytes: Option<usize>,
+    pub max_metadata_cache_bytes: Option<usize>,
+}
+
+impl OpenLimits {
+    /// Apply these limits to a [`netcdf_reader::NcOpenOptions`].
+    pub fn apply_to_nc(
+        self,
+        mut opts: netcdf_reader::NcOpenOptions,
+    ) -> netcdf_reader::NcOpenOptions {
+        opts.apply_security_and_caps(
+            self.security_limits,
+            self.max_chunk_bytes,
+            self.max_object_header_bytes,
+            self.max_metadata_cache_bytes,
+        );
+        opts
+    }
+
+    /// Build [`netcdf_reader::NcOpenOptions`] populated with these limits.
+    pub fn to_nc_open_options(self) -> netcdf_reader::NcOpenOptions {
+        self.apply_to_nc(netcdf_reader::NcOpenOptions::default())
+    }
+
+    /// Build [`hdf5_reader::OpenOptions`] populated with these limits.
+    pub fn to_h5_open_options(self) -> hdf5_reader::OpenOptions {
+        self.to_nc_open_options().into()
+    }
+}
+
 /// Errors produced by `netcdf-ops`.
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {

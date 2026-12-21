@@ -1,8 +1,9 @@
 //! PyO3 bindings for pure-Rust `netcdf-cdl` (`dump_cdl` and `compile_cdl`).
 
 use netcdf_cdl::{
-    compile_cdl_to_bytes, compile_cdl_to_file, dump_file_to_path, dump_file_to_string,
-    format_kind_name, parse_format_kind, CdlError, DumpFormat, DumpOptions, IndexStyle,
+    compile_cdl_to_bytes, compile_cdl_to_file, dump_file_to_path_with_options,
+    dump_file_to_string_with_options, format_kind_name, parse_format_kind, CdlError, DumpFormat,
+    DumpOptions, IndexStyle,
 };
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -14,9 +15,12 @@ fn cdl_err_to_py(err: CdlError) -> PyErr {
         CdlError::Syntax { .. } | CdlError::Semantic { .. } | CdlError::InvalidOption(_) => {
             PyValueError::new_err(err.to_string())
         }
-        CdlError::Core(_) | CdlError::Reader(_) | CdlError::Writer(_) => {
-            PyRuntimeError::new_err(err.to_string())
+        CdlError::Reader(nc_err) => {
+            let msg = err.to_string();
+            crate::exceptions::resource_limit_override(nc_err, &msg)
+                .unwrap_or_else(|| PyRuntimeError::new_err(msg))
         }
+        CdlError::Core(_) | CdlError::Writer(_) => PyRuntimeError::new_err(err.to_string()),
     }
 }
 
@@ -62,6 +66,7 @@ fn parse_index_style(raw: Option<&str>, flag: &str) -> PyResult<IndexStyle> {
     brief_annotation=None,
     full_annotation=None,
     output_path=None,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -82,7 +87,10 @@ fn dump_cdl(
     brief_annotation: Option<&str>,
     full_annotation: Option<&str>,
     output_path: Option<&str>,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<String>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
+    let open_opts = crate::security::open_options_from_security(parsed_security);
     let options = DumpOptions {
         format: parse_dump_format(output_format)?,
         header_only,
@@ -101,12 +109,14 @@ fn dump_cdl(
     let path_owned = path.to_string();
     if let Some(out) = output_path {
         let out_owned = out.to_string();
-        py.detach(move || dump_file_to_path(&path_owned, &out_owned, &options))
-            .map_err(cdl_err_to_py)?;
+        py.detach(move || {
+            dump_file_to_path_with_options(&path_owned, &out_owned, &options, open_opts)
+        })
+        .map_err(cdl_err_to_py)?;
         Ok(None)
     } else {
         let text = py
-            .detach(move || dump_file_to_string(&path_owned, &options))
+            .detach(move || dump_file_to_string_with_options(&path_owned, &options, open_opts))
             .map_err(cdl_err_to_py)?;
         Ok(Some(text))
     }

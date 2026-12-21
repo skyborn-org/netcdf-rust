@@ -496,6 +496,7 @@ def open_mfdatatree(
     num_threads: int | None = None,
     storage_mode: str = "auto",
     chunk_cache_preemption: float | None = None,
+    security: Any = None,
 ) -> Any:
     """Open multiple nested NetCDF-4 files into one ``xarray.DataTree``.
 
@@ -538,6 +539,7 @@ def open_mfdatatree(
         "storage_mode": eff_mode,
         "chunk_cache_preemption": eff_w0,
         "collect_manifests": False,
+        "security": security,
     }
     store = MfNcStore.open(
         path_list,
