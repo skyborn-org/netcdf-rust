@@ -70,21 +70,41 @@ strip = "symbols"
 # netcdf-reader, netcdf-writer, netcdf-nczarr, netcdf-ops, flate2, zlib-rs,
 # lz4_flex, ndarray) stay at opt-level = 3. Inherited by [profile.dist].
 [profile.release.package.serde]
-opt-level = "s"
+opt-level = "z"
+
+[profile.release.package.serde_core]
+opt-level = "z"
 
 [profile.release.package.serde_json]
-opt-level = "s"
+opt-level = "z"
+
+[profile.release.package.zmij]
+opt-level = "z"
+
+[profile.release.package.itoa]
+opt-level = "z"
 
 [profile.release.package.thiserror]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.netcdf-planner]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.io-guard]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.netcdf-cdl]
+# Keep at "s": paired ablation showed both "z" and 3 regressed 4D outer reads
+# by +22-31%, whereas "s" preserved baseline parity.
+opt-level = "s"
+
+[profile.release.package.netcdf-dap]
+opt-level = "z"
+
+[profile.release.package.rayon]
+opt-level = "s"
+
+[profile.release.package.rayon-core]
 opt-level = "s"
 
 [profile.release.package.pyo3]
@@ -96,6 +116,9 @@ opt-level = "z"
 [profile.release.package.netcdf-rust-py]
 opt-level = "z"
 
+# Keep lto = "thin" here: measured ablation showed lto = "fat" trimmed raw .text
+# by ~411 KiB but degraded DEFLATE compressibility (32.5% -> 37.2%), growing
+# .text.gz by +474.5 KiB (+~397 KiB wheel ZIP) and doubling build time.
 [profile.dist]
 inherits = "release"
 lto = "thin"

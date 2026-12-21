@@ -389,14 +389,26 @@ fn extract_typed_attr(
     Ok(NcAttribute { name, value: val })
 }
 
-fn decode_le_vec<T, const N: usize>(raw: &[u8], conv: fn([u8; N]) -> T) -> PyResult<Vec<T>> {
-    if raw.len() % N != 0 {
+fn validate_le_len(raw_len: usize, width: usize) -> PyResult<usize> {
+    if raw_len % width != 0 {
         return Err(PyValueError::new_err(format!(
-            "byte buffer length {} is not a multiple of element width {N}",
-            raw.len()
+            "byte buffer length {raw_len} is not a multiple of element width {width}"
         )));
     }
-    let mut out = Vec::with_capacity(raw.len() / N);
+    Ok(raw_len / width)
+}
+
+fn validate_scalar_le(raw: &[u8], width: usize) -> PyResult<()> {
+    let count = validate_le_len(raw.len(), width)?;
+    if count != 1 {
+        return Err(PyValueError::new_err("fill value must contain one scalar"));
+    }
+    Ok(())
+}
+
+fn decode_le_vec<T, const N: usize>(raw: &[u8], conv: fn([u8; N]) -> T) -> PyResult<Vec<T>> {
+    let count = validate_le_len(raw.len(), N)?;
+    let mut out = Vec::with_capacity(count);
     for chunk in raw.chunks_exact(N) {
         let mut arr = [0u8; N];
         arr.copy_from_slice(chunk);
@@ -413,12 +425,11 @@ fn set_fill_from_le(
 ) -> PyResult<()> {
     macro_rules! set_one {
         ($ty:ty, $n:expr, $conv:expr) => {{
-            let vals = decode_le_vec::<$ty, $n>(raw, $conv)?;
-            if vals.len() != 1 {
-                return Err(PyValueError::new_err("fill value must contain one scalar"));
-            }
+            validate_scalar_le(raw, $n)?;
+            let mut arr = [0u8; $n];
+            arr.copy_from_slice(raw);
             builder
-                .set_variable_fill_value(var_id, vals[0])
+                .set_variable_fill_value(var_id, $conv(arr))
                 .map_err(writer_err_to_py)
         }};
     }
@@ -938,11 +949,10 @@ fn write_nc_dataset_spec<'py>(
 fn decode_fill_attr_from_le(dtype: &NcType, raw: &[u8]) -> PyResult<Option<NcAttrValue>> {
     macro_rules! one {
         ($ty:ty, $n:expr, $conv:expr, $var:ident) => {{
-            let vals = decode_le_vec::<$ty, $n>(raw, $conv)?;
-            if vals.len() != 1 {
-                return Err(PyValueError::new_err("fill value must contain one scalar"));
-            }
-            Ok(Some(NcAttrValue::$var(vals)))
+            validate_scalar_le(raw, $n)?;
+            let mut arr = [0u8; $n];
+            arr.copy_from_slice(raw);
+            Ok(Some(NcAttrValue::$var(vec![$conv(arr)])))
         }};
     }
     match dtype {

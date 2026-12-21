@@ -536,16 +536,13 @@ fn join_group_path(parent: &str, child: &str) -> String {
     }
 }
 
-fn walk_groups<'py, F>(
+fn walk_groups<'py>(
     py: Python<'py>,
     group: &NcGroup,
     current_path: &str,
-    build_vars: &F,
+    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
     out: &mut Vec<Bound<'py, PyTuple>>,
-) -> PyResult<()>
-where
-    F: Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
-{
+) -> PyResult<()> {
     let dims = dims_to_py_list(py, &group.dimensions)?;
     let vars = build_vars(py, group, current_path)?;
     let attrs = attrs_to_py_dict(py, &group.attributes)?;
@@ -576,15 +573,12 @@ enum PostAxisOp {
     Gather(Vec<usize>),
 }
 
-fn group_metadata_py<'py, F>(
+fn group_metadata_py<'py>(
     py: Python<'py>,
     root: &NcGroup,
     group_path: Option<&str>,
-    build_vars: F,
-) -> PyResult<Py<PyTuple>>
-where
-    F: FnOnce(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
-{
+    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
+) -> PyResult<Py<PyTuple>> {
     let group = find_group(root, group_path)?;
     let dims = dims_to_py_list(py, &group.dimensions)?;
     let vars = build_vars(py, group, group_path.unwrap_or(""))?;
@@ -603,19 +597,16 @@ where
     .unbind())
 }
 
-fn walk_groups_metadata_py<'py, F>(
+fn walk_groups_metadata_py<'py>(
     py: Python<'py>,
     root: &NcGroup,
     group_path: Option<&str>,
-    build_vars: F,
-) -> PyResult<Py<PyList>>
-where
-    F: Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
-{
+    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
+) -> PyResult<Py<PyList>> {
     let start = find_group(root, group_path)?;
     let start_path = join_group_path("", group_path.unwrap_or(""));
     let mut out = Vec::new();
-    walk_groups(py, start, &start_path, &build_vars, &mut out)?;
+    walk_groups(py, start, &start_path, build_vars, &mut out)?;
     Ok(PyList::new(py, out)?.unbind())
 }
 
@@ -780,6 +771,35 @@ fn for_each_post_op_coord(
     Ok(())
 }
 
+fn validate_post_ops_len(
+    actual: usize,
+    wire_shape: &[usize],
+    elem_size: usize,
+    ops: &[PostAxisOp],
+    out_shape: &[usize],
+    is_bytes: bool,
+) -> PyResult<Option<usize>> {
+    let expected_src_elems = checked_shape_elems(wire_shape)?;
+    let expected = if is_bytes {
+        expected_src_elems
+            .checked_mul(elem_size)
+            .ok_or_else(|| PyValueError::new_err("wire byte size overflow"))?
+    } else {
+        expected_src_elems
+    };
+    if actual != expected {
+        return Err(PyValueError::new_err(if is_bytes {
+            format!("wire buffer size mismatch: expected {expected} bytes, got {actual}")
+        } else {
+            format!("wire element count mismatch: expected {expected}, got {actual}")
+        }));
+    }
+    if !post_ops_need_transform(ops) {
+        return Ok(None);
+    }
+    Ok(Some(checked_shape_elems(out_shape)?))
+}
+
 fn apply_post_ops_bytes(
     src: Vec<u8>,
     wire_shape: &[usize],
@@ -787,20 +807,11 @@ fn apply_post_ops_bytes(
     ops: &[PostAxisOp],
     out_shape: &[usize],
 ) -> PyResult<Vec<u8>> {
-    let expected_src_elems = checked_shape_elems(wire_shape)?;
-    let expected_src_bytes = expected_src_elems
-        .checked_mul(elem_size)
-        .ok_or_else(|| PyValueError::new_err("wire byte size overflow"))?;
-    if src.len() != expected_src_bytes {
-        return Err(PyValueError::new_err(format!(
-            "wire buffer size mismatch: expected {expected_src_bytes} bytes, got {}",
-            src.len()
-        )));
-    }
-    if !post_ops_need_transform(ops) {
+    let Some(out_elems) =
+        validate_post_ops_len(src.len(), wire_shape, elem_size, ops, out_shape, true)?
+    else {
         return Ok(src);
-    }
-    let out_elems = checked_shape_elems(out_shape)?;
+    };
     let total_bytes = out_elems
         .checked_mul(elem_size)
         .ok_or_else(|| PyValueError::new_err("output byte size overflow"))?;
@@ -836,23 +847,17 @@ fn apply_post_ops_bytes(
     Ok(out)
 }
 
+#[inline(never)]
 fn apply_post_ops_vec<T: Clone>(
     src: Vec<T>,
     wire_shape: &[usize],
     ops: &[PostAxisOp],
     out_shape: &[usize],
 ) -> PyResult<Vec<T>> {
-    let expected_src_elems = checked_shape_elems(wire_shape)?;
-    if src.len() != expected_src_elems {
-        return Err(PyValueError::new_err(format!(
-            "wire element count mismatch: expected {expected_src_elems}, got {}",
-            src.len()
-        )));
-    }
-    if !post_ops_need_transform(ops) {
+    let Some(out_elems) = validate_post_ops_len(src.len(), wire_shape, 1, ops, out_shape, false)?
+    else {
         return Ok(src);
-    }
-    let out_elems = checked_shape_elems(out_shape)?;
+    };
     let mut out = Vec::with_capacity(out_elems);
     for_each_post_op_coord(
         wire_shape,
@@ -1450,7 +1455,7 @@ impl NczarrDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
         let _ = schema_version;
-        group_metadata_py(py, self.dataset.root_group(), group_path, |p, g, gp| {
+        group_metadata_py(py, self.dataset.root_group(), group_path, &|p, g, gp| {
             self.build_var_list(p, g, gp)
         })
     }
@@ -1463,7 +1468,7 @@ impl NczarrDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyList>> {
         let _ = schema_version;
-        walk_groups_metadata_py(py, self.dataset.root_group(), group_path, |p, g, gp| {
+        walk_groups_metadata_py(py, self.dataset.root_group(), group_path, &|p, g, gp| {
             self.build_var_list(p, g, gp)
         })
     }
@@ -1945,6 +1950,7 @@ impl NczarrWriterHandle {
     }
 }
 
+#[inline(never)]
 fn dap_num_vec_to_py<'py, T>(
     py: Python<'py>,
     v: Vec<T>,
@@ -2260,7 +2266,7 @@ impl DapDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
         let _ = schema_version;
-        group_metadata_py(py, &self.root_group, group_path, Self::build_var_list)
+        group_metadata_py(py, &self.root_group, group_path, &Self::build_var_list)
     }
 
     #[pyo3(signature = (group_path=None, schema_version=1))]
@@ -2271,7 +2277,7 @@ impl DapDatasetHandle {
         schema_version: u8,
     ) -> PyResult<Py<PyList>> {
         let _ = schema_version;
-        walk_groups_metadata_py(py, &self.root_group, group_path, Self::build_var_list)
+        walk_groups_metadata_py(py, &self.root_group, group_path, &Self::build_var_list)
     }
 
     #[pyo3(signature = (name, group_path=None))]
