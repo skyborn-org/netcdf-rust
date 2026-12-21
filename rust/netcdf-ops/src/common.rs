@@ -950,6 +950,11 @@ pub(crate) fn h5_path(path: &str) -> String {
     format!("/{p}")
 }
 
+/// Return the basename of `path` as a UTF-8 string slice (empty if unavailable).
+pub(crate) fn path_basename(path: &Path) -> &str {
+    path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+}
+
 /// Append a provenance entry to a `history` attribute list without mutating when disabled.
 pub(crate) fn append_history_attr(attrs: &mut Vec<NcAttribute>, entry: &str) {
     if let Some(existing) = attrs.iter_mut().find(|a| a.name == "history") {
@@ -966,6 +971,25 @@ pub(crate) fn append_history_attr(attrs: &mut Vec<NcAttribute>, entry: &str) {
             value: NcAttrValue::Chars(entry.to_string()),
         });
     }
+}
+
+/// Append `history_entry` (or `default_entry()`) to `attrs` when `append_history` is enabled.
+pub(crate) fn maybe_append_history_attr<F>(
+    attrs: &mut Vec<NcAttribute>,
+    append_history: bool,
+    history_entry: Option<&str>,
+    default_entry: F,
+) where
+    F: FnOnce() -> String,
+{
+    if !append_history {
+        return;
+    }
+    let entry = match history_entry {
+        Some(custom) if !custom.is_empty() => custom.to_string(),
+        _ => default_entry(),
+    };
+    append_history_attr(attrs, &entry);
 }
 
 /// Copy a variable's attributes while stripping HDF5-internal scale attributes managed by the sink.

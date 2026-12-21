@@ -36,6 +36,8 @@ def repack_netcdf(
     temp_dir: str | os.PathLike[str] | None = None,
     jobs: int | None = None,
     dry_run: bool = False,
+    append_history: bool = False,
+    history_entry: str | None = None,
     security: Any = None,
 ) -> dict[str, Any]:
     """Transcode, rechunk, and retune compression/checksums using the pure-Rust engine.
@@ -81,6 +83,8 @@ def repack_netcdf(
             max_mem_bytes=max_mem_bytes,
             temp_dir=os.fspath(temp_dir) if temp_dir is not None else None,
             format=format,
+            append_history=append_history,
+            history_entry=history_entry,
             jobs=jobs,
             dry_run=dry_run,
             security=security,
@@ -101,6 +105,8 @@ def repack_netcdf(
             deflate_level=deflate_level,
             shuffle=shuffle,
             fletcher32=fletcher32,
+            append_history=append_history,
+            history_entry=history_entry,
             jobs=jobs,
             dry_run=dry_run,
             security=security,

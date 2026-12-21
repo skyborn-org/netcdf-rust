@@ -33,6 +33,7 @@ from .dataset import (
     open_handle,
     read_var_slice,
 )
+from .write import _prepend_history_attr, _resolve_append_history
 
 Dimension = NetcdfDimension
 
@@ -2479,6 +2480,7 @@ class Dataset(Group):
         chunk_cache_slots: int = 521,
         lossy_metadata: bool = False,
         security: Any = None,
+        append_history: bool | str | None = None,
     ) -> None:
         super().__init__(None, "/", "/")
         _ = keepweakref
@@ -2499,6 +2501,14 @@ class Dataset(Group):
         object.__setattr__(self, "_chunk_cache_slots", chunk_cache_slots)
         object.__setattr__(self, "_lossy_metadata", lossy_metadata)
         object.__setattr__(self, "_security", security)
+        object.__setattr__(
+            self,
+            "_append_history_entry",
+            _resolve_append_history(append_history, "netcdfrust.Dataset")
+            if mode in {"w", "x"}
+            else None,
+        )
+        object.__setattr__(self, "_history_applied", False)
         object.__setattr__(self, "_handle", None)
         object.__setattr__(self, "_editor", None)
         object.__setattr__(self, "_closed", False)
@@ -2614,7 +2624,13 @@ class Dataset(Group):
     def isopen(self) -> bool:
         return not self._closed
 
+    def _apply_pending_history(self) -> None:
+        if not self._history_applied and self._append_history_entry is not None:
+            _prepend_history_attr(self._attrs, self._append_history_entry)
+            object.__setattr__(self, "_history_applied", True)
+
     def _build_write_spec(self) -> dict[str, Any]:
+        self._apply_pending_history()
         dims_out: list[tuple[str, int, bool]] = []
         attrs_out: list[tuple[str, str | None, str | None, Any]] = []
         vars_out: list[dict[str, Any]] = []
