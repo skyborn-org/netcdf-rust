@@ -7,6 +7,7 @@ use netcdf_reader::diff::{
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::ffi_detach::detach_scoped;
 use crate::nc_err_to_py;
 
 /// Structured result returned by [`compare_netcdf`].
@@ -243,13 +244,12 @@ fn compare_netcdf(
         left_label: Some(left.clone()),
         right_label: Some(right.clone()),
     };
-    let report = py
-        .detach(move || {
-            compare_paths_with_options(&left, &right, &opts, || {
-                crate::security::open_options_from_security(parsed_security)
-            })
+    let report = detach_scoped(py, num_threads, move || {
+        compare_paths_with_options(&left, &right, &opts, || {
+            crate::security::open_options_from_security(parsed_security)
         })
-        .map_err(nc_err_to_py)?;
+    })
+    .map_err(nc_err_to_py)?;
     Ok(PyDiffReport { inner: report })
 }
 

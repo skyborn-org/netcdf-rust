@@ -5,6 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use crate::ffi_detach::detach_scoped;
+
 use netcdf_core::{NcAttrValue, NcGroup, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable};
 use netcdf_reader::cf::crs::extract_all_crs_in_tree;
 use netcdf_reader::cf::dsg::{DsgFeatureType, DsgInstanceIndex, DsgLayout, DsgStorageLayout};
@@ -2336,8 +2338,10 @@ fn open_arrow_stream(
 
     let stats = Arc::new(Mutex::new(PushdownStats::default()));
     let stats_clone = Arc::clone(&stats);
-    let producer: Box<dyn ArrowBatchProducer> =
-        py.detach(move || -> PyResult<Box<dyn ArrowBatchProducer>> {
+    let producer: Box<dyn ArrowBatchProducer> = detach_scoped(
+        py,
+        None,
+        move || -> PyResult<Box<dyn ArrowBatchProducer>> {
             let file = Arc::new(NcFile::open(&path).map_err(nc_err_to_py)?);
             let group = file.group(&cfg.group_path).map_err(nc_err_to_py)?.clone();
             let chosen = cfg.mode.as_str();
@@ -2373,7 +2377,8 @@ fn open_arrow_stream(
             }
             build_grid_producer(file, &group, &prefix, &cfg, stats_clone)
                 .map_err(PyValueError::new_err)
-        })?;
+        },
+    )?;
 
     let schema = producer.schema();
     Ok(ArrowTableStream {

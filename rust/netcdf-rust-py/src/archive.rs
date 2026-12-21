@@ -4,6 +4,7 @@ use netcdf_reader::archive::list_archive_members as rs_list_archive_members;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::ffi_detach::detach_scoped;
 use crate::nc_err_to_py;
 
 /// List selectable members inside a compressed stream or archive container.
@@ -14,9 +15,10 @@ fn list_archive_members<'py>(
     path: String,
     max_archive_bytes: Option<usize>,
 ) -> PyResult<Py<PyList>> {
-    let members = py
-        .detach(move || rs_list_archive_members(&path, max_archive_bytes))
-        .map_err(nc_err_to_py)?;
+    let members = detach_scoped(py, None, move || {
+        rs_list_archive_members(&path, max_archive_bytes)
+    })
+    .map_err(nc_err_to_py)?;
     let out = PyList::empty(py);
     for m in members {
         let d = PyDict::new(py);

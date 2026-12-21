@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::ffi_detach::detach_scoped;
+
 use ndarray::{ArrayD, IxDyn};
 use netcdf_core::{NcSliceInfo, NcSliceInfoElem, NcType, NcValue};
 use netcdf_reader::scatter::{
@@ -848,9 +850,8 @@ where
         return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
     }
     if let Some((slice_info, rev_axes)) = basic_slice_info(axes) {
-        let mut arr = py
-            .detach(|| read_slab(&slice_info, threads))
-            .map_err(nc_err_to_py)?;
+        let mut arr =
+            detach_scoped(py, threads, || read_slab(&slice_info, threads)).map_err(nc_err_to_py)?;
         for ax in rev_axes {
             reverse_axis_in_place(&mut arr, ax);
         }
@@ -859,7 +860,9 @@ where
 
     let plans = build_outer_axis_plans(axes, chunk_shape)?;
     let mut out = ArrayD::<T>::default(IxDyn(out_shape));
-    py.detach(|| iterate_buckets_outer_with_threads(&plans, &mut out, threads, read_slab))?;
+    detach_scoped(py, threads, || {
+        iterate_buckets_outer_with_threads(&plans, &mut out, threads, read_slab)
+    })?;
     Ok(out)
 }
 
@@ -1076,7 +1079,7 @@ where
     let batch_size = workers.max(1);
     let mut sels = Vec::with_capacity(batch_size);
     let mut vec_span_starts = vec![0usize; dispatch.vec_raw_axes.len()];
-    py.detach(|| -> PyResult<()> {
+    detach_scoped(py, threads, || -> PyResult<()> {
         for job_batch in dispatch.jobs.chunks(batch_size) {
             sels.clear();
             sels.extend(job_batch.iter().map(|(_, _, sel)| sel.clone()));

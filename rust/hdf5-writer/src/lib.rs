@@ -25,6 +25,8 @@
 //! variable-length), reference, variable-length, bitfield, opaque, compound,
 //! enum, and array datatypes. Output is validated against libhdf5.
 
+#![forbid(unsafe_code)]
+
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
 pub mod alignment;

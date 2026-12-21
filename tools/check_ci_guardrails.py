@@ -44,7 +44,7 @@ PRIVACY_PATTERNS: tuple[str, ...] = (
 PRIVACY_REGEXES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b" + "comp" + r"ute\d+\b"),
 )
-PRIVACY_ROOTS = ("rust", "src", "tests", "tools", "fuzz", ".github", "docs")
+PRIVACY_ROOTS = ("rust", "src", "tests", "tools", "benchmarks", "fuzz", ".github", "docs")
 BINARY_SUFFIXES = frozenset(
     {
         ".nc",
@@ -66,7 +66,11 @@ BINARY_SUFFIXES = frozenset(
 )
 
 HEAVY_LAZY_MODULES = frozenset({"numpy", "xarray", "dask", "pandas"})
-LAZY_ENTRY_MODULES = ("src/netcdfrust/__init__.py", "src/netcdfrust/cli.py")
+LAZY_ENTRY_MODULES = (
+    "src/netcdfrust/__init__.py",
+    "src/netcdfrust/cli.py",
+    "src/netcdfx/__init__.py",
+)
 
 DEAD_CODE_RE = re.compile(r"allow\([^)]*dead_code")
 ALLOW_SAFETY_CLIPPY_RE = re.compile(

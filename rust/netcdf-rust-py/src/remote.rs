@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ffi_detach::detach_serial;
+
 use netcdf_core::NcStorageMode;
 use netcdf_reader::{
     hdf5_error, plan_coalesced_ranges, BlockCacheStats, BlockCacheStorage, CoalescePolicy,
@@ -107,7 +109,7 @@ where
     }
     opts.archive_member = member.map(str::to_string);
     opts.max_archive_bytes = max_archive_bytes;
-    let (file, cache, http) = py.detach(move || opener(opts)).map_err(nc_err_to_py)?;
+    let (file, cache, http) = detach_serial(py, move || opener(opts)).map_err(nc_err_to_py)?;
     apply_cache_preemption(
         &file,
         chunk_cache_bytes,

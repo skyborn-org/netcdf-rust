@@ -242,8 +242,12 @@ pub struct DimensionId(usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VariableId(usize);
 
+mod private {
+    pub trait Sealed {}
+}
+
 /// Rust types that can be written as NetCDF classic-family variable data.
-pub trait NcWriteType: Copy {
+pub trait NcWriteType: private::Sealed + Copy {
     fn nc_type() -> NcType;
     fn write_one_be(self, dst: &mut Vec<u8>);
 
@@ -288,6 +292,8 @@ pub trait NcFillValueType: NcWriteType {
 
 macro_rules! impl_write_type {
     ($ty:ty, $nc_type:expr, $write_be:expr, $write_le:expr) => {
+        impl private::Sealed for $ty {}
+
         impl NcWriteType for $ty {
             fn nc_type() -> NcType {
                 $nc_type
@@ -6329,11 +6335,35 @@ mod endian_encoding_tests {
         assert_eq!(bulk_le, scalar_le);
         if let Some(native_le) = T::native_le_bytes(values) {
             assert_eq!(native_le, scalar_le.as_slice());
+            assert_eq!(native_le.len(), std::mem::size_of_val(values));
         }
+        // Verify alignment of typed slice and round-trip from an unaligned byte offset.
+        assert_eq!(
+            (values.as_ptr() as usize) % std::mem::align_of::<T>(),
+            0,
+            "typed slice must satisfy element alignment"
+        );
+        let mut unaligned = vec![0u8; 1 + bulk_le.len()];
+        unaligned[1..].copy_from_slice(&bulk_le);
+        assert_eq!(&unaligned[1..], scalar_le.as_slice());
+        let mut be_unaligned = vec![0u8; 1 + bulk_be.len()];
+        be_unaligned[1..].copy_from_slice(&bulk_be);
+        assert_eq!(&be_unaligned[1..], scalar_be.as_slice());
     }
 
     #[test]
     fn bulk_endian_encoding_matches_scalar_helpers() {
+        check_slice::<i8>(&[]);
+        check_slice::<u8>(&[]);
+        check_slice::<i16>(&[]);
+        check_slice::<u16>(&[]);
+        check_slice::<i32>(&[]);
+        check_slice::<u32>(&[]);
+        check_slice::<i64>(&[]);
+        check_slice::<u64>(&[]);
+        check_slice::<f32>(&[]);
+        check_slice::<f64>(&[]);
+
         check_slice::<i8>(&[-128, -1, 0, 1, 127]);
         check_slice::<u8>(&[0, 1, 127, 128, 255]);
         check_slice::<i16>(&[-30000, -1, 0, 1, 25000]);
@@ -6342,8 +6372,15 @@ mod endian_encoding_tests {
         check_slice::<u32>(&[0, 1, 0xDEAD_BEEF, u32::MAX]);
         check_slice::<i64>(&[i64::MIN, -1, 0, 0x0102_0304_0506_0708, i64::MAX]);
         check_slice::<u64>(&[0, 1, 0x0123_4567_89AB_CDEF, u64::MAX]);
-        check_slice::<f32>(&[-1.5, 0.0, 3.25, f32::INFINITY]);
-        check_slice::<f64>(&[-1.5, 0.0, std::f64::consts::PI, f64::NEG_INFINITY]);
+        check_slice::<f32>(&[-1.5, -0.0, 0.0, 3.25, f32::INFINITY, f32::NAN]);
+        check_slice::<f64>(&[
+            -1.5,
+            -0.0,
+            0.0,
+            std::f64::consts::PI,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ]);
     }
 
     #[test]

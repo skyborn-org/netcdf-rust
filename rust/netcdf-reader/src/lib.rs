@@ -139,9 +139,12 @@ pub struct NcFile {
     inner: NcFileInner,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "classic handle is kept inline to avoid an extra allocation on open"
+#[cfg_attr(
+    feature = "netcdf4",
+    expect(
+        clippy::large_enum_variant,
+        reason = "classic handle is kept inline to avoid an extra allocation on open"
+    )
 )]
 enum NcFileInner {
     Classic(classic::ClassicFile),

@@ -430,7 +430,7 @@ class resource_budget:
     ``explicit per-call arg > active resource_budget > env vars > auto-planner``.
     """
 
-    __slots__ = ("_token", "budget")
+    __slots__ = ("_stack", "budget")
 
     def __init__(
         self,
@@ -508,16 +508,35 @@ class resource_budget:
                 merged[key] = val
 
         self.budget = ResourceBudget(**merged)
-        self._token: contextvars.Token[ResourceBudget | None] | None = None
+        self._stack: list[tuple[contextvars.Token[ResourceBudget | None], bool, int | None]] = []
 
     def __enter__(self) -> ResourceBudget:
-        self._token = _ACTIVE_RESOURCE_BUDGET.set(self.budget)
+        token = _ACTIVE_RESOURCE_BUDGET.set(self.budget)
+        rust_touched = False
+        rust_prev: int | None = None
+        if self.budget.num_threads is not None:
+            try:
+                from ._netcdfrust_rs import set_scoped_threads
+
+                rust_prev = set_scoped_threads(self.budget.num_threads)
+                rust_touched = True
+            except BaseException:
+                _ACTIVE_RESOURCE_BUDGET.reset(token)
+                raise
+        self._stack.append((token, rust_touched, rust_prev))
         return self.budget
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._token is not None:
-            _ACTIVE_RESOURCE_BUDGET.reset(self._token)
-            self._token = None
+        if not self._stack:
+            return
+        token, rust_touched, rust_prev = self._stack.pop()
+        try:
+            if rust_touched:
+                from ._netcdfrust_rs import set_scoped_threads
+
+                set_scoped_threads(rust_prev)
+        finally:
+            _ACTIVE_RESOURCE_BUDGET.reset(token)
 
 
 class scoped_threads:

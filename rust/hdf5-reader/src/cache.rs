@@ -633,6 +633,7 @@ impl ChunkCache {
     }
 
     /// Inspect residency without changing statistics or LRU order.
+    #[cfg(feature = "rayon")]
     pub(crate) fn contains(&self, key: &ChunkKey) -> bool {
         let state = self.shards[self.shard_index(key)].lock();
         state.partial.contains(key) || state.full.contains(key)

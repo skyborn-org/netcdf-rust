@@ -7,6 +7,7 @@ use netcdf_reader::cf::lint::{
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::ffi_detach::detach_scoped;
 use crate::nc_err_to_py;
 
 /// Structured result returned by [`lint_cf`].
@@ -167,9 +168,10 @@ fn lint_cf(
         standard_name_table: table,
         file_label: Some(path.clone()),
     };
-    let report = py
-        .detach(move || lint_cf_path_with_options(&path, &opts, open_opts))
-        .map_err(nc_err_to_py)?;
+    let report = detach_scoped(py, None, move || {
+        lint_cf_path_with_options(&path, &opts, open_opts)
+    })
+    .map_err(nc_err_to_py)?;
     Ok(PyCfLintReport { inner: report })
 }
 

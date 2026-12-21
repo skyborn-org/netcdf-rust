@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use crate::ffi_detach::detach_scoped;
+
 use netcdf_reader::{
     BatchPolicy, BatchSelection, BatchValue, ChunkCacheConfig, ChunkCacheStats, HeaderCacheStats,
     NcAttrMeta, NcByteOrder, NcChunkManifest, NcFile, NcStringCharset, NcStringPadding, NcType,
@@ -336,13 +338,17 @@ pub(crate) fn read_many_impl<'py>(
 
     let file_cloned = Arc::clone(file);
     let results = if collect {
-        py.detach(move || file_cloned.read_batch_collect(&valid_reqs, policy))
+        detach_scoped(py, None, move || {
+            file_cloned.read_batch_collect(&valid_reqs, policy)
+        })
     } else {
-        py.detach(move || file_cloned.read_batch(&valid_reqs, policy))
-            .map_err(nc_err_to_py)?
-            .into_iter()
-            .map(Ok)
-            .collect()
+        detach_scoped(py, None, move || {
+            file_cloned.read_batch(&valid_reqs, policy)
+        })
+        .map_err(nc_err_to_py)?
+        .into_iter()
+        .map(Ok)
+        .collect()
     };
 
     let mut slots: Vec<Option<Py<PyAny>>> = (0..parse_errors.len()).map(|_| None).collect();
@@ -406,8 +412,10 @@ fn extract_chunk_manifests<'py>(
     });
 
     type FileManifestList = (String, Vec<(String, NcChunkManifest)>);
-    let extracted: Vec<FileManifestList> = py
-        .detach(move || -> netcdf_reader::Result<Vec<FileManifestList>> {
+    let extracted: Vec<FileManifestList> = detach_scoped(
+        py,
+        None,
+        move || -> netcdf_reader::Result<Vec<FileManifestList>> {
             let scan_one = |path: &String| -> netcdf_reader::Result<FileManifestList> {
                 let file = NcFile::open(path)?;
                 let mut list = if let Some(ref filter) = vars_filter {
@@ -481,8 +489,9 @@ fn extract_chunk_manifests<'py>(
                 }
             }
             Ok(all_out)
-        })
-        .map_err(nc_err_to_py)?;
+        },
+    )
+    .map_err(nc_err_to_py)?;
 
     let out = PyList::empty(py);
     for (path, manifests) in extracted {

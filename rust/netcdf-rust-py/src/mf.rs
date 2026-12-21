@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::ffi_detach::{detach_scoped, detach_serial};
+
 use ndarray::{ArrayD, IxDyn};
 use netcdf_core::{
     NcAttribute, NcDimension, NcFormat, NcSliceInfo, NcSliceInfoElem, NcStorageMode, NcType,
@@ -966,7 +968,7 @@ impl MfNcStore {
     }
 
     fn open_or_get_detached(&self, py: Python<'_>, idx: usize) -> PyResult<LeasedNcFile> {
-        py.detach(|| self.open_or_get(idx))
+        detach_serial(py, || self.open_or_get(idx))
     }
 
     fn read_file_slice_in_group<'py>(
@@ -1597,7 +1599,7 @@ impl MfNcStore {
         let ops = concat_type_ops::<T>();
         let mut ctx =
             self.prepare_concat_context(concat_axis, file_lens, axes, out_shape, ops.elem_bytes)?;
-        let out_arr = py.detach(|| -> PyResult<ArrayD<T>> {
+        let out_arr = detach_scoped(py, None, || -> PyResult<ArrayD<T>> {
             let mut out_uninit: Vec<MaybeUninit<T>> = Vec::new();
             out_uninit
                 .try_reserve_exact(ctx.out_elems)
@@ -1848,7 +1850,7 @@ impl MfNcStore {
         let any_network = AtomicBool::new(false);
         let any_fuse = AtomicBool::new(false);
         let any_local = AtomicBool::new(false);
-        let metas = py.detach(|| -> PyResult<_> {
+        let metas = detach_scoped(py, None, || -> PyResult<_> {
             let next = AtomicUsize::new(0);
             let aborted = AtomicBool::new(false);
             let meta_slots: Vec<Mutex<Option<FileMetadata>>> =
@@ -2284,7 +2286,7 @@ impl MfNcStore {
         });
 
         let scanned: Vec<(String, BTreeMap<String, FileMetadata>)> =
-            py.detach(move || -> PyResult<_> {
+            detach_scoped(py, None, move || -> PyResult<_> {
                 fn matches_group_filter(path: &str, filters: &Option<Vec<String>>) -> bool {
                     let Some(ref list) = filters else {
                         return true;

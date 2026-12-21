@@ -30,6 +30,7 @@ mod compat_write;
 mod diagnostics;
 mod dlpack;
 mod exceptions;
+mod ffi_detach;
 mod filters;
 mod indexing;
 mod mf;
@@ -40,6 +41,7 @@ mod remote;
 mod security;
 
 pub(crate) use exceptions::nc_err_to_py;
+use ffi_detach::{detach_scoped, detach_serial};
 
 pub(crate) fn format_str(fmt: NcFormat) -> &'static str {
     match fmt {
@@ -253,14 +255,11 @@ fn read_strings_py<'py>(
             .collect::<Result<_, _>>()
             .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?
     };
-    let strings = py
-        .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || match sel_owned.as_ref() {
-                Some(slice_info) => file_cloned.read_variable_strings_slice(&full_path, slice_info),
-                None => file_cloned.read_variable_as_strings(&full_path),
-            })
-        })
-        .map_err(nc_err_to_py)?;
+    let strings = detach_scoped(py, threads, move || match sel_owned.as_ref() {
+        Some(slice_info) => file_cloned.read_variable_strings_slice(&full_path, slice_info),
+        None => file_cloned.read_variable_as_strings(&full_path),
+    })
+    .map_err(nc_err_to_py)?;
     let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&expected_shape), strings)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
@@ -436,9 +435,10 @@ fn read_complex_py<'py>(
     if sel.is_none() {
         let file_cloned = Arc::clone(file);
         let path_owned = full_path.clone();
-        let raw = py
-            .detach(move || file_cloned.read_variable_native_bytes(&path_owned))
-            .map_err(nc_err_to_py)?;
+        let raw = detach_scoped(py, threads, move || {
+            file_cloned.read_variable_native_bytes(&path_owned)
+        })
+        .map_err(nc_err_to_py)?;
         if raw.len() == expected_bytes {
             return bytes_to_numpy_array(py, &raw, dtype_descr, out_shape);
         }
@@ -446,16 +446,11 @@ fn read_complex_py<'py>(
     // Slice reads and widened fp16 complex variables decode through NcValue.
     let file_cloned = Arc::clone(file);
     let sel_owned = sel.cloned();
-    let values = py
-        .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || match sel_owned.as_ref() {
-                Some(slice_info) => {
-                    file_cloned.read_variable_user_defined_slice(&full_path, slice_info)
-                }
-                None => file_cloned.read_variable_user_defined(&full_path),
-            })
-        })
-        .map_err(nc_err_to_py)?;
+    let values = detach_scoped(py, threads, move || match sel_owned.as_ref() {
+        Some(slice_info) => file_cloned.read_variable_user_defined_slice(&full_path, slice_info),
+        None => file_cloned.read_variable_user_defined(&full_path),
+    })
+    .map_err(nc_err_to_py)?;
     if values.len() != total_elems {
         return Err(PyValueError::new_err(format!(
             "complex element count mismatch: expected {total_elems}, got {}",
@@ -540,9 +535,10 @@ fn read_structured_or_dict_py<'py>(
             if sel.is_none() {
                 let file_cloned = Arc::clone(file);
                 let path_owned = full_path.clone();
-                let raw = py
-                    .detach(move || file_cloned.read_variable_native_bytes(&path_owned))
-                    .map_err(nc_err_to_py)?;
+                let raw = detach_scoped(py, threads, move || {
+                    file_cloned.read_variable_native_bytes(&path_owned)
+                })
+                .map_err(nc_err_to_py)?;
                 if raw.len() == expected_bytes {
                     return bytes_to_numpy_array(py, &raw, descr, out_shape);
                 }
@@ -550,17 +546,13 @@ fn read_structured_or_dict_py<'py>(
                 let file_cloned = Arc::clone(file);
                 let path_owned = full_path.clone();
                 let sel_owned = sel.cloned();
-                let values = py
-                    .detach(move || {
-                        netcdf_planner::run_with_threads(threads, move || {
-                            match sel_owned.as_ref() {
-                                Some(slice_info) => file_cloned
-                                    .read_variable_user_defined_slice(&path_owned, slice_info),
-                                None => file_cloned.read_variable_user_defined(&path_owned),
-                            }
-                        })
-                    })
-                    .map_err(nc_err_to_py)?;
+                let values = detach_scoped(py, threads, move || match sel_owned.as_ref() {
+                    Some(slice_info) => {
+                        file_cloned.read_variable_user_defined_slice(&path_owned, slice_info)
+                    }
+                    None => file_cloned.read_variable_user_defined(&path_owned),
+                })
+                .map_err(nc_err_to_py)?;
                 if values.len() != total_elems {
                     return Err(PyValueError::new_err(format!(
                         "compound element count mismatch: expected {total_elems}, got {}",
@@ -605,16 +597,11 @@ fn read_user_defined_py<'py>(
     }
     let file_cloned = Arc::clone(file);
     let sel_owned = sel.cloned();
-    let values = py
-        .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || match sel_owned.as_ref() {
-                Some(slice_info) => {
-                    file_cloned.read_variable_user_defined_slice(&full_path, slice_info)
-                }
-                None => file_cloned.read_variable_user_defined(&full_path),
-            })
-        })
-        .map_err(nc_err_to_py)?;
+    let values = detach_scoped(py, threads, move || match sel_owned.as_ref() {
+        Some(slice_info) => file_cloned.read_variable_user_defined_slice(&full_path, slice_info),
+        None => file_cloned.read_variable_user_defined(&full_path),
+    })
+    .map_err(nc_err_to_py)?;
     array_to_object_py(py, &values, |v| typed_value_to_py(py, v, dtype))
 }
 
@@ -1184,7 +1171,7 @@ fn group_by_path_detached(
     let raw = group_path.unwrap_or("").trim_matches('/');
     let file_cloned = Arc::clone(file);
     let raw_owned = raw.to_string();
-    let res = py.detach(move || {
+    let res = detach_serial(py, move || {
         if raw_owned.is_empty() {
             file_cloned.root_group().cloned()
         } else {
@@ -1197,8 +1184,7 @@ fn group_by_path_detached(
 fn variable_detached(py: Python<'_>, file: &Arc<NcFile>, full_path: &str) -> PyResult<NcVariable> {
     let file_cloned = Arc::clone(file);
     let path_owned = full_path.to_string();
-    py.detach(move || file_cloned.variable(&path_owned).cloned())
-        .map_err(nc_err_to_py)
+    detach_serial(py, move || file_cloned.variable(&path_owned).cloned()).map_err(nc_err_to_py)
 }
 
 pub(crate) fn read_full_typed<'py, T>(
@@ -1212,17 +1198,14 @@ where
 {
     let file_cloned = Arc::clone(file);
     let path_owned = var_path.to_string();
-    let arr = py
-        .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || {
-                if threads == Some(1) {
-                    file_cloned.read_variable::<T>(&path_owned)
-                } else {
-                    file_cloned.read_variable_parallel::<T>(&path_owned)
-                }
-            })
-        })
-        .map_err(nc_err_to_py)?;
+    let arr = detach_scoped(py, threads, move || {
+        if threads == Some(1) {
+            file_cloned.read_variable::<T>(&path_owned)
+        } else {
+            file_cloned.read_variable_parallel::<T>(&path_owned)
+        }
+    })
+    .map_err(nc_err_to_py)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1247,17 +1230,14 @@ where
     let file_cloned = Arc::clone(file);
     let path_owned = var_path.to_string();
     let sel_cloned = selection.clone();
-    let arr = py
-        .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || {
-                if threads == Some(1) {
-                    file_cloned.read_variable_slice::<T>(&path_owned, &sel_cloned)
-                } else {
-                    file_cloned.read_variable_slice_parallel::<T>(&path_owned, &sel_cloned)
-                }
-            })
-        })
-        .map_err(nc_err_to_py)?;
+    let arr = detach_scoped(py, threads, move || {
+        if threads == Some(1) {
+            file_cloned.read_variable_slice::<T>(&path_owned, &sel_cloned)
+        } else {
+            file_cloned.read_variable_slice_parallel::<T>(&path_owned, &sel_cloned)
+        }
+    })
+    .map_err(nc_err_to_py)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1519,8 +1499,7 @@ impl NcFileHandle {
             opts.external_link_resolver =
                 Some(Arc::new(FilesystemExternalLinkResolver::new(parent)));
         }
-        let file = py
-            .detach(move || NcFile::open_with_options(path_owned, opts))
+        let file = detach_serial(py, move || NcFile::open_with_options(path_owned, opts))
             .map_err(nc_err_to_py)?;
         Ok(Self {
             file: Arc::new(file),
@@ -1611,9 +1590,8 @@ impl NcFileHandle {
         }
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
-        let file = py
-            .detach(move || NcFile::from_owner(owner, opts))
-            .map_err(nc_err_to_py)?;
+        let file =
+            detach_serial(py, move || NcFile::from_owner(owner, opts)).map_err(nc_err_to_py)?;
         Ok(Self {
             file: Arc::new(file),
             num_threads: checked_threads,
@@ -2033,16 +2011,14 @@ impl NcFileHandle {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let file_cloned = Arc::clone(&self.file);
         let path_owned = full_path;
-        let manifest = py
-            .detach(move || file_cloned.variable_manifest(&path_owned))
+        let manifest = detach_serial(py, move || file_cloned.variable_manifest(&path_owned))
             .map_err(nc_err_to_py)?;
         batch_manifest::manifest_to_py_dict(py, &manifest, None)
     }
 
     fn all_variable_manifests<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
         let file_cloned = Arc::clone(&self.file);
-        let entries = py
-            .detach(move || file_cloned.all_variable_manifests())
+        let entries = detach_serial(py, move || file_cloned.all_variable_manifests())
             .map_err(nc_err_to_py)?;
         let out = PyDict::new(py);
         for (name, manifest) in &entries {
@@ -2132,17 +2108,16 @@ impl NcFileHandle {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let file_cloned = Arc::clone(&self.file);
         let path_owned = full_path;
-        let summary = py
-            .detach(move || -> netcdf_reader::Result<ManifestSummary> {
-                match file_cloned.chunk_manifest(&path_owned)? {
-                    Some(manifest) => Ok(ManifestSummary::from_hdf5(&manifest)),
-                    None => {
-                        let var = file_cloned.variable(&path_owned)?;
-                        Ok(ManifestSummary::from_classic_var(var))
-                    }
+        let summary = detach_serial(py, move || -> netcdf_reader::Result<ManifestSummary> {
+            match file_cloned.chunk_manifest(&path_owned)? {
+                Some(manifest) => Ok(ManifestSummary::from_hdf5(&manifest)),
+                None => {
+                    let var = file_cloned.variable(&path_owned)?;
+                    Ok(ManifestSummary::from_classic_var(var))
                 }
-            })
-            .map_err(nc_err_to_py)?;
+            }
+        })
+        .map_err(nc_err_to_py)?;
         Ok(Some(summary.to_py_dict(py)?.unbind()))
     }
 
@@ -2242,17 +2217,14 @@ impl NcFileHandle {
             NcType::Char => {
                 let file_cloned = Arc::clone(&self.file);
                 let path_owned = full_path;
-                let arr = py
-                    .detach(move || {
-                        netcdf_planner::run_with_threads(threads, move || {
-                            if threads == Some(1) {
-                                file_cloned.read_char_bytes(&path_owned)
-                            } else {
-                                file_cloned.read_char_bytes_parallel(&path_owned)
-                            }
-                        })
-                    })
-                    .map_err(nc_err_to_py)?;
+                let arr = detach_scoped(py, threads, move || {
+                    if threads == Some(1) {
+                        file_cloned.read_char_bytes(&path_owned)
+                    } else {
+                        file_cloned.read_char_bytes_parallel(&path_owned)
+                    }
+                })
+                .map_err(nc_err_to_py)?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             NcType::String => {
@@ -2385,17 +2357,14 @@ impl NcFileHandle {
                 }
                 let file_cloned = Arc::clone(&self.file);
                 let path_owned = full_path;
-                let arr = py
-                    .detach(move || {
-                        netcdf_planner::run_with_threads(threads, move || {
-                            if threads == Some(1) {
-                                file_cloned.read_char_slice(&path_owned, &slice_info)
-                            } else {
-                                file_cloned.read_char_slice_parallel(&path_owned, &slice_info)
-                            }
-                        })
-                    })
-                    .map_err(nc_err_to_py)?;
+                let arr = detach_scoped(py, threads, move || {
+                    if threads == Some(1) {
+                        file_cloned.read_char_slice(&path_owned, &slice_info)
+                    } else {
+                        file_cloned.read_char_slice_parallel(&path_owned, &slice_info)
+                    }
+                })
+                .map_err(nc_err_to_py)?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             NcType::String => read_strings_py(
@@ -2451,11 +2420,10 @@ impl NcFileHandle {
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let file_cloned = Arc::clone(&self.file);
-        let decoded = py
-            .detach(move || {
-                file_cloned.read_variable_decoded(&full_path, mask, unpack, mask_default_fill)
-            })
-            .map_err(nc_err_to_py)?;
+        let decoded = detach_scoped(py, self.num_threads, move || {
+            file_cloned.read_variable_decoded(&full_path, mask, unpack, mask_default_fill)
+        })
+        .map_err(nc_err_to_py)?;
         match decoded {
             CfDecodedArray::Float32(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
             CfDecodedArray::Float64(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
@@ -2482,17 +2450,16 @@ impl NcFileHandle {
         let shape = var.shape();
         let (slice_info, _out_shape) = parse_selections(selections, &shape, &full_path)?;
         let file_cloned = Arc::clone(&self.file);
-        let decoded = py
-            .detach(move || {
-                file_cloned.read_variable_slice_decoded(
-                    &full_path,
-                    &slice_info,
-                    mask,
-                    unpack,
-                    mask_default_fill,
-                )
-            })
-            .map_err(nc_err_to_py)?;
+        let decoded = detach_scoped(py, self.num_threads, move || {
+            file_cloned.read_variable_slice_decoded(
+                &full_path,
+                &slice_info,
+                mask,
+                unpack,
+                mask_default_fill,
+            )
+        })
+        .map_err(nc_err_to_py)?;
         match decoded {
             CfDecodedArray::Float32(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
             CfDecodedArray::Float64(arr) => Ok(arr.into_pyarray(py).into_any().unbind()),
