@@ -850,11 +850,20 @@
     band.style.top = bandTop.toFixed(1) + 'px';
     band.style.height = bandH.toFixed(1) + 'px';
 
+    var scrubY = null;
     if (scrubBar) {
       var barY = rulerState.isScrubbing && rulerState.dragPointerY !== null
         ? rulerState.dragPointerY
         : Math.min(trackH - 2, bandTop + bandH);
-      scrubBar.style.top = Math.max(2, Math.min(trackH - 2, barY)).toFixed(1) + 'px';
+      scrubY = Math.max(2, Math.min(trackH - 2, barY));
+      scrubBar.style.top = scrubY.toFixed(1) + 'px';
+    }
+
+    var odo = document.getElementById('ruler-odometer');
+    if (odo) {
+      var collidesScrub = scrubY !== null && scrubY >= y - 2 && scrubY <= y + 22;
+      var nearBottom = y > trackH - 26;
+      odo.classList.toggle('is-flipped', (collidesScrub || nearBottom) && y >= 22);
     }
 
     var pctInt = Math.round(p * 100);

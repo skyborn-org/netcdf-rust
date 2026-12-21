@@ -1173,7 +1173,7 @@ html[data-ruler-scrub="on"] {
     height: 3px;
     background: var(--ink-strong);
     pointer-events: none;
-    z-index: 5;
+    z-index: 3;
     opacity: 0;
     transform: translateY(-1.5px);
     transition: opacity 140ms ease;
@@ -1193,7 +1193,7 @@ html[data-ruler-scrub="on"] {
     background: var(--accent);
     box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 75%, transparent), 0 0 2px var(--accent);
     pointer-events: none;
-    z-index: 4;
+    z-index: 5;
     opacity: 0;
     transition: opacity 220ms ease;
   }
@@ -1212,7 +1212,7 @@ html[data-ruler-scrub="on"] {
     display: inline-flex;
     align-items: center;
     padding: 1px 3px;
-    background: color-mix(in srgb, var(--bg) 78%, transparent);
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
     text-shadow: 0 0 6px var(--bg);
     font-family: var(--font-mono);
     font-size: 9.5px;
@@ -1222,9 +1222,12 @@ html[data-ruler-scrub="on"] {
     color: var(--accent-ink);
     letter-spacing: 0.03em;
     font-variant-numeric: tabular-nums;
+    transition: top 120ms ease;
   }
 
-  html[data-ruler-scrub="on"] .ruler-odometer { background: transparent; }
+  .ruler-odometer.is-flipped {
+    top: -18px;
+  }
 
   .odo-digit {
     display: inline-block;
