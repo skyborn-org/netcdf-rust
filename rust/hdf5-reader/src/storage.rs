@@ -15,14 +15,14 @@ use io_guard::snapshot::read_open_metadata;
 #[cfg(target_os = "linux")]
 use io_guard::{
     acquire_advisory_lock, apply_file_open_advice, check_snapshot,
-    detect_device_is_rotational_for_dev, detect_filesystem_for_file, global_registry,
-    open_readonly_shared, page_size, read_exact_at_with_policy, resolve_file_locking_mode,
-    retry_io, AccessMode, AdvisoryLockGuard, FileAccessLease, FileSnapshot, IoRetryPolicy,
+    detect_storage_for_open_file_linux, global_registry, open_readonly_shared, page_size,
+    read_exact_at_with_policy, resolve_file_locking_mode, retry_io, AccessMode, AdvisoryLockGuard,
+    FileAccessLease, FileSnapshot, IoRetryPolicy,
 };
 use io_guard::{
     advise_file_prefetch, advise_file_release, advise_mmap_prefetch, advise_mmap_release,
     set_file_nocache, CacheAdvice, FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards,
-    PositionalReader,
+    PositionalReader, StorageMedium,
 };
 use lru::LruCache;
 use memmap2::Mmap;
@@ -267,9 +267,14 @@ pub trait Storage: Send + Sync {
         FilesystemKind::Unknown
     }
 
+    /// Classified physical or archival storage medium backing this storage.
+    fn storage_medium(&self) -> StorageMedium {
+        StorageMedium::Unknown
+    }
+
     /// Cached OS hint indicating whether the backing block device is rotational.
     fn is_rotational_device(&self) -> Option<bool> {
-        None
+        self.storage_medium().is_rotational()
     }
 
     /// Stable lowercase label identifying this storage backend.
@@ -357,6 +362,10 @@ impl Storage for OffsetStorage {
 
     fn filesystem_kind(&self) -> FilesystemKind {
         self.inner.filesystem_kind()
+    }
+
+    fn storage_medium(&self) -> StorageMedium {
+        self.inner.storage_medium()
     }
 
     fn is_rotational_device(&self) -> Option<bool> {
@@ -557,6 +566,12 @@ impl Storage for MmapStorage {
             .map_or(FilesystemKind::Unknown, |g| g.filesystem_kind)
     }
 
+    fn storage_medium(&self) -> StorageMedium {
+        self.guards
+            .as_ref()
+            .map_or(StorageMedium::Unknown, |g| g.storage_medium)
+    }
+
     fn storage_kind(&self) -> &'static str {
         "mmap"
     }
@@ -674,6 +689,9 @@ impl Storage for FileStorage {
     }
 
     fn prefetch_range(&self, offset: u64, len: usize) {
+        if self.reader.storage_medium() == StorageMedium::TapeOrOffline {
+            return;
+        }
         let file = self.reader.file();
         advise_file_prefetch(file.as_ref(), self.reader.len(), offset, len);
     }
@@ -685,6 +703,10 @@ impl Storage for FileStorage {
 
     fn filesystem_kind(&self) -> FilesystemKind {
         self.reader.filesystem_kind()
+    }
+
+    fn storage_medium(&self) -> StorageMedium {
+        self.reader.storage_medium()
     }
 
     fn is_rotational_device(&self) -> Option<bool> {
@@ -819,7 +841,7 @@ struct DirectInner {
     path_display: String,
     snapshot: FileSnapshot,
     filesystem_kind: FilesystemKind,
-    is_rotational: Option<bool>,
+    storage_medium: StorageMedium,
     locking_mode: FileLockingMode,
     retry_policy: IoRetryPolicy,
     strict_snapshot: bool,
@@ -1187,13 +1209,15 @@ impl DirectFileStorage {
                 Err(err) => return Err(Error::from(err)),
             };
             let meta = read_open_metadata(&file, Some(path_ref))?;
-            let st_blksize = file.metadata().map(|m| m.blksize()).unwrap_or(4096);
+            let file_meta = file.metadata().ok();
+            let st_blksize = file_meta.as_ref().map_or(4096, |m| m.blksize());
+            let st_blocks = file_meta.as_ref().map_or(0, |m| m.blocks());
             let os_page = page_size();
             let block_size = normalize_logical_block_size(st_blksize, os_page);
             let buf_align = os_page.max(block_size);
             let eff_bounce = bounce_bytes.max(buf_align);
-            let filesystem_kind = detect_filesystem_for_file(&file, Some(path_ref));
-            let is_rotational = detect_device_is_rotational_for_dev(meta.snapshot.dev);
+            let (filesystem_kind, storage_medium) =
+                detect_storage_for_open_file_linux(&file, meta.snapshot.dev, meta.size, st_blocks);
             if policy.cache_advice != CacheAdvice::Default {
                 apply_file_open_advice(&file, policy.cache_advice);
             }
@@ -1223,7 +1247,7 @@ impl DirectFileStorage {
                     path_display,
                     snapshot: meta.snapshot,
                     filesystem_kind,
-                    is_rotational,
+                    storage_medium,
                     locking_mode,
                     retry_policy: policy.retry,
                     strict_snapshot: policy.strict_snapshot,
@@ -1342,10 +1366,18 @@ impl Storage for DirectFileStorage {
         }
     }
 
+    fn storage_medium(&self) -> StorageMedium {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => inner.storage_medium,
+            DirectBackend::Buffered(file) => file.storage_medium(),
+        }
+    }
+
     fn is_rotational_device(&self) -> Option<bool> {
         match &self.backend {
             #[cfg(target_os = "linux")]
-            DirectBackend::Direct(inner) => inner.is_rotational,
+            DirectBackend::Direct(inner) => inner.storage_medium.is_rotational(),
             DirectBackend::Buffered(file) => file.is_rotational_device(),
         }
     }
@@ -1727,6 +1759,10 @@ impl Storage for BlockCacheStorage {
 
     fn filesystem_kind(&self) -> FilesystemKind {
         self.inner.filesystem_kind()
+    }
+
+    fn storage_medium(&self) -> StorageMedium {
+        self.inner.storage_medium()
     }
 
     fn is_rotational_device(&self) -> Option<bool> {
@@ -2124,7 +2160,7 @@ mod tests {
             path_display: display,
             snapshot: meta.snapshot,
             filesystem_kind: FilesystemKind::Unknown,
-            is_rotational: None,
+            storage_medium: StorageMedium::Unknown,
             locking_mode: FileLockingMode::None,
             retry_policy: IoRetryPolicy {
                 max_retries: 2,

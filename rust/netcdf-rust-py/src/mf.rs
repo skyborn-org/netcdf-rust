@@ -407,6 +407,7 @@ struct OpenSpec {
     max_object_header_bytes: Option<usize>,
     max_metadata_cache_bytes: Option<usize>,
     security: Option<crate::security::PySecurityLimits>,
+    offline_storage_policy: netcdf_reader::OfflineStoragePolicy,
 }
 
 impl OpenSpec {
@@ -425,7 +426,8 @@ impl OpenSpec {
             self.max_object_header_bytes,
             self.max_metadata_cache_bytes,
         );
-        let file = NcFile::open_with_options(path, opts).map_err(nc_err_to_py)?;
+        let file = NcFile::open_with_offline_policy(path, opts, self.offline_storage_policy)
+            .map_err(nc_err_to_py)?;
         apply_cache_preemption(
             &file,
             self.chunk_cache_bytes,
@@ -1035,6 +1037,9 @@ impl MfNcStore {
                     shape: &shape,
                     chunk_shape: chunk_shape.as_deref(),
                     threads: Some(self.flat_threads.max(1)),
+                    io_cap: self.plan.io_concurrency,
+                    decoupled_cfg: None,
+                    counter: None,
                 },
                 &dtype,
                 &parsed_axes,
@@ -1123,6 +1128,9 @@ impl MfNcStore {
                     shape: &lshape,
                     chunk_shape: None,
                     threads: Some(self.flat_threads.max(1)),
+                    io_cap: self.plan.io_concurrency,
+                    decoupled_cfg: None,
+                    counter: None,
                 },
                 dtype,
                 &local_axes,
@@ -1699,8 +1707,15 @@ impl MfNcStore {
                 }
             })
         };
-        let arr =
-            read_outer_with_threads(py, axes, out_shape, chunk_shape, Some(threads), &reader)?;
+        let arr = read_outer_with_threads(
+            py,
+            axes,
+            out_shape,
+            chunk_shape,
+            Some(threads),
+            self.plan.io_concurrency,
+            &reader,
+        )?;
         Ok(arr.into_pyarray(py).into_any().unbind())
     }
 }
@@ -1823,11 +1838,16 @@ impl MfNcStore {
             io_prefetch_bytes,
             storage_fs_kind: None,
             storage_is_rotational: None,
+            storage_medium: None,
         };
         let mut plan = resolved_session
             .plan_multifile(&mf_req)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         plan.scan_workers = plan.scan_workers.min(plan.max_open_files).max(1);
+        let active_policy = resolved_session.budget().policy;
+        let explicit_prefetch = io_prefetch_bytes
+            .or(resolved_session.budget().io_prefetch_bytes)
+            .is_some();
 
         let open_spec = OpenSpec {
             chunk_cache_bytes: plan.per_file_chunk_cache_bytes,
@@ -1840,57 +1860,89 @@ impl MfNcStore {
             max_object_header_bytes,
             max_metadata_cache_bytes,
             security: parsed_security,
+            offline_storage_policy: active_policy.offline_storage_policy,
         };
-        let scan_workers = plan.scan_workers;
+        let mut scan_workers = plan.scan_workers;
 
         // Single-pass metadata + chunk_manifest scan. Every descriptor is
         // dropped immediately when its scan finishes (open_file_count == 0).
+        // Probe `paths[0]` serially first so tape/offline or rotational media
+        // drop `scan_workers` before fanning out opens across `paths[1..]`.
+        let any_tape = AtomicBool::new(false);
         let any_rotational = AtomicBool::new(false);
         let any_non_rotational = AtomicBool::new(false);
         let any_network = AtomicBool::new(false);
         let any_fuse = AtomicBool::new(false);
         let any_local = AtomicBool::new(false);
+        let record_and_extract = |file: &NcFile, grp_ref: Option<&str>| {
+            match file.filesystem_kind() {
+                netcdf_reader::FilesystemKind::Network => {
+                    any_network.store(true, Ordering::Relaxed);
+                }
+                netcdf_reader::FilesystemKind::Fuse => {
+                    any_fuse.store(true, Ordering::Relaxed);
+                }
+                netcdf_reader::FilesystemKind::Local => {
+                    any_local.store(true, Ordering::Relaxed);
+                }
+                netcdf_reader::FilesystemKind::Unknown => {}
+            }
+            match file.storage_medium() {
+                netcdf_reader::StorageMedium::TapeOrOffline => {
+                    any_tape.store(true, Ordering::Relaxed);
+                }
+                netcdf_reader::StorageMedium::Rotational => {
+                    any_rotational.store(true, Ordering::Relaxed);
+                }
+                netcdf_reader::StorageMedium::SolidState => {
+                    any_non_rotational.store(true, Ordering::Relaxed);
+                }
+                netcdf_reader::StorageMedium::Unknown => {}
+            }
+            extract_group_meta(file, grp_ref, collect_manifests)
+        };
         let metas = detach_scoped(py, None, || -> PyResult<_> {
+            let grp_ref = group_path.as_deref();
+            let first_meta = open_spec
+                .open_file(&paths[0])
+                .and_then(|file| record_and_extract(&file, grp_ref))?;
+            if any_tape.load(Ordering::Relaxed) {
+                scan_workers = 1;
+            } else if any_rotational.load(Ordering::Relaxed)
+                && plan.io_concurrency.is_none()
+                && active_policy.auto_detect_storage_io
+            {
+                scan_workers = scan_workers.min(active_policy.rotational_io_concurrency.max(1));
+            }
+            let mut metas = Vec::with_capacity(paths.len());
+            metas.push(first_meta);
+            if paths.len() == 1 {
+                return Ok(metas);
+            }
+            let remaining = paths.len() - 1;
             let next = AtomicUsize::new(0);
             let aborted = AtomicBool::new(false);
             let meta_slots: Vec<Mutex<Option<FileMetadata>>> =
-                (0..paths.len()).map(|_| Mutex::new(None)).collect();
+                (0..remaining).map(|_| Mutex::new(None)).collect();
             let first_err: Mutex<Option<PyErr>> = Mutex::new(None);
-            let grp_ref = group_path.as_deref();
+            let eff_scan = scan_workers.min(remaining).max(1);
 
             std::thread::scope(|scope| {
-                for _ in 0..scan_workers {
+                for _ in 0..eff_scan {
                     scope.spawn(|| loop {
                         if aborted.load(Ordering::Relaxed) {
                             break;
                         }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= paths.len() {
+                        let local_idx = next.fetch_add(1, Ordering::Relaxed);
+                        if local_idx >= remaining {
                             break;
                         }
-                        let opened = open_spec.open_file(&paths[idx]).and_then(|file| {
-                            match file.filesystem_kind() {
-                                netcdf_reader::FilesystemKind::Network => {
-                                    any_network.store(true, Ordering::Relaxed);
-                                }
-                                netcdf_reader::FilesystemKind::Fuse => {
-                                    any_fuse.store(true, Ordering::Relaxed);
-                                }
-                                netcdf_reader::FilesystemKind::Local => {
-                                    any_local.store(true, Ordering::Relaxed);
-                                }
-                                netcdf_reader::FilesystemKind::Unknown => {}
-                            }
-                            match file.is_rotational_device() {
-                                Some(true) => any_rotational.store(true, Ordering::Relaxed),
-                                Some(false) => any_non_rotational.store(true, Ordering::Relaxed),
-                                None => {}
-                            }
-                            extract_group_meta(&file, grp_ref, collect_manifests)
-                        });
+                        let opened = open_spec
+                            .open_file(&paths[local_idx + 1])
+                            .and_then(|file| record_and_extract(&file, grp_ref));
                         match opened {
                             Ok(meta) => {
-                                let mut mg = lock_unpoisoned(&meta_slots[idx]);
+                                let mut mg = lock_unpoisoned(&meta_slots[local_idx]);
                                 *mg = Some(meta);
                             }
                             Err(err) => {
@@ -1909,7 +1961,6 @@ impl MfNcStore {
             if let Some(err) = first_err.into_inner().ok().flatten() {
                 return Err(err);
             }
-            let mut metas = Vec::with_capacity(paths.len());
             for slot in meta_slots {
                 metas.push(
                     slot.into_inner()
@@ -1927,7 +1978,42 @@ impl MfNcStore {
             Some(requested) => requested.clamp(1, max_flat_threads),
             None => available_for_inner,
         };
-        if plan.io_concurrency.is_none() {
+        let detected_medium = if any_tape.load(Ordering::Relaxed) {
+            netcdf_reader::StorageMedium::TapeOrOffline
+        } else if any_rotational.load(Ordering::Relaxed) {
+            netcdf_reader::StorageMedium::Rotational
+        } else if any_non_rotational.load(Ordering::Relaxed) {
+            netcdf_reader::StorageMedium::SolidState
+        } else {
+            netcdf_reader::StorageMedium::Unknown
+        };
+        plan.storage_medium = detected_medium;
+        plan.scan_workers = scan_workers;
+        if detected_medium == netcdf_reader::StorageMedium::TapeOrOffline {
+            let cap = active_policy.tape_io_concurrency.max(1);
+            plan.scan_workers = 1;
+            plan.io_concurrency = Some(cap);
+            if !explicit_prefetch {
+                plan.io_prefetch_bytes = plan
+                    .io_prefetch_bytes
+                    .min(netcdf_planner::session::TAPE_AUTO_PREFETCH_CAP_BYTES)
+                    .max(1);
+            }
+            if active_policy.offline_storage_policy
+                == netcdf_reader::OfflineStoragePolicy::WarnSequential
+            {
+                let msg = format!(
+                    "Detected tape/offline storage medium; serializing metadata scans (scan_workers=1) and forcing sequential I/O (io_concurrency={cap})."
+                );
+                plan.warnings.push(msg.clone());
+                PyErr::warn(
+                    py,
+                    &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(),
+                    &std::ffi::CString::new(msg).unwrap_or_default(),
+                    1,
+                )?;
+            }
+        } else if plan.io_concurrency.is_none() {
             let fs_kind = if any_network.load(Ordering::Relaxed) {
                 netcdf_reader::FilesystemKind::Network
             } else if any_fuse.load(Ordering::Relaxed) {
@@ -1937,15 +2023,11 @@ impl MfNcStore {
             } else {
                 netcdf_reader::FilesystemKind::Unknown
             };
-            let is_rotational = if any_rotational.load(Ordering::Relaxed) {
-                Some(true)
-            } else if any_non_rotational.load(Ordering::Relaxed) {
-                Some(false)
-            } else {
-                None
-            };
-            plan.io_concurrency =
-                resolved_session.resolve_auto_io_concurrency(fs_kind, is_rotational, flat_threads);
+            plan.io_concurrency = resolved_session.resolve_auto_io_concurrency_for_medium(
+                fs_kind,
+                detected_medium,
+                flat_threads,
+            );
         }
 
         let files_scanned = paths.len();
@@ -2055,6 +2137,11 @@ impl MfNcStore {
     #[getter]
     fn storage_mode(&self) -> &'static str {
         storage_mode_str(self.open_spec.storage_mode)
+    }
+
+    #[getter]
+    fn storage_medium(&self) -> &'static str {
+        self.plan.storage_medium.as_str()
     }
 
     /// Permute scanned files and metadata in memory without re-opening or re-statting.

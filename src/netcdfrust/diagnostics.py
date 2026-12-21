@@ -164,6 +164,12 @@ def doctor() -> dict[str, Any]:
 
     gil_fn = getattr(sys, "_is_gil_enabled", None)
     gil_enabled = bool(gil_fn()) if callable(gil_fn) else True
+    storage_medium_status = {
+        "supported": bool(caps.get("storage_medium_detection", False)),
+        "platform": platform.system(),
+        "cwd_medium": rs.probe_storage_medium(os.getcwd()),
+        "offline_storage_policies": ["sequential", "warn_sequential", "fail_fast"],
+    }
 
     env_values = {k: os.environ[k] for k in _ENV_KEYS if k in os.environ}
 
@@ -187,6 +193,7 @@ def doctor() -> dict[str, Any]:
             "topology": topology,
             "memory": memory,
         },
+        "storage_medium": storage_medium_status,
         "filters": filters,
         "backend_info": backend_meta,
         "capabilities": caps,
@@ -245,6 +252,10 @@ def format_doctor_report(report: dict[str, Any], *, as_json: bool = False) -> st
             f"active_budget={'set' if rb.get('active_budget') else 'none'}"
         ),
         f"xarray backend: installed={xr['installed']} registered={xr['registered']}",
+        (
+            f"Storage medium: cwd={report.get('storage_medium', {}).get('cwd_medium', 'unknown')} "
+            f"(detection={report.get('storage_medium', {}).get('supported', False)})"
+        ),
         f"Filters: {len(report['filters'])} built-in codec entries",
     ]
     if rb.get("env"):

@@ -20,11 +20,20 @@ pub use consistency::{
     evaluate_consistency_policy, is_writer_in_progress, ConsistencyPolicy,
     HDF5_CONSISTENCY_SWMR_WRITE, HDF5_CONSISTENCY_WRITE_ACCESS,
 };
+#[cfg(target_os = "linux")]
+pub use fs_detect::detect_storage_for_open_file_linux;
 pub use fs_detect::{
     classify_linux_fs_type, classify_macos_fs_name, classify_windows_drive_type,
     detect_device_is_rotational, detect_device_is_rotational_for_dev, detect_filesystem_for_file,
-    parse_sysfs_rotational, recommend_io_concurrency, resolve_auto_storage_kind,
-    sysfs_rotational_candidates, FilesystemKind, ResolvedStorageKind,
+    detect_storage_medium, detect_storage_medium_for_dev, is_linux_offline_stub,
+    is_linux_tape_fs_type, is_macos_dataless_flags, is_windows_offline_attributes,
+    linux_mountinfo_is_tape, parse_macos_bsd_disk_name, parse_macos_medium_type,
+    parse_sysfs_rotational, parse_windows_seek_penalty, probe_sysfs_medium_at,
+    recommend_io_concurrency, recommend_io_concurrency_for_medium, resolve_auto_storage_kind,
+    sysfs_rotational_candidates, windows_volume_device_path, FilesystemKind, OfflineStoragePolicy,
+    ResolvedStorageKind, StorageMedium, MACOS_SF_DATALESS, MAX_SYSFS_SLAVE_DEPTH,
+    WINDOWS_FILE_ATTRIBUTE_OFFLINE, WINDOWS_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    WINDOWS_FILE_ATTRIBUTE_RECALL_ON_OPEN,
 };
 pub use locking::{
     acquire_advisory_lock, parse_hdf5_file_locking_env, resolve_file_locking_mode,
@@ -78,6 +87,9 @@ pub enum GuardError {
 
     #[error("invalid I/O policy: {0}")]
     InvalidPolicy(String),
+
+    #[error("refusing to access offline/archival storage file '{path}' (storage_medium={medium}) under offline_storage_policy='fail_fast'")]
+    OfflineStorageRejected { path: String, medium: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, GuardError>;

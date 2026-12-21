@@ -14,7 +14,7 @@ use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::sync::Arc;
 
-use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards};
+use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards, StorageMedium};
 use memmap2::Mmap;
 
 use crate::error::{Error, Result};
@@ -176,6 +176,11 @@ impl ClassicFile {
     /// Classified filesystem backing this classic file, if opened from disk.
     pub fn filesystem_kind(&self) -> FilesystemKind {
         self.storage.filesystem_kind()
+    }
+
+    /// Classified physical or archival storage medium backing this classic file.
+    pub fn storage_medium(&self) -> StorageMedium {
+        self.storage.storage_medium()
     }
 
     /// Cached OS hint indicating whether the backing block device is rotational.

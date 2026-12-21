@@ -123,6 +123,8 @@ where
         storage_mode: NcStorageMode::BlockCache,
         block_cache: Some(cache),
         remote_http: http,
+        io_config: crate::SingleFileIoConfig::default(),
+        single_file_decoupled_runs: std::sync::atomic::AtomicU64::new(0),
     })
 }
 

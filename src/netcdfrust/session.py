@@ -310,6 +310,7 @@ class PlannedSession:
         scan_io_cap: int | None = None,
         io_concurrency: int | None = None,
         io_prefetch_bytes: int | float | str | None = None,
+        storage_medium: str | None = None,
     ) -> dict[str, Any]:
         eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
         eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
@@ -329,6 +330,7 @@ class PlannedSession:
                 scan_io_cap=scan_io_cap,
                 io_concurrency=io_concurrency,
                 io_prefetch_bytes=eff_prefetch,
+                storage_medium=storage_medium,
             )
         )
 

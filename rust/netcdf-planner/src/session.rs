@@ -13,7 +13,7 @@ use crate::chunk_plan::{
     WavefrontRequest, WavefrontStrategy, WorkerPoolPlan, WorkerPoolRequest,
 };
 use crate::lease::{read_cooperative_ledger, CooperativeHostLease, CooperativeLedgerSnapshot};
-use crate::policy::{read_max_mem_env, scale_u128_by_ratio, PlannerPolicy};
+use crate::policy::{read_max_mem_env, scale_u128_by_ratio, OfflineStoragePolicy, PlannerPolicy};
 use crate::progress::{ProgressMode, StderrProgressReporter};
 use crate::sys_probe::{
     probe_allocation_parallelism, probe_rlimit_nofile, probe_system_memory, SystemMemoryInfo,
@@ -97,6 +97,26 @@ impl ResourceBudget {
     }
 }
 
+/// Default ceiling for auto-selected prefetch queue size on tape/offline stubs.
+pub const TAPE_AUTO_PREFETCH_CAP_BYTES: usize = 1024 * 1024;
+
+/// Resolve an effective [`io_guard::StorageMedium`] from explicit medium and
+/// legacy rotational hints.
+#[inline]
+pub fn resolve_storage_medium(
+    medium: Option<io_guard::StorageMedium>,
+    is_rotational: Option<bool>,
+) -> io_guard::StorageMedium {
+    match medium {
+        Some(m) => m,
+        None => match is_rotational {
+            Some(true) => io_guard::StorageMedium::Rotational,
+            Some(false) => io_guard::StorageMedium::SolidState,
+            None => io_guard::StorageMedium::Unknown,
+        },
+    }
+}
+
 /// Request parameters for planning multi-file scanning and cross-file reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiFileRequest {
@@ -111,6 +131,7 @@ pub struct MultiFileRequest {
     pub io_prefetch_bytes: Option<usize>,
     pub storage_fs_kind: Option<io_guard::FilesystemKind>,
     pub storage_is_rotational: Option<bool>,
+    pub storage_medium: Option<io_guard::StorageMedium>,
 }
 
 impl MultiFileRequest {
@@ -129,6 +150,7 @@ impl MultiFileRequest {
             io_prefetch_bytes: None,
             storage_fs_kind: None,
             storage_is_rotational: None,
+            storage_medium: None,
         }
     }
 }
@@ -149,6 +171,7 @@ pub struct MultiFilePlan {
     pub initial_batch_files: usize,
     pub io_concurrency: Option<usize>,
     pub io_prefetch_bytes: usize,
+    pub storage_medium: io_guard::StorageMedium,
     pub oversubscribed: bool,
     pub warnings: Vec<String>,
 }
@@ -577,47 +600,79 @@ impl PlannedSession {
         let file_workers = requested_threads.min(n_files).max(1);
         let inner_rayon_threads = (requested_threads / file_workers).max(1);
 
+        let storage_medium = resolve_storage_medium(req.storage_medium, req.storage_is_rotational);
+        let is_tape_or_offline = storage_medium == io_guard::StorageMedium::TapeOrOffline;
+        if is_tape_or_offline
+            && self.budget.policy.offline_storage_policy == OfflineStoragePolicy::FailFast
+        {
+            return Err(PlannerError::OfflineStorage(
+                "refusing multi-file access on offline/archival storage (storage_medium=tape_or_offline) under offline_storage_policy='fail_fast' to avoid blocking tape recalls"
+                    .to_string(),
+            ));
+        }
+
         let explicit_or_policy_io = req
             .io_concurrency
             .or(self.budget.io_concurrency)
             .or(self.budget.policy.default_io_concurrency);
-        let io_concurrency = explicit_or_policy_io.or_else(|| {
-            if !self.budget.policy.auto_detect_storage_io {
-                return None;
+        let io_concurrency = if is_tape_or_offline {
+            let cap = self.budget.policy.tape_io_concurrency.max(1);
+            if self.budget.policy.offline_storage_policy == OfflineStoragePolicy::WarnSequential {
+                warnings.push(format!(
+                    "Detected tape/offline storage medium; serializing metadata scans (scan_workers=1) and forcing sequential I/O (io_concurrency={cap})."
+                ));
             }
-            let fs_kind = req
-                .storage_fs_kind
-                .unwrap_or(io_guard::FilesystemKind::Unknown);
-            io_guard::recommend_io_concurrency(
-                fs_kind,
-                req.storage_is_rotational,
-                requested_threads,
-                self.budget.policy.rotational_io_concurrency,
-                self.budget.policy.network_io_concurrency,
-            )
-        });
+            Some(cap)
+        } else {
+            explicit_or_policy_io.or_else(|| {
+                if !self.budget.policy.auto_detect_storage_io {
+                    return None;
+                }
+                let fs_kind = req
+                    .storage_fs_kind
+                    .unwrap_or(io_guard::FilesystemKind::Unknown);
+                io_guard::recommend_io_concurrency_for_medium(
+                    fs_kind,
+                    storage_medium,
+                    requested_threads,
+                    self.budget.policy.rotational_io_concurrency,
+                    self.budget.policy.tape_io_concurrency,
+                    self.budget.policy.network_io_concurrency,
+                )
+            })
+        };
         let budget_cap_usize = usize_from_u128_clamped(st.budget_bytes.max(1));
         let io_prefetch_bytes = match req.io_prefetch_bytes.or(self.budget.io_prefetch_bytes) {
             Some(explicit) => explicit.min(budget_cap_usize).max(1),
-            None => self
-                .budget
-                .policy
-                .default_io_prefetch_bytes
-                .min((budget_cap_usize / 4).max(1))
-                .max(1),
+            None => {
+                let mut auto = self
+                    .budget
+                    .policy
+                    .default_io_prefetch_bytes
+                    .min((budget_cap_usize / 4).max(1))
+                    .max(1);
+                if is_tape_or_offline {
+                    auto = auto.min(TAPE_AUTO_PREFETCH_CAP_BYTES).max(1);
+                }
+                auto
+            }
         };
 
         // Contract 4: isolate metadata-scan I/O concurrency from CPU count,
         // and cap metadata-scan concurrency when disk I/O concurrency is limited.
-        let scan_cap = req
-            .scan_io_cap
-            .unwrap_or(self.budget.policy.default_scan_io_workers)
-            .max(1);
-        let scan_cap = match io_concurrency {
-            Some(io_cap) => scan_cap.min(io_cap.max(1)),
-            None => scan_cap,
+        let scan_workers = if is_tape_or_offline {
+            1
+        } else {
+            let scan_cap = req
+                .scan_io_cap
+                .unwrap_or(self.budget.policy.default_scan_io_workers)
+                .max(1);
+            let scan_cap = match io_concurrency {
+                Some(io_cap) => scan_cap.min(io_cap.max(1)),
+                None => scan_cap,
+            };
+            scan_cap.min(available_for_inner).min(n_files).max(1)
         };
-        let scan_workers = scan_cap.min(available_for_inner).min(n_files).max(1);
 
         // Contract 2: clamp open-file LRU capacity below RLIMIT_NOFILE.
         let base_cap = req
@@ -682,6 +737,7 @@ impl PlannedSession {
             initial_batch_files,
             io_concurrency,
             io_prefetch_bytes,
+            storage_medium,
             oversubscribed,
             warnings,
         })
@@ -695,14 +751,26 @@ impl PlannedSession {
         is_rotational: Option<bool>,
         compute_threads: usize,
     ) -> Option<usize> {
+        let medium = resolve_storage_medium(None, is_rotational);
+        self.resolve_auto_io_concurrency_for_medium(fs_kind, medium, compute_threads)
+    }
+
+    /// Resolve automatic `io_concurrency` using a classified [`io_guard::StorageMedium`].
+    pub fn resolve_auto_io_concurrency_for_medium(
+        &self,
+        fs_kind: io_guard::FilesystemKind,
+        medium: io_guard::StorageMedium,
+        compute_threads: usize,
+    ) -> Option<usize> {
         if !self.budget.policy.auto_detect_storage_io {
             return None;
         }
-        io_guard::recommend_io_concurrency(
+        io_guard::recommend_io_concurrency_for_medium(
             fs_kind,
-            is_rotational,
+            medium,
             compute_threads,
             self.budget.policy.rotational_io_concurrency,
+            self.budget.policy.tape_io_concurrency,
             self.budget.policy.network_io_concurrency,
         )
     }

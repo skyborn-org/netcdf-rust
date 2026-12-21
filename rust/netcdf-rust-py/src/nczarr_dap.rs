@@ -1484,6 +1484,11 @@ impl NczarrDatasetHandle {
     }
 
     #[getter]
+    fn storage_medium(&self) -> &'static str {
+        "unknown"
+    }
+
+    #[getter]
     fn file_locking(&self) -> &'static str {
         "none"
     }
@@ -2301,6 +2306,11 @@ impl DapDatasetHandle {
     #[getter]
     fn filesystem_kind(&self) -> &'static str {
         "remote"
+    }
+
+    #[getter]
+    fn storage_medium(&self) -> &'static str {
+        "unknown"
     }
 
     #[getter]

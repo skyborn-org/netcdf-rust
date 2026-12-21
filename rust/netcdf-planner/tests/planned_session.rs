@@ -366,7 +366,74 @@ fn io_concurrency_and_prefetch_bytes_validation_precedence_and_auto_detect() {
     let nvme_plan = auto_session.plan_multifile(&nvme_req).unwrap();
     assert_eq!(nvme_plan.io_concurrency, None);
     assert_eq!(
+        nvme_plan.storage_medium,
+        io_guard::StorageMedium::SolidState
+    );
+    assert_eq!(
         nvme_plan.scan_workers,
         PlannerPolicy::default().default_scan_io_workers
     );
+}
+
+#[test]
+fn offline_storage_policy_modes_serialize_warn_or_fail_fast() {
+    use netcdf_planner::OfflineStoragePolicy;
+
+    let make_session = |offline_policy: OfflineStoragePolicy, tape_conc: usize| {
+        PlannedSession::with_overrides(
+            ResourceBudget {
+                max_mem_bytes: Some(u128::from(512 * MIB)),
+                num_threads: Some(8),
+                policy: PlannerPolicy {
+                    offline_storage_policy: offline_policy,
+                    tape_io_concurrency: tape_conc,
+                    ..PlannerPolicy::default()
+                },
+                ..Default::default()
+            },
+            synthetic_mem(512, 512, 8, 64),
+            Some(8),
+            None,
+        )
+        .unwrap()
+    };
+
+    let mut tape_req = MultiFileRequest::new(16, 4 * MIB as usize, 64);
+    tape_req.storage_medium = Some(io_guard::StorageMedium::TapeOrOffline);
+    tape_req.io_concurrency = Some(4);
+
+    let seq_plan = make_session(OfflineStoragePolicy::Sequential, 1)
+        .plan_multifile(&tape_req)
+        .unwrap();
+    assert_eq!(
+        seq_plan.storage_medium,
+        io_guard::StorageMedium::TapeOrOffline
+    );
+    assert_eq!(seq_plan.scan_workers, 1);
+    assert_eq!(seq_plan.io_concurrency, Some(1));
+    assert!(seq_plan.io_prefetch_bytes <= 1024 * 1024);
+    assert!(seq_plan.warnings.is_empty());
+
+    let warn_plan = make_session(OfflineStoragePolicy::WarnSequential, 2)
+        .plan_multifile(&tape_req)
+        .unwrap();
+    assert_eq!(warn_plan.scan_workers, 1);
+    assert_eq!(warn_plan.io_concurrency, Some(2));
+    assert!(warn_plan
+        .warnings
+        .iter()
+        .any(|w| w.contains("tape/offline")));
+
+    let err = make_session(OfflineStoragePolicy::FailFast, 1)
+        .plan_multifile(&tape_req)
+        .unwrap_err();
+    assert!(err.to_string().contains("fail_fast"));
+
+    // Invalid tape_io_concurrency == 0 is rejected.
+    assert!(PlannerPolicy {
+        tape_io_concurrency: 0,
+        ..PlannerPolicy::default()
+    }
+    .validate()
+    .is_err());
 }

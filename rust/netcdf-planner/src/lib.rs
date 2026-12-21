@@ -17,6 +17,7 @@ pub use chunk_plan::{
     MultiStageRechunkPlan, OpenBudgetLimits, RechunkStage, WavefrontPlan, WavefrontRequest,
     WavefrontStrategy, WorkerPoolPlan, WorkerPoolRequest,
 };
+pub use io_guard::{OfflineStoragePolicy, StorageMedium};
 pub use lease::{
     default_cooperative_ledger_dir, read_cooperative_ledger, CooperativeHostLease,
     CooperativeLedgerSnapshot,
@@ -31,7 +32,8 @@ pub use progress::{
     ProgressSnapshot, StderrProgressReporter,
 };
 pub use session::{
-    MultiFilePlan, MultiFileRequest, PlannedSession, ResourceBudget, SessionTelemetry,
+    resolve_storage_medium, MultiFilePlan, MultiFileRequest, PlannedSession, ResourceBudget,
+    SessionTelemetry,
 };
 pub use sys_probe::{
     allocation_parallelism_full, apply_windows_job_limit, effective_parallelism,
@@ -60,6 +62,8 @@ pub enum PlannerError {
     Io(#[from] std::io::Error),
     #[error("lease lock unavailable: {0}")]
     LeaseContended(String),
+    #[error("{0}")]
+    OfflineStorage(String),
 }
 
 impl PlannerError {

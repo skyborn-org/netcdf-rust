@@ -88,7 +88,7 @@ pub use header_cache::{HeaderCache, HeaderCacheStats, HeaderLease};
 pub use io_guard::{
     global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
     FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
-    GuardError, IoRetryPolicy, ResolvedStorageKind,
+    GuardError, IoRetryPolicy, OfflineStoragePolicy, ResolvedStorageKind, StorageMedium,
 };
 pub use manifest::{
     map_filters_to_zarr, ChunkManifest, ChunkSpan, ManifestChunk, ManifestLayout, ZarrCodec,
@@ -98,7 +98,8 @@ pub use messages::datatype::Datatype;
 pub use messages::file_space_info::{FileSpaceInfoMessage, FileSpaceStrategy};
 pub use prefetch::{run_bounded_prefetch_pipeline, BoundedByteQueue, QueuePermit};
 pub use slice_plan::{
-    ChunkSlicePlan, PrefetchedSpan, DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    decoupled_coalesce_bounds, ChunkSlicePlan, PrefetchedSpan, DEFAULT_COALESCE_MAX_GAP_BYTES,
+    DEFAULT_COALESCE_MAX_SPAN_BYTES,
 };
 pub use storage::{
     normalize_logical_block_size, BlockCacheStats, BlockCacheStorage, BytesStorage,
@@ -1936,6 +1937,11 @@ impl Hdf5File {
     /// Classified filesystem kind backing this file, if opened from disk.
     pub fn filesystem_kind(&self) -> FilesystemKind {
         self.context.storage.filesystem_kind()
+    }
+
+    /// Classified physical or archival storage medium backing this file.
+    pub fn storage_medium(&self) -> StorageMedium {
+        self.context.storage.storage_medium()
     }
 
     /// Cached OS hint indicating whether the backing block device is rotational.

@@ -1209,16 +1209,62 @@ where
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
-fn read_slice_typed<'py, T>(
+fn read_full_typed_with_io<'py, T>(
+    py: Python<'py>,
+    handle: &NcFileHandle,
+    var_path: &str,
+    shape: &[u64],
+    threads: Option<usize>,
+) -> PyResult<Py<PyAny>>
+where
+    T: NcReadable + numpy::Element + Copy + Send + Sync,
+{
+    if let Some(cfg) = handle.decoupled_cfg_for(threads) {
+        let sel = NcSliceInfo {
+            selections: shape
+                .iter()
+                .map(|&d| NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: d,
+                    step: 1,
+                })
+                .collect(),
+        };
+        let out_shape: Vec<usize> = shape
+            .iter()
+            .map(|&d| usize::try_from(d))
+            .collect::<Result<_, _>>()
+            .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
+        return read_slice_typed_with_io::<T>(
+            py,
+            &handle.file,
+            var_path,
+            &sel,
+            &out_shape,
+            threads,
+            Some(cfg),
+            Some(&handle.single_file_decoupled_runs),
+        );
+    }
+    read_full_typed::<T>(py, &handle.file, var_path, threads)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared single-file slice reader supporting optional decoupled prefetch telemetry"
+)]
+fn read_slice_typed_with_io<'py, T>(
     py: Python<'py>,
     file: &Arc<NcFile>,
     var_path: &str,
     selection: &NcSliceInfo,
     out_shape: &[usize],
     threads: Option<usize>,
+    decoupled_cfg: Option<(usize, usize, usize)>,
+    counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> PyResult<Py<PyAny>>
 where
-    T: NcReadable + numpy::Element + Clone + Default,
+    T: NcReadable + numpy::Element + Clone + Default + Copy + Send + Sync,
 {
     if out_shape.contains(&0) {
         let empty = ndarray::ArrayD::<T>::default(ndarray::IxDyn(out_shape));
@@ -1230,14 +1276,31 @@ where
     let file_cloned = Arc::clone(file);
     let path_owned = var_path.to_string();
     let sel_cloned = selection.clone();
-    let arr = detach_scoped(py, threads, move || {
-        if threads == Some(1) {
-            file_cloned.read_variable_slice::<T>(&path_owned, &sel_cloned)
+    let (arr, used_pipeline) = detach_scoped(py, threads, move || {
+        if let Some((io_conc, eff_threads, prefetch_bytes)) = decoupled_cfg {
+            file_cloned.read_variable_slice_decoupled::<T>(
+                &path_owned,
+                &sel_cloned,
+                io_conc,
+                eff_threads,
+                prefetch_bytes,
+            )
+        } else if threads == Some(1) {
+            file_cloned
+                .read_variable_slice::<T>(&path_owned, &sel_cloned)
+                .map(|a| (a, false))
         } else {
-            file_cloned.read_variable_slice_parallel::<T>(&path_owned, &sel_cloned)
+            file_cloned
+                .read_variable_slice_parallel::<T>(&path_owned, &sel_cloned)
+                .map(|a| (a, false))
         }
     })
     .map_err(nc_err_to_py)?;
+    if used_pipeline {
+        if let Some(c) = counter {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1290,6 +1353,30 @@ pub(crate) fn parse_selections(
     Ok((NcSliceInfo { selections: elems }, out_shape))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SingleFileIoConfig {
+    pub(crate) io_concurrency: Option<usize>,
+    pub(crate) io_prefetch_bytes: usize,
+    pub(crate) auto_detect_storage_io: bool,
+    pub(crate) rotational_io_concurrency: usize,
+    pub(crate) tape_io_concurrency: usize,
+    pub(crate) network_io_concurrency: Option<usize>,
+}
+
+impl Default for SingleFileIoConfig {
+    fn default() -> Self {
+        let p = netcdf_planner::PlannerPolicy::default();
+        Self {
+            io_concurrency: p.default_io_concurrency,
+            io_prefetch_bytes: p.default_io_prefetch_bytes,
+            auto_detect_storage_io: p.auto_detect_storage_io,
+            rotational_io_concurrency: p.rotational_io_concurrency,
+            tape_io_concurrency: p.tape_io_concurrency,
+            network_io_concurrency: p.network_io_concurrency,
+        }
+    }
+}
+
 /// Lock-free read handle to an opened classic NetCDF (CDF-1/2/5) or NetCDF-4/HDF5 file.
 #[pyclass(frozen, module = "netcdfrust._netcdfrust_rs")]
 struct NcFileHandle {
@@ -1299,12 +1386,48 @@ struct NcFileHandle {
     storage_mode: NcStorageMode,
     block_cache: Option<Arc<netcdf_reader::BlockCacheStorage>>,
     remote_http: Option<Arc<netcdf_reader::HttpRangeStorage>>,
+    io_config: SingleFileIoConfig,
+    single_file_decoupled_runs: std::sync::atomic::AtomicU64,
 }
 
 impl NcFileHandle {
     fn effective_threads(&self) -> Option<usize> {
         self.num_threads
             .or_else(netcdf_planner::current_scoped_threads)
+    }
+
+    fn decoupled_cfg_for(&self, threads: Option<usize>) -> Option<(usize, usize, usize)> {
+        let eff_threads = threads.unwrap_or_else(netcdf_planner::effective_parallelism);
+        self.effective_io_concurrency(eff_threads)
+            .map(|io_conc| (io_conc, eff_threads, self.io_config.io_prefetch_bytes))
+    }
+
+    fn effective_io_concurrency(&self, compute_threads: usize) -> Option<usize> {
+        if compute_threads <= 1 {
+            return None;
+        }
+        let medium = self.file.storage_medium();
+        if medium == netcdf_reader::StorageMedium::TapeOrOffline {
+            let cap = self.io_config.tape_io_concurrency.max(1);
+            return (cap < compute_threads).then_some(cap);
+        }
+        if let Some(explicit) = self.io_config.io_concurrency {
+            let cap = explicit.max(1);
+            return (cap < compute_threads).then_some(cap);
+        }
+        if !self.io_config.auto_detect_storage_io
+            || medium == netcdf_reader::StorageMedium::SolidState
+        {
+            return None;
+        }
+        netcdf_reader::recommend_io_concurrency_for_medium(
+            self.file.filesystem_kind(),
+            medium,
+            compute_threads,
+            self.io_config.rotational_io_concurrency,
+            self.io_config.tape_io_concurrency,
+            self.io_config.network_io_concurrency,
+        )
     }
 }
 
@@ -1418,10 +1541,13 @@ impl NcFileHandle {
         phony_dims=None,
         filter_registry=None,
         security=None,
+        io_concurrency=None,
+        io_prefetch_bytes=None,
+        policy=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, safety caps, resolvers, phony_dims, filter registry, security limits, and thread controls"
+        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, safety caps, resolvers, phony_dims, filter registry, security limits, planner policy, and thread controls"
     )]
     fn open(
         py: Python<'_>,
@@ -1450,7 +1576,21 @@ impl NcFileHandle {
         phony_dims: Option<&str>,
         filter_registry: Option<&filters::FilterRegistry>,
         security: Option<&Bound<'_, PyAny>>,
+        io_concurrency: Option<usize>,
+        io_prefetch_bytes: Option<usize>,
+        policy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        if io_concurrency == Some(0) {
+            return Err(PyValueError::new_err(
+                "io_concurrency must be positive when set",
+            ));
+        }
+        if io_prefetch_bytes == Some(0) {
+            return Err(PyValueError::new_err(
+                "io_prefetch_bytes must be positive when set",
+            ));
+        }
+        let parsed_policy = planner::policy_from_py_opt(policy)?;
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
@@ -1499,8 +1639,36 @@ impl NcFileHandle {
             opts.external_link_resolver =
                 Some(Arc::new(FilesystemExternalLinkResolver::new(parent)));
         }
-        let file = detach_serial(py, move || NcFile::open_with_options(path_owned, opts))
-            .map_err(nc_err_to_py)?;
+        let offline_policy = parsed_policy.offline_storage_policy;
+        let file = detach_serial(py, move || {
+            NcFile::open_with_offline_policy(path_owned, opts, offline_policy)
+        })
+        .map_err(nc_err_to_py)?;
+        let medium = file.storage_medium();
+        if medium == netcdf_reader::StorageMedium::TapeOrOffline
+            && offline_policy == netcdf_reader::OfflineStoragePolicy::WarnSequential
+        {
+            let msg = format!(
+                "Detected tape/offline storage medium for '{path}'; enforcing sequential I/O (io_concurrency={}).",
+                parsed_policy.tape_io_concurrency.max(1)
+            );
+            PyErr::warn(
+                py,
+                &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(),
+                &std::ffi::CString::new(msg).unwrap_or_default(),
+                1,
+            )?;
+        }
+        let eff_prefetch = match io_prefetch_bytes {
+            Some(explicit) => explicit,
+            None => {
+                let mut auto = parsed_policy.default_io_prefetch_bytes.max(1);
+                if medium == netcdf_reader::StorageMedium::TapeOrOffline {
+                    auto = auto.min(netcdf_planner::session::TAPE_AUTO_PREFETCH_CAP_BYTES);
+                }
+                auto
+            }
+        };
         Ok(Self {
             file: Arc::new(file),
             num_threads: checked_threads,
@@ -1508,6 +1676,15 @@ impl NcFileHandle {
             storage_mode: mode,
             block_cache: None,
             remote_http: None,
+            io_config: SingleFileIoConfig {
+                io_concurrency: io_concurrency.or(parsed_policy.default_io_concurrency),
+                io_prefetch_bytes: eff_prefetch,
+                auto_detect_storage_io: parsed_policy.auto_detect_storage_io,
+                rotational_io_concurrency: parsed_policy.rotational_io_concurrency,
+                tape_io_concurrency: parsed_policy.tape_io_concurrency,
+                network_io_concurrency: parsed_policy.network_io_concurrency,
+            },
+            single_file_decoupled_runs: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1599,6 +1776,8 @@ impl NcFileHandle {
             storage_mode: NcStorageMode::Auto,
             block_cache: None,
             remote_http: None,
+            io_config: SingleFileIoConfig::default(),
+            single_file_decoupled_runs: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1842,6 +2021,27 @@ impl NcFileHandle {
     #[getter]
     fn filesystem_kind(&self) -> &'static str {
         self.file.filesystem_kind().as_str()
+    }
+
+    #[getter]
+    fn storage_medium(&self) -> &'static str {
+        self.file.storage_medium().as_str()
+    }
+
+    #[getter]
+    fn io_concurrency(&self) -> Option<usize> {
+        self.io_config.io_concurrency
+    }
+
+    #[getter]
+    fn io_prefetch_bytes(&self) -> usize {
+        self.io_config.io_prefetch_bytes
+    }
+
+    #[getter]
+    fn single_file_decoupled_runs(&self) -> u64 {
+        self.single_file_decoupled_runs
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[getter]
@@ -2202,18 +2402,19 @@ impl NcFileHandle {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let var = variable_detached(py, &self.file, &full_path)?;
         let dtype = var.dtype.clone();
+        let shape = var.shape();
         let threads = self.effective_threads();
         match dtype {
-            NcType::Byte => read_full_typed::<i8>(py, &self.file, &full_path, threads),
-            NcType::UByte => read_full_typed::<u8>(py, &self.file, &full_path, threads),
-            NcType::Short => read_full_typed::<i16>(py, &self.file, &full_path, threads),
-            NcType::UShort => read_full_typed::<u16>(py, &self.file, &full_path, threads),
-            NcType::Int => read_full_typed::<i32>(py, &self.file, &full_path, threads),
-            NcType::UInt => read_full_typed::<u32>(py, &self.file, &full_path, threads),
-            NcType::Int64 => read_full_typed::<i64>(py, &self.file, &full_path, threads),
-            NcType::UInt64 => read_full_typed::<u64>(py, &self.file, &full_path, threads),
-            NcType::Float => read_full_typed::<f32>(py, &self.file, &full_path, threads),
-            NcType::Double => read_full_typed::<f64>(py, &self.file, &full_path, threads),
+            NcType::Byte => read_full_typed_with_io::<i8>(py, self, &full_path, &shape, threads),
+            NcType::UByte => read_full_typed_with_io::<u8>(py, self, &full_path, &shape, threads),
+            NcType::Short => read_full_typed_with_io::<i16>(py, self, &full_path, &shape, threads),
+            NcType::UShort => read_full_typed_with_io::<u16>(py, self, &full_path, &shape, threads),
+            NcType::Int => read_full_typed_with_io::<i32>(py, self, &full_path, &shape, threads),
+            NcType::UInt => read_full_typed_with_io::<u32>(py, self, &full_path, &shape, threads),
+            NcType::Int64 => read_full_typed_with_io::<i64>(py, self, &full_path, &shape, threads),
+            NcType::UInt64 => read_full_typed_with_io::<u64>(py, self, &full_path, &shape, threads),
+            NcType::Float => read_full_typed_with_io::<f32>(py, self, &full_path, &shape, threads),
+            NcType::Double => read_full_typed_with_io::<f64>(py, self, &full_path, &shape, threads),
             NcType::Char => {
                 let file_cloned = Arc::clone(&self.file);
                 let path_owned = full_path;
@@ -2278,77 +2479,109 @@ impl NcFileHandle {
         let dtype = var.dtype.clone();
         let (slice_info, out_shape) = parse_selections(selections, &shape, &full_path)?;
         let threads = self.effective_threads();
+        let decoupled_cfg = self.decoupled_cfg_for(threads);
+        let counter = Some(&self.single_file_decoupled_runs);
 
         match dtype {
-            NcType::Byte => {
-                read_slice_typed::<i8>(py, &self.file, &full_path, &slice_info, &out_shape, threads)
-            }
-            NcType::UByte => {
-                read_slice_typed::<u8>(py, &self.file, &full_path, &slice_info, &out_shape, threads)
-            }
-            NcType::Short => read_slice_typed::<i16>(
+            NcType::Byte => read_slice_typed_with_io::<i8>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::UShort => read_slice_typed::<u16>(
+            NcType::UByte => read_slice_typed_with_io::<u8>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Int => read_slice_typed::<i32>(
+            NcType::Short => read_slice_typed_with_io::<i16>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::UInt => read_slice_typed::<u32>(
+            NcType::UShort => read_slice_typed_with_io::<u16>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Int64 => read_slice_typed::<i64>(
+            NcType::Int => read_slice_typed_with_io::<i32>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::UInt64 => read_slice_typed::<u64>(
+            NcType::UInt => read_slice_typed_with_io::<u32>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Float => read_slice_typed::<f32>(
+            NcType::Int64 => read_slice_typed_with_io::<i64>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Double => read_slice_typed::<f64>(
+            NcType::UInt64 => read_slice_typed_with_io::<u64>(
                 py,
                 &self.file,
                 &full_path,
                 &slice_info,
                 &out_shape,
                 threads,
+                decoupled_cfg,
+                counter,
+            ),
+            NcType::Float => read_slice_typed_with_io::<f32>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+                decoupled_cfg,
+                counter,
+            ),
+            NcType::Double => read_slice_typed_with_io::<f64>(
+                py,
+                &self.file,
+                &full_path,
+                &slice_info,
+                &out_shape,
+                threads,
+                decoupled_cfg,
+                counter,
             ),
             NcType::Char => {
                 if out_shape.contains(&0) {
@@ -2501,9 +2734,11 @@ impl NcFileHandle {
         let (parsed_axes, out_shape) = indexing::parse_outer_axes(axes, &shape, &full_path)?;
         let threads = self.effective_threads();
         let cs = chunk_shape.as_deref();
+        let decoupled_cfg = self.decoupled_cfg_for(threads);
+        let counter = Some(&self.single_file_decoupled_runs);
 
         match dtype {
-            NcType::Byte => indexing::read_outer_typed::<i8>(
+            NcType::Byte => indexing::read_outer_typed_with_io::<i8>(
                 py,
                 &self.file,
                 full_path,
@@ -2511,8 +2746,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::UByte => indexing::read_outer_typed::<u8>(
+            NcType::UByte => indexing::read_outer_typed_with_io::<u8>(
                 py,
                 &self.file,
                 full_path,
@@ -2520,8 +2757,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Short => indexing::read_outer_typed::<i16>(
+            NcType::Short => indexing::read_outer_typed_with_io::<i16>(
                 py,
                 &self.file,
                 full_path,
@@ -2529,8 +2768,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::UShort => indexing::read_outer_typed::<u16>(
+            NcType::UShort => indexing::read_outer_typed_with_io::<u16>(
                 py,
                 &self.file,
                 full_path,
@@ -2538,8 +2779,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Int => indexing::read_outer_typed::<i32>(
+            NcType::Int => indexing::read_outer_typed_with_io::<i32>(
                 py,
                 &self.file,
                 full_path,
@@ -2547,8 +2790,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::UInt => indexing::read_outer_typed::<u32>(
+            NcType::UInt => indexing::read_outer_typed_with_io::<u32>(
                 py,
                 &self.file,
                 full_path,
@@ -2556,8 +2801,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Int64 => indexing::read_outer_typed::<i64>(
+            NcType::Int64 => indexing::read_outer_typed_with_io::<i64>(
                 py,
                 &self.file,
                 full_path,
@@ -2565,8 +2812,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::UInt64 => indexing::read_outer_typed::<u64>(
+            NcType::UInt64 => indexing::read_outer_typed_with_io::<u64>(
                 py,
                 &self.file,
                 full_path,
@@ -2574,8 +2823,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Float => indexing::read_outer_typed::<f32>(
+            NcType::Float => indexing::read_outer_typed_with_io::<f32>(
                 py,
                 &self.file,
                 full_path,
@@ -2583,8 +2834,10 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
-            NcType::Double => indexing::read_outer_typed::<f64>(
+            NcType::Double => indexing::read_outer_typed_with_io::<f64>(
                 py,
                 &self.file,
                 full_path,
@@ -2592,6 +2845,8 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg,
+                counter,
             ),
             NcType::Char => indexing::read_outer_char(
                 py,
@@ -2601,6 +2856,7 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg.map(|(io, _, _)| io),
             ),
             NcType::String
             | NcType::Enum { .. }
@@ -2615,6 +2871,9 @@ impl NcFileHandle {
                     shape: &shape,
                     chunk_shape: cs,
                     threads,
+                    io_cap: decoupled_cfg.map(|(io, _, _)| io),
+                    decoupled_cfg,
+                    counter,
                 },
                 &dtype,
                 &parsed_axes,
@@ -2639,12 +2898,18 @@ impl NcFileHandle {
         let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
         let plan = indexing::parse_vectorized_axes(axes, vec_shape, &shape, &full_path)?;
         let threads = self.effective_threads();
+        let decoupled_cfg = self.decoupled_cfg_for(threads);
+        let io_cap = decoupled_cfg.map(|(io, _, _)| io);
+        let counter = Some(&self.single_file_decoupled_runs);
         let target = indexing::VarReadTarget {
             file: &self.file,
             full_path,
             shape: &shape,
             chunk_shape: chunk_shape.as_deref(),
             threads,
+            io_cap,
+            decoupled_cfg,
+            counter,
         };
 
         match dtype {
