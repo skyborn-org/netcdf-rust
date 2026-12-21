@@ -23,7 +23,9 @@ from ._netcdfrust_rs import (
     write_nc_dataset_spec,
 )
 from .dataset import (
+    DEFAULT_CHUNK_CACHE_BYTES,
     NetcdfDimension,
+    _resolve_mf_open_kwargs,
     data_model_from_format,
     dtype_from_tag,
     encode_outer_axes,
@@ -806,6 +808,29 @@ def _cast_fill_scalar(
     return np.asarray(raw_val, dtype=working_dtype).item()
 
 
+def _resolve_valid_bound(
+    raw_val: Any,
+    raw_dtype: np.dtype[Any],
+    working_dtype: np.dtype[Any],
+    *,
+    is_unsigned_attr: bool,
+) -> Any:
+    if not is_unsigned_attr:
+        return np.asarray(raw_val).item()
+    scalar = np.asarray(raw_val).item()
+    if isinstance(scalar, float):
+        return scalar
+    try:
+        return _cast_fill_scalar(
+            raw_val,
+            raw_dtype,
+            working_dtype,
+            is_unsigned_attr=is_unsigned_attr,
+        )
+    except OverflowError:
+        return scalar
+
+
 def _apply_mask_and_scale(
     raw: np.ndarray,
     dtype_tag: str,
@@ -857,12 +882,30 @@ def _apply_mask_and_scale(
         if "valid_range" in attrs:
             vr = np.asarray(attrs["valid_range"]).ravel()
             if vr.size == 2:
-                mask_arr |= (working < vr[0]) | (working > vr[1])
+                lo = _resolve_valid_bound(
+                    vr[0], raw.dtype, working.dtype, is_unsigned_attr=is_unsigned_attr
+                )
+                hi = _resolve_valid_bound(
+                    vr[1], raw.dtype, working.dtype, is_unsigned_attr=is_unsigned_attr
+                )
+                mask_arr |= (working < lo) | (working > hi)
         else:
             if "valid_min" in attrs:
-                mask_arr |= working < np.asarray(attrs["valid_min"]).item()
+                vmin = _resolve_valid_bound(
+                    attrs["valid_min"],
+                    raw.dtype,
+                    working.dtype,
+                    is_unsigned_attr=is_unsigned_attr,
+                )
+                mask_arr |= working < vmin
             if "valid_max" in attrs:
-                mask_arr |= working > np.asarray(attrs["valid_max"]).item()
+                vmax = _resolve_valid_bound(
+                    attrs["valid_max"],
+                    raw.dtype,
+                    working.dtype,
+                    is_unsigned_attr=is_unsigned_attr,
+                )
+                mask_arr |= working > vmax
         if mask_arr.any() or always_mask:
             mask = mask_arr
 
@@ -1101,19 +1144,31 @@ class Variable(_AttrObject):
                     out["szip"] = True
                 elif fid == 307:
                     out["bzip2"] = True
+                    if cdata:
+                        out["complevel"] = int(flt.get("level", cdata[0]))
                 elif fid == 32015:
                     out["zstd"] = True
+                    if cdata:
+                        out["complevel"] = int(flt.get("level", cdata[0]))
                 elif fid in {32001, 32026}:
                     out["blosc"] = True
+                    if len(cdata) >= 5:
+                        out["complevel"] = int(cdata[4])
+                    elif cdata:
+                        out["complevel"] = int(cdata[0])
         elif self._write_spec is not None:
             lvl = self._write_spec.get("deflate_level")
             comp = str(self._write_spec.get("compression") or "").strip().lower()
             out["zlib"] = lvl is not None
-            out["complevel"] = int(lvl) if lvl is not None else (
-                int(self._write_spec["complevel"])
-                if self._write_spec.get("complevel") is not None and comp in {"zlib", "deflate"}
-                else 0
-            )
+            spec_lvl = self._write_spec.get("complevel")
+            if lvl is not None:
+                out["complevel"] = int(lvl)
+            elif spec_lvl is not None and (
+                comp in {"zlib", "deflate", "zstd", "bzip2"} or comp.startswith("blosc")
+            ):
+                out["complevel"] = int(spec_lvl)
+            else:
+                out["complevel"] = 0
             out["shuffle"] = bool(self._write_spec.get("shuffle", False))
             out["fletcher32"] = bool(self._write_spec.get("fletcher32", False))
             if comp == "zstd":
@@ -1272,11 +1327,81 @@ class Variable(_AttrObject):
                 return ()
         return np.asarray(value).shape
 
+    def _effective_fill_value(self) -> Any:
+        if "_FillValue" in self._attrs:
+            return self._attrs["_FillValue"]
+        if self._dtype_tag == "string" or (
+            self._dtype_tag == "object" and self.dtype == np.dtype(object)
+        ):
+            spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
+            return "" if spec == "string" else None
+        return default_fillvals.get(self._dtype_tag, 0)
+
+    def _prepare_write_value(self, value: Any) -> Any:
+        if not np.ma.isMaskedArray(value):
+            return value
+        if not self._auto_mask:
+            return np.asarray(value.data)
+        fill = self._effective_fill_value()
+        is_obj_target = self._dtype_tag == "string" or (
+            self._dtype_tag == "object" and self.dtype == np.dtype(object)
+        )
+        mask = np.ma.getmaskarray(value)
+        if is_obj_target:
+            if value is np.ma.masked:
+                return fill
+            data = np.asarray(value.data, dtype=object)
+            if data.ndim == 0:
+                return fill if bool(mask.item()) else data.item()
+            out = data.copy()
+            out[mask] = fill
+            return out
+        if self._dtype_tag == "S1":
+            if isinstance(fill, str):
+                fill_s1 = fill.encode("latin-1")
+            elif isinstance(fill, (bytes, np.bytes_)):
+                fill_s1 = bytes(fill)
+            else:
+                fill_s1 = bytes(np.asarray(fill, dtype="S1").tobytes())
+            if value is np.ma.masked:
+                return np.asarray(fill_s1, dtype="S1")
+            data = np.asarray(value.data, dtype="S1")
+            if data.ndim == 0:
+                return np.asarray(fill_s1 if bool(mask.item()) else data.item(), dtype="S1")
+            out = data.copy()
+            if bool(np.any(mask)):
+                out[mask] = np.asarray(fill_s1, dtype="S1")
+            return out
+        is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
+        if is_unsigned_attr and self.dtype.kind == "i":
+            raw_fill = np.asarray(fill).item()
+            if isinstance(raw_fill, (int, np.integer)) and int(raw_fill) > int(np.iinfo(self.dtype).max):
+                fill_scalar = (
+                    np.asarray(raw_fill, dtype=f"u{self.dtype.itemsize}").view(self.dtype).item()
+                )
+            else:
+                fill_scalar = np.asarray(fill, dtype=self.dtype).item()
+        else:
+            fill_scalar = np.asarray(fill, dtype=self.dtype).item()
+        if value is np.ma.masked:
+            return fill_scalar
+        data = np.asarray(value.data)
+        if data.ndim == 0:
+            return fill_scalar if bool(mask.item()) else np.asarray(data.item(), dtype=self.dtype).item()
+        out = np.empty(data.shape, dtype=self.dtype)
+        if bool(np.any(mask)):
+            out[mask] = fill_scalar
+        unmasked = ~mask
+        if bool(np.any(unmasked)):
+            out[unmasked] = np.asarray(data[unmasked], dtype=self.dtype)
+        return out
+
     def __setitem__(self, key: Any, value: Any) -> None:
         root = self._group._root()
         if root._mode == "r":
             raise RuntimeError("Dataset is opened read-only")
         cur_shape = self.shape
+        value = self._prepare_write_value(value)
         if root._editor is not None:
             self._write_inplace(root._editor, key, value, cur_shape)
             root._dirty = True
@@ -2043,8 +2168,22 @@ class Group(_AttrObject):
             elif cid is None and eff_extra_comp.startswith("bitshuffle"):
                 cid = 32008
             if cid is not None:
+                cdata: list[int] = []
+                if cid == 307:
+                    cdata = [max(1, min(9, int(complevel)))]
+                elif cid == 32015:
+                    cdata = [max(1, int(complevel))]
+                elif cid in {32001, 32026}:
+                    elem_sz = int(np_dtype.itemsize) if dtype_tag not in {"string", "object"} else 16
+                    b_shuf = 1 if blosc_shuffle is None else int(blosc_shuffle)
+                    cname_map = {"lz4": 1, "lz4hc": 2, "zlib": 4, "zstd": 5}
+                    cname_code = next(
+                        (code for suf, code in cname_map.items() if eff_extra_comp.endswith(f"_{suf}")),
+                        0,
+                    )
+                    cdata = [2, 1, elem_sz, 0, min(9, max(0, int(complevel))), b_shuf, cname_code]
                 storage_dict["filters"].append(
-                    {"id": cid, "name": eff_extra_comp, "client_data": []}
+                    {"id": cid, "name": eff_extra_comp, "client_data": cdata}
                 )
         if fletcher32:
             storage_dict["filters"].append({"id": 3, "name": "fletcher32", "client_data": []})
@@ -2628,6 +2767,23 @@ class MFDataset(_AttrObject):
         exclude: Iterable[str] = (),
         master_file: str | os.PathLike[str] | None = None,
         *,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        outer_workers: int | None = None,
+        scan_io_cap: int | None = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
+        rlimit_nofile: int | None = None,
+        policy: Any = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
         security: Any = None,
     ) -> None:
         _ = (check, master_file)
@@ -2640,7 +2796,32 @@ class MFDataset(_AttrObject):
             paths = [os.fspath(p) for p in files]
         if not paths:
             raise OSError("no files provided to MFDataset")
-        store = MfNcStore.open(paths, security=security)
+        open_kwargs, active_sess, _active_budget, _eff_max_mem = _resolve_mf_open_kwargs(
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_open_files=max_open_files,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            outer_workers=outer_workers,
+            scan_io_cap=scan_io_cap,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            rlimit_nofile=rlimit_nofile,
+            policy=policy,
+            max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            collect_manifests=False,
+            security=security,
+        )
+        store = MfNcStore.open(
+            paths,
+            session=(active_sess.raw if active_sess is not None else None),
+            **open_kwargs,
+        )
         metas = store.metadata()
         if not metas:
             raise OSError("no metadata returned for MFDataset inputs")

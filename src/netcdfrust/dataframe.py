@@ -217,8 +217,11 @@ def to_arrow_table(
     """Materialize a NetCDF stream into a ``pyarrow.Table`` via ``__arrow_c_stream__``."""
     pa = _require_pyarrow()
     stream = to_arrow_stream(path, **kwargs)
-    reader = pa.RecordBatchReader.from_stream(stream)
-    return reader.read_all()
+    try:
+        reader = pa.RecordBatchReader.from_stream(stream)
+        return reader.read_all()
+    finally:
+        stream.close()
 
 
 def to_polars(
@@ -228,7 +231,10 @@ def to_polars(
     """Read a NetCDF file into a ``polars.DataFrame`` via Arrow C Stream PyCapsules."""
     pl = _require_polars()
     stream = to_arrow_stream(path, **kwargs)
-    return pl.from_arrow(stream)
+    try:
+        return pl.from_arrow(stream)
+    finally:
+        stream.close()
 
 
 def _expand_paths(
@@ -248,6 +254,14 @@ def _expand_paths(
     return out
 
 
+def _register_duckdb_stream(conn: Any, name: str, path: str, kwargs: dict[str, Any]) -> None:
+    stream = to_arrow_stream(path, **kwargs)
+    try:
+        conn.register(name, stream)
+    finally:
+        stream.close()
+
+
 def register_duckdb(
     conn: Any,
     name: str,
@@ -265,16 +279,25 @@ def register_duckdb(
         raise ValueError(f"invalid DuckDB relation identifier: {name!r}")
     paths = _expand_paths(path_or_paths)
     if len(paths) == 1:
-        stream = to_arrow_stream(paths[0], **kwargs)
-        conn.register(name, stream)
+        _register_duckdb_stream(conn, name, paths[0], kwargs)
         return conn
     part_names: list[str] = []
-    for idx, p in enumerate(paths):
-        part_name = f"__nc_part_{name}_{idx}"
-        conn.register(part_name, to_arrow_stream(p, **kwargs))
-        part_names.append(f'SELECT * FROM "{part_name}"')
-    union_sql = " UNION ALL ".join(part_names)
-    conn.execute(f'CREATE OR REPLACE TEMP VIEW "{name}" AS {union_sql}')
+    registered_parts: list[str] = []
+    try:
+        for idx, p in enumerate(paths):
+            part_name = f"__nc_part_{name}_{idx}"
+            _register_duckdb_stream(conn, part_name, p, kwargs)
+            registered_parts.append(part_name)
+            part_names.append(f'SELECT * FROM "{part_name}"')
+        union_sql = " UNION ALL ".join(part_names)
+        conn.execute(f'CREATE OR REPLACE TEMP VIEW "{name}" AS {union_sql}')
+    except BaseException:
+        for part_name in registered_parts:
+            try:
+                conn.unregister(part_name)
+            except Exception:
+                pass
+        raise
     return conn
 
 
@@ -300,27 +323,27 @@ def to_parquet(
     parent_dir = os.path.dirname(os.path.abspath(out_path)) or "."
     os.makedirs(parent_dir, exist_ok=True)
     stream = to_arrow_stream(path, **kwargs)
-    schema_meta = stream.schema_metadata
-    geo_meta = _build_geoparquet_meta(schema_meta)
-    reader = pa.RecordBatchReader.from_stream(stream)
-    schema = reader.schema
-    if geo_meta:
-        merged = dict(schema.metadata or {})
-        merged.update(geo_meta)
-        schema = schema.with_metadata(merged)
-
-    comp_arg = None if (compression is None or compression.lower() == "none") else compression
     tmp_path: str | None = None
-    target_path = out_path
-    if atomic:
-        fd, tmp_path = tempfile.mkstemp(prefix=".nc_parquet_", suffix=".tmp", dir=parent_dir)
-        os.close(fd)
-        target_path = tmp_path
-
-    rows_written = 0
-    row_groups = 0
     writer: Any = None
     try:
+        schema_meta = stream.schema_metadata
+        geo_meta = _build_geoparquet_meta(schema_meta)
+        reader = pa.RecordBatchReader.from_stream(stream)
+        schema = reader.schema
+        if geo_meta:
+            merged = dict(schema.metadata or {})
+            merged.update(geo_meta)
+            schema = schema.with_metadata(merged)
+
+        comp_arg = None if (compression is None or compression.lower() == "none") else compression
+        target_path = out_path
+        if atomic:
+            fd, tmp_path = tempfile.mkstemp(prefix=".nc_parquet_", suffix=".tmp", dir=parent_dir)
+            os.close(fd)
+            target_path = tmp_path
+
+        rows_written = 0
+        row_groups = 0
         writer = pq.ParquetWriter(target_path, schema, compression=comp_arg)
         for batch in reader:
             if batch.num_rows == 0:
@@ -335,6 +358,7 @@ def to_parquet(
                 os.fsync(fh.fileno())
             os.replace(tmp_path, out_path)
             tmp_path = None
+        stats = stream.pushdown_stats()
     except Exception:
         if writer is not None:
             try:
@@ -347,8 +371,8 @@ def to_parquet(
             except OSError:
                 pass
         raise
-
-    stats = stream.pushdown_stats()
+    finally:
+        stream.close()
     bytes_written = os.path.getsize(out_path) if os.path.exists(out_path) else 0
     return {
         "output_path": out_path,

@@ -106,6 +106,98 @@ def _encode_fill_value_le(
     return bytes(fill_arr.tobytes())
 
 
+_H5_BOOL_COMPRESSION_KEYS: tuple[str, ...] = ("zlib", "zstd", "bzip2", "szip", "blosc")
+
+
+def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize h5netcdf-style and ``compression=`` encoding keys with conflict checking."""
+    active_flags = [k for k in _H5_BOOL_COMPRESSION_KEYS if bool(raw.get(k, False))]
+    if len(active_flags) > 1:
+        raise ValueError(
+            f"variable {var_name!r} specifies conflicting compression flags: {active_flags!r}"
+        )
+    compression_raw = raw.get("compression")
+    comp_norm = str(compression_raw).strip().lower() if compression_raw is not None else None
+    eff_comp: Any = None
+    if comp_norm in {"", "none"}:
+        if active_flags:
+            raise ValueError(
+                f"variable {var_name!r} specifies conflicting {active_flags[0]}=True and compression={compression_raw!r}"
+            )
+    elif comp_norm is not None:
+        if active_flags:
+            flag = active_flags[0]
+            agrees = (
+                (flag == "zlib" and comp_norm in {"zlib", "deflate"})
+                or (flag == "blosc" and comp_norm.startswith("blosc"))
+                or (flag == comp_norm)
+            )
+            if not agrees:
+                raise ValueError(
+                    f"variable {var_name!r} specifies conflicting {flag}=True and compression={compression_raw!r}"
+                )
+        eff_comp = compression_raw
+    elif active_flags:
+        eff_comp = active_flags[0]
+
+    eff_comp_norm = str(eff_comp).strip().lower() if eff_comp is not None else None
+    complevel_raw = raw.get("complevel")
+    blosc_clevel = raw.get("blosc_clevel")
+    if eff_comp_norm is not None and eff_comp_norm.startswith("blosc"):
+        eff_complevel_raw = blosc_clevel if blosc_clevel is not None else complevel_raw
+    else:
+        eff_complevel_raw = complevel_raw if complevel_raw is not None else blosc_clevel
+
+    blosc_shuffle = int(raw["blosc_shuffle"]) if raw.get("blosc_shuffle") is not None else None
+    blocksize_raw = raw.get("blocksize")
+    if blocksize_raw is None and eff_comp_norm == "szip":
+        blocksize_raw = raw.get("szip_pixels_per_block")
+    blocksize = int(blocksize_raw) if blocksize_raw is not None else None
+
+    eff_comp = _normalize_lossy_compression_spec(var_name, eff_comp, raw)
+    eff_comp_norm = str(eff_comp).strip().lower() if eff_comp is not None else None
+
+    zlib_out = False
+    deflate_level: int | None = None
+    extra_comp: Any = None
+    extra_complevel: int | None = None
+    if eff_comp_norm in {"zlib", "deflate"}:
+        zlib_out = True
+        deflate_level = int(eff_complevel_raw) if eff_complevel_raw is not None else 4
+        if blosc_shuffle is not None or blocksize is not None:
+            extra_comp = eff_comp_norm
+            extra_complevel = deflate_level
+    elif eff_comp is not None:
+        extra_comp = eff_comp
+        extra_complevel = int(eff_complevel_raw) if eff_complevel_raw is not None else None
+
+    fletcher32_opt = bool(raw["fletcher32"]) if raw.get("fletcher32") is not None else None
+    fletcher32 = bool(fletcher32_opt) if fletcher32_opt is not None else False
+    shuffle_opt = bool(raw["shuffle"]) if raw.get("shuffle") is not None else None
+    shuffle = bool(shuffle_opt) if shuffle_opt is not None else False
+    uses_h5_shuffle = (
+        deflate_level is not None
+        or fletcher32
+        or (
+            extra_comp is not None
+            and not str(extra_comp).strip().lower().startswith(("blosc", "bitshuffle", "szip"))
+        )
+    )
+    return {
+        "zlib": zlib_out,
+        "deflate_level": deflate_level,
+        "compression": extra_comp,
+        "complevel": extra_complevel,
+        "blosc_shuffle": blosc_shuffle,
+        "blocksize": blocksize,
+        "shuffle": shuffle,
+        "shuffle_opt": shuffle_opt,
+        "fletcher32": fletcher32,
+        "fletcher32_opt": fletcher32_opt,
+        "uses_h5_shuffle": uses_h5_shuffle,
+    }
+
+
 def _extract_encoding(
     var_name: str,
     encoding: Mapping[str, Mapping[str, Any]] | None,
@@ -122,20 +214,15 @@ def _extract_encoding(
             )
     chunks = chunksizes if chunksizes is not None else chunks_alias
     chunks_list = [int(c) for c in chunks] if chunks is not None else None
-    zlib = bool(raw.get("zlib", False))
-    complevel = raw.get("complevel")
-    if complevel is None and raw.get("blosc_clevel") is not None:
-        complevel = raw["blosc_clevel"]
-    deflate_level: int | None = (int(complevel) if complevel is not None else 4) if zlib else None
-    shuffle = bool(raw.get("shuffle", False))
-    fletcher32 = bool(raw.get("fletcher32", False))
-    compression = raw.get("compression")
-    blosc_shuffle = int(raw["blosc_shuffle"]) if raw.get("blosc_shuffle") is not None else None
-    blocksize_raw = raw.get("blocksize")
-    if blocksize_raw is None and compression is not None and str(compression).strip().lower() == "szip":
-        blocksize_raw = raw.get("szip_pixels_per_block")
-    blocksize = int(blocksize_raw) if blocksize_raw is not None else None
-    compression = _normalize_lossy_compression_spec(var_name, compression, raw)
+    comp = _normalize_compression_encoding(var_name, raw)
+    zlib = comp["zlib"]
+    deflate_level = comp["deflate_level"]
+    complevel = comp["complevel"]
+    shuffle = comp["shuffle"]
+    fletcher32 = comp["fletcher32"]
+    compression = comp["compression"]
+    blosc_shuffle = comp["blosc_shuffle"]
+    blocksize = comp["blocksize"]
 
     qmode_raw = raw.get("quantize_mode")
     sig_raw = raw.get("significant_digits")
@@ -265,11 +352,11 @@ def _extract_encoding(
         "chunksizes": chunks_list,
         "zlib": zlib,
         "deflate_level": deflate_level,
-        "complevel": int(complevel) if complevel is not None else None,
+        "complevel": complevel,
         "shuffle": shuffle,
-        "shuffle_opt": bool(raw["shuffle"]) if raw.get("shuffle") is not None else None,
+        "shuffle_opt": comp["shuffle_opt"],
         "fletcher32": fletcher32,
-        "fletcher32_opt": bool(raw["fletcher32"]) if raw.get("fletcher32") is not None else None,
+        "fletcher32_opt": comp["fletcher32_opt"],
         "compression": compression,
         "blosc_shuffle": blosc_shuffle,
         "blocksize": blocksize,
@@ -452,47 +539,47 @@ def _normalize_lossy_compression_spec(
     return compression
 
 
-def _materialize_array(obj: Any, np_mod: Any) -> Any:
+def _resolve_fill_override(
+    var_name: str,
+    encoding: Mapping[str, Mapping[str, Any]] | None,
+    vattrs: Mapping[str, Any] | None,
+    np_mod: Any,
+) -> Any:
+    raw_enc = encoding.get(var_name, {}) if encoding else {}
+    has_pack = (
+        bool(raw_enc.get("auto_pack", False))
+        or ("scale_factor" in raw_enc and raw_enc["scale_factor"] is not None)
+        or ("add_offset" in raw_enc and raw_enc["add_offset"] is not None)
+    )
+    if has_pack:
+        return np_mod.nan
+    fv = raw_enc.get("_FillValue")
+    if fv is not None and fv is not False:
+        return fv
+    if vattrs:
+        afv = vattrs.get("_FillValue")
+        if afv is not None and afv is not False:
+            return afv
+    return None
+
+
+def _materialize_array(obj: Any, np_mod: Any, fill_value: Any = None) -> Any:
     if _is_dask_array(obj):
         obj = obj.compute()
+    if np_mod.ma.isMaskedArray(obj):
+        if fill_value is not None:
+            mask = np_mod.ma.getmaskarray(obj)
+            data = np_mod.asarray(obj.data)
+            if data.ndim == 0:
+                return np_mod.asarray(
+                    fill_value if bool(mask.item()) else data.item(), dtype=data.dtype
+                )
+            out = data.copy()
+            if np_mod.any(mask):
+                out[mask] = np_mod.asarray(fill_value, dtype=data.dtype).item()
+            return out
+        return np_mod.asarray(obj.filled())
     return np_mod.asarray(obj)
-
-
-def _normalize_builtin_compression(var_spec: dict[str, Any]) -> None:
-    comp_raw = var_spec["compression"]
-    if comp_raw is None:
-        var_spec["complevel"] = None
-        return
-    comp_norm = str(comp_raw).strip().lower()
-    if comp_norm in {"none", ""}:
-        if var_spec["zlib"]:
-            raise ValueError(
-                f"variable {var_spec['name']!r} specifies conflicting zlib=True and compression={comp_raw!r}"
-            )
-        if var_spec["blosc_shuffle"] is None and var_spec["blocksize"] is None:
-            var_spec["compression"] = None
-            var_spec["complevel"] = None
-    elif comp_norm in {"zlib", "deflate"}:
-        if var_spec["blosc_shuffle"] is None and var_spec["blocksize"] is None:
-            var_spec["zlib"] = True
-            if var_spec["deflate_level"] is None:
-                var_spec["deflate_level"] = (
-                    var_spec["complevel"] if var_spec["complevel"] is not None else 4
-                )
-            var_spec["compression"] = None
-            var_spec["complevel"] = None
-        else:
-            if var_spec["deflate_level"] is None:
-                var_spec["deflate_level"] = (
-                    var_spec["complevel"] if var_spec["complevel"] is not None else 4
-                )
-            if var_spec["complevel"] is None:
-                var_spec["complevel"] = var_spec["deflate_level"]
-            var_spec["zlib"] = True
-    elif var_spec["zlib"]:
-        raise ValueError(
-            f"variable {var_spec['name']!r} specifies conflicting zlib=True and compression={comp_raw!r}"
-        )
 
 
 def _record_dim_sizes(
@@ -533,23 +620,32 @@ def _collect_dataset_payload(
         for name in (*obj.coords, *obj.data_vars):
             da = obj[name]
             vdims = tuple(str(d) for d in da.dims)
-            arr = _materialize_array(da.data if hasattr(da, "data") else da.values, np)
-            _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
             vattrs = {str(k): v for k, v in getattr(da, "attrs", {}).items()}
+            fill_override = _resolve_fill_override(str(name), encoding, vattrs, np)
+            arr = _materialize_array(
+                da.data if hasattr(da, "data") else da.values, np, fill_value=fill_override
+            )
+            _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
             raw_vars.append((str(name), vdims, arr, vattrs))
     elif hasattr(obj, "dims") and (hasattr(obj, "data") or hasattr(obj, "values")) and hasattr(obj, "coords"):
         vname = str(obj.name or "value")
         vdims = tuple(str(d) for d in obj.dims)
-        arr = _materialize_array(obj.data if hasattr(obj, "data") else obj.values, np)
+        vattrs = {str(k): v for k, v in getattr(obj, "attrs", {}).items()}
+        fill_override = _resolve_fill_override(vname, encoding, vattrs, np)
+        arr = _materialize_array(
+            obj.data if hasattr(obj, "data") else obj.values, np, fill_value=fill_override
+        )
         _record_dim_sizes(dims_map, vdims, arr.shape, vname)
         for cname in obj.coords:
             coord = obj.coords[cname]
             cdims = tuple(str(d) for d in coord.dims)
-            carr = _materialize_array(coord.data if hasattr(coord, "data") else coord.values, np)
-            _record_dim_sizes(dims_map, cdims, carr.shape, str(cname))
             cattrs = {str(k): v for k, v in getattr(coord, "attrs", {}).items()}
+            cfill = _resolve_fill_override(str(cname), encoding, cattrs, np)
+            carr = _materialize_array(
+                coord.data if hasattr(coord, "data") else coord.values, np, fill_value=cfill
+            )
+            _record_dim_sizes(dims_map, cdims, carr.shape, str(cname))
             raw_vars.append((str(cname), cdims, carr, cattrs))
-        vattrs = {str(k): v for k, v in getattr(obj, "attrs", {}).items()}
         raw_vars.append((vname, vdims, arr, vattrs))
     elif isinstance(obj, Mapping):
         if "vars" in obj and "dims" in obj:
@@ -569,9 +665,11 @@ def _collect_dataset_payload(
                     f"variable {name!r} entry must be (dims, data) or (dims, data, attrs)"
                 )
             vdims = tuple(str(d) for d in spec_dims)
-            arr = _materialize_array(values, np)
+            vattrs_dict = {str(k): v for k, v in dict(vattrs).items()}
+            fill_override = _resolve_fill_override(str(name), encoding, vattrs_dict, np)
+            arr = _materialize_array(values, np, fill_value=fill_override)
             _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
-            raw_vars.append((str(name), vdims, arr, {str(k): v for k, v in dict(vattrs).items()}))
+            raw_vars.append((str(name), vdims, arr, vattrs_dict))
     else:
         raise TypeError("obj must be an xarray Dataset/DataArray or mapping of variables")
 
@@ -623,7 +721,6 @@ def _collect_dataset_payload(
             "complex_storage": enc["complex_storage"],
             "attrs": vattrs,
         }
-        _normalize_builtin_compression(var_spec)
         vars_out.append(var_spec)
     dims_out = [(k, int(v)) for k, v in dims_map.items()]
     return dims_out, vars_out, global_attrs

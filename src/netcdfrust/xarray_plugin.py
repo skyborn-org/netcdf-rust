@@ -17,11 +17,14 @@ import xarray as xr
 from xarray.backends.common import AbstractDataStore, BackendArray, BackendEntrypoint
 
 from ._netcdfrust_rs import NcFileHandle
-from .budget import active_max_mem, get_active_resource_budget
+from .budget import coerce_planner_policy, get_active_resource_budget
 from .dataset import (
     DEFAULT_CHUNK_CACHE_BYTES,
+    _freeze_mapping_key,
     _normalize_storage_and_preemption,
     _open_handle_resolved,
+    _resolve_io_and_policy,
+    _resolve_mf_open_kwargs,
     _resolve_open_options_with_limits,
     _validate_optional_non_negative_int,
     dtype_from_tag,
@@ -29,13 +32,6 @@ from .dataset import (
     normalize_phony_dims,
     read_var_slice,
     read_var_vectorized,
-    resolve_open_options,
-)
-from .session import (
-    PlannedSession,
-    _detect_explicit_outer_dask_workers,
-    get_active_session,
-    probe_rlimit_nofile,
 )
 
 _NETCDF_EXTENSIONS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
@@ -125,6 +121,9 @@ _HandleKey = tuple[
     bool,
     str | None,
     str | None,
+    int | None,
+    int | None,
+    Any,
     Any,
 ]
 
@@ -238,10 +237,20 @@ class FileHandlePool:
         external_base_dir: str | None = None,
         phony_dims: str | None = None,
         security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | None = None,
+        policy: Any = None,
         expected_identity: _FileIdentity | None = None,
         bind_owner: bool = False,
     ) -> tuple[NcFileHandle, _FileIdentity, _HandleKey]:
         eff_phony = normalize_phony_dims(phony_dims)
+        policy_dict: dict[str, Any] | None = None
+        if policy is not None:
+            if isinstance(policy, Mapping):
+                policy_dict = dict(policy)
+            else:
+                coerced = coerce_planner_policy(policy)
+                policy_dict = coerced.to_dict() if coerced is not None else None
         identity = _stat_identity(path)
         if expected_identity is not None and identity != expected_identity:
             raise OSError(errno.ESTALE, f"file changed since open: {path!r}")
@@ -266,7 +275,10 @@ class FileHandlePool:
             allow_external_links,
             external_base_dir,
             eff_phony,
-            security,
+            io_concurrency,
+            io_prefetch_bytes,
+            _freeze_mapping_key(policy_dict),
+            _freeze_mapping_key(security),
         )
         with self._lock:
             while True:
@@ -305,6 +317,9 @@ class FileHandlePool:
                 external_base_dir=external_base_dir,
                 phony_dims=eff_phony,
                 security=security,
+                io_concurrency=io_concurrency,
+                io_prefetch_bytes=io_prefetch_bytes,
+                policy=policy_dict,
             )
         except BaseException:
             with self._lock:
@@ -354,8 +369,20 @@ class FileHandlePool:
         lossy_metadata: bool,
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
         phony_dims: str | None = None,
         security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | None = None,
+        policy: Any = None,
     ) -> NcFileHandle:
         handle, _identity, _key = self.acquire_pinned(
             path,
@@ -365,8 +392,20 @@ class FileHandlePool:
             lossy_metadata=lossy_metadata,
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
             phony_dims=phony_dims,
             security=security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
         )
         return handle
 
@@ -424,6 +463,9 @@ _StoreParams = tuple[
     str | None,
     str | None,
     _FileIdentity | None,
+    int | None,
+    int | None,
+    Any,
     Any,
 ]
 _LAZY_STORES: weakref.WeakValueDictionary[_StoreParams, NetcdfRustDataStore] = (
@@ -452,8 +494,12 @@ def _lazy_store(
     phony_dims: str | None,
     file_identity: _FileIdentity | None,
     security: Any = None,
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | None = None,
+    policy: Any = None,
 ) -> NetcdfRustDataStore:
     """Shared metadata-free store for unpickled worker tasks (no file is opened here)."""
+    policy_dict = dict(policy) if isinstance(policy, Mapping) else policy
     params: _StoreParams = (
         source_path,
         group_path,
@@ -473,7 +519,10 @@ def _lazy_store(
         external_base_dir,
         phony_dims,
         file_identity,
-        security,
+        io_concurrency,
+        io_prefetch_bytes,
+        _freeze_mapping_key(policy_dict),
+        _freeze_mapping_key(security),
     )
     with _LAZY_STORES_LOCK:
         store = _LAZY_STORES.get(params)
@@ -499,6 +548,9 @@ def _lazy_store(
                 external_base_dir=external_base_dir,
                 phony_dims=phony_dims,
                 security=security,
+                io_concurrency=io_concurrency,
+                io_prefetch_bytes=io_prefetch_bytes,
+                policy=policy_dict,
                 pool=_POOL,
                 file_identity=file_identity,
                 handle_key=None,
@@ -530,6 +582,9 @@ _BackendArrayState = tuple[
     tuple[int, ...],
     str,
     str | None,
+    Any,
+    int | None,
+    int | None,
     Any,
 ]
 
@@ -586,6 +641,9 @@ class NetcdfRustBackendArray(BackendArray):
             self.dtype_tag,
             self.group_path,
             self.datastore._security,
+            self.datastore._io_concurrency,
+            self.datastore._io_prefetch_bytes,
+            self.datastore._policy,
         )
 
     def __setstate__(self, state: _BackendArrayState) -> None:
@@ -612,6 +670,9 @@ class NetcdfRustBackendArray(BackendArray):
             dtype_tag,
             group_path,
             security,
+            io_concurrency,
+            io_prefetch_bytes,
+            policy,
         ) = state
         if source_path is None:
             raise RuntimeError("Cannot unpickle NetcdfRustBackendArray opened from in-memory bytes")
@@ -635,6 +696,9 @@ class NetcdfRustBackendArray(BackendArray):
             phony_dims,
             file_identity,
             security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
         )
         self.var_name = var_name
         self.shape = shape
@@ -721,6 +785,9 @@ class NetcdfRustDataStore(AbstractDataStore):
         external_base_dir: str | os.PathLike[str] | None = None,
         phony_dims: str | None = None,
         security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
+        policy: Any = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
         eff_phony = normalize_phony_dims(phony_dims)
@@ -742,6 +809,12 @@ class NetcdfRustDataStore(AbstractDataStore):
             eff_max_hdr = lim_hdr if eff_max_hdr is None else min(eff_max_hdr, lim_hdr)
         eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
         eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
+        eff_io_conc, eff_io_prefetch, eff_policy = _resolve_io_and_policy(
+            io_concurrency,
+            io_prefetch_bytes,
+            policy,
+            active_budget=get_active_resource_budget(),
+        )
         source_path: str | None
         pool: FileHandlePool | None
         identity: _FileIdentity | None
@@ -797,6 +870,9 @@ class NetcdfRustDataStore(AbstractDataStore):
                 external_base_dir=eff_ext_dir,
                 phony_dims=eff_phony,
                 security=security,
+                io_concurrency=eff_io_conc,
+                io_prefetch_bytes=eff_io_prefetch,
+                policy=eff_policy,
             )
         else:
             if max_open_files is not None and max_open_files < 1:
@@ -821,6 +897,9 @@ class NetcdfRustDataStore(AbstractDataStore):
                 eff_ext_dir=eff_ext_dir,
                 eff_phony=eff_phony,
                 security=security,
+                io_concurrency=eff_io_conc,
+                io_prefetch_bytes=eff_io_prefetch,
+                policy=eff_policy,
             )
             if is_archive_spec:
                 source_path = None
@@ -847,6 +926,9 @@ class NetcdfRustDataStore(AbstractDataStore):
             external_base_dir=eff_ext_dir,
             phony_dims=eff_phony,
             security=security,
+            io_concurrency=eff_io_conc,
+            io_prefetch_bytes=eff_io_prefetch,
+            policy=eff_policy,
             pool=pool,
             file_identity=identity,
             handle_key=handle_key,
@@ -876,6 +958,9 @@ class NetcdfRustDataStore(AbstractDataStore):
         external_base_dir: str | None = None,
         phony_dims: str | None,
         security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | None = None,
+        policy: Any = None,
         pool: FileHandlePool | None,
         file_identity: _FileIdentity | None,
         handle_key: _HandleKey | None,
@@ -900,6 +985,9 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._external_base_dir = external_base_dir
         self._phony_dims = phony_dims
         self._security = security
+        self._io_concurrency = io_concurrency
+        self._io_prefetch_bytes = io_prefetch_bytes
+        self._policy = dict(policy) if isinstance(policy, Mapping) else policy
         self._pool = pool
         self._file_identity = file_identity
         self._handle_key = handle_key
@@ -976,6 +1064,9 @@ class NetcdfRustDataStore(AbstractDataStore):
             external_base_dir=self._external_base_dir,
             phony_dims=self._phony_dims,
             security=self._security,
+            io_concurrency=self._io_concurrency,
+            io_prefetch_bytes=self._io_prefetch_bytes,
+            policy=self._policy,
             expected_identity=self._file_identity,
             bind_owner=True,
         )
@@ -1105,7 +1196,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                 encoding["zstd"] = True
                 if cdata:
                     encoding["complevel"] = cdata[0]
-            elif fid == 32001:
+            elif fid in {32001, 32026}:
                 encoding["blosc"] = True
                 if len(cdata) >= 6:
                     encoding["blosc_clevel"] = cdata[4]
@@ -1184,8 +1275,20 @@ class NetcdfRustDataStore(AbstractDataStore):
         max_read_bytes: int | None,
         num_threads: int | None,
         max_open_files: int | None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | None = None,
         phony_dims: str | None = None,
         security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | None = None,
+        policy: Any = None,
         file_identity: _FileIdentity | None,
         dims: list[Any],
         vars_list: list[Any],
@@ -1202,8 +1305,20 @@ class NetcdfRustDataStore(AbstractDataStore):
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
             max_open_files=max_open_files,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
             phony_dims=phony_dims,
             security=security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
             pool=None,
             file_identity=file_identity,
             handle_key=None,
@@ -1318,6 +1433,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "external_base_dir",
         "phony_dims",
         "security",
+        "io_concurrency",
+        "io_prefetch_bytes",
+        "policy",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -1486,6 +1604,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         external_base_dir: str | os.PathLike[str] | None = None,
         phony_dims: str | None = None,
         security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -1510,6 +1631,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             external_base_dir=external_base_dir,
             phony_dims=phony_dims,
             security=security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
         )
         return self._decode_store(
             store,
@@ -1526,38 +1650,33 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         self,
         filename_or_obj: Any,
         *,
-        mask_and_scale: bool = True,
-        decode_times: bool = True,
-        concat_characters: bool = True,
-        decode_coords: bool = True,
-        drop_variables: str | Iterable[str] | None = None,
-        use_cftime: bool | None = None,
-        decode_timedelta: bool | None = None,
-        group: str | None = None,
-        lock: Any = None,
-        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
-        chunk_cache_slots: int = 521,
-        lossy_metadata: bool = False,
-        max_open_files: int | None = None,
-        max_read_bytes: int | None = None,
-        num_threads: int | None = None,
-        phony_dims: str | None = None,
-        security: Any = None,
+        mask_and_scale: bool = True, decode_times: bool = True, concat_characters: bool = True,
+        decode_coords: bool = True, drop_variables: str | Iterable[str] | None = None,
+        use_cftime: bool | None = None, decode_timedelta: bool | None = None, group: str | None = None,
+        lock: Any = None, chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES, chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False, max_open_files: int | None = None, max_read_bytes: int | None = None,
+        num_threads: int | None = None, member: str | None = None, max_archive_bytes: int | None = None,
+        storage_mode: str = "auto", chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None, max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None, evict_on_close: bool = False,
+        allow_external_files: bool = False, allow_external_links: bool = False,
+        external_base_dir: str | os.PathLike[str] | None = None, phony_dims: str | None = None,
+        security: Any = None, io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None, policy: Any = None,
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
         root_store = NetcdfRustDataStore(
-            filename_or_obj,
-            group=group,
-            lock=lock,
-            chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots,
-            lossy_metadata=lossy_metadata,
-            max_open_files=max_open_files,
-            max_read_bytes=max_read_bytes,
-            num_threads=num_threads,
-            phony_dims=phony_dims,
-            security=security,
+            filename_or_obj, group=group, lock=lock, chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots, lossy_metadata=lossy_metadata,
+            max_open_files=max_open_files, max_read_bytes=max_read_bytes, num_threads=num_threads,
+            member=member, max_archive_bytes=max_archive_bytes, storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption, max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes, evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files, allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir, phony_dims=phony_dims, security=security,
+            io_concurrency=io_concurrency, io_prefetch_bytes=io_prefetch_bytes, policy=policy,
         )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         groups_dict: dict[str, xr.Dataset] = {}
@@ -1576,8 +1695,20 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                     max_read_bytes=root_store._max_read_bytes,
                     num_threads=root_store._num_threads,
                     max_open_files=root_store._max_open_files,
+                    storage_mode=root_store._storage_mode,
+                    chunk_cache_preemption=root_store._chunk_cache_preemption,
+                    max_chunk_bytes=root_store._max_chunk_bytes,
+                    max_object_header_bytes=root_store._max_object_header_bytes,
+                    max_metadata_cache_bytes=root_store._max_metadata_cache_bytes,
+                    evict_on_close=root_store._evict_on_close,
+                    allow_external_files=root_store._allow_external_files,
+                    allow_external_links=root_store._allow_external_links,
+                    external_base_dir=root_store._external_base_dir,
                     phony_dims=root_store._phony_dims,
                     security=root_store._security,
+                    io_concurrency=root_store._io_concurrency,
+                    io_prefetch_bytes=root_store._io_prefetch_bytes,
+                    policy=root_store._policy,
                     file_identity=root_store._file_identity,
                     dims=dims_list,
                     vars_list=vars_list,
@@ -1607,45 +1738,36 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         self,
         filename_or_obj: Any,
         *,
-        mask_and_scale: bool = True,
-        decode_times: bool = True,
-        concat_characters: bool = True,
-        decode_coords: bool = True,
-        drop_variables: str | Iterable[str] | None = None,
-        use_cftime: bool | None = None,
-        decode_timedelta: bool | None = None,
-        group: str | None = None,
-        lock: Any = None,
-        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
-        chunk_cache_slots: int = 521,
-        lossy_metadata: bool = False,
-        max_open_files: int | None = None,
-        max_read_bytes: int | None = None,
-        num_threads: int | None = None,
-        phony_dims: str | None = None,
-        security: Any = None,
+        mask_and_scale: bool = True, decode_times: bool = True, concat_characters: bool = True,
+        decode_coords: bool = True, drop_variables: str | Iterable[str] | None = None,
+        use_cftime: bool | None = None, decode_timedelta: bool | None = None, group: str | None = None,
+        lock: Any = None, chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES, chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False, max_open_files: int | None = None, max_read_bytes: int | None = None,
+        num_threads: int | None = None, member: str | None = None, max_archive_bytes: int | None = None,
+        storage_mode: str = "auto", chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None, max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None, evict_on_close: bool = False,
+        allow_external_files: bool = False, allow_external_links: bool = False,
+        external_base_dir: str | os.PathLike[str] | None = None, phony_dims: str | None = None,
+        security: Any = None, io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None, policy: Any = None,
     ) -> Any:
         from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
         groups_dict = self.open_groups_as_dict(
-            filename_or_obj,
-            mask_and_scale=mask_and_scale,
-            decode_times=decode_times,
-            concat_characters=concat_characters,
-            decode_coords=decode_coords,
-            drop_variables=drop_variables,
-            use_cftime=use_cftime,
-            decode_timedelta=decode_timedelta,
-            group=group,
-            lock=lock,
-            chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots,
-            lossy_metadata=lossy_metadata,
-            max_open_files=max_open_files,
-            max_read_bytes=max_read_bytes,
-            num_threads=num_threads,
-            phony_dims=phony_dims,
-            security=security,
+            filename_or_obj, mask_and_scale=mask_and_scale, decode_times=decode_times,
+            concat_characters=concat_characters, decode_coords=decode_coords,
+            drop_variables=drop_variables, use_cftime=use_cftime, decode_timedelta=decode_timedelta,
+            group=group, lock=lock, chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots, lossy_metadata=lossy_metadata,
+            max_open_files=max_open_files, max_read_bytes=max_read_bytes, num_threads=num_threads,
+            member=member, max_archive_bytes=max_archive_bytes, storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption, max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes, evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files, allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir, phony_dims=phony_dims, security=security,
+            io_concurrency=io_concurrency, io_prefetch_bytes=io_prefetch_bytes, policy=policy,
         )
         return datatree_from_dict_with_io_cleanup(groups_dict)
 
@@ -1971,12 +2093,16 @@ def open_mfdataset(
     num_threads: int | None = None,
     storage_mode: str = "auto",
     chunk_cache_preemption: float | None = None,
-    session: PlannedSession | None = None,
+    session: Any = None,
     outer_workers: int | None = None,
     scan_io_cap: int | None = None,
     io_concurrency: int | None = None,
     io_prefetch_bytes: int | float | str | None = None,
     rlimit_nofile: int | None = None,
+    policy: Any = None,
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
     consolidate_chunks: bool | None = None,
     target_chunk_bytes: int | float | str | None = None,
     collect_manifests: bool = True,
@@ -1984,51 +2110,32 @@ def open_mfdataset(
 ) -> xr.Dataset:
     """Open multiple NetCDF files via single-pass Rust scanning and ``PlannedSession``."""
     from ._netcdfrust_rs import MfNcStore
+    from .session import PlannedSession
 
     path_list = _resolve_mf_paths(paths)
-    active_sess = session if session is not None else get_active_session()
-    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
+    open_kwargs, active_sess, active_budget, eff_max_mem = _resolve_mf_open_kwargs(
         chunk_cache_bytes=chunk_cache_bytes,
         chunk_cache_slots=chunk_cache_slots,
         lossy_metadata=lossy_metadata,
+        max_open_files=max_open_files,
         max_read_bytes=max_read_bytes,
         num_threads=(1 if not parallel else num_threads),
-        session=active_sess,
+        storage_mode=storage_mode,
+        chunk_cache_preemption=chunk_cache_preemption,
+        session=session,
+        outer_workers=outer_workers,
+        scan_io_cap=scan_io_cap,
+        io_concurrency=io_concurrency,
+        io_prefetch_bytes=io_prefetch_bytes,
+        rlimit_nofile=rlimit_nofile,
+        policy=policy,
+        max_chunk_bytes=max_chunk_bytes,
+        max_object_header_bytes=max_object_header_bytes,
+        max_metadata_cache_bytes=max_metadata_cache_bytes,
+        collect_manifests=collect_manifests,
+        security=security,
     )
-    eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
-    eff_max_mem = active_max_mem()
-    active_budget = get_active_resource_budget()
-    eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
-    eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
-
-    from .budget import parse_memory_size_bytes, resolve_budget_value
-
-    eff_io_conc = resolve_budget_value(io_concurrency, active_budget, "io_concurrency")
-    raw_io_prefetch = resolve_budget_value(io_prefetch_bytes, active_budget, "io_prefetch_bytes")
-    eff_io_prefetch = (
-        parse_memory_size_bytes(raw_io_prefetch, name="io_prefetch_bytes")
-        if raw_io_prefetch is not None
-        else None
-    )
-    # Plain picklable kwargs for unpickling MfNcBackendArray / MfNcFileBackendArray.
-    open_kwargs: dict[str, Any] = {
-        "chunk_cache_bytes": eff_cache,
-        "chunk_cache_slots": eff_slots,
-        "lossy_metadata": eff_lossy,
-        "max_open_files": max_open_files,
-        "max_read_bytes": eff_max_read,
-        "num_threads": eff_threads,
-        "storage_mode": eff_mode,
-        "chunk_cache_preemption": eff_w0,
-        "outer_workers": eff_outer,
-        "scan_io_cap": scan_io_cap,
-        "io_concurrency": eff_io_conc,
-        "io_prefetch_bytes": eff_io_prefetch,
-        "rlimit_nofile": eff_rlimit,
-        "max_mem_bytes": eff_max_mem,
-        "collect_manifests": collect_manifests,
-        "security": security,
-    }
+    eff_threads = open_kwargs["num_threads"]
     store = MfNcStore.open(
         path_list,
         group_path=group,

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import os
-from collections.abc import Iterator, Mapping
-from typing import Any
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, ParamSpec, TypeVar, cast
 
 import numpy as np
 
@@ -218,6 +219,129 @@ def _validate_optional_non_negative_int(value: int | None, name: str) -> int | N
     return int(value)
 
 
+def _freeze_mapping_key(value: Any) -> Any:
+    """Convert nested mappings/sequences into canonical hashable keys for caches."""
+    if isinstance(value, Mapping):
+        return tuple(sorted((str(k), _freeze_mapping_key(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_mapping_key(v) for v in value)
+    if isinstance(value, set):
+        return tuple(sorted((_freeze_mapping_key(v) for v in value), key=repr))
+    return value
+
+
+def _resolve_io_and_policy(
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | float | str | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    *,
+    active_budget: Any = None,
+) -> tuple[int | None, int | None, dict[str, Any] | None]:
+    """Resolve ``io_concurrency``, ``io_prefetch_bytes``, and ``policy`` against active budget."""
+    if active_budget is None:
+        active_budget = get_resource_budget()
+    eff_io_conc = resolve_budget_value(io_concurrency, active_budget, "io_concurrency")
+    raw_io_prefetch = resolve_budget_value(io_prefetch_bytes, active_budget, "io_prefetch_bytes")
+    eff_io_prefetch = (
+        parse_memory_size_bytes(raw_io_prefetch, name="io_prefetch_bytes")
+        if raw_io_prefetch is not None
+        else None
+    )
+    eff_policy_obj = (
+        coerce_planner_policy(policy)
+        if policy is not None
+        else (active_budget.policy if active_budget is not None else None)
+    )
+    eff_policy = eff_policy_obj.to_dict() if eff_policy_obj is not None else None
+    return eff_io_conc, eff_io_prefetch, eff_policy
+
+
+def _resolve_mf_open_kwargs(
+    *,
+    chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+    chunk_cache_slots: int = 521,
+    lossy_metadata: bool = False,
+    max_open_files: int | None = None,
+    max_read_bytes: int | None = None,
+    num_threads: int | None = None,
+    storage_mode: str = "auto",
+    chunk_cache_preemption: float | None = None,
+    session: Any = None,
+    outer_workers: int | None = None,
+    scan_io_cap: int | None = None,
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | float | str | None = None,
+    rlimit_nofile: int | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
+    collect_manifests: bool = True,
+    security: Any = None,
+) -> tuple[dict[str, Any], Any, Any, int | None]:
+    """Resolve picklable ``MfNcStore.open`` kwargs honoring session, budget, policy, and safety caps."""
+    from .session import _detect_explicit_outer_dask_workers, get_active_session, probe_rlimit_nofile
+
+    active_sess = session if session is not None else get_active_session()
+    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads, lim_chunk, lim_hdr = (
+        _resolve_open_options_with_limits(
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            session=active_sess,
+        )
+    )
+    eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
+    eff_max_chunk = _validate_optional_non_negative_int(max_chunk_bytes, "max_chunk_bytes")
+    eff_max_hdr = _validate_optional_non_negative_int(
+        max_object_header_bytes, "max_object_header_bytes"
+    )
+    if lim_chunk is not None:
+        eff_max_chunk = lim_chunk if eff_max_chunk is None else min(eff_max_chunk, lim_chunk)
+    if lim_hdr is not None:
+        eff_max_hdr = lim_hdr if eff_max_hdr is None else min(eff_max_hdr, lim_hdr)
+    eff_max_meta = _validate_optional_non_negative_int(
+        max_metadata_cache_bytes, "max_metadata_cache_bytes"
+    )
+    active_budget = get_resource_budget()
+    eff_max_mem = active_max_mem()
+    eff_outer = (
+        outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
+    )
+    eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
+    eff_io_conc, eff_io_prefetch, eff_policy = _resolve_io_and_policy(
+        io_concurrency,
+        io_prefetch_bytes,
+        policy,
+        active_budget=active_budget,
+    )
+    open_kwargs: dict[str, Any] = {
+        "chunk_cache_bytes": eff_cache,
+        "chunk_cache_slots": eff_slots,
+        "lossy_metadata": eff_lossy,
+        "max_open_files": max_open_files,
+        "max_read_bytes": eff_max_read,
+        "num_threads": eff_threads,
+        "storage_mode": eff_mode,
+        "chunk_cache_preemption": eff_w0,
+        "outer_workers": eff_outer,
+        "scan_io_cap": scan_io_cap,
+        "io_concurrency": eff_io_conc,
+        "io_prefetch_bytes": eff_io_prefetch,
+        "rlimit_nofile": eff_rlimit,
+        "max_mem_bytes": eff_max_mem,
+        "policy": eff_policy,
+        "collect_manifests": collect_manifests,
+        "max_chunk_bytes": eff_max_chunk,
+        "max_object_header_bytes": eff_max_hdr,
+        "max_metadata_cache_bytes": eff_max_meta,
+        "security": security,
+    }
+    return open_kwargs, active_sess, active_budget, eff_max_mem
+
+
 def _normalize_storage_and_preemption(
     storage_mode: str = "auto",
     chunk_cache_preemption: float | None = None,
@@ -420,19 +544,12 @@ def open_handle(
     eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
     eff_phony = normalize_phony_dims(phony_dims)
     active_budget = get_resource_budget()
-    eff_io_conc = resolve_budget_value(io_concurrency, active_budget, "io_concurrency")
-    raw_io_prefetch = resolve_budget_value(io_prefetch_bytes, active_budget, "io_prefetch_bytes")
-    eff_io_prefetch = (
-        parse_memory_size_bytes(raw_io_prefetch, name="io_prefetch_bytes")
-        if raw_io_prefetch is not None
-        else None
+    eff_io_conc, eff_io_prefetch, eff_policy = _resolve_io_and_policy(
+        io_concurrency,
+        io_prefetch_bytes,
+        policy,
+        active_budget=active_budget,
     )
-    eff_policy_obj = (
-        coerce_planner_policy(policy)
-        if policy is not None
-        else (active_budget.policy if active_budget is not None else None)
-    )
-    eff_policy = eff_policy_obj.to_dict() if eff_policy_obj is not None else None
     return _open_handle_resolved(
         filename_or_obj,
         eff_cache=eff_cache,
@@ -1291,6 +1408,12 @@ class NetcdfDataset:
         self.groups.clear()
         self._handle = None
         self._variables.clear()
+        adapter = self._remote_adapter
+        self._remote_adapter = None
+        if adapter is not None:
+            close_fn = getattr(adapter, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def __enter__(self) -> NetcdfDataset:
         return self
@@ -1306,78 +1429,32 @@ class NetcdfDataset:
         )
 
 
-def open(
-    filename_or_obj: Any,
-    *,
-    group: str | None = None,
-    chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
-    chunk_cache_slots: int = 521,
-    lossy_metadata: bool = False,
-    max_read_bytes: int | None = None,
-    num_threads: int | None = None,
-    storage_mode: str = "auto",
-    chunk_cache_preemption: float | None = None,
-    member: str | None = None,
-    max_archive_bytes: int | None = None,
-    strict_snapshot: bool = False,
-    file_locking: str | None = None,
-    consistency_policy: str | None = None,
-    io_max_retries: int = 0,
-    retry_estale: bool = False,
-    decode_complex: bool = True,
-    compound_mode: str = "dict",
-    max_chunk_bytes: int | None = None,
-    max_object_header_bytes: int | None = None,
-    max_metadata_cache_bytes: int | None = None,
-    evict_on_close: bool = False,
-    allow_external_files: bool = False,
-    allow_external_links: bool = False,
-    external_base_dir: str | os.PathLike[str] | None = None,
-    phony_dims: str | None = None,
-    filter_registry: Any = None,
-    security: Any = None,
-    io_concurrency: int | None = None,
-    io_prefetch_bytes: int | float | str | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> NetcdfDataset:
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _mirror_signature(
+    source: Callable[_P, Any],
+) -> Callable[[Callable[..., _R]], Callable[_P, _R]]:
+    """Copy ``source``'s runtime signature while preserving ``fn``'s return annotation and ParamSpec type."""
+
+    def _decorator(fn: Callable[..., _R]) -> Callable[_P, _R]:
+        src_sig = inspect.signature(source)
+        fn_sig = inspect.signature(fn)
+        setattr(fn, "__signature__", src_sig.replace(return_annotation=fn_sig.return_annotation))
+        return cast(Callable[_P, _R], fn)
+
+    return _decorator
+
+
+@_mirror_signature(NetcdfDataset)
+def open(*args: Any, **kwargs: Any) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
 
     See :func:`open_handle` for concurrency, ``storage_mode``, snapshot-drift,
     ``file_locking``, ``consistency_policy``, and transient I/O retry semantics.
     """
-    return NetcdfDataset(
-        filename_or_obj,
-        group=group,
-        chunk_cache_bytes=chunk_cache_bytes,
-        chunk_cache_slots=chunk_cache_slots,
-        lossy_metadata=lossy_metadata,
-        max_read_bytes=max_read_bytes,
-        num_threads=num_threads,
-        storage_mode=storage_mode,
-        chunk_cache_preemption=chunk_cache_preemption,
-        member=member,
-        max_archive_bytes=max_archive_bytes,
-        strict_snapshot=strict_snapshot,
-        file_locking=file_locking,
-        consistency_policy=consistency_policy,
-        io_max_retries=io_max_retries,
-        retry_estale=retry_estale,
-        decode_complex=decode_complex,
-        compound_mode=compound_mode,
-        max_chunk_bytes=max_chunk_bytes,
-        max_object_header_bytes=max_object_header_bytes,
-        max_metadata_cache_bytes=max_metadata_cache_bytes,
-        evict_on_close=evict_on_close,
-        allow_external_files=allow_external_files,
-        allow_external_links=allow_external_links,
-        external_base_dir=external_base_dir,
-        phony_dims=phony_dims,
-        filter_registry=filter_registry,
-        security=security,
-        io_concurrency=io_concurrency,
-        io_prefetch_bytes=io_prefetch_bytes,
-        policy=policy,
-    )
+    return NetcdfDataset(*args, **kwargs)
 
 
 __all__ = [

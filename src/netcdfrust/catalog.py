@@ -96,8 +96,14 @@ def _utc_now_iso() -> str:
 
 def _normalize_roots(paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]]) -> list[str]:
     if isinstance(paths, (str, os.PathLike)):
-        return [os.fspath(paths)]
-    return [os.fspath(p) for p in paths]
+        raw = os.fspath(paths)
+        if not raw:
+            raise ValueError("paths must not be empty")
+        return [raw]
+    roots = [os.fspath(p) for p in paths]
+    if not roots or any(not r for r in roots):
+        raise ValueError("paths must be non-empty")
+    return roots
 
 
 def _path_under_root(path_str: str, root: str) -> bool:
@@ -156,8 +162,12 @@ class NetcdfCatalog:
         self._db_path = raw
         self._readonly = readonly
         self._conn = self._open_connection(raw, readonly)
-        if not readonly:
-            self._init_schema()
+        try:
+            if not readonly:
+                self._init_schema()
+        except BaseException:
+            self._conn.close()
+            raise
 
     @staticmethod
     def _open_connection(db_path: str, readonly: bool) -> sqlite3.Connection:
@@ -176,10 +186,15 @@ class NetcdfCatalog:
             if str(parent) and not parent.exists():
                 parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(db_path)
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            if not readonly and db_path != ":memory:":
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     def _init_schema(self) -> None:
