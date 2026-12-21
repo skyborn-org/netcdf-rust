@@ -492,6 +492,22 @@ pub(crate) fn is_dimension_only_scale(ds: &hdf5_reader::Dataset, strict: bool) -
 /// netCDF-C makes any variable named after its first dimension that dimension's scale, and a
 /// dimension scale can't carry `DIMENSION_LIST`, so it lists the ids of its dimensions in
 /// `_Netcdf4Coordinates` instead.
+fn is_h5_resource_limit(err: &hdf5_reader::error::Error) -> bool {
+    match err {
+        hdf5_reader::error::Error::ResourceLimit(_) => true,
+        hdf5_reader::error::Error::Context { source, .. } => is_h5_resource_limit(source),
+        _ => false,
+    }
+}
+
+fn preserve_resource_limit(err: hdf5_reader::error::Error, fallback: String) -> Error {
+    if is_h5_resource_limit(&err) {
+        Error::Hdf5(err)
+    } else {
+        Error::InvalidData(fallback)
+    }
+}
+
 fn resolve_multidimensional_coordinate_dimensions(
     ds: &hdf5_reader::Dataset,
     dim_id_map: &HashMap<i64, NcDimension>,
@@ -500,10 +516,11 @@ fn resolve_multidimensional_coordinate_dimensions(
         .attribute("_Netcdf4Coordinates")
         .and_then(|attr| attr.read_1d::<i32>())
         .map_err(|err| {
-            Error::InvalidData(format!(
+            let msg = format!(
                 "coordinate variable '{}' has no usable _Netcdf4Coordinates: {err}",
                 ds.name()
-            ))
+            );
+            preserve_resource_limit(err, msg)
         })?;
     if ids.len() != ds.ndim() {
         return Err(Error::InvalidData(format!(
@@ -637,18 +654,20 @@ pub(crate) fn resolve_dimension_scale_addresses(
         let heap_data = ds
             .resolve_vlen_reference_metadata_bytes(entry, usize::from(offset_size))
             .map_err(|err| {
-                Error::InvalidData(format!(
+                let msg = format!(
                     "dataset '{}' has unreadable DIMENSION_LIST heap object: {err}",
                     ds.name()
-                ))
+                );
+                preserve_resource_limit(err, msg)
             })?;
 
         let refs = hdf5_reader::reference::read_object_references(&heap_data, offset_size)
             .map_err(|err| {
-                Error::InvalidData(format!(
+                let msg = format!(
                     "dataset '{}' has invalid DIMENSION_LIST references: {err}",
                     ds.name()
-                ))
+                );
+                preserve_resource_limit(err, msg)
             })?;
 
         if refs.is_empty() {
