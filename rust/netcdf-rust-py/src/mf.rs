@@ -33,8 +33,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use crate::cf::calendar_str;
 use crate::indexing::{
     basic_slice_info, build_axis_plan, checked_shape_elems, iterate_buckets_outer,
-    parse_outer_axes, read_outer_with_reader, read_outer_with_threads, row_major_strides_checked,
-    AxisSelection,
+    parse_outer_axes, read_outer_with_reader, row_major_strides_checked, AxisSelection,
 };
 use crate::planner::{multifile_plan_to_dict, policy_from_py_opt, PlannedSession};
 use crate::{
@@ -1023,6 +1022,7 @@ impl MfNcStore {
                     &out_shape,
                     chunk_shape.as_deref(),
                     Some(self.flat_threads.max(1)),
+                    self.plan.io_concurrency,
                     |sl| file.read_char_slice(&full_path, sl),
                 )?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
@@ -1082,6 +1082,7 @@ impl MfNcStore {
                 &local_shape,
                 cs.as_deref(),
                 Some(self.flat_threads.max(1)),
+                self.plan.io_concurrency,
                 |sl| read_fn(&file, full_path, sl),
             )?;
             if let Some(c_ax) = out_c_ax {
@@ -1290,7 +1291,12 @@ impl MfNcStore {
                                 cov[out_pos] = true;
                             }
                         }
-                        if !ctx.may_use_pipeline {
+                        if !ctx.may_use_pipeline
+                            && self.plan.io_prefetch_bytes > 0
+                            && self.plan.storage_medium
+                                != netcdf_reader::StorageMedium::TapeOrOffline
+                            && self.plan.io_concurrency.is_none_or(|c| c > 1)
+                        {
                             plan.prefetch_all(&dataset);
                         }
                         let job_idx = jobs.len();
@@ -1697,29 +1703,33 @@ impl MfNcStore {
         out_shape: &[usize],
     ) -> PyResult<Py<PyAny>>
     where
-        T: NcReadable + ScatterScalar + Default + Send + Sync + numpy::Element,
+        T: NcReadable + ScatterScalar + Copy + Default + Send + Sync + numpy::Element,
     {
         let threads = self.flat_threads.max(1);
-        let reader = |sl: &NcSliceInfo, t: Option<usize>| {
-            let eff_t = t.unwrap_or(1);
-            netcdf_planner::run_with_resolved(Some(eff_t), || {
-                if eff_t > 1 {
-                    file.read_variable_slice_parallel::<T>(full_path, sl)
-                } else {
-                    file.read_variable_slice::<T>(full_path, sl)
-                }
-            })
-        };
-        let arr = read_outer_with_threads(
+        let decoupled_cfg = self
+            .plan
+            .io_concurrency
+            .map(|c| c.max(1))
+            .filter(|&c| c < threads)
+            .map(|c| (c, threads, self.plan.io_prefetch_bytes));
+        let single_runs = AtomicU64::new(0);
+        let res = crate::indexing::read_outer_typed_with_io::<T>(
             py,
+            file.file_arc(),
+            full_path.to_string(),
             axes,
             out_shape,
             chunk_shape,
             Some(threads),
-            self.plan.io_concurrency,
-            &reader,
+            decoupled_cfg,
+            Some(&single_runs),
         )?;
-        Ok(arr.into_pyarray(py).into_any().unbind())
+        let runs = single_runs.load(Ordering::Relaxed);
+        if runs > 0 {
+            let mut tel = lock_unpoisoned(&self.telemetry);
+            tel.decoupled_pipeline_runs = tel.decoupled_pipeline_runs.saturating_add(runs);
+        }
+        Ok(res)
     }
 }
 
@@ -2009,12 +2019,7 @@ impl MfNcStore {
                     "Detected tape/offline storage medium; serializing metadata scans (scan_workers=1) and forcing sequential I/O (io_concurrency={cap})."
                 );
                 plan.warnings.push(msg.clone());
-                PyErr::warn(
-                    py,
-                    &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(),
-                    &std::ffi::CString::new(msg).unwrap_or_default(),
-                    1,
-                )?;
+                crate::emit_runtime_warning(py, &msg)?;
             }
         } else if plan.io_concurrency.is_none() {
             let fs_kind = if any_network.load(Ordering::Relaxed) {
@@ -2340,6 +2345,8 @@ impl MfNcStore {
             max_coalesced_bytes,
             max_memory_bytes,
             use_parallel_decode,
+            Some(self.flat_threads.max(1)),
+            self.plan.io_concurrency,
         )
     }
 

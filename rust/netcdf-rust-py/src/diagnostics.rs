@@ -35,9 +35,7 @@ fn backend_info<'py>(py: Python<'py>) -> PyResult<Py<PyDict>> {
     let features = PyList::new(py, ["netcdf4", "rayon", "cf", "remote", "cdl", "ops"])?;
     d.set_item("features", features)?;
 
-    let default_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let default_threads = netcdf_planner::effective_parallelism();
     d.set_item("default_threads", default_threads)?;
 
     let filters = PyList::empty(py);

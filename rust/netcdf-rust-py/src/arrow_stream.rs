@@ -1209,6 +1209,35 @@ impl ArrowBatchProducer for GridProducer {
         };
         let outer_len = end - start;
 
+        if self.slab_shape.is_empty() {
+            let sel = NcSliceInfo {
+                selections: Vec::new(),
+            };
+            let mut columns = Vec::with_capacity(self.var_specs.len());
+            for (full_path, var, coding) in &self.var_specs {
+                columns.push(read_variable_arrow_slice(
+                    &self.file,
+                    full_path,
+                    var,
+                    &sel,
+                    coding,
+                    self.nan_as_null,
+                )?);
+            }
+            let batch = OwnedArrowArray::struct_batch(
+                match &self.schema.dtype {
+                    ArrowType::Struct(fields) => fields.clone(),
+                    _ => Vec::new(),
+                },
+                columns,
+            );
+            if let Ok(mut st) = self.stats.lock() {
+                st.read_windows = st.read_windows.saturating_add(1);
+                st.rows_emitted = st.rows_emitted.saturating_add(batch.length);
+            }
+            return Ok(Some(batch));
+        }
+
         let mut batch_shape = self.slab_shape.clone();
         batch_shape[0] = outer_len;
         let mut columns = Vec::with_capacity(self.coord_specs.len() + self.var_specs.len());
@@ -1571,6 +1600,17 @@ impl ArrowBatchProducer for GeometryProducer {
     }
 }
 
+fn is_unsupported_arrow_dtype(dtype: &NcType) -> bool {
+    matches!(
+        dtype,
+        NcType::Enum { .. }
+            | NcType::Compound { .. }
+            | NcType::Opaque { .. }
+            | NcType::Array { .. }
+            | NcType::VLen { .. }
+    )
+}
+
 fn build_grid_producer(
     file: Arc<NcFile>,
     group: &NcGroup,
@@ -1579,34 +1619,37 @@ fn build_grid_producer(
     stats: Arc<Mutex<PushdownStats>>,
 ) -> Result<Box<dyn ArrowBatchProducer>, String> {
     let dim_names_set: HashSet<&str> = group.dimensions.iter().map(|d| d.name.as_str()).collect();
-    let req_set: Option<HashSet<&str>> = cfg
-        .variables
-        .as_ref()
-        .map(|vs| vs.iter().map(String::as_str).collect());
+    let has_explicit_vars = cfg.variables.is_some();
 
     let mut data_vars: Vec<NcVariable> = Vec::new();
-    for v in &group.variables {
-        if let Some(ref req) = req_set {
-            if req.contains(v.name.as_str()) {
+    if let Some(ref req) = cfg.variables {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for name in req {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let Some(v) = group.variables.iter().find(|v| v.name == *name) else {
+                return Err(format!(
+                    "variable '{name}' not found in group '{}'",
+                    cfg.group_path
+                ));
+            };
+            if is_unsupported_arrow_dtype(&v.dtype) {
+                return Err(format!(
+                    "variable '{}' has unsupported NetCDF dtype {:?} for Arrow export",
+                    v.name, v.dtype
+                ));
+            }
+            data_vars.push(v.clone());
+        }
+    } else {
+        for v in &group.variables {
+            let is_coord = v.ndim() == 1
+                && dim_names_set.contains(v.name.as_str())
+                && v.dimensions[0].name == v.name;
+            if !is_coord && v.ndim() > 0 && !is_unsupported_arrow_dtype(&v.dtype) {
                 data_vars.push(v.clone());
             }
-            continue;
-        }
-        let is_coord = v.ndim() == 1
-            && dim_names_set.contains(v.name.as_str())
-            && v.dimensions[0].name == v.name;
-        if !is_coord
-            && v.ndim() > 0
-            && !matches!(
-                v.dtype,
-                NcType::Enum { .. }
-                    | NcType::Compound { .. }
-                    | NcType::Opaque { .. }
-                    | NcType::Array { .. }
-                    | NcType::VLen { .. }
-            )
-        {
-            data_vars.push(v.clone());
         }
     }
     if data_vars.is_empty() {
@@ -1629,7 +1672,7 @@ fn build_grid_producer(
         let vdims: Vec<String> = v.dimensions.iter().map(|d| d.name.clone()).collect();
         if vdims == primary_dims {
             aligned_vars.push(v);
-        } else if req_set.is_some() {
+        } else if has_explicit_vars {
             return Err(format!(
                 "variable '{}' has dimensions {vdims:?}, incompatible with primary dimensions {primary_dims:?}",
                 v.name
@@ -1695,19 +1738,28 @@ fn build_grid_producer(
         .iter()
         .map(|&(s, e)| e.saturating_sub(s))
         .collect();
-    let outer_match = axis_matches[0].clone();
-    let outer_total = full_shape[0];
+    let is_scalar = full_shape.is_empty();
+    let outer_match = if is_scalar {
+        AxisMatch::Contiguous(0, 1)
+    } else {
+        axis_matches[0].clone()
+    };
+    let outer_total = if is_scalar { 1 } else { full_shape[0] };
     let row_bytes_est: usize = aligned_vars
         .iter()
         .map(|v| v.dtype.size().unwrap_or(8))
         .sum::<usize>()
         .saturating_add(primary_dims.len().saturating_mul(8))
         .max(1);
-    let inner_elems: usize = read_slab_shape[1..]
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .unwrap_or(1)
-        .max(1);
+    let inner_elems: usize = if is_scalar {
+        1
+    } else {
+        read_slab_shape[1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .unwrap_or(1)
+            .max(1)
+    };
     let max_rows = if let Some(mem) = cfg.max_mem_bytes {
         (mem / row_bytes_est)
             .max(inner_elems)
@@ -1715,9 +1767,13 @@ fn build_grid_producer(
     } else {
         cfg.row_group_rows
     };
-    let outer_step = (max_rows / inner_elems).max(1);
+    let outer_step = if is_scalar {
+        1
+    } else {
+        (max_rows / inner_elems).max(1)
+    };
     let total_windows = outer_total.div_ceil(outer_step);
-    let empty = slab_shape.contains(&0) || outer_match.is_empty();
+    let empty = !is_scalar && (slab_shape.contains(&0) || outer_match.is_empty());
     let read_windows_est = if empty {
         0
     } else {

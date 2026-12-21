@@ -594,6 +594,18 @@ pub(crate) fn row_major_strides_checked(shape: &[usize]) -> PyResult<Vec<usize>>
     Ok(strides)
 }
 
+pub(crate) fn cap_threads_by_io(threads: Option<usize>, io_cap: Option<usize>) -> Option<usize> {
+    match io_cap {
+        Some(cap) => {
+            let base = threads
+                .or_else(netcdf_planner::current_scoped_threads)
+                .unwrap_or_else(netcdf_planner::effective_parallelism);
+            Some(base.min(cap.max(1)).max(1))
+        }
+        None => threads,
+    }
+}
+
 fn bucket_worker_count(total: usize, threads: Option<usize>, io_cap: Option<usize>) -> usize {
     let eff = threads.or_else(netcdf_planner::current_scoped_threads);
     if total <= 1 || eff == Some(1) {
@@ -718,7 +730,7 @@ pub(crate) fn iterate_buckets_outer<T: ScatterScalar + Send>(
     threads: Option<usize>,
     read_slab: &(dyn Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Sync),
 ) -> PyResult<()> {
-    iterate_buckets_outer_with_threads(plans, out, threads, None, &|sel, t| {
+    iterate_buckets_outer_with_threads(plans, out, threads, None, threads, &|sel, t| {
         netcdf_planner::run_with_resolved(t, || read_slab(sel))
     })
 }
@@ -800,6 +812,7 @@ fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
     out: &mut ArrayD<T>,
     threads: Option<usize>,
     io_cap: Option<usize>,
+    io_threads: Option<usize>,
     read_slab: &SlabReader<'_, T>,
 ) -> PyResult<()> {
     let (jobs, kept_count) = build_outer_bucket_jobs(plans)?;
@@ -810,7 +823,7 @@ fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
     for job_batch in jobs.chunks(batch_size) {
         sels.clear();
         sels.extend(job_batch.iter().map(|j| j.sel.clone()));
-        let slabs = fetch_slabs_bounded(&sels, workers, read_slab, threads)?;
+        let slabs = fetch_slabs_bounded(&sels, workers, read_slab, io_threads)?;
         for (job, slab) in job_batch.iter().zip(slabs) {
             if let (Some(slab_slice), Some(out_slice)) = (slab.as_slice(), out.as_slice_mut()) {
                 let slab_strides = row_major_strides(slab.shape());
@@ -849,6 +862,7 @@ pub(crate) fn read_outer_with_reader<'py, T>(
     out_shape: &[usize],
     chunk_shape: Option<&[u64]>,
     threads: Option<usize>,
+    io_cap: Option<usize>,
     read_slab: impl Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Send + Sync,
 ) -> PyResult<ArrayD<T>>
 where
@@ -860,7 +874,7 @@ where
         out_shape,
         chunk_shape,
         threads,
-        None,
+        io_cap,
         &|sel, t| netcdf_planner::run_with_resolved(t, || read_slab(sel)),
     )
 }
@@ -878,12 +892,47 @@ pub(crate) fn read_outer_with_threads<'py, T>(
 where
     T: ScatterScalar + Default + Send,
 {
+    read_outer_with_mode(
+        py,
+        axes,
+        out_shape,
+        chunk_shape,
+        threads,
+        io_cap,
+        false,
+        read_slab,
+    )
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared outer-slice dispatcher distinguishing coupled vs decoupled slab readers"
+)]
+fn read_outer_with_mode<'py, T>(
+    py: Python<'py>,
+    axes: &[AxisSelection],
+    out_shape: &[usize],
+    chunk_shape: Option<&[u64]>,
+    threads: Option<usize>,
+    io_cap: Option<usize>,
+    allow_decoupled: bool,
+    read_slab: &SlabReader<'_, T>,
+) -> PyResult<ArrayD<T>>
+where
+    T: ScatterScalar + Default + Send,
+{
     if out_shape.contains(&0) {
         return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
     }
+    let io_threads = if allow_decoupled {
+        threads
+    } else {
+        cap_threads_by_io(threads, io_cap)
+    };
     if let Some((slice_info, rev_axes)) = basic_slice_info(axes) {
-        let mut arr =
-            detach_scoped(py, threads, || read_slab(&slice_info, threads)).map_err(nc_err_to_py)?;
+        let mut arr = detach_scoped(py, io_threads, || read_slab(&slice_info, io_threads))
+            .map_err(nc_err_to_py)?;
         for ax in rev_axes {
             reverse_axis_in_place(&mut arr, ax);
         }
@@ -893,7 +942,7 @@ where
     let plans = build_outer_axis_plans(axes, chunk_shape)?;
     let mut out = ArrayD::<T>::default(IxDyn(out_shape));
     detach_scoped(py, threads, || {
-        iterate_buckets_outer_with_threads(&plans, &mut out, threads, io_cap, read_slab)
+        iterate_buckets_outer_with_threads(&plans, &mut out, threads, io_cap, io_threads, read_slab)
     })?;
     Ok(out)
 }
@@ -932,7 +981,16 @@ where
         read_slab_generic_with_io::<T>(&file_ref, &path_ref, sel, t, decoupled_cfg, counter)
     };
     let io_cap = decoupled_cfg.map(|(io, _, _)| io);
-    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, io_cap, &reader)?;
+    let arr = read_outer_with_mode(
+        py,
+        axes,
+        out_shape,
+        chunk_shape,
+        threads,
+        io_cap,
+        decoupled_cfg.is_some(),
+        &reader,
+    )?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1207,7 +1265,7 @@ pub(crate) fn read_vectorized_char<'py>(
 ) -> PyResult<Py<PyAny>> {
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;
-    let threads = target.threads;
+    let threads = cap_threads_by_io(target.threads, target.io_cap);
     let reader =
         move |sel: &NcSliceInfo, t: Option<usize>| read_char_slab(&file_ref, &path_ref, sel, t);
     let arr = read_vectorized_with_threads(
@@ -1233,7 +1291,7 @@ pub(crate) fn read_outer_object<'py>(
     }
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
-    let threads = target.threads;
+    let threads = cap_threads_by_io(target.threads, target.io_cap);
     let io_cap = target.io_cap;
     match dtype {
         NcType::String => {
@@ -1285,7 +1343,7 @@ pub(crate) fn read_vectorized_object<'py>(
     }
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
-    let threads = target.threads;
+    let threads = cap_threads_by_io(target.threads, target.io_cap);
     let io_cap = target.io_cap;
     match dtype {
         NcType::String => {

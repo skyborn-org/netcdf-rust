@@ -1081,37 +1081,43 @@ pub(crate) struct Nc4Editor {
 }
 
 impl Nc4Editor {
-    fn with_editor<R>(
+    fn with_editor_detached<R: Send>(
         &self,
-        f: impl FnOnce(&mut Nc4Appender<File>, &mut BTreeMap<String, QuantizeState>) -> PyResult<R>,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Nc4Appender<File>, &mut BTreeMap<String, QuantizeState>) -> PyResult<R>
+            + Send,
     ) -> PyResult<R> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
-        let EditorInner {
-            appender,
-            quantized,
-        } = &mut *guard;
-        let app = appender
-            .as_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("Nc4Editor is closed"))?;
-        f(app, quantized)
+        crate::ffi_detach::detach_serial(py, || {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
+            let EditorInner {
+                appender,
+                quantized,
+            } = &mut *guard;
+            let app = appender
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("Nc4Editor is closed"))?;
+            f(app, quantized)
+        })
     }
 
-    fn with_appender<R>(
+    fn with_appender_detached<R: Send>(
         &self,
-        f: impl FnOnce(&mut Nc4Appender<File>) -> PyResult<R>,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Nc4Appender<File>) -> PyResult<R> + Send,
     ) -> PyResult<R> {
-        self.with_editor(|app, _q| f(app))
+        self.with_editor_detached(py, |app, _q| f(app))
     }
 }
 
 #[pymethods]
 impl Nc4Editor {
     #[staticmethod]
-    fn open(path: &str) -> PyResult<Self> {
-        let app = Nc4Appender::open_path(path).map_err(writer_err_to_py)?;
+    fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
+        let app = crate::ffi_detach::detach_serial(py, || Nc4Appender::open_path(path))
+            .map_err(writer_err_to_py)?;
         Ok(Self {
             inner: Mutex::new(EditorInner {
                 appender: Some(app),
@@ -1120,13 +1126,19 @@ impl Nc4Editor {
         })
     }
 
-    fn create_group(&self, path: &str) -> PyResult<()> {
-        self.with_appender(|app| app.create_group(path).map_err(writer_err_to_py))
+    fn create_group(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        self.with_appender_detached(py, |app| app.create_group(path).map_err(writer_err_to_py))
     }
 
     #[pyo3(signature = (name, size, is_unlimited=false))]
-    fn add_dimension(&self, name: &str, size: u64, is_unlimited: bool) -> PyResult<()> {
-        self.with_appender(|app| {
+    fn add_dimension(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        size: u64,
+        is_unlimited: bool,
+    ) -> PyResult<()> {
+        self.with_appender_detached(py, |app| {
             app.add_dimension(name, size, is_unlimited)
                 .map_err(writer_err_to_py)
         })
@@ -1159,6 +1171,7 @@ impl Nc4Editor {
     )]
     fn add_variable(
         &self,
+        py: Python<'_>,
         name: &str,
         dim_names: Vec<String>,
         dtype_spec: &Bound<'_, PyAny>,
@@ -1252,7 +1265,7 @@ impl Nc4Editor {
             attributes: parsed_attrs,
         };
         let qkey = name.trim_matches('/').to_string();
-        self.with_editor(|app, quantized| {
+        self.with_editor_detached(py, move |app, quantized| {
             app.add_variable_raw_le_with_options(
                 &spec,
                 init_bytes.as_deref(),
@@ -1269,6 +1282,7 @@ impl Nc4Editor {
 
     fn write_region(
         &self,
+        py: Python<'_>,
         name: &str,
         dtype_spec: &Bound<'_, PyAny>,
         origin: Vec<u64>,
@@ -1277,7 +1291,7 @@ impl Nc4Editor {
     ) -> PyResult<()> {
         let dtype = parse_dtype_spec(dtype_spec)?;
         let qkey = name.trim_matches('/').to_string();
-        self.with_editor(|app, quantized| {
+        self.with_editor_detached(py, move |app, quantized| {
             if let Some(st) = quantized.get(&qkey) {
                 st.apply(&mut raw_le_bytes, 0)?;
             }
@@ -1288,6 +1302,7 @@ impl Nc4Editor {
 
     fn write_vlen_region(
         &self,
+        py: Python<'_>,
         name: &str,
         dtype_spec: &Bound<'_, PyAny>,
         origin: Vec<u64>,
@@ -1298,14 +1313,14 @@ impl Nc4Editor {
         match dtype {
             NcType::String => {
                 let strings: Vec<String> = payloads.extract()?;
-                self.with_appender(|app| {
+                self.with_appender_detached(py, move |app| {
                     app.write_string_region(name, &origin, &shape, &strings)
                         .map_err(writer_err_to_py)
                 })
             }
             NcType::VLen { .. } => {
                 let seqs: Vec<Vec<u8>> = payloads.extract()?;
-                self.with_appender(|app| {
+                self.with_appender_detached(py, move |app| {
                     app.write_vlen_region(name, dtype, &origin, &shape, &seqs)
                         .map_err(writer_err_to_py)
                 })
@@ -1316,10 +1331,10 @@ impl Nc4Editor {
         }
     }
 
-    fn rename_dimension(&self, old_name: &str, new_name: &str) -> PyResult<()> {
+    fn rename_dimension(&self, py: Python<'_>, old_name: &str, new_name: &str) -> PyResult<()> {
         let old_key = old_name.trim_matches('/');
         let new_key = new_name.trim_matches('/');
-        self.with_editor(|app, quantized| {
+        self.with_editor_detached(py, |app, quantized| {
             let had_old_var = app.variable_names().iter().any(|v| v == old_key);
             app.rename_dimension(old_name, new_name)
                 .map_err(writer_err_to_py)?;
@@ -1330,10 +1345,10 @@ impl Nc4Editor {
         })
     }
 
-    fn rename_variable(&self, old_path: &str, new_path: &str) -> PyResult<()> {
+    fn rename_variable(&self, py: Python<'_>, old_path: &str, new_path: &str) -> PyResult<()> {
         let old_key = old_path.trim_matches('/');
         let new_key = new_path.trim_matches('/');
-        self.with_editor(|app, quantized| {
+        self.with_editor_detached(py, |app, quantized| {
             app.rename_variable(old_path, new_path)
                 .map_err(writer_err_to_py)?;
             if let Some(st) = quantized.remove(old_key) {
@@ -1343,10 +1358,10 @@ impl Nc4Editor {
         })
     }
 
-    fn rename_group(&self, old_path: &str, new_path: &str) -> PyResult<()> {
+    fn rename_group(&self, py: Python<'_>, old_path: &str, new_path: &str) -> PyResult<()> {
         let old_key = old_path.trim_matches('/');
         let new_key = new_path.trim_matches('/');
-        self.with_editor(|app, quantized| {
+        self.with_editor_detached(py, |app, quantized| {
             app.rename_group(old_path, new_path)
                 .map_err(writer_err_to_py)?;
             rekey_quantized_prefix(quantized, old_key, new_key);
@@ -1355,13 +1370,15 @@ impl Nc4Editor {
     }
 
     fn variable_dtype_spec(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-        let nc_type =
-            self.with_appender(|app| app.variable_nc_type(name).map_err(writer_err_to_py))?;
+        let nc_type = self.with_appender_detached(py, |app| {
+            app.variable_nc_type(name).map_err(writer_err_to_py)
+        })?;
         nc_type_to_py_spec(py, &nc_type)
     }
 
     fn append_along_dim(
         &self,
+        py: Python<'_>,
         dim_name: &str,
         count: u64,
         entries: Vec<(String, Bound<'_, PyAny>, Vec<u8>)>,
@@ -1370,7 +1387,7 @@ impl Nc4Editor {
         for (vname, dt_obj, raw) in entries {
             parsed.push((vname, parse_dtype_spec(&dt_obj)?, raw));
         }
-        self.with_editor(|app, quantized| {
+        self.with_editor_detached(py, move |app, quantized| {
             for (vname, _dt, raw) in &mut parsed {
                 let qkey = vname.trim_matches('/');
                 if let Some(st) = quantized.get(qkey) {
@@ -1389,6 +1406,7 @@ impl Nc4Editor {
     #[pyo3(signature = (path, name, value, dtype_tag=None))]
     fn set_attribute(
         &self,
+        py: Python<'_>,
         path: &str,
         name: &str,
         value: &Bound<'_, PyAny>,
@@ -1396,40 +1414,46 @@ impl Nc4Editor {
     ) -> PyResult<()> {
         let attr = extract_typed_attr(name.to_string(), dtype_tag, value)?;
         let target = Some(path).filter(|p| !p.trim_matches('/').is_empty());
-        self.with_appender(|app| app.set_attribute(target, &attr).map_err(writer_err_to_py))
+        self.with_appender_detached(py, move |app| {
+            app.set_attribute(target, &attr).map_err(writer_err_to_py)
+        })
     }
 
-    fn delete_attribute(&self, path: &str, name: &str) -> PyResult<bool> {
+    fn delete_attribute(&self, py: Python<'_>, path: &str, name: &str) -> PyResult<bool> {
         let target = Some(path).filter(|p| !p.trim_matches('/').is_empty());
-        self.with_appender(|app| app.delete_attribute(target, name).map_err(writer_err_to_py))
+        self.with_appender_detached(py, |app| {
+            app.delete_attribute(target, name).map_err(writer_err_to_py)
+        })
     }
 
-    fn dimension_names(&self) -> PyResult<Vec<String>> {
-        self.with_appender(|app| Ok(app.dimension_names()))
+    fn dimension_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with_appender_detached(py, |app| Ok(app.dimension_names()))
     }
 
-    fn dimension_size(&self, name: &str) -> PyResult<u64> {
-        self.with_appender(|app| app.dimension_size(name).map_err(writer_err_to_py))
+    fn dimension_size(&self, py: Python<'_>, name: &str) -> PyResult<u64> {
+        self.with_appender_detached(py, |app| app.dimension_size(name).map_err(writer_err_to_py))
     }
 
-    fn variable_names(&self) -> PyResult<Vec<String>> {
-        self.with_appender(|app| Ok(app.variable_names()))
+    fn variable_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with_appender_detached(py, |app| Ok(app.variable_names()))
     }
 
-    fn variable_shape(&self, name: &str) -> PyResult<Vec<u64>> {
-        self.with_appender(|app| app.variable_shape(name).map_err(writer_err_to_py))
+    fn variable_shape(&self, py: Python<'_>, name: &str) -> PyResult<Vec<u64>> {
+        self.with_appender_detached(py, |app| app.variable_shape(name).map_err(writer_err_to_py))
     }
 
-    fn close(&self) -> PyResult<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
-        guard.quantized.clear();
-        if let Some(app) = guard.appender.take() {
-            let _ = app.finish().map_err(writer_err_to_py)?;
-        }
-        Ok(())
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        crate::ffi_detach::detach_serial(py, || {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
+            guard.quantized.clear();
+            if let Some(app) = guard.appender.take() {
+                let _ = app.finish().map_err(writer_err_to_py)?;
+            }
+            Ok(())
+        })
     }
 }
 
