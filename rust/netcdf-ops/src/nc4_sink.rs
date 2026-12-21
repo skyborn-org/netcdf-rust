@@ -42,6 +42,7 @@ pub(crate) struct Nc4SinkBuilder {
     pub(crate) root_attrs: Vec<NcAttribute>,
     pub(crate) group_attrs: Vec<(String, Vec<NcAttribute>)>,
     pub(crate) file_space: FileSpaceStrategy,
+    raw_var_attrs: std::collections::BTreeMap<usize, Vec<AttributeBuilder>>,
 }
 
 impl Nc4SinkBuilder {
@@ -53,7 +54,12 @@ impl Nc4SinkBuilder {
             root_attrs: Vec::new(),
             group_attrs: Vec::new(),
             file_space: FileSpaceStrategy::Default,
+            raw_var_attrs: std::collections::BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn add_var_raw_attr(&mut self, var_id: usize, attr: AttributeBuilder) {
+        self.raw_var_attrs.entry(var_id).or_default().push(attr);
     }
 
     pub(crate) fn with_file_space(mut self, file_space: FileSpaceStrategy) -> Self {
@@ -273,8 +279,19 @@ impl Nc4SinkBuilder {
                 ));
             }
 
+            let raw_extras = self
+                .raw_var_attrs
+                .get(&vidx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             for attr in copy_user_attrs(&var.attributes) {
+                if raw_extras.iter().any(|r| r.name() == attr.name) {
+                    continue;
+                }
                 def = def.attribute(nc_attr_to_h5(&attr)?);
+            }
+            for raw_attr in raw_extras {
+                def = def.attribute(raw_attr.clone());
             }
 
             var_names.push(h5_var_paths[vidx].clone());

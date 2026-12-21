@@ -1,7 +1,14 @@
 //! Unified NCZarr v2, Zarr v2, and Zarr v3 metadata model.
 
+pub mod geozarr;
 pub mod v2;
 pub mod v3;
+
+pub use geozarr::{
+    GeoZarrDiagnostic, GeoZarrMetadata, MultiscaleLayoutEntry, MultiscaleTransform,
+    MultiscalesMetadata, ProjMetadata, SpatialMetadata, ZarrConventionEntry,
+    GEOZARR_MULTISCALES_UUID, GEOZARR_PROJ_UUID, GEOZARR_SPATIAL_UUID,
+};
 
 use crate::codec::CodecSpec;
 use crate::dtype::{Endian, ZarrDType};

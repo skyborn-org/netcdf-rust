@@ -29,6 +29,7 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 
 pub mod alignment;
 mod append;
+pub mod datatypes;
 pub mod dense;
 pub mod file_space;
 mod filters;
@@ -48,6 +49,11 @@ pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentH
 pub use append::{
     AppenderOptions, ExistingAttribute, ExistingDatasetInfo, Hdf5Appender,
     SB_CONSISTENCY_SWMR_WRITE_ACCESS, SB_CONSISTENCY_WRITE_ACCESS,
+};
+pub use datatypes::{
+    bfloat16_datatype, complex_compound_datatype, complex_datatype, encode_bf16_slice,
+    encode_complex128_slice, encode_complex64_slice, encode_f16_slice, encode_u16_bits_slice,
+    ieee_float16_datatype, swap_component_bytes_in_place,
 };
 pub use dense::{
     DenseStorageConfig, DEFAULT_BTREE_V2_NODE_SIZE, DEFAULT_FRHP_MAX_DIRECT_BLOCK_SIZE,

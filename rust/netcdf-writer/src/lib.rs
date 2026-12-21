@@ -2251,7 +2251,13 @@ impl NcFileBuilder {
                     || (variable.storage.endianness == NcEndianness::Native
                         && cfg!(target_endian = "big"))
                 {
-                    convert_classic_be_data_to_hdf5_le(&variable.dtype, &fill_bytes)?
+                    if matches!(variable.dtype, NcType::Compound { .. }) {
+                        let mut swapped = fill_bytes.clone();
+                        swap_compound_bytes_in_place(&variable.dtype, &mut swapped)?;
+                        swapped
+                    } else {
+                        convert_classic_be_data_to_hdf5_le(&variable.dtype, &fill_bytes)?
+                    }
                 } else {
                     fill_bytes
                 };
@@ -6157,10 +6163,83 @@ pub(crate) fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result
         .ok_or_else(|| Error::InvalidDefinition(format!("{context} overflow")))
 }
 
+#[cfg(feature = "netcdf4")]
+pub(crate) fn swap_compound_bytes_in_place(dtype: &NcType, bytes: &mut [u8]) -> Result<()> {
+    match dtype {
+        NcType::Byte
+        | NcType::UByte
+        | NcType::Char
+        | NcType::String
+        | NcType::VLen { .. }
+        | NcType::Opaque { .. } => Ok(()),
+        NcType::Short | NcType::UShort => {
+            netcdf_core::byteswap::swap_endian_in_place(bytes, 2);
+            Ok(())
+        }
+        NcType::Int | NcType::UInt | NcType::Float => {
+            netcdf_core::byteswap::swap_endian_in_place(bytes, 4);
+            Ok(())
+        }
+        NcType::Int64 | NcType::UInt64 | NcType::Double => {
+            netcdf_core::byteswap::swap_endian_in_place(bytes, 8);
+            Ok(())
+        }
+        NcType::Enum { base, .. } | NcType::Array { base, .. } => {
+            swap_compound_bytes_in_place(base, bytes)
+        }
+        NcType::Compound { size, fields } => {
+            let elem_size = *size as usize;
+            if elem_size == 0 || bytes.len() % elem_size != 0 {
+                return Err(Error::InvalidDefinition(format!(
+                    "compound buffer length {} is not divisible by size {elem_size}",
+                    bytes.len()
+                )));
+            }
+            for elem in bytes.chunks_exact_mut(elem_size) {
+                for field in fields {
+                    let foff = usize::try_from(field.offset).map_err(|_| {
+                        Error::InvalidDefinition("compound field offset overflows usize".into())
+                    })?;
+                    let fsize = field.dtype.size()?;
+                    let fend = foff.checked_add(fsize).ok_or_else(|| {
+                        Error::InvalidDefinition("compound field end overflows usize".into())
+                    })?;
+                    let slice = elem.get_mut(foff..fend).ok_or_else(|| {
+                        Error::InvalidDefinition(format!(
+                            "compound field '{}' exceeds element size {elem_size}",
+                            field.name
+                        ))
+                    })?;
+                    swap_compound_bytes_in_place(&field.dtype, slice)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn fill_value_from_attr(
     dtype: &NcType,
     value: &NcAttrValue,
 ) -> Result<VariableFillValue> {
+    #[cfg(feature = "netcdf4")]
+    if let (
+        NcType::Compound { size, .. },
+        NcAttrValue::UserDefined {
+            dtype: attr_dt,
+            values,
+        },
+    ) = (dtype, value)
+    {
+        if attr_dt == dtype && values.len() == 1 {
+            let mut hdf5_bytes = Vec::with_capacity(*size as usize);
+            encode_nc_value_le(dtype, &values[0], &mut hdf5_bytes)?;
+            return Ok(VariableFillValue {
+                classic_bytes: Vec::new(),
+                hdf5_bytes,
+            });
+        }
+    }
     let (classic_bytes, hdf5_bytes) = match (dtype, value) {
         (NcType::Byte, NcAttrValue::Bytes(v)) if v.len() == 1 => {
             (vec![v[0] as u8], vec![v[0] as u8])

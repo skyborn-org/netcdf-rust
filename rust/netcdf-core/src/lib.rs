@@ -200,6 +200,65 @@ pub struct NcEnumMember {
     pub value: NcIntegerValue,
 }
 
+/// Canonical `{ r, i }` NetCDF-4 compound type for IEEE `complex64` values,
+/// matching `h5py` / `netCDF4-python` and `netcdf_reader::complex_compound_kind`.
+pub fn nc_complex64_type() -> NcType {
+    NcType::Compound {
+        size: 8,
+        fields: vec![
+            NcCompoundField {
+                name: "r".to_string(),
+                offset: 0,
+                dtype: NcType::Float,
+            },
+            NcCompoundField {
+                name: "i".to_string(),
+                offset: 4,
+                dtype: NcType::Float,
+            },
+        ],
+    }
+}
+
+/// Canonical `{ r, i }` NetCDF-4 compound type for IEEE `complex128` values,
+/// matching `h5py` / `netCDF4-python` and `netcdf_reader::complex_compound_kind`.
+pub fn nc_complex128_type() -> NcType {
+    NcType::Compound {
+        size: 16,
+        fields: vec![
+            NcCompoundField {
+                name: "r".to_string(),
+                offset: 0,
+                dtype: NcType::Double,
+            },
+            NcCompoundField {
+                name: "i".to_string(),
+                offset: 8,
+                dtype: NcType::Double,
+            },
+        ],
+    }
+}
+
+/// Return the component byte width (`4` or `8`) when `dtype` is a canonical
+/// `{ r, i }` complex compound type.
+pub fn complex_compound_component_size(dtype: &NcType) -> Option<u8> {
+    let NcType::Compound { size, fields } = dtype else {
+        return None;
+    };
+    let [r, i] = fields.as_slice() else {
+        return None;
+    };
+    if r.name != "r" || i.name != "i" {
+        return None;
+    }
+    match (*size, r.offset, i.offset, &r.dtype, &i.dtype) {
+        (8, 0, 4, NcType::Float, NcType::Float) => Some(4),
+        (16, 0, 8, NcType::Double, NcType::Double) => Some(8),
+        _ => None,
+    }
+}
+
 /// NetCDF data types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NcType {
