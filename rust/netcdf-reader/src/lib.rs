@@ -68,12 +68,12 @@ pub use hdf5_reader::storage::DynStorage;
 pub use hdf5_reader::SecurityLimits;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
-    block_on, normalize_logical_block_size, plan_coalesced_ranges, run_bounded_prefetch_pipeline,
-    scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage, AsyncRangeRequestStorage,
-    AsyncStorage, AsyncToSyncStorage, BlockCacheStats, BlockCacheStorage, BoundedJoin, BoxFuture,
-    BytesStorage, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats, ChunkManifest,
-    ChunkSlicePlan, CoalescePolicy, CoalescedGroup, CoalescedSlice, Dataset, DatasetChunk,
-    DatasetChunkIterator, DirectFileStorage, DynAsyncStorage, ExternalFileResolver,
+    block_on, decoupled_coalesce_bounds, normalize_logical_block_size, plan_coalesced_ranges,
+    run_bounded_prefetch_pipeline, scatter_coalesced_group, spawn_async, AsyncBlockCacheStorage,
+    AsyncRangeRequestStorage, AsyncStorage, AsyncToSyncStorage, BlockCacheStats, BlockCacheStorage,
+    BoundedJoin, BoxFuture, BytesStorage, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats,
+    ChunkManifest, ChunkSlicePlan, CoalescePolicy, CoalescedGroup, CoalescedSlice, Dataset,
+    DatasetChunk, DatasetChunkIterator, DirectFileStorage, DynAsyncStorage, ExternalFileResolver,
     ExternalLinkResolver, FileStorage, FilesystemExternalFileResolver,
     FilesystemExternalLinkResolver, HeaderCacheStats, ManifestLayout, PrefetchedSpan,
     RangeRequestStorage, Storage, StorageBuffer, SyncToAsyncStorage, ZarrCodec, ZarrCodecValue,
@@ -82,9 +82,10 @@ pub use hdf5_reader::{
     DEFAULT_MIN_AUTO_CACHE_SLOTS,
 };
 pub use io_guard::{
-    global_registry, AccessMode, CacheAdvice, ConsistencyPolicy, FileAccessLease,
-    FileAccessRegistry, FileId, FileLockingMode, FileOpenPolicy, FileSnapshot, FilesystemKind,
-    GuardError, IoRetryPolicy, ResolvedStorageKind,
+    detect_storage_medium, global_registry, recommend_io_concurrency_for_medium, AccessMode,
+    CacheAdvice, ConsistencyPolicy, FileAccessLease, FileAccessRegistry, FileId, FileLockingMode,
+    FileOpenPolicy, FileSnapshot, FilesystemKind, GuardError, IoRetryPolicy, OfflineStoragePolicy,
+    ResolvedStorageKind, StorageMedium,
 };
 pub use manifest::{NcChunkManifest, NcManifestChunk, NcManifestFilter, NcManifestLayout};
 #[cfg(feature = "netcdf4")]
@@ -1505,6 +1506,33 @@ impl NcFile {
         }
     }
 
+    /// Read a slice (hyperslab) through the bounded I/O-CPU decoupled prefetch
+    /// pipeline when backed by NetCDF-4 multi-span chunks and
+    /// `io_concurrency < compute_threads`.
+    pub fn read_variable_slice_decoupled<T: NcReadable + Copy + Send + Sync>(
+        &self,
+        name: &str,
+        selection: &NcSliceInfo,
+        io_concurrency: usize,
+        compute_threads: usize,
+        max_prefetch_bytes: usize,
+    ) -> Result<(ArrayD<T>, bool)> {
+        match &self.inner {
+            NcFileInner::Classic(c) => {
+                let _ = (io_concurrency, compute_threads, max_prefetch_bytes);
+                Ok((c.read_variable_slice::<T>(name, selection)?, false))
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => Ok(n.read_variable_slice_decoupled::<T>(
+                name,
+                selection,
+                io_concurrency,
+                compute_threads,
+                max_prefetch_bytes,
+            )?),
+        }
+    }
+
     /// Read a slice (hyperslab) using chunk-level parallelism when available.
     ///
     /// For NetCDF-4 chunked datasets, overlapping chunks are decompressed in
@@ -2625,6 +2653,15 @@ impl NcFile {
         }
     }
 
+    /// Classified physical or archival storage medium backing this file.
+    pub fn storage_medium(&self) -> StorageMedium {
+        match &self.inner {
+            NcFileInner::Classic(c) => c.storage_medium(),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.storage_medium(),
+        }
+    }
+
     /// Cached OS hint indicating whether the backing block device is rotational.
     pub fn is_rotational_device(&self) -> Option<bool> {
         match &self.inner {
@@ -2707,6 +2744,16 @@ impl NcFile {
 
     /// Open a NetCDF file with custom options.
     pub fn open_with_options(path: impl AsRef<Path>, options: NcOpenOptions) -> Result<Self> {
+        Self::open_with_offline_policy(path, options, OfflineStoragePolicy::Sequential)
+    }
+
+    /// Open a NetCDF file enforcing `offline_policy` before reading header or
+    /// payload bytes on detected tape/HSM offline stubs.
+    pub fn open_with_offline_policy(
+        path: impl AsRef<Path>,
+        mut options: NcOpenOptions,
+        offline_policy: OfflineStoragePolicy,
+    ) -> Result<Self> {
         let path_ref = path.as_ref();
         #[cfg(feature = "archive")]
         let (resolved_path, resolved_member) = if options.archive_member.is_some() {
@@ -2724,8 +2771,20 @@ impl NcFile {
         let path = resolved_path.as_path();
         #[cfg(not(feature = "archive"))]
         let path = path_ref;
-        let file_policy = options.file_open_policy();
         let mut file = io_guard::open_file_with_retry(path, options.retry_policy)?;
+        if io_guard::detect_storage_medium(&file, Some(path)) == StorageMedium::TapeOrOffline {
+            if offline_policy == OfflineStoragePolicy::FailFast {
+                return Err(Error::Guard(GuardError::OfflineStorageRejected {
+                    path: io_guard::display_clean_path(path),
+                    medium: StorageMedium::TapeOrOffline.as_str(),
+                }));
+            }
+            if options.cache_advice != CacheAdvice::StreamEvict {
+                options.cache_advice = CacheAdvice::Sequential;
+                io_guard::apply_file_open_advice(&file, CacheAdvice::Sequential);
+            }
+        }
+        let file_policy = options.file_open_policy();
         let (magic, n) = read_magic_prefix(&mut file)?;
         let len = file.metadata()?.len();
         #[cfg(feature = "archive")]

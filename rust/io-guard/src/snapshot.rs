@@ -27,6 +27,20 @@ pub struct OpenMetadata {
     pub size: u64,
 }
 
+/// Platform-specific raw metadata bits captured alongside [`OpenMetadata`] from
+/// the same `fstat` / `GetFileInformationByHandle` call (zero extra syscalls).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StorageProbeMeta {
+    #[cfg(target_os = "linux")]
+    pub(crate) blocks: u64,
+    #[cfg(target_os = "macos")]
+    pub(crate) bsd_flags: u32,
+    #[cfg(target_os = "windows")]
+    pub(crate) file_attributes: u32,
+    #[cfg(target_os = "windows")]
+    pub(crate) volume_serial_number: u32,
+}
+
 impl FileSnapshot {
     /// Capture a snapshot from an already-open [`File`] using a single metadata call.
     pub fn from_file(file: &File) -> io::Result<Self> {
@@ -69,6 +83,14 @@ impl FileSnapshot {
 /// Capture [`OpenMetadata`] from an open [`File`] using a single `fstat` /
 /// `GetFileInformationByHandle` call whenever supported by the OS.
 pub fn read_open_metadata(file: &File, fallback_path: Option<&Path>) -> io::Result<OpenMetadata> {
+    Ok(read_open_metadata_with_probe(file, fallback_path)?.0)
+}
+
+/// Capture [`OpenMetadata`] plus raw OS storage-medium flags from one metadata call.
+pub(crate) fn read_open_metadata_with_probe(
+    file: &File,
+    fallback_path: Option<&Path>,
+) -> io::Result<(OpenMetadata, StorageProbeMeta)> {
     #[cfg(unix)]
     {
         let _ = fallback_path;
@@ -80,7 +102,10 @@ pub fn read_open_metadata(file: &File, fallback_path: Option<&Path>) -> io::Resu
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
-        generic_open_metadata(file, fallback_path)
+        Ok((
+            generic_open_metadata(file, fallback_path)?,
+            StorageProbeMeta::default(),
+        ))
     }
 }
 
@@ -91,7 +116,7 @@ pub fn check_snapshot(file: &File, expected: &FileSnapshot, path: &str) -> Resul
 }
 
 #[cfg(unix)]
-fn unix_open_metadata(file: &File) -> io::Result<OpenMetadata> {
+fn unix_open_metadata(file: &File) -> io::Result<(OpenMetadata, StorageProbeMeta)> {
     use std::os::unix::fs::MetadataExt;
 
     let meta = file.metadata()?;
@@ -100,62 +125,91 @@ fn unix_open_metadata(file: &File) -> io::Result<OpenMetadata> {
     let size = meta.len();
     let mtime_secs = meta.mtime();
     let mtime_nanos = u32::try_from(meta.mtime_nsec().clamp(0, 999_999_999)).unwrap_or(0);
-    Ok(OpenMetadata {
-        file_id: FileId::DeviceInode { dev, ino },
-        snapshot: FileSnapshot {
-            dev,
-            ino,
+    #[cfg(target_os = "linux")]
+    let probe = StorageProbeMeta {
+        blocks: meta.blocks(),
+    };
+    #[cfg(target_os = "macos")]
+    let probe = {
+        use std::os::macos::fs::MetadataExt as MacosMetadataExt;
+        StorageProbeMeta {
+            bsd_flags: meta.st_flags(),
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let probe = StorageProbeMeta::default();
+    Ok((
+        OpenMetadata {
+            file_id: FileId::DeviceInode { dev, ino },
+            snapshot: FileSnapshot {
+                dev,
+                ino,
+                size,
+                mtime_secs,
+                mtime_nanos,
+            },
             size,
-            mtime_secs,
-            mtime_nanos,
         },
-        size,
-    })
+        probe,
+    ))
 }
 
 #[cfg(target_os = "windows")]
-fn windows_open_metadata(file: &File, fallback_path: Option<&Path>) -> io::Result<OpenMetadata> {
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct WindowsByHandleFileInfo {
+    pub(crate) file_attributes: u32,
+    creation_time: WindowsFileTime,
+    last_access_time: WindowsFileTime,
+    last_write_time: WindowsFileTime,
+    pub(crate) volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct WindowsFileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_file_info_by_handle(file: &File) -> Option<WindowsByHandleFileInfo> {
     use core::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetFileInformationByHandle(
             h_file: *mut c_void,
-            lp_file_information: *mut ByHandleFileInformation,
+            lp_file_information: *mut WindowsByHandleFileInfo,
         ) -> i32;
     }
 
-    const WINDOWS_EPOCH_OFFSET_100NS: i128 = 116_444_736_000_000_000;
-    let mut info = ByHandleFileInformation::default();
+    let mut info = WindowsByHandleFileInfo::default();
     // SAFETY: `file` is open and `info` is a valid writable `BY_HANDLE_FILE_INFORMATION`.
     let ok =
         unsafe { GetFileInformationByHandle(file.as_raw_handle().cast::<c_void>(), &mut info) };
-    if ok == 0 {
-        return generic_open_metadata(file, fallback_path);
-    }
+    (ok != 0).then_some(info)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_open_metadata(
+    file: &File,
+    fallback_path: Option<&Path>,
+) -> io::Result<(OpenMetadata, StorageProbeMeta)> {
+    const WINDOWS_EPOCH_OFFSET_100NS: i128 = 116_444_736_000_000_000;
+    let Some(info) = windows_file_info_by_handle(file) else {
+        return Ok((
+            generic_open_metadata(file, fallback_path)?,
+            StorageProbeMeta::default(),
+        ));
+    };
     let dev = u64::from(info.volume_serial_number);
     let ino = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
     let size = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
@@ -169,17 +223,24 @@ fn windows_open_metadata(file: &File, fallback_path: Option<&Path>) -> io::Resul
     } else {
         fallback_file_id(fallback_path)
     };
-    Ok(OpenMetadata {
-        file_id,
-        snapshot: FileSnapshot {
-            dev,
-            ino,
+    let probe = StorageProbeMeta {
+        file_attributes: info.file_attributes,
+        volume_serial_number: info.volume_serial_number,
+    };
+    Ok((
+        OpenMetadata {
+            file_id,
+            snapshot: FileSnapshot {
+                dev,
+                ino,
+                size,
+                mtime_secs,
+                mtime_nanos,
+            },
             size,
-            mtime_secs,
-            mtime_nanos,
         },
-        size,
-    })
+        probe,
+    ))
 }
 
 #[cfg(any(test, not(unix)))]

@@ -24,6 +24,17 @@ use crate::storage::StorageBuffer;
 
 pub use crate::dataset::{DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES};
 
+/// Compute `(max_gap_bytes, max_span_bytes)` for decoupled prefetch pipelines,
+/// honoring tight caller-supplied `max_prefetch_bytes` caps while preserving
+/// multi-MiB sequential coalescing under default budgets.
+#[inline]
+pub fn decoupled_coalesce_bounds(max_prefetch_bytes: usize) -> (u64, u64) {
+    let max_span = DEFAULT_COALESCE_MAX_SPAN_BYTES
+        .min(u64::try_from(max_prefetch_bytes).unwrap_or(u64::MAX).max(1));
+    let max_gap = DEFAULT_COALESCE_MAX_GAP_BYTES.min(max_span / 4);
+    (max_gap, max_span)
+}
+
 #[cfg(feature = "rayon")]
 const FILL_PAR_MIN_ELEMS: usize = 65_536;
 #[cfg(feature = "rayon")]
@@ -410,6 +421,47 @@ impl ChunkSlicePlan {
                         self.use_unit_stride_fast_path,
                         remap,
                         &mut emitter,
+                    )
+                }
+            },
+        )
+    }
+
+    /// Execute all offset-sorted coalesced spans through the bounded I/O-CPU
+    /// decoupled prefetch pipeline into `[dst_ptr, dst_ptr + dst_byte_len)`.
+    ///
+    /// # Safety
+    /// Same lifetime and disjoint-write contract as [`Self::execute_span_into_raw`].
+    pub unsafe fn execute_decoupled_into_raw(
+        &self,
+        dataset: &Dataset,
+        io_concurrency: usize,
+        compute_threads: usize,
+        max_prefetch_bytes: usize,
+        dst_ptr: *mut u8,
+        dst_byte_len: usize,
+    ) -> Result<()> {
+        let dst = SendMutPtr {
+            ptr: dst_ptr,
+            len: dst_byte_len,
+        };
+        crate::prefetch::run_bounded_prefetch_pipeline(
+            self.spans.len(),
+            io_concurrency,
+            compute_threads,
+            max_prefetch_bytes,
+            |span_idx| {
+                let prefetched = self.fetch_span(dataset, span_idx)?;
+                let bytes = prefetched.total_bytes();
+                Ok(Some((prefetched, bytes)))
+            },
+            |prefetched| {
+                let target = dst;
+                // SAFETY: caller upholds buffer lifetime and disjoint-write invariants;
+                // `decode_prefetched_span_into_raw` validates source and destination bounds.
+                unsafe {
+                    self.decode_prefetched_span_into_raw(
+                        dataset, prefetched, target.ptr, target.len, None, None,
                     )
                 }
             },
@@ -815,6 +867,78 @@ impl Dataset {
             fully_covered_unit_stride,
             fill_bytes,
         }))
+    }
+
+    /// Read a hyperslab through the bounded I/O-CPU decoupled prefetch pipeline
+    /// when multiple offset-sorted spans exist and `io_concurrency < compute_threads`.
+    ///
+    /// Returns `(array, true)` when the decoupled pipeline executed, or
+    /// `(array, false)` when falling back to the standard coupled fast path.
+    pub fn read_slice_decoupled<T: H5Type + Copy + Send + Sync>(
+        &self,
+        selection: &SliceInfo,
+        io_concurrency: usize,
+        compute_threads: usize,
+        max_prefetch_bytes: usize,
+    ) -> Result<(ndarray::ArrayD<T>, bool)> {
+        let eff_io = io_concurrency.max(1);
+        let eff_threads = compute_threads.max(1);
+        if eff_io < eff_threads {
+            let (max_gap, max_span) = decoupled_coalesce_bounds(max_prefetch_bytes);
+            if let Some(plan) = self.prepare_chunk_slice_plan::<T>(selection, max_gap, max_span)? {
+                let total = plan.result_elements();
+                if total > 0 && plan.span_count() > 1 {
+                    let shape = plan.result_shape().to_vec();
+                    let byte_len = checked_mul_usize(
+                        total,
+                        std::mem::size_of::<T>(),
+                        "decoupled slice dst bytes",
+                    )?;
+                    let mut buf = alloc_uninit_vec::<T>(total, "decoupled slice")?;
+                    if !plan.is_fully_covered() {
+                        plan.fill_uninit_slice(&mut buf, eff_threads > 1)?;
+                    }
+                    // SAFETY: `buf` stays live for the duration of the pipeline and disjoint
+                    // chunk coordinates prevent concurrent aliasing.
+                    unsafe {
+                        plan.execute_decoupled_into_raw(
+                            self,
+                            eff_io,
+                            eff_threads,
+                            max_prefetch_bytes,
+                            buf.as_mut_ptr().cast::<u8>(),
+                            byte_len,
+                        )?;
+                    }
+                    let mut raw_buf = std::mem::ManuallyDrop::new(buf);
+                    // SAFETY: `MaybeUninit<T>` has the layout of `T` and every slot was populated
+                    // either by `fill_uninit_slice` or by complete chunk coverage.
+                    let out = unsafe {
+                        Vec::from_raw_parts(
+                            raw_buf.as_mut_ptr().cast::<T>(),
+                            total,
+                            raw_buf.capacity(),
+                        )
+                    };
+                    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&shape), out)
+                        .map_err(|e| Error::InvalidData(format!("array shape error: {e}")))?;
+                    return Ok((arr, true));
+                }
+            }
+        }
+        let arr = if eff_threads > 1 {
+            #[cfg(feature = "rayon")]
+            {
+                self.read_slice_parallel::<T>(selection)?
+            }
+            #[cfg(not(feature = "rayon"))]
+            {
+                self.read_slice::<T>(selection)?
+            }
+        } else {
+            self.read_slice::<T>(selection)?
+        };
+        Ok((arr, false))
     }
 
     /// Read a hyperslab directly into a caller-owned typed slice.

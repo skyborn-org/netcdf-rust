@@ -4,7 +4,9 @@ use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
-use io_guard::{FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards, PositionalReader};
+use io_guard::{
+    FileLockingMode, FileOpenPolicy, FilesystemKind, MmapGuards, PositionalReader, StorageMedium,
+};
 use memmap2::Mmap;
 
 use crate::error::{Error, Result};
@@ -142,14 +144,20 @@ impl ClassicStorage {
         }
     }
 
-    pub(crate) fn is_rotational_device(&self) -> Option<bool> {
+    pub(crate) fn storage_medium(&self) -> StorageMedium {
         match &self.backing {
-            ClassicStorageBacking::Bytes(_) => None,
-            ClassicStorageBacking::Mmap { .. } => None,
-            ClassicStorageBacking::File(reader) => reader.is_rotational_device(),
+            ClassicStorageBacking::Bytes(_) => StorageMedium::Unknown,
+            ClassicStorageBacking::Mmap { guards, .. } => guards
+                .as_ref()
+                .map_or(StorageMedium::Unknown, |g| g.storage_medium),
+            ClassicStorageBacking::File(reader) => reader.storage_medium(),
             #[cfg(feature = "netcdf4")]
-            ClassicStorageBacking::Range(storage) => storage.is_rotational_device(),
+            ClassicStorageBacking::Range(storage) => storage.storage_medium(),
         }
+    }
+
+    pub(crate) fn is_rotational_device(&self) -> Option<bool> {
+        self.storage_medium().is_rotational()
     }
 
     pub(crate) fn storage_kind(&self) -> &'static str {

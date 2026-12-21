@@ -17,6 +17,7 @@ import netcdfrust
 from netcdfrust import _netcdfrust_rs as ext
 from netcdfrust import session as nc_session
 from netcdfrust import xarray_plugin
+from netcdfrust.budget import PlannerPolicy
 
 netCDF4 = pytest.importorskip("netCDF4")
 
@@ -136,6 +137,7 @@ def test_descriptor_cap_and_amortized_cache_across_520_files(tmp_path: pathlib.P
         available_bytes_override=1024**3,
         total_bytes_override=2 * 1024**3,
         process_rss_bytes_override=32 * 1024**2,
+        policy=PlannerPolicy(auto_detect_storage_io=False),
     ) as sess:
         store = ext.MfNcStore.open(
             [str(p) for p in paths],

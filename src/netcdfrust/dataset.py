@@ -17,7 +17,15 @@ from ._netcdfrust_rs import (
     supported_filters,
 )
 from .write import to_netcdf
-from .budget import PlannerPolicy, active_max_mem, active_num_threads, get_resource_budget
+from .budget import (
+    PlannerPolicy,
+    active_max_mem,
+    active_num_threads,
+    coerce_planner_policy,
+    get_resource_budget,
+    parse_memory_size_bytes,
+    resolve_budget_value,
+)
 
 DEFAULT_CHUNK_CACHE_BYTES = 64 * 1024 * 1024
 _DEFAULT_CHUNK_CAP_BYTES = 256 * 1024 * 1024
@@ -260,6 +268,9 @@ def _open_handle_resolved(
     eff_phony: str | None = None,
     filter_registry: Any = None,
     security: Any = None,
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> tuple[NcFileHandle, str | None]:
     common_kwargs: dict[str, Any] = {
         "chunk_cache_bytes": eff_cache,
@@ -307,6 +318,9 @@ def _open_handle_resolved(
             consistency_policy=consistency_policy,
             io_max_retries=io_max_retries,
             retry_estale=retry_estale,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
             **common_kwargs,
         )
         return handle, path_str
@@ -373,6 +387,9 @@ def open_handle(
     phony_dims: str | None = None,
     filter_registry: Any = None,
     security: Any = None,
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | float | str | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``.
 
@@ -402,6 +419,20 @@ def open_handle(
     eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
     eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
     eff_phony = normalize_phony_dims(phony_dims)
+    active_budget = get_resource_budget()
+    eff_io_conc = resolve_budget_value(io_concurrency, active_budget, "io_concurrency")
+    raw_io_prefetch = resolve_budget_value(io_prefetch_bytes, active_budget, "io_prefetch_bytes")
+    eff_io_prefetch = (
+        parse_memory_size_bytes(raw_io_prefetch, name="io_prefetch_bytes")
+        if raw_io_prefetch is not None
+        else None
+    )
+    eff_policy_obj = (
+        coerce_planner_policy(policy)
+        if policy is not None
+        else (active_budget.policy if active_budget is not None else None)
+    )
+    eff_policy = eff_policy_obj.to_dict() if eff_policy_obj is not None else None
     return _open_handle_resolved(
         filename_or_obj,
         eff_cache=eff_cache,
@@ -428,6 +459,9 @@ def open_handle(
         eff_phony=eff_phony,
         filter_registry=filter_registry,
         security=security,
+        io_concurrency=eff_io_conc,
+        io_prefetch_bytes=eff_io_prefetch,
+        policy=eff_policy,
     )
 
 
@@ -909,6 +943,9 @@ class NetcdfDataset:
         phony_dims: str | None = None,
         filter_registry: Any = None,
         security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
+        policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> None:
         if compound_mode not in {"dict", "structured"}:
             raise ValueError(
@@ -940,6 +977,9 @@ class NetcdfDataset:
             phony_dims=phony_dims,
             filter_registry=filter_registry,
             security=security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
         )
         self._init_from_handle(
             handle,
@@ -1091,6 +1131,20 @@ class NetcdfDataset:
         if self._handle is None:
             raise RuntimeError("NetcdfDataset is closed")
         return self._handle.filesystem_kind
+
+    @property
+    def storage_medium(self) -> str:
+        """Classified storage medium (``"solid_state"``, ``"rotational"``, ``"tape_or_offline"``, ``"unknown"``)."""
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return self._handle.storage_medium
+
+    @property
+    def single_file_decoupled_runs(self) -> int:
+        """Number of single-file multi-span reads executed via the decoupled prefetch pipeline."""
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return int(getattr(self._handle, "single_file_decoupled_runs", 0))
 
     @property
     def file_locking(self) -> str:
@@ -1282,6 +1336,9 @@ def open(
     phony_dims: str | None = None,
     filter_registry: Any = None,
     security: Any = None,
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | float | str | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
 
@@ -1317,6 +1374,9 @@ def open(
         phony_dims=phony_dims,
         filter_registry=filter_registry,
         security=security,
+        io_concurrency=io_concurrency,
+        io_prefetch_bytes=io_prefetch_bytes,
+        policy=policy,
     )
 
 

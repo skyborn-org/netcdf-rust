@@ -16,6 +16,7 @@ import re
 from typing import Any, Literal
 
 AutoStreamLiteral = Literal["auto", "always", "never"]
+OfflineStorageLiteral = Literal["sequential", "warn_sequential", "fail_fast"]
 
 _ACTIVE_RESOURCE_BUDGET: contextvars.ContextVar[ResourceBudget | None] = contextvars.ContextVar(
     "netcdfrust_active_resource_budget", default=None
@@ -76,10 +77,12 @@ _INT_FIELDS: frozenset[str] = frozenset(
         "nofile_headroom_divisor",
         "default_io_concurrency",
         "rotational_io_concurrency",
+        "tape_io_concurrency",
         "network_io_concurrency",
     }
 )
 _BOOL_FIELDS: frozenset[str] = frozenset({"auto_detect_storage_io"})
+_OFFLINE_POLICY_VALUES: frozenset[str] = frozenset({"sequential", "warn_sequential", "fail_fast"})
 
 
 def _parse_positive_int(value: Any, name: str) -> int:
@@ -149,6 +152,19 @@ def parse_auto_stream(value: str | bool, *, name: str = "auto_stream") -> AutoSt
     raise ValueError(f"{name} must be 'auto', 'always', 'never', or bool; got {value!r}")
 
 
+def parse_offline_storage_policy(
+    value: str, *, name: str = "PlannerPolicy.offline_storage_policy"
+) -> OfflineStorageLiteral:
+    """Normalize ``offline_storage_policy`` (``'sequential'``, ``'warn_sequential'``, ``'fail_fast'``)."""
+    if isinstance(value, str):
+        norm = value.strip().lower().replace("-", "_")
+        if norm in _OFFLINE_POLICY_VALUES:
+            return norm  # type: ignore[return-value]
+    raise ValueError(
+        f"{name} must be 'sequential', 'warn_sequential', or 'fail_fast'; got {value!r}"
+    )
+
+
 def _read_env_positive_int(env_names: tuple[str, ...]) -> int | None:
     for env_name in env_names:
         raw = os.environ.get(env_name)
@@ -196,9 +212,11 @@ class PlannerPolicy:
     default_write_batch_bytes: int = 32 * 1024**2
     default_io_concurrency: int | None = None
     rotational_io_concurrency: int = 1
+    tape_io_concurrency: int = 1
     network_io_concurrency: int | None = None
     default_io_prefetch_bytes: int = 64 * 1024**2
     auto_detect_storage_io: bool = True
+    offline_storage_policy: OfflineStorageLiteral = "sequential"
 
     def __post_init__(self) -> None:
         for field_name in _RATIO_FIELDS:
@@ -223,6 +241,7 @@ class PlannerPolicy:
             "mf_target_chunk_bytes",
             "default_write_batch_bytes",
             "rotational_io_concurrency",
+            "tape_io_concurrency",
             "default_io_prefetch_bytes",
         ):
             _parse_positive_int(getattr(self, field_name), f"PlannerPolicy.{field_name}")
@@ -234,6 +253,14 @@ class PlannerPolicy:
             raise ValueError(
                 f"PlannerPolicy.auto_detect_storage_io must be a bool, got {self.auto_detect_storage_io!r}"
             )
+        object.__setattr__(
+            self,
+            "offline_storage_policy",
+            parse_offline_storage_policy(
+                self.offline_storage_policy,
+                name="PlannerPolicy.offline_storage_policy",
+            ),
+        )
         _parse_positive_int(self.knee_cap_max_bytes, "PlannerPolicy.knee_cap_max_bytes")
         if self.knee_cap_bytes is not None:
             _parse_positive_int(self.knee_cap_bytes, "PlannerPolicy.knee_cap_bytes")
@@ -279,6 +306,10 @@ def coerce_planner_policy(
                 if not isinstance(raw_val, bool):
                     raise ValueError(f"PlannerPolicy.{key} must be a bool, got {raw_val!r}")
                 resolved[key] = raw_val
+            elif key == "offline_storage_policy":
+                resolved[key] = parse_offline_storage_policy(
+                    raw_val, name="PlannerPolicy.offline_storage_policy"
+                )
             else:
                 if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Real):
                     raise ValueError(f"PlannerPolicy.{key} must be a real number, got {raw_val!r}")
@@ -613,6 +644,7 @@ def active_auto_stream(auto_stream: AutoStreamLiteral | bool | None = None) -> A
 
 __all__ = [
     "AutoStreamLiteral",
+    "OfflineStorageLiteral",
     "PlannerPolicy",
     "ResourceBudget",
     "active_auto_stream",
@@ -624,6 +656,7 @@ __all__ = [
     "get_resource_budget",
     "parse_auto_stream",
     "parse_memory_size_bytes",
+    "parse_offline_storage_policy",
     "resolve_budget_value",
     "resource_budget",
     "scoped_threads",

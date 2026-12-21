@@ -35,6 +35,19 @@ fn planner_err_to_py(err: PlannerError) -> PyErr {
         }
         PlannerError::Io(io_err) => PyOSError::new_err(io_err.to_string()),
         PlannerError::LeaseContended(msg) => PyRuntimeError::new_err(msg),
+        PlannerError::OfflineStorage(msg) => PyOSError::new_err(msg),
+    }
+}
+
+pub(crate) fn parse_storage_medium(raw: &str) -> PyResult<netcdf_planner::StorageMedium> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "solid_state" | "ssd" | "nvme" => Ok(netcdf_planner::StorageMedium::SolidState),
+        "rotational" | "hdd" => Ok(netcdf_planner::StorageMedium::Rotational),
+        "tape_or_offline" | "tape" | "offline" => Ok(netcdf_planner::StorageMedium::TapeOrOffline),
+        "unknown" => Ok(netcdf_planner::StorageMedium::Unknown),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported storage_medium {other:?}; expected 'solid_state', 'rotational', 'tape_or_offline', or 'unknown'"
+        ))),
     }
 }
 
@@ -203,6 +216,11 @@ fn policy_from_py(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PlannerPolicy> {
     )?;
     extract_policy_field(
         &dict,
+        "tape_io_concurrency",
+        &mut policy.tape_io_concurrency,
+    )?;
+    extract_policy_field(
+        &dict,
         "default_io_prefetch_bytes",
         &mut policy.default_io_prefetch_bytes,
     )?;
@@ -211,6 +229,13 @@ fn policy_from_py(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PlannerPolicy> {
         "auto_detect_storage_io",
         &mut policy.auto_detect_storage_io,
     )?;
+    if let Some(val) = dict.get_item("offline_storage_policy")? {
+        if !val.is_none() {
+            let raw: String = val.extract()?;
+            policy.offline_storage_policy = netcdf_planner::OfflineStoragePolicy::parse(&raw)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        }
+    }
     policy.validate().map_err(planner_err_to_py)?;
     Ok(policy)
 }
@@ -242,6 +267,7 @@ pub(crate) fn multifile_plan_to_dict<'py>(
     d.set_item("initial_batch_files", plan.initial_batch_files)?;
     d.set_item("io_concurrency", plan.io_concurrency)?;
     d.set_item("io_prefetch_bytes", plan.io_prefetch_bytes)?;
+    d.set_item("storage_medium", plan.storage_medium.as_str())?;
     d.set_item("oversubscribed", plan.oversubscribed)?;
     d.set_item("warnings", &plan.warnings)?;
     Ok(d.unbind())
@@ -1460,6 +1486,7 @@ impl PlannedSession {
         scan_io_cap=None,
         io_concurrency=None,
         io_prefetch_bytes=None,
+        storage_medium=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1477,7 +1504,9 @@ impl PlannedSession {
         scan_io_cap: Option<usize>,
         io_concurrency: Option<usize>,
         io_prefetch_bytes: Option<usize>,
+        storage_medium: Option<&str>,
     ) -> PyResult<Py<PyDict>> {
+        let parsed_medium = storage_medium.map(parse_storage_medium).transpose()?;
         let req = MultiFileRequest {
             file_count,
             chunk_cache_bytes,
@@ -1490,6 +1519,7 @@ impl PlannedSession {
             io_prefetch_bytes,
             storage_fs_kind: None,
             storage_is_rotational: None,
+            storage_medium: parsed_medium,
         };
         let plan = self.inner.plan_multifile(&req).map_err(planner_err_to_py)?;
         multifile_plan_to_dict(py, &plan)
@@ -1551,9 +1581,33 @@ impl PlannedSession {
     }
 }
 
+/// Dynamically probe the backing storage medium for `path` (returns `"unknown"` if unopenable).
+#[pyfunction]
+fn probe_storage_medium(py: Python<'_>, path: &str) -> &'static str {
+    let owned = path.to_string();
+    detach_serial(py, move || {
+        let p = std::path::Path::new(&owned);
+        #[cfg(target_os = "windows")]
+        let file_res = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(p)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let file_res = std::fs::File::open(p);
+        file_res
+            .map(|f| netcdf_reader::detect_storage_medium(&f, Some(p)).as_str())
+            .unwrap_or("unknown")
+    })
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(probe_system_memory, m)?)?;
     m.add_function(wrap_pyfunction!(probe_system_topology, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_storage_medium, m)?)?;
     m.add_function(wrap_pyfunction!(plan_worker_pool, m)?)?;
     m.add_function(wrap_pyfunction!(set_scoped_threads, m)?)?;
     m.add_function(wrap_pyfunction!(current_scoped_threads, m)?)?;

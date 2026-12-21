@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::advice::{apply_file_open_advice, CacheAdvice};
-use crate::fs_detect::{
-    detect_device_is_rotational_for_dev, detect_filesystem_for_file, FilesystemKind,
-};
+use crate::fs_detect::{detect_filesystem_and_medium, FilesystemKind, StorageMedium};
 use crate::locking::{
     acquire_advisory_lock, resolve_file_locking_mode, AdvisoryLockGuard, FileLockingMode,
 };
@@ -20,7 +18,7 @@ use crate::retry::{
     open_file_with_retry, read_exact_at_uninit_with_policy, read_exact_at_with_policy,
     read_ranges_preadv_with_policy, IoRetryPolicy,
 };
-use crate::snapshot::{check_snapshot, read_open_metadata, FileSnapshot};
+use crate::snapshot::{check_snapshot, read_open_metadata_with_probe, FileSnapshot};
 use crate::Result;
 
 /// Options controlling guarded read-only file opens.
@@ -57,7 +55,7 @@ pub struct PositionalReader {
     path_display: String,
     snapshot: FileSnapshot,
     filesystem_kind: FilesystemKind,
-    is_rotational: Option<bool>,
+    storage_medium: StorageMedium,
     locking_mode: FileLockingMode,
     retry_policy: IoRetryPolicy,
     strict_snapshot: bool,
@@ -85,9 +83,9 @@ impl PositionalReader {
         policy: FileOpenPolicy,
         locking_mode: FileLockingMode,
     ) -> Result<Self> {
-        let meta = read_open_metadata(&file, path)?;
-        let filesystem_kind = detect_filesystem_for_file(&file, path);
-        let is_rotational = detect_device_is_rotational_for_dev(meta.snapshot.dev);
+        let (meta, probe) = read_open_metadata_with_probe(&file, path)?;
+        let (filesystem_kind, storage_medium) =
+            detect_filesystem_and_medium(&file, path, meta.snapshot.dev, meta.size, &probe);
         if policy.cache_advice != CacheAdvice::Default {
             apply_file_open_advice(&file, policy.cache_advice);
         }
@@ -123,7 +121,7 @@ impl PositionalReader {
             path_display,
             snapshot: meta.snapshot,
             filesystem_kind,
-            is_rotational,
+            storage_medium,
             locking_mode,
             retry_policy: policy.retry,
             strict_snapshot: policy.strict_snapshot,
@@ -147,9 +145,14 @@ impl PositionalReader {
         self.filesystem_kind
     }
 
-    /// Cached Linux rotational-device hint (`Some(true)` = HDD, `Some(false)` = SSD/NVMe).
+    /// Classified physical or archival storage medium detected from the open handle.
+    pub fn storage_medium(&self) -> StorageMedium {
+        self.storage_medium
+    }
+
+    /// Cached rotational-device hint (`Some(true)` = HDD, `Some(false)` = SSD/NVMe).
     pub fn is_rotational_device(&self) -> Option<bool> {
-        self.is_rotational
+        self.storage_medium.is_rotational()
     }
 
     /// Open-time advisory cache policy configured on this reader.
@@ -255,7 +258,7 @@ impl PositionalReader {
         };
         // Single open attempt per callback; `retry_io_with_sleep` owns the unified retry budget.
         let reopened = Arc::new(open_readonly_shared(path)?);
-        let meta = read_open_metadata(&reopened, Some(path))?;
+        let (meta, _probe) = read_open_metadata_with_probe(&reopened, Some(path))?;
         // `verify_against` guarantees `(dev, ino)` match, so `self._access_lease` stays valid.
         self.snapshot
             .verify_against(&meta.snapshot, &self.path_display)?;
@@ -275,6 +278,7 @@ impl PositionalReader {
 /// Guards held by an explicit read-only memory map backed by a disk file.
 pub struct MmapGuards {
     pub filesystem_kind: FilesystemKind,
+    pub storage_medium: StorageMedium,
     pub locking_mode: FileLockingMode,
     pub _access_lease: FileAccessLease,
     pub _lock_guard: Option<AdvisoryLockGuard>,
@@ -288,8 +292,9 @@ pub fn guard_mmap_file(
     policy: FileOpenPolicy,
 ) -> Result<MmapGuards> {
     let locking_mode = resolve_file_locking_mode(policy.locking, false)?;
-    let meta = read_open_metadata(&file, path)?;
-    let filesystem_kind = detect_filesystem_for_file(&file, path);
+    let (meta, probe) = read_open_metadata_with_probe(&file, path)?;
+    let (filesystem_kind, storage_medium) =
+        detect_filesystem_and_medium(&file, path, meta.snapshot.dev, meta.size, &probe);
     let display = path
         .map(display_clean_path)
         .unwrap_or_else(|| "<fd>".to_string());
@@ -297,6 +302,7 @@ pub fn guard_mmap_file(
     let lock_guard = acquire_advisory_lock(file, locking_mode, false)?;
     Ok(MmapGuards {
         filesystem_kind,
+        storage_medium,
         locking_mode,
         _access_lease: access_lease,
         _lock_guard: lock_guard,

@@ -495,3 +495,110 @@ fn chunk_prefetch_pipeline_serializes_ordered_reads_with_bit_exact_parity() {
         assert_eq!(slice, expected_all.as_slice());
     }
 }
+
+struct MediumOverrideStorage {
+    inner: Arc<SpyStorage>,
+    medium: hdf5_reader::StorageMedium,
+}
+
+impl Storage for MediumOverrideStorage {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
+        self.inner.read_range(offset, len)
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> hdf5_reader::error::Result<()> {
+        self.inner.read_range_into(offset, dst)
+    }
+
+    fn prefetch_range(&self, offset: u64, len: usize) {
+        self.inner.prefetch_range(offset, len);
+    }
+
+    fn storage_medium(&self) -> hdf5_reader::StorageMedium {
+        self.medium
+    }
+}
+
+#[test]
+fn single_file_decoupled_read_orders_spans_and_suppresses_tape_prefetch() {
+    let path = fixture_path("large_chunked.h5");
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let active_reads = Arc::new(AtomicUsize::new(0));
+    let peak_reads = Arc::new(AtomicUsize::new(0));
+    let read_log = Arc::new(Mutex::new(Vec::new()));
+    let spy = SpyStorage::new(
+        bytes.clone(),
+        0,
+        Duration::from_millis(1),
+        Arc::clone(&active_reads),
+        Arc::clone(&peak_reads),
+        Arc::clone(&read_log),
+    );
+    let tape_storage = Arc::new(MediumOverrideStorage {
+        inner: Arc::clone(&spy),
+        medium: hdf5_reader::StorageMedium::TapeOrOffline,
+    });
+    let file = Hdf5File::from_storage_with_options(
+        tape_storage,
+        OpenOptions::default().with_chunk_cache_bytes(0),
+    )
+    .unwrap();
+    assert_eq!(
+        file.storage_medium(),
+        hdf5_reader::StorageMedium::TapeOrOffline
+    );
+    let (name, shape) = find_chunked_dataset_name(&file);
+    let ds = file.dataset(&name).unwrap();
+    let full_sel = SliceInfo {
+        selections: shape
+            .iter()
+            .map(|&d| SliceInfoElem::Slice {
+                start: 0,
+                end: d,
+                step: 1,
+            })
+            .collect(),
+    };
+    let expected = ds.read_array_uncached::<i32>().unwrap();
+
+    // Clear metadata reads before verifying single-file decoupled execution order.
+    read_log.lock().clear();
+    spy.prefetch_log.lock().clear();
+    peak_reads.store(0, Ordering::SeqCst);
+
+    let (decoupled, used_pipeline) = ds
+        .read_slice_decoupled::<i32>(&full_sel, 1, 4, 4096)
+        .unwrap();
+    assert!(used_pipeline);
+    assert_eq!(decoupled, expected);
+    assert_eq!(peak_reads.load(Ordering::SeqCst), 1);
+    let recorded = read_log.lock().clone();
+    assert!(recorded.len() >= 2);
+    for pair in recorded.windows(2) {
+        assert!(
+            pair[0].1 <= pair[1].1,
+            "single-file reads out of ascending offset order: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // TapeOrOffline must suppress wide speculative prefetch_range hints.
+    let mut dst = vec![0i32; expected.len()];
+    ds.read_slice_into(&full_sel, &mut dst).unwrap();
+    assert!(spy.prefetch_log.lock().is_empty());
+
+    // Coupled fast path (io_concurrency >= compute_threads) reports false and matches bit-exact.
+    let (coupled, used_coupled_pipeline) = ds
+        .read_slice_decoupled::<i32>(&full_sel, 4, 4, 4096)
+        .unwrap();
+    assert!(!used_coupled_pipeline);
+    assert_eq!(coupled, expected);
+}
