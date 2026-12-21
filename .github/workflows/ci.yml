@@ -41,6 +41,8 @@ jobs:
           event = os.environ.get("EVENT_NAME", "")
           doc_globs = [
               "docs/**",
+              "tools/promo/**",
+              ".readthedocs.yaml",
               "README.md",
               "ARCHITECTURE.md",
               "SECURITY.md",
