@@ -243,8 +243,13 @@ fn apply_one_filter(
             Ok(())
         }
         FILTER_ZSTD => {
-            let encoded = hdf5_core::zstd::compress(src, false)
-                .map_err(|e| Error::InvalidDefinition(format!("Zstd encode failed: {e}")))?;
+            let level = filter.client_data.first().copied().unwrap_or(3);
+            let encoded = hdf5_core::zstd::compress_with_level(
+                src,
+                i32::try_from(level).unwrap_or(i32::MAX),
+                false,
+            )
+            .map_err(|e| Error::InvalidDefinition(format!("Zstd encode failed: {e}")))?;
             dst.clear();
             dst.extend_from_slice(&encoded);
             Ok(())
@@ -722,5 +727,59 @@ mod tests {
 
         assert!(parse_blosc_cd_values(&[2u32, 1, 4, 0, 5, 3, 5], 4).is_err());
         assert!(parse_blosc_cd_values(&[2u32, 1, 4, 0, 5, (-2i32) as u32, 5], 4).is_err());
+    }
+
+    #[test]
+    fn zstd_filter_honors_complevel_and_achieves_real_compression() {
+        let mut raw = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..64 {
+                let val = ((x * 4 + y) % 256) as f32 * 0.25 + 273.15;
+                raw.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let pipeline_l1 = [
+            FilterDescription {
+                id: FILTER_SHUFFLE,
+                name: Some("shuffle".into()),
+                client_data: vec![4],
+            },
+            FilterDescription {
+                id: FILTER_ZSTD,
+                name: Some("zstd".into()),
+                client_data: vec![1],
+            },
+        ];
+        let pipeline_l9 = [
+            FilterDescription {
+                id: FILTER_SHUFFLE,
+                name: Some("shuffle".into()),
+                client_data: vec![4],
+            },
+            FilterDescription {
+                id: FILTER_ZSTD,
+                name: Some("zstd".into()),
+                client_data: vec![9],
+            },
+        ];
+        let mut scratch = FilterScratch::default();
+        let mut enc1 = Vec::new();
+        let mut enc9 = Vec::new();
+        scratch
+            .apply_filters_into(&raw, &pipeline_l1, 4, &mut enc1)
+            .unwrap();
+        scratch
+            .apply_filters_into(&raw, &pipeline_l9, 4, &mut enc9)
+            .unwrap();
+        assert!(enc1.len() * 2 < raw.len());
+        assert!(enc9.len() <= enc1.len());
+        assert_eq!(
+            reverse_write_filters(&enc1, &pipeline_l1, 0, 4, raw.len()).unwrap(),
+            raw
+        );
+        assert_eq!(
+            reverse_write_filters(&enc9, &pipeline_l9, 0, 4, raw.len()).unwrap(),
+            raw
+        );
     }
 }
