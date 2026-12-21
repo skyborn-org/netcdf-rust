@@ -231,6 +231,7 @@ def open_dap(
     dap4_checksum: str = "verify",
     send_dap4_checksum_param: bool = False,
     max_read_bytes: int | None = None,
+    security: Any = None,
 ) -> Any:
     """Open a DAP2 or DAP4 endpoint via pure-Rust ``DapDatasetHandle``."""
     from ._netcdfrust_rs import DapDatasetHandle
@@ -255,6 +256,7 @@ def open_dap(
         dap4_checksum=dap4_checksum,
         send_dap4_checksum_param=send_dap4_checksum_param,
         max_read_bytes=max_read_bytes,
+        security=security,
     )
 
 
@@ -267,6 +269,7 @@ def open_nczarr(
     max_archive_bytes: int | None = None,
     num_threads: int | None = None,
     config: RemoteRangeConfig | None = None,
+    security: Any = None,
 ) -> Any:
     """Open a local or HTTP NCZarr v2 / Zarr v2 / Zarr v3 directory or ``.zip`` store."""
     from ._netcdfrust_rs import NczarrDatasetHandle
@@ -281,6 +284,7 @@ def open_nczarr(
         max_zip_entry_bytes=max_archive_bytes,
         num_threads=num_threads,
         timeout_s=cfg.read_timeout,
+        security=security,
     )
 
 
@@ -1400,6 +1404,7 @@ def _open_from_callable_reader(
     external_base_dir: str | None = None,
     phony_dims: str | None = None,
     filter_registry: Any = None,
+    security: Any = None,
 ) -> Any:
     from ._netcdfrust_rs import NcFileHandle
 
@@ -1425,6 +1430,7 @@ def _open_from_callable_reader(
         external_base_dir=external_base_dir,
         phony_dims=phony_dims,
         filter_registry=filter_registry,
+        security=security,
     )
 
 
@@ -1451,6 +1457,7 @@ def open_remote(
     external_base_dir: str | None = None,
     phony_dims: str | None = None,
     filter_registry: Any = None,
+    security: Any = None,
 ) -> Any:
     """Open a remote URL, ``obstore`` store, ``fsspec`` filesystem, or custom
     ``read_range`` object as a range-backed ``NcFileHandle``.
@@ -1472,6 +1479,7 @@ def open_remote(
         "external_base_dir": external_base_dir,
         "phony_dims": phony_dims,
         "filter_registry": filter_registry,
+        "security": security,
     }
 
     def _open_cb(total_len: int, reader: Callable[[int, int], bytes]) -> Any:
@@ -1499,6 +1507,7 @@ def open_remote(
                 max_metadata_cache_bytes=max_metadata_cache_bytes,
                 max_archive_bytes=max_archive_bytes,
                 num_threads=num_threads,
+                security=security,
             )
         if is_dap_url(source):
             return open_dap(
@@ -1506,6 +1515,7 @@ def open_remote(
                 config=cfg,
                 storage_options=storage_options,
                 max_read_bytes=max_read_bytes,
+                security=security,
             )
         scheme = _url_scheme(source)
         if scheme in ("http", "https"):
@@ -1614,6 +1624,7 @@ async def open_async(
     external_base_dir: str | None = None,
     phony_dims: str | None = None,
     filter_registry: Any = None,
+    security: Any = None,
 ) -> Any:
     """Asynchronously open a remote NetCDF dataset without blocking the event loop.
 
@@ -1638,6 +1649,7 @@ async def open_async(
         "external_base_dir": external_base_dir,
         "phony_dims": phony_dims,
         "filter_registry": filter_registry,
+        "security": security,
     }
     if isinstance(source, str) and _url_scheme(source) == "http":
         eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)

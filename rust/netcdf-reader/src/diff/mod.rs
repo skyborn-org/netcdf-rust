@@ -401,16 +401,17 @@ pub fn compare_files(left: &NcFile, right: &NcFile, opts: &DiffOptions) -> Resul
     })
 }
 
-/// Open two NetCDF files from disk and compare them according to `opts`.
-pub fn compare_paths(
+/// Open two NetCDF files from disk using `make_open_opts` and compare them according to `opts`.
+pub fn compare_paths_with_options(
     left_path: impl AsRef<Path>,
     right_path: impl AsRef<Path>,
     opts: &DiffOptions,
+    make_open_opts: impl Fn() -> crate::NcOpenOptions,
 ) -> Result<DiffReport> {
     let left_p = left_path.as_ref();
     let right_p = right_path.as_ref();
-    let left = NcFile::open(left_p)?;
-    let right = NcFile::open(right_p)?;
+    let left = NcFile::open_with_options(left_p, make_open_opts())?;
+    let right = NcFile::open_with_options(right_p, make_open_opts())?;
     let mut resolved = opts.clone();
     if resolved.left_label.is_none() {
         resolved.left_label = Some(left_p.display().to_string());
@@ -419,4 +420,13 @@ pub fn compare_paths(
         resolved.right_label = Some(right_p.display().to_string());
     }
     compare_files(&left, &right, &resolved)
+}
+
+/// Open two NetCDF files from disk and compare them according to `opts`.
+pub fn compare_paths(
+    left_path: impl AsRef<Path>,
+    right_path: impl AsRef<Path>,
+    opts: &DiffOptions,
+) -> Result<DiffReport> {
+    compare_paths_with_options(left_path, right_path, opts, crate::NcOpenOptions::default)
 }

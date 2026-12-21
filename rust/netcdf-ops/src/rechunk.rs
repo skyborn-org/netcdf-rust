@@ -29,6 +29,7 @@ use crate::common::{
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::ops::{validate_schema_for_format, SchemaVar};
+use crate::OpenLimits;
 use crate::{OpsError, Result};
 
 /// Input specification for [`plan_two_stage_rechunk`].
@@ -408,6 +409,7 @@ pub struct RechunkOptions {
     pub dry_run: bool,
     /// Estimated compression ratio applied to cost estimates for compressed inputs.
     pub compression_ratio_hint: f64,
+    pub open_limits: OpenLimits,
 }
 
 const DEFAULT_FALLBACK_BUDGET_FRACTION: f64 = 0.25;
@@ -430,6 +432,7 @@ impl Default for RechunkOptions {
             jobs: None,
             dry_run: false,
             compression_ratio_hint: 1.0,
+            open_limits: OpenLimits::default(),
         }
     }
 }
@@ -583,12 +586,15 @@ fn rechunk_inner(
     opts: &RechunkOptions,
     after_stage1_hook: Option<StageHook<'_>>,
 ) -> Result<RechunkReport> {
-    let nc = NcFile::open(input)?;
+    let nc = NcFile::open_with_options(input, opts.open_limits.to_nc_open_options())?;
     let src_fmt = nc.format();
     let h5 = if is_classic_format(src_fmt) {
         None
     } else {
-        Some(Hdf5File::open(input)?)
+        Some(Hdf5File::open_with_options(
+            input,
+            opts.open_limits.to_h5_open_options(),
+        )?)
     };
     let root = nc.root_group()?;
 

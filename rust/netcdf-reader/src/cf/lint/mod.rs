@@ -247,13 +247,22 @@ pub fn lint_cf(file: &NcFile, opts: &LintOptions) -> Result<LintReport> {
     rules::run_lint(file, opts)
 }
 
-/// Open a NetCDF file from disk and lint it against CF Conventions.
-pub fn lint_cf_path(path: impl AsRef<Path>, opts: &LintOptions) -> Result<LintReport> {
+/// Open a NetCDF file from disk with explicit [`crate::NcOpenOptions`] and lint it against CF Conventions.
+pub fn lint_cf_path_with_options(
+    path: impl AsRef<Path>,
+    opts: &LintOptions,
+    open_opts: crate::NcOpenOptions,
+) -> Result<LintReport> {
     let p = path.as_ref();
-    let file = NcFile::open(p)?;
+    let file = NcFile::open_with_options(p, open_opts)?;
     let mut resolved = opts.clone();
     if resolved.file_label.is_none() {
         resolved.file_label = Some(p.display().to_string());
     }
     lint_cf(&file, &resolved)
+}
+
+/// Open a NetCDF file from disk and lint it against CF Conventions.
+pub fn lint_cf_path(path: impl AsRef<Path>, opts: &LintOptions) -> Result<LintReport> {
+    lint_cf_path_with_options(path, opts, crate::NcOpenOptions::default())
 }

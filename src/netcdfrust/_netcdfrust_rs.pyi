@@ -98,6 +98,77 @@ class UnsupportedFilterError(NetcdfError): ...
 class UnsupportedEncodingError(NetcdfError): ...
 class ChecksumError(NetcdfError): ...
 class ResourceLimitError(NetcdfError): ...
+
+class SecurityLimits:
+    def __init__(
+        self,
+        *,
+        max_groups: int | None = None,
+        max_group_depth: int | None = None,
+        max_visited_objects: int | None = None,
+        max_attrs_per_object: int | None = None,
+        max_string_bytes: int | None = None,
+        max_vlen_elements: int | None = None,
+        max_external_link_depth: int | None = None,
+        max_external_file_opens: int | None = None,
+        max_filter_expansion_ratio: int | None = None,
+        max_total_alloc_bytes: int | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+    ) -> None: ...
+    @staticmethod
+    def default() -> SecurityLimits: ...
+    @staticmethod
+    def untrusted() -> SecurityLimits: ...
+    def replace(
+        self,
+        *,
+        max_groups: int | None = None,
+        max_group_depth: int | None = None,
+        max_visited_objects: int | None = None,
+        max_attrs_per_object: int | None = None,
+        max_string_bytes: int | None = None,
+        max_vlen_elements: int | None = None,
+        max_external_link_depth: int | None = None,
+        max_external_file_opens: int | None = None,
+        max_filter_expansion_ratio: int | None = None,
+        max_total_alloc_bytes: int | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+    ) -> SecurityLimits: ...
+    @staticmethod
+    def from_dict(mapping: Mapping[str, int | None]) -> SecurityLimits: ...
+    def to_dict(self) -> dict[str, int | None]: ...
+    @property
+    def max_groups(self) -> int: ...
+    @property
+    def max_group_depth(self) -> int: ...
+    @property
+    def max_visited_objects(self) -> int: ...
+    @property
+    def max_attrs_per_object(self) -> int: ...
+    @property
+    def max_string_bytes(self) -> int: ...
+    @property
+    def max_vlen_elements(self) -> int: ...
+    @property
+    def max_external_link_depth(self) -> int: ...
+    @property
+    def max_external_file_opens(self) -> int: ...
+    @property
+    def max_filter_expansion_ratio(self) -> int: ...
+    @property
+    def max_total_alloc_bytes(self) -> int: ...
+    @property
+    def max_chunk_bytes(self) -> int: ...
+    @property
+    def max_object_header_bytes(self) -> int | None: ...
+    @property
+    def max_metadata_cache_bytes(self) -> int | None: ...
+
+SecurityOption = SecurityLimits | Literal["default", "untrusted"] | None
 class SliceOutOfBoundsError(IndexError): ...
 class DatasetNotFoundError(KeyError): ...
 class GroupNotFoundError(KeyError): ...
@@ -176,6 +247,7 @@ class NcFileHandle:
         external_base_dir: str | None = None,
         phony_dims: str | None = None,
         filter_registry: FilterRegistry | None = None,
+        security: SecurityOption = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_bytes(
@@ -197,6 +269,7 @@ class NcFileHandle:
         external_base_dir: str | None = None,
         phony_dims: str | None = None,
         filter_registry: FilterRegistry | None = None,
+        security: SecurityOption = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def open_http(
@@ -231,6 +304,7 @@ class NcFileHandle:
         external_base_dir: str | None = None,
         phony_dims: str | None = None,
         filter_registry: Any = None,
+        security: SecurityOption = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def from_range_reader(
@@ -255,6 +329,7 @@ class NcFileHandle:
         external_base_dir: str | None = None,
         phony_dims: str | None = None,
         filter_registry: Any = None,
+        security: SecurityOption = None,
     ) -> NcFileHandle: ...
     def cache_stats(self) -> dict[str, int] | None: ...
     def remote_io_stats(self) -> dict[str, int] | None: ...
@@ -604,6 +679,7 @@ def dump_cdl(
     brief_annotation: Literal["c", "fortran"] | None = None,
     full_annotation: Literal["c", "fortran"] | None = None,
     output_path: None = None,
+    security: SecurityOption = None,
 ) -> str: ...
 @overload
 def dump_cdl(
@@ -621,6 +697,7 @@ def dump_cdl(
     brief_annotation: Literal["c", "fortran"] | None = None,
     full_annotation: Literal["c", "fortran"] | None = None,
     output_path: str,
+    security: SecurityOption = None,
 ) -> None: ...
 @overload
 def compile_cdl(
@@ -660,6 +737,10 @@ class MfNcStore:
         policy: Mapping[str, Any] | Any | None = None,
         session: PlannedSession | None = None,
         collect_manifests: bool = True,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        security: SecurityOption = None,
     ) -> MfNcStore: ...
     @property
     def paths(self) -> list[str]: ...
@@ -1100,6 +1181,7 @@ def compare_netcdf(
     slab_budget_bytes: int = 16777216,
     num_threads: int | None = None,
     record_samples: int = 5,
+    security: SecurityOption = None,
 ) -> DiffReport: ...
 
 class CfLintReport:
@@ -1133,6 +1215,7 @@ def lint_cf(
     check_recommended_metadata: bool = True,
     check_standard_names: bool = True,
     standard_name_table_xml: str | None = None,
+    security: SecurityOption = None,
 ) -> CfLintReport: ...
 
 def list_archive_members(
@@ -1164,6 +1247,7 @@ def concat_netcdf(
     jobs: int | None = None,
     max_mem_bytes: int | None = None,
     dry_run: bool = False,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def subset_netcdf(
@@ -1181,6 +1265,7 @@ def subset_netcdf(
     jobs: int | None = None,
     max_mem_bytes: int | None = None,
     dry_run: bool = False,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def convert_netcdf_kind(
@@ -1200,6 +1285,7 @@ def convert_netcdf_kind(
     jobs: int | None = None,
     max_mem_bytes: int | None = None,
     dry_run: bool = False,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def plan_two_stage_rechunk(
@@ -1229,6 +1315,7 @@ def rechunk_netcdf(
     jobs: int | None = None,
     dry_run: bool = False,
     compression_ratio_hint: float = 1.0,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def transpose_netcdf(
@@ -1253,6 +1340,7 @@ def scan_file(
     *,
     verify_decompress: bool = True,
     max_chunk_bytes: int | None = None,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def recover_file(
@@ -1262,6 +1350,7 @@ def recover_file(
     report_path: str | None = None,
     truncate_to_complete_records: bool = False,
     max_chunk_bytes: int | None = None,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def set_log_level(level: int | str) -> None: ...
@@ -1274,6 +1363,7 @@ def profile_netcdf_read(
     level: str = "summary",
     chunk_cache_bytes: int | None = None,
     chunk_cache_slots: int | None = None,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def plan_range_coalesce(
@@ -1374,6 +1464,7 @@ class NczarrDatasetHandle:
         max_zip_entries: int | None = None,
         num_threads: int | None = None,
         timeout_s: float = 30.0,
+        security: SecurityOption = None,
     ) -> NczarrDatasetHandle: ...
     @staticmethod
     def open_directory(
@@ -1383,6 +1474,7 @@ class NczarrDatasetHandle:
         max_chunk_bytes: int | None = None,
         max_metadata_bytes: int | None = None,
         num_threads: int | None = None,
+        security: SecurityOption = None,
     ) -> NczarrDatasetHandle: ...
     @staticmethod
     def open_zip(
@@ -1394,6 +1486,7 @@ class NczarrDatasetHandle:
         max_zip_entry_bytes: int | None = None,
         max_zip_entries: int | None = None,
         num_threads: int | None = None,
+        security: SecurityOption = None,
     ) -> NczarrDatasetHandle: ...
     @property
     def format(self) -> str: ...
@@ -1499,6 +1592,7 @@ class DapDatasetHandle:
         max_response_bytes: int | None = None,
         max_read_bytes: int | None = None,
         max_elements: int | None = None,
+        security: SecurityOption = None,
     ) -> DapDatasetHandle: ...
     @property
     def protocol(self) -> str: ...

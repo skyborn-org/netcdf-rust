@@ -36,6 +36,7 @@ def repack_netcdf(
     temp_dir: str | os.PathLike[str] | None = None,
     jobs: int | None = None,
     dry_run: bool = False,
+    security: Any = None,
 ) -> dict[str, Any]:
     """Transcode, rechunk, and retune compression/checksums using the pure-Rust engine.
 
@@ -82,12 +83,13 @@ def repack_netcdf(
             format=format,
             jobs=jobs,
             dry_run=dry_run,
+            security=security,
         )
         engine = "rechunk_netcdf"
     else:
         target_format = format
         if target_format is None:
-            handle = NcFileHandle.open(in_str)
+            handle = NcFileHandle.open(in_str, security=security)
             target_format = str(handle.format).lower()
             del handle
         raw = convert_netcdf_kind(
@@ -101,6 +103,7 @@ def repack_netcdf(
             fletcher32=fletcher32,
             jobs=jobs,
             dry_run=dry_run,
+            security=security,
         )
         engine = "convert_netcdf_kind"
 
@@ -136,6 +139,7 @@ def validate_netcdf(
     check_recommended_metadata: bool = True,
     check_standard_names: bool = True,
     standard_name_table_xml: str | os.PathLike[str] | None = None,
+    security: Any = None,
 ) -> dict[str, Any]:
     """Run structural integrity/checksum scanning plus CF-1.x validation.
 
@@ -149,6 +153,7 @@ def validate_netcdf(
         target,
         verify_decompress=verify_decompress,
         max_chunk_bytes=max_chunk_bytes,
+        security=security,
     )
     integrity_exit = int(scan_raw["exit_code"])
     integrity = _parse_json_report(scan_raw)
@@ -172,6 +177,7 @@ def validate_netcdf(
         standard_name_table_xml=(
             os.fspath(standard_name_table_xml) if standard_name_table_xml is not None else None
         ),
+        security=security,
     )
     cf_exit = int(cf_report.exit_code(strict))
     cf_payload = json.loads(cf_report.to_json())

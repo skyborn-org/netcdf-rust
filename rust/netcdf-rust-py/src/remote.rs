@@ -16,8 +16,8 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::{
     apply_cache_preemption, apply_safety_and_resolver_options, filters::FilterRegistry,
-    make_open_options, nc_err_to_py, parse_phony_dims, validate_num_threads, validate_preemption,
-    NcFileHandle,
+    make_open_options, nc_err_to_py, parse_phony_dims, security::PySecurityLimits,
+    validate_num_threads, validate_preemption, NcFileHandle,
 };
 
 fn validate_duration(name: &str, seconds: f64, allow_zero: bool) -> PyResult<Duration> {
@@ -51,6 +51,7 @@ pub(crate) struct RemoteOpenSafety<'a> {
     pub(crate) external_base_dir: Option<&'a str>,
     pub(crate) phony_dims: Option<&'a str>,
     pub(crate) filter_registry: Option<&'a FilterRegistry>,
+    pub(crate) security: Option<PySecurityLimits>,
 }
 
 #[expect(
@@ -98,6 +99,7 @@ where
         safety.allow_external_files,
         safety.allow_external_links,
         safety.external_base_dir,
+        safety.security,
     )?;
     opts.phony_dims = parsed_phony;
     if let Some(reg) = safety.filter_registry {

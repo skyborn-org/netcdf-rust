@@ -37,6 +37,7 @@ mod nczarr_dap;
 mod ops;
 mod planner;
 mod remote;
+mod security;
 
 pub(crate) use exceptions::nc_err_to_py;
 
@@ -1367,17 +1368,18 @@ pub(crate) fn apply_safety_and_resolver_options(
     allow_external_files: bool,
     allow_external_links: bool,
     external_base_dir: Option<&str>,
+    security: Option<security::PySecurityLimits>,
 ) -> PyResult<NcOpenOptions> {
     if let Some(w0) = preemption {
         opts.chunk_cache_preemption = w0;
     }
-    if let Some(cap) = max_chunk_bytes {
-        opts.max_chunk_bytes = cap;
-    }
-    if let Some(cap) = max_object_header_bytes {
-        opts.max_object_header_bytes = cap;
-    }
-    opts.max_metadata_cache_bytes = max_metadata_cache_bytes;
+    security::apply_security_opt(
+        &mut opts,
+        security,
+        max_chunk_bytes,
+        max_object_header_bytes,
+        max_metadata_cache_bytes,
+    );
     opts.evict_on_close = evict_on_close;
     if allow_external_files || allow_external_links {
         let base_dir = if let Some(dir) = external_base_dir {
@@ -1435,10 +1437,11 @@ impl NcFileHandle {
         external_base_dir=None,
         phony_dims=None,
         filter_registry=None,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, safety caps, resolvers, phony_dims, filter registry, and thread controls"
+        reason = "exposes cache, storage, archive, snapshot, locking, SWMR, retry, safety caps, resolvers, phony_dims, filter registry, security limits, and thread controls"
     )]
     fn open(
         py: Python<'_>,
@@ -1466,11 +1469,13 @@ impl NcFileHandle {
         external_base_dir: Option<&str>,
         phony_dims: Option<&str>,
         filter_registry: Option<&filters::FilterRegistry>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
         let parsed_phony = parse_phony_dims(phony_dims)?;
+        let parsed_security = security::parse_security_arg(security)?;
         let path_owned = path.to_string();
         let base_opts = make_open_options(
             chunk_cache_bytes,
@@ -1498,6 +1503,7 @@ impl NcFileHandle {
             allow_external_files,
             allow_external_links,
             external_base_dir,
+            parsed_security,
         )?;
         opts.phony_dims = parsed_phony;
         if let Some(reg) = filter_registry {
@@ -1546,10 +1552,11 @@ impl NcFileHandle {
         external_base_dir=None,
         phony_dims=None,
         filter_registry=None,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors NcFileHandle::open cache, guard, safety cap, resolver, archive, phony_dims, filter registry, and thread controls"
+        reason = "mirrors NcFileHandle::open cache, guard, safety cap, resolver, archive, phony_dims, filter registry, security limits, and thread controls"
     )]
     fn from_bytes(
         py: Python<'_>,
@@ -1571,10 +1578,12 @@ impl NcFileHandle {
         external_base_dir: Option<&str>,
         phony_dims: Option<&str>,
         filter_registry: Option<&filters::FilterRegistry>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
         let parsed_phony = parse_phony_dims(phony_dims)?;
+        let parsed_security = security::parse_security_arg(security)?;
         let owner = acquire_bytes_owner(py, data)?;
         let base_opts = make_open_options(
             chunk_cache_bytes,
@@ -1594,6 +1603,7 @@ impl NcFileHandle {
             allow_external_files,
             allow_external_links,
             external_base_dir,
+            parsed_security,
         )?;
         opts.phony_dims = parsed_phony;
         if let Some(reg) = filter_registry {
@@ -1647,6 +1657,7 @@ impl NcFileHandle {
         external_base_dir=None,
         phony_dims=None,
         filter_registry=None,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1685,6 +1696,7 @@ impl NcFileHandle {
         external_base_dir: Option<&str>,
         phony_dims: Option<&str>,
         filter_registry: Option<&filters::FilterRegistry>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let safety = remote::RemoteOpenSafety {
             max_chunk_bytes,
@@ -1696,6 +1708,7 @@ impl NcFileHandle {
             external_base_dir,
             phony_dims,
             filter_registry,
+            security: security::parse_security_arg(security)?,
         };
         remote::open_http_impl(
             py,
@@ -1748,6 +1761,7 @@ impl NcFileHandle {
         external_base_dir=None,
         phony_dims=None,
         filter_registry=None,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1776,6 +1790,7 @@ impl NcFileHandle {
         external_base_dir: Option<&str>,
         phony_dims: Option<&str>,
         filter_registry: Option<&filters::FilterRegistry>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let safety = remote::RemoteOpenSafety {
             max_chunk_bytes,
@@ -1787,6 +1802,7 @@ impl NcFileHandle {
             external_base_dir,
             phony_dims,
             filter_registry,
+            security: security::parse_security_arg(security)?,
         };
         remote::from_range_reader_impl(
             py,
@@ -2930,6 +2946,7 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ops::register(m)?;
     planner::register(m)?;
     remote::register(m)?;
+    security::register(m)?;
     Ok(())
 }
 

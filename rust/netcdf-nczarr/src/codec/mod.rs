@@ -360,6 +360,13 @@ pub fn decode_pipeline(
     limits: &CodecLimits,
     registry: &CodecRegistry,
 ) -> Result<Vec<u8>> {
+    if data.len() > limits.max_chunk_bytes {
+        return Err(Error::Codec(format!(
+            "chunk ({} bytes) exceeds max_chunk_bytes ({})",
+            data.len(),
+            limits.max_chunk_bytes
+        )));
+    }
     for codec in codecs.iter().rev() {
         data = decode_single(
             data,
@@ -370,6 +377,13 @@ pub fn decode_pipeline(
             limits,
             registry,
         )?;
+        if data.len() > limits.max_chunk_bytes {
+            return Err(Error::Codec(format!(
+                "decoded chunk ({} bytes) exceeds max_chunk_bytes ({})",
+                data.len(),
+                limits.max_chunk_bytes
+            )));
+        }
     }
     Ok(data)
 }

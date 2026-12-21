@@ -125,6 +125,7 @@ _HandleKey = tuple[
     bool,
     str | None,
     str | None,
+    Any,
 ]
 
 
@@ -236,6 +237,7 @@ class FileHandlePool:
         allow_external_links: bool = False,
         external_base_dir: str | None = None,
         phony_dims: str | None = None,
+        security: Any = None,
         expected_identity: _FileIdentity | None = None,
         bind_owner: bool = False,
     ) -> tuple[NcFileHandle, _FileIdentity, _HandleKey]:
@@ -264,6 +266,7 @@ class FileHandlePool:
             allow_external_links,
             external_base_dir,
             eff_phony,
+            security,
         )
         with self._lock:
             while True:
@@ -301,6 +304,7 @@ class FileHandlePool:
                 allow_external_links=allow_external_links,
                 external_base_dir=external_base_dir,
                 phony_dims=eff_phony,
+                security=security,
             )
         except BaseException:
             with self._lock:
@@ -351,6 +355,7 @@ class FileHandlePool:
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
         phony_dims: str | None = None,
+        security: Any = None,
     ) -> NcFileHandle:
         handle, _identity, _key = self.acquire_pinned(
             path,
@@ -361,6 +366,7 @@ class FileHandlePool:
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
             phony_dims=phony_dims,
+            security=security,
         )
         return handle
 
@@ -418,6 +424,7 @@ _StoreParams = tuple[
     str | None,
     str | None,
     _FileIdentity | None,
+    Any,
 ]
 _LAZY_STORES: weakref.WeakValueDictionary[_StoreParams, NetcdfRustDataStore] = (
     weakref.WeakValueDictionary()
@@ -444,6 +451,7 @@ def _lazy_store(
     external_base_dir: str | None,
     phony_dims: str | None,
     file_identity: _FileIdentity | None,
+    security: Any = None,
 ) -> NetcdfRustDataStore:
     """Shared metadata-free store for unpickled worker tasks (no file is opened here)."""
     params: _StoreParams = (
@@ -465,6 +473,7 @@ def _lazy_store(
         external_base_dir,
         phony_dims,
         file_identity,
+        security,
     )
     with _LAZY_STORES_LOCK:
         store = _LAZY_STORES.get(params)
@@ -489,6 +498,7 @@ def _lazy_store(
                 allow_external_links=allow_external_links,
                 external_base_dir=external_base_dir,
                 phony_dims=phony_dims,
+                security=security,
                 pool=_POOL,
                 file_identity=file_identity,
                 handle_key=None,
@@ -520,6 +530,7 @@ _BackendArrayState = tuple[
     tuple[int, ...],
     str,
     str | None,
+    Any,
 ]
 
 
@@ -574,6 +585,7 @@ class NetcdfRustBackendArray(BackendArray):
             self.shape,
             self.dtype_tag,
             self.group_path,
+            self.datastore._security,
         )
 
     def __setstate__(self, state: _BackendArrayState) -> None:
@@ -599,6 +611,7 @@ class NetcdfRustBackendArray(BackendArray):
             shape,
             dtype_tag,
             group_path,
+            security,
         ) = state
         if source_path is None:
             raise RuntimeError("Cannot unpickle NetcdfRustBackendArray opened from in-memory bytes")
@@ -621,6 +634,7 @@ class NetcdfRustBackendArray(BackendArray):
             external_base_dir,
             phony_dims,
             file_identity,
+            security,
         )
         self.var_name = var_name
         self.shape = shape
@@ -706,6 +720,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         allow_external_links: bool = False,
         external_base_dir: str | os.PathLike[str] | None = None,
         phony_dims: str | None = None,
+        security: Any = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
         eff_phony = normalize_phony_dims(phony_dims)
@@ -781,6 +796,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                 allow_external_links=bool(allow_external_links),
                 external_base_dir=eff_ext_dir,
                 phony_dims=eff_phony,
+                security=security,
             )
         else:
             if max_open_files is not None and max_open_files < 1:
@@ -804,6 +820,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                 allow_external_links=bool(allow_external_links),
                 eff_ext_dir=eff_ext_dir,
                 eff_phony=eff_phony,
+                security=security,
             )
             if is_archive_spec:
                 source_path = None
@@ -829,6 +846,7 @@ class NetcdfRustDataStore(AbstractDataStore):
             allow_external_links=bool(allow_external_links),
             external_base_dir=eff_ext_dir,
             phony_dims=eff_phony,
+            security=security,
             pool=pool,
             file_identity=identity,
             handle_key=handle_key,
@@ -857,6 +875,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         allow_external_links: bool = False,
         external_base_dir: str | None = None,
         phony_dims: str | None,
+        security: Any = None,
         pool: FileHandlePool | None,
         file_identity: _FileIdentity | None,
         handle_key: _HandleKey | None,
@@ -880,6 +899,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._allow_external_links = allow_external_links
         self._external_base_dir = external_base_dir
         self._phony_dims = phony_dims
+        self._security = security
         self._pool = pool
         self._file_identity = file_identity
         self._handle_key = handle_key
@@ -955,6 +975,7 @@ class NetcdfRustDataStore(AbstractDataStore):
             allow_external_links=self._allow_external_links,
             external_base_dir=self._external_base_dir,
             phony_dims=self._phony_dims,
+            security=self._security,
             expected_identity=self._file_identity,
             bind_owner=True,
         )
@@ -1164,6 +1185,7 @@ class NetcdfRustDataStore(AbstractDataStore):
         num_threads: int | None,
         max_open_files: int | None,
         phony_dims: str | None = None,
+        security: Any = None,
         file_identity: _FileIdentity | None,
         dims: list[Any],
         vars_list: list[Any],
@@ -1181,6 +1203,7 @@ class NetcdfRustDataStore(AbstractDataStore):
             num_threads=num_threads,
             max_open_files=max_open_files,
             phony_dims=phony_dims,
+            security=security,
             pool=None,
             file_identity=file_identity,
             handle_key=None,
@@ -1294,6 +1317,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "allow_external_links",
         "external_base_dir",
         "phony_dims",
+        "security",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -1461,6 +1485,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         allow_external_links: bool = False,
         external_base_dir: str | os.PathLike[str] | None = None,
         phony_dims: str | None = None,
+        security: Any = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -1484,6 +1509,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             allow_external_links=allow_external_links,
             external_base_dir=external_base_dir,
             phony_dims=phony_dims,
+            security=security,
         )
         return self._decode_store(
             store,
@@ -1516,6 +1542,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
         phony_dims: str | None = None,
+        security: Any = None,
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
@@ -1530,6 +1557,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
             phony_dims=phony_dims,
+            security=security,
         )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         groups_dict: dict[str, xr.Dataset] = {}
@@ -1549,6 +1577,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                     num_threads=root_store._num_threads,
                     max_open_files=root_store._max_open_files,
                     phony_dims=root_store._phony_dims,
+                    security=root_store._security,
                     file_identity=root_store._file_identity,
                     dims=dims_list,
                     vars_list=vars_list,
@@ -1594,6 +1623,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         max_read_bytes: int | None = None,
         num_threads: int | None = None,
         phony_dims: str | None = None,
+        security: Any = None,
     ) -> Any:
         from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
@@ -1615,6 +1645,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             max_read_bytes=max_read_bytes,
             num_threads=num_threads,
             phony_dims=phony_dims,
+            security=security,
         )
         return datatree_from_dict_with_io_cleanup(groups_dict)
 
@@ -1949,6 +1980,7 @@ def open_mfdataset(
     consolidate_chunks: bool | None = None,
     target_chunk_bytes: int | float | str | None = None,
     collect_manifests: bool = True,
+    security: Any = None,
 ) -> xr.Dataset:
     """Open multiple NetCDF files via single-pass Rust scanning and ``PlannedSession``."""
     from ._netcdfrust_rs import MfNcStore
@@ -1995,6 +2027,7 @@ def open_mfdataset(
         "rlimit_nofile": eff_rlimit,
         "max_mem_bytes": eff_max_mem,
         "collect_manifests": collect_manifests,
+        "security": security,
     }
     store = MfNcStore.open(
         path_list,

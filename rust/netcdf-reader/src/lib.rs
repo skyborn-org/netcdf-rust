@@ -2503,6 +2503,43 @@ impl NcOpenOptions {
         self
     }
 
+    /// Apply unified [`SecurityLimits`] together with optional byte caps.
+    ///
+    /// Explicit caps tighten any non-default limit already set in
+    /// `security_limits`; a `security_limits.max_chunk_bytes` of `u64::MAX`
+    /// defers to `max_chunk_bytes` (or the reader default).
+    #[cfg(feature = "netcdf4")]
+    pub fn apply_security_and_caps(
+        &mut self,
+        security_limits: SecurityLimits,
+        max_chunk_bytes: Option<usize>,
+        max_object_header_bytes: Option<usize>,
+        max_metadata_cache_bytes: Option<usize>,
+    ) {
+        self.security_limits = security_limits;
+        if security_limits.max_chunk_bytes != u64::MAX {
+            self.max_chunk_bytes =
+                usize::try_from(security_limits.max_chunk_bytes).unwrap_or(usize::MAX);
+        }
+        if let Some(cap) = max_chunk_bytes {
+            self.max_chunk_bytes = if security_limits.max_chunk_bytes != u64::MAX {
+                self.max_chunk_bytes.min(cap)
+            } else {
+                cap
+            };
+            self.security_limits.max_chunk_bytes = self
+                .security_limits
+                .max_chunk_bytes
+                .min(u64::try_from(cap).unwrap_or(u64::MAX));
+        }
+        if let Some(cap) = max_object_header_bytes {
+            self.max_object_header_bytes = cap;
+        }
+        if max_metadata_cache_bytes.is_some() {
+            self.max_metadata_cache_bytes = max_metadata_cache_bytes;
+        }
+    }
+
     /// Set [`NcOpenOptions::external_file_resolver`].
     #[cfg(feature = "netcdf4")]
     pub fn with_external_file_resolver(

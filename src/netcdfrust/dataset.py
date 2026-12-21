@@ -259,6 +259,7 @@ def _open_handle_resolved(
     eff_ext_dir: str | None = None,
     eff_phony: str | None = None,
     filter_registry: Any = None,
+    security: Any = None,
 ) -> tuple[NcFileHandle, str | None]:
     common_kwargs: dict[str, Any] = {
         "chunk_cache_bytes": eff_cache,
@@ -278,6 +279,7 @@ def _open_handle_resolved(
         "external_base_dir": eff_ext_dir,
         "phony_dims": eff_phony,
         "filter_registry": filter_registry,
+        "security": security,
     }
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
@@ -293,6 +295,7 @@ def _open_handle_resolved(
                     max_metadata_cache_bytes=eff_max_meta,
                     max_archive_bytes=max_archive_bytes,
                     num_threads=eff_threads,
+                    security=security,
                 ),
                 None,
             )
@@ -369,6 +372,7 @@ def open_handle(
     external_base_dir: str | os.PathLike[str] | None = None,
     phony_dims: str | None = None,
     filter_registry: Any = None,
+    security: Any = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``.
 
@@ -423,6 +427,7 @@ def open_handle(
         eff_ext_dir=eff_ext_dir,
         eff_phony=eff_phony,
         filter_registry=filter_registry,
+        security=security,
     )
 
 
@@ -903,6 +908,7 @@ class NetcdfDataset:
         external_base_dir: str | os.PathLike[str] | None = None,
         phony_dims: str | None = None,
         filter_registry: Any = None,
+        security: Any = None,
     ) -> None:
         if compound_mode not in {"dict", "structured"}:
             raise ValueError(
@@ -933,6 +939,7 @@ class NetcdfDataset:
             external_base_dir=external_base_dir,
             phony_dims=phony_dims,
             filter_registry=filter_registry,
+            security=security,
         )
         self._init_from_handle(
             handle,
@@ -1274,6 +1281,7 @@ def open(
     external_base_dir: str | os.PathLike[str] | None = None,
     phony_dims: str | None = None,
     filter_registry: Any = None,
+    security: Any = None,
 ) -> NetcdfDataset:
     """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
 
@@ -1308,6 +1316,7 @@ def open(
         external_base_dir=external_base_dir,
         phony_dims=phony_dims,
         filter_registry=filter_registry,
+        security=security,
     )
 
 

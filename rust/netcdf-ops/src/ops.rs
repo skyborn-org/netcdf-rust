@@ -28,6 +28,7 @@ use crate::common::{
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::telemetry::{log_message, LogLevel};
+use crate::OpenLimits;
 use crate::{OpsError, Result};
 
 /// Execution mode chosen per variable by an operation plan.
@@ -161,6 +162,7 @@ pub struct ConcatOptions {
     pub jobs: Option<usize>,
     pub max_mem_bytes: Option<u128>,
     pub dry_run: bool,
+    pub open_limits: OpenLimits,
 }
 
 impl Default for ConcatOptions {
@@ -173,6 +175,7 @@ impl Default for ConcatOptions {
             jobs: None,
             max_mem_bytes: None,
             dry_run: false,
+            open_limits: OpenLimits::default(),
         }
     }
 }
@@ -232,6 +235,7 @@ pub struct SubsetOptions {
     pub jobs: Option<usize>,
     pub max_mem_bytes: Option<u128>,
     pub dry_run: bool,
+    pub open_limits: OpenLimits,
 }
 
 impl Default for SubsetOptions {
@@ -248,6 +252,7 @@ impl Default for SubsetOptions {
             jobs: None,
             max_mem_bytes: None,
             dry_run: false,
+            open_limits: OpenLimits::default(),
         }
     }
 }
@@ -265,6 +270,7 @@ pub struct ConvertOptions {
     pub jobs: Option<usize>,
     pub max_mem_bytes: Option<u128>,
     pub dry_run: bool,
+    pub open_limits: OpenLimits,
 }
 
 impl ConvertOptions {
@@ -280,6 +286,7 @@ impl ConvertOptions {
             jobs: None,
             max_mem_bytes: None,
             dry_run: false,
+            open_limits: OpenLimits::default(),
         }
     }
 }
@@ -423,11 +430,14 @@ fn filters_match(a: &[FilterDescription], b: &[FilterDescription]) -> bool {
         .all(|(x, y)| x.id == y.id && (x.id == FILTER_SHUFFLE || x.client_data == y.client_data))
 }
 
-fn open_h5_if_nc4(path: &Path, fmt: NcFormat) -> Result<Option<Hdf5File>> {
+fn open_h5_if_nc4(path: &Path, fmt: NcFormat, limits: OpenLimits) -> Result<Option<Hdf5File>> {
     if is_classic_format(fmt) {
         Ok(None)
     } else {
-        Ok(Some(Hdf5File::open(path)?))
+        Ok(Some(Hdf5File::open_with_options(
+            path,
+            limits.to_h5_open_options(),
+        )?))
     }
 }
 
@@ -569,9 +579,9 @@ fn concat_netcdf_inner(
     output: &Path,
     opts: &ConcatOptions,
 ) -> Result<OperationReport> {
-    let first_nc = NcFile::open(&inputs[0])?;
+    let first_nc = NcFile::open_with_options(&inputs[0], opts.open_limits.to_nc_open_options())?;
     let target_fmt = first_nc.format();
-    let first_h5 = open_h5_if_nc4(&inputs[0], target_fmt)?;
+    let first_h5 = open_h5_if_nc4(&inputs[0], target_fmt, opts.open_limits)?;
     let first_root = first_nc.root_group()?;
     let first_vars = discover_variables(first_root, None);
     let first_dims = discover_dims(first_root);
@@ -644,8 +654,8 @@ fn concat_netcdf_inner(
     }
 
     for (file_pos, path) in inputs.iter().enumerate().skip(1) {
-        let nc = NcFile::open(path)?;
-        let h5 = open_h5_if_nc4(path, nc.format())?;
+        let nc = NcFile::open_with_options(path, opts.open_limits.to_nc_open_options())?;
+        let h5 = open_h5_if_nc4(path, nc.format(), opts.open_limits)?;
         let root = nc.root_group()?;
         let vars = discover_variables(root, None);
         let dims = discover_dims(root);
@@ -937,7 +947,7 @@ fn concat_classic(
         let mut agg_cursor = 0u64;
         let mut recoded = 0u64;
         for (file_idx, path) in inputs.iter().enumerate() {
-            let nc = NcFile::open(path)?;
+            let nc = NcFile::open_with_options(path, opts.open_limits.to_nc_open_options())?;
             let step_len = if opts.mode == ConcatMode::NewDim {
                 1
             } else {
@@ -1087,8 +1097,8 @@ fn concat_nc4(
         let mut agg_cursor = 0u64;
 
         for (file_idx, path) in inputs.iter().enumerate() {
-            let nc = NcFile::open(path)?;
-            let h5 = open_h5_if_nc4(path, nc.format())?;
+            let nc = NcFile::open_with_options(path, opts.open_limits.to_nc_open_options())?;
+            let h5 = open_h5_if_nc4(path, nc.format(), opts.open_limits)?;
             let step_len = if opts.mode == ConcatMode::NewDim {
                 1
             } else {
@@ -1206,9 +1216,9 @@ fn subset_netcdf_inner(
     output: &Path,
     opts: &SubsetOptions,
 ) -> Result<OperationReport> {
-    let nc = NcFile::open(input)?;
+    let nc = NcFile::open_with_options(input, opts.open_limits.to_nc_open_options())?;
     let fmt = nc.format();
-    let h5 = open_h5_if_nc4(input, fmt)?;
+    let h5 = open_h5_if_nc4(input, fmt, opts.open_limits)?;
     let root = nc.root_group()?;
 
     let group_filter: Option<BTreeSet<String>> = opts
@@ -1749,9 +1759,9 @@ fn convert_netcdf_inner(
     output: &Path,
     opts: &ConvertOptions,
 ) -> Result<OperationReport> {
-    let nc = NcFile::open(input)?;
+    let nc = NcFile::open_with_options(input, opts.open_limits.to_nc_open_options())?;
     let src_fmt = nc.format();
-    let h5 = open_h5_if_nc4(input, src_fmt)?;
+    let h5 = open_h5_if_nc4(input, src_fmt, opts.open_limits)?;
     let root = nc.root_group()?;
     let vars = discover_variables(root, None);
     let mut dims = discover_dims(root);

@@ -975,6 +975,7 @@ pub struct ProfiledReadOptions {
     pub chunk_cache_bytes: Option<usize>,
     pub chunk_cache_slots: Option<usize>,
     pub config: TelemetryConfig,
+    pub open_limits: crate::OpenLimits,
 }
 
 /// Open an HDF5 file wrapped in [`TelemetryStorage`], attributing header reads to [`IoPhase::Metadata`].
@@ -1023,7 +1024,7 @@ pub fn profile_netcdf_read(
     };
 
     if is_classic {
-        let mut nc_opts = NcOpenOptions::default();
+        let mut nc_opts = opts.open_limits.to_nc_open_options();
         if let Some(bytes) = opts.chunk_cache_bytes {
             nc_opts.chunk_cache_bytes = bytes;
         }
@@ -1059,7 +1060,7 @@ pub fn profile_netcdf_read(
         return Ok(telemetry.report());
     }
 
-    let mut h5_opts = OpenOptions::default();
+    let mut h5_opts = opts.open_limits.to_h5_open_options();
     if let Some(bytes) = opts.chunk_cache_bytes {
         h5_opts.chunk_cache_bytes = bytes;
     }

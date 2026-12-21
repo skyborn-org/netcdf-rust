@@ -1,7 +1,8 @@
 //! PyO3 bindings for `netcdf_reader::cf::lint` (`lint_cf` and `CfLintReport`).
 
 use netcdf_reader::cf::lint::{
-    lint_cf_path, CfVersion, LintOptions, LintReport as RsLintReport, StandardNameTable,
+    lint_cf_path_with_options, CfVersion, LintOptions, LintReport as RsLintReport,
+    StandardNameTable,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -128,6 +129,7 @@ impl PyCfLintReport {
     check_recommended_metadata=true,
     check_standard_names=true,
     standard_name_table_xml=None,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -142,7 +144,10 @@ fn lint_cf(
     check_recommended_metadata: bool,
     check_standard_names: bool,
     standard_name_table_xml: Option<String>,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyCfLintReport> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
+    let open_opts = crate::security::open_options_from_security(parsed_security);
     let parsed_version = cf_version
         .as_deref()
         .map(CfVersion::parse)
@@ -163,7 +168,7 @@ fn lint_cf(
         file_label: Some(path.clone()),
     };
     let report = py
-        .detach(move || lint_cf_path(&path, &opts))
+        .detach(move || lint_cf_path_with_options(&path, &opts, open_opts))
         .map_err(nc_err_to_py)?;
     Ok(PyCfLintReport { inner: report })
 }

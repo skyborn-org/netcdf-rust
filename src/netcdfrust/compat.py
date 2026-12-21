@@ -2339,6 +2339,7 @@ class Dataset(Group):
         chunk_cache_bytes: int = 64 * 1024 * 1024,
         chunk_cache_slots: int = 521,
         lossy_metadata: bool = False,
+        security: Any = None,
     ) -> None:
         super().__init__(None, "/", "/")
         _ = keepweakref
@@ -2358,6 +2359,7 @@ class Dataset(Group):
         object.__setattr__(self, "_chunk_cache_bytes", chunk_cache_bytes)
         object.__setattr__(self, "_chunk_cache_slots", chunk_cache_slots)
         object.__setattr__(self, "_lossy_metadata", lossy_metadata)
+        object.__setattr__(self, "_security", security)
         object.__setattr__(self, "_handle", None)
         object.__setattr__(self, "_editor", None)
         object.__setattr__(self, "_closed", False)
@@ -2374,6 +2376,7 @@ class Dataset(Group):
                 lossy_metadata=lossy_metadata,
                 phony_dims=self._phony_dims,
                 filter_registry=filter_registry,
+                security=security,
             )
             if resolved_path is not None:
                 object.__setattr__(self, "_filename", resolved_path)
@@ -2395,6 +2398,7 @@ class Dataset(Group):
                 lossy_metadata=lossy_metadata,
                 phony_dims=self._phony_dims,
                 filter_registry=filter_registry,
+                security=security,
             )
             model = data_model_from_format(handle.format)
             object.__setattr__(self, "_format", model)
@@ -2437,6 +2441,7 @@ class Dataset(Group):
                 lossy_metadata=self._lossy_metadata,
                 phony_dims=self._phony_dims,
                 filter_registry=self._filter_registry,
+                security=self._security,
             )
             result = reader(handle)
             object.__setattr__(self, "_dirty", False)
@@ -2622,6 +2627,8 @@ class MFDataset(_AttrObject):
         aggdim: str | None = None,
         exclude: Iterable[str] = (),
         master_file: str | os.PathLike[str] | None = None,
+        *,
+        security: Any = None,
     ) -> None:
         _ = (check, master_file)
         if isinstance(files, (str, os.PathLike)):
@@ -2633,7 +2640,7 @@ class MFDataset(_AttrObject):
             paths = [os.fspath(p) for p in files]
         if not paths:
             raise OSError("no files provided to MFDataset")
-        store = MfNcStore.open(paths)
+        store = MfNcStore.open(paths, security=security)
         metas = store.metadata()
         if not metas:
             raise OSError("no metadata returned for MFDataset inputs")
