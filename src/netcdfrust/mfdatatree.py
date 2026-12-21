@@ -39,8 +39,9 @@ _WORKER_STORES: dict[tuple[Any, ...], Any] = {}
 
 def _get_worker_store(paths: tuple[str, ...], open_kwargs: dict[str, Any]) -> Any:
     from ._netcdfrust_rs import MfNcStore
+    from .dataset import _freeze_mapping_key
 
-    key = (paths, tuple(sorted(open_kwargs.items())))
+    key = (paths, tuple((k, _freeze_mapping_key(v)) for k, v in sorted(open_kwargs.items())))
     with _WORKER_STORES_LOCK:
         cached = _WORKER_STORES.get(key)
         if cached is not None:
@@ -496,6 +497,16 @@ def open_mfdatatree(
     num_threads: int | None = None,
     storage_mode: str = "auto",
     chunk_cache_preemption: float | None = None,
+    session: Any = None,
+    outer_workers: int | None = None,
+    scan_io_cap: int | None = None,
+    io_concurrency: int | None = None,
+    io_prefetch_bytes: int | float | str | None = None,
+    rlimit_nofile: int | None = None,
+    policy: Any = None,
+    max_chunk_bytes: int | None = None,
+    max_object_header_bytes: int | None = None,
+    max_metadata_cache_bytes: int | None = None,
     security: Any = None,
 ) -> Any:
     """Open multiple nested NetCDF-4 files into one ``xarray.DataTree``.
@@ -507,8 +518,7 @@ def open_mfdatatree(
     import xarray as xr  # noqa: TID251
 
     from ._netcdfrust_rs import MfNcStore
-    from .dataset import _normalize_storage_and_preemption, resolve_open_options
-    from .session import get_active_session
+    from .dataset import _resolve_mf_open_kwargs
     from .xarray_plugin import (
         _detect_concat_dim,
         _normalize_drop_variables,
@@ -519,28 +529,28 @@ def open_mfdatatree(
     if combine not in ("by_coords", "nested"):
         raise ValueError(f"unsupported combine mode {combine!r}; expected 'by_coords' or 'nested'")
     path_list = _resolve_mf_paths(paths)
-    active_sess = get_active_session()
-    eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads = resolve_open_options(
+    open_kwargs, active_sess, _active_budget, _eff_max_mem = _resolve_mf_open_kwargs(
         chunk_cache_bytes=chunk_cache_bytes,
         chunk_cache_slots=chunk_cache_slots,
         lossy_metadata=lossy_metadata,
+        max_open_files=max_open_files,
         max_read_bytes=max_read_bytes,
         num_threads=(1 if not parallel else num_threads),
-        session=active_sess,
+        storage_mode=storage_mode,
+        chunk_cache_preemption=chunk_cache_preemption,
+        session=session,
+        outer_workers=outer_workers,
+        scan_io_cap=scan_io_cap,
+        io_concurrency=io_concurrency,
+        io_prefetch_bytes=io_prefetch_bytes,
+        rlimit_nofile=rlimit_nofile,
+        policy=policy,
+        max_chunk_bytes=max_chunk_bytes,
+        max_object_header_bytes=max_object_header_bytes,
+        max_metadata_cache_bytes=max_metadata_cache_bytes,
+        collect_manifests=False,
+        security=security,
     )
-    eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
-    open_kwargs: dict[str, Any] = {
-        "chunk_cache_bytes": eff_cache,
-        "chunk_cache_slots": eff_slots,
-        "lossy_metadata": eff_lossy,
-        "max_open_files": max_open_files,
-        "max_read_bytes": eff_max_read,
-        "num_threads": eff_threads,
-        "storage_mode": eff_mode,
-        "chunk_cache_preemption": eff_w0,
-        "collect_manifests": False,
-        "security": security,
-    }
     store = MfNcStore.open(
         path_list,
         group_path=None,
@@ -705,12 +715,20 @@ _STORAGE_ENC_KEYS = frozenset(
         "chunks",
         "chunksizes",
         "zlib",
+        "zstd",
+        "bzip2",
+        "szip",
+        "blosc",
         "complevel",
+        "blosc_clevel",
         "shuffle",
         "fletcher32",
         "compression",
         "blosc_shuffle",
         "blocksize",
+        "szip_coding",
+        "szip_pixels_per_block",
+        "netcdf_rust_filters",
         "endian",
         "contiguous",
         "significant_digits",
@@ -745,36 +763,16 @@ def _resolve_node_var_encoding(
     return merged
 
 
-def _extract_storage_spec(merged_enc: dict[str, Any]) -> dict[str, Any]:
+def _extract_storage_spec(var_name: str, merged_enc: dict[str, Any]) -> dict[str, Any]:
+    from .write import _normalize_compression_encoding
+
     contiguous = bool(merged_enc.get("contiguous", False))
     chunks_raw = merged_enc.get("chunksizes")
     if chunks_raw is None:
         chunks_raw = merged_enc.get("chunks")
     chunks = None if (contiguous or chunks_raw is None) else [int(c) for c in chunks_raw]
-    comp_raw = merged_enc.get("compression")
-    comp_norm = str(comp_raw).strip().lower() if comp_raw is not None else None
-    if comp_norm in {"", "none"}:
-        comp_norm = None
-    zlib = bool(merged_enc.get("zlib", False))
-    complevel_raw = merged_enc.get("complevel")
-    deflate_level: int | None = None
-    extra_comp: str | None = None
-    if zlib or comp_norm in {"zlib", "deflate"}:
-        deflate_level = int(complevel_raw) if complevel_raw is not None else 4
-    elif comp_norm is not None:
-        extra_comp = comp_norm
-    shuffle_raw = merged_enc.get("shuffle")
-    uses_h5_shuffle = (
-        deflate_level is not None
-        or bool(merged_enc.get("fletcher32", False))
-        or (
-            extra_comp is not None
-            and not extra_comp.startswith(("blosc", "bitshuffle", "szip"))
-        )
-    )
-    shuffle = bool(shuffle_raw) if shuffle_raw is not None else uses_h5_shuffle
-    if extra_comp is not None and extra_comp.startswith(("blosc", "bitshuffle", "szip")) and shuffle_raw is None:
-        shuffle = False
+    comp = _normalize_compression_encoding(var_name, merged_enc)
+    shuffle = comp["shuffle_opt"] if comp["shuffle_opt"] is not None else comp["uses_h5_shuffle"]
     digits = merged_enc.get("significant_digits")
     if digits is None:
         digits = merged_enc.get("least_significant_digit")
@@ -782,13 +780,13 @@ def _extract_storage_spec(merged_enc: dict[str, Any]) -> dict[str, Any]:
     endian = None if endian_raw in (None, "native") else str(endian_raw)
     return {
         "chunks": chunks,
-        "deflate_level": deflate_level,
+        "deflate_level": comp["deflate_level"],
         "shuffle": shuffle,
-        "fletcher32": bool(merged_enc.get("fletcher32", False)),
-        "compression": extra_comp,
-        "complevel": int(complevel_raw) if (extra_comp is not None and complevel_raw is not None) else None,
-        "blosc_shuffle": int(merged_enc["blosc_shuffle"]) if merged_enc.get("blosc_shuffle") is not None else None,
-        "blocksize": int(merged_enc["blocksize"]) if merged_enc.get("blocksize") is not None else None,
+        "fletcher32": comp["fletcher32"],
+        "compression": comp["compression"],
+        "complevel": comp["complevel"],
+        "blosc_shuffle": comp["blosc_shuffle"],
+        "blocksize": comp["blocksize"],
         "endian": endian,
         "quantize_digits": int(digits) if digits is not None else None,
         "quantize_mode": merged_enc.get("quantize_mode"),
@@ -805,7 +803,7 @@ def _encode_dt_variable(
 ) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any]]:
     from .compat import _encode_udt_payload, _normalize_write_dtype, _var_attr_tuples
 
-    storage = _extract_storage_spec(merged_enc)
+    storage = _extract_storage_spec(name, merged_enc)
     cf_enc = {
         k: v
         for k, v in merged_enc.items()

@@ -13,6 +13,7 @@ import math
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -604,7 +605,11 @@ class _UrllibRangeSource:
         self._pool = _HttpConnectionPool(config)
         self.requests = 0
         self.bytes_fetched = 0
-        self.total_len = self._probe_len()
+        try:
+            self.total_len = self._probe_len()
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def connections_opened(self) -> int:
@@ -1042,11 +1047,13 @@ class AsyncRangeAdapter:
         fetch_range: Callable[[int, int], Any],
         fetch_ranges: Callable[[Sequence[tuple[int, int]]], Any] | None = None,
         config: RemoteRangeConfig | None = None,
+        on_close: Callable[[], Any] | None = None,
     ) -> None:
         self.total_len = int(total_len)
         self._fetch_range = fetch_range
         self._fetch_ranges = fetch_ranges
         self.config = config or RemoteRangeConfig()
+        self._on_close = on_close
         self._cache: OrderedDict[int, bytes] = OrderedDict()
         self._in_flight: dict[int, _InFlightSlot] = {}
         self._hits = 0
@@ -1054,6 +1061,25 @@ class AsyncRangeAdapter:
         self._remote_requests = 0
         self._coalesced_groups = 0
         self._bytes_fetched = 0
+
+    def close(self) -> None:
+        """Clear cached blocks and close any owned transport."""
+        self._cache.clear()
+        self._in_flight.clear()
+        on_close = self._on_close
+        self._on_close = None
+        if on_close is not None:
+            on_close()
+
+    async def aclose(self) -> None:
+        """Async alias for :meth:`close`."""
+        self.close()
+
+    def __enter__(self) -> AsyncRangeAdapter:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
     @property
     def stats(self) -> dict[str, int]:
@@ -1269,19 +1295,24 @@ class AsyncRangeAdapter:
                         )
                     return await cls._from_fsspec(fs_pair[0], fs_pair[1], eff_cfg)
                 urllib_src = await asyncio.to_thread(_UrllibRangeSource, source, eff_cfg)
+                try:
 
-                async def _fetch_one(off: int, ln: int) -> bytes:
-                    return await asyncio.to_thread(urllib_src.read_range, off, ln)
+                    async def _fetch_one(off: int, ln: int) -> bytes:
+                        return await asyncio.to_thread(urllib_src.read_range, off, ln)
 
-                async def _fetch_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
-                    return await asyncio.to_thread(urllib_src.read_ranges, spans)
+                    async def _fetch_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+                        return await asyncio.to_thread(urllib_src.read_ranges, spans)
 
-                return cls(
-                    urllib_src.total_len,
-                    fetch_range=_fetch_one,
-                    fetch_ranges=_fetch_many,
-                    config=eff_cfg,
-                )
+                    return cls(
+                        urllib_src.total_len,
+                        fetch_range=_fetch_one,
+                        fetch_ranges=_fetch_many,
+                        config=eff_cfg,
+                        on_close=urllib_src.close,
+                    )
+                except BaseException:
+                    urllib_src.close()
+                    raise
             backend, store_obj, obj_path = _resolve_object_store_or_fsspec(
                 source, storage_options, scheme
             )
@@ -1562,7 +1593,20 @@ def open_remote(
                     **safety_kwargs,
                 )
             urllib_src = _UrllibRangeSource(source, cfg)
-            return _open_cb(urllib_src.total_len, urllib_src.read_range)
+
+            def _reader(off: int, ln: int) -> bytes:
+                return urllib_src.read_range(off, ln)
+
+            try:
+                handle = _open_cb(urllib_src.total_len, _reader)
+            except BaseException:
+                urllib_src.close()
+                raise
+            try:
+                weakref.finalize(handle, urllib_src.close)
+            except TypeError:
+                weakref.finalize(_reader, urllib_src.close)
+            return handle
         backend, store_obj, obj_path = _resolve_object_store_or_fsspec(
             source, storage_options, scheme
         )
@@ -1675,6 +1719,7 @@ async def open_async(
             )
 
     loop = asyncio.get_running_loop()
+    owns_adapter = not isinstance(source, AsyncRangeAdapter)
     adapter = (
         source
         if isinstance(source, AsyncRangeAdapter)
@@ -1696,24 +1741,29 @@ async def open_async(
         fut = asyncio.run_coroutine_threadsafe(adapter.read_range(off, ln), loop)
         return fut.result(timeout=cfg.read_timeout * max(2, cfg.max_retries + 1))
 
-    handle = await asyncio.to_thread(
-        _open_from_callable_reader,
-        adapter.total_len,
-        _sync_bridge,
-        cfg=cfg,
-        chunk_cache_bytes=chunk_cache_bytes,
-        chunk_cache_slots=chunk_cache_slots,
-        lossy_metadata=lossy_metadata,
-        max_read_bytes=max_read_bytes,
-        num_threads=num_threads,
-        chunk_cache_preemption=chunk_cache_preemption,
-        member=member,
-        max_archive_bytes=max_archive_bytes,
-        **safety_kwargs,
-    )
-    ds = await asyncio.to_thread(
-        NetcdfDataset._from_handle, handle, source_path=None, group=group
-    )
+    try:
+        handle = await asyncio.to_thread(
+            _open_from_callable_reader,
+            adapter.total_len,
+            _sync_bridge,
+            cfg=cfg,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            chunk_cache_preemption=chunk_cache_preemption,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
+            **safety_kwargs,
+        )
+        ds = await asyncio.to_thread(
+            NetcdfDataset._from_handle, handle, source_path=None, group=group
+        )
+    except BaseException:
+        if owns_adapter:
+            adapter.close()
+        raise
     ds._remote_adapter = adapter
     return ds
 

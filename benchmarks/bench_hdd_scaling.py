@@ -367,6 +367,15 @@ def _prepare_write_dataset(
     return sub_ds, digest, raw_chunks
 
 
+_WRITE_MODE_SPECS: dict[str, tuple[str, dict[str, Any], bool]] = {
+    "nr_uncompressed": ("netcdfrust", {"zlib": False}, False),
+    "nr_zlib": ("netcdfrust", {"zlib": True, "shuffle": True}, True),
+    "nr_zstd": ("netcdfrust", {"compression": "zstd", "complevel": 3, "shuffle": True}, True),
+    "nc4_uncompressed": ("netcdf4", {"zlib": False}, False),
+    "nc4_zlib": ("netcdf4", {"zlib": True, "shuffle": True}, True),
+}
+
+
 def _worker_write(payload: dict[str, Any]) -> dict[str, Any]:
     src_path: str = payload["src_path"]
     out_path = Path(payload["out_path"])
@@ -376,46 +385,24 @@ def _worker_write(payload: dict[str, Any]) -> dict[str, Any]:
     complevel = int(payload.get("complevel", 4))
 
     sub_ds, src_digest, raw_chunks = _prepare_write_dataset(src_path, var, max_slices)
-    enc: dict[str, Any] = {}
-    if mode == "nr_uncompressed":
-        enc = {var: {"zlib": False}}
-        write_fn = lambda: __import__("netcdfrust").to_netcdf(  # noqa: E731
-            sub_ds, out_path, format="NETCDF4", encoding=enc
-        )
-    elif mode == "nr_zlib":
-        var_enc: dict[str, Any] = {"zlib": True, "complevel": complevel, "shuffle": True}
-        if raw_chunks is not None:
-            var_enc["chunksizes"] = raw_chunks
-        enc = {var: var_enc}
-        write_fn = lambda: __import__("netcdfrust").to_netcdf(  # noqa: E731
-            sub_ds, out_path, format="NETCDF4", encoding=enc
-        )
-    elif mode == "nr_zstd":
-        var_enc = {"compression": "zstd", "complevel": 3, "shuffle": True}
-        if raw_chunks is not None:
-            var_enc["chunksizes"] = raw_chunks
-        enc = {var: var_enc}
-        write_fn = lambda: __import__("netcdfrust").to_netcdf(  # noqa: E731
-            sub_ds, out_path, format="NETCDF4", encoding=enc
-        )
-    elif mode == "nc4_uncompressed":
-        enc = {var: {"zlib": False}}
-        write_fn = lambda: sub_ds.to_netcdf(  # noqa: E731
-            out_path, format="NETCDF4", engine="netcdf4", encoding=enc
-        )
-    elif mode == "nc4_zlib":
-        var_enc = {"zlib": True, "complevel": complevel, "shuffle": True}
-        if raw_chunks is not None:
-            var_enc["chunksizes"] = raw_chunks
-        enc = {var: var_enc}
-        write_fn = lambda: sub_ds.to_netcdf(  # noqa: E731
-            out_path, format="NETCDF4", engine="netcdf4", encoding=enc
-        )
-    else:
+    spec = _WRITE_MODE_SPECS.get(mode)
+    if spec is None:
         raise ValueError(f"unsupported write mode: {mode!r}")
+    backend, base_enc, use_chunks = spec
+    var_enc = dict(base_enc)
+    if base_enc.get("zlib") is True:
+        var_enc["complevel"] = complevel
+    if use_chunks and raw_chunks is not None:
+        var_enc["chunksizes"] = raw_chunks
+    enc = {var: var_enc}
 
     t0 = time.perf_counter()
-    write_fn()
+    if backend == "netcdfrust":
+        import netcdfrust as ncr
+
+        ncr.to_netcdf(sub_ds, out_path, format="NETCDF4", encoding=enc)
+    else:
+        sub_ds.to_netcdf(out_path, format="NETCDF4", engine="netcdf4", encoding=enc)
     wall_s = time.perf_counter() - t0
     ru_bytes, vmhwm_bytes = _peak_rss_bytes()
     output_bytes = int(out_path.stat().st_size)
@@ -612,15 +599,16 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     thread_rows = report.get("thread_scaling", [])
     if thread_rows:
+        base_threads = thread_rows[0]["threads"]
+        base_wall = thread_rows[0]["result"]["wall_s"]
         lines.extend(
             [
                 "## Compute-Thread Scaling Under Fixed Sequential I/O",
                 "",
-                "| Files (`N`) | `io_concurrency` | Threads | Wall (s) | Throughput (MiB/s) | Speedup vs 1T | Peak RSS (MiB) | `decoupled_pipeline_runs` | Bit-Exact |",
+                f"| Files (`N`) | `io_concurrency` | Threads | Wall (s) | Throughput (MiB/s) | Speedup vs {base_threads}T | Peak RSS (MiB) | `decoupled_pipeline_runs` | Bit-Exact |",
                 "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
             ]
         )
-        base_wall = thread_rows[0]["result"]["wall_s"] if thread_rows else 1.0
         for item in thread_rows:
             row = item["result"]
             speedup = base_wall / row["wall_s"] if row["wall_s"] > 0 else 0.0
