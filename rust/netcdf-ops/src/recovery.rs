@@ -30,7 +30,7 @@ use hdf5_reader::storage::DynStorage;
 use hdf5_reader::superblock::find_magic_in_storage;
 use hdf5_reader::symbol_table::SymbolTableNode;
 use hdf5_reader::{
-    BytesStorage, FileStorage, FilterRegistry, Hdf5File, OpenOptions, Storage, StorageBuffer,
+    BytesStorage, FileStorage, FilterRegistry, Hdf5File, SecurityLimits, Storage, StorageBuffer,
 };
 use netcdf_core::byteswap::be_to_native_in_place;
 use netcdf_core::json::JsonWriter;
@@ -340,6 +340,7 @@ pub struct ScanOptions {
     pub max_header_bytes: usize,
     pub max_tree_depth: usize,
     pub max_events: usize,
+    pub security_limits: SecurityLimits,
 }
 
 impl Default for ScanOptions {
@@ -350,6 +351,7 @@ impl Default for ScanOptions {
             max_header_bytes: hdf5_reader::DEFAULT_MAX_OBJECT_HEADER_BYTES,
             max_tree_depth: 64,
             max_events: 100_000,
+            security_limits: SecurityLimits::default(),
         }
     }
 }
@@ -2222,13 +2224,16 @@ fn verify_chunk_integrity(
     if !opts.verify_decompress {
         return Ok(());
     }
-    match hdf5_reader::filters::apply_pipeline_with_limit(
+    let mut decoded = Vec::new();
+    match hdf5_reader::filters::apply_pipeline_into_with_security(
         raw,
         filters,
         filter_mask,
         elem_sz,
         Some(registry),
         Some(opts.max_chunk_bytes),
+        Some(&opts.security_limits),
+        &mut decoded,
     ) {
         Ok(_) => Ok(()),
         Err(err) => {
@@ -2474,17 +2479,16 @@ fn recover_hdf5(
         .ok_or_else(|| OpsError::UnrecoverableHeader("corrupt HDF5 superblock".into()))?;
     let registry = FilterRegistry::new();
 
+    let open_limits = crate::OpenLimits {
+        security_limits: opts.scan.security_limits,
+        max_chunk_bytes: Some(opts.scan.max_chunk_bytes),
+        max_object_header_bytes: Some(opts.scan.max_header_bytes),
+        max_metadata_cache_bytes: None,
+    };
     // Open strict HDF5 file if reachable for full NetCDF-4 metadata; otherwise fall back to raw OHDR scan.
-    let nc_opt = netcdf_reader::NcFile::open(input).ok();
-    let h5_opt = Hdf5File::open_with_options(
-        input,
-        OpenOptions {
-            max_chunk_bytes: opts.scan.max_chunk_bytes,
-            max_object_header_bytes: opts.scan.max_header_bytes,
-            ..OpenOptions::default()
-        },
-    )
-    .ok();
+    let nc_opt =
+        netcdf_reader::NcFile::open_with_options(input, open_limits.to_nc_open_options()).ok();
+    let h5_opt = Hdf5File::open_with_options(input, open_limits.to_h5_open_options()).ok();
 
     let mut damaged_by_var: BTreeMap<String, BTreeSet<Vec<u64>>> = BTreeMap::new();
     for ev in &health.events {

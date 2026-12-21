@@ -233,11 +233,43 @@ fn write_netcdf_with_encoding(
 fn ops_err_to_py(err: OpsError) -> PyErr {
     match &err {
         OpsError::Io(_) => PyIOError::new_err(err.to_string()),
+        OpsError::Reader(nc_err) => {
+            let msg = err.to_string();
+            crate::exceptions::resource_limit_override(nc_err, &msg)
+                .unwrap_or_else(|| PyRuntimeError::new_err(msg))
+        }
+        OpsError::Hdf5Reader(h5_err) if crate::exceptions::is_h5_resource_limit(h5_err) => {
+            crate::exceptions::ResourceLimitError::new_err(err.to_string())
+        }
         OpsError::InvalidOption(_)
         | OpsError::SchemaMismatch(_)
         | OpsError::IncompatibleFormat { .. }
         | OpsError::MissingTempDir => PyValueError::new_err(err.to_string()),
         _ => PyRuntimeError::new_err(err.to_string()),
+    }
+}
+
+fn apply_security_to_scan_opts(
+    opts: &mut ScanOptions,
+    sec: Option<crate::security::PySecurityLimits>,
+    max_chunk_bytes: Option<usize>,
+) {
+    if let Some(lim) = sec {
+        opts.security_limits = lim.inner;
+        if lim.inner.max_chunk_bytes != u64::MAX {
+            opts.max_chunk_bytes = usize::try_from(lim.inner.max_chunk_bytes).unwrap_or(usize::MAX);
+        }
+        if let Some(hdr) = lim.max_object_header_bytes {
+            opts.max_header_bytes = opts.max_header_bytes.min(hdr);
+        }
+        opts.max_tree_depth = opts.max_tree_depth.min(lim.inner.max_group_depth);
+    }
+    if let Some(cap) = max_chunk_bytes {
+        opts.max_chunk_bytes = opts.max_chunk_bytes.min(cap);
+        opts.security_limits.max_chunk_bytes = opts
+            .security_limits
+            .max_chunk_bytes
+            .min(u64::try_from(cap).unwrap_or(u64::MAX));
     }
 }
 
@@ -348,6 +380,7 @@ fn op_report_to_py<'py>(
     jobs=None,
     max_mem_bytes=None,
     dry_run=false,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -364,7 +397,9 @@ fn concat_netcdf<'py>(
     jobs: Option<usize>,
     max_mem_bytes: Option<u128>,
     dry_run: bool,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let opts = ConcatOptions {
         dim: dim.to_string(),
         mode: parse_concat_mode(mode)?,
@@ -373,6 +408,7 @@ fn concat_netcdf<'py>(
         jobs,
         max_mem_bytes,
         dry_run,
+        open_limits: crate::security::ops_open_limits(parsed_security),
     };
     let out_path = output.to_string();
     let rep = py
@@ -397,6 +433,7 @@ fn concat_netcdf<'py>(
     jobs=None,
     max_mem_bytes=None,
     dry_run=false,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -417,7 +454,9 @@ fn subset_netcdf<'py>(
     jobs: Option<usize>,
     max_mem_bytes: Option<u128>,
     dry_run: bool,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let opts = SubsetOptions {
         variables,
         groups,
@@ -430,6 +469,7 @@ fn subset_netcdf<'py>(
         jobs,
         max_mem_bytes,
         dry_run,
+        open_limits: crate::security::ops_open_limits(parsed_security),
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
@@ -457,6 +497,7 @@ fn subset_netcdf<'py>(
     jobs=None,
     max_mem_bytes=None,
     dry_run=false,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -479,7 +520,9 @@ fn convert_netcdf_kind<'py>(
     jobs: Option<usize>,
     max_mem_bytes: Option<u128>,
     dry_run: bool,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let parsed_kind = common_parse_format(kind).map_err(ops_err_to_py)?;
     let default_override = if default_chunks.is_some()
         || deflate_level.is_some()
@@ -506,6 +549,7 @@ fn convert_netcdf_kind<'py>(
         jobs,
         max_mem_bytes,
         dry_run,
+        open_limits: crate::security::ops_open_limits(parsed_security),
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
@@ -607,6 +651,7 @@ fn rechunk_report_to_py<'py>(
     jobs=None,
     dry_run=false,
     compression_ratio_hint=1.0,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -628,7 +673,9 @@ fn rechunk_netcdf<'py>(
     jobs: Option<usize>,
     dry_run: bool,
     compression_ratio_hint: f64,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let parsed_fmt = format
         .map(common_parse_format)
         .transpose()
@@ -646,6 +693,7 @@ fn rechunk_netcdf<'py>(
         jobs,
         dry_run,
         compression_ratio_hint,
+        open_limits: crate::security::ops_open_limits(parsed_security),
         ..RechunkOptions::default()
     };
     let in_path = input.to_string();
@@ -672,6 +720,7 @@ fn rechunk_netcdf<'py>(
     format=None,
     jobs=None,
     dry_run=false,
+    security=None,
 ))]
 #[expect(
     clippy::too_many_arguments,
@@ -692,7 +741,9 @@ fn transpose_netcdf<'py>(
     format: Option<&str>,
     jobs: Option<usize>,
     dry_run: bool,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let parsed_fmt = format
         .map(common_parse_format)
         .transpose()
@@ -710,6 +761,7 @@ fn transpose_netcdf<'py>(
         jobs,
         dry_run,
         compression_ratio_hint: 1.0,
+        open_limits: crate::security::ops_open_limits(parsed_security),
         ..RechunkOptions::default()
     };
     let in_path = input.to_string();
@@ -721,20 +773,20 @@ fn transpose_netcdf<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, *, verify_decompress=true, max_chunk_bytes=None))]
+#[pyo3(signature = (path, *, verify_decompress=true, max_chunk_bytes=None, security=None))]
 fn scan_file<'py>(
     py: Python<'py>,
     path: &str,
     verify_decompress: bool,
     max_chunk_bytes: Option<usize>,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let mut opts = ScanOptions {
         verify_decompress,
         ..ScanOptions::default()
     };
-    if let Some(cap) = max_chunk_bytes {
-        opts.max_chunk_bytes = cap;
-    }
+    apply_security_to_scan_opts(&mut opts, parsed_security, max_chunk_bytes);
     let p = path.to_string();
     let rep = py.detach(move || rs_scan(&p, &opts));
     let d = PyDict::new(py);
@@ -757,6 +809,7 @@ fn scan_file<'py>(
     report_path=None,
     truncate_to_complete_records=false,
     max_chunk_bytes=None,
+    security=None,
 ))]
 fn recover_file<'py>(
     py: Python<'py>,
@@ -765,11 +818,11 @@ fn recover_file<'py>(
     report_path: Option<String>,
     truncate_to_complete_records: bool,
     max_chunk_bytes: Option<usize>,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let mut scan = ScanOptions::default();
-    if let Some(cap) = max_chunk_bytes {
-        scan.max_chunk_bytes = cap;
-    }
+    apply_security_to_scan_opts(&mut scan, parsed_security, max_chunk_bytes);
     let opts = RecoveryOptions {
         scan,
         report_path: report_path.map(PathBuf::from),
@@ -816,6 +869,7 @@ fn get_log_level() -> u8 {
     level="summary",
     chunk_cache_bytes=None,
     chunk_cache_slots=None,
+    security=None,
 ))]
 fn profile_netcdf_read<'py>(
     py: Python<'py>,
@@ -824,7 +878,9 @@ fn profile_netcdf_read<'py>(
     level: &str,
     chunk_cache_bytes: Option<usize>,
     chunk_cache_slots: Option<usize>,
+    security: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
     let record_events = matches!(
         level.trim().to_ascii_lowercase().as_str(),
         "detailed" | "trace"
@@ -833,6 +889,7 @@ fn profile_netcdf_read<'py>(
         record_events,
         chunk_cache_bytes,
         chunk_cache_slots,
+        open_limits: crate::security::ops_open_limits(parsed_security),
         ..ProfiledReadOptions::default()
     };
     let p = path.to_string();

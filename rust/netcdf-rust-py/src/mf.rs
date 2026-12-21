@@ -401,16 +401,27 @@ struct OpenSpec {
     max_read_bytes: Option<usize>,
     storage_mode: NcStorageMode,
     chunk_cache_preemption: Option<f64>,
+    max_chunk_bytes: Option<usize>,
+    max_object_header_bytes: Option<usize>,
+    max_metadata_cache_bytes: Option<usize>,
+    security: Option<crate::security::PySecurityLimits>,
 }
 
 impl OpenSpec {
     fn open_file(self, path: &str) -> PyResult<NcFile> {
-        let opts = make_open_options(
+        let mut opts = make_open_options(
             self.chunk_cache_bytes,
             self.chunk_cache_slots,
             self.lossy_metadata,
             self.max_read_bytes,
             self.storage_mode,
+        );
+        crate::security::apply_security_opt(
+            &mut opts,
+            self.security,
+            self.max_chunk_bytes,
+            self.max_object_header_bytes,
+            self.max_metadata_cache_bytes,
         );
         let file = NcFile::open_with_options(path, opts).map_err(nc_err_to_py)?;
         apply_cache_preemption(
@@ -1715,6 +1726,10 @@ impl MfNcStore {
         policy=None,
         session=None,
         collect_manifests=true,
+        max_chunk_bytes=None,
+        max_object_header_bytes=None,
+        max_metadata_cache_bytes=None,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1742,6 +1757,10 @@ impl MfNcStore {
         policy: Option<&Bound<'_, PyAny>>,
         session: Option<PyRef<'_, PlannedSession>>,
         collect_manifests: bool,
+        max_chunk_bytes: Option<usize>,
+        max_object_header_bytes: Option<usize>,
+        max_metadata_cache_bytes: Option<usize>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if paths.is_empty() {
             return Err(PyValueError::new_err("paths must be non-empty"));
@@ -1762,6 +1781,7 @@ impl MfNcStore {
         let checked_threads = validate_num_threads(num_threads)?;
         let mode = parse_storage_mode(storage_mode)?;
         let w0 = validate_preemption(chunk_cache_preemption)?;
+        let parsed_security = crate::security::parse_security_arg(security)?;
         let resolved_session = match session {
             Some(sess) => sess.inner_arc(),
             None => {
@@ -1813,6 +1833,10 @@ impl MfNcStore {
             max_read_bytes,
             storage_mode: mode,
             chunk_cache_preemption: w0,
+            max_chunk_bytes,
+            max_object_header_bytes,
+            max_metadata_cache_bytes,
+            security: parsed_security,
         };
         let scan_workers = plan.scan_workers;
 

@@ -107,14 +107,15 @@ pub fn dump_nc_file<W: Write>(file: &NcFile, options: &DumpOptions, out: &mut W)
     }
 }
 
-/// Open `path` and stream its CDL/NcML/JSON representation to `out`.
-pub fn dump_file<W: Write>(
+/// Open `path` with explicit [`netcdf_reader::NcOpenOptions`] and stream its CDL/NcML/JSON representation to `out`.
+pub fn dump_file_with_options<W: Write>(
     path: impl AsRef<Path>,
     options: &DumpOptions,
+    open_opts: netcdf_reader::NcOpenOptions,
     out: &mut W,
 ) -> Result<()> {
     let path_ref = path.as_ref();
-    let file = NcFile::open(path_ref)?;
+    let file = NcFile::open_with_options(path_ref, open_opts)?;
     let mut effective = options.clone();
     if effective.dataset_name.is_none() {
         effective.dataset_name = path_ref
@@ -135,12 +136,30 @@ pub fn dump_file<W: Write>(
     Ok(())
 }
 
-/// Open `path` and return the formatted CDL/NcML/JSON output as a `String`.
-pub fn dump_file_to_string(path: impl AsRef<Path>, options: &DumpOptions) -> Result<String> {
+/// Open `path` and stream its CDL/NcML/JSON representation to `out`.
+pub fn dump_file<W: Write>(
+    path: impl AsRef<Path>,
+    options: &DumpOptions,
+    out: &mut W,
+) -> Result<()> {
+    dump_file_with_options(path, options, netcdf_reader::NcOpenOptions::default(), out)
+}
+
+/// Open `path` with explicit [`netcdf_reader::NcOpenOptions`] and return the formatted CDL/NcML/JSON output as a `String`.
+pub fn dump_file_to_string_with_options(
+    path: impl AsRef<Path>,
+    options: &DumpOptions,
+    open_opts: netcdf_reader::NcOpenOptions,
+) -> Result<String> {
     let mut buf = Vec::new();
-    dump_file(path, options, &mut buf)?;
+    dump_file_with_options(path, options, open_opts, &mut buf)?;
     String::from_utf8(buf)
         .map_err(|e| CdlError::InvalidOption(format!("invalid UTF-8 output: {e}")))
+}
+
+/// Open `path` and return the formatted CDL/NcML/JSON output as a `String`.
+pub fn dump_file_to_string(path: impl AsRef<Path>, options: &DumpOptions) -> Result<String> {
+    dump_file_to_string_with_options(path, options, netcdf_reader::NcOpenOptions::default())
 }
 
 /// Dump an opened [`NcFile`] into a `String`.
@@ -151,14 +170,29 @@ pub fn dump_to_string(file: &NcFile, options: &DumpOptions) -> Result<String> {
         .map_err(|e| CdlError::InvalidOption(format!("invalid UTF-8 output: {e}")))
 }
 
+/// Open `input` with explicit [`netcdf_reader::NcOpenOptions`] and stream output to `output_path`.
+pub fn dump_file_to_path_with_options(
+    input: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    options: &DumpOptions,
+    open_opts: netcdf_reader::NcOpenOptions,
+) -> Result<()> {
+    let mut file = BufWriter::new(File::create(output_path)?);
+    dump_file_with_options(input, options, open_opts, &mut file)?;
+    file.flush()?;
+    Ok(())
+}
+
 /// Convenience helper: open `input` and stream output to `output_path`.
 pub fn dump_file_to_path(
     input: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
     options: &DumpOptions,
 ) -> Result<()> {
-    let mut file = BufWriter::new(File::create(output_path)?);
-    dump_file(input, options, &mut file)?;
-    file.flush()?;
-    Ok(())
+    dump_file_to_path_with_options(
+        input,
+        output_path,
+        options,
+        netcdf_reader::NcOpenOptions::default(),
+    )
 }

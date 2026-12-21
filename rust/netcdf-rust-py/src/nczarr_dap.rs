@@ -1244,6 +1244,7 @@ impl NczarrDatasetHandle {
         max_zip_entries=None,
         num_threads=None,
         timeout_s=30.0,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1259,15 +1260,18 @@ impl NczarrDatasetHandle {
         max_zip_entries: Option<usize>,
         num_threads: Option<usize>,
         timeout_s: f64,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let timeout = validate_duration("timeout_s", timeout_s, false)?;
-        let limits = build_codec_limits(
+        let parsed_security = crate::security::parse_security_arg(security)?;
+        let (eff_chunk, eff_meta, eff_zip_entry) = crate::security::merge_nczarr_limits(
+            parsed_security,
             max_chunk_bytes,
             max_metadata_bytes,
             max_zip_entry_bytes,
-            max_zip_entries,
         );
+        let limits = build_codec_limits(eff_chunk, eff_meta, eff_zip_entry, max_zip_entries);
         let parsed = parse_nczarr_uri(uri).map_err(nczarr_err_to_py)?;
         let is_http_backend = parsed.store_kind == StoreKind::Http
             || (matches!(parsed.scheme.as_str(), "http" | "https")
@@ -1293,13 +1297,13 @@ impl NczarrDatasetHandle {
         };
         let base_dap_limits = DapLimits::default();
         let mut chunk_limits = base_dap_limits.clone();
-        if let Some(cap) = max_chunk_bytes {
+        if let Some(cap) = eff_chunk {
             let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
             chunk_limits.max_response_bytes = cap_u64;
             chunk_limits.max_read_bytes = cap_u64;
         }
         let mut metadata_limits = base_dap_limits;
-        if let Some(cap) = max_metadata_bytes {
+        if let Some(cap) = eff_meta {
             let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
             metadata_limits.max_response_bytes = cap_u64;
             metadata_limits.max_read_bytes = cap_u64;
@@ -1339,6 +1343,7 @@ impl NczarrDatasetHandle {
         max_chunk_bytes=None,
         max_metadata_bytes=None,
         num_threads=None,
+        security=None,
     ))]
     fn open_directory(
         py: Python<'_>,
@@ -1347,9 +1352,17 @@ impl NczarrDatasetHandle {
         max_chunk_bytes: Option<usize>,
         max_metadata_bytes: Option<usize>,
         num_threads: Option<usize>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
-        let limits = build_codec_limits(max_chunk_bytes, max_metadata_bytes, None, None);
+        let parsed_security = crate::security::parse_security_arg(security)?;
+        let (eff_chunk, eff_meta, _eff_zip_entry) = crate::security::merge_nczarr_limits(
+            parsed_security,
+            max_chunk_bytes,
+            max_metadata_bytes,
+            None,
+        );
+        let limits = build_codec_limits(eff_chunk, eff_meta, None, None);
         let path_owned = path.to_string();
         let opts = OpenOptions {
             try_consolidated,
@@ -1380,6 +1393,7 @@ impl NczarrDatasetHandle {
         max_zip_entry_bytes=None,
         max_zip_entries=None,
         num_threads=None,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1394,14 +1408,17 @@ impl NczarrDatasetHandle {
         max_zip_entry_bytes: Option<usize>,
         max_zip_entries: Option<usize>,
         num_threads: Option<usize>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
-        let limits = build_codec_limits(
+        let parsed_security = crate::security::parse_security_arg(security)?;
+        let (eff_chunk, eff_meta, eff_zip_entry) = crate::security::merge_nczarr_limits(
+            parsed_security,
             max_chunk_bytes,
             max_metadata_bytes,
             max_zip_entry_bytes,
-            max_zip_entries,
         );
+        let limits = build_codec_limits(eff_chunk, eff_meta, eff_zip_entry, max_zip_entries);
         let path_owned = path.to_string();
         let opts = OpenOptions {
             try_consolidated,
@@ -2132,6 +2149,7 @@ impl DapDatasetHandle {
         max_response_bytes=None,
         max_read_bytes=None,
         max_elements=None,
+        security=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -2156,8 +2174,10 @@ impl DapDatasetHandle {
         max_response_bytes: Option<u64>,
         max_read_bytes: Option<u64>,
         max_elements: Option<u64>,
+        security: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let parsed_ver = parse_dap_version(version)?;
+        let parsed_security = crate::security::parse_security_arg(security)?;
         let timeout = validate_duration("timeout_s", timeout_s, false)?;
         let connect_timeout = validate_duration("connect_timeout_s", connect_timeout_s, false)?;
         let read_timeout = validate_duration("read_timeout_s", read_timeout_s, false)?;
@@ -2169,11 +2189,13 @@ impl DapDatasetHandle {
             ));
         }
         let checksum_mode = parse_checksum_mode(dap4_checksum)?;
+        let (eff_resp, eff_read) =
+            crate::security::merge_dap_limits(parsed_security, max_response_bytes, max_read_bytes);
         let mut limits = DapLimits::default();
-        if let Some(v) = max_response_bytes {
+        if let Some(v) = eff_resp {
             limits.max_response_bytes = v;
         }
-        if let Some(v) = max_read_bytes {
+        if let Some(v) = eff_read {
             limits.max_read_bytes = v;
         }
         if let Some(v) = max_elements {

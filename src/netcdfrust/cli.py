@@ -137,6 +137,68 @@ def _compute_var_stats(ds: Any, var_name: str, *, slab_elems: int = 1_048_576) -
     }
 
 
+def _add_security_args(parser: argparse.ArgumentParser) -> None:
+    sec = parser.add_argument_group("security limits")
+    sec.add_argument(
+        "--untrusted",
+        action="store_true",
+        help="Apply strict SecurityLimits.untrusted() preset.",
+    )
+    sec.add_argument("--max-chunk-bytes", type=int, default=None, help="Per-chunk byte ceiling.")
+    sec.add_argument(
+        "--max-object-header-bytes",
+        type=int,
+        default=None,
+        help="Object header byte ceiling.",
+    )
+    sec.add_argument(
+        "--max-metadata-cache-bytes",
+        type=int,
+        default=None,
+        help="Metadata cache byte ceiling.",
+    )
+    sec.add_argument(
+        "--max-total-alloc-bytes",
+        type=int,
+        default=None,
+        help="Cumulative allocation byte ceiling.",
+    )
+    sec.add_argument(
+        "--max-external-file-opens",
+        type=int,
+        default=None,
+        help="Maximum external file opens.",
+    )
+    sec.add_argument(
+        "--max-filter-expansion-ratio",
+        type=int,
+        default=None,
+        help="Maximum filter expansion ratio.",
+    )
+
+
+def _security_from_args(args: argparse.Namespace) -> Any:
+    overrides = {
+        key: val
+        for key, val in (
+            ("max_chunk_bytes", getattr(args, "max_chunk_bytes", None)),
+            ("max_object_header_bytes", getattr(args, "max_object_header_bytes", None)),
+            ("max_metadata_cache_bytes", getattr(args, "max_metadata_cache_bytes", None)),
+            ("max_total_alloc_bytes", getattr(args, "max_total_alloc_bytes", None)),
+            ("max_external_file_opens", getattr(args, "max_external_file_opens", None)),
+            ("max_filter_expansion_ratio", getattr(args, "max_filter_expansion_ratio", None)),
+        )
+        if val is not None
+    }
+    untrusted = bool(getattr(args, "untrusted", False))
+    if not untrusted and not overrides:
+        return None
+    from ._netcdfrust_rs import SecurityLimits
+
+    base = SecurityLimits.untrusted() if untrusted else SecurityLimits.default()
+    return base.replace(**overrides) if overrides else base
+
+
 def _parse_csv(raw: str | None) -> list[str] | None:
     if raw is None:
         return None
@@ -262,6 +324,7 @@ def _add_diff_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     )
     diff_parser.add_argument("--json", action="store_true", help="Alias for --format json.")
     diff_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+    _add_security_args(diff_parser)
 
 
 def _add_cf_check_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -296,6 +359,7 @@ def _add_cf_check_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         help="Path to an offline CF Standard Name Table XML file.",
     )
     cf_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+    _add_security_args(cf_parser)
 
 
 def _run_diff(args: argparse.Namespace) -> int:
@@ -334,6 +398,7 @@ def _run_diff(args: argparse.Namespace) -> int:
             quiet=args.quiet,
             slab_budget_bytes=args.slab_budget,
             num_threads=args.threads,
+            security=_security_from_args(args),
         )
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -390,6 +455,7 @@ def _run_cf_check(args: argparse.Namespace) -> int:
             check_recommended_metadata=not args.no_recommended_metadata,
             check_standard_names=not args.no_standard_names,
             standard_name_table_xml=args.standard_name_table,
+            security=_security_from_args(args),
         )
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -577,6 +643,7 @@ def _build_parser() -> argparse.ArgumentParser:
     info_parser.add_argument("--values", action="store_true", help="Compute summary statistics per variable.")
     info_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     info_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+    _add_security_args(info_parser)
 
     stats_parser = sub.add_parser("stats", help="Compute per-variable summary statistics.")
     stats_parser.add_argument("path", help="Path to the NetCDF file.")
@@ -584,6 +651,7 @@ def _build_parser() -> argparse.ArgumentParser:
     stats_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     stats_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     stats_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+    _add_security_args(stats_parser)
 
     val_parser = sub.add_parser("validate", help="Validate file integrity and CF compliance.")
     val_parser.add_argument("path", help="Path to the NetCDF file.")
@@ -599,6 +667,7 @@ def _build_parser() -> argparse.ArgumentParser:
     val_parser.add_argument("--check-coord-monotonic", action="store_true", help="Verify coordinate monotonicity.")
     val_parser.add_argument("--no-verify-decompress", action="store_true", help="Skip decompression verification.")
     val_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
+    _add_security_args(val_parser)
 
     copy_parser = sub.add_parser("copy", help="Copy or repack a NetCDF file (nccopy parity).")
     copy_parser.add_argument("input", help="Input NetCDF file.")
@@ -611,6 +680,7 @@ def _build_parser() -> argparse.ArgumentParser:
     copy_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     copy_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
     copy_parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    _add_security_args(copy_parser)
 
     pq_parser = sub.add_parser("export-parquet", help="Stream a NetCDF file to Parquet or GeoParquet.")
     pq_parser.add_argument("input", help="Input NetCDF file.")
@@ -696,6 +766,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Full index annotations per element.",
     )
     dump_parser.add_argument("-o", "--output", dest="output", default=None, help="Optional output file path.")
+    _add_security_args(dump_parser)
 
     gen_parser = sub.add_parser(
         "gen",
@@ -731,6 +802,7 @@ def _build_parser() -> argparse.ArgumentParser:
     repack_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     repack_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
     repack_parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _add_security_args(repack_parser)
     return parser
 
 
@@ -765,6 +837,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     cat_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     cat_p.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
     cat_p.add_argument("--dry-run", action="store_true", help="Print planned copy-vs-recode report without writing.")
+    _add_security_args(cat_p)
 
     sub_p = sub.add_parser("subset", help="Subset variables, groups, or hyperslabs (ncks parity).")
     sub_p.add_argument("input", help="Input NetCDF file.")
@@ -777,6 +850,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     sub_p.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert all unlimited dims to fixed.")
     sub_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     sub_p.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
+    _add_security_args(sub_p)
 
     conv_p = sub.add_parser("convert", help="Convert NetCDF format kind and chunking/filters (nccopy parity).")
     conv_p.add_argument("input", help="Input NetCDF file.")
@@ -789,6 +863,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     conv_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
     conv_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     conv_p.add_argument("--dry-run", action="store_true", help="Print plan and compression ratio without writing.")
+    _add_security_args(conv_p)
 
     rch_p = sub.add_parser("rechunk", help="Memory-bounded two-stage streaming rechunking and transposition.")
     rch_p.add_argument("input", help="Input NetCDF file.")
@@ -801,17 +876,20 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rch_p.add_argument("--fletcher32", action="store_true", help="Enable Fletcher-32 filter.")
     rch_p.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
     rch_p.add_argument("--dry-run", action="store_true", help="Print stage plan without writing.")
+    _add_security_args(rch_p)
 
     scan_p = sub.add_parser("scan", help="Audit a NetCDF file for corruption, truncation, and checksum errors.")
     scan_p.add_argument("path", help="Input NetCDF file.")
     scan_p.add_argument("--json", action="store_true", help="Emit JSON health report.")
     scan_p.add_argument("--no-verify-decompress", action="store_true", help="Skip decompression validation.")
+    _add_security_args(scan_p)
 
     rec_p = sub.add_parser("recover", help="Salvage intact chunks/records from a damaged NetCDF file.")
     rec_p.add_argument("input", help="Damaged input NetCDF file.")
     rec_p.add_argument("-o", "--output", required=True, help="Clean recovered output NetCDF file.")
     rec_p.add_argument("--report", default=None, help="Optional JSON damage manifest output path.")
     rec_p.add_argument("--truncate-records", action="store_true", help="Truncate Classic numrecs to intact records.")
+    _add_security_args(rec_p)
 
     tr_p = sub.add_parser("trace", help="Profile I/O, chunk amplification, and filter timing for a file read.")
     tr_p.add_argument("path", help="Input NetCDF file.")
@@ -819,6 +897,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     tr_p.add_argument("--level", choices=("summary", "detailed"), default="summary", help="Trace verbosity.")
     tr_p.add_argument("--json", action="store_true", help="Print JSON report.")
     tr_p.add_argument("--chrome-trace", default=None, help="Write Chrome Trace Event JSONL to path.")
+    _add_security_args(tr_p)
 
 
 def _cmd_ops(args: argparse.Namespace) -> int:
@@ -832,6 +911,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
         subset_netcdf,
     )
 
+    sec = _security_from_args(args)
     if args.command == "cat":
         rep = concat_netcdf(
             args.inputs,
@@ -842,6 +922,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             jobs=args.jobs,
             max_mem_bytes=args.max_mem,
             dry_run=args.dry_run,
+            security=sec,
         )
         print(rep["json"])
         return 0
@@ -855,6 +936,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
                 groups=_parse_csv(args.groups),
                 hyperslab=slabs,
                 dry_run=args.dry_run,
+                security=sec,
             )
             print(json.dumps(rep))
             return 0
@@ -869,6 +951,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             fix_all_unlimited=args.fix_all_unlimited,
             jobs=args.jobs,
             dry_run=args.dry_run,
+            security=sec,
         )
         print(rep["json"])
         return 0
@@ -884,6 +967,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             fletcher32=args.fletcher32,
             jobs=args.jobs,
             dry_run=args.dry_run,
+            security=sec,
         )
         print(rep["json"])
         return 0
@@ -899,11 +983,12 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             fletcher32=args.fletcher32,
             format=args.format,
             dry_run=args.dry_run,
+            security=sec,
         )
         print(rep["json"])
         return 0
     if args.command == "scan":
-        rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress)
+        rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress, security=sec)
         if args.json:
             print(rep["json"])
         else:
@@ -915,6 +1000,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             args.output,
             report_path=args.report,
             truncate_to_complete_records=args.truncate_records,
+            security=sec,
         )
         print(rep["json"])
         return 0
@@ -922,6 +1008,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
         args.path,
         variables=_parse_csv(args.variables),
         level=args.level,
+        security=sec,
     )
     if args.chrome_trace is not None:
         Path(args.chrome_trace).write_text(rep["chrome_trace_jsonl"], encoding="utf-8")
@@ -932,7 +1019,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
 def _cmd_info(args: argparse.Namespace) -> int:
     from .dataset import open as open_nc
 
-    with open_nc(args.path, group=args.group) as ds:
+    with open_nc(args.path, group=args.group, security=_security_from_args(args)) as ds:
         dims_info = {
             name: (None if dim.isunlimited() else int(dim.size))
             for name, dim in ds.dimensions.items()
@@ -989,7 +1076,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
     wanted = _parse_csv(args.variables)
     result: dict[str, dict[str, Any]] = {}
-    with open_nc(args.path, group=args.group) as ds:
+    with open_nc(args.path, group=args.group, security=_security_from_args(args)) as ds:
         names = wanted if wanted is not None else list(ds.variables.keys())
         for name in names:
             if name not in ds.variables:
@@ -1017,8 +1104,15 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 def _cmd_validate(args: argparse.Namespace) -> int:
     from ._netcdfrust_rs import lint_cf, scan_file
 
-    scan_rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress)
-    cf_rep = lint_cf(args.path, cf_version=args.cf_version, strict=args.strict, check_coord_monotonic=args.check_coord_monotonic)
+    sec = _security_from_args(args)
+    scan_rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress, security=sec)
+    cf_rep = lint_cf(
+        args.path,
+        cf_version=args.cf_version,
+        strict=args.strict,
+        check_coord_monotonic=args.check_coord_monotonic,
+        security=sec,
+    )
     scan_code = int(scan_rep["exit_code"])
     cf_code = int(cf_rep.exit_code(args.strict))
     combined_code = 0 if (scan_code == 0 and cf_code == 0) else 1
@@ -1227,6 +1321,7 @@ def _transfer_virtual_dataset(
     shuffle: bool = False,
     fletcher32: bool = False,
     dry_run: bool = False,
+    security: Any = None,
 ) -> dict[str, Any]:
     from .dataset import open as open_nc
 
@@ -1235,7 +1330,7 @@ def _transfer_virtual_dataset(
             f"multiple groups are not supported in a single transfer: {groups}"
         )
     group_arg = groups[0] if groups else None
-    with open_nc(input_path, group=group_arg) as ds:
+    with open_nc(input_path, group=group_arg, security=security) as ds:
         if variables is not None:
             selected = list(variables)
             for name in list(selected):
@@ -1310,7 +1405,7 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
     header_only = bool(args.header_only)
     coord_only = bool(args.coord_data_only or args.iso_times_coords)
 
-    with open_nc(args.path, group=group_arg) as ds:
+    with open_nc(args.path, group=group_arg, security=_security_from_args(args)) as ds:
         fmt = ds.file_format
         if args.kind:
             _emit_output(f"{fmt}\n", args.output, end="")
@@ -1403,6 +1498,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     from ._netcdfrust_rs import convert_netcdf_kind, rechunk_netcdf
 
     chunks = _parse_chunk_spec(args.chunks)
+    sec = _security_from_args(args)
     if _is_virtual_target(args.input) or _is_nczarr_write_path(args.output):
         rep = _transfer_virtual_dataset(
             args.input,
@@ -1413,6 +1509,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             shuffle=bool(args.shuffle),
             fletcher32=bool(args.fletcher32),
             dry_run=args.dry_run,
+            security=sec,
         )
         _emit_output(json.dumps(rep), None)
         return 0
@@ -1427,6 +1524,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             fletcher32=args.fletcher32,
             jobs=args.jobs,
             dry_run=args.dry_run,
+            security=sec,
         )
     else:
         rep = rechunk_netcdf(
@@ -1438,6 +1536,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             fletcher32=bool(args.fletcher32),
             jobs=args.jobs,
             dry_run=args.dry_run,
+            security=sec,
         )
     _emit_output(rep["json"], None)
     return 0
@@ -1523,6 +1622,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         brief_annotation=args.brief_annotation,
         full_annotation=args.full_annotation,
         output_path=None,
+        security=_security_from_args(args),
     )
     if text is not None:
         _emit_output(text, args.output, end="")
@@ -1595,6 +1695,7 @@ def main(argv: list[str] | None = None) -> int:
                 temp_dir=args.temp_dir,
                 jobs=args.jobs,
                 dry_run=bool(args.dry_run),
+                security=_security_from_args(args),
             )
             print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))
             return 0

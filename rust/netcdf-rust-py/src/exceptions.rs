@@ -171,6 +171,23 @@ pub(crate) fn guard_err_to_py(guard: &GuardError, msg: String) -> PyErr {
     }
 }
 
+pub(crate) fn is_h5_resource_limit(err: &netcdf_reader::hdf5_error::Error) -> bool {
+    match err {
+        netcdf_reader::hdf5_error::Error::ResourceLimit(_) => true,
+        netcdf_reader::hdf5_error::Error::Context { source, .. } => is_h5_resource_limit(source),
+        _ => false,
+    }
+}
+
+pub(crate) fn resource_limit_override(err: &NcError, msg: &str) -> Option<PyErr> {
+    match err {
+        NcError::Hdf5(h5_err) if is_h5_resource_limit(h5_err) => {
+            Some(ResourceLimitError::new_err(msg.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// Convert a [`netcdf_reader::Error`] into the most specific Python exception.
 pub(crate) fn nc_err_to_py(err: NcError) -> PyErr {
     let msg = err.to_string();
