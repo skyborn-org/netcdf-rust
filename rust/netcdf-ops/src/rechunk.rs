@@ -23,9 +23,10 @@ use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_bytes_usize,
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
     extract_fill_bytes_le, for_each_box_row, h5_path, increment_coords, is_classic_format,
-    is_nc4_write_format, join_path, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
-    read_var_slab_bytes_le, resolve_dim_path_in_ancestors, schema_add_variable, slice_for_box,
-    split_parent_leaf, transpose_bytes, unique_temp_path, validate_permutation,
+    is_nc4_write_format, join_path, maybe_append_history_attr, nc_format_to_write, nc_type_to_h5,
+    normalize_rel_path, path_basename, read_var_slab_bytes_le, resolve_dim_path_in_ancestors,
+    schema_add_variable, slice_for_box, split_parent_leaf, transpose_bytes, unique_temp_path,
+    validate_permutation,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::ops::{validate_schema_for_format, SchemaVar};
@@ -409,6 +410,8 @@ pub struct RechunkOptions {
     pub dry_run: bool,
     /// Estimated compression ratio applied to cost estimates for compressed inputs.
     pub compression_ratio_hint: f64,
+    pub append_history: bool,
+    pub history_entry: Option<String>,
     pub open_limits: OpenLimits,
 }
 
@@ -432,6 +435,8 @@ impl Default for RechunkOptions {
             jobs: None,
             dry_run: false,
             compression_ratio_hint: 1.0,
+            append_history: false,
+            history_entry: None,
             open_limits: OpenLimits::default(),
         }
     }
@@ -731,12 +736,20 @@ fn rechunk_inner(
         NcWriteFormat::Nc4Classic => NcFormat::Nc4Classic,
     };
 
+    let mut root_attrs = root.attributes.clone();
+    maybe_append_history_attr(
+        &mut root_attrs,
+        opts.append_history,
+        opts.history_entry.as_deref(),
+        || format!("netcdfrust rechunk {}", path_basename(input)),
+    );
+
     let mut spill_guard = TempSpillGuard::new();
 
     if is_nc4_write_format(target_fmt) {
         let res = atomic_write_file(output, |writer| {
             let mut sb = Nc4SinkBuilder::new(effective_fmt);
-            sb.root_attrs = root.attributes.clone();
+            sb.root_attrs = root_attrs.clone();
             sb.group_attrs = groups
                 .iter()
                 .filter(|(gp, _)| gp != "/")
@@ -829,7 +842,7 @@ fn rechunk_inner(
             };
             dim_ids.insert(name.clone(), id);
         }
-        for attr in &root.attributes {
+        for attr in &root_attrs {
             let _ = schema.add_attribute(&attr.name, attr.value.clone());
         }
         let mut var_ids = Vec::with_capacity(var_metas.len());

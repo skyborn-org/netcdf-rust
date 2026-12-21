@@ -18,13 +18,14 @@ use netcdf_reader::NcFile;
 use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter};
 
 use crate::common::{
-    append_history_attr, apply_classic_fill_attr, atomic_write_file, build_canonical_filters,
-    check_chunk_nonzero, checked_product_u64, classic_write_slab_bytes, collect_groups,
-    default_fill_bytes_le, extract_fill_bytes_le, format_label, h5_path, increment_coords,
-    is_classic_format, is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
-    nc_format_to_write, nc_type_to_h5, normalize_rel_path, read_var_all_bytes_le,
-    read_var_slab_bytes_le, resolve_dim_path_in_ancestors, schema_add_variable, slice_for_box,
-    split_parent_leaf, validate_attr_for_format, validate_dtype_for_format,
+    apply_classic_fill_attr, atomic_write_file, build_canonical_filters, check_chunk_nonzero,
+    checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
+    extract_fill_bytes_le, format_label, h5_path, increment_coords, is_classic_format,
+    is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
+    maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
+    path_basename, read_var_all_bytes_le, read_var_slab_bytes_le, resolve_dim_path_in_ancestors,
+    schema_add_variable, slice_for_box, split_parent_leaf, validate_attr_for_format,
+    validate_dtype_for_format,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::telemetry::{log_message, LogLevel};
@@ -158,6 +159,7 @@ pub struct ConcatOptions {
     pub dim: String,
     pub mode: ConcatMode,
     pub append_history: bool,
+    pub history_entry: Option<String>,
     pub record_threads: bool,
     pub jobs: Option<usize>,
     pub max_mem_bytes: Option<u128>,
@@ -171,6 +173,7 @@ impl Default for ConcatOptions {
             dim: "time".to_string(),
             mode: ConcatMode::Record,
             append_history: false,
+            history_entry: None,
             record_threads: false,
             jobs: None,
             max_mem_bytes: None,
@@ -232,6 +235,7 @@ pub struct SubsetOptions {
     pub make_unlimited: Vec<String>,
     pub fix_all_unlimited: bool,
     pub append_history: bool,
+    pub history_entry: Option<String>,
     pub jobs: Option<usize>,
     pub max_mem_bytes: Option<u128>,
     pub dry_run: bool,
@@ -249,6 +253,7 @@ impl Default for SubsetOptions {
             make_unlimited: Vec::new(),
             fix_all_unlimited: false,
             append_history: false,
+            history_entry: None,
             jobs: None,
             max_mem_bytes: None,
             dry_run: false,
@@ -267,6 +272,7 @@ pub struct ConvertOptions {
     pub default_override: Option<VarOverride>,
     pub var_overrides: BTreeMap<String, VarOverride>,
     pub append_history: bool,
+    pub history_entry: Option<String>,
     pub jobs: Option<usize>,
     pub max_mem_bytes: Option<u128>,
     pub dry_run: bool,
@@ -283,6 +289,7 @@ impl ConvertOptions {
             default_override: None,
             var_overrides: BTreeMap::new(),
             append_history: false,
+            history_entry: None,
             jobs: None,
             max_mem_bytes: None,
             dry_run: false,
@@ -536,16 +543,15 @@ fn build_concat_root_attrs(
     opts: &ConcatOptions,
 ) -> Vec<NcAttribute> {
     let mut attrs = first_attrs.to_vec();
-    if opts.append_history {
-        let names: Vec<String> = inputs
-            .iter()
-            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
-            .collect();
-        append_history_attr(
-            &mut attrs,
-            &format!("netcdfrust cat --dim {} {}", opts.dim, names.join(" ")),
-        );
-    }
+    maybe_append_history_attr(
+        &mut attrs,
+        opts.append_history,
+        opts.history_entry.as_deref(),
+        || {
+            let names: Vec<&str> = inputs.iter().map(|p| path_basename(p.as_path())).collect();
+            format!("netcdfrust cat --dim {} {}", opts.dim, names.join(" "))
+        },
+    );
     if opts.record_threads {
         if let Some(jobs) = opts.jobs {
             attrs.push(NcAttribute {
@@ -1373,12 +1379,12 @@ fn subset_netcdf_inner(
     }
 
     let mut root_attrs = root.attributes.clone();
-    if opts.append_history {
-        append_history_attr(
-            &mut root_attrs,
-            &format!("netcdfrust subset {}", input.display()),
-        );
-    }
+    maybe_append_history_attr(
+        &mut root_attrs,
+        opts.append_history,
+        opts.history_entry.as_deref(),
+        || format!("netcdfrust subset {}", path_basename(input)),
+    );
 
     let (raw_copied, recoded) = if is_classic_format(fmt) {
         subset_write_classic(
@@ -1916,16 +1922,18 @@ fn convert_netcdf_inner(
     }
 
     let mut root_attrs = root.attributes.clone();
-    if opts.append_history {
-        append_history_attr(
-            &mut root_attrs,
-            &format!(
+    maybe_append_history_attr(
+        &mut root_attrs,
+        opts.append_history,
+        opts.history_entry.as_deref(),
+        || {
+            format!(
                 "netcdfrust convert -k {} {}",
                 format_label(effective_fmt),
-                input.display()
-            ),
-        );
-    }
+                path_basename(input)
+            )
+        },
+    );
 
     let (raw_copied, recoded) = if is_nc4_write_format(opts.kind) {
         atomic_write_file(output, |writer| {

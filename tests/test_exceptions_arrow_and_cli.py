@@ -168,6 +168,8 @@ def test_cli_json_stats_validate_copy_and_errors(tmp_path: Path) -> None:
             "compare",
             str(sample),
             str(copied),
+            "--ignore-attr",
+            "history",
             "--atol",
             "0.0",
             "--rtol",
