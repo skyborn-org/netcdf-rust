@@ -2115,3 +2115,452 @@ fn nc4_multidimensional_coordinate_variable_is_its_own_dimension_scale() {
         ["2020", "2021"]
     );
 }
+
+#[test]
+fn fletcher32_always_follows_extra_filters_and_dedups_across_builders() {
+    use hdf5_writer::{FilterDescription, FILTER_FLETCHER32, FILTER_SHUFFLE, FILTER_ZSTD};
+    use netcdf_writer::{
+        AppendVariableSpec, Nc4Appender, NcEndianness, StreamingNcSchema, StreamingNetcdfWriter,
+    };
+
+    let zstd_filter = FilterDescription {
+        id: FILTER_ZSTD,
+        name: Some("zstd".into()),
+        client_data: vec![3],
+    };
+    let dup_fletcher = FilterDescription {
+        id: FILTER_FLETCHER32,
+        name: None,
+        client_data: Vec::new(),
+    };
+    let values: Vec<f32> = (0..16).map(|i| i as f32 * 1.5 - 3.0).collect();
+
+    // 1. NcFileBuilder with shuffle + zstd + fletcher32 (+ duplicate fletcher32 in extra_filters)
+    let mut builder = NcFileBuilder::new();
+    let x = builder.add_dimension("x", 16).unwrap();
+    let v = builder.add_variable::<f32>("v", &[x]).unwrap();
+    builder.set_variable_chunking(v, vec![8]).unwrap();
+    builder.set_variable_shuffle(v, true).unwrap();
+    builder
+        .add_variable_filter(v, dup_fletcher.clone())
+        .unwrap();
+    builder.add_variable_filter(v, zstd_filter.clone()).unwrap();
+    builder.set_variable_fletcher32(v, true).unwrap();
+    builder.write_variable(v, &values).unwrap();
+    let (_, builder_bytes) = builder.to_vec(nc4_options()).unwrap();
+
+    // 2. StreamingNetcdfWriter with identical filter pipeline
+    let mut schema = StreamingNcSchema::new();
+    let sx = schema.add_dimension("x", 16).unwrap();
+    let sv = schema.add_variable::<f32>("v", &[sx]).unwrap();
+    schema.set_variable_chunking(sv, vec![8]).unwrap();
+    schema.set_variable_shuffle(sv, true).unwrap();
+    schema
+        .add_variable_filter(sv, dup_fletcher.clone())
+        .unwrap();
+    schema.add_variable_filter(sv, zstd_filter.clone()).unwrap();
+    schema.set_variable_fletcher32(sv, true).unwrap();
+    let mut sw =
+        StreamingNetcdfWriter::create(std::io::Cursor::new(Vec::new()), schema, nc4_options())
+            .unwrap();
+    sw.write_variable(sv, &values).unwrap();
+    let stream_bytes = sw.finish().unwrap().into_inner();
+
+    // 3. Nc4Appender adding a second variable with the same filter pipeline
+    let dir = tempfile::tempdir().unwrap();
+    let app_path = dir.path().join("append_filters.nc");
+    std::fs::write(&app_path, &builder_bytes).unwrap();
+    let app_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&app_path)
+        .unwrap();
+    let mut app = Nc4Appender::open(app_file).unwrap();
+    let mut raw_le = Vec::with_capacity(values.len() * 4);
+    for val in &values {
+        raw_le.extend_from_slice(&val.to_le_bytes());
+    }
+    let mut app_spec = AppendVariableSpec::new::<f32>("v_app", vec!["x".into()]);
+    app_spec.chunk_shape = Some(vec![8]);
+    app_spec.shuffle = true;
+    app_spec.fletcher32 = true;
+    app.add_variable_raw_le_with_options(
+        &app_spec,
+        Some(&raw_le),
+        &[dup_fletcher, zstd_filter],
+        NcEndianness::Little,
+    )
+    .unwrap();
+    drop(app.finish().unwrap());
+    let app_bytes = std::fs::read(&app_path).unwrap();
+
+    for (label, bytes, ds_name) in [
+        ("builder", builder_bytes.as_slice(), "/v"),
+        ("streaming", stream_bytes.as_slice(), "/v"),
+        ("appender", app_bytes.as_slice(), "/v_app"),
+    ] {
+        let h5 = Hdf5File::from_bytes(bytes).unwrap();
+        let ds = h5.dataset(ds_name).unwrap();
+        let ids: Vec<u16> = ds.filters().iter().map(|f| f.id).collect();
+        assert_eq!(
+            ids,
+            vec![FILTER_SHUFFLE, FILTER_ZSTD, FILTER_FLETCHER32],
+            "{label}: unexpected filter order {ids:?}"
+        );
+        let nc = NcFile::from_bytes(bytes).unwrap();
+        let got = nc
+            .read_variable::<f32>(ds_name.trim_start_matches('/'))
+            .unwrap();
+        assert_eq!(got.as_slice().unwrap(), values.as_slice(), "{label}");
+    }
+}
+
+#[test]
+fn big_endian_udts_roundtrip_across_builder_streaming_and_appender() {
+    use hdf5_reader::ByteOrder;
+    use netcdf_core::{NcCompoundValueField, NcEnumValue, NcValue};
+    use netcdf_writer::{
+        AppendVariableSpec, Nc4Appender, NcEndianness, StreamingNcSchema, StreamingNetcdfWriter,
+    };
+
+    let enum_ty = NcType::Enum {
+        base: Box::new(NcType::Short),
+        members: vec![
+            NcEnumMember {
+                name: "LOW".into(),
+                value: NcIntegerValue::I16(-10),
+            },
+            NcEnumMember {
+                name: "HIGH".into(),
+                value: NcIntegerValue::I16(300),
+            },
+        ],
+    };
+    let arr_ty = NcType::Array {
+        base: Box::new(NcType::Int),
+        dims: vec![2],
+    };
+    let cmp_ty = NcType::Compound {
+        size: 16,
+        fields: vec![
+            NcCompoundField {
+                name: "id".into(),
+                offset: 0,
+                dtype: NcType::Int,
+            },
+            NcCompoundField {
+                name: "val".into(),
+                offset: 4,
+                dtype: NcType::Double,
+            },
+            NcCompoundField {
+                name: "code".into(),
+                offset: 12,
+                dtype: enum_ty.clone(),
+            },
+        ],
+    };
+    let opq_ty = NcType::Opaque {
+        size: 3,
+        tag: "raw3".into(),
+    };
+
+    let mut cmp_le = Vec::new();
+    for (id, val, code) in [
+        (0x0102_0304_i32, 12.5_f64, 300_i16),
+        (-7_i32, -0.25_f64, -10_i16),
+    ] {
+        cmp_le.extend_from_slice(&id.to_le_bytes());
+        cmp_le.extend_from_slice(&val.to_le_bytes());
+        cmp_le.extend_from_slice(&code.to_le_bytes());
+        cmp_le.extend_from_slice(&[0u8; 2]);
+    }
+    let cmp_fill_val = NcValue::Compound(vec![
+        NcCompoundValueField {
+            name: "id".into(),
+            value: NcValue::Int(99),
+        },
+        NcCompoundValueField {
+            name: "val".into(),
+            value: NcValue::Double(-1.5),
+        },
+        NcCompoundValueField {
+            name: "code".into(),
+            value: NcValue::Enum(NcEnumValue {
+                member: Some("LOW".into()),
+                value: NcIntegerValue::I16(-10),
+            }),
+        },
+    ]);
+    let enum_fill_val = NcValue::Enum(NcEnumValue {
+        member: Some("HIGH".into()),
+        value: NcIntegerValue::I16(300),
+    });
+    let arr_fill_val = NcValue::Array(netcdf_core::NcArrayValue {
+        dims: vec![2],
+        values: vec![NcValue::Int(111), NcValue::Int(222)],
+    });
+    let opq_fill_val = NcValue::Opaque(vec![0xAA, 0xBB, 0xCC]);
+
+    let enum_le: Vec<u8> = [-10_i16, 300_i16]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let arr_le: Vec<u8> = [10_i32, 20, 30, 40]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+    let opq_le = vec![1_u8, 2, 3, 4, 5, 6];
+
+    // 1. NcFileBuilder
+    let mut b = NcFileBuilder::new();
+    let n = b.add_dimension("n", 2).unwrap();
+    let vc = b
+        .add_user_defined_variable("cmp", &[n], cmp_ty.clone())
+        .unwrap();
+    let ve = b
+        .add_user_defined_variable("enm", &[n], enum_ty.clone())
+        .unwrap();
+    let va = b
+        .add_user_defined_variable("arr", &[n], arr_ty.clone())
+        .unwrap();
+    let vo = b
+        .add_user_defined_variable("opq", &[n], opq_ty.clone())
+        .unwrap();
+    for v in [vc, ve, va, vo] {
+        b.set_variable_endianness(v, NcEndianness::Big).unwrap();
+    }
+    b.add_variable_attribute(
+        vc,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: cmp_ty.clone(),
+            values: vec![cmp_fill_val.clone()],
+        },
+    )
+    .unwrap();
+    b.add_variable_attribute(
+        ve,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: enum_ty.clone(),
+            values: vec![enum_fill_val.clone()],
+        },
+    )
+    .unwrap();
+    b.add_variable_attribute(
+        va,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: arr_ty.clone(),
+            values: vec![arr_fill_val.clone()],
+        },
+    )
+    .unwrap();
+    b.add_variable_attribute(
+        vo,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: opq_ty.clone(),
+            values: vec![opq_fill_val.clone()],
+        },
+    )
+    .unwrap();
+    b.write_user_defined_variable_bytes(vc, &cmp_le).unwrap();
+    b.write_enum_variable(ve, &[NcIntegerValue::I16(-10), NcIntegerValue::I16(300)])
+        .unwrap();
+    b.write_array_variable(va, &[10_i32, 20, 30, 40]).unwrap();
+    b.write_opaque_variable(vo, &[&[1, 2, 3][..], &[4, 5, 6][..]])
+        .unwrap();
+    let (_, builder_bytes) = b.to_vec(nc4_options()).unwrap();
+
+    // 2. StreamingNetcdfWriter
+    let mut s = StreamingNcSchema::new();
+    let sn = s.add_dimension("n", 2).unwrap();
+    let svc = s
+        .add_user_defined_variable("cmp", &[sn], cmp_ty.clone())
+        .unwrap();
+    let sve = s
+        .add_user_defined_variable("enm", &[sn], enum_ty.clone())
+        .unwrap();
+    let sva = s
+        .add_user_defined_variable("arr", &[sn], arr_ty.clone())
+        .unwrap();
+    let svo = s
+        .add_user_defined_variable("opq", &[sn], opq_ty.clone())
+        .unwrap();
+    for v in [svc, sve, sva, svo] {
+        s.set_variable_chunking(v, vec![2]).unwrap();
+        s.set_variable_endianness(v, NcEndianness::Big).unwrap();
+    }
+    s.add_variable_attribute(
+        svc,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: cmp_ty.clone(),
+            values: vec![cmp_fill_val],
+        },
+    )
+    .unwrap();
+    s.add_variable_attribute(
+        sve,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: enum_ty.clone(),
+            values: vec![enum_fill_val],
+        },
+    )
+    .unwrap();
+    s.add_variable_attribute(
+        sva,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: arr_ty.clone(),
+            values: vec![arr_fill_val],
+        },
+    )
+    .unwrap();
+    s.add_variable_attribute(
+        svo,
+        "_FillValue",
+        NcAttrValue::UserDefined {
+            dtype: opq_ty.clone(),
+            values: vec![opq_fill_val],
+        },
+    )
+    .unwrap();
+    let mut sw =
+        StreamingNetcdfWriter::create(std::io::Cursor::new(Vec::new()), s, nc4_options()).unwrap();
+    sw.write_chunk_bytes(svc, &[0], &cmp_le).unwrap();
+    sw.write_chunk_bytes(sve, &[0], &enum_le).unwrap();
+    sw.write_chunk_bytes(sva, &[0], &arr_le).unwrap();
+    sw.write_chunk_bytes(svo, &[0], &opq_le).unwrap();
+    let stream_bytes = sw.finish().unwrap().into_inner();
+
+    // 3. Nc4Appender
+    let dir = tempfile::tempdir().unwrap();
+    let app_path = dir.path().join("be_udt_append.nc");
+    std::fs::write(&app_path, &builder_bytes).unwrap();
+    let app_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&app_path)
+        .unwrap();
+    let mut app = Nc4Appender::open(app_file).unwrap();
+    for (name, ty, raw) in [
+        ("cmp_app", cmp_ty, cmp_le.as_slice()),
+        ("enm_app", enum_ty, enum_le.as_slice()),
+        ("arr_app", arr_ty, arr_le.as_slice()),
+        ("opq_app", opq_ty, opq_le.as_slice()),
+    ] {
+        let mut spec = AppendVariableSpec::new::<i8>(name, vec!["n".into()]);
+        spec.dtype = ty;
+        app.add_variable_raw_le_with_options(&spec, Some(raw), &[], NcEndianness::Big)
+            .unwrap();
+    }
+    drop(app.finish().unwrap());
+    let app_bytes = std::fs::read(&app_path).unwrap();
+
+    for (label, bytes, prefix) in [
+        ("builder", builder_bytes.as_slice(), ""),
+        ("streaming", stream_bytes.as_slice(), ""),
+        ("appender", app_bytes.as_slice(), "_app"),
+    ] {
+        let h5 = Hdf5File::from_bytes(bytes).unwrap();
+        let cmp_ds = h5.dataset(&format!("/cmp{prefix}")).unwrap();
+        match cmp_ds.dtype() {
+            hdf5_reader::Datatype::Compound { fields, .. } => {
+                assert!(
+                    matches!(
+                        fields[0].datatype,
+                        hdf5_reader::Datatype::FixedPoint {
+                            byte_order: ByteOrder::BigEndian,
+                            ..
+                        }
+                    ),
+                    "{label}/cmp field[0]: expected BE on disk, got {:?}",
+                    fields[0].datatype
+                );
+                assert!(
+                    matches!(
+                        fields[1].datatype,
+                        hdf5_reader::Datatype::FloatingPoint {
+                            byte_order: ByteOrder::BigEndian,
+                            ..
+                        }
+                    ),
+                    "{label}/cmp field[1]: expected BE on disk, got {:?}",
+                    fields[1].datatype
+                );
+            }
+            other => panic!("{label}/cmp: expected Compound, got {other:?}"),
+        }
+        for name in ["enm", "arr"] {
+            let ds = h5.dataset(&format!("/{name}{prefix}")).unwrap();
+            assert_eq!(
+                ds.byte_order(),
+                Some(ByteOrder::BigEndian),
+                "{label}/{name}: expected BE on disk"
+            );
+        }
+        let nc = NcFile::from_bytes(bytes).unwrap();
+        assert_eq!(
+            nc.read_variable_native_bytes(&format!("enm{prefix}"))
+                .unwrap(),
+            enum_le,
+            "{label}/enm"
+        );
+        assert_eq!(
+            nc.read_variable_native_bytes(&format!("arr{prefix}"))
+                .unwrap(),
+            arr_le,
+            "{label}/arr"
+        );
+        assert_eq!(
+            nc.read_variable_native_bytes(&format!("opq{prefix}"))
+                .unwrap(),
+            opq_le,
+            "{label}/opq"
+        );
+        assert_eq!(
+            nc.read_variable_native_bytes(&format!("cmp{prefix}"))
+                .unwrap(),
+            cmp_le,
+            "{label}/cmp"
+        );
+    }
+}
+
+#[test]
+fn empty_netcdf4_subgroups_roundtrip_and_reject_classic() {
+    use netcdf_writer::{StreamingNcSchema, StreamingNetcdfWriter};
+
+    let mut b = NcFileBuilder::new();
+    b.add_group("empty_top").unwrap();
+    b.add_group("nested/leaf/deep").unwrap();
+    assert!(b
+        .to_vec(NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        })
+        .is_err());
+    assert!(b
+        .to_vec(NcWriteOptions {
+            format: NcWriteFormat::Nc4Classic,
+        })
+        .is_err());
+
+    let (_, bytes) = b.to_vec(nc4_options()).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    assert!(nc.group("empty_top").is_ok());
+    assert!(nc.group("nested/leaf/deep").is_ok());
+
+    let mut s = StreamingNcSchema::new();
+    s.add_group("empty_top").unwrap();
+    s.add_group("nested/leaf/deep").unwrap();
+    let sw =
+        StreamingNetcdfWriter::create(std::io::Cursor::new(Vec::new()), s, nc4_options()).unwrap();
+    let stream_bytes = sw.finish().unwrap().into_inner();
+    let s_nc = NcFile::from_bytes(&stream_bytes).unwrap();
+    assert!(s_nc.group("empty_top").is_ok());
+    assert!(s_nc.group("nested/leaf/deep").is_ok());
+}

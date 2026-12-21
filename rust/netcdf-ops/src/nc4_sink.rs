@@ -40,6 +40,7 @@ pub(crate) struct Nc4SinkBuilder {
     pub(crate) dims: Vec<SinkDim>,
     pub(crate) vars: Vec<SinkVar>,
     pub(crate) root_attrs: Vec<NcAttribute>,
+    pub(crate) groups: Vec<String>,
     pub(crate) group_attrs: Vec<(String, Vec<NcAttribute>)>,
     pub(crate) file_space: FileSpaceStrategy,
     raw_var_attrs: std::collections::BTreeMap<usize, Vec<AttributeBuilder>>,
@@ -52,6 +53,7 @@ impl Nc4SinkBuilder {
             dims: Vec::new(),
             vars: Vec::new(),
             root_attrs: Vec::new(),
+            groups: Vec::new(),
             group_attrs: Vec::new(),
             file_space: FileSpaceStrategy::Default,
             raw_var_attrs: std::collections::BTreeMap::new(),
@@ -100,15 +102,29 @@ impl Nc4SinkBuilder {
             root_attrs.push(nc_attr_to_h5(attr)?);
         }
 
+        let mut explicit_groups = std::collections::BTreeSet::new();
+        for gp in &self.groups {
+            let norm = gp.trim_matches('/');
+            if !norm.is_empty() {
+                explicit_groups.insert(norm.to_string());
+            }
+        }
         let mut group_attrs = Vec::new();
         for (gp, attrs) in &self.group_attrs {
             let norm = gp.trim_matches('/');
             if norm.is_empty() {
                 continue;
             }
+            explicit_groups.insert(norm.to_string());
             for attr in attrs {
                 group_attrs.push(GroupAttributeBuilder::new(norm, nc_attr_to_h5(attr)?));
             }
+        }
+        if self.classic_model && !explicit_groups.is_empty() {
+            return Err(OpsError::IncompatibleFormat {
+                target: netcdf_writer::NcWriteFormat::Nc4Classic,
+                reason: "nested groups require NetCDF-4".into(),
+            });
         }
 
         // Identify which dimension each 1-D coordinate variable serves as scale.
@@ -300,11 +316,12 @@ impl Nc4SinkBuilder {
             defs.push(def);
         }
 
-        let writer = StreamingHdf5Writer::create(
+        let writer = StreamingHdf5Writer::create_with_groups(
             sink,
             defs,
             root_attrs,
             group_attrs,
+            explicit_groups.into_iter().collect(),
             WriteOptions::default().with_file_space(self.file_space),
         )?;
 

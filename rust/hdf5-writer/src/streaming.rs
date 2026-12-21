@@ -24,11 +24,12 @@ use crate::{
     checked_usize, copy_chunk_rows, datatype_element_size, encode_btree_v1_chunk_index_abs,
     encode_dataset_header_core, encode_global_heap, encode_group_header_maybe_dense,
     encode_superblock_v2, encode_superblock_with_version, expected_data_len,
-    increment_row_major_index, pad_sink_to, plan_attribute_list, plan_group_hierarchy_from_meta,
-    row_major_strides, validate_attributes, validate_group_attributes, validate_name,
-    validate_writer_filters_raw, AllocTime, AttributeBuilder, ChunkLocation, DenseStorageConfig,
-    GroupAttributeBuilder, H5WriteType, Hdf5Variant, HeapLayout, PlannedLayout, WriteOptions,
-    HDF5_MAX_RANK, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+    increment_row_major_index, insert_group_ancestors, pad_sink_to, plan_attribute_list,
+    plan_group_hierarchy_from_meta, row_major_strides, validate_attributes,
+    validate_group_attributes, validate_name, validate_writer_filters_raw, AllocTime,
+    AttributeBuilder, ChunkLocation, DenseStorageConfig, GroupAttributeBuilder, H5WriteType,
+    Hdf5Variant, HeapLayout, PlannedLayout, WriteOptions, HDF5_MAX_RANK, SUPERBLOCK_V2_SIZE,
+    UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
@@ -283,6 +284,7 @@ impl StreamingHdf5Writer<File> {
             datasets,
             root_attributes,
             group_attributes,
+            Vec::new(),
             options,
             Some(guards),
         )
@@ -303,6 +305,27 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             datasets,
             root_attributes,
             group_attributes,
+            Vec::new(),
+            options,
+            None,
+        )
+    }
+
+    /// Initialize a streaming HDF5 file on `sink` with explicit groups (preserving empty groups).
+    pub fn create_with_groups(
+        sink: W,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        groups: Vec<String>,
+        options: WriteOptions,
+    ) -> Result<Self> {
+        Self::create_with_guards(
+            sink,
+            datasets,
+            root_attributes,
+            group_attributes,
+            groups,
             options,
             None,
         )
@@ -313,6 +336,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         datasets: Vec<StreamingDatasetDef>,
         root_attributes: Vec<AttributeBuilder>,
         group_attributes: Vec<GroupAttributeBuilder>,
+        explicit_groups: Vec<String>,
         options: WriteOptions,
         guards: Option<WriterGuards>,
     ) -> Result<Self> {
@@ -390,12 +414,12 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         }
         validate_attributes(&root_attributes)?;
         validate_group_attributes(&group_attributes)?;
+        for gp in &explicit_groups {
+            validate_name(gp)?;
+            insert_group_ancestors(&mut group_paths, gp);
+        }
         for ga in &group_attributes {
-            let mut path = Some(ga.path.as_str());
-            while let Some(gp) = path {
-                group_paths.insert(gp.to_string());
-                path = crate::parent_path(gp);
-            }
+            insert_group_ancestors(&mut group_paths, &ga.path);
         }
         for dataset in &datasets {
             if group_paths.contains(dataset.name.as_str()) {
@@ -407,7 +431,8 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         }
 
         let dataset_names: Vec<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
-        let groups = plan_group_hierarchy_from_meta(&dataset_names, &group_attributes)?;
+        let groups =
+            plan_group_hierarchy_from_meta(&dataset_names, &group_attributes, &explicit_groups)?;
         let placeholder_group_addrs = vec![0u64; groups.paths.len()];
         let placeholder_dataset_addrs = vec![0u64; datasets.len()];
         let placeholder_targets = object_target_addresses_from_names(

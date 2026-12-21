@@ -420,7 +420,7 @@ fn parse_v2_array(
     }
 
     let mut is_nczarr = false;
-    let mut is_scalar = false;
+    let mut is_scalar = shape.is_empty();
     let mut dim_names = Vec::new();
     let mut attributes = Vec::new();
     let mut raw_attributes = BTreeMap::new();
@@ -432,10 +432,11 @@ fn parse_v2_array(
             .and_then(Value::as_object)
         {
             is_nczarr = true;
-            is_scalar = nca
-                .get("scalar")
-                .and_then(Value::as_u64)
-                .is_some_and(|v| v != 0)
+            is_scalar = is_scalar
+                || nca
+                    .get("scalar")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v != 0)
                 || nca.get("scalar").and_then(Value::as_bool).unwrap_or(false);
             let refs = extract_string_list(nca, &["dimension_references", "dimrefs"]);
             if !refs.is_empty() {
@@ -719,7 +720,11 @@ pub fn encode_array_zattrs(meta: &ArrayMetadata, dim_refs: &[String], nczarr: bo
         types.insert(attr.name.clone(), Value::String(tag.to_string()));
     }
     if meta.is_scalar {
-        obj.insert("_ARRAY_DIMENSIONS".to_string(), json!(["_scalar_"]));
+        if nczarr {
+            obj.insert("_ARRAY_DIMENSIONS".to_string(), json!(["_scalar_"]));
+        } else {
+            obj.insert("_ARRAY_DIMENSIONS".to_string(), json!([]));
+        }
     } else {
         obj.insert("_ARRAY_DIMENSIONS".to_string(), json!(meta.dim_names));
     }

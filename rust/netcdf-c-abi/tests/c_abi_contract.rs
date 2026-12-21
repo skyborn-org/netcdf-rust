@@ -1771,3 +1771,38 @@ fn write_def_var_fill_and_char_attr_preserve_state_on_error() {
         assert_eq!(nc_close(ncid), NC_NOERR);
     }
 }
+
+#[test]
+fn c_abi_nc_def_grp_preserves_empty_nested_subgroups() {
+    let out = fresh_output_path("empty_groups");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut g1 = -1;
+    let mut g2 = -1;
+
+    // SAFETY: valid pointers and NUL-terminated names for C-ABI write/read roundtrip.
+    unsafe {
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_NETCDF4 | NC_CLOBBER, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_grp(ncid, c"alpha".as_ptr(), &mut g1), NC_NOERR);
+        assert_eq!(nc_def_grp(g1, c"empty_leaf".as_ptr(), &mut g2), NC_NOERR);
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        assert_eq!(nc_close(ncid), NC_NOERR);
+
+        let mut ro_ncid = -1;
+        let mut ro_g1 = -1;
+        let mut ro_g2 = -1;
+        assert_eq!(nc_open(cpath.as_ptr(), NC_NOWRITE, &mut ro_ncid), NC_NOERR);
+        assert_eq!(
+            nc_inq_grp_ncid(ro_ncid, c"alpha".as_ptr(), &mut ro_g1),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_inq_grp_ncid(ro_g1, c"empty_leaf".as_ptr(), &mut ro_g2),
+            NC_NOERR
+        );
+        assert_eq!(nc_close(ro_ncid), NC_NOERR);
+    }
+}

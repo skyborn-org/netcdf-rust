@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hdf5_core::{
-    fletcher32, jenkins_lookup3, ChunkIndexing, DataLayout, DataspaceType, Datatype,
-    FilterDescription, LinkTarget, FILTER_FLETCHER32,
+    fletcher32, jenkins_lookup3, ByteOrder, ChunkIndexing, DataLayout, DataspaceType, Datatype,
+    FilterDescription, LinkTarget, StringSize, FILTER_FLETCHER32,
 };
 use hdf5_reader::btree_v1;
 use hdf5_reader::btree_v2::{self, BTreeV2Header, BTreeV2Record};
@@ -32,7 +32,7 @@ use hdf5_reader::symbol_table::SymbolTableNode;
 use hdf5_reader::{
     BytesStorage, FileStorage, FilterRegistry, Hdf5File, SecurityLimits, Storage, StorageBuffer,
 };
-use netcdf_core::byteswap::be_to_native_in_place;
+use netcdf_core::byteswap::{be_to_native_in_place, swap_endian_in_place};
 use netcdf_core::json::JsonWriter;
 use netcdf_core::NcFormat;
 use netcdf_reader::classic::{data::compute_record_stride, header::parse_header};
@@ -2379,15 +2379,35 @@ fn recover_classic(
             if !var.is_record_var {
                 let shape = var.shape();
                 let byte_len = checked_bytes_usize(&shape, elem_sz)?;
-                let start = usize::try_from(var.data_offset).unwrap_or(raw.len());
-                let slice_bytes = if let Some(be) = raw.get(start..start.saturating_add(byte_len)) {
-                    let mut native = be.to_vec();
-                    be_to_native_in_place(&mut native, elem_sz);
-                    native
+                let fill_pat = recovery_fill_bytes_le(&var.attributes, &var.dtype, elem_sz);
+                let salvaged = salvage_contiguous_prefix(
+                    byte_len,
+                    u64::try_from(byte_len).unwrap_or(u64::MAX),
+                    var.data_offset,
+                    phys,
+                    elem_sz,
+                    &fill_pat,
+                    |prefix| {
+                        be_to_native_in_place(prefix, elem_sz);
+                        Ok(())
+                    },
+                    |off, len| {
+                        let start = usize::try_from(off).ok()?;
+                        let end = start.checked_add(len)?;
+                        raw.get(start..end).map(|s| s.to_vec())
+                    },
+                )?;
+                if salvaged.truncated {
+                    filled_slices.push(FilledSlice {
+                        variable: var.name.clone(),
+                        chunk_coords: None,
+                        record_index: None,
+                        reason: "truncated classic fixed variable tail replaced with _FillValue"
+                            .into(),
+                    });
                 } else {
-                    let pat = recovery_fill_bytes_le(&var.attributes, &var.dtype, elem_sz);
-                    make_filled_buffer(byte_len, &pat)
-                };
+                    recoded = recoded.saturating_add(1);
+                }
                 let origin = vec![0u64; shape.len()];
                 if !shape.contains(&0) {
                     classic_write_slab_bytes(
@@ -2396,10 +2416,9 @@ fn recover_classic(
                         &var.dtype,
                         &origin,
                         &shape,
-                        &slice_bytes,
+                        &salvaged.bytes,
                     )?;
                 }
-                recoded = recoded.saturating_add(1);
             } else {
                 let mut rec_shape = var.shape();
                 if let Some(first) = rec_shape.first_mut() {
@@ -2504,8 +2523,8 @@ fn recover_hdf5(
     let mut recoded = 0u64;
     let mut filled_slices = Vec::new();
 
-    if let (Some(nc), Some(h5)) = (nc_opt.as_ref(), h5_opt.as_ref()) {
-        let root = nc.root_group()?;
+    let root_opt = nc_opt.as_ref().and_then(|nc| nc.root_group().ok());
+    if let (Some(nc), Some(h5), Some(root)) = (nc_opt.as_ref(), h5_opt.as_ref(), root_opt) {
         let mut groups = Vec::new();
         collect_groups(root, "", &mut groups);
         atomic_write_file(output, |writer| {
@@ -2654,21 +2673,53 @@ fn recover_hdf5(
                     }
                 } else {
                     let bytes = match ds.read_native_bytes() {
-                        Ok(b) => b,
+                        Ok(b) => {
+                            recoded = recoded.saturating_add(1);
+                            b
+                        }
                         Err(_) => {
                             let sz = checked_bytes_usize(sink.shape(vidx), *elem_sz)?;
-                            filled_slices.push(FilledSlice {
-                                variable: rel_path.clone(),
-                                chunk_coords: None,
-                                record_index: None,
-                                reason: "unreadable contiguous dataset filled with _FillValue"
-                                    .into(),
-                            });
-                            make_filled_buffer(sz, fill_pat)
+                            let ds_dt = ds.dtype().clone();
+                            let salvaged = if let Some((addr, dsize)) = ds.contiguous_extent() {
+                                salvage_contiguous_prefix(
+                                    sz,
+                                    dsize,
+                                    sb_off.saturating_add(addr),
+                                    storage.len(),
+                                    *elem_sz,
+                                    fill_pat,
+                                    |prefix| {
+                                        if !*le_ok {
+                                            h5_datatype_to_native_le(&ds_dt, prefix);
+                                        }
+                                        Ok(())
+                                    },
+                                    |off, len| {
+                                        storage.read_range(off, len).ok().map(|b| b.to_vec())
+                                    },
+                                )?
+                            } else {
+                                SalvagedContiguous {
+                                    bytes: make_filled_buffer(sz, fill_pat),
+                                    truncated: true,
+                                }
+                            };
+                            if salvaged.truncated {
+                                filled_slices.push(FilledSlice {
+                                    variable: rel_path.clone(),
+                                    chunk_coords: None,
+                                    record_index: None,
+                                    reason:
+                                        "truncated or unreadable contiguous dataset tail filled with _FillValue"
+                                            .into(),
+                                });
+                            } else {
+                                recoded = recoded.saturating_add(1);
+                            }
+                            salvaged.bytes
                         }
                     };
                     sink.write_contiguous_at(vidx, 0, &bytes)?;
-                    recoded = recoded.saturating_add(1);
                 }
             }
             let _ = sink.finish()?;
@@ -2677,6 +2728,7 @@ fn recover_hdf5(
     } else {
         // Fallback when superblock/root header failed strict open: emit recovered datasets from raw walker.
         let mut recovered_vars = Vec::new();
+        let mut recovered_groups = Vec::new();
         let mut visited = HashSet::new();
         collect_raw_datasets(
             storage.as_ref(),
@@ -2689,14 +2741,16 @@ fn recover_hdf5(
             &mut visited,
             0,
             &mut recovered_vars,
+            &mut recovered_groups,
         );
-        if recovered_vars.is_empty() {
+        if recovered_vars.is_empty() && recovered_groups.is_empty() {
             return Err(OpsError::UnrecoverableHeader(
                 "no salvageable HDF5 datasets discovered".into(),
             ));
         }
         atomic_write_file(output, |writer| {
             let mut sb_builder = Nc4SinkBuilder::new(NcFormat::Nc4);
+            sb_builder.groups = recovered_groups.clone();
             let mut dim_ids = BTreeMap::new();
             for (vidx, rv) in recovered_vars.iter().enumerate() {
                 let mut ids = Vec::with_capacity(rv.dims.len());
@@ -2708,15 +2762,21 @@ fn recover_hdf5(
                             .or_insert_with(|| sb_builder.add_dim(&dname, sz, false)),
                     );
                 }
+                let (sink_dt, chunk_shape) = match &rv.layout {
+                    RawSalvageLayout::Chunked { chunk_dims, .. } => (
+                        rv.datatype.clone(),
+                        Some(chunk_dims.iter().map(|&d| u64::from(d)).collect()),
+                    ),
+                    RawSalvageLayout::Contiguous { .. } | RawSalvageLayout::Compact(_) => {
+                        (datatype_to_native_le(&rv.datatype), None)
+                    }
+                };
                 sb_builder.add_var(SinkVar {
                     path: rv.name.clone(),
-                    datatype: rv.datatype.clone(),
+                    datatype: sink_dt,
                     dims: ids,
                     shape: rv.dims.clone(),
-                    chunk_shape: rv
-                        .chunk_dims
-                        .as_ref()
-                        .map(|c| c.iter().map(|&d| u64::from(d)).collect()),
+                    chunk_shape,
                     filters: rv.filters.clone(),
                     fill_value: Some(rv.fill_pat.clone()),
                     fill_time: None,
@@ -2725,45 +2785,110 @@ fn recover_hdf5(
             }
             let mut sink = sb_builder.create(writer)?;
             for (vidx, rv) in recovered_vars.iter().enumerate() {
-                if let Some(cs_u32) = &rv.chunk_dims {
-                    let cs: Vec<u64> = cs_u32.iter().map(|&d| u64::from(d)).collect();
-                    let chunk_bytes = checked_bytes_usize(&cs, rv.elem_sz)?;
-                    let fill_buf = make_filled_buffer(chunk_bytes, &rv.fill_pat);
-                    for c in &rv.chunks {
-                        let faddr = sb_off.saturating_add(c.address);
-                        let blen = usize::try_from(c.size).unwrap_or(0);
-                        let intact = if faddr.saturating_add(c.size) <= storage.len()
-                            && c.size <= opts.scan.max_chunk_bytes as u64
-                        {
-                            storage.read_range(faddr, blen).ok().filter(|buf| {
-                                verify_chunk_integrity(
-                                    buf.as_ref(),
-                                    &rv.filters,
-                                    c.filter_mask,
-                                    rv.elem_sz,
-                                    &rv.name,
-                                    &c.coords,
-                                    faddr,
-                                    &opts.scan,
-                                    &registry,
-                                )
-                                .is_ok()
-                            })
+                match &rv.layout {
+                    RawSalvageLayout::Chunked { chunk_dims, chunks } => {
+                        let cs: Vec<u64> = chunk_dims.iter().map(|&d| u64::from(d)).collect();
+                        let chunk_bytes = checked_bytes_usize(&cs, rv.elem_sz)?;
+                        let fill_buf = make_filled_buffer(chunk_bytes, &rv.fill_pat);
+                        for c in chunks {
+                            let faddr = sb_off.saturating_add(c.address);
+                            let blen = usize::try_from(c.size).unwrap_or(0);
+                            let intact = if faddr.saturating_add(c.size) <= storage.len()
+                                && c.size <= opts.scan.max_chunk_bytes as u64
+                            {
+                                storage.read_range(faddr, blen).ok().filter(|buf| {
+                                    verify_chunk_integrity(
+                                        buf.as_ref(),
+                                        &rv.filters,
+                                        c.filter_mask,
+                                        rv.elem_sz,
+                                        &rv.name,
+                                        &c.coords,
+                                        faddr,
+                                        &opts.scan,
+                                        &registry,
+                                    )
+                                    .is_ok()
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(buf) = intact {
+                                sink.write_raw_chunk(vidx, &c.coords, c.filter_mask, buf.as_ref())?;
+                                raw_copied = raw_copied.saturating_add(1);
+                            } else {
+                                sink.write_chunk(vidx, &c.coords, &fill_buf)?;
+                                filled_slices.push(FilledSlice {
+                                    variable: rv.name.clone(),
+                                    chunk_coords: Some(c.coords.clone()),
+                                    record_index: None,
+                                    reason: "unreadable chunk replaced with fill value".into(),
+                                });
+                            }
+                        }
+                    }
+                    RawSalvageLayout::Contiguous { address, size } => {
+                        let logical_bytes = checked_bytes_usize(&rv.dims, rv.elem_sz)?;
+                        if is_undef(*address, sb.offset_size) || *size == 0 {
+                            let filled = make_filled_buffer(logical_bytes, &rv.fill_pat);
+                            sink.write_contiguous_at(vidx, 0, &filled)?;
+                            recoded = recoded.saturating_add(1);
                         } else {
-                            None
-                        };
-                        if let Some(buf) = intact {
-                            sink.write_raw_chunk(vidx, &c.coords, c.filter_mask, buf.as_ref())?;
-                            raw_copied = raw_copied.saturating_add(1);
-                        } else {
-                            sink.write_chunk(vidx, &c.coords, &fill_buf)?;
+                            let salvaged = salvage_contiguous_prefix(
+                                logical_bytes,
+                                *size,
+                                sb_off.saturating_add(*address),
+                                storage.len(),
+                                rv.elem_sz,
+                                &rv.fill_pat,
+                                |prefix| {
+                                    h5_datatype_to_native_le(&rv.datatype, prefix);
+                                    Ok(())
+                                },
+                                |off, len| storage.read_range(off, len).ok().map(|b| b.to_vec()),
+                            )?;
+                            if salvaged.truncated {
+                                filled_slices.push(FilledSlice {
+                                    variable: rv.name.clone(),
+                                    chunk_coords: None,
+                                    record_index: None,
+                                    reason:
+                                        "truncated contiguous dataset tail filled with _FillValue"
+                                            .into(),
+                                });
+                            } else {
+                                recoded = recoded.saturating_add(1);
+                            }
+                            sink.write_contiguous_at(vidx, 0, &salvaged.bytes)?;
+                        }
+                    }
+                    RawSalvageLayout::Compact(data) => {
+                        let logical_bytes = checked_bytes_usize(&rv.dims, rv.elem_sz)?;
+                        let salvaged = salvage_contiguous_prefix(
+                            logical_bytes,
+                            u64::try_from(data.len()).unwrap_or(u64::MAX),
+                            0,
+                            u64::try_from(data.len()).unwrap_or(u64::MAX),
+                            rv.elem_sz,
+                            &rv.fill_pat,
+                            |prefix| {
+                                h5_datatype_to_native_le(&rv.datatype, prefix);
+                                Ok(())
+                            },
+                            |_off, len| data.get(..len).map(|s| s.to_vec()),
+                        )?;
+                        if salvaged.truncated {
                             filled_slices.push(FilledSlice {
                                 variable: rv.name.clone(),
-                                chunk_coords: Some(c.coords.clone()),
+                                chunk_coords: None,
                                 record_index: None,
-                                reason: "unreadable chunk replaced with fill value".into(),
+                                reason: "truncated compact dataset tail filled with _FillValue"
+                                    .into(),
                             });
+                        } else {
+                            recoded = recoded.saturating_add(1);
                         }
+                        sink.write_contiguous_at(vidx, 0, &salvaged.bytes)?;
                     }
                 }
             }
@@ -2784,15 +2909,206 @@ fn recover_hdf5(
     })
 }
 
+struct SalvagedContiguous {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared contiguous-prefix salvage helper across HDF5 and Classic recovery paths"
+)]
+fn salvage_contiguous_prefix<F>(
+    logical_bytes: usize,
+    declared_size: u64,
+    file_offset: u64,
+    file_len: u64,
+    elem_sz: usize,
+    fill_pat: &[u8],
+    swap_prefix: impl FnOnce(&mut [u8]) -> Result<()>,
+    read_bytes: F,
+) -> Result<SalvagedContiguous>
+where
+    F: FnOnce(u64, usize) -> Option<Vec<u8>>,
+{
+    if logical_bytes == 0 {
+        return Ok(SalvagedContiguous {
+            bytes: Vec::new(),
+            truncated: false,
+        });
+    }
+    let unit = elem_sz.max(1);
+    let max_on_disk =
+        usize::try_from(declared_size.min(logical_bytes as u64)).unwrap_or(logical_bytes);
+    let avail_raw = file_len.saturating_sub(file_offset).min(max_on_disk as u64);
+    let usable = usize::try_from(avail_raw)
+        .unwrap_or(max_on_disk)
+        .checked_div(unit)
+        .map_or(0, |n| n.saturating_mul(unit));
+
+    let mut out = make_filled_buffer(logical_bytes, fill_pat);
+    if usable > 0 {
+        if let Some(mut prefix) = read_bytes(file_offset, usable) {
+            if prefix.len() == usable {
+                swap_prefix(&mut prefix)?;
+                out[..usable].copy_from_slice(&prefix);
+                return Ok(SalvagedContiguous {
+                    bytes: out,
+                    truncated: usable < logical_bytes,
+                });
+            }
+        }
+    }
+    Ok(SalvagedContiguous {
+        bytes: out,
+        truncated: true,
+    })
+}
+
+fn native_h5_byte_order() -> ByteOrder {
+    if cfg!(target_endian = "big") {
+        ByteOrder::BigEndian
+    } else {
+        ByteOrder::LittleEndian
+    }
+}
+
+fn datatype_to_native_le(dt: &Datatype) -> Datatype {
+    let target = native_h5_byte_order();
+    match dt {
+        Datatype::FixedPoint { size, signed, .. } => Datatype::FixedPoint {
+            size: *size,
+            signed: *signed,
+            byte_order: target,
+        },
+        Datatype::FloatingPoint { size, .. } => Datatype::FloatingPoint {
+            size: *size,
+            byte_order: target,
+        },
+        Datatype::Bitfield { size, .. } => Datatype::Bitfield {
+            size: *size,
+            byte_order: target,
+        },
+        Datatype::BFloat16 { .. } => Datatype::BFloat16 { byte_order: target },
+        Datatype::Complex { component_size, .. } => Datatype::Complex {
+            component_size: *component_size,
+            byte_order: target,
+        },
+        Datatype::Enum { base, members } => Datatype::Enum {
+            base: Box::new(datatype_to_native_le(base)),
+            members: members.clone(),
+        },
+        Datatype::Array { base, dims } => Datatype::Array {
+            base: Box::new(datatype_to_native_le(base)),
+            dims: dims.clone(),
+        },
+        Datatype::Compound { size, fields } => Datatype::Compound {
+            size: *size,
+            fields: fields
+                .iter()
+                .map(|f| hdf5_core::CompoundField {
+                    name: f.name.clone(),
+                    byte_offset: f.byte_offset,
+                    datatype: datatype_to_native_le(&f.datatype),
+                })
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn h5_datatype_byte_size(dt: &Datatype) -> Option<usize> {
+    match dt {
+        Datatype::FixedPoint { size, .. }
+        | Datatype::FloatingPoint { size, .. }
+        | Datatype::Bitfield { size, .. } => Some(usize::from(*size)),
+        Datatype::Opaque { size, .. } | Datatype::Compound { size, .. } => Some(*size as usize),
+        Datatype::BFloat16 { .. } => Some(2),
+        Datatype::Complex { component_size, .. } => Some(usize::from(*component_size) * 2),
+        Datatype::String {
+            size: StringSize::Fixed(n),
+            ..
+        } => Some(*n as usize),
+        Datatype::Enum { base, .. } => h5_datatype_byte_size(base),
+        Datatype::Array { base, dims } => {
+            dims.iter().try_fold(h5_datatype_byte_size(base)?, |a, &d| {
+                a.checked_mul(usize::try_from(d).ok()?)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn h5_datatype_to_native_le(dt: &Datatype, bytes: &mut [u8]) {
+    let target = native_h5_byte_order();
+    match dt {
+        Datatype::FixedPoint {
+            size, byte_order, ..
+        }
+        | Datatype::FloatingPoint { size, byte_order }
+        | Datatype::Bitfield { size, byte_order } => {
+            if *byte_order != target && *size > 1 {
+                swap_endian_in_place(bytes, *size as usize);
+            }
+        }
+        Datatype::BFloat16 { byte_order } => {
+            if *byte_order != target {
+                swap_endian_in_place(bytes, 2);
+            }
+        }
+        Datatype::Complex {
+            component_size,
+            byte_order,
+        } => {
+            if *byte_order != target && *component_size > 1 {
+                swap_endian_in_place(bytes, usize::from(*component_size));
+            }
+        }
+        Datatype::Enum { base, .. } | Datatype::Array { base, .. } => {
+            h5_datatype_to_native_le(base, bytes);
+        }
+        Datatype::Compound { size, fields } => {
+            let elem_sz = *size as usize;
+            if elem_sz == 0 {
+                return;
+            }
+            for elem in bytes.chunks_exact_mut(elem_sz) {
+                for field in fields {
+                    let off = field.byte_offset as usize;
+                    if let Some(fsz) = h5_datatype_byte_size(&field.datatype) {
+                        if let Some(slice) =
+                            off.checked_add(fsz).and_then(|end| elem.get_mut(off..end))
+                        {
+                            h5_datatype_to_native_le(&field.datatype, slice);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+enum RawSalvageLayout {
+    Chunked {
+        chunk_dims: Vec<u32>,
+        chunks: Vec<ScannedChunk>,
+    },
+    Contiguous {
+        address: u64,
+        size: u64,
+    },
+    Compact(Vec<u8>),
+}
+
 struct RawSalvageDataset {
     name: String,
     dims: Vec<u64>,
     datatype: Datatype,
     elem_sz: usize,
-    chunk_dims: Option<Vec<u32>>,
     filters: Vec<FilterDescription>,
     fill_pat: Vec<u8>,
-    chunks: Vec<ScannedChunk>,
+    layout: RawSalvageLayout,
 }
 
 #[expect(
@@ -2810,6 +3126,7 @@ fn collect_raw_datasets(
     visited: &mut HashSet<u64>,
     depth: usize,
     out: &mut Vec<RawSalvageDataset>,
+    out_groups: &mut Vec<String>,
 ) {
     if depth > opts.max_tree_depth || !visited.insert(addr) || is_undef(addr, off_sz) {
         return;
@@ -2870,42 +3187,57 @@ fn collect_raw_datasets(
                 Datatype::FloatingPoint { size: 8, .. } => f64::NAN.to_le_bytes().to_vec(),
                 _ => vec![0u8; elem_sz],
             };
-            if let DataLayout::Chunked {
-                address,
-                dims: chunk_dims,
-                ..
-            } = dl
-            {
-                let mut chunks = Vec::new();
-                let mut btree_vis = HashSet::new();
-                walk_btree_v1_chunks(
-                    storage,
-                    sb_off,
-                    off_sz,
-                    len_sz,
-                    *address,
-                    ds.dims.len(),
-                    chunk_dims,
-                    path,
-                    opts,
-                    &mut btree_vis,
-                    0,
-                    &mut chunks,
-                    &mut scratch,
-                );
+            let layout = match dl {
+                DataLayout::Chunked {
+                    address,
+                    dims: chunk_dims,
+                    ..
+                } => {
+                    let mut chunks = Vec::new();
+                    let mut btree_vis = HashSet::new();
+                    walk_btree_v1_chunks(
+                        storage,
+                        sb_off,
+                        off_sz,
+                        len_sz,
+                        *address,
+                        ds.dims.len(),
+                        chunk_dims,
+                        path,
+                        opts,
+                        &mut btree_vis,
+                        0,
+                        &mut chunks,
+                        &mut scratch,
+                    );
+                    Some(RawSalvageLayout::Chunked {
+                        chunk_dims: chunk_dims.clone(),
+                        chunks,
+                    })
+                }
+                DataLayout::Contiguous { address, size } => Some(RawSalvageLayout::Contiguous {
+                    address: *address,
+                    size: *size,
+                }),
+                DataLayout::Compact { data } => Some(RawSalvageLayout::Compact(data.clone())),
+                DataLayout::Virtual { .. } => None,
+            };
+            if let Some(layout) = layout {
                 out.push(RawSalvageDataset {
                     name: normalize_rel_path(path),
                     dims: ds.dims.clone(),
                     datatype: dt.datatype.clone(),
                     elem_sz,
-                    chunk_dims: Some(chunk_dims.clone()),
                     filters,
                     fill_pat,
-                    chunks,
+                    layout,
                 });
             }
         }
         return;
+    }
+    if path != "/" {
+        out_groups.push(normalize_rel_path(path));
     }
     for (name, caddr) in links {
         let cp = if path == "/" {
@@ -2924,6 +3256,7 @@ fn collect_raw_datasets(
             visited,
             depth + 1,
             out,
+            out_groups,
         );
     }
 }
