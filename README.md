@@ -15,8 +15,8 @@
 <h1 align="center">netcdf-rust</h1>
 
 <p align="center">
-  <strong>Pure-Rust NetCDF-3 (<code>CDF-1</code> / <code>CDF-2</code> / <code>CDF-5</code>) and NetCDF-4 (HDF5) reader, writer, CLI, and <code>xarray</code> backend for Python.</strong><br />
-  <sub>Zero <code>libnetcdf</code> or <code>libhdf5</code> runtime dependencies, lock-free parallel chunk decoding, and bit-exact C-oracle parity.</sub>
+  <strong>Pure-Rust NetCDF-3 (<code>CDF-1</code> / <code>CDF-2</code> / <code>CDF-5</code>) and NetCDF-4 (HDF5) reader, writer, CLI, and <code>xarray</code> backend for Python (<code>import netcdfrust</code> / <code>import netcdfx</code>).</strong><br />
+  <sub>Zero <code>libnetcdf</code> or <code>libhdf5</code> runtime dependencies, lock-free parallel chunk decoding, 14 built-in codecs, and bit-exact C-oracle parity.</sub>
 </p>
 
 <p align="center">
@@ -24,6 +24,7 @@
   <a href="https://github.com/skyborn-org/netcdf-rust/actions/workflows/security.yml"><img src="https://github.com/skyborn-org/netcdf-rust/actions/workflows/security.yml/badge.svg" alt="Security Audit" /></a>
   <a href="https://github.com/skyborn-org/netcdf-rust/actions/workflows/build-wheels.yml"><img src="https://github.com/skyborn-org/netcdf-rust/actions/workflows/build-wheels.yml/badge.svg" alt="Build Wheels" /></a>
   <a href="https://github.com/skyborn-org/netcdf-rust/actions/workflows/external-oracle.yml"><img src="https://github.com/skyborn-org/netcdf-rust/actions/workflows/external-oracle.yml/badge.svg" alt="External Oracle" /></a>
+  <a href="https://netcdf-rust.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/docs-Read_the_Docs-1D4ED8?style=flat-square" alt="docs: Read the Docs" /></a>
   <img src="https://img.shields.io/badge/python-3.10%E2%80%933.15_%C2%B7_3.14t-1D4ED8?style=flat-square" alt="Python 3.10–3.15 · 3.14t" />
   <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-101014?style=flat-square" alt="macOS · Linux · Windows" />
   <img src="https://img.shields.io/badge/C_deps-zero-0E4D92?style=flat-square" alt="Zero C deps" />
@@ -31,7 +32,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/index.md">Documentation</a> ·
+  <a href="https://netcdf-rust.readthedocs.io/en/latest/">Documentation</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -41,12 +42,19 @@
   <a href="#license">License</a>
 </p>
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/skyborn-org/netcdf-rust/main/docs/assets/netcdf-rust-demo.gif" alt="netcdf-rust overview — pure-Rust NetCDF-3/4 decoder, streaming writer, and xarray backend" width="100%" />
+</p>
+<p align="center">
+  <sub><i>26.25 s launch film showcase — <a href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/assets/netcdf-rust-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
+</p>
+
 ---
 
 <a id="highlights"></a>
 ## Highlights
 
-- **Zero C runtime dependencies & PEP 561 typed**: Self-contained prebuilt wheels (`4.98 MiB` wheel, `4.72 MiB` gzipped stripped `.so` on Linux `x86_64`) for **Linux (`manylinux2014 x86_64 / aarch64`)**, **macOS (`arm64 / x86_64`)**, and **Windows (`win_amd64`)** across **Python `3.10–3.15` and free-threaded `3.14t`**. Requires only `numpy` and `xarray`, ships `py.typed` and `_netcdfrust_rs.pyi` stubs, and passes `ldd` / `otool -L` zero-C checks via `netcdfrust.doctor()`.
+- **Zero C runtime dependencies & PEP 561 typed**: Self-contained prebuilt wheels (`~5.61 MiB` `[profile.dist]` wheel) for **Linux (`manylinux2014 x86_64 / aarch64`)**, **macOS (`arm64 / x86_64`)**, and **Windows (`win_amd64`)** across **Python `3.10–3.15` and free-threaded `3.14t`**. Requires only `numpy` and `xarray`, ships `py.typed` and `_netcdfrust_rs.pyi` stubs, and passes `ldd` / `otool -L` zero-C checks via `netcdfrust.doctor()`.
 - **Lazy imports & GIL-free parallel I/O**: `import netcdfrust`, `import netcdfx`, `netcdf-rust --version`, and `netcdfx --version` do not import NumPy or xarray. Heavy reads release the Python GIL and decode HDF5 chunks concurrently via Rayon without `libhdf5` global mutex serialization, supporting `auto`, `file` (`pread`/`seek_read`), `mmap`, `block_cache`, and zero-copy in-memory `bytes` storage modes.
 - **Full format & pure-Rust codec stack**: Reads and writes Classic `CDF-1`, `CDF-2` (64-bit offset), `CDF-5` (64-bit data), `NETCDF4`, and `NETCDF4_CLASSIC` with pure-Rust `Deflate`, `Shuffle`, `Fletcher32`, `Zstd`, `LZ4`, `Blosc1`/`Blosc2`, `Bitshuffle`, `BZip2`, `SZIP`/CCSDS, `N-Bit`, and `ScaleOffset` codecs, plus `BitGroom` / `GranularBitRound` / `BitRound` quantization and cloud-optimized paged file-space allocation.
 - **Drop-in `xarray`, `DataTree` & `netCDF4` compatibility**: Registers `engine="netcdf-rust"` (aliases `"netcdfrust"`, `"netcdfx"`) via `xarray.backends` entrypoints alongside `open_mfdataset`, `open_datatree`, `open_mfdatatree` (with optional coalesced Dask HLG fusion), and a `netCDF4`-style `compat` API (`Dataset`, `Group`, `MFDataset`, `createCompoundType`, `createEnumType`, `createVLType`, `num2date`/`date2num`, `chartostring`/`stringtoarr`).
@@ -82,7 +90,7 @@ Measured on multi-file 4D compressed NetCDF-4 datasets (`float32`, `[profile.dis
 
 **Release artifact & synthetic microbenchmarks** (see [docs/benchmarks.md](docs/benchmarks.md) for `benchmarks/bench_vs_c.py`):
 
-- **Wheel & linkage (`main`, Linux `x86_64`, `[profile.dist]` stripped)**: `.whl` `4.98 MiB` (`5,220,591 B`), stripped `.so` `15.45 MiB` raw / `4.72 MiB` `.so.gz` (`4,953,853 B`), zero linked C codec/HDF5/NetCDF libraries (`ldd`: 8 system lines only), `import netcdfrust` `44.9 ms` (`50.9 MiB` RSS, zero eager NumPy/xarray imports), `doctor()` `clean=true`, `12` built-in filters.
+- **Wheel & linkage (`main`, Linux `x86_64`, `[profile.dist]` stripped)**: `~5.61 MiB` `.whl` (`14` built-in filters including pure-Rust `FILTER_ZFP` `32013` and `FILTER_SZ3` `32024`), zero linked C codec/HDF5/NetCDF libraries (`ldd`: 8 system lines only), `import netcdfrust` `44.9 ms` (`50.9 MiB` RSS, zero eager NumPy/xarray imports), `doctor()` `clean=true`.
 - **Oracle parity**: `175/175` cross-engine checks passed (`worst_max_abs = 0`, `nan_mask_mismatches = 0`, `sha256_mismatches = 0`).
 - **Synthetic deflated NetCDF-4** (`benchmarks/bench_vs_c.py`, median latency, `workers=4`, `repeats=5`, Linux `x86_64`): `cold_metadata_open` `2.52` vs `249.10 ms` (**`99.0×`**), `compressed_4d_slice` `6.24` vs `264.97 ms` (**`42.5×`**), `concurrent_reads` `42.36` vs `455.03 ms` (**`10.7×`**), `open_mfdataset` `112.94` vs `311.98 ms` (**`2.8×`**).
 
