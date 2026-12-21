@@ -7012,9 +7012,10 @@ fn numeric_datatype_order(datatype: &Datatype) -> Result<ByteOrder> {
 
 pub(crate) fn datatype_numeric_order(datatype: &Datatype) -> Option<ByteOrder> {
     match datatype {
-        Datatype::FixedPoint { byte_order, .. } | Datatype::FloatingPoint { byte_order, .. } => {
-            Some(*byte_order)
-        }
+        Datatype::FixedPoint { byte_order, .. }
+        | Datatype::FloatingPoint { byte_order, .. }
+        | Datatype::BFloat16 { byte_order }
+        | Datatype::Complex { byte_order, .. } => Some(*byte_order),
         _ => None,
     }
 }

@@ -414,25 +414,18 @@ impl Attribute {
         }
     }
 
-    /// Read an attribute as f64 (with automatic promotion from int types).
+    /// Read an attribute as f64 (with automatic promotion from f16/bf16/f32 and int types).
     pub fn read_as_f64(&self) -> Result<f64> {
         match &self.datatype {
-            Datatype::FloatingPoint { size, .. } => {
-                let val: f64 = match size {
-                    4 => {
-                        let v = self.read_scalar::<f32>()?;
-                        v as f64
-                    }
-                    8 => self.read_scalar::<f64>()?,
-                    _ => {
-                        return Err(Error::TypeMismatch {
-                            expected: "f32 or f64".into(),
-                            actual: format!("FloatingPoint(size={})", size),
-                        })
-                    }
-                };
-                Ok(val)
+            Datatype::FloatingPoint { size: 2 | 4, .. } | Datatype::BFloat16 { .. } => {
+                let v = self.read_scalar::<f32>()?;
+                Ok(v as f64)
             }
+            Datatype::FloatingPoint { size: 8, .. } => self.read_scalar::<f64>(),
+            Datatype::FloatingPoint { size, .. } => Err(Error::TypeMismatch {
+                expected: "f16, bf16, f32 or f64".into(),
+                actual: format!("FloatingPoint(size={})", size),
+            }),
             Datatype::FixedPoint { size, signed, .. } => {
                 let val = match (size, signed) {
                     (1, true) => self.read_scalar::<i8>()? as f64,
@@ -1431,5 +1424,31 @@ mod tests {
             Datatype::FixedPoint { size: 4, .. }
         ));
         assert_eq!(attrs[0].raw_data, 99u32.to_le_bytes());
+    }
+
+    #[test]
+    fn read_as_f64_supports_f16_and_bf16() {
+        let f16_attr = Attribute {
+            name: "f16".to_string(),
+            datatype: Datatype::FloatingPoint {
+                size: 2,
+                byte_order: crate::error::ByteOrder::LittleEndian,
+            },
+            shape: vec![],
+            raw_data: 0x3E00u16.to_le_bytes().to_vec(), // 1.5 in IEEE f16
+            decoded_strings: None,
+        };
+        assert_eq!(f16_attr.read_as_f64().unwrap(), 1.5);
+
+        let bf16_attr = Attribute {
+            name: "bf16".to_string(),
+            datatype: Datatype::BFloat16 {
+                byte_order: crate::error::ByteOrder::LittleEndian,
+            },
+            shape: vec![],
+            raw_data: 0x3FC0u16.to_le_bytes().to_vec(), // 1.5 in bfloat16
+            decoded_strings: None,
+        };
+        assert_eq!(bf16_attr.read_as_f64().unwrap(), 1.5);
     }
 }

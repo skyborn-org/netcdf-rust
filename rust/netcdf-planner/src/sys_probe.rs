@@ -1132,13 +1132,17 @@ mod windows_probe {
         ) -> i32;
         fn GetLogicalProcessorInformationEx(
             relationship_type: u32,
-            buffer: *mut u8,
+            buffer: *mut c_void,
             returned_length: *mut u32,
         ) -> i32;
         fn GetNumaHighestNodeNumber(highest_node_number: *mut u32) -> i32;
     }
 
     fn probe_physical_cores() -> Option<usize> {
+        const _: () = assert!(
+            core::mem::align_of::<u64>() >= core::mem::align_of::<usize>(),
+            "u64 alignment must satisfy SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX pointer alignment"
+        );
         let mut len: u32 = 0;
         // SAFETY: passing null buffer with `len = 0` queries the required buffer size.
         unsafe {
@@ -1151,22 +1155,39 @@ mod windows_probe {
         if len < 8 {
             return None;
         }
-        let mut buf = vec![0u8; len as usize];
-        // SAFETY: `buf` is uniquely owned and holds at least `len` writable bytes.
+        let words = (len as usize).div_ceil(core::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        // SAFETY: `buf` is `u64`-aligned (satisfying pointer/usize alignment) and holds
+        // at least `len` writable bytes.
         let ok = unsafe {
-            GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len)
-                != 0
+            GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut len,
+            ) != 0
         };
         if !ok {
             return None;
         }
+        // SAFETY: `buf` is initialized for `words * size_of::<u64>()` bytes, which covers `len`.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                buf.as_ptr().cast::<u8>(),
+                words * core::mem::size_of::<u64>(),
+            )
+        };
         let mut count = 0usize;
         let mut off = 0usize;
-        let limit = (len as usize).min(buf.len());
+        let limit = (len as usize).min(bytes.len());
         while off + 8 <= limit {
-            let rel = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-            let size = u32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]])
-                as usize;
+            let rel =
+                u32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            let size = u32::from_ne_bytes([
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]) as usize;
             if size < 8 || off + size > limit {
                 break;
             }
