@@ -38,7 +38,9 @@ def _read_temp(path: pathlib.Path) -> np.ndarray:
         return np.asarray(ds["temp"][:], dtype=np.float64)
 
 
-def test_scoped_threads_and_resource_budget_restore_cleanly() -> None:
+def test_scoped_threads_and_resource_budget_restore_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     baseline_scoped = ext.current_scoped_threads()
     baseline_active = ext.active_rayon_threads()
     assert baseline_scoped is None
@@ -78,6 +80,56 @@ def test_scoped_threads_and_resource_budget_restore_cleanly() -> None:
     with netcdfx.resource_budget(max_mem="1MiB"):
         assert ext.current_scoped_threads() is None
         assert ext.active_rayon_threads() == baseline_active
+
+    # Re-entering the same resource_budget instance must preserve outer state on both exits.
+    prev = netcdfx.set_num_threads(2)
+    try:
+        reentrant = netcdfx.resource_budget(num_threads=1)
+        with netcdfx.resource_budget(max_mem="2MiB"):
+            outer_budget = netcdfx.get_resource_budget()
+            assert ext.current_scoped_threads() == 2
+            with reentrant:
+                assert ext.current_scoped_threads() == 1
+                with reentrant:
+                    assert ext.current_scoped_threads() == 1
+                assert ext.current_scoped_threads() == 1
+                assert netcdfx.get_resource_budget() is reentrant.budget
+            assert ext.current_scoped_threads() == 2
+            assert netcdfx.get_resource_budget() is outer_budget
+    finally:
+        ext.set_scoped_threads(prev)
+    assert ext.current_scoped_threads() is None
+    assert netcdfx.get_resource_budget() is None
+
+    # Failures in set_scoped_threads during __enter__ or __exit__ must still reset contextvars.
+    real_set_scoped = ext.set_scoped_threads
+
+    def _boom_enter(_n: int | None) -> int | None:
+        raise RuntimeError("enter failed")
+
+    monkeypatch.setattr(ext, "set_scoped_threads", _boom_enter)
+    with pytest.raises(RuntimeError, match="enter failed"):
+        with netcdfx.resource_budget(num_threads=1):
+            pass
+    assert netcdfx.get_resource_budget() is None
+    assert ext.current_scoped_threads() is None
+
+    fail_exit = {"armed": False}
+
+    def _boom_on_exit(n: int | None) -> int | None:
+        if fail_exit["armed"]:
+            raise RuntimeError("exit failed")
+        return real_set_scoped(n)
+
+    monkeypatch.setattr(ext, "set_scoped_threads", _boom_on_exit)
+    try:
+        with pytest.raises(RuntimeError, match="exit failed"):
+            with netcdfx.resource_budget(num_threads=1):
+                fail_exit["armed"] = True
+    finally:
+        real_set_scoped(None)
+    assert netcdfx.get_resource_budget() is None
+    assert ext.current_scoped_threads() is None
 
 
 @pytest.mark.parametrize(
@@ -166,12 +218,25 @@ def test_thread_budget_constrains_write_ops_concat_rechunk_and_read(
 
         got_pre = np.asarray(pre_opened.read_variable("temp"), dtype=np.float64)
         got_open = _read_temp(out_concat)
+        mf_store = ext.MfNcStore.open([str(ref_a), str(ref_b)])
+        assert mf_store.flat_threads == 1
+        got_mf = np.asarray(
+            mf_store.read_concat_slice(
+                "temp",
+                0,
+                [4, 4],
+                [("s", None, None, 1), ("s", None, None, 1), ("s", None, None, 1)],
+            ),
+            dtype=np.float64,
+        )
+        assert mf_store.plan_summary()["last_pool_threads"] == 1
         assert ext.current_scoped_threads() == 1
         assert ext.active_rayon_threads() == 1
 
     assert ext.current_scoped_threads() is None
     assert ext.active_rayon_threads() == baseline_active
 
+    np.testing.assert_array_equal(got_mf, expected_concat)
     np.testing.assert_array_equal(got_pre, expected_concat)
     np.testing.assert_array_equal(got_open, expected_concat)
     np.testing.assert_array_equal(_read_temp(out_rechunk), _read_temp(ref_rechunk))
