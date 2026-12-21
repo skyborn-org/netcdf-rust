@@ -1345,7 +1345,7 @@ html[data-ruler-scrub="on"] {
    ========================================================================== */
 
 @media (prefers-reduced-motion: no-preference) {
-  [data-reveal] {
+  html.js-reveal [data-reveal] {
     opacity: 0;
     transform: translateY(28px);
     filter: blur(8px);
@@ -1357,14 +1357,14 @@ html[data-ruler-scrub="on"] {
     will-change: opacity, transform, filter;
   }
 
-  [data-reveal].is-revealed {
+  html.js-reveal [data-reveal].is-revealed {
     opacity: 1;
     transform: translateY(0);
     filter: blur(0);
     will-change: auto;
   }
 
-  .section-band[data-reveal-line]::before {
+  html.js-reveal .section-band[data-reveal-line]::before {
     content: "";
     position: absolute;
     top: -1px;
@@ -1379,7 +1379,7 @@ html[data-ruler-scrub="on"] {
     z-index: 2;
   }
 
-  .section-band[data-reveal-line].is-line-revealed::before {
+  html.js-reveal .section-band[data-reveal-line].is-line-revealed::before {
     transform: scaleX(1);
   }
 }
