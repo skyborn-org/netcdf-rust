@@ -82,6 +82,10 @@ impl StreamingNcSchema {
         self.inner.add_attribute(name, value)
     }
 
+    pub fn add_group(&mut self, group_path: impl Into<String>) -> Result<()> {
+        self.inner.add_group(group_path)
+    }
+
     pub fn add_group_attribute(
         &mut self,
         group_path: impl Into<String>,
@@ -113,6 +117,28 @@ impl StreamingNcSchema {
         dimensions: &[DimensionId],
     ) -> Result<VariableId> {
         self.inner.add_char_variable(name, dimensions)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub fn add_user_defined_variable(
+        &mut self,
+        name: impl Into<String>,
+        dimensions: &[DimensionId],
+        dtype: NcType,
+    ) -> Result<VariableId> {
+        self.inner
+            .add_user_defined_variable(name, dimensions, dtype)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub fn add_user_defined_variable_path(
+        &mut self,
+        path: impl Into<String>,
+        dimensions: &[DimensionId],
+        dtype: NcType,
+    ) -> Result<VariableId> {
+        self.inner
+            .add_user_defined_variable_path(path, dimensions, dtype)
     }
 
     pub fn add_variable_attribute(
@@ -183,6 +209,15 @@ impl StreamingNcSchema {
 
     pub fn set_variable_fletcher32(&mut self, variable: VariableId, enabled: bool) -> Result<()> {
         self.inner.set_variable_fletcher32(variable, enabled)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub fn add_variable_filter(
+        &mut self,
+        variable: VariableId,
+        filter: H5FilterDescription,
+    ) -> Result<()> {
+        self.inner.add_variable_filter(variable, filter)
     }
 
     pub fn set_layout_hints(&mut self, hints: LayoutHints) {
@@ -1479,6 +1514,9 @@ fn init_nc4_stream<W: Write + Seek>(
     }
 
     let mut reserved_paths = std::collections::BTreeSet::<String>::new();
+    for group_path in &builder.groups {
+        insert_reserved_path_ancestors(&mut reserved_paths, group_path);
+    }
     for dim in &builder.dimensions {
         insert_reserved_path_ancestors(&mut reserved_paths, &dim.name);
     }
@@ -1568,11 +1606,9 @@ fn init_nc4_stream<W: Write + Seek>(
         if let Some(fill_bytes) =
             nc4_default_fill_bytes(&variable.dtype, eff_fill_time, variable.fill_value.as_ref())?
         {
-            let ordered_fill = if target_order == H5ByteOrder::BigEndian {
-                crate::convert_classic_be_data_to_hdf5_le(&variable.dtype, &fill_bytes)?
-            } else {
-                fill_bytes
-            };
+            let ordered_fill =
+                crate::swap_nc4_le_to_order(&variable.dtype, target_order, &fill_bytes)?
+                    .into_owned();
             def = def.fill_value(ordered_fill);
         }
         let storage_plan = builder.plan_nc4_storage_for_shape(variable, &init_shape, false)?;
@@ -1692,11 +1728,12 @@ fn init_nc4_stream<W: Write + Seek>(
     h5_defs.extend(cf_container_defs);
 
     let ds_names: Vec<String> = h5_defs.iter().map(|d| d.name().to_string()).collect();
-    let writer = StreamingHdf5Writer::create(
+    let writer = StreamingHdf5Writer::create_with_groups(
         sink,
         h5_defs,
         root_attrs,
         group_attrs,
+        builder.groups.clone(),
         builder.hdf5_write_options(),
     )
     .map_err(hdf5_error_to_unsupported)?;
@@ -2002,39 +2039,10 @@ fn quantize_chunk_into_parts(
 
 #[cfg(feature = "netcdf4")]
 fn maybe_swap_to_order(dtype: &NcType, order: H5ByteOrder, bytes: &mut [u8]) -> Result<()> {
-    if order != H5ByteOrder::BigEndian {
+    if order != H5ByteOrder::BigEndian || bytes.is_empty() {
         return Ok(());
     }
-    let width = dtype.size()?;
-    if width <= 1 {
-        return Ok(());
-    }
-    if bytes.len() % width != 0 {
-        return Err(Error::InvalidDefinition(format!(
-            "variable data length {} is not a multiple of element size {width}",
-            bytes.len()
-        )));
-    }
-    match dtype {
-        NcType::Short
-        | NcType::UShort
-        | NcType::Int
-        | NcType::UInt
-        | NcType::Float
-        | NcType::Int64
-        | NcType::UInt64
-        | NcType::Double => {
-            for elem in bytes.chunks_exact_mut(width) {
-                elem.reverse();
-            }
-            Ok(())
-        }
-        _ => {
-            let swapped = crate::convert_classic_be_data_to_hdf5_le(dtype, bytes)?;
-            bytes.copy_from_slice(&swapped);
-            Ok(())
-        }
-    }
+    crate::swap_nc4_bytes_in_place(dtype, bytes)
 }
 
 #[cfg(feature = "netcdf4")]

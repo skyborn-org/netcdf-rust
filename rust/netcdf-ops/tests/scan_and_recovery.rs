@@ -417,3 +417,205 @@ fn frhp_checksum_check_handles_nonzero_io_filters_len() {
         rep.events
     );
 }
+
+#[test]
+fn recover_hdf5_primary_fallback_and_classic_salvage_contiguous_prefixes_and_compact() {
+    use hdf5_writer::{
+        AttributeBuilder, DatasetBuilder, Hdf5Builder, Hdf5Writer, WriteOptions, FILTER_FLETCHER32,
+    };
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Classic fixed variable truncation: 6 f32s (24B) truncated after 14B -> 3 intact f32s + 3 _FillValue.
+    let cls_clean = dir.path().join("cls_fixed_clean.nc");
+    let cls_trunc = dir.path().join("cls_fixed_trunc.nc");
+    let cls_rec = dir.path().join("cls_fixed_rec.nc");
+    {
+        let mut b = NcFileBuilder::new();
+        let x = b.add_dimension("x", 6).unwrap();
+        let v = b.add_variable::<f32>("fixed", &[x]).unwrap();
+        b.set_variable_fill_value(v, -999.0_f32).unwrap();
+        b.write_variable(v, &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0])
+            .unwrap();
+        b.write(
+            fs::File::create(&cls_clean).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Classic,
+            },
+        )
+        .unwrap();
+    }
+    let mut cls_bytes = fs::read(&cls_clean).unwrap();
+    cls_bytes.truncate(cls_bytes.len() - 10);
+    fs::write(&cls_trunc, &cls_bytes).unwrap();
+    let cls_rep = recover_file(&cls_trunc, &cls_rec, &RecoveryOptions::default()).unwrap();
+    assert_eq!(cls_rep.filled_chunks, 1);
+    let cls_nc = NcFile::open(&cls_rec).unwrap();
+    assert_eq!(
+        cls_nc
+            .read_variable::<f32>("fixed")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0_f32, 2.0, 3.0, -999.0, -999.0, -999.0]
+    );
+
+    // 2. HDF5 primary recovery: contiguous dataset truncated at EOF preserves intact prefix + _FillValue tail
+    //    AND empty subgroup is retained (use StreamingNetcdfWriter so global heap precedes dataset bytes).
+    let h5_clean = dir.path().join("h5_contig_clean.nc");
+    let h5_trunc = dir.path().join("h5_contig_trunc.nc");
+    let h5_rec = dir.path().join("h5_contig_rec.nc");
+    let contig_vals: Vec<i32> = (10..18).collect();
+    {
+        use netcdf_writer::{StreamingNcSchema, StreamingNetcdfWriter};
+        let mut s = StreamingNcSchema::new();
+        let x = s.add_dimension("x", 8).unwrap();
+        let v = s.add_variable::<i32>("contig", &[x]).unwrap();
+        s.set_variable_fill_value(v, -77_i32).unwrap();
+        s.add_group("empty_sub/deep").unwrap();
+        let mut sw = StreamingNetcdfWriter::create(
+            fs::File::create(&h5_clean).unwrap(),
+            s,
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+        sw.write_variable(v, &contig_vals).unwrap();
+        let _ = sw.finish().unwrap();
+    }
+    let clean_h5 = Hdf5File::open(&h5_clean).unwrap();
+    let (c_addr, _) = clean_h5
+        .dataset("/contig")
+        .unwrap()
+        .contiguous_extent()
+        .unwrap();
+    let mut h5_bytes = fs::read(&h5_clean).unwrap();
+    // Truncate right after 3 intact i32s (12 bytes) + 2 partial bytes.
+    h5_bytes.truncate(c_addr as usize + 14);
+    fs::write(&h5_trunc, &h5_bytes).unwrap();
+
+    let h5_rep = recover_file(&h5_trunc, &h5_rec, &RecoveryOptions::default()).unwrap();
+    assert_eq!(h5_rep.filled_chunks, 1);
+    let h5_nc = NcFile::open(&h5_rec).unwrap();
+    assert!(h5_nc.group("empty_sub/deep").is_ok());
+    assert_eq!(
+        h5_nc
+            .read_variable::<i32>("contig")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[10_i32, 11, 12, -77, -77, -77, -77, -77]
+    );
+
+    // 3. HDF5 fallback recovery (strict open fails because root link target is corrupted)
+    //    must still discover and recover Chunked, Compact, and Contiguous datasets!
+    let fb_src = dir.path().join("fb_src.h5");
+    let fb_dmg = dir.path().join("fb_dmg.h5");
+    let fb_rec = dir.path().join("fb_rec.nc");
+    let fb_bytes = Hdf5Writer::new(std::io::Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(
+            Hdf5Builder::new()
+                .dataset(
+                    DatasetBuilder::typed_data("chunked", vec![4], &[1_i32, 2, 3, 4])
+                        .unwrap()
+                        .chunked(vec![2])
+                        .filter(hdf5_core::FilterDescription {
+                            id: FILTER_FLETCHER32,
+                            name: None,
+                            client_data: Vec::new(),
+                        }),
+                )
+                .dataset(
+                    DatasetBuilder::typed_data("compact", vec![3], &[5_i32, 6, 7])
+                        .unwrap()
+                        .compact(),
+                )
+                .dataset(
+                    DatasetBuilder::typed_data(
+                        "contig_tail",
+                        vec![6],
+                        &[20_i32, 21, 22, 23, 24, 25],
+                    )
+                    .unwrap()
+                    .attribute(AttributeBuilder::scalar("_FillValue", -1_i32).unwrap()),
+                )
+                .into_plan()
+                .unwrap(),
+        )
+        .unwrap()
+        .into_inner();
+    fs::write(&fb_src, &fb_bytes).unwrap();
+    let fb_h5 = Hdf5File::open(&fb_src).unwrap();
+    let (fb_contig_addr, _) = fb_h5
+        .dataset("/contig_tail")
+        .unwrap()
+        .contiguous_extent()
+        .unwrap();
+    // Corrupt root OHDR checksum (just after superblock v2 = 48B) so strict open fails,
+    // while keeping root OHDR parseable by non-destructive walker, and truncate contig_tail to 2 elems.
+    let mut dmg = fb_bytes.clone();
+    dmg.truncate(fb_contig_addr as usize + 8);
+    // Flip a byte in the v2 superblock checksum (offset 44) so strict open rejects superblock
+    // while non-destructive scanner still parses superblock fields.
+    dmg[44] ^= 0xFF;
+    fs::write(&fb_dmg, &dmg).unwrap();
+    assert!(Hdf5File::open(&fb_dmg).is_err());
+
+    let fb_rep = recover_file(&fb_dmg, &fb_rec, &RecoveryOptions::default()).unwrap();
+    assert!(fb_rep.intact_chunks_copied_raw >= 2);
+    let fb_nc = NcFile::open(&fb_rec).unwrap();
+    assert_eq!(
+        fb_nc
+            .read_variable::<i32>("chunked")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1_i32, 2, 3, 4]
+    );
+    assert_eq!(
+        fb_nc
+            .read_variable::<i32>("compact")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[5_i32, 6, 7]
+    );
+    let contig_got = fb_nc.read_variable::<i32>("contig_tail").unwrap();
+    assert_eq!(&contig_got.as_slice().unwrap()[..2], &[20_i32, 21]);
+}
+
+#[test]
+fn recover_hdf5_propagates_security_resource_limit_without_fallback() {
+    let dir = TempDir::new().unwrap();
+    let deep_path = dir.path().join("deep.nc");
+    let rec_path = dir.path().join("deep_rec.nc");
+
+    let mut b = NcFileBuilder::new();
+    let mut nested = String::new();
+    for depth in 0..20 {
+        if depth > 0 {
+            nested.push('/');
+        }
+        nested.push_str(&format!("g{depth}"));
+    }
+    b.add_group(&nested).unwrap();
+    b.write(
+        fs::File::create(&deep_path).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let mut opts = RecoveryOptions::default();
+    opts.scan.security_limits = netcdf_reader::SecurityLimits::untrusted();
+    let err = recover_file(&deep_path, &rec_path, &opts).unwrap_err();
+    let is_limit = match &err {
+        netcdf_ops::OpsError::Reader(r) => r.is_resource_limit(),
+        netcdf_ops::OpsError::Hdf5Reader(h) => h.is_resource_limit(),
+        _ => false,
+    };
+    assert!(is_limit, "expected ResourceLimit error, got {err:?}");
+    assert!(!rec_path.exists());
+}

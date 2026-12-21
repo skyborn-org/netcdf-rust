@@ -259,7 +259,8 @@ impl NczarrDataset {
     /// Read an entire variable as native little-endian C-order bytes.
     pub fn read_variable_bytes(&self, var_path: &str) -> Result<Vec<u8>> {
         let meta = self.require_array(var_path)?;
-        let slice = NcSliceInfo::all(meta.shape.len());
+        let logical_ndim = if meta.is_scalar { 0 } else { meta.shape.len() };
+        let slice = NcSliceInfo::all(logical_ndim);
         self.read_variable_slice_bytes(var_path, &slice)
     }
 
@@ -271,18 +272,26 @@ impl NczarrDataset {
     ) -> Result<Vec<u8>> {
         let meta = self.require_array(var_path)?;
         let elem_size = require_fixed_elem_size(&meta.dtype)?;
-        let ndim = meta.shape.len();
-        if slice.selections.len() != ndim {
+        let logical_ndim = if meta.is_scalar { 0 } else { meta.shape.len() };
+        if slice.selections.len() != logical_ndim {
             return Err(Error::InvalidShape(format!(
-                "slice rank {} != variable rank {ndim}",
+                "slice rank {} != variable rank {logical_ndim}",
                 slice.selections.len()
             )));
         }
 
+        let ndim = meta.shape.len();
+        let disk_selections: std::borrow::Cow<'_, [NcSliceInfoElem]> = if meta.is_scalar && ndim > 0
+        {
+            std::borrow::Cow::Owned(vec![NcSliceInfoElem::Index(0); ndim])
+        } else {
+            std::borrow::Cow::Borrowed(&slice.selections)
+        };
+
         // Resolve each axis into (start, count, step) over the array shape.
         let mut ranges = Vec::with_capacity(ndim);
         let mut out_shape = Vec::with_capacity(ndim);
-        for (&dim_len, sel) in meta.shape.iter().zip(slice.selections.iter()) {
+        for (&dim_len, sel) in meta.shape.iter().zip(disk_selections.iter()) {
             match *sel {
                 NcSliceInfoElem::Index(idx) => {
                     if idx >= dim_len {
@@ -1000,7 +1009,11 @@ fn build_nc_group_tree(
             _data_size: 0,
             is_record_var: false,
             record_size: 0,
-            chunk_shape: Some(ameta.chunk_shape.clone()),
+            chunk_shape: if ameta.is_scalar {
+                None
+            } else {
+                Some(ameta.chunk_shape.clone())
+            },
         });
     }
 
@@ -1259,8 +1272,12 @@ impl NczarrWriter {
         } else {
             format!("{norm}/{}", spec.name)
         };
-        let shape: Vec<u64> = if spec.is_scalar {
-            vec![1]
+        let is_scalar = spec.is_scalar || spec.dim_names.is_empty();
+        let shape: Vec<u64> = if is_scalar {
+            match self.format {
+                ZarrFormat::NczarrV2 => vec![1],
+                ZarrFormat::ZarrV2 | ZarrFormat::ZarrV3 => Vec::new(),
+            }
         } else {
             let mut dims = Vec::with_capacity(spec.dim_names.len());
             for dn in &spec.dim_names {
@@ -1273,8 +1290,11 @@ impl NczarrWriter {
             }
             dims
         };
-        let chunk_shape = if spec.is_scalar {
-            vec![1]
+        let chunk_shape = if is_scalar {
+            match self.format {
+                ZarrFormat::NczarrV2 => vec![1],
+                ZarrFormat::ZarrV2 | ZarrFormat::ZarrV3 => Vec::new(),
+            }
         } else if spec.chunk_shape.is_empty() {
             shape.iter().map(|&d| d.max(1)).collect()
         } else {
@@ -1329,12 +1349,12 @@ impl NczarrWriter {
             key_encoding,
             codecs,
             sharding: spec.sharding,
-            dim_names: if spec.is_scalar {
+            dim_names: if is_scalar {
                 Vec::new()
             } else {
                 spec.dim_names
             },
-            is_scalar: spec.is_scalar,
+            is_scalar,
             attributes: spec.attributes,
             raw_attributes: BTreeMap::new(),
         };

@@ -1828,10 +1828,18 @@ fn convert_netcdf_inner(
             (None, Vec::new())
         };
 
+        let var_shape = lv.var.shape();
+        let is_scalar = var_shape.is_empty();
         if let Some(ov_cs) = ov.and_then(|o| o.chunk_shape.as_ref()) {
             check_chunk_nonzero(ov_cs, &lv.rel_path)?;
         }
         let override_cs = match (specific_ov, ov.and_then(|o| o.chunk_shape.as_ref())) {
+            (Some(_), Some(_)) if is_scalar => {
+                return Err(OpsError::InvalidOption(format!(
+                    "scalar (0-D) variable '{}' cannot specify chunk_shape",
+                    lv.rel_path
+                )));
+            }
             (Some(_), Some(cs)) if cs.len() != lv.var.ndim() => {
                 return Err(OpsError::InvalidOption(format!(
                     "chunk override rank {} for '{}' does not match variable rank {}",
@@ -1840,14 +1848,28 @@ fn convert_netcdf_inner(
                     lv.var.ndim()
                 )));
             }
-            (_, Some(cs)) if cs.len() == lv.var.ndim() => Some(cs.clone()),
+            (_, Some(cs)) if !is_scalar && cs.len() == lv.var.ndim() => Some(cs.clone()),
             _ => None,
         };
-        let out_cs = override_cs.or_else(|| src_cs.clone());
-        let out_fl = match ov {
-            Some(o) if out_cs.is_some() => apply_filter_override(&src_filters, o, elem_sz)?,
-            _ => src_filters.clone(),
+        let candidate_fl = match ov {
+            Some(o) => apply_filter_override(&src_filters, o, elem_sz)?,
+            None => src_filters.clone(),
         };
+        if is_scalar && specific_ov.is_some() && !candidate_fl.is_empty() {
+            return Err(OpsError::InvalidOption(format!(
+                "scalar (0-D) variable '{}' cannot use compression filters",
+                lv.rel_path
+            )));
+        }
+        let mut out_cs = if is_scalar {
+            None
+        } else {
+            override_cs.or_else(|| src_cs.clone())
+        };
+        let out_fl = if is_scalar { Vec::new() } else { candidate_fl };
+        if is_nc4_write_format(opts.kind) && !is_scalar && out_cs.is_none() && !out_fl.is_empty() {
+            out_cs = Some(var_shape.iter().map(|&s| s.clamp(1, 64)).collect());
+        }
         let le_ok = h5
             .as_ref()
             .and_then(|f| f.dataset(&h5_path(&lv.rel_path)).ok())
