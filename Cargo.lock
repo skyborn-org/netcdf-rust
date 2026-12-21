@@ -158,14 +158,14 @@ dependencies = [
 
 [[package]]
 name = "hdf5-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "hdf5-reader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "hdf5-core",
@@ -186,12 +186,13 @@ dependencies = [
 
 [[package]]
 name = "hdf5-writer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "hdf5-core",
  "hdf5-reader",
  "io-guard",
+ "lz4_flex",
  "netcdf-planner",
  "proptest",
  "rayon",
@@ -226,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "io-guard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -338,15 +339,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "netcdf-cdl"
+version = "0.2.0"
+dependencies = [
+ "netcdf-core",
+ "netcdf-reader",
+ "netcdf-writer",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "netcdf-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "netcdf-dap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "netcdf-core",
  "thiserror",
@@ -354,9 +366,10 @@ dependencies = [
 
 [[package]]
 name = "netcdf-nczarr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
+ "hdf5-core",
  "lz4_flex",
  "netcdf-core",
  "netcdf-planner",
@@ -370,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-ops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hdf5-core",
  "hdf5-reader",
@@ -385,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-planner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "io-guard",
  "proptest",
@@ -396,13 +409,17 @@ dependencies = [
 
 [[package]]
 name = "netcdf-reader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "flate2",
  "hdf5-reader",
  "io-guard",
+ "libc",
  "memmap2",
  "ndarray",
  "netcdf-core",
+ "netcdf-dap",
+ "netcdf-nczarr",
  "netcdf-planner",
  "peak_alloc",
  "proptest",
@@ -413,9 +430,10 @@ dependencies = [
 
 [[package]]
 name = "netcdf-rust-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ndarray",
+ "netcdf-cdl",
  "netcdf-core",
  "netcdf-ops",
  "netcdf-planner",
@@ -426,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-writer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hdf5-reader",
  "hdf5-writer",
