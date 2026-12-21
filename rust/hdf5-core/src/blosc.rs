@@ -753,7 +753,11 @@ fn compress_inner(
                 })?;
                 f(transformed.as_ref(), clevel.min(9))?
             }
-            BloscCname::Zstd | BloscCname::BloscLz => zstd::compress(transformed.as_ref(), false)?,
+            BloscCname::Zstd | BloscCname::BloscLz => zstd::compress_with_level(
+                transformed.as_ref(),
+                i32::try_from(clevel).unwrap_or(i32::MAX),
+                false,
+            )?,
         };
         let offset = u32::try_from(header_and_table + body.len())
             .map_err(|_| CodecError::Invalid("Blosc block offset exceeds u32".into()))?;
@@ -819,6 +823,31 @@ mod tests {
             let b2 = compress_blosc2(&data, BloscCname::Zstd, 5, shuffle, 4, 0, &codecs).unwrap();
             assert_eq!(decompress(&b2, data.len(), &codecs).unwrap(), data);
         }
+
+        let low = compress(
+            &data,
+            BloscCname::Zstd,
+            1,
+            BloscShuffle::Shuffle,
+            4,
+            0,
+            &codecs,
+        )
+        .unwrap();
+        let high = compress(
+            &data,
+            BloscCname::Zstd,
+            9,
+            BloscShuffle::Shuffle,
+            4,
+            0,
+            &codecs,
+        )
+        .unwrap();
+        assert!(low.len() * 2 < data.len());
+        assert!(high.len() <= low.len());
+        assert_eq!(decompress(&low, data.len(), &codecs).unwrap(), data);
+        assert_eq!(decompress(&high, data.len(), &codecs).unwrap(), data);
     }
 
     #[test]

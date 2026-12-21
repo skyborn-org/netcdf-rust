@@ -18,7 +18,12 @@ pub fn decompress(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>> {
     hdf5_core::zstd::decompress(input, max_output_bytes).map_err(map_err)
 }
 
-/// Encode bytes into a valid RFC 8878 Zstandard frame.
+/// Encode bytes into a valid RFC 8878 Zstandard frame at the default compression level (3).
 pub fn compress(input: &[u8], checksum: bool) -> Result<Vec<u8>> {
     hdf5_core::zstd::compress(input, checksum).map_err(map_err)
+}
+
+/// Encode bytes into a valid RFC 8878 Zstandard frame with the requested compression level.
+pub fn compress_with_level(input: &[u8], level: i32, checksum: bool) -> Result<Vec<u8>> {
+    hdf5_core::zstd::compress_with_level(input, level, checksum).map_err(map_err)
 }
