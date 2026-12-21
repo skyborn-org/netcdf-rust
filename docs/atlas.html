@@ -1,0 +1,4160 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>netcdf-rust — Interactive Architecture &amp; Feature Atlas</title>
+  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for netcdf-rust / netcdfx: all 14 Rust crates, 14 built-in codecs, NetCDF-3/4/NCZarr/DAP/CDL engines, StorageMedium probing, SecurityLimits, xarray/Arrow/DLPack bridges, and 20-command CLI." />
+  <link rel="icon" type="image/svg+xml" href="assets/netcdf-rust-logo.svg?v=0.1.0" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('netcdf-rust-atlas-theme') || localStorage.getItem('netcdf-rust-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    /* ==========================================================================
+       netcdf-rust Architecture Atlas — Cobalt Architectural Grid & Liquid Glass
+       ========================================================================== */
+    :root,
+    [data-theme="light"] {
+      --bg: #f2f1ee;
+      --bg-raised: #faf9f7;
+      --bg-sunken: #e7e6e1;
+      --ink: #0f172a;
+      --ink-strong: #020617;
+      --muted: rgba(15, 23, 42, 0.64);
+      --faint: rgba(15, 23, 42, 0.44);
+      --line: rgba(15, 23, 42, 0.16);
+      --line-strong: rgba(15, 23, 42, 0.38);
+      --accent: #2563eb;
+      --accent-ink: #1d4ed8;
+      --app: #1e40af;
+      --app-ink: #1d4ed8;
+      --teal: #0284c7;
+      --emerald: #059669;
+      --invert-bg: #0f172a;
+      --invert-fg: #f2f1ee;
+      --specular: rgba(255, 255, 255, 0.65);
+      --grid-dot: rgba(15, 23, 42, 0.13);
+      --wing-bg: rgba(250, 249, 247, 0.84);
+      --card-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+      --card-shadow-hover: 0 8px 24px rgba(15, 23, 42, 0.12);
+      --drawer-backdrop: rgba(15, 23, 42, 0.28);
+
+      --st-implemented: #059669;
+      --st-implemented-bg: rgba(5, 150, 105, 0.10);
+      --st-in_progress: #2563eb;
+      --st-in_progress-bg: rgba(37, 99, 235, 0.11);
+      --st-planned_issue: #d97706;
+      --st-planned_issue-bg: rgba(217, 119, 6, 0.11);
+      --st-candidate: #7c3aed;
+      --st-candidate-bg: rgba(124, 58, 237, 0.10);
+      --st-companion: #0284c7;
+      --st-companion-bg: rgba(2, 132, 199, 0.11);
+
+      --syn-kw: #1d4ed8;
+      --syn-fn: #0284c7;
+      --syn-str: #059669;
+      --syn-cmt: rgba(15, 23, 42, 0.46);
+      color-scheme: light;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0f172a;
+      --bg-raised: #131d35;
+      --bg-sunken: #080d1a;
+      --ink: #f1f5f9;
+      --ink-strong: #ffffff;
+      --muted: rgba(226, 232, 240, 0.68);
+      --faint: rgba(226, 232, 240, 0.42);
+      --line: rgba(148, 163, 184, 0.18);
+      --line-strong: rgba(148, 163, 184, 0.42);
+      --accent: #3b82f6;
+      --accent-ink: #60a5fa;
+      --app: #2563eb;
+      --app-ink: #60a5fa;
+      --teal: #38bdf8;
+      --emerald: #34d399;
+      --invert-bg: #f8fafc;
+      --invert-fg: #090e1a;
+      --specular: rgba(255, 255, 255, 0.08);
+      --grid-dot: rgba(148, 163, 184, 0.12);
+      --wing-bg: rgba(19, 29, 53, 0.86);
+      --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.34);
+      --card-shadow-hover: 0 10px 28px rgba(0, 0, 0, 0.56);
+      --drawer-backdrop: rgba(2, 6, 23, 0.58);
+
+      --st-implemented: #34d399;
+      --st-implemented-bg: rgba(52, 211, 153, 0.13);
+      --st-in_progress: #60a5fa;
+      --st-in_progress-bg: rgba(96, 165, 250, 0.14);
+      --st-planned_issue: #fbbf24;
+      --st-planned_issue-bg: rgba(251, 191, 36, 0.13);
+      --st-candidate: #a78bfa;
+      --st-candidate-bg: rgba(167, 139, 250, 0.14);
+      --st-companion: #38bdf8;
+      --st-companion-bg: rgba(56, 189, 248, 0.13);
+
+      --syn-kw: #38bdf8;
+      --syn-fn: #60a5fa;
+      --syn-str: #34d399;
+      --syn-cmt: rgba(148, 163, 184, 0.48);
+      color-scheme: dark;
+    }
+
+    :root {
+      --font-display: 'Archivo', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
+      --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --topbar-h: 48px;
+      --ctrl-h: 44px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      border-radius: 0;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      transition: background-color 180ms ease, color 180ms ease;
+    }
+
+    body.mode-map {
+      overflow: hidden;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    body.mode-matrix {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
+    code, pre { font-family: var(--font-mono); }
+
+    .hud-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      line-height: 1;
+    }
+
+    /* ==========================================================================
+       Sticky 48px Liquid-Glass Topbar
+       ========================================================================== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 80;
+      height: var(--topbar-h);
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      backdrop-filter: blur(16px) saturate(180%);
+      -webkit-backdrop-filter: blur(16px) saturate(180%);
+      box-shadow: inset 0 1px 0 var(--specular);
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+    }
+
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: stretch;
+      min-width: 0;
+    }
+
+    .brand-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 14px;
+      border-right: 1px solid var(--line);
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+
+    .brand-cell:hover { background: var(--bg-raised); }
+
+    .brand-logo {
+      width: 26px;
+      height: 26px;
+      flex-shrink: 0;
+      object-fit: contain;
+      display: block;
+    }
+
+    .brand-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink-strong);
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .brand-title .accent { color: var(--accent); }
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.14em;
+      color: var(--faint);
+      border: 1px solid var(--line);
+      padding: 2px 5px;
+    }
+
+    .view-switch {
+      display: inline-flex;
+      align-items: stretch;
+      border-right: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+
+    .view-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 14px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      border-right: 1px solid var(--line);
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .view-btn:last-child { border-right: none; }
+    .view-btn:hover { color: var(--ink-strong); background: var(--bg-raised); }
+    .view-btn.is-active { background: var(--invert-bg); color: var(--invert-fg); }
+
+    .hud-stats {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 16px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .hud-stats::-webkit-scrollbar { display: none; }
+
+    .hud-stat {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .hud-stat strong {
+      color: var(--ink-strong);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stat-dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .stat-dot--pulse {
+      animation: pulseDot 1.9s ease-in-out infinite;
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.75); }
+    }
+
+    .wishlist-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 14px;
+      border-left: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--ink);
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .wishlist-btn:hover { background: var(--bg-raised); }
+    .wishlist-btn.has-items {
+      background: var(--st-candidate-bg);
+      color: var(--st-candidate);
+    }
+
+    .wishlist-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 19px;
+      height: 19px;
+      padding: 0 5px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .wishlist-btn.has-items .wishlist-count {
+      background: var(--st-candidate);
+      color: #ffffff;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      align-items: stretch;
+      border-left: 1px solid var(--line);
+    }
+
+    .seg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 10px;
+      color: var(--muted);
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .seg-btn:hover { color: var(--ink-strong); background: var(--bg-raised); }
+    .seg-btn.is-active { background: var(--bg-sunken); color: var(--ink-strong); font-weight: 700; }
+
+    .tool-btn {
+      width: var(--topbar-h);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-left: 1px solid var(--line);
+      color: var(--ink);
+      font-size: 15px;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .tool-btn:hover { background: var(--bg-raised); }
+
+    .github-cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 0 14px;
+      border-left: 1px solid var(--line);
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      transition: background-color 140ms ease, color 140ms ease;
+      white-space: nowrap;
+    }
+
+    .github-cta--muted {
+      background: var(--bg-raised);
+      color: var(--ink);
+    }
+
+    .github-cta:hover { background: var(--app); color: #ffffff; }
+
+    /* ==========================================================================
+       Filter & Search Control Bar (Liquid Glass Sub-bar)
+       ========================================================================== */
+    .control-bar {
+      position: sticky;
+      top: var(--topbar-h);
+      z-index: 70;
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+      backdrop-filter: blur(14px) saturate(160%);
+      -webkit-backdrop-filter: blur(14px) saturate(160%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      padding: 7px 14px;
+    }
+
+    .filter-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .pill-btn:hover {
+      color: var(--ink-strong);
+      border-color: var(--line-strong);
+      background: var(--bg-raised);
+    }
+
+    .pill-btn.is-active {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .pill-btn .pill-cnt {
+      font-size: 10px;
+      opacity: 0.72;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ctrl-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .origin-select {
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .origin-select:focus { outline: none; border-color: var(--accent); }
+
+    .search-box {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .search-input {
+      width: 260px;
+      height: 28px;
+      padding: 0 26px 0 9px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink-strong);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      transition: border-color 120ms ease, width 150ms ease;
+    }
+
+    .search-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: var(--bg-raised);
+    }
+
+    .search-input::placeholder { color: var(--faint); }
+
+    .search-clear {
+      position: absolute;
+      right: 4px;
+      width: 20px;
+      height: 20px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      color: var(--faint);
+      font-size: 12px;
+    }
+
+    .search-clear.is-visible { display: inline-flex; }
+    .search-clear:hover { color: var(--ink-strong); }
+
+    .match-indicator {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--accent);
+      background: var(--st-in_progress-bg);
+      color: var(--accent-ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .match-indicator.is-visible { display: inline-flex; }
+
+    /* ==========================================================================
+       MAP VIEW: Interactive Zoomable/Pannable Blueprint Maze Stage
+       ========================================================================== */
+    .map-shell {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(var(--grid-dot) 1px, transparent 1px),
+        linear-gradient(to right, color-mix(in srgb, var(--line) 32%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, var(--line) 32%, transparent) 1px, transparent 1px);
+      background-size: 20px 20px, 100px 100px, 100px 100px;
+    }
+
+    body.mode-matrix .map-shell { display: none; }
+
+    .wing-ribbon {
+      position: relative;
+      z-index: 30;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 14px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+
+    .wing-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .wing-tabs::-webkit-scrollbar { display: none; }
+
+    .wing-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      white-space: nowrap;
+      transition: all 120ms ease;
+    }
+
+    .wing-tab:hover {
+      color: var(--ink-strong);
+      border-color: var(--line-strong);
+    }
+
+    .wing-tab.is-active {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .wing-tab__code {
+      font-weight: 700;
+      color: var(--app-ink);
+    }
+
+    .wing-tab.is-active .wing-tab__code {
+      color: var(--teal);
+    }
+
+    .canvas-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .zoom-btn {
+      height: 24px;
+      min-width: 26px;
+      padding: 0 7px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 120ms ease;
+    }
+
+    .zoom-btn:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .zoom-readout {
+      min-width: 46px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .viewport {
+      position: relative;
+      flex: 1 1 auto;
+      overflow: hidden;
+      cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    .viewport.is-panning { cursor: grabbing; }
+
+    .world {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 2212px;
+      height: 1136px;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+
+    .world.is-animating {
+      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .conduit-svg {
+      position: absolute;
+      inset: 0;
+      width: 2212px;
+      height: 1136px;
+      pointer-events: none;
+      overflow: visible;
+      z-index: 4;
+    }
+
+    .edge-path {
+      fill: none;
+      stroke: var(--line-strong);
+      stroke-width: 1.5;
+      opacity: 0.28;
+      transition: opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease;
+    }
+
+    .edge-path--planned {
+      stroke-dasharray: 5 4;
+    }
+
+    .world.has-focus .edge-path {
+      opacity: 0.08;
+    }
+
+    .edge-path.is-upstream {
+      stroke: var(--accent);
+      stroke-width: 2.6;
+      opacity: 0.95 !important;
+      stroke-dasharray: 8 5;
+      animation: flowForward 1.1s linear infinite;
+    }
+
+    .edge-path.is-downstream {
+      stroke: var(--teal);
+      stroke-width: 2.6;
+      opacity: 0.95 !important;
+      stroke-dasharray: 8 5;
+      animation: flowForward 1.1s linear infinite;
+    }
+
+    @keyframes flowForward {
+      from { stroke-dashoffset: 26; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    .wing-box {
+      position: absolute;
+      border: 1px solid var(--line-strong);
+      background: var(--wing-bg);
+      z-index: 2;
+      transition: border-color 160ms ease;
+    }
+
+    .wing-box::before,
+    .wing-box::after {
+      content: "";
+      position: absolute;
+      width: 9px;
+      height: 9px;
+      border-color: var(--ink-strong);
+      border-style: solid;
+      pointer-events: none;
+    }
+
+    .wing-box::before {
+      top: -1px;
+      left: -1px;
+      border-width: 2px 0 0 2px;
+    }
+
+    .wing-box::after {
+      bottom: -1px;
+      right: -1px;
+      border-width: 0 2px 2px 0;
+    }
+
+    .wing-head {
+      height: 44px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wing-head__left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .wing-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      padding: 3px 6px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      flex-shrink: 0;
+    }
+
+    .wing-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 13.5px;
+      letter-spacing: -0.01em;
+      color: var(--ink-strong);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wing-meter {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .wing-meter__bar {
+      width: 52px;
+      height: 6px;
+      background: var(--bg-sunken);
+      border: 1px solid var(--line);
+      display: flex;
+      overflow: hidden;
+    }
+
+    .wing-meter__seg { height: 100%; }
+
+    .wing-meter__txt {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .node-card {
+      position: absolute;
+      z-index: 6;
+      border: 1px solid var(--line);
+      border-left-width: 3px;
+      background: var(--bg-raised);
+      padding: 8px 10px 7px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      cursor: pointer;
+      box-shadow: var(--card-shadow);
+      transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, opacity 160ms ease, background-color 140ms ease;
+    }
+
+    .node-card:hover {
+      z-index: 12;
+      transform: translateY(-2px);
+      box-shadow: var(--card-shadow-hover);
+      border-color: var(--line-strong);
+    }
+
+    .node-card[data-status="implemented"] { border-left-color: var(--st-implemented); }
+    .node-card[data-status="in_progress"] { border-left-color: var(--st-in_progress); }
+    .node-card[data-status="planned_issue"] { border-left-color: var(--st-planned_issue); }
+    .node-card[data-status="candidate"] { border-left-color: var(--st-candidate); }
+    .node-card[data-status="companion"] { border-left-color: var(--st-companion); }
+
+    .node-card.is-dimmed { opacity: 0.24; }
+
+    .node-card.is-search-hit {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .node-card.is-selected {
+      z-index: 16;
+      outline: 2px solid var(--ink-strong);
+      outline-offset: 1px;
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent), var(--card-shadow-hover);
+    }
+
+    .node-card.is-rel-up {
+      z-index: 11;
+      outline: 1.5px solid var(--accent);
+      background: color-mix(in srgb, var(--bg-raised) 90%, var(--accent) 10%);
+    }
+
+    .node-card.is-rel-down {
+      z-index: 11;
+      outline: 1.5px solid var(--teal);
+      background: color-mix(in srgb, var(--bg-raised) 90%, var(--teal) 10%);
+    }
+
+    .node-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .node-badge-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .st-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1.5px 5px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .st-chip[data-status="implemented"] { color: var(--st-implemented); background: var(--st-implemented-bg); }
+    .st-chip[data-status="in_progress"] { color: var(--st-in_progress); background: var(--st-in_progress-bg); }
+    .st-chip[data-status="planned_issue"] { color: var(--st-planned_issue); background: var(--st-planned_issue-bg); }
+    .st-chip[data-status="candidate"] { color: var(--st-candidate); background: var(--st-candidate-bg); }
+    .st-chip[data-status="companion"] { color: var(--st-companion); background: var(--st-companion-bg); }
+
+    .issue-tag {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1.5px 4.5px;
+      border: 1px solid var(--line);
+      color: var(--ink);
+      background: var(--bg);
+      white-space: nowrap;
+    }
+
+    .wish-star {
+      width: 20px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--st-candidate);
+      border: 1px solid color-mix(in srgb, var(--st-candidate) 45%, transparent);
+      background: var(--st-candidate-bg);
+      flex-shrink: 0;
+      transition: all 120ms ease;
+    }
+
+    .wish-star:hover, .wish-star.is-added {
+      background: var(--st-candidate);
+      color: #ffffff;
+      border-color: var(--st-candidate);
+    }
+
+    .node-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 12.5px;
+      line-height: 1.24;
+      color: var(--ink-strong);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-top: 3px;
+    }
+
+    .node-sub {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.28;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .blueprint-plate {
+      position: absolute;
+      z-index: 2;
+      border: 1px solid var(--line-strong);
+      background: color-mix(in srgb, var(--bg-raised) 90%, transparent);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .plate-title {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--faint);
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 6px;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .legend-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px 8px;
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--ink);
+    }
+
+    .conduit-key {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--line);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .conduit-swatch {
+      width: 14px;
+      height: 2px;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 4px;
+    }
+
+    .seal-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line);
+    }
+
+    .seal-cell {
+      background: var(--bg);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .seal-val {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+      color: var(--ink-strong);
+      line-height: 1.1;
+    }
+
+    .seal-val--teal { color: var(--teal); }
+    .seal-val--accent { color: var(--app-ink); }
+
+    .seal-lbl {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--muted);
+      line-height: 1.25;
+    }
+
+    .minimap {
+      position: absolute;
+      right: 14px;
+      bottom: 14px;
+      z-index: 35;
+      width: 222px;
+      height: 126px;
+      border: 1px solid var(--line-strong);
+      background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: var(--card-shadow-hover);
+      overflow: hidden;
+      cursor: crosshair;
+    }
+
+    .minimap-head {
+      height: 18px;
+      padding: 0 7px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      letter-spacing: 0.12em;
+      color: var(--faint);
+    }
+
+    .minimap-body {
+      position: relative;
+      width: 220px;
+      height: 106px;
+    }
+
+    .minimap-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .minimap-vp {
+      position: absolute;
+      border: 1.5px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+      pointer-events: none;
+    }
+
+    .map-hint {
+      position: absolute;
+      left: 14px;
+      bottom: 14px;
+      z-index: 35;
+      padding: 6px 10px;
+      border: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    /* ==========================================================================
+       MATRIX VIEW: Architectural Hairline Directory
+       ========================================================================== */
+    .matrix-shell {
+      display: none;
+      width: 100%;
+      max-width: 1320px;
+      margin: 0 auto;
+      border-left: 1px solid var(--line);
+      border-right: 1px solid var(--line);
+      flex: 1 0 auto;
+      padding-bottom: 64px;
+    }
+
+    body.mode-matrix .matrix-shell { display: block; }
+
+    .matrix-zone { border-bottom: 1px solid var(--line); }
+
+    .matrix-eyebrow {
+      position: sticky;
+      top: calc(var(--topbar-h) + 43px);
+      z-index: 25;
+      height: 36px;
+      padding: 0 22px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .matrix-eyebrow__left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--ink-strong);
+    }
+
+    .matrix-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+    }
+
+    @media (max-width: 1040px) {
+      .matrix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 680px) {
+      .matrix-grid { grid-template-columns: 1fr; }
+    }
+
+    .m-card {
+      background: var(--bg-raised);
+      padding: 16px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      border-top: 3px solid transparent;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+
+    .m-card:hover { background: var(--bg); }
+    .m-card[data-status="implemented"] { border-top-color: var(--st-implemented); }
+    .m-card[data-status="in_progress"] { border-top-color: var(--st-in_progress); }
+    .m-card[data-status="planned_issue"] { border-top-color: var(--st-planned_issue); }
+    .m-card[data-status="candidate"] { border-top-color: var(--st-candidate); }
+    .m-card[data-status="companion"] { border-top-color: var(--st-companion); }
+
+    .m-card__head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .m-card__title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 15.5px;
+      line-height: 1.25;
+      color: var(--ink-strong);
+    }
+
+    .m-card__en {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--faint);
+      margin-top: -4px;
+    }
+
+    .m-card__desc {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.52;
+      color: var(--muted);
+      flex: 1 1 auto;
+    }
+
+    .m-card__foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--faint);
+    }
+
+    .matrix-empty {
+      padding: 72px 24px;
+      text-align: center;
+      color: var(--muted);
+    }
+
+    /* ==========================================================================
+       SLIDE-OVER INSPECTOR DRAWER & WISHLIST TRAY
+       ========================================================================== */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 95;
+      background: var(--drawer-backdrop);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease;
+    }
+
+    .drawer-backdrop.is-open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .drawer {
+      position: fixed;
+      top: var(--topbar-h);
+      right: 0;
+      bottom: 0;
+      z-index: 100;
+      width: min(490px, 100vw);
+      background: var(--bg-raised);
+      border-left: 1px solid var(--line-strong);
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.18);
+    }
+
+    .drawer.is-open { transform: translateX(0); }
+
+    .drawer-head {
+      flex-shrink: 0;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .drawer-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--faint);
+      margin-bottom: 4px;
+    }
+
+    .drawer-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 18px;
+      line-height: 1.25;
+      color: var(--ink-strong);
+    }
+
+    .drawer-subtitle {
+      margin: 3px 0 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .drawer-close {
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      transition: all 120ms ease;
+    }
+
+    .drawer-close:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .drawer-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 16px 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .badge-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .origin-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink);
+    }
+
+    .gh-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border: 1px solid var(--line-strong);
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .gh-pill:hover {
+      background: var(--app);
+      border-color: var(--app);
+      color: #ffffff;
+    }
+
+    .insp-sec {
+      border-top: 1px solid var(--line);
+      padding-top: 12px;
+    }
+
+    .insp-sec__title {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--faint);
+      margin: 0 0 7px;
+    }
+
+    .insp-text {
+      margin: 0;
+      font-size: 13.5px;
+      line-height: 1.62;
+      color: var(--ink);
+    }
+
+    .kv-list {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--line);
+      background: var(--bg);
+    }
+
+    .kv-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--line);
+      font-size: 12px;
+    }
+
+    .kv-row:last-child { border-bottom: none; }
+    .kv-key {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--faint);
+      flex-shrink: 0;
+    }
+
+    .kv-val {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-strong);
+      text-align: right;
+      word-break: break-word;
+    }
+
+    .code-box {
+      border: 1px solid var(--line);
+      background: var(--bg);
+    }
+
+    .code-box__bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg-sunken);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .code-copy {
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    .code-copy:hover { background: var(--invert-bg); color: var(--invert-fg); }
+
+    .code-box pre {
+      margin: 0;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+
+    .syn-kw { color: var(--syn-kw); font-weight: 600; }
+    .syn-fn { color: var(--syn-fn); }
+    .syn-str { color: var(--syn-str); }
+    .syn-cmt { color: var(--syn-cmt); }
+
+    .rel-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .rel-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .rel-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink);
+      transition: all 120ms ease;
+    }
+
+    .rel-chip:hover {
+      border-color: var(--accent);
+      background: var(--st-in_progress-bg);
+      color: var(--accent-ink);
+    }
+
+    .rel-chip--down:hover {
+      border-color: var(--teal);
+      background: var(--st-implemented-bg);
+      color: var(--teal);
+    }
+
+    .drawer-foot {
+      flex-shrink: 0;
+      padding: 12px 18px;
+      border-top: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-block {
+      flex: 1 1 auto;
+      height: 38px;
+      padding: 0 14px;
+      border: 1px solid var(--line-strong);
+      background: var(--bg-raised);
+      color: var(--ink-strong);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      transition: all 130ms ease;
+    }
+
+    .btn-block:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .btn-block--primary {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .btn-block--primary:hover {
+      background: var(--app);
+      border-color: var(--app);
+      color: #ffffff;
+    }
+
+    .btn-block--candidate {
+      background: var(--st-candidate);
+      color: #ffffff;
+      border-color: var(--st-candidate);
+    }
+
+    .btn-block--candidate:hover { filter: brightness(1.1); }
+
+    .btn-block--added {
+      background: var(--st-implemented-bg);
+      color: var(--st-implemented);
+      border-color: var(--st-implemented);
+    }
+
+    .wish-item {
+      border: 1px solid var(--line);
+      background: var(--bg);
+      padding: 10px 12px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wish-item__main { min-width: 0; cursor: pointer; }
+    .wish-item__title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--ink-strong);
+    }
+    .wish-item__meta {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .wish-rm {
+      padding: 3px 7px;
+      border: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .wish-rm:hover { border-color: #ef4444; color: #ef4444; }
+
+    .wish-preview {
+      border: 1px solid var(--line);
+      background: var(--bg);
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      z-index: 150;
+      transform: translate(-50%, 16px);
+      opacity: 0;
+      pointer-events: none;
+      padding: 9px 16px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border: 1px solid var(--line-strong);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      transition: opacity 160ms ease, transform 160ms ease;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.25);
+    }
+
+    .toast.is-show {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    @media (max-width: 960px) {
+      .hud-stats { display: none; }
+      .minimap { display: none; }
+      .map-hint { display: none; }
+      .search-input { width: 180px; }
+    }
+  </style>
+</head>
+<body class="mode-map">
+
+  <!-- Sticky 48px Liquid-Glass Topbar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-cell" id="brand-reset" title="Reset View">
+        <img class="brand-logo" src="assets/netcdf-rust-logo.svg?v=0.1.0" alt="netcdf-rust logo" width="26" height="26" />
+        <div class="brand-title">
+          <span>netcdf-<span class="accent">rust</span></span>
+          <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
+        </div>
+      </div>
+
+      <div class="view-switch" role="tablist" aria-label="View Switcher">
+        <button type="button" id="btn-view-map" class="view-btn is-active" data-view="map" data-i18n="view.map">Maze Map</button>
+        <button type="button" id="btn-view-matrix" class="view-btn" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
+      </div>
+
+      <div class="hud-stats" id="hud-stats" aria-label="Live coverage statistics"></div>
+    </div>
+
+    <div class="topbar-right">
+      <button type="button" id="btn-wishlist" class="wishlist-btn" title="Issue Wishlist">
+        <span data-i18n="btn.wishlist">Issue Wishlist</span>
+        <span class="wishlist-count" id="wishlist-count">0</span>
+      </button>
+
+      <div class="seg-group" role="group" aria-label="Language switcher">
+        <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+        <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+      </div>
+
+      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle Theme">
+        <span id="theme-icon" aria-hidden="true">◐</span>
+      </button>
+
+      <a class="github-cta github-cta--muted hud-label" href="index.html">
+        <span data-i18n="nav.home">← DOCS</span>
+      </a>
+
+      <a class="github-cta hud-label" href="https://github.com/skyborn-org/netcdf-rust" target="_blank" rel="noopener noreferrer">
+        <span>GITHUB</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- Sticky Filter & Search Control Bar -->
+  <section class="control-bar" aria-label="Filters and search">
+    <div class="filter-group" id="status-filters"></div>
+    <div class="ctrl-right">
+      <select id="origin-filter" class="origin-select" aria-label="Domain filter"></select>
+      <div class="search-box">
+        <input type="text" id="search-input" class="search-input" autocomplete="off" spellcheck="false" />
+        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search">×</button>
+      </div>
+      <button type="button" id="match-jump" class="match-indicator" title="Jump to next matching module"></button>
+    </div>
+  </section>
+
+  <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
+  <main class="map-shell" id="map-shell">
+    <div class="wing-ribbon">
+      <div class="wing-tabs" id="wing-tabs"></div>
+      <div class="canvas-controls">
+        <button type="button" id="zoom-out" class="zoom-btn" title="Zoom out (-)">−</button>
+        <span id="zoom-readout" class="zoom-readout">60%</span>
+        <button type="button" id="zoom-in" class="zoom-btn" title="Zoom in (+)">+</button>
+        <button type="button" id="zoom-100" class="zoom-btn" title="100% scale">1:1</button>
+        <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
+      </div>
+    </div>
+
+    <div class="viewport" id="viewport">
+      <div class="world" id="world">
+        <svg class="conduit-svg" id="conduit-svg" viewBox="0 0 2212 1136"></svg>
+        <div id="wings-layer"></div>
+        <div id="nodes-layer"></div>
+        <div id="plates-layer"></div>
+      </div>
+
+      <div class="map-hint" id="map-hint" data-i18n="map.hint">
+        Wheel to zoom · Drag to pan · Click any chamber to trace conduits &amp; inspect · Double-click to fit
+      </div>
+
+      <div class="minimap" id="minimap" aria-label="Architecture minimap">
+        <div class="minimap-head">
+          <span data-i18n="minimap.title">OVERVIEW MAP</span>
+          <span id="minimap-coords">2212×1136</span>
+        </div>
+        <div class="minimap-body" id="minimap-body">
+          <svg class="minimap-svg" id="minimap-svg" viewBox="0 0 2212 1136"></svg>
+          <div class="minimap-vp" id="minimap-vp"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- VIEW 2: Architectural Matrix Directory -->
+  <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></main>
+
+  <!-- Backdrop -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+
+  <!-- Slide-Over Module Inspector Drawer -->
+  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+    <div class="drawer-head">
+      <div style="min-width:0;">
+        <div class="drawer-eyebrow" id="insp-eyebrow"></div>
+        <h2 class="drawer-title" id="insp-title"></h2>
+        <div class="drawer-subtitle" id="insp-subtitle"></div>
+      </div>
+      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector">×</button>
+    </div>
+    <div class="drawer-body" id="insp-body"></div>
+    <div class="drawer-foot" id="insp-foot"></div>
+  </aside>
+
+  <!-- Slide-Over Wishlist Tray -->
+  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER</div>
+        <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
+        <div class="drawer-subtitle" id="wish-sub"></div>
+      </div>
+      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist">×</button>
+    </div>
+    <div class="drawer-body" id="wish-body"></div>
+    <div class="drawer-foot" id="wish-foot"></div>
+  </aside>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+  (function () {
+    'use strict';
+
+    var REPO_URL = 'https://github.com/skyborn-org/netcdf-rust';
+
+    var I18N = {
+      zh: {
+        'brand.tag': '架构图谱',
+        'view.map': '迷宫地图 Map',
+        'view.matrix': '架构矩阵 Matrix',
+        'btn.wishlist': '待建 Issue 清单',
+        'btn.fit': '全局 Fit',
+        'nav.home': '← 返回主页',
+        'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
+        'minimap.title': '全局缩略图',
+        'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE 清单生成器',
+        'wish.title': '待建 Issue 选购清单',
+        'search.placeholder': '搜索 Crate / ZFP / SZ3 / StorageMedium / SWMR / CLI...',
+        'filter.all': '全部',
+        'origin.all': '全部域',
+        'insp.what': '职责与解决的核心痛点',
+        'insp.math': '底层机制与工程实现',
+        'insp.fullpos': 'Crate 落位与接口契约',
+        'insp.code': '调用示例 / CLI 用法',
+        'insp.links': '关联上下游模块（点击跳转定位）',
+        'insp.upstreamDir': '上游依赖',
+        'insp.downstreamDir': '下游驱动',
+        'insp.noLinks': '独立底座模块',
+        'insp.rustCrate': 'Rust Crate / 模块',
+        'insp.pythonApi': 'Python / CLI 接口',
+        'insp.upstreamSrc': '规范与参考',
+        'insp.copy': '复制代码',
+        'insp.copied': '已复制',
+        'insp.addWish': '＋ 加入待建 Issue 清单',
+        'insp.removeWish': '✓ 已在清单中（点击移出）',
+        'insp.viewRepo': '查看仓库源码 ↗',
+        'insp.locateMap': '在地图上定位',
+        'wish.empty': '尚未选择任何待探索模块。浏览迷宫地图或架构矩阵时，点击紫色「可探索」模块上的「＋」按钮即可加入清单，随后一键生成提示词提交 GitHub Issue。',
+        'wish.copyPrompt': '复制给 AI 开 Issue',
+        'wish.clear': '清空清单',
+        'wish.preview': '即将复制的 AI 提示词预览',
+        'wish.subZero': '已选 0 项 · 挑选可探索扩展模块',
+        'wish.subCount': '已选 {n} 项 · 一键复制即可发给 AI 提 Issue',
+        'toast.added': '已加入「待建 Issue 清单」',
+        'toast.removed': '已从清单移除',
+        'toast.copiedPrompt': '已复制 AI 开 Issue 提示词到剪贴板！',
+        'toast.copiedCode': '代码片段已复制到剪贴板',
+        'toast.cleared': '已清空待建 Issue 清单',
+        'match.found': '匹配 {n} 项 · 定位 ↵',
+        'match.zero': '0 项匹配',
+        'matrix.empty': '当前筛选条件下暂无匹配模块。',
+        'matrix.reset': '重置筛选条件',
+        'plate.legendTitle': '架构图例与数据流导轨',
+        'plate.legendSub': '8 WINGS · 55 CHAMBERS',
+        'plate.upFlow': '上游流',
+        'plate.downFlow': '下游流',
+        'plate.plannedEdge': '规划通路',
+        'plate.sealTitle': '零 C 依赖工程验真底座',
+        'plate.sealSub': '14 CRATES · 14 CODECS',
+        'seal.oracles': 'C-Oracle 比特校验',
+        'seal.speedup': '4D 实测最高加速比',
+        'seal.codecs': '内置纯 Rust 编解码',
+        'seal.wheel': '自包含二进制 Wheel'
+      },
+      en: {
+        'brand.tag': 'ATLAS',
+        'view.map': 'Maze Map',
+        'view.matrix': 'Matrix View',
+        'btn.wishlist': 'Issue Wishlist',
+        'btn.fit': 'Fit All',
+        'nav.home': '← DOCS',
+        'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
+        'minimap.title': 'OVERVIEW MAP',
+        'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER',
+        'wish.title': 'Issue Wishlist Tray',
+        'search.placeholder': 'Search Crate / ZFP / SZ3 / StorageMedium / SWMR / CLI...',
+        'filter.all': 'All',
+        'origin.all': 'All Domains',
+        'insp.what': 'Responsibility & Engineering Pain Points Solved',
+        'insp.math': 'Under-the-Hood Mechanism & Guarantees',
+        'insp.fullpos': 'Crate Placement & Interface Contract',
+        'insp.code': 'Usage Example / CLI Invocation',
+        'insp.links': 'Connected Upstream & Downstream Chambers',
+        'insp.upstreamDir': 'Upstream',
+        'insp.downstreamDir': 'Downstream',
+        'insp.noLinks': 'Standalone foundation module',
+        'insp.rustCrate': 'Rust Crate / Module',
+        'insp.pythonApi': 'Python / CLI API',
+        'insp.upstreamSrc': 'Spec & Reference',
+        'insp.copy': 'COPY',
+        'insp.copied': 'COPIED',
+        'insp.addWish': '+ Add to Issue Wishlist',
+        'insp.removeWish': '✓ In Wishlist (Click to Remove)',
+        'insp.viewRepo': 'Browse Repository ↗',
+        'insp.locateMap': 'Locate on Map',
+        'wish.empty': 'No explorable modules selected yet. Click the "+" button on any purple Explorable chamber to collect modules, then copy a ready-to-send prompt to file GitHub Issues.',
+        'wish.copyPrompt': 'Copy Prompt for AI Issue Creation',
+        'wish.clear': 'Clear List',
+        'wish.preview': 'Prompt Preview',
+        'wish.subZero': '0 selected · Pick explorable modules from the maze',
+        'wish.subCount': '{n} selected · One-click copy to file GitHub Issues',
+        'toast.added': 'Added to Issue Wishlist',
+        'toast.removed': 'Removed from Issue Wishlist',
+        'toast.copiedPrompt': 'AI Issue prompt copied to clipboard!',
+        'toast.copiedCode': 'Code snippet copied to clipboard',
+        'toast.cleared': 'Issue Wishlist cleared',
+        'match.found': '{n} matches · Jump ↵',
+        'match.zero': '0 matches',
+        'matrix.empty': 'No modules match the active filters.',
+        'matrix.reset': 'Reset Filters',
+        'plate.legendTitle': 'LEGEND & CONDUITS',
+        'plate.legendSub': '8 WINGS · 55 CHAMBERS',
+        'plate.upFlow': 'Upstream',
+        'plate.downFlow': 'Downstream',
+        'plate.plannedEdge': 'Planned',
+        'plate.sealTitle': 'ZERO-C VERIFIED FOUNDATION',
+        'plate.sealSub': '14 CRATES · 14 CODECS',
+        'seal.oracles': 'C-Oracle Checks PASS',
+        'seal.speedup': 'Peak 4D Speedup',
+        'seal.codecs': 'Pure-Rust Codecs',
+        'seal.wheel': 'Standalone Wheel'
+      }
+    };
+
+    var STATUS_ORDER = ['implemented', 'companion', 'candidate'];
+
+    var STATUS_META = {
+      implemented: { zh: '已内置 · 纯 Rust', en: 'Implemented · Rust', shortZh: '纯 Rust', shortEn: 'Rust', cssVar: '--st-implemented' },
+      companion: { zh: '可选 / 独立 Crate', en: 'Optional / Standalone', shortZh: '可选模块', shortEn: 'Optional', cssVar: '--st-companion' },
+      candidate: { zh: '可探索扩展', en: 'Explorable', shortZh: '可探索', shortEn: 'Explore', cssVar: '--st-candidate' }
+    };
+
+    var ORIGIN_META = {
+      rust_core: { zh: '内核与防护 Crate', en: 'Core & Guard Crates' },
+      formats_codecs: { zh: '格式与 14 编解码器', en: 'Formats & 14 Codecs' },
+      lakehouse_io: { zh: '运维、远程与湖仓', en: 'Ops, Remote & Lakehouse' },
+      python_ecosystem: { zh: 'Python 与零拷贝生态', en: 'Python & Analytics' },
+      cli_oracle: { zh: '20-CLI 与 C-Oracle', en: '20-CLI & C-Oracle' }
+    };
+
+    var ZONES = [
+      { id: 'z0', code: 'Z0', titleZh: '存储防护、资源规划与安全边界', titleEn: 'Storage Guards, Planner & Security', x: 40, y: 40, w: 296, h: 544, cols: 1, cardW: 256, cardH: 84 },
+      { id: 'z1', code: 'Z1', titleZh: '格式基础与 14 种纯 Rust 编解码器', titleEn: 'Core Models & 14 Built-In Codecs', x: 396, y: 40, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z2', code: 'Z2', titleZh: 'NetCDF-3/4 与 HDF5 读写引擎', titleEn: 'NetCDF-3/4 & HDF5 Read/Write Engines', x: 396, y: 548, w: 552, h: 544, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z3', code: 'Z3', titleZh: '运维、CDL、NCZarr/DAP 与云湖仓', titleEn: 'Ops, CDL, NCZarr/DAP & Cloud Lakehouse', x: 1008, y: 40, w: 552, h: 736, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z4', code: 'Z4', titleZh: '零拷贝分析与张量桥接 (Arrow / DLPack)', titleEn: 'Zero-Copy Analytics & Tensor Bridges', x: 1008, y: 836, w: 552, h: 256, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z5', code: 'Z5', titleZh: 'Python 绑定、xarray 与 netCDF4 兼容层', titleEn: 'Python Bindings, xarray & Compat Layer', x: 1620, y: 40, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z6', code: 'Z6', titleZh: '20 条纯 Rust CLI 与运行时诊断', titleEn: '20-Command Pure-Rust CLI & Doctor', x: 1620, y: 452, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z7', code: 'Z7', titleZh: 'C-Oracle 验真与独立 C ABI', titleEn: 'C-Oracle Parity & Optional C ABI', x: 40, y: 644, w: 296, h: 256, cols: 1, cardW: 256, cardH: 84 }
+    ];
+
+    var MODULES = [
+      // ===================== Z0: Storage Guards, Planner & Security =====================
+      {
+        id: 'crate_io_guard', zone: 'z0', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_core',
+        titleZh: 'io-guard 跨平台存储防护 Crate',
+        titleEn: 'io-guard Storage Guard Crate',
+        shortTag: 'rust/io-guard · flock · Snapshot Drift · CacheAdvice',
+        whatZh: '提供跨平台文件建议锁、只读快照漂移校验（防止并发覆写读到撕裂块）、受控指数退避重试以及 CacheAdvice 提示，彻底取代脆弱的 HDF5_USE_FILE_LOCKING 环境变量。',
+        whatEn: 'Cross-platform advisory file locking, read-snapshot drift verification against concurrent overwrites, bounded retry policies, and CacheAdvice primitives without libhdf5 global lock fragility.',
+        mathZh: '在位置读（pread / seek_read）前后对比文件大小与 mtime/inode 漂移，结合 StorageMedium 策略自动在并行快路径与串行护航之间切换。',
+        mathEn: 'Compares file metadata snapshots across positional reads (pread/seek_read) and pairs with StorageMedium policies to isolate concurrent writer drift.',
+        upstream: 'Workspace crate #1 (rust/io-guard)',
+        rust: 'rust/io-guard/src/{lib,reader,fs_detect,lock,retry}.rs',
+        api: 'StorageMedium, OfflineStoragePolicy, CacheAdvice, GuardedReader',
+        code: 'import netcdfx as ncr\n\nwith ncr.open("shared_model.nc", storage="file") as ds:\n    print(ncr.doctor()["zero_c_linkage"])',
+        keywords: 'io-guard crate lock snapshot drift retry CacheAdvice pread SIGBUS'
+      },
+      {
+        id: 'feat_storage_medium', zone: 'z0', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_core',
+        titleZh: 'StorageMedium 动态介质探测',
+        titleEn: 'Dynamic StorageMedium Probing',
+        shortTag: 'sysfs/slaves · IOKit/SF_DATALESS · SeekPenalty',
+        whatZh: '在打开文件时自动探测底层块设备介质类型：NVMe/SSD（SolidState）走零开销 Rayon 并行快路径；机械硬盘/RAID（Rotational）及磁带/HSM 离线介质（TapeOrOffline）自动切换为解耦顺序防护，防止随机并发寻道雪崩。',
+        whatEn: 'Probes physical storage medium on open: SolidState (NVMe/SSD) runs lock-free parallel fast paths, while Rotational (HDD/RAID) and TapeOrOffline (HSM/dataless) automatically engage decoupled sequential I/O protection.',
+        mathZh: 'Linux 递归遍历 sysfs/slaves/ 堆叠块设备（含 DM/MD RAID，上限 MAX_SYSFS_SLAVE_DEPTH）；macOS 查询 IOKit MediumType 与 SF_DATALESS (0x4000_0000)；Windows 查询 DEVICE_SEEK_PENALTY_DESCRIPTOR.IncursSeekPenalty 与离线标志。',
+        mathEn: 'Linux traverses sysfs queue/rotational & stacked slaves/ recursively; macOS queries IOKit MediumType + SF_DATALESS (0x4000_0000); Windows inspects SeekPenalty & offline attributes.',
+        upstream: 'PR #284 · rust/io-guard/src/fs_detect.rs',
+        rust: 'rust/io-guard/src/fs_detect.rs (probe_sysfs_medium_at, parse_macos_medium_type, parse_windows_seek_penalty)',
+        api: 'StorageMedium::{SolidState, Rotational, TapeOrOffline, Unknown}, OfflineStoragePolicy',
+        code: 'import netcdfrust as ncr\n\n# Automatically adapts concurrency & prefetch to NVMe vs HDD/Tape\nmf = ncr.open_mfdataset("archive/era5_*.nc", parallel=True)',
+        keywords: 'StorageMedium sysfs slaves IOKit SF_DATALESS SeekPenalty SolidState Rotational TapeOrOffline HSM'
+      },
+      {
+        id: 'crate_planner', zone: 'z0', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_core',
+        titleZh: 'netcdf-planner 资源与波前规划 Crate',
+        titleEn: 'netcdf-planner Resource & Wavefront Crate',
+        shortTag: 'rust/netcdf-planner · CPU/NUMA/cgroup · resource_budget()',
+        whatZh: '实时探查宿主机逻辑/物理核数、NUMA 拓扑、系统可用内存与 Linux cgroup/Slurm/PBS 限额，结合 contextvars 驱动的 resource_budget() 为流式读写、rechunk 与多线程解码生成严格内存封顶的执行计划。',
+        whatEn: 'Probes logical/physical CPUs, NUMA nodes, RAM, and cgroup limits; plans chunk wavefronts and bounded rechunk passes governed by scoped contextvars resource_budget().',
+        mathZh: '按可用内存预算（max_mem）与变量元素字节宽度规划时间/空间波前批次，在单块（monolithic）与流式（streaming）路径间自动平衡。',
+        mathEn: 'Sizes chunk wavefronts against max_mem and element widths so rechunking, Parquet streaming, and mfdataset remain strictly memory-bounded.',
+        upstream: 'Workspace crate #4 (rust/netcdf-planner)',
+        rust: 'rust/netcdf-planner/src/{lib,chunk_plan,system,budget}.rs · src/netcdfrust/budget.py',
+        api: 'resource_budget(max_mem="2GiB", num_threads=4, auto_stream="auto")',
+        code: 'import netcdfrust as ncr\n\nwith ncr.resource_budget(max_mem="2GiB", num_threads=4, auto_stream="auto"):\n    ncr.rechunk_netcdf("in.nc", "out.nc", chunksizes=(1, 128, 128))',
+        keywords: 'netcdf-planner crate CPU NUMA cgroup RAM resource_budget contextvars rechunk wavefront'
+      },
+      {
+        id: 'feat_security_limits', zone: 'z0', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_core',
+        titleZh: 'SecurityLimits.untrusted() 与 7 路 Fuzz',
+        titleEn: 'SecurityLimits.untrusted() & 7 Fuzz Targets',
+        shortTag: 'Pre-Alloc Bounds · Zip-Bomb Guard · cargo-fuzz',
+        whatZh: '将统一安全上限嵌入 HDF5 与 NetCDF 打开选项，在分配任何缓冲区前拦截恶意或损坏文件（如压缩炸弹膨胀比、无限硬/软链接 DAG 环、超大字符串/VLen 与外部链接穿越），并返回 Error::ResourceLimit / ResourceLimitError。',
+        whatEn: 'Enforces unified caps across group depth, DAG visits, attrs, strings, VLen elements, external links, filter expansion ratios, and cumulative bytes before buffer allocation.',
+        mathZh: '默认 untrusted() 配置：max_groups=1,024、max_group_depth=16、max_visited_objects=4,096、max_filter_expansion_ratio=64、max_total_alloc_bytes=64 MiB、max_chunk_bytes=64 MiB。',
+        mathEn: 'untrusted() caps: max_groups=1024, depth=16, visited=4096, filter_expansion_ratio=64, total_alloc=64 MiB, chunk_bytes=64 MiB, audited by 7 cargo-fuzz targets.',
+        upstream: 'PR #280 · docs/fuzzing.md · fuzz/',
+        rust: 'rust/hdf5-core/src/security.rs · fuzz/fuzz_targets/*.rs',
+        api: 'SecurityLimits.untrusted().replace(...), security="untrusted", --untrusted',
+        code: 'import netcdfrust as ncr, xarray as xr\n\nlimits = ncr.SecurityLimits.untrusted().replace(max_chunk_bytes=8 * 1024 * 1024)\nwith xr.open_dataset("untrusted.nc", engine="netcdf-rust", security=limits) as ds:\n    print(ds.sizes)',
+        keywords: 'SecurityLimits untrusted ResourceLimitError zip-bomb fuzzing cargo-fuzz diff-oracle'
+      },
+      {
+        id: 'feat_catalog', zone: 'z0', r: 4, c: 0, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'NetcdfCatalog SQLite WAL 元数据目录',
+        titleEn: 'NetcdfCatalog SQLite WAL Metadata Index',
+        shortTag: 'Zero Sidecar Pollution · build / update / query',
+        whatZh: '可选独立 SQLite WAL 元数据目录，保持只读科研数据目录绝对干净（零 .nc.idx 污染），支持按变量名、经纬度范围与 CF 时间区间毫秒级检索海量集合文件。',
+        whatEn: 'Opt-in WAL-mode SQLite metadata catalog keeping read-only data directories clean while enabling instant queries across variables, bboxes, and time ranges.',
+        mathZh: '增量扫描路径 mtime/size 仅解析变化文件头元数据并写入独立 catalog.sqlite，同时暴露 Python API 与 `netcdfx catalog` CLI。',
+        mathEn: 'Incrementally indexes variable schemas and CF coordinate bounds into a standalone WAL SQLite database via Python and CLI.',
+        upstream: 'src/netcdfrust/catalog.py · rust/netcdf-ops',
+        rust: 'src/netcdfrust/catalog.py · rust/netcdf-ops/src/catalog.rs',
+        api: 'NetcdfCatalog("catalog.sqlite"), cat.build(), cat.update(), cat.query(...)',
+        code: 'import netcdfrust as ncr\n\nwith ncr.NetcdfCatalog("catalog.sqlite") as cat:\n    cat.build("runs/")\n    files = cat.query(variables=["t2m"], time_start="2024-01-01")',
+        keywords: 'NetcdfCatalog SQLite WAL query catalog build update'
+      },
+
+      // ===================== Z7: C-Oracle Parity & Optional C ABI =====================
+      {
+        id: 'feat_oracle_parity', zone: 'z7', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '175/175 C-Oracle 比特级对拍验真',
+        titleEn: '175/175 Bit-Exact C-Oracle Parity',
+        shortTag: 'worst_max_abs = 0.0 · nan = 0 · sha256 = 0',
+        whatZh: '在真实系统 libnetcdf 与 libhdf5 双引擎黄金对拍套件中通过全部 175 项跨引擎与跨存储模式校验，实现数值零误差（worst_max_abs = 0.0）、NaN 掩码 0 偏差与 SHA-256 比特完全一致。',
+        whatEn: 'Passes all 175 cross-engine and cross-mode verification checks against C libnetcdf/libhdf5 with worst_max_abs = 0.0, 0 NaN mask mismatches, and 0 SHA-256 mismatches.',
+        mathZh: '覆盖 CDF-1/2/5、NETCDF4、NETCDF4_CLASSIC、多维分块、压缩滤镜、UDT 与多种 StorageMode 交叉往返读写。',
+        mathEn: 'Covers CDF-1/2/5, NETCDF4, NETCDF4_CLASSIC, chunked filters, UDTs, and cross-mode roundtrips.',
+        upstream: 'docs/external-validation.md · .github/workflows/external-oracle.yml',
+        rust: 'tests/ · benchmarks/ · external-oracle CI',
+        api: 'netcdfx diff left.nc right.nc --atol 0.0',
+        code: '# Verified in external-oracle.yml CI:\n# 175/175 cross-engine C-oracle checks passed\n# worst_max_abs = 0.0 | nan_mask_mismatches = 0 | sha256_mismatches = 0',
+        keywords: '175/175 oracle libnetcdf libhdf5 parity bit-exact max_abs sha256'
+      },
+      {
+        id: 'crate_c_abi', zone: 'z7', r: 1, c: 0, span: 1,
+        status: 'companion', origin: 'cli_oracle',
+        titleZh: 'netcdf-c-abi 可选 C ABI 兼容 Crate',
+        titleEn: 'netcdf-c-abi Optional C ABI Crate',
+        shortTag: 'rust/netcdf-c-abi · Excluded from Wheel',
+        whatZh: '仓库中独立维护的可选 C ABI 封装 Crate（导出 nc_open / nc_get_var 等经典 C 符号以供遗留 Fortran/C 程序替换测试），默认从 workspace 与 Python wheel 构建中排除，确保分发包纯洁轻量。',
+        whatEn: 'Standalone excluded crate providing classic NetCDF C ABI symbols (constants, handles, inquiry, read, write, convert) for C/Fortran drop-in experiments, never built into Python wheels.',
+        mathZh: '作为 Cargo workspace exclude 成员存在，通过 Rust FFI 安全映射 NetCDF-3/4 核心句柄与错误码。',
+        mathEn: 'Maintained under Cargo exclude=["rust/netcdf-c-abi"] with modular constants, handles, inquiry, read, write, and convert layers.',
+        upstream: 'Workspace standalone crate #14 (rust/netcdf-c-abi)',
+        rust: 'rust/netcdf-c-abi/src/{lib,constants,handles,inquiry,read,write,convert}.rs',
+        api: 'cargo build -p netcdf-c-abi (standalone C/Fortran ABI target)',
+        code: '# Build standalone C ABI shared library outside Python wheel:\ncargo build --manifest-path rust/netcdf-c-abi/Cargo.toml --release',
+        keywords: 'netcdf-c-abi crate FFI C ABI Fortran excluded standalone'
+      },
+
+      // ===================== Z1: Core Models & 14 Built-In Codecs =====================
+      {
+        id: 'crate_netcdf_core', zone: 'z1', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'netcdf-core NetCDF 数据模型 Crate',
+        titleEn: 'netcdf-core Data Model Crate',
+        shortTag: 'rust/netcdf-core · Dims · Vars · Attrs · Modes',
+        whatZh: '定义 NetCDF-3 与 NetCDF-4 统一核心数据模型：维度（含无限维）、变量、属性、用户自定义类型（Enum/Compound/VLen/Opaque）、CF 元数据原语与 StorageMode 枚举。',
+        whatEn: 'Unified NetCDF format model covering dimensions (unlimited), variables, attributes, UDTs, error types, and storage mode enums shared across reader/writer/ops.',
+        mathZh: '零外部依赖的数据模型抽象层，为 Classic CDF 与 HDF5 后端提供一致的类型系统与填充值（_FillValue）语义。',
+        mathEn: 'Zero-overhead format model unifying Classic CDF-1/2/5 and HDF5 type semantics, fill values, and storage modes.',
+        upstream: 'Workspace crate #3 (rust/netcdf-core)',
+        rust: 'rust/netcdf-core/src/',
+        api: 'NcType, NcDim, NcVar, NcAttr, StorageMode',
+        code: '# Shared by netcdf-reader, netcdf-writer, netcdf-ops, and netcdf-cdl\nimport netcdfrust as ncr\nprint(ncr.capabilities()["formats"])',
+        keywords: 'netcdf-core crate model dims vars attrs StorageMode'
+      },
+      {
+        id: 'crate_hdf5_core', zone: 'z1', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'hdf5-core 格式底座与 >4 GiB 64-bit 块',
+        titleEn: 'hdf5-core Format & >4 GiB 64-bit Chunks',
+        shortTag: 'rust/hdf5-core · v0–v3 · Checksums · >4 GiB',
+        whatZh: '实现纯 Rust HDF5 二进制格式底座：Superblock v0–v3、Object Header v1/v2、Jenkins lookup3 校验和、VDS 虚拟数据集模型、64-bit 超大块（>4 GiB chunk offsets/sizes）与 14 编解码器注册表。',
+        whatEn: 'Pure-Rust HDF5 binary primitives: superblocks v0–v3, object headers, lookup3 checksums, VDS layout v4, >4 GiB 64-bit chunk addressing, SecurityLimits, and codec registry.',
+        mathZh: '所有长度与偏移解析均执行显式 checked_u64 与 SecurityLimits 校验，杜绝整数溢出与 32-bit 4 GiB 截断。',
+        mathEn: 'All size/offset decoders enforce u64 64-bit addressing and checked_add/try_reserve bounds before memory allocation.',
+        upstream: 'Workspace crate #2 (rust/hdf5-core)',
+        rust: 'rust/hdf5-core/src/',
+        api: 'Superblock v0–v3, SecurityLimits, CodecRegistry, VirtualDatasetModel',
+        code: '# Supports >4 GiB 64-bit chunked HDF5/NetCDF-4 layouts & v0-v3 superblocks\nimport netcdfrust as ncr\nprint(ncr.doctor()["filters"])',
+        keywords: 'hdf5-core crate superblock v0 v1 v2 v3 64-bit chunks >4 GiB VDS checksums'
+      },
+      {
+        id: 'codec_core', zone: 'z1', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: '核心滤镜: Deflate (1) · Shuffle (2) · Fletcher32 (3)',
+        titleEn: 'Core Filters: Deflate (1), Shuffle (2), Fletcher32 (3)',
+        shortTag: 'ID 1 zlib-rs · ID 2 SIMD Shuffle · ID 3 Fletcher32',
+        whatZh: 'HDF5 最核心的无损压缩流水线：基于纯 Rust 高速 zlib-rs 实现 Deflate (ID 1)，SIMD 字节重排 Shuffle (ID 2) 与 Fletcher32 (ID 3) 校验和，并与融合快路径合并解码。',
+        whatEn: 'Pure-Rust core HDF5 filter pipeline: zlib-rs Deflate (ID 1), SIMD byte Shuffle (ID 2), and Fletcher32 (ID 3) checksum with fused zero-intermediate decode paths.',
+        mathZh: '融合 Shuffle+Deflate 解码直接把解压后重排字节写回目标步长切片，消除多余中间缓冲拷贝。',
+        mathEn: 'Fused Shuffle+Deflate fast paths scatter bytes directly into destination buffers without intermediate allocation.',
+        upstream: 'HDF5 Filter IDs 1, 2, 3 · rust/hdf5-core',
+        rust: 'rust/hdf5-core/src/{deflate,shuffle,fletcher32}.rs',
+        api: 'zlib=True, complevel=4, shuffle=True, fletcher32=True',
+        code: 'ncr.to_netcdf(ds, "out.nc", encoding={"t2m": {"zlib": True, "complevel": 4, "shuffle": True, "fletcher32": True}})',
+        keywords: 'Deflate zlib-rs Shuffle SIMD Fletcher32 filter 1 2 3'
+      },
+      {
+        id: 'codec_modern', zone: 'z1', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: '现代高速无损: Zstd (32015) · LZ4 (32004) · BZip2 (307)',
+        titleEn: 'Modern Lossless: Zstd (32015), LZ4 (32004), BZip2 (307)',
+        shortTag: 'ID 32015 RFC 8878 · ID 32004 LZ4 · ID 307 BZip2',
+        whatZh: '内置纯 Rust Zstandard（RFC 8878 编解码 + XXH64 校验）、帧式 HDF5 LZ4 与纯 Rust BZip2（零 libzstd / liblz4 / libbz2 动态库依赖），与 C hdf5plugin 线格式完全互通。',
+        whatEn: 'Pure-Rust RFC 8878 Zstd (with XXH64 checksum), framed HDF5 LZ4, and BZip2 codecs—wire-compatible with C hdf5plugin without external shared libraries.',
+        mathZh: '依据 HDF5 cd_values 协议封装与解析块长度及帧头，支持流式写盘与多线程并行解码。',
+        mathEn: 'Implements standard HDF5 filter IDs 32015, 32004, and 307 with SecurityLimits expansion-ratio checks.',
+        upstream: 'HDF5 Filter IDs 32015, 32004, 307',
+        rust: 'rust/hdf5-core/src/{zstd_codec,lz4_codec,bzip2_codec}.rs',
+        api: 'compression="zstd" | "lz4" | "bzip2"',
+        code: 'ncr.to_netcdf(ds, "zstd.nc", encoding={"t2m": {"compression": "zstd", "complevel": 3}})',
+        keywords: 'Zstd 32015 RFC 8878 LZ4 32004 BZip2 307 lossless'
+      },
+      {
+        id: 'codec_blosc', zone: 'z1', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'Blosc1 (32001) · Blosc2 (32026) · Bitshuffle (32008)',
+        titleEn: 'Blosc1 (32001), Blosc2 (32026) & Bitshuffle (32008)',
+        shortTag: 'blosclz/lz4/zlib/zstd · SWAR 8×8 Bitshuffle',
+        whatZh: '纯 Rust 实现 Blosc1、Blosc2 超块格式（支持 blosclz / lz4 / lz4hc / zlib / zstd 及内置 shuffle/bitshuffle）以及独立 SWAR 8×8 Bitshuffle 滤镜，免安装 C-Blosc。',
+        whatEn: 'Pure-Rust Blosc1 (32001), Blosc2 (32026) supporting blosclz/lz4/lz4hc/zlib/zstd + shuffle/bitshuffle, and standalone SWAR 8×8 Bitshuffle (32008).',
+        mathZh: 'Bitshuffle 使用无分支 64-bit SWAR 8×8 位矩阵转置加速浮点与整数高压缩比预处理。',
+        mathEn: 'Bitshuffle uses branchless 64-bit SWAR 8×8 bit-matrix transposes for high-ratio compression of scientific arrays.',
+        upstream: 'HDF5 Filter IDs 32001, 32026, 32008',
+        rust: 'rust/hdf5-core/src/{blosc,blosc2,bitshuffle}.rs',
+        api: 'compression="blosc" | "blosc2" | "bitshuffle"',
+        code: 'ncr.to_netcdf(ds, "blosc2.nc", encoding={"t2m": {"compression": "blosc2", "complevel": 5}})',
+        keywords: 'Blosc1 Blosc2 Bitshuffle 32001 32026 32008 SWAR blosclz'
+      },
+      {
+        id: 'codec_legacy', zone: 'z1', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: '标准滤镜: SZIP/CCSDS (4) · N-Bit (5) · ScaleOffset (6)',
+        titleEn: 'HDF5 Built-ins: SZIP/CCSDS (4), N-Bit (5), ScaleOffset (6)',
+        shortTag: 'ID 4 CCSDS 121.0-B · ID 5 N-Bit · ID 6 ScaleOffset',
+        whatZh: '纯 Rust 实现卫星与气象 GRIB/HDF5 经典的 CCSDS 121.0-B SZIP（兼容 libaec 帧，零 libaec/libsz）、紧缩位域 N-Bit 与 INT / FLOAT_DSCALE ScaleOffset 编解码器。',
+        whatEn: 'Pure-Rust CCSDS 121.0-B SZIP (libaec-compatible, zero libaec/libsz), packed N-Bit bitfields (ID 5), and INT/FLOAT_DSCALE ScaleOffset (ID 6).',
+        mathZh: 'SZIP 实现 Rice 自适应熵编码与近邻预处理；ScaleOffset 通过最小偏移与十进制尺度缩放压缩有效精度位宽。',
+        mathEn: 'SZIP implements Rice adaptive entropy coding; ScaleOffset packs delta-shifted integer or decimal-scaled floats.',
+        upstream: 'HDF5 Filter IDs 4, 5, 6 (CCSDS 121.0-B)',
+        rust: 'rust/hdf5-core/src/{szip,nbit,scaleoffset}.rs',
+        api: 'compression="szip" | "nbit" | "scaleoffset"',
+        code: 'ncr.to_netcdf(ds, "szip.nc", encoding={"t2m": {"compression": "szip"}})',
+        keywords: 'SZIP CCSDS libaec N-Bit ScaleOffset 4 5 6 FLOAT_DSCALE'
+      },
+      {
+        id: 'codec_lossy', zone: 'z1', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: '科学有损: FILTER_ZFP (32013) & FILTER_SZ3 (32024)',
+        titleEn: 'Scientific Lossy: FILTER_ZFP (32013) & FILTER_SZ3 (32024)',
+        shortTag: 'ZFP 5 Modes · SZ3 Lorenzo+Zstd · 1D–4D f32/f64',
+        whatZh: '零 C/C++ 库纯 Rust 实现两大高压缩比科学浮点有损滤镜：FILTER_ZFP（reversible/accuracy/precision/rate/expert 5 模式）与 FILTER_SZ3（abs/rel/abs_and_rel/abs_or_rel），严格保证误差上界与 NaN/Inf 原样保留。',
+        whatEn: 'Pure-Rust FILTER_ZFP (32013: 5 modes) and FILTER_SZ3 (32024: Lorenzo predictor + Zstd, abs/rel bounds) for 1D–4D f32/f64 chunks with exact NaN/±Inf preservation.',
+        mathZh: 'ZFP 采用 4^d 可分离提升正交变换与位平面嵌入编码；SZ3 采用 1D–4D 闭环 Lorenzo 预测器、量化箱与 RFC 8878 Zstd 熵编码，全模块零 unsafe。',
+        mathEn: 'ZFP uses 4^d lifted orthogonal transforms & negabinary bit-planes; SZ3 uses closed-loop Lorenzo prediction + bin-0 outlier preservation + Zstd (0 unsafe).',
+        upstream: 'docs/lossy-codecs.md · HDF5 IDs 32013 & 32024',
+        rust: 'rust/hdf5-core/src/{zfp,sz3}.rs',
+        api: 'compression="zfp" | "sz3", zfp_mode=..., sz3_mode=...',
+        code: 'ncr.to_netcdf(\n    ds, "lossy.nc",\n    encoding={"temp": {"compression": "zfp", "zfp_mode": "accuracy", "zfp_tolerance": 1e-3, "chunksizes": (32, 32)}},\n)',
+        keywords: 'FILTER_ZFP 32013 FILTER_SZ3 32024 lossy accuracy precision rate reversible Lorenzo'
+      },
+      {
+        id: 'codec_fp16_quant', zone: 'z1', r: 3, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'float16 / bfloat16 与 CF-1.12 量化预设',
+        titleEn: 'float16 / bfloat16 & CF-1.12 Quantization',
+        shortTag: 'f16/bf16 · BitRound · BitGroom · GranularBitRound',
+        whatZh: '原生支持 IEEE-754 float16、AI 训练常用的 bfloat16 与复数浮点（complex64/128）读写，并内置纯 Rust CF-1.12 §8.4 尾数位量化预处理器（BitRound、BitGroom、GranularBitRound）以成倍提升后续无损压缩率。',
+        whatEn: 'Native float16, bfloat16, and complex64/128 I/O plus pure-Rust CF-1.12 §8.4 mantissa quantization pre-filters (BitRound, BitGroom, GranularBitRound).',
+        mathZh: '按指定有效位数（significant_digits）或 NSD 对 IEEE-754 尾数低位执行无偏舍入或置零掩码，同时写入标准 CF-1.12 quantization 属性。',
+        mathEn: 'Applies IEEE-754 mantissa bit rounding/grooming per CF-1.12 §8.4 while recording standardized quantization metadata attributes.',
+        upstream: 'CF-1.12 §8.4 · IEEE-754 binary16 / bfloat16',
+        rust: 'rust/hdf5-core/src/quantize.rs · rust/netcdf-writer',
+        api: 'quantize_mode="bitround" | "bitgroom" | "granular_bitround", significant_digits=12',
+        code: 'v_t = nc.createVariable("temp", "f4", ("time", "lat", "lon"), zlib=True, significant_digits=12, quantize_mode="bitround")',
+        keywords: 'float16 bfloat16 complex BitRound BitGroom GranularBitRound CF-1.12 quantization'
+      },
+
+      // ===================== Z2: NetCDF-3/4 & HDF5 Read/Write Engines =====================
+      {
+        id: 'crate_hdf5_reader', zone: 'z2', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'hdf5-reader 并行随机读取 Crate',
+        titleEn: 'hdf5-reader Parallel Decoder Crate',
+        shortTag: 'rust/hdf5-reader · Rayon · B-Tree v1/v2 · VDS',
+        whatZh: '纯 Rust 随机访问 HDF5 解码器：释放 Python GIL 后通过 Rayon 无锁并发解码分块数据，全面支持 B-Tree v1/v2、Fractal Heap、VDS 虚拟数据集与多类 VFD，消除 libhdf5 全局互斥锁。',
+        whatEn: 'Random-access HDF5 decoder releasing the Python GIL for lock-free Rayon chunk decoding across B-trees v1/v2, fractal heaps, VDS, and VFDs.',
+        mathZh: '先将目标切片投影到最小块集合，再按 StorageMedium 自适应调度并发解码并直接组装步长输出视图。',
+        mathEn: 'Maps arbitrary hyperslab slices to intersecting chunk keys, dispatches filter pipelines per StorageMedium, and scatters directly into output slices.',
+        upstream: 'Workspace crate #5 (rust/hdf5-reader)',
+        rust: 'rust/hdf5-reader/src/',
+        api: 'Hdf5File, Dataset, VirtualDataset, ChunkIndex',
+        code: '# Multi-threaded chunk decode with zero libhdf5 global mutex:\nwith xr.open_dataset("era5_4d.nc", engine="netcdf-rust") as ds:\n    slab = ds["t2m"][:, :, ::2, ::2].load()',
+        keywords: 'hdf5-reader crate Rayon parallel decode B-tree fractal heap VDS'
+      },
+      {
+        id: 'crate_hdf5_writer', zone: 'z2', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'hdf5-writer 流式与分页写入 Crate',
+        titleEn: 'hdf5-writer Streaming & Paged Crate',
+        shortTag: 'rust/hdf5-writer · 1 MiB Paged · Hdf5Appender',
+        whatZh: '提供单体写入、流式分块写盘与原地追加写入能力，原生支持 1 MiB 云优化分页文件空间策略（H5F_FSPACE_STRATEGY_PAGE）与 >4 GiB 64-bit 超大分块。',
+        whatEn: 'Monolithic, streaming, and in-place append HDF5 writer featuring 1 MiB cloud-optimized paged allocation (H5F_FSPACE_STRATEGY_PAGE) and >4 GiB 64-bit chunks.',
+        mathZh: '流式写入按时间/外轴切片逐块编码直写磁盘，峰值内存仅取决于单波前缓冲大小而非整张数组。',
+        mathEn: 'Streams chunked hyperslabs sequentially with O(wavefront) RAM and supports H5F_FSPACE_STRATEGY_PAGE for single-request cloud metadata prefetch.',
+        upstream: 'Workspace crate #6 (rust/hdf5-writer)',
+        rust: 'rust/hdf5-writer/src/',
+        api: 'Hdf5Writer, StreamingDatasetWriter, Hdf5Appender, cloud_optimized=True',
+        code: 'ncr.to_netcdf(ds, "paged.nc", format="NETCDF4", cloud_optimized=True, file_space_page_size=1024 * 1024)',
+        keywords: 'hdf5-writer crate streaming append paged H5F_FSPACE_STRATEGY_PAGE cloud_optimized'
+      },
+      {
+        id: 'crate_netcdf_reader', zone: 'z2', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'netcdf-reader 统一读取与比对 Crate',
+        titleEn: 'netcdf-reader Unified Reader Crate',
+        shortTag: 'rust/netcdf-reader · Classic + NC4 · CF · Diff',
+        whatZh: '统一封装 Classic CDF-1/2/5 与 NetCDF-4 读取引擎，内置 CF scale_factor/add_offset/时间解算、缺失值掩码、差异比对（diff）以及远程 Range 与压缩归档适配器。',
+        whatEn: 'Unified CDF-1/2/5 and NetCDF-4 reader with CF unpacking, time decoding, structural/numeric diff engine, and remote/archive backends.',
+        mathZh: '对单调坐标、时间单位日历（gregorian/noleap/360_day）与 _FillValue/missing_value 执行一致化处理。',
+        mathEn: 'Applies CF conventions, masked array decoding, and calendar conversions uniformly across Classic and HDF5 backends.',
+        upstream: 'Workspace crate #7 (rust/netcdf-reader)',
+        rust: 'rust/netcdf-reader/src/',
+        api: 'NcFile, NcOpenOptions, diff_files, RemoteRangeReader',
+        code: 'with ncr.open("sample.nc") as ds:\n    arr = ds["t2m"][0, :, :]',
+        keywords: 'netcdf-reader crate CF conventions diff remote archive NcOpenOptions'
+      },
+      {
+        id: 'crate_netcdf_writer', zone: 'z2', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'netcdf-writer 统一写入与追加 Crate',
+        titleEn: 'netcdf-writer Unified Writer Crate',
+        shortTag: 'rust/netcdf-writer · Classic/CDF-5/NC4 · Nc4Appender',
+        whatZh: '统一支持 CDF-1、CDF-2、CDF-5、NETCDF4 与 NETCDF4_CLASSIC 创建、内存字节序列化（to_bytes）、流式写出（to_netcdf）与 Nc4Appender 原地扩展无限维。',
+        whatEn: 'Creates Classic CDF-1/2/5, NETCDF4, and NETCDF4_CLASSIC files, in-memory byte streams (to_bytes), streaming writes, and in-place Nc4Appender.',
+        mathZh: '写盘采用同目录临时文件配合原子替换，确保异常中断不会损坏已有科研归档文件。',
+        mathEn: 'Uses atomic staging writes and streaming classic/NC4 lifecycle managers for safe production writes.',
+        upstream: 'Workspace crate #8 (rust/netcdf-writer)',
+        rust: 'rust/netcdf-writer/src/',
+        api: 'to_netcdf, to_bytes, Nc4Appender, Nc4SwmrWriter, Nc4OnionWriter',
+        code: 'raw = ncr.to_bytes(ds, format="NETCDF3_64BIT_DATA")\nncr.to_netcdf(ds, "out.nc", format="NETCDF4")',
+        keywords: 'netcdf-writer crate to_netcdf to_bytes Nc4Appender classic_lifecycle'
+      },
+      {
+        id: 'feat_nc3_formats', zone: 'z2', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'NetCDF-3 全家桶: CDF-1 / CDF-2 / CDF-5',
+        titleEn: 'NetCDF-3 Family: CDF-1 / CDF-2 / CDF-5',
+        shortTag: 'Classic · 64-bit Offset · 64-bit Data (i8/u8)',
+        whatZh: '完整双向读写大端序 NetCDF-3 经典格式（CDF-1）、64-bit 偏移格式（CDF-2，支持 >2 GiB 变量）以及 64-bit 数据格式（CDF-5，原生支持 i8/u8/u2/u4/u1 与超大维度），零外部库依赖。',
+        whatEn: 'Full read & write for NetCDF-3 Classic (CDF-1), 64-bit Offset (CDF-2, >2 GiB variables), and 64-bit Data (CDF-5, i8/u8/u2/u4/u1 & 64-bit dims).',
+        mathZh: '精确计算 4-byte 边界对齐（non-record 连续块与 unlimited record 交错步长），支持零拷贝内存视图及 1:1 往返对拍。',
+        mathEn: 'Handles 4-byte padding, contiguous non-record layouts, and interleaved unlimited record slabs with streaming numrecs support.',
+        upstream: 'NetCDF Classic CDF-1 / CDF-2 / CDF-5 Spec',
+        rust: 'rust/netcdf-reader/src/classic.rs · rust/netcdf-writer/src/classic_lifecycle.rs',
+        api: 'format="NETCDF3_CLASSIC" | "NETCDF3_64BIT_OFFSET" | "NETCDF3_64BIT_DATA"',
+        code: 'ncr.to_netcdf(ds, "legacy_64.nc", format="NETCDF3_64BIT_DATA")',
+        keywords: 'NetCDF-3 CDF-1 CDF-2 CDF-5 64-bit offset data classic'
+      },
+      {
+        id: 'feat_vfd_swmr', zone: 'z2', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'SWMR · Onion VFD · Family/Multi/Split/Subfiling',
+        titleEn: 'SWMR, Onion VFD & Multi-File VFDs',
+        shortTag: 'HDF5 v3 SWMR · Onion Revisions · Subfiling',
+        whatZh: '全面支持 HDF5 v3 单写多读（SWMR）实时追加刷新、Onion VFD 多版本增量修订层读写与差异溯源，以及只读 Family / Multi / Split / Subfiling 虚拟文件驱动。',
+        whatEn: 'HDF5 v3 Single-Writer/Multiple-Reader (SWMR) live flush, Onion VFD revision layer read/write & diff, and read-only Family, Multi, Split, and Subfiling VFDs.',
+        mathZh: 'Onion VFD 通过只追加修订索引与页表实现时间旅行快照；SWMR 严格遵循无锁写读同步刷新边界。',
+        mathEn: 'Onion VFD maintains append-only revision indices and page maps; SWMR enforces ordered metadata/chunk flushes.',
+        upstream: 'HDF5 SWMR & Onion VFD RFC · rust/netcdf-writer/src/swmr.rs',
+        rust: 'rust/hdf5-reader/src/vfd/ · rust/hdf5-writer/src/{swmr,onion}.rs · rust/netcdf-writer/src/swmr.rs',
+        api: 'Nc4SwmrWriter, Nc4OnionWriter, Hdf5SwmrWriter, OnionWriter',
+        code: '# Onion VFD tracks immutable revision layers inside a single HDF5/NC4 file\n# SWMR enables concurrent reader visibility during streaming appends',
+        keywords: 'SWMR Onion VFD Family Multi Split Subfiling revisions HDF5 v3'
+      },
+      {
+        id: 'feat_udts', zone: 'z2', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: '用户自定义类型 (Enum / Compound / VLen)',
+        titleEn: 'User-Defined Types (Enum / Compound / VLen)',
+        shortTag: 'Compound · Enum · VLen · Opaque · Array · NC_STRING',
+        whatZh: '完整读写 HDF5 / NetCDF-4 用户自定义数据类型：结构体 Compound、枚举 Enum、变长序列 VLen、定长数组 Array、Opaque 与变长 UTF-8 字符串 NC_STRING。',
+        whatEn: 'Full read & write for NetCDF-4/HDF5 Enum, Compound, VLen, Opaque, Array, NC_CHAR, and NC_STRING user-defined datatypes.',
+        mathZh: '将 HDF5 Datatype Message 递归树无损映射为 NumPy 结构化 dtype 与 Python 原生映射对象。',
+        mathEn: 'Recursively maps HDF5 datatype messages to structured NumPy dtypes and Python compat UDT descriptors.',
+        upstream: 'HDF5 Datatype Message · src/netcdfrust/compat.py',
+        rust: 'rust/hdf5-core/src/datatype.rs · src/netcdfrust/compat.py',
+        api: 'createEnumType, createCompoundType, createVLType',
+        code: 'qc = nc.createEnumType(np.uint8, "qc_flag", {"GOOD": 0, "SUSPECT": 1, "BAD": 2})',
+        keywords: 'UDT Enum Compound VLen Opaque Array NC_STRING NC_CHAR'
+      },
+      {
+        id: 'feat_storage_modes', zone: 'z2', r: 3, c: 1, span: 1,
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: '5 种零 SIGBUS I/O 存储模式',
+        titleEn: '5 Safe Storage & Memory Modes',
+        shortTag: 'auto · file (pread) · mmap · block_cache · bytes',
+        whatZh: '提供 auto、file（安全位置读 pread/seek_read 杜绝 Lustre/GPFS 并行文件系统 SIGBUS）、mmap（只读零拷贝）、block_cache（固定大小 LRU 块缓存）与 bytes（内存零拷贝）。',
+        whatEn: 'Supports auto, file (positional pread/seek_read preventing SIGBUS on Lustre/GPFS), mmap, fixed LRU block_cache, and zero-copy in-memory bytes.',
+        mathZh: '基于 FileExt::read_exact_at / pread 实现无状态偏移读取，多线程共享同一文件句柄无光标竞争。',
+        mathEn: 'Stateless offset reads allow concurrent worker threads to share a single open handle without seek cursor contention.',
+        upstream: 'docs/architecture.md · StorageMode',
+        rust: 'rust/io-guard/src/reader.rs · rust/netcdf-core/src/storage.rs',
+        api: 'storage="auto" | "file" | "mmap" | "block_cache" | "bytes", from_owner()',
+        code: 'with ncr.open("lustre_era5.nc", storage="file") as ds:\n    pass  # Safe positional pread across parallel HPC filesystems',
+        keywords: 'storage mode pread mmap block_cache bytes from_owner SIGBUS Lustre GPFS'
+      },
+      {
+        id: 'feat_gpu_rdma', zone: 'z2', r: 4, c: 0, span: 1,
+        status: 'candidate', origin: 'formats_codecs',
+        titleZh: 'GPUDirect / CUDA 零拷贝直读块探索',
+        titleEn: 'GPUDirect Storage & CUDA Chunk Staging',
+        shortTag: 'Explorable · DLPack Device Export · Direct GPU',
+        whatZh: '探索在保留纯 Rust 核心与 CPU 零依赖的前提下，配合可选 CUDA / cuFile 插件将未压缩或 GPU 解压分块直接通过 DLPack 设备指针交付 PyTorch / JAX 显存。',
+        whatEn: 'Explorable extension for direct chunk staging into GPU memory via optional cuFile/CUDA device DLPack capsules without adding mandatory C deps to core wheels.',
+        mathZh: '利用现有 hdf5-reader 块偏移索引表直接向设备端分配器批量提交偏移范围。',
+        mathEn: 'Reuses hdf5-reader chunk offset tables to schedule batched DMA transfers into DLPack device buffers.',
+        upstream: 'Explorable candidate · bridges DLPack v1.0',
+        rust: 'Candidate optional adapter above hdf5-reader + dlpack.py',
+        api: 'Proposed: read_dlpack(..., device="cuda:0")',
+        code: '# Proposed future extension:\n# cap = ncr.read_dlpack(ds, "t2m", device="cuda:0")',
+        keywords: 'GPU CUDA GPUDirect DLPack candidate explorable'
+      },
+      {
+        id: 'feat_async_io_uring', zone: 'z2', r: 4, c: 1, span: 1,
+        status: 'candidate', origin: 'formats_codecs',
+        titleZh: 'Linux io_uring 异步块预取探索',
+        titleEn: 'Linux io_uring Async Chunk Prefetch',
+        shortTag: 'Explorable · NVMe Queue Depth Saturation',
+        whatZh: '探索在 Linux SolidState (NVMe) 介质探测命中时，利用原生 io_uring 提交环批量异步读取高维稀疏分块，进一步压榨多队列 NVMe 带宽。',
+        whatEn: 'Explorable Linux NVMe optimization using io_uring SQE batching when StorageMedium::SolidState is detected to saturate deep NVMe queues.',
+        mathZh: '受 StorageMedium::SolidState 门控，Rotational/TapeOrOffline 自动保持解耦顺序路径。',
+        mathEn: 'Gated strictly behind StorageMedium::SolidState while Rotational/TapeOrOffline stay on sequential protection.',
+        upstream: 'Explorable candidate · gates on StorageMedium::SolidState',
+        rust: 'Candidate Linux backend in rust/io-guard',
+        api: 'Proposed: storage="io_uring" (Linux NVMe fast path)',
+        code: '# Proposed future extension gated by StorageMedium::SolidState',
+        keywords: 'io_uring async NVMe prefetch SolidState candidate explorable'
+      },
+
+      // ===================== Z3: Ops, CDL, NCZarr/DAP & Cloud Lakehouse =====================
+      {
+        id: 'crate_netcdf_ops', zone: 'z3', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'netcdf-ops 文件运维与恢复 Crate',
+        titleEn: 'netcdf-ops Transform & Recovery Crate',
+        shortTag: 'rust/netcdf-ops · concat · rechunk · recover · trace',
+        whatZh: '无损文件运维中枢：支持多文件拼接（cat）、切片子集（subset）、格式转换（convert）、内存受限流式重构分块（rechunk）、维度转置（transpose）、损坏扫描恢复（scan/recover）与 I/O 追踪。',
+        whatEn: 'Lossless file ops engine: concat, subset, convert, memory-bounded streaming rechunk, transpose, corruption scan/recover, and Chrome-trace telemetry.',
+        mathZh: '结合 netcdf-planner 波前调度与原编码保留，支持流式重分块时恒定低内存运行。',
+        mathEn: 'Pairs with netcdf-planner wavefronts to rechunk multi-GB 4D datasets within tight max_mem budgets.',
+        upstream: 'Workspace crate #12 (rust/netcdf-ops)',
+        rust: 'rust/netcdf-ops/src/',
+        api: 'repack_netcdf, concat_netcdf, subset_netcdf, rechunk_netcdf, recover_netcdf',
+        code: 'ncr.repack_netcdf("in.nc", "packed.nc", format="nc4", deflate_level=4, shuffle=True)',
+        keywords: 'netcdf-ops crate concat subset convert rechunk transpose scan recover trace'
+      },
+      {
+        id: 'crate_netcdf_cdl', zone: 'z3', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'netcdf-cdl (ncdump / ncgen / NcML) Crate',
+        titleEn: 'netcdf-cdl (ncdump / ncgen / NcML)',
+        shortTag: 'rust/netcdf-cdl · CDL Parser & Compiler · JSON',
+        whatZh: '纯 Rust 实现 ncdump 文本/NcML/JSON 转储与 ncgen CDL 编译器：可直接解析 .cdl 文本语法编译生成 Classic CDF-1/2/5 或 NetCDF-4 文件，零 C ncgen 子进程调用。',
+        whatEn: 'Pure-Rust CDL/NcML/JSON dumper (ncdump parity) and CDL compiler (ncgen parity) synthesizing CDF-1/2/5 and NetCDF-4 directly from .cdl text.',
+        mathZh: '包含完整 CDL 词法/语法分析器、类型字面量解析与分层组结构生成器。',
+        mathEn: 'Full recursive CDL lexer/parser supporting groups, UDTs, attributes, and unlimited dimensions.',
+        upstream: 'Workspace crate #9 (rust/netcdf-cdl)',
+        rust: 'rust/netcdf-cdl/src/',
+        api: 'dump_cdl, compile_cdl · CLI: netcdfx dump / netcdfx gen',
+        code: 'netcdfx dump sample.nc -s -h\nnetcdfx gen model.cdl -k netCDF-4 -o model.nc',
+        keywords: 'netcdf-cdl crate ncdump ncgen CDL NcML JSON compiler'
+      },
+      {
+        id: 'crate_netcdf_nczarr', zone: 'z3', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'netcdf-nczarr NCZarr 与 Zarr 桥接 Crate',
+        titleEn: 'netcdf-nczarr NCZarr Store Crate',
+        shortTag: 'rust/netcdf-nczarr · NCZarr · Zarr v2/v3 Codecs',
+        whatZh: '纯 Rust 实现 NCZarr 对象存储解析与块编解码通道，统一 NetCDF-4 维度/属性语义与 Zarr v2/v3 分块存储布局，无需 libnetcdf NCZarr 编译开关。',
+        whatEn: 'Pure-Rust NCZarr store and codec support unifying NetCDF group/dimension semantics with Zarr v2/v3 chunk stores.',
+        mathZh: '直接复用 hdf5-core 压缩编解码器处理 Zarr 块读写，支持 build_zarr_v3_codecs 导出标准 Zarr v3 管线配置。',
+        mathEn: 'Reuses hdf5-core codecs for Zarr chunks and exports Zarr v3 codec descriptors via build_zarr_v3_codecs().',
+        upstream: 'Workspace crate #11 (rust/netcdf-nczarr)',
+        rust: 'rust/netcdf-nczarr/src/',
+        api: 'NczarrStore, build_zarr_v3_codecs',
+        code: 'codecs = ncr.build_zarr_v3_codecs("sample.nc", variable="t2m")',
+        keywords: 'netcdf-nczarr crate NCZarr Zarr v2 v3 codecs'
+      },
+      {
+        id: 'crate_netcdf_dap', zone: 'z3', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'netcdf-dap 纯 Rust OPeNDAP Crate',
+        titleEn: 'netcdf-dap OPeNDAP (DAP2 / DAP4) Crate',
+        shortTag: 'rust/netcdf-dap · DAP2/DAP4 · Bounded Limits',
+        whatZh: '纯 Rust 实现 OPeNDAP DAP2 与 DAP4 协议范围传输与元数据（DDS/DAS/DMR）解析，内建 XML 深度、字符串字节与序列行数安全上限防护，无需 libcurl / libdap。',
+        whatEn: 'Pure-Rust OPeNDAP DAP2/DAP4 remote range transport and DDS/DAS/DMR parser with bounded XML depth, string, and sequence limits.',
+        mathZh: '将切片约束映射为 DAP4/DAP2 投影请求并流式解码二进制响应载荷。',
+        mathEn: 'Translates variable slices into constrained DAP2/DAP4 range requests with strict allocation limits.',
+        upstream: 'Workspace crate #10 (rust/netcdf-dap)',
+        rust: 'rust/netcdf-dap/src/',
+        api: 'DapClient, DapLimits · open("https://.../dodsC/...")',
+        code: '# Pure-Rust DAP2/DAP4 transport with bounded DMR/DDS parsing',
+        keywords: 'netcdf-dap crate OPeNDAP DAP2 DAP4 DMR DDS DAS'
+      },
+      {
+        id: 'feat_cloud_range', zone: 'z3', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: '云端 Range 并发读取与 rustls TLS',
+        titleEn: 'Cloud Range Reads & Pluggable rustls TLS',
+        shortTag: 'http(s)/s3/gs/az · obstore/fsspec · SigV4',
+        whatZh: '支持基于 http://、https://、s3://、gs://、az://、obstore 与 fsspec 的并发 HTTP Range 块拉取，采用纯 Rust rustls TLS（zero OpenSSL）及原生 SigV4 / GCS / Azure 签名与连接池复用。',
+        whatEn: 'Direct concurrent byte-range reads across http(s), s3, gs, az, obstore, and fsspec with pluggable rustls TLS, keep-alive pooling, and pure-Rust SigV4/GCS/Azure signing.',
+        mathZh: '结合 1 MiB 块预取与 Range 合并窗口将海量远程元数据探测往返次数压缩至最少。',
+        mathEn: 'Coalesces small header/B-tree reads into configurable block_size range requests with bounded retry.',
+        upstream: 'docs/remote-tls.md · src/netcdfrust/remote.py',
+        rust: 'rust/netcdf-reader/src/remote/ · src/netcdfrust/remote.py',
+        api: 'RemoteRangeConfig(block_size=1024*1024, max_concurrency=8), open_remote()',
+        code: 'cfg = ncr.RemoteRangeConfig(block_size=1024 * 1024, max_concurrency=8, max_retries=3)\nhandle = ncr.open_remote("https://example.org/sample.nc", config=cfg)',
+        keywords: 'cloud range S3 GS Azure HTTP HTTPS rustls TLS SigV4 obstore fsspec RemoteRangeConfig'
+      },
+      {
+        id: 'feat_archives', zone: 'z3', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: '透明压缩流与归档直读 (.gz/.zst/.zip/.tar)',
+        titleEn: 'Transparent Archives (.gz/.zst/.zip/.tar)',
+        shortTag: 'Zstd Seekable · ZIP32/64 · PAX/USTAR/GNU TAR',
+        whatZh: '通过魔数自动检测直接打开 .nc.gz、.nc.zst、支持随机定位的 Zstd Seekable Format、ZIP32/ZIP64（STORE/DEFLATE）、TAR（USTAR/PAX/GNU）及 .tar.gz/.tar.zst 归档内的 NetCDF 文件。',
+        whatEn: 'Magic-byte transparent reads of .nc.gz, .nc.zst, random-access Zstd Seekable Format, ZIP32/ZIP64, TAR (USTAR/PAX/GNU), and .tar.gz/.tar.zst archives.',
+        mathZh: '对 Zstd Seekable 与 ZIP 条目施加受控解压上限，防止压缩炸弹撑爆内存。',
+        mathEn: 'Enforces bounded decompression budgets per archive entry while supporting random access on Zstd Seekable frames.',
+        upstream: 'rust/netcdf-reader/src/archive/',
+        rust: 'rust/netcdf-reader/src/archive/{mod,zip,tar,zstd_seek}.rs',
+        api: 'ncr.open("era5.nc.zst"), ncr.open("bundle.tar.gz")',
+        code: 'with ncr.open("era5_bundle.zip") as ds:\n    print(list(ds.variables))',
+        keywords: 'archive gz zst zip tar Zstd Seekable ZIP64 PAX USTAR decompression'
+      },
+      {
+        id: 'feat_virtualizarr', zone: 'z3', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'VirtualiZarr v2 解析器与 ManifestStore',
+        titleEn: 'VirtualiZarr v2 Parser & ManifestStore',
+        shortTag: 'NetcdfRustVirtualiZarrParser · Zero Payload Read',
+        whatZh: '零载荷字节读取解析 HDF5 与 Classic CDF-1/2/5 文件块偏移，生成可直接接入 VirtualiZarr v2 的 Zarr v3 ManifestStore，大幅加速 PB 级气象模式归档虚拟拼接。',
+        whatEn: 'Zero-payload VirtualiZarr v2 parser emitting Zarr-v3-backed ManifestStores for both HDF5/NetCDF-4 and Classic CDF-1/2/5 archives.',
+        mathZh: '仅扫描 B-Tree/偏移索引表即可提取每个 chunk 的 (path, offset, length) 元组并映射对应 Zarr v3 codec 管线。',
+        mathEn: 'Scans chunk index B-trees without touching compressed payloads, emitting (path, offset, length) manifests.',
+        upstream: 'src/netcdfrust/virtualizarr_plugin.py · src/netcdfrust/manifest.py',
+        rust: 'src/netcdfrust/virtualizarr_plugin.py · rust/netcdf-reader/src/manifest.rs',
+        api: 'NetcdfRustVirtualiZarrParser(variables=[...])',
+        code: 'parser = ncr.NetcdfRustVirtualiZarrParser(variables=["t2m"])\nmanifest_store = parser("day1.nc")',
+        keywords: 'VirtualiZarr v2 ManifestStore Zarr v3 virtual dataset parser'
+      },
+      {
+        id: 'feat_kerchunk_icechunk', zone: 'z3', r: 3, c: 1, span: 1,
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'Kerchunk v1 引用与 Icechunk 提交',
+        titleEn: 'Kerchunk v1 Refs & Icechunk Commits',
+        shortTag: 'chunk_manifest · to_kerchunk_refs · commit_to_icechunk',
+        whatZh: '提供多文件并行清单扫描（scan_manifests_parallel）、标准 Kerchunk v1 JSON 引用生成（to_kerchunk_refs）以及一键将虚拟数据集事务性提交至 Earthmover Icechunk 版本化存储库。',
+        whatEn: 'Parallel multi-file manifest extraction (scan_manifests_parallel), Kerchunk v1 reference generation (to_kerchunk_refs), and transactional Icechunk commits.',
+        mathZh: '使用 Rayon 并发提取上千个历史 NetCDF 块偏移，避免逐文件串行扫描瓶颈。',
+        mathEn: 'Parallelizes chunk offset extraction across multi-file archives without reading payload bytes.',
+        upstream: 'src/netcdfrust/manifest.py',
+        rust: 'src/netcdfrust/manifest.py · rust/netcdf-reader/src/manifest.rs',
+        api: 'chunk_manifest, scan_manifests_parallel, to_kerchunk_refs, commit_to_icechunk',
+        code: 'refs = ncr.to_kerchunk_refs("day1.nc", url="https://example.org/day1.nc", include_attrs=True)\n# ncr.commit_to_icechunk(vds, icechunk_repo, branch="main")',
+        keywords: 'Kerchunk Icechunk chunk_manifest scan_manifests_parallel manifest'
+      },
+      {
+        id: 'feat_cf_check', zone: 'z3', r: 4, c: 0, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: 'CF-1.12 合规校验与 SARIF 输出',
+        titleEn: 'CF-1.12 Compliance & SARIF Validation',
+        shortTag: 'cf-check · validate · Coord Monotonicity',
+        whatZh: '内建 CF-1.12 约定静态/结构检查器（输出终端报告或 GitHub Code Scanning SARIF），并支持严格维度协调性、坐标单调性与无坏块结构验证。',
+        whatEn: 'Built-in CF-1.12 compliance checker (SARIF & text output) paired with structural integrity and coordinate monotonicity validation.',
+        mathZh: '检查标准名/单位、grid_mapping 引用的坐标变量存在性以及经纬/时间轴严格单调不重复性。',
+        mathEn: 'Validates CF attributes, grid_mapping targets, and strict coordinate monotonicity.',
+        upstream: 'rust/netcdf-ops/src/{cf_check,validate}.rs',
+        rust: 'rust/netcdf-ops/src/{cf_check,validate}.rs',
+        api: 'validate_netcdf("packed.nc", cf_version="1.12", check_coord_monotonic=True)',
+        code: 'health = ncr.validate_netcdf("packed.nc", cf_version="1.12", check_coord_monotonic=True)\n# CLI: netcdfx cf-check sample.nc --cf-version 1.12 --format sarif',
+        keywords: 'CF-1.12 cf-check validate SARIF monotonicity validate_netcdf'
+      },
+      {
+        id: 'feat_recover_scan', zone: 'z3', r: 4, c: 1, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '损坏文件扫描与抢救恢复 (scan / recover)',
+        titleEn: 'Corruption Scan & Salvage Recovery',
+        shortTag: 'salvaged.nc · damage.json · Fault Isolation',
+        whatZh: '针对传输截断或局部坏扇区的 NetCDF/HDF5 文件：scan 定位损坏块并导出 JSON 损伤报告；recover 隔离坏块并以 _FillValue 填充同时无损抢救其余全部完好数据变量。',
+        whatEn: 'Scans truncated or partially corrupted NetCDF/HDF5 files into structured damage reports and salvages intact chunks/variables into a clean recovered archive.',
+        mathZh: '逐块验证压缩帧与 Fletcher32 校验和，遇到局部解码异常不崩溃，记录精确坐标切片后继续抢救。',
+        mathEn: 'Isolates corrupt chunk frames/checksum failures per chunk key and fills damaged tiles with _FillValue.',
+        upstream: 'rust/netcdf-ops/src/recover.rs',
+        rust: 'rust/netcdf-ops/src/recover.rs',
+        api: 'scan_netcdf, recover_netcdf · CLI: netcdfx scan / netcdfx recover',
+        code: 'netcdfx scan suspect.nc --untrusted --json\nnetcdfx recover damaged.nc -o salvaged.nc --report damage.json',
+        keywords: 'scan recover salvage corruption damage report resilient'
+      },
+      {
+        id: 'feat_trace_telemetry', zone: 'z3', r: 5, c: 0, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: 'Chrome-Trace I/O 遥测追踪 (trace_io)',
+        titleEn: 'Chrome-Trace I/O Telemetry (trace_io)',
+        shortTag: 'io.jsonl · Perfetto · Read Amplification Audit',
+        whatZh: '细粒度记录每次打开、元数据分析、范围读取、块解压耗时与字节放大倍数，支持 Python context manager 摘要统计及导出兼容 Chrome / Perfetto 的 JSONL 时间线。',
+        whatEn: 'Records per-stage open, metadata parse, byte-range read, and chunk decode timings into summary metrics or Chrome/Perfetto JSONL timelines.',
+        mathZh: '零侵入式内部遥测挂钩，精确定位 HDD/对象存储上的小块随机读放大瓶颈。',
+        mathEn: 'Low-overhead span instrumentation exposing read amplification and filter decode hotspots.',
+        upstream: 'rust/netcdf-ops/src/trace.rs',
+        rust: 'rust/netcdf-ops/src/trace.rs · src/netcdfrust/diagnostics.py',
+        api: 'with ncr.trace_io("summary") as tr: · CLI: netcdfx trace --chrome-trace io.jsonl',
+        code: 'with ncr.trace_io("summary") as tr:\n    _ = ncr.open_dataset("packed.nc")\nprint(tr.report())',
+        keywords: 'trace_io telemetry chrome-trace Perfetto io.jsonl'
+      },
+      {
+        id: 'feat_iceberg_geoparquet', zone: 'z3', r: 5, c: 1, span: 1,
+        status: 'candidate', origin: 'lakehouse_io',
+        titleZh: 'STAC / Iceberg 时空目录联邦探索',
+        titleEn: 'STAC / Iceberg Spatio-Temporal Federation',
+        shortTag: 'Explorable · Spatio-Temporal Asset Indexing',
+        whatZh: '探索将 NetcdfCatalog 与 GeoParquet/STAC 资产清单一键导出打通，直接生成标准 STAC Item/Collection 供时空数据湖检索。',
+        whatEn: 'Explorable federation bridging NetcdfCatalog metadata directly into STAC Item collections and Iceberg metadata tables.',
+        mathZh: '基于 CF 边界坐标与时间范围直出符合 STAC v1.0 规范的时空边界 JSON。',
+        mathEn: 'Projects CF coordinate bounds and time intervals into STAC v1.0 spatial/temporal extents.',
+        upstream: 'Explorable candidate · builds on NetcdfCatalog',
+        rust: 'Candidate adapter above src/netcdfrust/catalog.py',
+        api: 'Proposed: NetcdfCatalog.to_stac_collection()',
+        code: '# Proposed future extension:\n# stac = cat.to_stac_collection()',
+        keywords: 'STAC Iceberg GeoParquet catalog candidate explorable'
+      },
+
+      // ===================== Z4: Zero-Copy Analytics & Tensor Bridges =====================
+      {
+        id: 'bridge_arrow', zone: 'z4', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: '零拷贝 Arrow C Data / Stream 桥接',
+        titleEn: 'Zero-Copy Arrow C Data & Stream Bridge',
+        shortTag: '__arrow_c_stream__ · BBox & Time Pushdown',
+        whatZh: '直接导出符合 Arrow C Data / C Stream 协议（__arrow_c_schema__ / __arrow_c_stream__）的有界内存记录批流，支持空间经纬度框（bbox）与时间区间（time_range）下推过滤。',
+        whatEn: 'Streams bounded-memory Arrow C Stream / C Data capsules (__arrow_c_stream__) with spatial bbox and time_range predicate pushdown.',
+        mathZh: '按 max_mem_bytes 分片将多维栅格展开为列式 RecordBatch，零冗余中间副本移交 PyArrow/Polars/DuckDB。',
+        mathEn: 'Emits bounded-memory columnar RecordBatches directly over the Arrow C Stream capsule protocol.',
+        upstream: 'Apache Arrow C Data/Stream ABI · src/netcdfrust/dataframe.py',
+        rust: 'src/netcdfrust/dataframe.py · rust/netcdf-rust-py',
+        api: 'to_arrow_stream(..., max_mem_bytes=...), to_arrow_table(...)',
+        code: 'stream = ncr.to_arrow_stream("sample.nc", variables=["t2m"], bbox=(100.0, 20.0, 130.0, 45.0), max_mem_bytes=256 * 1024 * 1024)',
+        keywords: 'Arrow C Stream C Data __arrow_c_stream__ to_arrow_stream to_arrow_table bbox'
+      },
+      {
+        id: 'bridge_parquet', zone: 'z4', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: '流式原子 Parquet / GeoParquet 导出',
+        titleEn: 'Streaming Atomic Parquet & GeoParquet',
+        shortTag: 'to_parquet · Zstd · Zero Full-Table RAM',
+        whatZh: '以恒定有界内存将任意 NetCDF 多维或离散站点文件原子流式写入列式 Parquet / GeoParquet（支持 Zstd 压缩与 bbox 裁剪），永不将整表物化到内存。',
+        whatEn: 'Streams NetCDF gridded or DSG datasets atomically into Zstd-compressed Parquet / GeoParquet without ever materializing the full table in memory.',
+        mathZh: '基于 Arrow 流式分批消费器逐 RowGroup 压缩写入临时文件后原子重命名落地。',
+        mathEn: 'Consumes bounded RecordBatch streams RowGroup-by-RowGroup into an atomic target Parquet file.',
+        upstream: 'src/netcdfrust/dataframe.py · CLI export-parquet',
+        rust: 'src/netcdfrust/dataframe.py · rust/netcdf-ops',
+        api: 'to_parquet("in.nc", "out.parquet", compression="zstd", bbox=...)',
+        code: 'report = ncr.to_parquet("sample.nc", "sample.parquet", variables=["t2m"], compression="zstd")',
+        keywords: 'Parquet GeoParquet to_parquet export-parquet Zstd streaming'
+      },
+      {
+        id: 'bridge_polars_duckdb', zone: 'z4', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: 'Polars DataFrame 与 DuckDB 零拷贝 SQL',
+        titleEn: 'Polars DataFrame & DuckDB SQL Views',
+        shortTag: 'to_polars (DSG) · register_duckdb SQL',
+        whatZh: '直接将站点/观测离散采样（DSG）或网格变量导入 Polars DataFrame，或在 DuckDB 中将通配符多文件 NetCDF 归档注册为零拷贝 SQL 虚拟视图执行聚合查询。',
+        whatEn: 'Ingests DSG/gridded NetCDF variables into Polars DataFrames (to_polars) and registers multi-file NetCDF globs as zero-copy DuckDB SQL views (register_duckdb).',
+        mathZh: '通过 Arrow Stream 零拷贝通道直喂 DuckDB 执行引擎，实现标准 SQL GROUP BY / 空间滤波。',
+        mathEn: 'Feeds Arrow C Stream batches directly into DuckDB virtual tables and Polars zero-copy constructors.',
+        upstream: 'src/netcdfrust/dataframe.py',
+        rust: 'src/netcdfrust/dataframe.py',
+        api: 'to_polars("stations.nc", mode="dsg"), register_duckdb(conn, "tbl", "runs/*.nc")',
+        code: 'df = ncr.to_polars("stations.nc", mode="dsg")\nncr.register_duckdb(conn, "sample", "runs/sample_*.nc", variables=["t2m"])',
+        keywords: 'Polars DuckDB SQL to_polars register_duckdb DSG'
+      },
+      {
+        id: 'bridge_dlpack', zone: 'z4', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: 'DLPack v1.0 & PEP 3118 零拷贝 CPU 张量',
+        titleEn: 'DLPack v1.0 & PEP 3118 CPU Tensors',
+        shortTag: 'read_tensor · read_dlpack · PyTorch / JAX',
+        whatZh: '面向 AI 气象大模型训练管线：将解码后的 NetCDF 物理数组直接封装为标准 DLPack v1.0 / PEP 3118 只读 CPU 张量胶囊，零拷贝移交 PyTorch、JAX、CuPy 或 NumPy。',
+        whatEn: 'Exports decoded NetCDF arrays directly as DLPack v1.0 / PEP 3118 CPU tensor capsules for zero-copy ingestion by PyTorch, JAX, CuPy, and NumPy.',
+        mathZh: '由 Rust 持有缓冲所有权并通过 DLManagedTensorVersioned 析构回调精确回收内存。',
+        mathEn: 'Rust-owned aligned buffers transfer across FFI via DLManagedTensorVersioned capsules with deterministic drop deleters.',
+        upstream: 'DLPack v1.0 Spec · src/netcdfrust/dlpack.py',
+        rust: 'src/netcdfrust/dlpack.py · rust/netcdf-rust-py/src/dlpack.rs',
+        api: 'read_tensor(ds, "t2m"), to_dlpack_capsule(tensor), read_dlpack(ds, "t2m")',
+        code: 'with ncr.open("sample.nc") as ds:\n    tensor = ncr.read_tensor(ds, "t2m", order="C", read_only=True)\n    cap = ncr.to_dlpack_capsule(tensor)',
+        keywords: 'DLPack v1.0 PEP 3118 tensor PyTorch JAX read_tensor read_dlpack to_dlpack_capsule'
+      },
+
+      // ===================== Z5: Python Bindings, xarray & Compat Layer =====================
+      {
+        id: 'crate_py_bindings', zone: 'z5', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: 'netcdf-rust-py PyO3 & 3.14t 扩展 Crate',
+        titleEn: 'netcdf-rust-py PyO3 (_netcdfrust_rs)',
+        shortTag: 'rust/netcdf-rust-py · GIL-Free · Py 3.10–3.15 + 3.14t',
+        whatZh: '单一自包含 ~5.61 MiB 二进制扩展模块（_netcdfrust_rs），全面释放 Python GIL 执行繁重 I/O 与解压，并原生发布支持无 GIL 自由线程 Python 3.14t 的跨平台预编译 Wheel。',
+        whatEn: 'Single ~5.61 MiB PyO3 cdylib (_netcdfrust_rs) releasing the GIL for heavy I/O/decoding, shipping prebuilt wheels for Linux, macOS, and Windows across Python 3.10–3.15 & free-threaded 3.14t.',
+        mathZh: '冷端非核 crate 采用 opt-level="z" 与单态化提炼压缩体积，热路径计算与编码 crate 保持 opt-level=3 与 thin LTO。',
+        mathEn: 'Cold glue crates compile at opt-level="z" while compute/codec crates stay at opt-level=3 under [profile.dist].',
+        upstream: 'Workspace crate #13 (rust/netcdf-rust-py)',
+        rust: 'rust/netcdf-rust-py/src/',
+        api: 'netcdfrust._netcdfrust_rs · [profile.dist] ~5.61 MiB wheel',
+        code: 'import netcdfx as ncr\nprint(ncr.doctor()["python"])',
+        keywords: 'netcdf-rust-py crate PyO3 _netcdfrust_rs GIL-free 3.14t wheel 5.61 MiB'
+      },
+      {
+        id: 'py_lazy_netcdfx', zone: 'z5', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: 'import netcdfx 别名 · 惰性导入 & PEP 561',
+        titleEn: 'import netcdfx Alias, Lazy PEP 562 & PEP 561',
+        shortTag: '44.9 ms Import · py.typed · .pyi Stubs',
+        whatZh: '提供与 netcdfrust 1:1 等价的简洁别名 import netcdfx；通过 PEP 562 __getattr__ 实现严格惰性解析，裸导入仅 ~44.9 ms 且绝不急切加载 NumPy/xarray，同时附带完整 PEP 561 .pyi 存根。',
+        whatEn: 'Concise import netcdfx alias with strict PEP 562 lazy loading (~44.9 ms import with zero eager NumPy/xarray loads) and full PEP 561 py.typed + _netcdfrust_rs.pyi stubs.',
+        mathZh: '通过延迟解析重型分析模块（xarray_plugin / mfdataset / dataframe / dlpack），确保 CLI --version 与 doctor() 毫秒级响应。',
+        mathEn: 'Defers heavy optional submodules until accessed via __getattr__ while preserving full static type-checker visibility.',
+        upstream: 'src/netcdfrust/__init__.py · src/netcdfx/',
+        rust: 'src/netcdfrust/{__init__.py,py.typed,_netcdfrust_rs.pyi}',
+        api: 'import netcdfx as ncr / import netcdfrust as ncr',
+        code: 'import netcdfx as ncr  # 44.9 ms cold import, zero NumPy/xarray loaded\ndiag = ncr.doctor()',
+        keywords: 'netcdfx alias PEP 562 lazy import 44.9 ms PEP 561 py.typed pyi'
+      },
+      {
+        id: 'py_xarray_backend', zone: 'z5', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: 'xarray 原生后端 & 并行 open_mfdataset',
+        titleEn: 'xarray Backend & Parallel open_mfdataset',
+        shortTag: 'engine="netcdf-rust" · netcdfrust · netcdfx',
+        whatZh: '通过 xarray.backends entrypoints 自动注册 engine="netcdf-rust"（兼容 "netcdfrust" 与 "netcdfx"），并与受 StorageMedium 保护的高并发 open_mfdataset 无缝集成。',
+        whatEn: 'Auto-registered xarray BackendEntrypoint for engine="netcdf-rust" ("netcdfrust" / "netcdfx") plus StorageMedium-aware parallel open_mfdataset.',
+        mathZh: 'xarray BackendArray 通过惰性只读索引直接向 Rust hdf5-reader/netcdf-reader 下发切片，完美适配 Dask chunking。',
+        mathEn: 'BackendArray forwards orthogonal/slice indexing directly to Rust positional readers without eager full-array materialization.',
+        upstream: 'src/netcdfrust/xarray_plugin.py · mfdataset.py',
+        rust: 'src/netcdfrust/{xarray_plugin,mfdataset,time_decode}.py',
+        api: 'xr.open_dataset(..., engine="netcdf-rust"), ncr.open_mfdataset(...)',
+        code: 'with xr.open_dataset("sample.nc", engine="netcdf-rust") as ds:\n    t2m = ds["t2m"].isel(time=slice(0, 12)).load()',
+        keywords: 'xarray BackendEntrypoint engine netcdf-rust open_mfdataset Dask'
+      },
+      {
+        id: 'py_datatree', zone: 'z5', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: '分层 DataTree & Dask HLG 图融合',
+        titleEn: 'Hierarchical DataTree & Dask HLG Fusion',
+        shortTag: 'open_datatree · open_mfdatatree · group_policy',
+        whatZh: '原生支持嵌套多组 HDF5 / NetCDF-4 的 open_datatree 与多文件 open_mfdatatree（支持 strict/union 组策略与可选 Dask HLG 任务图合并，大幅消除千文件调度图膨胀）。',
+        whatEn: 'Native hierarchical open_datatree and multi-file open_mfdatatree supporting strict/union group policies and coalesced Dask HLG fusion.',
+        mathZh: '将同路径叶节点跨文件组合成合并 Dask HLG 图层，避免大量零碎小图节点拖垮 Dask 调度器。',
+        mathEn: 'Coalesces matching DataTree group nodes across multi-file globs into fused Dask HighLevelGraph layers.',
+        upstream: 'src/netcdfrust/mfdatatree.py',
+        rust: 'src/netcdfrust/mfdatatree.py · xarray_plugin.py',
+        api: 'open_datatree, open_mfdatatree(..., group_policy="strict", dask_fusion=True)',
+        code: 'tree = ncr.open_mfdatatree("runs/swath_*.nc", group_policy="strict", dask_fusion=True, chunks={"time": 4})',
+        keywords: 'DataTree open_datatree open_mfdatatree Dask HLG fusion group_policy'
+      },
+      {
+        id: 'py_compat_nc4', zone: 'z5', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: 'netCDF4 兼容 API (Dataset / Group / MFDataset)',
+        titleEn: 'netCDF4 Compat API (Dataset / MFDataset)',
+        shortTag: 'Dataset · Group · MFDataset · num2date/date2num',
+        whatZh: '面向存量气象/海洋脚本的零门槛平移接口：1:1 复刻 netCDF4-python 的 Dataset、Group、MFDataset、createDimension/createVariable、UDT 创建及 num2date/date2num 工具。',
+        whatEn: 'Drop-in netCDF4-python compat layer exposing Dataset, Group, MFDataset, UDT builders, set_fill_off(), and CF time helpers.',
+        mathZh: '内部状态直接映射至纯 Rust 读写生命周期管理器，兼顾旧脚本零改造与纯 Rust 零 C 收益。',
+        mathEn: 'Delegates compat Dataset mutations and slice indexing directly to pure-Rust writer and reader sessions.',
+        upstream: 'src/netcdfrust/compat.py',
+        rust: 'src/netcdfrust/{compat,dataset,session,time_decode}.py',
+        api: 'Dataset, Group, MFDataset, num2date, date2num, chartostring, stringtoarr',
+        code: 'with ncr.Dataset("sim.nc", "w", format="NETCDF4") as nc:\n    nc.createDimension("time", None)',
+        keywords: 'compat netCDF4 Dataset Group MFDataset num2date date2num chartostring'
+      },
+      {
+        id: 'py_write_api', zone: 'z5', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'python_ecosystem',
+        titleZh: '统一写出接口 (to_netcdf / to_bytes)',
+        titleEn: 'Unified Write API (to_netcdf / to_bytes)',
+        shortTag: 'xarray/DataTree/dict · cloud_optimized · ZFP/Zstd',
+        whatZh: '直接接收 xarray Dataset、DataTree 或纯 Python 字典写出 CDF-1/2/5、NETCDF4 与内存字节流，支持云优化 1 MiB 分页分配及全 14 种压缩编解码器。',
+        whatEn: 'Accepts xarray Dataset, DataTree, or dict payloads to write CDF-1/2/5, NETCDF4, and in-memory bytes with cloud_optimized=True and all 14 codecs.',
+        mathZh: '自动提取变量 encoding 与坐标属性并委派 netcdf-writer 执行分块流式写入。',
+        mathEn: 'Normalizes encoding dicts, CF attributes, and chunk layouts into streaming netcdf-writer pipelines.',
+        upstream: 'src/netcdfrust/write.py',
+        rust: 'src/netcdfrust/write.py · rust/netcdf-writer',
+        api: 'to_netcdf, to_bytes',
+        code: 'ncr.to_netcdf(ds, "out.nc", format="NETCDF4", encoding={"t2m": {"compression": "zstd", "complevel": 3}})',
+        keywords: 'to_netcdf to_bytes write encoding cloud_optimized'
+      },
+
+      // ===================== Z6: 20-Command Pure-Rust CLI & Doctor =====================
+      {
+        id: 'cli_inspect', zone: 'z6', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '检视与 CDL CLI (info/stats/dump/gen/diff)',
+        titleEn: 'Inspect & CDL CLI (info / stats / dump / gen / diff)',
+        shortTag: '5 Commands · ncdump/ncgen/diff Parity',
+        whatZh: '零子进程替代传统 C 工具：info 概要检视、stats 变量统计（--json）、dump（CDL/NcML/JSON）、gen（CDL 编译）与 diff（数值容差及统计对比）。',
+        whatEn: 'Five core CLI commands replacing C ncdump/ncgen/diff: info, stats, dump, gen, and numeric/structural diff.',
+        mathZh: '直接运行原生编译二进制入口，免除 Python/xarray 启动等待。',
+        mathEn: 'Executes in native Rust directly on file metadata and chunks without Python array overhead.',
+        upstream: '20-command CLI (group 1/5)',
+        rust: 'src/netcdfrust/cli.py · rust/netcdf-cdl · rust/netcdf-reader',
+        api: 'netcdfx info | stats | dump | gen | diff',
+        code: 'netcdfx info sample.nc --values\nnetcdfx diff left.nc right.nc --atol 1e-6 --stats',
+        keywords: 'CLI info stats dump gen diff ncdump ncgen'
+      },
+      {
+        id: 'cli_validate', zone: 'z6', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '校验与抢救 CLI (cf-check/validate/scan/recover)',
+        titleEn: 'Audit & Recovery CLI (cf-check/validate/scan/recover)',
+        shortTag: '4 Commands · SARIF · --untrusted · Salvage',
+        whatZh: '面向 CI 与数据归档质检的四条命令：cf-check 输出 CF-1.12 SARIF 报告、validate 严格结构与单调校验、scan（支持 --untrusted）损伤定位与 recover 坏块抢救。',
+        whatEn: 'Four quality & safety CLI commands: cf-check (SARIF), validate (--strict), scan (--untrusted), and recover.',
+        mathZh: '支持将 SecurityLimits 沙箱阈值作为 CLI 标志透传（--max-chunk-bytes 等）。',
+        mathEn: 'Exposes SecurityLimits parameters directly as CLI flags for untrusted file triage.',
+        upstream: '20-command CLI (group 2/5)',
+        rust: 'rust/netcdf-ops/src/{cf_check,validate,recover}.rs',
+        api: 'netcdfx cf-check | validate | scan | recover',
+        code: 'netcdfx cf-check sample.nc --cf-version 1.12 --format sarif\nnetcdfx scan suspect.nc --untrusted --json',
+        keywords: 'CLI cf-check validate scan recover untrusted SARIF'
+      },
+      {
+        id: 'cli_transform', zone: 'z6', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '转码与重构 CLI (copy/repack/cat/subset/convert/rechunk)',
+        titleEn: 'Transform CLI (copy/repack/cat/subset/convert/rechunk)',
+        shortTag: '6 Commands · nccopy/ncrcat/ncks Parity',
+        whatZh: '六条重磅数据重构命令：copy、多线程 repack、沿时间拼接 cat、维度切片 subset、格式升级 convert 与有界内存流式 rechunk。',
+        whatEn: 'Six data transformation commands replacing nccopy/ncrcat/ncks: copy, repack (--jobs), cat, subset, convert, and memory-bounded rechunk.',
+        mathZh: '结合 Rayon 并行与 netcdf-planner 波前控制，单命令完成 GB 级 NetCDF 转压缩与重分块。',
+        mathEn: 'Combines Rayon chunk compression with bounded wavefront rechunking.',
+        upstream: '20-command CLI (group 3/5)',
+        rust: 'rust/netcdf-ops/src/',
+        api: 'netcdfx copy | repack | cat | subset | convert | rechunk',
+        code: 'netcdfx repack in.nc -o packed.nc -k nc4 -c 16,64,64 -d 4 -s --jobs 4\nnetcdfx rechunk in.nc -o out.nc -c 1,128,128 --max-mem 1073741824',
+        keywords: 'CLI copy repack cat subset convert rechunk nccopy'
+      },
+      {
+        id: 'cli_analytics', zone: 'z6', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '湖仓与遥测 CLI (export-parquet/catalog/trace)',
+        titleEn: 'Lakehouse & Trace CLI (export-parquet/catalog/trace)',
+        shortTag: '3 Commands · Parquet · SQLite · Chrome Trace',
+        whatZh: '三条现代数据工程 CLI：export-parquet（支持 --bbox 与 Zstd）、catalog（build/query 本地 SQLite 目录）与 trace（生成 --chrome-trace Perfetto 时间线）。',
+        whatEn: 'Three modern data-engineering commands: export-parquet (--bbox), catalog (build/query), and trace (--chrome-trace).',
+        mathZh: '直接复用流式 Arrow/Parquet 导出管线与 WAL SQLite 引擎。',
+        mathEn: 'Drives streaming Parquet export, SQLite WAL catalog indexing, and I/O span tracing from the shell.',
+        upstream: '20-command CLI (group 4/5)',
+        rust: 'src/netcdfrust/cli.py · rust/netcdf-ops',
+        api: 'netcdfx export-parquet | catalog | trace',
+        code: 'netcdfx export-parquet sample.nc -o sample.parquet --compression zstd\nnetcdfx catalog build catalog.sqlite runs/',
+        keywords: 'CLI export-parquet catalog trace chrome-trace'
+      },
+      {
+        id: 'cli_doctor', zone: 'z6', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '自检与能力 CLI (doctor / capabilities)',
+        titleEn: 'Diagnostics CLI (doctor / capabilities)',
+        shortTag: '2 Commands · ldd/otool Zero-C · NUMA/cgroup',
+        whatZh: '毫秒级运行环境审计：doctor 检查 _netcdfrust_rs 动态库零 libnetcdf/libhdf5 链接、CPU/NUMA/cgroup 与 GIL 状态；capabilities 列出所有 14 种滤镜与格式支持矩阵。',
+        whatEn: 'Zero-NumPy runtime diagnostics: doctor() audits zero-C linkage via ldd/otool, CPU/NUMA/cgroup RAM, and GIL state; capabilities reports all 14 filters.',
+        mathZh: '在 Linux 调用 ldd、macOS 调用 otool -L 进行二进制级依赖白名单审计，确保零 C 污染。',
+        mathEn: 'Inspects shared library linkage via ldd/otool and reports active ResourceBudget and registered codecs.',
+        upstream: 'docs/doctor.md · 20-command CLI (group 5/5)',
+        rust: 'src/netcdfrust/diagnostics.py · src/netcdfrust/cli.py',
+        api: 'netcdfx doctor --json · netcdfx capabilities --json · ncr.doctor()',
+        code: 'netcdfx capabilities --json && netcdfx doctor --json',
+        keywords: 'CLI doctor capabilities ldd otool zero-C NUMA cgroup'
+      },
+      {
+        id: 'cli_dual_alias', zone: 'z6', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '双入口命令: netcdf-rust 与 netcdfx',
+        titleEn: 'Dual CLI Entrypoints: netcdf-rust & netcdfx',
+        shortTag: '20 Subcommands · Zero-Subprocess Dispatch',
+        whatZh: '安装 wheel 后同时注册 `netcdf-rust` 与简洁别名 `netcdfx` 两大控制台入口，共享全部 20 条子命令与 --version 惰性快速路径（不加载 NumPy/xarray）。',
+        whatEn: 'Installs both `netcdf-rust` and concise `netcdfx` console scripts sharing all 20 subcommands and fast lazy --version startup.',
+        mathZh: '所有 20 条子命令均直接调度至 Rust/Python 最小入口，杜绝外部 C 子进程派生。',
+        mathEn: 'Dispatches all 20 commands in-process without spawning external ncdump/nccopy/nco subprocesses.',
+        upstream: 'pyproject.toml [project.scripts] · src/netcdfrust/cli.py',
+        rust: 'src/netcdfrust/cli.py',
+        api: 'netcdf-rust <subcmd> / netcdfx <subcmd>',
+        code: 'netcdfx --version\nnetcdf-rust --help',
+        keywords: 'netcdf-rust netcdfx CLI dual entrypoint 20 subcommands'
+      },
+      {
+        id: 'cli_tui_watch', zone: 'z6', r: 3, c: 0, span: 1,
+        status: 'candidate', origin: 'cli_oracle',
+        titleZh: 'SWMR 实时流监控 TUI 探索',
+        titleEn: 'Live SWMR & Chunk TUI Inspector',
+        shortTag: 'Explorable · Terminal Live Tail',
+        whatZh: '探索在终端交互式 TUI 中实时跟踪正在通过 SWMR 写入的模拟输出维度增长、块压缩比与 StorageMedium 吞吐曲线。',
+        whatEn: 'Explorable terminal UI tailing live SWMR dataset appends, per-chunk compression ratios, and StorageMedium throughput.',
+        mathZh: '复用 SWMR 只读元数据轮询与 trace_io 统计流。',
+        mathEn: 'Polls SWMR metadata headers and live trace_io metrics at bounded intervals.',
+        upstream: 'Explorable candidate · builds on SWMR & trace_io',
+        rust: 'Candidate subcommand in src/netcdfrust/cli.py',
+        api: 'Proposed: netcdfx watch sim_swmr.nc',
+        code: '# Proposed future CLI subcommand:\n# netcdfx watch sim_swmr.nc',
+        keywords: 'TUI watch SWMR live tail candidate explorable'
+      },
+      {
+        id: 'cli_nco_arith', zone: 'z6', r: 3, c: 1, span: 1,
+        status: 'candidate', origin: 'cli_oracle',
+        titleZh: '多文件集合算术 CLI (ncra / ncdiff) 探索',
+        titleEn: 'Multi-File Ensemble Arithmetic CLI',
+        shortTag: 'Explorable · Streaming Mean / Anomaly',
+        whatZh: '探索在纯 Rust CLI 中直接增加基于 netcdf-planner 波前规划的流式集合平均与差值算子（ncra / ncbo 对标），免手写 Python 脚本。',
+        whatEn: 'Explorable streaming ensemble mean/anomaly CLI operators (ncra/ncbo parity) powered by netcdf-planner wavefronts.',
+        mathZh: '采用在线 Welford 均值与差值累加器，保证多百文件集合平均保持 O(1) 峰值内存。',
+        mathEn: 'Uses single-pass streaming accumulators for O(1) memory multi-file reductions.',
+        upstream: 'Explorable candidate · builds on netcdf-ops & netcdf-planner',
+        rust: 'Candidate subcommand in rust/netcdf-ops',
+        api: 'Proposed: netcdfx ensemble-mean runs/*.nc -o clim.nc',
+        code: '# Proposed future CLI subcommand:\n# netcdfx ensemble-mean runs/model_*.nc -o clim.nc',
+        keywords: 'ncra ncbo ensemble arithmetic CLI candidate explorable'
+      }
+    ];
+
+    var EDGES = [
+      // Z0 Foundations -> Core & Engines
+      { from: 'crate_io_guard', to: 'feat_storage_medium', kind: 'core' },
+      { from: 'feat_storage_medium', to: 'feat_storage_modes', kind: 'core' },
+      { from: 'feat_storage_medium', to: 'crate_hdf5_reader', kind: 'core' },
+      { from: 'crate_planner', to: 'crate_netcdf_ops', kind: 'core' },
+      { from: 'crate_planner', to: 'bridge_arrow', kind: 'core' },
+      { from: 'feat_security_limits', to: 'crate_hdf5_core', kind: 'core' },
+      { from: 'feat_security_limits', to: 'crate_netcdf_reader', kind: 'core' },
+      { from: 'feat_catalog', to: 'cli_analytics', kind: 'core' },
+      { from: 'feat_catalog', to: 'feat_iceberg_geoparquet', kind: 'planned' },
+
+      // Z1 Core & Codecs -> Z2 Engines
+      { from: 'crate_hdf5_core', to: 'crate_hdf5_reader', kind: 'core' },
+      { from: 'crate_hdf5_core', to: 'crate_hdf5_writer', kind: 'core' },
+      { from: 'crate_netcdf_core', to: 'crate_netcdf_reader', kind: 'core' },
+      { from: 'crate_netcdf_core', to: 'crate_netcdf_writer', kind: 'core' },
+      { from: 'codec_core', to: 'crate_hdf5_reader', kind: 'core' },
+      { from: 'codec_modern', to: 'crate_hdf5_reader', kind: 'core' },
+      { from: 'codec_blosc', to: 'crate_hdf5_reader', kind: 'core' },
+      { from: 'codec_legacy', to: 'crate_hdf5_reader', kind: 'core' },
+      { from: 'codec_lossy', to: 'crate_hdf5_writer', kind: 'core' },
+      { from: 'codec_fp16_quant', to: 'crate_netcdf_writer', kind: 'core' },
+
+      // Z2 Engines -> Formats, Python, Oracle & Candidates
+      { from: 'crate_hdf5_reader', to: 'crate_netcdf_reader', kind: 'core' },
+      { from: 'crate_hdf5_writer', to: 'crate_netcdf_writer', kind: 'core' },
+      { from: 'crate_netcdf_reader', to: 'feat_nc3_formats', kind: 'core' },
+      { from: 'crate_hdf5_writer', to: 'feat_vfd_swmr', kind: 'core' },
+      { from: 'crate_hdf5_core', to: 'feat_udts', kind: 'core' },
+      { from: 'crate_netcdf_reader', to: 'feat_oracle_parity', kind: 'core' },
+      { from: 'crate_netcdf_writer', to: 'feat_oracle_parity', kind: 'core' },
+      { from: 'crate_netcdf_writer', to: 'crate_c_abi', kind: 'core' },
+      { from: 'crate_hdf5_reader', to: 'feat_gpu_rdma', kind: 'planned' },
+      { from: 'feat_storage_medium', to: 'feat_async_io_uring', kind: 'planned' },
+
+      // Z3 Ops, CDL, NCZarr, DAP, Lakehouse
+      { from: 'crate_netcdf_reader', to: 'crate_netcdf_ops', kind: 'core' },
+      { from: 'crate_netcdf_writer', to: 'crate_netcdf_ops', kind: 'core' },
+      { from: 'crate_netcdf_core', to: 'crate_netcdf_cdl', kind: 'core' },
+      { from: 'crate_hdf5_core', to: 'crate_netcdf_nczarr', kind: 'core' },
+      { from: 'crate_netcdf_reader', to: 'crate_netcdf_dap', kind: 'core' },
+      { from: 'feat_cloud_range', to: 'crate_netcdf_reader', kind: 'core' },
+      { from: 'feat_archives', to: 'crate_netcdf_reader', kind: 'core' },
+      { from: 'crate_netcdf_nczarr', to: 'feat_virtualizarr', kind: 'core' },
+      { from: 'feat_cloud_range', to: 'feat_kerchunk_icechunk', kind: 'core' },
+      { from: 'feat_virtualizarr', to: 'feat_kerchunk_icechunk', kind: 'core' },
+      { from: 'crate_netcdf_ops', to: 'feat_cf_check', kind: 'core' },
+      { from: 'crate_netcdf_ops', to: 'feat_recover_scan', kind: 'core' },
+      { from: 'crate_netcdf_ops', to: 'feat_trace_telemetry', kind: 'core' },
+
+      // Z4 Bridges
+      { from: 'crate_netcdf_reader', to: 'bridge_arrow', kind: 'core' },
+      { from: 'bridge_arrow', to: 'bridge_parquet', kind: 'core' },
+      { from: 'bridge_arrow', to: 'bridge_polars_duckdb', kind: 'core' },
+      { from: 'crate_netcdf_reader', to: 'bridge_dlpack', kind: 'core' },
+      { from: 'bridge_dlpack', to: 'feat_gpu_rdma', kind: 'planned' },
+
+      // Z5 Python Bindings
+      { from: 'crate_netcdf_reader', to: 'crate_py_bindings', kind: 'core' },
+      { from: 'crate_netcdf_writer', to: 'crate_py_bindings', kind: 'core' },
+      { from: 'crate_py_bindings', to: 'py_lazy_netcdfx', kind: 'core' },
+      { from: 'py_lazy_netcdfx', to: 'py_xarray_backend', kind: 'core' },
+      { from: 'py_xarray_backend', to: 'py_datatree', kind: 'core' },
+      { from: 'py_lazy_netcdfx', to: 'py_compat_nc4', kind: 'core' },
+      { from: 'py_lazy_netcdfx', to: 'py_write_api', kind: 'core' },
+
+      // Z6 CLI
+      { from: 'crate_netcdf_cdl', to: 'cli_inspect', kind: 'core' },
+      { from: 'feat_cf_check', to: 'cli_validate', kind: 'core' },
+      { from: 'feat_recover_scan', to: 'cli_validate', kind: 'core' },
+      { from: 'crate_netcdf_ops', to: 'cli_transform', kind: 'core' },
+      { from: 'bridge_parquet', to: 'cli_analytics', kind: 'core' },
+      { from: 'feat_trace_telemetry', to: 'cli_analytics', kind: 'core' },
+      { from: 'crate_py_bindings', to: 'cli_doctor', kind: 'core' },
+      { from: 'cli_doctor', to: 'cli_dual_alias', kind: 'core' },
+      { from: 'feat_vfd_swmr', to: 'cli_tui_watch', kind: 'planned' },
+      { from: 'crate_netcdf_ops', to: 'cli_nco_arith', kind: 'planned' }
+    ];
+
+    /* ========================================================================
+       State, Indexes & Layout Geometry
+       ======================================================================== */
+    var WORLD_W = 2212;
+    var WORLD_H = 1136;
+
+    function getSavedLang() {
+      try {
+        var stored = localStorage.getItem('netcdf-rust-atlas-lang') || localStorage.getItem('netcdf-rust-lang');
+        return stored === 'zh' ? 'zh' : 'en';
+      } catch (e) {
+        return 'en';
+      }
+    }
+
+    var state = {
+      lang: getSavedLang(),
+      theme: document.documentElement.getAttribute('data-theme') || 'light',
+      view: 'map',
+      statusFilter: 'all',
+      originFilter: 'all',
+      query: '',
+      selectedId: null,
+      hoveredId: null,
+      activeWingId: null,
+      matchIds: [],
+      matchCursor: 0,
+      wishlist: [],
+      tx: 24,
+      ty: 24,
+      scale: 0.62
+    };
+
+    try {
+      var savedWish = JSON.parse(localStorage.getItem('netcdf-rust-atlas-wishlist') || '[]');
+      if (Array.isArray(savedWish)) {
+        state.wishlist = savedWish;
+      }
+    } catch (e) {}
+
+    var zoneMap = {};
+    ZONES.forEach(function (z) { zoneMap[z.id] = z; });
+
+    var modMap = {};
+    var upstreamMap = {};
+    var downstreamMap = {};
+    MODULES.forEach(function (m) {
+      modMap[m.id] = m;
+      upstreamMap[m.id] = [];
+      downstreamMap[m.id] = [];
+    });
+
+    EDGES.forEach(function (e, idx) {
+      e.idx = idx;
+      if (downstreamMap[e.from]) downstreamMap[e.from].push(e.to);
+      if (upstreamMap[e.to]) upstreamMap[e.to].push(e.from);
+    });
+
+    state.wishlist = state.wishlist.filter(function (id) { return !!modMap[id]; });
+
+    var CARD_GAP_X = 16;
+    var CARD_GAP_Y = 12;
+    var WING_PAD_X = 20;
+    var WING_PAD_TOP = 56;
+
+    var nodeGeom = {};
+    MODULES.forEach(function (m) {
+      var z = zoneMap[m.zone];
+      var w = m.span === 2 ? (z.cardW * 2 + CARD_GAP_X) : z.cardW;
+      var h = z.cardH;
+      var x = z.x + WING_PAD_X + m.c * (z.cardW + CARD_GAP_X);
+      var y = z.y + WING_PAD_TOP + m.r * (z.cardH + CARD_GAP_Y);
+      nodeGeom[m.id] = { x: x, y: y, w: w, h: h, cx: x + w / 2, cy: y + h / 2 };
+    });
+
+    function t(key) {
+      var dict = I18N[state.lang] || I18N.en;
+      return dict[key] !== undefined ? dict[key] : key;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function modTitle(m) { return state.lang === 'zh' ? m.titleZh : m.titleEn; }
+    function modAltTitle(m) { return state.lang === 'zh' ? m.titleEn : m.titleZh; }
+    function zoneTitle(z) { return state.lang === 'zh' ? z.titleZh : z.titleEn; }
+
+    function statusLabel(st, compact) {
+      var meta = STATUS_META[st];
+      if (!meta) return st;
+      if (compact) return state.lang === 'zh' ? meta.shortZh : meta.shortEn;
+      return state.lang === 'zh' ? meta.zh : meta.en;
+    }
+
+    function originLabel(orig) {
+      var meta = ORIGIN_META[orig];
+      if (!meta) return orig;
+      return state.lang === 'zh' ? meta.zh : meta.en;
+    }
+
+    function isWishlisted(id) { return state.wishlist.indexOf(id) !== -1; }
+
+    function saveWishlist() {
+      try { localStorage.setItem('netcdf-rust-atlas-wishlist', JSON.stringify(state.wishlist)); } catch (e) {}
+    }
+
+    var toastTimer = 0;
+    function showToast(msg) {
+      var el = document.getElementById('toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add('is-show');
+      window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(function () { el.classList.remove('is-show'); }, 2200);
+    }
+
+    function copyText(text, onDone) {
+      function fallbackCopy() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        if (onDone) onDone();
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          if (onDone) onDone();
+        }, fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    }
+
+    function highlightPython(src) {
+      return src.split('\n').map(function (line) {
+        var commentIdx = -1;
+        var inQuote = false;
+        var quoteChar = '';
+        for (var i = 0; i < line.length; i++) {
+          var ch = line[i];
+          if (inQuote) {
+            if (ch === quoteChar && line[i - 1] !== '\\') inQuote = false;
+          } else {
+            if (ch === '"' || ch === "'") {
+              inQuote = true;
+              quoteChar = ch;
+            } else if (ch === '#') {
+              commentIdx = i;
+              break;
+            }
+          }
+        }
+        var codePart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+        var cmtPart = commentIdx >= 0 ? line.slice(commentIdx) : '';
+        var html = escapeHtml(codePart)
+          .replace(/(&quot;[^&]*?&quot;|'[^']*?')/g, '<span class="syn-str">$1</span>')
+          .replace(/\b(import|from|as|with|def|return|assert|pass|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
+          .replace(/\b(open|open_dataset|open_mfdataset|open_mfdatatree|open_remote|to_netcdf|to_bytes|to_arrow_stream|to_parquet|to_polars|to_dlpack_capsule|to_kerchunk_refs|read_tensor|doctor|capabilities|resource_budget|rechunk_netcdf|repack_netcdf|validate_netcdf|trace_io|register_duckdb|build_zarr_v3_codecs|NetcdfCatalog|Dataset|SecurityLimits|RemoteRangeConfig|NetcdfRustVirtualiZarrParser|createDimension|createEnumType|createVariable|netcdfx|netcdf-rust)\b/g, '<span class="syn-fn">$1</span>');
+        if (cmtPart) {
+          html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
+        }
+        return html;
+      }).join('\n');
+    }
+
+    /* ========================================================================
+       Filtering & Search Matching
+       ======================================================================== */
+    function matchesModule(m) {
+      if (state.statusFilter !== 'all' && m.status !== state.statusFilter) return false;
+      if (state.originFilter !== 'all' && m.origin !== state.originFilter) return false;
+      if (state.query) {
+        var q = state.query.toLowerCase();
+        var hay = [
+          m.id, m.titleZh, m.titleEn, m.shortTag, m.whatZh, m.whatEn,
+          m.mathZh, m.mathEn, m.upstream, m.rust, m.api, m.keywords
+        ].join(' ').toLowerCase();
+        var terms = q.split(/\s+/).filter(Boolean);
+        for (var i = 0; i < terms.length; i++) {
+          if (hay.indexOf(terms[i]) === -1) return false;
+        }
+      }
+      return true;
+    }
+
+    function hasActiveFilter() {
+      return state.statusFilter !== 'all' || state.originFilter !== 'all' || state.query.length > 0;
+    }
+
+    /* ========================================================================
+       HUD Stats, Filters & Wing Tabs
+       ======================================================================== */
+    function renderHudStats() {
+      var counts = {};
+      STATUS_ORDER.forEach(function (st) { counts[st] = 0; });
+      MODULES.forEach(function (m) { counts[m.status] = (counts[m.status] || 0) + 1; });
+
+      var hud = document.getElementById('hud-stats');
+      if (hud) {
+        hud.innerHTML = STATUS_ORDER.map(function (st) {
+          var meta = STATUS_META[st];
+          return '<span class="hud-stat"><span class="stat-dot" style="background:var(' + meta.cssVar + ')"></span><strong>' + counts[st] + '</strong> ' + escapeHtml(statusLabel(st, true)) + '</span>';
+        }).join('');
+      }
+
+      var sf = document.getElementById('status-filters');
+      if (sf) {
+        var pills = [{ id: 'all', label: t('filter.all'), cnt: MODULES.length, dot: null }];
+        STATUS_ORDER.forEach(function (st) {
+          pills.push({ id: st, label: statusLabel(st, false), cnt: counts[st], dot: STATUS_META[st].cssVar });
+        });
+        sf.innerHTML = pills.map(function (p) {
+          var active = state.statusFilter === p.id ? ' is-active' : '';
+          var dotHtml = p.dot ? '<span class="stat-dot" style="background:var(' + p.dot + ')"></span>' : '';
+          return '<button type="button" class="pill-btn' + active + '" data-st="' + p.id + '">' + dotHtml + '<span>' + escapeHtml(p.label) + '</span><span class="pill-cnt">' + p.cnt + '</span></button>';
+        }).join('');
+
+        var btns = sf.querySelectorAll('.pill-btn');
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].addEventListener('click', function () {
+            state.statusFilter = this.getAttribute('data-st');
+            applyFiltersAndRender();
+          });
+        }
+      }
+
+      var sel = document.getElementById('origin-filter');
+      if (sel) {
+        var opts = '<option value="all">' + escapeHtml(t('origin.all')) + '</option>';
+        Object.keys(ORIGIN_META).forEach(function (k) {
+          opts += '<option value="' + k + '"' + (state.originFilter === k ? ' selected' : '') + '>' + escapeHtml(originLabel(k)) + '</option>';
+        });
+        sel.innerHTML = opts;
+        sel.value = state.originFilter;
+      }
+
+      var wc = document.getElementById('wishlist-count');
+      var wb = document.getElementById('btn-wishlist');
+      if (wc) wc.textContent = String(state.wishlist.length);
+      if (wb) wb.classList.toggle('has-items', state.wishlist.length > 0);
+    }
+
+    function renderWingTabs() {
+      var wrap = document.getElementById('wing-tabs');
+      if (!wrap) return;
+      wrap.innerHTML = ZONES.map(function (z) {
+        var active = state.activeWingId === z.id ? ' is-active' : '';
+        var shortName = zoneTitle(z).split('(')[0].trim();
+        return '<button type="button" class="wing-tab' + active + '" data-wing="' + z.id + '"><span class="wing-tab__code">' + z.code + '</span><span>' + escapeHtml(shortName) + '</span></button>';
+      }).join('');
+
+      var tabs = wrap.querySelectorAll('.wing-tab');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].addEventListener('click', function () {
+          var zid = this.getAttribute('data-wing');
+          state.activeWingId = zid;
+          focusWing(zid);
+          renderWingTabs();
+        });
+      }
+    }
+
+    /* ========================================================================
+       Blueprint Canvas Rendering (Wings, Plates, Nodes, Curved SVG Conduits)
+       ======================================================================== */
+    function renderWingsAndPlates() {
+      var wingsLayer = document.getElementById('wings-layer');
+      var platesLayer = document.getElementById('plates-layer');
+      if (!wingsLayer || !platesLayer) return;
+
+      wingsLayer.innerHTML = ZONES.map(function (z) {
+        var zMods = MODULES.filter(function (m) { return m.zone === z.id; });
+        var impl = zMods.filter(function (m) { return m.status === 'implemented' || m.status === 'companion'; }).length;
+        var tot = Math.max(1, zMods.length);
+        var pImpl = (impl / tot * 100).toFixed(1);
+
+        return '<div class="wing-box" data-zone="' + z.id + '" style="left:' + z.x + 'px;top:' + z.y + 'px;width:' + z.w + 'px;height:' + z.h + 'px;">'
+          + '<div class="wing-head">'
+          + '  <div class="wing-head__left">'
+          + '    <span class="wing-badge">' + z.code + '</span>'
+          + '    <span class="wing-title">' + escapeHtml(zoneTitle(z)) + '</span>'
+          + '  </div>'
+          + '  <div class="wing-meter">'
+          + '    <div class="wing-meter__bar">'
+          + '      <span class="wing-meter__seg" style="width:' + pImpl + '%;background:var(--st-implemented)"></span>'
+          + '    </div>'
+          + '    <span class="wing-meter__txt">' + impl + '/' + zMods.length + '</span>'
+          + '  </div>'
+          + '</div>'
+          + '</div>';
+      }).join('');
+
+      var legendItems = STATUS_ORDER.map(function (st) {
+        var meta = STATUS_META[st];
+        return '<div class="legend-item"><span class="stat-dot" style="background:var(' + meta.cssVar + ')"></span><span>' + escapeHtml(statusLabel(st, false)) + '</span></div>';
+      }).join('');
+
+      platesLayer.innerHTML = ''
+        + '<div class="blueprint-plate" style="left:40px;top:940px;width:296px;height:152px;">'
+        + '  <div class="plate-title"><span>' + escapeHtml(t('plate.legendTitle')) + '</span><span>' + t('plate.legendSub') + '</span></div>'
+        + '  <div class="legend-grid">' + legendItems + '</div>'
+        + '  <div class="conduit-key">'
+        + '    <span><i class="conduit-swatch" style="background:var(--accent)"></i>' + escapeHtml(t('plate.upFlow')) + '</span>'
+        + '    <span><i class="conduit-swatch" style="background:var(--teal)"></i>' + escapeHtml(t('plate.downFlow')) + '</span>'
+        + '    <span><i class="conduit-swatch" style="border-top:1.5px dashed var(--line-strong)"></i>' + escapeHtml(t('plate.plannedEdge')) + '</span>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="blueprint-plate" style="left:1620px;top:940px;width:552px;height:152px;">'
+        + '  <div class="plate-title"><span>' + escapeHtml(t('plate.sealTitle')) + '</span><span>' + t('plate.sealSub') + '</span></div>'
+        + '  <div class="seal-metrics">'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">175/175</span><span class="seal-lbl">' + escapeHtml(t('seal.oracles')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--accent">21.75×</span><span class="seal-lbl">' + escapeHtml(t('seal.speedup')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">14</span><span class="seal-lbl">' + escapeHtml(t('seal.codecs')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val">~5.61 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
+        + '  </div>'
+        + '</div>';
+    }
+
+    function renderConduits() {
+      var svg = document.getElementById('conduit-svg');
+      if (!svg) return;
+      var html = '<defs>'
+        + '<marker id="arr-up" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 7 4 L 0 7 z" fill="var(--accent)"/></marker>'
+        + '<marker id="arr-down" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 7 4 L 0 7 z" fill="var(--teal)"/></marker>'
+        + '</defs>';
+
+      EDGES.forEach(function (e) {
+        var a = nodeGeom[e.from];
+        var b = nodeGeom[e.to];
+        if (!a || !b) return;
+
+        var x1, y1, x2, y2, c1x, c1y, c2x, c2y;
+        var dx = b.cx - a.cx;
+        var dy = b.cy - a.cy;
+
+        if (Math.abs(dx) >= Math.abs(dy) * 0.75) {
+          if (dx >= 0) {
+            x1 = a.x + a.w; y1 = a.cy;
+            x2 = b.x;       y2 = b.cy;
+          } else {
+            x1 = a.x;       y1 = a.cy;
+            x2 = b.x + b.w; y2 = b.cy;
+          }
+          var curveX = Math.max(36, Math.min(180, Math.abs(x2 - x1) * 0.48));
+          c1x = x1 + (dx >= 0 ? curveX : -curveX);
+          c1y = y1;
+          c2x = x2 + (dx >= 0 ? -curveX : curveX);
+          c2y = y2;
+        } else {
+          if (dy >= 0) {
+            x1 = a.cx; y1 = a.y + a.h;
+            x2 = b.cx; y2 = b.y;
+          } else {
+            x1 = a.cx; y1 = a.y;
+            x2 = b.cx; y2 = b.y + b.h;
+          }
+          var curveY = Math.max(28, Math.min(140, Math.abs(y2 - y1) * 0.48));
+          c1x = x1;
+          c1y = y1 + (dy >= 0 ? curveY : -curveY);
+          c2x = x2;
+          c2y = y2 + (dy >= 0 ? -curveY : curveY);
+        }
+
+        var d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1)
+          + ' C ' + c1x.toFixed(1) + ' ' + c1y.toFixed(1)
+          + ', ' + c2x.toFixed(1) + ' ' + c2y.toFixed(1)
+          + ', ' + x2.toFixed(1) + ' ' + y2.toFixed(1);
+        var cls = 'edge-path' + (e.kind === 'planned' ? ' edge-path--planned' : '');
+        html += '<path id="edge-' + e.idx + '" class="' + cls + '" data-from="' + e.from + '" data-to="' + e.to + '" d="' + d + '"/>';
+      });
+      svg.innerHTML = html;
+    }
+
+    function renderCanvasNodes() {
+      var layer = document.getElementById('nodes-layer');
+      if (!layer) return;
+
+      layer.innerHTML = MODULES.map(function (m) {
+        var g = nodeGeom[m.id];
+        var wishBtn = '';
+        if (m.status === 'candidate') {
+          var added = isWishlisted(m.id);
+          wishBtn = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" title="' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '">' + (added ? '✓' : '+') + '</button>';
+        }
+
+        return '<article class="node-card" id="node-' + m.id + '" data-id="' + m.id + '" data-status="' + m.status + '" style="left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px;">'
+          + '<div class="node-top">'
+          + '  <div class="node-badge-row">'
+          + '    <span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, true)) + '</span>'
+          + '    <span class="issue-tag">' + escapeHtml(m.id.indexOf('crate_') === 0 ? m.id.replace('crate_', '').replace(/_/g, '-') : m.shortTag.split('·')[0].trim()) + '</span>'
+          + '  </div>'
+          +    wishBtn
+          + '</div>'
+          + '<div class="node-title" title="' + escapeHtml(modTitle(m)) + '">' + escapeHtml(modTitle(m)) + '</div>'
+          + '<div class="node-sub" title="' + escapeHtml(m.shortTag) + '">' + escapeHtml(m.shortTag) + '</div>'
+          + '</article>';
+      }).join('');
+
+      var cards = layer.querySelectorAll('.node-card');
+      for (var i = 0; i < cards.length; i++) {
+        (function (card) {
+          var id = card.getAttribute('data-id');
+          card.addEventListener('click', function (ev) {
+            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
+            if (wishEl) {
+              ev.stopPropagation();
+              toggleWishlist(id);
+              return;
+            }
+            ev.stopPropagation();
+            selectModule(id, true);
+          });
+          card.addEventListener('mouseenter', function () {
+            if (!state.selectedId) {
+              state.hoveredId = id;
+              updateFocusHighlight();
+            }
+          });
+          card.addEventListener('mouseleave', function () {
+            if (state.hoveredId === id) {
+              state.hoveredId = null;
+              updateFocusHighlight();
+            }
+          });
+        })(cards[i]);
+      }
+
+      renderMinimapSvg();
+      updateFocusHighlight();
+    }
+
+    function renderMinimapSvg() {
+      var svg = document.getElementById('minimap-svg');
+      if (!svg) return;
+      var parts = [];
+      ZONES.forEach(function (z) {
+        parts.push('<rect x="' + z.x + '" y="' + z.y + '" width="' + z.w + '" height="' + z.h + '" fill="var(--bg)" stroke="var(--line-strong)" stroke-width="8"/>');
+      });
+      MODULES.forEach(function (m) {
+        var g = nodeGeom[m.id];
+        var cssVar = STATUS_META[m.status].cssVar;
+        parts.push('<rect x="' + g.x + '" y="' + g.y + '" width="' + g.w + '" height="' + g.h + '" fill="var(' + cssVar + ')" opacity="0.82"/>');
+      });
+      svg.innerHTML = parts.join('');
+    }
+
+    function updateFocusHighlight() {
+      var world = document.getElementById('world');
+      var activeId = state.selectedId || state.hoveredId;
+      var filtering = hasActiveFilter();
+
+      var matchedSet = {};
+      state.matchIds.forEach(function (id) { matchedSet[id] = true; });
+
+      var upSet = {};
+      var downSet = {};
+      if (activeId) {
+        (upstreamMap[activeId] || []).forEach(function (u) { upSet[u] = true; });
+        (downstreamMap[activeId] || []).forEach(function (d) { downSet[d] = true; });
+      }
+
+      if (world) world.classList.toggle('has-focus', !!activeId);
+
+      MODULES.forEach(function (m) {
+        var el = document.getElementById('node-' + m.id);
+        if (!el) return;
+        var isSel = state.selectedId === m.id;
+        var isUp = !!upSet[m.id];
+        var isDown = !!downSet[m.id];
+        var isMatch = !filtering || !!matchedSet[m.id];
+
+        el.classList.toggle('is-selected', isSel);
+        el.classList.toggle('is-rel-up', !isSel && isUp);
+        el.classList.toggle('is-rel-down', !isSel && isDown);
+        el.classList.toggle('is-search-hit', filtering && isMatch && state.query.length > 0);
+
+        var shouldDim = false;
+        if (activeId) {
+          shouldDim = !(m.id === activeId || isUp || isDown);
+        } else if (filtering) {
+          shouldDim = !isMatch;
+        }
+        el.classList.toggle('is-dimmed', shouldDim);
+      });
+
+      EDGES.forEach(function (e) {
+        var path = document.getElementById('edge-' + e.idx);
+        if (!path) return;
+        var isUpEdge = activeId && e.to === activeId;
+        var isDownEdge = activeId && e.from === activeId;
+        path.classList.toggle('is-upstream', !!isUpEdge);
+        path.classList.toggle('is-downstream', !!isDownEdge);
+        if (isUpEdge) {
+          path.setAttribute('marker-end', 'url(#arr-up)');
+        } else if (isDownEdge) {
+          path.setAttribute('marker-end', 'url(#arr-down)');
+        } else {
+          path.removeAttribute('marker-end');
+        }
+      });
+    }
+
+    function renderMatrixView() {
+      var shell = document.getElementById('matrix-shell');
+      if (!shell) return;
+
+      var matchedSet = {};
+      state.matchIds.forEach(function (id) { matchedSet[id] = true; });
+
+      var html = '';
+      var totalShown = 0;
+
+      ZONES.forEach(function (z) {
+        var zMods = MODULES.filter(function (m) { return m.zone === z.id && matchedSet[m.id]; });
+        if (zMods.length === 0) return;
+        totalShown += zMods.length;
+
+        html += '<section class="matrix-zone">'
+          + '<div class="matrix-eyebrow">'
+          + '  <div class="matrix-eyebrow__left">'
+          + '    <span class="wing-badge">' + z.code + '</span>'
+          + '    <span>' + escapeHtml(zoneTitle(z)) + '</span>'
+          + '  </div>'
+          + '  <span class="hud-label" style="color:var(--faint);">' + zMods.length + ' MODULES</span>'
+          + '</div>'
+          + '<div class="matrix-grid">';
+
+        zMods.forEach(function (m) {
+          var badgeHtml = '<span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, false)) + '</span>';
+          var wishHtml = '';
+          if (m.status === 'candidate') {
+            var added = isWishlisted(m.id);
+            wishHtml = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '">' + (added ? '✓' : '+') + '</button>';
+          }
+
+          html += '<article class="m-card" data-id="' + m.id + '" data-status="' + m.status + '">'
+            + '<div class="m-card__head">'
+            + '  <div class="node-badge-row">' + badgeHtml + '</div>'
+            +    wishHtml
+            + '</div>'
+            + '<h3 class="m-card__title">' + escapeHtml(modTitle(m)) + '</h3>'
+            + '<div class="m-card__en">' + escapeHtml(modAltTitle(m)) + '</div>'
+            + '<p class="m-card__desc">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</p>'
+            + '<div class="m-card__foot">'
+            + '  <span>' + escapeHtml(originLabel(m.origin)) + '</span>'
+            + '  <span>' + escapeHtml(m.shortTag.split('·')[0].trim()) + '</span>'
+            + '</div>'
+            + '</article>';
+        });
+
+        html += '</div></section>';
+      });
+
+      if (totalShown === 0) {
+        html = '<div class="matrix-empty">'
+          + '<p>' + escapeHtml(t('matrix.empty')) + '</p>'
+          + '<button type="button" id="matrix-reset-btn" class="btn-block" style="width:auto;display:inline-flex;padding:0 20px;">' + escapeHtml(t('matrix.reset')) + '</button>'
+          + '</div>';
+      }
+
+      shell.innerHTML = html;
+
+      var resetBtn = document.getElementById('matrix-reset-btn');
+      if (resetBtn) resetBtn.addEventListener('click', resetFilters);
+
+      var mCards = shell.querySelectorAll('.m-card');
+      for (var i = 0; i < mCards.length; i++) {
+        (function (card) {
+          var id = card.getAttribute('data-id');
+          card.addEventListener('click', function (ev) {
+            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
+            if (wishEl) {
+              ev.stopPropagation();
+              toggleWishlist(id);
+              return;
+            }
+            selectModule(id, true);
+          });
+        })(mCards[i]);
+      }
+    }
+
+    function applyFiltersAndRender() {
+      state.matchIds = MODULES.filter(matchesModule).map(function (m) { return m.id; });
+      state.matchCursor = 0;
+
+      var ind = document.getElementById('match-jump');
+      var clr = document.getElementById('search-clear');
+      if (clr) clr.classList.toggle('is-visible', state.query.length > 0);
+      if (ind) {
+        var active = hasActiveFilter();
+        ind.classList.toggle('is-visible', active);
+        ind.textContent = state.matchIds.length > 0
+          ? t('match.found').replace('{n}', String(state.matchIds.length))
+          : t('match.zero');
+      }
+
+      renderHudStats();
+      updateFocusHighlight();
+      if (state.view === 'matrix') renderMatrixView();
+    }
+
+    function resetFilters() {
+      state.statusFilter = 'all';
+      state.originFilter = 'all';
+      state.query = '';
+      var inp = document.getElementById('search-input');
+      if (inp) inp.value = '';
+      applyFiltersAndRender();
+    }
+
+    function applyTransform(animate) {
+      var world = document.getElementById('world');
+      if (!world) return;
+      world.classList.toggle('is-animating', !!animate);
+      world.style.transform = 'translate(' + state.tx.toFixed(1) + 'px,' + state.ty.toFixed(1) + 'px) scale(' + state.scale.toFixed(4) + ')';
+
+      var readout = document.getElementById('zoom-readout');
+      if (readout) readout.textContent = Math.round(state.scale * 100) + '%';
+
+      updateMinimapViewport();
+    }
+
+    function fitToViewport(animate) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var pad = 28;
+      var s = Math.min((vw - pad * 2) / WORLD_W, (vh - pad * 2) / WORLD_H);
+      s = Math.max(0.28, Math.min(1.15, s));
+      state.scale = s;
+      state.tx = (vw - WORLD_W * s) / 2;
+      state.ty = (vh - WORLD_H * s) / 2;
+      state.activeWingId = null;
+      renderWingTabs();
+      applyTransform(animate);
+    }
+
+    function zoomAt(factor, clientX, clientY, animate) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var rect = vp.getBoundingClientRect();
+      var cx = clientX !== undefined ? (clientX - rect.left) : rect.width / 2;
+      var cy = clientY !== undefined ? (clientY - rect.top) : rect.height / 2;
+      var prev = state.scale;
+      var next = Math.max(0.25, Math.min(2.1, prev * factor));
+      var wx = (cx - state.tx) / prev;
+      var wy = (cy - state.ty) / prev;
+      state.scale = next;
+      state.tx = cx - wx * next;
+      state.ty = cy - wy * next;
+      applyTransform(animate);
+    }
+
+    function focusRect(x, y, w, h, maxScale) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var insp = document.getElementById('inspector-drawer');
+      var rightOffset = (insp && insp.classList.contains('is-open') && window.innerWidth > 960) ? 490 : 0;
+      var availW = Math.max(320, vw - rightOffset);
+      var pad = 42;
+      var s = Math.min((availW - pad * 2) / w, (vh - pad * 2) / h, maxScale || 1.15);
+      s = Math.max(0.45, s);
+      state.scale = s;
+      state.tx = (availW - w * s) / 2 - x * s;
+      state.ty = (vh - h * s) / 2 - y * s;
+      applyTransform(true);
+    }
+
+    function focusWing(zid) {
+      var z = zoneMap[zid];
+      if (!z) return;
+      focusRect(z.x, z.y, z.w, z.h, 1.12);
+    }
+
+    function focusNode(id) {
+      var g = nodeGeom[id];
+      if (!g) return;
+      focusRect(g.x - 140, g.y - 100, g.w + 280, g.h + 200, 1.12);
+    }
+
+    function updateMinimapViewport() {
+      var vp = document.getElementById('viewport');
+      var body = document.getElementById('minimap-body');
+      var box = document.getElementById('minimap-vp');
+      if (!vp || !body || !box) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var mw = body.clientWidth || 220;
+      var mh = body.clientHeight || 106;
+
+      var visX = -state.tx / state.scale;
+      var visY = -state.ty / state.scale;
+      var visW = vw / state.scale;
+      var visH = vh / state.scale;
+
+      var rx = Math.max(0, Math.min(mw, (visX / WORLD_W) * mw));
+      var ry = Math.max(0, Math.min(mh, (visY / WORLD_H) * mh));
+      var rw = Math.max(10, Math.min(mw - rx, (visW / WORLD_W) * mw));
+      var rh = Math.max(8, Math.min(mh - ry, (visH / WORLD_H) * mh));
+
+      box.style.left = rx.toFixed(1) + 'px';
+      box.style.top = ry.toFixed(1) + 'px';
+      box.style.width = rw.toFixed(1) + 'px';
+      box.style.height = rh.toFixed(1) + 'px';
+    }
+
+    function bindCanvasEvents() {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+
+      var dragging = false;
+      var moved = false;
+      var sx = 0, sy = 0, stx = 0, sty = 0;
+
+      vp.addEventListener('pointerdown', function (e) {
+        if (e.button !== 0) return;
+        if (e.target.closest && (e.target.closest('.node-card') || e.target.closest('.minimap'))) return;
+        dragging = true;
+        moved = false;
+        sx = e.clientX;
+        sy = e.clientY;
+        stx = state.tx;
+        sty = state.ty;
+        vp.classList.add('is-panning');
+        try { vp.setPointerCapture(e.pointerId); } catch (err) {}
+      });
+
+      vp.addEventListener('pointermove', function (e) {
+        if (!dragging) return;
+        var dx = e.clientX - sx;
+        var dy = e.clientY - sy;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+        state.tx = stx + dx;
+        state.ty = sty + dy;
+        applyTransform(false);
+      });
+
+      function endDrag(e) {
+        if (!dragging) return;
+        dragging = false;
+        vp.classList.remove('is-panning');
+        if (e && e.pointerId !== undefined) {
+          try { vp.releasePointerCapture(e.pointerId); } catch (err) {}
+        }
+        if (!moved) closeDrawers();
+      }
+
+      vp.addEventListener('pointerup', endDrag);
+      vp.addEventListener('pointercancel', endDrag);
+
+      vp.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        var factor = e.deltaY < 0 ? 1.13 : 1 / 1.13;
+        zoomAt(factor, e.clientX, e.clientY, false);
+      }, { passive: false });
+
+      vp.addEventListener('dblclick', function (e) {
+        if (e.target.closest && e.target.closest('.node-card')) return;
+        fitToViewport(true);
+      });
+
+      var mm = document.getElementById('minimap-body');
+      var mmDrag = false;
+      function jumpMinimap(e) {
+        var rect = mm.getBoundingClientRect();
+        var relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        var relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        var vw = vp.clientWidth || 1200;
+        var vh = vp.clientHeight || 700;
+        state.tx = vw / 2 - (relX * WORLD_W) * state.scale;
+        state.ty = vh / 2 - (relY * WORLD_H) * state.scale;
+        applyTransform(false);
+      }
+      if (mm) {
+        mm.addEventListener('pointerdown', function (e) {
+          e.stopPropagation();
+          mmDrag = true;
+          jumpMinimap(e);
+        });
+        window.addEventListener('pointermove', function (e) {
+          if (mmDrag) jumpMinimap(e);
+        });
+        window.addEventListener('pointerup', function () { mmDrag = false; });
+      }
+    }
+
+    function selectModule(id, openDrawer) {
+      var m = modMap[id];
+      if (!m) return;
+      state.selectedId = id;
+      state.hoveredId = null;
+      updateFocusHighlight();
+      if (openDrawer) {
+        openInspector(m);
+        if (state.view === 'map' && window.innerWidth > 960) {
+          var vp = document.getElementById('viewport');
+          var g = nodeGeom[id];
+          if (vp && g) {
+            var vw = vp.clientWidth || 1200;
+            var safeRight = vw - 510;
+            var nodeRight = state.tx + (g.x + g.w) * state.scale;
+            if (nodeRight > safeRight) {
+              state.tx -= (nodeRight - safeRight);
+              applyTransform(true);
+            }
+          }
+        }
+      }
+    }
+
+    function openInspector(m) {
+      var drawer = document.getElementById('inspector-drawer');
+      var wishDrawer = document.getElementById('wishlist-drawer');
+      var backdrop = document.getElementById('drawer-backdrop');
+      if (wishDrawer) wishDrawer.classList.remove('is-open');
+
+      var z = zoneMap[m.zone];
+      document.getElementById('insp-eyebrow').textContent = z.code + ' / ' + zoneTitle(z);
+      document.getElementById('insp-title').textContent = modTitle(m);
+      document.getElementById('insp-subtitle').textContent = modAltTitle(m);
+
+      var badges = '<span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, false)) + '</span>'
+        + '<span class="origin-chip">' + escapeHtml(originLabel(m.origin)) + '</span>';
+
+      var ups = upstreamMap[m.id] || [];
+      var downs = downstreamMap[m.id] || [];
+      var relHtml = '';
+      if (ups.length === 0 && downs.length === 0) {
+        relHtml = '<p class="insp-text" style="color:var(--faint);">' + escapeHtml(t('insp.noLinks')) + '</p>';
+      } else {
+        relHtml = '<div class="rel-group">';
+        if (ups.length) {
+          relHtml += '<div><div class="hud-label" style="color:var(--accent-ink);margin-bottom:5px;">← ' + escapeHtml(t('insp.upstreamDir')) + ' (' + ups.length + ')</div><div class="rel-chips">'
+            + ups.map(function (uid) {
+              var um = modMap[uid];
+              return '<button type="button" class="rel-chip" data-jump="' + uid + '">' + escapeHtml(modTitle(um)) + '</button>';
+            }).join('') + '</div></div>';
+        }
+        if (downs.length) {
+          relHtml += '<div><div class="hud-label" style="color:var(--teal);margin-bottom:5px;">→ ' + escapeHtml(t('insp.downstreamDir')) + ' (' + downs.length + ')</div><div class="rel-chips">'
+            + downs.map(function (did) {
+              var dm = modMap[did];
+              return '<button type="button" class="rel-chip rel-chip--down" data-jump="' + did + '">' + escapeHtml(modTitle(dm)) + '</button>';
+            }).join('') + '</div></div>';
+        }
+        relHtml += '</div>';
+      }
+
+      var body = document.getElementById('insp-body');
+      body.innerHTML = ''
+        + '<div class="badge-strip">' + badges + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.what')) + '</h3>'
+        + '  <p class="insp-text">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</p>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.math')) + '</h3>'
+        + '  <p class="insp-text">' + escapeHtml(state.lang === 'zh' ? m.mathZh : m.mathEn) + '</p>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.fullpos')) + '</h3>'
+        + '  <div class="kv-list">'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.upstreamSrc')) + '</span><span class="kv-val">' + escapeHtml(m.upstream) + '</span></div>'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.rustCrate')) + '</span><span class="kv-val">' + escapeHtml(m.rust) + '</span></div>'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.pythonApi')) + '</span><span class="kv-val">' + escapeHtml(m.api) + '</span></div>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.code')) + '</h3>'
+        + '  <div class="code-box">'
+        + '    <div class="code-box__bar"><span>PYTHON / CLI</span><button type="button" class="code-copy" id="insp-copy-code">' + escapeHtml(t('insp.copy')) + '</button></div>'
+        + '    <pre><code>' + highlightPython(m.code) + '</code></pre>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.links')) + '</h3>'
+        +    relHtml
+        + '</div>';
+
+      var copyBtn = document.getElementById('insp-copy-code');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          copyText(m.code, function () {
+            copyBtn.textContent = t('insp.copied');
+            showToast(t('toast.copiedCode'));
+            window.setTimeout(function () { copyBtn.textContent = t('insp.copy'); }, 1400);
+          });
+        });
+      }
+
+      var jumps = body.querySelectorAll('[data-jump]');
+      for (var i = 0; i < jumps.length; i++) {
+        jumps[i].addEventListener('click', function () {
+          var targetId = this.getAttribute('data-jump');
+          if (state.view === 'map') focusNode(targetId);
+          selectModule(targetId, true);
+        });
+      }
+
+      var foot = document.getElementById('insp-foot');
+      var footHtml = '';
+      if (m.status === 'candidate') {
+        var added = isWishlisted(m.id);
+        footHtml += '<button type="button" id="insp-wish-toggle" class="btn-block ' + (added ? 'btn-block--added' : 'btn-block--candidate') + '">' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '</button>';
+      } else {
+        footHtml += '<a class="btn-block btn-block--primary" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
+      }
+
+      if (state.view === 'matrix') {
+        footHtml += '<button type="button" id="insp-locate-map" class="btn-block" style="flex:0 0 auto;">' + escapeHtml(t('insp.locateMap')) + '</button>';
+      }
+
+      foot.innerHTML = footHtml;
+
+      var wt = document.getElementById('insp-wish-toggle');
+      if (wt) wt.addEventListener('click', function () { toggleWishlist(m.id); });
+
+      var loc = document.getElementById('insp-locate-map');
+      if (loc) {
+        loc.addEventListener('click', function () {
+          switchView('map');
+          window.setTimeout(function () { focusNode(m.id); }, 40);
+        });
+      }
+
+      if (drawer) drawer.classList.add('is-open');
+      if (backdrop) backdrop.classList.add('is-open');
+    }
+
+    function closeDrawers() {
+      var insp = document.getElementById('inspector-drawer');
+      var wish = document.getElementById('wishlist-drawer');
+      var bd = document.getElementById('drawer-backdrop');
+      if (insp) insp.classList.remove('is-open');
+      if (wish) wish.classList.remove('is-open');
+      if (bd) bd.classList.remove('is-open');
+      state.selectedId = null;
+      updateFocusHighlight();
+    }
+
+    function toggleWishlist(id) {
+      var idx = state.wishlist.indexOf(id);
+      if (idx === -1) {
+        state.wishlist.push(id);
+        showToast(t('toast.added'));
+      } else {
+        state.wishlist.splice(idx, 1);
+        showToast(t('toast.removed'));
+      }
+      saveWishlist();
+      renderHudStats();
+      renderCanvasNodes();
+      if (state.view === 'matrix') renderMatrixView();
+      if (state.selectedId === id) {
+        var insp = document.getElementById('inspector-drawer');
+        if (insp && insp.classList.contains('is-open')) openInspector(modMap[id]);
+      }
+      var wd = document.getElementById('wishlist-drawer');
+      if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+    }
+
+    function buildAiIssuePrompt() {
+      if (state.wishlist.length === 0) return '';
+      if (state.lang === 'zh') {
+        var lines = [
+          '请帮我把以下从 netcdf-rust 交互式架构图谱中挑选的扩展模块提交为 skyborn-org/netcdf-rust 的 GitHub Issue：',
+          ''
+        ];
+        state.wishlist.forEach(function (id, i) {
+          var m = modMap[id];
+          var z = zoneMap[m.zone];
+          lines.push((i + 1) + '. [' + z.code + ' · ' + z.titleZh.split('(')[0].trim() + '] ' + m.titleZh + ' (' + m.titleEn + ')');
+          lines.push('   - 需求与价值：' + m.whatZh);
+          lines.push('   - 拟定落位 / API：' + m.rust + ' | ' + m.api);
+        });
+        return lines.join('\n');
+      }
+      var enLines = [
+        'Please file the following selected modules from the netcdf-rust Architecture Atlas as GitHub Issues on skyborn-org/netcdf-rust:',
+        ''
+      ];
+      state.wishlist.forEach(function (id, i) {
+        var m = modMap[id];
+        var z = zoneMap[m.zone];
+        enLines.push((i + 1) + '. [' + z.code + ' · ' + z.titleEn + '] ' + m.titleEn);
+        enLines.push('   - Motivation: ' + m.whatEn);
+        enLines.push('   - Target / Proposed API: ' + m.rust + ' | ' + m.api);
+      });
+      return enLines.join('\n');
+    }
+
+    function renderWishlistDrawer() {
+      var sub = document.getElementById('wish-sub');
+      var body = document.getElementById('wish-body');
+      var foot = document.getElementById('wish-foot');
+      if (!body || !foot) return;
+
+      var n = state.wishlist.length;
+      if (sub) sub.textContent = n === 0 ? t('wish.subZero') : t('wish.subCount').replace('{n}', String(n));
+
+      if (n === 0) {
+        body.innerHTML = '<p class="insp-text" style="color:var(--muted);">' + escapeHtml(t('wish.empty')) + '</p>';
+        foot.innerHTML = '';
+        return;
+      }
+
+      var itemsHtml = state.wishlist.map(function (id) {
+        var m = modMap[id];
+        var z = zoneMap[m.zone];
+        return '<div class="wish-item">'
+          + '<div class="wish-item__main" data-open="' + id + '">'
+          + '  <div class="wish-item__title">' + escapeHtml(modTitle(m)) + '</div>'
+          + '  <div class="wish-item__meta">' + z.code + ' · ' + escapeHtml(m.shortTag) + '</div>'
+          + '</div>'
+          + '<button type="button" class="wish-rm" data-rm="' + id + '">×</button>'
+          + '</div>';
+      }).join('');
+
+      var promptTxt = buildAiIssuePrompt();
+      body.innerHTML = itemsHtml
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('wish.preview')) + '</h3>'
+        + '  <div class="wish-preview">' + escapeHtml(promptTxt) + '</div>'
+        + '</div>';
+
+      foot.innerHTML = ''
+        + '<button type="button" id="wish-copy-btn" class="btn-block btn-block--candidate">' + escapeHtml(t('wish.copyPrompt')) + '</button>'
+        + '<button type="button" id="wish-clear-btn" class="btn-block" style="flex:0 0 auto;">' + escapeHtml(t('wish.clear')) + '</button>';
+
+      var rms = body.querySelectorAll('[data-rm]');
+      for (var i = 0; i < rms.length; i++) {
+        rms[i].addEventListener('click', function () { toggleWishlist(this.getAttribute('data-rm')); });
+      }
+
+      var opens = body.querySelectorAll('[data-open]');
+      for (var j = 0; j < opens.length; j++) {
+        opens[j].addEventListener('click', function () {
+          var id = this.getAttribute('data-open');
+          if (state.view === 'map') focusNode(id);
+          selectModule(id, true);
+        });
+      }
+
+      document.getElementById('wish-copy-btn').addEventListener('click', function () {
+        copyText(buildAiIssuePrompt(), function () { showToast(t('toast.copiedPrompt')); });
+      });
+
+      document.getElementById('wish-clear-btn').addEventListener('click', function () {
+        state.wishlist = [];
+        saveWishlist();
+        renderHudStats();
+        renderCanvasNodes();
+        if (state.view === 'matrix') renderMatrixView();
+        renderWishlistDrawer();
+        showToast(t('toast.cleared'));
+      });
+    }
+
+    function openWishlistDrawer() {
+      var insp = document.getElementById('inspector-drawer');
+      var wish = document.getElementById('wishlist-drawer');
+      var bd = document.getElementById('drawer-backdrop');
+      if (insp) insp.classList.remove('is-open');
+      renderWishlistDrawer();
+      if (wish) wish.classList.add('is-open');
+      if (bd) bd.classList.add('is-open');
+    }
+
+    function switchView(view) {
+      state.view = view === 'matrix' ? 'matrix' : 'map';
+      document.body.classList.toggle('mode-map', state.view === 'map');
+      document.body.classList.toggle('mode-matrix', state.view === 'matrix');
+      document.getElementById('btn-view-map').classList.toggle('is-active', state.view === 'map');
+      document.getElementById('btn-view-matrix').classList.toggle('is-active', state.view === 'matrix');
+      if (state.view === 'matrix') {
+        renderMatrixView();
+      } else {
+        window.requestAnimationFrame(function () { updateMinimapViewport(); });
+      }
+    }
+
+    function applyTheme(theme) {
+      state.theme = theme === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', state.theme);
+      try { localStorage.setItem('netcdf-rust-atlas-theme', state.theme); } catch (e) {}
+      var icon = document.getElementById('theme-icon');
+      if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
+    }
+
+    function applyLanguage(lang) {
+      state.lang = lang === 'zh' ? 'zh' : 'en';
+      document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+      try { localStorage.setItem('netcdf-rust-atlas-lang', state.lang); } catch (e) {}
+
+      var nodes = document.querySelectorAll('[data-i18n]');
+      for (var i = 0; i < nodes.length; i++) {
+        var key = nodes[i].getAttribute('data-i18n');
+        var val = t(key);
+        if (val !== undefined) nodes[i].textContent = val;
+      }
+
+      var searchInp = document.getElementById('search-input');
+      if (searchInp) searchInp.placeholder = t('search.placeholder');
+
+      document.getElementById('lang-zh').classList.toggle('is-active', state.lang === 'zh');
+      document.getElementById('lang-en').classList.toggle('is-active', state.lang === 'en');
+
+      renderWingsAndPlates();
+      renderWingTabs();
+      renderCanvasNodes();
+      applyFiltersAndRender();
+      if (state.selectedId) {
+        var insp = document.getElementById('inspector-drawer');
+        if (insp && insp.classList.contains('is-open')) openInspector(modMap[state.selectedId]);
+      }
+      var wd = document.getElementById('wishlist-drawer');
+      if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+    }
+
+    function init() {
+      applyTheme(state.theme);
+      renderConduits();
+      applyLanguage(state.lang);
+      bindCanvasEvents();
+      fitToViewport(false);
+
+      document.getElementById('btn-view-map').addEventListener('click', function () { switchView('map'); });
+      document.getElementById('btn-view-matrix').addEventListener('click', function () { switchView('matrix'); });
+      document.getElementById('brand-reset').addEventListener('click', function () {
+        resetFilters();
+        closeDrawers();
+        switchView('map');
+        fitToViewport(true);
+      });
+
+      document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
+      document.getElementById('lang-en').addEventListener('click', function () { applyLanguage('en'); });
+      document.getElementById('theme-toggle').addEventListener('click', function () {
+        applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      });
+
+      document.getElementById('btn-wishlist').addEventListener('click', openWishlistDrawer);
+      document.getElementById('insp-close').addEventListener('click', closeDrawers);
+      document.getElementById('wish-close').addEventListener('click', closeDrawers);
+      document.getElementById('drawer-backdrop').addEventListener('click', closeDrawers);
+
+      document.getElementById('zoom-in').addEventListener('click', function () { zoomAt(1.22, undefined, undefined, true); });
+      document.getElementById('zoom-out').addEventListener('click', function () { zoomAt(1 / 1.22, undefined, undefined, true); });
+      document.getElementById('zoom-100').addEventListener('click', function () {
+        var factor = 1.0 / state.scale;
+        zoomAt(factor, undefined, undefined, true);
+      });
+      document.getElementById('zoom-fit').addEventListener('click', function () { fitToViewport(true); });
+
+      var originSel = document.getElementById('origin-filter');
+      originSel.addEventListener('change', function () {
+        state.originFilter = this.value;
+        applyFiltersAndRender();
+      });
+
+      var searchInp = document.getElementById('search-input');
+      searchInp.addEventListener('input', function () {
+        state.query = this.value.trim();
+        applyFiltersAndRender();
+      });
+      searchInp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && state.matchIds.length > 0) jumpToNextMatch();
+      });
+
+      document.getElementById('search-clear').addEventListener('click', function () {
+        state.query = '';
+        searchInp.value = '';
+        applyFiltersAndRender();
+        searchInp.focus();
+      });
+
+      function jumpToNextMatch() {
+        if (state.matchIds.length === 0) return;
+        var id = state.matchIds[state.matchCursor % state.matchIds.length];
+        state.matchCursor = (state.matchCursor + 1) % state.matchIds.length;
+        if (state.view === 'map') focusNode(id);
+        selectModule(id, true);
+      }
+
+      document.getElementById('match-jump').addEventListener('click', jumpToNextMatch);
+
+      window.addEventListener('resize', function () {
+        if (state.view === 'map') updateMinimapViewport();
+      });
+
+      window.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+          closeDrawers();
+          return;
+        }
+        if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
+          return;
+        }
+        if (e.key === '/' || (e.key === 'k' && (e.metaKey || e.ctrlKey))) {
+          e.preventDefault();
+          searchInp.focus();
+          searchInp.select();
+        } else if (state.view === 'map' && (e.key === '+' || e.key === '=')) {
+          zoomAt(1.2, undefined, undefined, true);
+        } else if (state.view === 'map' && e.key === '-') {
+          zoomAt(1 / 1.2, undefined, undefined, true);
+        } else if (state.view === 'map' && e.key === '0') {
+          fitToViewport(true);
+        }
+      });
+    }
+
+    init();
+  })();
+  </script>
+</body>
+</html>
