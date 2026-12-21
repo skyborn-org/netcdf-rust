@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::sync::Mutex;
 
+use crate::ffi_detach::detach_scoped;
+
 use netcdf_core::{
     NcAttrValue, NcAttribute, NcCompoundField, NcEnumMember, NcIntegerValue, NcType,
     NC_FILL_DOUBLE, NC_FILL_FLOAT,
@@ -875,9 +877,8 @@ fn write_nc_dataset_spec<'py>(
 
     let opts = NcWriteOptions { format: fmt };
     if diskless_bytes {
-        let (_written_fmt, mut bytes) = py
-            .detach(move || builder.to_vec(opts))
-            .map_err(writer_err_to_py)?;
+        let (_written_fmt, mut bytes) =
+            detach_scoped(py, None, move || builder.to_vec(opts)).map_err(writer_err_to_py)?;
         if is_nc4 && !empty_groups.is_empty() {
             let mut app =
                 Nc4Appender::open(std::io::Cursor::new(&mut bytes)).map_err(writer_err_to_py)?;
@@ -893,7 +894,7 @@ fn write_nc_dataset_spec<'py>(
         .ok_or_else(|| PyValueError::new_err("output path is required when diskless_bytes=False"))?
         .to_string();
     let out_path_ret = out_path.clone();
-    py.detach(move || -> netcdf_ops::writer::Result<()> {
+    detach_scoped(py, None, move || -> netcdf_ops::writer::Result<()> {
         let target = std::path::Path::new(&out_path);
         let parent = target
             .parent()

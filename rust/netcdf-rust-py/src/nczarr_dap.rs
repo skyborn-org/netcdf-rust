@@ -8,6 +8,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::ffi_detach::{detach_scoped, detach_serial};
+
 use netcdf_core::{NcAttrValue, NcAttribute, NcGroup, NcSliceInfo, NcSliceInfoElem, NcType};
 use netcdf_reader::netcdf_dap::{
     self, parse_content_length_value, parse_content_range_header, ChecksumMode, DapArray,
@@ -1333,26 +1335,25 @@ impl NczarrDatasetHandle {
             num_threads: checked_threads,
         };
         let (chunk_limits, metadata_limits) = build_http_zarr_limits(eff_chunk, eff_meta);
-        let ds = py
-            .detach(move || {
-                if is_http_backend {
-                    let mut http_cfg = HttpClientConfig::default();
-                    http_cfg.read_timeout = timeout;
-                    http_cfg.connect_timeout = timeout.min(Duration::from_secs(10));
-                    let adapter = HttpZarrAdapter {
-                        base_url: target_owned,
-                        transport: StdHttpTransport::new(http_cfg),
-                        timeout,
-                        chunk_limits,
-                        metadata_limits,
-                    };
-                    let store: Arc<dyn ZarrStore> = Arc::new(ObjectStore::new(adapter));
-                    NczarrDataset::open(store, opts)
-                } else {
-                    NczarrDataset::open_uri(&uri_owned, opts)
-                }
-            })
-            .map_err(nczarr_err_to_py)?;
+        let ds = detach_serial(py, move || {
+            if is_http_backend {
+                let mut http_cfg = HttpClientConfig::default();
+                http_cfg.read_timeout = timeout;
+                http_cfg.connect_timeout = timeout.min(Duration::from_secs(10));
+                let adapter = HttpZarrAdapter {
+                    base_url: target_owned,
+                    transport: StdHttpTransport::new(http_cfg),
+                    timeout,
+                    chunk_limits,
+                    metadata_limits,
+                };
+                let store: Arc<dyn ZarrStore> = Arc::new(ObjectStore::new(adapter));
+                NczarrDataset::open(store, opts)
+            } else {
+                NczarrDataset::open_uri(&uri_owned, opts)
+            }
+        })
+        .map_err(nczarr_err_to_py)?;
         Ok(Self {
             dataset: Arc::new(ds),
             storage_kind,
@@ -1395,12 +1396,11 @@ impl NczarrDatasetHandle {
             registry: Default::default(),
             num_threads: checked_threads,
         };
-        let ds = py
-            .detach(move || {
-                let store = DirectoryStore::open(&path_owned)?;
-                NczarrDataset::open(Arc::new(store), opts)
-            })
-            .map_err(nczarr_err_to_py)?;
+        let ds = detach_serial(py, move || {
+            let store = DirectoryStore::open(&path_owned)?;
+            NczarrDataset::open(Arc::new(store), opts)
+        })
+        .map_err(nczarr_err_to_py)?;
         Ok(Self {
             dataset: Arc::new(ds),
             storage_kind: "directory",
@@ -1451,12 +1451,11 @@ impl NczarrDatasetHandle {
             registry: Default::default(),
             num_threads: checked_threads,
         };
-        let ds = py
-            .detach(move || {
-                let store = ZipStore::open_with_limits(&path_owned, limits)?;
-                NczarrDataset::open(Arc::new(store), opts)
-            })
-            .map_err(nczarr_err_to_py)?;
+        let ds = detach_serial(py, move || {
+            let store = ZipStore::open_with_limits(&path_owned, limits)?;
+            NczarrDataset::open(Arc::new(store), opts)
+        })
+        .map_err(nczarr_err_to_py)?;
         Ok(Self {
             dataset: Arc::new(ds),
             storage_kind: "zip",
@@ -1599,9 +1598,10 @@ impl NczarrDatasetHandle {
         };
         let ds_cloned = Arc::clone(&self.dataset);
         let path_owned = var_path.to_string();
-        let raw = py
-            .detach(move || ds_cloned.read_chunk_bytes(&path_owned, &chunk_coords))
-            .map_err(nczarr_err_to_py)?;
+        let raw = detach_serial(py, move || {
+            ds_cloned.read_chunk_bytes(&path_owned, &chunk_coords)
+        })
+        .map_err(nczarr_err_to_py)?;
         Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
     }
 
@@ -1633,8 +1633,7 @@ impl NczarrDatasetHandle {
                 .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?
         };
         let ds_cloned = Arc::clone(&self.dataset);
-        let raw = py
-            .detach(move || ds_cloned.read_variable_bytes(&full_path))
+        let raw = detach_scoped(py, None, move || ds_cloned.read_variable_bytes(&full_path))
             .map_err(nczarr_err_to_py)?;
         Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
     }
@@ -1663,9 +1662,10 @@ impl NczarrDatasetHandle {
         }
         let (slice_info, out_shape) = parse_selections(selections, &meta.shape, &full_path)?;
         let ds_cloned = Arc::clone(&self.dataset);
-        let raw = py
-            .detach(move || ds_cloned.read_variable_slice_bytes(&full_path, &slice_info))
-            .map_err(nczarr_err_to_py)?;
+        let raw = detach_scoped(py, None, move || {
+            ds_cloned.read_variable_slice_bytes(&full_path, &slice_info)
+        })
+        .map_err(nczarr_err_to_py)?;
         Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
     }
 
@@ -1694,9 +1694,10 @@ impl NczarrDatasetHandle {
         }
         let ds_cloned = Arc::clone(&self.dataset);
         let slice_info = plan.server_slice;
-        let raw = py
-            .detach(move || ds_cloned.read_variable_slice_bytes(&full_path, &slice_info))
-            .map_err(nczarr_err_to_py)?;
+        let raw = detach_scoped(py, None, move || {
+            ds_cloned.read_variable_slice_bytes(&full_path, &slice_info)
+        })
+        .map_err(nczarr_err_to_py)?;
         let elem_size = meta.dtype.byte_size();
         let transformed = apply_post_ops_bytes(
             raw,
@@ -1821,12 +1822,12 @@ impl NczarrWriterHandle {
             separator,
             registry: Default::default(),
         };
-        let (writer, zip_target) = py
-            .detach(
-                move || -> netcdf_nczarr::Result<(
-                    NczarrWriter,
-                    Option<(String, ZipCompression, Arc<MemoryStore>)>,
-                )> {
+        let (writer, zip_target) = detach_serial(
+            py,
+            move || -> netcdf_nczarr::Result<(
+                NczarrWriter,
+                Option<(String, ZipCompression, Arc<MemoryStore>)>,
+            )> {
                     match kind {
                         StoreKind::File => {
                             let store = Arc::new(DirectoryStore::create(&target)?);
@@ -1937,7 +1938,7 @@ impl NczarrWriterHandle {
             };
             let cfg = ShardingConfig {
                 chunk_shape: inner,
-                codecs: parsed_codecs.drain(..).collect(),
+                codecs: std::mem::take(&mut parsed_codecs),
                 index_codecs: vec![
                     CodecSpec::Bytes {
                         endian: Endian::Little,
@@ -1965,7 +1966,7 @@ impl NczarrWriterHandle {
     fn write_variable(&self, py: Python<'_>, var_path: &str, data: Vec<u8>) -> PyResult<()> {
         let mut writer = self.take_writer(WriterState::Busy)?;
         let path_owned = var_path.to_string();
-        let (res, writer) = py.detach(move || {
+        let (res, writer) = detach_scoped(py, None, move || {
             let r = writer.write_variable_bytes(&path_owned, &data);
             (r, writer)
         });
@@ -1981,7 +1982,7 @@ impl NczarrWriterHandle {
     fn finish(&self, py: Python<'_>) -> PyResult<()> {
         let writer = self.take_writer(WriterState::Finished)?;
         let zip_opt = self.zip_target.clone();
-        py.detach(move || -> netcdf_nczarr::Result<()> {
+        detach_serial(py, move || -> netcdf_nczarr::Result<()> {
             writer.finish()?;
             if let Some((zip_path, comp, mem)) = zip_opt {
                 write_zip_atomic(&zip_path, comp, &mem)?;
@@ -2253,14 +2254,13 @@ impl DapDatasetHandle {
             fetch_dap2_das,
         };
         let url_owned = url.to_string();
-        let (dataset, root_group) = py
-            .detach(move || {
-                let ds = DapDataset::open(&url_owned, StdHttpTransport::new(http_cfg), opts)?;
-                let mut root = ds.to_nc_group()?;
-                normalize_dap_dim_names(&mut root);
-                Ok::<_, netcdf_dap::Error>((ds, root))
-            })
-            .map_err(dap_err_to_py)?;
+        let (dataset, root_group) = detach_serial(py, move || {
+            let ds = DapDataset::open(&url_owned, StdHttpTransport::new(http_cfg), opts)?;
+            let mut root = ds.to_nc_group()?;
+            normalize_dap_dim_names(&mut root);
+            Ok::<_, netcdf_dap::Error>((ds, root))
+        })
+        .map_err(dap_err_to_py)?;
         Ok(Self {
             dataset: Arc::new(dataset),
             root_group,
@@ -2360,8 +2360,7 @@ impl DapDatasetHandle {
             .collect::<Result<_, _>>()
             .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?;
         let ds_cloned = Arc::clone(&self.dataset);
-        let arr = py
-            .detach(move || ds_cloned.read_variable(&full_path))
+        let arr = detach_serial(py, move || ds_cloned.read_variable(&full_path))
             .map_err(dap_err_to_py)?;
         let ops: Vec<PostAxisOp> = Vec::new();
         dap_array_to_py(py, arr, &kind, &ops, &out_shape)
@@ -2385,9 +2384,10 @@ impl DapDatasetHandle {
             return dap_var_empty_array(py, &kind, &out_shape);
         }
         let ds_cloned = Arc::clone(&self.dataset);
-        let arr = py
-            .detach(move || ds_cloned.read_variable_slice(&full_path, &slice_info))
-            .map_err(dap_err_to_py)?;
+        let arr = detach_serial(py, move || {
+            ds_cloned.read_variable_slice(&full_path, &slice_info)
+        })
+        .map_err(dap_err_to_py)?;
         let ops: Vec<PostAxisOp> = Vec::new();
         dap_array_to_py(py, arr, &kind, &ops, &out_shape)
     }
@@ -2408,9 +2408,10 @@ impl DapDatasetHandle {
         }
         let ds_cloned = Arc::clone(&self.dataset);
         let slice_info = plan.server_slice;
-        let arr = py
-            .detach(move || ds_cloned.read_variable_slice(&full_path, &slice_info))
-            .map_err(dap_err_to_py)?;
+        let arr = detach_serial(py, move || {
+            ds_cloned.read_variable_slice(&full_path, &slice_info)
+        })
+        .map_err(dap_err_to_py)?;
         dap_array_to_py(py, arr, &kind, &plan.post_ops, &plan.out_shape)
     }
 
@@ -2445,15 +2446,14 @@ impl DapDatasetHandle {
             .iter()
             .map(|(p, s, _, _)| (p.clone(), s.clone()))
             .collect();
-        let results = py
-            .detach(move || {
-                let refs: Vec<(&str, Option<&NcSliceInfo>)> = fetched_meta
-                    .iter()
-                    .map(|(p, s)| (p.as_str(), s.as_ref()))
-                    .collect();
-                ds_cloned.read_variables(&refs)
-            })
-            .map_err(dap_err_to_py)?;
+        let results = detach_serial(py, move || {
+            let refs: Vec<(&str, Option<&NcSliceInfo>)> = fetched_meta
+                .iter()
+                .map(|(p, s)| (p.as_str(), s.as_ref()))
+                .collect();
+            ds_cloned.read_variables(&refs)
+        })
+        .map_err(dap_err_to_py)?;
         let out = PyList::empty(py);
         for (arr, (_, _, out_shape, kind)) in results.into_iter().zip(owned_reqs.into_iter()) {
             let ops: Vec<PostAxisOp> = Vec::new();
@@ -2467,7 +2467,7 @@ impl DapDatasetHandle {
 #[pyfunction]
 fn is_nczarr_store(py: Python<'_>, path: &str) -> bool {
     let path_owned = path.to_string();
-    py.detach(move || {
+    detach_serial(py, move || {
         let p = std::path::Path::new(&path_owned);
         if p.is_dir() {
             return [".zmetadata", ".zgroup", ".zarray", "zarr.json"]

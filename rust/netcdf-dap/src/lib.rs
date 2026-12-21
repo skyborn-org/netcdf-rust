@@ -18,6 +18,8 @@
 //!   Bearer, Azure SAS/SharedKey), bounded retries/redirects, cookie jar support, and
 //!   explicit size/depth safety limits ([`DapLimits`]).
 
+#![forbid(unsafe_code)]
+
 pub mod client;
 pub mod dap2;
 pub mod dap4;

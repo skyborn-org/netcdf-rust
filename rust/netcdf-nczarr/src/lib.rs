@@ -10,6 +10,8 @@
 //!   [`ZipStoreWriter`], [`MemoryStore`], pluggable [`ObjectStoreAdapter`], and [`SpyStore`].
 //! - Zero unsafe code and zero C library dependencies.
 
+#![forbid(unsafe_code)]
+
 pub mod checksum;
 pub mod codec;
 pub mod dataset;
