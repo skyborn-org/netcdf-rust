@@ -473,3 +473,153 @@ fn unaligned_unlimited_coord_preserves_logical_extent() {
     assert_eq!(copy_nc.variable("time").unwrap().shape(), vec![2]);
     assert_eq!(copy_nc.variable("tas").unwrap().shape(), vec![2, 4, 4]);
 }
+
+#[test]
+fn convert_filter_overrides_autochunk_validate_and_preserve_scalars() {
+    let dir = TempDir::new().unwrap();
+    let src_cls = dir.path().join("src_classic.nc");
+    let mut b = NcFileBuilder::new();
+    let y = b.add_dimension("y", 4).unwrap();
+    let x = b.add_dimension("x", 100).unwrap();
+    let arr = b.add_variable::<f32>("arr", &[y, x]).unwrap();
+    let scl = b.add_variable::<f64>("scalar", &[]).unwrap();
+    let arr_vals: Vec<f32> = (0..400).map(|i| i as f32 * 0.5).collect();
+    b.write_variable(arr, &arr_vals).unwrap();
+    b.write_variable(scl, &[42.25_f64]).unwrap();
+    b.write(
+        std::fs::File::create(&src_cls).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        },
+    )
+    .unwrap();
+
+    // 1. default_override with deflate/shuffle/fletcher32 and no chunk_shape auto-chunks
+    //    non-scalar variables to shape.clamp(1, 64) and keeps 0-D scalar contiguous/unfiltered.
+    let dst = dir.path().join("converted_nc4.nc");
+    let mut opts = ConvertOptions::new(NcWriteFormat::Nc4);
+    opts.default_override = Some(VarOverride {
+        chunk_shape: None,
+        deflate_level: Some(4),
+        shuffle: Some(true),
+        fletcher32: Some(true),
+    });
+    let rep = convert_netcdf_kind(&src_cls, &dst, &opts).unwrap();
+    assert!(rep.chunks_recoded > 0);
+    let h5 = Hdf5File::open(&dst).unwrap();
+    let arr_ds = h5.dataset("/arr").unwrap();
+    assert_eq!(arr_ds.chunk_shape(), Some(&[4, 64][..]));
+    let filter_ids: Vec<u16> = arr_ds.filters().iter().map(|f| f.id).collect();
+    assert_eq!(
+        filter_ids,
+        vec![
+            hdf5_core::FILTER_SHUFFLE,
+            hdf5_core::FILTER_DEFLATE,
+            hdf5_core::FILTER_FLETCHER32
+        ]
+    );
+    let scl_ds = h5.dataset("/scalar").unwrap();
+    assert_eq!(scl_ds.chunk_shape(), None);
+    assert!(scl_ds.filters().is_empty());
+
+    let nc = NcFile::open(&dst).unwrap();
+    assert_eq!(
+        nc.read_variable::<f32>("arr").unwrap().as_slice().unwrap(),
+        arr_vals.as_slice()
+    );
+    assert_eq!(
+        nc.read_variable::<f64>("scalar")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[42.25_f64]
+    );
+
+    // 2. Invalid deflate_level (> 9) must fail even when prior chunking is None.
+    let mut bad_lvl = ConvertOptions::new(NcWriteFormat::Nc4);
+    bad_lvl.default_override = Some(VarOverride {
+        chunk_shape: None,
+        deflate_level: Some(11),
+        shuffle: None,
+        fletcher32: None,
+    });
+    assert!(convert_netcdf_kind(&src_cls, dir.path().join("bad_lvl.nc"), &bad_lvl).is_err());
+
+    // 3. Explicit var_overrides targeting 0-D scalar with filters or chunk_shape must fail.
+    let mut bad_scalar_flt = ConvertOptions::new(NcWriteFormat::Nc4);
+    bad_scalar_flt.var_overrides.insert(
+        "scalar".into(),
+        VarOverride {
+            chunk_shape: None,
+            deflate_level: Some(3),
+            shuffle: None,
+            fletcher32: None,
+        },
+    );
+    assert!(
+        convert_netcdf_kind(&src_cls, dir.path().join("bad_scl_flt.nc"), &bad_scalar_flt).is_err()
+    );
+    let mut bad_scalar_chk = ConvertOptions::new(NcWriteFormat::Nc4);
+    bad_scalar_chk.var_overrides.insert(
+        "scalar".into(),
+        VarOverride {
+            chunk_shape: Some(vec![]),
+            deflate_level: None,
+            shuffle: None,
+            fletcher32: None,
+        },
+    );
+    assert!(
+        convert_netcdf_kind(&src_cls, dir.path().join("bad_scl_chk.nc"), &bad_scalar_chk).is_err()
+    );
+}
+
+#[test]
+fn ops_preserve_empty_nested_subgroups() {
+    use netcdf_ops::{rechunk_netcdf, RechunkOptions};
+
+    let dir = TempDir::new().unwrap();
+    let src1 = dir.path().join("g1.nc");
+    let src2 = dir.path().join("g2.nc");
+    for (p, offset) in [(&src1, 0.0_f32), (&src2, 10.0_f32)] {
+        let mut b = NcFileBuilder::new();
+        let t = b.add_unlimited_dimension("time").unwrap();
+        let x = b.add_dimension("x", 4).unwrap();
+        let v = b.add_variable::<f32>("tas", &[t, x]).unwrap();
+        b.set_variable_chunking(v, vec![1, 4]).unwrap();
+        b.write_variable(v, &[offset + 1.0, offset + 2.0, offset + 3.0, offset + 4.0])
+            .unwrap();
+        b.add_group("empty_top").unwrap();
+        b.add_group("meta/empty_nested").unwrap();
+        b.write(
+            std::fs::File::create(p).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+    }
+
+    let cat_out = dir.path().join("cat.nc");
+    concat_netcdf(&[&src1, &src2], &cat_out, &ConcatOptions::default()).unwrap();
+    let sub_out = dir.path().join("sub.nc");
+    subset_netcdf(&src1, &sub_out, &SubsetOptions::default()).unwrap();
+    let conv_out = dir.path().join("conv.nc");
+    convert_netcdf_kind(&src1, &conv_out, &ConvertOptions::new(NcWriteFormat::Nc4)).unwrap();
+    let rech_out = dir.path().join("rech.nc");
+    let mut ropts = RechunkOptions::default();
+    ropts.variable_chunks.insert("tas".into(), vec![1, 2]);
+    rechunk_netcdf(&src1, &rech_out, &ropts).unwrap();
+
+    for out in [&cat_out, &sub_out, &conv_out, &rech_out] {
+        let nc = NcFile::open(out).unwrap();
+        assert!(
+            nc.group("empty_top").is_ok(),
+            "missing empty_top in {out:?}"
+        );
+        assert!(
+            nc.group("meta/empty_nested").is_ok(),
+            "missing meta/empty_nested in {out:?}"
+        );
+    }
+}

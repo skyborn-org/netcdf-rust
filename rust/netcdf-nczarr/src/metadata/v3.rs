@@ -338,6 +338,7 @@ fn parse_v3_array(
         Vec::new()
     };
 
+    let is_scalar = shape.is_empty();
     Ok(ArrayMetadata {
         path: path.to_string(),
         format: ZarrFormat::ZarrV3,
@@ -351,7 +352,7 @@ fn parse_v3_array(
         codecs,
         sharding,
         dim_names,
-        is_scalar: false,
+        is_scalar,
         attributes,
         raw_attributes,
     })

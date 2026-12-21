@@ -686,3 +686,71 @@ fn classic_streaming_rewrite_preserves_advisory_locking() {
         drop(lease_after_finish);
     }
 }
+
+#[test]
+fn classic_lifecycle_parses_headers_over_64kib_across_cdf1_cdf2_cdf5() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, fmt, expected_fmt) in [
+        ("cdf1_big", NcWriteFormat::Classic, NcFormat::Classic),
+        ("cdf2_big", NcWriteFormat::Offset64, NcFormat::Offset64),
+        ("cdf5_big", NcWriteFormat::Cdf5, NcFormat::Cdf5),
+    ] {
+        let mut b = NcFileBuilder::new();
+        let x = b.add_dimension("x", 4).unwrap();
+        let v = b.add_variable::<i32>("val", &[x]).unwrap();
+        b.write_variable(v, &[10_i32, 20, 30, 40]).unwrap();
+        // > 5,600 short global attributes push every CDF-1/2/5 header cleanly past 64 KiB.
+        for i in 0..5600usize {
+            b.add_attribute(format!("a{i:04}"), NcAttrValue::Ints(vec![i as i32]))
+                .unwrap();
+        }
+        let (_fmt, bytes) = b.to_vec(NcWriteOptions { format: fmt }).unwrap();
+        assert!(
+            bytes.len() > 80 * 1024,
+            "{label}: expected >80 KiB header file, got {} bytes",
+            bytes.len()
+        );
+        let path = dir.path().join(format!("{label}.nc"));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut editor = ClassicFileEditor::open_path(&path).expect(label);
+        assert_eq!(editor.format(), expected_fmt);
+        assert_eq!(editor.global_attributes().len(), 5600);
+        editor.redef().unwrap();
+        editor
+            .set_attribute(
+                None,
+                NcAttribute {
+                    name: "added_after_open".into(),
+                    value: NcAttrValue::Chars("ok".into()),
+                },
+            )
+            .unwrap();
+        editor.enddef(ClassicEnddefParams::default()).unwrap();
+        editor.finish().unwrap();
+
+        let reopened = NcFile::open(&path).unwrap();
+        assert_eq!(reopened.format(), expected_fmt);
+        assert_eq!(reopened.global_attributes().unwrap().len(), 5601);
+        assert_eq!(
+            reopened
+                .read_variable::<i32>("val")
+                .unwrap()
+                .as_slice()
+                .unwrap(),
+            &[10, 20, 30, 40]
+        );
+
+        // Truncating the header mid-stream must still fail cleanly with InvalidDefinition.
+        let trunc_path = dir.path().join(format!("{label}_trunc.nc"));
+        std::fs::write(&trunc_path, &bytes[..70 * 1024]).unwrap();
+        let err = match ClassicFileEditor::open_path(&trunc_path) {
+            Ok(_) => panic!("{label}: expected error on truncated header"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, netcdf_writer::Error::InvalidDefinition(_)),
+            "{label}: expected InvalidDefinition, got {err:?}"
+        );
+    }
+}

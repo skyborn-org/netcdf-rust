@@ -1293,6 +1293,23 @@ impl Dataset {
         self.chunk_shape.as_deref()
     }
 
+    /// Physical `(address, byte_size)` extent for a contiguous internal dataset, if applicable.
+    pub fn contiguous_extent(&self) -> Option<(u64, u64)> {
+        if self.external_files.is_some() {
+            return None;
+        }
+        match &self.layout {
+            DataLayout::Contiguous { address, size } => {
+                if Cursor::is_undefined_offset(*address, self.offset_size()) || *size == 0 {
+                    None
+                } else {
+                    Some((*address, *size))
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Physical storage layout kind without enumerating chunk B-tree entries.
     pub fn layout_kind(&self) -> ManifestLayout {
         match &self.layout {

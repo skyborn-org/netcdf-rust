@@ -1403,6 +1403,26 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+enum ClassicHeaderError {
+    Truncated(String),
+    Fatal(Error),
+}
+
+impl From<Error> for ClassicHeaderError {
+    fn from(err: Error) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+impl ClassicHeaderError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Truncated(msg) => Error::InvalidDefinition(msg),
+            Self::Fatal(err) => err,
+        }
+    }
+}
+
 struct HeaderCursor<'a> {
     data: &'a [u8],
     pos: usize,
@@ -1410,51 +1430,62 @@ struct HeaderCursor<'a> {
 }
 
 impl<'a> HeaderCursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| Error::InvalidDefinition("classic header overflow".into()))?;
+    fn remaining(&self) -> u64 {
+        self.data.len().saturating_sub(self.pos) as u64
+    }
+
+    fn take(&mut self, n: usize) -> std::result::Result<&'a [u8], ClassicHeaderError> {
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            ClassicHeaderError::Fatal(Error::InvalidDefinition("classic header overflow".into()))
+        })?;
         let slice = self
             .data
             .get(self.pos..end)
-            .ok_or_else(|| Error::InvalidDefinition("truncated classic header".into()))?;
+            .ok_or_else(|| ClassicHeaderError::Truncated("truncated classic header".into()))?;
         self.pos = end;
         Ok(slice)
     }
 
-    fn read_u32(&mut self) -> Result<u32> {
+    fn read_u32(&mut self) -> std::result::Result<u32, ClassicHeaderError> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_u64(&mut self) -> Result<u64> {
+    fn read_u64(&mut self) -> std::result::Result<u64, ClassicHeaderError> {
         let b = self.take(8)?;
         Ok(u64::from_be_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
 
-    fn read_count(&mut self) -> Result<u64> {
+    fn read_count(&mut self) -> std::result::Result<u64, ClassicHeaderError> {
         match self.format {
             NcFormat::Cdf5 => self.read_u64(),
             _ => self.read_u32().map(u64::from),
         }
     }
 
-    fn read_name_with_span(&mut self) -> Result<(String, u64, usize)> {
+    fn read_name_with_span(
+        &mut self,
+    ) -> std::result::Result<(String, u64, usize), ClassicHeaderError> {
         let start = self.pos as u64;
         let len_u64 = self.read_count()?;
-        let len = usize::try_from(len_u64)
-            .map_err(|_| Error::InvalidDefinition("classic name length exceeds usize".into()))?;
+        let len = usize::try_from(len_u64).map_err(|_| {
+            ClassicHeaderError::Fatal(Error::InvalidDefinition(
+                "classic name length exceeds usize".into(),
+            ))
+        })?;
         let raw = self.take(len)?;
         let pad = (4 - (len % 4)) % 4;
         if pad > 0 {
             let _ = self.take(pad)?;
         }
         let span = (self.pos as u64) - start;
-        let name = String::from_utf8(raw.to_vec())
-            .map_err(|_| Error::InvalidDefinition("classic name is not valid UTF-8".into()))?;
+        let name = String::from_utf8(raw.to_vec()).map_err(|_| {
+            ClassicHeaderError::Fatal(Error::InvalidDefinition(
+                "classic name is not valid UTF-8".into(),
+            ))
+        })?;
         Ok((name, start, span as usize))
     }
 }
@@ -1463,38 +1494,48 @@ fn parse_classic_header_from_stream<R: Read + Seek>(
     src: &mut R,
     file_len: u64,
 ) -> Result<ParsedClassicHeader> {
-    let mut cap = file_len.min(64 * 1024) as usize;
+    if file_len < 12 {
+        return Err(Error::InvalidDefinition(
+            "file too short to be a classic NetCDF header".into(),
+        ));
+    }
+    let mut cap_u64 = file_len.min(64 * 1024);
     loop {
-        if cap < 12 {
-            return Err(Error::InvalidDefinition(
-                "file too short to be a classic NetCDF header".into(),
-            ));
-        }
+        let cap = usize::try_from(cap_u64).map_err(|_| {
+            Error::InvalidDefinition("classic header exceeds addressable memory".into())
+        })?;
         let mut buf = vec![0u8; cap];
         src.seek(SeekFrom::Start(0))?;
         src.read_exact(&mut buf)?;
-        match parse_classic_header_from_slice(&buf, file_len) {
+        match parse_classic_header_from_slice_typed(&buf, file_len) {
             Ok(parsed) => return Ok(parsed),
-            Err(err) if (cap as u64) < file_len && err.to_string().contains("truncated") => {
-                cap = (cap.saturating_mul(2)).min(file_len as usize);
+            Err(ClassicHeaderError::Truncated(_)) if cap_u64 < file_len => {
+                cap_u64 = cap_u64.saturating_mul(2).min(file_len);
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into_error()),
         }
     }
 }
 
 fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedClassicHeader> {
+    parse_classic_header_from_slice_typed(data, file_len).map_err(ClassicHeaderError::into_error)
+}
+
+fn parse_classic_header_from_slice_typed(
+    data: &[u8],
+    file_len: u64,
+) -> std::result::Result<ParsedClassicHeader, ClassicHeaderError> {
     let magic = data
         .get(0..4)
-        .ok_or_else(|| Error::InvalidDefinition("truncated classic magic".into()))?;
+        .ok_or_else(|| ClassicHeaderError::Truncated("truncated classic magic".into()))?;
     let format = match magic {
         b"CDF\x01" => NcFormat::Classic,
         b"CDF\x02" => NcFormat::Offset64,
         b"CDF\x05" => NcFormat::Cdf5,
         _ => {
-            return Err(Error::InvalidDefinition(
+            return Err(ClassicHeaderError::Fatal(Error::InvalidDefinition(
                 "not a classic CDF-1/2/5 NetCDF file".into(),
-            ))
+            )))
         }
     };
     let mut cur = HeaderCursor {
@@ -1517,6 +1558,16 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
     let dim_count = cur.read_count()?;
     let mut dims = Vec::new();
     if dim_tag == NC_DIMENSION {
+        let min_dim_entry_bytes = match format {
+            NcFormat::Cdf5 => 16u64,
+            _ => 8u64,
+        };
+        let max_dims = cur.remaining() / min_dim_entry_bytes;
+        if dim_count > max_dims {
+            return Err(ClassicHeaderError::Truncated(
+                "classic dimension count exceeds remaining header bytes".into(),
+            ));
+        }
         for _ in 0..dim_count {
             let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
             let size = cur.read_count()?;
@@ -1529,7 +1580,9 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
             });
         }
     } else if dim_tag != ABSENT {
-        return Err(Error::InvalidDefinition("invalid classic dim tag".into()));
+        return Err(ClassicHeaderError::Fatal(Error::InvalidDefinition(
+            "invalid classic dim tag".into(),
+        )));
     }
 
     let global_attrs = parse_classic_attrs(&mut cur, format)?;
@@ -1539,6 +1592,17 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
     let mut vars = Vec::new();
     let mut var_attr_spans = Vec::new();
     if var_tag == NC_VARIABLE {
+        let min_var_entry_bytes = match format {
+            NcFormat::Cdf5 => 48u64,
+            NcFormat::Offset64 => 32u64,
+            _ => 28u64,
+        };
+        let max_vars = cur.remaining() / min_var_entry_bytes;
+        if var_count > max_vars {
+            return Err(ClassicHeaderError::Truncated(
+                "classic variable count exceeds remaining header bytes".into(),
+            ));
+        }
         for _ in 0..var_count {
             let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
             let ndims = cur.read_count()?;
@@ -1546,16 +1610,18 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
                 NcFormat::Cdf5 => 8u64,
                 _ => 4u64,
             };
-            let max_dims = ((cur.data.len().saturating_sub(cur.pos)) as u64) / dim_id_width;
+            let max_dims = cur.remaining() / dim_id_width;
             if ndims > max_dims {
-                return Err(Error::InvalidDefinition(
+                return Err(ClassicHeaderError::Truncated(
                     "classic variable ndims exceeds remaining header bytes".into(),
                 ));
             }
             let mut dim_ids = Vec::with_capacity(ndims as usize);
             for _ in 0..ndims {
                 dim_ids.push(usize::try_from(cur.read_count()?).map_err(|_| {
-                    Error::InvalidDefinition("classic dim id exceeds usize".into())
+                    ClassicHeaderError::Fatal(Error::InvalidDefinition(
+                        "classic dim id exceeds usize".into(),
+                    ))
                 })?);
             }
             let attr_entries = parse_classic_attrs(&mut cur, format)?;
@@ -1577,7 +1643,7 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
                 .first()
                 .and_then(|&id| dims.get(id))
                 .is_some_and(|d| d.is_unlimited);
-            let elem_size = dtype.size()? as u64;
+            let elem_size = dtype.size().map_err(Error::Core)? as u64;
             let elems =
                 dim_ids
                     .iter()
@@ -1607,7 +1673,9 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
             var_attr_spans.push(spans);
         }
     } else if var_tag != ABSENT {
-        return Err(Error::InvalidDefinition("invalid classic var tag".into()));
+        return Err(ClassicHeaderError::Fatal(Error::InvalidDefinition(
+            "invalid classic var tag".into(),
+        )));
     }
 
     let record_var_count = vars.iter().filter(|v| v.is_record).count();
@@ -1647,24 +1715,27 @@ fn parse_classic_header_from_slice(data: &[u8], file_len: u64) -> Result<ParsedC
     })
 }
 
-fn parse_classic_attrs(cur: &mut HeaderCursor<'_>, format: NcFormat) -> Result<Vec<AttrEntry>> {
+fn parse_classic_attrs(
+    cur: &mut HeaderCursor<'_>,
+    format: NcFormat,
+) -> std::result::Result<Vec<AttrEntry>, ClassicHeaderError> {
     let tag = cur.read_u32()?;
     let count = cur.read_count()?;
     if tag == ABSENT {
         return Ok(Vec::new());
     }
     if tag != NC_ATTRIBUTE {
-        return Err(Error::InvalidDefinition(
+        return Err(ClassicHeaderError::Fatal(Error::InvalidDefinition(
             "invalid classic attribute tag".into(),
-        ));
+        )));
     }
     let min_entry_bytes = match format {
         NcFormat::Cdf5 => 20u64,
         _ => 12u64,
     };
-    let max_attrs = ((cur.data.len().saturating_sub(cur.pos)) as u64) / min_entry_bytes;
+    let max_attrs = cur.remaining() / min_entry_bytes;
     if count > max_attrs {
-        return Err(Error::InvalidDefinition(
+        return Err(ClassicHeaderError::Truncated(
             "classic attribute count exceeds remaining header bytes".into(),
         ));
     }
@@ -1673,11 +1744,18 @@ fn parse_classic_attrs(cur: &mut HeaderCursor<'_>, format: NcFormat) -> Result<V
         let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
         let code = cur.read_u32()?;
         let dtype = classic_code_to_type(code, format)?;
-        let nvalues = usize::try_from(cur.read_count()?)
-            .map_err(|_| Error::InvalidDefinition("classic attr count exceeds usize".into()))?;
+        let nvalues = usize::try_from(cur.read_count()?).map_err(|_| {
+            ClassicHeaderError::Fatal(Error::InvalidDefinition(
+                "classic attr count exceeds usize".into(),
+            ))
+        })?;
         let byte_len = nvalues
-            .checked_mul(dtype.size()?)
-            .ok_or_else(|| Error::InvalidDefinition("classic attr byte size overflow".into()))?;
+            .checked_mul(dtype.size().map_err(Error::Core)?)
+            .ok_or_else(|| {
+                ClassicHeaderError::Fatal(Error::InvalidDefinition(
+                    "classic attr byte size overflow".into(),
+                ))
+            })?;
         let raw = cur.take(byte_len)?;
         let pad = (4 - (byte_len % 4)) % 4;
         if pad > 0 {

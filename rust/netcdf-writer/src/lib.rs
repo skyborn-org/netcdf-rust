@@ -545,6 +545,7 @@ impl VariableStorageDef {
 pub struct NcFileBuilder {
     dimensions: Vec<DimensionDef>,
     attributes: Vec<NcAttribute>,
+    groups: Vec<String>,
     group_attributes: Vec<GroupAttributeDef>,
     variables: Vec<VariableDef>,
     fill_mode: NcFillMode,
@@ -594,6 +595,14 @@ impl NcFileBuilder {
         validate_name(&name, "attribute")?;
         ensure_unique_attr(&self.attributes, &name)?;
         self.attributes.push(NcAttribute { name, value });
+        Ok(())
+    }
+
+    pub fn add_group(&mut self, group_path: impl Into<String>) -> Result<()> {
+        let group_path = validate_path_name(group_path.into(), "group")?;
+        if !self.groups.iter().any(|g| g == &group_path) {
+            self.groups.push(group_path);
+        }
         Ok(())
     }
 
@@ -2073,6 +2082,9 @@ impl NcFileBuilder {
         for attr in &self.attributes {
             builder = builder.attribute(nc_attr_to_hdf5(attr)?);
         }
+        for group_path in &self.groups {
+            builder = builder.group(group_path.as_str());
+        }
         for group_attr in &self.group_attributes {
             builder = builder.group_attribute(
                 group_attr.group_path.as_str(),
@@ -2084,6 +2096,9 @@ impl NcFileBuilder {
         // generated committed datatype or CF quantization container names never collide.
         let mut reserved_paths = std::collections::BTreeSet::<String>::new();
         let var_h5_paths = plan_nc4_var_h5_paths(self)?;
+        for group_path in &self.groups {
+            insert_reserved_path_ancestors(&mut reserved_paths, group_path);
+        }
         for dim in &self.dimensions {
             insert_reserved_path_ancestors(&mut reserved_paths, &dim.name);
         }
@@ -2216,7 +2231,7 @@ impl NcFileBuilder {
                     };
                     apply_nc4_quantize_in_place(variable, q, &mut le_data, 0)?;
                     if target_order == H5ByteOrder::BigEndian {
-                        convert_classic_be_data_to_hdf5_le(&variable.dtype, &le_data)?
+                        swap_nc4_le_to_order(&variable.dtype, target_order, &le_data)?.into_owned()
                     } else {
                         le_data
                     }
@@ -2224,7 +2239,12 @@ impl NcFileBuilder {
                     match (variable.data_encoding, target_order) {
                         (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::LittleEndian)
                         | (VariableDataEncoding::Hdf5Native, H5ByteOrder::BigEndian) => {
-                            convert_classic_be_data_to_hdf5_le(&variable.dtype, &variable.data)?
+                            swap_nc4_le_to_order(
+                                &variable.dtype,
+                                H5ByteOrder::BigEndian,
+                                &variable.data,
+                            )?
+                            .into_owned()
                         }
                         (VariableDataEncoding::ClassicBigEndian, H5ByteOrder::BigEndian)
                         | (VariableDataEncoding::Hdf5Native, H5ByteOrder::LittleEndian) => {
@@ -2253,20 +2273,8 @@ impl NcFileBuilder {
                 effective_fill,
                 variable.fill_value.as_ref(),
             )? {
-                let ordered_fill = if variable.storage.endianness == NcEndianness::Big
-                    || (variable.storage.endianness == NcEndianness::Native
-                        && cfg!(target_endian = "big"))
-                {
-                    if matches!(variable.dtype, NcType::Compound { .. }) {
-                        let mut swapped = fill_bytes.clone();
-                        swap_compound_bytes_in_place(&variable.dtype, &mut swapped)?;
-                        swapped
-                    } else {
-                        convert_classic_be_data_to_hdf5_le(&variable.dtype, &fill_bytes)?
-                    }
-                } else {
-                    fill_bytes
-                };
+                let ordered_fill =
+                    swap_nc4_le_to_order(&variable.dtype, target_order, &fill_bytes)?.into_owned();
                 dataset = dataset.fill_value(ordered_fill);
             }
             if let Some(idx_fmt) = variable.storage.chunk_index_format {
@@ -5412,31 +5420,53 @@ fn plan_nc4_var_h5_paths(builder: &NcFileBuilder) -> Result<Vec<String>> {
 }
 
 #[cfg(feature = "netcdf4")]
-fn nc4_variable_filters(variable: &VariableDef) -> Vec<H5FilterDescription> {
+pub(crate) fn build_canonical_nc4_filters(
+    shuffle: bool,
+    deflate_level: Option<u8>,
+    fletcher32: bool,
+    extra_filters: &[H5FilterDescription],
+) -> Vec<H5FilterDescription> {
     let mut filters = Vec::new();
-    if variable.storage.shuffle {
+    let mut has_fletcher32 = fletcher32;
+    if shuffle {
         filters.push(H5FilterDescription {
             id: H5_FILTER_SHUFFLE,
             name: None,
             client_data: Vec::new(),
         });
     }
-    if let Some(level) = variable.storage.deflate_level {
+    if let Some(level) = deflate_level {
         filters.push(H5FilterDescription {
             id: H5_FILTER_DEFLATE,
             name: None,
             client_data: vec![u32::from(level)],
         });
     }
-    if variable.storage.fletcher32 {
+    for filter in extra_filters {
+        if filter.id == H5_FILTER_FLETCHER32 {
+            has_fletcher32 = true;
+            continue;
+        }
+        filters.push(filter.clone());
+    }
+    if has_fletcher32 {
         filters.push(H5FilterDescription {
             id: H5_FILTER_FLETCHER32,
             name: None,
             client_data: Vec::new(),
         });
     }
-    filters.extend(variable.storage.extra_filters.iter().cloned());
     filters
+}
+
+#[cfg(feature = "netcdf4")]
+fn nc4_variable_filters(variable: &VariableDef) -> Vec<H5FilterDescription> {
+    build_canonical_nc4_filters(
+        variable.storage.shuffle,
+        variable.storage.deflate_level,
+        variable.storage.fletcher32,
+        &variable.storage.extra_filters,
+    )
 }
 
 fn encode_typed_nc_value(
@@ -6031,6 +6061,11 @@ fn validate_root_only_names(builder: &NcFileBuilder) -> Result<()> {
             });
         }
     }
+    if let Some(group) = builder.groups.first() {
+        return Err(Error::RequiresNetcdf4 {
+            reason: format!("group '{group}' needs NetCDF-4"),
+        });
+    }
     if let Some(group_attr) = builder.group_attributes.first() {
         return Err(Error::RequiresNetcdf4 {
             reason: format!(
@@ -6170,28 +6205,92 @@ pub(crate) fn checked_mul_usize(lhs: usize, rhs: usize, context: &str) -> Result
 }
 
 #[cfg(feature = "netcdf4")]
-pub(crate) fn swap_compound_bytes_in_place(dtype: &NcType, bytes: &mut [u8]) -> Result<()> {
+fn dtype_needs_endian_swap(dtype: &NcType) -> bool {
     match dtype {
         NcType::Byte
         | NcType::UByte
         | NcType::Char
         | NcType::String
         | NcType::VLen { .. }
-        | NcType::Opaque { .. } => Ok(()),
+        | NcType::Opaque { .. } => false,
+        NcType::Short
+        | NcType::UShort
+        | NcType::Int
+        | NcType::UInt
+        | NcType::Float
+        | NcType::Int64
+        | NcType::UInt64
+        | NcType::Double => true,
+        NcType::Enum { base, .. } | NcType::Array { base, .. } => dtype_needs_endian_swap(base),
+        NcType::Compound { fields, .. } => fields.iter().any(|f| dtype_needs_endian_swap(&f.dtype)),
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+pub(crate) fn swap_nc4_le_to_order<'a>(
+    dtype: &NcType,
+    order: H5ByteOrder,
+    bytes: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if order != H5ByteOrder::BigEndian || bytes.is_empty() || !dtype_needs_endian_swap(dtype) {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    let mut out = bytes.to_vec();
+    swap_nc4_bytes_in_place(dtype, &mut out)?;
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+#[cfg(feature = "netcdf4")]
+pub(crate) fn swap_nc4_bytes_in_place(dtype: &NcType, bytes: &mut [u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    match dtype {
+        NcType::Byte | NcType::UByte | NcType::Char | NcType::String | NcType::VLen { .. } => {
+            Ok(())
+        }
+        NcType::Opaque { size, .. } => {
+            let elem_size = *size as usize;
+            if elem_size == 0 || bytes.len() % elem_size != 0 {
+                return Err(Error::InvalidDefinition(format!(
+                    "opaque buffer length {} is not divisible by size {elem_size}",
+                    bytes.len()
+                )));
+            }
+            Ok(())
+        }
         NcType::Short | NcType::UShort => {
+            if bytes.len() % 2 != 0 {
+                return Err(Error::InvalidDefinition(format!(
+                    "variable data length {} is not a multiple of element size 2",
+                    bytes.len()
+                )));
+            }
             netcdf_core::byteswap::swap_endian_in_place(bytes, 2);
             Ok(())
         }
         NcType::Int | NcType::UInt | NcType::Float => {
+            if bytes.len() % 4 != 0 {
+                return Err(Error::InvalidDefinition(format!(
+                    "variable data length {} is not a multiple of element size 4",
+                    bytes.len()
+                )));
+            }
             netcdf_core::byteswap::swap_endian_in_place(bytes, 4);
             Ok(())
         }
         NcType::Int64 | NcType::UInt64 | NcType::Double => {
+            if bytes.len() % 8 != 0 {
+                return Err(Error::InvalidDefinition(format!(
+                    "variable data length {} is not a multiple of element size 8",
+                    bytes.len()
+                )));
+            }
             netcdf_core::byteswap::swap_endian_in_place(bytes, 8);
             Ok(())
         }
         NcType::Enum { base, .. } | NcType::Array { base, .. } => {
-            swap_compound_bytes_in_place(base, bytes)
+            swap_nc4_bytes_in_place(base, bytes)
         }
         NcType::Compound { size, fields } => {
             let elem_size = *size as usize;
@@ -6216,7 +6315,7 @@ pub(crate) fn swap_compound_bytes_in_place(dtype: &NcType, bytes: &mut [u8]) -> 
                             field.name
                         ))
                     })?;
-                    swap_compound_bytes_in_place(&field.dtype, slice)?;
+                    swap_nc4_bytes_in_place(&field.dtype, slice)?;
                 }
             }
             Ok(())
@@ -6229,16 +6328,22 @@ pub(crate) fn fill_value_from_attr(
     value: &NcAttrValue,
 ) -> Result<VariableFillValue> {
     #[cfg(feature = "netcdf4")]
-    if let (
-        NcType::Compound { size, .. },
-        NcAttrValue::UserDefined {
-            dtype: attr_dt,
-            values,
-        },
-    ) = (dtype, value)
+    if let NcAttrValue::UserDefined {
+        dtype: attr_dt,
+        values,
+    } = value
     {
-        if attr_dt == dtype && values.len() == 1 {
-            let mut hdf5_bytes = Vec::with_capacity(*size as usize);
+        if matches!(
+            dtype,
+            NcType::Compound { .. }
+                | NcType::Enum { .. }
+                | NcType::Array { .. }
+                | NcType::Opaque { .. }
+        ) && attr_dt == dtype
+            && values.len() == 1
+        {
+            let size = dtype.size()?;
+            let mut hdf5_bytes = Vec::with_capacity(size);
             encode_nc_value_le(dtype, &values[0], &mut hdf5_bytes)?;
             return Ok(VariableFillValue {
                 classic_bytes: Vec::new(),

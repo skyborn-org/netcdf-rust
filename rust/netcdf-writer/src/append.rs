@@ -12,23 +12,21 @@ use hdf5_writer::{
     AttributeBuilder as H5AttributeBuilder, ByteOrder as H5ByteOrder, Datatype as H5Datatype,
     ExistingDatasetInfo, FileLockingMode, FillTime as H5FillTime,
     FilterDescription as H5FilterDesc, Hdf5Appender, StreamingDatasetDef,
-    StringSize as H5StringSize, VarLenKind as H5VarLenKind, FILTER_DEFLATE as H5_FILTER_DEFLATE,
-    FILTER_FLETCHER32 as H5_FILTER_FLETCHER32, FILTER_SHUFFLE as H5_FILTER_SHUFFLE,
-    UNLIMITED as H5_UNLIMITED,
+    StringSize as H5StringSize, VarLenKind as H5VarLenKind, UNLIMITED as H5_UNLIMITED,
 };
 use netcdf_core::{
     NcAttrValue, NcAttribute, NcCompoundField, NcEnumMember, NcIntegerValue, NcType,
 };
 
 use crate::{
-    checked_add, checked_mul_u64, checked_shape_elements, chunking,
-    convert_classic_be_data_to_hdf5_le, fill_value_from_attr, hdf5_error_to_unsupported,
-    nc4_default_fill_bytes, nc4_hdf5_element_size, nc_attr_to_hdf5, nc_endianness_to_hdf5,
-    nc_fill_time_to_hdf5, nc_type_to_hdf5, nc_type_to_hdf5_with_order, parent_group_path,
-    path_leaf_name, require_usize, validate_path_name, ChunkingConfig, Error, NcEndianness,
-    NcFillMode, NcFillTime, NcFillValueType, NcWriteType, Result, FILL_VALUE_ATTR_NAME,
-    NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64,
-    NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT, NON_COORD_PREPEND,
+    checked_add, checked_mul_u64, checked_shape_elements, chunking, fill_value_from_attr,
+    hdf5_error_to_unsupported, nc4_default_fill_bytes, nc4_hdf5_element_size, nc_attr_to_hdf5,
+    nc_endianness_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5, nc_type_to_hdf5_with_order,
+    parent_group_path, path_leaf_name, require_usize, validate_path_name, ChunkingConfig, Error,
+    NcEndianness, NcFillMode, NcFillTime, NcFillValueType, NcWriteType, Result,
+    FILL_VALUE_ATTR_NAME, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT,
+    NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
+    NON_COORD_PREPEND,
 };
 
 #[derive(Debug, Clone)]
@@ -1144,29 +1142,13 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         if let Some(cs) = chunk_shape {
             def = def.chunked(cs);
         }
-        if spec.shuffle {
-            def = def.filter(H5FilterDesc {
-                id: H5_FILTER_SHUFFLE,
-                name: None,
-                client_data: Vec::new(),
-            });
-        }
-        if let Some(level) = spec.deflate_level {
-            def = def.filter(H5FilterDesc {
-                id: H5_FILTER_DEFLATE,
-                name: None,
-                client_data: vec![u32::from(level)],
-            });
-        }
-        for flt in extra_filters {
-            def = def.filter(flt.clone());
-        }
-        if spec.fletcher32 {
-            def = def.filter(H5FilterDesc {
-                id: H5_FILTER_FLETCHER32,
-                name: None,
-                client_data: Vec::new(),
-            });
+        for flt in crate::build_canonical_nc4_filters(
+            spec.shuffle,
+            spec.deflate_level,
+            spec.fletcher32,
+            extra_filters,
+        ) {
+            def = def.filter(flt);
         }
 
         if resolved_dims.is_empty() {
@@ -1437,26 +1419,7 @@ fn swap_le_to_order<'a>(
     order: H5ByteOrder,
     bytes: &'a [u8],
 ) -> Result<Cow<'a, [u8]>> {
-    if order != H5ByteOrder::BigEndian || bytes.is_empty() {
-        return Ok(Cow::Borrowed(bytes));
-    }
-    match dtype {
-        NcType::Byte
-        | NcType::UByte
-        | NcType::Char
-        | NcType::String
-        | NcType::VLen { .. }
-        | NcType::Opaque { .. } => Ok(Cow::Borrowed(bytes)),
-        NcType::Enum { base, .. } | NcType::Array { base, .. } => {
-            swap_le_to_order(base, order, bytes)
-        }
-        NcType::Compound { .. } => {
-            let mut out = bytes.to_vec();
-            crate::swap_compound_bytes_in_place(dtype, &mut out)?;
-            Ok(Cow::Owned(out))
-        }
-        other => convert_classic_be_data_to_hdf5_le(other, bytes).map(Cow::Owned),
-    }
+    crate::swap_nc4_le_to_order(dtype, order, bytes)
 }
 
 fn decode_enum_member_value(

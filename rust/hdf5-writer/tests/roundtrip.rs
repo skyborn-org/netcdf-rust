@@ -1553,3 +1553,47 @@ fn compressed_vlen_datasets_stabilize_and_roundtrip() {
         second
     );
 }
+
+#[test]
+fn explicit_empty_subgroups_roundtrip_via_builder_and_streaming() {
+    use hdf5_writer::{StreamingDatasetDef, StreamingHdf5Writer};
+
+    let plan = Hdf5Builder::new()
+        .group("empty_top")
+        .group("nested/deep/leaf")
+        .dataset(DatasetBuilder::typed_data("root_var", vec![2], &[1_i32, 2]).unwrap())
+        .into_plan()
+        .unwrap();
+    assert_eq!(plan.groups(), &["empty_top", "nested/deep/leaf"]);
+    let bytes = write_plan(plan).unwrap();
+    let file = Hdf5File::from_bytes(&bytes).unwrap();
+    let root = file.root_group().unwrap();
+    assert!(root.group("empty_top").is_ok());
+    let nested = root.group("nested").unwrap();
+    let deep = nested.group("deep").unwrap();
+    assert!(deep.group("leaf").is_ok());
+
+    let mut sw = StreamingHdf5Writer::create_with_groups(
+        Cursor::new(Vec::new()),
+        vec![StreamingDatasetDef::typed::<i32>("root_var", vec![2])],
+        Vec::new(),
+        Vec::new(),
+        vec!["empty_top".into(), "nested/deep/leaf".into()],
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let id = sw.dataset_id("root_var").unwrap();
+    let raw: Vec<u8> = [1_i32, 2].into_iter().flat_map(i32::to_le_bytes).collect();
+    sw.write_contiguous_at(id, 0, &raw).unwrap();
+    let stream_bytes = sw.finish().unwrap().into_inner();
+    let s_file = Hdf5File::from_bytes(&stream_bytes).unwrap();
+    let s_root = s_file.root_group().unwrap();
+    assert!(s_root.group("empty_top").is_ok());
+    assert!(s_root
+        .group("nested")
+        .unwrap()
+        .group("deep")
+        .unwrap()
+        .group("leaf")
+        .is_ok());
+}

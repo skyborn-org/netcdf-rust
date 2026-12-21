@@ -1328,3 +1328,62 @@ fn directory_store_put_overwrites_existing_key_cleanly() {
         .collect();
     assert_eq!(entries, vec![".zgroup"]);
 }
+
+#[test]
+fn scalars_expose_rank0_across_nczarr_v2_zarr_v2_and_zarr_v3() {
+    for (fmt, expected_on_disk_shape) in [
+        (ZarrFormat::NczarrV2, vec![1u64]),
+        (ZarrFormat::ZarrV2, Vec::<u64>::new()),
+        (ZarrFormat::ZarrV3, Vec::<u64>::new()),
+    ] {
+        let mem = Arc::new(MemoryStore::new());
+        let mut w = NczarrWriter::new(mem.clone(), fmt, WriteOptions::default()).unwrap();
+        let mut spec = VariableSpec::new("scalar", ZarrDType::Int32, vec![], vec![1]);
+        spec.is_scalar = true;
+        w.define_variable("", spec).unwrap();
+        w.write_variable_bytes("scalar", &42_i32.to_le_bytes())
+            .unwrap();
+        w.finish().unwrap();
+
+        let ds = NczarrDataset::open(mem.clone(), OpenOptions::default()).unwrap();
+        let meta = ds.array_metadata("scalar").unwrap();
+        assert!(meta.is_scalar, "{fmt:?}: expected is_scalar=true");
+        assert_eq!(meta.shape, expected_on_disk_shape, "{fmt:?}: on-disk shape");
+        assert_eq!(
+            meta.chunk_shape, expected_on_disk_shape,
+            "{fmt:?}: on-disk chunk_shape"
+        );
+
+        let var = ds.root_group().variable("scalar").unwrap();
+        assert_eq!(var.ndim(), 0, "{fmt:?}: expected logical ndim() == 0");
+        assert!(
+            var.dimensions().is_empty(),
+            "{fmt:?}: expected empty dimensions"
+        );
+        assert_eq!(
+            var.chunk_shape(),
+            None,
+            "{fmt:?}: expected chunk_shape == None"
+        );
+
+        assert_eq!(
+            ds.read_variable_bytes("scalar").unwrap(),
+            42_i32.to_le_bytes()
+        );
+        assert_eq!(
+            ds.read_variable_slice_bytes("scalar", &NcSliceInfo::all(0))
+                .unwrap(),
+            42_i32.to_le_bytes()
+        );
+        let bad_slice = NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Index(0)],
+        };
+        assert!(
+            matches!(
+                ds.read_variable_slice_bytes("scalar", &bad_slice),
+                Err(netcdf_nczarr::Error::InvalidShape(_))
+            ),
+            "{fmt:?}: expected InvalidShape for non-empty scalar slice"
+        );
+    }
+}

@@ -464,6 +464,10 @@ pub unsafe extern "C" fn nc_def_grp(
         }
         let child_path = guard.child_path(gid, grp_name)?;
         let child_gid = u16::try_from(guard.groups.len()).map_err(|_| NC_ENOMEM)?;
+        guard
+            .builder
+            .add_group(&child_path)
+            .map_err(|e| map_writer_error(&e))?;
         guard.groups.push(WriteGroup {
             path: child_path,
             parent: Some(gid),

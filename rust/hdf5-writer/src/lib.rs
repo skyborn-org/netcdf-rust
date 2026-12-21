@@ -1680,6 +1680,7 @@ pub struct Hdf5Builder {
     datasets: Vec<DatasetBuilder>,
     committed_datatypes: Vec<CommittedDatatypeBuilder>,
     links: Vec<LinkBuilder>,
+    groups: Vec<String>,
     attributes: Vec<AttributeBuilder>,
     group_attributes: Vec<GroupAttributeBuilder>,
     default_fill_time: FillTime,
@@ -1691,6 +1692,7 @@ impl Default for Hdf5Builder {
             datasets: Vec::new(),
             committed_datatypes: Vec::new(),
             links: Vec::new(),
+            groups: Vec::new(),
             attributes: Vec::new(),
             group_attributes: Vec::new(),
             default_fill_time: FillTime::IfSet,
@@ -1724,6 +1726,12 @@ impl Hdf5Builder {
     /// Register an explicit hard, soft, or external link entry.
     pub fn link(mut self, link: LinkBuilder) -> Self {
         self.links.push(link);
+        self
+    }
+
+    /// Register an explicit group path (and its ancestors) so empty groups are preserved.
+    pub fn group(mut self, group_path: impl Into<String>) -> Self {
+        self.groups.push(group_path.into());
         self
     }
 
@@ -1797,13 +1805,13 @@ impl Hdf5Builder {
                 parent = parent_path(path);
             }
         }
+        for group_path in &self.groups {
+            validate_name(group_path)?;
+            insert_group_ancestors(&mut group_paths, group_path);
+        }
         for group_attribute in &self.group_attributes {
             group_attribute.validate()?;
-            let mut path = Some(group_attribute.path.as_str());
-            while let Some(group_path) = path {
-                group_paths.insert(group_path.to_string());
-                path = parent_path(group_path);
-            }
+            insert_group_ancestors(&mut group_paths, &group_attribute.path);
         }
         let mut explicit_link_paths = std::collections::BTreeSet::new();
         for link in &self.links {
@@ -1929,6 +1937,7 @@ impl Hdf5Builder {
             datasets: self.datasets,
             committed_datatypes: self.committed_datatypes,
             links: self.links,
+            groups: self.groups,
             attributes: self.attributes,
             group_attributes: self.group_attributes,
             default_fill_time: self.default_fill_time,
@@ -1944,6 +1953,7 @@ pub struct Hdf5WritePlan {
     datasets: Vec<DatasetBuilder>,
     committed_datatypes: Vec<CommittedDatatypeBuilder>,
     links: Vec<LinkBuilder>,
+    groups: Vec<String>,
     attributes: Vec<AttributeBuilder>,
     group_attributes: Vec<GroupAttributeBuilder>,
     default_fill_time: FillTime,
@@ -1960,6 +1970,10 @@ impl Hdf5WritePlan {
 
     pub fn links(&self) -> &[LinkBuilder] {
         &self.links
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
     }
 
     pub fn attributes(&self) -> &[AttributeBuilder] {
@@ -1979,6 +1993,7 @@ impl Hdf5WritePlan {
             datasets: self.datasets.clone(),
             committed_datatypes: self.committed_datatypes.clone(),
             links: self.links.clone(),
+            groups: self.groups.clone(),
             attributes: self.attributes.clone(),
             group_attributes: self.group_attributes.clone(),
             default_fill_time: self.default_fill_time,
@@ -2278,6 +2293,7 @@ fn write_hdf5_plan<W: Write + Seek>(
         &prepared,
         &plan.committed_datatypes,
         &plan.links,
+        &plan.groups,
         &plan.group_attributes,
     )?;
     let placeholder_group_addresses = vec![0; groups.paths.len()];
@@ -3443,6 +3459,7 @@ fn plan_group_hierarchy(
     prepared: &[PreparedDataset<'_>],
     committed_datatypes: &[CommittedDatatypeBuilder],
     explicit_links: &[LinkBuilder],
+    explicit_groups: &[String],
     group_attributes: &[GroupAttributeBuilder],
 ) -> Result<GroupHierarchy> {
     let names: Vec<&str> = prepared.iter().map(|p| p.dataset.name.as_str()).collect();
@@ -3450,8 +3467,13 @@ fn plan_group_hierarchy(
         .iter()
         .map(|c| c.name.as_str())
         .collect();
-    let mut hierarchy =
-        plan_group_hierarchy_with_datatypes(&names, &dt_names, explicit_links, group_attributes)?;
+    let mut hierarchy = plan_group_hierarchy_with_datatypes(
+        &names,
+        &dt_names,
+        explicit_links,
+        explicit_groups,
+        group_attributes,
+    )?;
     let group_index_by_name: std::collections::BTreeMap<&str, usize> = hierarchy
         .paths
         .iter()
@@ -3532,37 +3554,45 @@ fn plan_group_hierarchy(
 pub(crate) fn plan_group_hierarchy_from_meta(
     dataset_names: &[&str],
     group_attributes: &[GroupAttributeBuilder],
+    explicit_groups: &[String],
 ) -> Result<GroupHierarchy> {
-    plan_group_hierarchy_with_datatypes(dataset_names, &[], &[], group_attributes)
+    plan_group_hierarchy_with_datatypes(dataset_names, &[], &[], explicit_groups, group_attributes)
+}
+
+pub(crate) fn insert_group_ancestors(
+    group_paths: &mut std::collections::BTreeSet<String>,
+    group_path: &str,
+) {
+    let mut path = Some(group_path);
+    while let Some(gp) = path {
+        group_paths.insert(gp.to_string());
+        path = parent_path(gp);
+    }
 }
 
 fn plan_group_hierarchy_with_datatypes(
     dataset_names: &[&str],
     committed_type_names: &[&str],
     explicit_links: &[LinkBuilder],
+    explicit_groups: &[String],
     group_attributes: &[GroupAttributeBuilder],
 ) -> Result<GroupHierarchy> {
     let mut group_paths = std::collections::BTreeSet::new();
     for &name in dataset_names.iter().chain(committed_type_names.iter()) {
-        let mut parent = parent_path(name);
-        while let Some(path) = parent {
-            group_paths.insert(path.to_string());
-            parent = parent_path(path);
+        if let Some(parent) = parent_path(name) {
+            insert_group_ancestors(&mut group_paths, parent);
         }
     }
     for link in explicit_links {
-        let mut parent = parent_path(link.link_path());
-        while let Some(path) = parent {
-            group_paths.insert(path.to_string());
-            parent = parent_path(path);
+        if let Some(parent) = parent_path(link.link_path()) {
+            insert_group_ancestors(&mut group_paths, parent);
         }
     }
+    for group_path in explicit_groups {
+        insert_group_ancestors(&mut group_paths, group_path.as_str());
+    }
     for group_attribute in group_attributes {
-        let mut path = Some(group_attribute.path.as_str());
-        while let Some(group_path) = path {
-            group_paths.insert(group_path.to_string());
-            path = parent_path(group_path);
-        }
+        insert_group_ancestors(&mut group_paths, group_attribute.path.as_str());
     }
 
     for &name in dataset_names {
