@@ -264,7 +264,7 @@ fn read_raw_integer_inner(
                 Some(sel) => file.read_variable_slice::<$ty>(name, sel)?,
                 None => file.read_variable::<$ty>(name)?,
             };
-            Ok(RawIntegerArray::$variant(arr.into_iter().collect()))
+            Ok(RawIntegerArray::$variant(crate::array_to_vec(arr)))
         }};
     }
     match &var.dtype {
@@ -491,7 +491,7 @@ impl NcFile {
     pub fn cf_read_char_times(&self, name: &str) -> Result<Vec<CfDateTime>> {
         let var = self.variable(name)?;
         let raw = self.read_char_bytes(name)?;
-        let bytes: Vec<u8> = raw.iter().copied().collect();
+        let bytes = crate::array_as_cow_slice(&raw);
         decode_char_times(var, &bytes)
     }
 

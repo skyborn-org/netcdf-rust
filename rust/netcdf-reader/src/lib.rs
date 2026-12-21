@@ -283,6 +283,38 @@ fn magic_bytes(bytes: &[u8]) -> [u8; 8] {
     magic
 }
 
+/// Extract a contiguous `Vec<T>` from an owned `ArrayD<T>` without copying
+/// when the array is already in standard row-major layout.
+pub(crate) fn array_to_vec<T: Clone>(arr: ArrayD<T>) -> Vec<T> {
+    let expected_len = arr.len();
+    if expected_len == 0 {
+        return Vec::new();
+    }
+    if arr.is_standard_layout() {
+        let (mut vec, offset) = arr.into_raw_vec_and_offset();
+        if let Some(off) = offset {
+            let end = off.saturating_add(expected_len).min(vec.len());
+            vec.truncate(end);
+            if off > 0 {
+                vec.drain(..off.min(vec.len()));
+            }
+            return vec;
+        }
+        return Vec::new();
+    }
+    arr.into_iter().collect()
+}
+
+/// Borrow an `ArrayD<T>` slice directly when contiguous, falling back to an owned
+/// copy only for non-contiguous layouts.
+pub(crate) fn array_as_cow_slice<'a, T: Copy>(arr: &'a ArrayD<T>) -> std::borrow::Cow<'a, [T]> {
+    if let Some(slice) = arr.as_slice() {
+        std::borrow::Cow::Borrowed(slice)
+    } else {
+        std::borrow::Cow::Owned(arr.iter().copied().collect())
+    }
+}
+
 /// CF axes of `variable` (addressed by `name`), resolving coordinate variables
 /// through the variable's group and then each ancestor group.
 #[cfg(feature = "cf")]
@@ -507,6 +539,15 @@ impl NcFile {
     /// The detected file format.
     pub fn format(&self) -> NcFormat {
         self.format
+    }
+
+    /// Return the underlying [`hdf5_reader::Hdf5File`] handle when this is a NetCDF-4 file.
+    #[cfg(feature = "netcdf4")]
+    pub fn hdf5_file(&self) -> Option<&hdf5_reader::Hdf5File> {
+        match &self.inner {
+            NcFileInner::Classic(_) => None,
+            NcFileInner::Nc4(n) => Some(&n.hdf5),
+        }
     }
 
     /// The root group of the file.

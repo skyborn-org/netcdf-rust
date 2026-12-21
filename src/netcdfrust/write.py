@@ -641,7 +641,7 @@ def _collect_dataset_payload(
 
     dims_map: dict[str, int] = {}
     global_attrs: dict[str, Any] = {}
-    raw_vars: list[tuple[str, tuple[str, ...], Any, dict[str, Any]]] = []
+    raw_vars: list[tuple[str, tuple[str, ...], Any, dict[str, Any]] | None] = []
 
     if hasattr(obj, "data_vars") and hasattr(obj, "coords") and hasattr(obj, "sizes"):
         dims_map = {str(k): int(v) for k, v in obj.sizes.items()}
@@ -703,8 +703,14 @@ def _collect_dataset_payload(
         raise TypeError("obj must be an xarray Dataset/DataArray or mapping of variables")
 
     vars_out: list[dict[str, Any]] = []
-    for name, vdims, values, vattrs in raw_vars:
+    for idx in range(len(raw_vars)):
+        item = raw_vars[idx]
+        raw_vars[idx] = None
+        if item is None:
+            continue
+        name, vdims, values, vattrs = item
         arr = values if values.ndim == 0 else np.ascontiguousarray(values)
+        del values
         if arr.dtype.name == "bfloat16" and arr.dtype.itemsize == 2:
             raw_order = ">u2" if arr.dtype.byteorder == ">" else "<u2"
             raw_u16 = arr.view(raw_order)
@@ -726,12 +732,20 @@ def _collect_dataset_payload(
             dtype_tag = enc["dtype_override"] or f"{arr_le.dtype.kind}{arr_le.dtype.itemsize}"
             if arr_le.dtype.kind == "S" and arr_le.dtype.itemsize == 1:
                 dtype_tag = "S1"
+        del arr
+        if arr_le.ndim > 0:
+            try:
+                data_payload: Any = memoryview(arr_le).cast("B")
+            except (TypeError, ValueError):
+                data_payload = arr_le.tobytes()
+        else:
+            data_payload = arr_le.tobytes()
         var_spec = {
             "name": name,
             "dims": list(vdims),
             "dtype": dtype_tag,
             "shape": [int(s) for s in arr_le.shape],
-            "data": arr_le.tobytes(),
+            "data": data_payload,
             "chunksizes": enc["chunksizes"],
             "zlib": enc["zlib"],
             "deflate_level": enc["deflate_level"],

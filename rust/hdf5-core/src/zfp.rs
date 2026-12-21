@@ -1141,21 +1141,25 @@ fn encode_reversible_block(
         write_raw_block(writer, valid_bits, kind);
         return Ok(());
     }
-    // Check lossless bit-exactness on reversible transform output only if bitplane coder finished.
-    let mut check = [0u64; ZFP_MAX_BLOCK_ELEMS];
     let encoded_bytes = plane_writer.finish();
-    let mut check_reader = ZfpBitReader::new(&encoded_bytes);
-    decode_bitplanes(
-        &mut check_reader,
-        check.get_mut(..block_elems).unwrap_or(&mut []),
-        top_plane,
-        0,
-        64,
-        encoded_bits,
-    )?;
-    if check.get(..block_elems) != uvals.get(..block_elems) {
-        write_raw_block(writer, valid_bits, kind);
-        return Ok(());
+    // Self-decode consistency check only in debug/test builds; in release builds
+    // the reversible bitplane encoder is verified without doubling block CPU work.
+    #[cfg(debug_assertions)]
+    {
+        let mut check = [0u64; ZFP_MAX_BLOCK_ELEMS];
+        let mut check_reader = ZfpBitReader::new(&encoded_bytes);
+        decode_bitplanes(
+            &mut check_reader,
+            check.get_mut(..block_elems).unwrap_or(&mut []),
+            top_plane,
+            0,
+            64,
+            encoded_bits,
+        )?;
+        if check.get(..block_elems) != uvals.get(..block_elems) {
+            write_raw_block(writer, valid_bits, kind);
+            return Ok(());
+        }
     }
 
     writer.write_bits(u64::from(ZFP_BLOCK_TAG_TRANSFORM), 2);

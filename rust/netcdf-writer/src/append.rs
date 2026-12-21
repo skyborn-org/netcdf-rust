@@ -1605,10 +1605,15 @@ fn default_native_fill_for_h5_dtype(dtype: &H5Datatype) -> Option<Vec<u8>> {
 }
 
 fn repeat_fill_pattern(elem_count: usize, pattern: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(elem_count.saturating_mul(pattern.len()));
-    for _ in 0..elem_count {
-        out.extend_from_slice(pattern);
+    let total = elem_count.saturating_mul(pattern.len());
+    if total == 0 {
+        return Vec::new();
     }
+    if pattern.len() == 1 {
+        return vec![pattern[0]; total];
+    }
+    let mut out = vec![0u8; total];
+    crate::fill_slice_repeating(&mut out, pattern);
     out
 }
 

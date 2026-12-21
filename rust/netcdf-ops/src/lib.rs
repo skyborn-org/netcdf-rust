@@ -57,8 +57,9 @@ pub use virtual_agg::{
     VirtualSourceInput,
 };
 pub use write_api::{
-    write_dataset, RegionSliceSpec, VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions,
-    WriteDatasetReport, WriteVarInput,
+    write_dataset, write_dataset_bytes_refs_ext, write_dataset_refs_ext, RegionSliceSpec,
+    VarEncodingOptions, WriteDatasetMode, WriteDatasetOptions, WriteDatasetReport, WriteVarInput,
+    WriteVarRef,
 };
 
 /// Optional safety limits forwarded to `netcdf-reader` and `hdf5-reader` open options.

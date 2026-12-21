@@ -20,17 +20,15 @@ use hdf5_writer::{
     FILTER_SHUFFLE as H5_FILTER_SHUFFLE, UNLIMITED as H5_UNLIMITED,
 };
 
-#[cfg(feature = "netcdf4")]
-use netcdf_core::NcType;
-use netcdf_core::{NcAttrValue, NcFormat};
+use netcdf_core::{NcAttrValue, NcFormat, NcType};
 
 use crate::{
-    checked_add, checked_mul_u64, checked_shape_elements, effective_fill_mode, plan_classic_layout,
-    require_u32, require_usize, row_major_strides, validate_classic_attr_value,
-    validate_classic_type, validate_root_only_names, variable_fill_pattern, variable_is_record,
-    write_count, write_fill_padding, write_zero_padding, ChunkPolicy, ChunkingConfig, DimensionId,
-    Error, LayoutHints, NcFileBuilder, NcFillMode, NcFillValueType, NcWriteFormat, NcWriteOptions,
-    NcWriteType, PlannedVar, Result, VariableId,
+    checked_add, checked_mul_u64, checked_mul_usize, checked_shape_elements, effective_fill_mode,
+    plan_classic_layout, require_u32, require_usize, row_major_strides,
+    validate_classic_attr_value, validate_classic_type, validate_root_only_names,
+    variable_fill_pattern, variable_is_record, write_count, write_fill_padding, write_zero_padding,
+    ChunkPolicy, ChunkingConfig, DimensionId, Error, LayoutHints, NcFileBuilder, NcFillMode,
+    NcFillValueType, NcWriteFormat, NcWriteOptions, NcWriteType, PlannedVar, Result, VariableId,
 };
 
 #[cfg(feature = "netcdf4")]
@@ -303,7 +301,7 @@ struct ClassicStreamingState<W: Write + Seek> {
     cursor: u64,
     file_fill_mode: NcFillMode,
     dim_sizes: Vec<(u64, bool)>,
-    vars: Vec<PlannedVar>,
+    vars: Vec<PlannedVar<'static>>,
     fill_buf: Vec<u8>,
     fill_buf_pattern: Vec<u8>,
     encode_scratch: Vec<u8>,
@@ -434,6 +432,27 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             StreamingBackend::Classic(c) => classic_write_slab(c, var, origin, shape, values),
             #[cfg(feature = "netcdf4")]
             StreamingBackend::Nc4(n) => nc4_write_slab(n, var, origin, shape, values),
+        }
+    }
+
+    /// Write a contiguous N-D hyperslab `(origin, shape)` from raw native
+    /// little-endian bytes without allocating an intermediate typed `Vec<T>`.
+    pub fn write_slab_bytes(
+        &mut self,
+        var: VariableId,
+        origin: &[u64],
+        shape: &[u64],
+        dtype: &NcType,
+        le_bytes: &[u8],
+    ) -> Result<()> {
+        match &mut self.backend {
+            StreamingBackend::Classic(c) => {
+                classic_write_slab_bytes(c, var, origin, shape, dtype, le_bytes)
+            }
+            #[cfg(feature = "netcdf4")]
+            StreamingBackend::Nc4(n) => {
+                nc4_write_slab_bytes(n, var, origin, shape, dtype, le_bytes)
+            }
         }
     }
 
@@ -1080,6 +1099,7 @@ fn init_classic_stream<W: Write + Seek>(
         .map(|d| (d.size, d.is_unlimited))
         .collect();
     let _ = variable_is_record;
+    let vars = vars.into_iter().map(PlannedVar::into_owned).collect();
     Ok(ClassicStreamingState {
         sink,
         format,
@@ -1110,9 +1130,7 @@ fn write_classic_fill_region<W: Write + Seek>(
         if pattern.is_empty() {
             fill_buf.fill(0);
         } else {
-            for slot in fill_buf.chunks_exact_mut(pattern.len()) {
-                slot.copy_from_slice(pattern);
-            }
+            crate::fill_slice_repeating(fill_buf, pattern);
         }
         fill_buf_pattern.clear();
         fill_buf_pattern.extend_from_slice(pattern);
@@ -1131,6 +1149,41 @@ fn write_classic_fill_region<W: Write + Seek>(
     Ok(())
 }
 
+fn write_raw_be_chunked<W: Write>(
+    sink: &mut W,
+    scratch: &mut Vec<u8>,
+    elem_size: usize,
+    raw_bytes: &[u8],
+    is_already_be: bool,
+) -> Result<()> {
+    if raw_bytes.is_empty() {
+        return Ok(());
+    }
+    if elem_size <= 1 || is_already_be {
+        sink.write_all(raw_bytes)?;
+        return Ok(());
+    }
+    let chunk_bytes = (STREAM_SCRATCH_BYTES / elem_size)
+        .max(1)
+        .saturating_mul(elem_size);
+    for chunk in raw_bytes.chunks(chunk_bytes) {
+        scratch.clear();
+        scratch.reserve(chunk.len());
+        let written = netcdf_core::byteswap::copy_swap_endian_uninit(
+            chunk,
+            &mut scratch.spare_capacity_mut()[..chunk.len()],
+            elem_size,
+        );
+        // SAFETY: `copy_swap_endian_uninit` initializes all `written == chunk.len()` bytes.
+        unsafe {
+            scratch.set_len(written);
+        }
+        sink.write_all(scratch)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_values_be_chunked<W: Write, T: NcWriteType>(
     sink: &mut W,
     scratch: &mut Vec<u8>,
@@ -1208,15 +1261,44 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
     shape: &[u64],
     values: &[T],
 ) -> Result<()> {
+    let dtype = T::nc_type();
+    if let Some(le_bytes) = T::native_le_bytes(values) {
+        return classic_write_slab_raw(state, var, origin, shape, &dtype, le_bytes, false);
+    }
+    let mut be_bytes = Vec::with_capacity(std::mem::size_of_val(values));
+    T::write_slice_be(values, &mut be_bytes);
+    classic_write_slab_raw(state, var, origin, shape, &dtype, &be_bytes, true)
+}
+
+fn classic_write_slab_bytes<W: Write + Seek>(
+    state: &mut ClassicStreamingState<W>,
+    var: VariableId,
+    origin: &[u64],
+    shape: &[u64],
+    dtype: &NcType,
+    le_bytes: &[u8],
+) -> Result<()> {
+    classic_write_slab_raw(state, var, origin, shape, dtype, le_bytes, false)
+}
+
+fn classic_write_slab_raw<W: Write + Seek>(
+    state: &mut ClassicStreamingState<W>,
+    var: VariableId,
+    origin: &[u64],
+    shape: &[u64],
+    dtype: &NcType,
+    raw_bytes: &[u8],
+    is_already_be: bool,
+) -> Result<()> {
     let pv = state
         .vars
         .get(var.0)
         .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?
         .clone();
-    if pv.def.dtype != T::nc_type() {
+    if pv.def.dtype != *dtype {
         return Err(Error::TypeMismatch {
             expected: format!("{:?}", pv.def.dtype),
-            actual: format!("{:?}", T::nc_type()),
+            actual: format!("{dtype:?}"),
         });
     }
     let rank = pv.def.dim_ids.len();
@@ -1230,17 +1312,18 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
         checked_shape_elements(shape, "slab element count")?,
         "slab element count",
     )?;
-    if values.len() != expected_elems {
+    let elem_size = pv.def.dtype.size()?;
+    let expected_bytes = checked_mul_usize(expected_elems, elem_size, "slab byte size")?;
+    if raw_bytes.len() != expected_bytes {
         return Err(Error::DataLengthMismatch {
             expected: expected_elems,
-            actual: values.len(),
+            actual: raw_bytes.len() / elem_size.max(1),
         });
     }
     if expected_elems == 0 {
         return Ok(());
     }
 
-    let elem_size = pv.def.dtype.size()?;
     let elem_u64 = u64::try_from(elem_size)
         .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
 
@@ -1270,6 +1353,7 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
             checked_shape_elements(&shape[1..], "record slab elems")?,
             "record slab elems",
         )?;
+        let slab_rec_bytes = checked_mul_usize(slab_rec_elems, elem_size, "record slab bytes")?;
         let full_rec_cover = origin[1..].iter().all(|&o| o == 0) && shape[1..] == trailing_dims;
         let pad_len = pv.layout_vsize - pv.record_slab_len;
         let no_fill = effective_fill_mode(state.file_fill_mode, &pv.def) == NcFillMode::NoFill;
@@ -1330,16 +1414,22 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
                 checked_mul_u64(rec_idx, state.record_stride, "record stride")?,
                 "record address",
             )?;
-            let src_start = require_usize(r, "record index")?.saturating_mul(slab_rec_elems);
-            let rec_values = &values[src_start..src_start + slab_rec_elems];
+            let src_start = require_usize(r, "record index")?.saturating_mul(slab_rec_bytes);
+            let rec_bytes = &raw_bytes[src_start..src_start + slab_rec_bytes];
             if full_rec_cover {
                 state.sink.seek(SeekFrom::Start(rec_base))?;
-                write_values_be_chunked(&mut state.sink, &mut state.encode_scratch, rec_values)?;
+                write_raw_be_chunked(
+                    &mut state.sink,
+                    &mut state.encode_scratch,
+                    elem_size,
+                    rec_bytes,
+                    is_already_be,
+                )?;
                 if pad_len > 0 {
                     write_fill_padding(&mut state.sink, pad_len, &fill_pat)?;
                 }
             } else {
-                write_strided_rows_be(
+                write_strided_rows_raw_be(
                     &mut state.sink,
                     &mut state.encode_scratch,
                     rec_base,
@@ -1347,7 +1437,9 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
                     &origin[1..],
                     &shape[1..],
                     elem_u64,
-                    rec_values,
+                    elem_size,
+                    rec_bytes,
+                    is_already_be,
                 )?;
             }
             let end_pos = checked_add(rec_base, pv.layout_vsize, "record end")?;
@@ -1364,7 +1456,13 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
         .collect();
     if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
         state.sink.seek(SeekFrom::Start(pv.begin))?;
-        write_values_be_chunked(&mut state.sink, &mut state.encode_scratch, values)?;
+        write_raw_be_chunked(
+            &mut state.sink,
+            &mut state.encode_scratch,
+            elem_size,
+            raw_bytes,
+            is_already_be,
+        )?;
         let pad_len = pv.layout_vsize - pv.fixed_data_len;
         if pad_len > 0 {
             let pat = if effective_fill_mode(state.file_fill_mode, &pv.def) == NcFillMode::NoFill {
@@ -1375,7 +1473,7 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
             write_fill_padding(&mut state.sink, pad_len, &pat)?;
         }
     } else {
-        write_strided_rows_be(
+        write_strided_rows_raw_be(
             &mut state.sink,
             &mut state.encode_scratch,
             pv.begin,
@@ -1383,7 +1481,9 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
             origin,
             shape,
             elem_u64,
-            values,
+            elem_size,
+            raw_bytes,
+            is_already_be,
         )?;
     }
     state.cursor = state
@@ -1396,7 +1496,7 @@ fn classic_write_slab<W: Write + Seek, T: NcWriteType>(
     clippy::too_many_arguments,
     reason = "internal classic strided row writer"
 )]
-fn write_strided_rows_be<W: Write + Seek, T: NcWriteType>(
+fn write_strided_rows_raw_be<W: Write + Seek>(
     sink: &mut W,
     scratch: &mut Vec<u8>,
     base_addr: u64,
@@ -1404,7 +1504,9 @@ fn write_strided_rows_be<W: Write + Seek, T: NcWriteType>(
     origin: &[u64],
     slab_shape: &[u64],
     elem_u64: u64,
-    values: &[T],
+    elem_size: usize,
+    raw_bytes: &[u8],
+    is_already_be: bool,
 ) -> Result<()> {
     let rank = full_shape.len();
     for d in 0..rank {
@@ -1418,11 +1520,12 @@ fn write_strided_rows_be<W: Write + Seek, T: NcWriteType>(
     }
     if rank == 0 {
         sink.seek(SeekFrom::Start(base_addr))?;
-        return write_values_be_chunked(sink, scratch, values);
+        return write_raw_be_chunked(sink, scratch, elem_size, raw_bytes, is_already_be);
     }
     let dst_strides = row_major_strides(full_shape, "classic dst stride")?;
     let src_strides = row_major_strides(slab_shape, "classic src stride")?;
     let row_elems = require_usize(slab_shape[rank - 1], "row elems")?;
+    let row_bytes = checked_mul_usize(row_elems, elem_size, "row bytes")?;
     let outer = require_usize(
         checked_shape_elements(&slab_shape[..rank - 1], "outer rows")?,
         "outer rows",
@@ -1443,14 +1546,21 @@ fn write_strided_rows_be<W: Write + Seek, T: NcWriteType>(
                 "dst off",
             )?;
         }
-        let src_idx = require_usize(src_elem, "src elem")?;
+        let src_byte = require_usize(src_elem, "src elem")
+            .and_then(|e| checked_mul_usize(e, elem_size, "src byte"))?;
         let dst_addr = checked_add(
             base_addr,
             checked_mul_u64(dst_elem, elem_u64, "dst byte")?,
             "dst addr",
         )?;
         sink.seek(SeekFrom::Start(dst_addr))?;
-        write_values_be_chunked(sink, scratch, &values[src_idx..src_idx + row_elems])?;
+        write_raw_be_chunked(
+            sink,
+            scratch,
+            elem_size,
+            &raw_bytes[src_byte..src_byte + row_bytes],
+            is_already_be,
+        )?;
         if row_idx + 1 < outer {
             for d in (0..rank - 1).rev() {
                 coords[d] += 1;
@@ -1833,19 +1943,48 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
     shape: &[u64],
     values: &[T],
 ) -> Result<()> {
-    let dtype = state
+    let dtype = T::nc_type();
+    if let Some(native) = T::native_le_bytes(values) {
+        return nc4_write_slab_bytes(state, var, origin, shape, &dtype, native);
+    }
+    let mut tmp = Vec::with_capacity(std::mem::size_of_val(values));
+    T::write_slice_le(values, &mut tmp);
+    nc4_write_slab_bytes(state, var, origin, shape, &dtype, &tmp)
+}
+
+#[cfg(feature = "netcdf4")]
+fn nc4_write_slab_bytes<W: Write + Seek>(
+    state: &mut Nc4StreamingState<W>,
+    var: VariableId,
+    origin: &[u64],
+    shape: &[u64],
+    dtype: &NcType,
+    le_bytes: &[u8],
+) -> Result<()> {
+    let var_dtype = state
         .var_dtypes
         .get(var.0)
         .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-    if *dtype != T::nc_type() {
+    if var_dtype != dtype {
         return Err(Error::TypeMismatch {
-            expected: format!("{dtype:?}"),
-            actual: format!("{:?}", T::nc_type()),
+            expected: format!("{var_dtype:?}"),
+            actual: format!("{dtype:?}"),
         });
     }
     let ds_id = state.var_ids[var.0];
-    let elem_size = dtype.size()?;
+    let elem_size = var_dtype.size()?;
     let rank = state.var_dims[var.0].len();
+    let expected_elems = require_usize(
+        checked_shape_elements(shape, "slab element count")?,
+        "slab element count",
+    )?;
+    let expected_bytes = checked_mul_usize(expected_elems, elem_size, "slab byte size")?;
+    if le_bytes.len() != expected_bytes {
+        return Err(Error::DataLengthMismatch {
+            expected: expected_elems,
+            actual: le_bytes.len() / elem_size.max(1),
+        });
+    }
     let mut owned_bytes = None;
     let qstate = state.var_quantize.get(var.0).and_then(|q| q.as_ref());
     let byte_order = state
@@ -1853,14 +1992,14 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
         .get(var.0)
         .copied()
         .unwrap_or(H5ByteOrder::LittleEndian);
-    let bytes: &[u8] = if qstate.is_some() || byte_order == H5ByteOrder::BigEndian {
+    let bytes: &[u8] = if qstate.is_some() {
         let mut buf = std::mem::take(&mut state.encode_scratch);
         buf.clear();
-        T::write_slice_le(values, &mut buf);
+        buf.extend_from_slice(le_bytes);
         let qres = if let Some(q) = qstate {
             validate_stream_slab_bounds(origin, shape, rank, elem_size, buf.len()).and_then(|()| {
                 quantize_stream_slab(
-                    dtype,
+                    var_dtype,
                     q,
                     &mut buf,
                     elem_size,
@@ -1873,21 +2012,23 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
         } else {
             Ok(())
         }
-        .and_then(|()| maybe_swap_to_order(dtype, byte_order, &mut buf));
+        .and_then(|()| maybe_swap_to_order(var_dtype, byte_order, &mut buf));
         if let Err(err) = qres {
             state.encode_scratch = buf;
             return Err(err);
         }
         owned_bytes = Some(buf);
         owned_bytes.as_deref().unwrap_or(&[])
-    } else if let Some(native) = T::native_le_bytes(values) {
-        native
-    } else {
+    } else if byte_order == H5ByteOrder::BigEndian && crate::dtype_needs_endian_swap(var_dtype) {
         let mut buf = std::mem::take(&mut state.encode_scratch);
-        buf.clear();
-        T::write_slice_le(values, &mut buf);
+        if let Err(err) = copy_swap_le_to_order_into(var_dtype, byte_order, le_bytes, &mut buf) {
+            state.encode_scratch = buf;
+            return Err(err);
+        }
         owned_bytes = Some(buf);
         owned_bytes.as_deref().unwrap_or(&[])
+    } else {
+        le_bytes
     };
 
     let result = if state.var_chunked[var.0] {
@@ -2038,6 +2179,50 @@ fn quantize_chunk_into_parts(
 }
 
 #[cfg(feature = "netcdf4")]
+fn copy_swap_le_to_order_into(
+    dtype: &NcType,
+    order: H5ByteOrder,
+    src_le: &[u8],
+    out_buf: &mut Vec<u8>,
+) -> Result<()> {
+    out_buf.clear();
+    if order != H5ByteOrder::BigEndian
+        || src_le.is_empty()
+        || !crate::dtype_needs_endian_swap(dtype)
+    {
+        out_buf.extend_from_slice(src_le);
+        return Ok(());
+    }
+    let primitive_width = match dtype {
+        NcType::Short | NcType::UShort => Some(2usize),
+        NcType::Int | NcType::UInt | NcType::Float => Some(4usize),
+        NcType::Int64 | NcType::UInt64 | NcType::Double => Some(8usize),
+        _ => None,
+    };
+    if let Some(width) = primitive_width {
+        if src_le.len() % width != 0 {
+            return Err(Error::InvalidDefinition(format!(
+                "variable data length {} is not a multiple of element size {width}",
+                src_le.len()
+            )));
+        }
+        out_buf.reserve(src_le.len());
+        let written = netcdf_core::byteswap::copy_swap_endian_uninit(
+            src_le,
+            &mut out_buf.spare_capacity_mut()[..src_le.len()],
+            width,
+        );
+        // SAFETY: `copy_swap_endian_uninit` initializes all `written == src_le.len()` bytes.
+        unsafe {
+            out_buf.set_len(written);
+        }
+        return Ok(());
+    }
+    out_buf.extend_from_slice(src_le);
+    crate::swap_nc4_bytes_in_place(dtype, out_buf)
+}
+
+#[cfg(feature = "netcdf4")]
 fn maybe_swap_to_order(dtype: &NcType, order: H5ByteOrder, bytes: &mut [u8]) -> Result<()> {
     if order != H5ByteOrder::BigEndian || bytes.is_empty() {
         return Ok(());
@@ -2063,13 +2248,16 @@ fn prepare_chunk_bytes_into<W: Write + Seek>(
             raw_bytes,
             out_buf,
         )?;
-    } else {
-        out_buf.clear();
-        out_buf.extend_from_slice(raw_bytes);
+        return maybe_swap_to_order(
+            &state.var_dtypes[var_idx],
+            state.var_byte_orders[var_idx],
+            out_buf,
+        );
     }
-    maybe_swap_to_order(
+    copy_swap_le_to_order_into(
         &state.var_dtypes[var_idx],
         state.var_byte_orders[var_idx],
+        raw_bytes,
         out_buf,
     )
 }

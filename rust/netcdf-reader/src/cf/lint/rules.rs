@@ -1674,7 +1674,7 @@ fn check_coord_monotonicity(
     } else if is_float_dtype(&var.dtype) {
         match ctx.file.read_variable_as_f64(var_path) {
             Ok(arr) => {
-                let vals: Vec<f64> = arr.into_iter().collect();
+                let vals = crate::array_to_vec(arr);
                 check_strict_monotonic(&vals, f64::is_finite)
             }
             Err(err) => Some(format!("failed to read coordinate values: {err}")),

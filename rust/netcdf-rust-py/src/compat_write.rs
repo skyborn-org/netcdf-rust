@@ -23,7 +23,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::exceptions::{guard_err_to_py, io_err_to_py};
-use crate::ops::{extract_untagged_attr_value, parse_nc_type_name};
+use crate::ops::{
+    extract_byte_payload, extract_untagged_attr_value, parse_nc_type_name, PyBytePayload,
+};
 
 fn writer_err_to_py(err: netcdf_ops::writer::Error) -> PyErr {
     use netcdf_ops::writer::Error as WriterError;
@@ -584,12 +586,13 @@ fn add_variable_from_dict(
                 .add_user_defined_variable_path(&name, &dim_ids, dtype.clone())
                 .map_err(writer_err_to_py)?;
             if let Some(obj) = data_obj {
-                let raw: Vec<u8> = obj.extract()?;
+                let raw = extract_byte_payload(obj.py(), &obj)?;
+                let raw_bytes = raw.as_slice();
                 let item_len = *size as usize;
-                if item_len == 0 || raw.len() % item_len != 0 {
+                if item_len == 0 || raw_bytes.len() % item_len != 0 {
                     return Err(PyValueError::new_err("opaque payload size mismatch"));
                 }
-                let items: Vec<&[u8]> = raw.chunks_exact(item_len).collect();
+                let items: Vec<&[u8]> = raw_bytes.chunks_exact(item_len).collect();
                 builder
                     .write_opaque_variable(vid, &items)
                     .map_err(writer_err_to_py)?;
@@ -601,9 +604,9 @@ fn add_variable_from_dict(
                 .add_user_defined_variable_path(&name, &dim_ids, dtype.clone())
                 .map_err(writer_err_to_py)?;
             if let Some(obj) = data_obj {
-                let raw: Vec<u8> = obj.extract()?;
+                let raw = extract_byte_payload(obj.py(), &obj)?;
                 builder
-                    .write_user_defined_variable_bytes(vid, &raw)
+                    .write_user_defined_variable_bytes(vid, raw.as_slice())
                     .map_err(writer_err_to_py)?;
             }
             vid
@@ -621,8 +624,16 @@ fn add_variable_from_dict(
             vid
         }
         _ => {
-            let raw_opt = data_obj.map(|o| o.extract::<Vec<u8>>()).transpose()?;
-            add_and_write_primitive(builder, &name, &dim_ids, &dtype, raw_opt.as_deref())?
+            let raw_opt = data_obj
+                .map(|o| extract_byte_payload(o.py(), &o))
+                .transpose()?;
+            add_and_write_primitive(
+                builder,
+                &name,
+                &dim_ids,
+                &dtype,
+                raw_opt.as_ref().map(PyBytePayload::as_slice),
+            )?
         }
     };
 
@@ -1175,7 +1186,7 @@ impl Nc4Editor {
         name: &str,
         dim_names: Vec<String>,
         dtype_spec: &Bound<'_, PyAny>,
-        raw_le_bytes: Option<Vec<u8>>,
+        raw_le_bytes: Option<Bound<'_, PyAny>>,
         chunks: Option<Vec<u64>>,
         deflate_level: Option<u8>,
         shuffle: bool,
@@ -1243,9 +1254,13 @@ impl Nc4Editor {
         } else {
             None
         };
-        let mut init_bytes = raw_le_bytes;
+        let mut init_bytes = raw_le_bytes
+            .as_ref()
+            .filter(|o| !o.is_none())
+            .map(|o| extract_byte_payload(py, o))
+            .transpose()?;
         if let (Some(st), Some(buf)) = (&qstate, init_bytes.as_mut()) {
-            st.apply(buf, 0)?;
+            st.apply(buf.as_mut_slice(), 0)?;
         }
         let spec = AppendVariableSpec {
             name: name.to_string(),
@@ -1265,14 +1280,10 @@ impl Nc4Editor {
             attributes: parsed_attrs,
         };
         let qkey = name.trim_matches('/').to_string();
+        let init_slice = init_bytes.as_ref().map(PyBytePayload::as_slice);
         self.with_editor_detached(py, move |app, quantized| {
-            app.add_variable_raw_le_with_options(
-                &spec,
-                init_bytes.as_deref(),
-                &extra_filters,
-                endianness,
-            )
-            .map_err(writer_err_to_py)?;
+            app.add_variable_raw_le_with_options(&spec, init_slice, &extra_filters, endianness)
+                .map_err(writer_err_to_py)?;
             if let Some(st) = qstate {
                 quantized.insert(qkey, st);
             }
@@ -1287,15 +1298,17 @@ impl Nc4Editor {
         dtype_spec: &Bound<'_, PyAny>,
         origin: Vec<u64>,
         shape: Vec<u64>,
-        mut raw_le_bytes: Vec<u8>,
+        raw_le_bytes: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        let mut payload = extract_byte_payload(py, raw_le_bytes)?;
+        let payload_ref = &mut payload;
         let dtype = parse_dtype_spec(dtype_spec)?;
         let qkey = name.trim_matches('/').to_string();
         self.with_editor_detached(py, move |app, quantized| {
             if let Some(st) = quantized.get(&qkey) {
-                st.apply(&mut raw_le_bytes, 0)?;
+                st.apply(payload_ref.as_mut_slice(), 0)?;
             }
-            app.write_region_bytes(name, dtype, &origin, &shape, &raw_le_bytes)
+            app.write_region_bytes(name, dtype, &origin, &shape, payload_ref.as_slice())
                 .map_err(writer_err_to_py)
         })
     }
@@ -1381,22 +1394,29 @@ impl Nc4Editor {
         py: Python<'_>,
         dim_name: &str,
         count: u64,
-        entries: Vec<(String, Bound<'_, PyAny>, Vec<u8>)>,
+        entries: Vec<(String, Bound<'_, PyAny>, Bound<'_, PyAny>)>,
     ) -> PyResult<()> {
         let mut parsed = Vec::with_capacity(entries.len());
-        for (vname, dt_obj, raw) in entries {
-            parsed.push((vname, parse_dtype_spec(&dt_obj)?, raw));
+        for (vname, dt_obj, raw_obj) in entries {
+            parsed.push((
+                vname,
+                parse_dtype_spec(&dt_obj)?,
+                extract_byte_payload(py, &raw_obj)?,
+            ));
         }
+        let parsed_ref = &mut parsed;
         self.with_editor_detached(py, move |app, quantized| {
-            for (vname, _dt, raw) in &mut parsed {
+            for (vname, _dt, raw) in parsed_ref.iter_mut() {
                 let qkey = vname.trim_matches('/');
                 if let Some(st) = quantized.get(qkey) {
-                    st.apply(raw, 0)?;
+                    st.apply(raw.as_mut_slice(), 0)?;
                 }
             }
-            let slices: Vec<AppendVarSlice<'_>> = parsed
+            let slices: Vec<AppendVarSlice<'_>> = parsed_ref
                 .iter()
-                .map(|(vname, dt, raw)| AppendVarSlice::from_le_bytes(vname, dt.clone(), raw))
+                .map(|(vname, dt, raw)| {
+                    AppendVarSlice::from_le_bytes(vname, dt.clone(), raw.as_slice())
+                })
                 .collect();
             app.append_along_dim(dim_name, count, &slices)
                 .map_err(writer_err_to_py)

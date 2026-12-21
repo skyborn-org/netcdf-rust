@@ -1412,11 +1412,11 @@ pub fn parse_hdfeos5_from_file(
         let chunk_str = match var.dtype {
             NcType::Char => {
                 let raw = file.read_char_bytes(&full_path)?;
-                utf8_trim_trailing_nul(raw.into_iter().collect(), &full_path)?
+                utf8_trim_trailing_nul(crate::array_to_vec(raw), &full_path)?
             }
             NcType::UByte => {
                 let raw = file.read_variable::<u8>(&full_path)?;
-                utf8_trim_trailing_nul(raw.into_iter().collect(), &full_path)?
+                utf8_trim_trailing_nul(crate::array_to_vec(raw), &full_path)?
             }
             NcType::String => file.read_variable_as_string(&full_path)?,
             ref other => {

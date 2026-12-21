@@ -401,7 +401,7 @@ impl ClassicFile {
         }
 
         let arr = self.read_typed_variable::<u8>(var)?;
-        let bytes: Vec<u8> = arr.iter().copied().collect();
+        let bytes = crate::array_as_cow_slice(&arr);
         decode_char_variable_strings(var, &bytes)
     }
 
@@ -427,7 +427,7 @@ impl ClassicFile {
             });
         }
         let arr = self.read_typed_variable::<u8>(var)?;
-        let bytes: Vec<u8> = arr.iter().copied().collect();
+        let bytes = crate::array_as_cow_slice(&arr);
         split_char_variable_bytes(var, &bytes)
     }
 
@@ -463,7 +463,7 @@ impl ClassicFile {
     ) -> Result<Vec<Vec<u8>>> {
         let arr = self.read_char_slice(name, selection)?;
         let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
-        let bytes: Vec<u8> = arr.iter().copied().collect();
+        let bytes = crate::array_as_cow_slice(&arr);
         split_char_bytes_by_shape(name, &shape, &bytes)
     }
 
@@ -482,7 +482,7 @@ impl ClassicFile {
         }
         let arr = self.read_char_slice(name, selection)?;
         let shape: Vec<u64> = arr.shape().iter().map(|&d| d as u64).collect();
-        let bytes: Vec<u8> = arr.iter().copied().collect();
+        let bytes = crate::array_as_cow_slice(&arr);
         decode_char_bytes_by_shape(var, &shape, &bytes)
     }
 

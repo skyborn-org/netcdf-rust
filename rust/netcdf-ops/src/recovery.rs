@@ -2509,10 +2509,17 @@ fn recover_hdf5(
         netcdf_reader::NcFile::open_with_options(input, open_limits.to_nc_open_options()),
         netcdf_reader::Error::is_resource_limit,
     )?;
-    let h5_opt = recover_opt_allow_corrupt(
-        Hdf5File::open_with_options(input, open_limits.to_h5_open_options()),
-        hdf5_reader::error::Error::is_resource_limit,
-    )?;
+    let owned_h5_opt;
+    let h5_opt: Option<&Hdf5File> = if let Some(h5) = nc_opt.as_ref().and_then(|nc| nc.hdf5_file())
+    {
+        Some(h5)
+    } else {
+        owned_h5_opt = recover_opt_allow_corrupt(
+            Hdf5File::open_with_options(input, open_limits.to_h5_open_options()),
+            hdf5_reader::error::Error::is_resource_limit,
+        )?;
+        owned_h5_opt.as_ref()
+    };
 
     let mut damaged_by_var: BTreeMap<String, BTreeSet<Vec<u64>>> = BTreeMap::new();
     for ev in &health.events {

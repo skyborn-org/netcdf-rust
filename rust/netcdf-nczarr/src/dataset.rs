@@ -889,8 +889,15 @@ fn copy_tile_into_slice(
     let last_len = (lk1 - lk0) as usize;
     let is_last_contig = l_step == 1;
 
+    let mut row_stack = [0usize; 32];
+    let mut row_heap;
+    let row_rel: &mut [usize] = if last_ax <= row_stack.len() {
+        &mut row_stack[..last_ax]
+    } else {
+        row_heap = vec![0usize; last_ax];
+        &mut row_heap
+    };
     for row_flat in 0..total_rows {
-        let row_rel = unravel_index(row_flat, &overlap_counts[..ndim - 1]);
         let mut base_src = 0usize;
         let mut base_dst = 0usize;
         for d in 0..last_ax {
@@ -917,6 +924,15 @@ fn copy_tile_into_slice(
                     .copy_from_slice(&tile_buf[src_off..src_off + elem_size]);
             }
         }
+        if row_flat + 1 < total_rows {
+            for d in (0..last_ax).rev() {
+                row_rel[d] += 1;
+                if row_rel[d] < overlap_counts[d] {
+                    break;
+                }
+                row_rel[d] = 0;
+            }
+        }
     }
     Ok(())
 }
@@ -939,9 +955,17 @@ fn fill_buffer(fill_elem: &[u8], count: usize) -> Result<Vec<u8>> {
         .len()
         .checked_mul(count)
         .ok_or_else(|| Error::InvalidShape("fill buffer byte size overflow".into()))?;
-    let mut out = Vec::with_capacity(total);
-    for _ in 0..count {
-        out.extend_from_slice(fill_elem);
+    if fill_elem.len() == 1 {
+        return Ok(vec![fill_elem[0]; total]);
+    }
+    let mut out = vec![0u8; total];
+    let first = fill_elem.len().min(total);
+    out[..first].copy_from_slice(&fill_elem[..first]);
+    let mut filled = first;
+    while filled < total {
+        let step = filled.min(total - filled);
+        out.copy_within(..step, filled);
+        filled += step;
     }
     Ok(out)
 }
@@ -1701,24 +1725,41 @@ fn extract_tile(
     if valid_extents.contains(&0) {
         return Ok(tile);
     }
-    let total_rows = valid_extents[..ndim - 1]
+    let last_ax = ndim - 1;
+    let total_rows = valid_extents[..last_ax]
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| Error::InvalidShape("extract row count overflow".into()))?;
-    let last_len = valid_extents[ndim - 1];
+    let last_len = valid_extents[last_ax];
     let span = last_len * elem_size;
+    let mut row_stack = [0usize; 32];
+    let mut row_heap;
+    let row_rel: &mut [usize] = if last_ax <= row_stack.len() {
+        &mut row_stack[..last_ax]
+    } else {
+        row_heap = vec![0usize; last_ax];
+        &mut row_heap
+    };
     for row_flat in 0..total_rows {
-        let row_rel = unravel_index(row_flat, &valid_extents[..ndim - 1]);
         let mut src_off = 0usize;
         let mut dst_off = 0usize;
-        for d in 0..ndim - 1 {
+        for d in 0..last_ax {
             let g = (origin[d] as usize) + row_rel[d];
             src_off += g * data_strides[d];
             dst_off += row_rel[d] * tile_strides[d];
         }
-        src_off = (src_off + (origin[ndim - 1] as usize)) * elem_size;
+        src_off = (src_off + (origin[last_ax] as usize)) * elem_size;
         dst_off *= elem_size;
         tile[dst_off..dst_off + span].copy_from_slice(&data[src_off..src_off + span]);
+        if row_flat + 1 < total_rows {
+            for d in (0..last_ax).rev() {
+                row_rel[d] += 1;
+                if row_rel[d] < valid_extents[d] {
+                    break;
+                }
+                row_rel[d] = 0;
+            }
+        }
     }
     Ok(tile)
 }

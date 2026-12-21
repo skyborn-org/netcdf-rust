@@ -829,12 +829,12 @@ fn read_time_values_from_file(
         NcType::UInt | NcType::Int64 | NcType::UInt64 => Ok(TimeCoordinateValues::I64(
             collect_raw_ints(file, path, "i64")?,
         )),
-        NcType::Float => Ok(TimeCoordinateValues::F32(
-            file.read_variable::<f32>(path)?.into_iter().collect(),
-        )),
-        NcType::Double => Ok(TimeCoordinateValues::F64(
-            file.read_variable::<f64>(path)?.into_iter().collect(),
-        )),
+        NcType::Float => Ok(TimeCoordinateValues::F32(crate::array_to_vec(
+            file.read_variable::<f32>(path)?,
+        ))),
+        NcType::Double => Ok(TimeCoordinateValues::F64(crate::array_to_vec(
+            file.read_variable::<f64>(path)?,
+        ))),
         ref other => Err(Error::TypeMismatch {
             expected: "numeric time coordinate".into(),
             actual: format!("{other:?}"),
