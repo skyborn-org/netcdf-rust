@@ -234,14 +234,15 @@ fn full_slice(shape: &[u64]) -> NcSliceInfo {
     }
 }
 
+#[inline(never)]
 fn read_int_column<T>(
     file: &NcFile,
     full_path: &str,
     sel: &NcSliceInfo,
     dtype: ArrowType,
     coding: &VarCoding,
-    to_i128: impl Fn(T) -> i128,
-    to_f64: impl Fn(T) -> f64,
+    to_i128: fn(T) -> i128,
+    to_f64: fn(T) -> f64,
 ) -> Result<OwnedArrowArray, String>
 where
     T: NcReadable + Copy,

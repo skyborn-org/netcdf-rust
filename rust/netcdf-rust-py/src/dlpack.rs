@@ -257,23 +257,50 @@ fn check_contiguous(shape: &[i64], strides: &[i64], order: MemoryOrder) -> bool 
     true
 }
 
-fn ndarray_to_storage<T: StorageElement>(
-    arr: ArrayD<T>,
+fn dlpack_shape_and_strides(
+    raw_shape: &[usize],
     order: MemoryOrder,
-) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
-    let shape: Vec<i64> = arr
-        .shape()
+) -> PyResult<(Vec<i64>, MemoryOrder, Vec<i64>)> {
+    let shape: Vec<i64> = raw_shape
         .iter()
         .map(|&d| i64::try_from(d))
         .collect::<Result<_, _>>()
         .map_err(|_| PyValueError::new_err("dimension exceeds i64"))?;
-    let total_elems: usize = arr.len();
     let eff_order = if shape.len() <= 1 {
         MemoryOrder::C
     } else {
         order
     };
     let elem_strides = contiguous_strides(&shape, eff_order);
+    Ok((shape, eff_order, elem_strides))
+}
+
+fn prepare_strided_copy(
+    shape: &[i64],
+    order: MemoryOrder,
+) -> PyResult<(MemoryOrder, Vec<i64>, usize)> {
+    let eff_order = if shape.len() <= 1 {
+        MemoryOrder::C
+    } else {
+        order
+    };
+    let dst_strides = contiguous_strides(shape, eff_order);
+    let total = shape.iter().try_fold(1usize, |acc, &d| {
+        let dim = usize::try_from(d)
+            .map_err(|_| PyValueError::new_err("negative dimension in tensor shape"))?;
+        acc.checked_mul(dim)
+            .ok_or_else(|| PyValueError::new_err("tensor element count overflows usize"))
+    })?;
+    Ok((eff_order, dst_strides, total))
+}
+
+#[inline(never)]
+fn ndarray_to_storage<T: StorageElement>(
+    arr: ArrayD<T>,
+    order: MemoryOrder,
+) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
+    let (shape, eff_order, elem_strides) = dlpack_shape_and_strides(arr.shape(), order)?;
+    let total_elems: usize = arr.len();
     let ordered = match eff_order {
         MemoryOrder::C => {
             if arr.is_standard_layout() {
@@ -305,6 +332,7 @@ fn ndarray_to_storage<T: StorageElement>(
     Ok((T::wrap_storage(boxed), shape, elem_strides))
 }
 
+#[inline(never)]
 fn copy_strided_slice<T: StorageElement>(
     src: &[T],
     shape: &[i64],
@@ -313,18 +341,7 @@ fn copy_strided_slice<T: StorageElement>(
     order: MemoryOrder,
     alloc: &impl HostBufferAllocator,
 ) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
-    let eff_order = if shape.len() <= 1 {
-        MemoryOrder::C
-    } else {
-        order
-    };
-    let dst_strides = contiguous_strides(shape, eff_order);
-    let total = shape.iter().try_fold(1usize, |acc, &d| {
-        let dim = usize::try_from(d)
-            .map_err(|_| PyValueError::new_err("negative dimension in tensor shape"))?;
-        acc.checked_mul(dim)
-            .ok_or_else(|| PyValueError::new_err("tensor element count overflows usize"))
-    })?;
+    let (eff_order, dst_strides, total) = prepare_strided_copy(shape, order)?;
     if total == 0 {
         return Ok((
             T::wrap_storage(alloc.alloc_copy::<T>(&[])),
@@ -1036,6 +1053,7 @@ impl DlpackTensor {
     }
 }
 
+#[inline(never)]
 fn read_typed_storage<T: StorageElement>(
     py: Python<'_>,
     file: &Arc<NcFile>,
