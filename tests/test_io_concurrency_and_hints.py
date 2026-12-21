@@ -11,6 +11,7 @@ import pytest
 import netcdfrust
 from netcdfrust._netcdfrust_rs import MfNcStore
 from netcdfrust.budget import PlannerPolicy, resource_budget
+from netcdfrust.dataset import read_var_vectorized
 from netcdfrust.session import PlannedSession
 
 
@@ -214,7 +215,7 @@ def test_single_file_decoupled_pipeline_storage_medium_and_doctor(tmp_path: Path
         ds.createDimension("lat", 32)
         ds.createDimension("lon", 32)
         vv = ds.createVariable(
-            "temp", "f4", ("time", "lat", "lon"), chunksizes=(1, 32, 32), zlib=True, shuffle=True
+            "temp", "f4", ("time", "lat", "lon"), chunksizes=(1, 16, 16), zlib=True, shuffle=True
         )
         vv[:] = expected
 
@@ -229,7 +230,7 @@ def test_single_file_decoupled_pipeline_storage_medium_and_doctor(tmp_path: Path
         assert fast_ds.single_file_decoupled_runs == 0
         np.testing.assert_array_equal(fast_arr, expected)
 
-    with resource_budget(io_concurrency=1, io_prefetch_bytes=2048, num_threads=4):
+    with resource_budget(io_concurrency=1, io_prefetch_bytes=1024, num_threads=4):
         with netcdfrust.open(path, chunk_cache_bytes=0) as dec_ds:
             dec_arr = dec_ds["temp"][:]
             assert dec_ds.single_file_decoupled_runs == 1
@@ -237,6 +238,24 @@ def test_single_file_decoupled_pipeline_storage_medium_and_doctor(tmp_path: Path
             dec_slice = dec_ds["temp"][1:7, :, :]
             assert dec_ds.single_file_decoupled_runs == 2
             np.testing.assert_array_equal(dec_slice, expected[1:7, :, :])
+            # Multi-bucket outer selection must stay serialized and use decoupled pipeline.
+            dec_outer = dec_ds["temp"][[0, 1, 4, 5], :, :]
+            assert dec_ds.single_file_decoupled_runs == 6
+            np.testing.assert_array_equal(dec_outer, expected[[0, 1, 4, 5], :, :])
+            # 2D orthogonal outer selection spans 4 time x 2 lat chunk buckets = 8 reads.
+            t_idx = np.array([0, 1, 4, 5])
+            y_idx = np.array([2, 3, 18, 19])
+            dec_outer_2d = dec_ds["temp"][t_idx, y_idx, :]
+            assert dec_ds.single_file_decoupled_runs == 14
+            np.testing.assert_array_equal(
+                dec_outer_2d, expected[np.ix_(t_idx, y_idx, np.arange(32))]
+            )
+            # Multi-bucket vectorized selection (xarray path) must also honor io_concurrency=1.
+            dec_vec = read_var_vectorized(
+                dec_ds._handle, "temp", (8, 32, 32), "f4", (t_idx, y_idx, slice(None))
+            )
+            assert dec_ds.single_file_decoupled_runs == 18
+            np.testing.assert_array_equal(dec_vec, expected[t_idx, y_idx, :])
 
     with pytest.raises(ValueError):
         netcdfrust.open(path, io_concurrency=0)

@@ -1397,11 +1397,7 @@ impl NcFileHandle {
     }
 
     fn decoupled_cfg_for(&self, threads: Option<usize>) -> Option<(usize, usize, usize)> {
-        let eff_threads = threads.unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        });
+        let eff_threads = threads.unwrap_or_else(netcdf_planner::effective_parallelism);
         self.effective_io_concurrency(eff_threads)
             .map(|io_conc| (io_conc, eff_threads, self.io_config.io_prefetch_bytes))
     }
@@ -2860,6 +2856,7 @@ impl NcFileHandle {
                 &out_shape,
                 cs,
                 threads,
+                decoupled_cfg.map(|(io, _, _)| io),
             ),
             NcType::String
             | NcType::Enum { .. }
@@ -2874,6 +2871,9 @@ impl NcFileHandle {
                     shape: &shape,
                     chunk_shape: cs,
                     threads,
+                    io_cap: decoupled_cfg.map(|(io, _, _)| io),
+                    decoupled_cfg,
+                    counter,
                 },
                 &dtype,
                 &parsed_axes,
@@ -2898,12 +2898,18 @@ impl NcFileHandle {
         let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
         let plan = indexing::parse_vectorized_axes(axes, vec_shape, &shape, &full_path)?;
         let threads = self.effective_threads();
+        let decoupled_cfg = self.decoupled_cfg_for(threads);
+        let io_cap = decoupled_cfg.map(|(io, _, _)| io);
+        let counter = Some(&self.single_file_decoupled_runs);
         let target = indexing::VarReadTarget {
             file: &self.file,
             full_path,
             shape: &shape,
             chunk_shape: chunk_shape.as_deref(),
             threads,
+            io_cap,
+            decoupled_cfg,
+            counter,
         };
 
         match dtype {

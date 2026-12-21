@@ -1587,7 +1587,18 @@ fn probe_storage_medium(py: Python<'_>, path: &str) -> &'static str {
     let owned = path.to_string();
     detach_serial(py, move || {
         let p = std::path::Path::new(&owned);
-        std::fs::File::open(p)
+        #[cfg(target_os = "windows")]
+        let file_res = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(p)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let file_res = std::fs::File::open(p);
+        file_res
             .map(|f| netcdf_reader::detect_storage_medium(&f, Some(p)).as_str())
             .unwrap_or("unknown")
     })

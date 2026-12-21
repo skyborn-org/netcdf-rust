@@ -1,6 +1,6 @@
 //! Filesystem classification for `SIGBUS`-safe storage selection.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -446,57 +446,68 @@ fn probe_sysfs_medium_rec(
     dev_dir: &Path,
     depth: usize,
     max_depth: usize,
-    visited: &mut HashSet<PathBuf>,
+    memo: &mut HashMap<PathBuf, Option<StorageMedium>>,
 ) -> Option<StorageMedium> {
     let canon = std::fs::canonicalize(dev_dir).unwrap_or_else(|_| dev_dir.to_path_buf());
-    if !visited.insert(canon.clone()) {
-        return None;
+    if let Some(&state) = memo.get(&canon) {
+        return state;
     }
+    // Insert `None` while active on the call stack to break cycles; overwrite
+    // with `Some(medium)` on completion so diamond DAG edges reuse the result.
+    memo.insert(canon.clone(), None);
 
     let slaves_dir = canon.join("slaves");
     if let Ok(entries) = std::fs::read_dir(&slaves_dir) {
         let mut saw_any_entry = false;
-        let mut saw_unvisited = false;
+        let mut saw_resolved = false;
         let mut all_solid_state = true;
         for entry in entries.flatten() {
             saw_any_entry = true;
             if depth >= max_depth {
+                memo.remove(&canon);
                 return Some(StorageMedium::Unknown);
             }
             let slave_path = entry.path();
-            match probe_sysfs_medium_rec(&slave_path, depth + 1, max_depth, visited) {
-                Some(StorageMedium::Rotational) => return Some(StorageMedium::Rotational),
-                Some(StorageMedium::SolidState) => saw_unvisited = true,
+            match probe_sysfs_medium_rec(&slave_path, depth + 1, max_depth, memo) {
+                Some(StorageMedium::Rotational) => {
+                    memo.insert(canon, Some(StorageMedium::Rotational));
+                    return Some(StorageMedium::Rotational);
+                }
+                Some(StorageMedium::SolidState) => saw_resolved = true,
                 Some(StorageMedium::TapeOrOffline | StorageMedium::Unknown) => {
-                    saw_unvisited = true;
+                    saw_resolved = true;
                     all_solid_state = false;
                 }
                 None => {}
             }
         }
-        if saw_any_entry && saw_unvisited {
-            return Some(if all_solid_state {
+        if saw_any_entry && saw_resolved {
+            let resolved = if all_solid_state {
                 StorageMedium::SolidState
             } else {
                 StorageMedium::Unknown
-            });
+            };
+            memo.insert(canon, Some(resolved));
+            return Some(resolved);
         }
     }
 
-    Some(read_sysfs_direct_medium(&canon))
+    let direct = read_sysfs_direct_medium(&canon);
+    memo.insert(canon, Some(direct));
+    Some(direct)
 }
 
 /// Probe a Linux sysfs block-device directory, recursively traversing `slaves/`
 /// with cycle protection and a bounded depth cap.
 ///
-/// When `slaves/` contains unvisited entries: any rotational slave yields
+/// When `slaves/` contains resolved entries: any rotational slave yields
 /// [`StorageMedium::Rotational`], all solid-state slaves yield
 /// [`StorageMedium::SolidState`], and any other combination yields
 /// [`StorageMedium::Unknown`]. Devices with no slaves fall back to their own
 /// (or parent partition's) `queue/rotational` attribute.
 pub fn probe_sysfs_medium_at(dev_dir: &Path, max_depth: usize) -> StorageMedium {
-    let mut visited = HashSet::new();
-    probe_sysfs_medium_rec(dev_dir, 0, max_depth, &mut visited).unwrap_or(StorageMedium::Unknown)
+    let mut memo = HashMap::new();
+    probe_sysfs_medium_rec(dev_dir, 0, max_depth, &mut memo).unwrap_or(StorageMedium::Unknown)
 }
 
 /// Recommend a decoupled I/O concurrency ceiling from classified storage medium
@@ -631,12 +642,12 @@ pub(crate) fn detect_filesystem_and_medium(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = path;
+        let _ = (path, size);
         detect_macos_fs_and_medium(file, dev, probe.bsd_flags)
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (file, size);
+        let _ = (file, dev, size);
         let fs_kind = path
             .map(detect_windows_drive)
             .unwrap_or(FilesystemKind::Unknown);
@@ -1688,6 +1699,19 @@ mod tests {
         assert_eq!(
             probe_sysfs_medium_at(&self_cyc, MAX_SYSFS_SLAVE_DEPTH),
             StorageMedium::Rotational
+        );
+
+        // Diamond DAG over shared SSD leaf must stay SolidState (not degrade to Unknown).
+        let md_left = make_dev("md-left", None);
+        let md_right = make_dev("md-right", None);
+        symlink(&nvme0, md_left.join("slaves").join("nvme0n1")).unwrap();
+        symlink(&nvme0, md_right.join("slaves").join("nvme0n1")).unwrap();
+        let dm_diamond_ssd = make_dev("dm-diamond-ssd", None);
+        symlink(&md_left, dm_diamond_ssd.join("slaves").join("md-left")).unwrap();
+        symlink(&md_right, dm_diamond_ssd.join("slaves").join("md-right")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&dm_diamond_ssd, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::SolidState
         );
 
         // Depth limit stops traversal and returns Unknown instead of overflowing.

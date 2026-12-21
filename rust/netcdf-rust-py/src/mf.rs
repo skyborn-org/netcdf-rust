@@ -1037,6 +1037,9 @@ impl MfNcStore {
                     shape: &shape,
                     chunk_shape: chunk_shape.as_deref(),
                     threads: Some(self.flat_threads.max(1)),
+                    io_cap: self.plan.io_concurrency,
+                    decoupled_cfg: None,
+                    counter: None,
                 },
                 &dtype,
                 &parsed_axes,
@@ -1125,6 +1128,9 @@ impl MfNcStore {
                     shape: &lshape,
                     chunk_shape: None,
                     threads: Some(self.flat_threads.max(1)),
+                    io_cap: self.plan.io_concurrency,
+                    decoupled_cfg: None,
+                    counter: None,
                 },
                 dtype,
                 &local_axes,
@@ -1701,8 +1707,15 @@ impl MfNcStore {
                 }
             })
         };
-        let arr =
-            read_outer_with_threads(py, axes, out_shape, chunk_shape, Some(threads), &reader)?;
+        let arr = read_outer_with_threads(
+            py,
+            axes,
+            out_shape,
+            chunk_shape,
+            Some(threads),
+            self.plan.io_concurrency,
+            &reader,
+        )?;
         Ok(arr.into_pyarray(py).into_any().unbind())
     }
 }

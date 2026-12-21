@@ -75,6 +75,9 @@ pub(crate) struct VarReadTarget<'a> {
     pub(crate) shape: &'a [u64],
     pub(crate) chunk_shape: Option<&'a [u64]>,
     pub(crate) threads: Option<usize>,
+    pub(crate) io_cap: Option<usize>,
+    pub(crate) decoupled_cfg: Option<(usize, usize, usize)>,
+    pub(crate) counter: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 /// Normalized selection along one axis for a `VectorizedIndexer`.
@@ -591,14 +594,19 @@ pub(crate) fn row_major_strides_checked(shape: &[usize]) -> PyResult<Vec<usize>>
     Ok(strides)
 }
 
-fn bucket_worker_count(total: usize, threads: Option<usize>) -> usize {
+fn bucket_worker_count(total: usize, threads: Option<usize>, io_cap: Option<usize>) -> usize {
     let eff = threads.or_else(netcdf_planner::current_scoped_threads);
     if total <= 1 || eff == Some(1) {
         return 1;
     }
-    eff.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+    let base = eff
+        .unwrap_or_else(netcdf_planner::effective_parallelism)
         .clamp(1, 8)
-        .min(total)
+        .min(total);
+    match io_cap {
+        Some(cap) => base.min(cap.max(1)),
+        None => base,
+    }
 }
 
 type SlabReader<'a, T> =
@@ -710,7 +718,7 @@ pub(crate) fn iterate_buckets_outer<T: ScatterScalar + Send>(
     threads: Option<usize>,
     read_slab: &(dyn Fn(&NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>> + Sync),
 ) -> PyResult<()> {
-    iterate_buckets_outer_with_threads(plans, out, threads, &|sel, t| {
+    iterate_buckets_outer_with_threads(plans, out, threads, None, &|sel, t| {
         netcdf_planner::run_with_resolved(t, || read_slab(sel))
     })
 }
@@ -791,10 +799,11 @@ fn iterate_buckets_outer_with_threads<T: ScatterScalar + Send>(
     plans: &[AxisPlan],
     out: &mut ArrayD<T>,
     threads: Option<usize>,
+    io_cap: Option<usize>,
     read_slab: &SlabReader<'_, T>,
 ) -> PyResult<()> {
     let (jobs, kept_count) = build_outer_bucket_jobs(plans)?;
-    let workers = bucket_worker_count(jobs.len(), threads);
+    let workers = bucket_worker_count(jobs.len(), threads, io_cap);
     let out_strides = row_major_strides(out.shape());
     let batch_size = workers.max(1);
     let mut sels = Vec::with_capacity(batch_size);
@@ -845,9 +854,15 @@ pub(crate) fn read_outer_with_reader<'py, T>(
 where
     T: ScatterScalar + Default + Send,
 {
-    read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, &|sel, t| {
-        netcdf_planner::run_with_resolved(t, || read_slab(sel))
-    })
+    read_outer_with_threads(
+        py,
+        axes,
+        out_shape,
+        chunk_shape,
+        threads,
+        None,
+        &|sel, t| netcdf_planner::run_with_resolved(t, || read_slab(sel)),
+    )
 }
 
 #[inline(never)]
@@ -857,6 +872,7 @@ pub(crate) fn read_outer_with_threads<'py, T>(
     out_shape: &[usize],
     chunk_shape: Option<&[u64]>,
     threads: Option<usize>,
+    io_cap: Option<usize>,
     read_slab: &SlabReader<'_, T>,
 ) -> PyResult<ArrayD<T>>
 where
@@ -877,7 +893,7 @@ where
     let plans = build_outer_axis_plans(axes, chunk_shape)?;
     let mut out = ArrayD::<T>::default(IxDyn(out_shape));
     detach_scoped(py, threads, || {
-        iterate_buckets_outer_with_threads(&plans, &mut out, threads, read_slab)
+        iterate_buckets_outer_with_threads(&plans, &mut out, threads, io_cap, read_slab)
     })?;
     Ok(out)
 }
@@ -915,10 +931,15 @@ where
     let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
         read_slab_generic_with_io::<T>(&file_ref, &path_ref, sel, t, decoupled_cfg, counter)
     };
-    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, &reader)?;
+    let io_cap = decoupled_cfg.map(|(io, _, _)| io);
+    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, io_cap, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends read_outer_char with optional I/O concurrency ceiling"
+)]
 pub(crate) fn read_outer_char<'py>(
     py: Python<'py>,
     file: &Arc<NcFile>,
@@ -927,12 +948,13 @@ pub(crate) fn read_outer_char<'py>(
     out_shape: &[usize],
     chunk_shape: Option<&[u64]>,
     threads: Option<usize>,
+    io_cap: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
     let file_ref = Arc::clone(file);
     let path_ref = full_path;
     let reader =
         move |sel: &NcSliceInfo, t: Option<usize>| read_char_slab(&file_ref, &path_ref, sel, t);
-    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, &reader)?;
+    let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, io_cap, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1087,6 +1109,7 @@ fn read_vectorized_with_threads<'py, T>(
     plan: &VectorizedPlan,
     chunk_shape: Option<&[u64]>,
     threads: Option<usize>,
+    io_cap: Option<usize>,
     read_slab: &SlabReader<'_, T>,
 ) -> PyResult<ArrayD<T>>
 where
@@ -1097,7 +1120,7 @@ where
     }
     let dispatch = prepare_vectorized_dispatch(plan, chunk_shape)?;
     let mut out = ArrayD::<T>::default(IxDyn(&plan.out_shape));
-    let workers = bucket_worker_count(dispatch.jobs.len(), threads);
+    let workers = bucket_worker_count(dispatch.jobs.len(), threads, io_cap);
     let batch_size = workers.max(1);
     let mut sels = Vec::with_capacity(batch_size);
     let mut vec_span_starts = vec![0usize; dispatch.vec_raw_axes.len()];
@@ -1161,10 +1184,19 @@ where
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;
     let threads = target.threads;
+    let decoupled_cfg = target.decoupled_cfg;
+    let counter = target.counter;
     let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
-        read_slab_generic_with_io::<T>(&file_ref, &path_ref, sel, t, None, None)
+        read_slab_generic_with_io::<T>(&file_ref, &path_ref, sel, t, decoupled_cfg, counter)
     };
-    let arr = read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
+    let arr = read_vectorized_with_threads(
+        py,
+        plan,
+        target.chunk_shape,
+        threads,
+        target.io_cap,
+        &reader,
+    )?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1178,7 +1210,14 @@ pub(crate) fn read_vectorized_char<'py>(
     let threads = target.threads;
     let reader =
         move |sel: &NcSliceInfo, t: Option<usize>| read_char_slab(&file_ref, &path_ref, sel, t);
-    let arr = read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
+    let arr = read_vectorized_with_threads(
+        py,
+        plan,
+        target.chunk_shape,
+        threads,
+        target.io_cap,
+        &reader,
+    )?;
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
@@ -1195,21 +1234,36 @@ pub(crate) fn read_outer_object<'py>(
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
     let threads = target.threads;
+    let io_cap = target.io_cap;
     match dtype {
         NcType::String => {
             let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
                 read_strings_slab(&file_cloned, &full_path, sel, t)
             };
-            let arr =
-                read_outer_with_threads(py, axes, out_shape, target.chunk_shape, threads, &reader)?;
+            let arr = read_outer_with_threads(
+                py,
+                axes,
+                out_shape,
+                target.chunk_shape,
+                threads,
+                io_cap,
+                &reader,
+            )?;
             array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
         }
         _ => {
             let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
                 read_user_defined_slab(&file_cloned, &full_path, sel, t)
             };
-            let values =
-                read_outer_with_threads(py, axes, out_shape, target.chunk_shape, threads, &reader)?;
+            let values = read_outer_with_threads(
+                py,
+                axes,
+                out_shape,
+                target.chunk_shape,
+                threads,
+                io_cap,
+                &reader,
+            )?;
             array_to_object_py(py, &values, |v| match v {
                 Some(inner) => typed_value_to_py(py, inner, dtype),
                 None => Err(PyRuntimeError::new_err(
@@ -1232,20 +1286,34 @@ pub(crate) fn read_vectorized_object<'py>(
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
     let threads = target.threads;
+    let io_cap = target.io_cap;
     match dtype {
         NcType::String => {
             let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
                 read_strings_slab(&file_cloned, &full_path, sel, t)
             };
-            let arr = read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
+            let arr = read_vectorized_with_threads(
+                py,
+                plan,
+                target.chunk_shape,
+                threads,
+                io_cap,
+                &reader,
+            )?;
             array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
         }
         _ => {
             let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
                 read_user_defined_slab(&file_cloned, &full_path, sel, t)
             };
-            let values =
-                read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
+            let values = read_vectorized_with_threads(
+                py,
+                plan,
+                target.chunk_shape,
+                threads,
+                io_cap,
+                &reader,
+            )?;
             array_to_object_py(py, &values, |v| match v {
                 Some(inner) => typed_value_to_py(py, inner, dtype),
                 None => Err(PyRuntimeError::new_err(
@@ -1312,5 +1380,15 @@ mod tests {
         assert_eq!(arr.as_slice().unwrap(), &[3, 2, 1, 6, 5, 4]);
         reverse_axis_in_place(&mut arr, 0);
         assert_eq!(arr.as_slice().unwrap(), &[6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn bucket_worker_count_honors_io_cap() {
+        assert_eq!(bucket_worker_count(8, Some(4), None), 4);
+        assert_eq!(bucket_worker_count(8, Some(4), Some(1)), 1);
+        assert_eq!(bucket_worker_count(8, Some(6), Some(2)), 2);
+        assert_eq!(bucket_worker_count(8, Some(4), Some(0)), 1);
+        assert_eq!(bucket_worker_count(1, Some(4), Some(2)), 1);
+        assert_eq!(bucket_worker_count(8, Some(1), Some(4)), 1);
     }
 }
