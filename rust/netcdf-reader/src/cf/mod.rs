@@ -32,6 +32,7 @@
 pub mod adapters;
 pub mod axes;
 pub mod bounds;
+pub mod cfa;
 pub mod concat;
 pub mod crs;
 pub mod dsg;
@@ -56,6 +57,7 @@ pub use bounds::{
     resolve_formula_terms_in_tree, CellBounds, CellMeasureResolution, CfCellMeasure, CfCellMethod,
     ResolvedCellMeasure,
 };
+pub use cfa::{is_cfa_aggregation_variable, parse_aggregated_dimensions};
 pub use concat::{
     plan_time_rebase, read_time_slice_from_file, rebase_time_values, CalendarMismatchPolicy,
     DtypePromotionPolicy, RebasedTimeSlice, TargetTimeDtype, TargetTimeUnit, TimeBoundsValues,

@@ -139,6 +139,19 @@ mod tests {
         assert_eq!(bf16_bits_to_f32(0x8000).to_bits(), 0x8000_0000);
         assert!(bf16_bits_to_f32(0x7fc0).is_nan());
         assert!(bf16_bits_to_f32(0x7f81).is_nan());
+        // Exhaustive round-trip across all 65,536 bfloat16 bit patterns.
+        for bits in 0u16..=u16::MAX {
+            let widened = bf16_bits_to_f32_bits(bits);
+            let back = f32_bits_to_bf16_bits(widened);
+            assert_eq!(back, bits, "mismatch for bf16 bits {bits:#06x}");
+        }
+        // Round-to-nearest-even tie checks (LSB=0 rounds down, LSB=1 rounds up).
+        assert_eq!(f32_bits_to_bf16_bits(0x3f80_8000), 0x3f80);
+        assert_eq!(f32_bits_to_bf16_bits(0x3f81_8000), 0x3f82);
+        // Signaling NaN whose upper mantissa bits are zero must remain NaN, never Inf.
+        let bf_snan = f32_bits_to_bf16_bits(0xff80_0001);
+        assert_eq!(bf_snan & 0xff80, 0xff80);
+        assert_ne!(bf_snan & 0x007f, 0);
     }
 
     #[test]
@@ -152,6 +165,14 @@ mod tests {
         assert_eq!(f16_bits_to_f32(0xfc00), f32::NEG_INFINITY);
         assert!(f16_bits_to_f32(0x7e00).is_nan());
         assert!(f16_bits_to_f32(0x7c01).is_nan());
+        // Negative signaling NaN whose top 10 payload bits are zero stays NaN.
+        let f16_snan = f32_bits_to_f16_bits(0xff80_0001);
+        assert_eq!(f16_snan & 0xfc00, 0xfc00);
+        assert_ne!(f16_snan & 0x03ff, 0);
+        // Subnormal-to-zero tie-to-even boundary and overflow to infinity.
+        assert_eq!(f32_bits_to_f16_bits(0x3300_0000), 0x0000); // 2^-25 exact tie -> even 0
+        assert_eq!(f32_bits_to_f16_bits(0x3300_0001), 0x0001); // just above 2^-25 -> min subnormal
+        assert_eq!(f32_bits_to_f16_bits(0x4780_0000), 0x7c00); // 65536.0 -> +inf
         for bits in 0u16..=u16::MAX {
             let widened = f16_bits_to_f32_bits(bits);
             let back = f32_bits_to_f16_bits(widened);

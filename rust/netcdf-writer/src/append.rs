@@ -1402,7 +1402,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
 fn h5_datatype_byte_order(dt: &H5Datatype) -> H5ByteOrder {
     match dt {
         H5Datatype::FixedPoint { byte_order, .. }
-        | H5Datatype::FloatingPoint { byte_order, .. } => *byte_order,
+        | H5Datatype::FloatingPoint { byte_order, .. }
+        | H5Datatype::BFloat16 { byte_order }
+        | H5Datatype::Complex { byte_order, .. } => *byte_order,
         H5Datatype::Enum { base, .. }
         | H5Datatype::VarLen { base, .. }
         | H5Datatype::Array { base, .. } => h5_datatype_byte_order(base),
@@ -1447,6 +1449,11 @@ fn swap_le_to_order<'a>(
         | NcType::Opaque { .. } => Ok(Cow::Borrowed(bytes)),
         NcType::Enum { base, .. } | NcType::Array { base, .. } => {
             swap_le_to_order(base, order, bytes)
+        }
+        NcType::Compound { .. } => {
+            let mut out = bytes.to_vec();
+            crate::swap_compound_bytes_in_place(dtype, &mut out)?;
+            Ok(Cow::Owned(out))
         }
         other => convert_classic_be_data_to_hdf5_le(other, bytes).map(Cow::Owned),
     }
