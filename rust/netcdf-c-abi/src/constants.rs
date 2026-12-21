@@ -94,7 +94,7 @@ pub const NC_EBADGRPID: c_int = -116;
 pub const NC_ENOGRP: c_int = -125;
 
 /// Static NUL-terminated library version string returned by `nc_inq_libvers`.
-pub const LIBVERS_CSTR: &std::ffi::CStr = c"0.1.0 (netcdf-rust C-ABI)";
+pub const LIBVERS_CSTR: &std::ffi::CStr = c"0.2.0 (netcdf-rust C-ABI)";
 
 /// Map a `netcdf_core::NcType` to its `<netcdf.h>` `nc_type` integer code.
 pub fn nc_type_code(dtype: &NcType) -> c_int {
