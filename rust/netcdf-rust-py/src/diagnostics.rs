@@ -79,6 +79,9 @@ fn capabilities<'py>(py: Python<'py>) -> PyResult<Py<PyDict>> {
     d.set_item("dask_hlg_layer", true)?;
     d.set_item("dataframe_bridge", true)?;
     d.set_item("virtualizarr_plugin", true)?;
+    d.set_item("storage_medium_detection", true)?;
+    d.set_item("single_file_decoupled_io", true)?;
+    d.set_item("offline_storage_policy", true)?;
     Ok(d.unbind())
 }
 

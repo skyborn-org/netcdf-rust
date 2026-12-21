@@ -540,15 +540,31 @@ pub(crate) fn basic_slice_info(axes: &[AxisSelection]) -> Option<(NcSliceInfo, V
     Some((NcSliceInfo { selections: elems }, rev_axes))
 }
 
-fn read_slab_generic<T>(
+fn read_slab_generic_with_io<T>(
     file: &NcFile,
     path: &str,
     sel: &NcSliceInfo,
     threads: Option<usize>,
+    decoupled_cfg: Option<(usize, usize, usize)>,
+    counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> netcdf_reader::Result<ArrayD<T>>
 where
-    T: NcReadable,
+    T: NcReadable + Copy + Send + Sync,
 {
+    if let Some((io_conc, eff_threads, prefetch_bytes)) = decoupled_cfg {
+        let eff_t = threads.unwrap_or(eff_threads).max(1);
+        if io_conc < eff_t {
+            let (arr, used_pipeline) = netcdf_planner::run_with_threads(Some(eff_t), || {
+                file.read_variable_slice_decoupled::<T>(path, sel, io_conc, eff_t, prefetch_bytes)
+            })?;
+            if used_pipeline {
+                if let Some(c) = counter {
+                    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            return Ok(arr);
+        }
+    }
     netcdf_planner::run_with_threads(threads, || {
         if threads == Some(1) {
             file.read_variable_slice::<T>(path, sel)
@@ -867,7 +883,11 @@ where
 }
 
 #[inline(never)]
-pub(crate) fn read_outer_typed<'py, T>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends read_outer_typed with optional decoupled prefetch configuration and telemetry counter"
+)]
+pub(crate) fn read_outer_typed_with_io<'py, T>(
     py: Python<'py>,
     file: &Arc<NcFile>,
     full_path: String,
@@ -875,9 +895,11 @@ pub(crate) fn read_outer_typed<'py, T>(
     out_shape: &[usize],
     chunk_shape: Option<&[u64]>,
     threads: Option<usize>,
+    decoupled_cfg: Option<(usize, usize, usize)>,
+    counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> PyResult<Py<PyAny>>
 where
-    T: NcReadable + numpy::Element + ScatterScalar + Default + Send,
+    T: NcReadable + numpy::Element + ScatterScalar + Default + Copy + Send + Sync,
 {
     if out_shape.contains(&0) {
         return Ok(ArrayD::<T>::default(IxDyn(out_shape))
@@ -891,7 +913,7 @@ where
     let file_ref = Arc::clone(file);
     let path_ref = full_path;
     let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
-        read_slab_generic::<T>(&file_ref, &path_ref, sel, t)
+        read_slab_generic_with_io::<T>(&file_ref, &path_ref, sel, t, decoupled_cfg, counter)
     };
     let arr = read_outer_with_threads(py, axes, out_shape, chunk_shape, threads, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())
@@ -1134,13 +1156,13 @@ pub(crate) fn read_vectorized_typed<'py, T>(
     plan: &VectorizedPlan,
 ) -> PyResult<Py<PyAny>>
 where
-    T: NcReadable + numpy::Element + ScatterScalar + Default + Send,
+    T: NcReadable + numpy::Element + ScatterScalar + Default + Copy + Send + Sync,
 {
     let file_ref = Arc::clone(target.file);
     let path_ref = target.full_path;
     let threads = target.threads;
     let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
-        read_slab_generic::<T>(&file_ref, &path_ref, sel, t)
+        read_slab_generic_with_io::<T>(&file_ref, &path_ref, sel, t, None, None)
     };
     let arr = read_vectorized_with_threads(py, plan, target.chunk_shape, threads, &reader)?;
     Ok(arr.into_pyarray(py).into_any().unbind())

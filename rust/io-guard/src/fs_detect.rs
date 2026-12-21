@@ -1,7 +1,95 @@
 //! Filesystem classification for `SIGBUS`-safe storage selection.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+
+use crate::snapshot::StorageProbeMeta;
+use crate::{GuardError, Result};
+
+/// Maximum `slaves/` recursion depth when traversing Linux stacked block devices
+/// (LVM, device-mapper, MD RAID).
+pub const MAX_SYSFS_SLAVE_DEPTH: usize = 8;
+
+/// macOS `st_flags` bit indicating a dataless/offline cloud or HSM stub file.
+pub const MACOS_SF_DATALESS: u32 = 0x4000_0000;
+
+/// Windows file attribute indicating data has been moved to offline storage.
+pub const WINDOWS_FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+/// Windows file attribute indicating data is recalled on file open.
+pub const WINDOWS_FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+/// Windows file attribute indicating data is recalled on data access.
+pub const WINDOWS_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// Physical or archival storage medium class backing an opened file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageMedium {
+    /// Non-rotational solid-state media (NVMe, SSD).
+    SolidState,
+    /// Rotational magnetic media (HDD) or stacked device with a rotational slave.
+    Rotational,
+    /// Tape/LTFS mount or offline HSM/dataless stub file.
+    TapeOrOffline,
+    /// Unrecognized, virtual, opaque network, or unqueryable backing storage.
+    Unknown,
+}
+
+impl StorageMedium {
+    /// Stable lowercase diagnostic label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SolidState => "solid_state",
+            Self::Rotational => "rotational",
+            Self::TapeOrOffline => "tape_or_offline",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Map medium classification back to the legacy rotational-device hint.
+    #[inline]
+    pub fn is_rotational(self) -> Option<bool> {
+        match self {
+            Self::Rotational => Some(true),
+            Self::SolidState => Some(false),
+            Self::TapeOrOffline | Self::Unknown => None,
+        }
+    }
+}
+
+/// Policy governing opens and reads when [`StorageMedium::TapeOrOffline`] is detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfflineStoragePolicy {
+    /// Serialize opens and reads with sequential cache advice (default).
+    #[default]
+    Sequential,
+    /// Same as [`Self::Sequential`], additionally emitting a diagnostic warning.
+    WarnSequential,
+    /// Reject the file before reading metadata or payload to avoid blocking recalls.
+    FailFast,
+}
+
+impl OfflineStoragePolicy {
+    /// Stable lowercase diagnostic label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sequential => "sequential",
+            Self::WarnSequential => "warn_sequential",
+            Self::FailFast => "fail_fast",
+        }
+    }
+
+    /// Parse a policy name (`"sequential"`, `"warn_sequential"`, or `"fail_fast"`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "sequential" => Ok(Self::Sequential),
+            "warn_sequential" => Ok(Self::WarnSequential),
+            "fail_fast" => Ok(Self::FailFast),
+            other => Err(GuardError::InvalidPolicy(format!(
+                "unsupported offline_storage_policy '{other}'; expected 'sequential', 'warn_sequential', or 'fail_fast'"
+            ))),
+        }
+    }
+}
 
 /// Coarse classification of the filesystem backing an opened file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +316,224 @@ pub fn sysfs_rotational_candidates(resolved_sysfs_path: &Path) -> [Option<PathBu
     ]
 }
 
+/// Check whether a Linux file looks like an HSM/tape offline stub.
+///
+/// Restricted strictly to non-local (`Network` / `Fuse`) mounts so ordinary local
+/// sparse files on ext4/XFS/Btrfs/tmpfs never trigger false positives.
+#[inline]
+pub fn is_linux_offline_stub(fs_kind: FilesystemKind, size: u64, blocks: u64) -> bool {
+    matches!(fs_kind, FilesystemKind::Network | FilesystemKind::Fuse) && size > 0 && blocks == 0
+}
+
+/// Return `true` for explicit Linux tape/LTFS filesystem type hints.
+pub fn is_linux_tape_fs_type(fstype: &str) -> bool {
+    let lower = fstype.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ltfs" | "fuse.ltfs" | "tape" | "fuse.tape" | "hpss" | "fuse.hpss" | "dmf" | "fuse.dmf"
+    ) || lower.starts_with("fuse.ltfs.")
+        || lower.starts_with("fuse.tape.")
+}
+
+/// Parse `/proc/self/mountinfo` to determine whether `major:minor` is mounted
+/// with an explicit tape/LTFS filesystem type.
+pub fn linux_mountinfo_is_tape(mountinfo: &str, major: u32, minor: u32) -> bool {
+    let target = format!("{major}:{minor}");
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        if left.split_whitespace().nth(2) != Some(target.as_str()) {
+            continue;
+        }
+        if let Some(fstype) = right.split_whitespace().next() {
+            if is_linux_tape_fs_type(fstype) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` when macOS `st_flags` carries `SF_DATALESS`.
+#[inline]
+pub fn is_macos_dataless_flags(st_flags: u32) -> bool {
+    (st_flags & MACOS_SF_DATALESS) != 0
+}
+
+/// Extract a BSD disk name (e.g. `"disk3s1s1"`) from macOS `statfs.f_mntfromname`.
+pub fn parse_macos_bsd_disk_name(mntfromname: &str) -> Option<&str> {
+    let trimmed = mntfromname.trim();
+    let rest = trimmed
+        .strip_prefix("/dev/rdisk")
+        .map(|s| ("disk", s))
+        .or_else(|| trimmed.strip_prefix("/dev/disk").map(|s| ("disk", s)))?;
+    let suffix = rest.1;
+    let first = suffix.as_bytes().first()?;
+    if !first.is_ascii_digit() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let start = trimmed.len() - (rest.0.len() + suffix.len());
+    trimmed.get(start..)
+}
+
+/// Classify macOS IOKit `kIOPropertyMediumTypeKey` string values.
+pub fn parse_macos_medium_type(raw: &str) -> StorageMedium {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm == "solid state" {
+        StorageMedium::SolidState
+    } else if norm == "rotational" {
+        StorageMedium::Rotational
+    } else {
+        StorageMedium::Unknown
+    }
+}
+
+/// Return `true` when Windows file attributes mark an offline or recall-on-access stub.
+#[inline]
+pub fn is_windows_offline_attributes(file_attributes: u32) -> bool {
+    const OFFLINE_MASK: u32 = WINDOWS_FILE_ATTRIBUTE_OFFLINE
+        | WINDOWS_FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | WINDOWS_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    (file_attributes & OFFLINE_MASK) != 0
+}
+
+/// Convert a normalized Windows volume root (`"C:\\"` or `"\\\\?\\Volume{...}\\"`)
+/// into a device path accepted by `CreateFileW` for `IOCTL_STORAGE_QUERY_PROPERTY`.
+pub fn windows_volume_device_path(root: &str) -> Option<String> {
+    let trimmed = root.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        let drive = char::from(bytes[0].to_ascii_uppercase());
+        return Some(format!(r"\\.\{drive}:"));
+    }
+    if trimmed
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\volume{"))
+        && trimmed.ends_with("}\\")
+    {
+        return Some(trimmed.trim_end_matches('\\').to_string());
+    }
+    None
+}
+
+/// Map Windows `DEVICE_SEEK_PENALTY_DESCRIPTOR.IncursSeekPenalty` to [`StorageMedium`].
+#[inline]
+pub fn parse_windows_seek_penalty(incurs_seek_penalty: u8) -> StorageMedium {
+    if incurs_seek_penalty != 0 {
+        StorageMedium::Rotational
+    } else {
+        StorageMedium::SolidState
+    }
+}
+
+fn read_sysfs_direct_medium(dev_dir: &Path) -> StorageMedium {
+    for candidate in sysfs_rotational_candidates(dev_dir).into_iter().flatten() {
+        if let Ok(raw) = std::fs::read_to_string(candidate) {
+            if let Some(flag) = parse_sysfs_rotational(&raw) {
+                return if flag {
+                    StorageMedium::Rotational
+                } else {
+                    StorageMedium::SolidState
+                };
+            }
+        }
+    }
+    StorageMedium::Unknown
+}
+
+fn probe_sysfs_medium_rec(
+    dev_dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) -> Option<StorageMedium> {
+    let canon = std::fs::canonicalize(dev_dir).unwrap_or_else(|_| dev_dir.to_path_buf());
+    if !visited.insert(canon.clone()) {
+        return None;
+    }
+
+    let slaves_dir = canon.join("slaves");
+    if let Ok(entries) = std::fs::read_dir(&slaves_dir) {
+        let mut saw_any_entry = false;
+        let mut saw_unvisited = false;
+        let mut all_solid_state = true;
+        for entry in entries.flatten() {
+            saw_any_entry = true;
+            if depth >= max_depth {
+                return Some(StorageMedium::Unknown);
+            }
+            let slave_path = entry.path();
+            match probe_sysfs_medium_rec(&slave_path, depth + 1, max_depth, visited) {
+                Some(StorageMedium::Rotational) => return Some(StorageMedium::Rotational),
+                Some(StorageMedium::SolidState) => saw_unvisited = true,
+                Some(StorageMedium::TapeOrOffline | StorageMedium::Unknown) => {
+                    saw_unvisited = true;
+                    all_solid_state = false;
+                }
+                None => {}
+            }
+        }
+        if saw_any_entry && saw_unvisited {
+            return Some(if all_solid_state {
+                StorageMedium::SolidState
+            } else {
+                StorageMedium::Unknown
+            });
+        }
+    }
+
+    Some(read_sysfs_direct_medium(&canon))
+}
+
+/// Probe a Linux sysfs block-device directory, recursively traversing `slaves/`
+/// with cycle protection and a bounded depth cap.
+///
+/// When `slaves/` contains unvisited entries: any rotational slave yields
+/// [`StorageMedium::Rotational`], all solid-state slaves yield
+/// [`StorageMedium::SolidState`], and any other combination yields
+/// [`StorageMedium::Unknown`]. Devices with no slaves fall back to their own
+/// (or parent partition's) `queue/rotational` attribute.
+pub fn probe_sysfs_medium_at(dev_dir: &Path, max_depth: usize) -> StorageMedium {
+    let mut visited = HashSet::new();
+    probe_sysfs_medium_rec(dev_dir, 0, max_depth, &mut visited).unwrap_or(StorageMedium::Unknown)
+}
+
+/// Recommend a decoupled I/O concurrency ceiling from classified storage medium
+/// and filesystem hints.
+///
+/// Returns `None` for [`StorageMedium::SolidState`] so SSD/NVMe drives stay on
+/// the zero-overhead coupled fast path, and `None` when the capped concurrency
+/// would not be strictly below `compute_threads`.
+pub fn recommend_io_concurrency_for_medium(
+    fs_kind: FilesystemKind,
+    medium: StorageMedium,
+    compute_threads: usize,
+    rotational_cap: usize,
+    tape_cap: usize,
+    network_cap: Option<usize>,
+) -> Option<usize> {
+    let threads = compute_threads.max(1);
+    match medium {
+        StorageMedium::SolidState => None,
+        StorageMedium::Rotational => {
+            let cap = rotational_cap.max(1);
+            (cap < threads).then_some(cap)
+        }
+        StorageMedium::TapeOrOffline => {
+            let cap = tape_cap.max(1);
+            (cap < threads).then_some(cap)
+        }
+        StorageMedium::Unknown => {
+            if matches!(fs_kind, FilesystemKind::Network | FilesystemKind::Fuse) {
+                network_cap.map(|c| c.max(1)).filter(|&cap| cap < threads)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Recommend a decoupled I/O concurrency ceiling from portable OS storage hints.
 ///
 /// Returns `None` when the existing coupled fast path should be preserved (e.g.
@@ -240,82 +546,197 @@ pub fn recommend_io_concurrency(
     rotational_cap: usize,
     network_cap: Option<usize>,
 ) -> Option<usize> {
-    let threads = compute_threads.max(1);
-    if is_rotational == Some(true) {
-        let cap = rotational_cap.max(1);
-        return (cap < threads).then_some(cap);
-    }
-    if matches!(fs_kind, FilesystemKind::Network | FilesystemKind::Fuse) {
-        return network_cap.map(|c| c.max(1)).filter(|&cap| cap < threads);
-    }
-    None
+    let medium = match is_rotational {
+        Some(true) => StorageMedium::Rotational,
+        Some(false) => StorageMedium::SolidState,
+        None => StorageMedium::Unknown,
+    };
+    recommend_io_concurrency_for_medium(
+        fs_kind,
+        medium,
+        compute_threads,
+        rotational_cap,
+        1,
+        network_cap,
+    )
 }
 
-/// Query whether `file`'s backing block device reports rotational media via
-/// Linux sysfs (`/sys/dev/block/<maj>:<min>/queue/rotational`).
+/// Query whether `file`'s backing block device reports rotational media.
 ///
-/// Results are cached per `st_dev` so repeated opens on the same filesystem do
-/// not re-read sysfs. Returns `None` on non-Linux targets, virtual/network
-/// filesystems, or when sysfs is unavailable.
+/// Returns `Some(true)` for rotational HDDs, `Some(false)` for SSD/NVMe, and
+/// `None` for tape/offline stubs, network/virtual mounts, or unknown media.
 pub fn detect_device_is_rotational(file: &File) -> Option<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let dev = file.metadata().ok()?.dev();
-        detect_device_is_rotational_for_dev(dev)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = file;
-        None
-    }
+    detect_storage_medium(file, None).is_rotational()
 }
 
 /// Cached variant of [`detect_device_is_rotational`] reusing an already-fetched
-/// `st_dev` from open-time `fstat`.
+/// `st_dev` (or Windows volume serial number).
 pub fn detect_device_is_rotational_for_dev(dev: u64) -> Option<bool> {
+    detect_storage_medium_for_dev(dev).is_rotational()
+}
+
+/// Return the cached (or on Linux, sysfs-probed) block-device [`StorageMedium`]
+/// for a device ID without inspecting per-file offline stub attributes.
+pub fn detect_storage_medium_for_dev(dev: u64) -> StorageMedium {
     #[cfg(target_os = "linux")]
     {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-
-        static DEV_CACHE: OnceLock<Mutex<HashMap<u64, Option<bool>>>> = OnceLock::new();
-        let cache = DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
-            return cached;
-        }
-        let detected = probe_linux_dev_rotational(dev);
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(dev, detected);
-        detected
+        cached_linux_dev_medium(dev)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_dev_cache_get(dev).unwrap_or(StorageMedium::Unknown)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        u32::try_from(dev)
+            .ok()
+            .filter(|&serial| serial != 0)
+            .and_then(windows_vol_cache_get)
+            .unwrap_or(StorageMedium::Unknown)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = dev;
-        None
+        StorageMedium::Unknown
     }
 }
 
+/// Dynamically classify the [`StorageMedium`] backing an opened [`File`].
+///
+/// Per-file offline/dataless stub flags are evaluated on every call and are
+/// never cached across different files on the same mount.
+pub fn detect_storage_medium(file: &File, path: Option<&Path>) -> StorageMedium {
+    let Ok((meta, probe)) = crate::snapshot::read_open_metadata_with_probe(file, path) else {
+        return StorageMedium::Unknown;
+    };
+    detect_filesystem_and_medium(file, path, meta.snapshot.dev, meta.size, &probe).1
+}
+
+/// Classify both [`FilesystemKind`] and [`StorageMedium`] for an already-open
+/// file, reusing open-time `fstat` / `GetFileInformationByHandle` metadata to
+/// avoid redundant syscalls.
+pub(crate) fn detect_filesystem_and_medium(
+    file: &File,
+    path: Option<&Path>,
+    dev: u64,
+    size: u64,
+    probe: &StorageProbeMeta,
+) -> (FilesystemKind, StorageMedium) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = path;
+        let fs_kind = detect_linux_fstatfs(file);
+        let medium = detect_linux_storage_medium(fs_kind, dev, size, probe.blocks);
+        (fs_kind, medium)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = path;
+        detect_macos_fs_and_medium(file, dev, probe.bsd_flags)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (file, size);
+        let fs_kind = path
+            .map(detect_windows_drive)
+            .unwrap_or(FilesystemKind::Unknown);
+        let medium = detect_windows_storage_medium(
+            path,
+            fs_kind,
+            probe.file_attributes,
+            probe.volume_serial_number,
+        );
+        (fs_kind, medium)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (file, path, dev, size, probe);
+        (FilesystemKind::Unknown, StorageMedium::Unknown)
+    }
+}
+
+/// Public helper for callers that already fetched Linux `st_blocks` from `file.metadata()`.
 #[cfg(target_os = "linux")]
-fn probe_linux_dev_rotational(dev: u64) -> Option<bool> {
+pub fn detect_storage_for_open_file_linux(
+    file: &File,
+    dev: u64,
+    size: u64,
+    blocks: u64,
+) -> (FilesystemKind, StorageMedium) {
+    let fs_kind = detect_linux_fstatfs(file);
+    let medium = detect_linux_storage_medium(fs_kind, dev, size, blocks);
+    (fs_kind, medium)
+}
+
+#[cfg(target_os = "linux")]
+fn cached_linux_dev_medium(dev: u64) -> StorageMedium {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static DEV_CACHE: OnceLock<Mutex<HashMap<u64, StorageMedium>>> = OnceLock::new();
+    let cache = DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
+        return cached;
+    }
+    let detected = probe_linux_dev_medium(dev);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dev, detected);
+    detected
+}
+
+#[cfg(target_os = "linux")]
+fn cached_linux_mount_is_tape(dev: u64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static TAPE_CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+    let cache = TAPE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
+        return cached;
+    }
+    let detected = std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .is_some_and(|raw| linux_mountinfo_is_tape(&raw, libc::major(dev), libc::minor(dev)));
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dev, detected);
+    detected
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_storage_medium(
+    fs_kind: FilesystemKind,
+    dev: u64,
+    size: u64,
+    blocks: u64,
+) -> StorageMedium {
+    if is_linux_offline_stub(fs_kind, size, blocks) {
+        return StorageMedium::TapeOrOffline;
+    }
+    if matches!(fs_kind, FilesystemKind::Fuse | FilesystemKind::Unknown)
+        && cached_linux_mount_is_tape(dev)
+    {
+        return StorageMedium::TapeOrOffline;
+    }
+    cached_linux_dev_medium(dev)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_dev_medium(dev: u64) -> StorageMedium {
     let maj = libc::major(dev);
     let min = libc::minor(dev);
     if maj == 0 {
         // Anonymous/virtual backing devices (tmpfs, network mounts) have major 0.
-        return None;
+        return StorageMedium::Unknown;
     }
     let dev_link = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
-    let resolved = std::fs::canonicalize(&dev_link).ok()?;
-    for candidate in sysfs_rotational_candidates(&resolved).into_iter().flatten() {
-        if let Ok(raw) = std::fs::read_to_string(candidate) {
-            if let Some(flag) = parse_sysfs_rotational(&raw) {
-                return Some(flag);
-            }
-        }
-    }
-    None
+    let Ok(resolved) = std::fs::canonicalize(&dev_link) else {
+        return StorageMedium::Unknown;
+    };
+    probe_sysfs_medium_at(&resolved, MAX_SYSFS_SLAVE_DEPTH)
 }
 
 /// Detect the filesystem kind backing an already-open [`File`] handle.
@@ -368,36 +789,496 @@ fn detect_linux_fstatfs(file: &File) -> FilesystemKind {
 }
 
 #[cfg(target_os = "macos")]
-fn detect_macos_fstatfs(file: &File) -> FilesystemKind {
+fn macos_c_char_array_to_str<'a>(buf: &[libc::c_char], scratch: &'a mut [u8]) -> Option<&'a str> {
+    let mut len = 0usize;
+    for &ch in buf.iter().take(scratch.len()) {
+        if ch == 0 {
+            break;
+        }
+        scratch[len] = u8::from_ne_bytes(ch.to_ne_bytes());
+        len += 1;
+    }
+    std::str::from_utf8(&scratch[..len]).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_dev_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, StorageMedium>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static DEV_CACHE: OnceLock<Mutex<HashMap<u64, StorageMedium>>> = OnceLock::new();
+    DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_dev_cache_get(dev: u64) -> Option<StorageMedium> {
+    macos_dev_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&dev)
+        .copied()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_statfs(file: &File) -> Option<libc::statfs> {
     use std::os::fd::AsRawFd;
 
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `file` owns a live descriptor and `stat` is a writable `libc::statfs` buffer.
     let rc = unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) };
     if rc != 0 {
-        return FilesystemKind::Unknown;
+        return None;
     }
     // SAFETY: `fstatfs` returned 0, so `stat` was initialized by the kernel.
-    let stat = unsafe { stat.assume_init() };
+    Some(unsafe { stat.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_fstatfs(file: &File) -> FilesystemKind {
+    let Some(stat) = detect_macos_statfs(file) else {
+        return FilesystemKind::Unknown;
+    };
     let mut bytes = [0u8; 16];
-    let mut len = 0usize;
-    for &ch in stat.f_fstypename.iter().take(bytes.len()) {
-        if ch == 0 {
-            break;
-        }
-        #[expect(
-            clippy::cast_sign_loss,
-            reason = "macOS f_fstypename stores a NUL-terminated ASCII string in c_char"
-        )]
-        {
-            bytes[len] = ch as u8;
-        }
-        len += 1;
+    macos_c_char_array_to_str(&stat.f_fstypename, &mut bytes)
+        .map(classify_macos_fs_name)
+        .unwrap_or(FilesystemKind::Unknown)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_fs_and_medium(
+    file: &File,
+    dev: u64,
+    bsd_flags: u32,
+) -> (FilesystemKind, StorageMedium) {
+    let Some(stat) = detect_macos_statfs(file) else {
+        let medium = if is_macos_dataless_flags(bsd_flags) {
+            StorageMedium::TapeOrOffline
+        } else {
+            StorageMedium::Unknown
+        };
+        return (FilesystemKind::Unknown, medium);
+    };
+    let mut fs_buf = [0u8; 16];
+    let fs_kind = macos_c_char_array_to_str(&stat.f_fstypename, &mut fs_buf)
+        .map(classify_macos_fs_name)
+        .unwrap_or(FilesystemKind::Unknown);
+    if is_macos_dataless_flags(bsd_flags) {
+        return (fs_kind, StorageMedium::TapeOrOffline);
     }
-    match std::str::from_utf8(&bytes[..len]) {
-        Ok(name) => classify_macos_fs_name(name),
-        Err(_) => FilesystemKind::Unknown,
+    if let Some(cached) = macos_dev_cache_get(dev) {
+        return (fs_kind, cached);
     }
+    let mut mnt_buf = [0u8; 1024];
+    let detected = if fs_kind == FilesystemKind::Local {
+        macos_c_char_array_to_str(&stat.f_mntfromname, &mut mnt_buf)
+            .and_then(parse_macos_bsd_disk_name)
+            .map(probe_macos_iokit_medium)
+            .unwrap_or(StorageMedium::Unknown)
+    } else {
+        StorageMedium::Unknown
+    };
+    macos_dev_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dev, detected);
+    (fs_kind, detected)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_iokit_medium(bsd_name: &str) -> StorageMedium {
+    use core::ffi::{c_char, c_void, CStr};
+    use std::ffi::CString;
+
+    type IoObjectT = u32;
+    type IoRegistryEntryT = IoObjectT;
+    type IoIteratorT = IoObjectT;
+    type MachPortT = u32;
+    type KernReturnT = i32;
+    type CfAllocatorRef = *const c_void;
+    type CfTypeRef = *const c_void;
+    type CfStringRef = *const c_void;
+    type CfDictionaryRef = *const c_void;
+    type CfMutableDictionaryRef = *mut c_void;
+    type CfIndex = isize;
+    type CfStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CfStringEncoding = 0x0800_0100;
+    const K_IO_MAIN_PORT_DEFAULT: MachPortT = 0;
+    const K_IO_RETURN_SUCCESS: KernReturnT = 0;
+    const K_IO_REGISTRY_ITERATE_RECURSIVELY: u32 = 0x0000_0001;
+    const K_IO_REGISTRY_ITERATE_PARENTS: u32 = 0x0000_0002;
+    const MAX_IOKIT_PARENT_STEPS: usize = 64;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: CfTypeRef);
+        fn CFGetTypeID(cf: CfTypeRef) -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringCreateWithBytes(
+            alloc: CfAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CfIndex,
+            encoding: CfStringEncoding,
+            is_external_representation: u8,
+        ) -> CfStringRef;
+        fn CFStringGetCString(
+            the_string: CfStringRef,
+            buffer: *mut c_char,
+            buffer_size: CfIndex,
+            encoding: CfStringEncoding,
+        ) -> u8;
+        fn CFDictionaryGetValue(the_dict: CfDictionaryRef, key: *const c_void) -> *const c_void;
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOBSDNameMatching(
+            main_port: MachPortT,
+            options: u32,
+            bsd_name: *const c_char,
+        ) -> CfMutableDictionaryRef;
+        fn IOServiceGetMatchingService(
+            main_port: MachPortT,
+            matching: CfDictionaryRef,
+        ) -> IoObjectT;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoRegistryEntryT,
+            key: CfStringRef,
+            allocator: CfAllocatorRef,
+            options: u32,
+        ) -> CfTypeRef;
+        fn IORegistryEntryCreateIterator(
+            entry: IoRegistryEntryT,
+            plane: *const c_char,
+            options: u32,
+            iterator: *mut IoIteratorT,
+        ) -> KernReturnT;
+        fn IOIteratorNext(iterator: IoIteratorT) -> IoObjectT;
+        fn IOObjectRelease(object: IoObjectT) -> KernReturnT;
+    }
+
+    struct OwnedCf(CfTypeRef);
+    impl Drop for OwnedCf {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `OwnedCf` holds a +1 retained CoreFoundation object reference.
+                unsafe {
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedIo(IoObjectT);
+    impl Drop for OwnedIo {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `OwnedIo` holds an owned IOKit object handle.
+                unsafe {
+                    let _ = IOObjectRelease(self.0);
+                }
+            }
+        }
+    }
+
+    let make_cf_string = |bytes: &[u8]| -> Option<OwnedCf> {
+        let len = CfIndex::try_from(bytes.len()).ok()?;
+        // SAFETY: `bytes` points to valid UTF-8 for `len` bytes; returned ref is +1 owned.
+        let s = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        (!s.is_null()).then_some(OwnedCf(s))
+    };
+
+    let entry_medium = |entry: IoRegistryEntryT,
+                        dev_chars_key: CfStringRef,
+                        medium_key: CfStringRef| {
+        // SAFETY: `entry` is a live IOKit registry entry and `dev_chars_key` is a live CFString.
+        let raw_chars =
+            unsafe { IORegistryEntryCreateCFProperty(entry, dev_chars_key, std::ptr::null(), 0) };
+        if raw_chars.is_null() {
+            return StorageMedium::Unknown;
+        }
+        let chars_guard = OwnedCf(raw_chars);
+        // SAFETY: `chars_guard.0` is non-null and `CFDictionaryGetTypeID` has no preconditions.
+        let is_dict = unsafe { CFGetTypeID(chars_guard.0) == CFDictionaryGetTypeID() };
+        if !is_dict {
+            return StorageMedium::Unknown;
+        }
+        // SAFETY: `chars_guard.0` was verified to be a CFDictionary and `medium_key` is a CFString.
+        let val = unsafe { CFDictionaryGetValue(chars_guard.0, medium_key) };
+        if val.is_null() {
+            return StorageMedium::Unknown;
+        }
+        // SAFETY: `val` is a non-null borrowed CFTypeRef valid for the lifetime of `chars_guard`.
+        let is_str = unsafe { CFGetTypeID(val) == CFStringGetTypeID() };
+        if !is_str {
+            return StorageMedium::Unknown;
+        }
+        let mut buf = [0 as c_char; 64];
+        let Ok(cap) = CfIndex::try_from(buf.len()) else {
+            return StorageMedium::Unknown;
+        };
+        // SAFETY: `val` is a verified CFString and `buf` is writable for `cap` bytes.
+        let ok =
+            unsafe { CFStringGetCString(val, buf.as_mut_ptr(), cap, K_CF_STRING_ENCODING_UTF8) };
+        if ok == 0 {
+            return StorageMedium::Unknown;
+        }
+        // SAFETY: `CFStringGetCString` succeeded and guarantees a NUL-terminated string in `buf`.
+        let s = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        s.to_str()
+            .map(parse_macos_medium_type)
+            .unwrap_or(StorageMedium::Unknown)
+    };
+
+    let Ok(c_bsd_name) = CString::new(bsd_name) else {
+        return StorageMedium::Unknown;
+    };
+    let (Some(dev_chars_key), Some(medium_key)) = (
+        make_cf_string(b"Device Characteristics"),
+        make_cf_string(b"Medium Type"),
+    ) else {
+        return StorageMedium::Unknown;
+    };
+
+    // SAFETY: `c_bsd_name` is NUL-terminated ASCII. `IOServiceGetMatchingService`
+    // consumes the returned `matching` dictionary reference even when returning 0.
+    let matching = unsafe { IOBSDNameMatching(K_IO_MAIN_PORT_DEFAULT, 0, c_bsd_name.as_ptr()) };
+    if matching.is_null() {
+        return StorageMedium::Unknown;
+    }
+    // SAFETY: `matching` is non-null and ownership transfers to `IOServiceGetMatchingService`.
+    let start_raw = unsafe { IOServiceGetMatchingService(K_IO_MAIN_PORT_DEFAULT, matching) };
+    if start_raw == 0 {
+        return StorageMedium::Unknown;
+    }
+    let start = OwnedIo(start_raw);
+
+    let mut saw_solid_state = false;
+    match entry_medium(start.0, dev_chars_key.0, medium_key.0) {
+        StorageMedium::Rotational => return StorageMedium::Rotational,
+        StorageMedium::SolidState => saw_solid_state = true,
+        StorageMedium::TapeOrOffline | StorageMedium::Unknown => {}
+    }
+
+    let mut iter_raw: IoIteratorT = 0;
+    // SAFETY: `start.0` is live, plane name is NUL-terminated static bytes, and `iter_raw` is writable.
+    let kr = unsafe {
+        IORegistryEntryCreateIterator(
+            start.0,
+            c"IOService".as_ptr(),
+            K_IO_REGISTRY_ITERATE_RECURSIVELY | K_IO_REGISTRY_ITERATE_PARENTS,
+            &mut iter_raw,
+        )
+    };
+    if kr == K_IO_RETURN_SUCCESS && iter_raw != 0 {
+        let iter = OwnedIo(iter_raw);
+        for _ in 0..MAX_IOKIT_PARENT_STEPS {
+            // SAFETY: `iter.0` is a live `io_iterator_t`.
+            let parent_raw = unsafe { IOIteratorNext(iter.0) };
+            if parent_raw == 0 {
+                break;
+            }
+            let parent = OwnedIo(parent_raw);
+            match entry_medium(parent.0, dev_chars_key.0, medium_key.0) {
+                StorageMedium::Rotational => return StorageMedium::Rotational,
+                StorageMedium::SolidState => saw_solid_state = true,
+                StorageMedium::TapeOrOffline | StorageMedium::Unknown => {}
+            }
+        }
+    }
+
+    if saw_solid_state {
+        StorageMedium::SolidState
+    } else {
+        StorageMedium::Unknown
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_vol_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u32, StorageMedium>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static VOL_CACHE: OnceLock<Mutex<HashMap<u32, StorageMedium>>> = OnceLock::new();
+    VOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_vol_cache_get(serial: u32) -> Option<StorageMedium> {
+    windows_vol_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&serial)
+        .copied()
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_storage_medium(
+    path: Option<&Path>,
+    fs_kind: FilesystemKind,
+    file_attributes: u32,
+    volume_serial: u32,
+) -> StorageMedium {
+    if is_windows_offline_attributes(file_attributes) {
+        return StorageMedium::TapeOrOffline;
+    }
+    if fs_kind != FilesystemKind::Local {
+        return StorageMedium::Unknown;
+    }
+    if volume_serial != 0 {
+        if let Some(cached) = windows_vol_cache_get(volume_serial) {
+            return cached;
+        }
+    }
+    let Some(path) = path else {
+        return StorageMedium::Unknown;
+    };
+    let raw = path.to_string_lossy();
+    let (root_opt, is_unc) = parse_windows_path_root(&raw);
+    if is_unc {
+        return StorageMedium::Unknown;
+    }
+    let Some(dev_path) = root_opt.as_deref().and_then(windows_volume_device_path) else {
+        return StorageMedium::Unknown;
+    };
+    let detected = probe_windows_volume_seek_penalty(&dev_path);
+    if volume_serial != 0 {
+        windows_vol_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(volume_serial, detected);
+    }
+    detected
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_volume_seek_penalty(device_path: &str) -> StorageMedium {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+    const MIN_SEEK_PENALTY_BYTES: usize = 9;
+    let invalid_handle = std::ptr::without_provenance_mut::<c_void>(usize::MAX);
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DeviceSeekPenaltyDescriptor {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn DeviceIoControl(
+            h_device: *mut c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct OwnedHandle(*mut c_void);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != std::ptr::without_provenance_mut::<c_void>(usize::MAX)
+            {
+                // SAFETY: `OwnedHandle` holds a valid open Win32 handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(device_path).encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `dw_desired_access = 0` performs metadata-only open.
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw_handle.is_null() || raw_handle == invalid_handle {
+        return StorageMedium::Unknown;
+    }
+    let handle = OwnedHandle(raw_handle);
+
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut desc = DeviceSeekPenaltyDescriptor::default();
+    let mut bytes_returned: u32 = 0;
+    let Ok(in_len) = u32::try_from(std::mem::size_of::<StoragePropertyQuery>()) else {
+        return StorageMedium::Unknown;
+    };
+    let Ok(out_len) = u32::try_from(std::mem::size_of::<DeviceSeekPenaltyDescriptor>()) else {
+        return StorageMedium::Unknown;
+    };
+    // SAFETY: `handle.0` is an open volume handle; `query` and `desc` match the declared byte sizes.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::from_ref(&query).cast::<c_void>(),
+            in_len,
+            std::ptr::from_mut(&mut desc).cast::<c_void>(),
+            out_len,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0
+        || usize::try_from(bytes_returned)
+            .ok()
+            .is_none_or(|n| n < MIN_SEEK_PENALTY_BYTES)
+    {
+        return StorageMedium::Unknown;
+    }
+    parse_windows_seek_penalty(desc.incurs_seek_penalty)
 }
 
 #[cfg(target_os = "windows")]
@@ -588,5 +1469,228 @@ mod tests {
             recommend_io_concurrency(FilesystemKind::Fuse, None, 4, 1, Some(8)),
             None
         );
+        assert_eq!(
+            recommend_io_concurrency_for_medium(
+                FilesystemKind::Network,
+                StorageMedium::SolidState,
+                8,
+                1,
+                1,
+                Some(2),
+            ),
+            None
+        );
+        assert_eq!(
+            recommend_io_concurrency_for_medium(
+                FilesystemKind::Local,
+                StorageMedium::Rotational,
+                8,
+                2,
+                1,
+                None,
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            recommend_io_concurrency_for_medium(
+                FilesystemKind::Network,
+                StorageMedium::TapeOrOffline,
+                8,
+                2,
+                1,
+                Some(4),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            recommend_io_concurrency_for_medium(
+                FilesystemKind::Network,
+                StorageMedium::TapeOrOffline,
+                1,
+                2,
+                1,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn storage_medium_and_offline_policy_helpers() {
+        assert_eq!(StorageMedium::SolidState.as_str(), "solid_state");
+        assert_eq!(StorageMedium::Rotational.as_str(), "rotational");
+        assert_eq!(StorageMedium::TapeOrOffline.as_str(), "tape_or_offline");
+        assert_eq!(StorageMedium::Unknown.as_str(), "unknown");
+        assert_eq!(StorageMedium::SolidState.is_rotational(), Some(false));
+        assert_eq!(StorageMedium::Rotational.is_rotational(), Some(true));
+        assert_eq!(StorageMedium::TapeOrOffline.is_rotational(), None);
+        assert_eq!(StorageMedium::Unknown.is_rotational(), None);
+
+        assert_eq!(
+            OfflineStoragePolicy::default(),
+            OfflineStoragePolicy::Sequential
+        );
+        assert_eq!(
+            OfflineStoragePolicy::parse("sequential").unwrap(),
+            OfflineStoragePolicy::Sequential
+        );
+        assert_eq!(
+            OfflineStoragePolicy::parse("warn-sequential").unwrap(),
+            OfflineStoragePolicy::WarnSequential
+        );
+        assert_eq!(
+            OfflineStoragePolicy::parse("FAIL_FAST").unwrap(),
+            OfflineStoragePolicy::FailFast
+        );
+        assert_eq!(
+            OfflineStoragePolicy::WarnSequential.as_str(),
+            "warn_sequential"
+        );
+        assert!(OfflineStoragePolicy::parse("invalid").is_err());
+
+        // Linux offline stubs must never false-positive on local sparse files.
+        assert!(!is_linux_offline_stub(FilesystemKind::Local, 4096, 0));
+        assert!(!is_linux_offline_stub(FilesystemKind::Unknown, 4096, 0));
+        assert!(!is_linux_offline_stub(FilesystemKind::Network, 0, 0));
+        assert!(!is_linux_offline_stub(FilesystemKind::Network, 4096, 8));
+        assert!(is_linux_offline_stub(FilesystemKind::Network, 4096, 0));
+        assert!(is_linux_offline_stub(FilesystemKind::Fuse, 1024, 0));
+
+        let mountinfo = "\
+32 24 8:1 / / rw - ext4 /dev/sda1 rw\n\
+35 24 0:42 / /mnt/archive rw - fuse.ltfs /dev/nst0 rw\n\
+36 24 0:43 / /mnt/data rw - fuse.testfs src rw\n";
+        assert!(!linux_mountinfo_is_tape(mountinfo, 8, 1));
+        assert!(linux_mountinfo_is_tape(mountinfo, 0, 42));
+        assert!(!linux_mountinfo_is_tape(mountinfo, 0, 43));
+        assert!(!linux_mountinfo_is_tape(mountinfo, 9, 9));
+
+        assert!(is_macos_dataless_flags(MACOS_SF_DATALESS));
+        assert!(!is_macos_dataless_flags(0));
+        assert_eq!(
+            parse_macos_bsd_disk_name("/dev/disk3s1s1"),
+            Some("disk3s1s1")
+        );
+        assert_eq!(parse_macos_bsd_disk_name("/dev/rdisk0s2"), Some("disk0s2"));
+        assert_eq!(parse_macos_bsd_disk_name("/dev/disk12"), Some("disk12"));
+        assert_eq!(parse_macos_bsd_disk_name("server:/export"), None);
+        assert_eq!(parse_macos_bsd_disk_name("/dev/null"), None);
+        assert_eq!(
+            parse_macos_medium_type("Solid State"),
+            StorageMedium::SolidState
+        );
+        assert_eq!(
+            parse_macos_medium_type("Rotational"),
+            StorageMedium::Rotational
+        );
+        assert_eq!(parse_macos_medium_type("Virtual"), StorageMedium::Unknown);
+
+        assert!(!is_windows_offline_attributes(0));
+        assert!(is_windows_offline_attributes(
+            WINDOWS_FILE_ATTRIBUTE_OFFLINE
+        ));
+        assert!(is_windows_offline_attributes(
+            WINDOWS_FILE_ATTRIBUTE_RECALL_ON_OPEN
+        ));
+        assert!(is_windows_offline_attributes(
+            WINDOWS_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        ));
+        assert_eq!(
+            windows_volume_device_path(r"c:\").as_deref(),
+            Some(r"\\.\C:")
+        );
+        assert_eq!(
+            windows_volume_device_path(r"\\?\Volume{1234-5678}\").as_deref(),
+            Some(r"\\?\Volume{1234-5678}")
+        );
+        assert_eq!(windows_volume_device_path(r"\\server\share"), None);
+        assert_eq!(parse_windows_seek_penalty(0), StorageMedium::SolidState);
+        assert_eq!(parse_windows_seek_penalty(1), StorageMedium::Rotational);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sysfs_slaves_traversal_handles_hdd_ssd_nested_cycles_and_depth_limit() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let make_dev = |name: &str, rot: Option<&str>| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(dir.join("slaves")).unwrap();
+            if let Some(v) = rot {
+                std::fs::create_dir_all(dir.join("queue")).unwrap();
+                std::fs::write(dir.join("queue").join("rotational"), v).unwrap();
+            }
+            dir
+        };
+
+        let nvme0 = make_dev("nvme0n1", Some("0\n"));
+        let nvme1 = make_dev("nvme1n1", Some("0\n"));
+        let hdd0 = make_dev("sda", Some("1\n"));
+        let unknown_dev = make_dev("loop0", None);
+
+        // LVM over HDD (even if dm reports queue/rotational=0) must classify as Rotational.
+        let dm_hdd = make_dev("dm-hdd", Some("0\n"));
+        symlink(&hdd0, dm_hdd.join("slaves").join("sda")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&dm_hdd, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::Rotational
+        );
+
+        // Mixed SSD + HDD RAID array must classify as Rotational.
+        let md_mixed = make_dev("md-mixed", Some("0\n"));
+        symlink(&nvme0, md_mixed.join("slaves").join("nvme0n1")).unwrap();
+        symlink(&hdd0, md_mixed.join("slaves").join("sda")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&md_mixed, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::Rotational
+        );
+
+        // All-SSD RAID array must classify as SolidState.
+        let md_ssd = make_dev("md-ssd", None);
+        symlink(&nvme0, md_ssd.join("slaves").join("nvme0n1")).unwrap();
+        symlink(&nvme1, md_ssd.join("slaves").join("nvme1n1")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&md_ssd, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::SolidState
+        );
+
+        // Nested dm -> md -> hdd chain resolves to Rotational.
+        let dm_nested = make_dev("dm-nested", Some("0\n"));
+        symlink(&md_mixed, dm_nested.join("slaves").join("md-mixed")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&dm_nested, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::Rotational
+        );
+
+        // Unknown slave degrades stacked array to Unknown (not SolidState).
+        let md_partial = make_dev("md-partial", Some("0\n"));
+        symlink(&nvme0, md_partial.join("slaves").join("nvme0n1")).unwrap();
+        symlink(&unknown_dev, md_partial.join("slaves").join("loop0")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&md_partial, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::Unknown
+        );
+
+        // Mutual cycle terminates cleanly without stack overflow.
+        let cyc_a = make_dev("cyc-a", Some("0\n"));
+        let cyc_b = make_dev("cyc-b", None);
+        symlink(&cyc_b, cyc_a.join("slaves").join("cyc-b")).unwrap();
+        symlink(&cyc_a, cyc_b.join("slaves").join("cyc-a")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&cyc_a, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::Unknown
+        );
+
+        // Self-cycle with own rotational=1 falls back to self.
+        let self_cyc = make_dev("self-cyc", Some("1\n"));
+        symlink(&self_cyc, self_cyc.join("slaves").join("self-cyc")).unwrap();
+        assert_eq!(
+            probe_sysfs_medium_at(&self_cyc, MAX_SYSFS_SLAVE_DEPTH),
+            StorageMedium::Rotational
+        );
+
+        // Depth limit stops traversal and returns Unknown instead of overflowing.
+        assert_eq!(probe_sysfs_medium_at(&dm_nested, 1), StorageMedium::Unknown);
     }
 }

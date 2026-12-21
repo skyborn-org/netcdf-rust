@@ -273,6 +273,11 @@ impl Nc4File {
         self.hdf5.filesystem_kind()
     }
 
+    /// Classified physical or archival storage medium backing this file.
+    pub fn storage_medium(&self) -> io_guard::StorageMedium {
+        self.hdf5.storage_medium()
+    }
+
     /// Cached OS hint indicating whether the backing block device is rotational.
     pub fn is_rotational_device(&self) -> Option<bool> {
         self.hdf5.is_rotational_device()

@@ -1,6 +1,7 @@
 //! Configurable planner thresholds, size-string parsing, and environment resolution.
 
 use crate::{PlannerError, Result};
+pub use io_guard::OfflineStoragePolicy;
 
 pub(crate) const KIB: u64 = 1024;
 pub(crate) const MIB: u64 = 1024 * 1024;
@@ -30,6 +31,7 @@ const DEFAULT_NOFILE_HEADROOM_DIVISOR: usize = 2;
 const DEFAULT_MF_TARGET_CHUNK_BYTES: u64 = 16 * MIB;
 const DEFAULT_WRITE_BATCH_BYTES: u64 = 32 * MIB;
 const DEFAULT_ROTATIONAL_IO_CONCURRENCY: usize = 1;
+const DEFAULT_TAPE_IO_CONCURRENCY: usize = 1;
 const DEFAULT_IO_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Tunable policy thresholds and byte ceilings for chunk planning, worker-pool
@@ -61,9 +63,11 @@ pub struct PlannerPolicy {
     pub default_write_batch_bytes: u64,
     pub default_io_concurrency: Option<usize>,
     pub rotational_io_concurrency: usize,
+    pub tape_io_concurrency: usize,
     pub network_io_concurrency: Option<usize>,
     pub default_io_prefetch_bytes: usize,
     pub auto_detect_storage_io: bool,
+    pub offline_storage_policy: OfflineStoragePolicy,
 }
 
 impl Default for PlannerPolicy {
@@ -94,9 +98,11 @@ impl Default for PlannerPolicy {
             default_write_batch_bytes: DEFAULT_WRITE_BATCH_BYTES,
             default_io_concurrency: None,
             rotational_io_concurrency: DEFAULT_ROTATIONAL_IO_CONCURRENCY,
+            tape_io_concurrency: DEFAULT_TAPE_IO_CONCURRENCY,
             network_io_concurrency: None,
             default_io_prefetch_bytes: DEFAULT_IO_PREFETCH_BYTES,
             auto_detect_storage_io: true,
+            offline_storage_policy: OfflineStoragePolicy::Sequential,
         }
     }
 }
@@ -145,6 +151,7 @@ impl PlannerPolicy {
             ("default_max_open_files", self.default_max_open_files),
             ("nofile_headroom_divisor", self.nofile_headroom_divisor),
             ("rotational_io_concurrency", self.rotational_io_concurrency),
+            ("tape_io_concurrency", self.tape_io_concurrency),
             ("default_io_prefetch_bytes", self.default_io_prefetch_bytes),
         ] {
             if val == 0 {

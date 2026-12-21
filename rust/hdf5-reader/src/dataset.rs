@@ -5289,6 +5289,9 @@ impl Dataset {
     }
 
     pub(crate) fn prefetch_storage_range(&self, start: u64, end: u64) {
+        if self.context.storage.storage_medium() == io_guard::StorageMedium::TapeOrOffline {
+            return;
+        }
         if let Some(len) = Self::span_len_nonzero(start, end) {
             self.context.storage.prefetch_range(start, len);
         }

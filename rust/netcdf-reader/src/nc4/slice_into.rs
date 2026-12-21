@@ -555,6 +555,26 @@ fn build_cf_run_decoder<'a, Out: CfFloatOut>(
 }
 
 impl Nc4File {
+    /// Read a typed slice through the bounded I/O-CPU decoupled prefetch pipeline
+    /// when multiple offset-sorted spans exist and `io_concurrency < compute_threads`.
+    pub fn read_variable_slice_decoupled<T: H5Type + Copy + Send + Sync>(
+        &self,
+        path: &str,
+        selection: &NcSliceInfo,
+        io_concurrency: usize,
+        compute_threads: usize,
+        max_prefetch_bytes: usize,
+    ) -> Result<(ArrayD<T>, bool)> {
+        let dataset = self.dataset(path)?;
+        let hdf5_sel = to_hdf5_slice_info(selection);
+        Ok(dataset.read_slice_decoupled::<T>(
+            &hdf5_sel,
+            io_concurrency,
+            compute_threads,
+            max_prefetch_bytes,
+        )?)
+    }
+
     /// Read a typed slice directly into a caller-provided buffer.
     pub fn read_variable_slice_into<T: H5Type>(
         &self,

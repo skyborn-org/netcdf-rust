@@ -155,3 +155,109 @@ def test_mf_decoupled_pipeline_bit_exact_parity_and_pickle(tmp_path: Path) -> No
     restored = pickle.loads(pickle.dumps(backend))
     assert restored._store.io_concurrency == 1
     assert restored._store.io_prefetch_bytes == 64 * 1024
+
+
+def test_offline_storage_policy_validation_and_planning() -> None:
+    with pytest.raises(ValueError):
+        PlannerPolicy(tape_io_concurrency=0)
+    with pytest.raises(ValueError):
+        PlannerPolicy(offline_storage_policy="unknown")  # type: ignore[arg-type]
+
+    default_policy = PlannerPolicy()
+    assert default_policy.offline_storage_policy == "sequential"
+    assert default_policy.tape_io_concurrency == 1
+
+    def _make_session(offline_policy: str, tape_conc: int = 1) -> PlannedSession:
+        return PlannedSession(
+            max_mem="128MiB",
+            num_threads=8,
+            policy=PlannerPolicy(
+                offline_storage_policy=offline_policy,  # type: ignore[arg-type]
+                tape_io_concurrency=tape_conc,
+            ),
+            available_bytes_override=512 * 1024 * 1024,
+            alloc_cpus_override=8,
+        )
+
+    seq_plan = _make_session("sequential", 1).plan_multifile(
+        10, io_concurrency=4, storage_medium="tape_or_offline"
+    )
+    assert seq_plan["storage_medium"] == "tape_or_offline"
+    assert seq_plan["scan_workers"] == 1
+    assert seq_plan["io_concurrency"] == 1
+    assert seq_plan["io_prefetch_bytes"] <= 1024 * 1024
+    assert seq_plan["warnings"] == []
+
+    warn_plan = _make_session("warn_sequential", 2).plan_multifile(
+        10, io_concurrency=4, storage_medium="tape_or_offline"
+    )
+    assert warn_plan["scan_workers"] == 1
+    assert warn_plan["io_concurrency"] == 2
+    assert any("tape/offline" in w for w in warn_plan["warnings"])
+
+    with pytest.raises(OSError, match="fail_fast"):
+        _make_session("fail_fast").plan_multifile(10, storage_medium="tape_or_offline")
+
+    ssd_plan = _make_session("fail_fast").plan_multifile(10, storage_medium="solid_state")
+    assert ssd_plan["storage_medium"] == "solid_state"
+    assert ssd_plan["io_concurrency"] is None
+
+
+def test_single_file_decoupled_pipeline_storage_medium_and_doctor(tmp_path: Path) -> None:
+    nc4 = pytest.importorskip("netCDF4")
+    path = tmp_path / "single_chunked.nc"
+    rng = np.random.default_rng(42)
+    expected = rng.standard_normal((8, 32, 32)).astype(np.float32)
+    expected[2, 5, 7] = np.nan
+    with nc4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 8)
+        ds.createDimension("lat", 32)
+        ds.createDimension("lon", 32)
+        vv = ds.createVariable(
+            "temp", "f4", ("time", "lat", "lon"), chunksizes=(1, 32, 32), zlib=True, shuffle=True
+        )
+        vv[:] = expected
+
+    with netcdfrust.open(
+        path,
+        num_threads=4,
+        chunk_cache_bytes=0,
+        policy=PlannerPolicy(auto_detect_storage_io=False),
+    ) as fast_ds:
+        assert fast_ds.storage_medium in {"solid_state", "rotational", "tape_or_offline", "unknown"}
+        fast_arr = fast_ds["temp"][:]
+        assert fast_ds.single_file_decoupled_runs == 0
+        np.testing.assert_array_equal(fast_arr, expected)
+
+    with resource_budget(io_concurrency=1, io_prefetch_bytes=2048, num_threads=4):
+        with netcdfrust.open(path, chunk_cache_bytes=0) as dec_ds:
+            dec_arr = dec_ds["temp"][:]
+            assert dec_ds.single_file_decoupled_runs == 1
+            np.testing.assert_array_equal(dec_arr, expected)
+            dec_slice = dec_ds["temp"][1:7, :, :]
+            assert dec_ds.single_file_decoupled_runs == 2
+            np.testing.assert_array_equal(dec_slice, expected[1:7, :, :])
+
+    with pytest.raises(ValueError):
+        netcdfrust.open(path, io_concurrency=0)
+    with pytest.raises(ValueError):
+        netcdfrust.open(path, io_prefetch_bytes=0)
+
+    caps = netcdfrust.capabilities()
+    assert caps["storage_medium_detection"] is True
+    assert caps["single_file_decoupled_io"] is True
+    assert caps["offline_storage_policy"] is True
+
+    rep = netcdfrust.doctor()
+    assert rep["storage_medium"]["supported"] is True
+    assert rep["storage_medium"]["cwd_medium"] in {
+        "solid_state",
+        "rotational",
+        "tape_or_offline",
+        "unknown",
+    }
+    assert rep["storage_medium"]["offline_storage_policies"] == [
+        "sequential",
+        "warn_sequential",
+        "fail_fast",
+    ]
