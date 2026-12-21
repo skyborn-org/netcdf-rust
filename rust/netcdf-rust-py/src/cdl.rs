@@ -9,6 +9,8 @@ use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
+use crate::ffi_detach::detach_scoped;
+
 fn cdl_err_to_py(err: CdlError) -> PyErr {
     match &err {
         CdlError::Io(_) => PyIOError::new_err(err.to_string()),
@@ -109,15 +111,16 @@ fn dump_cdl(
     let path_owned = path.to_string();
     if let Some(out) = output_path {
         let out_owned = out.to_string();
-        py.detach(move || {
+        detach_scoped(py, None, move || {
             dump_file_to_path_with_options(&path_owned, &out_owned, &options, open_opts)
         })
         .map_err(cdl_err_to_py)?;
         Ok(None)
     } else {
-        let text = py
-            .detach(move || dump_file_to_string_with_options(&path_owned, &options, open_opts))
-            .map_err(cdl_err_to_py)?;
+        let text = detach_scoped(py, None, move || {
+            dump_file_to_string_with_options(&path_owned, &options, open_opts)
+        })
+        .map_err(cdl_err_to_py)?;
         Ok(Some(text))
     }
 }
@@ -137,17 +140,18 @@ fn compile_cdl<'py>(
     let cdl_owned = cdl.to_string();
     if let Some(out) = output_path {
         let out_owned = out.to_string();
-        let written = py
-            .detach(move || compile_cdl_to_file(&cdl_owned, &out_owned, fmt))
-            .map_err(cdl_err_to_py)?;
+        let written = detach_scoped(py, None, move || {
+            compile_cdl_to_file(&cdl_owned, &out_owned, fmt)
+        })
+        .map_err(cdl_err_to_py)?;
         Ok(format_kind_name(written)
             .into_pyobject(py)?
             .into_any()
             .unbind())
     } else {
-        let (_written, bytes) = py
-            .detach(move || compile_cdl_to_bytes(&cdl_owned, fmt))
-            .map_err(cdl_err_to_py)?;
+        let (_written, bytes) =
+            detach_scoped(py, None, move || compile_cdl_to_bytes(&cdl_owned, fmt))
+                .map_err(cdl_err_to_py)?;
         Ok(PyBytes::new(py, &bytes).into_any().unbind())
     }
 }

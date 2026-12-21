@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::ffi_detach::detach_scoped;
+
 use netcdf_core::{nc_complex128_type, nc_complex64_type, NcAttrValue, NcAttribute, NcType};
 use netcdf_ops::filters::{
     filter_name as rs_filter_name, supported_filters as rs_supported_filters,
@@ -223,11 +225,13 @@ fn write_netcdf_with_encoding(
         });
     }
     let out_path = PathBuf::from(path);
-    py.detach(move || rs_write_netcdf_mode(&out_path, &dims, &specs, &g_attrs, fmt, atomic))
-        .map_err(|err| match &err {
-            OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
-            _ => ops_err_to_py(err),
-        })
+    detach_scoped(py, None, move || {
+        rs_write_netcdf_mode(&out_path, &dims, &specs, &g_attrs, fmt, atomic)
+    })
+    .map_err(|err| match &err {
+        OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
+        _ => ops_err_to_py(err),
+    })
 }
 
 fn ops_err_to_py(err: OpsError) -> PyErr {
@@ -416,8 +420,7 @@ fn concat_netcdf<'py>(
         open_limits: crate::security::ops_open_limits(parsed_security),
     };
     let out_path = output.to_string();
-    let rep = py
-        .detach(move || rs_concat(&inputs, &out_path, &opts))
+    let rep = detach_scoped(py, jobs, move || rs_concat(&inputs, &out_path, &opts))
         .map_err(ops_err_to_py)?;
     op_report_to_py(py, &rep)
 }
@@ -478,8 +481,7 @@ fn subset_netcdf<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = py
-        .detach(move || rs_subset(&in_path, &out_path, &opts))
+    let rep = detach_scoped(py, jobs, move || rs_subset(&in_path, &out_path, &opts))
         .map_err(ops_err_to_py)?;
     op_report_to_py(py, &rep)
 }
@@ -558,8 +560,7 @@ fn convert_netcdf_kind<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = py
-        .detach(move || rs_convert(&in_path, &out_path, &opts))
+    let rep = detach_scoped(py, jobs, move || rs_convert(&in_path, &out_path, &opts))
         .map_err(ops_err_to_py)?;
     op_report_to_py(py, &rep)
 }
@@ -703,8 +704,7 @@ fn rechunk_netcdf<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = py
-        .detach(move || rs_rechunk(&in_path, &out_path, &opts))
+    let rep = detach_scoped(py, jobs, move || rs_rechunk(&in_path, &out_path, &opts))
         .map_err(ops_err_to_py)?;
     rechunk_report_to_py(py, &rep)
 }
@@ -771,9 +771,10 @@ fn transpose_netcdf<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = py
-        .detach(move || rs_transpose(&in_path, &out_path, order, opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, jobs, move || {
+        rs_transpose(&in_path, &out_path, order, opts)
+    })
+    .map_err(ops_err_to_py)?;
     rechunk_report_to_py(py, &rep)
 }
 
@@ -793,7 +794,7 @@ fn scan_file<'py>(
     };
     apply_security_to_scan_opts(&mut opts, parsed_security, max_chunk_bytes);
     let p = path.to_string();
-    let rep = py.detach(move || rs_scan(&p, &opts));
+    let rep = detach_scoped(py, None, move || rs_scan(&p, &opts));
     let d = PyDict::new(py);
     d.set_item("exit_code", rep.exit_code)?;
     d.set_item("recoverable", rep.recoverable)?;
@@ -835,8 +836,7 @@ fn recover_file<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = py
-        .detach(move || rs_recover(&in_path, &out_path, &opts))
+    let rep = detach_scoped(py, None, move || rs_recover(&in_path, &out_path, &opts))
         .map_err(ops_err_to_py)?;
     let d = PyDict::new(py);
     d.set_item("output_path", rep.output_path.display().to_string())?;
@@ -898,9 +898,10 @@ fn profile_netcdf_read<'py>(
         ..ProfiledReadOptions::default()
     };
     let p = path.to_string();
-    let rep = py
-        .detach(move || rs_profile_read(&p, variables.as_deref(), opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, None, move || {
+        rs_profile_read(&p, variables.as_deref(), opts)
+    })
+    .map_err(ops_err_to_py)?;
     let d = PyDict::new(py);
     d.set_item("read_ops", rep.read_ops)?;
     d.set_item("metadata_bytes", rep.metadata_bytes)?;
@@ -1042,9 +1043,10 @@ fn create_virtual_variable<'py>(
         })
         .collect();
     let vname = name.to_string();
-    let rep = py
-        .detach(move || rs_create_virtual_var(&out_path, &vname, &inputs, &opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, None, move || {
+        rs_create_virtual_var(&out_path, &vname, &inputs, &opts)
+    })
+    .map_err(ops_err_to_py)?;
     let d = PyDict::new(py);
     d.set_item("output_path", rep.output_path.display().to_string())?;
     d.set_item("variables", rep.variables)?;
@@ -1092,9 +1094,10 @@ fn aggregate_netcdf<'py>(
                 ..VirtualAggOptions::default()
             };
             let out_path = out.to_string();
-            let rep = py
-                .detach(move || rs_aggregate_virtual(&paths, &out_path, &opts))
-                .map_err(ops_err_to_py)?;
+            let rep = detach_scoped(py, None, move || {
+                rs_aggregate_virtual(&paths, &out_path, &opts)
+            })
+            .map_err(ops_err_to_py)?;
             let d = PyDict::new(py);
             d.set_item("output_path", rep.output_path.display().to_string())?;
             d.set_item("variables", rep.variables)?;
@@ -1112,8 +1115,7 @@ fn aggregate_netcdf<'py>(
                 ..ConcatOptions::default()
             };
             let out_path = out.to_string();
-            let rep = py
-                .detach(move || rs_concat(&paths, &out_path, &opts))
+            let rep = detach_scoped(py, None, move || rs_concat(&paths, &out_path, &opts))
                 .map_err(ops_err_to_py)?;
             op_report_to_py(py, &rep)
         }
@@ -1411,12 +1413,13 @@ fn write_netcdf_dataset<'py>(
         var_encodings,
     };
     let out_path = path.to_string();
-    let rep = py
-        .detach(move || rs_write_dataset_ext(&out_path, &dims, &parsed_vars, &ext_dtypes, &opts))
-        .map_err(|err| match &err {
-            OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
-            _ => ops_err_to_py(err),
-        })?;
+    let rep = detach_scoped(py, None, move || {
+        rs_write_dataset_ext(&out_path, &dims, &parsed_vars, &ext_dtypes, &opts)
+    })
+    .map_err(|err| match &err {
+        OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
+        _ => ops_err_to_py(err),
+    })?;
     let d = PyDict::new(py);
     d.set_item("output_path", rep.output_path.display().to_string())?;
     d.set_item("format", rep.format)?;
@@ -1466,12 +1469,13 @@ fn write_netcdf_bytes<'py>(
         atomic: false,
         var_encodings,
     };
-    let (actual_fmt, bytes) = py
-        .detach(move || rs_write_dataset_bytes_ext(&dims, &parsed_vars, &ext_dtypes, &opts))
-        .map_err(|err| match &err {
-            OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
-            _ => ops_err_to_py(err),
-        })?;
+    let (actual_fmt, bytes) = detach_scoped(py, None, move || {
+        rs_write_dataset_bytes_ext(&dims, &parsed_vars, &ext_dtypes, &opts)
+    })
+    .map_err(|err| match &err {
+        OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
+        _ => ops_err_to_py(err),
+    })?;
     Ok((actual_fmt, PyBytes::new(py, &bytes).unbind()))
 }
 

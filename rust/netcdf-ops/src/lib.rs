@@ -13,6 +13,8 @@
 //!   [`telemetry::TelemetryStorage`] wrapper, and `nc_set_log_level`-style
 //!   diagnostics.
 
+#![forbid(unsafe_code)]
+
 mod common;
 pub mod filters;
 mod nc4_sink;

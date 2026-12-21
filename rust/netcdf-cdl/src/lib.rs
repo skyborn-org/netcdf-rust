@@ -3,6 +3,8 @@
 //! All file I/O, compression filters, and binary codecs are delegated directly to
 //! `netcdf-reader` and `netcdf-writer` with zero C library dependencies.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;

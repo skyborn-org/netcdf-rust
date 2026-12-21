@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::ffi_detach::detach_serial;
+
 use netcdf_planner::{
     adjust_batch_window as rs_adjust_batch_window, adjust_single_axis_window,
     clamp_open_limits as rs_clamp_open_limits, consolidate_chunks as rs_consolidate_chunks,
@@ -442,14 +444,14 @@ fn plan_from_dict(plan: &Bound<'_, PyDict>, domain_shape: &[u64]) -> PyResult<Wa
 /// Probe OS, cgroup v1/v2, HPC scheduler memory limits, CPU/NUMA topology, and live RSS.
 #[pyfunction]
 fn probe_system_memory(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let info = py.detach(rs_probe_system_memory);
+    let info = detach_serial(py, rs_probe_system_memory);
     mem_info_to_dict(py, &info)
 }
 
 /// Probe CPU core and NUMA topology without exposing memory ceiling fields.
 #[pyfunction]
 fn probe_system_topology(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let info = py.detach(rs_probe_system_memory);
+    let info = detach_serial(py, rs_probe_system_memory);
     let d = PyDict::new(py);
     d.set_item("logical_cpus", info.logical_cpus)?;
     d.set_item("allocation_cpus", info.allocation_cpus)?;

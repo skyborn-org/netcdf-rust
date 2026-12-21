@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::ffi_detach::detach_scoped;
+
 use netcdf_core::NcType;
 use netcdf_reader::cf::{
     decode_datetimes_to_epoch, decode_day_as_format_i128_to_epoch, decode_day_as_format_to_epoch,
@@ -610,43 +612,41 @@ fn read_variable_time_input(
     threads: Option<usize>,
 ) -> PyResult<OwnedTimeInput> {
     let file_cloned = Arc::clone(file);
-    py.detach(move || {
-        netcdf_planner::run_with_threads(threads, move || -> netcdf_reader::Result<_> {
-            match dtype {
-                NcType::Int64 => {
-                    let raw = file_cloned.read_variable::<i64>(&full_path)?;
-                    Ok(OwnedTimeInput::Int(
-                        raw.into_iter().map(i128::from).collect(),
-                        shape,
-                    ))
-                }
-                NcType::UInt64 => {
-                    let raw = file_cloned.read_variable::<u64>(&full_path)?;
-                    Ok(OwnedTimeInput::Int(
-                        raw.into_iter().map(i128::from).collect(),
-                        shape,
-                    ))
-                }
-                NcType::Int => {
-                    let raw = file_cloned.read_variable::<i32>(&full_path)?;
-                    Ok(OwnedTimeInput::Int(
-                        raw.into_iter().map(i128::from).collect(),
-                        shape,
-                    ))
-                }
-                NcType::UInt => {
-                    let raw = file_cloned.read_variable::<u32>(&full_path)?;
-                    Ok(OwnedTimeInput::Int(
-                        raw.into_iter().map(i128::from).collect(),
-                        shape,
-                    ))
-                }
-                _ => {
-                    let raw = file_cloned.read_variable_as_f64(&full_path)?;
-                    Ok(OwnedTimeInput::Float(raw.iter().copied().collect(), shape))
-                }
+    detach_scoped(py, threads, move || -> netcdf_reader::Result<_> {
+        match dtype {
+            NcType::Int64 => {
+                let raw = file_cloned.read_variable::<i64>(&full_path)?;
+                Ok(OwnedTimeInput::Int(
+                    raw.into_iter().map(i128::from).collect(),
+                    shape,
+                ))
             }
-        })
+            NcType::UInt64 => {
+                let raw = file_cloned.read_variable::<u64>(&full_path)?;
+                Ok(OwnedTimeInput::Int(
+                    raw.into_iter().map(i128::from).collect(),
+                    shape,
+                ))
+            }
+            NcType::Int => {
+                let raw = file_cloned.read_variable::<i32>(&full_path)?;
+                Ok(OwnedTimeInput::Int(
+                    raw.into_iter().map(i128::from).collect(),
+                    shape,
+                ))
+            }
+            NcType::UInt => {
+                let raw = file_cloned.read_variable::<u32>(&full_path)?;
+                Ok(OwnedTimeInput::Int(
+                    raw.into_iter().map(i128::from).collect(),
+                    shape,
+                ))
+            }
+            _ => {
+                let raw = file_cloned.read_variable_as_f64(&full_path)?;
+                Ok(OwnedTimeInput::Float(raw.iter().copied().collect(), shape))
+            }
+        }
     })
     .map_err(nc_err_to_py)
 }
@@ -798,8 +798,7 @@ pub(crate) fn decode_wrf_times<'py>(
     allow_rounding: bool,
 ) -> PyResult<Py<PyAny>> {
     let file_cloned = Arc::clone(file);
-    let dts = py
-        .detach(move || file_cloned.cf_read_char_times(&full_path))
+    let dts = detach_scoped(py, None, move || file_cloned.cf_read_char_times(&full_path))
         .map_err(nc_err_to_py)?;
     if let Some(raw_unit) = time_unit {
         let req = EpochTimeUnitRequest::parse(raw_unit).map_err(nc_err_to_py)?;

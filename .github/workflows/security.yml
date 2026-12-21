@@ -50,3 +50,11 @@ jobs:
 
       - name: Enforce cargo-deny policies (advisories, licenses, bans, sources)
         run: cargo deny check advisories licenses bans sources
+
+      - name: Audit and deny-check standalone netcdf-c-abi crate
+        run: |
+          set -euo pipefail
+          trap 'rm -f rust/netcdf-c-abi/Cargo.lock' EXIT
+          cargo generate-lockfile --manifest-path rust/netcdf-c-abi/Cargo.toml
+          cargo audit --file rust/netcdf-c-abi/Cargo.lock
+          cargo deny --manifest-path rust/netcdf-c-abi/Cargo.toml --config deny.toml check advisories licenses bans sources

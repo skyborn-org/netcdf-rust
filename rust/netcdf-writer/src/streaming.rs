@@ -2197,3 +2197,55 @@ fn sync_nc4_dim_extents_from_dataset<W: Write + Seek>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod be_chunked_tests {
+    use super::{write_values_be_chunked, NcWriteType, STREAM_SCRATCH_BYTES};
+
+    fn check_chunked_be<T: NcWriteType>(values: &[T]) {
+        assert_eq!(
+            (values.as_ptr() as usize) % std::mem::align_of::<T>(),
+            0,
+            "input slice must satisfy element alignment"
+        );
+        let mut expected = Vec::new();
+        for &v in values {
+            v.write_one_be(&mut expected);
+        }
+        let mut got = Vec::new();
+        let mut scratch = Vec::new();
+        write_values_be_chunked(&mut got, &mut scratch, values).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn write_values_be_chunked_covers_empty_all_scalars_and_chunk_boundary() {
+        check_chunked_be::<i8>(&[]);
+        check_chunked_be::<u8>(&[]);
+        check_chunked_be::<i16>(&[]);
+        check_chunked_be::<u16>(&[]);
+        check_chunked_be::<i32>(&[]);
+        check_chunked_be::<u32>(&[]);
+        check_chunked_be::<i64>(&[]);
+        check_chunked_be::<u64>(&[]);
+        check_chunked_be::<f32>(&[]);
+        check_chunked_be::<f64>(&[]);
+
+        check_chunked_be::<i8>(&[i8::MIN, -1, 0, 1, i8::MAX]);
+        check_chunked_be::<u8>(&[0, 1, 127, 255]);
+        check_chunked_be::<i16>(&[i16::MIN, -42, 0, i16::MAX]);
+        check_chunked_be::<u16>(&[0, 0x1234, u16::MAX]);
+        check_chunked_be::<i32>(&[i32::MIN, -1, 0x0102_0304, i32::MAX]);
+        check_chunked_be::<u32>(&[0, 0xDEAD_BEEF, u32::MAX]);
+        check_chunked_be::<i64>(&[i64::MIN, -1, 0x0102_0304_0506_0708, i64::MAX]);
+        check_chunked_be::<u64>(&[0, 0x0123_4567_89AB_CDEF, u64::MAX]);
+        check_chunked_be::<f32>(&[-1.5, -0.0, 0.0, f32::INFINITY, f32::NAN]);
+        check_chunked_be::<f64>(&[-1.5, -0.0, 0.0, std::f64::consts::PI, f64::NAN]);
+
+        let boundary = STREAM_SCRATCH_BYTES / std::mem::size_of::<u32>() + 7;
+        let big: Vec<u32> = (0..boundary)
+            .map(|i| (i as u32).wrapping_mul(2654435761))
+            .collect();
+        check_chunked_be(&big);
+    }
+}

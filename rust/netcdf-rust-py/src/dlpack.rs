@@ -8,6 +8,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use crate::ffi_detach::detach_scoped;
+
 use ndarray::ArrayD;
 use netcdf_core::{NcSliceInfo, NcType};
 use netcdf_reader::{NcFile, NcReadable};
@@ -1063,20 +1065,15 @@ fn read_typed_storage<T: StorageElement>(
     threads: Option<usize>,
 ) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
     let file_cloned = Arc::clone(file);
-    let arr = py
-        .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || match sel.as_ref() {
-                Some(slice_info) if threads == Some(1) => {
-                    file_cloned.read_variable_slice::<T>(&var_path, slice_info)
-                }
-                Some(slice_info) => {
-                    file_cloned.read_variable_slice_parallel::<T>(&var_path, slice_info)
-                }
-                None if threads == Some(1) => file_cloned.read_variable::<T>(&var_path),
-                None => file_cloned.read_variable_parallel::<T>(&var_path),
-            })
-        })
-        .map_err(nc_err_to_py)?;
+    let arr = detach_scoped(py, threads, move || match sel.as_ref() {
+        Some(slice_info) if threads == Some(1) => {
+            file_cloned.read_variable_slice::<T>(&var_path, slice_info)
+        }
+        Some(slice_info) => file_cloned.read_variable_slice_parallel::<T>(&var_path, slice_info),
+        None if threads == Some(1) => file_cloned.read_variable::<T>(&var_path),
+        None => file_cloned.read_variable_parallel::<T>(&var_path),
+    })
+    .map_err(nc_err_to_py)?;
     ndarray_to_storage(arr, order)
 }
 
@@ -1089,18 +1086,15 @@ fn read_char_storage(
     threads: Option<usize>,
 ) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
     let file_cloned = Arc::clone(file);
-    let arr = py
-        .detach(move || {
-            netcdf_planner::run_with_threads(threads, move || match sel.as_ref() {
-                Some(slice_info) if threads == Some(1) => {
-                    file_cloned.read_char_slice(&var_path, slice_info)
-                }
-                Some(slice_info) => file_cloned.read_char_slice_parallel(&var_path, slice_info),
-                None if threads == Some(1) => file_cloned.read_char_bytes(&var_path),
-                None => file_cloned.read_char_bytes_parallel(&var_path),
-            })
-        })
-        .map_err(nc_err_to_py)?;
+    let arr = detach_scoped(py, threads, move || match sel.as_ref() {
+        Some(slice_info) if threads == Some(1) => {
+            file_cloned.read_char_slice(&var_path, slice_info)
+        }
+        Some(slice_info) => file_cloned.read_char_slice_parallel(&var_path, slice_info),
+        None if threads == Some(1) => file_cloned.read_char_bytes(&var_path),
+        None => file_cloned.read_char_bytes_parallel(&var_path),
+    })
+    .map_err(nc_err_to_py)?;
     ndarray_to_storage(arr, order)
 }
 

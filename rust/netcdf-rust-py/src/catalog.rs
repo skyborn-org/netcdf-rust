@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::ffi_detach::detach_scoped;
+
 use netcdf_reader::catalog::{scan_catalog as rs_scan_catalog, CatalogOptions};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -48,8 +50,8 @@ fn scan_catalog<'py>(
         skip_unchanged: skip_unchanged.unwrap_or_default(),
         max_archive_bytes,
     };
-    let result = py
-        .detach(move || rs_scan_catalog(&inputs, &options))
+    let num_threads = options.num_threads;
+    let result = detach_scoped(py, num_threads, move || rs_scan_catalog(&inputs, &options))
         .map_err(nc_err_to_py)?;
 
     let records_py = PyList::empty(py);

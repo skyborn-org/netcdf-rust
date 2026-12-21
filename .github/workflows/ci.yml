@@ -144,7 +144,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -157,27 +157,56 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          (cd rust/netcdf-c-abi && cargo fmt --all -- --check)
+          (cd fuzz && cargo fmt --all -- --check)
 
       - name: Check rustdoc without warnings
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --exclude netcdf-rust-py --no-deps
+        run: |
+          set -euo pipefail
+          cargo doc --workspace --exclude netcdf-rust-py --all-features --no-deps
+          cargo doc --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --no-deps
 
-      - name: Clippy Tier 1 (all targets, correctness and suspicious)
-        run: >
-          cargo clippy --workspace --all-targets --profile fast-test --
-          -A clippy::all -D clippy::correctness -D clippy::suspicious
-          -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-
-      - name: Clippy Tier 2 (production lib and bins, panic-free parsers)
-        run: >
-          cargo clippy --workspace --lib --bins --profile fast-test --
-          -A clippy::all -D clippy::correctness -D clippy::suspicious
-          -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used
-          -D clippy::expect_used -D clippy::checked_conversions
-          -D clippy::undocumented_unsafe_blocks -D clippy::todo
-          -D clippy::unimplemented -D clippy::disallowed_methods
+      - name: Clippy Tier 1 & Tier 2 (workspace, features, netcdf-c-abi, fuzz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER1_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D clippy::undocumented_unsafe_blocks -D warnings
+          )
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          # 1. Workspace default features
+          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          # 2. Workspace all features
+          cargo clippy --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          # 3. Feature-bearing workspace crates with --no-default-features
+          for crate in hdf5-reader hdf5-writer netcdf-reader netcdf-writer netcdf-cdl netcdf-ops netcdf-nczarr; do
+            cargo clippy -p "$crate" --no-default-features --lib --profile fast-test -- "${TIER2_FLAGS[@]}"
+          done
+          # 4. Standalone rust/netcdf-c-abi (default, all-features, no-default-features)
+          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --no-default-features --lib --profile fast-test -- "${TIER2_FLAGS[@]}"
+          # 5. Standalone fuzz crate (check-only Clippy under default features)
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- "${TIER1_FLAGS[@]}"
+          cargo clippy --manifest-path fuzz/Cargo.toml --bins -- "${TIER2_FLAGS[@]}"
 
   rust-test:
     needs: changes
@@ -194,8 +223,26 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Cross-OS Clippy Tier 2 (macOS/Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
       - name: Run workspace tests (fast-test)
         shell: bash
@@ -209,6 +256,15 @@ jobs:
             export PROPTEST_CASES=256
           fi
           cargo test --profile fast-test --workspace --exclude netcdf-rust-py
+
+      - name: Run standalone netcdf-c-abi tests (fast-test & all-features)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --profile fast-test
+          cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --profile fast-test
 
       - name: Run workspace tests (release)
         shell: bash
@@ -401,7 +457,7 @@ jobs:
       - name: Lint Python with Ruff
         uses: astral-sh/ruff-action@v3
         with:
-          args: check src tests tools
+          args: check src tests tools benchmarks
 
       - uses: actions/setup-python@v7
         with:
@@ -413,8 +469,8 @@ jobs:
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
-          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/netcdfrust
-          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/netcdfrust
+          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/netcdfrust src/netcdfx
+          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/netcdfrust src/netcdfx
 
       - name: Lint GitHub Actions workflows
         env:

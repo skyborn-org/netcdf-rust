@@ -1,6 +1,7 @@
 #![no_main]
 
-use hdf5_reader::{Group, Hdf5File, OpenOptions, SecurityLimits, SliceInfo, SliceInfoElem};
+use hdf5_reader::group::Group;
+use hdf5_reader::{Hdf5File, OpenOptions, SecurityLimits, SliceInfo, SliceInfoElem};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_INPUT_BYTES: usize = 1 << 20;
