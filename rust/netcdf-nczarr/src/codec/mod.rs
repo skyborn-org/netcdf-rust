@@ -418,7 +418,7 @@ fn encode_single(
             enc.write_all(&data)?;
             Ok(enc.finish()?)
         }
-        CodecSpec::Zstd { checksum, .. } => zstd::compress(&data, *checksum),
+        CodecSpec::Zstd { level, checksum } => zstd::compress_with_level(&data, *level, *checksum),
         CodecSpec::Lz4 { .. } => {
             let size = u32::try_from(data.len())
                 .map_err(|_| Error::Codec("LZ4 chunk exceeds 4 GiB".into()))?;
@@ -615,4 +615,76 @@ pub fn transpose_bytes(
         out[dst_off..dst_off + elem_size].copy_from_slice(&input[src_off..src_off + elem_size]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_codec_spec_wires_level_and_checksum() {
+        let mut raw = Vec::with_capacity(64 * 64 * 4);
+        for i in 0..(64 * 64) {
+            let v = ((i % 64) as f32 * 0.25) + 100.0;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let reg = CodecRegistry::new();
+        let limits = CodecLimits::default();
+        let c1 = encode_pipeline(
+            raw.clone(),
+            &[CodecSpec::Zstd {
+                level: 1,
+                checksum: false,
+            }],
+            &[64, 64],
+            4,
+            &reg,
+        )
+        .unwrap();
+        let c9 = encode_pipeline(
+            raw.clone(),
+            &[CodecSpec::Zstd {
+                level: 9,
+                checksum: true,
+            }],
+            &[64, 64],
+            4,
+            &reg,
+        )
+        .unwrap();
+        assert!(c1.len() * 2 < raw.len());
+        assert!(c9.len() * 2 < raw.len());
+        assert_eq!(
+            decode_pipeline(
+                c1,
+                &[CodecSpec::Zstd {
+                    level: 1,
+                    checksum: false,
+                }],
+                &[64, 64],
+                4,
+                Some(raw.len()),
+                &limits,
+                &reg,
+            )
+            .unwrap(),
+            raw
+        );
+        assert_eq!(
+            decode_pipeline(
+                c9,
+                &[CodecSpec::Zstd {
+                    level: 9,
+                    checksum: true,
+                }],
+                &[64, 64],
+                4,
+                Some(raw.len()),
+                &limits,
+                &reg,
+            )
+            .unwrap(),
+            raw
+        );
+    }
 }
