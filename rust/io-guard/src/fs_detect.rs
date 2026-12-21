@@ -259,15 +259,53 @@ pub fn classify_windows_drive_type(drive_type: u32, is_unc: bool) -> FilesystemK
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct DeviceCache<K: Eq + std::hash::Hash + 'static, V: Copy + 'static> {
+    inner: std::sync::OnceLock<std::sync::Mutex<HashMap<K, V>>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl<K: Eq + std::hash::Hash + 'static, V: Copy + 'static> DeviceCache<K, V> {
+    const fn new() -> Self {
+        Self {
+            inner: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.inner
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    fn get_or_insert_with(&self, key: K, probe: impl FnOnce() -> V) -> V {
+        if let Some(cached) = self.get(&key) {
+            return cached;
+        }
+        let detected = probe();
+        self.inner
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, detected);
+        detected
+    }
+}
+
 /// Classify whether a Windows path string is a UNC network share and extract a
 /// drive root (e.g. `"C:\\"`) when local.
 pub fn parse_windows_path_root(path: &str) -> (Option<String>, bool) {
     let normalized = path.replace('/', "\\");
-    if let Some(rest) = normalized.strip_prefix("\\\\?\\UNC\\") {
-        let _ = rest;
-        return (None, true);
-    }
-    if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
+    if let Some((is_dot, rest)) = crate::path::split_windows_extended_prefix_str(&normalized) {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+        {
+            return (None, true);
+        }
         let mut chars = rest.chars();
         if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
             if drive.is_ascii_alphabetic() {
@@ -279,7 +317,8 @@ pub fn parse_windows_path_root(path: &str) -> (Option<String>, bool) {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("volume{"))
         {
             if let Some(end) = rest.find("}\\") {
-                return (Some(format!("\\\\?\\{}", &rest[..=end + 1])), false);
+                let prefix = if is_dot { r"\\.\" } else { r"\\?\" };
+                return (Some(format!("{prefix}{}", &rest[..=end + 1])), false);
             }
         }
         return (None, false);
@@ -398,21 +437,26 @@ pub fn is_windows_offline_attributes(file_attributes: u32) -> bool {
     (file_attributes & OFFLINE_MASK) != 0
 }
 
-/// Convert a normalized Windows volume root (`"C:\\"` or `"\\\\?\\Volume{...}\\"`)
-/// into a device path accepted by `CreateFileW` for `IOCTL_STORAGE_QUERY_PROPERTY`.
+/// Convert a normalized Windows volume root (`"C:\\"`, `"\\\\?\\Volume{...}\\"`,
+/// or `"\\\\.\\Volume{...}\\"`) into a device path accepted by `CreateFileW` for
+/// `IOCTL_STORAGE_QUERY_PROPERTY`.
 pub fn windows_volume_device_path(root: &str) -> Option<String> {
     let trimmed = root.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+    if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
         let drive = char::from(bytes[0].to_ascii_uppercase());
         return Some(format!(r"\\.\{drive}:"));
     }
-    if trimmed
-        .get(..11)
-        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\volume{"))
-        && trimmed.ends_with("}\\")
+    let norm = trimmed.replace('/', "\\");
+    if norm.get(..11).is_some_and(|p| {
+        p.eq_ignore_ascii_case(r"\\?\volume{") || p.eq_ignore_ascii_case(r"\\.\volume{")
+    }) && norm.ends_with("}\\")
     {
-        return Some(trimmed.trim_end_matches('\\').to_string());
+        return Some(norm.trim_end_matches('\\').to_string());
     }
     None
 }
@@ -595,14 +639,14 @@ pub fn detect_storage_medium_for_dev(dev: u64) -> StorageMedium {
     }
     #[cfg(target_os = "macos")]
     {
-        macos_dev_cache_get(dev).unwrap_or(StorageMedium::Unknown)
+        MACOS_DEV_CACHE.get(&dev).unwrap_or(StorageMedium::Unknown)
     }
     #[cfg(target_os = "windows")]
     {
         u32::try_from(dev)
             .ok()
             .filter(|&serial| serial != 0)
-            .and_then(windows_vol_cache_get)
+            .and_then(|serial| WINDOWS_VOL_CACHE.get(&serial))
             .unwrap_or(StorageMedium::Unknown)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -647,11 +691,10 @@ pub(crate) fn detect_filesystem_and_medium(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (file, dev, size);
-        let fs_kind = path
-            .map(detect_windows_drive)
-            .unwrap_or(FilesystemKind::Unknown);
+        let _ = (dev, size);
+        let fs_kind = detect_windows_drive_for_file(file, path);
         let medium = detect_windows_storage_medium(
+            file,
             path,
             fs_kind,
             probe.file_attributes,
@@ -680,41 +723,23 @@ pub fn detect_storage_for_open_file_linux(
 }
 
 #[cfg(target_os = "linux")]
-fn cached_linux_dev_medium(dev: u64) -> StorageMedium {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+static LINUX_DEV_CACHE: DeviceCache<u64, StorageMedium> = DeviceCache::new();
 
-    static DEV_CACHE: OnceLock<Mutex<HashMap<u64, StorageMedium>>> = OnceLock::new();
-    let cache = DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
-        return cached;
-    }
-    let detected = probe_linux_dev_medium(dev);
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(dev, detected);
-    detected
+#[cfg(target_os = "linux")]
+static LINUX_TAPE_CACHE: DeviceCache<u64, bool> = DeviceCache::new();
+
+#[cfg(target_os = "linux")]
+fn cached_linux_dev_medium(dev: u64) -> StorageMedium {
+    LINUX_DEV_CACHE.get_or_insert_with(dev, || probe_linux_dev_medium(dev))
 }
 
 #[cfg(target_os = "linux")]
 fn cached_linux_mount_is_tape(dev: u64) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static TAPE_CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
-    let cache = TAPE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
-        return cached;
-    }
-    let detected = std::fs::read_to_string("/proc/self/mountinfo")
-        .ok()
-        .is_some_and(|raw| linux_mountinfo_is_tape(&raw, libc::major(dev), libc::minor(dev)));
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(dev, detected);
-    detected
+    LINUX_TAPE_CACHE.get_or_insert_with(dev, || {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .is_some_and(|raw| linux_mountinfo_is_tape(&raw, libc::major(dev), libc::minor(dev)))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -768,9 +793,7 @@ pub fn detect_filesystem_for_file(file: &File, path: Option<&Path>) -> Filesyste
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = file;
-        path.map(detect_windows_drive)
-            .unwrap_or(FilesystemKind::Unknown)
+        detect_windows_drive_for_file(file, path)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -813,22 +836,7 @@ fn macos_c_char_array_to_str<'a>(buf: &[libc::c_char], scratch: &'a mut [u8]) ->
 }
 
 #[cfg(target_os = "macos")]
-fn macos_dev_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, StorageMedium>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static DEV_CACHE: OnceLock<Mutex<HashMap<u64, StorageMedium>>> = OnceLock::new();
-    DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_dev_cache_get(dev: u64) -> Option<StorageMedium> {
-    macos_dev_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&dev)
-        .copied()
-}
+static MACOS_DEV_CACHE: DeviceCache<u64, StorageMedium> = DeviceCache::new();
 
 #[cfg(target_os = "macos")]
 fn detect_macos_statfs(file: &File) -> Option<libc::statfs> {
@@ -876,22 +884,17 @@ fn detect_macos_fs_and_medium(
     if is_macos_dataless_flags(bsd_flags) {
         return (fs_kind, StorageMedium::TapeOrOffline);
     }
-    if let Some(cached) = macos_dev_cache_get(dev) {
-        return (fs_kind, cached);
-    }
-    let mut mnt_buf = [0u8; 1024];
-    let detected = if fs_kind == FilesystemKind::Local {
-        macos_c_char_array_to_str(&stat.f_mntfromname, &mut mnt_buf)
-            .and_then(parse_macos_bsd_disk_name)
-            .map(probe_macos_iokit_medium)
-            .unwrap_or(StorageMedium::Unknown)
-    } else {
-        StorageMedium::Unknown
-    };
-    macos_dev_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(dev, detected);
+    let detected = MACOS_DEV_CACHE.get_or_insert_with(dev, || {
+        let mut mnt_buf = [0u8; 1024];
+        if fs_kind == FilesystemKind::Local {
+            macos_c_char_array_to_str(&stat.f_mntfromname, &mut mnt_buf)
+                .and_then(parse_macos_bsd_disk_name)
+                .map(probe_macos_iokit_medium)
+                .unwrap_or(StorageMedium::Unknown)
+        } else {
+            StorageMedium::Unknown
+        }
+    });
     (fs_kind, detected)
 }
 
@@ -1114,31 +1117,75 @@ fn probe_macos_iokit_medium(bsd_name: &str) -> StorageMedium {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn windows_vol_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u32, StorageMedium>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static VOL_CACHE: OnceLock<Mutex<HashMap<u32, StorageMedium>>> = OnceLock::new();
-    VOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_relative_with_cwd<'a>(
+    path_str: &'a str,
+    cwd: Option<&Path>,
+) -> std::borrow::Cow<'a, str> {
+    let (root_opt, is_unc) = parse_windows_path_root(path_str);
+    if is_unc
+        || root_opt.is_some()
+        || crate::path::split_windows_extended_prefix_str(path_str).is_some()
+    {
+        return std::borrow::Cow::Borrowed(path_str);
+    }
+    if let Some(base) = cwd {
+        return std::borrow::Cow::Owned(base.join(path_str).to_string_lossy().into_owned());
+    }
+    std::borrow::Cow::Borrowed(path_str)
 }
 
 #[cfg(target_os = "windows")]
-fn windows_vol_cache_get(serial: u32) -> Option<StorageMedium> {
-    windows_vol_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&serial)
-        .copied()
+static WINDOWS_VOL_CACHE: DeviceCache<u32, StorageMedium> = DeviceCache::new();
+
+#[cfg(target_os = "windows")]
+fn windows_final_path_for_handle(file: &File, flags: u32) -> Option<String> {
+    use core::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    let handle = file.as_raw_handle().cast::<c_void>();
+    // SAFETY: `handle` is a live open file handle; passing null/0 queries required UTF-16 buffer length.
+    let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, flags) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; usize::try_from(needed).ok()?];
+    // SAFETY: `buf` has capacity `needed` UTF-16 code units including trailing NUL.
+    let written = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), needed, flags) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    let end = usize::try_from(written).ok()?;
+    Some(
+        OsString::from_wide(&buf[..end])
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 #[cfg(target_os = "windows")]
 fn detect_windows_storage_medium(
+    file: &File,
     path: Option<&Path>,
     fs_kind: FilesystemKind,
     file_attributes: u32,
     volume_serial: u32,
 ) -> StorageMedium {
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    const VOLUME_NAME_GUID: u32 = 0x1;
+
     if is_windows_offline_attributes(file_attributes) {
         return StorageMedium::TapeOrOffline;
     }
@@ -1146,29 +1193,37 @@ fn detect_windows_storage_medium(
         return StorageMedium::Unknown;
     }
     if volume_serial != 0 {
-        if let Some(cached) = windows_vol_cache_get(volume_serial) {
+        if let Some(cached) = WINDOWS_VOL_CACHE.get(&volume_serial) {
             return cached;
         }
     }
-    let Some(path) = path else {
+    let resolved_handle_path = windows_final_path_for_handle(file, VOLUME_NAME_GUID)
+        .or_else(|| windows_final_path_for_handle(file, VOLUME_NAME_DOS));
+    let owned_raw;
+    let raw: &str = if let Some(ref resolved) = resolved_handle_path {
+        resolved.as_str()
+    } else if let Some(p) = path {
+        owned_raw = p.to_string_lossy().into_owned();
+        &owned_raw
+    } else {
         return StorageMedium::Unknown;
     };
-    let raw = path.to_string_lossy();
-    let (root_opt, is_unc) = parse_windows_path_root(&raw);
+    let cwd = std::env::current_dir().ok();
+    let effective = resolve_windows_relative_with_cwd(raw, cwd.as_deref());
+    let (root_opt, is_unc) = parse_windows_path_root(&effective);
     if is_unc {
         return StorageMedium::Unknown;
     }
     let Some(dev_path) = root_opt.as_deref().and_then(windows_volume_device_path) else {
         return StorageMedium::Unknown;
     };
-    let detected = probe_windows_volume_seek_penalty(&dev_path);
     if volume_serial != 0 {
-        windows_vol_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(volume_serial, detected);
+        WINDOWS_VOL_CACHE.get_or_insert_with(volume_serial, || {
+            probe_windows_volume_seek_penalty(&dev_path)
+        })
+    } else {
+        probe_windows_volume_seek_penalty(&dev_path)
     }
-    detected
 }
 
 #[cfg(target_os = "windows")]
@@ -1293,6 +1348,15 @@ fn probe_windows_volume_seek_penalty(device_path: &str) -> StorageMedium {
 }
 
 #[cfg(target_os = "windows")]
+fn detect_windows_drive_for_file(file: &File, path: Option<&Path>) -> FilesystemKind {
+    if let Some(final_path) = windows_final_path_for_handle(file, 0) {
+        return detect_windows_drive(Path::new(&final_path));
+    }
+    path.map(detect_windows_drive)
+        .unwrap_or(FilesystemKind::Unknown)
+}
+
+#[cfg(target_os = "windows")]
 fn detect_windows_drive(path: &Path) -> FilesystemKind {
     use std::os::windows::ffi::OsStrExt;
 
@@ -1307,7 +1371,7 @@ fn detect_windows_drive(path: &Path) -> FilesystemKind {
         return FilesystemKind::Network;
     }
     let Some(root) = root_opt else {
-        if raw.starts_with(r"\\?\") {
+        if crate::path::split_windows_extended_prefix_str(&raw).is_some() {
             return FilesystemKind::Unknown;
         }
         // SAFETY: null requests the drive type of the current working directory's root.
@@ -1383,12 +1447,52 @@ mod tests {
             (None, true)
         );
         assert_eq!(
+            parse_windows_path_root(r"\\?\unc\server\share\data.nc"),
+            (None, true)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"//?/UnC/server/share/data.nc"),
+            (None, true)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"\\.\UNC\server\share\data.nc"),
+            (None, true)
+        );
+        assert_eq!(
             parse_windows_path_root(r"\\?\c:\data\a.nc"),
             (Some("C:\\".to_string()), false)
         );
         assert_eq!(
+            parse_windows_path_root(r"\\.\c:\data\a.nc"),
+            (Some("C:\\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"//./d:/data/a.nc"),
+            (Some("D:\\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"//?/e:/data/a.nc"),
+            (Some("E:\\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"\\.\PhysicalDrive0"),
+            (None, false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"//./PhysicalDrive0"),
+            (None, false)
+        );
+        assert_eq!(
             parse_windows_path_root(r"\\?\Volume{1234-5678}\data.nc"),
             (Some(r"\\?\Volume{1234-5678}\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"\\.\Volume{1234-5678}\data.nc"),
+            (Some(r"\\.\Volume{1234-5678}\".to_string()), false)
+        );
+        assert_eq!(
+            parse_windows_path_root(r"//./Volume{1234-5678}/data.nc"),
+            (Some(r"\\.\Volume{1234-5678}\".to_string()), false)
         );
         assert_eq!(
             parse_windows_path_root(r"\\?\volume{1234-5678}\data.nc"),
@@ -1400,6 +1504,12 @@ mod tests {
         );
         assert_eq!(
             parse_windows_path_root(r"d:/data/a.nc"),
+            (Some("D:\\".to_string()), false)
+        );
+        let resolved_rel =
+            resolve_windows_relative_with_cwd(r"sub\file.nc", Some(Path::new(r"D:\work")));
+        assert_eq!(
+            parse_windows_path_root(&resolved_rel),
             (Some("D:\\".to_string()), false)
         );
         assert_eq!(
@@ -1613,6 +1723,14 @@ mod tests {
         assert_eq!(
             windows_volume_device_path(r"\\?\Volume{1234-5678}\").as_deref(),
             Some(r"\\?\Volume{1234-5678}")
+        );
+        assert_eq!(
+            windows_volume_device_path(r"\\.\Volume{1234-5678}\").as_deref(),
+            Some(r"\\.\Volume{1234-5678}")
+        );
+        assert_eq!(
+            windows_volume_device_path(r"//./Volume{1234-5678}/").as_deref(),
+            Some(r"\\.\Volume{1234-5678}")
         );
         assert_eq!(windows_volume_device_path(r"\\server\share"), None);
         assert_eq!(parse_windows_seek_penalty(0), StorageMedium::SolidState);

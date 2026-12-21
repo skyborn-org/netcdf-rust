@@ -30,16 +30,7 @@ fn initial_pid() -> u32 {
 
 #[inline]
 fn default_post_fork_threads() -> usize {
-    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            if n >= 1 {
-                return n;
-            }
-        }
-    }
-    std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .max(1)
+    crate::effective_parallelism()
 }
 
 #[inline]

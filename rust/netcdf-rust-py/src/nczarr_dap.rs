@@ -35,8 +35,9 @@ use crate::indexing::{
     checked_shape_elems, parse_outer_axes, row_major_strides_checked, AxisSelection,
 };
 use crate::{
-    array_to_object_py, attrs_to_py_dict, bytes_to_numpy_array, dims_to_py_list,
-    empty_object_array_py, nc_type_str, parse_selections, qualify_var_path, validate_num_threads,
+    array_to_object_py, attrs_to_py_dict, build_filter_dict, build_storage_meta_dict,
+    build_v2_var_dict, bytes_to_numpy_array, dims_to_py_list, empty_object_array_py, nc_type_str,
+    parse_selections, qualify_var_path, validate_num_threads, validate_schema_version,
     var_to_py_tuple,
 };
 
@@ -558,11 +559,12 @@ fn walk_groups<'py>(
     py: Python<'py>,
     group: &NcGroup,
     current_path: &str,
-    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
+    schema_version: u8,
+    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str, u8) -> PyResult<Bound<'py, PyList>>,
     out: &mut Vec<Bound<'py, PyTuple>>,
 ) -> PyResult<()> {
     let dims = dims_to_py_list(py, &group.dimensions)?;
-    let vars = build_vars(py, group, current_path)?;
+    let vars = build_vars(py, group, current_path, schema_version)?;
     let attrs = attrs_to_py_dict(py, &group.attributes)?;
     let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
     let children = PyList::new(py, child_names)?;
@@ -578,7 +580,7 @@ fn walk_groups<'py>(
     )?);
     for child in &group.groups {
         let child_path = join_group_path(current_path, &child.name);
-        walk_groups(py, child, &child_path, build_vars, out)?;
+        walk_groups(py, child, &child_path, schema_version, build_vars, out)?;
     }
     Ok(())
 }
@@ -595,11 +597,13 @@ fn group_metadata_py<'py>(
     py: Python<'py>,
     root: &NcGroup,
     group_path: Option<&str>,
-    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
+    schema_version: u8,
+    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str, u8) -> PyResult<Bound<'py, PyList>>,
 ) -> PyResult<Py<PyTuple>> {
+    let version = validate_schema_version(schema_version)?;
     let group = find_group(root, group_path)?;
     let dims = dims_to_py_list(py, &group.dimensions)?;
-    let vars = build_vars(py, group, group_path.unwrap_or(""))?;
+    let vars = build_vars(py, group, group_path.unwrap_or(""), version)?;
     let attrs = attrs_to_py_dict(py, &group.attributes)?;
     let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
     let children = PyList::new(py, child_names)?;
@@ -619,12 +623,14 @@ fn walk_groups_metadata_py<'py>(
     py: Python<'py>,
     root: &NcGroup,
     group_path: Option<&str>,
-    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str) -> PyResult<Bound<'py, PyList>>,
+    schema_version: u8,
+    build_vars: &dyn Fn(Python<'py>, &NcGroup, &str, u8) -> PyResult<Bound<'py, PyList>>,
 ) -> PyResult<Py<PyList>> {
+    let version = validate_schema_version(schema_version)?;
     let start = find_group(root, group_path)?;
     let start_path = join_group_path("", group_path.unwrap_or(""));
     let mut out = Vec::new();
-    walk_groups(py, start, &start_path, build_vars, &mut out)?;
+    walk_groups(py, start, &start_path, version, build_vars, &mut out)?;
     Ok(PyList::new(py, out)?.unbind())
 }
 
@@ -1197,6 +1203,59 @@ pub(crate) struct NczarrDatasetHandle {
     dataset: Arc<NczarrDataset>,
     storage_kind: &'static str,
     fs_kind: &'static str,
+    num_threads: Option<usize>,
+}
+
+fn nczarr_codecs_to_filters<'py>(
+    py: Python<'py>,
+    codecs: &[CodecSpec],
+) -> PyResult<Bound<'py, PyList>> {
+    let filters = PyList::empty(py);
+    for spec in codecs {
+        match spec {
+            CodecSpec::Zlib { level } | CodecSpec::Gzip { level } => {
+                filters.append(build_filter_dict(py, 1, Some("deflate"), &[*level])?)?;
+            }
+            CodecSpec::Shuffle { elementsize } => {
+                let elem = u32::try_from(*elementsize).unwrap_or(u32::MAX);
+                filters.append(build_filter_dict(py, 2, Some("shuffle"), &[elem])?)?;
+            }
+            CodecSpec::Fletcher32 => {
+                filters.append(build_filter_dict(py, 3, Some("fletcher32"), &[])?)?;
+            }
+            CodecSpec::Zstd { level, .. } => {
+                let lvl = u32::try_from((*level).max(0)).unwrap_or(0);
+                filters.append(build_filter_dict(py, 32015, Some("zstd"), &[lvl])?)?;
+            }
+            CodecSpec::Blosc {
+                clevel,
+                shuffle,
+                blocksize,
+                typesize,
+                ..
+            } => {
+                let sh = match shuffle {
+                    BloscShuffle::NoShuffle => 0u32,
+                    BloscShuffle::Shuffle | BloscShuffle::Auto => 1u32,
+                    BloscShuffle::BitShuffle => 2u32,
+                };
+                let ts = u32::try_from(typesize.unwrap_or(0)).unwrap_or(0);
+                let bs = u32::try_from(*blocksize).unwrap_or(0);
+                filters.append(build_filter_dict(
+                    py,
+                    32001,
+                    Some("blosc"),
+                    &[2, 1, ts, bs, *clevel, sh],
+                )?)?;
+            }
+            CodecSpec::Bytes { .. }
+            | CodecSpec::Lz4 { .. }
+            | CodecSpec::Transpose { .. }
+            | CodecSpec::Crc32c
+            | CodecSpec::Custom { .. } => {}
+        }
+    }
+    Ok(filters)
 }
 
 impl NczarrDatasetHandle {
@@ -1205,6 +1264,7 @@ impl NczarrDatasetHandle {
         py: Python<'py>,
         group: &NcGroup,
         group_path: &str,
+        schema_version: u8,
     ) -> PyResult<Bound<'py, PyList>> {
         let items = PyList::empty(py);
         for var in &group.variables {
@@ -1214,7 +1274,8 @@ impl NczarrDatasetHandle {
             let attrs = attrs_to_py_dict(py, &var.attributes)?;
             let mut dtype_tag = nc_type_str(&var.dtype).to_string();
             let mut chunk_shape: Option<Vec<u64>> = var.chunk_shape().map(|c| c.to_vec());
-            if let Some(meta) = self.dataset.array_metadata(&full_path) {
+            let array_meta = self.dataset.array_metadata(&full_path);
+            if let Some(meta) = array_meta {
                 dtype_tag = zarr_dtype_tag(&meta.dtype);
                 chunk_shape = if meta.is_scalar {
                     None
@@ -1230,21 +1291,58 @@ impl NczarrDatasetHandle {
                     }
                 }
             }
-            let chunk_obj: Py<PyAny> = match chunk_shape {
-                Some(cs) => PyList::new(py, cs)?.into_any().unbind(),
-                None => py.None(),
-            };
-            items.append(PyTuple::new(
-                py,
-                [
-                    var.name.clone().into_pyobject(py)?.into_any(),
-                    PyList::new(py, dim_names)?.into_any(),
-                    PyList::new(py, shape)?.into_any(),
-                    dtype_tag.into_pyobject(py)?.into_any(),
-                    attrs.into_any(),
-                    chunk_obj.into_bound(py),
-                ],
-            )?)?;
+            if schema_version == 2 {
+                let (layout, chunks, filters, byte_order, no_fill) = match array_meta {
+                    Some(meta) => {
+                        let is_chunked = !meta.is_scalar && !meta.chunk_shape.is_empty();
+                        let layout = if is_chunked { "chunked" } else { "contiguous" };
+                        let chunks = is_chunked.then_some(meta.chunk_shape.as_slice());
+                        let filters = nczarr_codecs_to_filters(py, &meta.codecs)?;
+                        (
+                            layout,
+                            chunks,
+                            filters,
+                            Some(meta.endian.as_v3_str()),
+                            meta.fill_value.is_empty(),
+                        )
+                    }
+                    None => {
+                        let layout = if chunk_shape.is_some() {
+                            "chunked"
+                        } else {
+                            "contiguous"
+                        };
+                        (
+                            layout,
+                            chunk_shape.as_deref(),
+                            PyList::empty(py),
+                            None,
+                            false,
+                        )
+                    }
+                };
+                let storage =
+                    build_storage_meta_dict(py, layout, chunks, filters, byte_order, no_fill)?;
+                items.append(build_v2_var_dict(
+                    py, &var.name, &dim_names, &shape, &dtype_tag, attrs, storage,
+                )?)?;
+            } else {
+                let chunk_obj: Py<PyAny> = match chunk_shape {
+                    Some(cs) => PyList::new(py, cs)?.into_any().unbind(),
+                    None => py.None(),
+                };
+                items.append(PyTuple::new(
+                    py,
+                    [
+                        var.name.clone().into_pyobject(py)?.into_any(),
+                        PyList::new(py, dim_names)?.into_any(),
+                        PyList::new(py, shape)?.into_any(),
+                        dtype_tag.into_pyobject(py)?.into_any(),
+                        attrs.into_any(),
+                        chunk_obj.into_bound(py),
+                    ],
+                )?)?;
+            }
         }
         Ok(items)
     }
@@ -1358,6 +1456,7 @@ impl NczarrDatasetHandle {
             dataset: Arc::new(ds),
             storage_kind,
             fs_kind,
+            num_threads: checked_threads,
         })
     }
 
@@ -1405,6 +1504,7 @@ impl NczarrDatasetHandle {
             dataset: Arc::new(ds),
             storage_kind: "directory",
             fs_kind: "local",
+            num_threads: checked_threads,
         })
     }
 
@@ -1460,6 +1560,7 @@ impl NczarrDatasetHandle {
             dataset: Arc::new(ds),
             storage_kind: "zip",
             fs_kind: "local",
+            num_threads: checked_threads,
         })
     }
 
@@ -1500,10 +1601,13 @@ impl NczarrDatasetHandle {
         group_path: Option<&str>,
         schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
-        let _ = schema_version;
-        group_metadata_py(py, self.dataset.root_group(), group_path, &|p, g, gp| {
-            self.build_var_list(p, g, gp)
-        })
+        group_metadata_py(
+            py,
+            self.dataset.root_group(),
+            group_path,
+            schema_version,
+            &|p, g, gp, sv| self.build_var_list(p, g, gp, sv),
+        )
     }
 
     #[pyo3(signature = (group_path=None, schema_version=1))]
@@ -1513,10 +1617,13 @@ impl NczarrDatasetHandle {
         group_path: Option<&str>,
         schema_version: u8,
     ) -> PyResult<Py<PyList>> {
-        let _ = schema_version;
-        walk_groups_metadata_py(py, self.dataset.root_group(), group_path, &|p, g, gp| {
-            self.build_var_list(p, g, gp)
-        })
+        walk_groups_metadata_py(
+            py,
+            self.dataset.root_group(),
+            group_path,
+            schema_version,
+            &|p, g, gp, sv| self.build_var_list(p, g, gp, sv),
+        )
     }
 
     #[pyo3(signature = (var_path))]
@@ -1638,8 +1745,10 @@ impl NczarrDatasetHandle {
                 .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?
         };
         let ds_cloned = Arc::clone(&self.dataset);
-        let raw = detach_scoped(py, None, move || ds_cloned.read_variable_bytes(&full_path))
-            .map_err(nczarr_err_to_py)?;
+        let raw = detach_scoped(py, self.num_threads, move || {
+            ds_cloned.read_variable_bytes(&full_path)
+        })
+        .map_err(nczarr_err_to_py)?;
         Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
     }
 
@@ -1663,11 +1772,18 @@ impl NczarrDatasetHandle {
             })?
             .clone();
         if meta.is_scalar {
-            return self.read_variable(py, name, group_path, true, "dict");
+            if !selections.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "selection rank {} does not match variable '{}' rank 0",
+                    selections.len(),
+                    full_path
+                )));
+            }
+            return self.read_variable(py, name, group_path, decode_complex, compound_mode);
         }
         let (slice_info, out_shape) = parse_selections(selections, &meta.shape, &full_path)?;
         let ds_cloned = Arc::clone(&self.dataset);
-        let raw = detach_scoped(py, None, move || {
+        let raw = detach_scoped(py, self.num_threads, move || {
             ds_cloned.read_variable_slice_bytes(&full_path, &slice_info)
         })
         .map_err(nczarr_err_to_py)?;
@@ -1691,6 +1807,13 @@ impl NczarrDatasetHandle {
             })?
             .clone();
         if meta.is_scalar {
+            if !axes.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "selection rank {} does not match variable '{}' rank 0",
+                    axes.len(),
+                    full_path
+                )));
+            }
             return self.read_variable(py, name, group_path, true, "dict");
         }
         let plan = parse_outer_axes_to_plan(axes, &meta.shape, &full_path)?;
@@ -1699,7 +1822,7 @@ impl NczarrDatasetHandle {
         }
         let ds_cloned = Arc::clone(&self.dataset);
         let slice_info = plan.server_slice;
-        let raw = detach_scoped(py, None, move || {
+        let raw = detach_scoped(py, self.num_threads, move || {
             ds_cloned.read_variable_slice_bytes(&full_path, &slice_info)
         })
         .map_err(nczarr_err_to_py)?;
@@ -1729,23 +1852,26 @@ pub(crate) struct NczarrWriterHandle {
 }
 
 impl NczarrWriterHandle {
-    fn with_writer<R>(
+    fn with_writer_detached<R: Send>(
         &self,
-        f: impl FnOnce(&mut NczarrWriter) -> netcdf_nczarr::Result<R>,
+        py: Python<'_>,
+        f: impl FnOnce(&mut NczarrWriter) -> netcdf_nczarr::Result<R> + Send,
     ) -> PyResult<R> {
-        let mut guard = self
-            .writer
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
-        match &mut *guard {
-            WriterState::Ready(writer) => f(writer).map_err(nczarr_err_to_py),
-            WriterState::Busy => Err(PyRuntimeError::new_err(
-                "NczarrWriterHandle is busy with a concurrent write",
-            )),
-            WriterState::Finished => Err(PyRuntimeError::new_err(
-                "NczarrWriterHandle is already finished",
-            )),
-        }
+        detach_serial(py, || {
+            let mut guard = self
+                .writer
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
+            match &mut *guard {
+                WriterState::Ready(writer) => f(writer).map_err(nczarr_err_to_py),
+                WriterState::Busy => Err(PyRuntimeError::new_err(
+                    "NczarrWriterHandle is busy with a concurrent write",
+                )),
+                WriterState::Finished => Err(PyRuntimeError::new_err(
+                    "NczarrWriterHandle is already finished",
+                )),
+            }
+        })
     }
 
     fn take_writer(&self, next: WriterState) -> PyResult<NczarrWriter> {
@@ -1859,27 +1985,37 @@ impl NczarrWriterHandle {
         })
     }
 
-    fn create_group(&self, path: &str) -> PyResult<()> {
-        self.with_writer(|w| w.create_group(path))
+    fn create_group(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        self.with_writer_detached(py, |w| w.create_group(path))
     }
 
     #[pyo3(signature = (group_path, name, size, is_unlimited=false))]
     fn define_dimension(
         &self,
+        py: Python<'_>,
         group_path: &str,
         name: &str,
         size: u64,
         is_unlimited: bool,
     ) -> PyResult<()> {
-        self.with_writer(|w| w.define_dimension(group_path, name, size, is_unlimited))
+        self.with_writer_detached(py, |w| {
+            w.define_dimension(group_path, name, size, is_unlimited)
+        })
     }
 
-    fn resize_dimension(&self, group_path: &str, dim_name: &str, new_size: u64) -> PyResult<()> {
-        self.with_writer(|w| w.resize_dimension(group_path, dim_name, new_size))
+    fn resize_dimension(
+        &self,
+        py: Python<'_>,
+        group_path: &str,
+        dim_name: &str,
+        new_size: u64,
+    ) -> PyResult<()> {
+        self.with_writer_detached(py, |w| w.resize_dimension(group_path, dim_name, new_size))
     }
 
     fn set_group_attribute(
         &self,
+        py: Python<'_>,
         group_path: &str,
         name: &str,
         value: &Bound<'_, PyAny>,
@@ -1888,7 +2024,7 @@ impl NczarrWriterHandle {
             name: name.to_string(),
             value: py_to_nc_attr_value(value)?,
         };
-        self.with_writer(|w| w.set_group_attribute(group_path, attr))
+        self.with_writer_detached(py, move |w| w.set_group_attribute(group_path, attr))
     }
 
     #[pyo3(signature = (
@@ -1911,6 +2047,7 @@ impl NczarrWriterHandle {
     )]
     fn define_variable(
         &self,
+        py: Python<'_>,
         group_path: &str,
         name: &str,
         dtype: &str,
@@ -1965,7 +2102,7 @@ impl NczarrWriterHandle {
         spec.sharding = sharding;
         spec.is_scalar = is_scalar;
         spec.attributes = py_dict_to_nc_attrs(attrs.as_ref())?;
-        self.with_writer(|w| w.define_variable(group_path, spec))
+        self.with_writer_detached(py, move |w| w.define_variable(group_path, spec))
     }
 
     fn write_variable(&self, py: Python<'_>, var_path: &str, data: Vec<u8>) -> PyResult<()> {
@@ -2142,10 +2279,32 @@ impl DapDatasetHandle {
         py: Python<'py>,
         group: &NcGroup,
         _group_path: &str,
+        schema_version: u8,
     ) -> PyResult<Bound<'py, PyList>> {
         let items = PyList::empty(py);
         for var in &group.variables {
-            items.append(var_to_py_tuple(py, var)?)?;
+            if schema_version == 2 {
+                let dim_names: Vec<&str> = var.dimensions.iter().map(|d| d.name.as_str()).collect();
+                let storage = build_storage_meta_dict(
+                    py,
+                    "contiguous",
+                    None,
+                    PyList::empty(py),
+                    None,
+                    false,
+                )?;
+                items.append(build_v2_var_dict(
+                    py,
+                    &var.name,
+                    &dim_names,
+                    &var.shape(),
+                    nc_type_str(&var.dtype),
+                    attrs_to_py_dict(py, &var.attributes)?,
+                    storage,
+                )?)?;
+            } else {
+                items.append(var_to_py_tuple(py, var)?)?;
+            }
         }
         Ok(items)
     }
@@ -2325,8 +2484,13 @@ impl DapDatasetHandle {
         group_path: Option<&str>,
         schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
-        let _ = schema_version;
-        group_metadata_py(py, &self.root_group, group_path, &Self::build_var_list)
+        group_metadata_py(
+            py,
+            &self.root_group,
+            group_path,
+            schema_version,
+            &Self::build_var_list,
+        )
     }
 
     #[pyo3(signature = (group_path=None, schema_version=1))]
@@ -2336,8 +2500,13 @@ impl DapDatasetHandle {
         group_path: Option<&str>,
         schema_version: u8,
     ) -> PyResult<Py<PyList>> {
-        let _ = schema_version;
-        walk_groups_metadata_py(py, &self.root_group, group_path, &Self::build_var_list)
+        walk_groups_metadata_py(
+            py,
+            &self.root_group,
+            group_path,
+            schema_version,
+            &Self::build_var_list,
+        )
     }
 
     #[pyo3(signature = (name, group_path=None))]

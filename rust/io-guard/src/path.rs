@@ -198,15 +198,34 @@ pub fn normalize_open_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Strip Windows extended-length prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``)
-/// from a formatted path string for clean user-facing diagnostics.
-pub fn strip_windows_extended_prefix_str(raw: &str) -> Cow<'_, str> {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        Cow::Owned(format!(r"\\{rest}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        Cow::Borrowed(rest)
+/// Split a Windows extended/device prefix (`\\?\`, `\\.\`, `//?/`, `//./`)
+/// from `raw`, returning `(is_device_dot, remainder)`.
+pub(crate) fn split_windows_extended_prefix_str(raw: &str) -> Option<(bool, &str)> {
+    let b = raw.as_bytes();
+    if b.len() >= 4
+        && matches!(b[0], b'\\' | b'/')
+        && matches!(b[1], b'\\' | b'/')
+        && matches!(b[2], b'?' | b'.')
+        && matches!(b[3], b'\\' | b'/')
+    {
+        Some((b[2] == b'.', &raw[4..]))
     } else {
-        Cow::Borrowed(raw)
+        None
+    }
+}
+
+/// Strip Windows extended-length and device prefixes (`\\?\UNC\` / `\\.\UNC\` -> `\\`,
+/// `\\?\` / `\\.\` / `//?/` / `//./` -> ``) from a formatted path string for clean
+/// user-facing diagnostics.
+pub fn strip_windows_extended_prefix_str(raw: &str) -> Cow<'_, str> {
+    let Some((_is_dot, rest)) = split_windows_extended_prefix_str(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let rb = rest.as_bytes();
+    if rb.len() >= 4 && rb[..3].eq_ignore_ascii_case(b"UNC") && matches!(rb[3], b'\\' | b'/') {
+        Cow::Owned(format!(r"\\{}", &rest[4..]))
+    } else {
+        Cow::Borrowed(rest)
     }
 }
 
@@ -543,8 +562,28 @@ mod tests {
             r"C:\data\a.nc"
         );
         assert_eq!(
+            strip_windows_extended_prefix_str(r"\\.\C:\data\a.nc"),
+            r"C:\data\a.nc"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix_str(r"//?/C:/data/a.nc"),
+            r"C:/data/a.nc"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix_str(r"//./C:/data/a.nc"),
+            r"C:/data/a.nc"
+        );
+        assert_eq!(
             strip_windows_extended_prefix_str(r"\\?\UNC\srv\sh\a.nc"),
             r"\\srv\sh\a.nc"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix_str(r"\\?\unc\srv\sh\a.nc"),
+            r"\\srv\sh\a.nc"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix_str(r"//./UNC/srv/sh/a.nc"),
+            r"\\srv/sh/a.nc"
         );
         assert_eq!(
             strip_windows_extended_prefix_str(r"C:\data\a.nc"),

@@ -134,6 +134,11 @@ fn open_rw_lockfile(path: &Path, create: bool) -> std::io::Result<File> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0);
+        }
     }
     opts.open(path)
 }
@@ -310,13 +315,21 @@ pub fn read_cooperative_ledger(
 
         let file = match open_rw_lockfile(&path, false) {
             Ok(f) => f,
-            Err(_) => {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
                 #[cfg(windows)]
                 {
-                    active_leases = active_leases.saturating_add(1);
-                    reserved_bytes = reserved_bytes.saturating_add(entry_bytes);
-                    reserved_cpus = reserved_cpus.saturating_add(entry_cpus);
+                    const ERROR_SHARING_VIOLATION: i32 = 32;
+                    if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                        || err.kind() == std::io::ErrorKind::PermissionDenied
+                    {
+                        active_leases = active_leases.saturating_add(1);
+                        reserved_bytes = reserved_bytes.saturating_add(entry_bytes);
+                        reserved_cpus = reserved_cpus.saturating_add(entry_cpus);
+                    }
                 }
+                #[cfg(not(windows))]
+                let _ = err;
                 continue;
             }
         };
@@ -358,4 +371,34 @@ pub fn read_cooperative_ledger(
         reserved_cpus,
         cleaned_stale,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn concurrent_acquire_and_ledger_scan_has_zero_spurious_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(dir.path().to_path_buf());
+        let workers = 4usize;
+        let iters = 300usize;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let ledger = Arc::clone(&ledger);
+                scope.spawn(move || {
+                    for _ in 0..iters {
+                        let lease = CooperativeHostLease::acquire(1024, 1, Some(&ledger))
+                            .expect("lease acquire must not contend spuriously");
+                        let snap = read_cooperative_ledger(Some(&ledger), None).unwrap();
+                        assert!(snap.active_leases >= 1);
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        let final_snap = read_cooperative_ledger(Some(&ledger), None).unwrap();
+        assert_eq!(final_snap.active_leases, 0);
+    }
 }

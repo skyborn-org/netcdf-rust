@@ -263,6 +263,8 @@ pub(crate) fn read_many_impl<'py>(
     max_coalesced_bytes: Option<usize>,
     max_memory_bytes: Option<usize>,
     use_parallel_decode: bool,
+    threads: Option<usize>,
+    io_cap: Option<usize>,
 ) -> PyResult<Py<PyList>> {
     if on_error != "raise" && on_error != "collect" {
         return Err(PyValueError::new_err(format!(
@@ -270,14 +272,18 @@ pub(crate) fn read_many_impl<'py>(
         )));
     }
     let collect = on_error == "collect";
+    let eff_threads = threads.or_else(netcdf_planner::current_scoped_threads);
+    let max_concurrency = io_cap.map_or(BatchPolicy::default().max_concurrency, |cap| {
+        BatchPolicy::default().max_concurrency.min(cap.max(1))
+    });
     let policy = BatchPolicy {
         max_gap_bytes,
         max_coalesced_bytes: max_coalesced_bytes.unwrap_or_else(|| {
             usize::try_from(DEFAULT_COALESCE_MAX_SPAN_BYTES).unwrap_or(usize::MAX)
         }),
         max_memory_bytes: max_memory_bytes.unwrap_or(DEFAULT_BATCH_MAX_MEMORY_BYTES),
-        max_concurrency: BatchPolicy::default().max_concurrency,
-        use_parallel_decode,
+        max_concurrency,
+        use_parallel_decode: use_parallel_decode && eff_threads != Some(1),
     };
 
     let mut parsed_reqs: Vec<Option<ReadRequest>> = Vec::with_capacity(requests.len());
@@ -338,11 +344,11 @@ pub(crate) fn read_many_impl<'py>(
 
     let file_cloned = Arc::clone(file);
     let results = if collect {
-        detach_scoped(py, None, move || {
+        detach_scoped(py, eff_threads, move || {
             file_cloned.read_batch_collect(&valid_reqs, policy)
         })
     } else {
-        detach_scoped(py, None, move || {
+        detach_scoped(py, eff_threads, move || {
             file_cloned.read_batch(&valid_reqs, policy)
         })
         .map_err(nc_err_to_py)?
@@ -411,10 +417,11 @@ fn extract_chunk_manifests<'py>(
             .collect::<std::collections::HashSet<String>>()
     });
 
+    let eff_threads = num_threads.or_else(netcdf_planner::current_scoped_threads);
     type FileManifestList = (String, Vec<(String, NcChunkManifest)>);
     let extracted: Vec<FileManifestList> = detach_scoped(
         py,
-        None,
+        eff_threads,
         move || -> netcdf_reader::Result<Vec<FileManifestList>> {
             let scan_one = |path: &String| -> netcdf_reader::Result<FileManifestList> {
                 let file = NcFile::open(path)?;
@@ -449,11 +456,8 @@ fn extract_chunk_manifests<'py>(
             let mut all_out = Vec::with_capacity(paths.len());
             for chunk in paths.chunks(window) {
                 if parallel && chunk.len() > 1 {
-                    let default_workers = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4);
-                    let workers = num_threads
-                        .unwrap_or(default_workers)
+                    let workers = eff_threads
+                        .unwrap_or_else(netcdf_planner::effective_parallelism)
                         .min(chunk.len())
                         .max(1);
                     let next_idx = std::sync::atomic::AtomicUsize::new(0);

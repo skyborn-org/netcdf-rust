@@ -901,32 +901,102 @@ fn byte_order_str(order: Option<NcByteOrder>) -> Option<&'static str> {
     })
 }
 
+pub(crate) fn validate_schema_version(schema_version: u8) -> PyResult<u8> {
+    match schema_version {
+        1 | 2 => Ok(schema_version),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported group_metadata schema_version {other}; expected 1 or 2"
+        ))),
+    }
+}
+
+pub(crate) fn emit_runtime_warning(py: Python<'_>, msg: &str) -> PyResult<()> {
+    let sanitized = if msg.as_bytes().contains(&0) {
+        std::borrow::Cow::Owned(msg.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(msg)
+    };
+    let c_msg = std::ffi::CString::new(sanitized.as_ref()).unwrap_or_default();
+    PyErr::warn(
+        py,
+        &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(),
+        &c_msg,
+        1,
+    )
+}
+
+pub(crate) fn build_filter_dict<'py>(
+    py: Python<'py>,
+    id: u16,
+    name: Option<&str>,
+    client_data: &[u32],
+) -> PyResult<Bound<'py, PyDict>> {
+    let fd = PyDict::new(py);
+    fd.set_item("id", id)?;
+    fd.set_item("name", name)?;
+    fd.set_item("client_data", client_data)?;
+    if id == 1 {
+        fd.set_item("level", client_data.first().copied().unwrap_or(0))?;
+    }
+    Ok(fd)
+}
+
+pub(crate) fn build_storage_meta_dict<'py>(
+    py: Python<'py>,
+    layout: &str,
+    chunks: Option<&[u64]>,
+    filters: Bound<'py, PyList>,
+    byte_order: Option<&str>,
+    no_fill: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("layout", layout)?;
+    match chunks {
+        Some(chunks) => d.set_item("chunks", chunks)?,
+        None => d.set_item("chunks", py.None())?,
+    }
+    d.set_item("filters", filters)?;
+    d.set_item("byte_order", byte_order)?;
+    d.set_item("no_fill", no_fill)?;
+    Ok(d)
+}
+
+pub(crate) fn build_v2_var_dict<'py>(
+    py: Python<'py>,
+    name: &str,
+    dim_names: &[&str],
+    shape: &[u64],
+    dtype_tag: &str,
+    attrs: Bound<'py, PyDict>,
+    storage: Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("version", 2u8)?;
+    d.set_item("name", name)?;
+    d.set_item("dims", dim_names)?;
+    d.set_item("shape", shape)?;
+    d.set_item("dtype", dtype_tag)?;
+    d.set_item("attrs", attrs)?;
+    d.set_item("storage", storage)?;
+    Ok(d)
+}
+
 fn storage_meta_to_py_dict<'py>(
     py: Python<'py>,
     meta: &NcVariableStorageMeta,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("layout", meta.layout)?;
-    match &meta.chunks {
-        Some(chunks) => d.set_item("chunks", chunks)?,
-        None => d.set_item("chunks", py.None())?,
-    }
     let filters = PyList::empty(py);
     for f in &meta.filters {
-        let fd = PyDict::new(py);
-        fd.set_item("id", f.id)?;
-        fd.set_item("name", f.name)?;
-        fd.set_item("client_data", &f.client_data)?;
-        if f.id == 1 {
-            let level = f.client_data.first().copied().unwrap_or(0);
-            fd.set_item("level", level)?;
-        }
-        filters.append(fd)?;
+        filters.append(build_filter_dict(py, f.id, f.name, &f.client_data)?)?;
     }
-    d.set_item("filters", filters)?;
-    d.set_item("byte_order", byte_order_str(meta.byte_order))?;
-    d.set_item("no_fill", meta.no_fill)?;
-    Ok(d)
+    build_storage_meta_dict(
+        py,
+        meta.layout,
+        meta.chunks.as_deref(),
+        filters,
+        byte_order_str(meta.byte_order),
+        meta.no_fill,
+    )
 }
 
 fn var_to_py_dict<'py>(
@@ -940,15 +1010,15 @@ fn var_to_py_dict<'py>(
         .variable_storage_meta(&full_path)
         .map_err(nc_err_to_py)?;
     let dim_names: Vec<&str> = var.dimensions.iter().map(|d| d.name.as_str()).collect();
-    let d = PyDict::new(py);
-    d.set_item("version", 2u8)?;
-    d.set_item("name", &var.name)?;
-    d.set_item("dims", dim_names)?;
-    d.set_item("shape", var.shape())?;
-    d.set_item("dtype", nc_type_str(&var.dtype))?;
-    d.set_item("attrs", attrs_to_py_dict(py, &var.attributes)?)?;
-    d.set_item("storage", storage_meta_to_py_dict(py, &storage)?)?;
-    Ok(d)
+    build_v2_var_dict(
+        py,
+        &var.name,
+        &dim_names,
+        &var.shape(),
+        nc_type_str(&var.dtype),
+        attrs_to_py_dict(py, &var.attributes)?,
+        storage_meta_to_py_dict(py, &storage)?,
+    )
 }
 
 fn vars_to_py_list<'py>(
@@ -958,24 +1028,18 @@ fn vars_to_py_list<'py>(
     vars: &[NcVariable],
     schema_version: u8,
 ) -> PyResult<Bound<'py, PyList>> {
-    match schema_version {
-        1 => {
-            let items: Vec<Bound<'py, PyTuple>> = vars
-                .iter()
-                .map(|v| var_to_py_tuple(py, v))
-                .collect::<PyResult<_>>()?;
-            PyList::new(py, items)
-        }
-        2 => {
-            let items: Vec<Bound<'py, PyDict>> = vars
-                .iter()
-                .map(|v| var_to_py_dict(py, file, group_path, v))
-                .collect::<PyResult<_>>()?;
-            PyList::new(py, items)
-        }
-        other => Err(PyValueError::new_err(format!(
-            "unsupported group_metadata schema_version {other}; expected 1 or 2"
-        ))),
+    if validate_schema_version(schema_version)? == 2 {
+        let items: Vec<Bound<'py, PyDict>> = vars
+            .iter()
+            .map(|v| var_to_py_dict(py, file, group_path, v))
+            .collect::<PyResult<_>>()?;
+        PyList::new(py, items)
+    } else {
+        let items: Vec<Bound<'py, PyTuple>> = vars
+            .iter()
+            .map(|v| var_to_py_tuple(py, v))
+            .collect::<PyResult<_>>()?;
+        PyList::new(py, items)
     }
 }
 
@@ -1396,6 +1460,11 @@ impl NcFileHandle {
             .or_else(netcdf_planner::current_scoped_threads)
     }
 
+    fn effective_char_threads(&self, threads: Option<usize>) -> Option<usize> {
+        let eff_t = threads.unwrap_or_else(netcdf_planner::effective_parallelism);
+        indexing::cap_threads_by_io(threads, self.effective_io_concurrency(eff_t))
+    }
+
     fn decoupled_cfg_for(&self, threads: Option<usize>) -> Option<(usize, usize, usize)> {
         let eff_threads = threads.unwrap_or_else(netcdf_planner::effective_parallelism);
         self.effective_io_concurrency(eff_threads)
@@ -1652,12 +1721,7 @@ impl NcFileHandle {
                 "Detected tape/offline storage medium for '{path}'; enforcing sequential I/O (io_concurrency={}).",
                 parsed_policy.tape_io_concurrency.max(1)
             );
-            PyErr::warn(
-                py,
-                &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(),
-                &std::ffi::CString::new(msg).unwrap_or_default(),
-                1,
-            )?;
+            emit_runtime_warning(py, &msg)?;
         }
         let eff_prefetch = match io_prefetch_bytes {
             Some(explicit) => explicit,
@@ -2239,18 +2303,15 @@ impl NcFileHandle {
         var_name: Option<&str>,
         group_path: Option<&str>,
     ) -> PyResult<Option<Py<PyDict>>> {
-        let meta = match var_name {
-            Some(v) => {
-                let full_path = qualify_var_path(group_path.unwrap_or(""), v);
-                self.file
-                    .variable_attribute_meta(&full_path, attr_name)
-                    .map_err(nc_err_to_py)?
-            }
-            None => self
-                .file
-                .group_attribute_meta(group_path.unwrap_or(""), attr_name)
-                .map_err(nc_err_to_py)?,
-        };
+        let file_cloned = Arc::clone(&self.file);
+        let var_full = var_name.map(|v| qualify_var_path(group_path.unwrap_or(""), v));
+        let grp_owned = group_path.unwrap_or("").to_string();
+        let attr_owned = attr_name.to_string();
+        let meta = detach_serial(py, move || match var_full {
+            Some(full_path) => file_cloned.variable_attribute_meta(&full_path, &attr_owned),
+            None => file_cloned.group_attribute_meta(&grp_owned, &attr_owned),
+        })
+        .map_err(nc_err_to_py)?;
         batch_manifest::attr_meta_to_py_dict(py, meta)
     }
 
@@ -2285,6 +2346,10 @@ impl NcFileHandle {
         max_memory_bytes: Option<usize>,
         use_parallel_decode: bool,
     ) -> PyResult<Py<PyList>> {
+        let threads = self.effective_threads();
+        let io_cap = self.effective_io_concurrency(
+            threads.unwrap_or_else(netcdf_planner::effective_parallelism),
+        );
         batch_manifest::read_many_impl(
             py,
             &self.file,
@@ -2295,6 +2360,8 @@ impl NcFileHandle {
             max_coalesced_bytes,
             max_memory_bytes,
             use_parallel_decode,
+            threads,
+            io_cap,
         )
     }
 
@@ -2329,9 +2396,9 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Py<PyList>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let filters = self
-            .file
-            .variable_filters(&full_path)
+        let file_cloned = Arc::clone(&self.file);
+        let path_owned = full_path;
+        let filters = detach_serial(py, move || file_cloned.variable_filters(&path_owned))
             .map_err(nc_err_to_py)?;
         let out = PyList::empty(py);
         for (id, cname, client_data) in filters {
@@ -2352,9 +2419,9 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Py<PyDict>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let meta = self
-            .file
-            .variable_storage_meta(&full_path)
+        let file_cloned = Arc::clone(&self.file);
+        let path_owned = full_path;
+        let meta = detach_serial(py, move || file_cloned.variable_storage_meta(&path_owned))
             .map_err(nc_err_to_py)?;
         Ok(storage_meta_to_py_dict(py, &meta)?.unbind())
     }
@@ -2418,8 +2485,9 @@ impl NcFileHandle {
             NcType::Char => {
                 let file_cloned = Arc::clone(&self.file);
                 let path_owned = full_path;
-                let arr = detach_scoped(py, threads, move || {
-                    if threads == Some(1) {
+                let char_threads = self.effective_char_threads(threads);
+                let arr = detach_scoped(py, char_threads, move || {
+                    if char_threads == Some(1) {
                         file_cloned.read_char_bytes(&path_owned)
                     } else {
                         file_cloned.read_char_bytes_parallel(&path_owned)
@@ -2590,8 +2658,9 @@ impl NcFileHandle {
                 }
                 let file_cloned = Arc::clone(&self.file);
                 let path_owned = full_path;
-                let arr = detach_scoped(py, threads, move || {
-                    if threads == Some(1) {
+                let char_threads = self.effective_char_threads(threads);
+                let arr = detach_scoped(py, char_threads, move || {
+                    if char_threads == Some(1) {
                         file_cloned.read_char_slice(&path_owned, &slice_info)
                     } else {
                         file_cloned.read_char_slice_parallel(&path_owned, &slice_info)
@@ -3071,7 +3140,8 @@ impl NcFileHandle {
         order: &str,
         read_only: bool,
     ) -> PyResult<dlpack::DlpackTensor> {
-        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
+        let (full_path, parsed) =
+            self.resolve_optional_selections(py, name, group_path, selections)?;
         dlpack::read_tensor(
             py,
             &self.file,
@@ -3099,7 +3169,8 @@ impl NcFileHandle {
         max_version: Option<(i32, i32)>,
         copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
-        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
+        let (full_path, parsed) =
+            self.resolve_optional_selections(py, name, group_path, selections)?;
         dlpack::read_dlpack(
             py,
             &self.file,
@@ -3116,6 +3187,7 @@ impl NcFileHandle {
     #[pyo3(signature = (name, group_path=None, selections=None, mask_fill=true, scale_values=true, nan_as_null=false))]
     fn variable_to_arrow(
         &self,
+        py: Python<'_>,
         name: &str,
         group_path: Option<&str>,
         selections: Option<Vec<(bool, u64, u64, u64)>>,
@@ -3123,15 +3195,20 @@ impl NcFileHandle {
         scale_values: bool,
         nan_as_null: bool,
     ) -> PyResult<arrow_ffi::ArrowArrayHolder> {
-        let (full_path, parsed) = self.resolve_optional_selections(name, group_path, selections)?;
-        arrow_stream::variable_to_arrow_holder(
-            &self.file,
-            &full_path,
-            parsed.map(|(sel, _)| sel),
-            mask_fill,
-            scale_values,
-            nan_as_null,
-        )
+        let (full_path, parsed) =
+            self.resolve_optional_selections(py, name, group_path, selections)?;
+        let file_cloned = Arc::clone(&self.file);
+        let sel = parsed.map(|(s, _)| s);
+        detach_scoped(py, self.effective_threads(), move || {
+            arrow_stream::variable_to_arrow_holder(
+                &file_cloned,
+                &full_path,
+                sel,
+                mask_fill,
+                scale_values,
+                nan_as_null,
+            )
+        })
     }
 }
 
@@ -3140,13 +3217,14 @@ type OptionalSelection = Option<(NcSliceInfo, Vec<usize>)>;
 impl NcFileHandle {
     fn resolve_optional_selections(
         &self,
+        py: Python<'_>,
         name: &str,
         group_path: Option<&str>,
         selections: Option<Vec<(bool, u64, u64, u64)>>,
     ) -> PyResult<(String, OptionalSelection)> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let parsed = if let Some(sels) = selections {
-            let var = self.file.variable(&full_path).map_err(nc_err_to_py)?;
+            let var = variable_detached(py, &self.file, &full_path)?;
             Some(parse_selections(sels, &var.shape(), &full_path)?)
         } else {
             None
