@@ -273,9 +273,6 @@ class NcFileHandle:
         phony_dims: str | None = None,
         filter_registry: FilterRegistry | None = None,
         security: SecurityOption = None,
-        io_concurrency: int | None = None,
-        io_prefetch_bytes: int | None = None,
-        policy: Mapping[str, Any] | Any | None = None,
     ) -> NcFileHandle: ...
     @staticmethod
     def open_http(
@@ -1351,6 +1348,7 @@ def transpose_netcdf(
     format: str | None = None,
     jobs: int | None = None,
     dry_run: bool = False,
+    security: SecurityOption = None,
 ) -> dict[str, Any]: ...
 
 def scan_file(
