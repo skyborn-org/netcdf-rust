@@ -2505,9 +2505,14 @@ fn recover_hdf5(
         max_metadata_cache_bytes: None,
     };
     // Open strict HDF5 file if reachable for full NetCDF-4 metadata; otherwise fall back to raw OHDR scan.
-    let nc_opt =
-        netcdf_reader::NcFile::open_with_options(input, open_limits.to_nc_open_options()).ok();
-    let h5_opt = Hdf5File::open_with_options(input, open_limits.to_h5_open_options()).ok();
+    let nc_opt = recover_opt_allow_corrupt(
+        netcdf_reader::NcFile::open_with_options(input, open_limits.to_nc_open_options()),
+        netcdf_reader::Error::is_resource_limit,
+    )?;
+    let h5_opt = recover_opt_allow_corrupt(
+        Hdf5File::open_with_options(input, open_limits.to_h5_open_options()),
+        hdf5_reader::error::Error::is_resource_limit,
+    )?;
 
     let mut damaged_by_var: BTreeMap<String, BTreeSet<Vec<u64>>> = BTreeMap::new();
     for ev in &health.events {
@@ -2523,7 +2528,12 @@ fn recover_hdf5(
     let mut recoded = 0u64;
     let mut filled_slices = Vec::new();
 
-    let root_opt = nc_opt.as_ref().and_then(|nc| nc.root_group().ok());
+    let root_opt = match nc_opt.as_ref() {
+        Some(nc) => {
+            recover_opt_allow_corrupt(nc.root_group(), netcdf_reader::Error::is_resource_limit)?
+        }
+        None => None,
+    };
     if let (Some(nc), Some(h5), Some(root)) = (nc_opt.as_ref(), h5_opt.as_ref(), root_opt) {
         let mut groups = Vec::new();
         collect_groups(root, "", &mut groups);
@@ -2614,29 +2624,33 @@ fn recover_hdf5(
                         let flagged_bad = bad_set.is_some_and(|s| s.contains(&entry.chunk_coords));
                         if !flagged_bad {
                             if *le_ok {
-                                if let Ok(Some(rc)) = ds.read_raw_chunk(&entry.chunk_coords) {
-                                    let ok = verify_chunk_integrity(
-                                        &rc.data,
-                                        filters,
-                                        rc.filter_mask,
-                                        *elem_sz,
-                                        rel_path,
-                                        &entry.chunk_coords,
-                                        entry.offset,
-                                        &opts.scan,
-                                        &registry,
-                                    )
-                                    .is_ok();
-                                    if ok {
-                                        sink.write_raw_chunk(
-                                            vidx,
-                                            &entry.chunk_coords,
-                                            rc.filter_mask,
+                                match ds.read_raw_chunk(&entry.chunk_coords) {
+                                    Ok(Some(rc)) => {
+                                        let ok = verify_chunk_integrity(
                                             &rc.data,
-                                        )?;
-                                        raw_copied = raw_copied.saturating_add(1);
-                                        continue;
+                                            filters,
+                                            rc.filter_mask,
+                                            *elem_sz,
+                                            rel_path,
+                                            &entry.chunk_coords,
+                                            entry.offset,
+                                            &opts.scan,
+                                            &registry,
+                                        )
+                                        .is_ok();
+                                        if ok {
+                                            sink.write_raw_chunk(
+                                                vidx,
+                                                &entry.chunk_coords,
+                                                rc.filter_mask,
+                                                &rc.data,
+                                            )?;
+                                            raw_copied = raw_copied.saturating_add(1);
+                                            continue;
+                                        }
                                     }
+                                    Err(e) if e.is_resource_limit() => return Err(e.into()),
+                                    Ok(None) | Err(_) => {}
                                 }
                             } else {
                                 // Big-endian source: decode to native LE before writing into LE sink.
@@ -2653,12 +2667,14 @@ fn recover_hdf5(
                                     .map(|(&o, (&c, &tot))| c.min(tot.saturating_sub(o)))
                                     .collect();
                                 if let Ok(sel) = slice_for_box(&origin, &box_shape) {
-                                    if let Ok(decoded) =
-                                        read_var_slab_bytes_le(nc, rel_path, dtype, &sel)
-                                    {
-                                        sink.write_slab(vidx, &origin, &box_shape, &decoded)?;
-                                        recoded = recoded.saturating_add(1);
-                                        continue;
+                                    match read_var_slab_bytes_le(nc, rel_path, dtype, &sel) {
+                                        Ok(decoded) => {
+                                            sink.write_slab(vidx, &origin, &box_shape, &decoded)?;
+                                            recoded = recoded.saturating_add(1);
+                                            continue;
+                                        }
+                                        Err(e) if is_ops_resource_limit(&e) => return Err(e),
+                                        Err(_) => {}
                                     }
                                 }
                             }
@@ -2677,6 +2693,7 @@ fn recover_hdf5(
                             recoded = recoded.saturating_add(1);
                             b
                         }
+                        Err(e) if e.is_resource_limit() => return Err(e.into()),
                         Err(_) => {
                             let sz = checked_bytes_usize(sink.shape(vidx), *elem_sz)?;
                             let ds_dt = ds.dtype().clone();
@@ -2742,7 +2759,7 @@ fn recover_hdf5(
             0,
             &mut recovered_vars,
             &mut recovered_groups,
-        );
+        )?;
         if recovered_vars.is_empty() && recovered_groups.is_empty() {
             return Err(OpsError::UnrecoverableHeader(
                 "no salvageable HDF5 datasets discovered".into(),
@@ -2907,6 +2924,28 @@ fn recover_hdf5(
         total_declared_records: 0,
         filled_slices,
     })
+}
+
+fn is_ops_resource_limit(err: &OpsError) -> bool {
+    match err {
+        OpsError::Reader(e) => e.is_resource_limit(),
+        OpsError::Hdf5Reader(e) => e.is_resource_limit(),
+        _ => false,
+    }
+}
+
+fn recover_opt_allow_corrupt<T, E>(
+    res: std::result::Result<T, E>,
+    is_limit: fn(&E) -> bool,
+) -> Result<Option<T>>
+where
+    E: Into<OpsError>,
+{
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if is_limit(&err) => Err(err.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 struct SalvagedContiguous {
@@ -3127,10 +3166,25 @@ fn collect_raw_datasets(
     depth: usize,
     out: &mut Vec<RawSalvageDataset>,
     out_groups: &mut Vec<String>,
-) {
-    if depth > opts.max_tree_depth || !visited.insert(addr) || is_undef(addr, off_sz) {
-        return;
+) -> Result<()> {
+    if depth > opts.security_limits.max_group_depth {
+        return Err(hdf5_reader::error::Error::ResourceLimit(format!(
+            "HDF5 group nesting depth {depth} exceeds security limit {}",
+            opts.security_limits.max_group_depth
+        ))
+        .into());
     }
+    if depth > opts.max_tree_depth || is_undef(addr, off_sz) || visited.contains(&addr) {
+        return Ok(());
+    }
+    if visited.len() >= opts.security_limits.max_visited_objects {
+        return Err(hdf5_reader::error::Error::ResourceLimit(format!(
+            "HDF5 visited objects exceed security limit {}",
+            opts.security_limits.max_visited_objects
+        ))
+        .into());
+    }
+    visited.insert(addr);
     let mut scratch = HealthReport::default();
     let Some(parsed) = parse_ohdr_non_destructive(
         storage,
@@ -3142,7 +3196,7 @@ fn collect_raw_datasets(
         opts,
         &mut scratch,
     ) else {
-        return;
+        return Ok(());
     };
     let mut ds = None;
     let mut dt = None;
@@ -3234,9 +3288,16 @@ fn collect_raw_datasets(
                 });
             }
         }
-        return;
+        return Ok(());
     }
     if path != "/" {
+        if out_groups.len() >= opts.security_limits.max_groups {
+            return Err(hdf5_reader::error::Error::ResourceLimit(format!(
+                "HDF5 group count exceeds security limit {}",
+                opts.security_limits.max_groups
+            ))
+            .into());
+        }
         out_groups.push(normalize_rel_path(path));
     }
     for (name, caddr) in links {
@@ -3257,6 +3318,7 @@ fn collect_raw_datasets(
             depth + 1,
             out,
             out_groups,
-        );
+        )?;
     }
+    Ok(())
 }

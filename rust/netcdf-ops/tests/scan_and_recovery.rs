@@ -584,3 +584,38 @@ fn recover_hdf5_primary_fallback_and_classic_salvage_contiguous_prefixes_and_com
     let contig_got = fb_nc.read_variable::<i32>("contig_tail").unwrap();
     assert_eq!(&contig_got.as_slice().unwrap()[..2], &[20_i32, 21]);
 }
+
+#[test]
+fn recover_hdf5_propagates_security_resource_limit_without_fallback() {
+    let dir = TempDir::new().unwrap();
+    let deep_path = dir.path().join("deep.nc");
+    let rec_path = dir.path().join("deep_rec.nc");
+
+    let mut b = NcFileBuilder::new();
+    let mut nested = String::new();
+    for depth in 0..20 {
+        if depth > 0 {
+            nested.push('/');
+        }
+        nested.push_str(&format!("g{depth}"));
+    }
+    b.add_group(&nested).unwrap();
+    b.write(
+        fs::File::create(&deep_path).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let mut opts = RecoveryOptions::default();
+    opts.scan.security_limits = netcdf_reader::SecurityLimits::untrusted();
+    let err = recover_file(&deep_path, &rec_path, &opts).unwrap_err();
+    let is_limit = match &err {
+        netcdf_ops::OpsError::Reader(r) => r.is_resource_limit(),
+        netcdf_ops::OpsError::Hdf5Reader(h) => h.is_resource_limit(),
+        _ => false,
+    };
+    assert!(is_limit, "expected ResourceLimit error, got {err:?}");
+    assert!(!rec_path.exists());
+}
