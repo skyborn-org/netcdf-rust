@@ -1387,3 +1387,113 @@ fn scalars_expose_rank0_across_nczarr_v2_zarr_v2_and_zarr_v3() {
         );
     }
 }
+
+fn build_tampered_shard_object(inner0: &[u8], inner1: &[u8]) -> Vec<u8> {
+    let mut shard = Vec::new();
+    let off0 = shard.len() as u64;
+    shard.extend_from_slice(inner0);
+    let len0 = inner0.len() as u64;
+    let off1 = shard.len() as u64;
+    shard.extend_from_slice(inner1);
+    let len1 = inner1.len() as u64;
+    for v in [off0, len0, off1, len1] {
+        shard.extend_from_slice(&v.to_le_bytes());
+    }
+    shard
+}
+
+#[test]
+fn inner_shard_truncated_or_oversized_payload_returns_codec_error() {
+    let write_sharded = |codecs: Vec<CodecSpec>| -> (Arc<MemoryStore>, Vec<u8>) {
+        let mem = Arc::new(MemoryStore::new());
+        let mut writer = NczarrWriter::new(
+            mem.clone(),
+            ZarrFormat::ZarrV3,
+            WriteOptions {
+                consolidate: false,
+                separator: '/',
+                registry: CodecRegistry::new(),
+            },
+        )
+        .unwrap();
+        writer.define_dimension("", "x", 4, false).unwrap();
+        let mut spec = VariableSpec::new("arr", ZarrDType::Float32, vec!["x".into()], vec![4]);
+        spec.sharding = Some(ShardingConfig {
+            chunk_shape: vec![2],
+            codecs,
+            index_codecs: vec![CodecSpec::Bytes {
+                endian: Endian::Little,
+            }],
+            index_location: IndexLocation::End,
+        });
+        writer.define_variable("", spec).unwrap();
+        let raw = f32_to_le(&[1.0, 2.0, 3.0, 4.0]);
+        writer.write_variable_bytes("arr", &raw).unwrap();
+        writer.finish().unwrap();
+        (mem, raw)
+    };
+
+    // 1. Uncompressed `bytes` codec: truncated (4 bytes) and oversized (12 bytes) inner chunks.
+    let (mem_bytes, raw) = write_sharded(vec![CodecSpec::Bytes {
+        endian: Endian::Little,
+    }]);
+    for bad_inner in [vec![0u8; 4], vec![0u8; 12]] {
+        let tampered = build_tampered_shard_object(&raw[..8], &bad_inner);
+        mem_bytes.put("arr/c/0", &tampered).unwrap();
+        let ds = NczarrDataset::open(mem_bytes.clone(), OpenOptions::default()).unwrap();
+        assert!(
+            matches!(ds.read_chunk_bytes("arr", &[1]), Err(Error::Codec(_))),
+            "expected Codec error on range read for len {}",
+            bad_inner.len()
+        );
+        assert!(
+            matches!(
+                ds.read_variable_slice_bytes("arr", &NcSliceInfo::all(1)),
+                Err(Error::Codec(_))
+            ),
+            "expected Codec error on slice read for len {}",
+            bad_inner.len()
+        );
+        assert!(
+            matches!(ds.read_variable_bytes("arr"), Err(Error::Codec(_))),
+            "expected Codec error on full read for len {}",
+            bad_inner.len()
+        );
+    }
+
+    // 2. Compressed codec (`bytes` + `zstd`): truncated (4 bytes) and oversized (12 bytes) decompressed payloads.
+    let (mem_zstd, raw_z) = write_sharded(vec![
+        CodecSpec::Bytes {
+            endian: Endian::Little,
+        },
+        CodecSpec::Zstd {
+            level: 1,
+            checksum: false,
+        },
+    ]);
+    let valid0 = zstd::compress(&raw_z[..8], false).unwrap();
+    for bad_plain in [vec![0u8; 4], vec![0u8; 12]] {
+        let bad_comp = zstd::compress(&bad_plain, false).unwrap();
+        let tampered = build_tampered_shard_object(&valid0, &bad_comp);
+        mem_zstd.put("arr/c/0", &tampered).unwrap();
+        let ds = NczarrDataset::open(mem_zstd.clone(), OpenOptions::default()).unwrap();
+        assert!(
+            matches!(ds.read_chunk_bytes("arr", &[1]), Err(Error::Codec(_))),
+            "expected Codec error on zstd range read for len {}",
+            bad_plain.len()
+        );
+        assert!(
+            matches!(
+                ds.read_variable_slice_bytes("arr", &NcSliceInfo::all(1)),
+                Err(Error::Codec(_))
+            ),
+            "expected Codec error on zstd slice read for len {}",
+            bad_plain.len()
+        );
+        assert!(
+            matches!(ds.read_variable_bytes("arr"), Err(Error::Codec(_))),
+            "expected Codec error on zstd full read for len {}",
+            bad_plain.len()
+        );
+    }
+}

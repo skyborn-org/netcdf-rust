@@ -261,3 +261,55 @@ fn rechunk_preserves_inherited_deflate_when_toggling_shuffle_or_fletcher32() {
         "missing fletcher32: {ids:?}"
     );
 }
+
+#[test]
+fn plain_hdf5_without_dim_scales_rechunks_cleanly() {
+    use hdf5_core::{ByteOrder, Datatype};
+    use hdf5_writer::{StreamingDatasetDef, StreamingHdf5Writer, WriteOptions};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("plain_rechunk.h5");
+    let dst = dir.path().join("plain_rechunk_out.nc");
+
+    let vals: Vec<f32> = (0..48).map(|i| i as f32 * 0.25).collect();
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in &vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let dt = Datatype::FloatingPoint {
+        size: 4,
+        byte_order: ByteOrder::LittleEndian,
+    };
+    let def = StreamingDatasetDef::new("field", dt, vec![8, 6]).chunked(vec![4, 3]);
+    let mut w = StreamingHdf5Writer::create(
+        fs::File::create(&src).unwrap(),
+        vec![def],
+        vec![],
+        vec![],
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let id = w.dataset_id("field").unwrap();
+    w.write_slab(id, &[0, 0], &[8, 6], &bytes).unwrap();
+    let _ = w.finish().unwrap();
+
+    let mut opts = RechunkOptions::default();
+    opts.variable_chunks.insert("field".into(), vec![2, 6]);
+    opts.max_mem_bytes = Some(4 * 1024 * 1024);
+    rechunk_netcdf(&src, &dst, &opts).unwrap();
+
+    let out_h5 = hdf5_reader::Hdf5File::open(&dst).unwrap();
+    assert_eq!(
+        out_h5.dataset("/field").unwrap().chunk_shape(),
+        Some(&[2u64, 6][..])
+    );
+    let out_nc = NcFile::open(&dst).unwrap();
+    assert_eq!(
+        out_nc
+            .read_variable::<f32>("field")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        vals.as_slice()
+    );
+}
