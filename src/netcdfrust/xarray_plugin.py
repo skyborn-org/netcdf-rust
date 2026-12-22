@@ -1951,6 +1951,8 @@ def _detect_concat_dim(
                     break
             if differs:
                 varying_coords.append(vname)
+                if len(varying_coords) > 1:
+                    break
         if len(varying_coords) == 1:
             return varying_coords[0]
         if len(varying_coords) > 1:

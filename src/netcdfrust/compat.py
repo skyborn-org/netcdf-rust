@@ -884,7 +884,9 @@ def _apply_mask_and_scale(
     if dtype_tag in {"object", "string"}:
         return raw
     if dtype_tag == "S1":
-        if not auto_mask:
+        if not auto_mask or (
+            "_FillValue" not in attrs and "missing_value" not in attrs and not always_mask
+        ):
             return raw
         mask_arr = np.zeros(raw.shape, dtype=bool)
         fill_s1: np.bytes_ | None = None
@@ -1042,12 +1044,15 @@ class _AttrObject:
         self._on_del_attr(oldname)
         self._on_set_attr(newname, val)
 
-    def __getattr__(self, name: str) -> Any:
-        if (
+    def _is_internal_or_reserved(self, name: str) -> bool:
+        return (
             (name.startswith("__") and name.endswith("__"))
             or name in self._INTERNAL_ATTRS
             or name in self._RESERVED_NAMES
-        ):
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        if self._is_internal_or_reserved(name):
             raise AttributeError(name)
         store = object.__getattribute__(self, "_attr_store")()
         if name in store:
@@ -1055,21 +1060,13 @@ class _AttrObject:
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if (
-            (name.startswith("__") and name.endswith("__"))
-            or name in self._INTERNAL_ATTRS
-            or name in self._RESERVED_NAMES
-        ):
+        if self._is_internal_or_reserved(name):
             object.__setattr__(self, name, value)
             return
         self._on_set_attr(name, value)
 
     def __delattr__(self, name: str) -> None:
-        if (
-            (name.startswith("__") and name.endswith("__"))
-            or name in self._INTERNAL_ATTRS
-            or name in self._RESERVED_NAMES
-        ):
+        if self._is_internal_or_reserved(name):
             object.__delattr__(self, name)
             return
         self._on_del_attr(name)
@@ -1475,6 +1472,14 @@ class Variable(_AttrObject):
         packed = out.astype(target_dtype)
         return packed.view(self.dtype) if target_dtype != self.dtype else packed
 
+    def _pack_scalar_or_array(
+        self, arr: np.ndarray, *, should_scale: bool, is_unsigned_attr: bool
+    ) -> Any:
+        if not should_scale:
+            return arr
+        packed = self._pack_for_write(arr, is_unsigned_attr=is_unsigned_attr)
+        return packed.item() if arr.ndim == 0 else packed
+
     def _prepare_write_value(self, value: Any) -> Any:
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
         is_udt = isinstance(spec, dict)
@@ -1488,20 +1493,19 @@ class Variable(_AttrObject):
             and self._dtype_tag != "S1"
             and ("scale_factor" in self._attrs or "add_offset" in self._attrs)
         )
+        is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
         if not np.ma.isMaskedArray(value):
             if not should_scale:
                 return value
-            is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
-            arr = np.asarray(value)
-            packed = self._pack_for_write(arr, is_unsigned_attr=is_unsigned_attr)
-            return packed.item() if arr.ndim == 0 else packed
+            return self._pack_scalar_or_array(
+                np.asarray(value), should_scale=True, is_unsigned_attr=is_unsigned_attr
+            )
         if not self._auto_mask:
-            raw_data = np.asarray(value.data)
-            if not should_scale:
-                return raw_data
-            is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
-            packed = self._pack_for_write(raw_data, is_unsigned_attr=is_unsigned_attr)
-            return packed.item() if raw_data.ndim == 0 else packed
+            return self._pack_scalar_or_array(
+                np.asarray(value.data),
+                should_scale=should_scale,
+                is_unsigned_attr=is_unsigned_attr,
+            )
         fill = self._effective_fill_value()
         mask = np.ma.getmaskarray(value)
         if is_obj_target:
@@ -1529,7 +1533,6 @@ class Variable(_AttrObject):
             if bool(np.any(mask)):
                 out[mask] = np.asarray(fill_s1, dtype="S1")
             return out
-        is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
         if is_unsigned_attr and self.dtype.kind == "i":
             raw_fill = np.asarray(fill).item()
             if isinstance(raw_fill, (int, np.integer)) and int(raw_fill) > int(np.iinfo(self.dtype).max):
@@ -1546,20 +1549,27 @@ class Variable(_AttrObject):
         if data.ndim == 0:
             if bool(mask.item()):
                 return fill_scalar
-            if should_scale:
-                return self._pack_for_write(data, is_unsigned_attr=is_unsigned_attr).item()
-            return np.asarray(data.item(), dtype=self.dtype).item()
+            return (
+                self._pack_for_write(data, is_unsigned_attr=is_unsigned_attr).item()
+                if should_scale
+                else np.asarray(data.item(), dtype=self.dtype).item()
+            )
+        has_masked = bool(np.any(mask))
+        if not has_masked:
+            return (
+                self._pack_for_write(data, is_unsigned_attr=is_unsigned_attr)
+                if should_scale
+                else np.asarray(data, dtype=self.dtype)
+            )
         out = np.empty(data.shape, dtype=self.dtype)
-        if bool(np.any(mask)):
-            out[mask] = fill_scalar
+        out[mask] = fill_scalar
         unmasked = ~mask
         if bool(np.any(unmasked)):
-            if should_scale:
-                out[unmasked] = self._pack_for_write(
-                    data[unmasked], is_unsigned_attr=is_unsigned_attr
-                )
-            else:
-                out[unmasked] = np.asarray(data[unmasked], dtype=self.dtype)
+            out[unmasked] = (
+                self._pack_for_write(data[unmasked], is_unsigned_attr=is_unsigned_attr)
+                if should_scale
+                else np.asarray(data[unmasked], dtype=self.dtype)
+            )
         return out
 
     def __setitem__(self, key: Any, value: Any) -> None:

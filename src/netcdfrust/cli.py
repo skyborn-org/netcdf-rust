@@ -32,6 +32,17 @@ def _atomic_write_text(path: str | os.PathLike[str], text: str) -> None:
         raise
 
 
+def _wants_json_output(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "json", False) or getattr(args, "format", None) == "json")
+
+
+def _handle_cli_error(args: argparse.Namespace, exc: Exception, *, exit_code: int = 2) -> int:
+    if _wants_json_output(args):
+        raise exc
+    print(f"error: {exc}", file=sys.stderr)
+    return exit_code
+
+
 def _emit_output(text: str, output_path: str | None = None, *, end: str = "\n") -> None:
     payload = text if text.endswith(end) or not end else text + end
     if output_path is not None:
@@ -404,11 +415,7 @@ def _run_diff(args: argparse.Namespace) -> int:
     except BrokenPipeError:
         raise
     except Exception as exc:
-        if args.json or args.format == "json":
-            raise
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
+        return _handle_cli_error(args, exc)
     summary_stats: dict[str, Any] | None = None
     if args.stats:
         vdiffs = report.variable_diffs
@@ -465,10 +472,7 @@ def _run_cf_check(args: argparse.Namespace) -> int:
     except BrokenPipeError:
         raise
     except Exception as exc:
-        if args.format == "json" or getattr(args, "json", False):
-            raise
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _handle_cli_error(args, exc)
 
     if args.format == "json" or getattr(args, "json", False):
         _emit_output(report.to_json(), args.output)
@@ -634,8 +638,7 @@ def _run_catalog(args: argparse.Namespace) -> int:
     except BrokenPipeError:
         raise
     except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _handle_cli_error(args, exc)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1979,6 +1982,21 @@ def _emit_tty_guarded_preview(
     sys.stderr.flush()
 
 
+def _emit_dump_result(
+    text: str,
+    args: argparse.Namespace,
+    tty_guard_cfg: DumpTtyGuardConfig | None,
+    tty_guard_total: int,
+    output_format: str,
+    *,
+    end: str = "\n",
+) -> None:
+    if tty_guard_cfg is not None:
+        _emit_tty_guarded_preview(text, tty_guard_total, tty_guard_cfg, output_format)
+    else:
+        _emit_output(text, args.output, end=end)
+
+
 def _dump_virtual_dataset(args: argparse.Namespace) -> int:
     from xml.sax.saxutils import escape, quoteattr
 
@@ -2046,11 +2064,13 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
             "attributes": {k: _json_safe(v) for k, v in global_attrs.items()},
             "variables": vars_meta,
         }
-        out_text = json.dumps(payload, indent=2)
-        if tty_guard_cfg is not None:
-            _emit_tty_guarded_preview(out_text, tty_guard_total, tty_guard_cfg, "json")
-        else:
-            _emit_output(out_text, args.output)
+        _emit_dump_result(
+            json.dumps(payload, indent=2),
+            args,
+            tty_guard_cfg,
+            tty_guard_total,
+            "json",
+        )
         return 0
 
     if args.ncml:
@@ -2074,11 +2094,14 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
                 lines.append(f'    <values>{escape(_format_cdl_scalar(entry["data"]))}</values>')
             lines.append("  </variable>")
         lines.append("</netcdf>")
-        out_text = "\n".join(lines) + "\n"
-        if tty_guard_cfg is not None:
-            _emit_tty_guarded_preview(out_text, tty_guard_total, tty_guard_cfg, "ncml")
-        else:
-            _emit_output(out_text, args.output, end="")
+        _emit_dump_result(
+            "\n".join(lines) + "\n",
+            args,
+            tty_guard_cfg,
+            tty_guard_total,
+            "ncml",
+            end="",
+        )
         return 0
 
     base_name = args.path.split("#", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "dataset"
@@ -2101,11 +2124,14 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
             if "data" in entry:
                 lines.append(f" {entry['name']} = {_format_cdl_scalar(entry['data'])} ;")
     lines.append("}")
-    out_text = "\n".join(lines) + "\n"
-    if tty_guard_cfg is not None:
-        _emit_tty_guarded_preview(out_text, tty_guard_total, tty_guard_cfg, "cdl")
-    else:
-        _emit_output(out_text, args.output, end="")
+    _emit_dump_result(
+        "\n".join(lines) + "\n",
+        args,
+        tty_guard_cfg,
+        tty_guard_total,
+        "cdl",
+        end="",
+    )
     return 0
 
 
@@ -2227,8 +2253,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     try:
         precision = _parse_precision(args.precision)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _handle_cli_error(args, exc)
 
     eff_header_only = bool(args.header_only)
     eff_coord_only = bool(args.coord_data_only or args.iso_times_coords)
@@ -2241,8 +2266,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         try:
             tty_guard_cfg = DumpTtyGuardConfig.from_args_and_env(args)
         except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
+            return _handle_cli_error(args, exc)
         tty_guard_total = _count_dump_elements(
             args.path,
             coord_only=eff_coord_only,
@@ -2272,10 +2296,9 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         security=sec,
     )
     if text is not None:
-        if tty_guard_cfg is not None:
-            _emit_tty_guarded_preview(text, tty_guard_total, tty_guard_cfg, output_format)
-        else:
-            _emit_output(text, args.output, end="")
+        _emit_dump_result(
+            text, args, tty_guard_cfg, tty_guard_total, output_format, end=""
+        )
     return 0
 
 
