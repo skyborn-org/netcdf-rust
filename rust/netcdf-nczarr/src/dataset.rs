@@ -6,7 +6,8 @@ use crate::codec::{
 use crate::dtype::{Endian, ZarrDType};
 use crate::error::{Error, Result};
 use crate::io_util::{
-    checked_div_ceil_u64, checked_product_usize, row_major_strides, unravel_index,
+    checked_div_ceil_u64, checked_product_usize, ensure_decoded_len, row_major_strides,
+    unravel_index,
 };
 use crate::key::{join_key, parse_nczarr_uri, validate_store_prefix, StoreKind};
 use crate::metadata::v2::{self, ZARRAY_KEY, ZATTRS_KEY, ZGROUP_KEY, ZMETADATA_KEY};
@@ -785,20 +786,9 @@ fn decode_full_logical_shard(
             &options.limits,
             &options.registry,
         )?;
-        if physical_buf.len() != expected_logical_bytes {
-            return Err(Error::Codec(format!(
-                "decoded shard length {} != expected {expected_logical_bytes}",
-                physical_buf.len()
-            )));
-        }
         physical_shape = prev_shape;
     }
-    if physical_buf.len() != expected_logical_bytes {
-        return Err(Error::Codec(format!(
-            "decoded shard length {} != expected {expected_logical_bytes}",
-            physical_buf.len()
-        )));
-    }
+    ensure_decoded_len("shard", physical_buf.len(), expected_logical_bytes)?;
     Ok(physical_buf)
 }
 
@@ -828,12 +818,7 @@ fn decode_v2_or_v3_chunk(
         &options.limits,
         &options.registry,
     )?;
-    if decoded.len() != expected_bytes {
-        return Err(Error::Codec(format!(
-            "decoded chunk length {} != expected {expected_bytes}",
-            decoded.len()
-        )));
-    }
+    ensure_decoded_len("chunk", decoded.len(), expected_bytes)?;
     if meta.order == ArrayOrder::F && chunk_shape_usize.len() > 1 {
         let rev_shape: Vec<usize> = chunk_shape_usize.iter().copied().rev().collect();
         let rev_perm: Vec<usize> = (0..chunk_shape_usize.len()).rev().collect();

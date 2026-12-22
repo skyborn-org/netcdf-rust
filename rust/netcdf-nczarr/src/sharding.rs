@@ -4,8 +4,8 @@ use crate::codec::{decode_pipeline, encode_pipeline, CodecLimits, CodecRegistry,
 use crate::dtype::Endian;
 use crate::error::{Error, Result};
 use crate::io_util::{
-    checked_div_ceil_u64, checked_product_usize, ravel_with_strides, read_u64_le,
-    row_major_strides, slice_range,
+    checked_div_ceil_u64, checked_product_usize, ensure_decoded_len, ravel_with_strides,
+    read_u64_le, row_major_strides, slice_range,
 };
 use crate::store::{ByteRange, ZarrStore};
 use serde_json::{json, Value};
@@ -321,12 +321,7 @@ impl ShardingConfig {
             limits,
             registry,
         )?;
-        if decoded.len() != expected_bytes {
-            return Err(Error::Codec(format!(
-                "decoded inner chunk length {} != expected {expected_bytes}",
-                decoded.len()
-            )));
-        }
+        ensure_decoded_len("inner chunk", decoded.len(), expected_bytes)?;
         Ok(decoded)
     }
 

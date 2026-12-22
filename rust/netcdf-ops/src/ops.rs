@@ -20,8 +20,8 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, check_chunk_nonzero,
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
-    extract_fill_bytes_le, format_label, h5_path, increment_coords, is_classic_format,
-    is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
+    extract_fill_bytes_le, for_each_box_row, format_label, h5_path, increment_coords,
+    is_classic_format, is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
     maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
     path_basename, read_var_all_bytes_le, read_var_slab_bytes_le, resolve_dim_path_in_ancestors,
     schema_add_variable, slice_for_box, split_parent_leaf, validate_attr_for_format,
@@ -1238,6 +1238,11 @@ fn concat_nc4(
                     continue;
                 }
                 let is_chunked = sink.chunk_shape(vidx).is_some();
+                let sink_shape = if is_chunked {
+                    Vec::new()
+                } else {
+                    sink.shape(vidx).to_vec()
+                };
                 let elem_sz = lv.var.dtype.size().unwrap_or(1) as u64;
                 stream_copy_var_slabs(
                     nc,
@@ -1256,8 +1261,10 @@ fn concat_nc4(
                         }
                         if is_chunked {
                             sink.write_slab(vidx, &origin, &slab_shape, bytes)?;
-                        } else {
-                            let sink_shape = sink.shape(vidx);
+                        } else if sink_shape.is_empty()
+                            || (origin[1..].iter().all(|&o| o == 0)
+                                && slab_shape[1..] == sink_shape[1..])
+                        {
                             let elem_off = if sink_shape.is_empty() {
                                 0
                             } else {
@@ -1270,6 +1277,35 @@ fn concat_nc4(
                                 vidx,
                                 elem_off.saturating_mul(elem_sz),
                                 bytes,
+                            )?;
+                        } else {
+                            let src_origin = vec![0u64; slab_shape.len()];
+                            for_each_box_row(
+                                &slab_shape,
+                                &src_origin,
+                                &sink_shape,
+                                &origin,
+                                &slab_shape,
+                                lv.var.dtype.size().unwrap_or(1),
+                                |s_off, d_off, row_bytes| {
+                                    let s_start = usize::try_from(s_off).map_err(|_| {
+                                        OpsError::InvalidOption(
+                                            "source row offset exceeds usize".into(),
+                                        )
+                                    })?;
+                                    let s_end =
+                                        s_start.checked_add(row_bytes).ok_or_else(|| {
+                                            OpsError::InvalidOption(
+                                                "source row end overflows usize".into(),
+                                            )
+                                        })?;
+                                    let row = bytes.get(s_start..s_end).ok_or_else(|| {
+                                        OpsError::InvalidOption(
+                                            "source row slice out of bounds".into(),
+                                        )
+                                    })?;
+                                    sink.write_contiguous_at(vidx, d_off, row)
+                                },
                             )?;
                         }
                         Ok(())

@@ -804,6 +804,64 @@ fn concat_record_heterogeneous_lengths_classic_and_nc4_recode() {
 }
 
 #[test]
+fn concat_record_contiguous_nc4_non_zero_agg_axis() {
+    let dir = TempDir::new().unwrap();
+    let p0 = dir.path().join("contig_axis1_0.nc");
+    let p1 = dir.path().join("contig_axis1_1.nc");
+    let out = dir.path().join("contig_axis1_out.nc");
+
+    let write_contig = |path: &Path, nt: u64, base: f32| -> Vec<f32> {
+        let mut b = NcFileBuilder::new();
+        let y = b.add_dimension("y", 2).unwrap();
+        let t = b.add_dimension("time", nt).unwrap();
+        let tv = b.add_variable::<f64>("time", &[t]).unwrap();
+        let v = b.add_variable::<f32>("grid", &[y, t]).unwrap();
+        let tvals: Vec<f64> = (0..nt).map(|i| base as f64 + i as f64).collect();
+        let mut vals = Vec::with_capacity((2 * nt) as usize);
+        for iy in 0..2 {
+            for it in 0..nt {
+                vals.push(base + (iy as f32) * 10.0 + it as f32);
+            }
+        }
+        b.write_variable(tv, &tvals).unwrap();
+        b.write_variable(v, &vals).unwrap();
+        b.write(
+            std::fs::File::create(path).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+        vals
+    };
+
+    let d0 = write_contig(&p0, 3, 0.0);
+    let d1 = write_contig(&p1, 4, 100.0);
+
+    concat_netcdf(
+        &[&p0, &p1],
+        &out,
+        &ConcatOptions {
+            dim: "time".into(),
+            mode: ConcatMode::Record,
+            max_mem_bytes: Some(12),
+            ..ConcatOptions::default()
+        },
+    )
+    .unwrap();
+
+    let nc = NcFile::open(&out).unwrap();
+    let arr = nc.read_variable::<f32>("grid").unwrap();
+    assert_eq!(arr.shape(), &[2, 7]);
+    let mut expected = Vec::with_capacity(14);
+    for iy in 0..2usize {
+        expected.extend_from_slice(&d0[iy * 3..(iy + 1) * 3]);
+        expected.extend_from_slice(&d1[iy * 4..(iy + 1) * 4]);
+    }
+    assert_eq!(arr.as_slice().unwrap(), expected.as_slice());
+}
+
+#[test]
 fn concat_new_dim_classic_preserves_1d_coordinate_variable() {
     let dir = TempDir::new().unwrap();
     let p0 = dir.path().join("cls_0.nc");
