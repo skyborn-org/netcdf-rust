@@ -785,7 +785,19 @@ fn decode_full_logical_shard(
             &options.limits,
             &options.registry,
         )?;
+        if physical_buf.len() != expected_logical_bytes {
+            return Err(Error::Codec(format!(
+                "decoded shard length {} != expected {expected_logical_bytes}",
+                physical_buf.len()
+            )));
+        }
         physical_shape = prev_shape;
+    }
+    if physical_buf.len() != expected_logical_bytes {
+        return Err(Error::Codec(format!(
+            "decoded shard length {} != expected {expected_logical_bytes}",
+            physical_buf.len()
+        )));
     }
     Ok(physical_buf)
 }

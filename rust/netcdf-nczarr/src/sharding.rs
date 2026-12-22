@@ -309,17 +309,25 @@ impl ShardingConfig {
                     .map_err(|_| Error::InvalidShape("inner chunk dim exceeds usize".into()))
             })
             .collect::<Result<_>>()?;
-        let expected_len = checked_product_usize(&self.chunk_shape, "inner chunk elements")?
-            .checked_mul(elem_size);
-        decode_pipeline(
+        let expected_bytes = checked_product_usize(&self.chunk_shape, "inner chunk elements")?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidShape("inner chunk byte size overflow".into()))?;
+        let decoded = decode_pipeline(
             raw_chunk,
             &self.codecs,
             &inner_shape_usize,
             elem_size,
-            expected_len,
+            Some(expected_bytes),
             limits,
             registry,
-        )
+        )?;
+        if decoded.len() != expected_bytes {
+            return Err(Error::Codec(format!(
+                "decoded inner chunk length {} != expected {expected_bytes}",
+                decoded.len()
+            )));
+        }
+        Ok(decoded)
     }
 
     /// Decode the shard index from an already-fetched, outer-codec-decoded shard buffer.

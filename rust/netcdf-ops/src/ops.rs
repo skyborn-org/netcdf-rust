@@ -342,6 +342,42 @@ fn discover_dims(root: &NcGroup) -> Vec<(String, u64, bool)> {
     dims
 }
 
+fn discover_dims_with_synthetic(
+    root: &NcGroup,
+    vars: &[LogicalVar],
+) -> (Vec<(String, u64, bool)>, BTreeSet<String>) {
+    let mut dims = discover_dims(root);
+    let mut known_dims: BTreeSet<String> = dims.iter().map(|d| d.0.clone()).collect();
+    // Register synthetic dimensions (e.g. `phony_dim_*` or `dim_*` from plain HDF5 files)
+    // that appear on variables without explicit NetCDF-4 dimension scales.
+    for lv in vars {
+        let vdims = resolve_var_dim_paths(lv, &known_dims);
+        for (dim_obj, dpath) in lv.var.dimensions().iter().zip(vdims) {
+            if known_dims.insert(dpath.clone()) {
+                dims.push((dpath, dim_obj.size, dim_obj.is_unlimited));
+            }
+        }
+    }
+    (dims, known_dims)
+}
+
+fn var_shape_in_file(nc: &NcFile, rel_path: &str) -> Result<Vec<u64>> {
+    Ok(nc.variable(rel_path)?.shape())
+}
+
+fn insert_group_and_ancestors(set: &mut BTreeSet<String>, path: &str) {
+    let mut cur = path.trim_matches('/');
+    while !cur.is_empty() {
+        if !set.insert(cur.to_string()) {
+            break;
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+}
+
 fn resolve_var_dim_paths(lv: &LogicalVar, known_dims: &BTreeSet<String>) -> Vec<String> {
     lv.var
         .dimensions()
@@ -616,8 +652,7 @@ fn concat_netcdf_inner(
     let first_h5 = first_nc.hdf5_file();
     let first_root = first_nc.root_group()?;
     let first_vars = discover_variables(first_root, None);
-    let first_dims = discover_dims(first_root);
-    let first_dim_names: BTreeSet<String> = first_dims.iter().map(|d| d.0.clone()).collect();
+    let (first_dims, first_dim_names) = discover_dims_with_synthetic(first_root, &first_vars);
     let first_var_map: BTreeMap<String, &LogicalVar> =
         first_vars.iter().map(|v| (v.rel_path.clone(), v)).collect();
 
@@ -696,8 +731,7 @@ fn concat_netcdf_inner(
         let h5 = nc.hdf5_file();
         let root = nc.root_group()?;
         let vars = discover_variables(root, None);
-        let dims = discover_dims(root);
-        let dim_names: BTreeSet<String> = dims.iter().map(|d| d.0.clone()).collect();
+        let (dims, dim_names) = discover_dims_with_synthetic(root, &vars);
         if vars.len() != first_vars.len() {
             return Err(OpsError::SchemaMismatch(format!(
                 "variable count mismatch in {}: expected {}, got {}",
@@ -1006,12 +1040,12 @@ fn concat_classic(
                 if file_idx > 0 && agg_axis.is_none() {
                     continue;
                 }
-                let shape = lv.var.shape();
+                let shape = var_shape_in_file(nc, &lv.rel_path)?;
                 if shape.contains(&0) {
                     continue;
                 }
                 stream_copy_var_slabs(
-                    &nc,
+                    nc,
                     &lv.rel_path,
                     &lv.var.dtype,
                     &shape,
@@ -1019,7 +1053,7 @@ fn concat_classic(
                     |sub_orig, sub_box, bytes| {
                         let mut out_shape = sub_box.to_vec();
                         let mut origin = sub_orig.to_vec();
-                        if opts.mode == ConcatMode::NewDim {
+                        if opts.mode == ConcatMode::NewDim && agg_axis == Some(0) {
                             out_shape.insert(0, 1);
                             origin.insert(0, agg_cursor);
                         } else if let Some(axis) = agg_axis {
@@ -1199,14 +1233,14 @@ fn concat_nc4(
                 }
 
                 // Fallback: stream decode slab bounded by max_mem_bytes and re-encode.
-                let shape = lv.var.shape();
+                let shape = var_shape_in_file(nc, &lv.rel_path)?;
                 if shape.contains(&0) {
                     continue;
                 }
                 let is_chunked = sink.chunk_shape(vidx).is_some();
                 let elem_sz = lv.var.dtype.size().unwrap_or(1) as u64;
                 stream_copy_var_slabs(
-                    &nc,
+                    nc,
                     &lv.rel_path,
                     &lv.var.dtype,
                     &shape,
@@ -1223,13 +1257,14 @@ fn concat_nc4(
                         if is_chunked {
                             sink.write_slab(vidx, &origin, &slab_shape, bytes)?;
                         } else {
-                            let elem_off = if shape.is_empty() {
+                            let sink_shape = sink.shape(vidx);
+                            let elem_off = if sink_shape.is_empty() {
                                 0
                             } else {
-                                let row_elems = shape[1..]
+                                let row_elems = sink_shape[1..]
                                     .iter()
                                     .fold(1u64, |acc, &d| acc.saturating_mul(d));
-                                sub_orig[0].saturating_mul(row_elems)
+                                origin[0].saturating_mul(row_elems)
                             };
                             sink.write_contiguous_at(
                                 vidx,
@@ -1278,8 +1313,7 @@ fn subset_netcdf_inner(
         .as_ref()
         .map(|list| list.iter().map(|g| normalize_rel_path(g)).collect());
     let all_vars = discover_variables(root, group_filter.as_ref());
-    let all_dims = discover_dims(root);
-    let known_dims: BTreeSet<String> = all_dims.iter().map(|d| d.0.clone()).collect();
+    let (all_dims, known_dims) = discover_dims_with_synthetic(root, &all_vars);
 
     let requested_vars: Option<BTreeSet<String>> = opts
         .variables
@@ -1451,6 +1485,7 @@ fn subset_netcdf_inner(
             output,
             fmt,
             root,
+            group_filter.as_ref(),
             &out_dims,
             &selected_vars,
             &known_dims,
@@ -1628,6 +1663,7 @@ fn subset_write_nc4(
     output: &Path,
     fmt: NcFormat,
     root: &NcGroup,
+    group_filter: Option<&BTreeSet<String>>,
     out_dims: &[(String, u64, bool)],
     selected_vars: &[LogicalVar],
     known_dims: &BTreeSet<String>,
@@ -1641,7 +1677,23 @@ fn subset_write_nc4(
     atomic_write_file(output, |writer| {
         let mut sink_builder = Nc4SinkBuilder::new(fmt);
         sink_builder.root_attrs = root_attrs.to_vec();
-        sink_builder.group_attrs = collect_group_attrs(root);
+        let group_attrs = collect_group_attrs(root);
+        sink_builder.group_attrs = match group_filter.filter(|f| !f.is_empty()) {
+            Some(filter) => {
+                let mut kept_groups = BTreeSet::new();
+                for gp in filter {
+                    insert_group_and_ancestors(&mut kept_groups, gp);
+                }
+                for lv in selected_vars {
+                    insert_group_and_ancestors(&mut kept_groups, &lv.group_path);
+                }
+                group_attrs
+                    .into_iter()
+                    .filter(|(gp, _)| kept_groups.contains(gp))
+                    .collect()
+            }
+            None => group_attrs,
+        };
 
         let mut dim_ids = BTreeMap::new();
         for (name, size, unlim) in out_dims {
@@ -1815,18 +1867,7 @@ fn convert_netcdf_inner(
     let h5 = nc.hdf5_file();
     let root = nc.root_group()?;
     let vars = discover_variables(root, None);
-    let mut dims = discover_dims(root);
-    let mut known_dims: BTreeSet<String> = dims.iter().map(|d| d.0.clone()).collect();
-    // Register synthetic dimensions (e.g. `phony_dim_*` from plain HDF5 files)
-    // that appear on variables without explicit NetCDF-4 dimension scales.
-    for lv in &vars {
-        let vdims = resolve_var_dim_paths(lv, &known_dims);
-        for (dim_obj, dpath) in lv.var.dimensions().iter().zip(vdims) {
-            if known_dims.insert(dpath.clone()) {
-                dims.push((dpath, dim_obj.size, dim_obj.is_unlimited));
-            }
-        }
-    }
+    let (mut dims, known_dims) = discover_dims_with_synthetic(root, &vars);
     apply_unlimited_flags(
         &mut dims,
         opts.fix_all_unlimited,
