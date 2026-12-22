@@ -494,3 +494,76 @@ def test_write_disable_fillvalue_false_and_endian_aliases(tmp_path: Path) -> Non
             {"dims": {"x": 4}, "vars": {"v": (("x",), arr)}},
             encoding={"v": {"byte_order": "native", "endian": "big"}},
         )
+
+
+def test_to_netcdf_xarray_encoding_dtypes_and_classic_append(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    nc4 = pytest.importorskip("netCDF4")
+
+    # 1. Per-variable DataArray.encoding is honored, with explicit encoding= taking precedence.
+    p_enc = tmp_path / "da_encoding.nc"
+    ds = xr.Dataset(
+        {
+            "t": ("x", np.array([273.15, np.nan, 275.15], dtype=np.float64)),
+            "f": ("x", np.array([1.0, 2.0, 3.0], dtype=np.float64)),
+        }
+    )
+    ds["t"].encoding = {"dtype": "int16", "scale_factor": 0.01, "add_offset": 273.15}
+    ds["f"].encoding = {"dtype": "float32", "zlib": True, "complevel": 2}
+    ncr.to_netcdf(ds, p_enc, encoding={"f": {"dtype": "float64"}})
+    with xr.open_dataset(p_enc, engine="netcdf4") as check:
+        assert check["t"].encoding["dtype"] == np.int16
+        assert float(check["t"].encoding["scale_factor"]) == pytest.approx(0.01)
+        assert float(check["t"].encoding["add_offset"]) == pytest.approx(273.15)
+        np.testing.assert_allclose(check["t"].values, [273.15, np.nan, 275.15], atol=0.02, equal_nan=True)
+        assert check["f"].encoding["dtype"] == np.float64
+
+    # 2. bool, |S*, <U*, object strings, datetime64, timedelta64 in NETCDF4 and NETCDF3_CLASSIC.
+    sample_vars = {
+        "flag": ("x", np.array([True, False])),
+        "fixed_b": ("x", np.array([b"abc", b"de"])),
+        "uni": ("x", np.array(["abc", "de"])),
+        "obj": ("x", np.array(["hello", "world"], dtype=object)),
+        "dt64": ("x", np.array(["2020-01-01", "2020-01-02"], dtype="datetime64[ns]")),
+        "td64": ("x", np.array([1, 2], dtype="timedelta64[D]")),
+    }
+    ds_types = xr.Dataset(sample_vars)
+    for fmt in ("NETCDF4", "NETCDF3_CLASSIC"):
+        p_fmt = tmp_path / f"types_{fmt}.nc"
+        ncr.to_netcdf(ds_types, p_fmt, format=fmt)
+        raw_bytes = ncr.to_bytes(ds_types, format=fmt)
+        assert len(raw_bytes) > 0
+        with xr.open_dataset(p_fmt, engine="netcdf4") as got:
+            assert got["flag"].dtype == bool
+            np.testing.assert_array_equal(got["flag"].values, [True, False])
+            np.testing.assert_array_equal(got["dt64"].values, ds_types["dt64"].values)
+            assert [
+                x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x)
+                for x in got["uni"].values
+            ] == ["abc", "de"]
+            assert [
+                x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x)
+                for x in got["obj"].values
+            ] == ["hello", "world"]
+            assert [bytes(x) for x in got["fixed_b"].values] == [b"abc", b"de"]
+
+    # 3. Classic/CDF-2/CDF-5 mode="a", append_dim="t" works cleanly without HDF5 magic error.
+    for fmt in ("NETCDF3_CLASSIC", "NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT_DATA"):
+        p_cls = tmp_path / f"append_{fmt}.nc"
+        ncr.to_netcdf(
+            {"t": (("t",), np.array([0.0, 1.0])), "v": (("t",), np.array([10.0, 20.0]))},
+            p_cls,
+            format=fmt,
+            unlimited_dims=["t"],
+        )
+        rep = ncr.to_netcdf(
+            {"t": (("t",), np.array([2.0, 3.0])), "v": (("t",), np.array([30.0, 40.0]))},
+            p_cls,
+            mode="a",
+            append_dim="t",
+        )
+        assert rep["appended_dim"] == "t"
+        assert rep["appended_count"] == 2
+        with nc4.Dataset(p_cls, "r") as check_cls:
+            np.testing.assert_array_equal(check_cls["t"][:], [0.0, 1.0, 2.0, 3.0])
+            np.testing.assert_array_equal(check_cls["v"][:], [10.0, 20.0, 30.0, 40.0])

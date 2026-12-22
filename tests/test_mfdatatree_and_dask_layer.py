@@ -189,3 +189,58 @@ def test_mfdatatree_chunk_normalization_and_single_file_dask_fusion(tmp_path: Pa
     for bad_spec in ({"x": 0}, {"x": -2}, 0, -2):
         with pytest.raises(ValueError, match="chunk size"):
             ncr.open_mfdatatree([p0], concat_dim="time", chunks=bad_spec, dask_fusion=True)
+
+
+def test_open_mfdataset_by_coords_non_cf_time_and_mfdatatree_s1_fusion(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("dask")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    # 1. Equal fixed dim sizes with a non-CF-time 1-D coordinate varying across files.
+    files = [tmp_path / "f0.nc", tmp_path / "f1.nc"]
+    for idx, p in enumerate(files):
+        with netCDF4.Dataset(p, "w") as ds:
+            ds.createDimension("t", 2)
+            ds.createDimension("s", 3)
+            tm = ds.createVariable("t", "f8", ("t",))
+            tm[:] = [10.0 - idx * 5.0, 11.0 - idx * 5.0]
+            c = ds.createVariable("c", "S1", ("t", "s"))
+            c[:] = np.array([list("abc"), list("def")], dtype="S1")
+
+    with (
+        xr.open_mfdataset(files, combine="by_coords", engine="netcdf4") as ref,
+        ncr.open_mfdataset(files, combine="by_coords") as got,
+    ):
+        np.testing.assert_array_equal(got["t"].values, ref["t"].values)
+        assert list(got["t"].values) == [5.0, 6.0, 10.0, 11.0]
+
+    # Ambiguous multi-coordinate variation still raises ValueError.
+    ambig = [tmp_path / "a0.nc", tmp_path / "a1.nc"]
+    for idx, p in enumerate(ambig):
+        with netCDF4.Dataset(p, "w") as ds:
+            ds.createDimension("x", 2)
+            ds.createDimension("y", 2)
+            vx = ds.createVariable("x", "f8", ("x",))
+            vy = ds.createVariable("y", "f8", ("y",))
+            vx[:] = [idx * 2.0, idx * 2.0 + 1.0]
+            vy[:] = [idx * 10.0, idx * 10.0 + 1.0]
+            v = ds.createVariable("v", "f4", ("x", "y"))
+            v[:] = np.ones((2, 2), dtype="f4")
+    with pytest.raises(ValueError, match="unique concat_dim"):
+        ncr.open_mfdataset(ambig, combine="by_coords")
+
+    # 2. open_mfdatatree(..., chunks="auto", dask_fusion=True) preserves trailing S1 char axis.
+    char_nc = tmp_path / "char_fusion.nc"
+    with netCDF4.Dataset(char_nc, "w") as ds:
+        ds.createDimension("t", 4)
+        ds.createDimension("s", 3)
+        c = ds.createVariable("c", "S1", ("t", "s"))
+        c[:] = np.array([list("abc"), list("def"), list("ghi"), list("jkl")], dtype="S1")
+
+    for spec in ("auto", {"t": "auto", "s": "auto"}, 2):
+        dt = ncr.open_mfdatatree([char_nc], chunks=spec, dask_fusion=True)
+        got_vals = [
+            x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x)
+            for x in dt["c"].compute().values
+        ]
+        assert got_vals == ["abc", "def", "ghi", "jkl"]

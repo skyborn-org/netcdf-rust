@@ -194,3 +194,102 @@ data:
 def test_malformed_cdl_raises_value_error() -> None:
     with pytest.raises(ValueError, match=r"line 2, column"):
         netcdfrust.compile_cdl("netcdf bad {\n  oops\n}")
+
+
+def test_dump_group_suppresses_root_data_and_json_cli_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shutil
+
+    nc4 = pytest.importorskip("netCDF4")
+    p = tmp_path / "grouped.nc"
+    with nc4.Dataset(p, "w") as ds:
+        ds.createDimension("lat", 2)
+        v = ds.createVariable("temp", "f4", ("lat",))
+        v[:] = [1.0, 2.0]
+        g = ds.createGroup("grp")
+        gx = g.createVariable("x", "i4", ())
+        gx[...] = 42
+
+    dumped = netcdfrust.dump_cdl(str(p), groups=["grp"])
+    assert "temp(lat)" in dumped
+    assert "temp =" not in dumped
+    assert "group: grp" in dumped
+    assert "x = 42 ;" in dumped
+
+    assert cli_main(["dump", "-g", "grp", str(p)]) == 0
+    cli_out = capsys.readouterr().out
+    assert "temp =" not in cli_out
+    assert "x = 42 ;" in cli_out
+
+    # Explicit root group "/" keeps root data.
+    dumped_root = netcdfrust.dump_cdl(str(p), groups=["/"])
+    assert "temp =" in dumped_root
+
+    ncdump_bin = shutil.which("ncdump")
+    if ncdump_bin is not None:
+        ref = subprocess.run([ncdump_bin, "-g", "grp", str(p)], capture_output=True, text=True, check=True).stdout
+        assert ("temp =" in ref) == ("temp =" in dumped)
+        assert ("x = 42" in ref) == ("x = 42" in dumped)
+
+    # JSON error output for diff --json / --format json and cf-check --format json.
+    missing_a = tmp_path / "missing_a.nc"
+    missing_b = tmp_path / "missing_b.nc"
+    for argv in (
+        ["diff", str(missing_a), str(missing_b), "--json"],
+        ["diff", str(missing_a), str(missing_b), "--format", "json"],
+        ["cf-check", str(missing_a), "--format", "json"],
+    ):
+        assert cli_main(argv) == 1
+        err_text = capsys.readouterr().err
+        err_payload = json.loads(err_text)
+        assert "error" in err_payload
+        assert err_payload["error"]["type"]
+        assert err_payload["error"]["message"]
+
+
+def test_cli_dump_interactive_tty_guard_and_full_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    nc4 = pytest.importorskip("netCDF4")
+    p = tmp_path / "large_tty.nc"
+    with nc4.Dataset(p, "w") as ds:
+        ds.createDimension("x", 120)
+        v = ds.createVariable("big", "i4", ("x",))
+        v[:] = list(range(120))
+
+    # Non-TTY (capsys) preserves full ncdump output even when element count > threshold.
+    assert cli_main(["dump", "--max-tty-elements", "10", str(p)]) == 0
+    non_tty_out = capsys.readouterr().out
+    assert "data:" in non_tty_out
+    assert "119" in non_tty_out
+
+    # Simulated interactive TTY triggers header-only guard when exceeding threshold.
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert cli_main(["dump", "--max-tty-elements", "10", str(p)]) == 0
+    tty_cap = capsys.readouterr()
+    assert "dimensions:" in tty_cap.out
+    assert "data:" not in tty_cap.out
+    assert "interactive TTY guard" in tty_cap.err
+    assert "--full-data" in tty_cap.err
+
+    # --full-data bypasses the TTY guard and emits full data.
+    assert cli_main(["dump", "--max-tty-elements", "10", "--full-data", str(p)]) == 0
+    full_cap = capsys.readouterr()
+    assert "data:" in full_cap.out
+    assert "119" in full_cap.out
+    assert full_cap.err == ""
+
+    # Env var threshold is honored when flag is omitted.
+    monkeypatch.setenv("NETCDFRUST_DUMP_MAX_TTY_ELEMENTS", "50")
+    assert cli_main(["dump", str(p)]) == 0
+    env_cap = capsys.readouterr()
+    assert "data:" not in env_cap.out
+    assert "limit=50" in env_cap.err
+
+    # -o output file bypasses TTY guard cleanly.
+    out_cdl = tmp_path / "out.cdl"
+    assert cli_main(["dump", "-o", str(out_cdl), str(p)]) == 0
+    assert "119" in out_cdl.read_text(encoding="utf-8")

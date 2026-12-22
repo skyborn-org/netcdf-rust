@@ -105,24 +105,39 @@ def _resolve_fusion_chunks(
     vdims: tuple[Any, ...],
     shape: tuple[int, ...],
     chunks: Any,
+    *,
+    dtype_tag: str | None = None,
+    concat_characters: bool = True,
 ) -> tuple[int, ...]:
+    preserve_char_axis = concat_characters and dtype_tag == "S1" and len(shape) >= 1
     if isinstance(chunks, bool):
         raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
     if isinstance(chunks, int):
-        return _normalize_chunks_tuple(shape, chunks)
+        out = _normalize_chunks_tuple(shape, chunks)
+        if preserve_char_axis and chunks > 0:
+            return (*out[:-1], max(1, shape[-1]))
+        return out
     if isinstance(chunks, dict):
         raw_tuple: list[int | None] = []
-        for d, size in zip(vdims, shape, strict=True):
+        for ax, (d, size) in enumerate(zip(vdims, shape, strict=True)):
             val = chunks.get(d, -1)
             if val == "auto":
-                raw_tuple.append(max(1, size // 2))
+                if preserve_char_axis and ax == len(shape) - 1:
+                    raw_tuple.append(-1)
+                else:
+                    raw_tuple.append(max(1, size // 2))
             else:
                 raw_tuple.append(val)
         return _normalize_chunks_tuple(shape, tuple(raw_tuple))
     if isinstance(chunks, (tuple, list)):
         return _normalize_chunks_tuple(shape, tuple(chunks))
     if chunks == "auto":
-        return _normalize_chunks_tuple(shape, max(1, shape[0] // 2)) if shape else ()
+        if not shape:
+            return ()
+        out = _normalize_chunks_tuple(shape, max(1, shape[0] // 2))
+        if preserve_char_axis:
+            return (*out[:-1], max(1, shape[-1]))
+        return out
     raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
 
 
@@ -633,6 +648,7 @@ def open_mfdatatree(
                         None,
                         combine,
                         group_path=grp_arg_det,
+                        file_indices=file_indices,
                     )
                 except ValueError:
                     resolved_dim = None
@@ -651,7 +667,13 @@ def open_mfdatatree(
             s_tuple = tuple(int(s) for s in vshape)
             if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
                 grp_arg = None if gpath == "/" else gpath.lstrip("/")
-                c_tuple = _resolve_fusion_chunks(vdims, s_tuple, chunks)
+                c_tuple = _resolve_fusion_chunks(
+                    vdims,
+                    s_tuple,
+                    chunks,
+                    dtype_tag=vdtype,
+                    concat_characters=concat_characters,
+                )
                 dask_arr, _layer = build_coalesced_dask_array(
                     path_list,
                     grp_arg,

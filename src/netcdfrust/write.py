@@ -585,6 +585,67 @@ def _normalize_lossy_compression_spec(
     return compression
 
 
+_STORAGE_ENC_KEYS: frozenset[str] = frozenset(
+    {
+        "chunks",
+        "chunksizes",
+        "zlib",
+        "zstd",
+        "bzip2",
+        "szip",
+        "blosc",
+        "complevel",
+        "blosc_clevel",
+        "shuffle",
+        "fletcher32",
+        "compression",
+        "blosc_shuffle",
+        "blocksize",
+        "szip_coding",
+        "szip_pixels_per_block",
+        "netcdf_rust_filters",
+        "endian",
+        "byte_order",
+        "contiguous",
+        "significant_digits",
+        "least_significant_digit",
+        "quantize_mode",
+    }
+)
+_CLASSIC_32_FORMATS: frozenset[str] = frozenset(
+    {"NETCDF3_CLASSIC", "CLASSIC", "NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT", "OFFSET64"}
+)
+_CLASSIC_ALL_FORMATS: frozenset[str] = _CLASSIC_32_FORMATS | frozenset(
+    {"NETCDF3_64BIT_DATA", "CDF5"}
+)
+_SPECIAL_RAW_DTYPES: frozenset[str] = frozenset(
+    {
+        "bfloat16",
+        "bf16",
+        "float16",
+        "f2",
+        "half",
+        "str",
+        "string",
+        "object",
+        "s1",
+        "char",
+        "bool",
+    }
+)
+
+
+def _merge_var_encoding(
+    var_name: str,
+    da_encoding: Mapping[str, Any] | None,
+    explicit_encoding: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(da_encoding) if da_encoding else {}
+    if explicit_encoding and var_name in explicit_encoding:
+        merged.update(explicit_encoding[var_name])
+    return merged
+
+
 def _resolve_fill_override(
     var_name: str,
     encoding: Mapping[str, Mapping[str, Any]] | None,
@@ -652,49 +713,130 @@ def _record_dim_sizes(
         dims_map[d] = size
 
 
+def _encode_cf_temporal_variable(
+    name: str,
+    vdims: tuple[str, ...],
+    values: Any,
+    vattrs: dict[str, Any],
+    var_enc: Mapping[str, Any],
+    format_norm: str,
+    np_mod: Any,
+) -> tuple[tuple[str, ...], Any, dict[str, Any]]:
+    xr_mod = importlib.import_module("xarray")
+    cf_enc = {
+        k: v
+        for k, v in var_enc.items()
+        if k not in _STORAGE_ENC_KEYS
+        and k not in {"source", "original_shape", "preferred_chunks"}
+    }
+    if cf_enc.get("_FillValue") is False:
+        cf_enc.pop("_FillValue", None)
+    var_to_encode = xr_mod.Variable(vdims, values, dict(vattrs), cf_enc)
+    encoded = xr_mod.conventions.encode_cf_variable(var_to_encode, name=name)
+    out_dims = tuple(str(d) for d in encoded.dims)
+    out_attrs = {str(k): v for k, v in encoded.attrs.items()}
+    arr = np_mod.asarray(encoded.values)
+    if (
+        format_norm in _CLASSIC_32_FORMATS
+        and arr.dtype == np_mod.dtype("int64")
+        and "dtype" not in cf_enc
+    ):
+        arr = arr.astype(np_mod.float64)
+        if "_FillValue" in out_attrs and out_attrs["_FillValue"] is not None:
+            out_attrs["_FillValue"] = np_mod.float64(out_attrs["_FillValue"])
+    return out_dims, arr, out_attrs
+
+
+def _allocate_char_dim(dims_map: dict[str, int], strlen: int) -> str:
+    base = f"string{strlen}"
+    cand = base
+    suffix = 2
+    while cand in dims_map and dims_map[cand] != strlen:
+        cand = f"{base}_{suffix}"
+        suffix += 1
+    dims_map[cand] = strlen
+    return cand
+
+
+def _encode_strings_as_s1(
+    values: Any,
+    vdims: tuple[str, ...],
+    dims_map: dict[str, int],
+    np_mod: Any,
+    *,
+    is_fixed_bytes: bool,
+) -> tuple[Any, tuple[str, ...]]:
+    if is_fixed_bytes:
+        strlen = max(1, int(values.dtype.itemsize))
+        arr_s1 = np_mod.ascontiguousarray(values).view("S1").reshape(*values.shape, strlen)
+    else:
+        encoded_bytes = [
+            b""
+            if x is None
+            else (bytes(x) if isinstance(x, (bytes, np_mod.bytes_)) else str(x).encode("utf-8"))
+            for x in values.ravel()
+        ]
+        strlen = max((len(b) for b in encoded_bytes), default=1)
+        strlen = max(1, strlen)
+        packed = np_mod.array(encoded_bytes, dtype=f"S{strlen}").reshape(values.shape)
+        arr_s1 = np_mod.ascontiguousarray(packed).view("S1").reshape(*values.shape, strlen)
+    char_dim = _allocate_char_dim(dims_map, strlen)
+    return arr_s1, (*vdims, char_dim)
+
+
 def _collect_dataset_payload(
     obj: Any,
     encoding: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    format: str = "NETCDF4",
 ) -> tuple[list[tuple[str, int]], list[dict[str, Any]], dict[str, Any]]:
     np = importlib.import_module("numpy")
 
     dims_map: dict[str, int] = {}
     global_attrs: dict[str, Any] = {}
-    raw_vars: list[tuple[str, tuple[str, ...], Any, dict[str, Any]] | None] = []
+    raw_vars: list[tuple[str, tuple[str, ...], Any, dict[str, Any], dict[str, Any]] | None] = []
 
     if hasattr(obj, "data_vars") and hasattr(obj, "coords") and hasattr(obj, "sizes"):
         dims_map = {str(k): int(v) for k, v in obj.sizes.items()}
         global_attrs = {str(k): v for k, v in getattr(obj, "attrs", {}).items()}
         for name in (*obj.coords, *obj.data_vars):
             da = obj[name]
+            vname = str(name)
             vdims = tuple(str(d) for d in da.dims)
             vattrs = {str(k): v for k, v in getattr(da, "attrs", {}).items()}
-            fill_override = _resolve_fill_override(str(name), encoding, vattrs, np)
+            var_enc = _merge_var_encoding(vname, getattr(da, "encoding", None), encoding)
+            merged_map = {vname: var_enc} if var_enc else None
+            fill_override = _resolve_fill_override(vname, merged_map, vattrs, np)
             arr = _materialize_array(
                 da.data if hasattr(da, "data") else da.values, np, fill_value=fill_override
             )
-            _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
-            raw_vars.append((str(name), vdims, arr, vattrs))
+            _record_dim_sizes(dims_map, vdims, arr.shape, vname)
+            raw_vars.append((vname, vdims, arr, vattrs, var_enc))
     elif hasattr(obj, "dims") and (hasattr(obj, "data") or hasattr(obj, "values")) and hasattr(obj, "coords"):
         vname = str(obj.name or "value")
         vdims = tuple(str(d) for d in obj.dims)
         vattrs = {str(k): v for k, v in getattr(obj, "attrs", {}).items()}
-        fill_override = _resolve_fill_override(vname, encoding, vattrs, np)
+        var_enc = _merge_var_encoding(vname, getattr(obj, "encoding", None), encoding)
+        merged_map = {vname: var_enc} if var_enc else None
+        fill_override = _resolve_fill_override(vname, merged_map, vattrs, np)
         arr = _materialize_array(
             obj.data if hasattr(obj, "data") else obj.values, np, fill_value=fill_override
         )
         _record_dim_sizes(dims_map, vdims, arr.shape, vname)
         for cname in obj.coords:
             coord = obj.coords[cname]
+            cname_s = str(cname)
             cdims = tuple(str(d) for d in coord.dims)
             cattrs = {str(k): v for k, v in getattr(coord, "attrs", {}).items()}
-            cfill = _resolve_fill_override(str(cname), encoding, cattrs, np)
+            c_enc = _merge_var_encoding(cname_s, getattr(coord, "encoding", None), encoding)
+            c_merged_map = {cname_s: c_enc} if c_enc else None
+            cfill = _resolve_fill_override(cname_s, c_merged_map, cattrs, np)
             carr = _materialize_array(
                 coord.data if hasattr(coord, "data") else coord.values, np, fill_value=cfill
             )
-            _record_dim_sizes(dims_map, cdims, carr.shape, str(cname))
-            raw_vars.append((str(cname), cdims, carr, cattrs))
-        raw_vars.append((vname, vdims, arr, vattrs))
+            _record_dim_sizes(dims_map, cdims, carr.shape, cname_s)
+            raw_vars.append((cname_s, cdims, carr, cattrs, c_enc))
+        raw_vars.append((vname, vdims, arr, vattrs, var_enc))
     elif isinstance(obj, Mapping):
         if "vars" in obj and "dims" in obj:
             dims_map = {str(k): int(v) for k, v in obj["dims"].items()}
@@ -712,22 +854,104 @@ def _collect_dataset_payload(
                 raise ValueError(
                     f"variable {name!r} entry must be (dims, data) or (dims, data, attrs)"
                 )
+            vname = str(name)
             vdims = tuple(str(d) for d in spec_dims)
             vattrs_dict = {str(k): v for k, v in dict(vattrs).items()}
-            fill_override = _resolve_fill_override(str(name), encoding, vattrs_dict, np)
+            var_enc = _merge_var_encoding(vname, None, encoding)
+            merged_map = {vname: var_enc} if var_enc else None
+            fill_override = _resolve_fill_override(vname, merged_map, vattrs_dict, np)
             arr = _materialize_array(values, np, fill_value=fill_override)
-            _record_dim_sizes(dims_map, vdims, arr.shape, str(name))
-            raw_vars.append((str(name), vdims, arr, vattrs_dict))
+            _record_dim_sizes(dims_map, vdims, arr.shape, vname)
+            raw_vars.append((vname, vdims, arr, vattrs_dict, var_enc))
     else:
         raise TypeError("obj must be an xarray Dataset/DataArray or mapping of variables")
 
+    fmt_norm = format.strip().upper()
+    supports_nc_string = fmt_norm in {"NETCDF4", "NC4"}
     vars_out: list[dict[str, Any]] = []
     for idx in range(len(raw_vars)):
         item = raw_vars[idx]
         raw_vars[idx] = None
         if item is None:
             continue
-        name, vdims, values, vattrs = item
+        name, vdims, values, vattrs, var_enc = item
+        if values.dtype.kind in {"M", "m"}:
+            vdims, values, vattrs = _encode_cf_temporal_variable(
+                name, vdims, values, vattrs, var_enc, fmt_norm, np
+            )
+        if values.dtype.kind == "b":
+            raw_dt_key = _normalize_raw_dtype(var_enc.get("dtype"), np)
+            values = values.astype(np.uint8 if raw_dt_key in {"u1", "uint8", "ubyte"} else np.int8)
+            if raw_dt_key in {"", "bool"}:
+                vattrs.setdefault("dtype", "bool")
+
+        raw_dt_key = _normalize_raw_dtype(var_enc.get("dtype"), np)
+        is_string_var = False
+        string_payload: list[str] | None = None
+        if values.dtype.kind == "S" and values.dtype.itemsize > 1:
+            if supports_nc_string and raw_dt_key in {"str", "string", "object"}:
+                is_string_var = True
+                string_payload = [
+                    x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x)
+                    for x in values.ravel()
+                ]
+            else:
+                values, vdims = _encode_strings_as_s1(
+                    values, vdims, dims_map, np, is_fixed_bytes=True
+                )
+        elif values.dtype.kind == "U" or (
+            values.dtype == object
+            and (
+                values.size == 0
+                or all(x is None or isinstance(x, (str, bytes, np.bytes_)) for x in values.ravel())
+            )
+        ):
+            if supports_nc_string and raw_dt_key not in {"s1", "char"}:
+                is_string_var = True
+                string_payload = [
+                    ""
+                    if x is None
+                    else (x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x))
+                    for x in values.ravel()
+                ]
+            else:
+                values, vdims = _encode_strings_as_s1(
+                    values, vdims, dims_map, np, is_fixed_bytes=False
+                )
+
+        if is_string_var:
+            enc_map = {name: {k: v for k, v in var_enc.items() if k != "dtype"}} if var_enc else None
+            enc = _extract_encoding(name, enc_map, np.dtype(object), np)
+            if enc["fill_disabled"]:
+                vattrs = {k: v for k, v in vattrs.items() if k != "_FillValue"}
+            vars_out.append(
+                {
+                    "name": name,
+                    "dims": list(vdims),
+                    "dtype": "string",
+                    "shape": [int(s) for s in values.shape],
+                    "data": string_payload or [],
+                    "chunksizes": enc["chunksizes"],
+                    "zlib": enc["zlib"],
+                    "deflate_level": enc["deflate_level"],
+                    "complevel": enc["complevel"],
+                    "shuffle": enc["shuffle"],
+                    "shuffle_opt": enc["shuffle_opt"],
+                    "fletcher32": enc["fletcher32"],
+                    "fletcher32_opt": enc["fletcher32_opt"],
+                    "compression": enc["compression"],
+                    "blosc_shuffle": enc["blosc_shuffle"],
+                    "blocksize": enc["blocksize"],
+                    "quantize": enc["quantize"],
+                    "fill_value_le": None,
+                    "packing": None,
+                    "byte_order": enc["byte_order"],
+                    "complex_storage": enc["complex_storage"],
+                    "attrs": vattrs,
+                }
+            )
+            continue
+
         arr = values if values.ndim == 0 else np.ascontiguousarray(values)
         del values
         if arr.dtype.name == "bfloat16" and arr.dtype.itemsize == 2:
@@ -738,16 +962,42 @@ def _collect_dataset_payload(
                 if raw_u16.ndim == 0
                 else np.ascontiguousarray(raw_u16, dtype="<u2")
             )
-            enc = _extract_encoding(name, encoding, arr.dtype, np)
+            enc_map = {name: var_enc} if var_enc else None
+            enc = _extract_encoding(name, enc_map, arr.dtype, np)
             dtype_tag = "bfloat16"
         else:
+            has_pack = (
+                bool(var_enc.get("auto_pack", False))
+                or ("scale_factor" in var_enc and var_enc["scale_factor"] is not None)
+                or ("add_offset" in var_enc and var_enc["add_offset"] is not None)
+            )
             le_dtype = arr.dtype.newbyteorder("<")
+            if (
+                not has_pack
+                and var_enc.get("dtype") is not None
+                and raw_dt_key not in _SPECIAL_RAW_DTYPES
+                and arr.dtype.kind not in {"S", "U", "O"}
+            ):
+                target_dt = np.dtype(var_enc["dtype"]).newbyteorder("<")
+                if target_dt != le_dtype:
+                    if (
+                        arr.dtype.kind == "f"
+                        and target_dt.kind in {"i", "u"}
+                        and "_FillValue" in var_enc
+                        and var_enc["_FillValue"] not in (None, False)
+                    ):
+                        nan_mask = np.isnan(arr)
+                        if bool(np.any(nan_mask)):
+                            arr = arr.copy()
+                            arr[nan_mask] = float(var_enc["_FillValue"])
+                    le_dtype = target_dt
             arr_le = (
                 arr.astype(le_dtype, copy=False)
                 if arr.ndim == 0
                 else np.ascontiguousarray(arr, dtype=le_dtype)
             )
-            enc = _extract_encoding(name, encoding, arr_le.dtype, np)
+            enc_map = {name: var_enc} if var_enc else None
+            enc = _extract_encoding(name, enc_map, arr_le.dtype, np)
             dtype_tag = enc["dtype_override"] or f"{arr_le.dtype.kind}{arr_le.dtype.itemsize}"
             if arr_le.dtype.kind == "S" and arr_le.dtype.itemsize == 1:
                 dtype_tag = "S1"
@@ -809,6 +1059,242 @@ def _normalize_region(region: Mapping[str, slice] | None) -> dict[str, tuple[int
     return out
 
 
+def _detect_classic_magic(path_str: str) -> bool:
+    if not os.path.exists(path_str):
+        return False
+    with open(path_str, "rb") as fh:
+        hdr = fh.read(4)
+    return hdr in {b"CDF\x01", b"CDF\x02", b"CDF\x05"}
+
+
+def _pack_var_in_python(var_spec: dict[str, Any], np_mod: Any) -> dict[str, Any]:
+    packing = var_spec["packing"]
+    if packing is None:
+        return var_spec
+    target_map = {
+        "byte": "i1",
+        "ubyte": "u1",
+        "short": "i2",
+        "ushort": "u2",
+        "int": "i4",
+    }
+    target_tag = target_map[packing["target_dtype"]]
+    target_dt = np_mod.dtype(target_tag).newbyteorder("<")
+    src_dt = np_mod.dtype(var_spec["dtype"]).newbyteorder("<")
+    arr = np_mod.frombuffer(bytes(var_spec["data"]), dtype=src_dt).reshape(tuple(var_spec["shape"]))
+    scale = packing["scale_factor"]
+    offset = packing["add_offset"]
+    fill_val = packing["fill_value"]
+    if fill_val is None:
+        from .compat import default_fillvals
+
+        fill_val = int(default_fillvals[target_tag])
+    if packing["auto_pack"] or (scale is None and offset is None):
+        finite = arr[np_mod.isfinite(arr)]
+        info = np_mod.iinfo(target_dt)
+        vmin = float(np_mod.min(finite)) if finite.size else 0.0
+        vmax = float(np_mod.max(finite)) if finite.size else 0.0
+        span = vmax - vmin
+        lo_i = int(info.min) + (1 if int(fill_val) == int(info.min) else 0)
+        hi_i = int(info.max) - (1 if int(fill_val) == int(info.max) else 0)
+        scale = span / float(hi_i - lo_i) if span > 0.0 else 1.0
+        offset = vmin - float(lo_i) * scale
+    scale_f = 1.0 if scale is None else float(scale)
+    offset_f = 0.0 if offset is None else float(offset)
+    nan_mask = ~np_mod.isfinite(arr)
+    packed = np_mod.rint((arr.astype(np_mod.float64) - offset_f) / scale_f)
+    if packing["allow_saturate"]:
+        info = np_mod.iinfo(target_dt)
+        packed = np_mod.clip(packed, info.min, info.max)
+    out = packed.astype(target_dt)
+    if bool(np_mod.any(nan_mask)):
+        out = out.copy()
+        out[nan_mask] = target_dt.type(fill_val)
+    attrs = dict(var_spec["attrs"])
+    attrs["scale_factor"] = scale_f
+    attrs["add_offset"] = offset_f
+    fill_le = np_mod.asarray(fill_val, dtype=target_dt).tobytes()
+    out_spec = dict(var_spec)
+    out_spec["dtype"] = target_tag
+    out_spec["data"] = out.tobytes()
+    out_spec["fill_value_le"] = fill_le
+    out_spec["packing"] = None
+    out_spec["attrs"] = attrs
+    return out_spec
+
+
+def _write_via_compat_spec(
+    dims_out: list[tuple[str, int]],
+    vars_out: list[dict[str, Any]],
+    global_attrs: dict[str, Any],
+    *,
+    format: str,
+    unlimited_dims: list[str] | None,
+    path: Any | None = None,
+    stream: Any | None = None,
+) -> bytes | dict[str, Any]:
+    np = importlib.import_module("numpy")
+    from ._netcdfrust_rs import write_nc_dataset_spec
+    from .compat import _FORMAT_ALIASES, _attr_value_and_tag, _var_attr_tuples
+
+    fmt_norm = _FORMAT_ALIASES.get(format.strip().upper())
+    if fmt_norm is None:
+        raise ValueError(f"unsupported NetCDF format {format!r}")
+    if fmt_norm != "NETCDF4":
+        raise ValueError(
+            f"variable-length string dtype requires NETCDF4, got {format!r}"
+        )
+    unlim_set = set(unlimited_dims or ())
+    spec_dims = [(dname, int(dsize), dname in unlim_set) for dname, dsize in dims_out]
+    spec_attrs = [("/", ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()]
+    spec_vars: list[dict[str, Any]] = []
+    for raw_vs in vars_out:
+        vs = _pack_var_in_python(raw_vs, np)
+        dtype_tag = vs["dtype"]
+        data_obj: Any = vs["data"] if dtype_tag == "string" else bytes(vs["data"])
+        fill_le = vs["fill_value_le"]
+        attr_tuples = _var_attr_tuples(vs["attrs"], dtype_tag, fill_le)
+        spec_vars.append(
+            {
+                "name": vs["name"],
+                "dims": vs["dims"],
+                "dtype": dtype_tag,
+                "data": data_obj,
+                "chunks": vs["chunksizes"],
+                "deflate_level": vs["deflate_level"],
+                "shuffle": vs["shuffle"],
+                "fletcher32": vs["fletcher32"],
+                "no_fill": False,
+                "fill_value_le": fill_le,
+                "quantize_digits": vs["quantize"]["precision"] if vs["quantize"] else None,
+                "quantize_mode": vs["quantize"]["mode"] if vs["quantize"] else None,
+                "compression": vs["compression"],
+                "complevel": vs["complevel"],
+                "blosc_shuffle": vs["blosc_shuffle"],
+                "blocksize": vs["blocksize"],
+                "endian": vs["byte_order"],
+                "attrs": attr_tuples,
+            }
+        )
+    spec = {
+        "format": fmt_norm,
+        "fill_mode": "fill",
+        "dims": spec_dims,
+        "attrs": spec_attrs,
+        "vars": spec_vars,
+        "groups": [],
+    }
+    if stream is not None or path is None:
+        raw = bytes(write_nc_dataset_spec(None, spec, diskless_bytes=True))
+        if stream is not None:
+            stream.write(raw)
+            return {"bytes_written": len(raw), "format": fmt_norm}
+        return raw
+    write_nc_dataset_spec(os.fspath(path), spec, diskless_bytes=False)
+    return {
+        "output_path": os.fspath(path),
+        "format": fmt_norm,
+        "windows_written": len(spec_vars),
+        "file_space_page_size": None,
+        "appended_dim": None,
+        "appended_count": 0,
+    }
+
+
+def _append_classic_dataset(
+    path_str: str,
+    vars_out: list[dict[str, Any]],
+    *,
+    append_dim: str | None,
+    region: Mapping[str, slice] | None,
+) -> dict[str, Any]:
+    if region is not None:
+        raise ValueError("region updates require NetCDF-4 format, got NetCDF-3 Classic/CDF-5")
+    np = importlib.import_module("numpy")
+    from .compat import Dataset as CompatDataset
+
+    with CompatDataset(path_str, "a") as ds:
+        if append_dim is not None:
+            if append_dim not in ds.dimensions:
+                raise ValueError(f"append_dim {append_dim!r} not found in {path_str!r}")
+            if not ds.dimensions[append_dim].isunlimited():
+                raise ValueError(f"append_dim {append_dim!r} is not unlimited in {path_str!r}")
+            old_len = len(ds.dimensions[append_dim])
+            append_count: int | None = None
+            to_write: list[tuple[str, int, Any]] = []
+            for vs in vars_out:
+                if vs["packing"] is not None:
+                    raise ValueError(
+                        f"CF packing is not supported during append_dim update for {vs['name']!r}"
+                    )
+                if append_dim not in vs["dims"]:
+                    continue
+                if vs["name"] not in ds.variables:
+                    raise KeyError(f"variable {vs['name']!r} not found in {path_str!r}")
+                axis = vs["dims"].index(append_dim)
+                count = int(vs["shape"][axis])
+                if append_count is not None and count != append_count:
+                    raise ValueError(
+                        f"variable {vs['name']!r} append length {count} does not match {append_count}"
+                    )
+                append_count = count
+                src_dt = np.dtype("S1") if vs["dtype"] == "S1" else np.dtype(vs["dtype"]).newbyteorder("<")
+                arr = np.frombuffer(bytes(vs["data"]), dtype=src_dt).reshape(tuple(vs["shape"]))
+                to_write.append((vs["name"], axis, arr))
+            if append_count is None:
+                raise ValueError(f"no input variable spans append_dim {append_dim!r}")
+            for vname, axis, arr in to_write:
+                var = ds.variables[vname]
+                var.set_auto_maskandscale(False)
+                sel = tuple(
+                    slice(old_len, old_len + append_count) if ax == axis else slice(None)
+                    for ax in range(var.ndim)
+                )
+                var[sel] = arr
+            fmt_name = ds.data_model
+            return {
+                "output_path": path_str,
+                "format": fmt_name,
+                "windows_written": len(to_write),
+                "file_space_page_size": None,
+                "appended_dim": append_dim,
+                "appended_count": append_count,
+            }
+        written = 0
+        for vs in vars_out:
+            vs_packed = _pack_var_in_python(vs, np)
+            for dname, dsize in zip(vs_packed["dims"], vs_packed["shape"], strict=True):
+                if dname not in ds.dimensions:
+                    ds.createDimension(dname, int(dsize))
+            if vs_packed["name"] in ds.variables:
+                raise ValueError(f"variable {vs_packed['name']!r} already exists in {path_str!r}")
+            src_dt = (
+                np.dtype("S1")
+                if vs_packed["dtype"] == "S1"
+                else np.dtype(vs_packed["dtype"]).newbyteorder("<")
+            )
+            arr = np.frombuffer(bytes(vs_packed["data"]), dtype=src_dt).reshape(
+                tuple(vs_packed["shape"])
+            )
+            fv = None
+            if vs_packed["fill_value_le"] is not None:
+                fv = np.frombuffer(vs_packed["fill_value_le"], dtype=src_dt).item()
+            nvar = ds.createVariable(vs_packed["name"], src_dt, tuple(vs_packed["dims"]), fill_value=fv)
+            for ak, av in vs_packed["attrs"].items():
+                if ak != "_FillValue":
+                    nvar.setncattr(ak, av)
+            nvar[...] = arr
+            written += 1
+        return {
+            "output_path": path_str,
+            "format": ds.data_model,
+            "windows_written": written,
+            "file_space_page_size": None,
+            "appended_dim": None,
+            "appended_count": 0,
+        }
+
+
 def _execute_write(
     obj: Any,
     path: Any,
@@ -827,16 +1313,43 @@ def _execute_write(
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import write_netcdf_bytes, write_netcdf_dataset
 
-    dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
+    eff_format = format
+    is_stream = _is_writable_stream(path)
+    mode_norm = mode.strip().lower()
+    if mode_norm in {"a", "append"} and not is_stream:
+        path_str = os.fspath(path)
+        if _detect_classic_magic(path_str):
+            eff_format = "NETCDF3_CLASSIC"
+
+    dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding, format=eff_format)
     history_entry = _resolve_append_history(append_history, "netcdfrust.to_netcdf")
     if history_entry is not None:
         _prepend_history_attr(global_attrs, history_entry)
-    unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
-    if _is_writable_stream(path):
+    if unlimited_dims is not None:
+        unlim: list[str] | None = [str(d) for d in unlimited_dims]
+    elif hasattr(obj, "encoding") and isinstance(getattr(obj, "encoding", None), Mapping):
+        obj_unlim = obj.encoding.get("unlimited_dims")
+        unlim = [str(d) for d in obj_unlim] if obj_unlim else None
+    else:
+        unlim = None
+
+    has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+    if is_stream:
+        if has_nc_string:
+            rep = _write_via_compat_spec(
+                dims_out,
+                vars_out,
+                global_attrs,
+                format=eff_format,
+                unlimited_dims=unlim,
+                stream=path,
+            )
+            assert isinstance(rep, dict)
+            return rep
         actual_fmt, payload = write_netcdf_bytes(
             dims_out,
             vars_out,
-            format=format,
+            format=eff_format,
             unlimited_dims=unlim,
             global_attrs=global_attrs or None,
             cloud_optimized=cloud_optimized,
@@ -845,13 +1358,39 @@ def _execute_write(
         path.write(payload)
         return {"bytes_written": len(payload), "format": actual_fmt}
 
+    path_str = os.fspath(path)
+    if mode_norm in {"a", "append"}:
+        if _detect_classic_magic(path_str):
+            return _append_classic_dataset(
+                path_str, vars_out, append_dim=append_dim, region=region
+            )
+        if not os.path.exists(path_str) and region is None and eff_format.strip().upper() in _CLASSIC_ALL_FORMATS:
+            mode = "w"
+            if append_dim is not None:
+                unlim = sorted({*(unlim or ()), append_dim})
+                append_dim = None
+
+    if has_nc_string:
+        if mode_norm in {"a", "append"}:
+            raise ValueError("incremental mode='a' is not supported for variable-length string variables in to_netcdf")
+        rep = _write_via_compat_spec(
+            dims_out,
+            vars_out,
+            global_attrs,
+            format=eff_format,
+            unlimited_dims=unlim,
+            path=path_str,
+        )
+        assert isinstance(rep, dict)
+        return rep
+
     region_bounds = _normalize_region(region)
     return write_netcdf_dataset(
-        os.fspath(path),
+        path_str,
         dims_out,
         vars_out,
         mode=mode,
-        format=format,
+        format=eff_format,
         unlimited_dims=unlim,
         append_dim=append_dim,
         region=region_bounds,
@@ -875,12 +1414,23 @@ def to_bytes(
     """Serialize a dataset directly to NetCDF bytes with zero temporary disk writes."""
     from ._netcdfrust_rs import write_netcdf_bytes
 
-    dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding)
+    dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding, format=format)
+    unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
+    if any(v["dtype"] == "string" for v in vars_out):
+        raw = _write_via_compat_spec(
+            dims_out,
+            vars_out,
+            global_attrs,
+            format=format,
+            unlimited_dims=unlim,
+        )
+        assert isinstance(raw, bytes)
+        return raw
     _actual_fmt, payload = write_netcdf_bytes(
         dims_out,
         vars_out,
         format=format,
-        unlimited_dims=[str(d) for d in unlimited_dims] if unlimited_dims is not None else None,
+        unlimited_dims=unlim,
         global_attrs=global_attrs or None,
         cloud_optimized=cloud_optimized,
         file_space_page_size=file_space_page_size,

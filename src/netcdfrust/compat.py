@@ -713,6 +713,10 @@ def _parse_indexing_key(
         key_tuple: tuple[Any, ...] = (key,)
     else:
         key_tuple = key
+    if len(shape) == 0 and (
+        key_tuple == () or key_tuple == (slice(None),) or key_tuple == (Ellipsis,)
+    ):
+        return [], None, []
     if len(key_tuple) == 1 and isinstance(key_tuple[0], (np.ndarray, list, tuple)):
         cand = np.asarray(key_tuple[0])
         if cand.dtype == np.bool_ and cand.shape == shape and len(shape) > 1:
@@ -832,6 +836,42 @@ def _resolve_valid_bound(
         return scalar
 
 
+def _normalize_s1_fill(raw_val: Any) -> np.bytes_ | None:
+    if isinstance(raw_val, (bytes, np.bytes_)):
+        raw_bytes = bytes(raw_val)
+    elif isinstance(raw_val, str):
+        raw_bytes = raw_val.encode("latin-1")
+    else:
+        return None
+    return np.bytes_(raw_bytes[:1] if raw_bytes else b"\x00")
+
+
+def _build_outer_index_tuple(
+    elems: Sequence[Any],
+    shape: tuple[int, ...],
+    scalar_axes: Sequence[int],
+) -> tuple[Any, ...]:
+    scalar_set = set(scalar_axes)
+    non_scalar_axes = [ax for ax in range(len(shape)) if ax not in scalar_set]
+    n_ns = len(non_scalar_axes)
+    outer_idx: list[Any] = []
+    ns_pos = 0
+    for ax, loc in enumerate(elems):
+        if ax in scalar_set:
+            outer_idx.append(loc)
+        else:
+            vec = (
+                loc
+                if isinstance(loc, np.ndarray)
+                else np.arange(*loc.indices(shape[ax]), dtype=np.int64)
+            )
+            shape_vec = [1] * n_ns
+            shape_vec[ns_pos] = int(vec.size)
+            outer_idx.append(vec.reshape(shape_vec))
+            ns_pos += 1
+    return tuple(outer_idx)
+
+
 def _apply_mask_and_scale(
     raw: np.ndarray,
     dtype_tag: str,
@@ -841,7 +881,30 @@ def _apply_mask_and_scale(
     auto_scale: bool,
     always_mask: bool,
 ) -> Any:
-    if dtype_tag in {"S1", "object"}:
+    if dtype_tag in {"object", "string"}:
+        return raw
+    if dtype_tag == "S1":
+        if not auto_mask:
+            return raw
+        mask_arr = np.zeros(raw.shape, dtype=bool)
+        fill_s1: np.bytes_ | None = None
+        if "_FillValue" in attrs:
+            fill_s1 = _normalize_s1_fill(attrs["_FillValue"])
+            if fill_s1 is not None:
+                mask_arr |= raw == fill_s1
+        if "missing_value" in attrs:
+            for mv in np.atleast_1d(np.asarray(attrs["missing_value"])):
+                mv_s1 = _normalize_s1_fill(mv)
+                if mv_s1 is not None:
+                    mask_arr |= raw == mv_s1
+        if mask_arr.any() or always_mask:
+            if raw.ndim == 0 and bool(mask_arr.item()):
+                return np.ma.masked
+            return np.ma.MaskedArray(
+                raw,
+                mask=mask_arr,
+                fill_value=fill_s1 if fill_s1 is not None else np.bytes_(b"\x00"),
+            )
         return raw
     is_unsigned_attr = str(attrs.get("_Unsigned", "")).strip().lower() == "true"
     working = raw
@@ -864,7 +927,7 @@ def _apply_mask_and_scale(
                 mask_arr |= np.isnan(working)
             else:
                 mask_arr |= working == fv_cast
-        elif not is_unsigned_attr and dtype_tag in default_fillvals and dtype_tag not in {"i1", "S1"}:
+        elif not is_unsigned_attr and dtype_tag in default_fillvals and dtype_tag != "S1":
             fill_val = default_fillvals[dtype_tag]
             fv_cast = np.asarray(fill_val, dtype=working.dtype).item()
             mask_arr |= working == fv_cast
@@ -919,10 +982,14 @@ def _apply_mask_and_scale(
         if "add_offset" in attrs:
             out = out + target_dt.type(np.asarray(attrs["add_offset"]).item())
         if mask is not None:
+            if out.ndim == 0 and bool(mask.item()):
+                return np.ma.masked
             return np.ma.MaskedArray(out, mask=mask, fill_value=fill_val if fill_val is not None else default_fillvals.get(f"{out.dtype.kind}{out.dtype.itemsize}"))
         return out
 
     if mask is not None:
+        if working.ndim == 0 and bool(mask.item()):
+            return np.ma.masked
         return np.ma.MaskedArray(working, mask=mask, fill_value=fill_val)
     return working
 
@@ -931,6 +998,7 @@ class _AttrObject:
     """Shared dynamic attribute and ``*ncattr*`` accessors for groups and variables."""
 
     _RESERVED_NAMES: frozenset[str] = frozenset()
+    _INTERNAL_ATTRS: frozenset[str] = frozenset()
 
     def _attr_store(self) -> dict[str, Any]:
         raise NotImplementedError
@@ -975,7 +1043,11 @@ class _AttrObject:
         self._on_set_attr(newname, val)
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("_"):
+        if (
+            (name.startswith("__") and name.endswith("__"))
+            or name in self._INTERNAL_ATTRS
+            or name in self._RESERVED_NAMES
+        ):
             raise AttributeError(name)
         store = object.__getattribute__(self, "_attr_store")()
         if name in store:
@@ -983,13 +1055,21 @@ class _AttrObject:
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name.startswith("_") or name in self._RESERVED_NAMES:
+        if (
+            (name.startswith("__") and name.endswith("__"))
+            or name in self._INTERNAL_ATTRS
+            or name in self._RESERVED_NAMES
+        ):
             object.__setattr__(self, name, value)
             return
         self._on_set_attr(name, value)
 
     def __delattr__(self, name: str) -> None:
-        if name.startswith("_") or name in self._RESERVED_NAMES:
+        if (
+            (name.startswith("__") and name.endswith("__"))
+            or name in self._INTERNAL_ATTRS
+            or name in self._RESERVED_NAMES
+        ):
             object.__delattr__(self, name)
             return
         self._on_del_attr(name)
@@ -999,7 +1079,20 @@ class Variable(_AttrObject):
     """``netCDF4``-compatible variable supporting auto-mask/scale, fancy indexing, and writes."""
 
     _RESERVED_NAMES = frozenset(
-        {"name", "dimensions", "dtype", "datatype", "_group"}
+        {"name", "dimensions", "dtype", "datatype"}
+    )
+    _INTERNAL_ATTRS = frozenset(
+        {
+            "_group",
+            "_attrs",
+            "_dtype_tag",
+            "_storage",
+            "_write_spec",
+            "_staged_data",
+            "_auto_mask",
+            "_auto_scale",
+            "_always_mask",
+        }
     )
 
     def __init__(
@@ -1215,11 +1308,39 @@ class Variable(_AttrObject):
     def assignValue(self, val: Any) -> None:
         self[...] = val
 
+    def _staged_index(
+        self, key: Any, cur_shape: tuple[int, ...]
+    ) -> tuple[Any, bool]:
+        if len(cur_shape) == 0:
+            if (
+                key is Ellipsis
+                or (isinstance(key, tuple) and len(key) == 0)
+                or (isinstance(key, slice) and key == slice(None))
+            ):
+                return ((), False)
+            _parse_indexing_key(key, cur_shape)
+            return ((), False)
+        normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape)
+        if bool_full is not None:
+            return (bool_full, True)
+        for ax, elem in enumerate(normalized):
+            if isinstance(elem, np.ndarray):
+                dim_len = cur_shape[ax]
+                if bool(np.any(elem < 0)) or bool(np.any(elem >= dim_len)):
+                    raise IndexError(
+                        f"fancy index out of bounds for axis {ax} with size {dim_len}"
+                    )
+        has_fancy = any(isinstance(e, np.ndarray) for e in normalized)
+        if not has_fancy:
+            return (tuple(normalized), False)
+        return (_build_outer_index_tuple(normalized, cur_shape, scalar_axes), True)
+
     def _read_raw(self, key: Any) -> np.ndarray:
         root = self._group._root()
         cur_shape = self.shape
         if self._staged_data is not None:
-            return np.asarray(self._staged_data[key])
+            staged_key, _ = self._staged_index(key, self._staged_data.shape)
+            return np.asarray(self._staged_data[staged_key])
         if root._handle is None and root._editor is not None:
             return root._with_read_handle(lambda h: self._read_raw_from_handle(h, key, cur_shape))
         handle = root._handle
@@ -1338,15 +1459,50 @@ class Variable(_AttrObject):
             return "" if spec == "string" else None
         return default_fillvals.get(self._dtype_tag, 0)
 
+    def _pack_for_write(self, arr: np.ndarray, *, is_unsigned_attr: bool) -> np.ndarray:
+        out = np.asarray(arr, dtype=np.float64)
+        if "add_offset" in self._attrs:
+            out = out - float(np.asarray(self._attrs["add_offset"]).item())
+        if "scale_factor" in self._attrs:
+            out = out / float(np.asarray(self._attrs["scale_factor"]).item())
+        target_dtype = (
+            np.dtype(f"u{self.dtype.itemsize}")
+            if is_unsigned_attr and self.dtype.kind == "i"
+            else self.dtype
+        )
+        if target_dtype.kind in {"i", "u"}:
+            out = np.rint(out)
+        packed = out.astype(target_dtype)
+        return packed.view(self.dtype) if target_dtype != self.dtype else packed
+
     def _prepare_write_value(self, value: Any) -> Any:
-        if not np.ma.isMaskedArray(value):
-            return value
-        if not self._auto_mask:
-            return np.asarray(value.data)
-        fill = self._effective_fill_value()
+        spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
+        is_udt = isinstance(spec, dict)
         is_obj_target = self._dtype_tag == "string" or (
             self._dtype_tag == "object" and self.dtype == np.dtype(object)
         )
+        should_scale = (
+            self._auto_scale
+            and not is_udt
+            and not is_obj_target
+            and self._dtype_tag != "S1"
+            and ("scale_factor" in self._attrs or "add_offset" in self._attrs)
+        )
+        if not np.ma.isMaskedArray(value):
+            if not should_scale:
+                return value
+            is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
+            arr = np.asarray(value)
+            packed = self._pack_for_write(arr, is_unsigned_attr=is_unsigned_attr)
+            return packed.item() if arr.ndim == 0 else packed
+        if not self._auto_mask:
+            raw_data = np.asarray(value.data)
+            if not should_scale:
+                return raw_data
+            is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
+            packed = self._pack_for_write(raw_data, is_unsigned_attr=is_unsigned_attr)
+            return packed.item() if raw_data.ndim == 0 else packed
+        fill = self._effective_fill_value()
         mask = np.ma.getmaskarray(value)
         if is_obj_target:
             if value is np.ma.masked:
@@ -1388,13 +1544,22 @@ class Variable(_AttrObject):
             return fill_scalar
         data = np.asarray(value.data)
         if data.ndim == 0:
-            return fill_scalar if bool(mask.item()) else np.asarray(data.item(), dtype=self.dtype).item()
+            if bool(mask.item()):
+                return fill_scalar
+            if should_scale:
+                return self._pack_for_write(data, is_unsigned_attr=is_unsigned_attr).item()
+            return np.asarray(data.item(), dtype=self.dtype).item()
         out = np.empty(data.shape, dtype=self.dtype)
         if bool(np.any(mask)):
             out[mask] = fill_scalar
         unmasked = ~mask
         if bool(np.any(unmasked)):
-            out[unmasked] = np.asarray(data[unmasked], dtype=self.dtype)
+            if should_scale:
+                out[unmasked] = self._pack_for_write(
+                    data[unmasked], is_unsigned_attr=is_unsigned_attr
+                )
+            else:
+                out[unmasked] = np.asarray(data[unmasked], dtype=self.dtype)
         return out
 
     def __setitem__(self, key: Any, value: Any) -> None:
@@ -1460,12 +1625,19 @@ class Variable(_AttrObject):
                         dim = self._group._lookup_dimension(self.dimensions[ax])
                         if size > dim.size:
                             self._sync_sibling_staged_for_dim(dim, size)
+        staged_key, is_fancy_copy = self._staged_index(key, self._staged_data.shape)
         if is_compound and isinstance(value, Mapping):
-            target_slot = self._staged_data[key]
-            for fname, fval in value.items():
-                target_slot[fname] = fval
+            if is_fancy_copy:
+                cur_slot = self._staged_data[staged_key].copy()
+                for fname, fval in value.items():
+                    cur_slot[fname] = fval
+                self._staged_data[staged_key] = cur_slot
+            else:
+                target_slot = self._staged_data[staged_key]
+                for fname, fval in value.items():
+                    target_slot[fname] = fval
         else:
-            self._staged_data[key] = value
+            self._staged_data[staged_key] = value
         root._dirty = True
 
     def _build_object_payload_array(
@@ -1798,25 +1970,9 @@ class Variable(_AttrObject):
         if needs_rmw:
             has_fancy = any(isinstance(e, np.ndarray) for e in local_elems)
             if has_fancy:
-                # Build orthogonal/outer index tuple matching Variable.__getitem__
-                # and netCDF4-python semantics (avoids NumPy fancy-axis hoisting).
-                outer_idx: list[Any] = []
-                n_ns = len(non_scalar_axes)
-                ns_pos = 0
-                for ax, loc in enumerate(local_elems):
-                    if ax in scalar_set:
-                        outer_idx.append(0)
-                    else:
-                        vec = (
-                            loc
-                            if isinstance(loc, np.ndarray)
-                            else np.arange(*loc.indices(slab_shape[ax]), dtype=np.int64)
-                        )
-                        shape_vec = [1] * n_ns
-                        shape_vec[ns_pos] = int(vec.size)
-                        outer_idx.append(vec.reshape(shape_vec))
-                        ns_pos += 1
-                local_key: tuple[Any, ...] = tuple(outer_idx)
+                local_key = _build_outer_index_tuple(
+                    local_elems, tuple(slab_shape), scalar_axes
+                )
             else:
                 local_key = tuple(local_elems)
             self._write_inplace_rmw(
@@ -1879,6 +2035,7 @@ class Group(_AttrObject):
             "file_format",
         }
     )
+    _INTERNAL_ATTRS = frozenset({"_attrs", "_auto_mask", "_auto_scale", "_always_mask"})
 
     def __init__(self, parent: Group | None, name: str, path: str) -> None:
         object.__setattr__(self, "_attrs", {})
@@ -2463,6 +2620,30 @@ class Group(_AttrObject):
 class Dataset(Group):
     """Drop-in ``netCDF4.Dataset`` backed by pure-Rust reader, writer, and in-place editor."""
 
+    _INTERNAL_ATTRS = Group._INTERNAL_ATTRS | frozenset(
+        {
+            "_filename",
+            "_mode",
+            "_format",
+            "_diskless",
+            "_persist",
+            "_phony_dims",
+            "_filter_registry",
+            "_chunk_cache_bytes",
+            "_chunk_cache_slots",
+            "_lossy_metadata",
+            "_security",
+            "_append_history_entry",
+            "_history_applied",
+            "_handle",
+            "_editor",
+            "_closed",
+            "_dirty",
+            "_fill_mode",
+            "_memory_bytes",
+        }
+    )
+
     def __init__(
         self,
         filename: Any,
@@ -2774,6 +2955,7 @@ class MFDataset(_AttrObject):
     """``netCDF4.MFDataset`` backed by parallel Rust ``MfNcStore`` scanning."""
 
     _RESERVED_NAMES = frozenset({"dimensions", "variables", "data_model"})
+    _INTERNAL_ATTRS = frozenset({"_store", "_attrs", "_format", "_auto_mask", "_auto_scale", "_always_mask"})
 
     def __init__(
         self,
