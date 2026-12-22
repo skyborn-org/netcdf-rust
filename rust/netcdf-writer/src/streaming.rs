@@ -812,54 +812,38 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             .var_ids
             .get(var.0)
             .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
-        let is_chunked = n.var_chunked.get(var.0).copied().unwrap_or(false);
-        let windows = if is_chunked {
+        validate_nc4_slab_bounds(n, var, origin, shape, native_le_bytes.len())?;
+        if shape.contains(&0) {
+            return Ok(0);
+        }
+        let elem_size = n.var_dtypes[var.0].size()?;
+        let is_chunked = n.var_chunked[var.0];
+        let mut owned_bytes = prepare_nc4_slab_bytes(n, var.0, origin, shape, native_le_bytes)?;
+        let bytes: &[u8] = owned_bytes.as_deref().unwrap_or(native_le_bytes);
+        let result = if is_chunked {
             n.writer
-                .write_slab_with_session(ds_id, origin, shape, native_le_bytes, session)
-                .map_err(hdf5_error_to_unsupported)?
+                .write_slab_with_session(ds_id, origin, shape, bytes, session)
+                .map_err(hdf5_error_to_unsupported)
         } else {
-            let elem_size = n.var_dtypes[var.0].size()?;
-            let expected = require_usize(
-                checked_mul_u64(
-                    checked_shape_elements(shape, "contiguous slab elements")?,
-                    u64::try_from(elem_size).unwrap_or(0),
-                    "contiguous slab bytes",
-                )?,
-                "contiguous slab bytes",
-            )?;
-            if native_le_bytes.len() != expected {
-                return Err(Error::DataLengthMismatch {
-                    expected,
-                    actual: native_le_bytes.len(),
-                });
-            }
-            let total_offset = if origin.iter().all(|&o| o == 0) {
-                0u64
-            } else {
-                let dims = &n.var_dims[var.0];
-                let var_shape: Vec<u64> = dims.iter().map(|d| n.dim_extents[d.0]).collect();
-                let strides = row_major_strides(&var_shape, "contiguous slab stride")?;
-                let elem_off = origin
-                    .iter()
-                    .zip(&strides)
-                    .try_fold(0u64, |acc, (&o, &s)| {
-                        checked_add(
-                            acc,
-                            checked_mul_u64(o, s, "contiguous origin stride")?,
-                            "contiguous origin offset",
-                        )
-                    })?;
-                checked_mul_u64(
-                    elem_off,
-                    u64::try_from(elem_size).unwrap_or(0),
-                    "contiguous byte offset",
-                )?
-            };
-            n.writer
-                .write_contiguous_at(ds_id, total_offset, native_le_bytes)
-                .map_err(hdf5_error_to_unsupported)?;
-            1
+            let full_shape: Vec<u64> = n.var_dims[var.0]
+                .iter()
+                .map(|did| n.dim_extents[did.0])
+                .collect();
+            write_nc4_contiguous_slab(
+                &mut n.writer,
+                ds_id,
+                elem_size,
+                &full_shape,
+                origin,
+                shape,
+                bytes,
+            )
+            .map(|()| 1)
         };
+        if let Some(buf) = owned_bytes.take() {
+            n.encode_scratch = buf;
+        }
+        let windows = result?;
         sync_nc4_dim_extents_from_dataset(n, var.0, ds_id)?;
         Ok(windows)
     }
@@ -1320,6 +1304,13 @@ fn classic_write_slab_raw<W: Write + Seek>(
             actual: raw_bytes.len() / elem_size.max(1),
         });
     }
+    let start_axis = usize::from(pv.is_record);
+    if pv.is_record {
+        let _ = checked_add(origin[0], shape[0], "record end")?;
+    }
+    for (d, &did) in pv.def.dim_ids.iter().enumerate().skip(start_axis) {
+        check_slab_axis_bound(d, origin[d], shape[d], state.dim_sizes[did.0].0)?;
+    }
     if expected_elems == 0 {
         return Ok(());
     }
@@ -1338,17 +1329,6 @@ fn classic_write_slab_raw<W: Write + Seek>(
             .skip(1)
             .map(|did| state.dim_sizes[did.0].0)
             .collect();
-        for d in 0..trailing_dims.len() {
-            let end = checked_add(origin[d + 1], shape[d + 1], "slab end")?;
-            if end > trailing_dims[d] {
-                return Err(Error::InvalidDefinition(format!(
-                    "slab range {}..{end} exceeds dimension {} size {}",
-                    origin[d + 1],
-                    d + 1,
-                    trailing_dims[d]
-                )));
-            }
-        }
         let slab_rec_elems = require_usize(
             checked_shape_elements(&shape[1..], "record slab elems")?,
             "record slab elems",
@@ -1492,6 +1472,16 @@ fn classic_write_slab_raw<W: Write + Seek>(
     Ok(())
 }
 
+fn check_slab_axis_bound(d: usize, origin: u64, len: u64, dim_size: u64) -> Result<()> {
+    let end = checked_add(origin, len, "slab end")?;
+    if end > dim_size {
+        return Err(Error::InvalidDefinition(format!(
+            "slab range {origin}..{end} exceeds dimension {d} size {dim_size}"
+        )));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal classic strided row writer"
@@ -1510,13 +1500,7 @@ fn write_strided_rows_raw_be<W: Write + Seek>(
 ) -> Result<()> {
     let rank = full_shape.len();
     for d in 0..rank {
-        let end = checked_add(origin[d], slab_shape[d], "slab end")?;
-        if end > full_shape[d] {
-            return Err(Error::InvalidDefinition(format!(
-                "slab range {}..{end} exceeds dimension {d} size {}",
-                origin[d], full_shape[d]
-            )));
-        }
+        check_slab_axis_bound(d, origin[d], slab_shape[d], full_shape[d])?;
     }
     if rank == 0 {
         sink.seek(SeekFrom::Start(base_addr))?;
@@ -1953,6 +1937,143 @@ fn nc4_write_slab<W: Write + Seek, T: NcWriteType>(
 }
 
 #[cfg(feature = "netcdf4")]
+fn validate_nc4_slab_bounds<W: Write + Seek>(
+    state: &Nc4StreamingState<W>,
+    var: VariableId,
+    origin: &[u64],
+    shape: &[u64],
+    byte_len: usize,
+) -> Result<()> {
+    let var_dims = state
+        .var_dims
+        .get(var.0)
+        .ok_or_else(|| Error::InvalidDefinition("invalid variable handle".into()))?;
+    let var_dtype = &state.var_dtypes[var.0];
+    let elem_size = var_dtype.size()?;
+    let rank = var_dims.len();
+    validate_stream_slab_bounds(origin, shape, rank, elem_size, byte_len)?;
+    let is_chunked = state.var_chunked[var.0];
+    for (d, &did) in var_dims.iter().enumerate() {
+        if !is_chunked || !state.dim_is_unlimited[did.0] {
+            check_slab_axis_bound(d, origin[d], shape[d], state.dim_extents[did.0])?;
+        } else {
+            let _ = checked_add(origin[d], shape[d], "slab end")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+fn prepare_nc4_slab_bytes<W: Write + Seek>(
+    state: &mut Nc4StreamingState<W>,
+    var_idx: usize,
+    origin: &[u64],
+    shape: &[u64],
+    le_bytes: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let var_dtype = &state.var_dtypes[var_idx];
+    let elem_size = var_dtype.size()?;
+    let qstate = state.var_quantize.get(var_idx).and_then(|q| q.as_ref());
+    let byte_order = state
+        .var_byte_orders
+        .get(var_idx)
+        .copied()
+        .unwrap_or(H5ByteOrder::LittleEndian);
+    if let Some(q) = qstate {
+        let mut buf = std::mem::take(&mut state.encode_scratch);
+        buf.clear();
+        buf.extend_from_slice(le_bytes);
+        let qres = quantize_stream_slab(
+            var_dtype,
+            q,
+            &mut buf,
+            elem_size,
+            &state.var_dims[var_idx],
+            &state.dim_extents,
+            origin,
+            shape,
+        )
+        .and_then(|()| maybe_swap_to_order(var_dtype, byte_order, &mut buf));
+        if let Err(err) = qres {
+            state.encode_scratch = buf;
+            return Err(err);
+        }
+        Ok(Some(buf))
+    } else if byte_order == H5ByteOrder::BigEndian && crate::dtype_needs_endian_swap(var_dtype) {
+        let mut buf = std::mem::take(&mut state.encode_scratch);
+        if let Err(err) = copy_swap_le_to_order_into(var_dtype, byte_order, le_bytes, &mut buf) {
+            state.encode_scratch = buf;
+            return Err(err);
+        }
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+fn write_nc4_contiguous_slab<W: Write + Seek>(
+    writer: &mut StreamingHdf5Writer<W>,
+    ds_id: hdf5_writer::StreamingDatasetId,
+    elem_size: usize,
+    full_shape: &[u64],
+    origin: &[u64],
+    shape: &[u64],
+    bytes: &[u8],
+) -> Result<()> {
+    let rank = full_shape.len();
+    if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
+        return writer
+            .write_contiguous_at(ds_id, 0, bytes)
+            .map_err(hdf5_error_to_unsupported);
+    }
+    let elem_u64 = u64::try_from(elem_size)
+        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+    let dst_strides = row_major_strides(full_shape, "nc4 contig dst stride")?;
+    let src_strides = row_major_strides(shape, "nc4 contig src stride")?;
+    let row_bytes = require_usize(
+        checked_mul_u64(shape[rank - 1], elem_u64, "row bytes")?,
+        "row bytes",
+    )?;
+    let outer = require_usize(
+        checked_shape_elements(&shape[..rank - 1], "outer rows")?,
+        "outer rows",
+    )?;
+    let mut coords = vec![0u64; rank - 1];
+    for row_idx in 0..outer {
+        let mut src_elem = 0u64;
+        let mut dst_elem = origin[rank - 1];
+        for d in 0..rank - 1 {
+            src_elem = checked_add(
+                src_elem,
+                checked_mul_u64(coords[d], src_strides[d], "src off")?,
+                "src off",
+            )?;
+            dst_elem = checked_add(
+                dst_elem,
+                checked_mul_u64(origin[d] + coords[d], dst_strides[d], "dst off")?,
+                "dst off",
+            )?;
+        }
+        let src_byte = require_usize(checked_mul_u64(src_elem, elem_u64, "src byte")?, "src byte")?;
+        let dst_byte = checked_mul_u64(dst_elem, elem_u64, "dst byte")?;
+        writer
+            .write_contiguous_at(ds_id, dst_byte, &bytes[src_byte..src_byte + row_bytes])
+            .map_err(hdf5_error_to_unsupported)?;
+        if row_idx + 1 < outer {
+            for d in (0..rank - 1).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
 fn nc4_write_slab_bytes<W: Write + Seek>(
     state: &mut Nc4StreamingState<W>,
     var: VariableId,
@@ -1971,65 +2092,14 @@ fn nc4_write_slab_bytes<W: Write + Seek>(
             actual: format!("{dtype:?}"),
         });
     }
-    let ds_id = state.var_ids[var.0];
-    let elem_size = var_dtype.size()?;
-    let rank = state.var_dims[var.0].len();
-    let expected_elems = require_usize(
-        checked_shape_elements(shape, "slab element count")?,
-        "slab element count",
-    )?;
-    let expected_bytes = checked_mul_usize(expected_elems, elem_size, "slab byte size")?;
-    if le_bytes.len() != expected_bytes {
-        return Err(Error::DataLengthMismatch {
-            expected: expected_elems,
-            actual: le_bytes.len() / elem_size.max(1),
-        });
+    validate_nc4_slab_bounds(state, var, origin, shape, le_bytes.len())?;
+    if shape.contains(&0) {
+        return Ok(());
     }
-    let mut owned_bytes = None;
-    let qstate = state.var_quantize.get(var.0).and_then(|q| q.as_ref());
-    let byte_order = state
-        .var_byte_orders
-        .get(var.0)
-        .copied()
-        .unwrap_or(H5ByteOrder::LittleEndian);
-    let bytes: &[u8] = if qstate.is_some() {
-        let mut buf = std::mem::take(&mut state.encode_scratch);
-        buf.clear();
-        buf.extend_from_slice(le_bytes);
-        let qres = if let Some(q) = qstate {
-            validate_stream_slab_bounds(origin, shape, rank, elem_size, buf.len()).and_then(|()| {
-                quantize_stream_slab(
-                    var_dtype,
-                    q,
-                    &mut buf,
-                    elem_size,
-                    &state.var_dims[var.0],
-                    &state.dim_extents,
-                    origin,
-                    shape,
-                )
-            })
-        } else {
-            Ok(())
-        }
-        .and_then(|()| maybe_swap_to_order(var_dtype, byte_order, &mut buf));
-        if let Err(err) = qres {
-            state.encode_scratch = buf;
-            return Err(err);
-        }
-        owned_bytes = Some(buf);
-        owned_bytes.as_deref().unwrap_or(&[])
-    } else if byte_order == H5ByteOrder::BigEndian && crate::dtype_needs_endian_swap(var_dtype) {
-        let mut buf = std::mem::take(&mut state.encode_scratch);
-        if let Err(err) = copy_swap_le_to_order_into(var_dtype, byte_order, le_bytes, &mut buf) {
-            state.encode_scratch = buf;
-            return Err(err);
-        }
-        owned_bytes = Some(buf);
-        owned_bytes.as_deref().unwrap_or(&[])
-    } else {
-        le_bytes
-    };
+    let ds_id = state.var_ids[var.0];
+    let elem_size = state.var_dtypes[var.0].size()?;
+    let mut owned_bytes = prepare_nc4_slab_bytes(state, var.0, origin, shape, le_bytes)?;
+    let bytes: &[u8] = owned_bytes.as_deref().unwrap_or(le_bytes);
 
     let result = if state.var_chunked[var.0] {
         state
@@ -2042,67 +2112,17 @@ fn nc4_write_slab_bytes<W: Write + Seek>(
             .iter()
             .map(|did| state.dim_extents[did.0])
             .collect();
-        let rank = full_shape.len();
-        if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
-            state
-                .writer
-                .write_contiguous_at(ds_id, 0, bytes)
-                .map_err(hdf5_error_to_unsupported)
-        } else {
-            let elem_u64 = u64::try_from(elem_size)
-                .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
-            let dst_strides = row_major_strides(&full_shape, "nc4 contig dst stride")?;
-            let src_strides = row_major_strides(shape, "nc4 contig src stride")?;
-            let row_bytes = require_usize(
-                checked_mul_u64(shape[rank - 1], elem_u64, "row bytes")?,
-                "row bytes",
-            )?;
-            let outer = require_usize(
-                checked_shape_elements(&shape[..rank - 1], "outer rows")?,
-                "outer rows",
-            )?;
-            let mut coords = vec![0u64; rank - 1];
-            let mut loop_res = Ok(());
-            for row_idx in 0..outer {
-                let mut src_elem = 0u64;
-                let mut dst_elem = origin[rank - 1];
-                for d in 0..rank - 1 {
-                    src_elem = checked_add(
-                        src_elem,
-                        checked_mul_u64(coords[d], src_strides[d], "src off")?,
-                        "src off",
-                    )?;
-                    dst_elem = checked_add(
-                        dst_elem,
-                        checked_mul_u64(origin[d] + coords[d], dst_strides[d], "dst off")?,
-                        "dst off",
-                    )?;
-                }
-                let src_byte =
-                    require_usize(checked_mul_u64(src_elem, elem_u64, "src byte")?, "src byte")?;
-                let dst_byte = checked_mul_u64(dst_elem, elem_u64, "dst byte")?;
-                if let Err(err) = state
-                    .writer
-                    .write_contiguous_at(ds_id, dst_byte, &bytes[src_byte..src_byte + row_bytes])
-                    .map_err(hdf5_error_to_unsupported)
-                {
-                    loop_res = Err(err);
-                    break;
-                }
-                if row_idx + 1 < outer {
-                    for d in (0..rank - 1).rev() {
-                        coords[d] += 1;
-                        if coords[d] < shape[d] {
-                            break;
-                        }
-                        coords[d] = 0;
-                    }
-                }
-            }
-            loop_res
-        }
+        write_nc4_contiguous_slab(
+            &mut state.writer,
+            ds_id,
+            elem_size,
+            &full_shape,
+            origin,
+            shape,
+            bytes,
+        )
     };
-    if let Some(buf) = owned_bytes {
+    if let Some(buf) = owned_bytes.take() {
         state.encode_scratch = buf;
     }
     let _ = (H5_FILTER_SHUFFLE, H5_FILTER_DEFLATE, H5_FILTER_FLETCHER32);

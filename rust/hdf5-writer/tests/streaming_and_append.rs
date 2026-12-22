@@ -4,8 +4,8 @@ use std::io::Cursor;
 use hdf5_reader::Hdf5File;
 use hdf5_writer::{
     AllocTime, AttributeBuilder, DatasetBuilder, FillTime, FilterDescription, Hdf5Appender,
-    Hdf5Builder, StreamingDatasetDef, StreamingHdf5Writer, WriteOptions, FILTER_DEFLATE,
-    FILTER_FLETCHER32, FILTER_SHUFFLE, UNLIMITED,
+    Hdf5Builder, StreamingDatasetDef, StreamingHdf5Writer, WriteOptions, FILTER_BLOSC,
+    FILTER_BZIP2, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE, FILTER_ZSTD, UNLIMITED,
 };
 
 fn align8(v: usize) -> usize {
@@ -504,4 +504,233 @@ fn targeted_btree_v1_lookup_reads_subset_of_multi_level_tree() {
         })
         .unwrap();
     assert_eq!(slice.as_slice_memory_order().unwrap(), &values[20..24]);
+}
+
+#[test]
+fn appender_partial_chunk_updates_with_fletcher32_pipelines_and_mask() {
+    fn fletcher_desc() -> FilterDescription {
+        FilterDescription {
+            id: FILTER_FLETCHER32,
+            name: None,
+            client_data: Vec::new(),
+        }
+    }
+    fn shuffle_desc() -> FilterDescription {
+        FilterDescription {
+            id: FILTER_SHUFFLE,
+            name: None,
+            client_data: Vec::new(),
+        }
+    }
+    fn deflate_desc(level: u32) -> FilterDescription {
+        FilterDescription {
+            id: FILTER_DEFLATE,
+            name: None,
+            client_data: vec![level],
+        }
+    }
+    fn zstd_desc(level: u32) -> FilterDescription {
+        FilterDescription {
+            id: FILTER_ZSTD,
+            name: Some("zstd".into()),
+            client_data: vec![level],
+        }
+    }
+    fn bzip2_desc(level: u32) -> FilterDescription {
+        FilterDescription {
+            id: FILTER_BZIP2,
+            name: Some("bzip2".into()),
+            client_data: vec![level],
+        }
+    }
+    fn blosc_desc() -> FilterDescription {
+        // [ver, ver_lz, typesize=4, nbytes=0, clevel=5, shuffle=1, compcode=4 (zlib)]
+        FilterDescription {
+            id: FILTER_BLOSC,
+            name: Some("blosc".into()),
+            client_data: vec![2, 1, 4, 0, 5, 1, 4],
+        }
+    }
+
+    let rows = 4usize;
+    let cols = 6usize;
+    let initial: Vec<f32> = (0..(rows * cols))
+        .map(|i| {
+            if i == 5 {
+                f32::NAN
+            } else {
+                (i as f32) * 1.25 - 3.5
+            }
+        })
+        .collect();
+    let patch_origin = [1u64, 1u64];
+    let patch_shape = [2u64, 3u64];
+    let patch_vals: Vec<f32> = vec![101.5, f32::NAN, 103.25, -204.5, 205.75, 206.0];
+    let mut expected = initial.clone();
+    for r in 0..2usize {
+        for c in 0..3usize {
+            expected[(1 + r) * cols + (1 + c)] = patch_vals[r * 3 + c];
+        }
+    }
+
+    let pipelines: Vec<(&str, Vec<FilterDescription>)> = vec![
+        (
+            "fletcher32_shuffle_deflate",
+            vec![fletcher_desc(), shuffle_desc(), deflate_desc(4)],
+        ),
+        ("fletcher32_zstd", vec![fletcher_desc(), zstd_desc(3)]),
+        ("fletcher32_bzip2", vec![fletcher_desc(), bzip2_desc(5)]),
+        ("fletcher32_blosc", vec![fletcher_desc(), blosc_desc()]),
+        (
+            "shuffle_deflate_fletcher32_last",
+            vec![shuffle_desc(), deflate_desc(4), fletcher_desc()],
+        ),
+    ];
+
+    for (label, filters) in pipelines {
+        let mut ds = StreamingDatasetDef::typed::<f32>("field", vec![rows as u64, cols as u64])
+            .chunked(vec![2, 3]);
+        for f in filters {
+            ds = ds.filter(f);
+        }
+        let mut writer = StreamingHdf5Writer::create(
+            Cursor::new(Vec::new()),
+            vec![ds],
+            Vec::new(),
+            Vec::new(),
+            WriteOptions::default(),
+        )
+        .unwrap();
+        let id = writer.dataset_id("field").unwrap();
+        writer
+            .write_slab(
+                id,
+                &[0, 0],
+                &[rows as u64, cols as u64],
+                &f32_bytes(&initial),
+            )
+            .unwrap();
+        let initial_bytes = writer.finish().unwrap().into_inner();
+
+        let mut appender = Hdf5Appender::open(Cursor::new(initial_bytes)).unwrap();
+        appender
+            .write_slab(
+                "field",
+                &patch_origin,
+                &patch_shape,
+                &f32_bytes(&patch_vals),
+            )
+            .unwrap();
+        let updated_bytes = appender.finish().unwrap().into_inner();
+
+        let file = Hdf5File::from_bytes(&updated_bytes).unwrap();
+        let ds_r = file.dataset("/field").unwrap();
+        let arr = ds_r.read_array::<f32>().unwrap();
+        assert!(
+            equal_f32_nan(arr.as_slice_memory_order().unwrap(), &expected),
+            "{label}: bit-exact readback mismatch"
+        );
+        // Verify checksum integrity on stored updated chunks when Fletcher-32 is last.
+        if label == "shuffle_deflate_fletcher32_last" {
+            let raw = ds_r.read_raw_chunk(&[0, 0]).unwrap().unwrap();
+            assert_eq!(raw.filter_mask, 0);
+            let mut corrupted = raw.data.clone();
+            let last = corrupted.len() - 1;
+            corrupted[last] ^= 0x01;
+            let reg = hdf5_reader::filters::FilterRegistry::new();
+            let f_list = vec![shuffle_desc(), deflate_desc(4), fletcher_desc()];
+            assert!(
+                hdf5_reader::filters::apply_pipeline_into_with_security(
+                    &corrupted,
+                    &f_list,
+                    0,
+                    4,
+                    Some(&reg),
+                    Some(2 * 3 * 4),
+                    None,
+                    &mut Vec::new(),
+                )
+                .is_err(),
+                "corrupted Fletcher-32 checksum must fail verification"
+            );
+        }
+    }
+
+    // Masked Fletcher-32: `[FLETCHER32, SHUFFLE, DEFLATE]` where chunk [0, 0]
+    // was written with filter_mask=1 (skipping Fletcher-32), then partially updated.
+    let mut unmasked_src = StreamingDatasetDef::typed::<f32>("src", vec![2, 3]).chunked(vec![2, 3]);
+    unmasked_src = unmasked_src.filter(shuffle_desc()).filter(deflate_desc(4));
+    let mut src_writer = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![unmasked_src],
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let src_id = src_writer.dataset_id("src").unwrap();
+    let c00_vals: Vec<f32> = vec![
+        initial[0],
+        initial[1],
+        initial[2],
+        initial[cols],
+        initial[cols + 1],
+        initial[cols + 2],
+    ];
+    src_writer
+        .write_slab(src_id, &[0, 0], &[2, 3], &f32_bytes(&c00_vals))
+        .unwrap();
+    let src_bytes = src_writer.finish().unwrap().into_inner();
+    let src_file = Hdf5File::from_bytes(&src_bytes).unwrap();
+    let c00_encoded = src_file
+        .dataset("/src")
+        .unwrap()
+        .read_raw_chunk(&[0, 0])
+        .unwrap()
+        .unwrap();
+
+    let mut masked_ds = StreamingDatasetDef::typed::<f32>("field", vec![rows as u64, cols as u64])
+        .chunked(vec![2, 3]);
+    for f in [fletcher_desc(), shuffle_desc(), deflate_desc(4)] {
+        masked_ds = masked_ds.filter(f);
+    }
+    let mut writer = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![masked_ds],
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let id = writer.dataset_id("field").unwrap();
+    // Write full dataset first, then overwrite chunk [0, 0] with filter_mask=1 (Fletcher-32 masked).
+    writer
+        .write_slab(
+            id,
+            &[0, 0],
+            &[rows as u64, cols as u64],
+            &f32_bytes(&initial),
+        )
+        .unwrap();
+    writer
+        .write_raw_chunk(id, &[0, 0], 1, &c00_encoded.data)
+        .unwrap();
+    let masked_bytes = writer.finish().unwrap().into_inner();
+
+    let mut appender = Hdf5Appender::open(Cursor::new(masked_bytes)).unwrap();
+    appender
+        .write_slab(
+            "field",
+            &patch_origin,
+            &patch_shape,
+            &f32_bytes(&patch_vals),
+        )
+        .unwrap();
+    let updated_bytes = appender.finish().unwrap().into_inner();
+    let file = Hdf5File::from_bytes(&updated_bytes).unwrap();
+    let arr = file.dataset("/field").unwrap().read_array::<f32>().unwrap();
+    assert!(equal_f32_nan(
+        arr.as_slice_memory_order().unwrap(),
+        &expected
+    ));
 }

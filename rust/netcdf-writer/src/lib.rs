@@ -4665,11 +4665,12 @@ fn ensure_variable_string_slice_buffer(
         });
     }
     let expected = require_usize(total_elements, "string variable element count")?;
+    let fill_value = variable.fill_value_string.clone().unwrap_or_default();
     let values = variable.string_values.get_or_insert_with(Vec::new);
     if values.is_empty() {
-        values.resize(expected, String::new());
+        values.resize(expected, fill_value);
     } else if values.len() < expected && can_grow {
-        resize_variable_values(values, old_shape, new_shape, String::new())?;
+        resize_variable_values(values, old_shape, new_shape, fill_value)?;
     } else if values.len() != expected {
         return Err(Error::DataLengthMismatch {
             expected,

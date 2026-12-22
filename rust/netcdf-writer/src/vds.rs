@@ -72,6 +72,18 @@ impl NcFileBuilder {
                 ))
             })?;
 
+        for s in sources {
+            if s.shape.len() != dimensions.len() {
+                return Err(Error::InvalidDefinition(format!(
+                    "virtual source '{}' rank {} does not match variable '{}' rank {}",
+                    s.path,
+                    s.shape.len(),
+                    name,
+                    dimensions.len()
+                )));
+            }
+        }
+
         let mut virtual_shape = Vec::with_capacity(dimensions.len());
         for (d_idx, did) in dimensions.iter().enumerate() {
             let dim = self
@@ -80,14 +92,7 @@ impl NcFileBuilder {
                 .ok_or_else(|| Error::InvalidDefinition("invalid dimension handle".into()))?;
             if d_idx == axis {
                 let total = sources.iter().try_fold(0u64, |acc, s| {
-                    let ext = s.shape.get(axis).copied().ok_or_else(|| {
-                        Error::InvalidDefinition(format!(
-                            "virtual source '{}' rank {} too small for axis {axis}",
-                            s.path,
-                            s.shape.len()
-                        ))
-                    })?;
-                    checked_add(acc, ext, "virtual concat extent")
+                    checked_add(acc, s.shape[axis], "virtual concat extent")
                 })?;
                 if !dim.is_unlimited && dim.size != total {
                     return Err(Error::InvalidDefinition(format!(
@@ -96,6 +101,17 @@ impl NcFileBuilder {
                     )));
                 }
                 virtual_shape.push(total);
+            } else if dim.is_unlimited {
+                let ext = sources[0].shape[d_idx];
+                for s in &sources[1..] {
+                    if s.shape[d_idx] != ext {
+                        return Err(Error::InvalidDefinition(format!(
+                            "virtual source '{}' non-concat unlimited dimension '{}' extent {} does not match {}",
+                            s.path, dim.name, s.shape[d_idx], ext
+                        )));
+                    }
+                }
+                virtual_shape.push(ext);
             } else {
                 virtual_shape.push(dim.size);
             }

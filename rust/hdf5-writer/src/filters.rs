@@ -352,11 +352,54 @@ pub(crate) fn reverse_write_filters(
     if filters.is_empty() {
         return Ok(stored.to_vec());
     }
+    let Some(last_active_idx) = filters
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(j, _)| j >= 32 || ((filter_mask >> j) & 1) == 0)
+        .map(|(j, _)| j)
+    else {
+        return Ok(stored.to_vec());
+    };
+    const STACK_STAGE_CAP: usize = 16;
+    let mut stack_bounds = [0usize; STACK_STAGE_CAP];
+    let mut heap_bounds = Vec::new();
+    let stage_bounds: &mut [usize] = if filters.len() <= STACK_STAGE_CAP {
+        &mut stack_bounds[..filters.len()]
+    } else {
+        heap_bounds.resize(filters.len(), 0);
+        &mut heap_bounds
+    };
+    let mut bound = expected_len;
+    for (idx, filter) in filters.iter().enumerate() {
+        stage_bounds[idx] = bound;
+        if idx < 32 && ((filter_mask >> idx) & 1) != 0 {
+            continue;
+        }
+        let has_next_active = idx < last_active_idx;
+        bound = match filter.id {
+            FILTER_FLETCHER32 => bound
+                .checked_add(4)
+                .ok_or_else(|| Error::InvalidDefinition("filter stage bound overflow".into()))?,
+            FILTER_SHUFFLE => bound,
+            FILTER_DEFLATE if has_next_active => zlib_compress_bound(bound)?,
+            FILTER_DEFLATE => bound,
+            FILTER_ZSTD | FILTER_BZIP2 | FILTER_BLOSC | FILTER_BLOSC2 | FILTER_BITSHUFFLE
+                if has_next_active =>
+            {
+                conservative_nested_bound(bound)?
+            }
+            #[cfg(feature = "lz4")]
+            FILTER_LZ4 if has_next_active => conservative_nested_bound(bound)?,
+            _ => bound,
+        };
+    }
     let mut current = stored.to_vec();
     for (idx, filter) in filters.iter().enumerate().rev() {
         if idx < 32 && ((filter_mask >> idx) & 1) != 0 {
             continue;
         }
+        let stage_bound = stage_bounds[idx];
         current = match filter.id {
             FILTER_FLETCHER32 => {
                 if current.len() < 4 {
@@ -380,7 +423,7 @@ pub(crate) fn reverse_write_filters(
                 current.truncate(payload_len);
                 current
             }
-            FILTER_DEFLATE => inflate_chunk(&current, expected_len)?,
+            FILTER_DEFLATE => inflate_chunk(&current, stage_bound)?,
             FILTER_SHUFFLE => {
                 let width = shuffle_width(filter, element_size)?;
                 let mut out = Vec::new();
@@ -388,21 +431,21 @@ pub(crate) fn reverse_write_filters(
                 out
             }
             FILTER_ZSTD => {
-                hdf5_core::zstd::decompress(&current, expected_len).map_err(map_codec_err)?
+                hdf5_core::zstd::decompress(&current, stage_bound).map_err(map_codec_err)?
             }
             FILTER_BZIP2 => {
-                hdf5_core::bzip2::decompress(&current, expected_len).map_err(map_codec_err)?
+                hdf5_core::bzip2::decompress(&current, stage_bound).map_err(map_codec_err)?
             }
             #[cfg(feature = "lz4")]
             FILTER_LZ4 => {
-                hdf5_core::lz4_frame::decompress_framed(&current, Some(expected_len), |blk, sz| {
+                hdf5_core::lz4_frame::decompress_framed(&current, Some(stage_bound), |blk, sz| {
                     lz4_flex::decompress(blk, sz)
                         .map_err(|e| CodecError::Invalid(format!("LZ4: {e}")))
                 })
                 .map_err(map_codec_err)?
             }
             FILTER_BLOSC | FILTER_BLOSC2 => {
-                core_blosc::decompress(&current, expected_len, &writer_blosc_codecs())
+                core_blosc::decompress(&current, stage_bound, &writer_blosc_codecs())
                     .map_err(map_codec_err)?
             }
             FILTER_BITSHUFFLE => {
@@ -419,7 +462,7 @@ pub(crate) fn reverse_write_filters(
                     &current,
                     &filter.client_data,
                     element_size,
-                    expected_len,
+                    stage_bound,
                     lz4_opt,
                 )
                 .map_err(map_codec_err)?
@@ -433,6 +476,20 @@ pub(crate) fn reverse_write_filters(
         };
     }
     Ok(current)
+}
+
+fn zlib_compress_bound(n: usize) -> Result<usize> {
+    n.checked_add(n >> 12)
+        .and_then(|v| v.checked_add(n >> 14))
+        .and_then(|v| v.checked_add(n >> 25))
+        .and_then(|v| v.checked_add(13))
+        .ok_or_else(|| Error::InvalidDefinition("filter stage bound overflow".into()))
+}
+
+fn conservative_nested_bound(n: usize) -> Result<usize> {
+    n.checked_add(n >> 3)
+        .and_then(|v| v.checked_add(1024))
+        .ok_or_else(|| Error::InvalidDefinition("filter stage bound overflow".into()))
 }
 
 fn inflate_chunk(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
