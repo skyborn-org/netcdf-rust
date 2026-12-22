@@ -97,7 +97,31 @@ impl NcFileBuilder {
                 }
                 virtual_shape.push(total);
             } else {
-                virtual_shape.push(dim.size);
+                for s in sources {
+                    if s.shape.len() != dimensions.len() {
+                        return Err(Error::InvalidDefinition(format!(
+                            "virtual source '{}' rank {} does not match variable '{}' rank {}",
+                            s.path,
+                            s.shape.len(),
+                            name,
+                            dimensions.len()
+                        )));
+                    }
+                }
+                if dim.is_unlimited {
+                    let ext = sources[0].shape[d_idx];
+                    for s in &sources[1..] {
+                        if s.shape[d_idx] != ext {
+                            return Err(Error::InvalidDefinition(format!(
+                                "virtual source '{}' non-concat unlimited dimension '{}' extent {} does not match {}",
+                                s.path, dim.name, s.shape[d_idx], ext
+                            )));
+                        }
+                    }
+                    virtual_shape.push(ext);
+                } else {
+                    virtual_shape.push(dim.size);
+                }
             }
         }
 

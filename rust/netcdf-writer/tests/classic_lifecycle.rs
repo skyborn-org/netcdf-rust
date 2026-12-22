@@ -754,3 +754,80 @@ fn classic_lifecycle_parses_headers_over_64kib_across_cdf1_cdf2_cdf5() {
         );
     }
 }
+
+#[test]
+fn classic_streaming_numrecs_preserves_records_across_append_and_redef() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, fmt, sentinel) in [
+        ("cdf1_stream", NcWriteFormat::Classic, u32::MAX as u64),
+        ("cdf2_stream", NcWriteFormat::Offset64, u32::MAX as u64),
+        ("cdf5_stream", NcWriteFormat::Cdf5, u64::MAX),
+    ] {
+        // Build a file with 3 records and minimal slack (forces rewrite fallback on large attr).
+        let mut bytes = build_classic_with_hints(fmt, LayoutHints::default(), 3);
+        match fmt {
+            NcWriteFormat::Cdf5 => {
+                bytes[4..12].copy_from_slice(&sentinel.to_be_bytes());
+            }
+            NcWriteFormat::Classic | NcWriteFormat::Offset64 => {
+                bytes[4..8].copy_from_slice(&(sentinel as u32).to_be_bytes());
+            }
+            _ => unreachable!(),
+        }
+
+        // 1. append_records preserves the 3 existing records and advances to 5.
+        let append_path = dir.path().join(format!("{label}_append.nc"));
+        std::fs::write(&append_path, &bytes).unwrap();
+        let mut ed_app = ClassicFileEditor::open_path(&append_path).expect(label);
+        assert_eq!(
+            ed_app.num_records(),
+            3,
+            "{label}: inferred numrecs mismatch"
+        );
+        let extra_recs: Vec<u8> = (48..80usize)
+            .flat_map(|i| (250.0 + i as f32 * 0.25).to_be_bytes())
+            .collect();
+        let slices = [ClassicRecordSlice::from_be_bytes(
+            "temp",
+            netcdf_core::NcType::Float,
+            &extra_recs,
+        )];
+        assert_eq!(ed_app.append_records(2, &slices).unwrap(), 5);
+        ed_app.finish().unwrap();
+
+        let r_app = NcFile::open(&append_path).unwrap();
+        let vals_app = r_app.read_variable::<f32>("temp").unwrap();
+        assert_eq!(vals_app.shape(), &[5, 16]);
+        for i in 0..80usize {
+            assert_eq!(vals_app.as_slice().unwrap()[i], 250.0 + i as f32 * 0.25);
+        }
+
+        // 2. redef + large attr + enddef rewrite preserves the 3 existing records.
+        let redef_path = dir.path().join(format!("{label}_redef.nc"));
+        std::fs::write(&redef_path, &bytes).unwrap();
+        let mut ed_redef = ClassicFileEditor::open_path(&redef_path).expect(label);
+        assert_eq!(ed_redef.num_records(), 3);
+        ed_redef.redef().unwrap();
+        ed_redef
+            .set_attribute(
+                None,
+                NcAttribute {
+                    name: "history_rewrite".into(),
+                    value: NcAttrValue::Chars("R".repeat(2048)),
+                },
+            )
+            .unwrap();
+        let outcome = ed_redef.enddef(ClassicEnddefParams::default()).unwrap();
+        assert!(!outcome.in_place);
+        assert_eq!(ed_redef.num_records(), 3);
+        ed_redef.finish().unwrap();
+
+        let r_redef = NcFile::open(&redef_path).unwrap();
+        assert_eq!(r_redef.as_classic().unwrap().numrecs(), 3);
+        let vals_redef = r_redef.read_variable::<f32>("temp").unwrap();
+        assert_eq!(vals_redef.shape(), &[3, 16]);
+        for i in 0..48usize {
+            assert_eq!(vals_redef.as_slice().unwrap()[i], 250.0 + i as f32 * 0.25);
+        }
+    }
+}

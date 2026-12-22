@@ -839,3 +839,175 @@ fn streaming_quantized_chunks_and_slabs_match_monolithic_and_validate_bounds() {
     s5.set_variable_quantize(v5, qcfg).unwrap();
     assert!(StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s5, nc4_opts()).is_err());
 }
+
+#[test]
+fn nc4_write_slab_rejects_rank_mismatch_and_inner_oob_without_panic_or_overwrite() {
+    // Non-quantized contiguous + chunked (with fixed inner axis) + classic non-record OOB.
+    for is_chunked in [false, true] {
+        let mut s = StreamingNcSchema::new();
+        let y = if is_chunked {
+            s.add_unlimited_dimension("y").unwrap()
+        } else {
+            s.add_dimension("y", 4).unwrap()
+        };
+        let x = s.add_dimension("x", 4).unwrap();
+        let v = s.add_variable::<f32>("field", &[y, x]).unwrap();
+        if is_chunked {
+            s.set_variable_chunking(v, vec![2, 2]).unwrap();
+        }
+        let mut w = StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s, nc4_opts()).unwrap();
+        let init: Vec<f32> = (0..16).map(|i| i as f32 + 10.0).collect();
+        w.write_slab(v, &[0, 0], &[4, 4], &init).unwrap();
+
+        // Rank mismatches must return Err without panicking.
+        assert!(w.write_slab(v, &[0], &[2, 2], &[1.0_f32; 4]).is_err());
+        assert!(w.write_slab(v, &[0, 0], &[4], &[1.0_f32; 4]).is_err());
+        assert!(w.write_slab(v, &[0, 0, 0], &[2, 2], &[1.0_f32; 4]).is_err());
+
+        // Inner-axis OOB (both non-empty and zero-element) must return Err without overwriting.
+        assert!(w.write_slab(v, &[0, 2], &[2, 3], &[999.0_f32; 6]).is_err());
+        assert!(w.write_slab::<f32>(v, &[0, 5], &[0, 1], &[]).is_err());
+
+        let bytes = w.finish().unwrap().into_inner();
+        let got = NcFile::from_bytes(&bytes)
+            .unwrap()
+            .read_variable::<f32>("field")
+            .unwrap();
+        assert_eq!(got.as_slice_memory_order().unwrap(), init.as_slice());
+    }
+
+    // Classic streaming non-record zero-element OOB must also return Err.
+    let mut cs = StreamingNcSchema::new();
+    let cy = cs.add_dimension("y", 4).unwrap();
+    let cx = cs.add_dimension("x", 4).unwrap();
+    let cv = cs.add_variable::<f32>("cfield", &[cy, cx]).unwrap();
+    let mut cw = StreamingNetcdfWriter::create(
+        Cursor::new(Vec::new()),
+        cs,
+        NcWriteOptions {
+            format: NcWriteFormat::Classic,
+        },
+    )
+    .unwrap();
+    assert!(cw.write_slab::<f32>(cv, &[0, 5], &[0, 1], &[]).is_err());
+}
+
+#[test]
+fn nc4_vds_non_concat_unlimited_dim_infers_extent_and_rejects_mismatch() {
+    use netcdf_writer::{VirtualSourceSpec, VirtualVariableOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let src0_path = dir.path().join("src0.nc");
+    let src1_path = dir.path().join("src1.nc");
+
+    let write_src = |path: &std::path::Path, rows: u64, cols: u64, offset: f32| {
+        let mut b = NcFileBuilder::new();
+        let t = b.add_dimension("t", rows).unwrap();
+        let y = b.add_dimension("y", cols).unwrap();
+        let v = b.add_variable::<f32>("data", &[t, y]).unwrap();
+        let vals: Vec<f32> = (0..(rows * cols)).map(|i| offset + i as f32).collect();
+        b.write_variable_native(v, &vals).unwrap();
+        let (_, bytes) = b.to_vec(nc4_opts()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    write_src(&src0_path, 2, 3, 0.0);
+    write_src(&src1_path, 3, 3, 100.0);
+
+    let mut vb = NcFileBuilder::new();
+    let vt = vb.add_dimension("t", 5).unwrap();
+    let vy = vb.add_unlimited_dimension("y").unwrap();
+    let sources = vec![
+        VirtualSourceSpec::new("src0.nc", "/data", vec![2, 3]),
+        VirtualSourceSpec::new("src1.nc", "/data", vec![3, 3]),
+    ];
+    vb.create_virtual_variable(
+        "data",
+        netcdf_core::NcType::Float,
+        &[vt, vy],
+        &sources,
+        "t",
+        VirtualVariableOptions::default(),
+    )
+    .unwrap();
+    let (_, vbytes) = vb.to_vec(nc4_opts()).unwrap();
+    let vds_path = dir.path().join("vds.nc");
+    std::fs::write(&vds_path, vbytes).unwrap();
+
+    let file = NcFile::open(&vds_path).unwrap();
+    assert_eq!(file.dimension("y").unwrap().size, 3);
+    let arr = file.read_variable::<f32>("data").unwrap();
+    assert_eq!(arr.shape(), &[5, 3]);
+    assert_eq!(
+        arr.as_slice().unwrap(),
+        &[
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0,
+            108.0
+        ]
+    );
+
+    // Mismatched extent on non-concat unlimited dimension must be rejected.
+    let mut bad = NcFileBuilder::new();
+    let bt = bad.add_dimension("t", 5).unwrap();
+    let by = bad.add_unlimited_dimension("y").unwrap();
+    let bad_sources = vec![
+        VirtualSourceSpec::new("a.nc", "data", vec![2, 3]),
+        VirtualSourceSpec::new("b.nc", "data", vec![3, 4]),
+    ];
+    assert!(bad
+        .create_virtual_variable(
+            "data",
+            netcdf_core::NcType::Float,
+            &[bt, by],
+            &bad_sources,
+            "t",
+            VirtualVariableOptions::default(),
+        )
+        .is_err());
+}
+
+#[test]
+fn nc4_custom_string_fill_value_preserved_on_partial_slice_and_unlimited_growth() {
+    use netcdf_writer::{NcSliceInfo, NcSliceInfoElem};
+
+    let mut b = NcFileBuilder::new();
+    let t = b.add_unlimited_dimension("t").unwrap();
+    let x = b.add_dimension("x", 3).unwrap();
+    let v = b.add_string_variable("labels", &[t, x]).unwrap();
+    b.set_variable_fill_value_string(v, "MISSING").unwrap();
+
+    b.write_string_variable_slice(
+        v,
+        &NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Index(0), NcSliceInfoElem::Index(0)],
+        },
+        &["alpha"],
+    )
+    .unwrap();
+    b.write_string_variable_slice(
+        v,
+        &NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Index(2), NcSliceInfoElem::Index(1)],
+        },
+        &["omega"],
+    )
+    .unwrap();
+
+    let (_, bytes) = b.to_vec(nc4_opts()).unwrap();
+    let file = NcFile::from_bytes(&bytes).unwrap();
+    let var = file.variable("labels").unwrap();
+    assert_eq!(var.shape(), vec![3, 3]);
+    assert_eq!(
+        var.attribute("_FillValue").unwrap().value,
+        NcAttrValue::Strings(vec!["MISSING".to_string()])
+    );
+    assert_eq!(
+        file.read_variable_as_strings("labels").unwrap(),
+        vec![
+            "alpha", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "MISSING", "omega",
+            "MISSING",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>()
+    );
+}
