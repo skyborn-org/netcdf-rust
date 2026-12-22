@@ -696,3 +696,454 @@ fn ops_history_entry_and_basename_sanitization() {
         Some("2026-12-21T00:00:00Z: ncx rechunk sample_src.nc -o rch_hist.nc")
     );
 }
+
+fn assert_f32_slice_equal_nan(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
+        if b.is_nan() {
+            assert!(a.is_nan(), "index {i}: expected NaN, got {a}");
+        } else {
+            assert_eq!(a, b, "index {i}: expected {b}, got {a}");
+        }
+    }
+}
+
+fn write_heterogeneous_record_file(
+    path: &Path,
+    fmt: NcWriteFormat,
+    nt: u64,
+    nx: u64,
+    chunk_t: Option<u64>,
+    offset: f32,
+) -> (Vec<f64>, Vec<f32>) {
+    let mut b = NcFileBuilder::new();
+    let t = b.add_unlimited_dimension("time").unwrap();
+    let x = b.add_dimension("x", nx).unwrap();
+    let tv = b.add_variable::<f64>("time", &[t]).unwrap();
+    let xv = b.add_variable::<f64>("x", &[x]).unwrap();
+    let var = b.add_variable::<f32>("tas", &[t, x]).unwrap();
+    if let (NcWriteFormat::Nc4, Some(ct)) = (fmt, chunk_t) {
+        b.set_variable_chunking(tv, vec![ct]).unwrap();
+        b.set_variable_chunking(var, vec![ct, nx]).unwrap();
+    }
+    let tvals: Vec<f64> = (0..nt).map(|i| offset as f64 + i as f64).collect();
+    let xvals: Vec<f64> = (0..nx).map(|i| i as f64 * 10.0).collect();
+    let mut data = Vec::with_capacity((nt * nx) as usize);
+    for it in 0..nt {
+        for ix in 0..nx {
+            if it == 0 && ix == 0 {
+                data.push(f32::NAN);
+            } else {
+                data.push(offset + (it * 10 + ix) as f32 + 0.5);
+            }
+        }
+    }
+    b.write_variable(tv, &tvals).unwrap();
+    b.write_variable(xv, &xvals).unwrap();
+    b.write_variable(var, &data).unwrap();
+    b.write(
+        std::fs::File::create(path).unwrap(),
+        NcWriteOptions { format: fmt },
+    )
+    .unwrap();
+    (tvals, data)
+}
+
+#[test]
+fn concat_record_heterogeneous_lengths_classic_and_nc4_recode() {
+    let dir = TempDir::new().unwrap();
+    let cases = [
+        ("two_four", [2u64, 4u64]),
+        ("four_two", [4u64, 2u64]),
+        ("zero_three", [0u64, 3u64]),
+    ];
+    for (label, lens) in cases {
+        for (fmt_name, fmt, chunk_t0, chunk_t1) in [
+            ("classic", NcWriteFormat::Classic, None, None),
+            ("nc4_recode", NcWriteFormat::Nc4, Some(3u64), Some(2u64)),
+        ] {
+            let p0 = dir.path().join(format!("{label}_{fmt_name}_0.nc"));
+            let p1 = dir.path().join(format!("{label}_{fmt_name}_1.nc"));
+            let out = dir.path().join(format!("{label}_{fmt_name}_out.nc"));
+            let (t0, d0) = write_heterogeneous_record_file(&p0, fmt, lens[0], 3, chunk_t0, 0.0);
+            let (t1, d1) = write_heterogeneous_record_file(&p1, fmt, lens[1], 3, chunk_t1, 100.0);
+
+            let rep = concat_netcdf(
+                &[&p0, &p1],
+                &out,
+                &ConcatOptions {
+                    dim: "time".into(),
+                    mode: ConcatMode::Record,
+                    ..ConcatOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                rep.raw_chunks_copied, 0,
+                "{label}/{fmt_name}: expected recode path"
+            );
+
+            let nc = NcFile::open(&out).unwrap();
+            let expected_t: Vec<f64> = t0.into_iter().chain(t1).collect();
+            let expected_d: Vec<f32> = d0.into_iter().chain(d1).collect();
+            assert_eq!(nc.dimension("time").unwrap().size, lens[0] + lens[1]);
+            assert_eq!(
+                nc.read_variable::<f64>("time").unwrap().as_slice().unwrap(),
+                expected_t.as_slice()
+            );
+            assert_f32_slice_equal_nan(
+                nc.read_variable::<f32>("tas").unwrap().as_slice().unwrap(),
+                &expected_d,
+            );
+            assert_eq!(
+                nc.read_variable::<f64>("x").unwrap().as_slice().unwrap(),
+                &[0.0, 10.0, 20.0]
+            );
+        }
+    }
+}
+
+#[test]
+fn concat_record_contiguous_nc4_non_zero_agg_axis() {
+    let dir = TempDir::new().unwrap();
+    let p0 = dir.path().join("contig_axis1_0.nc");
+    let p1 = dir.path().join("contig_axis1_1.nc");
+    let out = dir.path().join("contig_axis1_out.nc");
+
+    let write_contig = |path: &Path, nt: u64, base: f32| -> Vec<f32> {
+        let mut b = NcFileBuilder::new();
+        let y = b.add_dimension("y", 2).unwrap();
+        let t = b.add_dimension("time", nt).unwrap();
+        let tv = b.add_variable::<f64>("time", &[t]).unwrap();
+        let v = b.add_variable::<f32>("grid", &[y, t]).unwrap();
+        let tvals: Vec<f64> = (0..nt).map(|i| base as f64 + i as f64).collect();
+        let mut vals = Vec::with_capacity((2 * nt) as usize);
+        for iy in 0..2 {
+            for it in 0..nt {
+                vals.push(base + (iy as f32) * 10.0 + it as f32);
+            }
+        }
+        b.write_variable(tv, &tvals).unwrap();
+        b.write_variable(v, &vals).unwrap();
+        b.write(
+            std::fs::File::create(path).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+        vals
+    };
+
+    let d0 = write_contig(&p0, 3, 0.0);
+    let d1 = write_contig(&p1, 4, 100.0);
+
+    concat_netcdf(
+        &[&p0, &p1],
+        &out,
+        &ConcatOptions {
+            dim: "time".into(),
+            mode: ConcatMode::Record,
+            max_mem_bytes: Some(12),
+            ..ConcatOptions::default()
+        },
+    )
+    .unwrap();
+
+    let nc = NcFile::open(&out).unwrap();
+    let arr = nc.read_variable::<f32>("grid").unwrap();
+    assert_eq!(arr.shape(), &[2, 7]);
+    let mut expected = Vec::with_capacity(14);
+    for iy in 0..2usize {
+        expected.extend_from_slice(&d0[iy * 3..(iy + 1) * 3]);
+        expected.extend_from_slice(&d1[iy * 4..(iy + 1) * 4]);
+    }
+    assert_eq!(arr.as_slice().unwrap(), expected.as_slice());
+}
+
+#[test]
+fn concat_new_dim_classic_preserves_1d_coordinate_variable() {
+    let dir = TempDir::new().unwrap();
+    let p0 = dir.path().join("cls_0.nc");
+    let p1 = dir.path().join("cls_1.nc");
+    let out = dir.path().join("cls_newdim.nc");
+    for (p, offset) in [(&p0, 0.0_f32), (&p1, 10.0_f32)] {
+        let mut b = NcFileBuilder::new();
+        let x = b.add_dimension("x", 3).unwrap();
+        let xv = b.add_variable::<f64>("x", &[x]).unwrap();
+        let v = b.add_variable::<f32>("tas", &[x]).unwrap();
+        b.write_variable(xv, &[10.0, 20.0, 30.0]).unwrap();
+        b.write_variable(v, &[offset + 1.0, offset + 2.0, offset + 3.0])
+            .unwrap();
+        b.write(
+            std::fs::File::create(p).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Classic,
+            },
+        )
+        .unwrap();
+    }
+
+    concat_netcdf(
+        &[&p0, &p1],
+        &out,
+        &ConcatOptions {
+            dim: "member".into(),
+            mode: ConcatMode::NewDim,
+            ..ConcatOptions::default()
+        },
+    )
+    .unwrap();
+
+    let nc = NcFile::open(&out).unwrap();
+    assert_eq!(nc.variable("x").unwrap().shape(), vec![3]);
+    assert_eq!(
+        nc.read_variable::<f64>("x").unwrap().as_slice().unwrap(),
+        &[10.0, 20.0, 30.0]
+    );
+    assert_eq!(nc.variable("tas").unwrap().shape(), vec![2, 3]);
+    assert_eq!(
+        nc.read_variable::<f32>("tas").unwrap().as_slice().unwrap(),
+        &[1.0, 2.0, 3.0, 11.0, 12.0, 13.0]
+    );
+}
+
+fn write_plain_hdf5_2d(path: &Path, rows: u64, cols: u64, vals: &[f32]) {
+    use hdf5_core::{ByteOrder, Datatype};
+    use hdf5_writer::{StreamingDatasetDef, StreamingHdf5Writer, WriteOptions};
+
+    let dt = Datatype::FloatingPoint {
+        size: 4,
+        byte_order: ByteOrder::LittleEndian,
+    };
+    let def = StreamingDatasetDef::new("data", dt, vec![rows, cols]).chunked(vec![2, 3]);
+    let mut w = StreamingHdf5Writer::create(
+        std::fs::File::create(path).unwrap(),
+        vec![def],
+        vec![],
+        vec![],
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let id = w.dataset_id("data").unwrap();
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    w.write_slab(id, &[0, 0], &[rows, cols], &bytes).unwrap();
+    let _ = w.finish().unwrap();
+}
+
+#[test]
+fn plain_hdf5_without_dim_scales_works_in_subset_and_concat() {
+    let dir = TempDir::new().unwrap();
+    let h5_0 = dir.path().join("plain_0.h5");
+    let h5_1 = dir.path().join("plain_1.h5");
+    let vals0: Vec<f32> = (0..24).map(|i| i as f32).collect();
+    let vals1: Vec<f32> = (100..124).map(|i| i as f32).collect();
+    write_plain_hdf5_2d(&h5_0, 4, 6, &vals0);
+    write_plain_hdf5_2d(&h5_1, 4, 6, &vals1);
+
+    let sub_out = dir.path().join("plain_sub.nc");
+    let mut slabs = BTreeMap::new();
+    slabs.insert(
+        "dim_4".into(),
+        SlabSpec {
+            start: Some(1),
+            stop: Some(3),
+            stride: 1,
+        },
+    );
+    subset_netcdf(
+        &h5_0,
+        &sub_out,
+        &SubsetOptions {
+            hyperslab: slabs,
+            ..SubsetOptions::default()
+        },
+    )
+    .unwrap();
+    let sub_nc = NcFile::open(&sub_out).unwrap();
+    assert_eq!(sub_nc.variable("data").unwrap().shape(), vec![2, 6]);
+    assert_eq!(
+        sub_nc
+            .read_variable::<f32>("data")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &vals0[6..18]
+    );
+
+    let cat_new_out = dir.path().join("plain_cat_new.nc");
+    concat_netcdf(
+        &[&h5_0, &h5_1],
+        &cat_new_out,
+        &ConcatOptions {
+            dim: "member".into(),
+            mode: ConcatMode::NewDim,
+            ..ConcatOptions::default()
+        },
+    )
+    .unwrap();
+    let cat_new_nc = NcFile::open(&cat_new_out).unwrap();
+    assert_eq!(cat_new_nc.variable("data").unwrap().shape(), vec![2, 4, 6]);
+    let expected_cat: Vec<f32> = vals0.iter().chain(vals1.iter()).copied().collect();
+    let cat_rec_out = dir.path().join("plain_cat_rec.nc");
+    concat_netcdf(
+        &[&h5_0, &h5_1],
+        &cat_rec_out,
+        &ConcatOptions {
+            dim: "dim_4".into(),
+            mode: ConcatMode::Record,
+            ..ConcatOptions::default()
+        },
+    )
+    .unwrap();
+    let cat_rec_nc = NcFile::open(&cat_rec_out).unwrap();
+    assert_eq!(cat_rec_nc.variable("data").unwrap().shape(), vec![8, 6]);
+    assert_eq!(
+        cat_rec_nc
+            .read_variable::<f32>("data")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        expected_cat.as_slice()
+    );
+}
+
+#[test]
+fn subset_groups_filter_excludes_unselected_groups_and_attrs() {
+    use netcdf_core::NcAttrValue;
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("grouped.nc");
+    let out = dir.path().join("subset_g1.nc");
+
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 3).unwrap();
+    b.add_group("g1").unwrap();
+    b.add_group("g2").unwrap();
+    b.add_group("g3/sub").unwrap();
+    b.add_group_attribute("g1", "keep_attr", NcAttrValue::Chars("from_g1".into()))
+        .unwrap();
+    b.add_group_attribute("g2", "drop_attr", NcAttrValue::Chars("from_g2".into()))
+        .unwrap();
+    b.add_group_attribute(
+        "g3/sub",
+        "nested_drop",
+        NcAttrValue::Chars("from_g3_sub".into()),
+    )
+    .unwrap();
+    let v1 = b.add_variable_path::<f32>("g1/v1", &[x]).unwrap();
+    let v2 = b.add_variable_path::<f32>("g2/v2", &[x]).unwrap();
+    b.write_variable(v1, &[1.0_f32, 2.0, 3.0]).unwrap();
+    b.write_variable(v2, &[4.0_f32, 5.0, 6.0]).unwrap();
+    b.write(
+        std::fs::File::create(&src).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    subset_netcdf(
+        &src,
+        &out,
+        &SubsetOptions {
+            groups: Some(vec!["g1".into()]),
+            ..SubsetOptions::default()
+        },
+    )
+    .unwrap();
+
+    let nc = NcFile::open(&out).unwrap();
+    let out_g1 = nc.group("g1").unwrap();
+    assert_eq!(
+        out_g1
+            .attributes
+            .iter()
+            .find(|a| a.name == "keep_attr")
+            .and_then(|a| a.value.as_string()),
+        Some("from_g1".to_string())
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("g1/v1")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0, 3.0]
+    );
+    assert!(nc.group("g2").is_err(), "/g2 must be excluded");
+    assert!(nc.group("g3").is_err(), "/g3 must be excluded");
+
+    // Ancestor group of a selected nested group preserves its attributes while siblings are dropped.
+    let src_nested = dir.path().join("grouped_nested.nc");
+    let out_nested = dir.path().join("subset_nested.nc");
+    let mut bn = NcFileBuilder::new();
+    let xn = bn.add_dimension("x", 2).unwrap();
+    bn.add_group("parent").unwrap();
+    bn.add_group("parent/child").unwrap();
+    bn.add_group("sibling").unwrap();
+    bn.add_group_attribute("parent", "p_attr", NcAttrValue::Chars("from_parent".into()))
+        .unwrap();
+    bn.add_group_attribute(
+        "parent/child",
+        "c_attr",
+        NcAttrValue::Chars("from_child".into()),
+    )
+    .unwrap();
+    bn.add_group_attribute(
+        "sibling",
+        "s_attr",
+        NcAttrValue::Chars("from_sibling".into()),
+    )
+    .unwrap();
+    let vc = bn
+        .add_variable_path::<f32>("parent/child/vc", &[xn])
+        .unwrap();
+    let vs = bn.add_variable_path::<f32>("sibling/vs", &[xn]).unwrap();
+    bn.write_variable(vc, &[7.0_f32, 8.0]).unwrap();
+    bn.write_variable(vs, &[9.0_f32, 10.0]).unwrap();
+    bn.write(
+        std::fs::File::create(&src_nested).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    subset_netcdf(
+        &src_nested,
+        &out_nested,
+        &SubsetOptions {
+            groups: Some(vec!["parent/child".into()]),
+            ..SubsetOptions::default()
+        },
+    )
+    .unwrap();
+    let nc_nested = NcFile::open(&out_nested).unwrap();
+    assert_eq!(
+        nc_nested
+            .group("parent")
+            .unwrap()
+            .attributes
+            .iter()
+            .find(|a| a.name == "p_attr")
+            .and_then(|a| a.value.as_string()),
+        Some("from_parent".to_string())
+    );
+    assert_eq!(
+        nc_nested
+            .group("parent/child")
+            .unwrap()
+            .attributes
+            .iter()
+            .find(|a| a.name == "c_attr")
+            .and_then(|a| a.value.as_string()),
+        Some("from_child".to_string())
+    );
+    assert!(
+        nc_nested.group("sibling").is_err(),
+        "/sibling must be excluded"
+    );
+}

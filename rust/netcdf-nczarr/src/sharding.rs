@@ -4,8 +4,8 @@ use crate::codec::{decode_pipeline, encode_pipeline, CodecLimits, CodecRegistry,
 use crate::dtype::Endian;
 use crate::error::{Error, Result};
 use crate::io_util::{
-    checked_div_ceil_u64, checked_product_usize, ravel_with_strides, read_u64_le,
-    row_major_strides, slice_range,
+    checked_div_ceil_u64, checked_product_usize, ensure_decoded_len, ravel_with_strides,
+    read_u64_le, row_major_strides, slice_range,
 };
 use crate::store::{ByteRange, ZarrStore};
 use serde_json::{json, Value};
@@ -309,17 +309,20 @@ impl ShardingConfig {
                     .map_err(|_| Error::InvalidShape("inner chunk dim exceeds usize".into()))
             })
             .collect::<Result<_>>()?;
-        let expected_len = checked_product_usize(&self.chunk_shape, "inner chunk elements")?
-            .checked_mul(elem_size);
-        decode_pipeline(
+        let expected_bytes = checked_product_usize(&self.chunk_shape, "inner chunk elements")?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidShape("inner chunk byte size overflow".into()))?;
+        let decoded = decode_pipeline(
             raw_chunk,
             &self.codecs,
             &inner_shape_usize,
             elem_size,
-            expected_len,
+            Some(expected_bytes),
             limits,
             registry,
-        )
+        )?;
+        ensure_decoded_len("inner chunk", decoded.len(), expected_bytes)?;
+        Ok(decoded)
     }
 
     /// Decode the shard index from an already-fetched, outer-codec-decoded shard buffer.

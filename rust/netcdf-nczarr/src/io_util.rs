@@ -114,3 +114,13 @@ pub fn ravel_with_strides(coords: &[usize], strides: &[usize]) -> Result<usize> 
     }
     Ok(out)
 }
+
+/// Validate that a decoded payload matches its expected byte length.
+pub fn ensure_decoded_len(kind: &str, actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        return Err(Error::Codec(format!(
+            "decoded {kind} length {actual} != expected {expected}"
+        )));
+    }
+    Ok(())
+}

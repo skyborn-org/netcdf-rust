@@ -606,6 +606,21 @@ fn rechunk_inner(
             dims.push((p, d.size, d.is_unlimited));
         }
     }
+    // Register synthetic variable dimensions (e.g. `phony_dim_*` or `dim_*` from plain HDF5
+    // files) before resolving ancestor dimension paths.
+    for (gp, grp) in &groups {
+        let norm_gp = normalize_rel_path(gp);
+        for v in &grp.variables {
+            for d in v.dimensions() {
+                if resolve_dim_path_in_ancestors(&norm_gp, &d.name, &dim_names).is_none() {
+                    let p = join_path(&norm_gp, &d.name);
+                    if dim_names.insert(p.clone()) {
+                        dims.push((p, d.size, d.is_unlimited));
+                    }
+                }
+            }
+        }
+    }
 
     let max_mem = resolve_budget_bytes(opts)?;
     let mut var_metas = Vec::new();
