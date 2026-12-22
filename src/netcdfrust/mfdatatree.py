@@ -69,14 +69,61 @@ def _slice_to_tuple(sl: slice, dim_size: int) -> tuple[tuple[bool, int, int, int
     return ((True, rev_start, rev_stop, -step), True)
 
 
-def _normalize_chunks_tuple(shape: tuple[int, ...], chunks: tuple[int, ...] | int) -> tuple[int, ...]:
+def _normalize_chunks_tuple(
+    shape: tuple[int, ...], chunks: tuple[int | None, ...] | int | None
+) -> tuple[int, ...]:
+    if chunks is None:
+        return tuple(max(1, d) for d in shape)
+    if isinstance(chunks, bool):
+        raise ValueError(f"chunk size must be >= 1 or -1, got {chunks!r}")
     if isinstance(chunks, int):
-        if chunks < 1:
-            raise ValueError(f"chunk size must be >= 1, got {chunks}")
+        if chunks == -1:
+            return tuple(max(1, d) for d in shape)
+        if chunks <= 0:
+            raise ValueError(f"chunk size must be >= 1 or -1, got {chunks}")
         return tuple(min(chunks, max(1, d)) for d in shape)
     if len(chunks) != len(shape):
         raise ValueError(f"chunks rank {len(chunks)} does not match shape rank {len(shape)}")
-    return tuple(max(1, min(int(c), max(1, d))) for c, d in zip(chunks, shape, strict=True))
+    out: list[int] = []
+    for c, d in zip(chunks, shape, strict=True):
+        if c is None:
+            out.append(max(1, d))
+            continue
+        if isinstance(c, bool):
+            raise ValueError(f"chunk size must be >= 1, -1, or None, got {c!r}")
+        ci = int(c)
+        if ci == -1:
+            out.append(max(1, d))
+        elif ci <= 0:
+            raise ValueError(f"chunk size must be >= 1, -1, or None, got {c}")
+        else:
+            out.append(min(ci, max(1, d)))
+    return tuple(out)
+
+
+def _resolve_fusion_chunks(
+    vdims: tuple[Any, ...],
+    shape: tuple[int, ...],
+    chunks: Any,
+) -> tuple[int, ...]:
+    if isinstance(chunks, bool):
+        raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
+    if isinstance(chunks, int):
+        return _normalize_chunks_tuple(shape, chunks)
+    if isinstance(chunks, dict):
+        raw_tuple: list[int | None] = []
+        for d, size in zip(vdims, shape, strict=True):
+            val = chunks.get(d, -1)
+            if val == "auto":
+                raw_tuple.append(max(1, size // 2))
+            else:
+                raw_tuple.append(val)
+        return _normalize_chunks_tuple(shape, tuple(raw_tuple))
+    if isinstance(chunks, (tuple, list)):
+        return _normalize_chunks_tuple(shape, tuple(chunks))
+    if chunks == "auto":
+        return _normalize_chunks_tuple(shape, max(1, shape[0] // 2)) if shape else ()
+    raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
 
 
 def _chunk_slices_per_axis(shape: tuple[int, ...], chunks: tuple[int, ...]) -> list[list[slice]]:
@@ -601,7 +648,25 @@ def open_mfdatatree(
         for vname, vdims, vshape, vdtype, vattrs, *_extra in group_vars:
             if vname in dropped:
                 continue
-            if resolved_dim is not None and resolved_dim in vdims:
+            s_tuple = tuple(int(s) for s in vshape)
+            if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
+                grp_arg = None if gpath == "/" else gpath.lstrip("/")
+                c_tuple = _resolve_fusion_chunks(vdims, s_tuple, chunks)
+                dask_arr, _layer = build_coalesced_dask_array(
+                    path_list,
+                    grp_arg,
+                    vname,
+                    s_tuple,
+                    vdtype,
+                    c_tuple,
+                    file_idx=file_indices[0],
+                    open_kwargs=open_kwargs,
+                    fusion_group_size=fusion_group_size,
+                    fusion_max_bytes=fusion_max_bytes,
+                    name=f"ncrust-{_group_slug(gpath)}-{vname}-{file_indices[0]}",
+                )
+                vars_dict[vname] = xr.Variable(vdims, dask_arr, dict(vattrs))
+            elif resolved_dim is not None and resolved_dim in vdims:
                 c_axis = list(vdims).index(resolved_dim)
                 v_shape = tuple(
                     total_concat if i == c_axis else int(s) for i, s in enumerate(vshape)
@@ -621,54 +686,25 @@ def open_mfdatatree(
                 enc: dict[str, Any] = {"original_shape": v_shape, "dtype": backend_arr.dtype}
                 vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), enc)
             else:
-                s_tuple = tuple(int(s) for s in vshape)
-                if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
-                    grp_arg = None if gpath == "/" else gpath.lstrip("/")
-                    c_tuple: tuple[int, ...] | int
-                    if isinstance(chunks, int):
-                        c_tuple = chunks
-                    elif isinstance(chunks, dict):
-                        c_tuple = tuple(int(chunks.get(d, s_tuple[i])) for i, d in enumerate(vdims))
-                    elif isinstance(chunks, (tuple, list)):
-                        c_tuple = tuple(int(c) for c in chunks)
-                    elif chunks == "auto":
-                        c_tuple = max(1, s_tuple[0] // 2)
-                    else:
-                        raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
-                    dask_arr, _layer = build_coalesced_dask_array(
-                        path_list,
-                        grp_arg,
-                        vname,
-                        s_tuple,
-                        vdtype,
-                        c_tuple,
-                        file_idx=file_indices[0],
-                        open_kwargs=open_kwargs,
-                        fusion_group_size=fusion_group_size,
-                        fusion_max_bytes=fusion_max_bytes,
-                        name=f"ncrust-{_group_slug(gpath)}-{vname}-{file_indices[0]}",
-                    )
-                    vars_dict[vname] = xr.Variable(vdims, dask_arr, dict(vattrs))
-                else:
-                    inv_arr = arr_cls(
-                        store,
-                        gpath,
-                        vname,
-                        (file_indices[0],),
-                        None,
-                        (),
-                        s_tuple,
-                        vdtype,
-                        open_kwargs=open_kwargs,
-                    )
-                    vars_dict[vname] = xr.Variable(
-                        vdims,
-                        xr.core.indexing.LazilyIndexedArray(inv_arr),
-                        dict(vattrs),
-                        {"original_shape": s_tuple, "dtype": inv_arr.dtype},
-                    )
+                inv_arr = arr_cls(
+                    store,
+                    gpath,
+                    vname,
+                    (file_indices[0],),
+                    None,
+                    (),
+                    s_tuple,
+                    vdtype,
+                    open_kwargs=open_kwargs,
+                )
+                vars_dict[vname] = xr.Variable(
+                    vdims,
+                    xr.core.indexing.LazilyIndexedArray(inv_arr),
+                    dict(vattrs),
+                    {"original_shape": s_tuple, "dtype": inv_arr.dtype},
+                )
 
-        decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+        decoded_vars_map, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
             vars_dict,
             raw_attrs,
             mask_and_scale=mask_and_scale,
@@ -679,6 +715,16 @@ def open_mfdatatree(
             use_cftime=use_cftime,
             decode_timedelta=decode_timedelta,
         )
+        decoded_vars = dict(decoded_vars_map)
+        if chunks is not None and dask_fusion and len(file_indices) == 1:
+            for vname, var in list(decoded_vars.items()):
+                if var.chunks is None:
+                    c_tuple = (
+                        ()
+                        if var.ndim == 0
+                        else _resolve_fusion_chunks(var.dims, var.shape, chunks)
+                    )
+                    decoded_vars[vname] = var.chunk(c_tuple)
         ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
         ds = ds.set_coords(coord_names.intersection(decoded_vars))
         if chunks is not None and not (dask_fusion and len(file_indices) == 1):
@@ -730,13 +776,23 @@ _STORAGE_ENC_KEYS = frozenset(
         "szip_pixels_per_block",
         "netcdf_rust_filters",
         "endian",
+        "byte_order",
         "contiguous",
         "significant_digits",
         "least_significant_digit",
         "quantize_mode",
     }
 )
-_ROOT_FLAT_ENC_KEYS = _STORAGE_ENC_KEYS | {"dtype", "_FillValue", "scale_factor", "add_offset"}
+_ROOT_FLAT_ENC_KEYS = _STORAGE_ENC_KEYS | {
+    "dtype",
+    "_FillValue",
+    "scale_factor",
+    "add_offset",
+    "units",
+    "calendar",
+    "_Unsigned",
+    "missing_value",
+}
 
 
 def _resolve_node_var_encoding(
@@ -764,7 +820,7 @@ def _resolve_node_var_encoding(
 
 
 def _extract_storage_spec(var_name: str, merged_enc: dict[str, Any]) -> dict[str, Any]:
-    from .write import _normalize_compression_encoding
+    from .write import _normalize_byte_order_encoding, _normalize_compression_encoding
 
     contiguous = bool(merged_enc.get("contiguous", False))
     chunks_raw = merged_enc.get("chunksizes")
@@ -776,8 +832,7 @@ def _extract_storage_spec(var_name: str, merged_enc: dict[str, Any]) -> dict[str
     digits = merged_enc.get("significant_digits")
     if digits is None:
         digits = merged_enc.get("least_significant_digit")
-    endian_raw = merged_enc.get("endian")
-    endian = None if endian_raw in (None, "native") else str(endian_raw)
+    endian = _normalize_byte_order_encoding(var_name, merged_enc)
     return {
         "chunks": chunks,
         "deflate_level": comp["deflate_level"],
