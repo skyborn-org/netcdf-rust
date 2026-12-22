@@ -1309,14 +1309,7 @@ fn classic_write_slab_raw<W: Write + Seek>(
         let _ = checked_add(origin[0], shape[0], "record end")?;
     }
     for (d, &did) in pv.def.dim_ids.iter().enumerate().skip(start_axis) {
-        let end = checked_add(origin[d], shape[d], "slab end")?;
-        let dim_size = state.dim_sizes[did.0].0;
-        if end > dim_size {
-            return Err(Error::InvalidDefinition(format!(
-                "slab range {}..{end} exceeds dimension {d} size {dim_size}",
-                origin[d]
-            )));
-        }
+        check_slab_axis_bound(d, origin[d], shape[d], state.dim_sizes[did.0].0)?;
     }
     if expected_elems == 0 {
         return Ok(());
@@ -1336,17 +1329,6 @@ fn classic_write_slab_raw<W: Write + Seek>(
             .skip(1)
             .map(|did| state.dim_sizes[did.0].0)
             .collect();
-        for d in 0..trailing_dims.len() {
-            let end = checked_add(origin[d + 1], shape[d + 1], "slab end")?;
-            if end > trailing_dims[d] {
-                return Err(Error::InvalidDefinition(format!(
-                    "slab range {}..{end} exceeds dimension {} size {}",
-                    origin[d + 1],
-                    d + 1,
-                    trailing_dims[d]
-                )));
-            }
-        }
         let slab_rec_elems = require_usize(
             checked_shape_elements(&shape[1..], "record slab elems")?,
             "record slab elems",
@@ -1490,6 +1472,16 @@ fn classic_write_slab_raw<W: Write + Seek>(
     Ok(())
 }
 
+fn check_slab_axis_bound(d: usize, origin: u64, len: u64, dim_size: u64) -> Result<()> {
+    let end = checked_add(origin, len, "slab end")?;
+    if end > dim_size {
+        return Err(Error::InvalidDefinition(format!(
+            "slab range {origin}..{end} exceeds dimension {d} size {dim_size}"
+        )));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal classic strided row writer"
@@ -1508,13 +1500,7 @@ fn write_strided_rows_raw_be<W: Write + Seek>(
 ) -> Result<()> {
     let rank = full_shape.len();
     for d in 0..rank {
-        let end = checked_add(origin[d], slab_shape[d], "slab end")?;
-        if end > full_shape[d] {
-            return Err(Error::InvalidDefinition(format!(
-                "slab range {}..{end} exceeds dimension {d} size {}",
-                origin[d], full_shape[d]
-            )));
-        }
+        check_slab_axis_bound(d, origin[d], slab_shape[d], full_shape[d])?;
     }
     if rank == 0 {
         sink.seek(SeekFrom::Start(base_addr))?;
@@ -1968,12 +1954,10 @@ fn validate_nc4_slab_bounds<W: Write + Seek>(
     validate_stream_slab_bounds(origin, shape, rank, elem_size, byte_len)?;
     let is_chunked = state.var_chunked[var.0];
     for (d, &did) in var_dims.iter().enumerate() {
-        let end = checked_add(origin[d], shape[d], "slab end")?;
-        if (!is_chunked || !state.dim_is_unlimited[did.0]) && end > state.dim_extents[did.0] {
-            return Err(Error::InvalidDefinition(format!(
-                "slab range {}..{end} exceeds dimension {d} size {}",
-                origin[d], state.dim_extents[did.0]
-            )));
+        if !is_chunked || !state.dim_is_unlimited[did.0] {
+            check_slab_axis_bound(d, origin[d], shape[d], state.dim_extents[did.0])?;
+        } else {
+            let _ = checked_add(origin[d], shape[d], "slab end")?;
         }
     }
     Ok(())

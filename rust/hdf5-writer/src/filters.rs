@@ -352,15 +352,31 @@ pub(crate) fn reverse_write_filters(
     if filters.is_empty() {
         return Ok(stored.to_vec());
     }
-    let mut stage_bounds = Vec::with_capacity(filters.len());
+    let Some(last_active_idx) = filters
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(j, _)| j >= 32 || ((filter_mask >> j) & 1) == 0)
+        .map(|(j, _)| j)
+    else {
+        return Ok(stored.to_vec());
+    };
+    const STACK_STAGE_CAP: usize = 16;
+    let mut stack_bounds = [0usize; STACK_STAGE_CAP];
+    let mut heap_bounds = Vec::new();
+    let stage_bounds: &mut [usize] = if filters.len() <= STACK_STAGE_CAP {
+        &mut stack_bounds[..filters.len()]
+    } else {
+        heap_bounds.resize(filters.len(), 0);
+        &mut heap_bounds
+    };
     let mut bound = expected_len;
     for (idx, filter) in filters.iter().enumerate() {
-        stage_bounds.push(bound);
+        stage_bounds[idx] = bound;
         if idx < 32 && ((filter_mask >> idx) & 1) != 0 {
             continue;
         }
-        let has_next_active =
-            ((idx + 1)..filters.len()).any(|j| !(j < 32 && ((filter_mask >> j) & 1) != 0));
+        let has_next_active = idx < last_active_idx;
         bound = match filter.id {
             FILTER_FLETCHER32 => bound
                 .checked_add(4)
