@@ -408,3 +408,9 @@ def test_console_text_wrap_hanging_indent_and_cjk_header_width() -> None:
     wrapped_desc_lines = [ln.plain() for ln in rendered if "surface_" in ln.plain() or ln.plain().startswith(" " * 12)]
     assert len(wrapped_desc_lines) >= 2
     assert wrapped_desc_lines[1].startswith(" " * 12)
+
+    # Large unbreakable token wraps in O(L) without overflowing width.
+    long_wrapped = Text("a" * 20000).wrap(20, hanging_indent=10)
+    assert len(long_wrapped) == 1999  # 20 + 1998 * 10
+    assert all(cell_len(ln.plain()) <= 20 for ln in long_wrapped)
+    assert "".join(ln.plain().lstrip() for ln in long_wrapped) == "a" * 20000

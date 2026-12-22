@@ -123,21 +123,30 @@ def _split_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _slice_by_cells(text: str, width: int) -> list[str]:
-    parts: list[str] = []
-    cur: list[str] = []
+def _take_cells_prefix(text: str, start: int, width: int) -> tuple[int, int]:
+    """Return ``(end_idx, cell_width)`` for the longest prefix of ``text[start:]`` fitting ``width``."""
     cur_w = 0
-    for ch in text:
-        cw = char_width(ch)
-        if cur and cur_w + cw > width:
-            parts.append("".join(cur))
-            cur, cur_w = [ch], cw
-        else:
-            cur.append(ch)
-            cur_w += cw
-    if cur:
-        parts.append("".join(cur))
-    return parts or [""]
+    end = start
+    n = len(text)
+    while end < n:
+        cw = char_width(text[end])
+        if end > start and cur_w + cw > width:
+            break
+        cur_w += cw
+        end += 1
+    return end, cur_w
+
+
+def _slice_by_cells(text: str, width: int) -> list[str]:
+    if not text:
+        return [""]
+    parts: list[str] = []
+    pos, n = 0, len(text)
+    while pos < n:
+        end, _ = _take_cells_prefix(text, pos, width)
+        parts.append(text[pos:end])
+        pos = end
+    return parts
 
 
 class Text:
@@ -198,12 +207,11 @@ class Text:
                     cur_w = eff_indent
                     if tok == " ":
                         continue
-                rem = tok
-                while rem:
+                pos, n_tok, rem_w = 0, len(tok), tw
+                while pos < n_tok:
                     avail = width - cur_w
-                    rem_w = cell_len(rem)
                     if rem_w <= avail:
-                        cur.append(rem, st)
+                        cur.append(tok[pos:] if pos else tok, st)
                         cur_w += rem_w
                         break
                     if avail <= 0 or (cur_w > (eff_indent if line_idx > 0 else 0) and avail < 4):
@@ -212,11 +220,12 @@ class Text:
                         cur = Text(" " * eff_indent) if eff_indent else Text()
                         cur_w = eff_indent
                         avail = width - cur_w
-                    chunk = _slice_by_cells(rem, max(1, avail))[0]
-                    cur.append(chunk, st)
-                    cur_w += cell_len(chunk)
-                    rem = rem[len(chunk) :]
-                    if rem:
+                    end, chunk_w = _take_cells_prefix(tok, pos, max(1, avail))
+                    cur.append(tok[pos:end], st)
+                    cur_w += chunk_w
+                    pos = end
+                    rem_w -= chunk_w
+                    if pos < n_tok:
                         out.append(cur)
                         line_idx += 1
                         cur = Text(" " * eff_indent) if eff_indent else Text()
