@@ -226,3 +226,22 @@ def test_cli_broken_pipe_exits_zero(tmp_path: Path) -> None:
     )
     res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
     assert res.returncode == 0
+
+    # #311-7: catalog subcommand also exits 0 on BrokenPipeError without stderr noise.
+    db_path = tmp_path / "cat_pipe.sqlite"
+    cat_code = (
+        "import io, sys\n"
+        "from unittest.mock import patch\n"
+        "from netcdfrust import NetcdfCatalog, cli\n"
+        f"with NetcdfCatalog({str(db_path)!r}) as cat:\n"
+        f"    cat.build([{str(sample)!r}])\n"
+        "f = io.StringIO()\n"
+        "def boom(_):\n"
+        "    raise BrokenPipeError()\n"
+        "f.write = boom\n"
+        "with patch.object(sys, 'stdout', f):\n"
+        f"    raise SystemExit(cli.main(['catalog', 'query', {str(db_path)!r}]))\n"
+    )
+    cat_res = subprocess.run([sys.executable, "-B", "-c", cat_code], capture_output=True, text=True)
+    assert cat_res.returncode == 0
+    assert cat_res.stderr == ""

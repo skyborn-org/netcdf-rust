@@ -279,7 +279,8 @@ def _extract_encoding(
     raw_dtype = raw.get("dtype")
     raw_dtype_key = _normalize_raw_dtype(raw_dtype, np_mod)
     packing: dict[str, Any] | None = None
-    fill_raw = raw.get("_FillValue")
+    fill_disabled = raw.get("_FillValue") is False
+    fill_raw = None if fill_disabled else raw.get("_FillValue")
     fill_value_le: bytes | None = None
     dtype_override: str | None = None
 
@@ -353,18 +354,7 @@ def _extract_encoding(
                 var_name, fill_raw, dtype, dtype_override, np_mod
             )
 
-    byte_order_raw = raw.get("byte_order")
-    byte_order: str | None = None
-    if byte_order_raw is not None:
-        bo_norm = str(byte_order_raw).strip().lower()
-        if bo_norm in {"little", "le", "<"}:
-            byte_order = "little"
-        elif bo_norm in {"big", "be", ">"}:
-            byte_order = "big"
-        else:
-            raise ValueError(
-                f"variable {var_name!r} invalid byte_order {byte_order_raw!r}; expected 'little' or 'big'"
-            )
+    byte_order = _normalize_byte_order_encoding(var_name, raw)
 
     complex_storage_raw = raw.get("complex_storage")
     complex_storage: str | None = None
@@ -391,11 +381,38 @@ def _extract_encoding(
         "blocksize": blocksize,
         "quantize": quantize,
         "fill_value_le": fill_value_le,
+        "fill_disabled": fill_disabled,
         "packing": packing,
         "byte_order": byte_order,
         "complex_storage": complex_storage,
         "dtype_override": dtype_override,
     }
+
+
+def _normalize_byte_order_value(var_name: str, key: str, raw_val: Any) -> str | None:
+    norm = str(raw_val).strip().lower()
+    if norm in {"little", "le", "<"}:
+        return "little"
+    if norm in {"big", "be", ">"}:
+        return "big"
+    if norm in {"native", "="}:
+        return None
+    raise ValueError(
+        f"variable {var_name!r} invalid {key} {raw_val!r}; expected 'little', 'big', or 'native'"
+    )
+
+
+def _normalize_byte_order_encoding(var_name: str, raw: Mapping[str, Any]) -> str | None:
+    has_bo = raw.get("byte_order") is not None
+    has_en = raw.get("endian") is not None
+    bo_val = _normalize_byte_order_value(var_name, "byte_order", raw["byte_order"]) if has_bo else None
+    en_val = _normalize_byte_order_value(var_name, "endian", raw["endian"]) if has_en else None
+    if has_bo and has_en and bo_val != en_val:
+        raise ValueError(
+            f"variable {var_name!r} specifies conflicting 'byte_order' ({raw['byte_order']!r}) "
+            f"and 'endian' ({raw['endian']!r})"
+        )
+    return bo_val if has_bo else en_val
 
 
 def _fmt_nonneg_float(var_name: str, key: str, value: Any) -> str:
@@ -583,7 +600,9 @@ def _resolve_fill_override(
     if has_pack:
         return np_mod.nan
     fv = raw_enc.get("_FillValue")
-    if fv is not None and fv is not False:
+    if fv is False:
+        return None
+    if fv is not None:
         return fv
     if vattrs:
         afv = vattrs.get("_FillValue")
@@ -733,6 +752,8 @@ def _collect_dataset_payload(
             if arr_le.dtype.kind == "S" and arr_le.dtype.itemsize == 1:
                 dtype_tag = "S1"
         del arr
+        if enc["fill_disabled"]:
+            vattrs = {k: v for k, v in vattrs.items() if k != "_FillValue"}
         if arr_le.ndim > 0:
             try:
                 data_payload: Any = memoryview(arr_le).cast("B")

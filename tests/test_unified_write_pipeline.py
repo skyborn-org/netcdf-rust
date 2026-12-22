@@ -401,3 +401,96 @@ def test_mixed_multi_codec_dataset_and_validation_errors(tmp_path: Path) -> None
         "assert 'dask' not in sys.modules"
     )
     subprocess.run([sys.executable, "-B", "-c", code], check=True)
+
+
+def test_write_disable_fillvalue_false_and_endian_aliases(tmp_path: Path) -> None:
+    from netcdfrust.write import _collect_dataset_payload, _extract_encoding
+
+    arr = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32)
+
+    # #311-1: _FillValue=False disables fill value and strips stale _FillValue from vattrs
+    # in both unpacked and CF-packed branches.
+    packed_enc = {
+        "v": {
+            "dtype": "int16",
+            "scale_factor": 0.1,
+            "add_offset": 0.0,
+            "_FillValue": False,
+        }
+    }
+    extracted_packed = _extract_encoding("v", packed_enc, arr.dtype, np)
+    assert extracted_packed["packing"] is not None
+    assert extracted_packed["packing"]["fill_value"] is None
+    assert extracted_packed["fill_value_le"] is None
+
+    _dims, payload_vars, _gattrs = _collect_dataset_payload(
+        {
+            "dims": {"x": 4},
+            "vars": {"v": (("x",), arr, {"_FillValue": np.float32(-999.0), "units": "K"})},
+        },
+        packed_enc,
+    )
+    assert "_FillValue" not in payload_vars[0]["attrs"]
+
+    raw_unpacked = ncr.to_bytes(
+        {
+            "dims": {"x": 4},
+            "vars": {"v": (("x",), arr, {"_FillValue": np.float32(-999.0), "units": "K"})},
+        },
+        encoding={"v": {"_FillValue": False}},
+    )
+    with ncr.open(raw_unpacked) as ds:
+        assert "_FillValue" not in ds.variables["v"].attrs
+        assert ds.variables["v"].attrs["units"] == "K"
+
+    raw_packed = ncr.to_bytes(
+        {
+            "dims": {"x": 4},
+            "vars": {"v": (("x",), arr, {"_FillValue": np.float32(-999.0), "units": "K"})},
+        },
+        encoding=packed_enc,
+    )
+    with ncr.open(raw_packed) as ds:
+        # Must NOT collapse _FillValue=False into int(False)=0 (which would mask 0.0).
+        assert ds.variables["v"].attrs.get("_FillValue") != 0
+        assert ds.variables["v"].attrs["units"] == "K"
+        assert float(ds.variables["v"].attrs["scale_factor"]) == pytest.approx(0.1)
+        np.testing.assert_allclose(ds.variables["v"][:] * 0.1, arr, atol=1e-6)
+
+    # #311-2: byte_order and endian aliases normalize identically and reject conflicts.
+    for key, raw_val, expected_endian in (
+        ("endian", "big", "big"),
+        ("endian", "BE", "big"),
+        ("endian", ">", "big"),
+        ("endian", "little", "little"),
+        ("endian", "le", "little"),
+        ("endian", "<", "little"),
+        ("byte_order", "be", "big"),
+        ("byte_order", "le", "little"),
+    ):
+        p = tmp_path / f"bo_{key}_{expected_endian}.nc"
+        ncr.to_netcdf({"dims": {"x": 4}, "vars": {"v": (("x",), arr)}}, p, encoding={"v": {key: raw_val}})
+        with ncr.compat.Dataset(p, "r") as ds:
+            assert ds.variables["v"].endian() == expected_endian
+
+    # Native / '=' and agreeing byte_order + endian succeed.
+    ncr.to_bytes(
+        {"dims": {"x": 4}, "vars": {"a": (("x",), arr), "b": (("x",), arr), "c": (("x",), arr)}},
+        encoding={
+            "a": {"endian": "native"},
+            "b": {"byte_order": "=", "endian": "native"},
+            "c": {"byte_order": "big", "endian": ">"},
+        },
+    )
+
+    # Conflicting byte_order and endian raise ValueError.
+    with pytest.raises(ValueError, match="conflicting"):
+        ncr.to_bytes(
+            {"dims": {"x": 4}, "vars": {"v": (("x",), arr)}},
+            encoding={"v": {"byte_order": "big", "endian": "little"}},
+        )
+    with pytest.raises(ValueError, match="conflicting"):
+        ncr.to_bytes(
+            {"dims": {"x": 4}, "vars": {"v": (("x",), arr)}},
+            encoding={"v": {"byte_order": "native", "endian": "big"}},
+        )

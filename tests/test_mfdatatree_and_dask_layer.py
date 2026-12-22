@@ -137,3 +137,55 @@ def test_mfgroup_backend_array_and_dask_layer_pickle_and_compute(tmp_path: Path)
         reloaded[xr.core.indexing.BasicIndexer((slice(None), slice(None)))],
         expected,
     )
+
+
+def test_mfdatatree_chunk_normalization_and_single_file_dask_fusion(tmp_path: Path) -> None:
+    pytest.importorskip("dask")
+    pytest.importorskip("xarray")
+    import netCDF4
+
+    from netcdfrust.mfdatatree import _normalize_chunks_tuple
+
+    # -1 and None resolve to full axis length max(1, d); 0 and < -1 are rejected.
+    assert _normalize_chunks_tuple((4, 6), -1) == (4, 6)
+    assert _normalize_chunks_tuple((4, 6), None) == (4, 6)
+    assert _normalize_chunks_tuple((4, 6), (-1, None)) == (4, 6)
+    assert _normalize_chunks_tuple((4, 6), (None, 2)) == (4, 2)
+    assert _normalize_chunks_tuple((0, 6), (-1, 2)) == (1, 2)
+    for bad in (0, -2, (0, 2), (-2, 2)):
+        with pytest.raises(ValueError, match="chunk size"):
+            _normalize_chunks_tuple((4, 6), bad)
+
+    p0 = tmp_path / "single_fusion.nc"
+    _write_nested_granule(p0, 0, include_optional=True)
+    with netCDF4.Dataset(p0, "a") as ds:
+        sc = ds["PRODUCT"].createVariable("scalar_meta", "f4", ())
+        sc[...] = np.float32(3.5)
+
+    # Single-file dask_fusion=True builds coalesced Dask arrays for concat-dim vars too,
+    # handles -1 / None chunk specs, and chunks remaining 0-D scalars cleanly.
+    dt = ncr.open_mfdatatree(
+        [p0],
+        concat_dim="time",
+        chunks={"time": -1, "x": None},
+        dask_fusion=True,
+    )
+    rad_var = dt["/PRODUCT"]["radiance"]
+    qa_var = dt["/PRODUCT/SUPPORT_DATA"]["qa"]
+    flag_var = dt["/AUXILIARY"]["flag"]
+    assert rad_var.chunks == ((2,), (6,))
+    assert qa_var.chunks == ((2,), (6,))
+    assert flag_var.chunks == ((2,),)
+    assert "ncrust-" in next(iter(rad_var.data.__dask_graph__().layers))
+    assert "ncrust-" in next(iter(qa_var.data.__dask_graph__().layers))
+    assert "ncrust-" in next(iter(flag_var.data.__dask_graph__().layers))
+    assert float(dt["/PRODUCT"]["scalar_meta"].values) == pytest.approx(3.5)
+
+    # Tuple chunks with 0-D scalar in single-file dask_fusion also succeeds.
+    dt_int = ncr.open_mfdatatree([p0], concat_dim="time", chunks=1, dask_fusion=True)
+    assert dt_int["/PRODUCT"]["radiance"].chunks == ((1, 1), (1, 1, 1, 1, 1, 1))
+    assert dt_int["/PRODUCT"]["scalar_meta"].chunks == ()
+
+    for bad_spec in ({"x": 0}, {"x": -2}, 0, -2):
+        with pytest.raises(ValueError, match="chunk size"):
+            ncr.open_mfdatatree([p0], concat_dim="time", chunks=bad_spec, dask_fusion=True)

@@ -702,6 +702,17 @@ def _expand_key_tuple(key: Any, ndim: int) -> tuple[Any, ...]:
     return tuple(expanded)
 
 
+def _coerce_index_array(elem: Any, context: str) -> np.ndarray:
+    arr = (
+        np.empty(0, dtype=np.int64)
+        if isinstance(elem, (list, tuple)) and len(elem) == 0
+        else np.asarray(elem)
+    )
+    if arr.dtype == np.bool_ or arr.dtype.kind not in {"i", "u"}:
+        raise IndexError(f"unsupported {context} index array dtype: {arr.dtype!r}")
+    return arr
+
+
 def encode_outer_axes(key: Any, shape: tuple[int, ...]) -> list[tuple[Any, ...]]:
     """Encode basic or outer indexers into Rust axis spec tuples without Python axis flips."""
     expanded = _expand_key_tuple(key, len(shape))
@@ -714,9 +725,7 @@ def encode_outer_axes(key: Any, shape: tuple[int, ...]) -> list[tuple[Any, ...]]
         elif isinstance(elem, slice):
             axes.append(_normalize_slice_tuple(elem))
         elif isinstance(elem, (np.ndarray, list, tuple)):
-            arr = np.asarray(elem)
-            if arr.dtype == np.bool_ or arr.dtype.kind not in {"i", "u"}:
-                raise IndexError(f"unsupported outer index array dtype: {arr.dtype!r}")
+            arr = _coerce_index_array(elem, "outer")
             if arr.ndim == 0:
                 axes.append(("i", int(arr.item())))
             elif arr.ndim == 1:
@@ -741,9 +750,7 @@ def encode_vectorized_axes(
             raise IndexError("boolean index elements are not supported")
         if isinstance(elem, slice):
             continue
-        arr = np.asarray(elem)
-        if arr.dtype == np.bool_ or arr.dtype.kind not in {"i", "u"}:
-            raise IndexError(f"unsupported vectorized index array dtype: {arr.dtype!r}")
+        arr = _coerce_index_array(elem, "vectorized")
         array_positions.append(pos)
         raw_arrays.append(arr)
 
