@@ -568,14 +568,56 @@ def test_datatree_to_netcdf_nested_shared_dims_encoding_and_modes(tmp_path: path
         np.testing.assert_array_equal(nc["/appended/k"][:], np.array([42, 43], dtype=np.int32))
         np.testing.assert_array_equal(nc["/obs/sub/val"][:], sub_ds["val"].values)
 
-    # Flat root-node encoding accepting scale_factor/add_offset keys.
+    # Flat root-node encoding accepting scale_factor/add_offset/units/calendar/_Unsigned/missing_value/byte_order.
+    from netcdfrust.mfdatatree import _resolve_node_var_encoding
+
+    for flat_key, flat_val in (
+        ("units", "days since 2024-01-01"),
+        ("calendar", "360_day"),
+        ("_Unsigned", True),
+        ("missing_value", -999.0),
+    ):
+        assert _resolve_node_var_encoding("/", "/", "v", {}, {"v": {flat_key: flat_val}}) == {
+            flat_key: flat_val
+        }
+
     flat_path = tmp_path / "flat_root_enc.nc"
     flat_vals = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
-    flat_dt = xr.DataTree.from_dict({"/": xr.Dataset({"s": ("x", flat_vals)})})
-    datatree_to_netcdf(flat_dt, flat_path, encoding={"s": {"scale_factor": 0.5, "add_offset": 1.0}})
+    t_vals = np.array(["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"], dtype="datetime64[ns]")
+    flat_dt = xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset(
+                {
+                    "s": ("x", flat_vals),
+                    "t": ("x", t_vals),
+                }
+            )
+        }
+    )
+    alt_bo = _non_native_endian()
+    datatree_to_netcdf(
+        flat_dt,
+        flat_path,
+        encoding={
+            "s": {
+                "scale_factor": 0.5,
+                "add_offset": 1.0,
+                "missing_value": -999.0,
+                "byte_order": alt_bo,
+            },
+            "t": {
+                "units": "days since 2024-01-01",
+                "calendar": "360_day",
+            },
+        },
+    )
     with netCDF4.Dataset(flat_path, "r") as nc:
         assert float(nc["s"].scale_factor) == pytest.approx(0.5)
         assert float(nc["s"].add_offset) == pytest.approx(1.0)
+        assert float(nc["s"].missing_value) == pytest.approx(-999.0)
+        assert nc["s"].endian() == alt_bo
+        assert nc["t"].units == "days since 2024-01-01"
+        assert nc["t"].calendar == "360_day"
         np.testing.assert_allclose(nc["s"][:], flat_vals)
     with xr.open_datatree(flat_path, engine="netcdf-rust") as got_flat:
         np.testing.assert_allclose(got_flat["s"].values, flat_vals)

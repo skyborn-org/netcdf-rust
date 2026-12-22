@@ -400,6 +400,8 @@ def _run_diff(args: argparse.Namespace) -> int:
             num_threads=args.threads,
             security=_security_from_args(args),
         )
+    except BrokenPipeError:
+        raise
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -457,6 +459,8 @@ def _run_cf_check(args: argparse.Namespace) -> int:
             standard_name_table_xml=args.standard_name_table,
             security=_security_from_args(args),
         )
+    except BrokenPipeError:
+        raise
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -622,6 +626,8 @@ def _run_catalog(args: argparse.Namespace) -> int:
             if info["time_start"] or info["time_end"]:
                 print(f"Time: {info['time_start']} .. {info['time_end']}")
         return 0
+    except BrokenPipeError:
+        raise
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

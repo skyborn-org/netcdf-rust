@@ -184,33 +184,43 @@ class Text:
             cur, cur_w, line_idx = Text(), 0, 0
             for tok, st in pieces:
                 tw = cell_len(tok)
-                if cur_w == 0 and tok == " " and line_idx > 0:
+                line_floor = eff_indent if line_idx > 0 else 0
+                if cur_w == line_floor and tok == " " and line_idx > 0:
                     continue
-                if cur_w > 0 and cur_w + tw <= width:
+                if cur_w > line_floor and cur_w + tw <= width:
                     cur.append(tok, st)
                     cur_w += tw
                     continue
-                if cur_w > 0:
+                if cur_w > line_floor:
                     out.append(cur)
                     line_idx += 1
                     cur = Text(" " * eff_indent) if eff_indent else Text()
                     cur_w = eff_indent
                     if tok == " ":
                         continue
-                avail = width - cur_w
-                if tw <= avail:
-                    cur.append(tok, st)
-                    cur_w += tw
-                else:
-                    for chunk in _slice_by_cells(tok, max(4, avail)):
-                        cw = cell_len(chunk)
-                        if cur_w > eff_indent and cur_w + cw > width:
-                            out.append(cur)
-                            line_idx += 1
-                            cur = Text(" " * eff_indent) if eff_indent else Text()
-                            cur_w = eff_indent
-                        cur.append(chunk, st)
-                        cur_w += cw
+                rem = tok
+                while rem:
+                    avail = width - cur_w
+                    rem_w = cell_len(rem)
+                    if rem_w <= avail:
+                        cur.append(rem, st)
+                        cur_w += rem_w
+                        break
+                    if avail <= 0 or (cur_w > (eff_indent if line_idx > 0 else 0) and avail < 4):
+                        out.append(cur)
+                        line_idx += 1
+                        cur = Text(" " * eff_indent) if eff_indent else Text()
+                        cur_w = eff_indent
+                        avail = width - cur_w
+                    chunk = _slice_by_cells(rem, max(1, avail))[0]
+                    cur.append(chunk, st)
+                    cur_w += cell_len(chunk)
+                    rem = rem[len(chunk) :]
+                    if rem:
+                        out.append(cur)
+                        line_idx += 1
+                        cur = Text(" " * eff_indent) if eff_indent else Text()
+                        cur_w = eff_indent
             out.append(cur)
         return out
 
@@ -377,7 +387,7 @@ class Table:
                 item = Text("  ").append(f"{col.header}: ", "dim")
                 for seg, st in row[col_i].spans:
                     item.append(seg, st)
-                out.extend(item.wrap(width, hanging_indent=4 + len(col.header)))
+                out.extend(item.wrap(width, hanging_indent=4 + cell_len(col.header)))
         return out
 
     def render_lines(self, console: Console, width: int) -> list[str]:

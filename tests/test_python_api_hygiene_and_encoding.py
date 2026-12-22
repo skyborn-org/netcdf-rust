@@ -740,3 +740,46 @@ def test_dataframe_deterministic_stream_close_and_duckdb_rollback(
     assert registered == ["__nc_part_my_tbl_0", "__nc_part_my_tbl_1"]
     assert unregistered == ["__nc_part_my_tbl_0"]
     assert events == ["closed", "closed"]
+
+
+def test_open_async_routes_nczarr_and_dap_preserving_https_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str]] = []
+    sentinel_handle = object()
+
+    def fake_open_nczarr(src: str, **kwargs: Any) -> Any:
+        calls.append(("nczarr", src))
+        return sentinel_handle
+
+    def fake_open_dap(src: str, **kwargs: Any) -> Any:
+        calls.append(("dap", src))
+        return sentinel_handle
+
+    def fake_from_handle(handle: Any, **kwargs: Any) -> str:
+        assert handle is sentinel_handle
+        return "opened_ds"
+
+    async def boom_from_source(src: Any, **kwargs: Any) -> Any:
+        calls.append(("range", str(src)))
+        raise RuntimeError("range_adapter_called")
+
+    monkeypatch.setattr(remote, "open_nczarr", fake_open_nczarr)
+    monkeypatch.setattr(remote, "open_dap", fake_open_dap)
+    monkeypatch.setattr(ncr.dataset.NetcdfDataset, "_from_handle", staticmethod(fake_from_handle))
+    monkeypatch.setattr(remote.AsyncRangeAdapter, "from_source", classmethod(lambda cls, src, **kw: boom_from_source(src, **kw)))
+
+    async def _run() -> None:
+        assert await remote.open_async("https://example.invalid/store.zarr#mode=nczarr") == "opened_ds"
+        assert await remote.open_async("https://example.invalid/opendap/file.nc.dap") == "opened_ds"
+        assert await remote.open_async("dap4://example.invalid/file.nc") == "opened_ds"
+        with pytest.raises(RuntimeError, match="range_adapter_called"):
+            await remote.open_async("https://example.invalid/plain.nc")
+
+    asyncio.run(_run())
+    assert calls == [
+        ("nczarr", "https://example.invalid/store.zarr#mode=nczarr"),
+        ("dap", "https://example.invalid/opendap/file.nc.dap"),
+        ("dap", "dap4://example.invalid/file.nc"),
+        ("range", "https://example.invalid/plain.nc"),
+    ]

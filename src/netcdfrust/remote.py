@@ -1695,6 +1695,32 @@ async def open_async(
         "filter_registry": filter_registry,
         "security": security,
     }
+    if isinstance(source, str) and is_nczarr_mode_uri(source):
+        handle = await asyncio.to_thread(
+            open_nczarr,
+            source,
+            config=cfg,
+            max_chunk_bytes=max_chunk_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            max_archive_bytes=max_archive_bytes,
+            num_threads=num_threads,
+            security=security,
+        )
+        return await asyncio.to_thread(
+            NetcdfDataset._from_handle, handle, source_path=None, group=group
+        )
+    if isinstance(source, str) and is_dap_url(source):
+        handle = await asyncio.to_thread(
+            open_dap,
+            source,
+            config=cfg,
+            storage_options=storage_options,
+            max_read_bytes=max_read_bytes,
+            security=security,
+        )
+        return await asyncio.to_thread(
+            NetcdfDataset._from_handle, handle, source_path=None, group=group
+        )
     if isinstance(source, str) and _url_scheme(source) == "http":
         eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
         if extra_opts is None:

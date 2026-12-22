@@ -381,3 +381,30 @@ def test_library_writes_default_and_history_opt_in(
         assert len(lines) == 2
         assert "netcdfrust.Dataset" in lines[0]
         assert lines[1] == "seed"
+
+
+def test_console_text_wrap_hanging_indent_and_cjk_header_width() -> None:
+    from netcdfrust._console import Column, Table
+
+    # Unbreakable token wrapping with hanging_indent never overflows width.
+    for width, indent in ((20, 10), (16, 8), (12, 8), (8, 4)):
+        for sample in ("x" * 35, "hi " + "x" * 35, "前导 " + "汉" * 18):
+            wrapped = Text(sample).wrap(width, hanging_indent=indent)
+            assert wrapped
+            for idx, line in enumerate(wrapped):
+                w = cell_len(line.plain())
+                assert w <= width, f"line {idx} overflowed width={width}: {w} ({line.plain()!r})"
+
+    # Table._render_stacked uses cell_len(col.header) for wide headers so wrapped lines stay <= width.
+    tbl = Table(
+        [Column("变量名称", min_width=24), Column("数值", no_wrap=True)],
+        [[Text("surface_downwelling_shortwave_flux_in_air_long_token"), Text("1.0")]],
+    )
+    rendered = tbl.render_texts(24)
+    assert rendered
+    for line in rendered:
+        assert cell_len(line.plain()) <= 24
+    # Continuation lines indent by 4 + cell_len("变量名称") = 12 cells (not 4 + len = 8).
+    wrapped_desc_lines = [ln.plain() for ln in rendered if "surface_" in ln.plain() or ln.plain().startswith(" " * 12)]
+    assert len(wrapped_desc_lines) >= 2
+    assert wrapped_desc_lines[1].startswith(" " * 12)
