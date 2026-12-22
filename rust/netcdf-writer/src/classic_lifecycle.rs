@@ -1544,14 +1544,10 @@ fn parse_classic_header_from_slice_typed(
         format,
     };
     let numrecs_raw = cur.read_count()?;
-    let numrecs = match format {
-        NcFormat::Cdf5 if numrecs_raw == STREAMING_NUMRECS_64 => 0,
-        NcFormat::Classic | NcFormat::Offset64
-            if numrecs_raw == u64::from(STREAMING_NUMRECS_32) =>
-        {
-            0
-        }
-        _ => numrecs_raw,
+    let is_streaming = match format {
+        NcFormat::Cdf5 => numrecs_raw == STREAMING_NUMRECS_64,
+        NcFormat::Classic | NcFormat::Offset64 => numrecs_raw == u64::from(STREAMING_NUMRECS_32),
+        _ => false,
     };
 
     let dim_tag = cur.read_u32()?;
@@ -1700,6 +1696,14 @@ fn parse_classic_header_from_slice_typed(
         .try_fold(0u64, |acc, v| {
             checked_add(acc, v.layout_vsize, "record size")
         })?;
+    let numrecs = if is_streaming {
+        match record_start {
+            Some(start) if record_size > 0 && file_len > start => (file_len - start) / record_size,
+            _ => 0,
+        }
+    } else {
+        numrecs_raw
+    };
 
     Ok(ParsedClassicHeader {
         format,
