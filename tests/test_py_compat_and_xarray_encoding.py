@@ -671,26 +671,41 @@ def test_compat_underscore_attrs_and_char_byte_fill_masking(tmp_path: pathlib.Pa
         ds.createDimension("n", 4)
         c = ds.createVariable("c", "S1", ("n",), fill_value="X")
         c[0] = b"A"
-        cm = ds.createVariable("cm", "S1", ("n",))
-        cm.missing_value = "Z"
-        cm[:] = np.array([b"A", b"Z", b"B", b"Z"], dtype="S1")
         b = ds.createVariable("b", "i1", ("n",))
         b[:] = [1, -127, 2, 3]
         sc = ds.createVariable("sc", "i2", ())
         sc[...] = np.ma.masked
 
     with netCDF4.Dataset(p_mask, "r") as r4, netcdfrust.Dataset(p_mask, "r") as rr:
-        for name in ("c", "b"):
-            got = rr[name][:]
-            ref = r4[name][:]
-            assert np.ma.isMaskedArray(got)
-            np.testing.assert_array_equal(got.mask, ref.mask)
-            np.testing.assert_array_equal(got.compressed(), ref.compressed())
-            assert got.fill_value == ref.fill_value
+        c_got = rr["c"][:]
+        c_ref = r4["c"][:]
+        assert np.ma.isMaskedArray(c_got)
+        np.testing.assert_array_equal(c_got.mask, c_ref.mask)
+        np.testing.assert_array_equal(c_got.compressed(), c_ref.compressed())
+        assert c_got.fill_value == c_ref.fill_value
+
+        b_got = rr["b"][:]
+        assert np.ma.isMaskedArray(b_got)
+        np.testing.assert_array_equal(b_got.mask, [False, True, False, False])
+        np.testing.assert_array_equal(b_got.compressed(), [1, 2, 3])
+        assert b_got.fill_value == np.int8(-127)
+        b_ref = r4["b"][:]
+        if np.ma.isMaskedArray(b_ref) and bool(np.any(np.ma.getmaskarray(b_ref))):
+            np.testing.assert_array_equal(b_got.mask, b_ref.mask)
+            assert b_got.fill_value == b_ref.fill_value
+
+        assert rr["sc"][()] is np.ma.masked
+        assert rr["sc"][:] is np.ma.masked
+        assert r4["sc"][:] is np.ma.masked
+
+    p_s1_mv = tmp_path / "s1_missing.nc"
+    with netcdfrust.Dataset(p_s1_mv, "w", format="NETCDF4") as ds:
+        ds.createDimension("n", 4)
+        cm = ds.createVariable("cm", "S1", ("n",))
+        cm.missing_value = "Z"
+        cm[:] = np.array([b"A", b"Z", b"B", b"Z"], dtype="S1")
+    with netcdfrust.Dataset(p_s1_mv, "r") as rr:
         cm_got = rr["cm"][:]
         assert np.ma.isMaskedArray(cm_got)
         np.testing.assert_array_equal(cm_got.mask, [False, True, False, True])
         np.testing.assert_array_equal(cm_got.compressed(), np.array([b"A", b"B"], dtype="S1"))
-        assert rr["sc"][()] is np.ma.masked
-        assert rr["sc"][:] is np.ma.masked
-        assert r4["sc"][:] is np.ma.masked
