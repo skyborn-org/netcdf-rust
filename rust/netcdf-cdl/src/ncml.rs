@@ -14,10 +14,10 @@ use crate::format_value::{
 };
 use crate::{format_kind_name, DumpOptions, Result};
 
-pub(crate) fn dump_ncml_stream<W: Write>(
+pub(crate) fn dump_ncml_stream(
     file: &NcFile,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
     let location = options
@@ -36,13 +36,13 @@ pub(crate) fn dump_ncml_stream<W: Write>(
     Ok(())
 }
 
-fn write_group_ncml<W: Write>(
+fn write_group_ncml(
     file: &NcFile,
     group: &NcGroup,
     group_path: &str,
     depth: usize,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     let indent = "  ".repeat(depth);
     let is_root = group_path.is_empty();
@@ -186,12 +186,12 @@ fn ncml_type_label(dtype: &NcType) -> String {
     }
 }
 
-fn write_attr_ncml<W: Write>(
+fn write_attr_ncml(
     name: &str,
     value: &NcAttrValue,
     indent: &str,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     let f32_p = options.precision.map(|(f, _)| f);
     let f64_p = options.precision.map(|(_, d)| d);
@@ -262,13 +262,13 @@ fn join_disp<T: std::fmt::Display>(items: &[T]) -> String {
         .join(" ")
 }
 
-fn write_variable_values_ncml<W: Write>(
+fn write_variable_values_ncml(
     file: &NcFile,
     var: &NcVariable,
     var_path: &str,
     indent: &str,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     if var.shape().contains(&0) {
         return Ok(());
@@ -290,7 +290,7 @@ fn write_variable_values_ncml<W: Write>(
     let is_str = matches!(var.dtype, NcType::String | NcType::Char);
     let sep = if is_str {
         let mut chooser = NcmlSeparatorChooser::new();
-        for_each_variable_batch(file, var, var_path, |batch| {
+        for_each_variable_batch(file, var, var_path, &mut |batch| {
             match batch {
                 VariableBatch::CharBytes(bytes, shape) => {
                     for row in split_char_rows(bytes, shape) {
@@ -317,8 +317,8 @@ fn write_variable_values_ncml<W: Write>(
     }
     let mut first = true;
 
-    for_each_variable_batch(file, var, var_path, |batch| {
-        emit_batch_tokens(batch, options.precision, false, |token| {
+    for_each_variable_batch(file, var, var_path, &mut |batch| {
+        emit_batch_tokens(batch, options.precision, false, &mut |token| {
             if !first {
                 write!(out, "{sep}")?;
             }

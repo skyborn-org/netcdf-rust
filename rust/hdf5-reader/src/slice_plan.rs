@@ -254,19 +254,17 @@ impl ChunkSlicePlan {
             return Ok(());
         }
         let width = std::mem::size_of::<T>();
-        if self.fill_bytes.as_deref().is_some_and(|f| f.len() == width) {
-            let fill_val = self.decode_fill_value::<T>();
-            fill_chunks_maybe_par(dst, parallel, 1, |chunk| {
-                chunk.fill(MaybeUninit::new(fill_val));
-            });
+        let byte_len = checked_mul_usize(dst.len(), width, "fill uninit slice byte length")?;
+        // SAFETY: `MaybeUninit<T>` has identical byte size to `[MaybeUninit<u8>; size_of::<T>()]`,
+        // and `dst` is exclusively borrowed for this call.
+        let dst_bytes = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), byte_len)
+        };
+        if let Some(fill) = self.fill_bytes.as_deref().filter(|f| f.len() == width) {
+            fill_uninit_bytes_with_pattern(dst_bytes, fill, parallel);
             return Ok(());
         }
-        fill_chunks_maybe_par(dst, parallel, 1, |chunk| {
-            // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<T>`.
-            unsafe {
-                std::ptr::write_bytes(chunk.as_mut_ptr(), 0, chunk.len());
-            }
-        });
+        fill_uninit_bytes_zero(dst_bytes, parallel);
         Ok(())
     }
 
@@ -535,8 +533,60 @@ fn fill_bytes_with_pattern(dst: &mut [u8], pattern: &[u8], parallel: bool) {
     });
 }
 
+fn fill_uninit_bytes_zero(dst: &mut [MaybeUninit<u8>], parallel: bool) {
+    fill_chunks_maybe_par(dst, parallel, 4, |chunk| {
+        // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<u8>`.
+        unsafe {
+            std::ptr::write_bytes(chunk.as_mut_ptr(), 0, chunk.len());
+        }
+    });
+}
+
+fn fill_uninit_bytes_with_pattern(dst: &mut [MaybeUninit<u8>], pattern: &[u8], parallel: bool) {
+    let plen = pattern.len();
+    if plen == 1 {
+        let byte = pattern[0];
+        fill_chunks_maybe_par(dst, parallel, 4, |chunk| {
+            // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<u8>`.
+            unsafe {
+                std::ptr::write_bytes(chunk.as_mut_ptr(), byte, chunk.len());
+            }
+        });
+        return;
+    }
+    fill_chunks_maybe_par(dst, parallel, plen, |chunk| {
+        for slot in chunk.chunks_exact_mut(plen) {
+            // SAFETY: `slot.len() == pattern.len()` and both are non-overlapping.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pattern.as_ptr(),
+                    slot.as_mut_ptr().cast::<u8>(),
+                    plen,
+                );
+            }
+        }
+    });
+}
+
 fn fill_slice_init<T: Copy + Send + Sync>(dst: &mut [T], value: T, parallel: bool) {
-    fill_chunks_maybe_par(dst, parallel, 1, |chunk| chunk.fill(value));
+    if dst.is_empty() {
+        return;
+    }
+    let width = std::mem::size_of::<T>();
+    if width == 0 {
+        return;
+    }
+    let Some(byte_len) = dst.len().checked_mul(width) else {
+        dst.fill(value);
+        return;
+    };
+    // SAFETY: `value` is initialized `Copy` plain numeric data (`H5Type` primitives)
+    // and `dst` is exclusively borrowed; copying its exact byte pattern matches `dst.fill(value)`.
+    let pattern = unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), width) };
+    // SAFETY: `dst` is exclusively borrowed and `byte_len == dst.len() * size_of::<T>()`.
+    let dst_bytes =
+        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
+    fill_bytes_with_pattern(dst_bytes, pattern, parallel);
 }
 
 #[inline]
@@ -1027,7 +1077,16 @@ impl Dataset {
         dst: &mut [T],
         pool: &rayon::ThreadPool,
     ) -> Result<()> {
-        pool.install(|| self.read_slice_into_impl(selection, dst, true))
+        let mut out: Option<Result<()>> = None;
+        crate::dataset::run_in_pool_erased(pool, &mut || {
+            out = Some(self.read_slice_into_impl(selection, dst, true));
+        });
+        match out {
+            Some(res) => res,
+            None => Err(Error::InvalidData(
+                "thread pool task did not execute".into(),
+            )),
+        }
     }
 
     /// Read a hyperslab inside the provided Rayon thread pool.
@@ -1037,7 +1096,45 @@ impl Dataset {
         selection: &SliceInfo,
         pool: &rayon::ThreadPool,
     ) -> Result<ndarray::ArrayD<T>> {
-        pool.install(|| self.read_slice_parallel::<T>(selection))
+        let mut out: Option<Result<ndarray::ArrayD<T>>> = None;
+        crate::dataset::run_in_pool_erased(pool, &mut || {
+            out = Some(self.read_slice_parallel::<T>(selection));
+        });
+        match out {
+            Some(res) => res,
+            None => Err(Error::InvalidData(
+                "thread pool task did not execute".into(),
+            )),
+        }
+    }
+
+    /// # Safety
+    /// Caller guarantees `dst_ptr..dst_ptr + byte_len` is valid for writes across
+    /// disjoint chunk coordinates for the duration of this call.
+    #[inline(never)]
+    unsafe fn execute_chunk_plan_into_raw_erased(
+        &self,
+        plan: &ChunkSlicePlan,
+        dst_ptr: SendMutPtr,
+        parallel: bool,
+    ) -> Result<()> {
+        plan.prefetch_all(self);
+        #[cfg(feature = "rayon")]
+        if parallel && plan.span_count() > 1 {
+            return (0..plan.span_count()).into_par_iter().try_for_each(|idx| {
+                let target = dst_ptr;
+                // SAFETY: caller upholds buffer lifetime and disjoint-write invariants.
+                unsafe { plan.execute_span_into_raw(self, idx, target.ptr, target.len, None, None) }
+            });
+        }
+        let _ = parallel;
+        for idx in 0..plan.span_count() {
+            // SAFETY: caller upholds exclusive access and disjoint-write invariants.
+            unsafe {
+                plan.execute_span_into_raw(self, idx, dst_ptr.ptr, dst_ptr.len, None, None)?;
+            }
+        }
+        Ok(())
     }
 
     fn read_slice_into_impl<T: H5Type>(
@@ -1085,25 +1182,8 @@ impl Dataset {
                 ptr: dst.as_mut_ptr().cast::<u8>(),
                 len: byte_len,
             };
-            plan.prefetch_all(self);
-            #[cfg(feature = "rayon")]
-            if parallel && plan.span_count() > 1 {
-                return (0..plan.span_count()).into_par_iter().try_for_each(|idx| {
-                    let target = dst_ptr;
-                    // SAFETY: `dst` outlives `par_iter` and spans write disjoint chunk coordinates.
-                    unsafe {
-                        plan.execute_span_into_raw(self, idx, target.ptr, target.len, None, None)
-                    }
-                });
-            }
-            let _ = parallel;
-            for idx in 0..plan.span_count() {
-                // SAFETY: `dst` is exclusively borrowed and spans write disjoint regions.
-                unsafe {
-                    plan.execute_span_into_raw(self, idx, dst_ptr.ptr, dst_ptr.len, None, None)?;
-                }
-            }
-            return Ok(());
+            // SAFETY: `dst` outlives this call and spans write disjoint chunk coordinates.
+            return unsafe { self.execute_chunk_plan_into_raw_erased(&plan, dst_ptr, parallel) };
         }
 
         let arr = if parallel {
@@ -1199,17 +1279,18 @@ impl Dataset {
                 prep.index_address,
                 &chunk_plan.chunk_shape,
                 prep.elem_size,
-                on_chunk,
+                &on_chunk,
             );
         }
         let _ = parallel;
+        let mut on_chunk_mut = on_chunk;
         visit_chunks_pub(
             self,
             &chunk_plan.overlapping,
             prep.index_address,
             &chunk_plan.chunk_shape,
             prep.elem_size,
-            on_chunk,
+            &mut on_chunk_mut,
         )
     }
 

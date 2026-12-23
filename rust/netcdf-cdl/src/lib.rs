@@ -98,6 +98,10 @@ pub fn parse_format_kind(raw: &str) -> Result<NcWriteFormat> {
 
 /// Dump an opened [`NcFile`] into `out` as CDL, NcML 2.2 XML, JSON, or format kind.
 pub fn dump_nc_file<W: Write>(file: &NcFile, options: &DumpOptions, out: &mut W) -> Result<()> {
+    dump_nc_file_dyn(file, options, out)
+}
+
+fn dump_nc_file_dyn(file: &NcFile, options: &DumpOptions, out: &mut dyn Write) -> Result<()> {
     match options.format {
         DumpFormat::FormatKind => {
             writeln!(out, "{}", format_kind_name(file.format()))?;
@@ -116,7 +120,15 @@ pub fn dump_file_with_options<W: Write>(
     open_opts: netcdf_reader::NcOpenOptions,
     out: &mut W,
 ) -> Result<()> {
-    let path_ref = path.as_ref();
+    dump_file_with_options_dyn(path.as_ref(), options, open_opts, out)
+}
+
+fn dump_file_with_options_dyn(
+    path_ref: &Path,
+    options: &DumpOptions,
+    open_opts: netcdf_reader::NcOpenOptions,
+    out: &mut dyn Write,
+) -> Result<()> {
     let file = NcFile::open_with_options(path_ref, open_opts)?;
     let mut effective = options.clone();
     if effective.dataset_name.is_none() {
@@ -133,7 +145,7 @@ pub fn dump_file_with_options<W: Write>(
             .map(str::to_string);
     }
     let mut buffered = BufWriter::new(out);
-    dump_nc_file(&file, &effective, &mut buffered)?;
+    dump_nc_file_dyn(&file, &effective, &mut buffered)?;
     buffered.flush()?;
     Ok(())
 }

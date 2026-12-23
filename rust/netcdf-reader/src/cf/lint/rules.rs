@@ -64,6 +64,8 @@ struct LintCtx<'a> {
 }
 
 impl<'a> LintCtx<'a> {
+    #[cold]
+    #[inline(never)]
     fn loc(&self, group: &str, variable: Option<&str>, attribute: Option<&str>) -> LintLocation {
         LintLocation {
             file: self.opts.file_label.clone(),
@@ -73,6 +75,7 @@ impl<'a> LintCtx<'a> {
         }
     }
 
+    #[inline]
     fn emit(
         &mut self,
         rule_id: &str,
@@ -82,12 +85,33 @@ impl<'a> LintCtx<'a> {
         message: impl Into<String>,
         suggestion: Option<&str>,
     ) {
+        self.emit_inner(
+            rule_id,
+            cf_min_version,
+            severity,
+            location,
+            message.into(),
+            suggestion,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_inner(
+        &mut self,
+        rule_id: &str,
+        cf_min_version: CfVersion,
+        severity: Severity,
+        location: LintLocation,
+        message: String,
+        suggestion: Option<&str>,
+    ) {
         self.diagnostics.push(LintDiagnostic {
             rule_id: rule_id.to_string(),
             cf_min_version,
             severity,
             location,
-            message: message.into(),
+            message,
             suggestion: suggestion.map(str::to_string),
         });
     }
