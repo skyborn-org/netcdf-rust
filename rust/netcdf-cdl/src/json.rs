@@ -13,10 +13,10 @@ use crate::format_value::{
 };
 use crate::{format_kind_name, DumpOptions, Result};
 
-pub(crate) fn dump_json_stream<W: Write>(
+pub(crate) fn dump_json_stream(
     file: &NcFile,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     let root = file.root_group()?;
     let name = options
@@ -36,13 +36,13 @@ pub(crate) fn dump_json_stream<W: Write>(
     Ok(())
 }
 
-fn write_group_fields_json<W: Write>(
+fn write_group_fields_json(
     file: &NcFile,
     group: &NcGroup,
     group_path: &str,
     depth: usize,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     let indent = "  ".repeat(depth);
     let inner = "  ".repeat(depth + 1);
@@ -278,12 +278,12 @@ fn describe_type_json(dtype: &NcType, registry: &TypeRegistry) -> String {
     }
 }
 
-fn write_variable_data_json<W: Write>(
+fn write_variable_data_json(
     file: &NcFile,
     var: &NcVariable,
     var_path: &str,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     if var.shape().contains(&0) {
         write!(out, "[]")?;
@@ -308,8 +308,8 @@ fn write_variable_data_json<W: Write>(
 
     write!(out, "[")?;
     let mut first = true;
-    for_each_variable_batch(file, var, var_path, |batch| {
-        emit_batch_tokens(batch, options.precision, true, |token| {
+    for_each_variable_batch(file, var, var_path, &mut |batch| {
+        emit_batch_tokens(batch, options.precision, true, &mut |token| {
             if !first {
                 write!(out, ", ")?;
             }
