@@ -21,12 +21,11 @@ use netcdf_core::{
 use crate::{
     checked_add, checked_mul_u64, checked_shape_elements, chunking, fill_value_from_attr,
     hdf5_error_to_unsupported, nc4_default_fill_bytes, nc4_hdf5_element_size, nc_attr_to_hdf5,
-    nc_endianness_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5, nc_type_to_hdf5_with_order,
-    parent_group_path, path_leaf_name, require_usize, validate_path_name, ChunkingConfig, Error,
-    NcEndianness, NcFillMode, NcFillTime, NcFillValueType, NcWriteType, Result,
-    FILL_VALUE_ATTR_NAME, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT,
-    NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
-    NON_COORD_PREPEND,
+    nc_endianness_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5_with_order, parent_group_path,
+    path_leaf_name, require_usize, validate_path_name, ChunkingConfig, Error, NcEndianness,
+    NcFillMode, NcFillTime, NcFillValueType, NcWriteType, Result, FILL_VALUE_ATTR_NAME,
+    NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64,
+    NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT, NON_COORD_PREPEND,
 };
 
 #[derive(Debug, Clone)]
@@ -169,6 +168,26 @@ impl Nc4Appender<File> {
     /// Adopt an already-opened read-write [`File`] with exclusive in-process isolation.
     pub fn open_file(file: File) -> Result<Self> {
         let h5 = Hdf5Appender::open_file(file).map_err(hdf5_error_to_unsupported)?;
+        Self::from_hdf5_appender(h5)
+    }
+
+    /// Open an existing NetCDF-4 file path with an explicit [`crate::NcArchivalProfile`]
+    /// enforcing Superblock v2, v1 B-tree chunking, and standard archival filters.
+    pub fn open_path_with_profile(
+        path: impl AsRef<Path>,
+        profile: crate::NcArchivalProfile,
+    ) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.as_ref())?;
+        let opts = hdf5_writer::AppenderOptions {
+            archival_profile: Some(profile.hdf5),
+            verify_on_close: profile.verify_on_close,
+            ..hdf5_writer::AppenderOptions::default()
+        };
+        let h5 =
+            Hdf5Appender::open_file_with_options(file, opts).map_err(hdf5_error_to_unsupported)?;
         Self::from_hdf5_appender(h5)
     }
 
@@ -1410,21 +1429,8 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         let dim_id_i32 = i32::try_from(next_id).map_err(|_| {
             Error::InvalidDefinition("dimension id exceeds signed 32-bit range".into())
         })?;
-        let mut def =
-            StreamingDatasetDef::new(&dim_key, nc_type_to_hdf5(&NcType::Float)?, vec![size])
-                .fill_time(H5FillTime::Never)
-                .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
-                .attribute(H5AttributeBuilder::fixed_string(
-                    "NAME",
-                    format!("This is a netCDF dimension but not a netCDF variable - {size}"),
-                ))
-                .attribute(
-                    H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id_i32)
-                        .map_err(hdf5_error_to_unsupported)?,
-                );
-        if is_unlimited {
-            def = def.max_shape(vec![H5_UNLIMITED]).chunked(vec![1]);
-        }
+        let def =
+            crate::streaming::hidden_dimension_scale_def(&dim_key, size, dim_id_i32, is_unlimited)?;
         let addr = self
             .h5
             .add_dataset(&def, None, &BTreeMap::new())
@@ -1447,6 +1453,15 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
     /// Flush all metadata/EOF updates and return the underlying file.
     pub fn finish(self) -> Result<F> {
         self.h5.finish().map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Flush changes and verify superblock, object-header, and Fletcher-32
+    /// checksums before returning `F`.
+    pub fn finish_verified(self) -> Result<F>
+    where
+        F: Send + 'static,
+    {
+        self.h5.finish_verified().map_err(hdf5_error_to_unsupported)
     }
 }
 

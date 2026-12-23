@@ -32,6 +32,7 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 
 pub mod alignment;
 mod append;
+pub mod archival;
 pub mod datatypes;
 pub mod dense;
 pub mod file_space;
@@ -52,6 +53,10 @@ pub use alignment::{alignment_from_env, probe_filesystem_stripe_size, AlignmentH
 pub use append::{
     AppenderOptions, ExistingAttribute, ExistingDatasetInfo, Hdf5Appender,
     SB_CONSISTENCY_SWMR_WRITE_ACCESS, SB_CONSISTENCY_WRITE_ACCESS,
+};
+pub use archival::{
+    verify_hdf5_bytes, verify_hdf5_file, verify_hdf5_path, verify_hdf5_storage, ArchivalProfile,
+    VerificationReport,
 };
 pub use datatypes::{
     bfloat16_datatype, complex_compound_datatype, complex_datatype, encode_bf16_slice,
@@ -267,6 +272,10 @@ pub struct WriteOptions {
     pub chunk_index_format: ChunkIndexFormat,
     /// Extensible Array creation parameters when emitting v4/v5 Extensible Array indexes.
     pub ext_array_params: ExtArrayParams,
+    /// Optional archival profile enforcing conservative format and filter locks.
+    pub archival_profile: Option<ArchivalProfile>,
+    /// Verify superblock, object-header, and Fletcher-32 checksums before finishing.
+    pub verify_on_close: bool,
 }
 
 impl Default for WriteOptions {
@@ -281,11 +290,23 @@ impl Default for WriteOptions {
             dense_storage: None,
             chunk_index_format: ChunkIndexFormat::V3BTree,
             ext_array_params: ExtArrayParams::default(),
+            archival_profile: None,
+            verify_on_close: false,
         }
     }
 }
 
 impl WriteOptions {
+    /// Construct [`WriteOptions`] configured for the given [`ArchivalProfile`].
+    pub fn archival(profile: ArchivalProfile) -> Self {
+        Self {
+            track_creation_order: profile.require_creation_order,
+            archival_profile: Some(profile),
+            verify_on_close: profile.verify_on_close,
+            ..Self::default()
+        }
+    }
+
     pub fn with_alignment(mut self, alignment: Option<AlignmentHint>) -> Self {
         self.alignment = alignment;
         self
@@ -314,6 +335,21 @@ impl WriteOptions {
     pub fn with_file_space(mut self, file_space: FileSpaceStrategy) -> Self {
         self.file_space = file_space;
         self
+    }
+
+    pub fn with_archival_profile(mut self, profile: Option<ArchivalProfile>) -> Self {
+        self.archival_profile = profile;
+        self
+    }
+
+    pub fn with_verify_on_close(mut self, enabled: bool) -> Self {
+        self.verify_on_close = enabled;
+        self
+    }
+
+    /// Return `true` when post-write verification is enabled directly or by `archival_profile`.
+    pub fn effective_verify_on_close(&self) -> bool {
+        self.verify_on_close || self.archival_profile.is_some_and(|p| p.verify_on_close)
     }
 }
 
@@ -1024,6 +1060,10 @@ impl DatasetBuilder {
         Ok(self)
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn datatype(&self) -> &Datatype {
         &self.datatype
     }
@@ -1034,6 +1074,18 @@ impl DatasetBuilder {
 
     pub fn shape(&self) -> &[u64] {
         &self.shape
+    }
+
+    pub fn layout(&self) -> &PlannedLayout {
+        &self.layout
+    }
+
+    pub fn filters(&self) -> &[FilterDescription] {
+        &self.filters
+    }
+
+    pub fn chunk_index_format_override(&self) -> Option<ChunkIndexFormat> {
+        self.chunk_index_format
     }
 
     pub fn raw_data_bytes(&self) -> Option<&[u8]> {
@@ -2009,7 +2061,11 @@ impl Hdf5WritePlan {
     pub fn encode(&self, options: WriteOptions) -> Result<Vec<u8>> {
         let mut cursor = Cursor::new(Vec::new());
         write_hdf5_plan(self, options, &mut cursor)?;
-        Ok(cursor.into_inner())
+        let bytes = cursor.into_inner();
+        if options.effective_verify_on_close() {
+            let _ = archival::verify_hdf5_bytes(&bytes, options.archival_profile.as_ref())?;
+        }
+        Ok(bytes)
     }
 }
 
@@ -2030,6 +2086,19 @@ impl<W: Write + Seek> Hdf5Writer<W> {
     pub fn finish(mut self, plan: Hdf5WritePlan) -> Result<W> {
         write_hdf5_plan(&plan, self.options, &mut self.sink)?;
         Ok(self.sink)
+    }
+
+    /// Encode `plan`, flush the sink, and verify superblock, object-header, and
+    /// Fletcher-32 chunk checksums (plus any active [`ArchivalProfile`]) before returning `W`.
+    pub fn finish_verified(mut self, plan: Hdf5WritePlan) -> Result<W>
+    where
+        W: std::io::Read + Send + 'static,
+    {
+        write_hdf5_plan(&plan, self.options, &mut self.sink)?;
+        self.sink.flush()?;
+        let (sink, _report) =
+            archival::verify_owned_read_seek(self.sink, self.options.archival_profile.as_ref())?;
+        Ok(sink)
     }
 
     pub fn into_inner(self) -> W {
@@ -2305,6 +2374,9 @@ fn write_hdf5_plan<W: Write + Seek>(
         dense_cfg.validate()?;
     }
     options.file_space.validate()?;
+    if let Some(profile) = options.archival_profile.as_ref() {
+        profile.validate_plan(plan, &options)?;
+    }
     let track_order = options.track_creation_order;
     let active_alignment = options.alignment.filter(AlignmentHint::is_active);
     let sb_extension = match options.file_space.page_size() {
@@ -5190,6 +5262,18 @@ fn encode_dataset_header_with_options(
     } else {
         data_address
     };
+    let contiguous_size = if matches!(dataset.dataset.layout, PlannedLayout::Contiguous) {
+        let element_size = datatype_element_size(&dataset.dataset.datatype)?;
+        let expected = expected_data_len(&dataset.dataset.shape, element_size)?;
+        u64::try_from(expected).map_err(|_| {
+            Error::InvalidDefinition(format!(
+                "dataset '{}' contiguous byte length overflow",
+                dataset.dataset.name
+            ))
+        })?
+    } else {
+        dataset.data_size
+    };
     let (hdr, _dense) = encode_dataset_header_core(
         &dataset.dataset.datatype,
         committed_datatype_addr,
@@ -5200,7 +5284,7 @@ fn encode_dataset_header_with_options(
         fill_value,
         dataset.fill_time,
         dataset.alloc_time,
-        dataset.data_size,
+        contiguous_size,
         dataset.storage.buffered_slice(),
         layout_address,
         vds_heap_obj,

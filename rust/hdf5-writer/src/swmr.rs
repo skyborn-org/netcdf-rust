@@ -34,6 +34,14 @@ impl Hdf5SwmrWriter {
     ///
     /// `sync_on_mutation` is always enabled in SWMR mode.
     pub fn open_with_options(path: impl AsRef<Path>, options: AppenderOptions) -> Result<Self> {
+        if options
+            .archival_profile
+            .is_some_and(|p| p.forbid_swmr_and_onion || p.lock_superblock_v2)
+        {
+            return Err(Error::UnsupportedFeature(
+                "archival profile forbids SWMR write mode".into(),
+            ));
+        }
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let appender = Hdf5Appender::open_file_swmr(file, options)?;
         if appender.superblock_version() != 3 {
@@ -52,6 +60,14 @@ impl Hdf5SwmrWriter {
         plan: Hdf5WritePlan,
         options: WriteOptions,
     ) -> Result<Self> {
+        if options
+            .archival_profile
+            .is_some_and(|p| p.forbid_swmr_and_onion || p.lock_superblock_v2)
+        {
+            return Err(Error::UnsupportedFeature(
+                "archival profile forbids SWMR write mode".into(),
+            ));
+        }
         let created = OpenOptions::new()
             .read(true)
             .write(true)

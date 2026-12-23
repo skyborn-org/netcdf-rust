@@ -243,6 +243,7 @@ pub struct StreamingHdf5Writer<W: Write + Seek> {
     file_space: FileSpaceStrategy,
     sb_extension: Option<(u64, Vec<u8>)>,
     track_creation_order: bool,
+    archival_profile: Option<crate::ArchivalProfile>,
     dense_storage: Option<DenseStorageConfig>,
     chunk_index_format: ChunkIndexFormat,
     guards: Option<WriterGuards>,
@@ -350,6 +351,9 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             hint.validate()?;
         }
         options.file_space.validate()?;
+        if let Some(profile) = options.archival_profile.as_ref() {
+            profile.validate_streaming(&datasets, &options)?;
+        }
         let active_alignment = options.alignment.filter(AlignmentHint::is_active);
         let sb_extension = match options.file_space.page_size() {
             Some(page_size) => {
@@ -579,14 +583,10 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     )
                 }
                 PlannedLayout::Contiguous => {
-                    let total_u64 = if ds.unallocated {
-                        0u64
-                    } else {
-                        let total_bytes = expected_data_len(&ds.shape, element_size)?;
-                        u64::try_from(total_bytes).map_err(|_| {
-                            Error::InvalidDefinition("contiguous byte length overflow".into())
-                        })?
-                    };
+                    let total_bytes = expected_data_len(&ds.shape, element_size)?;
+                    let total_u64 = u64::try_from(total_bytes).map_err(|_| {
+                        Error::InvalidDefinition("contiguous byte length overflow".into())
+                    })?;
                     (None, 0usize, total_u64)
                 }
                 PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
@@ -848,7 +848,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         let mut contiguous_addrs = vec![UNDEFINED_ADDRESS; datasets.len()];
         for (idx, meta) in ds_meta.iter().enumerate() {
             let contiguous_bytes = meta.7;
-            if meta.1.is_none() && contiguous_bytes > 0 {
+            if meta.1.is_none() && contiguous_bytes > 0 && !datasets[idx].unallocated {
                 data_cursor = file_space::align_and_place_allocation(
                     data_cursor,
                     contiguous_bytes,
@@ -973,7 +973,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         // Prefill contiguous datasets only when FillTime::Always (or IfSet with explicit fill).
         // Under FillTime::Never, skip the prefill write pass completely.
         for state in &states {
-            if state.chunk_shape.is_some() || state.contiguous_bytes == 0 {
+            if state.chunk_shape.is_some() || state.def.unallocated || state.contiguous_bytes == 0 {
                 continue;
             }
             let should_prefill = match state.fill_time {
@@ -1007,6 +1007,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             file_space: options.file_space,
             sb_extension,
             track_creation_order: track_order,
+            archival_profile: options.archival_profile,
             dense_storage,
             chunk_index_format,
             guards,
@@ -1093,7 +1094,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         byte_offset: u64,
         raw_bytes: &[u8],
     ) -> Result<()> {
-        let (base_addr, total_bytes, name) = {
+        let (base_addr, total_bytes, unallocated, name) = {
             let state = self.dataset(id)?;
             if state.chunk_shape.is_some() {
                 return Err(Error::InvalidDefinition(format!(
@@ -1104,9 +1105,18 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             (
                 state.contiguous_address,
                 state.contiguous_bytes,
+                state.def.unallocated,
                 state.def.name.clone(),
             )
         };
+        if unallocated {
+            if raw_bytes.is_empty() && byte_offset == 0 {
+                return Ok(());
+            }
+            return Err(Error::InvalidDefinition(format!(
+                "dataset '{name}' is unallocated and has no contiguous storage"
+            )));
+        }
         let len_u64 = u64::try_from(raw_bytes.len())
             .map_err(|_| Error::InvalidDefinition("contiguous write length overflow".into()))?;
         let end = checked_add_u64(byte_offset, len_u64, "contiguous write end")?;
@@ -2322,6 +2332,19 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         self.sink.write_all(&superblock)?;
         self.sink.flush()?;
         Ok(self.sink)
+    }
+
+    /// Finalize metadata, flush the sink, and verify superblock, object-header,
+    /// and Fletcher-32 chunk checksums (plus any active [`crate::ArchivalProfile`]) before returning `W`.
+    pub fn finish_verified(self) -> Result<W>
+    where
+        W: std::io::Read + Send + 'static,
+    {
+        let archival_profile = self.archival_profile;
+        let sink = self.finish()?;
+        let (sink, _report) =
+            crate::archival::verify_owned_read_seek(sink, archival_profile.as_ref())?;
+        Ok(sink)
     }
 
     fn write_encoded_chunk(

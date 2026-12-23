@@ -33,6 +33,11 @@ impl Nc4SwmrWriter {
     /// Create a brand-new NetCDF-4 file backed by HDF5 superblock v3 ready for
     /// [`Self::enter_swmr_write`].
     pub fn create(path: impl AsRef<Path>, builder: &NcFileBuilder) -> Result<Self> {
+        if builder.archival_profile().is_some() {
+            return Err(crate::Error::UnsupportedFeature(
+                "archival profile forbids SWMR write mode and superblock v3 promotion".into(),
+            ));
+        }
         let mut created = OpenOptions::new()
             .read(true)
             .write(true)

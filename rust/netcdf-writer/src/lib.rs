@@ -9,11 +9,13 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Seek, Write};
 
+pub mod archival;
 pub mod chunking;
 pub mod classic_lifecycle;
 pub mod layout;
 pub mod packing;
 mod streaming;
+pub use archival::{NcArchivalPreset, NcArchivalProfile};
 pub use chunking::{
     ChunkPlanSummary, ChunkPolicy, ChunkingConfig, NcoChunkMap, NcoChunkPolicy, StorageClass,
 };
@@ -41,6 +43,11 @@ mod swmr;
 mod vds;
 #[cfg(feature = "netcdf4")]
 pub use append::{AppendVarSlice, AppendVariableSpec, Nc4Appender};
+#[cfg(feature = "netcdf4")]
+pub use hdf5_writer::{
+    verify_hdf5_bytes, verify_hdf5_file, verify_hdf5_path, verify_hdf5_storage,
+    ArchivalProfile as H5ArchivalProfile, VerificationReport,
+};
 #[cfg(feature = "netcdf4")]
 pub use hdf5_writer::{Hdf5SwmrWriter, OnionWriter, OnionWriterOptions};
 #[cfg(feature = "netcdf4")]
@@ -577,6 +584,8 @@ pub struct NcFileBuilder {
     fill_mode: NcFillMode,
     layout_hints: LayoutHints,
     chunking_config: ChunkingConfig,
+    archival_profile: Option<NcArchivalProfile>,
+    verify_on_close: bool,
     #[cfg(feature = "netcdf4")]
     dense_storage: Option<DenseStorageConfig>,
     #[cfg(feature = "netcdf4")]
@@ -588,6 +597,40 @@ pub struct NcFileBuilder {
 impl NcFileBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configure an archival writer profile (for example [`NcArchivalProfile::archival_nc4_classic`]).
+    pub fn set_archival_profile(&mut self, profile: Option<NcArchivalProfile>) -> &mut Self {
+        self.archival_profile = profile;
+        self
+    }
+
+    /// Fluent setter for [`Self::set_archival_profile`].
+    pub fn with_archival_profile(mut self, profile: NcArchivalProfile) -> Self {
+        self.archival_profile = Some(profile);
+        self
+    }
+
+    /// Return the active archival writer profile, if any.
+    pub fn archival_profile(&self) -> Option<NcArchivalProfile> {
+        self.archival_profile
+    }
+
+    /// Enable or disable pre-close checksum verification (`verify_on_close`).
+    pub fn set_verify_on_close(&mut self, enabled: bool) -> &mut Self {
+        self.verify_on_close = enabled;
+        self
+    }
+
+    /// Fluent setter for [`Self::set_verify_on_close`].
+    pub fn with_verify_on_close(mut self, enabled: bool) -> Self {
+        self.verify_on_close = enabled;
+        self
+    }
+
+    /// Return `true` when post-write verification is enabled directly or by `archival_profile`.
+    pub fn effective_verify_on_close(&self) -> bool {
+        self.verify_on_close || self.archival_profile.is_some_and(|p| p.verify_on_close)
     }
 
     pub fn add_dimension(&mut self, name: impl Into<String>, size: u64) -> Result<DimensionId> {
@@ -2120,6 +2163,9 @@ impl NcFileBuilder {
     }
 
     pub fn write<W: Write>(&self, mut writer: W, options: NcWriteOptions) -> Result<NcFormat> {
+        if let Some(profile) = self.archival_profile {
+            profile.validate_write_format(options.format)?;
+        }
         if options.format == NcWriteFormat::AutoClassic {
             return self.write_auto_classic(&mut writer);
         }
@@ -2141,6 +2187,9 @@ impl NcFileBuilder {
         mut writer: W,
         options: NcWriteOptions,
     ) -> Result<NcFormat> {
+        if let Some(profile) = self.archival_profile {
+            profile.validate_write_format(options.format)?;
+        }
         if options.format == NcWriteFormat::AutoClassic {
             return self.write_auto_classic(&mut writer);
         }
@@ -2150,6 +2199,156 @@ impl NcFileBuilder {
                 self.write_classic_with_promotion(&mut writer, format)
             }
             NcFormat::Nc4 | NcFormat::Nc4Classic => self.write_nc4_seek(writer, format),
+        }
+    }
+
+    /// Write to `path` with optional same-directory atomic temp-file replacement
+    /// (`temp file + verify_on_close + fsync + atomic rename`).
+    pub fn write_path(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        options: NcWriteOptions,
+        atomic: bool,
+    ) -> Result<NcFormat> {
+        use std::fs::OpenOptions;
+
+        let target = path.as_ref();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let verify = self.effective_verify_on_close();
+        if !atomic {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(target)?;
+            let format = self.write_seek_streaming_file(&mut file, options)?;
+            file.flush()?;
+            if verify {
+                self.verify_written_file(&mut file, format)?;
+            }
+            file.sync_all()?;
+            return Ok(format);
+        }
+
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let stem = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let tmp_path = crate::classic_lifecycle::unique_sibling_temp_path(parent, stem);
+        struct RemoveGuard<'a> {
+            path: &'a std::path::Path,
+            committed: bool,
+        }
+        impl Drop for RemoveGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let _ = std::fs::remove_file(self.path);
+                }
+            }
+        }
+        let mut guard = RemoveGuard {
+            path: &tmp_path,
+            committed: false,
+        };
+        let mut tmp_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let format = self.write_seek_streaming_file(&mut tmp_file, options)?;
+        tmp_file.flush()?;
+        if verify {
+            self.verify_written_file(&mut tmp_file, format)?;
+        }
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())?;
+        guard.committed = true;
+        Ok(format)
+    }
+
+    fn write_seek_streaming_file(
+        &self,
+        file: &mut std::fs::File,
+        options: NcWriteOptions,
+    ) -> Result<NcFormat> {
+        if let Some(profile) = self.archival_profile {
+            profile.validate_write_format(options.format)?;
+        }
+        if options.format == NcWriteFormat::AutoClassic {
+            return self.write_auto_classic(file);
+        }
+        let format = self.select_format(options)?;
+        match format {
+            NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
+                self.write_classic_with_promotion(file, format)
+            }
+            NcFormat::Nc4 | NcFormat::Nc4Classic => {
+                #[cfg(feature = "netcdf4")]
+                {
+                    self.validate_for_nc4_bridge(format)?;
+                    let hdf5_plan = self.build_hdf5_plan(format)?;
+                    let _ = H5FileWriter::new(file, self.hdf5_write_options())
+                        .finish(hdf5_plan)
+                        .map_err(hdf5_error_to_unsupported)?;
+                    Ok(format)
+                }
+                #[cfg(not(feature = "netcdf4"))]
+                {
+                    let _ = file;
+                    Err(Error::UnsupportedFeature(
+                        "NetCDF-4 writing requires the netcdf4 feature".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn verify_written_file(&self, file: &mut std::fs::File, format: NcFormat) -> Result<()> {
+        use std::io::{Read as _, SeekFrom};
+        match format {
+            NcFormat::Nc4 | NcFormat::Nc4Classic => {
+                #[cfg(feature = "netcdf4")]
+                {
+                    let h5_profile = self.archival_profile.as_ref().map(|p| &p.hdf5);
+                    let _ = hdf5_writer::verify_hdf5_file(file, h5_profile)
+                        .map_err(hdf5_error_to_unsupported)?;
+                    Ok(())
+                }
+                #[cfg(not(feature = "netcdf4"))]
+                {
+                    let _ = file;
+                    Err(Error::UnsupportedFeature(
+                        "NetCDF-4 verification requires the netcdf4 feature".into(),
+                    ))
+                }
+            }
+            NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
+                file.seek(SeekFrom::Start(0))?;
+                let mut hdr = [0u8; 4];
+                file.read_exact(&mut hdr)?;
+                let expected = match format {
+                    NcFormat::Classic => *b"CDF\x01",
+                    NcFormat::Offset64 => *b"CDF\x02",
+                    NcFormat::Cdf5 => *b"CDF\x05",
+                    _ => unreachable!(),
+                };
+                if hdr != expected {
+                    return Err(Error::InvalidDefinition(format!(
+                        "classic header verification failed: expected {expected:?}, got {hdr:?}"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2202,6 +2401,9 @@ impl NcFileBuilder {
     /// Consume the builder and serialize directly to bytes, moving variable
     /// buffers into the writer plan without cloning large payloads.
     pub fn into_vec(mut self, options: NcWriteOptions) -> Result<(NcFormat, Vec<u8>)> {
+        if let Some(profile) = self.archival_profile {
+            profile.validate_write_format(options.format)?;
+        }
         let mut data = Vec::new();
         if options.format == NcWriteFormat::AutoClassic {
             let format = self.write_auto_classic(&mut data)?;
@@ -2243,15 +2445,23 @@ impl NcFileBuilder {
             .with_file_space(self.layout_hints.file_space)
             .with_dense_storage(self.dense_storage)
             .with_chunk_index_format(self.chunk_index_format)
+            .with_archival_profile(self.archival_profile.map(|p| p.hdf5))
+            .with_verify_on_close(self.effective_verify_on_close())
     }
 
     #[cfg(feature = "netcdf4")]
-    fn write_nc4_seek<W: Write + Seek>(&self, writer: W, format: NcFormat) -> Result<NcFormat> {
+    fn write_nc4_seek<W: Write + Seek>(&self, mut writer: W, format: NcFormat) -> Result<NcFormat> {
         self.validate_for_nc4_bridge(format)?;
         let hdf5_plan = self.build_hdf5_plan(format)?;
-        let _ = H5FileWriter::new(writer, self.hdf5_write_options())
-            .finish(hdf5_plan)
-            .map_err(hdf5_error_to_unsupported)?;
+        let opts = self.hdf5_write_options();
+        if opts.effective_verify_on_close() {
+            let bytes = hdf5_plan.encode(opts).map_err(hdf5_error_to_unsupported)?;
+            writer.write_all(&bytes)?;
+        } else {
+            let _ = H5FileWriter::new(writer, opts)
+                .finish(hdf5_plan)
+                .map_err(hdf5_error_to_unsupported)?;
+        }
         Ok(format)
     }
 
@@ -2295,7 +2505,9 @@ impl NcFileBuilder {
 
     #[cfg(feature = "netcdf4")]
     fn validate_for_nc4_bridge(&self, format: NcFormat) -> Result<()> {
-        if format == NcFormat::Nc4Classic {
+        if let Some(profile) = self.archival_profile {
+            profile.validate_builder(self, format)?;
+        } else if format == NcFormat::Nc4Classic {
             validate_nc4_classic_model(self)?;
             for variable in &self.variables {
                 validate_classic_type(&variable.dtype)?;
@@ -3405,6 +3617,9 @@ impl NcFileBuilder {
     }
 
     fn select_format(&self, options: NcWriteOptions) -> Result<NcFormat> {
+        if let Some(profile) = self.archival_profile {
+            profile.validate_write_format(options.format)?;
+        }
         match options.format {
             NcWriteFormat::Classic if self.layout_hints.auto_promote_classic => {
                 promote_classic_format(self.requires_cdf5(), |fmt| self.validate_for_format(fmt))

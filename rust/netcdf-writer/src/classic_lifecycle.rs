@@ -1590,7 +1590,7 @@ fn validate_classic_name(name: &str, context: &str) -> Result<()> {
     crate::validate_name(name, context)
 }
 
-fn unique_sibling_temp_path(parent: &Path, stem: &str) -> PathBuf {
+pub(crate) fn unique_sibling_temp_path(parent: &Path, stem: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(".{stem}.{pid}.{seq}.classic.tmp"))
