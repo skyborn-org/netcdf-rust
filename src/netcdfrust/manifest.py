@@ -121,22 +121,22 @@ def _json_safe_attr_value(value: Any) -> Any:
     return None
 
 
-def _extract_attrs_from_handle(handle: Any) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Extract JSON-safe global and variable attribute dicts from an open ``NcFileHandle``."""
-    global_attrs: dict[str, Any] = {}
+def _extract_all_attrs_from_handle(
+    handle: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Extract JSON-safe per-group and variable attribute dicts from an open ``NcFileHandle``."""
+    group_attrs: dict[str, dict[str, Any]] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
 
     def _walk(group_path: str | None) -> None:
         _dims, vars_meta, raw_group, children = handle.group_metadata(group_path=group_path)
-        prefix = "" if not group_path else f"{group_path.strip('/')}/"
-        if group_path is None:
-            global_attrs.update(
-                {
-                    str(k): val
-                    for k, raw in raw_group.items()
-                    if (val := _json_safe_attr_value(raw)) is not None
-                }
-            )
+        norm_group = "" if not group_path else group_path.strip("/")
+        prefix = "" if not norm_group else f"{norm_group}/"
+        group_attrs[norm_group] = {
+            str(k): val
+            for k, raw in raw_group.items()
+            if (val := _json_safe_attr_value(raw)) is not None
+        }
         for entry in vars_meta:
             vname = f"{prefix}{entry[0]}"
             vraw = entry[4]
@@ -150,14 +150,27 @@ def _extract_attrs_from_handle(handle: Any) -> tuple[dict[str, Any], dict[str, d
             _walk(child_path)
 
     _walk(None)
-    return global_attrs, var_attrs
+    return group_attrs, var_attrs
 
 
-def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+def _extract_attrs_from_handle(handle: Any) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Extract JSON-safe global and variable attribute dicts from an open ``NcFileHandle``."""
+    group_attrs, var_attrs = _extract_all_attrs_from_handle(handle)
+    return group_attrs.get("", {}), var_attrs
+
+
+def _read_all_metadata_attrs(
+    file_path: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     from ._netcdfrust_rs import NcFileHandle
 
     handle = NcFileHandle.open(file_path)
-    return _extract_attrs_from_handle(handle)
+    return _extract_all_attrs_from_handle(handle)
+
+
+def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    group_attrs, var_attrs = _read_all_metadata_attrs(file_path)
+    return group_attrs.get("", {}), var_attrs
 
 
 def _decode_fill_value_raw(
@@ -178,6 +191,8 @@ def _decode_fill_value_raw(
         dt = np.dtype(f"{prefix}{dtype_tag}")
     else:
         return base64.b64encode(raw).decode("ascii")
+    if not strict_v2 and dtype_tag == "S1":
+        return bytes(raw[:1]) if raw else b"\x00"
     if len(raw) == dt.itemsize and dt.kind in ("i", "u", "f"):
         val = np.frombuffer(raw, dtype=dt)[0].item()
         if isinstance(val, float):

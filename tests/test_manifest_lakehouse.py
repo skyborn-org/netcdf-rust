@@ -81,8 +81,12 @@ def _make_nc4_sample(path: Path) -> None:
         sc.assignValue(42)
 
         grp = ds.createGroup("obs")
+        grp.site = "Pacific"
         gvar = grp.createVariable("salinity", "f8", ("y", "x"), chunksizes=(2, 2), fletcher32=True)
         gvar[:] = np.arange(16, dtype=np.float64).reshape(4, 4) + 34.0
+
+        ds.createDimension("empty_t", None)
+        ds.createVariable("empty_var", "f4", ("empty_t", "x"), chunksizes=(1, 4))
 
 
 class _RangeHttpServer:
@@ -196,10 +200,17 @@ def test_zarr_manifest_store_classic_and_nc4_read_parity(tmp_path: Path) -> None
             assert int(zg4["scalar_i4"][()]) == int(ncds4["scalar_i4"].values)
         with netcdfrust.open_dataset(nc4, group="obs") as gds:
             np.testing.assert_allclose(zg4["obs/salinity"][:], gds["salinity"].values, equal_nan=True)
+        assert zg4["obs"].attrs["site"] == "Pacific"
+        assert zg4["empty_var"].shape == (0, 4)
+        assert zg4["empty_var"].chunks == (1, 4)
 
         with xr.open_zarr(h_store, zarr_format=3) as zds4, netcdfrust.open_dataset(nc4) as nds4:
             np.testing.assert_allclose(zds4["u"].values, nds4["u"].values, equal_nan=True)
             np.testing.assert_array_equal(zds4["topo"].values, nds4["topo"].values)
+
+    # Reading from a closed manifest store must fail cleanly without leaking/re-opening fds.
+    with pytest.raises(ValueError, match="closed manifest range reader"):
+        next(iter(h_store._readers.values())).read_range(0, 4)
 
 
 def test_zarr_manifest_store_multifile_glob_and_compact_inline(tmp_path: Path) -> None:
@@ -412,3 +423,141 @@ def test_commit_to_icechunk_local_http_and_cloud_contracts(
         import icechunk as real_icechunk  # noqa: F401
     except ImportError:
         pass
+
+
+def test_icechunk_zarr_v3_codec_objects_and_s1_fill_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from netcdfrust.virtualizarr_plugin import NetcdfRustVirtualiZarrParser, _decode_fill_value_v3
+
+    assert _decode_fill_value_v3({"dtype": "S1", "fill_value": b"X", "byte_order": None}) == b"X"
+
+    # Verify VirtualiZarr dataset path handles Zarr v3 Codec objects exposing .codec_name / .to_dict().
+    class _CodecWithToDict:
+        codec_name = "zstd"
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"name": "zstd", "configuration": {"level": 3}}
+
+        def __str__(self) -> str:
+            return "ZstdCodec(level=3)"
+
+    class _CodecBytes:
+        def to_dict(self) -> dict[str, Any]:
+            return {"name": "bytes", "configuration": {"endian": "little"}}
+
+    vz_calls: list[tuple[str, Any]] = []
+
+    class _FakeVzAccessor:
+        def to_icechunk(self, store: Any, group: str | None = None) -> None:
+            vz_calls.append(("to_icechunk", group))
+
+    fake_vds = types.SimpleNamespace(
+        vz=_FakeVzAccessor(),
+        variables={
+            "temp": types.SimpleNamespace(
+                data=types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(codecs=[_CodecBytes(), _CodecWithToDict()])
+                )
+            )
+        },
+    )
+    fake_session = types.SimpleNamespace(
+        store=object(),
+        commit=lambda msg: f"committed:{msg}",
+    )
+    res = commit_to_icechunk(fake_vds, fake_session, group="grp", message="zarr-codecs")
+    assert res == "committed:zarr-codecs"
+    assert vz_calls == [("to_icechunk", "grp")]
+
+    # Verify zero-length dimension with chunk_shape containing 0 clamps cleanly to >= 1 in Zarr v3.
+    zarr = pytest.importorskip("zarr")
+    from netcdfrust.virtualizarr_plugin import _build_zarr_store_class
+
+    zero_spec = {
+        "zarr_format": 3,
+        "sources": [],
+        "group_attributes": {"": {}},
+        "arrays": {
+            "empty_contig": {
+                "shape": [0, 4],
+                "chunk_shape": [0, 4],
+                "chunk_grid_shape": [0, 1],
+                "data_type": "float32",
+                "dtype_tag": "f4",
+                "element_size": 4,
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "filters": [],
+                "filter_masks": [],
+                "dimension_names": ["t", "x"],
+                "entries": {},
+                "inline_data": None,
+                "layout": "contiguous",
+                "byte_order": "<",
+                "attributes": {},
+            }
+        },
+    }
+    zstore = _build_zarr_store_class()(zero_spec)
+    zg_zero = zarr.open_group(zstore, mode="r", zarr_format=3)
+    assert zg_zero["empty_contig"].shape == (0, 4)
+    assert zg_zero["empty_contig"].chunks == (1, 4)
+
+    # Verify S1 _FillValue=b"X" forwards raw 1-byte bytes to VirtualiZarr create_v3_array_metadata.
+    captured_fills: list[Any] = []
+    vz_mod = types.ModuleType("virtualizarr")
+    manifests_mod = types.ModuleType("virtualizarr.manifests")
+    utils_mod = types.ModuleType("virtualizarr.manifests.utils")
+    manifests_mod.ChunkManifest = lambda entries, shape: (entries, shape)  # type: ignore[attr-defined]
+    manifests_mod.ManifestArray = lambda metadata, chunkmanifest: (metadata, chunkmanifest)  # type: ignore[attr-defined]
+    manifests_mod.ManifestGroup = lambda arrays: arrays  # type: ignore[attr-defined]
+    manifests_mod.ManifestStore = lambda group, registry=None: group  # type: ignore[attr-defined]
+
+    def _capture_meta(**kwargs: Any) -> dict[str, Any]:
+        captured_fills.append(kwargs["fill_value"])
+        return dict(kwargs)
+
+    utils_mod.create_v3_array_metadata = _capture_meta  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "virtualizarr", vz_mod)
+    monkeypatch.setitem(sys.modules, "virtualizarr.manifests", manifests_mod)
+    monkeypatch.setitem(sys.modules, "virtualizarr.manifests.utils", utils_mod)
+
+    import netcdfrust.virtualizarr_plugin as vz_plugin_mod
+
+    fake_s1_path = str(tmp_path / "s1_fill.nc")
+    monkeypatch.setattr(
+        vz_plugin_mod,
+        "extract_chunk_manifests",
+        lambda paths, **kw: [
+            (
+                paths[0],
+                {
+                    "ch": {
+                        "variable_name": "ch",
+                        "dimensions": ["c"],
+                        "dataset_shape": [2],
+                        "chunk_grid_shape": [1],
+                        "chunk_shape": [2],
+                        "dtype": "S1",
+                        "byte_order": None,
+                        "element_size": 1,
+                        "fill_value": b"X",
+                        "zarr_codecs": {"filters": [], "compressor": None},
+                        "filters": [],
+                        "filter_masks": [0],
+                        "chunk_coords": [[0]],
+                        "offsets": [0],
+                        "lengths": [2],
+                        "chunk_count": 1,
+                        "inline_data": None,
+                        "layout": "contiguous",
+                        "record_stride": None,
+                    }
+                },
+            )
+        ],
+    )
+    parser = NetcdfRustVirtualiZarrParser(include_attrs=False)
+    parser(fake_s1_path)
+    assert captured_fills == [b"X"]

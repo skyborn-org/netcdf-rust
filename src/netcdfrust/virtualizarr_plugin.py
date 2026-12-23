@@ -333,8 +333,8 @@ def _extract_remote_manifests(
     config: Any,
     storage_options: Mapping[str, Any] | None,
     max_entries: int | None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
-    from .manifest import _extract_attrs_from_handle
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    from .manifest import _extract_all_attrs_from_handle
     from .remote import open_remote
 
     handle = open_remote(
@@ -356,11 +356,11 @@ def _extract_remote_manifests(
                 raise ValueError(
                     f"chunk grid for {vname!r} has {total_cells} entries, exceeding limit {max_entries}"
                 )
-    global_attrs: dict[str, Any] = {}
+    group_attrs: dict[str, dict[str, Any]] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
     if include_attrs:
-        global_attrs, var_attrs = _extract_attrs_from_handle(handle)
-    return all_vars, global_attrs, var_attrs
+        group_attrs, var_attrs = _extract_all_attrs_from_handle(handle)
+    return all_vars, group_attrs, var_attrs
 
 
 def build_zarr_v3_manifest_spec(
@@ -412,7 +412,7 @@ def build_zarr_v3_manifest_spec(
         for fp, vm in raw:
             local_manifests[fp] = dict(vm)
 
-    from .manifest import _read_metadata_attrs
+    from .manifest import _read_all_metadata_attrs
 
     arrays: dict[str, dict[str, Any]] = {}
     group_attrs: dict[str, dict[str, Any]] = {"": {}}
@@ -424,7 +424,7 @@ def build_zarr_v3_manifest_spec(
             group_attrs.setdefault(prefix.rstrip("/"), {})
         is_remote = _is_remote_or_store_source(raw_src)
         if is_remote:
-            per_var, g_attrs, v_attrs = _extract_remote_manifests(
+            per_var, src_group_attrs, v_attrs = _extract_remote_manifests(
                 raw_src,
                 obj_path=obj_path,
                 variables=var_list,
@@ -436,11 +436,20 @@ def build_zarr_v3_manifest_spec(
         else:
             local_path = str(raw_src)
             per_var = local_manifests.get(local_path, {})
-            g_attrs, v_attrs = _read_metadata_attrs(local_path) if include_attrs else ({}, {})
+            src_group_attrs, v_attrs = (
+                _read_all_metadata_attrs(local_path) if include_attrs else ({}, {})
+            )
 
         target_group_key = prefix.rstrip("/")
-        if include_attrs and g_attrs:
-            group_attrs[target_group_key] = g_attrs
+        if include_attrs and src_group_attrs:
+            for gname, gdict in src_group_attrs.items():
+                full_g = (
+                    f"{prefix}{gname}".strip("/")
+                    if gname
+                    else target_group_key
+                )
+                if gdict:
+                    group_attrs[full_g] = gdict
         source_records.append(
             {
                 "prefix": target_group_key,
@@ -554,11 +563,20 @@ class NetcdfRustVirtualiZarrParser:
                     "length": span["length"],
                 }
             cm = ChunkManifest(entries=entries_map, shape=grid_shape)
+            vz_fill = arr["fill_value"]
+            if arr["data_type"] == "S1" and isinstance(vz_fill, str):
+                try:
+                    vz_fill = base64.b64decode(vz_fill, validate=True)[:1] or b"\x00"
+                except Exception:
+                    vz_fill = vz_fill.encode("latin-1", errors="replace")[:1] or b"\x00"
+            vz_chunk_shape = (
+                tuple(max(1, int(c)) for c in arr["chunk_shape"]) if arr["shape"] else ()
+            )
             meta = create_v3_array_metadata(
                 shape=tuple(arr["shape"]),
                 data_type=np.dtype(arr["data_type"]),
-                chunk_shape=tuple(arr["chunk_shape"]),
-                fill_value=arr["fill_value"],
+                chunk_shape=vz_chunk_shape,
+                fill_value=vz_fill,
                 codecs=arr["codecs"],
                 dimension_names=tuple(arr["dimension_names"]),
             )
@@ -605,7 +623,12 @@ def _build_zarr_v3_metadata_map(
             known_groups.add("/".join(parts[:depth]))
 
     for gpath in sorted(known_groups):
-        rel_g = gpath[len(prefix) :] if prefix and gpath.startswith(prefix) else gpath
+        if prefix and gpath == prefix.rstrip("/"):
+            rel_g = ""
+        elif prefix and gpath.startswith(prefix):
+            rel_g = gpath[len(prefix) :]
+        else:
+            rel_g = gpath
         attrs = dict(group_attrs_map.get(rel_g, {}))
         key = f"{gpath}/zarr.json" if gpath else "zarr.json"
         meta_files[key] = json.dumps(
@@ -617,7 +640,8 @@ def _build_zarr_v3_metadata_map(
         v3_dtype, v3_fill = _zarr_v3_dtype_and_fill(arr)
         attrs = {k: v for k, v in (arr.get("attributes") or {}).items() if k != "_FillValue"}
         shape = [int(d) for d in arr["shape"]]
-        chunk_shape = [int(c) for c in arr["chunk_shape"]]
+        # Zarr v3 regular chunk_grid requires strictly positive chunk_shape >= 1 on every axis.
+        chunk_shape = [max(1, int(c)) for c in arr["chunk_shape"]] if shape else []
         expected_chunk_elems = 1
         for c in chunk_shape:
             expected_chunk_elems *= max(c, 1)
@@ -763,14 +787,21 @@ class _SyncRangeReader:
         self._store_path = local_path
 
     def read_range(self, offset: int, length: int) -> bytes:
+        with self._lock:
+            if self._closed:
+                raise ValueError("I/O operation on closed manifest range reader")
+            if length == 0:
+                return b""
+            if self._backend == "local" and hasattr(os, "pread"):
+                if self._local_fd is None:
+                    self._local_fd = os.open(self._store_path, os.O_RDONLY)
+                fd = self._local_fd
+            else:
+                fd = None
         if length == 0:
             return b""
         if self._backend == "local":
-            if hasattr(os, "pread"):
-                with self._lock:
-                    if self._local_fd is None:
-                        self._local_fd = os.open(self._store_path, os.O_RDONLY)
-                    fd = self._local_fd
+            if fd is not None:
                 chunks: list[bytes] = []
                 remaining = length
                 cur = offset
@@ -784,9 +815,12 @@ class _SyncRangeReader:
                     cur += len(part)
                     remaining -= len(part)
                 return b"".join(chunks)
-            with self._lock, open(self._store_path, "rb") as fh:
-                fh.seek(offset)
-                raw = fh.read(length)
+            with self._lock:
+                if self._closed:
+                    raise ValueError("I/O operation on closed manifest range reader")
+                with open(self._store_path, "rb") as fh:
+                    fh.seek(offset)
+                    raw = fh.read(length)
             if len(raw) != length:
                 raise EOFError(f"short local read at {self._store_path!r}: {len(raw)} != {length}")
             return raw
@@ -1218,6 +1252,21 @@ def _write_spec_to_icechunk_session(
         store.set_virtual_refs(virtual_specs)
 
 
+def _codec_to_spec_dict(codec: Any) -> dict[str, Any]:
+    if isinstance(codec, Mapping):
+        return dict(codec)
+    to_dict = getattr(codec, "to_dict", None)
+    if callable(to_dict):
+        res = to_dict()
+        if isinstance(res, Mapping) and "name" in res:
+            return dict(res)
+    for attr in ("codec_name", "name"):
+        val = getattr(codec, attr, None)
+        if isinstance(val, str) and val:
+            return {"name": val}
+    return {"name": str(codec)}
+
+
 def commit_to_icechunk(
     source: Any,
     repo_or_session: Any,
@@ -1241,25 +1290,19 @@ def commit_to_icechunk(
             meta = getattr(data, "metadata", None)
             codecs = getattr(meta, "codecs", None)
             if codecs:
-                codec_dicts = [
-                    c if isinstance(c, dict) else {"name": getattr(c, "name", str(c))}
-                    for c in codecs
-                ]
+                codec_dicts = [_codec_to_spec_dict(c) for c in codecs]
                 validate_icechunk_codecs(codec_dicts, str(vname))
 
-        if hasattr(repo_or_session, "writable_session"):
-            session = repo_or_session.writable_session(branch)
-            if group is not None:
-                source.vz.to_icechunk(session.store, group=group)
-            else:
-                source.vz.to_icechunk(session.store)
-            return session.commit(message)
-
+        session = (
+            repo_or_session.writable_session(branch)
+            if hasattr(repo_or_session, "writable_session")
+            else repo_or_session
+        )
         if group is not None:
-            source.vz.to_icechunk(repo_or_session.store, group=group)
+            source.vz.to_icechunk(session.store, group=group)
         else:
-            source.vz.to_icechunk(repo_or_session.store)
-        return repo_or_session.commit(message)
+            source.vz.to_icechunk(session.store)
+        return session.commit(message)
 
     icechunk_mod = _require_icechunk()
     if isinstance(source, Mapping) and "arrays" in source and "sources" in source:

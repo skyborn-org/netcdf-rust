@@ -1048,12 +1048,13 @@ class NetcdfCatalog:
             if end_iso is not None:
                 props["end_datetime"] = end_iso
         else:
+            dt_val: str | None = None
             if fallback_datetime == "mtime":
-                props["datetime"] = _mtime_ns_to_iso(rec.get("mtime_ns"))
+                dt_val = _mtime_ns_to_iso(rec.get("mtime_ns"))
             elif fallback_datetime is not None:
-                props["datetime"] = _format_stac_datetime(fallback_datetime)
-            else:
-                props["datetime"] = None
+                dt_val = _format_stac_datetime(fallback_datetime)
+            props["datetime"] = dt_val
+            if dt_val is None:
                 props["netcdf:timeless"] = True
 
         props["netcdf:format"] = rec.get("format")

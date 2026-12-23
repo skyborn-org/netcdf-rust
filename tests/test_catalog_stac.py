@@ -271,6 +271,17 @@ def test_catalog_stac_missing_cf_bounds_and_calendars(tmp_path: Path) -> None:
         assert isinstance(st_mtime["properties"]["datetime"], str)
         assert st_mtime["properties"]["datetime"].endswith("Z")
 
+        synthetic_no_mtime = {
+            "path": str(timeless),
+            "size": 128,
+            "format": "CLASSIC",
+            "variables": [],
+            "global_attrs": {},
+        }
+        st_synth = cat.to_stac_item(synthetic_no_mtime, fallback_datetime="mtime")
+        assert st_synth["properties"]["datetime"] is None
+        assert st_synth["properties"]["netcdf:timeless"] is True
+
         nl_item = cat.to_stac_item(noleap)
         assert nl_item["properties"]["cf:calendar"] == "noleap"
         assert nl_item["properties"]["start_datetime"] == "2001-01-01T00:00:00Z"
