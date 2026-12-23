@@ -304,6 +304,8 @@ def _check_direct_dma_eligibility(
     dataset_shape = tuple(int(d) for d in manifest.get("dataset_shape", ()))
     if not _is_full_selection(selections, dataset_shape):
         return False, "partial_selection"
+    if math.prod(dataset_shape) == 0:
+        return True, None
     if int(manifest.get("chunk_count", 0)) == 0:
         return False, "empty_or_zero_chunks"
     return True, None
@@ -551,7 +553,8 @@ def _execute_cuda_transfer(
     cfg = plan.config
     if plan.dtype not in _DLPACK_NUMERIC_DTYPES:
         raise TypeError(f"DLPack export does not support NetCDF dtype {plan.dtype!r}")
-    if not plan.direct_dma_eligible:
+    is_empty = math.prod(plan.dataset_shape) == 0
+    if not plan.direct_dma_eligible and not is_empty:
         if cfg.require_direct_dma or not cfg.allow_host_staging_fallback or (
             plan.ineligible_reason == "compressed_or_filtered" and not cfg.fallback_on_unsupported_codec
         ):
@@ -570,17 +573,23 @@ def _execute_cuda_transfer(
 
     import importlib
 
-    if (
+    can_linear_cufile = (
         cfg.prefer_gpudirect_cufile
         and rt.gpudirect_cufile
         and plan.direct_dma_eligible
         and plan.source_path is not None
+        and not is_empty
+        and (order == "C" or len(plan.dataset_shape) <= 1)
+    )
+    if (
+        can_linear_cufile
         and plan.layout in {"contiguous", "classic_contiguous"}
         and len(plan.batches) == 1
         and plan.batches[0].gap_bytes == 0
     ):
         kvikio = importlib.import_module("kvikio")
         cupy = importlib.import_module("cupy")
+        assert plan.source_path is not None
 
         dt_str = "u1" if plan.dtype == "S1" else f"<{plan.dtype}"
         with cupy.cuda.Device(dev_id):
@@ -588,6 +597,24 @@ def _execute_cuda_transfer(
             with kvikio.CuFile(plan.source_path, "r") as cf:
                 batch = plan.batches[0]
                 cf.pread(dev_arr, size=batch.span_bytes, file_offset=batch.file_offset)
+            return dev_arr
+    if can_linear_cufile and plan.layout == "chunked" and len(plan.dataset_shape) == 1:
+        kvikio = importlib.import_module("kvikio")
+        cupy = importlib.import_module("cupy")
+        assert plan.source_path is not None
+
+        dt_str = "u1" if plan.dtype == "S1" else f"<{plan.dtype}"
+        with cupy.cuda.Device(dev_id):
+            dev_arr = cupy.empty(plan.dataset_shape, dtype=dt_str, order=order)
+            dev_bytes = dev_arr.ravel().view(cupy.uint8)
+            with kvikio.CuFile(plan.source_path, "r") as cf:
+                for batch in plan.batches:
+                    for ext in batch.extents:
+                        cf.pread(
+                            dev_bytes[ext.device_offset : ext.device_offset + ext.byte_length],
+                            size=ext.byte_length,
+                            file_offset=ext.file_offset,
+                        )
             return dev_arr
 
     cpu_tensor = handle.read_tensor(
@@ -600,9 +627,29 @@ def _execute_cuda_transfer(
     if rt.provider in {"cupy", "kvikio+cupy"}:
         cupy = importlib.import_module("cupy")
         with cupy.cuda.Device(dev_id):
-            return cupy.asarray(cupy.from_dlpack(cpu_tensor))
+            try:
+                return cupy.asarray(cupy.from_dlpack(cpu_tensor))
+            except Exception:
+                return cupy.asarray(memoryview(cpu_tensor))
     torch = importlib.import_module("torch")
     return torch.from_dlpack(cpu_tensor).to(device=f"cuda:{dev_id}")
+
+
+def _resolve_device_and_handle(
+    source: Any,
+    group: str | None,
+    device: str | tuple[int, int] | None,
+    staging_config: CudaDeviceStagingConfig | None,
+) -> tuple[tuple[int, int], Any, str | None]:
+    eff_device = (
+        staging_config.dl_device
+        if (device is None and staging_config is not None)
+        else parse_dlpack_device(device)
+    )
+    handle, eff_group = _resolve_handle_and_group(
+        source, group, required_attrs=("read_tensor", "read_dlpack")
+    )
+    return eff_device, handle, eff_group
 
 
 def read_tensor(
@@ -617,9 +664,8 @@ def read_tensor(
     staging_config: CudaDeviceStagingConfig | None = None,
 ) -> Any:
     """Read a numeric NetCDF variable into a zero-copy ``DlpackTensor`` or CUDA device tensor."""
-    eff_device = staging_config.dl_device if (device is None and staging_config is not None) else parse_dlpack_device(device)
-    handle, eff_group = _resolve_handle_and_group(
-        source, group, required_attrs=("read_tensor", "read_dlpack")
+    eff_device, handle, eff_group = _resolve_device_and_handle(
+        source, group, device, staging_config
     )
     if eff_device == (K_DL_CPU, 0):
         return handle.read_tensor(
@@ -668,9 +714,8 @@ def read_dlpack(
     staging_config: CudaDeviceStagingConfig | None = None,
 ) -> Any:
     """Read a numeric NetCDF variable directly into a DLPack ``PyCapsule``."""
-    eff_device = staging_config.dl_device if (device is None and staging_config is not None) else parse_dlpack_device(device)
-    handle, eff_group = _resolve_handle_and_group(
-        source, group, required_attrs=("read_tensor", "read_dlpack")
+    eff_device, handle, eff_group = _resolve_device_and_handle(
+        source, group, device, staging_config
     )
     if eff_device == (K_DL_CPU, 0):
         return handle.read_dlpack(

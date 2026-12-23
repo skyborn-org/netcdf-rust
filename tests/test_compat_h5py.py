@@ -327,5 +327,158 @@ def test_h5py_upstream_parity_when_installed(tmp_path: pathlib.Path) -> None:
         assert cf["/l1b/rad"].chunks == rf["/l1b/rad"].chunks
         assert cf["/l1b/rad"].compression == rf["/l1b/rad"].compression
         np.testing.assert_array_equal(cf["/l1b/flags"][:], rf["/l1b/flags"][:])
-        np.testing.assert_array_equal(cf["/l1b/meta"]["id"] if False else cf["/l1b/meta"][:]["id"], rf["/l1b/meta"][:]["id"])
+        np.testing.assert_array_equal(cf["/l1b/meta"][:]["id"], rf["/l1b/meta"][:]["id"])
         assert list(cf["/l1b/names"].asstr()[:]) == list(rf["/l1b/names"].asstr()[:])
+
+
+def test_h5py_rplus_resize_validation_and_unlimited_append(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "resize_rplus.h5"
+    init = np.arange(6, dtype=np.int32).reshape(2, 3)
+
+    with h5py.File(path, "w") as f:
+        f.create_dataset("series", data=init, maxshape=(None, 3), chunks=(2, 3))
+
+    with h5py.File(path, "r+") as f:
+        dset = f["series"]
+        # Mixed grow+shrink must reject before mutating either axis or disk state.
+        with pytest.raises((ValueError, NotImplementedError)):
+            dset.resize((5, 2))
+        assert dset.shape == (2, 3)
+
+        dset.resize((4, 3))
+        assert dset.shape == (4, 3)
+        mid = np.arange(100, 106, dtype=np.int32).reshape(2, 3)
+        dset[2:4, :] = mid
+
+        # Direct unlimited-axis slice extension updates Dataset.shape.
+        tail = np.arange(200, 206, dtype=np.int32).reshape(2, 3)
+        dset[4:6, :] = tail
+        assert dset.shape == (6, 3)
+
+    with h5py.File(path, "r") as f:
+        got = f["series"][:]
+        assert got.shape == (6, 3)
+        np.testing.assert_array_equal(got[0:2, :], init)
+        np.testing.assert_array_equal(got[2:4, :], mid)
+        np.testing.assert_array_equal(got[4:6, :], tail)
+
+
+def test_h5py_rplus_concurrent_reads_and_udt_creation(tmp_path: pathlib.Path) -> None:
+    from netcdfrust.compat import CompoundType, EnumType, VLType
+
+    path = tmp_path / "rplus_concurrent_udt.h5"
+    base_arr = np.arange(24, dtype=np.float64).reshape(6, 4)
+
+    with h5py.File(path, "w") as f:
+        f.create_dataset("grid", data=base_arr, chunks=(3, 4))
+        ct_dt = np.dtype([("id", "<i4"), ("val", "<f8")])
+        f.create_dataset("records", data=np.array([(1, 1.5), (2, 2.5)], dtype=ct_dt))
+        f.create_dataset("cplx", data=np.array([1.0 + 2.0j, -3.0 + 0.5j], dtype=np.complex64))
+        f.create_dataset("flags", data=np.array([True, False, True], dtype=bool))
+
+    with h5py.File(path, "r+") as f:
+        # Exercise direct read_slice fast paths on primitive and object/UDT datasets.
+        np.testing.assert_array_equal(f["grid"][1:5:2, 1:4], base_arr[1:5:2, 1:4])
+        np.testing.assert_array_equal(f["records"][0:2]["id"], np.array([1, 2], dtype=np.int32))
+        np.testing.assert_array_equal(f["cplx"][:2], np.array([1.0 + 2.0j, -3.0 + 0.5j], dtype=np.complex64))
+        np.testing.assert_array_equal(f["flags"][1:3], np.array([False, True], dtype=bool))
+
+        # Concurrent multi-threaded reads sharing a single r+ File handle stay safe.
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(6)
+
+        def reader(tid: int) -> None:
+            try:
+                barrier.wait()
+                for _ in range(8):
+                    np.testing.assert_array_equal(f["grid"][:], base_arr)
+                    assert f["flags"].shape == (3,)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=reader, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, f"concurrent r+ read errors: {errors!r}"
+
+        # Create CompoundType / EnumType / VLType datasets with initial data on r+ editor.
+        ct_dt = np.dtype([("code", "<i4"), ("weight", "<f4")])
+        ct = CompoundType(f, ct_dt, "item_t")
+        ct_data = np.array([(7, 0.25), (9, 0.75)], dtype=ct_dt)
+        f.create_dataset("udt_compound", data=ct_data, dtype=ct)
+
+        et = EnumType(f, "i4", "status_t", {"IDLE": 0, "ACTIVE": 1})
+        et_data = np.array([0, 1, 1], dtype=np.int32)
+        f.create_dataset("udt_enum", data=et_data, dtype=et)
+
+        vt = VLType(f, "i4", "vec_t")
+        vt_data = np.array([np.array([10, 20], dtype=np.int32), np.array([30], dtype=np.int32)], dtype=object)
+        f.create_dataset("udt_vlen", shape=(2,), data=vt_data, dtype=vt)
+
+    with h5py.File(path, "r") as f:
+        np.testing.assert_array_equal(f["udt_compound"][:]["code"], np.array([7, 9], dtype=np.int32))
+        np.testing.assert_array_equal(f["udt_enum"][:], np.array([0, 1, 1], dtype=np.int32))
+        got_vlen = f["udt_vlen"][:]
+        np.testing.assert_array_equal(got_vlen[0], np.array([10, 20], dtype=np.int32))
+        np.testing.assert_array_equal(got_vlen[1], np.array([30], dtype=np.int32))
+
+
+def test_h5py_vlen_sequences_rmw_strings_enum_and_bytesio(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "vlen_strings_enum.h5"
+    with h5py.File(path, "w") as f:
+        # Equal-length 1-D sequences with explicit shape=(2,) pack cleanly as vlen items.
+        f.create_dataset(
+            "eq_vlen",
+            shape=(2,),
+            dtype=h5py.vlen_dtype(np.int32),
+            data=[[1, 2], [3, 4]],
+        )
+        # Non-boolean 2-member enums must remain integer, never reclassified as bool.
+        f.create_dataset(
+            "binary_state",
+            data=np.array([0, 1, 0], dtype=np.int32),
+            dtype=h5py.enum_dtype({"NO": 0, "YES": 1}, basetype=np.int32),
+        )
+        f.create_dataset(
+            "wide_bool_label",
+            data=np.array([0, 1], dtype=np.int32),
+            dtype=h5py.enum_dtype({"FALSE": 0, "TRUE": 1}, basetype=np.int32),
+        )
+        f.create_dataset(
+            "labels",
+            data=np.array(["a", "b", "c"], dtype=object),
+            dtype=h5py.string_dtype("utf-8"),
+        )
+
+    with h5py.File(path, "r+") as f:
+        # RMW update writing much longer strings into a strided slice must not truncate to <U1.
+        f["labels"][::2] = ["long_alpha_label", "long_gamma_label"]
+        # RMW update via boolean mask on equal-length vlen dataset.
+        f["eq_vlen"][np.array([False, True])] = [[9, 10, 11]]
+
+    with h5py.File(path, "r") as f:
+        assert np.issubdtype(f["binary_state"].dtype, np.integer)
+        assert f["binary_state"].dtype != np.dtype(bool)
+        assert np.issubdtype(f["wide_bool_label"].dtype, np.integer)
+        assert f["wide_bool_label"].dtype != np.dtype(bool)
+        assert list(f["labels"].asstr()[:]) == ["long_alpha_label", "b", "long_gamma_label"]
+        np.testing.assert_array_equal(f["eq_vlen"][0], np.array([1, 2], dtype=np.int32))
+        np.testing.assert_array_equal(f["eq_vlen"][1], np.array([9, 10, 11], dtype=np.int32))
+
+    # Binary stream write works cleanly even with default driver=None.
+    bio = io.BytesIO()
+    with h5py.File(bio, "w") as bf:
+        bf.create_dataset("vals", data=np.array([1.5, 2.5], dtype=np.float32))
+        bf.attrs["source"] = "stream"
+    bio.seek(0)
+    with h5py.File(bio, "r") as bf:
+        assert bf.attrs["source"] == "stream"
+        np.testing.assert_array_equal(bf["vals"][:], np.array([1.5, 2.5], dtype=np.float32))
+
+    assert h5py.is_hdf5(path)
+    assert h5py.is_hdf5(path, max_userblock_bytes=0)
+    with pytest.raises(ValueError, match="max_userblock_bytes"):
+        h5py.is_hdf5(path, max_userblock_bytes=-1)
+

@@ -292,3 +292,122 @@ def test_missing_cuda_runtime_and_codec_fallback_contracts(
             read_dlpack(ds, "raw_chunked", device="cuda:5")
 
     assert isinstance(cuda_runtime_info(), CudaRuntimeInfo)
+
+
+def test_gpu_dlpack_empty_and_fortran_order_direct_dma_contracts(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nc4_path = tmp_path / "dma_orders_and_empty.nc"
+    with compat.Dataset(nc4_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("empty_n", 0)
+        ds.createDimension("n4", 4)
+        ds.createDimension("n6", 6)
+        ds.createVariable("empty_2d", "f4", ("empty_n", "n4"))
+        v1d = ds.createVariable("chunked_1d", "f4", ("n6",), chunksizes=(2,), endian="little")
+        v1d[:] = np.arange(6, dtype=np.float32)
+        v2d = ds.createVariable("contig_2d", "i4", ("n4", "n4"), contiguous=True, endian="little")
+        v2d[:] = np.arange(16, dtype=np.int32).reshape(4, 4)
+
+    pread_calls: list[tuple[int, int]] = []
+
+    class _FakeCuArray:
+        def __init__(self, arr: np.ndarray, dev_id: int) -> None:
+            self._arr = arr
+            self._dev_id = dev_id
+
+        def ravel(self) -> _FakeCuArray:
+            return _FakeCuArray(self._arr.ravel(), self._dev_id)
+
+        def view(self, _dtype: Any) -> _FakeCuArray:
+            return _FakeCuArray(self._arr.ravel().view(np.uint8), self._dev_id)
+
+        def __getitem__(self, item: Any) -> _FakeCuArray:
+            return _FakeCuArray(self._arr[item], self._dev_id)
+
+        def __dlpack__(self, **_kwargs: Any) -> tuple[str, int, np.ndarray]:
+            return ("fake_cupy_capsule", self._dev_id, self._arr)
+
+    class _FakeCuFile:
+        def __init__(self, path: str, mode: str) -> None:
+            self._path = path
+            self._mode = mode
+
+        def __enter__(self) -> _FakeCuFile:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def pread(self, target: _FakeCuArray, *, size: int, file_offset: int) -> None:
+            pread_calls.append((int(size), int(file_offset)))
+            with open(self._path, "rb") as fh:
+                fh.seek(file_offset)
+                raw = fh.read(size)
+            target._arr[...] = np.frombuffer(raw, dtype=target._arr.dtype).reshape(target._arr.shape)
+
+    class _FakeDeviceCtx:
+        def __init__(self, dev_id: int) -> None:
+            self._dev_id = dev_id
+
+        def __enter__(self) -> _FakeDeviceCtx:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_from_dlpack(obj: Any) -> np.ndarray:
+        return np.from_dlpack(obj)
+
+    def _fake_asarray(obj: Any) -> _FakeCuArray:
+        if isinstance(obj, _FakeCuArray):
+            return obj
+        return _FakeCuArray(np.array(obj, copy=True), 0)
+
+    fake_kvikio = types.SimpleNamespace(CuFile=_FakeCuFile)
+    fake_cupy = types.SimpleNamespace(
+        uint8=np.uint8,
+        cuda=types.SimpleNamespace(Device=_FakeDeviceCtx),
+        empty=lambda shape, dtype, order="C": _FakeCuArray(
+            np.empty(shape, dtype=np.dtype(dtype), order=order), 0
+        ),
+        from_dlpack=_fake_from_dlpack,
+        asarray=_fake_asarray,
+    )
+    monkeypatch.setitem(sys.modules, "kvikio", fake_kvikio)
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+    monkeypatch.setattr(
+        "netcdfrust.dlpack.cuda_runtime_info",
+        lambda: CudaRuntimeInfo(
+            available=True,
+            provider="kvikio+cupy",
+            gpudirect_cufile=True,
+            device_count=2,
+        ),
+    )
+
+    with netcdfrust.open(nc4_path) as ds:
+        strict_cfg = CudaDeviceStagingConfig(require_direct_dma=True)
+        empty_plan = plan_chunk_dma(ds, "empty_2d", config=strict_cfg)
+        assert empty_plan.direct_dma_eligible is True
+        empty_cap = read_dlpack(ds, "empty_2d", device="cuda:0", staging_config=strict_cfg)
+        assert empty_cap[0] == "fake_cupy_capsule"
+        assert empty_cap[2].shape == (0, 4)
+
+        # Multi-D order="F" must NOT invoke raw linear CuFile.pread and must preserve Fortran layout.
+        pread_calls.clear()
+        f_cap = read_dlpack(ds, "contig_2d", device="cuda:0", order="F")
+        assert pread_calls == []
+        assert f_cap[2].flags.f_contiguous
+        np.testing.assert_array_equal(f_cap[2], np.arange(16, dtype=np.int32).reshape(4, 4))
+
+        # C-order contiguous and 1-D chunked variables use CuFile.pread directly.
+        c_cap = read_dlpack(ds, "contig_2d", device="cuda:0", order="C")
+        assert len(pread_calls) == 1
+        np.testing.assert_array_equal(c_cap[2], np.arange(16, dtype=np.int32).reshape(4, 4))
+
+        pread_calls.clear()
+        c1d_cap = read_dlpack(ds, "chunked_1d", device="cuda:0", order="C")
+        assert len(pread_calls) == 3
+        np.testing.assert_array_equal(c1d_cap[2], np.arange(6, dtype=np.float32))
+
