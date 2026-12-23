@@ -3,23 +3,47 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
+  schedule:
+    - cron: "27 3 * * 0"
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full cross-OS (Ubuntu, ARM64, macOS, Windows) matrix"
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      rust: ${{ steps.filter.outputs.rust }}
+      tier: ${{ steps.filter.outputs.tier }}
+      rust_quality: ${{ steps.filter.outputs.rust_quality }}
+      rust_test: ${{ steps.filter.outputs.rust_test }}
+      rust_crates: ${{ steps.filter.outputs.rust_crates }}
+      rust_test_args: ${{ steps.filter.outputs.rust_test_args }}
+      standalone_c_abi: ${{ steps.filter.outputs.standalone_c_abi }}
+      standalone_wasm: ${{ steps.filter.outputs.standalone_wasm }}
+      python_test: ${{ steps.filter.outputs.python_test }}
+      oracle_parity: ${{ steps.filter.outputs.oracle_parity }}
+      regression_gate: ${{ steps.filter.outputs.regression_gate }}
+      free_threaded_test: ${{ steps.filter.outputs.free_threaded_test }}
+      full_ci: ${{ steps.filter.outputs.full_ci }}
+      rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
+      python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,84 +55,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
-          BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          RUN_RUST=$(python3 - <<'PY'
-          import fnmatch, os, re, subprocess, sys
-
-          event = os.environ.get("EVENT_NAME", "")
-          doc_globs = [
-              "docs/**",
-              "tools/promo/**",
-              ".readthedocs.yaml",
-              "README.md",
-              "ARCHITECTURE.md",
-              "SECURITY.md",
-              "CHANGELOG.md",
-              "LICENSE*",
-              "NOTICE",
-              "llms.txt",
-              ".gitattributes",
-              ".github/PULL_REQUEST_TEMPLATE.md",
-              "*.md",
-          ]
-          sha_re = re.compile(r"^[0-9a-fA-F]{40}$")
-          zero_sha = "0" * 40
-
-          if event == "pull_request":
-              base_ref = os.environ.get("BASE_REF", "")
-              if not base_ref:
-                  print("true")
-                  sys.exit(0)
-              diff_spec = f"origin/{base_ref}...HEAD"
-          elif event == "push":
-              before = os.environ.get("BEFORE_SHA", "")
-              head = os.environ.get("HEAD_SHA", "")
-              if (
-                  not sha_re.match(before)
-                  or before == zero_sha
-                  or not sha_re.match(head)
-              ):
-                  print("true")
-                  sys.exit(0)
-              check = subprocess.run(
-                  ["git", "cat-file", "-e", f"{before}^{{commit}}"],
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-                  check=False,
-              )
-              if check.returncode != 0:
-                  print("true")
-                  sys.exit(0)
-              diff_spec = f"{before}...{head}"
-          else:
-              print("true")
-              sys.exit(0)
-
-          res = subprocess.run(
-              ["git", "diff", "--name-only", diff_spec],
-              capture_output=True,
-              text=True,
-              check=False,
-          )
-          if res.returncode != 0:
-              print("true")
-              sys.exit(0)
-          files = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-          print("\n".join(files), file=sys.stderr)
-          if not files:
-              print("true")
-              sys.exit(0)
-          for f in files:
-              if not any(fnmatch.fnmatch(f, pat) for pat in doc_globs):
-                  print("true")
-                  sys.exit(0)
-          print("false")
-          PY
-          )
-          echo "rust=$RUN_RUST" >> "$GITHUB_OUTPUT"
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
+          PR_HAS_FULL_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: python3 -B tools/fast_verify.py --ci-plan --github-output "$GITHUB_OUTPUT"
 
       - name: Single-source version & manifest guard
         shell: bash
@@ -117,7 +69,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          python3 -B - <<'PY'
           import os, pathlib, re, subprocess, tomllib
 
           cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
@@ -144,7 +96,7 @@ jobs:
 
   rust-quality:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust_quality == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -224,12 +176,12 @@ jobs:
 
   rust-test:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust_test == 'true'
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -259,19 +211,20 @@ jobs:
           cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
       - name: Run workspace tests (fast-test)
+        if: needs.changes.outputs.rust_test_args != ''
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
+          PROPTEST_CASES: ${{ needs.changes.outputs.full_ci == 'true' && '256' || '32' }}
+          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            export PROPTEST_CASES=32
-          else
-            export PROPTEST_CASES=256
-          fi
-          cargo test --profile fast-test --workspace --exclude netcdf-rust-py
+          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
+          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
+          cargo test --profile fast-test "${crate_args[@]}"
 
-      - name: Run standalone netcdf-c-abi and netcdf-wasm tests (fast-test & all-features)
+      - name: Run standalone netcdf-c-abi tests (fast-test & all-features)
+        if: needs.changes.outputs.standalone_c_abi == 'true'
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
@@ -279,42 +232,37 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --profile fast-test
           cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --profile fast-test
+
+      - name: Run standalone netcdf-wasm tests (fast-test)
+        if: needs.changes.outputs.standalone_wasm == 'true'
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
           cargo test --manifest-path rust/netcdf-wasm/Cargo.toml --profile fast-test
 
       - name: Run workspace tests (release)
+        if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.rust_test_args != ''
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
           CARGO_PROFILE_RELEASE_LTO: "false"
+          PROPTEST_CASES: "256"
+          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            export PROPTEST_CASES=32
-          else
-            export PROPTEST_CASES=256
-          fi
-          cargo test --release --workspace --exclude netcdf-rust-py
+          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
+          cargo test --release "${crate_args[@]}"
 
   python-test:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.python_test == 'true'
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            python-version: "3.10"
-          - os: ubuntu-24.04
-            python-version: "3.12"
-          - os: ubuntu-24.04
-            python-version: "3.14"
-          - os: ubuntu-24.04-arm
-            python-version: "3.12"
-          - os: macos-latest
-            python-version: "3.12"
-          - os: windows-latest
-            python-version: "3.12"
+        include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -337,9 +285,24 @@ jobs:
           python -m pip install --upgrade pip maturin numpy xarray pytest
           maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
+          test -n "$WHL"
           SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
           test "$SIZE" -le 6291456
+          python -B - "$WHL" <<'PY'
+          import re, sys, zipfile
+          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = zf.namelist()
+              assert "netcdfrust/py.typed" in names, "Missing netcdfrust/py.typed"
+              assert "netcdfx/__init__.py" in names, "Missing netcdfx/__init__.py"
+              assert "netcdfx/py.typed" in names, "Missing netcdfx/py.typed"
+              for name in names:
+                  if name.endswith("/"):
+                      continue
+                  assert allow.match(name), f"Disallowed wheel entry: {name}"
+                  assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
+          PY
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           if [ "${{ runner.os }}" = "Linux" ]; then
             SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
@@ -360,6 +323,7 @@ jobs:
         run: >
           python -B -m pytest -p no:cacheprovider -v
           tests/test_imports.py
+          tests/test_fast_verify.py
           tests/test_typing_and_stubs.py
           tests/test_reader_and_xarray.py
           tests/test_slicing_and_dtypes.py
@@ -367,7 +331,7 @@ jobs:
 
   oracle-parity:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.oracle_parity == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -405,7 +369,7 @@ jobs:
 
   free-threaded-test:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.free_threaded_test == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -520,7 +484,7 @@ jobs:
 
   regression-gate:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.regression_gate == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
