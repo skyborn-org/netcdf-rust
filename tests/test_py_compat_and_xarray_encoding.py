@@ -296,7 +296,9 @@ def test_dropin_dataset_parity_with_netcdf4(tmp_path: pathlib.Path) -> None:
         pv.scale_factor = np.float32(0.1)
         pv.add_offset = np.float32(273.15)
         pv.units = "K"
+        pv.set_auto_scale(False)
         pv[:] = raw_i2
+        pv.set_auto_scale(True)
 
         sub = ds.createGroup("nested")
         sv = sub.createVariable("flag", "i4", ("x",))
@@ -566,3 +568,144 @@ def test_compat_edge_validation_and_atomic_writes(
         ds_rw._with_read_handle(_raise_original)
     monkeypatch.undo()
     ds_rw.close()
+
+
+def test_compat_autoscale_write_and_staged_outer_indexing(tmp_path: pathlib.Path) -> None:
+    p_nc4 = tmp_path / "autoscale_nc4.nc"
+    p_ncr = tmp_path / "autoscale_ncr.nc"
+    vals = np.ma.masked_array(
+        [273.15, 274.15, 1e20, 275.15],
+        mask=[False, False, True, False],
+        fill_value=1e20,
+    )
+    for mod, p in ((netCDF4, p_nc4), (netcdfrust, p_ncr)):
+        with mod.Dataset(p, "w", format="NETCDF4") as ds:
+            ds.createDimension("n", 4)
+            v = ds.createVariable("t", "i2", ("n",), fill_value=-32767)
+            v.scale_factor = 0.01
+            v.add_offset = 273.15
+            v[:] = vals
+
+            s = ds.createVariable("sc", "i2", (), fill_value=-32767)
+            s.scale_factor = 0.1
+            s.add_offset = 10.0
+            s[...] = 12.3
+
+            u = ds.createVariable("raw_bypass", "i2", ("n",), fill_value=-32767)
+            u.scale_factor = 0.01
+            u.add_offset = 273.15
+            u.set_auto_scale(False)
+            u[:] = [10, 20, 30, 40]
+
+    with netCDF4.Dataset(p_nc4, "r") as r4, netcdfrust.Dataset(p_ncr, "r") as rr:
+        r4.set_auto_maskandscale(False)
+        rr.set_auto_maskandscale(False)
+        np.testing.assert_array_equal(rr["t"][:], r4["t"][:])
+        assert int(rr["sc"][()]) == int(r4["sc"][()])
+        np.testing.assert_array_equal(rr["raw_bypass"][:], r4["raw_bypass"][:])
+
+    # In-place r+ write applies inverse auto_scale as well.
+    with netCDF4.Dataset(p_nc4, "r+") as ds4, netcdfrust.Dataset(p_ncr, "r+") as dsr:
+        ds4["t"][0] = 280.0
+        dsr["t"][0] = 280.0
+        ds4["t"][2:4] = np.ma.masked_array([281.0, 1e20], mask=[False, True])
+        dsr["t"][2:4] = np.ma.masked_array([281.0, 1e20], mask=[False, True])
+
+    with netCDF4.Dataset(p_nc4, "r") as r4, netcdfrust.Dataset(p_ncr, "r") as rr:
+        r4.set_auto_maskandscale(False)
+        rr.set_auto_maskandscale(False)
+        np.testing.assert_array_equal(rr["t"][:], r4["t"][:])
+
+    # Staged mode="w" before close() uses NetCDF outer/orthogonal fancy indexing.
+    p_staged = tmp_path / "staged_outer.nc"
+    with netcdfrust.Dataset(p_staged, "w", format="NETCDF4") as ds:
+        ds.createDimension("y", 4)
+        ds.createDimension("x", 4)
+        ds.createDimension("z", 3)
+        a = ds.createVariable("a", "i4", ("y", "x"))
+        a[:] = np.arange(16, dtype="i4").reshape(4, 4)
+        sub = a[[0, 2], [1, 3]]
+        assert sub.shape == (2, 2)
+        np.testing.assert_array_equal(sub, np.array([[1, 3], [9, 11]], dtype="i4"))
+        a[[0, 2], [1, 3]] = np.array([[100, 101], [102, 103]], dtype="i4")
+        np.testing.assert_array_equal(a[[0, 2], [1, 3]], np.array([[100, 101], [102, 103]], dtype="i4"))
+
+        cube = ds.createVariable("cube", "i4", ("y", "x", "z"))
+        cube[:] = np.arange(48, dtype="i4").reshape(4, 4, 3)
+        cube_sub = cube[[0, 3], 1:3, [2, 0]]
+        assert cube_sub.shape == (2, 2, 2)
+        np.testing.assert_array_equal(
+            cube_sub,
+            np.arange(48, dtype="i4").reshape(4, 4, 3)[[0, 3]][:, 1:3][:, :, [2, 0]],
+        )
+
+
+def test_compat_underscore_attrs_and_char_byte_fill_masking(tmp_path: pathlib.Path) -> None:
+    p_attrs = tmp_path / "underscore_attrs.nc"
+    with netcdfrust.Dataset(p_attrs, "w", format="NETCDF4") as ds:
+        ds.createDimension("n", 3)
+        ds._custom_meta = "root_underscore"
+        v = ds.createVariable("u", "i1", ("n",), fill_value=-1)
+        v._Unsigned = "true"
+        v[:] = [0, 127, -1]
+        assert v._FillValue == np.int8(-1)
+        assert v._Unsigned == "true"
+
+    with netCDF4.Dataset(p_attrs, "r") as r4, netcdfrust.Dataset(p_attrs, "r") as rr:
+        assert "u" in rr.variables
+        assert "_Unsigned" in r4["u"].ncattrs()
+        assert rr["u"]._FillValue == r4["u"]._FillValue
+        assert rr["u"]._Unsigned == r4["u"]._Unsigned
+        assert rr._custom_meta == r4._custom_meta == "root_underscore"
+
+    # Deleting underscore NetCDF attribute removes it from disk too.
+    with netcdfrust.Dataset(p_attrs, "r+") as ds:
+        del ds["u"]._Unsigned
+        assert "_Unsigned" not in ds["u"].ncattrs()
+    with netCDF4.Dataset(p_attrs, "r") as r4:
+        assert "_Unsigned" not in r4["u"].ncattrs()
+
+    # S1 _FillValue / missing_value and i1 implicit default fill (-127) parity.
+    p_mask = tmp_path / "s1_i1_mask.nc"
+    with netCDF4.Dataset(p_mask, "w", format="NETCDF4") as ds:
+        ds.createDimension("n", 4)
+        c = ds.createVariable("c", "S1", ("n",), fill_value="X")
+        c[0] = b"A"
+        b = ds.createVariable("b", "i1", ("n",))
+        b[:] = [1, -127, 2, 3]
+        sc = ds.createVariable("sc", "i2", ())
+        sc[...] = np.ma.masked
+
+    with netCDF4.Dataset(p_mask, "r") as r4, netcdfrust.Dataset(p_mask, "r") as rr:
+        c_got = rr["c"][:]
+        c_ref = r4["c"][:]
+        assert np.ma.isMaskedArray(c_got)
+        np.testing.assert_array_equal(c_got.mask, c_ref.mask)
+        np.testing.assert_array_equal(c_got.compressed(), c_ref.compressed())
+        assert c_got.fill_value == c_ref.fill_value
+
+        b_got = rr["b"][:]
+        assert np.ma.isMaskedArray(b_got)
+        np.testing.assert_array_equal(b_got.mask, [False, True, False, False])
+        np.testing.assert_array_equal(b_got.compressed(), [1, 2, 3])
+        assert b_got.fill_value == np.int8(-127)
+        b_ref = r4["b"][:]
+        if np.ma.isMaskedArray(b_ref) and bool(np.any(np.ma.getmaskarray(b_ref))):
+            np.testing.assert_array_equal(b_got.mask, b_ref.mask)
+            assert b_got.fill_value == b_ref.fill_value
+
+        assert rr["sc"][()] is np.ma.masked
+        assert rr["sc"][:] is np.ma.masked
+        assert r4["sc"][:] is np.ma.masked
+
+    p_s1_mv = tmp_path / "s1_missing.nc"
+    with netcdfrust.Dataset(p_s1_mv, "w", format="NETCDF4") as ds:
+        ds.createDimension("n", 4)
+        cm = ds.createVariable("cm", "S1", ("n",))
+        cm.missing_value = "Z"
+        cm[:] = np.array([b"A", b"Z", b"B", b"Z"], dtype="S1")
+    with netcdfrust.Dataset(p_s1_mv, "r") as rr:
+        cm_got = rr["cm"][:]
+        assert np.ma.isMaskedArray(cm_got)
+        np.testing.assert_array_equal(cm_got.mask, [False, True, False, True])
+        np.testing.assert_array_equal(cm_got.compressed(), np.array([b"A", b"B"], dtype="S1"))

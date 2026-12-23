@@ -11,9 +11,10 @@ import math
 import os
 import threading
 from collections.abc import Iterable, Sequence
-from typing import Any, cast
+from typing import Any
 
 from .budget import active_max_mem
+from .write import _STORAGE_ENC_KEYS
 
 
 def _execute_fused_chunks(
@@ -105,24 +106,39 @@ def _resolve_fusion_chunks(
     vdims: tuple[Any, ...],
     shape: tuple[int, ...],
     chunks: Any,
+    *,
+    dtype_tag: str | None = None,
+    concat_characters: bool = True,
 ) -> tuple[int, ...]:
+    preserve_char_axis = concat_characters and dtype_tag == "S1" and len(shape) >= 1
     if isinstance(chunks, bool):
         raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
     if isinstance(chunks, int):
-        return _normalize_chunks_tuple(shape, chunks)
+        out = _normalize_chunks_tuple(shape, chunks)
+        if preserve_char_axis and chunks > 0:
+            return (*out[:-1], max(1, shape[-1]))
+        return out
     if isinstance(chunks, dict):
         raw_tuple: list[int | None] = []
-        for d, size in zip(vdims, shape, strict=True):
+        for ax, (d, size) in enumerate(zip(vdims, shape, strict=True)):
             val = chunks.get(d, -1)
             if val == "auto":
-                raw_tuple.append(max(1, size // 2))
+                if preserve_char_axis and ax == len(shape) - 1:
+                    raw_tuple.append(-1)
+                else:
+                    raw_tuple.append(max(1, size // 2))
             else:
                 raw_tuple.append(val)
         return _normalize_chunks_tuple(shape, tuple(raw_tuple))
     if isinstance(chunks, (tuple, list)):
         return _normalize_chunks_tuple(shape, tuple(chunks))
     if chunks == "auto":
-        return _normalize_chunks_tuple(shape, max(1, shape[0] // 2)) if shape else ()
+        if not shape:
+            return ()
+        out = _normalize_chunks_tuple(shape, max(1, shape[0] // 2))
+        if preserve_char_axis:
+            return (*out[:-1], max(1, shape[-1]))
+        return out
     raise ValueError(f"unsupported chunks specification for dask_fusion: {chunks!r}")
 
 
@@ -633,6 +649,7 @@ def open_mfdatatree(
                         None,
                         combine,
                         group_path=grp_arg_det,
+                        file_indices=file_indices,
                     )
                 except ValueError:
                     resolved_dim = None
@@ -651,7 +668,13 @@ def open_mfdatatree(
             s_tuple = tuple(int(s) for s in vshape)
             if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
                 grp_arg = None if gpath == "/" else gpath.lstrip("/")
-                c_tuple = _resolve_fusion_chunks(vdims, s_tuple, chunks)
+                c_tuple = _resolve_fusion_chunks(
+                    vdims,
+                    s_tuple,
+                    chunks,
+                    dtype_tag=vdtype,
+                    concat_characters=concat_characters,
+                )
                 dask_arr, _layer = build_coalesced_dask_array(
                     path_list,
                     grp_arg,
@@ -756,33 +779,6 @@ def _ancestor_group_keys(gpath: str) -> list[str]:
     return out
 
 
-_STORAGE_ENC_KEYS = frozenset(
-    {
-        "chunks",
-        "chunksizes",
-        "zlib",
-        "zstd",
-        "bzip2",
-        "szip",
-        "blosc",
-        "complevel",
-        "blosc_clevel",
-        "shuffle",
-        "fletcher32",
-        "compression",
-        "blosc_shuffle",
-        "blocksize",
-        "szip_coding",
-        "szip_pixels_per_block",
-        "netcdf_rust_filters",
-        "endian",
-        "byte_order",
-        "contiguous",
-        "significant_digits",
-        "least_significant_digit",
-        "quantize_mode",
-    }
-)
 _ROOT_FLAT_ENC_KEYS = _STORAGE_ENC_KEYS | {
     "dtype",
     "_FillValue",
@@ -857,32 +853,23 @@ def _encode_dt_variable(
     xr_mod: Any,
 ) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any]]:
     from .compat import _encode_udt_payload, _normalize_write_dtype, _var_attr_tuples
+    from .write import _encode_cf_var_to_array, _flatten_string_payload
 
     storage = _extract_storage_spec(name, merged_enc)
-    cf_enc = {
-        k: v
-        for k, v in merged_enc.items()
-        if k not in _STORAGE_ENC_KEYS
-        and k not in {"source", "original_shape", "preferred_chunks"}
-    }
-    if cf_enc.get("_FillValue") is False:
-        cf_enc.pop("_FillValue", None)
-    var_to_encode = xr_mod.Variable(var.dims, var.values, dict(var.attrs), cf_enc)
-    encoded = xr_mod.conventions.encode_cf_variable(var_to_encode, name=name)
-    out_dims = tuple(str(d) for d in encoded.dims)
-    out_attrs = {str(k): v for k, v in encoded.attrs.items()}
-    arr = np_mod.asarray(encoded.values)
+    out_dims, arr, out_attrs, _cf_enc = _encode_cf_var_to_array(
+        name, tuple(str(d) for d in var.dims), var.values, var.attrs, merged_enc, np_mod, xr_mod
+    )
 
     if arr.dtype.kind == "b":
         arr = arr.astype(np_mod.int8)
-    if arr.dtype.kind == "U" or (arr.dtype == object and (arr.size == 0 or all(x is None or isinstance(x, str) for x in arr.ravel()))):
+    if (
+        arr.dtype.kind == "U"
+        or (arr.dtype.kind == "S" and arr.dtype.itemsize > 1)
+        or (arr.dtype == object and (arr.size == 0 or all(x is None or isinstance(x, str) for x in arr.ravel())))
+    ):
         dtype_spec: str | dict[str, Any] = "string"
         np_dtype = np_mod.dtype(object)
-        payload: Any = ["" if x is None else str(x) for x in arr.ravel()]
-    elif arr.dtype.kind == "S" and arr.dtype.itemsize > 1:
-        dtype_spec = "string"
-        np_dtype = np_mod.dtype(object)
-        payload = [x.decode("utf-8") if isinstance(x, (bytes, np_mod.bytes_)) else str(x) for x in arr.ravel()]
+        payload: Any = _flatten_string_payload(arr, np_mod)
     else:
         dtype_spec, np_dtype = _normalize_write_dtype(arr.dtype)
         payload = _encode_udt_payload(
@@ -1011,8 +998,8 @@ def datatree_to_netcdf(
     import numpy as np  # noqa: TID251
     import xarray as xr  # noqa: TID251
 
-    from ._netcdfrust_rs import write_nc_dataset_spec
     from .compat import _attr_value_and_tag, _qualify_path
+    from .write import _build_compat_var_spec, _emit_compat_dataset_spec
 
     if mode not in {"w", "x", "a"}:
         raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
@@ -1109,26 +1096,26 @@ def datatree_to_netcdf(
                     dim_map[dn] = found
                 resolved_dim_paths.append(dim_map[dn])
             vars_out.append(
-                {
-                    "name": _qualify_path(full_gpath, vn),
-                    "dims": resolved_dim_paths,
-                    "dtype": dtype_spec,
-                    "data": payload,
-                    "chunks": storage["chunks"],
-                    "deflate_level": storage["deflate_level"],
-                    "shuffle": storage["shuffle"],
-                    "fletcher32": storage["fletcher32"],
-                    "no_fill": storage["no_fill"],
-                    "fill_value_le": fill_le,
-                    "quantize_digits": storage["quantize_digits"],
-                    "quantize_mode": storage["quantize_mode"],
-                    "compression": storage["compression"],
-                    "complevel": storage["complevel"],
-                    "blosc_shuffle": storage["blosc_shuffle"],
-                    "blocksize": storage["blocksize"],
-                    "endian": storage["endian"],
-                    "attrs": attr_tuples,
-                }
+                _build_compat_var_spec(
+                    _qualify_path(full_gpath, vn),
+                    resolved_dim_paths,
+                    dtype_spec,
+                    payload,
+                    chunks=storage["chunks"],
+                    deflate_level=storage["deflate_level"],
+                    shuffle=storage["shuffle"],
+                    fletcher32=storage["fletcher32"],
+                    no_fill=storage["no_fill"],
+                    fill_value_le=fill_le,
+                    quantize_digits=storage["quantize_digits"],
+                    quantize_mode=storage["quantize_mode"],
+                    compression=storage["compression"],
+                    complevel=storage["complevel"],
+                    blosc_shuffle=storage["blosc_shuffle"],
+                    blocksize=storage["blocksize"],
+                    endian=storage["endian"],
+                    attrs=attr_tuples,
+                )
             )
 
     spec = {
@@ -1139,16 +1126,17 @@ def datatree_to_netcdf(
         "vars": vars_out,
         "groups": groups_out,
     }
-    if path is None or is_stream:
-        raw = bytes(write_nc_dataset_spec(None, spec, diskless_bytes=True))
-        if is_stream:
-            assert path is not None
-            cast(Any, path).write(raw)
-            return None
-        return raw
+    if path is None:
+        out = _emit_compat_dataset_spec(spec)
+        assert isinstance(out, bytes)
+        return out
+    if is_stream:
+        _emit_compat_dataset_spec(spec, stream=path)
+        return None
     assert path_str is not None
-    write_nc_dataset_spec(path_str, spec, diskless_bytes=False)
-    return path_str
+    out = _emit_compat_dataset_spec(spec, path=path_str)
+    assert isinstance(out, str)
+    return out
 
 
 __all__ = [

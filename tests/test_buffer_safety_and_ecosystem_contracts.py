@@ -221,7 +221,9 @@ def test_sort_files_by_packed_coord_in_xarray_plugin(tmp_path: Path) -> None:
         t = ds.createVariable("time", "i2", ("time",))
         t.scale_factor = -1.0
         t.add_offset = 100.0
+        t.set_auto_scale(False)
         t[:] = np.array([10, 9], dtype="i2")  # unpacked: 90, 91
+        t.set_auto_scale(True)
         v = ds.createVariable("v", "f4", ("time",))
         v[:] = np.array([20.0, 21.0], dtype="f4")
     with compat.Dataset(p_lo, "w") as ds:
@@ -229,7 +231,9 @@ def test_sort_files_by_packed_coord_in_xarray_plugin(tmp_path: Path) -> None:
         t = ds.createVariable("time", "i2", ("time",))
         t.scale_factor = -1.0
         t.add_offset = 100.0
+        t.set_auto_scale(False)
         t[:] = np.array([50, 49], dtype="i2")  # unpacked: 50, 51
+        t.set_auto_scale(True)
         v = ds.createVariable("v", "f4", ("time",))
         v[:] = np.array([10.0, 11.0], dtype="f4")
 

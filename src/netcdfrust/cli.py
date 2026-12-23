@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 import signal
@@ -29,6 +30,17 @@ def _atomic_write_text(path: str | os.PathLike[str], text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _wants_json_output(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "json", False) or getattr(args, "format", None) == "json")
+
+
+def _handle_cli_error(args: argparse.Namespace, exc: Exception, *, exit_code: int = 2) -> int:
+    if _wants_json_output(args):
+        raise exc
+    print(f"error: {exc}", file=sys.stderr)
+    return exit_code
 
 
 def _emit_output(text: str, output_path: str | None = None, *, end: str = "\n") -> None:
@@ -403,9 +415,7 @@ def _run_diff(args: argparse.Namespace) -> int:
     except BrokenPipeError:
         raise
     except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
+        return _handle_cli_error(args, exc)
     summary_stats: dict[str, Any] | None = None
     if args.stats:
         vdiffs = report.variable_diffs
@@ -462,8 +472,7 @@ def _run_cf_check(args: argparse.Namespace) -> int:
     except BrokenPipeError:
         raise
     except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _handle_cli_error(args, exc)
 
     if args.format == "json" or getattr(args, "json", False):
         _emit_output(report.to_json(), args.output)
@@ -629,8 +638,7 @@ def _run_catalog(args: argparse.Namespace) -> int:
     except BrokenPipeError:
         raise
     except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _handle_cli_error(args, exc)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -775,6 +783,26 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("c", "fortran"),
         default=None,
         help="Full index annotations per element.",
+    )
+    dump_parser.add_argument(
+        "--full-data",
+        dest="full_data",
+        action="store_true",
+        help="Emit full variable data even when stdout is an interactive TTY.",
+    )
+    dump_parser.add_argument(
+        "--max-tty-elements",
+        dest="max_tty_elements",
+        type=int,
+        default=None,
+        help="Maximum elements dumped without --full-data on an interactive TTY (default: 10000).",
+    )
+    dump_parser.add_argument(
+        "--preview-lines",
+        dest="preview_lines",
+        type=int,
+        default=None,
+        help="Maximum header preview lines emitted when the interactive TTY guard triggers (default: 80).",
     )
     dump_parser.add_argument("-o", "--output", dest="output", default=None, help="Optional output file path.")
     _add_security_args(dump_parser)
@@ -943,10 +971,25 @@ _KNOWN_COMMANDS = frozenset(
 )
 _TRANSFORM_COMMANDS = frozenset({"cat", "subset", "convert", "rechunk", "copy", "repack"})
 _NCDUMP_SHORTCUT_BOOL_FLAGS = frozenset(
-    {"-c", "--coords", "-k", "--kind", "-s", "--special", "-x", "--ncml", "-t", "--iso-times", "-tc", "-ct"}
+    {"-c", "--coords", "-k", "--kind", "-s", "--special", "-x", "--ncml", "-t", "--iso-times", "-tc", "-ct", "--full-data"}
 )
 _NCDUMP_SHORTCUT_VAL_FLAGS = frozenset(
-    {"-v", "--vars", "-g", "--groups", "-p", "--precision", "-l", "--line-length", "-b", "--brief", "-f", "--full"}
+    {
+        "-v",
+        "--vars",
+        "-g",
+        "--groups",
+        "-p",
+        "--precision",
+        "-l",
+        "--line-length",
+        "-b",
+        "--brief",
+        "-f",
+        "--full",
+        "--max-tty-elements",
+        "--preview-lines",
+    }
 )
 _SHARED_VAL_FLAGS = frozenset(
     {
@@ -1827,6 +1870,133 @@ def _transfer_virtual_dataset(
         )
 
 
+@dataclass(frozen=True)
+class DumpTtyGuardConfig:
+    """Typed configuration for interactive TTY output protection in ``dump``."""
+
+    max_tty_elements: int = 10_000
+    preview_lines: int = 80
+    env_var: str = "NETCDFRUST_DUMP_MAX_TTY_ELEMENTS"
+
+    @classmethod
+    def from_args_and_env(cls, args: argparse.Namespace) -> DumpTtyGuardConfig:
+        max_elems = getattr(args, "max_tty_elements", None)
+        if max_elems is None:
+            raw_env = os.environ.get(cls.env_var, "").strip()
+            if raw_env:
+                try:
+                    max_elems = int(raw_env)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{cls.env_var} must be a non-negative integer, got {raw_env!r}"
+                    ) from exc
+            else:
+                max_elems = cls.max_tty_elements
+        if max_elems < 0:
+            raise ValueError(f"--max-tty-elements must be >= 0, got {max_elems}")
+        preview = getattr(args, "preview_lines", None)
+        if preview is None:
+            preview = cls.preview_lines
+        if preview < 1:
+            raise ValueError(f"--preview-lines must be >= 1, got {preview}")
+        return cls(max_tty_elements=int(max_elems), preview_lines=int(preview))
+
+
+def _shape_numel(shape: list[int] | tuple[int, ...]) -> int:
+    total = 1
+    for dim_len in shape:
+        total *= int(dim_len)
+    return total
+
+
+def _count_dump_elements(
+    path: str,
+    *,
+    coord_only: bool,
+    variables: list[str] | None,
+    groups: list[str] | None,
+    security: Any,
+) -> int:
+    from ._netcdfrust_rs import NcFileHandle
+
+    handle = NcFileHandle.open(path, security=security)
+    var_sel = {s.strip("/") for s in variables} if variables else None
+    grp_sel = {s.strip("/") for s in groups} if groups else None
+    total = 0
+    stack: list[tuple[str, bool]] = [("", grp_sel is None or "" in grp_sel)]
+    while stack:
+        gpath, include_data_here = stack.pop()
+        rel_arg = gpath or None
+        _dims, vars_list, _attrs, children = handle.group_metadata(
+            group_path=rel_arg, schema_version=2
+        )
+        if include_data_here:
+            for entry in vars_list:
+                vname = entry["name"]
+                vpath = f"{gpath}/{vname}" if gpath else vname
+                if var_sel is not None and vpath not in var_sel and vname not in var_sel:
+                    continue
+                if coord_only and not (
+                    len(entry["dims"]) == 1 and entry["dims"][0] == vname
+                ):
+                    continue
+                total += _shape_numel(entry["shape"])
+        for cname in children:
+            cpath = f"{gpath}/{cname}" if gpath else cname
+            c_match = grp_sel is None or cpath in grp_sel or cname in grp_sel
+            stack.append((cpath, c_match))
+    return total
+
+
+def _should_apply_tty_guard(args: argparse.Namespace) -> bool:
+    if args.output is not None or args.header_only or args.kind:
+        return False
+    if bool(getattr(args, "full_data", False)):
+        return False
+    isatty = getattr(sys.stdout, "isatty", None)
+    return bool(callable(isatty) and isatty())
+
+
+def _emit_tty_guarded_preview(
+    preview_text: str,
+    total_elements: int,
+    cfg: DumpTtyGuardConfig,
+    output_format: str,
+) -> None:
+    if output_format == "cdl":
+        lines = preview_text.splitlines()
+        if len(lines) > cfg.preview_lines:
+            clipped = lines[: cfg.preview_lines] + [
+                f"  // ... ({len(lines) - cfg.preview_lines} more header lines omitted)"
+            ]
+            _emit_output("\n".join(clipped) + "\n", None, end="")
+        else:
+            _emit_output(preview_text, None, end="")
+    else:
+        _emit_output(preview_text, None, end="")
+    sys.stderr.write(
+        f"[netcdfx dump] interactive TTY guard: dataset would dump {total_elements} elements "
+        f"(limit={cfg.max_tty_elements}). Showing header only; pass -h for headers, "
+        "-v <var> to filter variables, or --full-data for full output.\n"
+    )
+    sys.stderr.flush()
+
+
+def _emit_dump_result(
+    text: str,
+    args: argparse.Namespace,
+    tty_guard_cfg: DumpTtyGuardConfig | None,
+    tty_guard_total: int,
+    output_format: str,
+    *,
+    end: str = "\n",
+) -> None:
+    if tty_guard_cfg is not None:
+        _emit_tty_guarded_preview(text, tty_guard_total, tty_guard_cfg, output_format)
+    else:
+        _emit_output(text, args.output, end=end)
+
+
 def _dump_virtual_dataset(args: argparse.Namespace) -> int:
     from xml.sax.saxutils import escape, quoteattr
 
@@ -1841,6 +2011,10 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
     group_arg = requested_groups[0] if requested_groups else None
     header_only = bool(args.header_only)
     coord_only = bool(args.coord_data_only or args.iso_times_coords)
+    tty_guard_cfg: DumpTtyGuardConfig | None = None
+    tty_guard_total = 0
+    if _should_apply_tty_guard(args):
+        tty_guard_cfg = DumpTtyGuardConfig.from_args_and_env(args)
 
     with open_nc(args.path, group=group_arg, security=_security_from_args(args)) as ds:
         fmt = ds.file_format
@@ -1856,6 +2030,16 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
                 raise KeyError(f"variable(s) not found: {', '.join(missing)}")
         else:
             names = list(ds.variables.keys())
+        if tty_guard_cfg is not None:
+            for name in names:
+                var = ds.variables[name]
+                is_coord = len(var.dimensions) == 1 and var.dimensions[0] == name
+                if not coord_only or is_coord:
+                    tty_guard_total += _shape_numel(var.shape)
+            if tty_guard_total > tty_guard_cfg.max_tty_elements:
+                header_only = True
+            else:
+                tty_guard_cfg = None
         vars_meta: list[dict[str, Any]] = []
         for name in names:
             var = ds.variables[name]
@@ -1880,7 +2064,13 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
             "attributes": {k: _json_safe(v) for k, v in global_attrs.items()},
             "variables": vars_meta,
         }
-        _emit_output(json.dumps(payload, indent=2), args.output)
+        _emit_dump_result(
+            json.dumps(payload, indent=2),
+            args,
+            tty_guard_cfg,
+            tty_guard_total,
+            "json",
+        )
         return 0
 
     if args.ncml:
@@ -1904,7 +2094,14 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
                 lines.append(f'    <values>{escape(_format_cdl_scalar(entry["data"]))}</values>')
             lines.append("  </variable>")
         lines.append("</netcdf>")
-        _emit_output("\n".join(lines) + "\n", args.output, end="")
+        _emit_dump_result(
+            "\n".join(lines) + "\n",
+            args,
+            tty_guard_cfg,
+            tty_guard_total,
+            "ncml",
+            end="",
+        )
         return 0
 
     base_name = args.path.split("#", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or "dataset"
@@ -1927,7 +2124,14 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
             if "data" in entry:
                 lines.append(f" {entry['name']} = {_format_cdl_scalar(entry['data'])} ;")
     lines.append("}")
-    _emit_output("\n".join(lines) + "\n", args.output, end="")
+    _emit_dump_result(
+        "\n".join(lines) + "\n",
+        args,
+        tty_guard_cfg,
+        tty_guard_total,
+        "cdl",
+        end="",
+    )
     return 0
 
 
@@ -2049,27 +2253,52 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     try:
         precision = _parse_precision(args.precision)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _handle_cli_error(args, exc)
+
+    eff_header_only = bool(args.header_only)
+    eff_coord_only = bool(args.coord_data_only or args.iso_times_coords)
+    req_vars = _parse_csv(args.variables)
+    req_groups = _parse_csv(args.groups)
+    sec = _security_from_args(args)
+    tty_guard_cfg: DumpTtyGuardConfig | None = None
+    tty_guard_total = 0
+    if _should_apply_tty_guard(args):
+        try:
+            tty_guard_cfg = DumpTtyGuardConfig.from_args_and_env(args)
+        except ValueError as exc:
+            return _handle_cli_error(args, exc)
+        tty_guard_total = _count_dump_elements(
+            args.path,
+            coord_only=eff_coord_only,
+            variables=req_vars,
+            groups=req_groups,
+            security=sec,
+        )
+        if tty_guard_total > tty_guard_cfg.max_tty_elements:
+            eff_header_only = True
+        else:
+            tty_guard_cfg = None
 
     text = dump_cdl(
         args.path,
         output_format=output_format,
-        header_only=bool(args.header_only),
-        coord_data_only=bool(args.coord_data_only or args.iso_times_coords),
+        header_only=eff_header_only,
+        coord_data_only=eff_coord_only,
         special_attrs=bool(args.special_attrs),
         iso_times=bool(args.iso_times or args.iso_times_coords),
-        variables=_parse_csv(args.variables),
-        groups=_parse_csv(args.groups),
+        variables=req_vars,
+        groups=req_groups,
         precision=precision,
         line_length=args.line_length,
         brief_annotation=args.brief_annotation,
         full_annotation=args.full_annotation,
         output_path=None,
-        security=_security_from_args(args),
+        security=sec,
     )
     if text is not None:
-        _emit_output(text, args.output, end="")
+        _emit_dump_result(
+            text, args, tty_guard_cfg, tty_guard_total, output_format, end=""
+        )
     return 0
 
 
