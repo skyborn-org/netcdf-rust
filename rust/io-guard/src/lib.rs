@@ -39,8 +39,9 @@ pub use fs_detect::{
 pub use io_uring::{
     IoUringDispatchMode, IoUringFallbackPolicy, IoUringFallbackReason, IoUringPrefetchConfig,
     IoUringPrefetcher, IoUringReadOutcome, IoUringTelemetrySnapshot,
-    DEFAULT_IO_URING_MAX_BATCH_SIZE, DEFAULT_IO_URING_MAX_SQE_BYTES,
-    DEFAULT_IO_URING_MIN_BATCH_RANGES, DEFAULT_IO_URING_QUEUE_DEPTH, MAX_IO_URING_SQE_BYTES,
+    DEFAULT_IO_URING_MAX_BATCH_SIZE, DEFAULT_IO_URING_MAX_EINTR_RETRIES,
+    DEFAULT_IO_URING_MAX_SQE_BYTES, DEFAULT_IO_URING_MIN_BATCH_RANGES,
+    DEFAULT_IO_URING_QUEUE_DEPTH, MAX_IO_URING_SQE_BYTES,
 };
 pub use locking::{
     acquire_advisory_lock, parse_hdf5_file_locking_env, resolve_file_locking_mode,
