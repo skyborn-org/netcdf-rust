@@ -328,6 +328,14 @@ impl OnionWriter {
         options: AppenderOptions,
         f: impl FnOnce(&mut Hdf5Appender<&mut Self>) -> Result<R>,
     ) -> Result<R> {
+        if options
+            .archival_profile
+            .is_some_and(|p| p.forbid_swmr_and_onion)
+        {
+            return Err(Error::UnsupportedFeature(
+                "archival profile forbids Onion VFD writes".into(),
+            ));
+        }
         self.with_overlay_rollback(|this| {
             let mut app = Hdf5Appender::open_with_options(&mut *this, options)?;
             let val = f(&mut app)?;

@@ -830,6 +830,7 @@ def _collect_dataset_payload(
     encoding: Mapping[str, Mapping[str, Any]] | None,
     *,
     format: str = "NETCDF4",
+    profile: str | None = None,
 ) -> tuple[list[tuple[str, int]], list[dict[str, Any]], dict[str, Any]]:
     np = importlib.import_module("numpy")
 
@@ -926,6 +927,10 @@ def _collect_dataset_payload(
                 vattrs.setdefault("dtype", "bool")
 
         raw_dt_key = _normalize_raw_dtype(var_enc.get("dtype"), np)
+        if profile == "archival_nc4_classic" and raw_dt_key in {"str", "string"}:
+            raise ValueError(
+                f"variable {name!r} dtype={var_enc.get('dtype')!r} is incompatible with profile='archival_nc4_classic'"
+            )
         is_string_var = False
         string_payload: list[str] | None = None
         if values.dtype.kind == "S" and values.dtype.itemsize > 1:
@@ -1224,6 +1229,45 @@ def _pack_var_in_python(var_spec: dict[str, Any], np_mod: Any) -> dict[str, Any]
     return out_spec
 
 
+def _resolve_write_profile(
+    profile: str | None,
+    format: str | None,
+    verify_on_close: bool | None,
+    *,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+    mode: str | None = None,
+) -> tuple[str | None, str, bool]:
+    if profile is None:
+        eff_format = "NETCDF4" if format is None else format
+        eff_verify = bool(verify_on_close) if verify_on_close is not None else False
+        return None, eff_format, eff_verify
+    if not isinstance(profile, str):
+        raise TypeError(f"profile must be str or None, got {type(profile).__name__}")
+    norm_profile = profile.strip().lower()
+    if norm_profile != "archival_nc4_classic":
+        raise ValueError(
+            f"unsupported write profile {profile!r}; expected 'archival_nc4_classic'"
+        )
+    if mode is not None and mode.strip().lower() in {"a", "append"}:
+        raise ValueError("profile='archival_nc4_classic' only supports mode='w'")
+    if cloud_optimized or file_space_page_size is not None:
+        raise ValueError(
+            "profile='archival_nc4_classic' forbids cloud_optimized / paged file-space allocation"
+        )
+    if format is None:
+        eff_format = "NETCDF4_CLASSIC"
+    else:
+        fmt_upper = format.strip().upper()
+        if fmt_upper != "NETCDF4_CLASSIC":
+            raise ValueError(
+                f"profile='archival_nc4_classic' requires format='NETCDF4_CLASSIC', got {format!r}"
+            )
+        eff_format = "NETCDF4_CLASSIC"
+    eff_verify = True if verify_on_close is None else bool(verify_on_close)
+    return norm_profile, eff_format, eff_verify
+
+
 def _write_via_compat_spec(
     dims_out: list[tuple[str, int]],
     vars_out: list[dict[str, Any]],
@@ -1233,6 +1277,12 @@ def _write_via_compat_spec(
     unlimited_dims: list[str] | None,
     path: Any | None = None,
     stream: Any | None = None,
+    profile: str | None = None,
+    verify_on_close: bool | None = None,
+    atomic: bool = True,
+    cloud_optimized: bool = False,
+    file_space_page_size: int | None = None,
+    require_nc4_for_strings: bool = False,
 ) -> bytes | dict[str, Any]:
     np = importlib.import_module("numpy")
     from .compat import _FORMAT_ALIASES, _attr_value_and_tag, _var_attr_tuples
@@ -1240,7 +1290,7 @@ def _write_via_compat_spec(
     fmt_norm = _FORMAT_ALIASES.get(format.strip().upper())
     if fmt_norm is None:
         raise ValueError(f"unsupported NetCDF format {format!r}")
-    if fmt_norm != "NETCDF4":
+    if require_nc4_for_strings and fmt_norm != "NETCDF4":
         raise ValueError(
             f"variable-length string dtype requires NETCDF4, got {format!r}"
         )
@@ -1283,6 +1333,11 @@ def _write_via_compat_spec(
         "attrs": spec_attrs,
         "vars": spec_vars,
         "groups": [],
+        "profile": profile,
+        "verify_on_close": verify_on_close,
+        "atomic": atomic,
+        "cloud_optimized": cloud_optimized,
+        "file_space_page_size": file_space_page_size,
     }
     emitted = _emit_compat_dataset_spec(spec, path=path, stream=stream)
     if stream is not None:
@@ -1392,7 +1447,7 @@ def _execute_write(
     path: Any,
     *,
     mode: str,
-    format: str,
+    format: str | None,
     encoding: Mapping[str, Mapping[str, Any]] | None,
     unlimited_dims: Sequence[str] | None,
     append_dim: str | None,
@@ -1402,10 +1457,19 @@ def _execute_write(
     max_mem_bytes: int | None,
     atomic: bool,
     append_history: bool | str | None = None,
+    profile: str | None = None,
+    verify_on_close: bool | None = None,
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import write_netcdf_bytes, write_netcdf_dataset
 
-    eff_format = format
+    eff_profile, eff_format, eff_verify = _resolve_write_profile(
+        profile,
+        format,
+        verify_on_close,
+        cloud_optimized=cloud_optimized,
+        file_space_page_size=file_space_page_size,
+        mode=mode,
+    )
     is_stream = _is_writable_stream(path)
     mode_norm = mode.strip().lower()
     if mode_norm in {"a", "append"} and not is_stream:
@@ -1413,7 +1477,9 @@ def _execute_write(
         if _detect_classic_magic(path_str):
             eff_format = "NETCDF3_CLASSIC"
 
-    dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding, format=eff_format)
+    dims_out, vars_out, global_attrs = _collect_dataset_payload(
+        obj, encoding, format=eff_format, profile=eff_profile
+    )
     history_entry = _resolve_append_history(append_history, "netcdfrust.to_netcdf")
     if history_entry is not None:
         _prepend_history_attr(global_attrs, history_entry)
@@ -1426,8 +1492,9 @@ def _execute_write(
         unlim = None
 
     has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+    use_compat_spec = has_nc_string or eff_profile is not None or eff_verify
     if is_stream:
-        if has_nc_string:
+        if use_compat_spec:
             rep = _write_via_compat_spec(
                 dims_out,
                 vars_out,
@@ -1435,6 +1502,12 @@ def _execute_write(
                 format=eff_format,
                 unlimited_dims=unlim,
                 stream=path,
+                profile=eff_profile,
+                verify_on_close=eff_verify,
+                atomic=atomic,
+                cloud_optimized=cloud_optimized,
+                file_space_page_size=file_space_page_size,
+                require_nc4_for_strings=has_nc_string,
             )
             assert isinstance(rep, dict)
             return rep
@@ -1462,9 +1535,11 @@ def _execute_write(
                 unlim = sorted({*(unlim or ()), append_dim})
                 append_dim = None
 
-    if has_nc_string:
+    if use_compat_spec:
         if mode_norm in {"a", "append"}:
-            raise ValueError("incremental mode='a' is not supported for variable-length string variables in to_netcdf")
+            raise ValueError(
+                "incremental mode='a' is not supported for variable-length string or profiled writes in to_netcdf"
+            )
         rep = _write_via_compat_spec(
             dims_out,
             vars_out,
@@ -1472,6 +1547,12 @@ def _execute_write(
             format=eff_format,
             unlimited_dims=unlim,
             path=path_str,
+            profile=eff_profile,
+            verify_on_close=eff_verify,
+            atomic=atomic,
+            cloud_optimized=cloud_optimized,
+            file_space_page_size=file_space_page_size,
+            require_nc4_for_strings=has_nc_string,
         )
         assert isinstance(rep, dict)
         return rep
@@ -1497,31 +1578,48 @@ def _execute_write(
 def to_bytes(
     obj: Any,
     *,
-    format: str = "NETCDF4",
+    format: str | None = None,
     encoding: Mapping[str, Mapping[str, Any]] | None = None,
     unlimited_dims: Sequence[str] | None = None,
     cloud_optimized: bool = False,
     file_space_page_size: int | None = None,
+    profile: str | None = None,
+    verify_on_close: bool | None = None,
 ) -> bytes:
     """Serialize a dataset directly to NetCDF bytes with zero temporary disk writes."""
     from ._netcdfrust_rs import write_netcdf_bytes
 
-    dims_out, vars_out, global_attrs = _collect_dataset_payload(obj, encoding, format=format)
+    eff_profile, eff_format, eff_verify = _resolve_write_profile(
+        profile,
+        format,
+        verify_on_close,
+        cloud_optimized=cloud_optimized,
+        file_space_page_size=file_space_page_size,
+    )
+    dims_out, vars_out, global_attrs = _collect_dataset_payload(
+        obj, encoding, format=eff_format, profile=eff_profile
+    )
     unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
-    if any(v["dtype"] == "string" for v in vars_out):
+    has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+    if has_nc_string or eff_profile is not None or eff_verify:
         raw = _write_via_compat_spec(
             dims_out,
             vars_out,
             global_attrs,
-            format=format,
+            format=eff_format,
             unlimited_dims=unlim,
+            profile=eff_profile,
+            verify_on_close=eff_verify,
+            cloud_optimized=cloud_optimized,
+            file_space_page_size=file_space_page_size,
+            require_nc4_for_strings=has_nc_string,
         )
         assert isinstance(raw, bytes)
         return raw
     _actual_fmt, payload = write_netcdf_bytes(
         dims_out,
         vars_out,
-        format=format,
+        format=eff_format,
         unlimited_dims=unlim,
         global_attrs=global_attrs or None,
         cloud_optimized=cloud_optimized,
@@ -1535,7 +1633,7 @@ def to_netcdf(
     path: str | os.PathLike[str] | Any,
     *,
     mode: str = "w",
-    format: str = "NETCDF4",
+    format: str | None = None,
     encoding: Mapping[str, Mapping[str, Any]] | None = None,
     unlimited_dims: Sequence[str] | None = None,
     append_dim: str | None = None,
@@ -1546,6 +1644,8 @@ def to_netcdf(
     atomic: bool = True,
     compute: bool = True,
     append_history: bool | str | None = None,
+    profile: str | None = None,
+    verify_on_close: bool | None = None,
 ) -> Any:
     """Write or incrementally update a NetCDF file or binary stream via the pure-Rust engine.
 
@@ -1553,8 +1653,10 @@ def to_netcdf(
     with zero temporary disk writes, deferred ``dask.delayed.Delayed`` execution
     (``compute=False``), cloud-optimized paged layout (``cloud_optimized=True`` /
     ``file_space_page_size=...``), planner-governed streaming writes
-    (``max_mem_bytes=...``), CF linear integer packing via ``encoding=``, and
-    incremental ``append_dim`` / ``region`` updates on existing NetCDF-4 files.
+    (``max_mem_bytes=...``), CF linear integer packing via ``encoding=``,
+    strict archival conformance (``profile="archival_nc4_classic"``,
+    ``verify_on_close=True``), and incremental ``append_dim`` / ``region`` updates
+    on existing NetCDF-4 files.
     """
     mode_norm = mode.strip().lower()
     if mode_norm not in {"w", "write", "overwrite", "a", "append"}:
@@ -1584,6 +1686,8 @@ def to_netcdf(
         "max_mem_bytes": max_mem_bytes,
         "atomic": atomic,
         "append_history": append_history,
+        "profile": profile,
+        "verify_on_close": verify_on_close,
     }
     if not compute:
         dask_mod = importlib.import_module("dask")

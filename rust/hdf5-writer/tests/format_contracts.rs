@@ -3,10 +3,11 @@ use std::io::Cursor;
 
 use hdf5_reader::Hdf5File;
 use hdf5_writer::{
-    jenkins_lookup3, AllocTime, AttributeBuilder, ByteOrder, CompoundField, DatasetBuilder,
-    Datatype, EnumMember, FillTime, FilterDescription, Hdf5Appender, Hdf5Builder,
-    StreamingDatasetDef, StreamingHdf5Writer, WriteOptions, FILTER_DEFLATE, FILTER_FLETCHER32,
-    FILTER_SHUFFLE, UNLIMITED,
+    jenkins_lookup3, AllocTime, AppenderOptions, ArchivalProfile, AttributeBuilder, ByteOrder,
+    CompoundField, DatasetBuilder, Datatype, EnumMember, FillTime, FilterDescription, Hdf5Appender,
+    Hdf5Builder, Hdf5SwmrWriter, Hdf5Writer, OnionWriter, OnionWriterOptions, StreamingDatasetDef,
+    StreamingHdf5Writer, WriteOptions, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
+    FILTER_ZSTD, UNLIMITED,
 };
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -1042,4 +1043,172 @@ fn spec_validation_rejects_embedded_nuls_rank_over_32_and_overlapping_compound_f
         .unwrap()
         .encode(WriteOptions::default())
         .is_ok());
+}
+
+#[test]
+fn unallocated_contiguous_datasets_encode_logical_byte_size_across_all_writers() {
+    fn assert_unallocated_contiguous_layout(bytes: &[u8], ds_name: &str, expected_size: u64) {
+        let file = Hdf5File::from_bytes(bytes).unwrap();
+        let ds = file.dataset(ds_name).unwrap();
+        assert!(
+            ds.contiguous_extent().is_none(),
+            "{ds_name} must report unallocated contiguous extent"
+        );
+        let addr = usize::try_from(ds.address()).unwrap();
+        let (_flags, layout_payload) =
+            find_ohdr_message(bytes, addr, 0x08).expect("missing layout message");
+        assert_eq!(layout_payload[0], 3, "expected layout message version 3");
+        assert_eq!(layout_payload[1], 1, "expected contiguous layout class 1");
+        let data_addr = u64::from_le_bytes(layout_payload[2..10].try_into().unwrap());
+        let data_size = u64::from_le_bytes(layout_payload[10..18].try_into().unwrap());
+        assert_eq!(
+            data_addr,
+            u64::MAX,
+            "{ds_name} unallocated contiguous address must be HADDR_UNDEF"
+        );
+        assert_eq!(
+            data_size, expected_size,
+            "{ds_name} unallocated contiguous size must match logical byte size"
+        );
+    }
+
+    // 1. One-shot writer (`Hdf5WritePlan::encode`).
+    let one_shot = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed::<i32>("dim_y", vec![3]).no_fill())
+        .dataset(
+            DatasetBuilder::typed_with_order::<i32>("filled", vec![2, 3], ByteOrder::LittleEndian)
+                .fill_value((-7_i32).to_le_bytes()),
+        )
+        .into_plan()
+        .unwrap()
+        .encode(WriteOptions::default())
+        .unwrap();
+    assert_unallocated_contiguous_layout(&one_shot, "/dim_y", 12);
+    assert_unallocated_contiguous_layout(&one_shot, "/filled", 24);
+    assert_eq!(
+        Hdf5File::from_bytes(&one_shot)
+            .unwrap()
+            .dataset("/filled")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap(),
+        &[-7; 6]
+    );
+
+    // 2. Streaming writer (`StreamingHdf5Writer`).
+    let mut sw = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![
+            StreamingDatasetDef::typed::<i32>("dim_y", vec![3]).unallocated(),
+            StreamingDatasetDef::typed::<f32>("filled", vec![2, 4])
+                .unallocated()
+                .fill_value(1.5_f32.to_le_bytes().to_vec()),
+        ],
+        vec![],
+        vec![],
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let dy_id = sw.dataset_id("dim_y").unwrap();
+    assert!(sw.write_contiguous_at(dy_id, 0, &[1, 2, 3, 4]).is_err());
+    let streamed = sw.finish().unwrap().into_inner();
+    assert_unallocated_contiguous_layout(&streamed, "/dim_y", 12);
+    assert_unallocated_contiguous_layout(&streamed, "/filled", 32);
+
+    // 3. Appender (`Hdf5Appender::add_dataset`).
+    let mut app = Hdf5Appender::open(Cursor::new(one_shot)).unwrap();
+    let target_addrs = BTreeMap::new();
+    app.add_dataset(
+        &StreamingDatasetDef::typed::<i32>("added_unalloc", vec![5]).no_fill(),
+        None,
+        &target_addrs,
+    )
+    .unwrap();
+    let appended = app.finish().unwrap().into_inner();
+    assert_unallocated_contiguous_layout(&appended, "/added_unalloc", 20);
+}
+
+#[test]
+fn archival_profile_locks_hdf5_writer_streaming_appender_swmr_and_onion() {
+    let profile = ArchivalProfile::strict();
+    let plan = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::typed::<f32>("signal", vec![64])
+                .data(&(0..64).map(|i| i as f32).collect::<Vec<_>>())
+                .unwrap()
+                .chunked(vec![32])
+                .filter(FilterDescription {
+                    id: FILTER_SHUFFLE,
+                    name: None,
+                    client_data: vec![4],
+                })
+                .filter(FilterDescription {
+                    id: FILTER_DEFLATE,
+                    name: None,
+                    client_data: vec![4],
+                })
+                .filter(FilterDescription {
+                    id: FILTER_FLETCHER32,
+                    name: None,
+                    client_data: vec![],
+                }),
+        )
+        .into_plan()
+        .unwrap();
+
+    let opts = WriteOptions::archival(profile);
+    let cursor = Hdf5Writer::new(Cursor::new(Vec::new()), opts)
+        .finish_verified(plan.clone())
+        .unwrap();
+    let bytes = cursor.into_inner();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h5_archival.h5");
+    std::fs::write(&path, &bytes).unwrap();
+
+    // Hdf5SwmrWriter and OnionWriter reject archival profile.
+    assert!(Hdf5SwmrWriter::create_from_plan(&dir.path().join("swmr.h5"), plan, opts).is_err());
+    let mut onion = OnionWriter::create(&path, OnionWriterOptions::default()).unwrap();
+    assert!(onion
+        .with_appender_options(
+            AppenderOptions {
+                archival_profile: Some(profile),
+                ..AppenderOptions::default()
+            },
+            |_app| Ok(()),
+        )
+        .is_err());
+
+    // Appender opened with archival profile forbids v2->v3 promotion, SWMR, and Zstd.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut app = Hdf5Appender::open_file_with_options(
+        file,
+        AppenderOptions {
+            archival_profile: Some(profile),
+            ..AppenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(app.promote_superblock_v2_to_v3().is_err());
+    assert!(app.enter_swmr_write().is_err());
+    assert!(app
+        .add_dataset(
+            &StreamingDatasetDef::typed::<f32>("bad", vec![8])
+                .chunked(vec![4])
+                .filter(FilterDescription {
+                    id: FILTER_ZSTD,
+                    name: None,
+                    client_data: vec![3],
+                }),
+            Some(&vec![0u8; 32]),
+            &BTreeMap::new(),
+        )
+        .is_err());
+    let _ = app.finish_verified().unwrap();
 }
