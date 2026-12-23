@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>netcdf-rust — Interactive Architecture &amp; Feature Atlas</title>
-  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for netcdf-rust / netcdfx: all 14 Rust crates, 14 built-in codecs, NetCDF-3/4/NCZarr/DAP/CDL engines, StorageMedium probing, SecurityLimits, xarray/Arrow/DLPack bridges, and 20-command CLI." />
-  <link rel="icon" type="image/svg+xml" href="assets/netcdf-rust-logo.svg?v=0.2.0" />
+  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for netcdf-rust / netcdfx: all 15 Rust crates, 14 built-in codecs, NetCDF-3/4/NCZarr/DAP/CDL engines, StorageMedium probing, SecurityLimits, xarray/Arrow/DLPack bridges, and 25-command CLI." />
+  <link rel="icon" type="image/svg+xml" href="assets/netcdf-rust-logo.svg?v=0.3.0" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
@@ -1669,7 +1669,7 @@
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand-cell" id="brand-reset" title="Reset View">
-        <img class="brand-logo" src="assets/netcdf-rust-logo.svg?v=0.2.0" alt="netcdf-rust logo" width="26" height="26" />
+        <img class="brand-logo" src="assets/netcdf-rust-logo.svg?v=0.3.0" alt="netcdf-rust logo" width="26" height="26" />
         <div class="brand-title">
           <span>netcdf-<span class="accent">rust</span></span>
           <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
@@ -1857,7 +1857,7 @@
         'plate.downFlow': '下游流',
         'plate.plannedEdge': '规划通路',
         'plate.sealTitle': '零 C 依赖工程验真底座',
-        'plate.sealSub': '14 CRATES · 14 CODECS',
+        'plate.sealSub': '15 CRATES · 14 CODECS',
         'seal.oracles': 'C-Oracle 比特校验',
         'seal.speedup': '4D 实测最高加速比',
         'seal.codecs': '内置纯 Rust 编解码',
@@ -1915,7 +1915,7 @@
         'plate.downFlow': 'Downstream',
         'plate.plannedEdge': 'Planned',
         'plate.sealTitle': 'ZERO-C VERIFIED FOUNDATION',
-        'plate.sealSub': '14 CRATES · 14 CODECS',
+        'plate.sealSub': '15 CRATES · 14 CODECS',
         'seal.oracles': 'C-Oracle Checks PASS',
         'seal.speedup': 'Peak 4D Speedup',
         'seal.codecs': 'Pure-Rust Codecs',
@@ -1936,7 +1936,7 @@
       formats_codecs: { zh: '格式与 14 编解码器', en: 'Formats & 14 Codecs' },
       lakehouse_io: { zh: '运维、远程与湖仓', en: 'Ops, Remote & Lakehouse' },
       python_ecosystem: { zh: 'Python 与零拷贝生态', en: 'Python & Analytics' },
-      cli_oracle: { zh: '20-CLI 与 C-Oracle', en: '20-CLI & C-Oracle' }
+      cli_oracle: { zh: '25-CLI 与 C-Oracle', en: '25-CLI & C-Oracle' }
     };
 
     var ZONES = [
@@ -1946,7 +1946,7 @@
       { id: 'z3', code: 'Z3', titleZh: '运维、CDL、NCZarr/DAP 与云湖仓', titleEn: 'Ops, CDL, NCZarr/DAP & Cloud Lakehouse', x: 1008, y: 40, w: 552, h: 736, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z4', code: 'Z4', titleZh: '零拷贝分析与张量桥接 (Arrow / DLPack)', titleEn: 'Zero-Copy Analytics & Tensor Bridges', x: 1008, y: 836, w: 552, h: 256, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z5', code: 'Z5', titleZh: 'Python 绑定、xarray 与 netCDF4 兼容层', titleEn: 'Python Bindings, xarray & Compat Layer', x: 1620, y: 40, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
-      { id: 'z6', code: 'Z6', titleZh: '20 条纯 Rust CLI 与运行时诊断', titleEn: '20-Command Pure-Rust CLI & Doctor', x: 1620, y: 452, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z6', code: 'Z6', titleZh: '25 条纯 Rust CLI 与运行时诊断', titleEn: '25-Command Pure-Rust CLI & Doctor', x: 1620, y: 452, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z7', code: 'Z7', titleZh: 'C-Oracle 验真与独立 C ABI', titleEn: 'C-Oracle Parity & Optional C ABI', x: 40, y: 644, w: 296, h: 256, cols: 1, cardW: 256, cardH: 84 }
     ];
 
@@ -2626,15 +2626,15 @@
         titleZh: 'netcdf-rust-py PyO3 & 3.14t 扩展 Crate',
         titleEn: 'netcdf-rust-py PyO3 (_netcdfrust_rs)',
         shortTag: 'rust/netcdf-rust-py · GIL-Free · Py 3.10–3.15 + 3.14t',
-        whatZh: '单一自包含 ~5.61 MiB 二进制扩展模块（_netcdfrust_rs），全面释放 Python GIL 执行繁重 I/O 与解压，并原生发布支持无 GIL 自由线程 Python 3.14t 的跨平台预编译 Wheel。',
-        whatEn: 'Single ~5.61 MiB PyO3 cdylib (_netcdfrust_rs) releasing the GIL for heavy I/O/decoding, shipping prebuilt wheels for Linux, macOS, and Windows across Python 3.10–3.15 & free-threaded 3.14t.',
+        whatZh: '单一自包含 ~5.52 MiB 二进制扩展模块（_netcdfrust_rs），全面释放 Python GIL 执行繁重 I/O 与解压，并原生发布支持无 GIL 自由线程 Python 3.14t 的跨平台预编译 Wheel。',
+        whatEn: 'Single ~5.52 MiB PyO3 cdylib (_netcdfrust_rs) releasing the GIL for heavy I/O/decoding, shipping prebuilt wheels for Linux, macOS, and Windows across Python 3.10–3.15 & free-threaded 3.14t.',
         mathZh: '冷端非核 crate 采用 opt-level="z" 与单态化提炼压缩体积，热路径计算与编码 crate 保持 opt-level=3 与 thin LTO。',
         mathEn: 'Cold glue crates compile at opt-level="z" while compute/codec crates stay at opt-level=3 under [profile.dist].',
         upstream: 'Workspace crate #13 (rust/netcdf-rust-py)',
         rust: 'rust/netcdf-rust-py/src/',
-        api: 'netcdfrust._netcdfrust_rs · [profile.dist] ~5.61 MiB wheel',
+        api: 'netcdfrust._netcdfrust_rs · [profile.dist] ~5.52 MiB wheel',
         code: 'import netcdfx as ncr\nprint(ncr.doctor()["python"])',
-        keywords: 'netcdf-rust-py crate PyO3 _netcdfrust_rs GIL-free 3.14t wheel 5.61 MiB'
+        keywords: 'netcdf-rust-py crate PyO3 _netcdfrust_rs GIL-free 3.14t wheel 5.52 MiB'
       },
       {
         id: 'py_lazy_netcdfx', zone: 'z5', r: 0, c: 1, span: 1,
@@ -3251,7 +3251,7 @@
         + '    <div class="seal-cell"><span class="seal-val seal-val--teal">175/175</span><span class="seal-lbl">' + escapeHtml(t('seal.oracles')) + '</span></div>'
         + '    <div class="seal-cell"><span class="seal-val seal-val--accent">21.75×</span><span class="seal-lbl">' + escapeHtml(t('seal.speedup')) + '</span></div>'
         + '    <div class="seal-cell"><span class="seal-val seal-val--teal">14</span><span class="seal-lbl">' + escapeHtml(t('seal.codecs')) + '</span></div>'
-        + '    <div class="seal-cell"><span class="seal-val">~5.61 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val">~5.52 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
         + '  </div>'
         + '</div>';
     }

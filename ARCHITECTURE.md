@@ -6,24 +6,25 @@
 
 ```text
 rust/
-  io-guard/         Cross-platform advisory locking, snapshot drift, retry, CacheAdvice
+  io-guard/         Cross-platform advisory locking, snapshot drift, retry, CacheAdvice, Linux io_uring prefetch
   hdf5-core/        HDF5 format model, checksums, codec registry, VDS model, SecurityLimits
   netcdf-core/      NetCDF format model, types, dimensions, attributes, storage mode enum
   netcdf-planner/   CPU/NUMA/cgroup/RAM probing, memory budgets, wavefront/rechunk planning
   hdf5-reader/      Random-access HDF5 decoder (B-trees, heaps, filters, VDS, VFDs)
-  hdf5-writer/      Monolithic, streaming, and append-in-place HDF5 writer
+  hdf5-writer/      Monolithic, streaming, archival, and append-in-place HDF5 writer
   netcdf-reader/    Unified CDF-1/2/5 + NetCDF-4 reader, CF conventions, diff engine, remote/archive
-  netcdf-writer/    Classic/CDF-5/NC4/NC4-Classic builder, streaming writer, Nc4Appender
+  netcdf-writer/    Classic/CDF-5/NC4/NC4-Classic/archival_nc4_classic builder, streaming writer, Nc4Appender
   netcdf-cdl/       CDL/NcML/JSON dumper and CDL compiler
   netcdf-dap/       Pure-Rust OPeNDAP/DAP2/DAP4 range transport
   netcdf-nczarr/    NCZarr store and codec support
-  netcdf-ops/       Lossless concat/subset/convert/rechunk/transpose, scan/recover, I/O telemetry
+  netcdf-ops/       Lossless concat/subset/convert/rechunk/transpose, sparse extraction, optimize, ensemble ops, scan/recover, I/O telemetry
   netcdf-rust-py/   PyO3 cdylib (`_netcdfrust_rs`) releasing the GIL for heavy I/O and compute
 ```
 
 Standalone excluded crates:
-- `fuzz/`: `cargo-fuzz` targets including opt-in differential fuzzing against system `libnetcdf`.
+- `fuzz/`: `cargo-fuzz` targets including opt-in stateful differential fuzzing against system `libnetcdf`.
 - `rust/netcdf-c-abi/`: optional C ABI wrapper, never built in default workspace or wheel jobs.
+- `rust/netcdf-wasm/`: optional browser HTTP Range inspection crate targeting `wasm32`, excluded from default workspace and Python wheel builds.
 
 ## Storage modes & I/O paths
 

@@ -11,6 +11,9 @@ NetCDF-3 (CDF-1/2/5) and NetCDF-4 (HDF5) with zero linkage to `libnetcdf` or
 - [Benchmarks vs C-backed engines](benchmarks.md) ([SVG chart](assets/benchmarks.svg))
 - [Fuzzing and SecurityLimits](fuzzing.md)
 - [External C-oracle validation & parity notes](external-validation.md)
+- [Writer compatibility & maturity matrix](writer_maturity_matrix.md)
+- [Lossy codecs (`ZFP` & `SZ3`)](lossy-codecs.md)
+- [Remote TLS & cloud object-store signing](remote-tls.md)
 
 ## Quickstart
 
@@ -20,9 +23,10 @@ import netcdfrust as ncr
 # Environment diagnostics (no NumPy or xarray imported)
 report = ncr.doctor()
 
-# Pure-Rust write -> repack -> validate -> compare
+# Pure-Rust write -> repack -> validate (including archival CF/ACDD checks) -> compare
 ncr.repack_netcdf("input.nc", "packed.nc", format="nc4", deflate_level=4, shuffle=True)
 health = ncr.validate_netcdf("packed.nc")
+archival = ncr.validate_archival("packed.nc")
 diff = ncr.compare_netcdf("input.nc", "packed.nc", compare_format=False)
 ```
 

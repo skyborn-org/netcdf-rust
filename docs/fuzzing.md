@@ -53,8 +53,8 @@ netcdf-rust copy input.nc -o out.nc --untrusted
 The standalone `fuzz/` crate is excluded from the workspace and Python wheels.
 Targets include `fuzz_hdf5_open_and_read`, `fuzz_netcdf_open_and_read`,
 `fuzz_classic_cdf_parse`, `fuzz_hdf5_filters`, `fuzz_nc4_mutated_roundtrip`,
-`fuzz_cf_parsers`, and opt-in differential target `fuzz_diff_libnetcdf`
-(`--features diff-oracle`).
+`fuzz_cf_parsers`, and opt-in differential targets `fuzz_diff_libnetcdf` and
+`fuzz_stateful_diff_writer` (`--features diff-oracle`).
 
 See `fuzz/README.md` for exact invocation commands and the differential
 sanity-check procedure.
