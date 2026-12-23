@@ -155,6 +155,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
 
@@ -163,6 +164,7 @@ jobs:
           set -euo pipefail
           cargo fmt --all -- --check
           (cd rust/netcdf-c-abi && cargo fmt --all -- --check)
+          (cd rust/netcdf-wasm && cargo fmt --all -- --check)
           (cd fuzz && cargo fmt --all -- --check)
 
       - name: Check rustdoc without warnings
@@ -172,6 +174,7 @@ jobs:
           set -euo pipefail
           cargo doc --workspace --exclude netcdf-rust-py --all-features --no-deps
           cargo doc --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --no-deps
+          cargo doc --manifest-path rust/netcdf-wasm/Cargo.toml --all-features --no-deps
 
       - name: Clippy Tier 1 & Tier 2 (workspace, features, netcdf-c-abi, fuzz)
         shell: bash
@@ -206,9 +209,18 @@ jobs:
           cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
           cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
           cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --no-default-features --lib --profile fast-test -- "${TIER2_FLAGS[@]}"
-          # 5. Standalone fuzz crate (check-only Clippy under default features)
+          # 5. Standalone rust/netcdf-wasm (host + wasm32-unknown-unknown)
+          cargo clippy --manifest-path rust/netcdf-wasm/Cargo.toml --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --manifest-path rust/netcdf-wasm/Cargo.toml --lib --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --manifest-path rust/netcdf-wasm/Cargo.toml --target wasm32-unknown-unknown --lib -- "${TIER2_FLAGS[@]}"
+          # 6. Standalone fuzz crate (check-only Clippy under default features)
           cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- "${TIER1_FLAGS[@]}"
           cargo clippy --manifest-path fuzz/Cargo.toml --bins -- "${TIER2_FLAGS[@]}"
+
+      - name: Check netcdf-wasm wasm32-unknown-unknown target build
+        run: |
+          set -euo pipefail
+          cargo check --manifest-path rust/netcdf-wasm/Cargo.toml --target wasm32-unknown-unknown
 
   rust-test:
     needs: changes
@@ -259,7 +271,7 @@ jobs:
           fi
           cargo test --profile fast-test --workspace --exclude netcdf-rust-py
 
-      - name: Run standalone netcdf-c-abi tests (fast-test & all-features)
+      - name: Run standalone netcdf-c-abi and netcdf-wasm tests (fast-test & all-features)
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
@@ -267,6 +279,7 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --profile fast-test
           cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --profile fast-test
+          cargo test --manifest-path rust/netcdf-wasm/Cargo.toml --profile fast-test
 
       - name: Run workspace tests (release)
         shell: bash

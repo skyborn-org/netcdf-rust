@@ -1,0 +1,64 @@
+[package]
+name = "netcdf-wasm"
+description = "Pure-Rust read-only NetCDF-3/Classic and NetCDF-4/HDF5 browser inspection engine over HTTP Range requests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["netcdf", "hdf5", "wasm", "wasm32", "http-range"]
+categories = ["science", "wasm", "parser-implementations"]
+
+[lib]
+name = "netcdf_wasm"
+crate-type = ["cdylib", "rlib"]
+
+# Standalone crate: excluded from the root workspace so default Rust builds and
+# Python wheels pay zero compile-time, dependency, or binary-size cost.
+[workspace]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/skyborn-org/netcdf-rust"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(test)"] }
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+hdf5-reader = { path = "../hdf5-reader", default-features = false, features = ["lz4"] }
+ndarray = "0.17"
+netcdf-core = { path = "../netcdf-core" }
+netcdf-reader = { path = "../netcdf-reader", default-features = false, features = ["netcdf4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+netcdf-writer = { path = "../netcdf-writer", default-features = false, features = ["netcdf4"] }
+
+[features]
+default = ["netcdf4"]
+netcdf4 = []
+
+[profile.fast-test]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = true
+lto = false
+codegen-units = 256
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

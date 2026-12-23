@@ -16,7 +16,7 @@ members = [
     "rust/netcdf-rust-py",
 ]
 # Standalone crates; never built by default workspace commands.
-exclude = ["fuzz", "rust/netcdf-c-abi"]
+exclude = ["fuzz", "rust/netcdf-c-abi", "rust/netcdf-wasm"]
 
 [workspace.package]
 version = "0.2.0"
