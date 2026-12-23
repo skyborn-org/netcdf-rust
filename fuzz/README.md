@@ -21,6 +21,14 @@ single iterations stay bounded under `-rss_limit_mb=2048`.
   linking system `libnetcdf` strictly inside `fuzz/` (never in workspace
   crates or Python wheels). Compares dimensions, variable counts, and numeric
   values (including NaN masks) whenever both readers accept an input.
+- `fuzz_stateful_diff_writer` (opt-in `--features diff-oracle`): Stateful
+  differential writer fuzzer executing identical multi-step operation sequences
+  (nested groups, unlimited dimension appends, partial/strided chunk
+  overwrites, compact<->dense/`OCHK` attribute mutations, object renames,
+  filter/chunk variations, close-and-reopen checkpoints) concurrently against
+  `netcdf-rust` and `libnetcdf` across Classic, Offset64, CDF-5, NetCDF-4, and
+  `archival_nc4_classic`, with 4-way cross-read parity checks (`f64`
+  `rtol=1e-11`, `atol=1e-12`, `equal_nan=true`).
 
 ## Running standard targets
 
@@ -39,6 +47,8 @@ Install `libnetcdf-dev` (or platform equivalent providing `libnetcdf`), then:
 cd fuzz
 cargo +nightly fuzz run fuzz_diff_libnetcdf --features diff-oracle -- \
   -max_len=65536 -rss_limit_mb=2048
+cargo +nightly fuzz run fuzz_stateful_diff_writer --features diff-oracle -- \
+  -max_len=65536 -rss_limit_mb=2048
 ```
 
 Set `NETCDF_DIFF_FUZZ_DIR` to point temporary oracle files at a dedicated
@@ -49,11 +59,15 @@ one value in `verify_equal_f64_slice` (for example `rv + 1.0` against `cv`)
 and run the target for a single seed; it must abort with
 `differential value mismatch`.
 
-## Deterministic CI smoke test
+## Deterministic CI smoke and archival stress tests
 
-Standard `cargo test` replays adversarial limits and synthetic seeds without
-nightly `cargo-fuzz`:
+Standard `cargo test` and `pytest` replay adversarial limits, synthetic seeds,
+and stateful/extreme-scale stress suites without nightly `cargo-fuzz`:
 
 ```bash
 cargo test -p netcdf-ops --test security_limits_and_corpus
+cargo test -p netcdf-writer --test stateful_diff_writer
+cargo test -p netcdf-writer --test archival_stress
+cargo test -p netcdf-writer --test archival_stress -- --ignored --nocapture
+pytest tests/test_stateful_diff_writer.py
 ```
