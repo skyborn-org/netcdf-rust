@@ -6,12 +6,12 @@ use std::process::Command;
 use hdf5_reader::Hdf5File;
 use netcdf_reader::{NcFile, NcFormat};
 use netcdf_writer::{
-    verify_hdf5_bytes, verify_hdf5_path, ChunkIndexFormat, FileSpaceStrategy, H5FilterDescription,
-    Nc4Appender, Nc4SwmrWriter, NcArchivalPreset, NcArchivalProfile, NcAttrValue, NcCompoundField,
-    NcFileBuilder, NcFillMode, NcType, NcWriteFormat, NcWriteOptions, OnionWriter,
-    OnionWriterOptions, StreamingNcSchema, StreamingNetcdfWriter, VirtualSourceSpec,
-    VirtualVariableOptions, H5_FILTER_BZIP2, H5_FILTER_DEFLATE, H5_FILTER_FLETCHER32,
-    H5_FILTER_LZ4, H5_FILTER_SHUFFLE, H5_FILTER_ZSTD,
+    verify_hdf5_bytes, verify_hdf5_path, AppendVariableSpec, ChunkIndexFormat, FileSpaceStrategy,
+    H5FilterDescription, Nc4Appender, Nc4SwmrWriter, NcArchivalPreset, NcArchivalProfile,
+    NcAttrValue, NcAttribute, NcCompoundField, NcFileBuilder, NcFillMode, NcType, NcWriteFormat,
+    NcWriteOptions, OnionWriter, OnionWriterOptions, StreamingNcSchema, StreamingNetcdfWriter,
+    VirtualSourceSpec, VirtualVariableOptions, H5_FILTER_BZIP2, H5_FILTER_DEFLATE,
+    H5_FILTER_FLETCHER32, H5_FILTER_LZ4, H5_FILTER_SHUFFLE, H5_FILTER_ZSTD,
 };
 
 fn nc4_classic_opts() -> NcWriteOptions {
@@ -502,4 +502,212 @@ fn archival_nc4_classic_is_byte_deterministic_and_atomic_with_verify_on_close_fa
         })
         .unwrap();
     assert!(verify_hdf5_bytes(&v3_bytes, Some(&profile.hdf5)).is_err());
+}
+
+#[test]
+fn ochk_replace_solo_preserves_downstream_continuations_on_grow_and_rename() {
+    // Regression for Issue #352: growing or renaming an attribute in an OCHK
+    // chunk that also holds outgoing MSG_CONTINUATION pointers must not trigger
+    // ReplaceSoloOchk and orphan downstream OCHK blocks.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ochk_chain.nc");
+
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 4).unwrap();
+    let v = b.add_variable::<f32>("tas", &[x]).unwrap();
+    b.write_variable(v, &[270.0_f32, 271.0, 272.0, 273.0])
+        .unwrap();
+    b.add_attribute("seed_a", NcAttrValue::Chars("init".into()))
+        .unwrap();
+    b.write_path(
+        &path,
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+        true,
+    )
+    .unwrap();
+
+    let mut expected_attrs = std::collections::BTreeMap::<String, String>::new();
+    expected_attrs.insert("seed_a".to_string(), "init".to_string());
+
+    let mut app = Nc4Appender::open_path(&path).unwrap();
+    for i in 0..24usize {
+        let name = format!("oa_{i:02}");
+        let payload = match i {
+            0 => "L".repeat(8 * 1024),
+            12 => "M".repeat(16 * 1024),
+            23 => "N".repeat(4 * 1024),
+            _ => format!("payload-{i:02}-{}", "x".repeat(64)),
+        };
+        app.set_attribute(
+            Some("tas"),
+            &NcAttribute {
+                name: name.clone(),
+                value: NcAttrValue::Chars(payload.clone()),
+            },
+        )
+        .unwrap();
+        expected_attrs.insert(name, payload);
+    }
+
+    // Grow an attribute inside a non-leaf OCHK chunk (cannot fit in place).
+    let grown = "G".repeat(20 * 1024);
+    app.set_attribute(
+        Some("tas"),
+        &NcAttribute {
+            name: "oa_00".to_string(),
+            value: NcAttrValue::Chars(grown.clone()),
+        },
+    )
+    .unwrap();
+    expected_attrs.insert("oa_00".to_string(), grown);
+
+    // Rename an intermediate OCHK attribute to a longer name (also cannot fit in place).
+    app.rename_attribute(Some("tas"), "oa_01", "oa_01_renamed_longer_name")
+        .unwrap();
+    let renamed_val = expected_attrs.remove("oa_01").unwrap();
+    expected_attrs.insert("oa_01_renamed_longer_name".to_string(), renamed_val);
+
+    let _ = app.finish_verified().unwrap();
+    verify_hdf5_path(&path, None).unwrap();
+
+    // Every single attribute across all OCHK chunks must survive intact.
+    let nc = NcFile::open(&path).unwrap();
+    let tas = nc.variable("tas").unwrap();
+    assert_eq!(
+        nc.global_attribute("seed_a").unwrap().value,
+        NcAttrValue::Chars("init".into())
+    );
+    for (name, val) in &expected_attrs {
+        if name == "seed_a" {
+            continue;
+        }
+        let got = tas
+            .attribute(name)
+            .unwrap_or_else(|| panic!("missing attribute '{name}' after OCHK grow/rename"));
+        assert_eq!(got.value, NcAttrValue::Chars(val.clone()), "attr '{name}'");
+    }
+
+    for tool in ["h5stat", "h5repack"] {
+        let mut cmd = Command::new(tool);
+        if tool == "h5repack" {
+            cmd.arg(&path).arg(dir.path().join("ochk_repacked.nc"));
+        } else {
+            cmd.arg(&path);
+        }
+        if let Ok(out) = cmd.output() {
+            assert!(
+                out.status.success(),
+                "{tool} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("HDF5-DIAG"));
+        }
+    }
+}
+
+#[test]
+fn appender_add_dimension_emits_canonical_hidden_scale_and_unallocated_layout() {
+    // Regression for Issue #353: Nc4Appender::add_dimension must write the
+    // canonical libnetcdf hidden dimension scale NAME (".{size:>10}") with
+    // unallocated i32 contiguous layout (HADDR_UNDEF, Data Size = 4 * size).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("append_dim.nc");
+
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 4).unwrap();
+    let v = b.add_variable::<f64>("v", &[x]).unwrap();
+    b.write_variable(v, &[0.0_f64, 1.0, 2.0, 3.0]).unwrap();
+    b.write_path(
+        &path,
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+        true,
+    )
+    .unwrap();
+
+    let mut app = Nc4Appender::open_path(&path).unwrap();
+    app.create_group("grp").unwrap();
+    app.add_dimension("grp/k", 3, false).unwrap();
+    app.add_dimension("u", 2, true).unwrap();
+    let leaf_spec = AppendVariableSpec::new::<f64>("grp/leaf", vec!["grp/k".to_string()]);
+    app.add_variable(&leaf_spec, &[1.0_f64, 2.0, 3.0]).unwrap();
+    let _ = app.finish_verified().unwrap();
+
+    // Check canonical hidden scale metadata and unallocated i32 layout at HDF5 level.
+    let raw = std::fs::read(&path).unwrap();
+    let h5 = Hdf5File::open(&path).unwrap();
+    let k_ds = h5.dataset("/grp/k").unwrap();
+    assert!(matches!(
+        k_ds.dtype(),
+        hdf5_reader::Datatype::FixedPoint {
+            size: 4,
+            signed: true,
+            ..
+        }
+    ));
+    let k_name = k_ds.attribute("NAME").unwrap().read_string().unwrap();
+    assert_eq!(
+        k_name,
+        "This is a netCDF dimension but not a netCDF variable.         3"
+    );
+    let k_addr = usize::try_from(k_ds.address()).unwrap();
+    let (_, layout_payload) = find_ohdr_message(&raw, k_addr, 0x08).unwrap();
+    assert_eq!(layout_payload[0], 3);
+    assert_eq!(layout_payload[1], 1);
+    let data_addr = u64::from_le_bytes(layout_payload[2..10].try_into().unwrap());
+    let data_size = u64::from_le_bytes(layout_payload[10..18].try_into().unwrap());
+    assert_eq!(data_addr, u64::MAX);
+    assert_eq!(data_size, 12);
+
+    let u_ds = h5.dataset("/u").unwrap();
+    let u_name = u_ds.attribute("NAME").unwrap().read_string().unwrap();
+    assert_eq!(
+        u_name,
+        "This is a netCDF dimension but not a netCDF variable.         2"
+    );
+
+    // NetCDF reader must expose zero phantom variables for either hidden scale.
+    let nc = NcFile::open(&path).unwrap();
+    let root_vars: Vec<&str> = nc
+        .variables()
+        .unwrap()
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
+    assert_eq!(root_vars, vec!["v"]);
+    let grp = nc.group("grp").unwrap();
+    let grp_vars: Vec<&str> = grp.variables.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(grp_vars, vec!["leaf"]);
+    assert_eq!(grp.dimension("k").unwrap().size, 3);
+
+    for tool in ["h5stat", "h5repack", "h5copy"] {
+        let mut cmd = Command::new(tool);
+        match tool {
+            "h5repack" => {
+                cmd.arg(&path)
+                    .arg(dir.path().join("append_dim_repacked.nc"));
+            }
+            "h5copy" => {
+                cmd.args(["-p", "-i"])
+                    .arg(&path)
+                    .args(["-o"])
+                    .arg(dir.path().join("append_dim_copied.nc"))
+                    .args(["-s", "/grp/k", "-d", "/grp/k"]);
+            }
+            _ => {
+                cmd.arg(&path);
+            }
+        }
+        if let Ok(out) = cmd.output() {
+            assert!(
+                out.status.success(),
+                "{tool} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("HDF5-DIAG"));
+        }
+    }
 }

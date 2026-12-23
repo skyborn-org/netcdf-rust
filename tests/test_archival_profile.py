@@ -295,3 +295,64 @@ def test_archival_nc4_classic_rejects_incompatible_options_and_preserves_atomic_
     # Atomic failure must leave pre-existing file untouched and zero temp files behind.
     assert _sha256(target.read_bytes()) == baseline_sha
     assert [p.name for p in tmp_path.iterdir()] == ["existing.nc"]
+
+
+def test_appender_add_dimension_and_ochk_chain_parity(tmp_path: pathlib.Path) -> None:
+    """Regression for Issues #352 (OCHK continuation chain) and #353 (r+ createDimension)."""
+    out_path = tmp_path / "append_dim_and_ochk.nc"
+    with ncr.compat.Dataset(out_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 4)
+        v = ds.createVariable("v", "f8", ("x",))
+        v[:] = np.arange(4, dtype=np.float64)
+
+    expected_attrs: dict[str, str] = {}
+    with ncr.compat.Dataset(out_path, "r+") as ds:
+        # #353: pure dimensions added in r+ mode (group fixed + root unlimited).
+        ds.createDimension("u", None)
+        g = ds.createGroup("grp")
+        g.createDimension("k", 3)
+        lv = g.createVariable("leaf", "f8", ("k",))
+        lv[:] = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+        # #352: dense multi-OCHK attribute chain + grow an earlier attribute.
+        v_var = ds.variables["v"]
+        for i in range(24):
+            name = f"oa_{i:02d}"
+            val = "L" * 8192 if i == 0 else ("M" * 16384 if i == 12 else f"val-{i:02d}-{'z' * 64}")
+            v_var.setncattr(name, val)
+            expected_attrs[name] = val
+        grown = "G" * 20480
+        v_var.setncattr("oa_00", grown)
+        expected_attrs["oa_00"] = grown
+
+    with ncr.compat.Dataset(out_path, "r") as rs:
+        assert list(rs.variables.keys()) == ["v"]
+        assert list(rs.groups["grp"].variables.keys()) == ["leaf"]
+        assert rs.groups["grp"].dimensions["k"].size == 3
+        np.testing.assert_allclose(rs.groups["grp"].variables["leaf"][:], [1.0, 2.0, 3.0])
+        for name, val in expected_attrs.items():
+            assert rs.variables["v"].getncattr(name) == val
+
+    netcdf4_mod: object | None = None
+    try:
+        import netCDF4
+
+        netcdf4_mod = netCDF4
+    except ImportError:
+        netcdf4_mod = None
+    if netcdf4_mod is not None:
+        with netCDF4.Dataset(out_path, "r") as nc4:
+            assert list(nc4.variables.keys()) == ["v"]
+            assert list(nc4.groups["grp"].variables.keys()) == ["leaf"]
+            assert nc4.groups["grp"].dimensions["k"].size == 3
+            np.testing.assert_allclose(nc4.groups["grp"].variables["leaf"][:], [1.0, 2.0, 3.0])
+            for name, val in expected_attrs.items():
+                assert nc4.variables["v"].getncattr(name) == val
+
+    for tool in ("h5stat", "h5repack"):
+        exe = shutil.which(tool)
+        if exe is None:
+            continue
+        cmd = [exe, str(out_path), str(tmp_path / "repacked_353.nc")] if tool == "h5repack" else [exe, str(out_path)]
+        res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        assert "HDF5-DIAG" not in res.stderr

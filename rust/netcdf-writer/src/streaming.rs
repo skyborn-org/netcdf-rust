@@ -1900,6 +1900,31 @@ fn write_strided_rows_raw_be<W: Write + Seek>(
 }
 
 #[cfg(feature = "netcdf4")]
+pub(crate) fn hidden_dimension_scale_def(
+    name: &str,
+    size: u64,
+    dim_id: i32,
+    is_unlimited: bool,
+) -> Result<StreamingDatasetDef> {
+    let mut def = StreamingDatasetDef::typed::<i32>(name, vec![size])
+        .unallocated()
+        .fill_time(hdf5_writer::FillTime::Never)
+        .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+        .attribute(H5AttributeBuilder::fixed_string(
+            "NAME",
+            format_hidden_scale_name(size),
+        ))
+        .attribute(
+            H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id)
+                .map_err(hdf5_error_to_unsupported)?,
+        );
+    if is_unlimited {
+        def = def.max_shape(vec![H5_UNLIMITED]).chunked(vec![1]);
+    }
+    Ok(def)
+}
+
+#[cfg(feature = "netcdf4")]
 fn init_nc4_stream<W: Write + Seek>(
     sink: W,
     builder: &NcFileBuilder,
@@ -1980,17 +2005,8 @@ fn init_nc4_stream<W: Write + Seek>(
             continue;
         }
         let init_size = if dim.is_unlimited { 0 } else { dim.size };
-        let mut def = StreamingDatasetDef::typed::<i32>(&dim.name, vec![init_size])
-            .unallocated()
-            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
-            .attribute(H5AttributeBuilder::fixed_string(
-                "NAME",
-                format_hidden_scale_name(init_size),
-            ))
-            .attribute(
-                H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id as i32)
-                    .map_err(hdf5_error_to_unsupported)?,
-            );
+        let mut def =
+            hidden_dimension_scale_def(&dim.name, init_size, dim_id as i32, dim.is_unlimited)?;
         if let Some(ref_list) =
             builder.reference_list_attribute_with_paths(DimensionId(dim_id), &var_h5_paths)?
         {
@@ -1998,7 +2014,6 @@ fn init_nc4_stream<W: Write + Seek>(
         }
         let ds_idx = h5_defs.len();
         if dim.is_unlimited {
-            def = def.max_shape(vec![H5_UNLIMITED]).chunked(vec![1]);
             hidden_scale_indices.push((DimensionId(dim_id), ds_idx));
         }
         h5_defs.push(def);

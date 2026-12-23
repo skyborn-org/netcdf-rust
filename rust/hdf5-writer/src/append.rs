@@ -179,6 +179,7 @@ struct ParsedHeaderChunk {
     body_len: usize,
     is_ochk: bool,
     parent_cont_payload_offset: Option<u64>,
+    continuation_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2306,6 +2307,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
 
             let materialize_early_fill = raw_data.is_none()
+                && !def.unallocated
                 && alloc_time == AllocTime::Early
                 && fill_time == FillTime::Always
                 && !def.shape.contains(&0);
@@ -2325,6 +2327,11 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     let expected = expected_data_len(&def.shape, element_size)?;
                     let size_u64 = u64::try_from(expected)
                         .map_err(|_| Error::InvalidDefinition("contiguous size overflow".into()))?;
+                    if def.unallocated && effective_raw.is_some_and(|bytes| !bytes.is_empty()) {
+                        return Err(Error::InvalidDefinition(format!(
+                            "unallocated dataset '{key}' cannot accept non-empty raw data"
+                        )));
+                    }
                     let addr = match effective_raw {
                         Some(bytes) => {
                             if bytes.len() != expected {
@@ -2334,7 +2341,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                                     actual: bytes.len(),
                                 });
                             }
-                            if bytes.is_empty() {
+                            if bytes.is_empty() || def.unallocated {
                                 UNDEFINED_ADDRESS
                             } else {
                                 let addr = this.alloc_space(size_u64)?;
@@ -2343,7 +2350,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                                 addr
                             }
                         }
-                        None if def.fill_value.is_some() || fill_time == FillTime::Never => {
+                        None if def.unallocated
+                            || def.fill_value.is_some()
+                            || fill_time == FillTime::Never =>
+                        {
                             UNDEFINED_ADDRESS
                         }
                         None => {
@@ -3067,8 +3077,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
         }
 
-        // Fast path 2: existing attribute sits alone in an OCHK chunk — swap OCHK
-        // and free the old block so continuation depth stays bounded at 1.
+        // Fast path 2: existing attribute sits alone in a leaf OCHK chunk (no
+        // outgoing MSG_CONTINUATION pointers) — swap OCHK and free the old
+        // block so continuation depth stays bounded without orphaning child
+        // OCHK blocks.
         if let Some(prev) = existing_msg {
             let ci = prev.chunk_index;
             let chunk = &header.chunks[ci];
@@ -3077,7 +3089,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 .iter()
                 .filter(|m| m.chunk_index == ci && m.type_id != MSG_NIL)
                 .count();
-            if chunk.is_ochk && non_nil == 1 {
+            if chunk.is_ochk && chunk.continuation_count == 0 && non_nil == 1 {
                 if let Some(parent_cont_off) = chunk.parent_cont_payload_offset {
                     return Ok(AttributeUpsertPlan::ReplaceSoloOchk {
                         chunk_address: chunk.address,
@@ -4844,9 +4856,11 @@ fn parse_object_header<F: Read + Seek>(
         body_len: chunk0_len,
         is_ochk: false,
         parent_cont_payload_offset: None,
+        continuation_count: 0,
     }];
     let mut messages = Vec::new();
     let mut continuations = Vec::new();
+    let prev_conts = continuations.len();
     parse_header_messages(
         &chunk0,
         chunk0_offset,
@@ -4855,6 +4869,7 @@ fn parse_object_header<F: Read + Seek>(
         &mut messages,
         &mut continuations,
     )?;
+    chunks[0].continuation_count = continuations.len() - prev_conts;
 
     let mut chunk_visited = BTreeSet::new();
     chunk_visited.insert(address);
@@ -4892,7 +4907,9 @@ fn parse_object_header<F: Read + Seek>(
             body_len: chk_pos - 4,
             is_ochk: true,
             parent_cont_payload_offset: Some(parent_cont_payload_offset),
+            continuation_count: 0,
         });
+        let prev_conts = continuations.len();
         parse_header_messages(
             &cont[4..chk_pos],
             body_start,
@@ -4901,6 +4918,7 @@ fn parse_object_header<F: Read + Seek>(
             &mut messages,
             &mut continuations,
         )?;
+        chunks[chunk_idx].continuation_count = continuations.len() - prev_conts;
     }
 
     Ok(ParsedHeader {
