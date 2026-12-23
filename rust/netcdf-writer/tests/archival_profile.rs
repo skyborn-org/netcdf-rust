@@ -711,3 +711,56 @@ fn appender_add_dimension_emits_canonical_hidden_scale_and_unallocated_layout() 
         }
     }
 }
+
+#[test]
+fn open_path_with_profile_enforces_io_guard_reader_and_writer_leases() {
+    let profile = NcArchivalProfile::archival_nc4_classic();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archival_lease.nc");
+
+    let builder = build_archival_sample_builder();
+    builder.write_path(&path, nc4_classic_opts(), true).unwrap();
+
+    // Active Hdf5File reader lease blocks Nc4Appender::open_path_with_profile.
+    let h5_reader = Hdf5File::open(&path).unwrap();
+    assert!(matches!(
+        Nc4Appender::open_path_with_profile(&path, profile),
+        Err(netcdf_writer::Error::Guard(
+            netcdf_reader::GuardError::ConcurrentAccess { .. }
+        ))
+    ));
+    drop(h5_reader);
+
+    // Active NcFile reader lease likewise blocks Nc4Appender::open_path_with_profile.
+    let nc_reader = NcFile::open(&path).unwrap();
+    assert!(matches!(
+        Nc4Appender::open_path_with_profile(&path, profile),
+        Err(netcdf_writer::Error::Guard(
+            netcdf_reader::GuardError::ConcurrentAccess { .. }
+        ))
+    ));
+    drop(nc_reader);
+
+    // Once readers drop, open_path_with_profile acquires the exclusive writer
+    // lease and blocks concurrent readers and writers until finished/dropped.
+    let mut app = Nc4Appender::open_path_with_profile(&path, profile).unwrap();
+    assert!(matches!(
+        NcFile::open(&path),
+        Err(netcdf_reader::Error::Guard(
+            netcdf_reader::GuardError::ConcurrentAccess { .. }
+        ))
+    ));
+    assert!(Hdf5File::open(&path).is_err());
+    assert!(matches!(
+        Nc4Appender::open_path_with_profile(&path, profile),
+        Err(netcdf_writer::Error::Guard(
+            netcdf_reader::GuardError::ConcurrentAccess { .. }
+        ))
+    ));
+    app.sync().unwrap();
+    let _ = app.finish_verified().unwrap();
+
+    // Reopening as a reader succeeds cleanly after finish_verified() drops the lease.
+    let reopened = NcFile::open(&path).unwrap();
+    assert_eq!(reopened.format(), NcFormat::Nc4Classic);
+}
