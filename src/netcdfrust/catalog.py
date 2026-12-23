@@ -8,9 +8,14 @@ Uses only the Python standard library at import time (no eager NumPy or xarray i
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
+import math
 import os
+import re
 import sqlite3
+import struct
+import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -18,6 +23,12 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1"
+STAC_VERSION = "1.0.0"
+STAC_DATACUBE_EXTENSION = "https://stac-extensions.github.io/datacube/v2.2.0/schema.json"
+_GEOPARQUET_VERSION = "1.0.0"
+_ANTIMERIDIAN_MODES = frozenset({"split", "clamp", "wrap"})
+_FULL_CIRCLE_DEG = 360.0
+_FULL_CIRCLE_EPS = 1e-9
 _ALLOWED_ORDER_COLUMNS = frozenset({"path", "time_start", "time_end", "size", "mtime_ns", "format"})
 
 _SCHEMA_SQL = """
@@ -141,6 +152,264 @@ def _same_attr_keys(stored: list[str] | None, requested: list[str] | None) -> bo
     if stored is None or requested is None:
         return stored is None and requested is None
     return set(stored) == set(requested)
+
+
+def _format_stac_datetime(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    text = text.replace(" ", "T", 1)
+    if text.endswith(("Z", "z")):
+        return f"{text[:-1]}Z"
+    if re.search(r"[+-]\d{2}:?\d{2}$", text):
+        return text
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return f"{text}T00:00:00Z"
+    return f"{text}Z"
+
+
+def _mtime_ns_to_iso(mtime_ns: int | None) -> str | None:
+    if mtime_ns is None:
+        return None
+    dt = datetime.fromtimestamp(float(mtime_ns) / 1_000_000_000.0, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _path_to_stac_href(path: str, href_prefix: str | None = None) -> str:
+    if href_prefix is not None:
+        return f"{href_prefix.rstrip('/')}/{Path(path).name}"
+    if "://" in path:
+        scheme = path.split("://", 1)[0].lower()
+        if len(scheme) > 1 and scheme.replace("+", "").replace("-", "").isalnum():
+            return path
+    return Path(path).resolve().as_uri()
+
+
+def _media_type_for_format(fmt: str | None) -> str:
+    if fmt and "HDF5" in fmt.upper():
+        return "application/x-netcdf"
+    return "application/netcdf"
+
+
+def _stable_item_id(path: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(path).stem).strip("._-") or "item"
+    digest = hashlib.sha256(path.encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"{stem}-{digest}"
+
+
+def _normalize_lon_180(lon: float, *, upper: bool = False) -> float:
+    wrapped = ((lon + 180.0) % _FULL_CIRCLE_DEG) - 180.0
+    if upper and wrapped == -180.0 and lon > -180.0:
+        return 180.0
+    return wrapped
+
+
+def _rect_polygon(west: float, south: float, east: float, north: float) -> dict[str, Any]:
+    return {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [west, south],
+                [east, south],
+                [east, north],
+                [west, north],
+                [west, south],
+            ]
+        ],
+    }
+
+
+def _build_spatial_extent(
+    lat_min: float | None,
+    lat_max: float | None,
+    lon_min: float | None,
+    lon_max: float | None,
+    *,
+    antimeridian_mode: str = "split",
+) -> tuple[list[float] | None, dict[str, Any] | None]:
+    if antimeridian_mode not in _ANTIMERIDIAN_MODES:
+        raise ValueError(
+            f"unsupported antimeridian_mode {antimeridian_mode!r}; expected one of {sorted(_ANTIMERIDIAN_MODES)}"
+        )
+    vals = (lat_min, lat_max, lon_min, lon_max)
+    if any(v is None or not math.isfinite(float(v)) for v in vals):
+        return None, None
+    assert lat_min is not None and lat_max is not None and lon_min is not None and lon_max is not None
+    south = max(-90.0, min(90.0, float(min(lat_min, lat_max))))
+    north = max(-90.0, min(90.0, float(max(lat_min, lat_max))))
+    raw_lo = float(min(lon_min, lon_max))
+    raw_hi = float(max(lon_min, lon_max))
+
+    if raw_hi - raw_lo >= _FULL_CIRCLE_DEG - _FULL_CIRCLE_EPS:
+        west, east = -180.0, 180.0
+        crosses = False
+    elif raw_lo == raw_hi:
+        pt = 180.0 if raw_lo == 180.0 else _normalize_lon_180(raw_lo, upper=False)
+        west = east = pt
+        crosses = False
+    else:
+        west = _normalize_lon_180(raw_lo, upper=False)
+        east = _normalize_lon_180(raw_hi, upper=True)
+        crosses = west > east
+
+    if crosses:
+        if antimeridian_mode == "clamp":
+            return [-180.0, south, 180.0, north], _rect_polygon(-180.0, south, 180.0, north)
+        if antimeridian_mode == "wrap":
+            return [west, south, east, north], _rect_polygon(west, south, east, north)
+        geom = {
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[west, south], [180.0, south], [180.0, north], [west, north], [west, south]]],
+                [[[-180.0, south], [east, south], [east, north], [-180.0, north], [-180.0, south]]],
+            ],
+        }
+        return [west, south, east, north], geom
+    return [west, south, east, north], _rect_polygon(west, south, east, north)
+
+
+def _merge_collection_bboxes(
+    bboxes: Sequence[list[float]],
+    *,
+    antimeridian_mode: str = "split",
+) -> list[list[float]]:
+    if not bboxes:
+        return [[-180.0, -90.0, 180.0, 90.0]]
+    south = min(b[1] for b in bboxes)
+    north = max(b[3] for b in bboxes)
+    if all(b[0] <= b[2] for b in bboxes):
+        return [[min(b[0] for b in bboxes), south, max(b[2] for b in bboxes), north]]
+    if antimeridian_mode == "clamp":
+        return [[-180.0, south, 180.0, north]]
+
+    segments: list[tuple[float, float]] = []
+    for bbox in bboxes:
+        west, east = bbox[0], bbox[2]
+        if west <= east:
+            segments.append((west, east))
+        else:
+            segments.append((-180.0, east))
+            segments.append((west, 180.0))
+    segments.sort()
+    merged: list[list[float]] = []
+    for lo, hi in segments:
+        if not merged or lo > merged[-1][1] + _FULL_CIRCLE_EPS:
+            merged.append([lo, hi])
+        else:
+            merged[-1][1] = max(merged[-1][1], hi)
+    if len(merged) == 1 and merged[0][1] - merged[0][0] >= _FULL_CIRCLE_DEG - _FULL_CIRCLE_EPS:
+        return [[-180.0, south, 180.0, north]]
+
+    best_gap = -1.0
+    gap_start = -180.0
+    gap_end = 180.0
+    for idx in range(len(merged) - 1):
+        g_start = merged[idx][1]
+        g_end = merged[idx + 1][0]
+        if g_end - g_start > best_gap:
+            best_gap = g_end - g_start
+            gap_start = g_start
+            gap_end = g_end
+    wrap_gap = (merged[0][0] + 180.0) + (180.0 - merged[-1][1])
+    if wrap_gap > best_gap:
+        best_gap = wrap_gap
+        gap_start = merged[-1][1]
+        gap_end = merged[0][0]
+    if best_gap <= _FULL_CIRCLE_EPS:
+        return [[-180.0, south, 180.0, north]]
+    return [[gap_end, south, gap_start, north]]
+
+
+def _build_datacube_metadata(
+    record: Mapping[str, Any],
+    bbox: list[float] | None,
+    start_iso: str | None,
+    end_iso: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    dimensions: dict[str, Any] = {}
+    if bbox is not None:
+        dimensions["x"] = {"type": "spatial", "axis": "x", "extent": [bbox[0], bbox[2]]}
+        dimensions["y"] = {"type": "spatial", "axis": "y", "extent": [bbox[1], bbox[3]]}
+    time_var = record.get("time_var")
+    if time_var or start_iso is not None or end_iso is not None:
+        t_dim: dict[str, Any] = {
+            "type": "temporal",
+            "extent": [start_iso, end_iso],
+        }
+        if record.get("time_units"):
+            t_dim["units"] = record["time_units"]
+        if record.get("time_calendar"):
+            t_dim["calendar"] = record["time_calendar"]
+        dimensions[str(time_var or "time")] = t_dim
+
+    seen_dims: set[str] = set(dimensions)
+    variables: dict[str, Any] = {}
+    for var in record.get("variables") or ():
+        vname = str(var["name"])
+        vdims = [str(d) for d in var.get("dimensions") or ()]
+        for dname, dsize in zip(vdims, var.get("shape") or ()):
+            if dname not in seen_dims:
+                seen_dims.add(dname)
+                dimensions[dname] = {"type": "other", "extent": [0, max(0, int(dsize) - 1)]}
+        ventry: dict[str, Any] = {
+            "dimensions": vdims,
+            "type": "data",
+            "dtype": var.get("dtype"),
+        }
+        if var.get("units") is not None:
+            ventry["unit"] = var["units"]
+        if var.get("long_name") is not None:
+            ventry["description"] = var["long_name"]
+        elif var.get("standard_name") is not None:
+            ventry["description"] = var["standard_name"]
+        variables[vname] = ventry
+    return dimensions, variables
+
+
+def _encode_wkb_polygon(rings: Sequence[Sequence[Sequence[float]]]) -> bytes:
+    parts = [struct.pack("<BII", 1, 3, len(rings))]
+    for ring in rings:
+        parts.append(struct.pack("<I", len(ring)))
+        for pt in ring:
+            parts.append(struct.pack("<dd", float(pt[0]), float(pt[1])))
+    return b"".join(parts)
+
+
+def _geojson_to_wkb(geom: Mapping[str, Any]) -> bytes:
+    gtype = geom.get("type")
+    coords = geom.get("coordinates") or ()
+    if gtype == "Polygon":
+        return _encode_wkb_polygon(coords)
+    if gtype == "MultiPolygon":
+        parts = [struct.pack("<BII", 1, 6, len(coords))]
+        for poly in coords:
+            parts.append(_encode_wkb_polygon(poly))
+        return b"".join(parts)
+    raise ValueError(f"unsupported GeoJSON geometry type for WKB encoding: {gtype!r}")
+
+
+def _require_pyarrow_catalog() -> Any:
+    try:
+        import pyarrow as pa
+    except ImportError as exc:
+        raise ImportError(
+            "pyarrow is required for GeoParquet/Iceberg catalog export; "
+            "install with `pip install netcdf-rust[parquet]`"
+        ) from exc
+    return pa
+
+
+def _require_pyiceberg() -> Any:
+    try:
+        import pyiceberg  # type: ignore[import-not-found,unused-ignore]
+    except ImportError as exc:
+        raise ImportError(
+            "pyiceberg is required for Iceberg catalog export; "
+            "install with `pip install pyiceberg pyarrow`"
+        ) from exc
+    return pyiceberg
 
 
 class NetcdfCatalog:
@@ -727,3 +996,520 @@ class NetcdfCatalog:
         from .mfdataset import open_mfdataset
 
         return open_mfdataset(matched_paths, **open_mfdataset_kwargs)
+
+    def _resolve_record(self, record_or_path: Mapping[str, Any] | str | os.PathLike[str]) -> Mapping[str, Any]:
+        if isinstance(record_or_path, Mapping):
+            return record_or_path
+        target = os.fspath(record_or_path)
+        matches = self.query(where="f.path = ?", params=(target,), return_records=True, limit=1)
+        if not matches:
+            raise FileNotFoundError(f"path not found in catalog: {target!r}")
+        return dict(matches[0])
+
+    def to_stac_item(
+        self,
+        record_or_path: Mapping[str, Any] | str | os.PathLike[str],
+        *,
+        item_id: str | None = None,
+        collection_id: str | None = None,
+        asset_key: str = "data",
+        media_type: str | None = None,
+        href_prefix: str | None = None,
+        antimeridian_mode: str = "split",
+        include_datacube: bool = True,
+        fallback_datetime: str | None = None,
+        stac_extensions: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Convert a catalog record or indexed path into a STAC v1.0 Item dict (pure stdlib)."""
+        rec = self._resolve_record(record_or_path)
+        path = str(rec["path"])
+        bbox, geom = _build_spatial_extent(
+            rec.get("lat_min"),
+            rec.get("lat_max"),
+            rec.get("lon_min"),
+            rec.get("lon_max"),
+            antimeridian_mode=antimeridian_mode,
+        )
+
+        start_iso = _format_stac_datetime(rec.get("time_start"))
+        end_iso = _format_stac_datetime(rec.get("time_end"))
+        props: dict[str, Any] = {}
+        if start_iso is not None and end_iso is not None:
+            if start_iso == end_iso:
+                props["datetime"] = start_iso
+            else:
+                props["datetime"] = None
+                props["start_datetime"] = start_iso
+                props["end_datetime"] = end_iso
+        elif start_iso is not None or end_iso is not None:
+            props["datetime"] = None
+            if start_iso is not None:
+                props["start_datetime"] = start_iso
+            if end_iso is not None:
+                props["end_datetime"] = end_iso
+        else:
+            if fallback_datetime == "mtime":
+                props["datetime"] = _mtime_ns_to_iso(rec.get("mtime_ns"))
+            elif fallback_datetime is not None:
+                props["datetime"] = _format_stac_datetime(fallback_datetime)
+            else:
+                props["datetime"] = None
+                props["netcdf:timeless"] = True
+
+        props["netcdf:format"] = rec.get("format")
+        props["netcdf:size_bytes"] = int(rec.get("size") or 0)
+        if rec.get("time_var") is not None:
+            props["cf:time_var"] = rec["time_var"]
+        if rec.get("time_units") is not None:
+            props["cf:time_units"] = rec["time_units"]
+        if rec.get("time_calendar") is not None:
+            props["cf:calendar"] = rec["time_calendar"]
+        if rec.get("time_start_num") is not None:
+            props["cf:time_start_num"] = float(rec["time_start_num"])
+        if rec.get("time_end_num") is not None:
+            props["cf:time_end_num"] = float(rec["time_end_num"])
+
+        variables = rec.get("variables") or ()
+        var_names = [str(v["name"]) for v in variables]
+        std_names = sorted({str(v["standard_name"]) for v in variables if v.get("standard_name")})
+        props["netcdf:variables"] = var_names
+        if std_names:
+            props["cf:standard_names"] = std_names
+        global_attrs = dict(rec.get("global_attrs") or {})
+        if global_attrs:
+            props["netcdf:global_attrs"] = global_attrs
+            if "title" in global_attrs and "title" not in props:
+                props["title"] = global_attrs["title"]
+
+        extensions: list[str] = list(stac_extensions) if stac_extensions is not None else []
+        if include_datacube:
+            cube_dims, cube_vars = _build_datacube_metadata(rec, bbox, start_iso, end_iso)
+            props["cube:dimensions"] = cube_dims
+            props["cube:variables"] = cube_vars
+            if STAC_DATACUBE_EXTENSION not in extensions:
+                extensions.append(STAC_DATACUBE_EXTENSION)
+
+        href = _path_to_stac_href(path, href_prefix=href_prefix)
+        eff_media = media_type or _media_type_for_format(rec.get("format"))
+        resolved_id = item_id or _stable_item_id(path)
+        links: list[dict[str, Any]] = []
+        if collection_id is not None:
+            links.append({"rel": "collection", "href": f"./{collection_id}.json", "type": "application/json"})
+
+        item: dict[str, Any] = {
+            "type": "Feature",
+            "stac_version": STAC_VERSION,
+            "stac_extensions": extensions,
+            "id": resolved_id,
+            "geometry": geom,
+            "properties": props,
+            "links": links,
+            "assets": {
+                asset_key: {
+                    "href": href,
+                    "type": eff_media,
+                    "title": Path(path).name,
+                    "roles": ["data"],
+                    "file:size": int(rec.get("size") or 0),
+                }
+            },
+        }
+        if bbox is not None:
+            item["bbox"] = bbox
+        if collection_id is not None:
+            item["collection"] = collection_id
+        return item
+
+    def to_stac_items(
+        self,
+        query_kwargs: Mapping[str, Any] | None = None,
+        *,
+        collection_id: str | None = None,
+        asset_key: str = "data",
+        media_type: str | None = None,
+        href_prefix: str | None = None,
+        antimeridian_mode: str = "split",
+        include_datacube: bool = True,
+        fallback_datetime: str | None = None,
+        stac_extensions: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query catalog records and convert each matching file into a STAC v1.0 Item."""
+        kwargs = dict(query_kwargs) if query_kwargs is not None else {}
+        kwargs["return_records"] = True
+        records = self.query(**kwargs)
+        return [
+            self.to_stac_item(
+                rec,
+                collection_id=collection_id,
+                asset_key=asset_key,
+                media_type=media_type,
+                href_prefix=href_prefix,
+                antimeridian_mode=antimeridian_mode,
+                include_datacube=include_datacube,
+                fallback_datetime=fallback_datetime,
+                stac_extensions=stac_extensions,
+            )
+            for rec in records
+        ]
+
+    def to_stac_collection(
+        self,
+        query_kwargs: Mapping[str, Any] | None = None,
+        *,
+        collection_id: str = "netcdf-catalog",
+        title: str | None = None,
+        description: str = "NetCDF archive catalog exported by netcdf-rust",
+        license: str = "other",
+        item_asset_key: str = "data",
+        media_type: str | None = None,
+        href_prefix: str | None = None,
+        antimeridian_mode: str = "split",
+        include_datacube: bool = True,
+        include_items: bool = False,
+        fallback_datetime: str | None = None,
+        stac_extensions: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Export catalog metadata (or a filtered query) as a STAC v1.0 Collection dict."""
+        kwargs = dict(query_kwargs) if query_kwargs is not None else {}
+        kwargs["return_records"] = True
+        records = self.query(**kwargs)
+
+        items = [
+            self.to_stac_item(
+                rec,
+                collection_id=collection_id,
+                asset_key=item_asset_key,
+                media_type=media_type,
+                href_prefix=href_prefix,
+                antimeridian_mode=antimeridian_mode,
+                include_datacube=include_datacube,
+                fallback_datetime=fallback_datetime,
+                stac_extensions=stac_extensions,
+            )
+            for rec in records
+        ]
+
+        bboxes = [it["bbox"] for it in items if "bbox" in it]
+        spatial_bboxes = _merge_collection_bboxes(bboxes, antimeridian_mode=antimeridian_mode)
+
+        starts: list[str] = []
+        ends: list[str] = []
+        for it in items:
+            p = it["properties"]
+            s = p.get("start_datetime") or p.get("datetime")
+            e = p.get("end_datetime") or p.get("datetime")
+            if isinstance(s, str) and s:
+                starts.append(s)
+            if isinstance(e, str) and e:
+                ends.append(e)
+        temporal_interval: list[str | None] = [
+            min(starts) if starts else None,
+            max(ends) if ends else None,
+        ]
+
+        formats = sorted({str(r["format"]) for r in records if r.get("format")})
+        variables = sorted(
+            {str(v["name"]) for r in records for v in (r.get("variables") or ())}
+        )
+        std_names = sorted(
+            {
+                str(v["standard_name"])
+                for r in records
+                for v in (r.get("variables") or ())
+                if v.get("standard_name")
+            }
+        )
+        calendars = sorted({str(r["time_calendar"]) for r in records if r.get("time_calendar")})
+        summaries: dict[str, Any] = {
+            "netcdf:file_count": len(records),
+            "netcdf:total_bytes": sum(int(r.get("size") or 0) for r in records),
+            "netcdf:format": formats,
+            "netcdf:variables": variables,
+        }
+        if std_names:
+            summaries["cf:standard_names"] = std_names
+        if calendars:
+            summaries["cf:calendars"] = calendars
+
+        extensions: list[str] = list(stac_extensions) if stac_extensions is not None else []
+        if include_datacube and STAC_DATACUBE_EXTENSION not in extensions:
+            extensions.append(STAC_DATACUBE_EXTENSION)
+
+        links: list[dict[str, Any]] = [
+            {"rel": "self", "href": f"./{collection_id}.json", "type": "application/json"},
+            {"rel": "root", "href": f"./{collection_id}.json", "type": "application/json"},
+        ]
+        for it in items:
+            links.append(
+                {
+                    "rel": "item",
+                    "href": f"./items/{it['id']}.json",
+                    "type": "application/geo+json",
+                }
+            )
+
+        collection: dict[str, Any] = {
+            "type": "Collection",
+            "stac_version": STAC_VERSION,
+            "stac_extensions": extensions,
+            "id": collection_id,
+            "title": title or collection_id,
+            "description": description,
+            "license": license,
+            "extent": {
+                "spatial": {"bbox": spatial_bboxes},
+                "temporal": {"interval": [temporal_interval]},
+            },
+            "summaries": summaries,
+            "links": links,
+        }
+        if include_items:
+            collection["items"] = items
+        return collection
+
+    def to_stac_dict(
+        self,
+        query_kwargs: Mapping[str, Any] | None = None,
+        *,
+        collection_id: str = "netcdf-catalog",
+        title: str | None = None,
+        description: str = "NetCDF archive catalog exported by netcdf-rust",
+        license: str = "other",
+        item_asset_key: str = "data",
+        media_type: str | None = None,
+        href_prefix: str | None = None,
+        antimeridian_mode: str = "split",
+        include_datacube: bool = True,
+        fallback_datetime: str | None = None,
+        stac_extensions: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Export both the STAC v1.0 Collection and its Items as ``{'collection': ..., 'items': [...]}``."""
+        col = self.to_stac_collection(
+            query_kwargs,
+            collection_id=collection_id,
+            title=title,
+            description=description,
+            license=license,
+            item_asset_key=item_asset_key,
+            media_type=media_type,
+            href_prefix=href_prefix,
+            antimeridian_mode=antimeridian_mode,
+            include_datacube=include_datacube,
+            include_items=True,
+            fallback_datetime=fallback_datetime,
+            stac_extensions=stac_extensions,
+        )
+        items = col.pop("items")
+        return {"collection": col, "items": items}
+
+    def to_iceberg_records(
+        self,
+        query_kwargs: Mapping[str, Any] | None = None,
+        *,
+        antimeridian_mode: str = "split",
+        href_prefix: str | None = None,
+        fallback_datetime: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build flat Iceberg/GeoParquet-ready metadata rows from catalog records (pure stdlib)."""
+        kwargs = dict(query_kwargs) if query_kwargs is not None else {}
+        kwargs["return_records"] = True
+        records = self.query(**kwargs)
+        rows: list[dict[str, Any]] = []
+        for rec in records:
+            item = self.to_stac_item(
+                rec,
+                antimeridian_mode=antimeridian_mode,
+                include_datacube=False,
+                href_prefix=href_prefix,
+                fallback_datetime=fallback_datetime,
+            )
+            props = item["properties"]
+            bbox = item.get("bbox")
+            geom = item.get("geometry")
+            rows.append(
+                {
+                    "id": item["id"],
+                    "path": str(rec["path"]),
+                    "href": item["assets"]["data"]["href"],
+                    "format": rec.get("format"),
+                    "size_bytes": int(rec.get("size") or 0),
+                    "datetime": props.get("datetime"),
+                    "start_datetime": props.get("start_datetime") or props.get("datetime"),
+                    "end_datetime": props.get("end_datetime") or props.get("datetime"),
+                    "time_calendar": rec.get("time_calendar"),
+                    "time_units": rec.get("time_units"),
+                    "west": float(bbox[0]) if bbox is not None else None,
+                    "south": float(bbox[1]) if bbox is not None else None,
+                    "east": float(bbox[2]) if bbox is not None else None,
+                    "north": float(bbox[3]) if bbox is not None else None,
+                    "geometry_wkb": _geojson_to_wkb(geom) if geom is not None else None,
+                    "variables": list(props.get("netcdf:variables") or ()),
+                    "standard_names": list(props.get("cf:standard_names") or ()),
+                    "assets_json": json.dumps(item["assets"], sort_keys=True),
+                    "global_attrs_json": json.dumps(rec.get("global_attrs") or {}, sort_keys=True),
+                }
+            )
+        return rows
+
+    def _build_metadata_arrow_table(
+        self,
+        pa: Any,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        include_geoparquet_meta: bool,
+    ) -> Any:
+        schema = pa.schema(
+            [
+                pa.field("id", pa.string(), nullable=False),
+                pa.field("path", pa.string(), nullable=False),
+                pa.field("href", pa.string(), nullable=False),
+                pa.field("format", pa.string(), nullable=True),
+                pa.field("size_bytes", pa.int64(), nullable=False),
+                pa.field("datetime", pa.string(), nullable=True),
+                pa.field("start_datetime", pa.string(), nullable=True),
+                pa.field("end_datetime", pa.string(), nullable=True),
+                pa.field("time_calendar", pa.string(), nullable=True),
+                pa.field("time_units", pa.string(), nullable=True),
+                pa.field("west", pa.float64(), nullable=True),
+                pa.field("south", pa.float64(), nullable=True),
+                pa.field("east", pa.float64(), nullable=True),
+                pa.field("north", pa.float64(), nullable=True),
+                pa.field("geometry", pa.binary(), nullable=True),
+                pa.field("variables", pa.list_(pa.string()), nullable=False),
+                pa.field("standard_names", pa.list_(pa.string()), nullable=False),
+                pa.field("assets_json", pa.string(), nullable=False),
+                pa.field("global_attrs_json", pa.string(), nullable=False),
+            ]
+        )
+        columns = {
+            "id": [r["id"] for r in rows],
+            "path": [r["path"] for r in rows],
+            "href": [r["href"] for r in rows],
+            "format": [r["format"] for r in rows],
+            "size_bytes": [r["size_bytes"] for r in rows],
+            "datetime": [r["datetime"] for r in rows],
+            "start_datetime": [r["start_datetime"] for r in rows],
+            "end_datetime": [r["end_datetime"] for r in rows],
+            "time_calendar": [r["time_calendar"] for r in rows],
+            "time_units": [r["time_units"] for r in rows],
+            "west": [r["west"] for r in rows],
+            "south": [r["south"] for r in rows],
+            "east": [r["east"] for r in rows],
+            "north": [r["north"] for r in rows],
+            "geometry": [r["geometry_wkb"] for r in rows],
+            "variables": [r["variables"] for r in rows],
+            "standard_names": [r["standard_names"] for r in rows],
+            "assets_json": [r["assets_json"] for r in rows],
+            "global_attrs_json": [r["global_attrs_json"] for r in rows],
+        }
+        table = pa.Table.from_pydict(columns, schema=schema)
+        if include_geoparquet_meta:
+            geo_payload = {
+                "version": _GEOPARQUET_VERSION,
+                "primary_column": "geometry",
+                "columns": {
+                    "geometry": {
+                        "encoding": "WKB",
+                        "geometry_types": ["Polygon", "MultiPolygon"],
+                    }
+                },
+            }
+            meta = dict(table.schema.metadata or {})
+            meta[b"geo"] = json.dumps(geo_payload).encode("utf-8")
+            table = table.replace_schema_metadata(meta)
+        return table
+
+    def to_geoparquet(
+        self,
+        output_path: str | os.PathLike[str],
+        *,
+        query_kwargs: Mapping[str, Any] | None = None,
+        compression: str | None = "zstd",
+        atomic: bool = True,
+        antimeridian_mode: str = "split",
+        href_prefix: str | None = None,
+        fallback_datetime: str | None = None,
+    ) -> dict[str, Any]:
+        """Export catalog spatio-temporal asset metadata to GeoParquet (requires ``pyarrow``)."""
+        pa = _require_pyarrow_catalog()
+        import pyarrow.parquet as pq
+
+        rows = self.to_iceberg_records(
+            query_kwargs,
+            antimeridian_mode=antimeridian_mode,
+            href_prefix=href_prefix,
+            fallback_datetime=fallback_datetime,
+        )
+        table = self._build_metadata_arrow_table(pa, rows, include_geoparquet_meta=True)
+        out_path = os.fspath(output_path)
+        parent_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+        os.makedirs(parent_dir, exist_ok=True)
+        comp = None if (compression is None or compression.lower() == "none") else compression
+
+        tmp_path: str | None = None
+        try:
+            target_path = out_path
+            if atomic:
+                fd, tmp_path = tempfile.mkstemp(prefix=".nc_stac_", suffix=".parquet.tmp", dir=parent_dir)
+                os.close(fd)
+                target_path = tmp_path
+            pq.write_table(table, target_path, compression=comp)
+            if atomic and tmp_path is not None:
+                with open(tmp_path, "r+b") as fh:
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+        finally:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        return {
+            "output_path": out_path,
+            "rows_written": len(rows),
+            "bytes_written": os.path.getsize(out_path) if os.path.exists(out_path) else 0,
+            "geoparquet": True,
+        }
+
+    def to_iceberg(
+        self,
+        target: Any,
+        *,
+        table_name: str | None = None,
+        query_kwargs: Mapping[str, Any] | None = None,
+        mode: str = "append",
+        antimeridian_mode: str = "split",
+        href_prefix: str | None = None,
+        fallback_datetime: str | None = None,
+    ) -> Any:
+        """Export catalog metadata rows into an Apache Iceberg table (requires ``pyiceberg`` + ``pyarrow``)."""
+        _require_pyiceberg()
+        pa = _require_pyarrow_catalog()
+        if mode not in {"append", "overwrite"}:
+            raise ValueError(f"unsupported Iceberg write mode {mode!r}; expected 'append' or 'overwrite'")
+
+        rows = self.to_iceberg_records(
+            query_kwargs,
+            antimeridian_mode=antimeridian_mode,
+            href_prefix=href_prefix,
+            fallback_datetime=fallback_datetime,
+        )
+        table_data = self._build_metadata_arrow_table(pa, rows, include_geoparquet_meta=False)
+
+        if table_name is not None and hasattr(target, "create_table_if_not_exists"):
+            iceberg_tbl = target.create_table_if_not_exists(table_name, schema=table_data.schema)
+        elif hasattr(target, "append") and hasattr(target, "overwrite") and table_name is None:
+            iceberg_tbl = target
+        elif hasattr(target, "create_table_if_not_exists"):
+            raise ValueError("table_name is required when target is a pyiceberg Catalog")
+        else:
+            raise TypeError(
+                "target must be a pyiceberg Table or Catalog exposing create_table_if_not_exists(...)"
+            )
+
+        if mode == "overwrite":
+            iceberg_tbl.overwrite(table_data)
+        else:
+            iceberg_tbl.append(table_data)
+        return iceberg_tbl
