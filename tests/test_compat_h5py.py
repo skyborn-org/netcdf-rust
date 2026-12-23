@@ -482,3 +482,19 @@ def test_h5py_vlen_sequences_rmw_strings_enum_and_bytesio(tmp_path: pathlib.Path
     with pytest.raises(ValueError, match="max_userblock_bytes"):
         h5py.is_hdf5(path, max_userblock_bytes=-1)
 
+    # Zero-initialized CompoundType staged dataset resize works cleanly with fillvalue=None.
+    from netcdfrust.compat import CompoundType
+
+    udt_path = tmp_path / "udt_staged_resize.h5"
+    ct_dt = np.dtype([("code", "<i4"), ("val", "<f4")])
+    with h5py.File(udt_path, "w") as uf:
+        ct = CompoundType(uf, ct_dt, "pair_t")
+        ud = uf.create_dataset("pairs", shape=(1,), maxshape=(None,), dtype=ct, chunks=(2,))
+        ud.resize((3,))
+        ud[2] = np.array((42, 3.5), dtype=ct_dt)
+    with h5py.File(udt_path, "r") as uf:
+        got = uf["pairs"][:]
+        assert got.shape == (3,)
+        assert int(got["code"][2]) == 42
+
+

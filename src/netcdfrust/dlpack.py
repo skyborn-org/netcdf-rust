@@ -598,7 +598,15 @@ def _execute_cuda_transfer(
                 batch = plan.batches[0]
                 cf.pread(dev_arr, size=batch.span_bytes, file_offset=batch.file_offset)
             return dev_arr
-    if can_linear_cufile and plan.layout == "chunked" and len(plan.dataset_shape) == 1:
+    if (
+        can_linear_cufile
+        and plan.layout == "chunked"
+        and len(plan.dataset_shape) == 1
+        and plan.chunk_shape is not None
+        and len(plan.chunk_shape) == 1
+        and plan.chunk_shape[0] > 0
+        and plan.total_chunks == math.ceil(plan.dataset_shape[0] / plan.chunk_shape[0])
+    ):
         kvikio = importlib.import_module("kvikio")
         cupy = importlib.import_module("cupy")
         assert plan.source_path is not None
@@ -607,12 +615,17 @@ def _execute_cuda_transfer(
         with cupy.cuda.Device(dev_id):
             dev_arr = cupy.empty(plan.dataset_shape, dtype=dt_str, order=order)
             dev_bytes = dev_arr.ravel().view(cupy.uint8)
+            total_dev_bytes = int(dev_bytes.nbytes)
             with kvikio.CuFile(plan.source_path, "r") as cf:
                 for batch in plan.batches:
                     for ext in batch.extents:
+                        remaining = total_dev_bytes - int(ext.device_offset)
+                        if remaining <= 0:
+                            continue
+                        xfer_len = min(int(ext.byte_length), remaining)
                         cf.pread(
-                            dev_bytes[ext.device_offset : ext.device_offset + ext.byte_length],
-                            size=ext.byte_length,
+                            dev_bytes[ext.device_offset : ext.device_offset + xfer_len],
+                            size=xfer_len,
                             file_offset=ext.file_offset,
                         )
             return dev_arr

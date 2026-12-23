@@ -964,7 +964,15 @@ class Dataset:
             arr = np.empty(shape, dtype=object)
             arr.fill("" if self._h5_kind == "string" else None)
             return arr
-        if self._h5_kind in {"fixed_bytes", "compound", "complex", "opaque"}:
+        if self._h5_kind in {"fixed_bytes", "compound", "complex", "opaque"} or (
+            self._h5_kind == "udt" and self._dtype.kind == "V"
+        ):
+            return np.zeros(shape, dtype=self._dtype)
+        if self._h5_kind == "udt" and self._dtype == np.dtype(object):
+            arr = np.empty(shape, dtype=object)
+            arr.fill(None)
+            return arr
+        if self.fillvalue is None:
             return np.zeros(shape, dtype=self._dtype)
         return np.full(shape, self.fillvalue, dtype=self._dtype)
 

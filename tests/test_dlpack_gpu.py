@@ -298,16 +298,31 @@ def test_gpu_dlpack_empty_and_fortran_order_direct_dma_contracts(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from netcdfrust.compat import h5py as compat_h5py
+
     nc4_path = tmp_path / "dma_orders_and_empty.nc"
     with compat.Dataset(nc4_path, "w", format="NETCDF4") as ds:
         ds.createDimension("empty_n", 0)
         ds.createDimension("n4", 4)
+        ds.createDimension("n5", 5)
         ds.createDimension("n6", 6)
         ds.createVariable("empty_2d", "f4", ("empty_n", "n4"))
         v1d = ds.createVariable("chunked_1d", "f4", ("n6",), chunksizes=(2,), endian="little")
         v1d[:] = np.arange(6, dtype=np.float32)
+        edge1d = ds.createVariable("edge_1d", "f4", ("n5",), chunksizes=(4,), endian="little")
+        edge1d[:] = np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float32)
         v2d = ds.createVariable("contig_2d", "i4", ("n4", "n4"), contiguous=True, endian="little")
         v2d[:] = np.arange(16, dtype=np.int32).reshape(4, 4)
+
+    with compat_h5py.File(nc4_path, "r+") as hf:
+        sparse = hf.create_dataset(
+            "sparse_1d",
+            shape=(8,),
+            dtype=np.float32,
+            chunks=(4,),
+            fillvalue=np.float32(-99.0),
+        )
+        sparse[4:8] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
 
     pread_calls: list[tuple[int, int]] = []
 
@@ -315,6 +330,10 @@ def test_gpu_dlpack_empty_and_fortran_order_direct_dma_contracts(
         def __init__(self, arr: np.ndarray, dev_id: int) -> None:
             self._arr = arr
             self._dev_id = dev_id
+
+        @property
+        def nbytes(self) -> int:
+            return int(self._arr.nbytes)
 
         def ravel(self) -> _FakeCuArray:
             return _FakeCuArray(self._arr.ravel(), self._dev_id)
@@ -410,4 +429,23 @@ def test_gpu_dlpack_empty_and_fortran_order_direct_dma_contracts(
         c1d_cap = read_dlpack(ds, "chunked_1d", device="cuda:0", order="C")
         assert len(pread_calls) == 3
         np.testing.assert_array_equal(c1d_cap[2], np.arange(6, dtype=np.float32))
+
+        # Trailing edge 1-D chunk (shape=(5,), chunks=(4,)) clamps CuFile.pread to 4 bytes.
+        pread_calls.clear()
+        edge_cap = read_dlpack(ds, "edge_1d", device="cuda:0", order="C")
+        assert [sz for sz, _off in pread_calls] == [16, 4]
+        np.testing.assert_array_equal(
+            edge_cap[2], np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float32)
+        )
+
+        # Sparse 1-D chunked dataset with missing chunk falls back to host read_tensor with fill values.
+        sparse_plan = plan_chunk_dma(ds, "sparse_1d")
+        assert sparse_plan.total_chunks == 1
+        pread_calls.clear()
+        sparse_cap = read_dlpack(ds, "sparse_1d", device="cuda:0", order="C")
+        assert pread_calls == []
+        np.testing.assert_array_equal(
+            sparse_cap[2],
+            np.array([-99.0, -99.0, -99.0, -99.0, 1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+        )
 
