@@ -17,8 +17,6 @@
 use std::mem::MaybeUninit;
 
 use ndarray::ArrayD;
-#[cfg(feature = "rayon")]
-use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::types::{
@@ -104,6 +102,28 @@ fn cast_double_to_f32(value: f64) -> f32 {
     value as f32
 }
 
+#[cfg(feature = "rayon")]
+struct SendSlicePtr<T>(*mut T);
+
+#[cfg(feature = "rayon")]
+impl<T> Clone for SendSlicePtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl<T> Copy for SendSlicePtr<T> {}
+
+// SAFETY: only used to address disjoint chunk sub-slices of an exclusively
+// borrowed slice that outlives the scoped `try_for_each_indexed` call.
+#[cfg(feature = "rayon")]
+unsafe impl<T: Send> Send for SendSlicePtr<T> {}
+
+// SAFETY: each parallel index accesses a strictly disjoint range of elements.
+#[cfg(feature = "rayon")]
+unsafe impl<T: Send> Sync for SendSlicePtr<T> {}
+
 fn promote_array<S, D>(
     arr: ArrayD<S>,
     #[cfg(feature = "rayon")] min_bytes: usize,
@@ -131,13 +151,24 @@ where
                 .checked_div(std::mem::size_of::<D>())
                 .unwrap_or(1)
                 .max(1);
-            dst.par_chunks_mut(chunk_elems)
-                .zip(src.par_chunks(chunk_elems))
-                .for_each(|(out_chunk, in_chunk)| {
-                    for (slot, &val) in out_chunk.iter_mut().zip(in_chunk.iter()) {
-                        slot.write(cast(val));
-                    }
-                });
+            let chunk_count = len.div_ceil(chunk_elems);
+            let dst_base = SendSlicePtr(dst.as_mut_ptr());
+            let _ = crate::try_for_each_indexed::<(), _>(chunk_count, true, |chunk| {
+                let start = chunk.saturating_mul(chunk_elems);
+                let count = len.saturating_sub(start).min(chunk_elems);
+                let end = start.saturating_add(count);
+                let Some(in_chunk) = src.get(start..end) else {
+                    return Ok(());
+                };
+                let base = dst_base;
+                // SAFETY: each chunk index owns the disjoint range `start..start + count`
+                // inside `dst`, which outlives this parallel loop.
+                let out_chunk = unsafe { std::slice::from_raw_parts_mut(base.0.add(start), count) };
+                for (slot, &val) in out_chunk.iter_mut().zip(in_chunk.iter()) {
+                    slot.write(cast(val));
+                }
+                Ok(())
+            });
         } else {
             for (slot, &val) in dst.iter_mut().zip(src.iter()) {
                 slot.write(cast(val));
@@ -1095,37 +1126,44 @@ fn read_record_variable_slice_into_parallel<T: NcReadType, S: data::NcSlot<T> + 
                                 "classic record chunk element count exceeds usize".into(),
                             )
                         })?;
-                return dst
-                    .par_chunks_mut(elements_per_chunk)
-                    .enumerate()
-                    .try_for_each(|(chunk, chunk_dst)| {
-                        let ordinal = chunk.checked_mul(records_per_chunk).ok_or_else(|| {
-                            Error::InvalidData("classic record chunk offset exceeds usize".into())
-                        })?;
-                        let first_record = start
-                            .checked_add(checked_mul_u64(
-                                ordinal as u64,
-                                step,
-                                "classic record slice coordinate",
-                            )?)
-                            .ok_or_else(|| {
-                                Error::InvalidData(
-                                    "classic record slice coordinate exceeds u64".into(),
-                                )
-                            })?;
-                        let records =
-                            chunk_dst.len().checked_div(inner_elements).ok_or_else(|| {
-                                Error::InvalidData("classic inner elements is zero".into())
-                            })?;
-                        data::read_strided_record_slabs_into::<T, S>(
-                            storage,
-                            &range_plan,
-                            first_record,
+                let total_len = dst.len();
+                let chunk_count = total_len.div_ceil(elements_per_chunk);
+                let dst_base = SendSlicePtr(dst.as_mut_ptr());
+                return crate::try_for_each_indexed(chunk_count, true, |chunk| {
+                    let start_elem = chunk.checked_mul(elements_per_chunk).ok_or_else(|| {
+                        Error::InvalidData("classic record chunk offset exceeds usize".into())
+                    })?;
+                    let chunk_len = total_len.saturating_sub(start_elem).min(elements_per_chunk);
+                    let base = dst_base;
+                    // SAFETY: each chunk index owns the disjoint range `start_elem..start_elem + chunk_len`
+                    // within `dst`, which outlives this parallel loop.
+                    let chunk_dst = unsafe {
+                        std::slice::from_raw_parts_mut(base.0.add(start_elem), chunk_len)
+                    };
+                    let ordinal = chunk.checked_mul(records_per_chunk).ok_or_else(|| {
+                        Error::InvalidData("classic record chunk offset exceeds usize".into())
+                    })?;
+                    let first_record = start
+                        .checked_add(checked_mul_u64(
+                            ordinal as u64,
                             step,
-                            records,
-                            chunk_dst,
-                        )
-                    });
+                            "classic record slice coordinate",
+                        )?)
+                        .ok_or_else(|| {
+                            Error::InvalidData("classic record slice coordinate exceeds u64".into())
+                        })?;
+                    let records = chunk_dst.len().checked_div(inner_elements).ok_or_else(|| {
+                        Error::InvalidData("classic inner elements is zero".into())
+                    })?;
+                    data::read_strided_record_slabs_into::<T, S>(
+                        storage,
+                        &range_plan,
+                        first_record,
+                        step,
+                        records,
+                        chunk_dst,
+                    )
+                });
             }
         }
     }
@@ -1636,11 +1674,23 @@ fn read_planned_spans_maybe_parallel_into<T: NcReadType, S: data::NcSlot<T> + Se
     let (chunks, elements_per_chunk) =
         split_planned_spans_for_parallel::<T>(spans, policy.target_chunk_bytes)?;
     debug_assert_eq!(dst.len().div_ceil(elements_per_chunk), chunks.len());
-    dst.par_chunks_mut(elements_per_chunk)
-        .zip(chunks.par_iter())
-        .try_for_each(|(chunk_dst, chunk)| {
-            read_planned_chunk_into::<T, S>(storage, chunk, chunk_dst)
-        })
+    let total_len = dst.len();
+    let dst_base = SendSlicePtr(dst.as_mut_ptr());
+    crate::try_for_each_indexed(chunks.len(), true, |idx| {
+        let start_elem = idx.checked_mul(elements_per_chunk).ok_or_else(|| {
+            Error::InvalidData("classic planned chunk offset exceeds usize".into())
+        })?;
+        let chunk_len = total_len.saturating_sub(start_elem).min(elements_per_chunk);
+        let base = dst_base;
+        // SAFETY: each chunk index owns the disjoint range `start_elem..start_elem + chunk_len`
+        // within `dst`, which outlives this parallel loop.
+        let chunk_dst =
+            unsafe { std::slice::from_raw_parts_mut(base.0.add(start_elem), chunk_len) };
+        let chunk = chunks
+            .get(idx)
+            .ok_or_else(|| Error::InvalidData("classic planned chunk index out of range".into()))?;
+        read_planned_chunk_into::<T, S>(storage, chunk, chunk_dst)
+    })
 }
 
 #[cfg(feature = "rayon")]
