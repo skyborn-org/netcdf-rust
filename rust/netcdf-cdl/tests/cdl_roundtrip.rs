@@ -1270,3 +1270,181 @@ data:
         .collect();
     assert_eq!(vlens, vec![vec![1, 2], vec![3], vec![4], vec![]]);
 }
+
+#[test]
+fn non_utf8_char_arrays_and_octal_escapes_roundtrip_without_inflation() {
+    // 1. Raw non-UTF-8 bytes in NC_CHAR dump to octal escapes and recompile bit-for-bit.
+    let cdl_ok =
+        "netcdf t { dimensions: n = 2; w = 4; variables: char c(n, w); data: c = \"ABCD\", \"EF\"; }";
+    let (_, mut classic_bytes) =
+        compile_cdl_to_bytes(cdl_ok, Some(NcWriteFormat::Classic)).unwrap();
+    let pos1 = classic_bytes.windows(4).position(|w| w == b"ABCD").unwrap();
+    classic_bytes[pos1..pos1 + 4].copy_from_slice(&[0x80, 0x81, 0xfe, 0xff]);
+    let pos2 = classic_bytes.windows(2).position(|w| w == b"EF").unwrap();
+    classic_bytes[pos2..pos2 + 2].copy_from_slice(&[b'x', 0xe9]);
+
+    let nc = NcFile::from_bytes(&classic_bytes).unwrap();
+    let dumped = dump_to_string(&nc, &DumpOptions::default()).unwrap();
+    assert!(
+        dumped.contains(r#""\200\201\376\377""#),
+        "expected octal escapes, got:\n{dumped}"
+    );
+    assert!(
+        dumped.contains(r#""x\351""#),
+        "expected octal escape for 0xe9, got:\n{dumped}"
+    );
+
+    let (_, recompiled) = compile_cdl_to_bytes(&dumped, Some(NcWriteFormat::Classic)).unwrap();
+    let nc_rt = NcFile::from_bytes(&recompiled).unwrap();
+    assert_eq!(
+        nc_rt.read_variable_string_bytes("c").unwrap(),
+        vec![vec![0x80, 0x81, 0xfe, 0xff], vec![b'x', 0xe9, 0, 0]]
+    );
+
+    // 2. Direct octal/hex escapes in CDL compile directly to raw NC_CHAR bytes.
+    let cdl_octal = r#"netcdf oct {
+dimensions:
+  n = 1;
+  w = 2;
+variables:
+  char c(n, w);
+data:
+  c = "\200\201";
+}"#;
+    let (_, oct_bytes) = compile_cdl_to_bytes(cdl_octal, Some(NcWriteFormat::Classic)).unwrap();
+    let nc_oct = NcFile::from_bytes(&oct_bytes).unwrap();
+    assert_eq!(
+        nc_oct.read_variable_string_bytes("c").unwrap(),
+        vec![vec![0x80, 0x81]]
+    );
+
+    // 3. Valid UTF-8 NC_CHAR strings still round-trip cleanly without breaking.
+    let cdl_utf8 =
+        "netcdf u { dimensions: n = 1; w = 6; variables: char c(n, w); data: c = \"café\"; }";
+    let (_, u_bytes) = compile_cdl_to_bytes(cdl_utf8, Some(NcWriteFormat::Classic)).unwrap();
+    let u_nc = NcFile::from_bytes(&u_bytes).unwrap();
+    let u_dumped = dump_to_string(&u_nc, &DumpOptions::default()).unwrap();
+    assert!(u_dumped.contains("\"café\""), "got:\n{u_dumped}");
+    let (_, u_rt) = compile_cdl_to_bytes(&u_dumped, Some(NcWriteFormat::Classic)).unwrap();
+    let u_nc_rt = NcFile::from_bytes(&u_rt).unwrap();
+    assert_eq!(
+        u_nc_rt.read_variable_string_bytes("c").unwrap(),
+        vec![b"caf\xc3\xa9\0".to_vec()]
+    );
+
+    // 4. NetCDF-4 NC_STRING continues to reject non-UTF-8 byte literals.
+    #[cfg(feature = "netcdf4")]
+    {
+        let bad_str_cdl =
+            "netcdf s { dimensions: n = 1; variables: string s(n); data: s = \"\\200\\201\"; }";
+        assert!(compile_cdl_to_bytes(bad_str_cdl, Some(NcWriteFormat::Nc4)).is_err());
+    }
+}
+
+#[test]
+fn non_utf8_nc_char_attributes_roundtrip_without_byte_doubling() {
+    let cdl = r#"netcdf raw_attrs {
+dimensions:
+  n = 1;
+variables:
+  int v(n);
+    v:raw_v = "\200\201";
+    v:latin_v = "\351";
+    v:char_lit = '\351';
+  :raw_g = "\200\201";
+  char :latin_g = "\351";
+data:
+  v = 7;
+}"#;
+    let formats = [
+        NcWriteFormat::Classic,
+        #[cfg(feature = "netcdf4")]
+        NcWriteFormat::Nc4,
+    ];
+    for fmt in formats {
+        let (_, bytes) = compile_cdl_to_bytes(cdl, Some(fmt)).unwrap();
+        let nc = NcFile::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            nc.global_attribute_meta("raw_g")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0x80, 0x81][..]),
+            "{fmt:?}: global raw_g must preserve exact 2 bytes"
+        );
+        assert_eq!(
+            nc.global_attribute_meta("latin_g")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0xE9][..]),
+            "{fmt:?}: global latin_g must preserve single 0xE9 byte"
+        );
+        assert_eq!(
+            nc.variable_attribute_meta("v", "raw_v")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0x80, 0x81][..]),
+            "{fmt:?}: var raw_v must preserve exact 2 bytes"
+        );
+        assert_eq!(
+            nc.variable_attribute_meta("v", "latin_v")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0xE9][..]),
+            "{fmt:?}: var latin_v must preserve single 0xE9 byte"
+        );
+        assert_eq!(
+            nc.variable_attribute_meta("v", "char_lit")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0xE9][..]),
+            "{fmt:?}: var char_lit must preserve single 0xE9 byte"
+        );
+
+        let dumped = dump_to_string(&nc, &DumpOptions::default()).unwrap();
+        assert!(dumped.contains(r#":raw_g = "\200\201""#), "got:\n{dumped}");
+        assert!(dumped.contains(r#":latin_g = "\351""#), "got:\n{dumped}");
+        assert!(dumped.contains(r#"v:raw_v = "\200\201""#), "got:\n{dumped}");
+        assert!(dumped.contains(r#"v:latin_v = "\351""#), "got:\n{dumped}");
+        assert!(dumped.contains(r#"v:char_lit = "\351""#), "got:\n{dumped}");
+
+        let (_, rt_bytes) = compile_cdl_to_bytes(&dumped, Some(fmt)).unwrap();
+        let nc_rt = NcFile::from_bytes(&rt_bytes).unwrap();
+        assert_eq!(
+            nc_rt
+                .global_attribute_meta("raw_g")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0x80, 0x81][..])
+        );
+        assert_eq!(
+            nc_rt
+                .global_attribute_meta("latin_g")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0xE9][..])
+        );
+        assert_eq!(
+            nc_rt
+                .variable_attribute_meta("v", "latin_v")
+                .unwrap()
+                .unwrap()
+                .raw_bytes
+                .as_deref(),
+            Some(&[0xE9][..])
+        );
+    }
+}

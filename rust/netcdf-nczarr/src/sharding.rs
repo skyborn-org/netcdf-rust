@@ -78,7 +78,11 @@ impl ShardingConfig {
         })?;
         let mut codecs = Vec::with_capacity(codecs_arr.len());
         for item in codecs_arr {
-            codecs.push(CodecSpec::from_v3_json(item, registry)?);
+            codecs.push(CodecSpec::from_v3_json_with_ndim(
+                item,
+                Some(chunk_shape.len()),
+                registry,
+            )?);
         }
 
         let index_codecs = if let Some(arr) = cfg.get("index_codecs").and_then(Value::as_array) {
