@@ -2030,8 +2030,8 @@ fn write_nc4_sink_file(
     Ok(windows)
 }
 
-fn write_nc4_sink_to_writer<W: std::io::Write + std::io::Seek>(
-    writer: W,
+fn write_nc4_sink_to_writer(
+    writer: &mut dyn crate::nc4_sink::WriteSeek,
     dims: &[(String, u64)],
     prepared: &[PreparedWriteVar],
     format: NcWriteFormat,
@@ -2114,7 +2114,7 @@ fn write_nc4_sink_to_writer<W: std::io::Write + std::io::Seek>(
             }
         }
     }
-    let mut sink = sb.create(writer)?;
+    let mut sink = sb.create_dyn(writer)?;
     let mut windows_written = 0usize;
     for (vidx, p) in prepared.iter().enumerate() {
         if p.data_le.is_empty() || p.shape.first() == Some(&0) {

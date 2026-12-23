@@ -69,6 +69,7 @@ fn config_from_mapping(
                 "fixed_indices" => cfg.fixed_indices = v.extract()?,
                 "wrap_longitude" => wrap_flag = Some(v.extract()?),
                 "lon_wrap_period" => wrap_period = Some(v.extract()?),
+                "lon_wrap_max_gap_ratio" => cfg.lon_wrap_max_gap_ratio = v.extract()?,
                 "nearest_tolerance" => cfg.nearest_tolerance = Some(v.extract()?),
                 "time_tolerance" => cfg.time_tolerance = Some(v.extract()?),
                 "out_of_bounds" => {

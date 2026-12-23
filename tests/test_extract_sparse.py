@@ -175,6 +175,42 @@ def test_longitude_wrap_nearest_and_bilinear(tmp_path: Path) -> None:
     assert np.isnan(off.values).all()
 
 
+def test_regional_longitude_grid_does_not_wrap_across_empty_space(tmp_path: Path) -> None:
+    f = tmp_path / "regional.nc"
+    nt, ny, nx = 3, 8, 12
+    lat = np.linspace(25.0, 50.0, ny)
+    lon = np.linspace(-125.0, -65.0, nx)
+    data = np.arange(nt * ny * nx, dtype=np.float64).reshape(nt, ny, nx)
+    with CompatDataset(f, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", nt)
+        ds.createDimension("lat", ny)
+        ds.createDimension("lon", nx)
+        tv = ds.createVariable("time", "f8", ("time",))
+        tv.units = "days since 2020-01-01"
+        tv[:] = np.arange(nt, dtype=np.float64)
+        la = ds.createVariable("lat", "f8", ("lat",))
+        la.units = "degrees_north"
+        la[:] = lat
+        lo = ds.createVariable("lon", "f8", ("lon",))
+        lo.units = "degrees_east"
+        lo[:] = lon
+        v = ds.createVariable(VAR, "f8", ("time", "lat", "lon"), chunksizes=(1, 4, 6))
+        v[:] = data
+
+    # Outside regional longitude domain [-125, -65]: must return NaN (or error), never wrap across 300 deg.
+    res = extract_points(f, var=VAR, points=[(35.0, 0.0), (35.0, -100.0)], method="bilinear")
+    assert np.isnan(res.values[:, 0]).all()
+    assert np.isfinite(res.values[:, 1]).all()
+    with pytest.raises(ValueError, match="outside the grid"):
+        extract_points(
+            f,
+            var=VAR,
+            points=[(35.0, 0.0)],
+            method="bilinear",
+            config=ExtractConfig(out_of_bounds="error"),
+        )
+
+
 def test_out_of_bounds_policy_and_tolerance(tmp_path: Path) -> None:
     f = tmp_path / "oob.nc"
     _write_grid(f)
@@ -463,6 +499,47 @@ def test_cli_extract_parquet_is_optional_and_lazy(two_files: list[Path], tmp_pat
     table = pq.read_table(out)
     assert table.num_rows == 12
     assert table.column_names == ["time", "point", "lat", "lon", "value"]
+
+
+def test_cli_extract_unmatched_trajectory_writes_valid_empty_outputs(
+    two_files: list[Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    track = tmp_path / "empty_track.csv"
+    track.write_text("time,lat,lon\n999.0,10.0,100.0\n", encoding="utf-8")
+
+    # JSON output must carry kind="trajectory" and empty schema columns.
+    assert cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["kind"] == "trajectory"
+    assert payload["columns"] == {"vertex": [], "time": [], "lat": [], "lon": [], "value": []}
+
+    # CSV output must write a valid header row and 0 data rows.
+    out_csv = tmp_path / "empty.csv"
+    assert cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "-o", str(out_csv)]) == 0
+    assert out_csv.read_text(encoding="utf-8").splitlines() == ["vertex,time,lat,lon,value"]
+
+    # NPZ output must contain typed 0-length arrays.
+    out_npz = tmp_path / "empty.npz"
+    assert cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "-o", str(out_npz)]) == 0
+    with np.load(out_npz) as z:
+        assert set(z.files) == {"vertex", "time", "lat", "lon", "value"}
+        assert z["value"].shape == (0,)
+        assert z["vertex"].dtype == np.int64
+
+    # Parquet output: when pyarrow is installed, verify schema-valid 0-row Parquet;
+    # when absent, verify no corrupt 0-byte file is left behind on error.
+    out_pq = tmp_path / "empty.parquet"
+    rc = cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "-o", str(out_pq)])
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        assert rc == 1
+        assert not out_pq.exists()
+    else:
+        assert rc == 0
+        table = pq.read_table(out_pq)
+        assert table.num_rows == 0
+        assert table.column_names == ["vertex", "time", "lat", "lon", "value"]
 
 
 def test_cli_extract_errors_return_nonzero(two_files: list[Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

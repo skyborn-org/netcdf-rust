@@ -50,6 +50,7 @@ class ExtractConfig:
     fixed_indices: Mapping[str, int] | None = None
     wrap_longitude: bool | None = None
     lon_wrap_period: float | None = None
+    lon_wrap_max_gap_ratio: float | None = None
     nearest_tolerance: float | None = None
     time_tolerance: float | None = None
     out_of_bounds: str | None = None

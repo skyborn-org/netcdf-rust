@@ -1,6 +1,30 @@
 //! NetCDF-4 streaming HDF5 sink supporting raw chunk passthrough and dimension scales.
 
-use std::io::{Seek, Write};
+use std::io::{Seek, SeekFrom, Write};
+
+/// Combined `Write + Seek` object-safe trait used to keep [`Nc4Sink`]
+/// single-monomorphized across file and in-memory sinks.
+pub(crate) trait WriteSeek: Write + Seek {}
+impl<T: Write + Seek + ?Sized> WriteSeek for T {}
+
+/// Thin borrowed wrapper over `&mut dyn WriteSeek` implementing `Write + Seek`.
+pub(crate) struct DynWriteSeek<'a>(&'a mut dyn WriteSeek);
+
+impl Write for DynWriteSeek<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Seek for DynWriteSeek<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
 
 use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
 use hdf5_writer::{
@@ -90,7 +114,11 @@ impl Nc4SinkBuilder {
         id
     }
 
-    pub(crate) fn create<W: Write + Seek>(self, sink: W) -> Result<Nc4Sink<W>> {
+    pub(crate) fn create<'a, W: Write + Seek>(self, sink: &'a mut W) -> Result<Nc4Sink<'a>> {
+        self.create_dyn(sink)
+    }
+
+    pub(crate) fn create_dyn<'a>(self, sink: &'a mut dyn WriteSeek) -> Result<Nc4Sink<'a>> {
         let mut root_attrs = Vec::new();
         if self.classic_model {
             root_attrs.push(AttributeBuilder::scalar("_nc3_strict", 1_i32)?);
@@ -317,7 +345,7 @@ impl Nc4SinkBuilder {
         }
 
         let writer = StreamingHdf5Writer::create_with_groups(
-            sink,
+            DynWriteSeek(sink),
             defs,
             root_attrs,
             group_attrs,
@@ -343,14 +371,14 @@ impl Nc4SinkBuilder {
 }
 
 /// Active NetCDF-4 streaming HDF5 writer exposing raw-chunk and slab writes.
-pub(crate) struct Nc4Sink<W: Write + Seek> {
-    writer: StreamingHdf5Writer<W>,
+pub(crate) struct Nc4Sink<'a> {
+    writer: StreamingHdf5Writer<DynWriteSeek<'a>>,
     var_ids: Vec<StreamingDatasetId>,
     var_shapes: Vec<Vec<u64>>,
     var_chunk_shapes: Vec<Option<Vec<u64>>>,
 }
 
-impl<W: Write + Seek> Nc4Sink<W> {
+impl Nc4Sink<'_> {
     pub(crate) fn chunk_shape(&self, var_idx: usize) -> Option<&[u64]> {
         self.var_chunk_shapes
             .get(var_idx)
@@ -414,8 +442,8 @@ impl<W: Write + Seek> Nc4Sink<W> {
         Ok(())
     }
 
-    /// Finalize B-tree indexes, headers, and superblock, returning the inner sink.
-    pub(crate) fn finish(mut self) -> Result<W> {
+    /// Finalize B-tree indexes, headers, and superblock.
+    pub(crate) fn finish(mut self) -> Result<()> {
         // Raw chunk and slab writes can expand unlimited datasets to chunk multiples;
         // restore each variable's declared logical shape before sealing headers.
         for (vidx, &id) in self.var_ids.iter().enumerate() {
@@ -424,7 +452,8 @@ impl<W: Write + Seek> Nc4Sink<W> {
                 self.writer.set_dataset_shape(id, expected)?;
             }
         }
-        Ok(self.writer.finish()?)
+        let _ = self.writer.finish()?;
+        Ok(())
     }
 }
 

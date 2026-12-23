@@ -33,6 +33,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--no-wrap-lon", action="store_true", help="Disable longitude wrap-around.")
     parser.add_argument("--lon-wrap-period", type=float, default=None, help="Longitude wrap period in degrees.")
+    parser.add_argument(
+        "--lon-wrap-max-gap-ratio",
+        type=float,
+        default=None,
+        help="Maximum seam-gap to grid-step ratio for global longitude wrapping.",
+    )
     parser.add_argument("--nearest-tolerance", type=float, default=None, help="Maximum nearest-cell distance (axis units).")
     parser.add_argument("--time-tolerance", type=float, default=None, help="Maximum nearest time-step distance (axis units).")
     parser.add_argument("--out-of-bounds", choices=("nan", "error"), default=None, help="Out-of-grid query policy.")
@@ -154,6 +160,7 @@ def _build_config(args: argparse.Namespace) -> Any:
         fixed_indices=_parse_fixed(args.fix),
         wrap_longitude=False if args.no_wrap_lon else None,
         lon_wrap_period=args.lon_wrap_period,
+        lon_wrap_max_gap_ratio=args.lon_wrap_max_gap_ratio,
         nearest_tolerance=args.nearest_tolerance,
         time_tolerance=args.time_tolerance,
         out_of_bounds=args.out_of_bounds,
@@ -190,10 +197,35 @@ def _json_clean(arr: Any) -> Any:
     return a.tolist()
 
 
+def _empty_columns(kind: str) -> dict[str, Any]:
+    import numpy as np  # noqa: TID251
+
+    if kind == "points":
+        return {
+            "time": np.empty(0, dtype=np.float64),
+            "point": np.empty(0, dtype=np.int64),
+            "lat": np.empty(0, dtype=np.float64),
+            "lon": np.empty(0, dtype=np.float64),
+            "value": np.empty(0, dtype=np.float64),
+        }
+    if kind == "trajectory":
+        return {
+            "vertex": np.empty(0, dtype=np.int64),
+            "time": np.empty(0, dtype=np.float64),
+            "lat": np.empty(0, dtype=np.float64),
+            "lon": np.empty(0, dtype=np.float64),
+            "value": np.empty(0, dtype=np.float64),
+        }
+    return {
+        "time": np.empty(0, dtype=np.float64),
+        "value": np.empty(0, dtype=np.float64),
+    }
+
+
 class _Sink:
     """Streaming batch writer with atomic finalization for file outputs."""
 
-    def __init__(self, fmt: str, output: str | None) -> None:
+    def __init__(self, fmt: str, output: str | None, *, kind: str) -> None:
         if fmt in ("npz", "parquet") and output is None:
             raise ValueError(f"--format {fmt} requires -o/--output")
         self.fmt = fmt
@@ -203,9 +235,10 @@ class _Sink:
         self._writer: Any = None
         self._pq_writer: Any = None
         self._header_done = False
+        self._wrote_any = False
         self._acc: dict[str, list[Any]] = {}
         self._reports: list[dict[str, Any]] = []
-        self._kind = ""
+        self._kind = kind
         if output is not None and fmt in ("csv", "parquet"):
             parent = os.path.dirname(os.path.abspath(output)) or "."
             os.makedirs(parent, exist_ok=True)
@@ -220,6 +253,7 @@ class _Sink:
     def write(self, columns: Mapping[str, Any], report: dict[str, Any], kind: str) -> None:
         self._reports.append(report)
         self._kind = kind
+        self._wrote_any = True
         if self.fmt == "csv":
             if self._writer is None:
                 self._writer = csv.writer(self._fh)
@@ -243,6 +277,24 @@ class _Sink:
         import numpy as np  # noqa: TID251
 
         try:
+            if ok and not self._wrote_any:
+                empty = _empty_columns(self._kind)
+                if self.fmt == "csv":
+                    if self._writer is None:
+                        self._writer = csv.writer(self._fh)
+                    if not self._header_done:
+                        self._writer.writerow(list(empty))
+                        self._header_done = True
+                elif self.fmt == "parquet":
+                    import pyarrow as pa
+                    import pyarrow.parquet as pq
+
+                    table = pa.table(empty)
+                    self._pq_writer = pq.ParquetWriter(self._tmp, table.schema)
+                    self._pq_writer.write_table(table)
+                else:
+                    for name, col in empty.items():
+                        self._acc[name] = [col]
             if self._pq_writer is not None:
                 self._pq_writer.close()
             if ok and self.fmt in ("json", "npz"):
@@ -314,7 +366,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         mask = np.load(args.mask, allow_pickle=False)
         batches = iter_extract_mask(args.files, var=args.var, mask=mask, config=cfg, reduce=args.reduce)
 
-    sink = _Sink(_resolve_format(args), args.output)
+    sink = _Sink(_resolve_format(args), args.output, kind=kind)
     ok = False
     try:
         for batch in batches:

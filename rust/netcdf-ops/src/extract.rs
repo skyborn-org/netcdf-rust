@@ -155,8 +155,12 @@ pub struct ExtractConfig {
     /// Fixed index for every dimension that is not `X`, `Y` or time.
     pub fixed_indices: BTreeMap<String, u64>,
     /// Longitude wrap period (degrees); applies only to degree-valued `X` axes
-    /// whose span is smaller than the period. `None` disables wrapping.
+    /// with global coverage. `None` disables wrapping.
     pub lon_wrap_period: Option<f64>,
+    /// Maximum `seam_gap / max_grid_step` ratio allowed to classify a longitude
+    /// axis as globally periodic (prevents regional grids from wrapping across
+    /// empty space).
+    pub lon_wrap_max_gap_ratio: f64,
     /// Maximum accepted `|query - cell|` for `Nearest` spatial lookups (axis units).
     pub nearest_tolerance: Option<f64>,
     /// Maximum accepted `|query - step|` for `Nearest` trajectory time lookups (axis units).
@@ -199,6 +203,7 @@ impl ExtractConfig {
             time_dim: None,
             fixed_indices: BTreeMap::new(),
             lon_wrap_period: Some(360.0),
+            lon_wrap_max_gap_ratio: 1.5,
             nearest_tolerance: None,
             time_tolerance: None,
             out_of_bounds: OutOfBounds::default(),
@@ -240,6 +245,12 @@ impl ExtractConfig {
                     "lon_wrap_period must be finite and > 0, got {p}"
                 )));
             }
+        }
+        if !self.lon_wrap_max_gap_ratio.is_finite() || self.lon_wrap_max_gap_ratio <= 0.0 {
+            return Err(OpsError::InvalidOption(format!(
+                "lon_wrap_max_gap_ratio must be finite and > 0, got {}",
+                self.lon_wrap_max_gap_ratio
+            )));
         }
         if self.max_mem_bytes == Some(0) {
             return Err(OpsError::InvalidOption(
@@ -441,7 +452,13 @@ struct AxisCoord {
 }
 
 impl AxisCoord {
-    fn new(pos: usize, name: &str, values: Vec<f64>, wrap_period: Option<f64>) -> Result<Self> {
+    fn new(
+        pos: usize,
+        name: &str,
+        values: Vec<f64>,
+        wrap_period: Option<f64>,
+        wrap_max_gap_ratio: f64,
+    ) -> Result<Self> {
         if values.is_empty() {
             return Err(OpsError::InvalidOption(format!(
                 "coordinate '{name}' is empty"
@@ -468,8 +485,18 @@ impl AxisCoord {
             wrap_period: None,
         };
         if let Some(p) = wrap_period {
-            if axis.asc(axis.n() - 1) - axis.asc(0) < p {
-                axis.wrap_period = Some(p);
+            let n = axis.n();
+            if n >= 2 {
+                let span = axis.asc(n - 1) - axis.asc(0);
+                if span > 0.0 && span < p {
+                    let seam_gap = p - span;
+                    let max_step = (0..n - 1)
+                        .map(|i| axis.asc(i + 1) - axis.asc(i))
+                        .fold(0.0_f64, f64::max);
+                    if seam_gap <= max_step * wrap_max_gap_ratio {
+                        axis.wrap_period = Some(p);
+                    }
+                }
             }
         }
         Ok(axis)
@@ -697,7 +724,11 @@ fn resolve_axes(
                     .as_deref()
                     .is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("degree"))
             });
-            Ok((AxisCoord::new(pos, name, vals, eff_wrap)?, units, calendar))
+            Ok((
+                AxisCoord::new(pos, name, vals, eff_wrap, cfg.lon_wrap_max_gap_ratio)?,
+                units,
+                calendar,
+            ))
         };
     let (x, _, _) = load(x_pos, cfg.lon_wrap_period)?;
     let (y, _, _) = load(y_pos, None)?;
@@ -956,7 +987,7 @@ impl ChunkGeom {
         geom
     }
 
-    fn for_each_chunk_in_box(&self, origin: &[u64], count: &[u64], mut f: impl FnMut(&[u64])) {
+    fn for_each_chunk_in_box(&self, origin: &[u64], count: &[u64], f: &mut dyn FnMut(&[u64])) {
         let Some(cs) = &self.chunk_shape else { return };
         if count.contains(&0) {
             return;
@@ -990,7 +1021,7 @@ impl ChunkGeom {
     fn min_offset(&self, origin: &[u64], count: &[u64]) -> u64 {
         let Some(index) = &self.index else { return 0 };
         let mut best = u64::MAX;
-        self.for_each_chunk_in_box(origin, count, |c| {
+        self.for_each_chunk_in_box(origin, count, &mut |c| {
             if let Some(&(off, _, _)) = index.get(c) {
                 best = best.min(off);
             }
@@ -1071,7 +1102,7 @@ fn for_each_tile(
     lo: Box3,
     hi: Box3,
     window: Box3,
-    mut f: impl FnMut(Box3, Box3) -> Result<()>,
+    f: &mut dyn FnMut(Box3, Box3) -> Result<()>,
 ) -> Result<()> {
     let span = |d: usize| -> Vec<(u64, u64)> {
         let w = window[d].max(1);
@@ -1390,7 +1421,7 @@ impl Extractor {
         self.stats.peak_buffer_bytes = self.stats.peak_buffer_bytes.max(bytes);
         if self.geom.chunk_shape.is_some() {
             let planned = &mut self.stats.planned;
-            self.geom.for_each_chunk_in_box(&origin, &count, |c| {
+            self.geom.for_each_chunk_in_box(&origin, &count, &mut |c| {
                 if !planned.contains(c) {
                     planned.insert(c.to_vec());
                 }
@@ -1556,7 +1587,7 @@ impl Extractor {
             let hi = [g.t.1, g.y.1, g.x.1];
             let shape = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
             let window = self.plan_window(shape, self.chunk_dims_txy(false))?;
-            for_each_tile(lo, hi, window, |tlo, thi| {
+            for_each_tile(lo, hi, window, &mut |tlo, thi| {
                 let view = self.read_tile(tlo, thi)?;
                 for &ti in &g.taps {
                     let tap = &taps[ti];
@@ -1678,8 +1709,17 @@ pub fn extract_points(
     y: &[f64],
     x: &[f64],
 ) -> Result<ExtractOutput> {
+    extract_points_inner(path.as_ref(), cfg, y, x)
+}
+
+fn extract_points_inner(
+    path: &Path,
+    cfg: &ExtractConfig,
+    y: &[f64],
+    x: &[f64],
+) -> Result<ExtractOutput> {
     check_query_lens("points", &[y.len(), x.len()])?;
-    let mut ex = Extractor::open(path.as_ref(), cfg)?;
+    let mut ex = Extractor::open(path, cfg)?;
     let n_query = y.len();
     let n_time = usize::try_from(ex.axes.t_len())
         .map_err(|_| OpsError::InvalidOption("time length overflows usize".into()))?;
@@ -1748,8 +1788,18 @@ pub fn extract_trajectory(
     y: &[f64],
     x: &[f64],
 ) -> Result<ExtractOutput> {
+    extract_trajectory_inner(path.as_ref(), cfg, t, y, x)
+}
+
+fn extract_trajectory_inner(
+    path: &Path,
+    cfg: &ExtractConfig,
+    t: &[f64],
+    y: &[f64],
+    x: &[f64],
+) -> Result<ExtractOutput> {
     check_query_lens("trajectory", &[t.len(), y.len(), x.len()])?;
-    let mut ex = Extractor::open(path.as_ref(), cfg)?;
+    let mut ex = Extractor::open(path, cfg)?;
     let n_query = t.len();
     let Some(ta) = ex.axes.t.clone() else {
         return Err(OpsError::InvalidOption(format!(
@@ -1833,7 +1883,11 @@ pub fn extract_mask(
     cfg: &ExtractConfig,
     mask: &[u8],
 ) -> Result<ExtractOutput> {
-    let mut ex = Extractor::open(path.as_ref(), cfg)?;
+    extract_mask_inner(path.as_ref(), cfg, mask)
+}
+
+fn extract_mask_inner(path: &Path, cfg: &ExtractConfig, mask: &[u8]) -> Result<ExtractOutput> {
+    let mut ex = Extractor::open(path, cfg)?;
     let (ny, nx) = (ex.axes.y.len(), ex.axes.x.len());
     if mask.len() as u64 != ny * nx {
         return Err(OpsError::InvalidOption(format!(
@@ -1920,7 +1974,7 @@ pub fn extract_mask(
                         let sub_hi = [t1, sy1, sx1];
                         let sub_shape = [t1 - t0, sy1 - sy0, sx1 - sx0];
                         let win = ex.plan_window(sub_shape, Some([cs_t, cs_y, cs_x]))?;
-                        for_each_tile(sub_lo, sub_hi, win, |tlo, thi| {
+                        for_each_tile(sub_lo, sub_hi, win, &mut |tlo, thi| {
                             if any_in(tlo[1], thi[1], tlo[2], thi[2]) {
                                 let (origin, count) = ex.full_box(
                                     (tlo[0], thi[0]),
@@ -1940,7 +1994,7 @@ pub fn extract_mask(
             let hi = [n_time as u64, y_hi, x_hi];
             let shape = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
             let window = ex.plan_window(shape, None)?;
-            for_each_tile(lo, hi, window, |tlo, thi| {
+            for_each_tile(lo, hi, window, &mut |tlo, thi| {
                 if any_in(tlo[1], thi[1], tlo[2], thi[2]) {
                     let (origin, count) =
                         ex.full_box((tlo[0], thi[0]), (tlo[1], thi[1]), (tlo[2], thi[2]));
@@ -2005,7 +2059,7 @@ mod tests {
     use super::*;
 
     fn axis(values: &[f64], wrap: Option<f64>) -> AxisCoord {
-        AxisCoord::new(0, "ax", values.to_vec(), wrap).expect("valid axis")
+        AxisCoord::new(0, "ax", values.to_vec(), wrap, 1.5).expect("valid axis")
     }
 
     #[test]
@@ -2054,21 +2108,30 @@ mod tests {
     }
 
     #[test]
-    fn wrap_disabled_for_full_circle_axes() {
-        let a = axis(&[0.0, 120.0, 240.0, 360.0], Some(360.0));
-        assert!(a.wrap_period.is_none());
+    fn wrap_disabled_for_full_circle_and_regional_axes() {
+        let full = axis(&[0.0, 120.0, 240.0, 360.0], Some(360.0));
+        assert!(full.wrap_period.is_none());
+
+        let regional = axis(&[-125.0, -105.0, -85.0, -65.0], Some(360.0));
+        assert!(regional.wrap_period.is_none());
+        assert!(regional.bracket(0.0).is_none());
+        assert!(regional.bracket(-130.0).is_none());
+
+        let single = axis(&[10.0], Some(360.0));
+        assert!(single.wrap_period.is_none());
+        assert!(single.bracket(20.0).is_none());
     }
 
     #[test]
     fn non_monotonic_axis_is_rejected() {
-        assert!(AxisCoord::new(0, "ax", vec![0.0, 2.0, 1.0], None).is_err());
-        assert!(AxisCoord::new(0, "ax", vec![0.0, f64::NAN], None).is_err());
+        assert!(AxisCoord::new(0, "ax", vec![0.0, 2.0, 1.0], None, 1.5).is_err());
+        assert!(AxisCoord::new(0, "ax", vec![0.0, f64::NAN], None, 1.5).is_err());
     }
 
     #[test]
     fn tiles_align_to_absolute_chunk_grid() {
         let mut seen = Vec::new();
-        for_each_tile([0, 3, 0], [1, 11, 4], [1, 4, 4], |lo, hi| {
+        for_each_tile([0, 3, 0], [1, 11, 4], [1, 4, 4], &mut |lo, hi| {
             seen.push((lo, hi));
             Ok(())
         })
@@ -2084,7 +2147,7 @@ mod tests {
             ..ChunkGeom::default()
         };
         let mut seen = BTreeSet::new();
-        geom.for_each_chunk_in_box(&[2, 8, 8], &[2, 4, 4], |c| {
+        geom.for_each_chunk_in_box(&[2, 8, 8], &[2, 4, 4], &mut |c| {
             seen.insert(c.to_vec());
         });
         assert_eq!(seen.len(), 2 * 2 * 2);

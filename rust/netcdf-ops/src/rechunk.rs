@@ -909,7 +909,7 @@ fn rechunk_inner(
                     opts.temp_dir.as_deref(),
                     &mut spill_guard,
                     after_stage1_hook,
-                    |origin, box_shape, bytes| {
+                    &mut |origin, box_shape, bytes| {
                         let mut quantized;
                         let payload = if let Some(q) = var_quant[vidx].as_ref() {
                             quantized = bytes.to_vec();
@@ -996,7 +996,7 @@ fn rechunk_inner(
                 opts.temp_dir.as_deref(),
                 &mut spill_guard,
                 after_stage1_hook,
-                |origin, box_shape, bytes| {
+                &mut |origin, box_shape, bytes| {
                     classic_write_slab_bytes(
                         &mut sw,
                         var_ids[vidx],
@@ -1030,7 +1030,7 @@ fn execute_var_rechunk(
     temp_dir: Option<&Path>,
     spill_guard: &mut TempSpillGuard,
     after_stage1_hook: Option<StageHook<'_>>,
-    mut emit_slab: impl FnMut(&[u64], &[u64], &[u8]) -> Result<()>,
+    emit_slab: &mut dyn FnMut(&[u64], &[u64], &[u8]) -> Result<()>,
 ) -> Result<()> {
     let plan = &vm.plan;
     let rank = plan.source_shape.len();

@@ -908,7 +908,9 @@ fn bench_candidate(
         let _ = sink.finish()?;
     }
     let file_bytes = cursor.into_inner();
-    let h5 = hdf5_reader::Hdf5File::from_bytes(&file_bytes)?;
+    let shared_storage: hdf5_reader::storage::DynStorage =
+        std::sync::Arc::new(hdf5_reader::BytesStorage::new(file_bytes));
+    let h5 = hdf5_reader::Hdf5File::from_storage(std::sync::Arc::clone(&shared_storage))?;
     let manifest = h5.dataset("/v")?.chunk_manifest()?;
     let stored_bytes: u64 = manifest.chunks.iter().map(|c| c.length).sum();
 
@@ -917,13 +919,17 @@ fn bench_candidate(
         let ts_sel = probe_selection(input.sample_shape, input.time_axis, true)?;
         let sp_sel = probe_selection(input.sample_shape, input.time_axis, false)?;
         for _ in 0..cfg.probe_repeats {
-            let nc =
-                NcFile::from_bytes_with_options(&file_bytes, cfg.open_limits.to_nc_open_options())?;
+            let nc = NcFile::from_storage_with_options(
+                std::sync::Arc::clone(&shared_storage),
+                cfg.open_limits.to_nc_open_options(),
+            )?;
             let t0 = Instant::now();
             let _ = read_var_slab_bytes_le(&nc, "v", input.dtype, &ts_sel)?;
             ts_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-            let nc =
-                NcFile::from_bytes_with_options(&file_bytes, cfg.open_limits.to_nc_open_options())?;
+            let nc = NcFile::from_storage_with_options(
+                std::sync::Arc::clone(&shared_storage),
+                cfg.open_limits.to_nc_open_options(),
+            )?;
             let t1 = Instant::now();
             let _ = read_var_slab_bytes_le(&nc, "v", input.dtype, &sp_sel)?;
             sp_ms.push(t1.elapsed().as_secs_f64() * 1e3);
@@ -1177,8 +1183,11 @@ fn build_report(
 
 /// Analyse `input` and return the advisor report (no output file is written).
 pub fn analyze_netcdf(input: impl AsRef<Path>, cfg: &OptimizeConfig) -> Result<OptimizeReport> {
+    analyze_netcdf_inner(input.as_ref(), cfg)
+}
+
+fn analyze_netcdf_inner(input: &Path, cfg: &OptimizeConfig) -> Result<OptimizeReport> {
     cfg.validate()?;
-    let input = input.as_ref();
     let nc = NcFile::open_with_options(input, cfg.open_limits.to_nc_open_options())?;
     let root = nc.root_group()?;
     let mut advice = Vec::new();
@@ -1299,8 +1308,15 @@ pub fn optimize_netcdf(
     output: Option<&Path>,
     cfg: &OptimizeConfig,
 ) -> Result<OptimizeReport> {
-    let input = input.as_ref();
-    let mut report = analyze_netcdf(input, cfg)?;
+    optimize_netcdf_inner(input.as_ref(), output, cfg)
+}
+
+fn optimize_netcdf_inner(
+    input: &Path,
+    output: Option<&Path>,
+    cfg: &OptimizeConfig,
+) -> Result<OptimizeReport> {
+    let mut report = analyze_netcdf_inner(input, cfg)?;
     let Some(output) = output else {
         return Ok(report);
     };
