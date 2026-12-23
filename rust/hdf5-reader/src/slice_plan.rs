@@ -250,18 +250,26 @@ impl ChunkSlicePlan {
         dst: &mut [MaybeUninit<T>],
         parallel: bool,
     ) -> Result<()> {
-        if dst.is_empty() {
+        let width = std::mem::size_of::<T>();
+        if dst.is_empty() || width == 0 {
             return Ok(());
         }
-        let width = std::mem::size_of::<T>();
         let byte_len = checked_mul_usize(dst.len(), width, "fill uninit slice byte length")?;
         // SAFETY: `MaybeUninit<T>` has identical byte size to `[MaybeUninit<u8>; size_of::<T>()]`,
         // and `dst` is exclusively borrowed for this call.
         let dst_bytes = unsafe {
             std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), byte_len)
         };
-        if let Some(fill) = self.fill_bytes.as_deref().filter(|f| f.len() == width) {
-            fill_uninit_bytes_with_pattern(dst_bytes, fill, parallel);
+        if let Some(fill) = self
+            .fill_bytes
+            .as_deref()
+            .filter(|f| !f.is_empty() && f.len() == width)
+        {
+            // SAFETY: `&[u8]` and `&[MaybeUninit<u8>]` have identical size and alignment.
+            let pattern = unsafe {
+                std::slice::from_raw_parts(fill.as_ptr().cast::<MaybeUninit<u8>>(), fill.len())
+            };
+            fill_uninit_bytes_with_uninit_pattern(dst_bytes, pattern, parallel);
             return Ok(());
         }
         fill_uninit_bytes_zero(dst_bytes, parallel);
@@ -521,6 +529,9 @@ fn fill_chunks_maybe_par<T: Send>(
 
 fn fill_bytes_with_pattern(dst: &mut [u8], pattern: &[u8], parallel: bool) {
     let plen = pattern.len();
+    if plen == 0 || dst.is_empty() {
+        return;
+    }
     if plen == 1 {
         let byte = pattern[0];
         fill_chunks_maybe_par(dst, parallel, 4, |chunk| chunk.fill(byte));
@@ -534,6 +545,9 @@ fn fill_bytes_with_pattern(dst: &mut [u8], pattern: &[u8], parallel: bool) {
 }
 
 fn fill_uninit_bytes_zero(dst: &mut [MaybeUninit<u8>], parallel: bool) {
+    if dst.is_empty() {
+        return;
+    }
     fill_chunks_maybe_par(dst, parallel, 4, |chunk| {
         // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<u8>`.
         unsafe {
@@ -542,51 +556,47 @@ fn fill_uninit_bytes_zero(dst: &mut [MaybeUninit<u8>], parallel: bool) {
     });
 }
 
-fn fill_uninit_bytes_with_pattern(dst: &mut [MaybeUninit<u8>], pattern: &[u8], parallel: bool) {
+fn fill_uninit_bytes_with_uninit_pattern(
+    dst: &mut [MaybeUninit<u8>],
+    pattern: &[MaybeUninit<u8>],
+    parallel: bool,
+) {
     let plen = pattern.len();
+    if plen == 0 || dst.is_empty() {
+        return;
+    }
     if plen == 1 {
         let byte = pattern[0];
-        fill_chunks_maybe_par(dst, parallel, 4, |chunk| {
-            // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<u8>`.
-            unsafe {
-                std::ptr::write_bytes(chunk.as_mut_ptr(), byte, chunk.len());
-            }
-        });
+        fill_chunks_maybe_par(dst, parallel, 4, |chunk| chunk.fill(byte));
         return;
     }
     fill_chunks_maybe_par(dst, parallel, plen, |chunk| {
         for slot in chunk.chunks_exact_mut(plen) {
-            // SAFETY: `slot.len() == pattern.len()` and both are non-overlapping.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pattern.as_ptr(),
-                    slot.as_mut_ptr().cast::<u8>(),
-                    plen,
-                );
-            }
+            slot.copy_from_slice(pattern);
         }
     });
 }
 
 fn fill_slice_init<T: Copy + Send + Sync>(dst: &mut [T], value: T, parallel: bool) {
-    if dst.is_empty() {
-        return;
-    }
     let width = std::mem::size_of::<T>();
-    if width == 0 {
+    if dst.is_empty() || width == 0 {
         return;
     }
     let Some(byte_len) = dst.len().checked_mul(width) else {
         dst.fill(value);
         return;
     };
-    // SAFETY: `value` is initialized `Copy` plain numeric data (`H5Type` primitives)
-    // and `dst` is exclusively borrowed; copying its exact byte pattern matches `dst.fill(value)`.
-    let pattern = unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), width) };
-    // SAFETY: `dst` is exclusively borrowed and `byte_len == dst.len() * size_of::<T>()`.
-    let dst_bytes =
-        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
-    fill_bytes_with_pattern(dst_bytes, pattern, parallel);
+    // SAFETY: Any `T: Copy` can be read as `[MaybeUninit<u8>; size_of::<T>()]`
+    // without violating validity invariants for uninitialized padding bytes.
+    let pattern =
+        unsafe { std::slice::from_raw_parts((&raw const value).cast::<MaybeUninit<u8>>(), width) };
+    // SAFETY: `dst` is exclusively borrowed, `T: Copy` has no drop glue, and
+    // `byte_len == dst.len() * width`; copying the exact `MaybeUninit<u8>` bytes
+    // of `value` into each slot preserves valid `T` values and uninit padding.
+    let dst_bytes = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), byte_len)
+    };
+    fill_uninit_bytes_with_uninit_pattern(dst_bytes, pattern, parallel);
 }
 
 #[inline]
@@ -1907,5 +1917,80 @@ mod tests {
             compute_collapse_start(&[2, 1], &[0, 0], &[0, 0], &[2, 1], &[1, 1], &[1, 0], None,),
             0
         );
+    }
+
+    #[test]
+    fn fill_slice_init_and_try_read_slice_decoded_into_handle_padded_structs_and_zst() {
+        use std::sync::Arc;
+
+        use crate::error::ByteOrder;
+        use crate::messages::datatype::Datatype;
+        use crate::messages::layout::DataLayout;
+        use crate::storage::BytesStorage;
+        use crate::{FileContext, SliceInfoElem};
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Padded {
+            tag: u8,
+            // 7 bytes of uninitialized padding between `tag` and `val`.
+            val: u64,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct ZeroSized;
+
+        let fill = Padded {
+            tag: 0x5A,
+            val: 0x0123_4567_89AB_CDEF,
+        };
+        for &parallel in &[false, true] {
+            let mut buf = vec![Padded { tag: 0, val: 0 }; 32];
+            fill_slice_init(&mut buf, fill, parallel);
+            assert!(buf.iter().all(|v| *v == fill));
+
+            let mut zst_buf = [ZeroSized; 8];
+            fill_slice_init(&mut zst_buf, ZeroSized, parallel);
+        }
+
+        // Empty-pattern guard must be a safe no-op (never panic in chunks_exact_mut(0)).
+        let mut raw = [0xAAu8; 8];
+        fill_bytes_with_pattern(&mut raw, &[], false);
+        assert_eq!(raw, [0xAAu8; 8]);
+        let mut uninit = [MaybeUninit::<u8>::uninit(); 8];
+        fill_uninit_bytes_with_uninit_pattern(&mut uninit, &[], false);
+
+        // End-to-end public safe API check: `try_read_slice_decoded_into` with padded `Out`
+        // over an unallocated chunked dataset exercises `fill_slice_init` directly.
+        let ctx = FileContext::new_for_test(Arc::new(BytesStorage::new(vec![0u8; 64])), 8);
+        let ds = Dataset::new_for_test(
+            ctx,
+            "sparse_chunked",
+            Datatype::FixedPoint {
+                size: 2,
+                signed: true,
+                byte_order: ByteOrder::LittleEndian,
+            },
+            vec![16],
+            DataLayout::Chunked {
+                address: u64::MAX,
+                dims: vec![4],
+                element_size: 2,
+                chunk_indexing: None,
+            },
+        );
+        let sel = SliceInfo {
+            selections: vec![SliceInfoElem::Slice {
+                start: 0,
+                end: 16,
+                step: 1,
+            }],
+        };
+        let mut decoded = vec![Padded { tag: 0, val: 0 }; 16];
+        let handled = ds
+            .try_read_slice_decoded_into(&sel, &mut decoded, 2, fill, |_src, _dst| {}, true)
+            .unwrap();
+        assert!(handled);
+        assert!(decoded.iter().all(|v| *v == fill));
     }
 }
