@@ -265,13 +265,15 @@ fn streaming_multi_mib_offset_chunk_addressing_and_append_parity() {
     let _ = writer.finish_verified().unwrap();
 
     let min_expected_offset = spacer_elems * 4;
-    let h5 = Hdf5File::open(&path).unwrap();
-    let manifest = h5.dataset("/tas").unwrap().chunk_manifest().unwrap();
-    assert_eq!(manifest.chunks.len(), 8);
-    assert!(manifest
-        .chunks
-        .iter()
-        .all(|c| c.offset > min_expected_offset));
+    {
+        let h5 = Hdf5File::open(&path).unwrap();
+        let manifest = h5.dataset("/tas").unwrap().chunk_manifest().unwrap();
+        assert_eq!(manifest.chunks.len(), 8);
+        assert!(manifest
+            .chunks
+            .iter()
+            .all(|c| c.offset > min_expected_offset));
+    }
 
     // Reopen with archival appender, append 2 records and overwrite partial chunk.
     let mut app = Nc4Appender::open_path_with_profile(&path, profile).unwrap();
@@ -399,19 +401,21 @@ fn heavy_gt_4gib_offsets_and_chunk_addressing_parity() {
             "expected >4 GiB file length, got {file_len}"
         );
 
-        let h5 = Hdf5File::open(&nc4_path).unwrap();
-        let manifest = h5
-            .dataset("/high_offset_tas")
-            .unwrap()
-            .chunk_manifest()
-            .unwrap();
-        assert_eq!(manifest.chunks.len(), 8);
-        for chunk in &manifest.chunks {
-            assert!(
-                chunk.offset > four_gib,
-                "chunk offset {:#x} must exceed 4 GiB",
-                chunk.offset
-            );
+        {
+            let h5 = Hdf5File::open(&nc4_path).unwrap();
+            let manifest = h5
+                .dataset("/high_offset_tas")
+                .unwrap()
+                .chunk_manifest()
+                .unwrap();
+            assert_eq!(manifest.chunks.len(), 8);
+            for chunk in &manifest.chunks {
+                assert!(
+                    chunk.offset > four_gib,
+                    "chunk offset {:#x} must exceed 4 GiB",
+                    chunk.offset
+                );
+            }
         }
 
         // Reopen with archival appender above 4 GiB: append 2 records + partial chunk overwrite.
@@ -613,16 +617,18 @@ fn multi_level_v1_btree_splits_exceeding_4096_chunks() {
     assert_eq!(node_type, 1, "expected raw-data v1 B-tree node type 1");
     assert_eq!(level, 2, "expected 3-level v1 B-tree (root level 2)");
 
-    let h5 = Hdf5File::open(&path).unwrap();
-    assert_eq!(
-        h5.dataset("/series")
-            .unwrap()
-            .chunk_manifest()
-            .unwrap()
-            .chunks
-            .len(),
-        n_chunks
-    );
+    {
+        let h5 = Hdf5File::open(&path).unwrap();
+        assert_eq!(
+            h5.dataset("/series")
+                .unwrap()
+                .chunk_manifest()
+                .unwrap()
+                .chunks
+                .len(),
+            n_chunks
+        );
+    }
 
     // Reopen with archival appender: overwrite edge/mid chunks and append 100 more chunks.
     let mut app = Nc4Appender::open_path_with_profile(&path, profile).unwrap();
@@ -685,16 +691,18 @@ fn heavy_gt_64k_chunks_multi_level_v1_btree_splits() {
         "expected >=16 level-1 internal children at root, got {entries_used}"
     );
 
-    let h5 = Hdf5File::open(&path).unwrap();
-    assert_eq!(
-        h5.dataset("/series")
-            .unwrap()
-            .chunk_manifest()
-            .unwrap()
-            .chunks
-            .len(),
-        n_chunks
-    );
+    {
+        let h5 = Hdf5File::open(&path).unwrap();
+        assert_eq!(
+            h5.dataset("/series")
+                .unwrap()
+                .chunk_manifest()
+                .unwrap()
+                .chunks
+                .len(),
+            n_chunks
+        );
+    }
 
     // Reopen with archival appender: overwrite chunks around 32k/64k boundaries and append 500 more.
     let mut app = Nc4Appender::open_path_with_profile(&path, profile).unwrap();

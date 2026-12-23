@@ -172,22 +172,20 @@ impl Nc4Appender<File> {
     }
 
     /// Open an existing NetCDF-4 file path with an explicit [`crate::NcArchivalProfile`]
-    /// enforcing Superblock v2, v1 B-tree chunking, and standard archival filters.
+    /// enforcing Superblock v2, v1 B-tree chunking, and standard archival filters,
+    /// with exclusive in-process reader/writer isolation. Respects
+    /// `HDF5_USE_FILE_LOCKING` (defaults to lockless `None`).
     pub fn open_path_with_profile(
         path: impl AsRef<Path>,
         profile: crate::NcArchivalProfile,
     ) -> Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path.as_ref())?;
         let opts = hdf5_writer::AppenderOptions {
             archival_profile: Some(profile.hdf5),
             verify_on_close: profile.verify_on_close,
             ..hdf5_writer::AppenderOptions::default()
         };
         let h5 =
-            Hdf5Appender::open_file_with_options(file, opts).map_err(hdf5_error_to_unsupported)?;
+            Hdf5Appender::open_path_with_options(path, opts).map_err(hdf5_error_to_unsupported)?;
         Self::from_hdf5_appender(h5)
     }
 

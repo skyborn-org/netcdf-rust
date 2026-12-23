@@ -394,12 +394,30 @@ pub struct Hdf5Appender<F: Read + Write + Seek> {
 }
 
 impl Hdf5Appender<File> {
+    fn open_path_internal(
+        path: &Path,
+        locking: Option<FileLockingMode>,
+        options: AppenderOptions,
+    ) -> Result<Self> {
+        let (file, guards) = io_guard::open_writer_for_append(path, locking)?;
+        Self::open_file_guarded(file, options, Some(guards))
+    }
+
     /// Open an existing HDF5 v2/v3 file path for incremental updates with
     /// exclusive in-process reader/writer isolation. Respects
     /// `HDF5_USE_FILE_LOCKING` (defaults to lockless `None`).
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
-        let (file, guards) = io_guard::open_writer_for_append(path.as_ref(), None)?;
-        Self::open_file_guarded(file, AppenderOptions::default(), Some(guards))
+        Self::open_path_internal(path.as_ref(), None, AppenderOptions::default())
+    }
+
+    /// Open an existing HDF5 v2/v3 file path with custom [`AppenderOptions`]
+    /// and exclusive in-process reader/writer isolation. Respects
+    /// `HDF5_USE_FILE_LOCKING` (defaults to lockless `None`).
+    pub fn open_path_with_options(
+        path: impl AsRef<Path>,
+        options: AppenderOptions,
+    ) -> Result<Self> {
+        Self::open_path_internal(path.as_ref(), None, options)
     }
 
     /// Open an existing HDF5 v2/v3 file path with an explicit advisory lock mode.
@@ -407,8 +425,7 @@ impl Hdf5Appender<File> {
         path: impl AsRef<Path>,
         locking: FileLockingMode,
     ) -> Result<Self> {
-        let (file, guards) = io_guard::open_writer_for_append(path.as_ref(), Some(locking))?;
-        Self::open_file_guarded(file, AppenderOptions::default(), Some(guards))
+        Self::open_path_internal(path.as_ref(), Some(locking), AppenderOptions::default())
     }
 
     /// Adopt an already-opened read-write [`File`] with exclusive in-process isolation.
@@ -6252,5 +6269,26 @@ mod tests {
                 .unwrap(),
             &[1, 2, 3, 4, 5, 6, 7, 8]
         );
+
+        // open_path_with_options must reject while an active reader holds a lease.
+        assert!(
+            matches!(
+                Hdf5Appender::open_path_with_options(tmp.path(), AppenderOptions::default()),
+                Err(crate::Error::Guard(
+                    io_guard::GuardError::ConcurrentAccess { .. }
+                ))
+            ),
+            "open_path_with_options must fail while an active reader holds an io-guard lease"
+        );
+        drop(reader);
+
+        // Once the reader drops, open_path_with_options acquires the writer lease.
+        let oapp =
+            Hdf5Appender::open_path_with_options(tmp.path(), AppenderOptions::default()).unwrap();
+        assert!(
+            Hdf5File::open(tmp.path()).is_err(),
+            "external reader must be blocked while open_path_with_options holds writer lease"
+        );
+        drop(oapp.finish().unwrap());
     }
 }
