@@ -90,6 +90,11 @@ pub struct AppenderOptions {
     /// indexed layouts). Ignored when opened via `open_file_with_options` or
     /// `open_with_storage`.
     pub max_reader_snapshot_bytes: u64,
+    /// Optional archival profile enforcing Superblock v2, v1 B-tree chunking,
+    /// and standard archival filters on incremental edits.
+    pub archival_profile: Option<crate::ArchivalProfile>,
+    /// Verify superblock, object-header, and Fletcher-32 checksums on [`Hdf5Appender::finish_verified`].
+    pub verify_on_close: bool,
 }
 
 impl Default for AppenderOptions {
@@ -101,6 +106,8 @@ impl Default for AppenderOptions {
             batch_config: CompressionBatchConfig::default(),
             free_space: FreeSpaceConfig::default(),
             max_reader_snapshot_bytes: DEFAULT_MAX_READER_SNAPSHOT_BYTES,
+            archival_profile: None,
+            verify_on_close: false,
         }
     }
 }
@@ -172,6 +179,7 @@ struct ParsedHeaderChunk {
     body_len: usize,
     is_ochk: bool,
     parent_cont_payload_offset: Option<u64>,
+    continuation_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +501,20 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let free_space = FreeSpaceList::new(options.free_space)?;
         let actual_len = file.seek(SeekFrom::End(0))?;
         let sb = read_superblock(&mut file, actual_len, options.allow_dirty_consistency_flags)?;
+        if let Some(profile) = options.archival_profile.as_ref() {
+            if profile.lock_superblock_v2 && sb.version != 2 {
+                return Err(Error::UnsupportedFeature(format!(
+                    "archival profile requires Superblock v2, found v{}",
+                    sb.version
+                )));
+            }
+            if profile.forbid_swmr_and_onion && sb.consistency_flags != 0 {
+                return Err(Error::UnsupportedFeature(format!(
+                    "archival profile forbids dirty/SWMR consistency flags ({:#x})",
+                    sb.consistency_flags
+                )));
+            }
+        }
         let mut reader_state = ReaderState {
             reader: None,
             storage: provided_storage,
@@ -634,6 +656,15 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     /// 48-byte wire layout; required before entering SWMR write mode).
     pub fn promote_superblock_v2_to_v3(&mut self) -> Result<()> {
         self.ensure_writable()?;
+        if self
+            .options
+            .archival_profile
+            .is_some_and(|p| p.lock_superblock_v2 || p.forbid_swmr_and_onion)
+        {
+            return Err(Error::UnsupportedFeature(
+                "archival profile forbids superblock v2->v3 promotion".into(),
+            ));
+        }
         if self.sb.version == 3 {
             return Ok(());
         }
@@ -655,6 +686,15 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     /// ordering with deferred free-space reclamation until [`Self::exit_swmr_write`].
     pub fn enter_swmr_write(&mut self) -> Result<()> {
         self.ensure_writable()?;
+        if self
+            .options
+            .archival_profile
+            .is_some_and(|p| p.forbid_swmr_and_onion || p.lock_superblock_v2)
+        {
+            return Err(Error::UnsupportedFeature(
+                "archival profile forbids SWMR write mode".into(),
+            ));
+        }
         if self.swmr_active {
             return Ok(());
         }
@@ -2243,6 +2283,9 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let element_size = datatype_element_size(&def.datatype)?;
         let filters =
             validate_writer_filters_raw(&def.layout, &def.shape, &def.filters, element_size)?;
+        if let Some(profile) = self.options.archival_profile.as_ref() {
+            profile.validate_dataset_constraints(&key, &def.layout, &filters, None)?;
+        }
         let fill_time = def.fill_time.unwrap_or(FillTime::IfSet);
         let alloc_time = def.alloc_time.unwrap_or(match def.layout {
             PlannedLayout::Compact => AllocTime::Early,
@@ -2264,6 +2307,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
 
             let materialize_early_fill = raw_data.is_none()
+                && !def.unallocated
                 && alloc_time == AllocTime::Early
                 && fill_time == FillTime::Always
                 && !def.shape.contains(&0);
@@ -2283,6 +2327,11 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     let expected = expected_data_len(&def.shape, element_size)?;
                     let size_u64 = u64::try_from(expected)
                         .map_err(|_| Error::InvalidDefinition("contiguous size overflow".into()))?;
+                    if def.unallocated && effective_raw.is_some_and(|bytes| !bytes.is_empty()) {
+                        return Err(Error::InvalidDefinition(format!(
+                            "unallocated dataset '{key}' cannot accept non-empty raw data"
+                        )));
+                    }
                     let addr = match effective_raw {
                         Some(bytes) => {
                             if bytes.len() != expected {
@@ -2292,7 +2341,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                                     actual: bytes.len(),
                                 });
                             }
-                            if bytes.is_empty() {
+                            if bytes.is_empty() || def.unallocated {
                                 UNDEFINED_ADDRESS
                             } else {
                                 let addr = this.alloc_space(size_u64)?;
@@ -2301,7 +2350,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                                 addr
                             }
                         }
-                        None if def.fill_value.is_some() || fill_time == FillTime::Never => {
+                        None if def.unallocated
+                            || def.fill_value.is_some()
+                            || fill_time == FillTime::Never =>
+                        {
                             UNDEFINED_ADDRESS
                         }
                         None => {
@@ -3025,8 +3077,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
         }
 
-        // Fast path 2: existing attribute sits alone in an OCHK chunk — swap OCHK
-        // and free the old block so continuation depth stays bounded at 1.
+        // Fast path 2: existing attribute sits alone in a leaf OCHK chunk (no
+        // outgoing MSG_CONTINUATION pointers) — swap OCHK and free the old
+        // block so continuation depth stays bounded without orphaning child
+        // OCHK blocks.
         if let Some(prev) = existing_msg {
             let ci = prev.chunk_index;
             let chunk = &header.chunks[ci];
@@ -3035,7 +3089,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 .iter()
                 .filter(|m| m.chunk_index == ci && m.type_id != MSG_NIL)
                 .count();
-            if chunk.is_ochk && non_nil == 1 {
+            if chunk.is_ochk && chunk.continuation_count == 0 && non_nil == 1 {
                 if let Some(parent_cont_off) = chunk.parent_cont_payload_offset {
                     return Ok(AttributeUpsertPlan::ReplaceSoloOchk {
                         chunk_address: chunk.address,
@@ -3477,6 +3531,19 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
         }
         Ok(self.file)
+    }
+
+    /// Flush changes and verify superblock, object-header, and Fletcher-32 chunk
+    /// checksums (plus any active [`crate::ArchivalProfile`]) before returning `F`.
+    pub fn finish_verified(self) -> Result<F>
+    where
+        F: Send + 'static,
+    {
+        let archival_profile = self.options.archival_profile;
+        let file = self.finish()?;
+        let (file, _report) =
+            crate::archival::verify_owned_read_seek(file, archival_profile.as_ref())?;
+        Ok(file)
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -4789,9 +4856,11 @@ fn parse_object_header<F: Read + Seek>(
         body_len: chunk0_len,
         is_ochk: false,
         parent_cont_payload_offset: None,
+        continuation_count: 0,
     }];
     let mut messages = Vec::new();
     let mut continuations = Vec::new();
+    let prev_conts = continuations.len();
     parse_header_messages(
         &chunk0,
         chunk0_offset,
@@ -4800,6 +4869,7 @@ fn parse_object_header<F: Read + Seek>(
         &mut messages,
         &mut continuations,
     )?;
+    chunks[0].continuation_count = continuations.len() - prev_conts;
 
     let mut chunk_visited = BTreeSet::new();
     chunk_visited.insert(address);
@@ -4837,7 +4907,9 @@ fn parse_object_header<F: Read + Seek>(
             body_len: chk_pos - 4,
             is_ochk: true,
             parent_cont_payload_offset: Some(parent_cont_payload_offset),
+            continuation_count: 0,
         });
+        let prev_conts = continuations.len();
         parse_header_messages(
             &cont[4..chk_pos],
             body_start,
@@ -4846,6 +4918,7 @@ fn parse_object_header<F: Read + Seek>(
             &mut messages,
             &mut continuations,
         )?;
+        chunks[chunk_idx].continuation_count = continuations.len() - prev_conts;
     }
 
     Ok(ParsedHeader {

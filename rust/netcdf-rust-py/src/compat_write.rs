@@ -15,8 +15,8 @@ use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
     quantize_f32_le_in_place, quantize_f64_le_in_place, replace_file_with_retry, AppendVarSlice,
     AppendVariableSpec, AtomicReplacePolicy, DimensionId, H5FilterDescription, Nc4Appender,
-    NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig,
-    QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
+    NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions,
+    QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -886,6 +886,57 @@ fn write_nc_dataset_spec<'py>(
         None => Vec::new(),
     };
 
+    let profile_name: Option<String> = spec
+        .get_item("profile")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?;
+    let verify_on_close_opt: Option<bool> = spec
+        .get_item("verify_on_close")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?;
+    let atomic: bool = spec
+        .get_item("atomic")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?
+        .unwrap_or(true);
+    let cloud_optimized: bool = spec
+        .get_item("cloud_optimized")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?
+        .unwrap_or(false);
+    let file_space_page_size: Option<u64> = spec
+        .get_item("file_space_page_size")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?;
+
+    if cloud_optimized {
+        builder.set_cloud_optimized(true);
+    }
+    if let Some(page_size) = file_space_page_size {
+        builder
+            .set_file_space_page_size(page_size)
+            .map_err(writer_err_to_py)?;
+    }
+    if let Some(pname) = profile_name {
+        let mut prof = NcArchivalProfile::from_name(&pname).map_err(writer_err_to_py)?;
+        if let Some(v) = verify_on_close_opt {
+            prof = prof.with_verify_on_close(v);
+        }
+        builder.set_archival_profile(Some(prof));
+        if !empty_groups.is_empty() {
+            return Err(PyValueError::new_err(
+                "archival profile 'archival_nc4_classic' forbids HDF5 subgroups",
+            ));
+        }
+    } else if let Some(v) = verify_on_close_opt {
+        builder.set_verify_on_close(v);
+    }
+
     let opts = NcWriteOptions { format: fmt };
     if diskless_bytes {
         let (_written_fmt, mut bytes) =
@@ -905,6 +956,15 @@ fn write_nc_dataset_spec<'py>(
         .ok_or_else(|| PyValueError::new_err("output path is required when diskless_bytes=False"))?
         .to_string();
     let out_path_ret = out_path.clone();
+    if empty_groups.is_empty() {
+        detach_scoped(py, None, move || -> netcdf_ops::writer::Result<()> {
+            let _ = builder.write_path(&out_path, opts, atomic)?;
+            Ok(())
+        })
+        .map_err(writer_err_to_py)?;
+        return Ok(out_path_ret.into_pyobject(py)?.into_any().unbind());
+    }
+
     detach_scoped(py, None, move || -> netcdf_ops::writer::Result<()> {
         let target = std::path::Path::new(&out_path);
         let parent = target
@@ -912,6 +972,23 @@ fn write_nc_dataset_spec<'py>(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
         std::fs::create_dir_all(parent)?;
+        let verify = builder.effective_verify_on_close();
+        if !atomic {
+            let file = File::create(target)?;
+            let _written = builder.write_seek(file, opts)?;
+            if is_nc4 {
+                let mut app = Nc4Appender::open_path(target)?;
+                for g in &empty_groups {
+                    app.create_group(g)?;
+                }
+                if verify {
+                    let _ = app.finish_verified()?;
+                } else {
+                    let _ = app.finish()?;
+                }
+            }
+            return Ok(());
+        }
         let stem = target
             .file_name()
             .and_then(|s| s.to_str())
@@ -941,7 +1018,11 @@ fn write_nc_dataset_spec<'py>(
             for g in &empty_groups {
                 app.create_group(g)?;
             }
-            let _ = app.finish()?;
+            if verify {
+                let _ = app.finish_verified()?;
+            } else {
+                let _ = app.finish()?;
+            }
         }
         let synced = std::fs::OpenOptions::new()
             .read(true)
