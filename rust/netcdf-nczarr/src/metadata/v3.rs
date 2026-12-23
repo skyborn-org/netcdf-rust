@@ -290,7 +290,7 @@ fn parse_v3_array(
                 }
                 sharding = Some(parsed);
             } else {
-                let spec = CodecSpec::from_v3_json(item, registry)?;
+                let spec = CodecSpec::from_v3_json_with_ndim(item, Some(shape.len()), registry)?;
                 if sharding.is_some() {
                     if matches!(spec, CodecSpec::Transpose { .. } | CodecSpec::Bytes { .. }) {
                         return Err(Error::InvalidMetadata(format!(
@@ -339,6 +339,17 @@ fn parse_v3_array(
     };
 
     let is_scalar = shape.is_empty();
+    let order = if shape.len() > 1
+        && codecs.iter().any(|c| {
+            matches!(
+                c,
+                CodecSpec::Transpose { order } if order.len() == shape.len() && order.iter().copied().eq((0..shape.len()).rev())
+            )
+        }) {
+        ArrayOrder::F
+    } else {
+        ArrayOrder::C
+    };
     Ok(ArrayMetadata {
         path: path.to_string(),
         format: ZarrFormat::ZarrV3,
@@ -346,7 +357,7 @@ fn parse_v3_array(
         chunk_shape,
         dtype,
         endian,
-        order: ArrayOrder::C,
+        order,
         fill_value,
         key_encoding,
         codecs,
@@ -388,6 +399,19 @@ pub fn encode_array_json(meta: &ArrayMetadata) -> Result<Value> {
         .codecs
         .iter()
         .any(|c| matches!(c, CodecSpec::Bytes { .. }));
+    let has_transpose = meta
+        .codecs
+        .iter()
+        .any(|c| matches!(c, CodecSpec::Transpose { .. }));
+    let synthesized_transpose =
+        (meta.order == ArrayOrder::F && meta.shape.len() > 1 && !has_transpose)
+            .then(|| {
+                CodecSpec::Transpose {
+                    order: (0..meta.shape.len()).rev().collect(),
+                }
+                .to_v3_json()
+            })
+            .transpose()?;
     let middle = if let Some(shard) = &meta.sharding {
         Some(shard.to_v3_json()?)
     } else if !has_bytes {
@@ -401,7 +425,11 @@ pub fn encode_array_json(meta: &ArrayMetadata) -> Result<Value> {
         None
     };
     let codecs_val: Vec<Value> = if let Some(mid_codec) = middle {
-        let mut out = Vec::with_capacity(meta.codecs.len() + 1);
+        let extra = usize::from(synthesized_transpose.is_some());
+        let mut out = Vec::with_capacity(meta.codecs.len() + 1 + extra);
+        if let Some(tr) = synthesized_transpose {
+            out.push(tr);
+        }
         for c in &meta.codecs {
             if matches!(c, CodecSpec::Transpose { .. }) {
                 out.push(c.to_v3_json()?);
@@ -415,10 +443,15 @@ pub fn encode_array_json(meta: &ArrayMetadata) -> Result<Value> {
         }
         out
     } else {
-        meta.codecs
-            .iter()
-            .map(CodecSpec::to_v3_json)
-            .collect::<Result<_>>()?
+        let mut out =
+            Vec::with_capacity(meta.codecs.len() + usize::from(synthesized_transpose.is_some()));
+        if let Some(tr) = synthesized_transpose {
+            out.push(tr);
+        }
+        for c in &meta.codecs {
+            out.push(c.to_v3_json()?);
+        }
+        out
     };
 
     let (enc_name, sep) = match &meta.key_encoding {

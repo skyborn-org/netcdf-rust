@@ -9,12 +9,12 @@ use netcdf_core::{NcAttrValue, NcSliceInfo, NcSliceInfoElem, NcType};
 use netcdf_reader::NcReadable;
 
 use crate::constants::{
-    map_reader_error, nc_type_code, NC_EBADTYPE, NC_ECHAR, NC_EEDGE, NC_EINVAL, NC_EINVALCOORDS,
-    NC_ENOMEM, NC_ERANGE, NC_ESTRIDE, NC_NOERR,
+    map_reader_error, map_writer_error, nc_type_code, NC_EBADTYPE, NC_ECHAR, NC_EEDGE, NC_EINVAL,
+    NC_EINVALCOORDS, NC_ENOMEM, NC_ERANGE, NC_ESTRIDE, NC_NOERR,
 };
 use crate::convert::{convert_attr_numeric, convert_slice, NcCastFrom};
 use crate::ffi_guard;
-use crate::handles::lookup_read_handle;
+use crate::handles::{lookup_read_target, ClassicEditSession, ReadTarget};
 use crate::inquiry::read_c_str;
 
 /// Validated hyperslab selection, total element count, and resulting extents.
@@ -167,6 +167,149 @@ pub(crate) unsafe fn resolve_selection(
     })
 }
 
+pub(crate) type OriginShapeSteps = (Vec<u64>, Vec<u64>, Vec<u64>);
+
+pub(crate) fn extract_origin_shape_steps(
+    slice: Option<&NcSliceInfo>,
+    shape: &[u64],
+) -> Result<OriginShapeSteps, c_int> {
+    let Some(slice) = slice else {
+        return Ok((vec![0; shape.len()], shape.to_vec(), vec![1; shape.len()]));
+    };
+    let mut origin = Vec::with_capacity(slice.selections.len());
+    let mut out_shape = Vec::with_capacity(slice.selections.len());
+    let mut steps = Vec::with_capacity(slice.selections.len());
+    for elem in &slice.selections {
+        match *elem {
+            NcSliceInfoElem::Index(idx) => {
+                origin.push(idx);
+                out_shape.push(1);
+                steps.push(1);
+            }
+            NcSliceInfoElem::Slice { start, end, step } => {
+                let count = if start >= end {
+                    0
+                } else {
+                    (end - start).div_ceil(step)
+                };
+                origin.push(start);
+                out_shape.push(count);
+                steps.push(step);
+            }
+        }
+    }
+    Ok((origin, out_shape, steps))
+}
+
+fn access_strided_slabs(
+    origin: &[u64],
+    shape: &[u64],
+    steps: &[u64],
+    elem_bytes: usize,
+    mut on_chunk: impl FnMut(&[u64], &[u64], std::ops::Range<usize>) -> Result<(), c_int>,
+) -> Result<(), c_int> {
+    if steps.iter().all(|&s| s == 1) || shape.is_empty() {
+        let elems = shape.iter().try_fold(1usize, |acc, &d| {
+            let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
+            acc.checked_mul(du).ok_or(NC_ENOMEM)
+        })?;
+        let total = elems.checked_mul(elem_bytes).ok_or(NC_ENOMEM)?;
+        return on_chunk(origin, shape, 0..total);
+    }
+    let total_elems = shape.iter().try_fold(1usize, |acc, &d| {
+        let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
+        acc.checked_mul(du).ok_or(NC_ENOMEM)
+    })?;
+    let mut coords = vec![0u64; shape.len()];
+    let mut cur_origin = vec![0u64; shape.len()];
+    let ones = vec![1u64; shape.len()];
+    for idx in 0..total_elems {
+        for axis in 0..shape.len() {
+            cur_origin[axis] = origin[axis] + coords[axis] * steps[axis];
+        }
+        let off = idx * elem_bytes;
+        on_chunk(&cur_origin, &ones, off..off + elem_bytes)?;
+        if idx + 1 < total_elems {
+            for axis in (0..shape.len()).rev() {
+                coords[axis] += 1;
+                if coords[axis] < shape[axis] {
+                    break;
+                }
+                coords[axis] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn for_each_strided_write_chunk(
+    origin: &[u64],
+    shape: &[u64],
+    steps: &[u64],
+    elem_bytes: usize,
+    on_chunk: impl FnMut(&[u64], &[u64], std::ops::Range<usize>) -> Result<(), c_int>,
+) -> Result<(), c_int> {
+    access_strided_slabs(origin, shape, steps, elem_bytes, on_chunk)
+}
+
+fn read_classic_edit_be_bytes(
+    _session: &ClassicEditSession,
+    guard: &mut netcdf_writer::ClassicFileEditor<std::fs::File>,
+    var_name: &str,
+    full_shape: &[u64],
+    slice: Option<&NcSliceInfo>,
+    elem_bytes: usize,
+    total_elems: usize,
+) -> Result<Vec<u8>, c_int> {
+    let (origin, shape, steps) = extract_origin_shape_steps(slice, full_shape)?;
+    let total_bytes = total_elems.checked_mul(elem_bytes).ok_or(NC_ENOMEM)?;
+    let mut out = vec![0u8; total_bytes];
+    access_strided_slabs(&origin, &shape, &steps, elem_bytes, |org, shp, range| {
+        let chunk = guard
+            .read_variable_be_bytes(var_name, org, shp)
+            .map_err(|e| map_writer_error(&e))?;
+        if chunk.len() != range.len() {
+            return Err(NC_EINVAL);
+        }
+        out[range].copy_from_slice(&chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn convert_be_bytes_to_dst<Dst: NcCastFrom>(
+    dtype: &NcType,
+    be_bytes: &[u8],
+    dst: &mut [Dst],
+) -> Result<bool, c_int> {
+    macro_rules! dec {
+        ($src_ty:ty, $n:expr, $cast:expr) => {{
+            let vals: Vec<$src_ty> = be_bytes
+                .chunks_exact($n)
+                .map(|c| {
+                    let mut arr = [0u8; $n];
+                    arr.copy_from_slice(c);
+                    <$src_ty>::from_be_bytes(arr)
+                })
+                .collect();
+            Ok(convert_slice(&vals, dst, $cast))
+        }};
+    }
+    match dtype {
+        NcType::Byte => dec!(i8, 1, Dst::cast_from_i8),
+        NcType::UByte => dec!(u8, 1, Dst::cast_from_u8),
+        NcType::Short => dec!(i16, 2, Dst::cast_from_i16),
+        NcType::UShort => dec!(u16, 2, Dst::cast_from_u16),
+        NcType::Int => dec!(i32, 4, Dst::cast_from_i32),
+        NcType::UInt => dec!(u32, 4, Dst::cast_from_u32),
+        NcType::Int64 => dec!(i64, 8, Dst::cast_from_i64),
+        NcType::UInt64 => dec!(u64, 8, Dst::cast_from_u64),
+        NcType::Float => dec!(f32, 4, Dst::cast_from_f32),
+        NcType::Double => dec!(f64, 8, Dst::cast_from_f64),
+        _ => Err(NC_EBADTYPE),
+    }
+}
+
 /// Build and bounds-check a single-element selection for `nc_put_var1_*`.
 ///
 /// # Safety
@@ -284,139 +427,190 @@ unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
     out: *mut Dst,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_read_handle(ncid)?;
-        let (var, path) = open_file.variable_meta(gid, varid)?;
-        let var_code = nc_type_code(&var.dtype);
-        if var.dtype == NcType::Char {
-            return Err(NC_ECHAR);
-        }
-        if !matches!(
-            var.dtype,
-            NcType::Byte
-                | NcType::UByte
-                | NcType::Short
-                | NcType::UShort
-                | NcType::Int
-                | NcType::UInt
-                | NcType::Int64
-                | NcType::UInt64
-                | NcType::Float
-                | NcType::Double
-        ) {
-            return Err(NC_EBADTYPE);
-        }
-        let shape = var.shape();
-        // SAFETY: validated inside `resolve_selection`.
-        let sel = unsafe {
-            resolve_selection(
-                &shape,
-                &[],
-                sel.startp,
-                sel.countp,
-                sel.stridep,
-                sel.use_slice,
-                false,
-            )?
-        };
-        if sel.total_elems == 0 {
-            return Ok(NC_NOERR);
-        }
-        if out.is_null() {
-            return Err(NC_EINVAL);
-        }
-        check_slice_byte_len::<Dst>(sel.total_elems)?;
-        // SAFETY: caller guarantees `out` is valid and writable for `sel.total_elems` elements.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out, sel.total_elems) };
-        if var_code == expected_code {
-            match &sel.slice {
-                None => open_file
-                    .file
-                    .read_variable_into::<Dst>(&path, dst)
-                    .map_err(|e| map_reader_error(&e))?,
-                Some(slice_info) => {
-                    let arr = open_file
-                        .file
-                        .read_variable_slice::<Dst>(&path, slice_info)
-                        .map_err(|e| map_reader_error(&e))?;
-                    copy_into(arr.len(), arr.as_slice(), arr.iter().copied(), dst)?;
+        let (target, gid) = lookup_read_target(ncid)?;
+        match target {
+            ReadTarget::OpenFile(open_file) => {
+                let (var, path) = open_file.variable_meta(gid, varid)?;
+                let var_code = nc_type_code(&var.dtype);
+                if var.dtype == NcType::Char {
+                    return Err(NC_ECHAR);
                 }
+                if !matches!(
+                    var.dtype,
+                    NcType::Byte
+                        | NcType::UByte
+                        | NcType::Short
+                        | NcType::UShort
+                        | NcType::Int
+                        | NcType::UInt
+                        | NcType::Int64
+                        | NcType::UInt64
+                        | NcType::Float
+                        | NcType::Double
+                ) {
+                    return Err(NC_EBADTYPE);
+                }
+                let shape = var.shape();
+                // SAFETY: validated inside `resolve_selection`.
+                let sel = unsafe {
+                    resolve_selection(
+                        &shape,
+                        &[],
+                        sel.startp,
+                        sel.countp,
+                        sel.stridep,
+                        sel.use_slice,
+                        false,
+                    )?
+                };
+                if sel.total_elems == 0 {
+                    return Ok(NC_NOERR);
+                }
+                if out.is_null() {
+                    return Err(NC_EINVAL);
+                }
+                check_slice_byte_len::<Dst>(sel.total_elems)?;
+                // SAFETY: caller guarantees `out` is valid and writable for `sel.total_elems` elements.
+                let dst = unsafe { std::slice::from_raw_parts_mut(out, sel.total_elems) };
+                if var_code == expected_code {
+                    match &sel.slice {
+                        None => open_file
+                            .file
+                            .read_variable_into::<Dst>(&path, dst)
+                            .map_err(|e| map_reader_error(&e))?,
+                        Some(slice_info) => {
+                            let arr = open_file
+                                .file
+                                .read_variable_slice::<Dst>(&path, slice_info)
+                                .map_err(|e| map_reader_error(&e))?;
+                            copy_into(arr.len(), arr.as_slice(), arr.iter().copied(), dst)?;
+                        }
+                    }
+                    return Ok(NC_NOERR);
+                }
+                let range_err = match &var.dtype {
+                    NcType::Byte => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_i8,
+                    )?,
+                    NcType::UByte => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_u8,
+                    )?,
+                    NcType::Short => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_i16,
+                    )?,
+                    NcType::UShort => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_u16,
+                    )?,
+                    NcType::Int => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_i32,
+                    )?,
+                    NcType::UInt => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_u32,
+                    )?,
+                    NcType::Int64 => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_i64,
+                    )?,
+                    NcType::UInt64 => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_u64,
+                    )?,
+                    NcType::Float => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_f32,
+                    )?,
+                    NcType::Double => read_convert_typed(
+                        &open_file.file,
+                        &path,
+                        sel.slice.as_ref(),
+                        dst,
+                        Dst::cast_from_f64,
+                    )?,
+                    _ => return Err(NC_EBADTYPE),
+                };
+                Ok(if range_err { NC_ERANGE } else { NC_NOERR })
             }
-            return Ok(NC_NOERR);
+            ReadTarget::ClassicEdit(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let (var_name, dtype, shape) = {
+                    let var = guard.find_var(varid)?;
+                    let (shape, _) = guard.var_shape_and_unlim(varid)?;
+                    (var.name.clone(), var.dtype.clone(), shape)
+                };
+                if dtype == NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                let elem_bytes = dtype.size().map_err(|_| NC_EBADTYPE)?;
+                let var_code = nc_type_code(&dtype);
+                // SAFETY: validated inside `resolve_selection`.
+                let sel = unsafe {
+                    resolve_selection(
+                        &shape,
+                        &[],
+                        sel.startp,
+                        sel.countp,
+                        sel.stridep,
+                        sel.use_slice,
+                        false,
+                    )?
+                };
+                if sel.total_elems == 0 {
+                    return Ok(NC_NOERR);
+                }
+                if out.is_null() {
+                    return Err(NC_EINVAL);
+                }
+                check_slice_byte_len::<Dst>(sel.total_elems)?;
+                let ed = guard.editor_mut()?;
+                let be_bytes = read_classic_edit_be_bytes(
+                    &ClassicEditSession { editor: None },
+                    ed,
+                    &var_name,
+                    &shape,
+                    sel.slice.as_ref(),
+                    elem_bytes,
+                    sel.total_elems,
+                )?;
+                // SAFETY: caller guarantees `out` holds `sel.total_elems` writable items.
+                let dst = unsafe { std::slice::from_raw_parts_mut(out, sel.total_elems) };
+                let range_err = convert_be_bytes_to_dst(&dtype, &be_bytes, dst)?;
+                let report_range = range_err && var_code != expected_code;
+                Ok(if report_range { NC_ERANGE } else { NC_NOERR })
+            }
         }
-        let range_err = match &var.dtype {
-            NcType::Byte => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_i8,
-            )?,
-            NcType::UByte => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_u8,
-            )?,
-            NcType::Short => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_i16,
-            )?,
-            NcType::UShort => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_u16,
-            )?,
-            NcType::Int => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_i32,
-            )?,
-            NcType::UInt => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_u32,
-            )?,
-            NcType::Int64 => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_i64,
-            )?,
-            NcType::UInt64 => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_u64,
-            )?,
-            NcType::Float => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_f32,
-            )?,
-            NcType::Double => read_convert_typed(
-                &open_file.file,
-                &path,
-                sel.slice.as_ref(),
-                dst,
-                Dst::cast_from_f64,
-            )?,
-            _ => return Err(NC_EBADTYPE),
-        };
-        Ok(if range_err { NC_ERANGE } else { NC_NOERR })
     })
 }
 
@@ -432,27 +626,48 @@ unsafe fn read_att_numeric<Dst: NcCastFrom>(
     out: *mut Dst,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_read_handle(ncid)?;
+        let (target, gid) = lookup_read_target(ncid)?;
         // SAFETY: validated non-NULL inside `read_c_str`.
         let att_name = unsafe { read_c_str(name)? };
-        let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
-        let (_, len) = crate::inquiry::attr_type_and_len(&attr.value);
-        if len == 0 {
-            return match &attr.value {
-                NcAttrValue::Chars(_) => Err(NC_ECHAR),
-                NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. } => Err(NC_EBADTYPE),
-                _ => Ok(NC_NOERR),
-            };
+        match target {
+            ReadTarget::OpenFile(open_file) => {
+                let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
+                // SAFETY: forwarded from caller.
+                unsafe { read_att_numeric_from_attr(attr, out) }
+            }
+            ReadTarget::ClassicEdit(session) => {
+                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, attr) = guard.find_attr_by_name(varid, att_name)?;
+                // SAFETY: forwarded from caller.
+                unsafe { read_att_numeric_from_attr(attr, out) }
+            }
         }
-        if out.is_null() {
-            return Err(NC_EINVAL);
-        }
-        check_slice_byte_len::<Dst>(len)?;
-        // SAFETY: caller guarantees `out` is writable for `len` elements of `Dst`.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out, len) };
-        let range_err = convert_attr_numeric(&attr.value, dst)?;
-        Ok(if range_err { NC_ERANGE } else { NC_NOERR })
     })
+}
+
+/// # Safety
+///
+/// When `len > 0`, `out` must be writable for `len` elements of `Dst`.
+unsafe fn read_att_numeric_from_attr<Dst: NcCastFrom>(
+    attr: &netcdf_core::NcAttribute,
+    out: *mut Dst,
+) -> Result<c_int, c_int> {
+    let (_, len) = crate::inquiry::attr_type_and_len(&attr.value);
+    if len == 0 {
+        return match &attr.value {
+            NcAttrValue::Chars(_) => Err(NC_ECHAR),
+            NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. } => Err(NC_EBADTYPE),
+            _ => Ok(NC_NOERR),
+        };
+    }
+    if out.is_null() {
+        return Err(NC_EINVAL);
+    }
+    check_slice_byte_len::<Dst>(len)?;
+    // SAFETY: caller guarantees `out` is writable for `len` elements of `Dst`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    let range_err = convert_attr_numeric(&attr.value, dst)?;
+    Ok(if range_err { NC_ERANGE } else { NC_NOERR })
 }
 
 macro_rules! define_numeric_read_fns {
@@ -648,40 +863,90 @@ define_numeric_read_fns!(
 /// Pointer arguments follow the `<netcdf.h>` `nc_get_vars_text` contract.
 unsafe fn read_var_text(ncid: c_int, varid: c_int, sel: ReadSel, tp: *mut c_char) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_read_handle(ncid)?;
-        let (var, path) = open_file.variable_meta(gid, varid)?;
-        if var.dtype != NcType::Char {
-            return Err(NC_ECHAR);
+        let (target, gid) = lookup_read_target(ncid)?;
+        match target {
+            ReadTarget::OpenFile(open_file) => {
+                let (var, path) = open_file.variable_meta(gid, varid)?;
+                if var.dtype != NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                let shape = var.shape();
+                // SAFETY: validated inside `resolve_selection`.
+                let sel = unsafe {
+                    resolve_selection(
+                        &shape,
+                        &[],
+                        sel.startp,
+                        sel.countp,
+                        sel.stridep,
+                        sel.use_slice,
+                        false,
+                    )?
+                };
+                if sel.total_elems == 0 {
+                    return Ok(NC_NOERR);
+                }
+                if tp.is_null() {
+                    return Err(NC_EINVAL);
+                }
+                let arr = match &sel.slice {
+                    None => open_file.file.read_char_bytes(&path),
+                    Some(slice_info) => open_file.file.read_char_slice(&path, slice_info),
+                }
+                .map_err(|e| map_reader_error(&e))?;
+                check_slice_byte_len::<u8>(sel.total_elems)?;
+                // SAFETY: caller guarantees `tp` is writable for `sel.total_elems` bytes.
+                let dst =
+                    unsafe { std::slice::from_raw_parts_mut(tp.cast::<u8>(), sel.total_elems) };
+                copy_into(arr.len(), arr.as_slice(), arr.iter().copied(), dst)?;
+                Ok(NC_NOERR)
+            }
+            ReadTarget::ClassicEdit(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let (var_name, dtype, shape) = {
+                    let var = guard.find_var(varid)?;
+                    let (shape, _) = guard.var_shape_and_unlim(varid)?;
+                    (var.name.clone(), var.dtype.clone(), shape)
+                };
+                if dtype != NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                // SAFETY: validated inside `resolve_selection`.
+                let sel = unsafe {
+                    resolve_selection(
+                        &shape,
+                        &[],
+                        sel.startp,
+                        sel.countp,
+                        sel.stridep,
+                        sel.use_slice,
+                        false,
+                    )?
+                };
+                if sel.total_elems == 0 {
+                    return Ok(NC_NOERR);
+                }
+                if tp.is_null() {
+                    return Err(NC_EINVAL);
+                }
+                check_slice_byte_len::<u8>(sel.total_elems)?;
+                let ed = guard.editor_mut()?;
+                let be_bytes = read_classic_edit_be_bytes(
+                    &ClassicEditSession { editor: None },
+                    ed,
+                    &var_name,
+                    &shape,
+                    sel.slice.as_ref(),
+                    1,
+                    sel.total_elems,
+                )?;
+                // SAFETY: caller guarantees `tp` is writable for `sel.total_elems` bytes.
+                let dst =
+                    unsafe { std::slice::from_raw_parts_mut(tp.cast::<u8>(), sel.total_elems) };
+                dst.copy_from_slice(&be_bytes);
+                Ok(NC_NOERR)
+            }
         }
-        let shape = var.shape();
-        // SAFETY: validated inside `resolve_selection`.
-        let sel = unsafe {
-            resolve_selection(
-                &shape,
-                &[],
-                sel.startp,
-                sel.countp,
-                sel.stridep,
-                sel.use_slice,
-                false,
-            )?
-        };
-        if sel.total_elems == 0 {
-            return Ok(NC_NOERR);
-        }
-        if tp.is_null() {
-            return Err(NC_EINVAL);
-        }
-        let arr = match &sel.slice {
-            None => open_file.file.read_char_bytes(&path),
-            Some(slice_info) => open_file.file.read_char_slice(&path, slice_info),
-        }
-        .map_err(|e| map_reader_error(&e))?;
-        check_slice_byte_len::<u8>(sel.total_elems)?;
-        // SAFETY: caller guarantees `tp` is writable for `sel.total_elems` bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(tp.cast::<u8>(), sel.total_elems) };
-        copy_into(arr.len(), arr.as_slice(), arr.iter().copied(), dst)?;
-        Ok(NC_NOERR)
     })
 }
 
@@ -780,24 +1045,45 @@ pub unsafe extern "C" fn nc_get_att_text(
     tp: *mut c_char,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_read_handle(ncid)?;
+        let (target, gid) = lookup_read_target(ncid)?;
         // SAFETY: validated non-NULL inside `read_c_str`.
         let att_name = unsafe { read_c_str(name)? };
-        let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
-        let NcAttrValue::Chars(text) = &attr.value else {
-            return Err(NC_ECHAR);
-        };
-        let bytes = text.as_bytes();
-        if bytes.is_empty() {
-            return Ok(NC_NOERR);
+        match target {
+            ReadTarget::OpenFile(open_file) => {
+                let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
+                let NcAttrValue::Chars(text) = &attr.value else {
+                    return Err(NC_ECHAR);
+                };
+                // SAFETY: forwarded from caller.
+                unsafe { copy_att_text(text, tp) }
+            }
+            ReadTarget::ClassicEdit(session) => {
+                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, attr) = guard.find_attr_by_name(varid, att_name)?;
+                let NcAttrValue::Chars(text) = &attr.value else {
+                    return Err(NC_ECHAR);
+                };
+                // SAFETY: forwarded from caller.
+                unsafe { copy_att_text(text, tp) }
+            }
         }
-        if tp.is_null() {
-            return Err(NC_EINVAL);
-        }
-        // SAFETY: caller guarantees `tp` holds at least `bytes.len()` writable bytes.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), tp, bytes.len()) };
-        Ok(NC_NOERR)
     })
+}
+
+/// # Safety
+///
+/// When `text` is non-empty, `tp` must hold `text.len()` writable bytes.
+unsafe fn copy_att_text(text: &str, tp: *mut c_char) -> Result<c_int, c_int> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Ok(NC_NOERR);
+    }
+    if tp.is_null() {
+        return Err(NC_EINVAL);
+    }
+    // SAFETY: caller guarantees `tp` holds at least `bytes.len()` writable bytes.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), tp, bytes.len()) };
+    Ok(NC_NOERR)
 }
 
 /// Shared `NC_STRING` variable reader allocating C strings freed by `nc_free_string`.
@@ -807,7 +1093,19 @@ pub unsafe extern "C" fn nc_get_att_text(
 /// Pointer arguments follow the `<netcdf.h>` `nc_get_vars_string` contract.
 unsafe fn read_var_string(ncid: c_int, varid: c_int, sel: ReadSel, ip: *mut *mut c_char) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_read_handle(ncid)?;
+        let (target, gid) = lookup_read_target(ncid)?;
+        let open_file = match target {
+            ReadTarget::OpenFile(open_file) => open_file,
+            ReadTarget::ClassicEdit(session) => {
+                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let var = guard.find_var(varid)?;
+                return Err(if var.dtype == NcType::Char {
+                    NC_ECHAR
+                } else {
+                    NC_EBADTYPE
+                });
+            }
+        };
         let (var, path) = open_file.variable_meta(gid, varid)?;
         if var.dtype == NcType::Char {
             return Err(NC_ECHAR);
@@ -949,14 +1247,26 @@ pub unsafe extern "C" fn nc_get_att_string(
     ip: *mut *mut c_char,
 ) -> c_int {
     ffi_guard(|| {
-        let (open_file, gid) = lookup_read_handle(ncid)?;
+        let (target, gid) = lookup_read_target(ncid)?;
         // SAFETY: validated non-NULL inside `read_c_str`.
         let att_name = unsafe { read_c_str(name)? };
-        let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
-        let items: Vec<Vec<u8>> = match &attr.value {
-            NcAttrValue::Strings(v) => v.iter().map(|s| s.as_bytes().to_vec()).collect(),
-            NcAttrValue::Chars(_) => return Err(NC_ECHAR),
-            _ => return Err(NC_EBADTYPE),
+        let items: Vec<Vec<u8>> = match target {
+            ReadTarget::OpenFile(open_file) => {
+                let (_, attr) = open_file.find_attr_by_name(gid, varid, att_name)?;
+                match &attr.value {
+                    NcAttrValue::Strings(v) => v.iter().map(|s| s.as_bytes().to_vec()).collect(),
+                    NcAttrValue::Chars(_) => return Err(NC_ECHAR),
+                    _ => return Err(NC_EBADTYPE),
+                }
+            }
+            ReadTarget::ClassicEdit(session) => {
+                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, attr) = guard.find_attr_by_name(varid, att_name)?;
+                match &attr.value {
+                    NcAttrValue::Chars(_) => return Err(NC_ECHAR),
+                    _ => return Err(NC_EBADTYPE),
+                }
+            }
         };
         if items.is_empty() {
             return Ok(NC_NOERR);

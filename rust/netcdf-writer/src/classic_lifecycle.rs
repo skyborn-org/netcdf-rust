@@ -19,10 +19,11 @@ use netcdf_core::{
 };
 
 use crate::{
-    checked_add, checked_mul_u64, default_classic_fill_bytes, encode_attr_value,
-    encode_classic_attr_iter, encode_classic_var_entry, pad4_u64, require_cdf1_offset, require_u32,
-    write_count, write_name, write_zero_padding, Error, LayoutHints, NcFileBuilder, NcWriteOptions,
-    Result, ABSENT, NC_ATTRIBUTE, NC_DIMENSION, NC_VARIABLE,
+    checked_add, checked_mul_u64, checked_mul_usize, checked_shape_elements,
+    default_classic_fill_bytes, encode_attr_value, encode_classic_var_entry_raw, pad4_u64,
+    require_cdf1_offset, require_u32, require_usize, row_major_strides, write_classic_raw_attr,
+    write_count, write_raw_name, write_zero_padding, Error, LayoutHints, NcFileBuilder,
+    NcWriteOptions, RawAttrBytesEntry, Result, ABSENT, NC_ATTRIBUTE, NC_DIMENSION, NC_VARIABLE,
 };
 
 /// Default chunk size (4 MiB) used when a Classic metadata rewrite must stream
@@ -110,6 +111,7 @@ pub struct ClassicVarEntry {
     pub record_slab_len: u64,
     pub layout_vsize: u64,
     pub fixed_data_len: u64,
+    raw_name: Vec<u8>,
     name_offset: u64,
     name_padded_len: usize,
 }
@@ -148,6 +150,7 @@ pub struct ClassicEditOutcome {
 #[derive(Debug, Clone)]
 struct DimEntry {
     name: String,
+    raw_name: Vec<u8>,
     size: u64,
     is_unlimited: bool,
     name_offset: u64,
@@ -157,6 +160,8 @@ struct DimEntry {
 #[derive(Debug, Clone)]
 struct AttrEntry {
     attr: NcAttribute,
+    raw_name: Vec<u8>,
+    raw_char_bytes: Option<Vec<u8>>,
     name_offset: u64,
     name_padded_len: usize,
 }
@@ -169,6 +174,7 @@ struct ParsedClassicHeader {
     global_attrs: Vec<AttrEntry>,
     vars: Vec<ClassicVarEntry>,
     var_attr_spans: Vec<Vec<(u64, usize)>>,
+    var_attr_raw: Vec<Vec<RawAttrBytesEntry>>,
     header_len: u64,
     data_start: u64,
     record_start: Option<u64>,
@@ -450,6 +456,22 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         self.header.dims.iter().map(|d| d.name.as_str()).collect()
     }
 
+    /// Return `(name, current_size, is_unlimited)` for every dimension.
+    pub fn dimensions(&self) -> Vec<(&str, u64, bool)> {
+        let numrecs = self.header.numrecs;
+        self.header
+            .dims
+            .iter()
+            .map(|d| {
+                (
+                    d.name.as_str(),
+                    if d.is_unlimited { numrecs } else { d.size },
+                    d.is_unlimited,
+                )
+            })
+            .collect()
+    }
+
     pub fn global_attributes(&self) -> Vec<&NcAttribute> {
         self.header.global_attrs.iter().map(|a| &a.attr).collect()
     }
@@ -515,10 +537,15 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                     .iter_mut()
                     .find(|a| a.attr.name == attr.name)
                 {
+                    slot.raw_name = attr.name.as_bytes().to_vec();
+                    slot.raw_char_bytes = None;
                     slot.attr = attr;
                 } else {
+                    let raw_name = attr.name.as_bytes().to_vec();
                     self.header.global_attrs.push(AttrEntry {
                         attr,
+                        raw_name,
+                        raw_char_bytes: None,
                         name_offset: 0,
                         name_padded_len: 0,
                     });
@@ -526,12 +553,19 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
             }
             Some(vname) => {
                 let vidx = self.find_var_index(vname)?;
+                let raw_name = attr.name.as_bytes().to_vec();
                 let attrs = &mut self.header.vars[vidx].attributes;
-                if let Some(slot) = attrs.iter_mut().find(|a| a.name == attr.name) {
+                if let Some((apos, slot)) = attrs
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, a)| a.name == attr.name)
+                {
                     *slot = attr;
+                    self.header.var_attr_raw[vidx][apos] = (raw_name, None);
                 } else {
                     attrs.push(attr);
                     self.header.var_attr_spans[vidx].push((0, 0));
+                    self.header.var_attr_raw[vidx].push((raw_name, None));
                 }
             }
         }
@@ -578,6 +612,9 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                 if pos < self.header.var_attr_spans[vidx].len() {
                     self.header.var_attr_spans[vidx].remove(pos);
                 }
+                if pos < self.header.var_attr_raw[vidx].len() {
+                    self.header.var_attr_raw[vidx].remove(pos);
+                }
                 true
             }
         };
@@ -619,6 +656,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         let padded_len = self.header.dims[idx].name_padded_len;
         let prev_header = self.header.clone();
         self.header.dims[idx].name = new_name.to_string();
+        self.header.dims[idx].raw_name = new_name.as_bytes().to_vec();
         match self.finish_rename_edit(offset, padded_len, new_name) {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
@@ -649,6 +687,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         let padded_len = self.header.vars[idx].name_padded_len;
         let prev_header = self.header.clone();
         self.header.vars[idx].name = new_name.to_string();
+        self.header.vars[idx].raw_name = new_name.as_bytes().to_vec();
         match self.finish_rename_edit(offset, padded_len, new_name) {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
@@ -692,6 +731,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                         Error::InvalidDefinition(format!("global attribute '{old_name}' not found"))
                     })?;
                 self.header.global_attrs[idx].attr.name = new_name.to_string();
+                self.header.global_attrs[idx].raw_name = new_name.as_bytes().to_vec();
                 (
                     self.header.global_attrs[idx].name_offset,
                     self.header.global_attrs[idx].name_padded_len,
@@ -718,6 +758,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                         ))
                     })?;
                 self.header.vars[vidx].attributes[aidx].name = new_name.to_string();
+                self.header.var_attr_raw[vidx][aidx].0 = new_name.as_bytes().to_vec();
                 self.header.var_attr_spans[vidx][aidx]
             }
         };
@@ -841,6 +882,193 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         Ok(new_numrecs)
     }
 
+    /// Read a contiguous slice `[origin, origin + shape)` of big-endian wire bytes
+    /// for variable `var_name`.
+    pub fn read_variable_be_bytes(
+        &mut self,
+        var_name: &str,
+        origin: &[u64],
+        shape: &[u64],
+    ) -> Result<Vec<u8>> {
+        if self.define_mode {
+            return Err(Error::InvalidDefinition(
+                "cannot read variable bytes while in define mode; call enddef() first".into(),
+            ));
+        }
+        let vidx = self.find_var_index(var_name)?;
+        let var = self.header.vars[vidx].clone();
+        let full_shape: Vec<u64> = var
+            .dim_ids
+            .iter()
+            .map(|&id| {
+                let d = &self.header.dims[id];
+                if d.is_unlimited {
+                    self.header.numrecs
+                } else {
+                    d.size
+                }
+            })
+            .collect();
+        validate_slice_bounds(var_name, &full_shape, origin, shape, false)?;
+        let total_elems = require_usize(
+            checked_shape_elements(shape, "classic read slice elems")?,
+            "classic read slice elems",
+        )?;
+        let elem_size = var.dtype.size().map_err(Error::Core)?;
+        let total_bytes = checked_mul_usize(total_elems, elem_size, "classic read slice bytes")?;
+        if total_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; total_bytes];
+        let elem_u64 = elem_size as u64;
+        let record_stride = self.header.record_size;
+        let sink = self.sink_mut()?;
+        if var.dim_ids.is_empty() {
+            sink.seek(SeekFrom::Start(var.begin))?;
+            sink.read_exact(&mut out)?;
+            return Ok(out);
+        }
+        if var.is_record {
+            let rec_elems = require_usize(
+                checked_shape_elements(&shape[1..], "classic read rec slab elems")?,
+                "classic read rec slab elems",
+            )?;
+            let rec_bytes = checked_mul_usize(rec_elems, elem_size, "classic read rec slab bytes")?;
+            for r in 0..shape[0] {
+                let rec_addr = checked_add(
+                    var.begin,
+                    checked_mul_u64(origin[0] + r, record_stride, "classic read rec off")?,
+                    "classic read rec addr",
+                )?;
+                let dst_off = require_usize(r, "record index")?.saturating_mul(rec_bytes);
+                read_strided_rows_be(
+                    sink,
+                    rec_addr,
+                    &full_shape[1..],
+                    &origin[1..],
+                    &shape[1..],
+                    elem_u64,
+                    elem_size,
+                    &mut out[dst_off..dst_off + rec_bytes],
+                )?;
+            }
+        } else {
+            read_strided_rows_be(
+                sink,
+                var.begin,
+                &full_shape,
+                origin,
+                shape,
+                elem_u64,
+                elem_size,
+                &mut out,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Write a contiguous slice `[origin, origin + shape)` of big-endian wire bytes
+    /// into variable `var_name`, extending `numrecs` and fill-padding unwritten
+    /// sibling record slots when writing beyond existing records.
+    pub fn write_variable_be_bytes(
+        &mut self,
+        var_name: &str,
+        origin: &[u64],
+        shape: &[u64],
+        big_endian_bytes: &[u8],
+    ) -> Result<()> {
+        if self.define_mode {
+            return Err(Error::InvalidDefinition(
+                "cannot write variable bytes while in define mode; call enddef() first".into(),
+            ));
+        }
+        let vidx = self.find_var_index(var_name)?;
+        let var = self.header.vars[vidx].clone();
+        let full_shape: Vec<u64> = var
+            .dim_ids
+            .iter()
+            .map(|&id| {
+                let d = &self.header.dims[id];
+                if d.is_unlimited {
+                    self.header.numrecs
+                } else {
+                    d.size
+                }
+            })
+            .collect();
+        validate_slice_bounds(var_name, &full_shape, origin, shape, var.is_record)?;
+        let total_elems = require_usize(
+            checked_shape_elements(shape, "classic write slice elems")?,
+            "classic write slice elems",
+        )?;
+        let elem_size = var.dtype.size().map_err(Error::Core)?;
+        let expected_bytes =
+            checked_mul_usize(total_elems, elem_size, "classic write slice bytes")?;
+        if big_endian_bytes.len() != expected_bytes {
+            return Err(Error::DataLengthMismatch {
+                expected: expected_bytes,
+                actual: big_endian_bytes.len(),
+            });
+        }
+        if expected_bytes == 0 {
+            return Ok(());
+        }
+        let elem_u64 = elem_size as u64;
+        if var.dim_ids.is_empty() {
+            let sink = self.sink_mut()?;
+            sink.seek(SeekFrom::Start(var.begin))?;
+            sink.write_all(big_endian_bytes)?;
+            self.file_len = self.file_len.max(var.begin + expected_bytes as u64);
+            return Ok(());
+        }
+        if var.is_record {
+            let rec_end = checked_add(origin[0], shape[0], "classic write rec end")?;
+            if rec_end > self.header.numrecs {
+                let extra = rec_end - self.header.numrecs;
+                self.append_records(extra, &[])?;
+            }
+            let rec_elems = require_usize(
+                checked_shape_elements(&shape[1..], "classic write rec slab elems")?,
+                "classic write rec slab elems",
+            )?;
+            let rec_bytes =
+                checked_mul_usize(rec_elems, elem_size, "classic write rec slab bytes")?;
+            let record_stride = self.header.record_size;
+            let sink = self.sink_mut()?;
+            for r in 0..shape[0] {
+                let rec_addr = checked_add(
+                    var.begin,
+                    checked_mul_u64(origin[0] + r, record_stride, "classic write rec off")?,
+                    "classic write rec addr",
+                )?;
+                let src_off = require_usize(r, "record index")?.saturating_mul(rec_bytes);
+                write_strided_rows_be(
+                    sink,
+                    rec_addr,
+                    &full_shape[1..],
+                    &origin[1..],
+                    &shape[1..],
+                    elem_u64,
+                    elem_size,
+                    &big_endian_bytes[src_off..src_off + rec_bytes],
+                )?;
+            }
+        } else {
+            let sink = self.sink_mut()?;
+            write_strided_rows_be(
+                sink,
+                var.begin,
+                &full_shape,
+                origin,
+                shape,
+                elem_u64,
+                elem_size,
+                big_endian_bytes,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Flush buffered writes (and call `sync_all` on disk-backed files).
     pub fn sync(&mut self) -> Result<()> {
         if self.dirty_header && !self.define_mode {
@@ -906,7 +1134,7 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
             return Ok(self.noop_outcome());
         }
         let mut encoded = Vec::new();
-        write_name(&mut encoded, self.header.format, new_name)?;
+        write_raw_name(&mut encoded, self.header.format, new_name.as_bytes())?;
         if !self.dirty_header && name_offset > 0 && encoded.len() == old_padded_len {
             // Exact-width in-place patch touching only the renamed field bytes.
             let sink = self.sink_mut()?;
@@ -1315,7 +1543,7 @@ fn encode_parsed_header(header: &ParsedClassicHeader, format: NcFormat) -> Resul
         out.extend_from_slice(&NC_DIMENSION.to_be_bytes());
         write_count(&mut out, format, header.dims.len() as u64)?;
         for dim in &header.dims {
-            write_name(&mut out, format, &dim.name)?;
+            write_raw_name(&mut out, format, &dim.raw_name)?;
             write_count(
                 &mut out,
                 format,
@@ -1323,25 +1551,37 @@ fn encode_parsed_header(header: &ParsedClassicHeader, format: NcFormat) -> Resul
             )?;
         }
     }
-    encode_classic_attr_iter(
-        &mut out,
-        format,
-        header.global_attrs.iter().map(|a| &a.attr),
-        header.global_attrs.len(),
-    )?;
+    if header.global_attrs.is_empty() {
+        out.extend_from_slice(&ABSENT.to_be_bytes());
+        write_count(&mut out, format, 0)?;
+    } else {
+        out.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
+        write_count(&mut out, format, header.global_attrs.len() as u64)?;
+        for attr in &header.global_attrs {
+            write_classic_raw_attr(
+                &mut out,
+                format,
+                &attr.raw_name,
+                attr.raw_char_bytes.as_deref(),
+                &attr.attr.value,
+            )?;
+        }
+    }
     if header.vars.is_empty() {
         out.extend_from_slice(&ABSENT.to_be_bytes());
         write_count(&mut out, format, 0)?;
     } else {
         out.extend_from_slice(&NC_VARIABLE.to_be_bytes());
         write_count(&mut out, format, header.vars.len() as u64)?;
-        for var in &header.vars {
-            encode_classic_var_entry(
+        for (vidx, var) in header.vars.iter().enumerate() {
+            let raw_attrs = header.var_attr_raw.get(vidx).map(Vec::as_slice);
+            encode_classic_var_entry_raw(
                 &mut out,
                 format,
-                &var.name,
+                &var.raw_name,
                 var.dim_ids.iter().map(|&d| d as u64),
                 &var.attributes,
+                raw_attrs,
                 &var.dtype,
                 var.vsize,
                 var.begin,
@@ -1467,7 +1707,7 @@ impl<'a> HeaderCursor<'a> {
 
     fn read_name_with_span(
         &mut self,
-    ) -> std::result::Result<(String, u64, usize), ClassicHeaderError> {
+    ) -> std::result::Result<(String, Vec<u8>, u64, usize), ClassicHeaderError> {
         let start = self.pos as u64;
         let len_u64 = self.read_count()?;
         let len = usize::try_from(len_u64).map_err(|_| {
@@ -1481,12 +1721,8 @@ impl<'a> HeaderCursor<'a> {
             let _ = self.take(pad)?;
         }
         let span = (self.pos as u64) - start;
-        let name = String::from_utf8(raw.to_vec()).map_err(|_| {
-            ClassicHeaderError::Fatal(Error::InvalidDefinition(
-                "classic name is not valid UTF-8".into(),
-            ))
-        })?;
-        Ok((name, start, span as usize))
+        let name = decode_classic_bytes_lossless(raw);
+        Ok((name, raw.to_vec(), start, span as usize))
     }
 }
 
@@ -1565,10 +1801,11 @@ fn parse_classic_header_from_slice_typed(
             ));
         }
         for _ in 0..dim_count {
-            let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
+            let (name, raw_name, name_offset, name_padded_len) = cur.read_name_with_span()?;
             let size = cur.read_count()?;
             dims.push(DimEntry {
                 name,
+                raw_name,
                 size,
                 is_unlimited: size == 0,
                 name_offset,
@@ -1587,6 +1824,7 @@ fn parse_classic_header_from_slice_typed(
     let var_count = cur.read_count()?;
     let mut vars = Vec::new();
     let mut var_attr_spans = Vec::new();
+    let mut var_attr_raw = Vec::new();
     if var_tag == NC_VARIABLE {
         let min_var_entry_bytes = match format {
             NcFormat::Cdf5 => 48u64,
@@ -1600,7 +1838,7 @@ fn parse_classic_header_from_slice_typed(
             ));
         }
         for _ in 0..var_count {
-            let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
+            let (name, raw_name, name_offset, name_padded_len) = cur.read_name_with_span()?;
             let ndims = cur.read_count()?;
             let dim_id_width = match format {
                 NcFormat::Cdf5 => 8u64,
@@ -1623,9 +1861,11 @@ fn parse_classic_header_from_slice_typed(
             let attr_entries = parse_classic_attrs(&mut cur, format)?;
             let mut attributes = Vec::with_capacity(attr_entries.len());
             let mut spans = Vec::with_capacity(attr_entries.len());
+            let mut raws = Vec::with_capacity(attr_entries.len());
             for ae in attr_entries {
                 attributes.push(ae.attr);
                 spans.push((ae.name_offset, ae.name_padded_len));
+                raws.push((ae.raw_name, ae.raw_char_bytes));
             }
             let type_code = cur.read_u32()?;
             let dtype = classic_code_to_type(type_code, format)?;
@@ -1663,10 +1903,12 @@ fn parse_classic_header_from_slice_typed(
                 record_slab_len: if is_record { raw_bytes } else { 0 },
                 layout_vsize: padded,
                 fixed_data_len: if is_record { 0 } else { raw_bytes },
+                raw_name,
                 name_offset,
                 name_padded_len,
             });
             var_attr_spans.push(spans);
+            var_attr_raw.push(raws);
         }
     } else if var_tag != ABSENT {
         return Err(ClassicHeaderError::Fatal(Error::InvalidDefinition(
@@ -1712,6 +1954,7 @@ fn parse_classic_header_from_slice_typed(
         global_attrs,
         vars,
         var_attr_spans,
+        var_attr_raw,
         header_len,
         data_start,
         record_start,
@@ -1745,7 +1988,7 @@ fn parse_classic_attrs(
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let (name, name_offset, name_padded_len) = cur.read_name_with_span()?;
+        let (name, raw_name, name_offset, name_padded_len) = cur.read_name_with_span()?;
         let code = cur.read_u32()?;
         let dtype = classic_code_to_type(code, format)?;
         let nvalues = usize::try_from(cur.read_count()?).map_err(|_| {
@@ -1768,6 +2011,8 @@ fn parse_classic_attrs(
         let value = decode_classic_attr_value(&dtype, raw)?;
         out.push(AttrEntry {
             attr: NcAttribute { name, value },
+            raw_name,
+            raw_char_bytes: (dtype == NcType::Char).then(|| raw.to_vec()),
             name_offset,
             name_padded_len,
         });
@@ -1794,15 +2039,23 @@ fn classic_code_to_type(code: u32, format: NcFormat) -> Result<NcType> {
     }
 }
 
+fn decode_classic_bytes_lossless(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => raw.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+fn trim_trailing_nuls(raw: &[u8]) -> &[u8] {
+    let end = raw.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+    &raw[..end]
+}
+
 fn decode_classic_attr_value(dtype: &NcType, raw: &[u8]) -> Result<NcAttrValue> {
     Ok(match dtype {
         NcType::Byte => NcAttrValue::Bytes(raw.iter().map(|&b| b as i8).collect()),
         NcType::UByte => NcAttrValue::UBytes(raw.to_vec()),
-        NcType::Char => {
-            NcAttrValue::Chars(String::from_utf8(raw.to_vec()).map_err(|_| {
-                Error::InvalidDefinition("classic char attr not valid UTF-8".into())
-            })?)
-        }
+        NcType::Char => NcAttrValue::Chars(decode_classic_bytes_lossless(trim_trailing_nuls(raw))),
         NcType::Short => NcAttrValue::Shorts(
             raw.chunks_exact(2)
                 .map(|c| i16::from_be_bytes([c[0], c[1]]))
@@ -1849,6 +2102,147 @@ fn decode_classic_attr_value(dtype: &NcType, raw: &[u8]) -> Result<NcAttrValue> 
             )))
         }
     })
+}
+
+fn validate_slice_bounds(
+    var_name: &str,
+    full_shape: &[u64],
+    origin: &[u64],
+    shape: &[u64],
+    allow_axis0_grow: bool,
+) -> Result<()> {
+    if origin.len() != full_shape.len() || shape.len() != full_shape.len() {
+        return Err(Error::InvalidDefinition(format!(
+            "variable '{var_name}' rank mismatch: expected {}, got {}",
+            full_shape.len(),
+            origin.len()
+        )));
+    }
+    for d in 0..full_shape.len() {
+        let end = checked_add(origin[d], shape[d], "classic slice end")?;
+        if !(allow_axis0_grow && d == 0) && end > full_shape[d] {
+            return Err(Error::InvalidDefinition(format!(
+                "variable '{var_name}' slice {origin_d}..{end} exceeds dim {d} size {}",
+                full_shape[d],
+                origin_d = origin[d]
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared classic strided row IO helper"
+)]
+fn access_strided_rows_be(
+    rank: usize,
+    base_addr: u64,
+    full_shape: &[u64],
+    origin: &[u64],
+    slab_shape: &[u64],
+    elem_u64: u64,
+    elem_size: usize,
+    mut on_row: impl FnMut(u64, usize, usize) -> Result<()>,
+) -> Result<()> {
+    if rank == 0 {
+        return on_row(base_addr, 0, elem_size);
+    }
+    let dst_strides = row_major_strides(full_shape, "classic editor dst stride")?;
+    let row_elems = require_usize(slab_shape[rank - 1], "classic editor row elems")?;
+    let row_bytes = checked_mul_usize(row_elems, elem_size, "classic editor row bytes")?;
+    let outer = require_usize(
+        checked_shape_elements(&slab_shape[..rank - 1], "classic editor outer rows")?,
+        "classic editor outer rows",
+    )?;
+    let mut coords = vec![0u64; rank - 1];
+    for row_idx in 0..outer {
+        let mut dst_elem = origin[rank - 1];
+        for d in 0..rank - 1 {
+            dst_elem = checked_add(
+                dst_elem,
+                checked_mul_u64(origin[d] + coords[d], dst_strides[d], "classic editor off")?,
+                "classic editor off",
+            )?;
+        }
+        let dst_addr = checked_add(
+            base_addr,
+            checked_mul_u64(dst_elem, elem_u64, "classic editor byte")?,
+            "classic editor addr",
+        )?;
+        let buf_off = row_idx.saturating_mul(row_bytes);
+        on_row(dst_addr, buf_off, row_bytes)?;
+        if row_idx + 1 < outer {
+            for d in (0..rank - 1).rev() {
+                coords[d] += 1;
+                if coords[d] < slab_shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared classic strided row reader"
+)]
+fn read_strided_rows_be<R: Read + Seek>(
+    src: &mut R,
+    base_addr: u64,
+    full_shape: &[u64],
+    origin: &[u64],
+    slab_shape: &[u64],
+    elem_u64: u64,
+    elem_size: usize,
+    out: &mut [u8],
+) -> Result<()> {
+    access_strided_rows_be(
+        full_shape.len(),
+        base_addr,
+        full_shape,
+        origin,
+        slab_shape,
+        elem_u64,
+        elem_size,
+        |addr, buf_off, row_bytes| {
+            src.seek(SeekFrom::Start(addr))?;
+            src.read_exact(&mut out[buf_off..buf_off + row_bytes])?;
+            Ok(())
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared classic strided row writer"
+)]
+fn write_strided_rows_be<W: Write + Seek>(
+    dst: &mut W,
+    base_addr: u64,
+    full_shape: &[u64],
+    origin: &[u64],
+    slab_shape: &[u64],
+    elem_u64: u64,
+    elem_size: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    access_strided_rows_be(
+        full_shape.len(),
+        base_addr,
+        full_shape,
+        origin,
+        slab_shape,
+        elem_u64,
+        elem_size,
+        |addr, buf_off, row_bytes| {
+            dst.seek(SeekFrom::Start(addr))?;
+            dst.write_all(&bytes[buf_off..buf_off + row_bytes])?;
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

@@ -16,9 +16,16 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use netcdf_core::{NcAttrValue, NcAttribute, NcDimension, NcGroup, NcType, NcVariable};
 use netcdf_reader::NcFile;
+#[cfg(feature = "netcdf4")]
 use netcdf_writer::{
-    replace_file_with_retry, AtomicReplacePolicy, DimensionId, NcFileBuilder, NcWriteFormat,
-    NcWriteOptions, VariableId,
+    replace_file_with_retry, AppendVariableSpec, AtomicReplacePolicy, ClassicFileEditor,
+    ClassicVarEntry, DimensionId, Nc4Appender, NcEndianness, NcFileBuilder, NcFillMode, NcFillTime,
+    NcWriteFormat, NcWriteOptions, VariableId,
+};
+#[cfg(not(feature = "netcdf4"))]
+use netcdf_writer::{
+    replace_file_with_retry, AtomicReplacePolicy, ClassicFileEditor, ClassicVarEntry, DimensionId,
+    NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId,
 };
 
 use crate::constants::{
@@ -64,6 +71,16 @@ impl OpenFile {
     /// Open a NetCDF file and index its group, dimension, variable, and attribute IDs.
     pub fn open(path: &Path) -> Result<Self, c_int> {
         let file = NcFile::open(path).map_err(|e| map_reader_error(&e))?;
+        Self::from_nc_file(file)
+    }
+
+    #[cfg(feature = "netcdf4")]
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self, c_int> {
+        let file = NcFile::from_vec(bytes).map_err(|e| map_reader_error(&e))?;
+        Self::from_nc_file(file)
+    }
+
+    fn from_nc_file(file: NcFile) -> Result<Self, c_int> {
         let root = file.root_group().map_err(|e| map_reader_error(&e))?;
         let mut dims = Vec::new();
         let mut groups = Vec::new();
@@ -559,7 +576,7 @@ impl WriteSession {
             (&mut var.attrs, &mut var.att_by_name)
         };
         if let Some(&idx) = map.get(&name) {
-            if attrs[idx].synced {
+            if attrs[idx].synced && name == "_FillValue" && varid != NC_GLOBAL {
                 if attrs[idx].attr.value == value {
                     return Ok(());
                 }
@@ -629,10 +646,10 @@ impl WriteSession {
                 .collect();
             for (idx, attr) in pending {
                 let res = if gid == 0 {
-                    self.builder.add_attribute(attr.name, attr.value)
+                    self.builder.set_attribute(attr.name, attr.value)
                 } else {
                     self.builder
-                        .add_group_attribute(path.as_str(), attr.name, attr.value)
+                        .set_group_attribute(path.as_str(), attr.name, attr.value)
                 };
                 res.map_err(|e| map_writer_error(&e))?;
                 self.groups[gid].attrs[idx].synced = true;
@@ -649,7 +666,7 @@ impl WriteSession {
                 .collect();
             for (idx, attr) in pending {
                 self.builder
-                    .add_variable_attribute(builder_id, attr.name, attr.value)
+                    .set_variable_attribute(builder_id, attr.name, attr.value)
                     .map_err(|e| map_writer_error(&e))?;
                 self.vars[vid].attrs[idx].synced = true;
             }
@@ -679,11 +696,211 @@ impl WriteSession {
     }
 }
 
+/// Live Classic (`CDF-1`/`CDF-2`/`CDF-5`) in-place read-write session opened with `NC_WRITE`.
+pub struct ClassicEditSession {
+    pub editor: Option<ClassicFileEditor<File>>,
+}
+
+impl ClassicEditSession {
+    pub fn new(editor: ClassicFileEditor<File>) -> Self {
+        Self {
+            editor: Some(editor),
+        }
+    }
+
+    pub fn editor(&self) -> Result<&ClassicFileEditor<File>, c_int> {
+        self.editor.as_ref().ok_or(NC_EBADID)
+    }
+
+    pub fn editor_mut(&mut self) -> Result<&mut ClassicFileEditor<File>, c_int> {
+        self.editor.as_mut().ok_or(NC_EBADID)
+    }
+
+    pub fn find_var(&self, varid: c_int) -> Result<&ClassicVarEntry, c_int> {
+        if varid == NC_GLOBAL {
+            return Err(crate::constants::NC_EGLOBAL);
+        }
+        let idx = usize::try_from(varid).map_err(|_| NC_ENOTVAR)?;
+        self.editor()?.variables().get(idx).ok_or(NC_ENOTVAR)
+    }
+
+    pub fn attrs_for(&self, varid: c_int) -> Result<Vec<&NcAttribute>, c_int> {
+        let ed = self.editor()?;
+        if varid == NC_GLOBAL {
+            return Ok(ed.global_attributes());
+        }
+        let idx = usize::try_from(varid).map_err(|_| NC_ENOTVAR)?;
+        let var = ed.variables().get(idx).ok_or(NC_ENOTVAR)?;
+        Ok(var.attributes.iter().collect())
+    }
+
+    pub fn find_attr_by_name(
+        &self,
+        varid: c_int,
+        name: &str,
+    ) -> Result<(usize, &NcAttribute), c_int> {
+        let attrs = self.attrs_for(varid)?;
+        attrs
+            .into_iter()
+            .enumerate()
+            .find(|(_, a)| a.name == name)
+            .ok_or(NC_ENOTATT)
+    }
+
+    pub fn var_shape_and_unlim(&self, varid: c_int) -> Result<(Vec<u64>, Vec<bool>), c_int> {
+        let ed = self.editor()?;
+        let var = self.find_var(varid)?;
+        let dims = ed.dimensions();
+        let mut shape = Vec::with_capacity(var.dim_ids.len());
+        let mut unlim = Vec::with_capacity(var.dim_ids.len());
+        for &dim_id in &var.dim_ids {
+            let (_, size, is_unlim) = dims.get(dim_id).copied().ok_or(NC_EBADID)?;
+            shape.push(size);
+            unlim.push(is_unlim);
+        }
+        Ok((shape, unlim))
+    }
+}
+
+/// Variable staged in define mode on an `NC_WRITE` NetCDF-4 session and materialized on `nc_enddef`.
+#[cfg(feature = "netcdf4")]
+pub struct PendingNc4Var {
+    pub name: String,
+    pub full_path: String,
+    pub group_id: u16,
+    pub dtype: NcType,
+    pub dim_names: Vec<String>,
+    pub dim_ids: Vec<usize>,
+    pub attrs: Vec<NcAttribute>,
+    pub chunk_shape: Option<Vec<u64>>,
+    pub shuffle: bool,
+    pub deflate_level: Option<u8>,
+    pub no_fill: bool,
+    pub fill_value: Option<NcAttrValue>,
+    pub fill_value_le: Option<Vec<u8>>,
+}
+
+/// Live NetCDF-4/HDF5 in-place read-write session opened with `NC_WRITE`.
+#[cfg(feature = "netcdf4")]
+pub struct Nc4EditSession {
+    pub appender: Option<Nc4Appender<File>>,
+    pub snapshot: Arc<OpenFile>,
+    pub in_define_mode: bool,
+    pub dirty_snapshot: bool,
+    pub pending_vars: Vec<PendingNc4Var>,
+}
+
+#[cfg(feature = "netcdf4")]
+impl Nc4EditSession {
+    pub fn new(appender: Nc4Appender<File>, snapshot: OpenFile) -> Self {
+        Self {
+            appender: Some(appender),
+            snapshot: Arc::new(snapshot),
+            in_define_mode: false,
+            dirty_snapshot: false,
+            pending_vars: Vec::new(),
+        }
+    }
+
+    pub fn appender_mut(&mut self) -> Result<&mut Nc4Appender<File>, c_int> {
+        self.appender.as_mut().ok_or(NC_EBADID)
+    }
+
+    pub fn refresh_snapshot(&mut self) -> Result<(), c_int> {
+        if !self.dirty_snapshot {
+            return Ok(());
+        }
+        let bytes = self
+            .appender_mut()?
+            .read_file_bytes()
+            .map_err(|e| map_writer_error(&e))?;
+        self.snapshot = Arc::new(OpenFile::from_vec(bytes)?);
+        self.dirty_snapshot = false;
+        Ok(())
+    }
+
+    pub fn flush_pending_vars(&mut self) -> Result<(), c_int> {
+        let pending = std::mem::take(&mut self.pending_vars);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let app = self.appender_mut()?;
+        for var in pending {
+            let spec = AppendVariableSpec {
+                name: var.full_path,
+                dim_names: var.dim_names,
+                dtype: var.dtype,
+                chunk_shape: var.chunk_shape,
+                shuffle: var.shuffle,
+                deflate_level: var.deflate_level,
+                fletcher32: false,
+                fill_mode: if var.no_fill {
+                    NcFillMode::NoFill
+                } else {
+                    NcFillMode::Fill
+                },
+                fill_time: var.no_fill.then_some(NcFillTime::Never),
+                fill_value_le: var.fill_value_le,
+                attributes: var.attrs,
+            };
+            app.add_variable_raw_le_with_options(&spec, None, &[], NcEndianness::Little)
+                .map_err(|e| map_writer_error(&e))?;
+        }
+        self.dirty_snapshot = true;
+        self.refresh_snapshot()
+    }
+
+    pub fn pending_var_index(&self, group_id: u16, varid: c_int) -> Result<Option<usize>, c_int> {
+        if varid < 0 {
+            return Err(NC_ENOTVAR);
+        }
+        let base_len = self.snapshot.group_ref(group_id)?.variables.len();
+        let uid = varid as usize;
+        if uid < base_len {
+            return Ok(None);
+        }
+        let rel = uid - base_len;
+        let matching = self
+            .pending_vars
+            .iter()
+            .enumerate()
+            .filter(|(_, pv)| pv.group_id == group_id)
+            .nth(rel)
+            .map(|(idx, _)| idx)
+            .ok_or(NC_ENOTVAR)?;
+        Ok(Some(matching))
+    }
+
+    pub fn pending_vars_in_group(&self, group_id: u16) -> usize {
+        self.pending_vars
+            .iter()
+            .filter(|pv| pv.group_id == group_id)
+            .count()
+    }
+}
+
 /// Polymorphic open NetCDF handle stored in the global handle table.
 #[derive(Clone)]
 pub enum OpenHandle {
     Read(Arc<OpenFile>),
     Write(Arc<Mutex<WriteSession>>),
+    EditClassic(Arc<Mutex<ClassicEditSession>>),
+    #[cfg(feature = "netcdf4")]
+    EditNc4(Arc<Mutex<Nc4EditSession>>),
+}
+
+/// Resolved read-capable handle used by `nc_get_*` functions.
+pub enum ReadTarget {
+    OpenFile(Arc<OpenFile>),
+    ClassicEdit(Arc<Mutex<ClassicEditSession>>),
+}
+
+/// Resolved writable handle used by `nc_def_*` / `nc_put_*` functions.
+pub enum WritableHandle {
+    Write(Arc<Mutex<WriteSession>>),
+    EditClassic(Arc<Mutex<ClassicEditSession>>),
+    #[cfg(feature = "netcdf4")]
+    EditNc4(Arc<Mutex<Nc4EditSession>>),
 }
 
 struct HandleTable {
@@ -737,6 +954,19 @@ pub fn insert_write_session(session: WriteSession) -> Result<c_int, c_int> {
     table.insert(OpenHandle::Write(Arc::new(Mutex::new(session))))
 }
 
+/// Insert an in-place Classic read-write session into the global table.
+pub fn insert_edit_classic_session(session: ClassicEditSession) -> Result<c_int, c_int> {
+    let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
+    table.insert(OpenHandle::EditClassic(Arc::new(Mutex::new(session))))
+}
+
+/// Insert an in-place NetCDF-4 read-write session into the global table.
+#[cfg(feature = "netcdf4")]
+pub fn insert_edit_nc4_session(session: Nc4EditSession) -> Result<c_int, c_int> {
+    let mut table = HANDLES.write().unwrap_or_else(|e| e.into_inner());
+    table.insert(OpenHandle::EditNc4(Arc::new(Mutex::new(session))))
+}
+
 /// Clone the `OpenHandle` and `group_id` for `ncid`, dropping the global lock before I/O.
 pub fn lookup_handle(ncid: c_int) -> Result<(OpenHandle, u16), c_int> {
     let (file_id, group_id) = decode_ncid(ncid)?;
@@ -756,15 +986,46 @@ pub fn lookup_handle(ncid: c_int) -> Result<(OpenHandle, u16), c_int> {
                 return Err(NC_EBADGRPID);
             }
         }
+        OpenHandle::EditClassic(_) => {
+            if group_id != 0 {
+                return Err(NC_EBADGRPID);
+            }
+        }
+        #[cfg(feature = "netcdf4")]
+        OpenHandle::EditNc4(session) => {
+            let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.refresh_snapshot()?;
+            if usize::from(group_id) >= guard.snapshot.groups.len() {
+                return Err(NC_EBADGRPID);
+            }
+        }
     }
     Ok((handle, group_id))
 }
 
-/// Look up a read-only handle; returns `NC_EINDEFINE` or `NC_ECANTREAD` for write handles.
-pub fn lookup_read_handle(ncid: c_int) -> Result<(Arc<OpenFile>, u16), c_int> {
+/// Look up a read-capable handle; returns `NC_EINDEFINE` or `NC_ECANTREAD` for write handles.
+pub fn lookup_read_target(ncid: c_int) -> Result<(ReadTarget, u16), c_int> {
     let (handle, group_id) = lookup_handle(ncid)?;
     match handle {
-        OpenHandle::Read(file) => Ok((file, group_id)),
+        OpenHandle::Read(file) => Ok((ReadTarget::OpenFile(file), group_id)),
+        OpenHandle::EditClassic(session) => {
+            {
+                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.editor()?.in_define_mode() {
+                    return Err(NC_EINDEFINE);
+                }
+            }
+            Ok((ReadTarget::ClassicEdit(session), group_id))
+        }
+        #[cfg(feature = "netcdf4")]
+        OpenHandle::EditNc4(session) => {
+            let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.in_define_mode {
+                return Err(NC_EINDEFINE);
+            }
+            guard.refresh_snapshot()?;
+            Ok((ReadTarget::OpenFile(Arc::clone(&guard.snapshot)), group_id))
+        }
         OpenHandle::Write(session) => {
             let guard = session.lock().unwrap_or_else(|e| e.into_inner());
             if guard.in_define_mode {
@@ -776,24 +1037,18 @@ pub fn lookup_read_handle(ncid: c_int) -> Result<(Arc<OpenFile>, u16), c_int> {
     }
 }
 
-/// Look up a writable handle, returning `(session, file_id, group_id)` or `NC_EPERM` for read-only handles.
-pub fn lookup_write_handle(ncid: c_int) -> Result<(Arc<Mutex<WriteSession>>, u16, u16), c_int> {
-    let (file_id, group_id) = decode_ncid(ncid)?;
-    let handle = {
-        let table = HANDLES.read().unwrap_or_else(|e| e.into_inner());
-        table.files.get(&file_id).cloned().ok_or(NC_EBADID)?
-    };
+/// Look up any writable handle, returning `(WritableHandle, file_id, group_id)` or `NC_EPERM` for read-only handles.
+pub fn lookup_writable_handle(ncid: c_int) -> Result<(WritableHandle, u16, u16), c_int> {
+    let (file_id, _) = decode_ncid(ncid)?;
+    let (handle, group_id) = lookup_handle(ncid)?;
     match handle {
         OpenHandle::Read(_) => Err(NC_EPERM),
-        OpenHandle::Write(session) => {
-            {
-                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                if usize::from(group_id) >= guard.groups.len() {
-                    return Err(NC_EBADGRPID);
-                }
-            }
-            Ok((session, file_id, group_id))
+        OpenHandle::Write(session) => Ok((WritableHandle::Write(session), file_id, group_id)),
+        OpenHandle::EditClassic(session) => {
+            Ok((WritableHandle::EditClassic(session), file_id, group_id))
         }
+        #[cfg(feature = "netcdf4")]
+        OpenHandle::EditNc4(session) => Ok((WritableHandle::EditNc4(session), file_id, group_id)),
     }
 }
 

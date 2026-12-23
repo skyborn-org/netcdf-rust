@@ -19,7 +19,7 @@ pub use chunking::{
 };
 pub use classic_lifecycle::{
     ClassicEditOutcome, ClassicEditorConfig, ClassicEnddefParams, ClassicFileEditor,
-    ClassicRecordSlice, DEFAULT_CLASSIC_COPY_BUFFER_BYTES,
+    ClassicRecordSlice, ClassicVarEntry, DEFAULT_CLASSIC_COPY_BUFFER_BYTES,
 };
 pub use io_guard::{replace_file_with_retry, AtomicReplacePolicy};
 pub use layout::{LayoutHints, LayoutPaddingReport};
@@ -28,7 +28,10 @@ pub use packing::{
     pack_f64_to_le_bytes, CfPackingConfig, DEFAULT_PACK_PARALLEL_CHUNK_ELEMS,
     DEFAULT_PACK_PARALLEL_THRESHOLD_ELEMS,
 };
-pub use streaming::{StreamingNcSchema, StreamingNetcdfWriter};
+pub use streaming::{
+    ClassicPrefillConfig, ClassicPrefillStrategy, StreamingNcSchema, StreamingNetcdfWriter,
+    DEFAULT_CLASSIC_MAX_TRACKED_SPANS,
+};
 
 #[cfg(feature = "netcdf4")]
 mod append;
@@ -507,6 +510,9 @@ struct VariableDef {
     virtual_layout: Option<VirtualLayoutSpec>,
     /// Last `(dim_id, extent)` registered in `DimensionDef::single_var_extents`.
     tracked_unlimited_contribution: Option<(DimensionId, u64)>,
+    /// Per-variable shape of the slice-allocated payload buffer, tracked
+    /// independently from shared `DimensionDef::current_size` updates.
+    buffered_shape: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,6 +621,18 @@ impl NcFileBuilder {
         Ok(())
     }
 
+    /// Add or replace a global attribute on the builder.
+    pub fn set_attribute(&mut self, name: impl Into<String>, value: NcAttrValue) -> Result<()> {
+        let name = name.into();
+        validate_name(&name, "attribute")?;
+        if let Some(existing) = self.attributes.iter_mut().find(|a| a.name == name) {
+            existing.value = value;
+        } else {
+            self.attributes.push(NcAttribute { name, value });
+        }
+        Ok(())
+    }
+
     pub fn add_group(&mut self, group_path: impl Into<String>) -> Result<()> {
         let group_path = validate_path_name(group_path.into(), "group")?;
         if !self.groups.iter().any(|g| g == &group_path) {
@@ -645,6 +663,31 @@ impl NcFileBuilder {
             group_path,
             attribute: NcAttribute { name, value },
         });
+        Ok(())
+    }
+
+    /// Add or replace an attribute on a named group.
+    pub fn set_group_attribute(
+        &mut self,
+        group_path: impl Into<String>,
+        name: impl Into<String>,
+        value: NcAttrValue,
+    ) -> Result<()> {
+        let group_path = validate_path_name(group_path.into(), "group")?;
+        let name = name.into();
+        validate_name(&name, "attribute")?;
+        if let Some(existing) = self
+            .group_attributes
+            .iter_mut()
+            .find(|attr| attr.group_path == group_path && attr.attribute.name == name)
+        {
+            existing.attribute.value = value;
+        } else {
+            self.group_attributes.push(GroupAttributeDef {
+                group_path,
+                attribute: NcAttribute { name, value },
+            });
+        }
         Ok(())
     }
 
@@ -731,6 +774,28 @@ impl NcFileBuilder {
             variable.fill_value = Some(fv);
         }
         variable.attributes.push(NcAttribute { name, value });
+        Ok(())
+    }
+
+    /// Add or replace an attribute on a variable.
+    pub fn set_variable_attribute(
+        &mut self,
+        variable: VariableId,
+        name: impl Into<String>,
+        value: NcAttrValue,
+    ) -> Result<()> {
+        let name = name.into();
+        validate_name(&name, "attribute")?;
+        let variable = self.variable_mut(variable)?;
+        if name == FILL_VALUE_ATTR_NAME {
+            let fv = fill_value_from_attr(&variable.dtype, &value)?;
+            variable.fill_value = Some(fv);
+        }
+        if let Some(existing) = variable.attributes.iter_mut().find(|a| a.name == name) {
+            existing.value = value;
+        } else {
+            variable.attributes.push(NcAttribute { name, value });
+        }
         Ok(())
     }
 
@@ -966,6 +1031,7 @@ impl NcFileBuilder {
         }
         var.vlen_nested_strings = Some(owned);
         var.vlen_values = None;
+        var.buffered_shape = None;
         Ok(())
     }
 
@@ -990,6 +1056,7 @@ impl NcFileBuilder {
         }
         var.vlen_nested_sequences = Some(rows);
         var.vlen_values = None;
+        var.buffered_shape = None;
         Ok(())
     }
 
@@ -2010,21 +2077,39 @@ impl NcFileBuilder {
         writer: &mut W,
         format: NcFormat,
     ) -> Result<NcFormat> {
-        let actual = if format == NcFormat::Classic && self.layout_hints.auto_promote_classic {
-            match ClassicWritePlan::build(self, NcFormat::Classic) {
-                Ok(plan) => {
-                    plan.write(writer)?;
-                    return Ok(NcFormat::Classic);
-                }
-                Err(Error::FormatCapacityExceeded { .. }) => NcFormat::Offset64,
-                Err(err) => return Err(err),
-            }
-        } else {
-            format
-        };
-        let plan = ClassicWritePlan::build(self, actual)?;
+        let (actual, plan) =
+            if format == NcFormat::Classic && self.layout_hints.auto_promote_classic {
+                self.build_promoted_classic_plan(NcFormat::Classic)?
+            } else {
+                (format, ClassicWritePlan::build(self, format)?)
+            };
         plan.write(writer)?;
         Ok(actual)
+    }
+
+    fn build_promoted_classic_plan(
+        &self,
+        start_format: NcFormat,
+    ) -> Result<(NcFormat, ClassicWritePlan<'_>)> {
+        let chain: &[NcFormat] = match start_format {
+            NcFormat::Classic => &[NcFormat::Classic, NcFormat::Offset64, NcFormat::Cdf5],
+            NcFormat::Offset64 => &[NcFormat::Offset64, NcFormat::Cdf5],
+            NcFormat::Cdf5 => &[NcFormat::Cdf5],
+            _ => &[start_format],
+        };
+        let mut last_err = None;
+        for &fmt in chain {
+            match ClassicWritePlan::build(self, fmt) {
+                Ok(plan) => return Ok((fmt, plan)),
+                Err(err @ Error::FormatCapacityExceeded { .. }) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| Error::FormatCapacityExceeded {
+            reason: "schema exceeds all classic format capacity limits".into(),
+        }))
     }
 
     pub fn to_vec(&self, options: NcWriteOptions) -> Result<(NcFormat, Vec<u8>)> {
@@ -2097,26 +2182,14 @@ impl NcFileBuilder {
     }
 
     fn write_auto_classic(&self, writer: &mut impl Write) -> Result<NcFormat> {
-        if self.requires_cdf5() {
-            self.validate_for_format(NcFormat::Cdf5)?;
-            let plan = ClassicWritePlan::build(self, NcFormat::Cdf5)?;
-            plan.write(writer)?;
-            return Ok(NcFormat::Cdf5);
-        }
-
-        match ClassicWritePlan::build(self, NcFormat::Classic) {
-            Ok(plan) => {
-                plan.write(writer)?;
-                Ok(NcFormat::Classic)
-            }
-            Err(classic_err) => match ClassicWritePlan::build(self, NcFormat::Offset64) {
-                Ok(plan) => {
-                    plan.write(writer)?;
-                    Ok(NcFormat::Offset64)
-                }
-                Err(_) => Err(classic_err),
-            },
-        }
+        let start = if self.requires_cdf5() {
+            NcFormat::Cdf5
+        } else {
+            NcFormat::Classic
+        };
+        let (format, plan) = self.build_promoted_classic_plan(start)?;
+        plan.write(writer)?;
+        Ok(format)
     }
 
     #[cfg(feature = "netcdf4")]
@@ -2305,8 +2378,25 @@ impl NcFileBuilder {
                     .virtual_layout(vds_spec.clone())
             } else if variable.dtype == NcType::String {
                 let empty = Vec::new();
+                let mut padded_strings: Option<Vec<String>> = None;
                 let values = match variable.string_values.as_ref() {
-                    Some(values) => values,
+                    Some(values) => {
+                        if let Some(buffered_shape) = &variable.buffered_shape {
+                            if buffered_shape.as_slice() != shape.as_slice() {
+                                let fill_value =
+                                    variable.fill_value_string.clone().unwrap_or_default();
+                                let mut resized = values.clone();
+                                resize_variable_values(
+                                    &mut resized,
+                                    buffered_shape,
+                                    &shape,
+                                    fill_value,
+                                )?;
+                                padded_strings = Some(resized);
+                            }
+                        }
+                        padded_strings.as_ref().unwrap_or(values)
+                    }
                     None if shape.contains(&0) => &empty,
                     None => {
                         return Err(Error::InvalidDefinition(format!(
@@ -2337,7 +2427,20 @@ impl NcFileBuilder {
                     .map_err(hdf5_error_to_unsupported)?
                 } else {
                     let values = match variable.vlen_values.as_ref() {
-                        Some(values) => values.clone(),
+                        Some(values) => {
+                            let mut resized = values.clone();
+                            if let Some(buffered_shape) = &variable.buffered_shape {
+                                if buffered_shape.as_slice() != shape.as_slice() {
+                                    resize_variable_values(
+                                        &mut resized,
+                                        buffered_shape,
+                                        &shape,
+                                        Vec::new(),
+                                    )?;
+                                }
+                            }
+                            resized
+                        }
                         None if shape.contains(&0) => Vec::new(),
                         None => {
                             return Err(Error::InvalidDefinition(format!(
@@ -2355,10 +2458,30 @@ impl NcFileBuilder {
                     .map_err(hdf5_error_to_unsupported)?
                 }
             } else {
-                let raw_src = consumed_data
+                let mut raw_src = consumed_data
                     .as_mut()
                     .and_then(|v| v.get_mut(var_idx))
                     .map(std::mem::take);
+                if let Some(buffered_shape) = &variable.buffered_shape {
+                    if buffered_shape.as_slice() != shape.as_slice() {
+                        let elem_size = variable.dtype.size()?;
+                        let fill_pattern = slice_fill_pattern(
+                            variable,
+                            elem_size,
+                            variable.data_encoding,
+                            self.fill_mode,
+                        )?;
+                        let mut padded = raw_src.unwrap_or_else(|| variable.data.clone());
+                        resize_variable_data(
+                            &mut padded,
+                            buffered_shape,
+                            &shape,
+                            elem_size,
+                            &fill_pattern,
+                        )?;
+                        raw_src = Some(padded);
+                    }
+                }
                 let data = if let Some(ref q) = variable.storage.quantize {
                     let mut le_data = match (variable.data_encoding, raw_src) {
                         (VariableDataEncoding::ClassicBigEndian, Some(mut owned)) => {
@@ -2796,6 +2919,7 @@ impl NcFileBuilder {
             #[cfg(feature = "netcdf4")]
             virtual_layout: None,
             tracked_unlimited_contribution: None,
+            buffered_shape: None,
         });
         Ok(id)
     }
@@ -2848,6 +2972,27 @@ impl NcFileBuilder {
         variable: &VariableDef,
         _elem_size: usize,
     ) -> Result<Vec<WriteDimensionExtent>> {
+        if let Some(buffered_shape) = &variable.buffered_shape {
+            if buffered_shape.len() == variable.dim_ids.len() {
+                return variable
+                    .dim_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(position, id)| {
+                        let dimension = &self.dimensions[id.0];
+                        Ok(WriteDimensionExtent {
+                            current: if dimension.is_unlimited {
+                                buffered_shape[position]
+                            } else {
+                                dimension.size
+                            },
+                            is_unlimited: dimension.is_unlimited,
+                            position,
+                        })
+                    })
+                    .collect();
+            }
+        }
         let own_extent = self.variable_own_unlimited_extent(variable);
         variable
             .dim_ids
@@ -2978,6 +3123,7 @@ impl NcFileBuilder {
         variable: VariableId,
         elements: u64,
     ) -> Result<()> {
+        self.variables[variable.0].buffered_shape = None;
         let variable_def = self.variable(variable)?;
         if let Some((position, own)) = self.variable_own_unlimited_extent(variable_def) {
             let dim_id = variable_def.dim_ids[position];
@@ -3122,6 +3268,7 @@ impl NcFileBuilder {
             let dim_id = dim_ids[position];
             self.update_single_unlimited_contribution(variable, Some((dim_id, extent)));
         }
+        self.variables[variable.0].buffered_shape = Some(shape.to_vec());
         for (dim_id, &size) in dim_ids.iter().zip(shape) {
             let dimension = &mut self.dimensions[dim_id.0];
             if dimension.is_unlimited && size > dimension.current_size {
@@ -3189,6 +3336,27 @@ impl NcFileBuilder {
 
     fn select_format(&self, options: NcWriteOptions) -> Result<NcFormat> {
         match options.format {
+            NcWriteFormat::Classic if self.layout_hints.auto_promote_classic => {
+                let start = if self.requires_cdf5() {
+                    NcFormat::Cdf5
+                } else {
+                    NcFormat::Classic
+                };
+                match self.validate_for_format(start) {
+                    Ok(()) => Ok(start),
+                    Err(Error::FormatCapacityExceeded { .. }) if start == NcFormat::Classic => {
+                        match self.validate_for_format(NcFormat::Offset64) {
+                            Ok(()) => Ok(NcFormat::Offset64),
+                            Err(Error::FormatCapacityExceeded { .. }) => {
+                                self.validate_for_format(NcFormat::Cdf5)?;
+                                Ok(NcFormat::Cdf5)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
             NcWriteFormat::Classic => {
                 self.validate_for_format(NcFormat::Classic)?;
                 Ok(NcFormat::Classic)
@@ -3211,9 +3379,15 @@ impl NcFileBuilder {
                 };
                 match self.validate_for_format(preferred) {
                     Ok(()) => Ok(preferred),
-                    Err(_) if preferred == NcFormat::Classic => {
-                        self.validate_for_format(NcFormat::Offset64)?;
-                        Ok(NcFormat::Offset64)
+                    Err(Error::FormatCapacityExceeded { .. }) if preferred == NcFormat::Classic => {
+                        match self.validate_for_format(NcFormat::Offset64) {
+                            Ok(()) => Ok(NcFormat::Offset64),
+                            Err(Error::FormatCapacityExceeded { .. }) => {
+                                self.validate_for_format(NcFormat::Cdf5)?;
+                                Ok(NcFormat::Cdf5)
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
                     Err(err) => Err(err),
                 }
@@ -3258,8 +3432,9 @@ impl NcFileBuilder {
         }
         if format != NcFormat::Cdf5 && self.requires_cdf5() {
             return Err(Error::FormatCapacityExceeded {
-                reason: "CDF-5 is required for unsigned integer, 64-bit integer, or 64-bit count \
-                         data"
+                reason: "CDF-5 or NetCDF-4 is required for unsigned integer, 64-bit integer, or \
+                         64-bit count data (use NcWriteFormat::Cdf5, NcWriteFormat::AutoClassic, \
+                         or NcWriteFormat::Nc4)"
                     .into(),
             });
         }
@@ -3415,16 +3590,25 @@ impl<'a> ClassicWritePlan<'a> {
                 let slab_len = usize::try_from(var.record_slab_len).map_err(|_| {
                     Error::InvalidDefinition("record slab length exceeds platform usize".into())
                 })?;
-                writer.write_all(&var.def.data[start..start + slab_len])?;
+                let needs_tail_fill = start
+                    .checked_add(slab_len)
+                    .is_none_or(|end| end > var.def.data.len());
                 let pad_len = var.layout_vsize - var.record_slab_len;
-                if pad_len > 0 {
-                    let pattern = if effective_fill_mode(self.file_fill_mode, &var.def)
-                        == NcFillMode::NoFill
-                    {
+                let pattern = if needs_tail_fill || pad_len > 0 {
+                    if effective_fill_mode(self.file_fill_mode, &var.def) == NcFillMode::NoFill {
                         Vec::new()
                     } else {
                         variable_fill_pattern(&var.def)?
-                    };
+                    }
+                } else {
+                    Vec::new()
+                };
+                if needs_tail_fill {
+                    write_fill_padding(writer, var.record_slab_len, &pattern)?;
+                } else {
+                    writer.write_all(&var.def.data[start..start + slab_len])?;
+                }
+                if pad_len > 0 {
                     write_fill_padding(writer, pad_len, &pattern)?;
                 }
             }
@@ -3523,6 +3707,29 @@ pub(crate) fn plan_classic_layout_with_hints<'a>(
     let data_start_2 = hints.classic_data_start(header.len() as u64)?;
     let planned = plan_variables_with_hints(builder, data_start_2, hints)?;
     let header = encode_header(builder, format, num_records, &planned)?;
+    if matches!(format, NcFormat::Classic | NcFormat::Offset64) {
+        for var in &planned {
+            if var.header_vsize > u64::from(u32::MAX) {
+                let (fmt_name, upgrade_hint) = match format {
+                    NcFormat::Classic => (
+                        "CDF-1",
+                        "use NcWriteFormat::Offset64, NcWriteFormat::Cdf5, NcWriteFormat::AutoClassic, or NcWriteFormat::Nc4",
+                    ),
+                    NcFormat::Offset64 => (
+                        "CDF-2",
+                        "use NcWriteFormat::Cdf5, NcWriteFormat::AutoClassic, or NcWriteFormat::Nc4",
+                    ),
+                    _ => unreachable!(),
+                };
+                return Err(Error::FormatCapacityExceeded {
+                    reason: format!(
+                        "variable '{}' size ({} bytes) exceeds the 4 GiB {fmt_name} 32-bit vsize limit; {upgrade_hint}",
+                        var.def.name, var.header_vsize
+                    ),
+                });
+            }
+        }
+    }
     if format == NcFormat::Classic {
         require_cdf1_offset(data_start_2, "CDF-1 data section offset")?;
         for var in &planned {
@@ -3638,6 +3845,34 @@ fn encode_dimensions(out: &mut Vec<u8>, builder: &NcFileBuilder, format: NcForma
     Ok(())
 }
 
+pub(crate) fn write_classic_raw_attr(
+    out: &mut Vec<u8>,
+    format: NcFormat,
+    raw_name: &[u8],
+    raw_char_bytes: Option<&[u8]>,
+    value: &NcAttrValue,
+) -> Result<()> {
+    write_raw_name(out, format, raw_name)?;
+    if let (Some(raw), NcAttrValue::Chars(_)) = (raw_char_bytes, value) {
+        write_u32(out, netcdf_core::NC_CHAR);
+        write_count(out, format, raw.len() as u64)?;
+        out.extend_from_slice(raw);
+        pad_vec_to_4(out);
+        return Ok(());
+    }
+    let (dtype, nelems, bytes) = encode_attr_value(value)?;
+    write_u32(
+        out,
+        dtype.classic_type_code().ok_or_else(|| {
+            Error::InvalidDefinition(format!("{dtype:?} is not valid in classic attributes"))
+        })?,
+    );
+    write_count(out, format, nelems)?;
+    out.extend_from_slice(&bytes);
+    pad_vec_to_4(out);
+    Ok(())
+}
+
 pub(crate) fn encode_classic_attr_iter<'a>(
     out: &mut Vec<u8>,
     format: NcFormat,
@@ -3652,17 +3887,7 @@ pub(crate) fn encode_classic_attr_iter<'a>(
     out.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
     write_count(out, format, count as u64)?;
     for attr in attrs {
-        write_name(out, format, &attr.name)?;
-        let (dtype, nelems, bytes) = encode_attr_value(&attr.value)?;
-        write_u32(
-            out,
-            dtype.classic_type_code().ok_or_else(|| {
-                Error::InvalidDefinition(format!("{dtype:?} is not valid in classic attributes"))
-            })?,
-        );
-        write_count(out, format, nelems)?;
-        out.extend_from_slice(&bytes);
-        pad_vec_to_4(out);
+        write_classic_raw_attr(out, format, attr.name.as_bytes(), None, &attr.value)?;
     }
     Ok(())
 }
@@ -3671,26 +3896,49 @@ fn encode_attributes(out: &mut Vec<u8>, format: NcFormat, attrs: &[NcAttribute])
     encode_classic_attr_iter(out, format, attrs.iter(), attrs.len())
 }
 
+/// Raw `(name_bytes, optional_char_value_bytes)` pair preserved across classic header rewrites.
+pub(crate) type RawAttrBytesEntry = (Vec<u8>, Option<Vec<u8>>);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single shared classic CDF variable header entry encoder used by builder and lifecycle editor"
 )]
-pub(crate) fn encode_classic_var_entry(
+pub(crate) fn encode_classic_var_entry_raw(
     out: &mut Vec<u8>,
     format: NcFormat,
-    name: &str,
+    raw_name: &[u8],
     dim_ids: impl ExactSizeIterator<Item = u64>,
     attrs: &[NcAttribute],
+    raw_attrs: Option<&[RawAttrBytesEntry]>,
     dtype: &NcType,
     vsize: u64,
     begin: u64,
 ) -> Result<()> {
-    write_name(out, format, name)?;
+    write_raw_name(out, format, raw_name)?;
     write_count(out, format, dim_ids.len() as u64)?;
     for dim_id in dim_ids {
         write_count(out, format, dim_id)?;
     }
-    encode_attributes(out, format, attrs)?;
+    if let Some(raw_attrs) = raw_attrs {
+        if attrs.is_empty() {
+            out.extend_from_slice(&ABSENT.to_be_bytes());
+            write_count(out, format, 0)?;
+        } else {
+            out.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
+            write_count(out, format, attrs.len() as u64)?;
+            for (attr, (raw_attr_name, raw_char)) in attrs.iter().zip(raw_attrs.iter()) {
+                write_classic_raw_attr(
+                    out,
+                    format,
+                    raw_attr_name,
+                    raw_char.as_deref(),
+                    &attr.value,
+                )?;
+            }
+        }
+    } else {
+        encode_attributes(out, format, attrs)?;
+    }
     write_u32(
         out,
         dtype.classic_type_code().ok_or_else(|| {
@@ -3713,6 +3961,33 @@ pub(crate) fn encode_classic_var_entry(
         _ => unreachable!("classic header only"),
     }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single shared classic CDF variable header entry encoder used by builder and lifecycle editor"
+)]
+pub(crate) fn encode_classic_var_entry(
+    out: &mut Vec<u8>,
+    format: NcFormat,
+    name: &str,
+    dim_ids: impl ExactSizeIterator<Item = u64>,
+    attrs: &[NcAttribute],
+    dtype: &NcType,
+    vsize: u64,
+    begin: u64,
+) -> Result<()> {
+    encode_classic_var_entry_raw(
+        out,
+        format,
+        name.as_bytes(),
+        dim_ids,
+        attrs,
+        None,
+        dtype,
+        vsize,
+        begin,
+    )
 }
 
 fn encode_variables(
@@ -4575,32 +4850,11 @@ fn ensure_variable_byte_slice_buffer(
         elem_size,
         "variable byte size",
     )?;
-    let skip_prefill = effective_fill_mode(file_fill_mode, variable) == NcFillMode::NoFill;
     if variable.data.is_empty() {
-        variable.data = if skip_prefill {
-            vec![0u8; expected]
-        } else {
-            let fill_pattern = match encoding {
-                VariableDataEncoding::Hdf5Native => native_fill_pattern(variable, elem_size)?,
-                VariableDataEncoding::ClassicBigEndian => match &variable.fill_value {
-                    Some(fill_value) => fill_value.classic_bytes.clone(),
-                    None => default_classic_fill_bytes(&variable.dtype)?,
-                },
-            };
-            filled_data_buffer(expected, elem_size, &fill_pattern)?
-        };
+        let fill_pattern = slice_fill_pattern(variable, elem_size, encoding, file_fill_mode)?;
+        variable.data = filled_data_buffer(expected, elem_size, &fill_pattern)?;
     } else if variable.data.len() < expected && can_grow {
-        let fill_pattern = if skip_prefill {
-            vec![0u8; elem_size]
-        } else {
-            match encoding {
-                VariableDataEncoding::Hdf5Native => native_fill_pattern(variable, elem_size)?,
-                VariableDataEncoding::ClassicBigEndian => match &variable.fill_value {
-                    Some(fill_value) => fill_value.classic_bytes.clone(),
-                    None => default_classic_fill_bytes(&variable.dtype)?,
-                },
-            }
-        };
+        let fill_pattern = slice_fill_pattern(variable, elem_size, encoding, file_fill_mode)?;
         resize_variable_data(
             &mut variable.data,
             old_shape,
@@ -4619,6 +4873,24 @@ fn ensure_variable_byte_slice_buffer(
     variable.string_values = None;
     variable.vlen_values = None;
     Ok(())
+}
+
+fn slice_fill_pattern(
+    variable: &VariableDef,
+    elem_size: usize,
+    encoding: VariableDataEncoding,
+    file_fill_mode: NcFillMode,
+) -> Result<Vec<u8>> {
+    if effective_fill_mode(file_fill_mode, variable) == NcFillMode::NoFill {
+        return Ok(vec![0u8; elem_size]);
+    }
+    match encoding {
+        VariableDataEncoding::Hdf5Native => native_fill_pattern(variable, elem_size),
+        VariableDataEncoding::ClassicBigEndian => match &variable.fill_value {
+            Some(fill_value) => Ok(fill_value.classic_bytes.clone()),
+            None => default_classic_fill_bytes(&variable.dtype),
+        },
+    }
 }
 
 fn encode_char_string_values<S: AsRef<str>>(
@@ -5192,7 +5464,29 @@ fn validate_nc4_variable_data(
     dimension_sizes: &[u64],
     file_fill_mode: NcFillMode,
 ) -> Result<()> {
-    let elements = nc4_variable_elements(variable, dimension_sizes)?;
+    let elements = if let Some(buffered_shape) = &variable.buffered_shape {
+        if buffered_shape.len() != variable.dim_ids.len() {
+            return Err(Error::InvalidDefinition(format!(
+                "buffered shape rank {} does not match variable '{}' rank {}",
+                buffered_shape.len(),
+                variable.name,
+                variable.dim_ids.len()
+            )));
+        }
+        for (&dim_id, &buffered) in variable.dim_ids.iter().zip(buffered_shape) {
+            if buffered > dimension_sizes[dim_id.0] {
+                return Err(Error::InvalidDefinition(format!(
+                    "variable '{}' buffered extent {buffered} exceeds dimension size {}",
+                    variable.name, dimension_sizes[dim_id.0]
+                )));
+            }
+        }
+        buffered_shape.iter().try_fold(1u64, |acc, &size| {
+            checked_mul_u64(acc, size, "NetCDF-4 buffered variable element count")
+        })?
+    } else {
+        nc4_variable_elements(variable, dimension_sizes)?
+    };
     validate_nc4_variable_storage(variable)?;
     validate_nc4_variable_fill_value(variable)?;
     if variable.virtual_layout.is_some() {
@@ -5502,23 +5796,36 @@ fn variable_is_record(builder: &NcFileBuilder, variable: &VariableDef) -> Result
 }
 
 fn infer_num_records(builder: &NcFileBuilder) -> Result<u64> {
-    let mut records: Option<u64> = None;
+    let mut fixed_records: Option<u64> = None;
+    let mut max_buffered_records: u64 = 0;
     for variable in &builder.variables {
         if !variable_is_record(builder, variable)? {
             continue;
         }
         let current = infer_num_records_for_var(builder, variable)?;
-        match records {
-            Some(existing) if existing != current => {
-                return Err(Error::InvalidDefinition(
-                    "all record variables must contain the same record count".into(),
-                ));
+        if variable.buffered_shape.is_some() {
+            max_buffered_records = max_buffered_records.max(current);
+        } else {
+            match fixed_records {
+                Some(existing) if existing != current => {
+                    return Err(Error::InvalidDefinition(
+                        "all record variables must contain the same record count".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => fixed_records = Some(current),
             }
-            Some(_) => {}
-            None => records = Some(current),
         }
     }
-    Ok(records.unwrap_or(0))
+    if let Some(fixed) = fixed_records {
+        if max_buffered_records > fixed {
+            return Err(Error::InvalidDefinition(
+                "all record variables must contain the same record count".into(),
+            ));
+        }
+        return Ok(fixed);
+    }
+    Ok(max_buffered_records)
 }
 
 fn infer_num_records_for_var(builder: &NcFileBuilder, variable: &VariableDef) -> Result<u64> {
@@ -6337,11 +6644,15 @@ fn set_variable_fill_value_metadata(
     Ok(())
 }
 
-pub(crate) fn write_name(out: &mut Vec<u8>, format: NcFormat, name: &str) -> Result<()> {
-    write_count(out, format, name.len() as u64)?;
-    out.extend_from_slice(name.as_bytes());
+pub(crate) fn write_raw_name(out: &mut Vec<u8>, format: NcFormat, raw_name: &[u8]) -> Result<()> {
+    write_count(out, format, raw_name.len() as u64)?;
+    out.extend_from_slice(raw_name);
     pad_vec_to_4(out);
     Ok(())
+}
+
+pub(crate) fn write_name(out: &mut Vec<u8>, format: NcFormat, name: &str) -> Result<()> {
+    write_raw_name(out, format, name.as_bytes())
 }
 
 pub(crate) fn write_count(out: &mut Vec<u8>, format: NcFormat, value: u64) -> Result<()> {
@@ -6366,8 +6677,7 @@ pub(crate) fn pad_vec_to_4(out: &mut Vec<u8>) {
     out.resize(out.len() + pad, 0);
 }
 
-/// Write up to 3 padding bytes, cycling the variable's fill pattern the way
-/// netcdf-c fills the slack between a value slab and its 4-byte boundary.
+/// Write `len` zero bytes to `writer`.
 pub(crate) fn write_zero_padding(writer: &mut impl Write, mut len: u64) -> Result<()> {
     static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
     while len > 0 {
@@ -6379,23 +6689,42 @@ pub(crate) fn write_zero_padding(writer: &mut impl Write, mut len: u64) -> Resul
     Ok(())
 }
 
+/// Write `len` bytes cycling `fill_pattern` (or zeros when `fill_pattern` is empty),
+/// used for both 4-byte boundary slack and unwritten record-variable tail slabs.
 pub(crate) fn write_fill_padding(
     writer: &mut impl Write,
-    len: u64,
+    mut len: u64,
     fill_pattern: &[u8],
 ) -> Result<()> {
     if len == 0 {
         return Ok(());
     }
-    let len = usize::try_from(len)
-        .map_err(|_| Error::InvalidDefinition("padding exceeds platform usize".into()))?;
-    let mut pad = [0u8; 4];
-    if !fill_pattern.is_empty() {
-        for (i, byte) in pad.iter_mut().enumerate().take(len.min(4)) {
-            *byte = fill_pattern[i % fill_pattern.len()];
-        }
+    if fill_pattern.is_empty() {
+        return write_zero_padding(writer, len);
     }
-    writer.write_all(&pad[..len.min(4)])?;
+    const STACK_BUF_BYTES: usize = 4096;
+    if fill_pattern.len() <= STACK_BUF_BYTES {
+        let unit = fill_pattern.len();
+        let block_len = (STACK_BUF_BYTES / unit) * unit;
+        let mut buf = [0u8; STACK_BUF_BYTES];
+        fill_slice_repeating(&mut buf[..block_len], fill_pattern);
+        while len > 0 {
+            let step = usize::try_from(len.min(block_len as u64))
+                .map_err(|_| Error::InvalidDefinition("padding exceeds platform usize".into()))?;
+            writer.write_all(&buf[..step])?;
+            len -= step as u64;
+        }
+        return Ok(());
+    }
+    let mut offset = 0usize;
+    while len > 0 {
+        let avail = fill_pattern.len() - offset;
+        let step = usize::try_from(len.min(avail as u64))
+            .map_err(|_| Error::InvalidDefinition("padding exceeds platform usize".into()))?;
+        writer.write_all(&fill_pattern[offset..offset + step])?;
+        offset = (offset + step) % fill_pattern.len();
+        len -= step as u64;
+    }
     Ok(())
 }
 
@@ -6623,7 +6952,9 @@ pub(crate) const CDF1_MAX_OFFSET: u64 = i32::MAX as u64;
 pub(crate) fn require_cdf1_offset(value: u64, context: &str) -> Result<u32> {
     if value > CDF1_MAX_OFFSET {
         return Err(Error::FormatCapacityExceeded {
-            reason: format!("{context} exceeds the 2 GiB CDF-1 signed 32-bit offset limit"),
+            reason: format!(
+                "{context} exceeds the 2 GiB CDF-1 signed 32-bit offset limit; use NcWriteFormat::Offset64, NcWriteFormat::Cdf5, NcWriteFormat::AutoClassic, or NcWriteFormat::Nc4"
+            ),
         });
     }
     Ok(value as u32)

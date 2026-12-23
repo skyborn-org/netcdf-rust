@@ -197,6 +197,10 @@ fn is_reserved_cdl_keyword(name: &str) -> bool {
 
 /// Escape a string as a double-quoted CDL literal.
 pub(crate) fn format_cdl_string(s: &str) -> String {
+    format_cdl_string_inner(s, false)
+}
+
+fn format_cdl_string_inner(s: &str, escape_c1: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -208,7 +212,10 @@ pub(crate) fn format_cdl_string(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+            c if (c as u32) < 0x20
+                || (c as u32) == 0x7f
+                || (escape_c1 && (0x80..=0x9f).contains(&(c as u32))) =>
+            {
                 let _ = write!(out, "\\{:03o}", c as u32);
             }
             c => out.push(c),
@@ -216,6 +223,43 @@ pub(crate) fn format_cdl_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Format raw `NC_CHAR` row bytes as a double-quoted CDL literal, stopping at the
+/// first NUL byte and octal-escaping non-UTF-8 sequences matching `ncdump`.
+pub(crate) fn format_cdl_char_bytes(row: &[u8]) -> String {
+    let trimmed = match row.iter().position(|&b| b == 0) {
+        Some(idx) => &row[..idx],
+        None => row,
+    };
+    if let Ok(valid) = std::str::from_utf8(trimmed) {
+        return format_cdl_string(valid);
+    }
+    let mut out = String::with_capacity(trimmed.len() * 4 + 2);
+    out.push('"');
+    for &b in trimmed {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            0x20..=0x7e => out.push(b as char),
+            other => {
+                let _ = write!(out, "\\{other:03o}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format an `NC_CHAR` attribute string as a double-quoted CDL literal,
+/// octal-escaping C1 control code points (`U+0080..=U+009F`).
+pub(crate) fn format_cdl_char_attr(s: &str) -> String {
+    format_cdl_string_inner(s, true)
 }
 
 /// Escape XML text or attribute values safely.
@@ -578,7 +622,7 @@ pub(crate) fn format_attr_value_cdl(
     let f64_p = precision.map(|(_, d)| d);
     match value {
         NcAttrValue::Bytes(v) => join_mapped(v, |&x| format!("{x}b")),
-        NcAttrValue::Chars(s) => format_cdl_string(s),
+        NcAttrValue::Chars(s) => format_cdl_char_attr(s),
         NcAttrValue::Shorts(v) => join_mapped(v, |&x| format!("{x}s")),
         NcAttrValue::Ints(v) => join_mapped(v, |&x| x.to_string()),
         NcAttrValue::Floats(v) => join_mapped(v, |&x| format_f32_cdl(x, f32_p)),

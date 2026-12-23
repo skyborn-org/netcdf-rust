@@ -1497,3 +1497,143 @@ fn inner_shard_truncated_or_oversized_payload_returns_codec_error() {
         );
     }
 }
+
+#[test]
+fn zarr_v3_fortran_order_roundtrips_via_transpose_codec() {
+    let mem = Arc::new(MemoryStore::new());
+    let mut w =
+        NczarrWriter::new(mem.clone(), ZarrFormat::ZarrV3, WriteOptions::default()).unwrap();
+    w.define_dimension("", "z", 2, false).unwrap();
+    w.define_dimension("", "y", 3, false).unwrap();
+    w.define_dimension("", "x", 4, false).unwrap();
+
+    // 1D F-order (trivial, no transpose needed)
+    let mut s1 = VariableSpec::new("v1_f", ZarrDType::Int32, vec!["x".into()], vec![4]);
+    s1.order = ArrayOrder::F;
+    w.define_variable("", s1).unwrap();
+    let d1: Vec<u8> = [10i32, 20, 30, 40]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    w.write_variable_bytes("v1_f", &d1).unwrap();
+
+    // 2D F-order (non-square, uncompressed)
+    let mut s2 = VariableSpec::new(
+        "v2_f",
+        ZarrDType::Int32,
+        vec!["y".into(), "x".into()],
+        vec![3, 4],
+    );
+    s2.order = ArrayOrder::F;
+    w.define_variable("", s2).unwrap();
+    let d2: Vec<u8> = (1i32..=12).flat_map(|v| v.to_le_bytes()).collect();
+    w.write_variable_bytes("v2_f", &d2).unwrap();
+
+    // 3D F-order (compressed with gzip, big-endian)
+    let mut s3 = VariableSpec::new(
+        "v3_f_gzip",
+        ZarrDType::Int32,
+        vec!["z".into(), "y".into(), "x".into()],
+        vec![2, 3, 4],
+    );
+    s3.order = ArrayOrder::F;
+    s3.endian = Endian::Big;
+    s3.codecs = vec![CodecSpec::Gzip { level: 3 }];
+    w.define_variable("", s3).unwrap();
+    let d3: Vec<u8> = (100i32..124).flat_map(|v| v.to_le_bytes()).collect();
+    w.write_variable_bytes("v3_f_gzip", &d3).unwrap();
+
+    // 2D C-order for contrast
+    let mut s2_c = VariableSpec::new(
+        "v2_c",
+        ZarrDType::Int32,
+        vec!["y".into(), "x".into()],
+        vec![3, 4],
+    );
+    s2_c.order = ArrayOrder::C;
+    w.define_variable("", s2_c).unwrap();
+    w.write_variable_bytes("v2_c", &d2).unwrap();
+
+    // 2D F-order with sharding_indexed
+    let mut s2_shard = VariableSpec::new(
+        "v2_f_sharded",
+        ZarrDType::Int32,
+        vec!["y".into(), "x".into()],
+        vec![2, 4],
+    );
+    s2_shard.order = ArrayOrder::F;
+    s2_shard.sharding = Some(ShardingConfig {
+        chunk_shape: vec![2, 2],
+        codecs: vec![CodecSpec::Bytes {
+            endian: Endian::Little,
+        }],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::End,
+    });
+    w.define_variable("", s2_shard).unwrap();
+    w.write_variable_bytes("v2_f_sharded", &d2).unwrap();
+
+    w.finish().unwrap();
+
+    // Verify emitted zarr.json contains transpose codec in expected order.
+    let v2_json: Value =
+        serde_json::from_slice(&mem.get("v2_f/zarr.json").unwrap().unwrap()).unwrap();
+    assert_eq!(v2_json["codecs"][0]["name"], "transpose");
+    assert_eq!(
+        v2_json["codecs"][0]["configuration"]["order"],
+        json!([1, 0])
+    );
+
+    let v3_json: Value =
+        serde_json::from_slice(&mem.get("v3_f_gzip/zarr.json").unwrap().unwrap()).unwrap();
+    let v3_names: Vec<&str> = v3_json["codecs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(v3_names, vec!["transpose", "bytes", "gzip"]);
+    assert_eq!(
+        v3_json["codecs"][0]["configuration"]["order"],
+        json!([2, 1, 0])
+    );
+
+    let shard_json: Value =
+        serde_json::from_slice(&mem.get("v2_f_sharded/zarr.json").unwrap().unwrap()).unwrap();
+    assert_eq!(shard_json["codecs"][0]["name"], "transpose");
+    assert_eq!(shard_json["codecs"][1]["name"], "sharding_indexed");
+
+    // Verify raw on-disk chunk bytes for v2_f are actually Fortran-ordered!
+    let raw_v2_chunk = mem.get("v2_f/c/0/0").unwrap().unwrap();
+    let raw_v2_ints: Vec<i32> = raw_v2_chunk
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(raw_v2_ints, vec![1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12]);
+
+    // Read back via NczarrDataset and verify exact C-order logical values.
+    let ds = NczarrDataset::open(mem.clone(), OpenOptions::default()).unwrap();
+    assert_eq!(ds.array_metadata("v2_f").unwrap().order, ArrayOrder::F);
+    assert_eq!(ds.array_metadata("v3_f_gzip").unwrap().order, ArrayOrder::F);
+    assert_eq!(ds.array_metadata("v2_c").unwrap().order, ArrayOrder::C);
+
+    assert_eq!(ds.read_variable_bytes("v1_f").unwrap(), d1);
+    assert_eq!(ds.read_variable_bytes("v2_f").unwrap(), d2);
+    assert_eq!(ds.read_variable_bytes("v3_f_gzip").unwrap(), d3);
+    assert_eq!(ds.read_variable_bytes("v2_c").unwrap(), d2);
+    assert_eq!(ds.read_variable_bytes("v2_f_sharded").unwrap(), d2);
+
+    // Verify Zarr v3 string-form `"order": "F"` in zarr.json parses and decodes identically.
+    let mut zjson_f_str = v2_json.clone();
+    zjson_f_str["codecs"][0]["configuration"]["order"] = json!("F");
+    mem.put("v2_f/zarr.json", &serde_json::to_vec(&zjson_f_str).unwrap())
+        .unwrap();
+    let ds_str = NczarrDataset::open(mem, OpenOptions::default()).unwrap();
+    assert_eq!(ds_str.array_metadata("v2_f").unwrap().order, ArrayOrder::F);
+    assert_eq!(ds_str.read_variable_bytes("v2_f").unwrap(), d2);
+}

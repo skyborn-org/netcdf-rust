@@ -8,7 +8,7 @@ use netcdf_reader::NcFile;
 #[cfg(feature = "netcdf4")]
 use crate::format_value::format_nc_value_cdl;
 use crate::format_value::{
-    char_row_to_string, default_fill_i128, for_each_variable_batch, format_attr_value_cdl,
+    default_fill_i128, for_each_variable_batch, format_attr_value_cdl, format_cdl_char_bytes,
     format_cdl_ident, format_cdl_string, format_f32_cdl, format_f64_cdl, format_index_comment,
     format_int_value, include_group, include_variable, include_variable_data, join_path,
     special_var_attrs, split_char_rows, subtree_matches_group_filter, try_decode_cf_time_strings,
@@ -468,8 +468,7 @@ fn write_variable_data_cdl<W: Write>(
         }
         VariableBatch::CharBytes(bytes, shape) => {
             for row in split_char_rows(bytes, shape) {
-                let s = char_row_to_string(row);
-                emitter.push(&format_cdl_string(&s))?;
+                emitter.push(&format_cdl_char_bytes(row))?;
             }
             Ok(())
         }

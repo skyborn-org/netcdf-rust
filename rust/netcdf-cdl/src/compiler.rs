@@ -873,16 +873,26 @@ fn compile_attr_value(
                 attr.name
             ),
         )),
-        CdlAttrValue::Scalar(CdlScalar::Str(_, _)) => {
+        CdlAttrValue::Scalar(CdlScalar::Str(_, _) | CdlScalar::RawStr(_, _)) => {
             if attr.values.len() == 1 {
                 if let CdlAttrValue::Scalar(CdlScalar::Str(s, _)) = first {
                     return Ok(NcAttrValue::Chars(s.clone()));
+                }
+                if let CdlAttrValue::Scalar(CdlScalar::RawStr(bytes, _)) = first {
+                    let s: String = bytes.iter().map(|&b| char::from(b)).collect();
+                    return Ok(NcAttrValue::Chars(s));
                 }
             }
             let mut items = Vec::with_capacity(attr.values.len());
             for v in &attr.values {
                 match v {
                     CdlAttrValue::Scalar(CdlScalar::Str(s, _)) => items.push(s.clone()),
+                    CdlAttrValue::Scalar(CdlScalar::RawStr(_, sp)) => {
+                        return Err(sem_err(
+                            *sp,
+                            format!("NC_STRING attribute '{}' must be valid UTF-8", attr.name),
+                        ));
+                    }
                     _ => {
                         return Err(sem_err(
                             attr.span,
@@ -1036,6 +1046,9 @@ fn compile_attr_value_for_type(
             for s in scalars("char")? {
                 match s {
                     CdlScalar::Str(st, _) => out.push_str(st),
+                    CdlScalar::RawStr(bytes, _) => {
+                        out.extend(bytes.iter().map(|&b| char::from(b)));
+                    }
                     CdlScalar::Char(b, _) => out.push(*b as char),
                     other => {
                         return Err(sem_err(
@@ -1052,6 +1065,12 @@ fn compile_attr_value_for_type(
             for s in scalars("string")? {
                 match s {
                     CdlScalar::Str(st, _) => out.push(st.clone()),
+                    CdlScalar::RawStr(_, sp) => {
+                        return Err(sem_err(
+                            *sp,
+                            format!("NC_STRING attribute '{}' must be valid UTF-8", attr.name),
+                        ));
+                    }
                     other => {
                         return Err(sem_err(
                             other.span(),
@@ -1157,13 +1176,14 @@ fn compile_data_stmt(
         }
         NcType::Char => {
             let scalars = collect_data_scalars(dim_info, stmt, "char variable")?;
-            let all_strings = scalars.iter().all(|v| matches!(v, CdlScalar::Str(_, _)));
+            let all_strings = scalars.iter().all(|v| v.as_str_bytes().is_some());
+            let has_raw_bytes = scalars.iter().any(|v| matches!(v, CdlScalar::RawStr(_, _)));
             let all_str_or_fill = scalars
                 .iter()
-                .all(|v| matches!(v, CdlScalar::Str(_, _) | CdlScalar::Fill(_)));
-            let has_str = scalars.iter().any(|v| matches!(v, CdlScalar::Str(_, _)));
+                .all(|v| v.as_str_bytes().is_some() || matches!(v, CdlScalar::Fill(_)));
+            let has_str = scalars.iter().any(|v| v.as_str_bytes().is_some());
             let fill_byte = fill_char_byte(fill_attr);
-            if all_strings && !dim_info.is_empty() {
+            if all_strings && !has_raw_bytes && !dim_info.is_empty() {
                 let mut strings = Vec::with_capacity(scalars.len());
                 for v in scalars {
                     if let CdlScalar::Str(s, _) = v {
@@ -1172,10 +1192,11 @@ fn compile_data_stmt(
                 }
                 builder.write_char_variable_strings(var_id, &strings)?;
             } else if all_str_or_fill && has_str && !dim_info.is_empty() {
-                if let Some((Some(width_u64), _)) = dim_info.last() {
+                if let Some((Some(width_u64), false)) = dim_info.last().copied() {
                     let leading = &dim_info[..dim_info.len() - 1];
-                    let has_unlim_leading = leading.iter().any(|(_, unlim)| *unlim);
-                    let fixed_rows = if has_unlim_leading {
+                    let unlim_count = leading.iter().filter(|(_, unlim)| *unlim).count();
+                    let has_unlim_leading = unlim_count == 1;
+                    let fixed_rows = if unlim_count > 0 {
                         None
                     } else {
                         leading.iter().try_fold(1usize, |acc, (sz, _)| {
@@ -1184,7 +1205,7 @@ fn compile_data_stmt(
                         })
                     };
                     if has_unlim_leading || fixed_rows == Some(scalars.len()) {
-                        let width = usize::try_from(*width_u64)
+                        let width = usize::try_from(width_u64)
                             .map_err(|_| sem_err(stmt.span, "char string width exceeds usize"))?;
                         let bytes = encode_padded_char_rows(&scalars, width, fill_byte, stmt.span)?;
                         builder.write_char_variable(var_id, &bytes)?;
@@ -1205,6 +1226,12 @@ fn compile_data_stmt(
             for v in scalars {
                 match v {
                     CdlScalar::Str(s, _) => strings.push(s.clone()),
+                    CdlScalar::RawStr(_, sp) => {
+                        return Err(sem_err(
+                            *sp,
+                            "NC_STRING variable values must be valid UTF-8",
+                        ));
+                    }
                     CdlScalar::Fill(_) => strings.push(fill_val.to_string()),
                     _ => {
                         return Err(sem_err(
@@ -1305,28 +1332,29 @@ fn encode_padded_char_rows(
         .ok_or_else(|| sem_err(span, "char variable byte count overflows usize"))?;
     let mut out = Vec::with_capacity(total);
     for v in scalars {
-        match v {
-            CdlScalar::Str(s, sp) => {
-                let b = s.as_bytes();
-                if b.contains(&0) {
-                    return Err(sem_err(*sp, "char string values cannot contain NUL bytes"));
-                }
-                if b.len() > width {
-                    return Err(sem_err(
-                        *sp,
-                        format!(
-                            "char string value is {} bytes, exceeding fixed width {width}",
-                            b.len()
-                        ),
-                    ));
-                }
-                out.extend_from_slice(b);
-                out.resize(out.len() + (width - b.len()), 0);
+        if let Some(b) = v.as_str_bytes() {
+            let sp = v.span();
+            if b.contains(&0) {
+                return Err(sem_err(sp, "char string values cannot contain NUL bytes"));
             }
-            CdlScalar::Fill(_) => {
-                out.resize(out.len() + width, fill_byte);
+            if b.len() > width {
+                return Err(sem_err(
+                    sp,
+                    format!(
+                        "char string value is {} bytes, exceeding fixed width {width}",
+                        b.len()
+                    ),
+                ));
             }
-            other => return Err(sem_err(other.span(), "expected string literal or '_'")),
+            out.extend_from_slice(b);
+            out.resize(out.len() + (width - b.len()), 0);
+        } else {
+            match v {
+                CdlScalar::Fill(_) => {
+                    out.resize(out.len() + width, fill_byte);
+                }
+                other => return Err(sem_err(other.span(), "expected string literal or '_'")),
+            }
         }
     }
     Ok(out)
@@ -1335,11 +1363,14 @@ fn encode_padded_char_rows(
 fn encode_char_scalar_bytes(scalars: &[&CdlScalar], fill_byte: u8) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for v in scalars {
-        match v {
-            CdlScalar::Str(s, _) => bytes.extend_from_slice(s.as_bytes()),
-            CdlScalar::Char(b, _) => bytes.push(*b),
-            CdlScalar::Fill(_) => bytes.push(fill_byte),
-            s => bytes.push(scalar_to_i8(s, None)? as u8),
+        if let Some(b) = v.as_str_bytes() {
+            bytes.extend_from_slice(b);
+        } else {
+            match v {
+                CdlScalar::Char(b, _) => bytes.push(*b),
+                CdlScalar::Fill(_) => bytes.push(fill_byte),
+                s => bytes.push(scalar_to_i8(s, None)? as u8),
+            }
         }
     }
     Ok(bytes)

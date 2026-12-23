@@ -624,7 +624,10 @@ impl Parser {
                     Ok(CdlScalar::Ident(ident, span))
                 }
             }
-            TokenKind::Str(s) if sign.is_none() => Ok(CdlScalar::Str(s, span)),
+            TokenKind::Str(bytes) if sign.is_none() => match String::from_utf8(bytes) {
+                Ok(s) => Ok(CdlScalar::Str(s, span)),
+                Err(err) => Ok(CdlScalar::RawStr(err.into_bytes(), span)),
+            },
             TokenKind::Char(b) if sign.is_none() => Ok(CdlScalar::Char(b, span)),
             TokenKind::Hex(bytes, _) if sign.is_none() => Ok(CdlScalar::OpaqueHex(bytes, span)),
             _ => Err(self.err(span, "expected literal value")),

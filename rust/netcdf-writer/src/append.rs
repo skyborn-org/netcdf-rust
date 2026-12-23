@@ -217,18 +217,7 @@ impl Nc4Appender<Cursor<Vec<u8>>> {
 
     /// Snapshot the current in-memory NetCDF-4 file bytes without consuming self.
     pub fn snapshot_bytes(&mut self) -> Result<Vec<u8>> {
-        self.h5.sync().map_err(hdf5_error_to_unsupported)?;
-        let buf_len = self.h5.current_eof();
-        let mut out = vec![
-            0u8;
-            usize::try_from(buf_len).map_err(|_| {
-                Error::InvalidDefinition("in-memory NetCDF-4 buffer exceeds usize".into())
-            })?
-        ];
-        self.h5
-            .read_raw_range(0, &mut out)
-            .map_err(hdf5_error_to_unsupported)?;
-        Ok(out)
+        self.read_file_bytes()
     }
 
     /// Flush all changes, optionally persist to `persist_path`, and return bytes.
@@ -409,6 +398,22 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
     /// Flush EOF and buffered metadata updates to storage (`nc_sync` equivalent).
     pub fn sync(&mut self) -> Result<()> {
         self.h5.sync().map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Snapshot the current backing NetCDF-4 file bytes without consuming `self`.
+    pub fn read_file_bytes(&mut self) -> Result<Vec<u8>> {
+        self.h5.sync().map_err(hdf5_error_to_unsupported)?;
+        let buf_len = self.h5.current_eof();
+        let mut out = vec![
+            0u8;
+            usize::try_from(buf_len).map_err(|_| {
+                Error::InvalidDefinition("NetCDF-4 file length exceeds usize".into())
+            })?
+        ];
+        self.h5
+            .read_raw_range(0, &mut out)
+            .map_err(hdf5_error_to_unsupported)?;
+        Ok(out)
     }
 
     /// Alias for [`sync`](Self::sync).

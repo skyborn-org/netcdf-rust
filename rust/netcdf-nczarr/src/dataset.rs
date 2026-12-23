@@ -156,7 +156,9 @@ impl NczarrDataset {
         let elem_size = require_fixed_elem_size(&meta.dtype)?;
         if let Some(shard) = &meta.sharding {
             let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
-            let has_array_transform = !array_codecs.is_empty() || meta.order == ArrayOrder::F;
+            let apply_raw_f_order =
+                meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3;
+            let has_array_transform = !array_codecs.is_empty() || apply_raw_f_order;
             if !has_array_transform {
                 let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
                 let (shard_coords, local_coords) =
@@ -335,8 +337,9 @@ impl NczarrDataset {
         } else {
             (Vec::new(), Vec::new())
         };
-        let has_shard_array_transform =
-            meta.sharding.is_some() && (!array_codecs.is_empty() || meta.order == ArrayOrder::F);
+        let has_shard_array_transform = meta.sharding.is_some()
+            && (!array_codecs.is_empty()
+                || (meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3));
         let tile_shape: &[u64] = match &meta.sharding {
             Some(s) if !has_shard_array_transform => s.chunk_shape.as_slice(),
             _ => &meta.chunk_shape,
@@ -629,7 +632,7 @@ fn apply_outer_array_encode(
     mut data: Vec<u8>,
     logical_shape: &[u64],
     array_codecs: &[CodecSpec],
-    order: ArrayOrder,
+    apply_raw_f_order: bool,
     elem_size: usize,
     registry: &CodecRegistry,
 ) -> Result<(Vec<u8>, Vec<u64>)> {
@@ -647,7 +650,7 @@ fn apply_outer_array_encode(
             cur_shape = perm.iter().map(|&ax| cur_shape[ax]).collect();
         }
     }
-    if order == ArrayOrder::F && cur_shape.len() > 1 {
+    if apply_raw_f_order && cur_shape.len() > 1 {
         let cur_usize = u64_dims_to_usize(&cur_shape, "shard dim")?;
         let rev_perm: Vec<usize> = (0..cur_shape.len()).rev().collect();
         data = transpose_bytes(&data, &cur_usize, elem_size, &rev_perm)?;
@@ -762,7 +765,8 @@ fn decode_full_logical_shard(
         }
     }
 
-    if meta.order == ArrayOrder::F && physical_shape.len() > 1 {
+    if meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3 && physical_shape.len() > 1
+    {
         let rev_shape: Vec<usize> = u64_dims_to_usize(&physical_shape, "shard dim")?
             .into_iter()
             .rev()
@@ -819,7 +823,10 @@ fn decode_v2_or_v3_chunk(
         &options.registry,
     )?;
     ensure_decoded_len("chunk", decoded.len(), expected_bytes)?;
-    if meta.order == ArrayOrder::F && chunk_shape_usize.len() > 1 {
+    if meta.order == ArrayOrder::F
+        && meta.format != ZarrFormat::ZarrV3
+        && chunk_shape_usize.len() > 1
+    {
         let rev_shape: Vec<usize> = chunk_shape_usize.iter().copied().rev().collect();
         let rev_perm: Vec<usize> = (0..chunk_shape_usize.len()).rev().collect();
         decoded = transpose_bytes(&decoded, &rev_shape, elem_size, &rev_perm)?;
@@ -1342,6 +1349,30 @@ impl NczarrWriter {
             .fill_value
             .unwrap_or_else(|| spec.dtype.default_nc_fill_bytes());
         let mut codecs = spec.codecs;
+        if self.format == ZarrFormat::ZarrV3 && spec.order == ArrayOrder::F && shape.len() > 1 {
+            let ndim = shape.len();
+            if let Some(existing_idx) = codecs
+                .iter()
+                .position(|c| matches!(c, CodecSpec::Transpose { .. }))
+            {
+                if let CodecSpec::Transpose { order } = &mut codecs[existing_idx] {
+                    if order.len() != ndim {
+                        return Err(Error::InvalidMetadata(format!(
+                            "transpose order length {} does not match ndim {ndim}",
+                            order.len()
+                        )));
+                    }
+                    *order = order.iter().map(|&ax| ndim - 1 - ax).collect();
+                }
+            } else {
+                codecs.insert(
+                    0,
+                    CodecSpec::Transpose {
+                        order: (0..ndim).rev().collect(),
+                    },
+                );
+            }
+        }
         if spec.sharding.is_none()
             && crate::metadata::needs_endian_codec(&spec.dtype, spec.endian)
             && !codecs.iter().any(|c| matches!(c, CodecSpec::Bytes { .. }))
@@ -1473,7 +1504,9 @@ impl NczarrWriter {
             let key = meta.key_encoding.chunk_key(&meta.path, &coords);
             let encoded = if let Some(shard) = &meta.sharding {
                 let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
-                let has_outer_array = !array_codecs.is_empty() || meta.order == ArrayOrder::F;
+                let apply_raw_f_order =
+                    meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3;
+                let has_outer_array = !array_codecs.is_empty() || apply_raw_f_order;
                 let (shard_data, physical_shape, physical_strides) = if has_outer_array {
                     let logical_origin: Vec<u64> = (0..ndim)
                         .map(|d| coords[d].checked_mul(meta.chunk_shape[d]))
@@ -1492,7 +1525,7 @@ impl NczarrWriter {
                         logical_tile,
                         &meta.chunk_shape,
                         &array_codecs,
-                        meta.order,
+                        apply_raw_f_order,
                         elem_size,
                         &self.options.registry,
                     )?;
@@ -1583,7 +1616,7 @@ impl NczarrWriter {
                 )?;
                 let chunk_usize: Vec<usize> =
                     meta.chunk_shape.iter().map(|&d| d as usize).collect();
-                if meta.order == ArrayOrder::F && ndim > 1 {
+                if meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3 && ndim > 1 {
                     let rev_perm: Vec<usize> = (0..ndim).rev().collect();
                     tile = transpose_bytes(&tile, &chunk_usize, elem_size, &rev_perm)?;
                 }
