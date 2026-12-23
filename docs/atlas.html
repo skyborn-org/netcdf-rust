@@ -2328,35 +2328,35 @@
       },
       {
         id: 'feat_gpu_rdma', zone: 'z2', r: 4, c: 0, span: 1,
-        status: 'candidate', origin: 'formats_codecs',
-        titleZh: 'GPUDirect / CUDA 零拷贝直读块探索',
-        titleEn: 'GPUDirect Storage & CUDA Chunk Staging',
-        shortTag: 'Explorable · DLPack Device Export · Direct GPU',
-        whatZh: '探索在保留纯 Rust 核心与 CPU 零依赖的前提下，配合可选 CUDA / cuFile 插件将未压缩或 GPU 解压分块直接通过 DLPack 设备指针交付 PyTorch / JAX 显存。',
-        whatEn: 'Explorable extension for direct chunk staging into GPU memory via optional cuFile/CUDA device DLPack capsules without adding mandatory C deps to core wheels.',
-        mathZh: '利用现有 hdf5-reader 块偏移索引表直接向设备端分配器批量提交偏移范围。',
-        mathEn: 'Reuses hdf5-reader chunk offset tables to schedule batched DMA transfers into DLPack device buffers.',
-        upstream: 'Explorable candidate · bridges DLPack v1.0',
-        rust: 'Candidate optional adapter above hdf5-reader + dlpack.py',
-        api: 'Proposed: read_dlpack(..., device="cuda:0")',
-        code: '# Proposed future extension:\n# cap = ncr.read_dlpack(ds, "t2m", device="cuda:0")',
-        keywords: 'GPU CUDA GPUDirect DLPack candidate explorable'
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'CUDA 设备直传与块 DMA 规划 (DLPack)',
+        titleEn: 'CUDA Device Staging & Chunk DMA Planner',
+        shortTag: 'plan_chunk_dma · read_dlpack(device="cuda:0") · Optional cuFile',
+        whatZh: '在保持纯 Rust 核心与 CPU 零 C 依赖的前提下，提供确定性 HDF5 块偏移 DMA 批次规划（plan_chunk_dma）与 CUDA 设备端 DLPack 零拷贝导出，可选桥接 CuPy/PyTorch/cuFile。',
+        whatEn: 'Deterministic HDF5 chunk-offset DMA batch planner (plan_chunk_dma) and CUDA device DLPack staging (read_dlpack(..., device="cuda:0")) with optional CuPy/PyTorch/cuFile bridges and zero mandatory C deps.',
+        mathZh: '复用 hdf5-reader 物理块偏移表执行区间合并与资格判定，支持严格直传或安全回退路径。',
+        mathEn: 'Reuses hdf5-reader physical chunk offset tables to coalesce contiguous DMA batches and check direct-DMA eligibility.',
+        upstream: 'DLPack v1.0 · Optional CUDA / cuFile device staging',
+        rust: 'src/netcdfrust/dlpack.py + hdf5-reader chunk manifest',
+        api: 'plan_chunk_dma, cuda_runtime_info, read_dlpack(..., device="cuda:0")',
+        code: 'plan = ncr.plan_chunk_dma(ds, "t2m")\ncap = ncr.read_dlpack(ds, "t2m", device="cuda:0")',
+        keywords: 'GPU CUDA GPUDirect DLPack plan_chunk_dma cuda_runtime_info CudaDeviceStagingConfig'
       },
       {
         id: 'feat_async_io_uring', zone: 'z2', r: 4, c: 1, span: 1,
-        status: 'candidate', origin: 'formats_codecs',
-        titleZh: 'Linux io_uring 异步块预取探索',
+        status: 'implemented', origin: 'formats_codecs',
+        titleZh: 'Linux io_uring 异步块预取',
         titleEn: 'Linux io_uring Async Chunk Prefetch',
-        shortTag: 'Explorable · NVMe Queue Depth Saturation',
-        whatZh: '探索在 Linux SolidState (NVMe) 介质探测命中时，利用原生 io_uring 提交环批量异步读取高维稀疏分块，进一步压榨多队列 NVMe 带宽。',
-        whatEn: 'Explorable Linux NVMe optimization using io_uring SQE batching when StorageMedium::SolidState is detected to saturate deep NVMe queues.',
-        mathZh: '受 StorageMedium::SolidState 门控，Rotational/TapeOrOffline 自动保持解耦顺序路径。',
-        mathEn: 'Gated strictly behind StorageMedium::SolidState while Rotational/TapeOrOffline stay on sequential protection.',
-        upstream: 'Explorable candidate · gates on StorageMedium::SolidState',
-        rust: 'Candidate Linux backend in rust/io-guard',
-        api: 'Proposed: storage_mode="io_uring" (Linux NVMe fast path)',
-        code: '# Proposed future extension gated by StorageMedium::SolidState',
-        keywords: 'io_uring async NVMe prefetch SolidState candidate explorable'
+        shortTag: 'rust/io-guard · IoUringPrefetcher · SolidState Gated',
+        whatZh: '在 Linux SolidState (NVMe) 介质探测命中时，通过原生 io_uring 提交环批量异步预取多块字节区间，充分利用多队列 NVMe 带宽；非 Linux 或受限容器自动优雅回退至定位读。',
+        whatEn: 'Linux-only io_uring SQE-batched asynchronous chunk prefetcher gated on StorageMedium::SolidState, with automatic fallback to positioned reads on unsupported kernels, seccomp sandboxes, or non-SSD media.',
+        mathZh: '受 StorageMedium::SolidState 严格门控，Rotational/TapeOrOffline 自动保持顺序防抖路径，支持可配置队列深度、批次上限与 EINTR 重试。',
+        mathEn: 'Strictly gated behind StorageMedium::SolidState while Rotational/TapeOrOffline stay on sequential protection, with typed queue depth, batch size, and EINTR retry limits.',
+        upstream: 'Linux io_uring_setup/io_uring_enter · StorageMedium::SolidState',
+        rust: 'rust/io-guard/src/io_uring.rs',
+        api: 'IoUringPrefetcher, IoUringPrefetchConfig, IoUringFallbackPolicy',
+        code: '// Rust io-guard API:\n// let pf = IoUringPrefetcher::for_reader(&reader, IoUringPrefetchConfig::default())?;',
+        keywords: 'io_uring async NVMe prefetch SolidState IoUringPrefetcher IoUringPrefetchConfig'
       },
 
       // ===================== Z3: Ops, CDL, NCZarr/DAP & Cloud Lakehouse =====================
@@ -2538,19 +2538,19 @@
       },
       {
         id: 'feat_iceberg_geoparquet', zone: 'z3', r: 5, c: 1, span: 1,
-        status: 'candidate', origin: 'lakehouse_io',
-        titleZh: 'STAC / Iceberg 时空目录联邦探索',
-        titleEn: 'STAC / Iceberg Spatio-Temporal Federation',
-        shortTag: 'Explorable · Spatio-Temporal Asset Indexing',
-        whatZh: '探索将 NetcdfCatalog 与 GeoParquet/STAC 资产清单一键导出打通，直接生成标准 STAC Item/Collection 供时空数据湖检索。',
-        whatEn: 'Explorable federation bridging NetcdfCatalog metadata directly into STAC Item collections and Iceberg metadata tables.',
-        mathZh: '基于 CF 边界坐标与时间范围直出符合 STAC v1.0 规范的时空边界 JSON。',
-        mathEn: 'Projects CF coordinate bounds and time intervals into STAC v1.0 spatial/temporal extents.',
-        upstream: 'Explorable candidate · builds on NetcdfCatalog',
-        rust: 'Candidate adapter above src/netcdfrust/catalog.py',
-        api: 'Proposed: NetcdfCatalog.to_stac_collection()',
-        code: '# Proposed future extension:\n# stac = cat.to_stac_collection()',
-        keywords: 'STAC Iceberg GeoParquet catalog candidate explorable'
+        status: 'implemented', origin: 'lakehouse_io',
+        titleZh: 'STAC / GeoParquet / Iceberg 时空目录联邦',
+        titleEn: 'STAC v1.0 / GeoParquet / Iceberg Federation',
+        shortTag: 'to_stac_collection · to_geoparquet · to_iceberg',
+        whatZh: '将 NetcdfCatalog 元数据一键导出为 STAC v1.0 Item/Collection（含 Datacube 扩展与跨越日界线多边形拆分）、GeoParquet 1.0 与 PyIceberg 表记录，直接对接云湖仓检索。',
+        whatEn: 'Exports NetcdfCatalog metadata directly to STAC v1.0 Items/Collections (with Datacube extension and antimeridian handling), GeoParquet 1.0 files, and PyIceberg table records.',
+        mathZh: '基于 CF 经纬度边界与时间区间直出标准 STAC v1.0 JSON、WKB 几何列与确定性 Iceberg 分区记录。',
+        mathEn: 'Projects CF spatial extents and time intervals into STAC v1.0 JSON, WKB GeoParquet geometry columns, and Iceberg records.',
+        upstream: 'STAC v1.0 + Datacube v2.2 · GeoParquet 1.0 · Apache Iceberg',
+        rust: 'src/netcdfrust/catalog.py',
+        api: 'NetcdfCatalog.to_stac_collection(), .to_geoparquet(), .to_iceberg()',
+        code: 'stac = cat.to_stac_collection("cmip6")\ncat.to_geoparquet("catalog.parquet")',
+        keywords: 'STAC Iceberg GeoParquet catalog to_stac_collection to_geoparquet to_iceberg'
       },
 
       // ===================== Z4: Zero-Copy Analytics & Tensor Bridges =====================
@@ -2816,35 +2816,35 @@
       },
       {
         id: 'cli_tui_watch', zone: 'z6', r: 3, c: 0, span: 1,
-        status: 'candidate', origin: 'cli_oracle',
-        titleZh: 'SWMR 实时流监控 TUI 探索',
-        titleEn: 'Live SWMR & Chunk TUI Inspector',
-        shortTag: 'Explorable · Terminal Live Tail',
-        whatZh: '探索在终端交互式 TUI 中实时跟踪正在通过 SWMR 写入的模拟输出维度增长、块压缩比与 StorageMedium 吞吐曲线。',
-        whatEn: 'Explorable terminal UI tailing live SWMR dataset appends, per-chunk compression ratios, and StorageMedium throughput.',
-        mathZh: '复用 SWMR 只读元数据轮询与 trace_io 统计流。',
-        mathEn: 'Polls SWMR metadata headers and live trace_io metrics at bounded intervals.',
-        upstream: 'Explorable candidate · builds on SWMR & trace_io',
-        rust: 'Candidate subcommand in src/netcdfrust/cli.py',
-        api: 'Proposed: netcdfx watch sim_swmr.nc',
-        code: '# Proposed future CLI subcommand:\n# netcdfx watch sim_swmr.nc',
-        keywords: 'TUI watch SWMR live tail candidate explorable'
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: 'SWMR 实时流监控终端 (netcdfx watch)',
+        titleEn: 'Live SWMR & Chunk Inspector (netcdfx watch)',
+        shortTag: 'netcdfx watch · SWMR Flags · Sparklines · JSON',
+        whatZh: '纯标准库零依赖终端实时监控命令：无锁探测 HDF5 v3 SWMR 一致性标志、跟踪无限维增长、逐变量块压缩比、trace_io 吞吐迷你折线图与 JSON/纯文本模式。',
+        whatEn: 'Zero-dependency terminal inspector polling HDF5 v3 SWMR consistency flags locklessly, tracking unlimited dimension growth, per-variable chunk compression ratios, and trace_io throughput sparklines.',
+        mathZh: '结合 O(1) 超级块标志探测、Unicode/CJK 宽字符对齐面板与有界历史窗口统计流。',
+        mathEn: 'Combines O(1) superblock flag probing, Unicode/CJK-aligned panels, and bounded rolling trace_io telemetry.',
+        upstream: 'HDF5 SWMR Superblock v3 · trace_io telemetry',
+        rust: 'src/netcdfrust/cli_watch.py',
+        api: 'netcdfx watch sim_swmr.nc [--interval 1.0] [--once] [--json] [--plain]',
+        code: 'netcdfx watch sim_swmr.nc --interval 1.0\nnetcdfx watch sim_swmr.nc --once --json',
+        keywords: 'TUI watch SWMR live tail sparkline cli_watch WatchConfig'
       },
       {
         id: 'cli_nco_arith', zone: 'z6', r: 3, c: 1, span: 1,
-        status: 'candidate', origin: 'cli_oracle',
-        titleZh: '多文件集合算术 CLI (ncra / ncdiff) 探索',
-        titleEn: 'Multi-File Ensemble Arithmetic CLI',
-        shortTag: 'Explorable · Streaming Mean / Anomaly',
-        whatZh: '探索在纯 Rust CLI 中直接增加基于 netcdf-planner 波前规划的流式集合平均与差值算子（ncra / ncbo 对标），免手写 Python 脚本。',
-        whatEn: 'Explorable streaming ensemble mean/anomaly CLI operators (ncra/ncbo parity) powered by netcdf-planner wavefronts.',
-        mathZh: '采用在线 Welford 均值与差值累加器，保证多百文件集合平均保持 O(1) 峰值内存。',
-        mathEn: 'Uses single-pass streaming accumulators for O(1) memory multi-file reductions.',
-        upstream: 'Explorable candidate · builds on netcdf-ops & netcdf-planner',
-        rust: 'Candidate subcommand in rust/netcdf-ops',
-        api: 'Proposed: netcdfx ensemble-mean runs/*.nc -o clim.nc',
-        code: '# Proposed future CLI subcommand:\n# netcdfx ensemble-mean runs/model_*.nc -o clim.nc',
-        keywords: 'ncra ncbo ensemble arithmetic CLI candidate explorable'
+        status: 'implemented', origin: 'cli_oracle',
+        titleZh: '多文件集合算术 CLI (ensemble-mean / ensemble-diff)',
+        titleEn: 'Streaming Ensemble Arithmetic (ncra / ncbo Parity)',
+        shortTag: 'ensemble-mean · ensemble-diff · anomaly · O(1) Memory',
+        whatZh: '纯 Rust 流式集合平均（ncra 对标）与双文件差值/异常算子（ncbo 对标，支持 sub/add/mul/div），同时提供 CLI 子命令与 Python API（ensemble_mean / ensemble_diff），保持 O(1) 峰值内存。',
+        whatEn: 'Pure-Rust streaming ensemble mean (ncra parity) and two-file difference/anomaly operators (ncbo parity: sub/add/mul/div) via both CLI subcommands and Python APIs with O(1) peak memory.',
+        mathZh: '基于 netcdf-planner 内存预算与波前分片执行单遍在线累加，兼容填充值与离线存储顺序调度策略。',
+        mathEn: 'Executes single-pass streaming accumulators guided by netcdf-planner memory budgets, fill-value semantics, and offline storage policies.',
+        upstream: 'NCO ncra / ncbo parity · netcdf-ops & netcdf-planner',
+        rust: 'rust/netcdf-ops + src/netcdfrust/ops.py + src/netcdfrust/cli.py',
+        api: 'netcdfx ensemble-mean / ensemble-diff / anomaly · ncr.ensemble_mean, ncr.ensemble_diff',
+        code: 'netcdfx ensemble-mean runs/model_*.nc -o clim.nc\nnetcdfx ensemble-diff exp.nc ctrl.nc -o anom.nc',
+        keywords: 'ncra ncbo ensemble arithmetic CLI ensemble-mean ensemble-diff anomaly'
       }
     ];
 
@@ -2858,7 +2858,7 @@
       { from: 'feat_security_limits', to: 'crate_hdf5_core', kind: 'core' },
       { from: 'feat_security_limits', to: 'crate_netcdf_reader', kind: 'core' },
       { from: 'feat_catalog', to: 'cli_analytics', kind: 'core' },
-      { from: 'feat_catalog', to: 'feat_iceberg_geoparquet', kind: 'planned' },
+      { from: 'feat_catalog', to: 'feat_iceberg_geoparquet', kind: 'core' },
 
       // Z1 Core & Codecs -> Z2 Engines
       { from: 'crate_hdf5_core', to: 'crate_hdf5_reader', kind: 'core' },
@@ -2881,8 +2881,8 @@
       { from: 'crate_netcdf_reader', to: 'feat_oracle_parity', kind: 'core' },
       { from: 'crate_netcdf_writer', to: 'feat_oracle_parity', kind: 'core' },
       { from: 'crate_netcdf_writer', to: 'crate_c_abi', kind: 'core' },
-      { from: 'crate_hdf5_reader', to: 'feat_gpu_rdma', kind: 'planned' },
-      { from: 'feat_storage_medium', to: 'feat_async_io_uring', kind: 'planned' },
+      { from: 'crate_hdf5_reader', to: 'feat_gpu_rdma', kind: 'core' },
+      { from: 'feat_storage_medium', to: 'feat_async_io_uring', kind: 'core' },
 
       // Z3 Ops, CDL, NCZarr, DAP, Lakehouse
       { from: 'crate_netcdf_reader', to: 'crate_netcdf_ops', kind: 'core' },
@@ -2904,7 +2904,7 @@
       { from: 'bridge_arrow', to: 'bridge_parquet', kind: 'core' },
       { from: 'bridge_arrow', to: 'bridge_polars_duckdb', kind: 'core' },
       { from: 'crate_netcdf_reader', to: 'bridge_dlpack', kind: 'core' },
-      { from: 'bridge_dlpack', to: 'feat_gpu_rdma', kind: 'planned' },
+      { from: 'bridge_dlpack', to: 'feat_gpu_rdma', kind: 'core' },
 
       // Z5 Python Bindings
       { from: 'crate_netcdf_reader', to: 'crate_py_bindings', kind: 'core' },
@@ -2924,8 +2924,8 @@
       { from: 'feat_trace_telemetry', to: 'cli_analytics', kind: 'core' },
       { from: 'crate_py_bindings', to: 'cli_doctor', kind: 'core' },
       { from: 'cli_doctor', to: 'cli_dual_alias', kind: 'core' },
-      { from: 'feat_vfd_swmr', to: 'cli_tui_watch', kind: 'planned' },
-      { from: 'crate_netcdf_ops', to: 'cli_nco_arith', kind: 'planned' }
+      { from: 'feat_vfd_swmr', to: 'cli_tui_watch', kind: 'core' },
+      { from: 'crate_netcdf_ops', to: 'cli_nco_arith', kind: 'core' }
     ];
 
     /* ========================================================================
@@ -3095,7 +3095,7 @@
         var html = escapeHtml(codePart)
           .replace(/(&quot;[^&]*?&quot;|'[^']*?')/g, '<span class="syn-str">$1</span>')
           .replace(/\b(import|from|as|with|def|return|assert|pass|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
-          .replace(/\b(open|open_dataset|open_mfdataset|open_mfdatatree|open_remote|to_netcdf|to_bytes|to_arrow_stream|to_parquet|to_polars|to_dlpack_capsule|to_kerchunk_refs|read_tensor|doctor|capabilities|resource_budget|rechunk_netcdf|repack_netcdf|validate_netcdf|trace_io|register_duckdb|build_zarr_v3_codecs|NetcdfCatalog|Dataset|SecurityLimits|RemoteRangeConfig|NetcdfRustVirtualiZarrParser|createDimension|createEnumType|createVariable|netcdfx|netcdf-rust)\b/g, '<span class="syn-fn">$1</span>');
+          .replace(/\b(open|open_dataset|open_mfdataset|open_mfdatatree|open_remote|to_netcdf|to_bytes|to_arrow_stream|to_parquet|to_polars|to_dlpack_capsule|to_kerchunk_refs|read_tensor|read_dlpack|plan_chunk_dma|doctor|capabilities|resource_budget|rechunk_netcdf|repack_netcdf|validate_netcdf|validate_archival|lint_cf_archival|ensemble_mean|ensemble_diff|trace_io|register_duckdb|build_zarr_v3_codecs|to_stac_collection|to_geoparquet|to_iceberg|NetcdfCatalog|Dataset|SecurityLimits|RemoteRangeConfig|NetcdfRustVirtualiZarrParser|createDimension|createEnumType|createVariable|netcdfx|netcdf-rust)\b/g, '<span class="syn-fn">$1</span>');
         if (cmtPart) {
           html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
         }

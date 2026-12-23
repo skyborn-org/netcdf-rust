@@ -44,11 +44,28 @@ def test_stub_matches_extension_module() -> None:
         assert stub_public == runtime_members, f"{cls_name}: {stub_public ^ runtime_members}"
 
 
+def test_init_type_checking_matches_all() -> None:
+    tree = ast.parse((PKG_DIR / "__init__.py").read_text(encoding="utf-8"))
+    tc_names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            for stmt in node.body:
+                if isinstance(stmt, ast.ImportFrom):
+                    for alias in stmt.names:
+                        tc_names.add(alias.asname or alias.name)
+    all_names = set(netcdfrust.__all__)
+    assert tc_names == all_names, f"TYPE_CHECKING vs __all__ differ: {tc_names ^ all_names}"
+
+
 def test_import_does_not_load_numpy_or_xarray() -> None:
     code = (
         "import sys\n"
         "import netcdfrust, netcdfrust.cli, netcdfx, netcdfx.cli\n"
-        "bad = [m for m in ('numpy', 'xarray', 'dask', 'pandas') if m in sys.modules]\n"
+        "bad = [m for m in (\n"
+        "    'numpy', 'xarray', 'dask', 'pandas',\n"
+        "    'netcdfrust.cflint', 'netcdfrust.extract', 'netcdfrust.optimize',\n"
+        "    'netcdfrust.dlpack', 'netcdfrust.virtualizarr_plugin',\n"
+        ") if m in sys.modules]\n"
         "assert not bad, bad\n"
     )
     res = subprocess.run(

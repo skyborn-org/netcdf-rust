@@ -693,6 +693,11 @@ def _build_parser() -> argparse.ArgumentParser:
     val_parser.add_argument("--cf-version", default=None, help="Target CF version profile.")
     val_parser.add_argument("--strict", action="store_true", help="Fail with exit code 1 on warnings.")
     val_parser.add_argument(
+        "--archival",
+        action="store_true",
+        help="Run full CF-1.8-1.13, ACDD-1.3, and HDF5/Classic archival validation.",
+    )
+    val_parser.add_argument(
         "--format",
         choices=["text", "json", "sarif"],
         default="text",
@@ -700,6 +705,36 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     val_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     val_parser.add_argument("--check-coord-monotonic", action="store_true", help="Verify coordinate monotonicity.")
+    val_parser.add_argument(
+        "--check-bounds-values",
+        action="store_true",
+        help="Verify coordinate values fall within bounds intervals (archival mode).",
+    )
+    val_parser.add_argument(
+        "--no-acdd",
+        action="store_true",
+        help="Disable ACDD-1.3 global metadata checks (archival mode).",
+    )
+    val_parser.add_argument(
+        "--acdd-required",
+        default=None,
+        help="Comma-separated required ACDD global attributes (archival mode).",
+    )
+    val_parser.add_argument(
+        "--no-hdf5-structure",
+        action="store_true",
+        help="Skip HDF5/NetCDF-4 structural hygiene checks (archival mode).",
+    )
+    val_parser.add_argument(
+        "--no-sanitized-metadata",
+        action="store_true",
+        help="Skip local host path sanitization checks (archival mode).",
+    )
+    val_parser.add_argument(
+        "--standard-name-table",
+        default=None,
+        help="Path to an offline CF Standard Name Table XML file (archival mode).",
+    )
     val_parser.add_argument("--no-verify-decompress", action="store_true", help="Skip decompression verification.")
     val_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
     _add_security_args(val_parser)
@@ -1677,9 +1712,40 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
+    sec = _security_from_args(args)
+    if getattr(args, "archival", False):
+        from .cflint import AcddConfig, ArchivalValidationConfig, CfLintConfig, validate_archival
+
+        acdd_req = tuple(_parse_csv(getattr(args, "acdd_required", None)) or ())
+        acdd_cfg = AcddConfig(
+            enabled=not bool(getattr(args, "no_acdd", False)),
+            required_attrs=acdd_req,
+        )
+        lint_cfg = CfLintConfig(
+            cf_version=args.cf_version,
+            strict=bool(args.strict),
+            check_coord_monotonic=bool(args.check_coord_monotonic),
+            check_bounds_values=bool(getattr(args, "check_bounds_values", False)),
+            standard_name_table_xml=getattr(args, "standard_name_table", None),
+            acdd=acdd_cfg,
+        )
+        val_cfg = ArchivalValidationConfig(
+            verify_decompress=not bool(args.no_verify_decompress),
+            check_hdf5_structure=not bool(getattr(args, "no_hdf5_structure", False)),
+            require_sanitized_metadata=not bool(getattr(args, "no_sanitized_metadata", False)),
+            lint=lint_cfg,
+        )
+        report = validate_archival(args.path, config=val_cfg, security=sec)
+        if args.json or args.format == "json":
+            _emit_output(report.to_json(), args.output)
+        elif args.format == "sarif":
+            _emit_output(report.to_sarif(), args.output)
+        else:
+            _emit_output(report.to_text(), args.output, end="")
+        return int(report.exit_code)
+
     from ._netcdfrust_rs import lint_cf, scan_file
 
-    sec = _security_from_args(args)
     scan_rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress, security=sec)
     cf_rep = lint_cf(
         args.path,

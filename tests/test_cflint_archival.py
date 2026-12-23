@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import struct
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -415,3 +417,117 @@ def test_verify_h5py_dimension_scales_handles_null_reference_gracefully() -> Non
         cflint_mod.importlib.import_module = orig  # type: ignore[method-assign]
     assert ok is False
     assert any(d.rule_id == "STRUCT-HDF5-002" and "null" in d.message for d in diags)
+
+
+def test_cli_validate_archival_formats_and_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from netcdfrust.cli import main as cli_main
+
+    clean_path = tmp_path / "cli_clean_archival.nc"
+    ncr.to_netcdf(_build_archival_dataset(), str(clean_path), format="NETCDF4_CLASSIC")
+
+    # Clean dataset passes in text, json, sarif, and atomic -o output modes.
+    rc = cli_main(
+        [
+            "validate",
+            str(clean_path),
+            "--archival",
+            "--strict",
+            "--check-coord-monotonic",
+            "--check-bounds-values",
+            "--acdd-required",
+            "title,summary,keywords",
+        ]
+    )
+    assert rc == 0
+    assert "PASS" in capsys.readouterr().out
+
+    rc = cli_main(["validate", str(clean_path), "--archival", "--format", "json"])
+    assert rc == 0
+    payload = _strict_json_loads(capsys.readouterr().out)
+    assert payload["valid"] is True
+    assert payload["exit_code"] == 0
+    assert payload["structural"]["ok"] is True
+    assert payload["acdd"]["completeness_ratio"] == 1.0
+
+    sarif_out = tmp_path / "archival.sarif"
+    rc = cli_main(
+        ["validate", str(clean_path), "--archival", "--format", "sarif", "-o", str(sarif_out)]
+    )
+    assert rc == 0
+    sarif = _strict_json_loads(sarif_out.read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["tool"]["driver"]["name"] == "netcdf-rust-validate-archival"
+
+    # Existing non-archival validate remains unchanged (emits {"path", "ok", "integrity", "cf"}).
+    rc = cli_main(["validate", str(clean_path), "--json"])
+    assert rc == 0
+    legacy = _strict_json_loads(capsys.readouterr().out)
+    assert set(legacy.keys()) == {"path", "ok", "integrity", "cf"}
+    assert legacy["ok"] is True
+
+    # Missing required ACDD attribute fails in --archival mode and passes when --no-acdd is set.
+    missing_acdd = tmp_path / "cli_missing_acdd.nc"
+    ds_no_title = _build_archival_dataset()
+    ds_no_title["attrs"] = {k: v for k, v in ds_no_title["attrs"].items() if k != "title"}
+    ncr.to_netcdf(ds_no_title, str(missing_acdd), format="NETCDF3_CLASSIC")
+
+    rc = cli_main(
+        ["validate", str(missing_acdd), "--archival", "--acdd-required", "title", "--json"]
+    )
+    assert rc == 1
+    fail_payload = _strict_json_loads(capsys.readouterr().out)
+    assert fail_payload["valid"] is False
+    assert any(d["rule_id"] == "ACDD-META-001" for d in fail_payload["diagnostics"])
+
+    rc = cli_main(["validate", str(missing_acdd), "--archival", "--no-acdd", "--strict", "--json"])
+    assert rc == 0
+    no_acdd_payload = _strict_json_loads(capsys.readouterr().out)
+    assert no_acdd_payload["valid"] is True
+    assert no_acdd_payload["acdd"]["enabled"] is False
+
+    # Unsanitized host path fails under --strict and is skipped with --no-sanitized-metadata.
+    leaked = tmp_path / "cli_leaked_attr.nc"
+    ds_leaked = _build_archival_dataset()
+    ds_leaked["attrs"]["history"] = "built from /home/ci_runner/private/source.nc"
+    ncr.to_netcdf(ds_leaked, str(leaked), format="NETCDF4_CLASSIC")
+
+    rc = cli_main(["validate", str(leaked), "--archival", "--strict", "--json"])
+    assert rc == 1
+    leaked_payload = _strict_json_loads(capsys.readouterr().out)
+    assert leaked_payload["structural"]["sanitized"] is False
+
+    rc = cli_main(
+        ["validate", str(leaked), "--archival", "--strict", "--no-sanitized-metadata", "--json"]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+
+
+def test_cli_validate_archival_is_lazily_imported() -> None:
+    code = (
+        "import sys\n"
+        "import netcdfrust.cli as cli\n"
+        "parser = cli._build_parser()\n"
+        "args = parser.parse_args(['validate', 'sample.nc', '--archival'])\n"
+        "assert args.archival is True\n"
+        "bad = [m for m in ('netcdfrust.cflint', 'numpy', 'xarray') if m in sys.modules]\n"
+        "assert not bad, bad\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    help_res = subprocess.run(
+        [sys.executable, "-B", "-m", "netcdfrust.cli", "validate", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_res.returncode == 0, help_res.stderr
+    assert "--archival" in help_res.stdout
