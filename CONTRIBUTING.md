@@ -4,7 +4,7 @@ Thank you for contributing to `netcdf-rust`.
 
 ## Prerequisites
 
-- Rust stable (`>= 1.85`) with `rustfmt` and `clippy`.
+- Rust stable (`>= 1.95`) with `rustfmt` and `clippy`.
 - Python `>= 3.10` with `maturin`, `ruff`, and `mypy` for Python bindings.
 - Optional reference libraries (`netCDF4`, `h5netcdf`, `h5py`, `ncdump`, `h5dump`) for oracle validation and benchmarks.
 
