@@ -943,6 +943,71 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     tr_p.add_argument("--chrome-trace", default=None, help="Write Chrome Trace Event JSONL to path.")
     _add_security_args(tr_p)
 
+    w_p = sub.add_parser(
+        "watch",
+        help="Live read-only SWMR metadata, chunk compression, and trace_io throughput inspector.",
+    )
+    w_p.add_argument("path", help="Input NetCDF file.")
+    w_p.add_argument("-n", "--interval", type=float, default=1.0, help="Polling interval in seconds.")
+    w_p.add_argument("--once", action="store_true", help="Poll once and exit.")
+    w_p.add_argument("--max-iterations", "--count", dest="max_iterations", type=int, default=None, help="Maximum polling iterations.")
+    w_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    w_p.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
+    w_p.add_argument("--plain", action="store_true", help="Render plain ASCII output without ANSI or Unicode boxes.")
+    w_p.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output.")
+    w_p.add_argument("--width", type=int, default=None, help="Override terminal width in columns.")
+    w_p.add_argument("--no-clear", action="store_true", help="Do not clear screen between live updates.")
+    w_p.add_argument("--no-trace", action="store_true", help="Skip trace_io payload profiling (metadata-only polling).")
+    w_p.add_argument("--trace-level", choices=("summary", "detailed"), default="summary", help="trace_io profiling verbosity.")
+    w_p.add_argument("--history-window", type=int, default=8, help="Number of throughput samples kept for trend curve.")
+    w_p.add_argument("--json", action="store_true", help="Emit JSON snapshots.")
+    _add_security_args(w_p)
+
+    em_p = sub.add_parser(
+        "ensemble-mean",
+        help="Compute O(1)-memory streaming ensemble mean across files (ncra parity).",
+    )
+    em_p.add_argument("inputs", nargs="+", help="Input NetCDF files.")
+    em_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    em_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    em_p.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
+    em_p.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
+    em_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
+    em_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
+    em_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
+    em_p.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
+    em_p.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
+    em_p.add_argument("--offline-policy", choices=("sequential", "warn_sequential", "fail_fast"), default=None, help="Offline/tape storage policy.")
+    em_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    em_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
+    em_p.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
+    em_p.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _add_security_args(em_p)
+
+    ed_p = sub.add_parser(
+        "ensemble-diff",
+        aliases=["anomaly"],
+        help="Compute streaming element-wise difference/anomaly between two files (ncbo parity).",
+    )
+    ed_p.add_argument("left", help="Left/target NetCDF file.")
+    ed_p.add_argument("right", help="Right/baseline NetCDF file.")
+    ed_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    ed_p.add_argument("--op", choices=("sub", "add", "mul", "div"), default="sub", help="Binary arithmetic operator (default: sub).")
+    ed_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    ed_p.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
+    ed_p.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
+    ed_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
+    ed_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
+    ed_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
+    ed_p.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
+    ed_p.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
+    ed_p.add_argument("--offline-policy", choices=("sequential", "warn_sequential", "fail_fast"), default=None, help="Offline/tape storage policy.")
+    ed_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    ed_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
+    ed_p.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
+    ed_p.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _add_security_args(ed_p)
+
 
 _KNOWN_COMMANDS = frozenset(
     {
@@ -967,9 +1032,15 @@ _KNOWN_COMMANDS = frozenset(
         "scan",
         "recover",
         "trace",
+        "watch",
+        "ensemble-mean",
+        "ensemble-diff",
+        "anomaly",
     }
 )
-_TRANSFORM_COMMANDS = frozenset({"cat", "subset", "convert", "rechunk", "copy", "repack"})
+_TRANSFORM_COMMANDS = frozenset(
+    {"cat", "subset", "convert", "rechunk", "copy", "repack", "ensemble-mean", "ensemble-diff", "anomaly"}
+)
 _NCDUMP_SHORTCUT_BOOL_FLAGS = frozenset(
     {"-c", "--coords", "-k", "--kind", "-s", "--special", "-x", "--ncml", "-t", "--iso-times", "-tc", "-ct", "--full-data"}
 )
@@ -1004,6 +1075,9 @@ _SHARED_VAL_FLAGS = frozenset(
         "--max-total-alloc-bytes",
         "--max-external-file-opens",
         "--max-filter-expansion-ratio",
+        "--op",
+        "--auto-stream",
+        "--offline-policy",
     }
 )
 _PATH_VALUE_FLAGS = frozenset({"-o", "--output", "--temp-dir", "--report"})
@@ -1031,6 +1105,9 @@ _NONPATH_VALUE_FLAGS = frozenset(
         "--max-total-alloc-bytes",
         "--max-external-file-opens",
         "--max-filter-expansion-ratio",
+        "--op",
+        "--auto-stream",
+        "--offline-policy",
     }
 )
 
@@ -2379,6 +2456,57 @@ def main(argv: list[str] | None = None) -> int:
                 history_entry=getattr(args, "_cli_history_entry", None) if append_hist else None,
                 security=_security_from_args(args),
             )
+            print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))
+            return 0
+        if args.command == "watch":
+            from .cli_watch import WatchConfig, run_watch
+
+            req_vars = _parse_csv(args.variables)
+            cfg = WatchConfig(
+                path=args.path,
+                interval=args.interval,
+                once=bool(args.once),
+                max_iterations=args.max_iterations,
+                json_output=bool(args.json),
+                variables=tuple(req_vars) if req_vars is not None else None,
+                group=args.group,
+                width=args.width,
+                color_mode=args.color,
+                plain=bool(args.plain),
+                clear_screen=not bool(args.no_clear),
+                profile_io=not bool(args.no_trace),
+                trace_level=args.trace_level,
+                history_window=args.history_window,
+                security=_security_from_args(args),
+            )
+            return run_watch(cfg)
+        if args.command in ("ensemble-mean", "ensemble-diff", "anomaly"):
+            from .budget import parse_memory_size_bytes
+            from .ops import ensemble_diff, ensemble_mean
+
+            max_mem = parse_memory_size_bytes(args.max_mem) if args.max_mem is not None else None
+            append_hist = not bool(getattr(args, "no_history", False))
+            hist_entry = getattr(args, "_cli_history_entry", None) if append_hist else None
+            common_kwargs = {
+                "variables": _parse_csv(args.variables),
+                "include_coords": not bool(args.no_coords),
+                "max_mem_bytes": max_mem,
+                "auto_stream": args.auto_stream,
+                "offline_storage_policy": args.offline_policy,
+                "format": args.format,
+                "deflate_level": args.deflate,
+                "shuffle": args.shuffle,
+                "fletcher32": args.fletcher32,
+                "append_history": append_hist,
+                "history_entry": hist_entry,
+                "jobs": args.jobs,
+                "dry_run": bool(args.dry_run),
+                "security": _security_from_args(args),
+            }
+            if args.command == "ensemble-mean":
+                rep = ensemble_mean(args.inputs, args.output, **common_kwargs)
+            else:
+                rep = ensemble_diff(args.left, args.right, args.output, op=args.op, **common_kwargs)
             print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))
             return 0
         if args.command in ("cat", "subset", "convert", "rechunk", "scan", "recover", "trace"):

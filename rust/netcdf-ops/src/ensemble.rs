@@ -1,0 +1,1479 @@
+//! Pure-Rust streaming multi-file ensemble arithmetic operators (`ncra` / `ncbo` parity).
+//!
+//! - [`ensemble_mean`]: Single-pass online Welford ensemble mean across arbitrary file counts
+//!   with strictly `O(1)` peak working memory bounded by `netcdf-planner` wavefronts and
+//!   `StorageMedium` policies.
+//! - [`ensemble_diff`]: Streaming element-wise binary difference/anomaly (`ncbo` parity)
+//!   between two files with exact CF `_FillValue`/`missing_value` masking and
+//!   `scale_factor`/`add_offset` unpacking parity.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use hdf5_core::FilterDescription;
+use netcdf_core::json::JsonWriter;
+use netcdf_core::{NcAttrValue, NcAttribute, NcFormat, NcSliceInfo, NcType};
+use netcdf_planner::{
+    run_with_threads, AutoStreamMode, MultiFilePlan, MultiFileRequest, OfflineStoragePolicy,
+    PlannedSession, ResourceBudget, StorageMedium, WavefrontPlan,
+};
+use netcdf_reader::{NcFile, NcOpenOptions};
+use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter};
+
+use crate::common::{
+    apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_product_u64,
+    classic_write_slab_bytes, default_fill_bytes_le, extract_fill_bytes_le, for_each_box_row,
+    format_label, h5_path, is_coord_var, is_nc4_write_format, maybe_append_history_attr,
+    nc_format_to_write, nc_type_to_h5, path_basename, schema_add_variable, slice_for_box,
+};
+use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
+use crate::ops::{
+    collect_group_attrs, discover_dims_with_synthetic, discover_variables,
+    insert_group_and_ancestors, resolve_var_dim_paths, stream_copy_var_slabs,
+    validate_schema_for_format, LogicalVar, SchemaVar,
+};
+use crate::telemetry::{log_message, LogLevel};
+use crate::{OpenLimits, OpsError, Result};
+
+/// Element-wise binary operator for [`ensemble_diff`] (`ncbo` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnsembleBinaryOp {
+    /// `left - right` (anomaly / difference).
+    #[default]
+    Subtract,
+    /// `left + right`.
+    Add,
+    /// `left * right`.
+    Multiply,
+    /// `left / right`.
+    Divide,
+}
+
+impl EnsembleBinaryOp {
+    /// Parse an operator name (`"sub"`, `"add"`, `"mul"`, `"div"` and aliases).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sub" | "subtract" | "diff" | "anomaly" | "-" => Ok(Self::Subtract),
+            "add" | "plus" | "+" => Ok(Self::Add),
+            "mul" | "multiply" | "prod" | "*" => Ok(Self::Multiply),
+            "div" | "divide" | "/" => Ok(Self::Divide),
+            other => Err(OpsError::InvalidOption(format!(
+                "unsupported ensemble binary op '{other}'; expected 'sub', 'add', 'mul', or 'div'"
+            ))),
+        }
+    }
+
+    /// Return the canonical lowercase operator name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Subtract => "sub",
+            Self::Add => "add",
+            Self::Multiply => "mul",
+            Self::Divide => "div",
+        }
+    }
+
+    #[inline]
+    fn apply(self, left: f64, right: f64) -> f64 {
+        match self {
+            Self::Subtract => left - right,
+            Self::Add => left + right,
+            Self::Multiply => left * right,
+            Self::Divide => left / right,
+        }
+    }
+}
+
+/// Configuration options for [`ensemble_mean`] and [`ensemble_diff`].
+#[derive(Debug, Clone)]
+pub struct EnsembleOptions {
+    /// Optional subset of variable paths/names to reduce (defaults to all numeric data variables).
+    pub variables: Option<Vec<String>>,
+    /// Preserve supporting 1-D coordinate variables verbatim from the first input.
+    pub include_coords: bool,
+    /// Optional explicit working-memory ceiling in bytes enforced via `netcdf-planner`.
+    pub max_mem_bytes: Option<u128>,
+    /// Streaming auto-selection policy (`auto`, `always`, `never`).
+    pub auto_stream: AutoStreamMode,
+    /// Storage-medium policy for `TapeOrOffline` sources.
+    pub offline_storage_policy: OfflineStoragePolicy,
+    /// Optional explicit storage-medium classification override.
+    pub storage_medium: Option<StorageMedium>,
+    /// Optional target output container format (defaults to the first input's format).
+    pub format: Option<NcWriteFormat>,
+    /// Optional deflate level (`0..=9`) for NetCDF-4 outputs.
+    pub deflate_level: Option<u8>,
+    /// Optional shuffle filter toggle for NetCDF-4 outputs.
+    pub shuffle: Option<bool>,
+    /// Optional Fletcher-32 checksum filter toggle for NetCDF-4 outputs.
+    pub fletcher32: Option<bool>,
+    /// Append a CF `history` attribute entry on the output file.
+    pub append_history: bool,
+    /// Custom `history` entry text (used when `append_history` is `true`).
+    pub history_entry: Option<String>,
+    /// Optional Rayon thread budget.
+    pub jobs: Option<usize>,
+    /// Plan without writing output files.
+    pub dry_run: bool,
+    /// Optional cap on simultaneously cached open input handles.
+    pub max_open_files: Option<usize>,
+    /// Total chunk-cache budget across open inputs (amortized by `MultiFilePlan`).
+    pub chunk_cache_bytes: usize,
+    /// Per-file chunk-cache hash slot hint.
+    pub chunk_cache_slots: usize,
+    /// Security and resource limits forwarded to `netcdf-reader`.
+    pub open_limits: OpenLimits,
+}
+
+impl Default for EnsembleOptions {
+    fn default() -> Self {
+        let reader_defaults = NcOpenOptions::default();
+        Self {
+            variables: None,
+            include_coords: true,
+            max_mem_bytes: None,
+            auto_stream: AutoStreamMode::Auto,
+            offline_storage_policy: OfflineStoragePolicy::Sequential,
+            storage_medium: None,
+            format: None,
+            deflate_level: None,
+            shuffle: None,
+            fletcher32: None,
+            append_history: false,
+            history_entry: None,
+            jobs: None,
+            dry_run: false,
+            max_open_files: None,
+            chunk_cache_bytes: reader_defaults.chunk_cache_bytes,
+            chunk_cache_slots: reader_defaults.chunk_cache_slots,
+            open_limits: OpenLimits::default(),
+        }
+    }
+}
+
+/// Per-variable streaming execution plan emitted by [`ensemble_mean`] and [`ensemble_diff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsembleVarPlan {
+    pub variable: String,
+    pub shape: Vec<u64>,
+    pub window_shape: Vec<u64>,
+    pub should_stream: bool,
+    pub slab_count: u64,
+    pub estimated_working_set_bytes: u128,
+}
+
+/// Structured execution / dry-run report for [`ensemble_mean`] and [`ensemble_diff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsembleReport {
+    pub dry_run: bool,
+    pub operation: String,
+    pub input_count: usize,
+    pub output_path: Option<PathBuf>,
+    pub target_format: String,
+    pub storage_medium: String,
+    pub max_open_files: usize,
+    pub peak_working_set_bytes: u128,
+    pub variables: Vec<EnsembleVarPlan>,
+    pub warnings: Vec<String>,
+}
+
+impl EnsembleReport {
+    /// Serialize this report to strict RFC 8259 JSON.
+    pub fn to_json(&self) -> String {
+        let mut jw = JsonWriter::with_capacity(256);
+        jw.ch('{');
+        let mut first = true;
+        jw.kv_bool(&mut first, "dry_run", self.dry_run);
+        jw.kv_str(&mut first, "operation", &self.operation);
+        jw.kv_usize(&mut first, "input_count", self.input_count);
+        let out_str = self.output_path.as_ref().map(|p| p.display().to_string());
+        jw.kv_opt_str(&mut first, "output_path", out_str.as_deref());
+        jw.kv_str(&mut first, "target_format", &self.target_format);
+        jw.kv_str(&mut first, "storage_medium", &self.storage_medium);
+        jw.kv_usize(&mut first, "max_open_files", self.max_open_files);
+        jw.kv_u128(
+            &mut first,
+            "peak_working_set_bytes",
+            self.peak_working_set_bytes,
+        );
+        jw.key(&mut first, "variables");
+        jw.ch('[');
+        for (i, vp) in self.variables.iter().enumerate() {
+            if i > 0 {
+                jw.ch(',');
+            }
+            jw.ch('{');
+            let mut vf = true;
+            jw.kv_str(&mut vf, "variable", &vp.variable);
+            jw.key(&mut vf, "shape");
+            jw.u64_slice(&vp.shape);
+            jw.key(&mut vf, "window_shape");
+            jw.u64_slice(&vp.window_shape);
+            jw.kv_bool(&mut vf, "should_stream", vp.should_stream);
+            jw.kv_u64(&mut vf, "slab_count", vp.slab_count);
+            jw.kv_u128(
+                &mut vf,
+                "estimated_working_set_bytes",
+                vp.estimated_working_set_bytes,
+            );
+            jw.ch('}');
+        }
+        jw.ch(']');
+        jw.key(&mut first, "warnings");
+        jw.ch('[');
+        for (i, w) in self.warnings.iter().enumerate() {
+            if i > 0 {
+                jw.ch(',');
+            }
+            jw.string(w);
+        }
+        jw.ch(']');
+        jw.ch('}');
+        jw.into_string()
+    }
+}
+
+fn is_numeric_nc_type(dtype: &NcType) -> bool {
+    matches!(
+        dtype,
+        NcType::Byte
+            | NcType::UByte
+            | NcType::Short
+            | NcType::UShort
+            | NcType::Int
+            | NcType::UInt
+            | NcType::Int64
+            | NcType::UInt64
+            | NcType::Float
+            | NcType::Double
+    )
+}
+
+fn resolve_target_write_format(
+    explicit: Option<NcWriteFormat>,
+    first_fmt: NcFormat,
+) -> (NcWriteFormat, NcFormat) {
+    let write_fmt = explicit.unwrap_or_else(|| nc_format_to_write(first_fmt));
+    let eff_fmt = match write_fmt {
+        NcWriteFormat::AutoClassic => NcFormat::Cdf5,
+        NcWriteFormat::Classic => NcFormat::Classic,
+        NcWriteFormat::Offset64 => NcFormat::Offset64,
+        NcWriteFormat::Cdf5 => NcFormat::Cdf5,
+        NcWriteFormat::Nc4 => NcFormat::Nc4,
+        NcWriteFormat::Nc4Classic => NcFormat::Nc4Classic,
+    };
+    (write_fmt, eff_fmt)
+}
+
+fn build_open_options_for_plan(
+    open_limits: OpenLimits,
+    per_file_cache_bytes: usize,
+    per_file_cache_slots: usize,
+) -> NcOpenOptions {
+    let mut nc_opts = open_limits.to_nc_open_options();
+    nc_opts.chunk_cache_bytes = per_file_cache_bytes;
+    nc_opts.chunk_cache_slots = per_file_cache_slots.max(1);
+    nc_opts
+}
+
+fn reduced_output_attrs(src_attrs: &[NcAttribute]) -> Vec<NcAttribute> {
+    let mut out: Vec<NcAttribute> = src_attrs
+        .iter()
+        .filter(|a| {
+            !matches!(
+                a.name.as_str(),
+                "_FillValue"
+                    | "missing_value"
+                    | "scale_factor"
+                    | "add_offset"
+                    | "_Unsigned"
+                    | "valid_min"
+                    | "valid_max"
+                    | "valid_range"
+            )
+        })
+        .cloned()
+        .collect();
+    out.push(NcAttribute {
+        name: "_FillValue".to_string(),
+        value: NcAttrValue::Doubles(vec![f64::NAN]),
+    });
+    out
+}
+
+fn count_tiles(shape: &[u64], window: &[u64]) -> u64 {
+    if shape.contains(&0) {
+        return 0;
+    }
+    if shape.is_empty() {
+        return 1;
+    }
+    shape.iter().zip(window).fold(1u64, |acc, (&s, &w)| {
+        acc.saturating_mul(s.div_ceil(w.max(1)))
+    })
+}
+
+fn next_tile_origin(origin: &mut [u64], window: &[u64], shape: &[u64]) -> bool {
+    for d in (0..origin.len()).rev() {
+        let step = window[d].max(1);
+        let next = origin[d].saturating_add(step);
+        if next < shape[d] {
+            origin[d] = next;
+            for tail in origin.iter_mut().skip(d.saturating_add(1)) {
+                *tail = 0;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn read_decoded_tile_f64(
+    nc: &NcFile,
+    var_path: &str,
+    origin: &[u64],
+    box_shape: &[u64],
+    dst: &mut [f64],
+) -> Result<()> {
+    if box_shape.is_empty() {
+        let arr = nc.read_variable_unpacked_masked(var_path)?;
+        if let Some(slot) = dst.first_mut() {
+            *slot = arr.iter().next().copied().unwrap_or(f64::NAN);
+        }
+        return Ok(());
+    }
+    let sel: NcSliceInfo = slice_for_box(origin, box_shape)?;
+    nc.read_variable_slice_decoded_into_f64(var_path, &sel, true, true, true, dst)?;
+    Ok(())
+}
+
+/// Bounded handle pool keeping at most `max_cached` open input files (strict `O(1)` FDs).
+struct InputPool<'a> {
+    paths: &'a [PathBuf],
+    open_limits: OpenLimits,
+    per_file_cache_bytes: usize,
+    per_file_cache_slots: usize,
+    offline_policy: OfflineStoragePolicy,
+    cache_all: bool,
+    cached: Vec<Option<NcFile>>,
+}
+
+impl<'a> InputPool<'a> {
+    fn new(
+        paths: &'a [PathBuf],
+        first_nc: NcFile,
+        open_limits: OpenLimits,
+        per_file_cache_bytes: usize,
+        per_file_cache_slots: usize,
+        offline_policy: OfflineStoragePolicy,
+        max_open_files: usize,
+    ) -> Self {
+        let cache_all = paths.len() <= max_open_files;
+        let mut cached = Vec::new();
+        if cache_all {
+            cached.resize_with(paths.len(), || None);
+            if !cached.is_empty() {
+                cached[0] = Some(first_nc);
+            }
+        }
+        Self {
+            paths,
+            open_limits,
+            per_file_cache_bytes,
+            per_file_cache_slots,
+            offline_policy,
+            cache_all,
+            cached,
+        }
+    }
+
+    fn make_opts(&self) -> NcOpenOptions {
+        build_open_options_for_plan(
+            self.open_limits,
+            self.per_file_cache_bytes,
+            self.per_file_cache_slots,
+        )
+    }
+
+    fn with_file<T>(&mut self, idx: usize, f: impl FnOnce(&NcFile) -> Result<T>) -> Result<T> {
+        if self.cache_all {
+            if self.cached[idx].is_none() {
+                let nc = NcFile::open_with_offline_policy(
+                    &self.paths[idx],
+                    self.make_opts(),
+                    self.offline_policy,
+                )?;
+                self.cached[idx] = Some(nc);
+            }
+            let Some(ref nc) = self.cached[idx] else {
+                return Err(OpsError::InvalidOption(
+                    "missing cached input handle".into(),
+                ));
+            };
+            f(nc)
+        } else {
+            let nc = NcFile::open_with_offline_policy(
+                &self.paths[idx],
+                self.make_opts(),
+                self.offline_policy,
+            )?;
+            f(&nc)
+        }
+    }
+}
+
+struct PreparedVar {
+    lv: LogicalVar,
+    shape: Vec<u64>,
+    dim_paths: Vec<String>,
+    chunk_shape: Option<Vec<u64>>,
+    filters: Vec<FilterDescription>,
+    plan: WavefrontPlan,
+    slab_count: u64,
+}
+
+struct PreparedEnsemble {
+    first_nc: NcFile,
+    first_fmt: NcFormat,
+    mf_plan: MultiFilePlan,
+    write_fmt: NcWriteFormat,
+    eff_fmt: NcFormat,
+    out_dims: Vec<(String, u64, bool)>,
+    known_dims: BTreeSet<String>,
+    root_attrs: Vec<NcAttribute>,
+    group_attrs: Vec<(String, Vec<NcAttribute>)>,
+    reduced: Vec<PreparedVar>,
+    passthrough: Vec<LogicalVar>,
+    var_plans: Vec<EnsembleVarPlan>,
+    peak_ws: u128,
+}
+
+fn select_variables(
+    first_vars: &[LogicalVar],
+    opts: &EnsembleOptions,
+) -> Result<(Vec<LogicalVar>, Vec<LogicalVar>)> {
+    let mut reduced = Vec::new();
+    let mut selected_paths = BTreeSet::new();
+    if let Some(req) = &opts.variables {
+        if req.is_empty() {
+            return Err(OpsError::InvalidOption(
+                "variables filter cannot be empty when provided".into(),
+            ));
+        }
+        let by_path: BTreeMap<&str, &LogicalVar> = first_vars
+            .iter()
+            .map(|lv| (lv.rel_path.as_str(), lv))
+            .collect();
+        for name in req {
+            let norm = name.trim_matches('/');
+            let found = by_path
+                .get(norm)
+                .copied()
+                .or_else(|| first_vars.iter().find(|lv| lv.var.name == norm));
+            let Some(lv) = found else {
+                return Err(OpsError::SchemaMismatch(format!(
+                    "requested variable '{name}' not found in first input"
+                )));
+            };
+            if !is_numeric_nc_type(&lv.var.dtype) {
+                return Err(OpsError::Unsupported(format!(
+                    "ensemble arithmetic requires numeric dtype for '{}', got {:?}",
+                    lv.rel_path, lv.var.dtype
+                )));
+            }
+            if selected_paths.insert(lv.rel_path.clone()) {
+                reduced.push(lv.clone());
+            }
+        }
+    } else {
+        for lv in first_vars {
+            if !is_coord_var(&lv.var) && is_numeric_nc_type(&lv.var.dtype) {
+                selected_paths.insert(lv.rel_path.clone());
+                reduced.push(lv.clone());
+            }
+        }
+        if reduced.is_empty() {
+            for lv in first_vars {
+                if is_numeric_nc_type(&lv.var.dtype) {
+                    selected_paths.insert(lv.rel_path.clone());
+                    reduced.push(lv.clone());
+                }
+            }
+        }
+    }
+
+    let mut passthrough = Vec::new();
+    if opts.include_coords {
+        let mut needed_dims = BTreeSet::new();
+        if opts.variables.is_some() {
+            for lv in &reduced {
+                for d in lv.var.dimensions() {
+                    needed_dims.insert(d.name.clone());
+                }
+            }
+        }
+        for lv in first_vars {
+            if selected_paths.contains(&lv.rel_path) {
+                continue;
+            }
+            if is_coord_var(&lv.var)
+                && (opts.variables.is_none() || needed_dims.contains(&lv.var.name))
+            {
+                passthrough.push(lv.clone());
+            }
+        }
+    }
+    Ok((reduced, passthrough))
+}
+
+fn validate_inputs_against_first(
+    inputs: &[PathBuf],
+    opts: &EnsembleOptions,
+    mf_plan: &MultiFilePlan,
+    reduced: &[PreparedVar],
+    passthrough: &[LogicalVar],
+    first_known_dims: &BTreeSet<String>,
+) -> Result<()> {
+    for path in inputs.iter().skip(1) {
+        let nc_opts = build_open_options_for_plan(
+            opts.open_limits,
+            mf_plan.per_file_chunk_cache_bytes,
+            mf_plan.per_file_chunk_cache_slots,
+        );
+        let nc = NcFile::open_with_offline_policy(path, nc_opts, opts.offline_storage_policy)?;
+        let root = nc.root_group()?;
+        let vars = discover_variables(root, None);
+        let (_, known_dims) = discover_dims_with_synthetic(root, &vars);
+        let by_path: BTreeMap<&str, &LogicalVar> =
+            vars.iter().map(|lv| (lv.rel_path.as_str(), lv)).collect();
+
+        for pv in reduced {
+            let Some(other) = by_path.get(pv.lv.rel_path.as_str()).copied() else {
+                return Err(OpsError::SchemaMismatch(format!(
+                    "variable '{}' missing in {}",
+                    pv.lv.rel_path,
+                    path.display()
+                )));
+            };
+            if !is_numeric_nc_type(&other.var.dtype) {
+                return Err(OpsError::Unsupported(format!(
+                    "variable '{}' in {} has non-numeric dtype {:?}",
+                    pv.lv.rel_path,
+                    path.display(),
+                    other.var.dtype
+                )));
+            }
+            let other_shape = other.var.shape();
+            if other_shape != pv.shape {
+                return Err(OpsError::SchemaMismatch(format!(
+                    "shape mismatch for '{}': expected {:?}, got {:?} in {}",
+                    pv.lv.rel_path,
+                    pv.shape,
+                    other_shape,
+                    path.display()
+                )));
+            }
+            let other_dims = resolve_var_dim_paths(other, &known_dims);
+            if other_dims != pv.dim_paths {
+                return Err(OpsError::SchemaMismatch(format!(
+                    "dimension mismatch for '{}': expected {:?}, got {:?} in {}",
+                    pv.lv.rel_path,
+                    pv.dim_paths,
+                    other_dims,
+                    path.display()
+                )));
+            }
+        }
+
+        for coord in passthrough {
+            if let Some(other) = by_path.get(coord.rel_path.as_str()).copied() {
+                if other.var.shape() != coord.var.shape() {
+                    return Err(OpsError::SchemaMismatch(format!(
+                        "coordinate shape mismatch for '{}': expected {:?}, got {:?} in {}",
+                        coord.rel_path,
+                        coord.var.shape(),
+                        other.var.shape(),
+                        path.display()
+                    )));
+                }
+                let first_dims = resolve_var_dim_paths(coord, first_known_dims);
+                let other_dims = resolve_var_dim_paths(other, &known_dims);
+                if other_dims != first_dims {
+                    return Err(OpsError::SchemaMismatch(format!(
+                        "coordinate dimension mismatch for '{}': expected {:?}, got {:?}",
+                        coord.rel_path, first_dims, other_dims
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_ensemble(
+    inputs: &[PathBuf],
+    opts: &EnsembleOptions,
+    concurrent_vars: u64,
+    default_history: impl FnOnce() -> String,
+) -> Result<PreparedEnsemble> {
+    if let Some(lvl) = opts.deflate_level {
+        if lvl > 9 {
+            return Err(OpsError::InvalidOption(format!(
+                "deflate level {lvl} exceeds valid range 0..=9"
+            )));
+        }
+    }
+    let first_nc = NcFile::open_with_offline_policy(
+        &inputs[0],
+        opts.open_limits.to_nc_open_options(),
+        opts.offline_storage_policy,
+    )?;
+    let eff_medium = opts
+        .storage_medium
+        .unwrap_or_else(|| first_nc.storage_medium());
+    let fs_kind = first_nc.filesystem_kind();
+
+    let mut budget = ResourceBudget {
+        max_mem_bytes: opts.max_mem_bytes,
+        num_threads: opts.jobs,
+        auto_stream: opts.auto_stream,
+        ..ResourceBudget::default()
+    };
+    budget.policy.offline_storage_policy = opts.offline_storage_policy;
+    let session = PlannedSession::new(budget)?;
+
+    let mut mf_req = MultiFileRequest::new(
+        inputs.len(),
+        opts.chunk_cache_bytes,
+        opts.chunk_cache_slots.max(1),
+    );
+    mf_req.max_open_files = opts.max_open_files;
+    mf_req.storage_fs_kind = Some(fs_kind);
+    mf_req.storage_medium = Some(eff_medium);
+    let mf_plan = session.plan_multifile(&mf_req)?;
+    for w in &mf_plan.warnings {
+        log_message(LogLevel::Warn, "ensemble", w);
+    }
+
+    let first_fmt = first_nc.format();
+    let (write_fmt, eff_fmt) = resolve_target_write_format(opts.format, first_fmt);
+    let first_h5 = first_nc.hdf5_file();
+    let first_root = first_nc.root_group()?;
+    let first_vars = discover_variables(first_root, None);
+    let (all_dims, known_dims) = discover_dims_with_synthetic(first_root, &first_vars);
+    let (reduced_lvs, passthrough) = select_variables(&first_vars, opts)?;
+    if reduced_lvs.is_empty() {
+        return Err(OpsError::InvalidOption(
+            "no numeric variables available for ensemble arithmetic".into(),
+        ));
+    }
+
+    let mut used_dims = BTreeSet::new();
+    for lv in reduced_lvs.iter().chain(&passthrough) {
+        for dp in resolve_var_dim_paths(lv, &known_dims) {
+            used_dims.insert(dp);
+        }
+    }
+    let out_dims: Vec<(String, u64, bool)> = all_dims
+        .into_iter()
+        .filter(|(name, _, _)| opts.variables.is_none() || used_dims.contains(name))
+        .collect();
+
+    let mut schema_vars = Vec::with_capacity(reduced_lvs.len().saturating_add(passthrough.len()));
+    let mut reduced_attrs_store = Vec::with_capacity(reduced_lvs.len());
+    for lv in &reduced_lvs {
+        reduced_attrs_store.push(reduced_output_attrs(&lv.var.attributes));
+    }
+    for attrs in &reduced_attrs_store {
+        schema_vars.push(SchemaVar {
+            dtype: &NcType::Double,
+            attributes: attrs,
+        });
+    }
+    for lv in &passthrough {
+        schema_vars.push(SchemaVar {
+            dtype: &lv.var.dtype,
+            attributes: &lv.var.attributes,
+        });
+    }
+    validate_schema_for_format(first_root, &schema_vars, &out_dims, write_fmt)?;
+
+    let mut reduced = Vec::with_capacity(reduced_lvs.len());
+    let mut var_plans = Vec::with_capacity(reduced_lvs.len());
+    let mut peak_ws = 0u128;
+
+    for lv in reduced_lvs {
+        let shape = lv.var.shape();
+        let dim_paths = resolve_var_dim_paths(&lv, &known_dims);
+        let unlim_axis = lv.var.dimensions().iter().position(|d| d.is_unlimited);
+        let (src_cs, src_filters) = if let Some(h5) = first_h5 {
+            if let Ok(ds) = h5.dataset(&h5_path(&lv.rel_path)) {
+                (ds.chunk_shape().map(|c| c.to_vec()), ds.filters().to_vec())
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
+        let mut out_filters = if shape.is_empty() {
+            Vec::new()
+        } else {
+            build_canonical_filters(
+                &src_filters,
+                opts.deflate_level,
+                opts.shuffle,
+                opts.fletcher32,
+                std::mem::size_of::<f64>(),
+            )?
+        };
+        for f in &mut out_filters {
+            if f.id == hdf5_core::FILTER_SHUFFLE {
+                f.client_data = vec![u32::try_from(std::mem::size_of::<f64>()).unwrap_or(8)];
+            }
+        }
+        let out_cs = if shape.is_empty() || !is_nc4_write_format(write_fmt) {
+            None
+        } else {
+            match src_cs.as_ref() {
+                Some(cs) => Some(
+                    cs.iter()
+                        .zip(&shape)
+                        .map(|(&c, &s)| if s == 0 { c.max(1) } else { c.clamp(1, s) })
+                        .collect(),
+                ),
+                None if !out_filters.is_empty() => {
+                    Some(shape.iter().map(|&s| s.clamp(1, 64)).collect())
+                }
+                None => None,
+            }
+        };
+        let plan = session.plan_wavefront(
+            &shape,
+            u64::try_from(std::mem::size_of::<f64>()).unwrap_or(8),
+            src_cs.as_deref(),
+            out_cs.as_deref(),
+            concurrent_vars,
+            unlim_axis,
+            None,
+            None,
+        )?;
+        let slab_count = count_tiles(&shape, &plan.window_shape);
+        peak_ws = peak_ws.max(plan.estimated_working_set_bytes);
+        var_plans.push(EnsembleVarPlan {
+            variable: lv.rel_path.clone(),
+            shape: shape.clone(),
+            window_shape: plan.window_shape.clone(),
+            should_stream: plan.should_stream,
+            slab_count,
+            estimated_working_set_bytes: plan.estimated_working_set_bytes,
+        });
+        reduced.push(PreparedVar {
+            lv,
+            shape,
+            dim_paths,
+            chunk_shape: out_cs,
+            filters: out_filters,
+            plan,
+            slab_count,
+        });
+    }
+
+    validate_inputs_against_first(inputs, opts, &mf_plan, &reduced, &passthrough, &known_dims)?;
+
+    let mut root_attrs = first_root.attributes.clone();
+    maybe_append_history_attr(
+        &mut root_attrs,
+        opts.append_history,
+        opts.history_entry.as_deref(),
+        default_history,
+    );
+
+    let all_group_attrs = collect_group_attrs(first_root);
+    let group_attrs = if opts.variables.is_some() {
+        let mut kept = BTreeSet::new();
+        for pv in &reduced {
+            insert_group_and_ancestors(&mut kept, &pv.lv.group_path);
+        }
+        for lv in &passthrough {
+            insert_group_and_ancestors(&mut kept, &lv.group_path);
+        }
+        all_group_attrs
+            .into_iter()
+            .filter(|(gp, _)| kept.contains(gp))
+            .collect()
+    } else {
+        all_group_attrs
+    };
+
+    Ok(PreparedEnsemble {
+        first_nc,
+        first_fmt,
+        mf_plan,
+        write_fmt,
+        eff_fmt,
+        out_dims,
+        known_dims,
+        root_attrs,
+        group_attrs,
+        reduced,
+        passthrough,
+        var_plans,
+        peak_ws,
+    })
+}
+
+fn write_ensemble_output<F>(
+    inputs: &[PathBuf],
+    output: &Path,
+    opts: &EnsembleOptions,
+    operation: &str,
+    mut prep: PreparedEnsemble,
+    mut compute_tile: F,
+) -> Result<EnsembleReport>
+where
+    F: FnMut(&mut InputPool<'_>, &PreparedVar, &[u64], &[u64], &mut [f64]) -> Result<()>,
+{
+    let target_label = format_label(prep.eff_fmt).to_string();
+    let medium_label = prep.mf_plan.storage_medium.as_str().to_string();
+    let max_open = prep.mf_plan.max_open_files;
+    if opts.dry_run {
+        return Ok(EnsembleReport {
+            dry_run: true,
+            operation: operation.to_string(),
+            input_count: inputs.len(),
+            output_path: None,
+            target_format: target_label,
+            storage_medium: medium_label,
+            max_open_files: max_open,
+            peak_working_set_bytes: prep.peak_ws,
+            variables: prep.var_plans,
+            warnings: prep.mf_plan.warnings,
+        });
+    }
+
+    let max_tile_elems = prep
+        .reduced
+        .iter()
+        .map(|pv| {
+            if pv.shape.contains(&0) {
+                0usize
+            } else if pv.shape.is_empty() {
+                1usize
+            } else {
+                usize::try_from(checked_product_u64(&pv.plan.window_shape).unwrap_or(1))
+                    .unwrap_or(usize::MAX)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let mut tile_vals = vec![0.0_f64; max_tile_elems];
+    let mut tile_bytes = vec![0_u8; max_tile_elems.saturating_mul(std::mem::size_of::<f64>())];
+
+    let mut pool = InputPool::new(
+        inputs,
+        prep.first_nc,
+        opts.open_limits,
+        prep.mf_plan.per_file_chunk_cache_bytes,
+        prep.mf_plan.per_file_chunk_cache_slots,
+        opts.offline_storage_policy,
+        prep.mf_plan.max_open_files,
+    );
+
+    if is_nc4_write_format(prep.write_fmt) {
+        atomic_write_file(output, |writer| {
+            let mut sb = Nc4SinkBuilder::new(prep.eff_fmt);
+            sb.root_attrs = prep.root_attrs.clone();
+            sb.group_attrs = prep.group_attrs.clone();
+
+            let mut dim_ids = BTreeMap::new();
+            for (name, size, unlim) in &prep.out_dims {
+                dim_ids.insert(name.clone(), sb.add_dim(name, *size, *unlim));
+            }
+            for pv in &prep.reduced {
+                let ids: Vec<usize> = pv.dim_paths.iter().map(|d| dim_ids[d]).collect();
+                sb.add_var(SinkVar {
+                    path: pv.lv.rel_path.clone(),
+                    datatype: nc_type_to_h5(&NcType::Double)?,
+                    dims: ids,
+                    shape: pv.shape.clone(),
+                    chunk_shape: pv.chunk_shape.clone(),
+                    filters: pv.filters.clone(),
+                    fill_value: Some(f64::NAN.to_le_bytes().to_vec()),
+                    fill_time: None,
+                    attributes: reduced_output_attrs(&pv.lv.var.attributes),
+                });
+            }
+            for lv in &prep.passthrough {
+                let vdims = resolve_var_dim_paths(lv, &prep.known_dims);
+                let ids: Vec<usize> = vdims.iter().map(|d| dim_ids[d]).collect();
+                let elem_sz = lv.var.dtype.size().unwrap_or(1);
+                let fill_value = extract_fill_bytes_le(&lv.var.attributes, &lv.var.dtype, elem_sz)
+                    .or_else(|| default_fill_bytes_le(&lv.var.dtype));
+                let shape = lv.var.shape();
+                let chunk_shape = if !shape.is_empty() && shape.iter().any(|&s| s > 0) {
+                    let cs = pool.with_file(0, |nc| {
+                        Ok(nc
+                            .hdf5_file()
+                            .and_then(|h5| h5.dataset(&h5_path(&lv.rel_path)).ok())
+                            .and_then(|ds| ds.chunk_shape().map(|c| c.to_vec())))
+                    })?;
+                    cs
+                } else {
+                    None
+                };
+                sb.add_var(SinkVar {
+                    path: lv.rel_path.clone(),
+                    datatype: nc_type_to_h5(&lv.var.dtype)?,
+                    dims: ids,
+                    shape,
+                    chunk_shape,
+                    filters: Vec::new(),
+                    fill_value,
+                    fill_time: None,
+                    attributes: lv.var.attributes.clone(),
+                });
+            }
+
+            let mut sink = sb.create(writer)?;
+            for (vidx, pv) in prep.reduced.iter().enumerate() {
+                if pv.slab_count == 0 {
+                    continue;
+                }
+                let rank = pv.shape.len();
+                let mut origin = vec![0u64; rank];
+                let is_chunked = sink.chunk_shape(vidx).is_some();
+                loop {
+                    let box_shape: Vec<u64> = origin
+                        .iter()
+                        .zip(&pv.plan.window_shape)
+                        .zip(&pv.shape)
+                        .map(|((&o, &w), &s)| w.max(1).min(s.saturating_sub(o)))
+                        .collect();
+                    let elems =
+                        usize::try_from(checked_product_u64(&box_shape)?).map_err(|_| {
+                            OpsError::InvalidOption("tile elements overflow usize".into())
+                        })?;
+                    compute_tile(&mut pool, pv, &origin, &box_shape, &mut tile_vals[..elems])?;
+                    let byte_len = elems.saturating_mul(std::mem::size_of::<f64>());
+                    for (slot, &val) in tile_bytes[..byte_len]
+                        .chunks_exact_mut(std::mem::size_of::<f64>())
+                        .zip(&tile_vals[..elems])
+                    {
+                        slot.copy_from_slice(&val.to_le_bytes());
+                    }
+                    if is_chunked {
+                        sink.write_slab(vidx, &origin, &box_shape, &tile_bytes[..byte_len])?;
+                    } else if rank == 0 {
+                        sink.write_contiguous_at(vidx, 0, &tile_bytes[..byte_len])?;
+                    } else {
+                        let zero_orig = vec![0u64; rank];
+                        for_each_box_row(
+                            &box_shape,
+                            &zero_orig,
+                            &pv.shape,
+                            &origin,
+                            &box_shape,
+                            std::mem::size_of::<f64>(),
+                            |src_off, dst_off, row_bytes| {
+                                let start = usize::try_from(src_off).map_err(|_| {
+                                    OpsError::InvalidOption("tile source offset overflow".into())
+                                })?;
+                                let end = start.saturating_add(row_bytes);
+                                sink.write_contiguous_at(vidx, dst_off, &tile_bytes[start..end])
+                            },
+                        )?;
+                    }
+                    if rank == 0 || !next_tile_origin(&mut origin, &pv.plan.window_shape, &pv.shape)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            let base_idx = prep.reduced.len();
+            for (offset, lv) in prep.passthrough.iter().enumerate() {
+                let vidx = base_idx + offset;
+                let shape = lv.var.shape();
+                let is_chunked = sink.chunk_shape(vidx).is_some();
+                let elem_sz = lv.var.dtype.size().unwrap_or(1) as u64;
+                let row_elems = shape.get(1..).map_or(1u64, |rest| {
+                    rest.iter().fold(1u64, |acc, &d| acc.saturating_mul(d))
+                });
+                pool.with_file(0, |nc| {
+                    stream_copy_var_slabs(
+                        nc,
+                        &lv.rel_path,
+                        &lv.var.dtype,
+                        &shape,
+                        opts.max_mem_bytes,
+                        |origin, box_shape, bytes| {
+                            if is_chunked {
+                                sink.write_slab(vidx, origin, box_shape, bytes)
+                            } else {
+                                let elem_off = origin
+                                    .first()
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_mul(row_elems);
+                                sink.write_contiguous_at(
+                                    vidx,
+                                    elem_off.saturating_mul(elem_sz),
+                                    bytes,
+                                )
+                            }
+                        },
+                    )
+                })?;
+            }
+            let _ = sink.finish()?;
+            Ok(())
+        })?;
+    } else {
+        atomic_write_file(output, |writer| {
+            let mut schema = StreamingNcSchema::new();
+            let mut dim_ids = BTreeMap::new();
+            for (name, size, unlim) in &prep.out_dims {
+                let id = if *unlim {
+                    schema.add_unlimited_dimension(name)?
+                } else {
+                    schema.add_dimension(name, *size)?
+                };
+                dim_ids.insert(name.clone(), id);
+            }
+            for attr in &prep.root_attrs {
+                let _ = schema.add_attribute(&attr.name, attr.value.clone());
+            }
+            let mut reduced_ids = Vec::with_capacity(prep.reduced.len());
+            for pv in &prep.reduced {
+                let ids: Vec<_> = pv.dim_paths.iter().map(|d| dim_ids[d]).collect();
+                let vid = schema_add_variable(&mut schema, &pv.lv.rel_path, &NcType::Double, &ids)?;
+                let attrs = reduced_output_attrs(&pv.lv.var.attributes);
+                apply_classic_fill_attr(&mut schema, vid, &attrs, &NcType::Double)?;
+                for attr in &attrs {
+                    if attr.name != "_FillValue" {
+                        let _ = schema.add_variable_attribute(vid, &attr.name, attr.value.clone());
+                    }
+                }
+                reduced_ids.push(vid);
+            }
+            let mut pass_ids = Vec::with_capacity(prep.passthrough.len());
+            for lv in &prep.passthrough {
+                let vdims = resolve_var_dim_paths(lv, &prep.known_dims);
+                let ids: Vec<_> = vdims.iter().map(|d| dim_ids[d]).collect();
+                let vid = schema_add_variable(&mut schema, &lv.rel_path, &lv.var.dtype, &ids)?;
+                apply_classic_fill_attr(&mut schema, vid, &lv.var.attributes, &lv.var.dtype)?;
+                for attr in &lv.var.attributes {
+                    if attr.name != "_FillValue" {
+                        let _ = schema.add_variable_attribute(vid, &attr.name, attr.value.clone());
+                    }
+                }
+                pass_ids.push(vid);
+            }
+
+            let mut sw = StreamingNetcdfWriter::create(
+                writer,
+                schema,
+                NcWriteOptions {
+                    format: nc_format_to_write(prep.eff_fmt),
+                },
+            )?;
+            for (vidx, pv) in prep.reduced.iter().enumerate() {
+                if pv.slab_count == 0 {
+                    continue;
+                }
+                let rank = pv.shape.len();
+                let mut origin = vec![0u64; rank];
+                loop {
+                    let box_shape: Vec<u64> = origin
+                        .iter()
+                        .zip(&pv.plan.window_shape)
+                        .zip(&pv.shape)
+                        .map(|((&o, &w), &s)| w.max(1).min(s.saturating_sub(o)))
+                        .collect();
+                    let elems =
+                        usize::try_from(checked_product_u64(&box_shape)?).map_err(|_| {
+                            OpsError::InvalidOption("tile elements overflow usize".into())
+                        })?;
+                    compute_tile(&mut pool, pv, &origin, &box_shape, &mut tile_vals[..elems])?;
+                    let byte_len = elems.saturating_mul(std::mem::size_of::<f64>());
+                    for (slot, &val) in tile_bytes[..byte_len]
+                        .chunks_exact_mut(std::mem::size_of::<f64>())
+                        .zip(&tile_vals[..elems])
+                    {
+                        slot.copy_from_slice(&val.to_le_bytes());
+                    }
+                    classic_write_slab_bytes(
+                        &mut sw,
+                        reduced_ids[vidx],
+                        &NcType::Double,
+                        &origin,
+                        &box_shape,
+                        &tile_bytes[..byte_len],
+                    )?;
+                    if rank == 0 || !next_tile_origin(&mut origin, &pv.plan.window_shape, &pv.shape)
+                    {
+                        break;
+                    }
+                }
+            }
+            for (idx, lv) in prep.passthrough.iter().enumerate() {
+                let shape = lv.var.shape();
+                pool.with_file(0, |nc| {
+                    stream_copy_var_slabs(
+                        nc,
+                        &lv.rel_path,
+                        &lv.var.dtype,
+                        &shape,
+                        opts.max_mem_bytes,
+                        |origin, box_shape, bytes| {
+                            classic_write_slab_bytes(
+                                &mut sw,
+                                pass_ids[idx],
+                                &lv.var.dtype,
+                                origin,
+                                box_shape,
+                                bytes,
+                            )
+                        },
+                    )
+                })?;
+            }
+            let _ = sw.finish()?;
+            Ok(())
+        })?;
+    }
+
+    // Drain warnings and plans already captured in prep.
+    let _ = &mut prep.first_fmt;
+    Ok(EnsembleReport {
+        dry_run: false,
+        operation: operation.to_string(),
+        input_count: inputs.len(),
+        output_path: Some(output.to_path_buf()),
+        target_format: target_label,
+        storage_medium: medium_label,
+        max_open_files: max_open,
+        peak_working_set_bytes: prep.peak_ws,
+        variables: prep.var_plans,
+        warnings: prep.mf_plan.warnings,
+    })
+}
+
+/// Compute a single-pass streaming ensemble mean across `inputs` (`ncra` parity).
+///
+/// Uses online Welford accumulators over `netcdf-planner` wavefront slabs so peak working
+/// memory and open file descriptors remain `O(1)` across arbitrary input file counts.
+pub fn ensemble_mean<P: AsRef<Path>>(
+    inputs: &[P],
+    output: impl AsRef<Path>,
+    opts: &EnsembleOptions,
+) -> Result<EnsembleReport> {
+    let input_paths: Vec<PathBuf> = inputs.iter().map(|p| p.as_ref().to_path_buf()).collect();
+    if input_paths.is_empty() {
+        return Err(OpsError::InvalidOption(
+            "ensemble_mean requires at least one input file".into(),
+        ));
+    }
+    let out_path = output.as_ref().to_path_buf();
+    run_with_threads(opts.jobs, || {
+        ensemble_mean_inner(&input_paths, &out_path, opts)
+    })
+}
+
+fn ensemble_mean_inner(
+    inputs: &[PathBuf],
+    output: &Path,
+    opts: &EnsembleOptions,
+) -> Result<EnsembleReport> {
+    let prep = prepare_ensemble(inputs, opts, 3, || {
+        let names: Vec<&str> = inputs.iter().map(|p| path_basename(p.as_path())).collect();
+        format!("netcdfrust ensemble-mean {}", names.join(" "))
+    })?;
+    let max_tile_elems = prep
+        .reduced
+        .iter()
+        .map(|pv| {
+            if pv.shape.contains(&0) {
+                0usize
+            } else if pv.shape.is_empty() {
+                1usize
+            } else {
+                usize::try_from(checked_product_u64(&pv.plan.window_shape).unwrap_or(1))
+                    .unwrap_or(usize::MAX)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let mut counts = vec![0u64; max_tile_elems];
+    let mut scratch = vec![0.0_f64; max_tile_elems];
+
+    write_ensemble_output(
+        inputs,
+        output,
+        opts,
+        "ensemble_mean",
+        prep,
+        |pool, pv, origin, box_shape, mean_out| {
+            let elems = mean_out.len();
+            mean_out.fill(f64::NAN);
+            counts[..elems].fill(0);
+            for file_idx in 0..inputs.len() {
+                pool.with_file(file_idx, |nc| {
+                    read_decoded_tile_f64(
+                        nc,
+                        &pv.lv.rel_path,
+                        origin,
+                        box_shape,
+                        &mut scratch[..elems],
+                    )
+                })?;
+                for i in 0..elems {
+                    let x = scratch[i];
+                    if x.is_nan() {
+                        continue;
+                    }
+                    let c = counts[i].saturating_add(1);
+                    counts[i] = c;
+                    if c == 1 {
+                        mean_out[i] = x;
+                    } else if x.is_finite() && mean_out[i].is_finite() {
+                        mean_out[i] += (x - mean_out[i]) / (c as f64);
+                    } else {
+                        mean_out[i] += x;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Compute a streaming element-wise binary difference/anomaly between `left` and `right` (`ncbo` parity).
+pub fn ensemble_diff(
+    left: impl AsRef<Path>,
+    right: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    op: EnsembleBinaryOp,
+    opts: &EnsembleOptions,
+) -> Result<EnsembleReport> {
+    let inputs = [left.as_ref().to_path_buf(), right.as_ref().to_path_buf()];
+    let out_path = output.as_ref().to_path_buf();
+    run_with_threads(opts.jobs, || {
+        ensemble_diff_inner(&inputs, &out_path, op, opts)
+    })
+}
+
+fn ensemble_diff_inner(
+    inputs: &[PathBuf; 2],
+    output: &Path,
+    op: EnsembleBinaryOp,
+    opts: &EnsembleOptions,
+) -> Result<EnsembleReport> {
+    let prep = prepare_ensemble(inputs, opts, 2, || {
+        format!(
+            "netcdfrust ensemble-diff --op {} {} {}",
+            op.as_str(),
+            path_basename(&inputs[0]),
+            path_basename(&inputs[1])
+        )
+    })?;
+    let max_tile_elems = prep
+        .reduced
+        .iter()
+        .map(|pv| {
+            if pv.shape.contains(&0) {
+                0usize
+            } else if pv.shape.is_empty() {
+                1usize
+            } else {
+                usize::try_from(checked_product_u64(&pv.plan.window_shape).unwrap_or(1))
+                    .unwrap_or(usize::MAX)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let mut right_buf = vec![0.0_f64; max_tile_elems];
+    let op_name = format!("ensemble_diff_{}", op.as_str());
+
+    write_ensemble_output(
+        inputs,
+        output,
+        opts,
+        &op_name,
+        prep,
+        |pool, pv, origin, box_shape, left_out| {
+            let elems = left_out.len();
+            pool.with_file(0, |nc| {
+                read_decoded_tile_f64(nc, &pv.lv.rel_path, origin, box_shape, left_out)
+            })?;
+            pool.with_file(1, |nc| {
+                read_decoded_tile_f64(
+                    nc,
+                    &pv.lv.rel_path,
+                    origin,
+                    box_shape,
+                    &mut right_buf[..elems],
+                )
+            })?;
+            for i in 0..elems {
+                left_out[i] = op.apply(left_out[i], right_buf[i]);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write_api::{write_dataset, WriteDatasetMode, WriteDatasetOptions, WriteVarInput};
+    use netcdf_core::NcAttrValue;
+    use tempfile::tempdir;
+
+    fn make_packed_member(path: &Path, values: Vec<i16>, fill: i16, scale: f64, offset: f64) {
+        let mut bytes = Vec::with_capacity(values.len() * 2);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let dims = vec![("x".to_string(), 2), ("y".to_string(), 3)];
+        let vars = vec![WriteVarInput {
+            name: "tas".to_string(),
+            dim_names: vec!["x".to_string(), "y".to_string()],
+            dtype: NcType::Short,
+            shape: vec![2, 3],
+            data_le: bytes,
+            chunk_shape: Some(vec![1, 3]),
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: Some(fill.to_le_bytes().to_vec()),
+            attributes: vec![
+                NcAttribute {
+                    name: "_FillValue".to_string(),
+                    value: NcAttrValue::Shorts(vec![fill]),
+                },
+                NcAttribute {
+                    name: "scale_factor".to_string(),
+                    value: NcAttrValue::Doubles(vec![scale]),
+                },
+                NcAttribute {
+                    name: "add_offset".to_string(),
+                    value: NcAttrValue::Doubles(vec![offset]),
+                },
+            ],
+            packing: None,
+        }];
+        let opts = WriteDatasetOptions {
+            mode: WriteDatasetMode::Overwrite,
+            format: NcWriteFormat::Nc4,
+            ..WriteDatasetOptions::default()
+        };
+        write_dataset(path, &dims, &vars, &opts).unwrap();
+    }
+
+    #[test]
+    fn streaming_ensemble_mean_and_diff_respect_cf_masking_and_streaming() {
+        let dir = tempdir().unwrap();
+        let f0 = dir.path().join("m0.nc");
+        let f1 = dir.path().join("m1.nc");
+        let f2 = dir.path().join("m2.nc");
+        let fill = -9999i16;
+        // Unpacked values: v * 0.1 + 270.0
+        make_packed_member(&f0, vec![10, 20, fill, 40, 50, fill], fill, 0.1, 270.0);
+        make_packed_member(&f1, vec![30, fill, fill, 60, 70, 80], fill, 0.1, 270.0);
+        make_packed_member(&f2, vec![50, 40, fill, fill, 90, 100], fill, 0.1, 270.0);
+
+        let mean_out = dir.path().join("mean.nc");
+        let opts = EnsembleOptions {
+            max_mem_bytes: Some(24),
+            auto_stream: AutoStreamMode::Always,
+            ..EnsembleOptions::default()
+        };
+        let rep = ensemble_mean(&[&f0, &f1, &f2], &mean_out, &opts).unwrap();
+        assert_eq!(rep.input_count, 3);
+        assert!(rep.variables[0].should_stream);
+        assert!(rep.variables[0].slab_count >= 1);
+
+        let nc_mean = NcFile::open(&mean_out).unwrap();
+        let got = nc_mean.read_variable_unpacked_masked("tas").unwrap();
+        let vals: Vec<f64> = got.iter().copied().collect();
+        // Cell 0: (271, 273, 275) -> 273.0
+        assert!((vals[0] - 273.0).abs() < 1e-12);
+        // Cell 1: (272, NaN, 274) -> 273.0
+        assert!((vals[1] - 273.0).abs() < 1e-12);
+        // Cell 2: all missing -> NaN
+        assert!(vals[2].is_nan());
+        // Cell 3: (274, 276, NaN) -> 275.0
+        assert!((vals[3] - 275.0).abs() < 1e-12);
+        // Cell 4: (275, 277, 279) -> 277.0
+        assert!((vals[4] - 277.0).abs() < 1e-12);
+        // Cell 5: (NaN, 278, 280) -> 279.0
+        assert!((vals[5] - 279.0).abs() < 1e-12);
+
+        let diff_out = dir.path().join("diff.nc");
+        let diff_rep =
+            ensemble_diff(&f0, &mean_out, &diff_out, EnsembleBinaryOp::Subtract, &opts).unwrap();
+        assert_eq!(diff_rep.operation, "ensemble_diff_sub");
+        let nc_diff = NcFile::open(&diff_out).unwrap();
+        let dvals: Vec<f64> = nc_diff
+            .read_variable_unpacked_masked("tas")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert!((dvals[0] - (-2.0)).abs() < 1e-12);
+        assert!((dvals[1] - (-1.0)).abs() < 1e-12);
+        assert!(dvals[2].is_nan());
+        assert!((dvals[3] - (-1.0)).abs() < 1e-12);
+        assert!((dvals[4] - (-2.0)).abs() < 1e-12);
+        assert!(dvals[5].is_nan());
+    }
+
+    #[test]
+    fn ensemble_rejects_mismatched_shapes_and_offline_fail_fast() {
+        let dir = tempdir().unwrap();
+        let f0 = dir.path().join("a.nc");
+        let f1 = dir.path().join("b.nc");
+        make_packed_member(&f0, vec![1, 2, 3, 4, 5, 6], -9999, 1.0, 0.0);
+
+        // Create b.nc with shape (2, 2) instead of (2, 3).
+        let bytes = [1i16, 2, 3, 4]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let vars = vec![WriteVarInput {
+            name: "tas".to_string(),
+            dim_names: vec!["x".to_string(), "y".to_string()],
+            dtype: NcType::Short,
+            shape: vec![2, 2],
+            data_le: bytes,
+            chunk_shape: None,
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        }];
+        write_dataset(
+            &f1,
+            &[("x".to_string(), 2), ("y".to_string(), 2)],
+            &vars,
+            &WriteDatasetOptions::default(),
+        )
+        .unwrap();
+
+        let out = dir.path().join("bad.nc");
+        let err = ensemble_mean(&[&f0, &f1], &out, &EnsembleOptions::default()).unwrap_err();
+        assert!(matches!(err, OpsError::SchemaMismatch(_)));
+        assert!(!out.exists());
+
+        let offline_opts = EnsembleOptions {
+            storage_medium: Some(StorageMedium::TapeOrOffline),
+            offline_storage_policy: OfflineStoragePolicy::FailFast,
+            ..EnsembleOptions::default()
+        };
+        let err_off = ensemble_mean(&[&f0], &out, &offline_opts).unwrap_err();
+        assert!(matches!(err_off, OpsError::Planner(_)));
+    }
+}
