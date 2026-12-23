@@ -218,6 +218,41 @@ def test_watch_skips_payload_trace_on_tape_medium(
     assert snap["trace_io_skipped"] == "tape_or_offline"
 
 
+def test_watch_group_scoped_trace_and_negative_delta(tmp_path: Path) -> None:
+    import netCDF4
+
+    nc_path = tmp_path / "grouped_watch.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 3)
+        root_v = ds.createVariable("root_v", "f8", ("x",))
+        root_v[:] = [1.0, 2.0, 3.0]
+        grp = ds.createGroup("sub")
+        grp.createDimension("t", 2)
+        sub_v = grp.createVariable("temp", "f8", ("t",), chunksizes=(2,))
+        sub_v[:] = [10.0, 20.0]
+
+    sub_cfg = WatchConfig(path=str(nc_path), group="/sub", variables=("temp",), once=True)
+    snap, _ = poll_watch_snapshot(sub_cfg, iteration=1)
+    assert [v["name"] for v in snap["variables"]] == ["sub/temp"]
+    assert snap["trace_io"] is not None
+    assert snap["trace_io"]["logical_bytes"] == 16
+
+    root_cfg = WatchConfig(path=str(nc_path), group="/", variables=("root_v",), once=True)
+    root_snap, _ = poll_watch_snapshot(root_cfg, iteration=1)
+    assert [v["name"] for v in root_snap["variables"]] == ["root_v"]
+    assert root_snap["trace_io"] is not None
+    assert root_snap["trace_io"]["logical_bytes"] == 24
+
+    sub_all_cfg = WatchConfig(path=str(nc_path), group="/sub", once=True)
+    sub_all_snap, _ = poll_watch_snapshot(sub_all_cfg, iteration=1)
+    assert [v["name"] for v in sub_all_snap["variables"]] == ["sub/temp"]
+
+    neg_snap = dict(snap, file_delta_bytes=-128)
+    buf = io.StringIO()
+    rendered = render_watch_snapshot(neg_snap, sub_cfg, file=buf)
+    assert "(-128 B)" in rendered
+
+
 def test_watch_cli_lazy_startup_probe() -> None:
     res = subprocess.run(
         [

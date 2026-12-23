@@ -189,6 +189,24 @@ def _add_security_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_ensemble_common_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
+    parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    parser.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
+    parser.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
+    parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
+    parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
+    parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
+    parser.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
+    parser.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
+    parser.add_argument("--offline-policy", choices=("sequential", "warn_sequential", "fail_fast"), default=None, help="Offline/tape storage policy.")
+    parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
+    parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _add_security_args(parser)
+
+
 def _security_from_args(args: argparse.Namespace) -> Any:
     overrides = {
         key: val
@@ -968,21 +986,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
         help="Compute O(1)-memory streaming ensemble mean across files (ncra parity).",
     )
     em_p.add_argument("inputs", nargs="+", help="Input NetCDF files.")
-    em_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
-    em_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
-    em_p.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
-    em_p.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
-    em_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
-    em_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
-    em_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
-    em_p.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
-    em_p.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
-    em_p.add_argument("--offline-policy", choices=("sequential", "warn_sequential", "fail_fast"), default=None, help="Offline/tape storage policy.")
-    em_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
-    em_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
-    em_p.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
-    em_p.add_argument("--json", action="store_true", help="Emit JSON report.")
-    _add_security_args(em_p)
+    _add_ensemble_common_args(em_p)
 
     ed_p = sub.add_parser(
         "ensemble-diff",
@@ -991,22 +995,8 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     )
     ed_p.add_argument("left", help="Left/target NetCDF file.")
     ed_p.add_argument("right", help="Right/baseline NetCDF file.")
-    ed_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     ed_p.add_argument("--op", choices=("sub", "add", "mul", "div"), default="sub", help="Binary arithmetic operator (default: sub).")
-    ed_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
-    ed_p.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
-    ed_p.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
-    ed_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
-    ed_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
-    ed_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
-    ed_p.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
-    ed_p.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
-    ed_p.add_argument("--offline-policy", choices=("sequential", "warn_sequential", "fail_fast"), default=None, help="Offline/tape storage policy.")
-    ed_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
-    ed_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
-    ed_p.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
-    ed_p.add_argument("--json", action="store_true", help="Emit JSON report.")
-    _add_security_args(ed_p)
+    _add_ensemble_common_args(ed_p)
 
 
 _KNOWN_COMMANDS = frozenset(
@@ -1330,10 +1320,10 @@ def _cmd_ops(args: argparse.Namespace) -> int:
     return 0
 
 
-def _format_byte_size(num_bytes: int) -> str:
+def _format_byte_size(num_bytes: int | float) -> str:
     val = float(num_bytes)
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if val < 1024.0 or unit == "TiB":
+        if abs(val) < 1024.0 or unit == "TiB":
             return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
         val /= 1024.0
     return f"{num_bytes} B"

@@ -14,6 +14,7 @@ import time
 from typing import IO, Any
 
 from ._console import Column, Console, Panel, Table, Text
+from .cli import _format_byte_size, _shape_numel
 
 _HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
 _HDF5_SUPERBLOCK_V3 = 3
@@ -71,19 +72,10 @@ class WatchConfig:
         return self.max_iterations
 
 
-def _format_bytes(num_bytes: int | float) -> str:
-    val = float(num_bytes)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if abs(val) < 1024.0 or unit == "TiB":
-            return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
-        val /= 1024.0
-    return f"{num_bytes} B"
-
-
 def _format_rate(bytes_per_s: float | None) -> str:
     if bytes_per_s is None or not math.isfinite(bytes_per_s):
         return "-"
-    return f"{_format_bytes(max(0.0, bytes_per_s))}/s"
+    return f"{_format_byte_size(max(0.0, bytes_per_s))}/s"
 
 
 def _render_sparkline(samples: list[float], *, use_unicode: bool) -> str:
@@ -146,13 +138,6 @@ def _var_filter_summary(filters: list[dict[str, Any]]) -> str:
     return "+".join(names)
 
 
-def _shape_numel(shape: list[int]) -> int:
-    total = 1
-    for dim in shape:
-        total *= int(dim)
-    return total
-
-
 def poll_watch_snapshot(
     config: WatchConfig,
     *,
@@ -184,14 +169,34 @@ def poll_watch_snapshot(
         storage_medium = str(handle.storage_medium)
         filesystem_kind = str(handle.filesystem_kind)
         resolved_storage_mode = str(handle.resolved_storage_mode)
-        dims_raw, _vars_raw, _g_attrs, _children = handle.group_metadata(
+        dims_raw, vars_raw, _g_attrs, _children = handle.group_metadata(
             group_path=config.group, schema_version=1
         )
+        group_norm = config.group.strip("/") if config.group else ""
         if config.variables:
             manifests: dict[str, dict[str, Any]] = {}
             for name in config.variables:
-                key = f"{config.group.strip('/')}/{name}" if config.group else name
-                manifests[key] = handle.variable_manifest(name, group_path=config.group)
+                clean_name = name.strip("/")
+                if group_norm and "/" not in clean_name:
+                    key = f"{group_norm}/{clean_name}"
+                    vname = clean_name
+                    gpath: str | None = config.group
+                elif "/" in clean_name:
+                    key = clean_name
+                    parts = clean_name.rsplit("/", 1)
+                    gpath = f"/{parts[0]}"
+                    vname = parts[1]
+                else:
+                    key = clean_name
+                    vname = clean_name
+                    gpath = config.group
+                manifests[key] = handle.variable_manifest(vname, group_path=gpath)
+        elif group_norm:
+            manifests = {}
+            for entry in vars_raw:
+                vname = str(entry[0])
+                key = f"{group_norm}/{vname}"
+                manifests[key] = handle.variable_manifest(vname, group_path=config.group)
         else:
             manifests = handle.all_variable_manifests()
     finally:
@@ -279,30 +284,35 @@ def poll_watch_snapshot(
         io_telemetry = None
         io_skipped_reason = "tape_or_offline"
     elif changed or io_telemetry is None:
-        with trace_io(level=config.trace_level) as trace_report:
-            prof = profile_netcdf_read(
-                config.path,
-                variables=list(config.variables) if config.variables else None,
-                level=config.trace_level,
-                chunk_cache_bytes=config.chunk_cache_bytes,
-                chunk_cache_slots=config.chunk_cache_slots,
-                security=config.security,
-            )
-            trace_report.add_profile(prof)
-            io_telemetry = {
-                "read_ops": int(prof["read_ops"]),
-                "metadata_bytes": int(prof["metadata_bytes"]),
-                "index_bytes": int(prof["index_bytes"]),
-                "payload_bytes": int(prof["payload_bytes"]),
-                "fetched_bytes": int(prof["fetched_bytes"]),
-                "logical_bytes": int(prof["logical_bytes"]),
-                "decoded_bytes": int(prof["decoded_bytes"]),
-                "chunks_decoded": int(prof["chunks_decoded"]),
-                "cache_hits": int(prof["cache_hits"]),
-                "cache_misses": int(prof["cache_misses"]),
-                "read_amplification": float(prof["read_amplification"]),
-                "decode_amplification": float(prof["decode_amplification"]),
-            }
+        if (config.variables or group_norm) and not manifests:
+            io_telemetry = None
+            io_skipped_reason = "no_matching_variables"
+        else:
+            with trace_io(level=config.trace_level) as trace_report:
+                trace_vars = list(manifests.keys()) if (config.variables or group_norm) else None
+                prof = profile_netcdf_read(
+                    config.path,
+                    variables=trace_vars,
+                    level=config.trace_level,
+                    chunk_cache_bytes=config.chunk_cache_bytes,
+                    chunk_cache_slots=config.chunk_cache_slots,
+                    security=config.security,
+                )
+                trace_report.add_profile(prof)
+                io_telemetry = {
+                    "read_ops": int(prof["read_ops"]),
+                    "metadata_bytes": int(prof["metadata_bytes"]),
+                    "index_bytes": int(prof["index_bytes"]),
+                    "payload_bytes": int(prof["payload_bytes"]),
+                    "fetched_bytes": int(prof["fetched_bytes"]),
+                    "logical_bytes": int(prof["logical_bytes"]),
+                    "decoded_bytes": int(prof["decoded_bytes"]),
+                    "chunks_decoded": int(prof["chunks_decoded"]),
+                    "cache_hits": int(prof["cache_hits"]),
+                    "cache_misses": int(prof["cache_misses"]),
+                    "read_amplification": float(prof["read_amplification"]),
+                    "decode_amplification": float(prof["decode_amplification"]),
+                }
 
     snapshot = {
         "iteration": iteration,
@@ -370,8 +380,8 @@ def render_watch_snapshot(snapshot: dict[str, Any], config: WatchConfig, *, file
         .append(", mode=", "dim")
         .append(str(snapshot["resolved_storage_mode"]), "body")
         .append(")  Size: ", "dim")
-        .append(_format_bytes(snapshot["file_size_bytes"]), "shape")
-        .append(f" (+{snapshot['file_delta_bytes']} B)", "dim")
+        .append(_format_byte_size(snapshot["file_size_bytes"]), "shape")
+        .append(f" ({int(snapshot['file_delta_bytes']):+d} B)", "dim")
     )
     tp_line = (
         Text("Throughput: ", "dim")
@@ -417,7 +427,7 @@ def render_watch_snapshot(snapshot: dict[str, Any], config: WatchConfig, *, file
                 Text(str(tuple(var["shape"])), "shape"),
                 Text(str(tuple(var["chunk_shape"])) if var["chunk_shape"] else "-", "coord"),
                 Text(str(var["chunk_count"]), "body"),
-                Text(_format_bytes(var["compressed_bytes"]), "body"),
+                Text(_format_byte_size(var["compressed_bytes"]), "body"),
                 Text(ratio_str, "attr"),
                 Text(str(var["filters"]), "dim"),
             ]
@@ -451,8 +461,8 @@ def render_watch_snapshot(snapshot: dict[str, Any], config: WatchConfig, *, file
         io_line = (
             Text("trace_io: ", "heading")
             .append(f"ops={io_tel['read_ops']} ", "body")
-            .append(f"fetched={_format_bytes(io_tel['fetched_bytes'])} ", "coord")
-            .append(f"decoded={_format_bytes(io_tel['decoded_bytes'])} ", "data_var")
+            .append(f"fetched={_format_byte_size(io_tel['fetched_bytes'])} ", "coord")
+            .append(f"decoded={_format_byte_size(io_tel['decoded_bytes'])} ", "data_var")
             .append(f"chunks={io_tel['chunks_decoded']} ", "body")
             .append(f"read_amp={io_tel['read_amplification']:.2f}x ", "attr")
             .append(f"hits={io_tel['cache_hits']} misses={io_tel['cache_misses']}", "dim")
