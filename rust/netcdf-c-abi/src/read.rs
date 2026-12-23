@@ -208,6 +208,9 @@ fn access_strided_slabs(
     elem_bytes: usize,
     mut on_chunk: impl FnMut(&[u64], &[u64], std::ops::Range<usize>) -> Result<(), c_int>,
 ) -> Result<(), c_int> {
+    if shape.contains(&0) {
+        return Ok(());
+    }
     if steps.iter().all(|&s| s == 1) || shape.is_empty() {
         let elems = shape.iter().try_fold(1usize, |acc, &d| {
             let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
@@ -216,27 +219,38 @@ fn access_strided_slabs(
         let total = elems.checked_mul(elem_bytes).ok_or(NC_ENOMEM)?;
         return on_chunk(origin, shape, 0..total);
     }
-    let total_elems = shape.iter().try_fold(1usize, |acc, &d| {
+    let rank = shape.len();
+    let mut split = rank;
+    while split > 0 && steps[split - 1] == 1 {
+        split -= 1;
+    }
+    let inner_elems = shape[split..].iter().try_fold(1usize, |acc, &d| {
         let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
         acc.checked_mul(du).ok_or(NC_ENOMEM)
     })?;
-    let mut coords = vec![0u64; shape.len()];
-    let mut cur_origin = vec![0u64; shape.len()];
-    let ones = vec![1u64; shape.len()];
-    for idx in 0..total_elems {
-        for axis in 0..shape.len() {
+    let inner_bytes = inner_elems.checked_mul(elem_bytes).ok_or(NC_ENOMEM)?;
+    let outer_elems = shape[..split].iter().try_fold(1usize, |acc, &d| {
+        let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
+        acc.checked_mul(du).ok_or(NC_ENOMEM)
+    })?;
+    let _ = outer_elems.checked_mul(inner_bytes).ok_or(NC_ENOMEM)?;
+    if outer_elems == 0 || inner_bytes == 0 {
+        return Ok(());
+    }
+    let mut coords = vec![0u64; split];
+    let mut cur_origin = origin.to_vec();
+    let mut cur_shape = vec![1u64; rank];
+    cur_shape[split..].copy_from_slice(&shape[split..]);
+    let mut off = 0usize;
+    loop {
+        for axis in 0..split {
             cur_origin[axis] = origin[axis] + coords[axis] * steps[axis];
         }
-        let off = idx * elem_bytes;
-        on_chunk(&cur_origin, &ones, off..off + elem_bytes)?;
-        if idx + 1 < total_elems {
-            for axis in (0..shape.len()).rev() {
-                coords[axis] += 1;
-                if coords[axis] < shape[axis] {
-                    break;
-                }
-                coords[axis] = 0;
-            }
+        let end = off + inner_bytes;
+        on_chunk(&cur_origin, &cur_shape, off..end)?;
+        off = end;
+        if !netcdf_core::advance_row_major_coords(&mut coords, &shape[..split]) {
+            break;
         }
     }
     Ok(())
@@ -253,7 +267,6 @@ pub(crate) fn for_each_strided_write_chunk(
 }
 
 fn read_classic_edit_be_bytes(
-    _session: &ClassicEditSession,
     guard: &mut netcdf_writer::ClassicFileEditor<std::fs::File>,
     var_name: &str,
     full_shape: &[u64],
@@ -265,16 +278,69 @@ fn read_classic_edit_be_bytes(
     let total_bytes = total_elems.checked_mul(elem_bytes).ok_or(NC_ENOMEM)?;
     let mut out = vec![0u8; total_bytes];
     access_strided_slabs(&origin, &shape, &steps, elem_bytes, |org, shp, range| {
-        let chunk = guard
-            .read_variable_be_bytes(var_name, org, shp)
-            .map_err(|e| map_writer_error(&e))?;
-        if chunk.len() != range.len() {
-            return Err(NC_EINVAL);
-        }
-        out[range].copy_from_slice(&chunk);
-        Ok(())
+        guard
+            .read_variable_be_bytes_into(var_name, org, shp, &mut out[range])
+            .map_err(|e| map_writer_error(&e))
     })?;
     Ok(out)
+}
+
+unsafe fn prepare_var_read_slice<T>(
+    shape: &[u64],
+    sel: ReadSel,
+    out_ptr: *const T,
+) -> Result<Option<ResolvedSelection>, c_int> {
+    // SAFETY: validated inside `resolve_selection`.
+    let resolved = unsafe {
+        resolve_selection(
+            shape,
+            &[],
+            sel.startp,
+            sel.countp,
+            sel.stridep,
+            sel.use_slice,
+            false,
+        )?
+    };
+    if resolved.total_elems == 0 {
+        return Ok(None);
+    }
+    if out_ptr.is_null() {
+        return Err(NC_EINVAL);
+    }
+    check_slice_byte_len::<T>(resolved.total_elems)?;
+    Ok(Some(resolved))
+}
+
+fn validate_numeric_var_dtype(dtype: &NcType) -> Result<c_int, c_int> {
+    if *dtype == NcType::Char {
+        return Err(NC_ECHAR);
+    }
+    if !matches!(
+        dtype,
+        NcType::Byte
+            | NcType::UByte
+            | NcType::Short
+            | NcType::UShort
+            | NcType::Int
+            | NcType::UInt
+            | NcType::Int64
+            | NcType::UInt64
+            | NcType::Float
+            | NcType::Double
+    ) {
+        return Err(NC_EBADTYPE);
+    }
+    Ok(nc_type_code(dtype))
+}
+
+fn classic_edit_var_info(
+    guard: &ClassicEditSession,
+    varid: c_int,
+) -> Result<(String, NcType, Vec<u64>), c_int> {
+    let var = guard.find_var(varid)?;
+    let (shape, _) = guard.var_shape_and_unlim(varid)?;
+    Ok((var.name.clone(), var.dtype.clone(), shape))
 }
 
 fn convert_be_bytes_to_dst<Dst: NcCastFrom>(
@@ -431,45 +497,12 @@ unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
         match target {
             ReadTarget::OpenFile(open_file) => {
                 let (var, path) = open_file.variable_meta(gid, varid)?;
-                let var_code = nc_type_code(&var.dtype);
-                if var.dtype == NcType::Char {
-                    return Err(NC_ECHAR);
-                }
-                if !matches!(
-                    var.dtype,
-                    NcType::Byte
-                        | NcType::UByte
-                        | NcType::Short
-                        | NcType::UShort
-                        | NcType::Int
-                        | NcType::UInt
-                        | NcType::Int64
-                        | NcType::UInt64
-                        | NcType::Float
-                        | NcType::Double
-                ) {
-                    return Err(NC_EBADTYPE);
-                }
+                let var_code = validate_numeric_var_dtype(&var.dtype)?;
                 let shape = var.shape();
-                // SAFETY: validated inside `resolve_selection`.
-                let sel = unsafe {
-                    resolve_selection(
-                        &shape,
-                        &[],
-                        sel.startp,
-                        sel.countp,
-                        sel.stridep,
-                        sel.use_slice,
-                        false,
-                    )?
-                };
-                if sel.total_elems == 0 {
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) = (unsafe { prepare_var_read_slice(&shape, sel, out)? }) else {
                     return Ok(NC_NOERR);
-                }
-                if out.is_null() {
-                    return Err(NC_EINVAL);
-                }
-                check_slice_byte_len::<Dst>(sel.total_elems)?;
+                };
                 // SAFETY: caller guarantees `out` is valid and writable for `sel.total_elems` elements.
                 let dst = unsafe { std::slice::from_raw_parts_mut(out, sel.total_elems) };
                 if var_code == expected_code {
@@ -565,38 +598,15 @@ unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
             }
             ReadTarget::ClassicEdit(session) => {
                 let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                let (var_name, dtype, shape) = {
-                    let var = guard.find_var(varid)?;
-                    let (shape, _) = guard.var_shape_and_unlim(varid)?;
-                    (var.name.clone(), var.dtype.clone(), shape)
-                };
-                if dtype == NcType::Char {
-                    return Err(NC_ECHAR);
-                }
+                let (var_name, dtype, shape) = classic_edit_var_info(&guard, varid)?;
+                let var_code = validate_numeric_var_dtype(&dtype)?;
                 let elem_bytes = dtype.size().map_err(|_| NC_EBADTYPE)?;
-                let var_code = nc_type_code(&dtype);
-                // SAFETY: validated inside `resolve_selection`.
-                let sel = unsafe {
-                    resolve_selection(
-                        &shape,
-                        &[],
-                        sel.startp,
-                        sel.countp,
-                        sel.stridep,
-                        sel.use_slice,
-                        false,
-                    )?
-                };
-                if sel.total_elems == 0 {
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) = (unsafe { prepare_var_read_slice(&shape, sel, out)? }) else {
                     return Ok(NC_NOERR);
-                }
-                if out.is_null() {
-                    return Err(NC_EINVAL);
-                }
-                check_slice_byte_len::<Dst>(sel.total_elems)?;
+                };
                 let ed = guard.editor_mut()?;
                 let be_bytes = read_classic_edit_be_bytes(
-                    &ClassicEditSession { editor: None },
                     ed,
                     &var_name,
                     &shape,
@@ -871,30 +881,16 @@ unsafe fn read_var_text(ncid: c_int, varid: c_int, sel: ReadSel, tp: *mut c_char
                     return Err(NC_ECHAR);
                 }
                 let shape = var.shape();
-                // SAFETY: validated inside `resolve_selection`.
-                let sel = unsafe {
-                    resolve_selection(
-                        &shape,
-                        &[],
-                        sel.startp,
-                        sel.countp,
-                        sel.stridep,
-                        sel.use_slice,
-                        false,
-                    )?
-                };
-                if sel.total_elems == 0 {
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) = (unsafe { prepare_var_read_slice(&shape, sel, tp.cast::<u8>())? })
+                else {
                     return Ok(NC_NOERR);
-                }
-                if tp.is_null() {
-                    return Err(NC_EINVAL);
-                }
+                };
                 let arr = match &sel.slice {
                     None => open_file.file.read_char_bytes(&path),
                     Some(slice_info) => open_file.file.read_char_slice(&path, slice_info),
                 }
                 .map_err(|e| map_reader_error(&e))?;
-                check_slice_byte_len::<u8>(sel.total_elems)?;
                 // SAFETY: caller guarantees `tp` is writable for `sel.total_elems` bytes.
                 let dst =
                     unsafe { std::slice::from_raw_parts_mut(tp.cast::<u8>(), sel.total_elems) };
@@ -903,36 +899,17 @@ unsafe fn read_var_text(ncid: c_int, varid: c_int, sel: ReadSel, tp: *mut c_char
             }
             ReadTarget::ClassicEdit(session) => {
                 let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                let (var_name, dtype, shape) = {
-                    let var = guard.find_var(varid)?;
-                    let (shape, _) = guard.var_shape_and_unlim(varid)?;
-                    (var.name.clone(), var.dtype.clone(), shape)
-                };
+                let (var_name, dtype, shape) = classic_edit_var_info(&guard, varid)?;
                 if dtype != NcType::Char {
                     return Err(NC_ECHAR);
                 }
-                // SAFETY: validated inside `resolve_selection`.
-                let sel = unsafe {
-                    resolve_selection(
-                        &shape,
-                        &[],
-                        sel.startp,
-                        sel.countp,
-                        sel.stridep,
-                        sel.use_slice,
-                        false,
-                    )?
-                };
-                if sel.total_elems == 0 {
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) = (unsafe { prepare_var_read_slice(&shape, sel, tp.cast::<u8>())? })
+                else {
                     return Ok(NC_NOERR);
-                }
-                if tp.is_null() {
-                    return Err(NC_EINVAL);
-                }
-                check_slice_byte_len::<u8>(sel.total_elems)?;
+                };
                 let ed = guard.editor_mut()?;
                 let be_bytes = read_classic_edit_be_bytes(
-                    &ClassicEditSession { editor: None },
                     ed,
                     &var_name,
                     &shape,

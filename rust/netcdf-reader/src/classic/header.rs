@@ -388,7 +388,7 @@ fn read_attr_values(
         NcType::Byte => read_bulk_attr!(i8, Bytes),
         NcType::Char => {
             let bytes = cur.read_bytes(raw_bytes)?;
-            let raw_char = if bytes.contains(&0) {
+            let raw_char = if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
                 Some(bytes.to_vec())
             } else {
                 None

@@ -195,6 +195,19 @@ fn is_reserved_cdl_keyword(name: &str) -> bool {
         )
 }
 
+fn cdl_string_escape(b: u8) -> Option<&'static str> {
+    match b {
+        b'"' => Some("\\\""),
+        b'\\' => Some("\\\\"),
+        b'\n' => Some("\\n"),
+        b'\r' => Some("\\r"),
+        b'\t' => Some("\\t"),
+        0x08 => Some("\\b"),
+        0x0c => Some("\\f"),
+        _ => None,
+    }
+}
+
 /// Escape a string as a double-quoted CDL literal.
 pub(crate) fn format_cdl_string(s: &str) -> String {
     format_cdl_string_inner(s, false)
@@ -204,21 +217,17 @@ fn format_cdl_string_inner(s: &str, escape_c1: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20
-                || (c as u32) == 0x7f
-                || (escape_c1 && (0x80..=0x9f).contains(&(c as u32))) =>
-            {
-                let _ = write!(out, "\\{:03o}", c as u32);
+        let code = ch as u32;
+        if code < 0x80 {
+            if let Some(esc) = cdl_string_escape(ch as u8) {
+                out.push_str(esc);
+                continue;
             }
-            c => out.push(c),
+        }
+        if code < 0x20 || code == 0x7f || (escape_c1 && (0x80..=0x9f).contains(&code)) {
+            let _ = write!(out, "\\{:03o}", code);
+        } else {
+            out.push(ch);
         }
     }
     out.push('"');
@@ -238,18 +247,12 @@ pub(crate) fn format_cdl_char_bytes(row: &[u8]) -> String {
     let mut out = String::with_capacity(trimmed.len() * 4 + 2);
     out.push('"');
     for &b in trimmed {
-        match b {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            0x08 => out.push_str("\\b"),
-            0x0c => out.push_str("\\f"),
-            0x20..=0x7e => out.push(b as char),
-            other => {
-                let _ = write!(out, "\\{other:03o}");
-            }
+        if let Some(esc) = cdl_string_escape(b) {
+            out.push_str(esc);
+        } else if (0x20..=0x7e).contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "\\{b:03o}");
         }
     }
     out.push('"');
@@ -284,18 +287,17 @@ pub(crate) fn format_json_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+        let code = ch as u32;
+        if code < 0x80 {
+            if let Some(esc) = cdl_string_escape(ch as u8) {
+                out.push_str(esc);
+                continue;
             }
-            c => out.push(c),
+        }
+        if code < 0x20 {
+            let _ = write!(out, "\\u{:04x}", code);
+        } else {
+            out.push(ch);
         }
     }
     out.push('"');

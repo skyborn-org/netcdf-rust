@@ -5,7 +5,7 @@ use std::path::Path;
 use std::ptr;
 
 use netcdf_core::{NcAttrValue, NcFormat, NcType};
-use netcdf_reader::NcStorageLayout;
+use netcdf_reader::{NcFile, NcStorageLayout};
 use netcdf_writer::ClassicFileEditor;
 #[cfg(feature = "netcdf4")]
 use netcdf_writer::Nc4Appender;
@@ -62,17 +62,8 @@ pub(crate) unsafe fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, c_int
 ///
 /// When `dst` is non-NULL, it must point to at least `NC_MAX_NAME + 1` writable bytes.
 pub(crate) unsafe fn write_name(dst: *mut c_char, name: &str) -> Result<(), c_int> {
-    if dst.is_null() {
-        return Ok(());
-    }
-    let copy_len = truncated_utf8_prefix_len(name, NC_MAX_NAME);
-    // SAFETY: caller guarantees `dst` has space for at least `NC_MAX_NAME + 1` bytes,
-    // and `copy_len <= NC_MAX_NAME`.
-    unsafe {
-        ptr::copy_nonoverlapping(name.as_ptr().cast::<c_char>(), dst, copy_len);
-        ptr::write(dst.add(copy_len), 0);
-    }
-    Ok(())
+    // SAFETY: `NC_MAX_NAME + 1` bytes are guaranteed by `write_name`'s contract.
+    unsafe { write_name_full(NC_MAX_NAME + 1, dst, ptr::null_mut(), name) }
 }
 
 fn truncated_utf8_prefix_len(name: &str, max_bytes: usize) -> usize {
@@ -192,10 +183,7 @@ pub unsafe extern "C" fn nc_open(path: *const c_char, mode: c_int, ncidp: *mut c
             let open_file = OpenFile::open(path_ref)?;
             insert_file(open_file)?
         } else {
-            let format = {
-                let probe = OpenFile::open(path_ref)?;
-                probe.file.format()
-            };
+            let format = NcFile::probe_file_format(path_ref).map_err(|e| map_reader_error(&e))?;
             match format {
                 NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
                     let editor =
@@ -207,11 +195,11 @@ pub unsafe extern "C" fn nc_open(path: *const c_char, mode: c_int, ncidp: *mut c
                     {
                         let mut appender =
                             Nc4Appender::open_path(path_ref).map_err(|e| map_writer_error(&e))?;
-                        let bytes = appender
-                            .read_file_bytes()
+                        let storage = appender
+                            .open_reader_storage()
                             .map_err(|e| map_writer_error(&e))?;
-                        let snapshot = OpenFile::from_vec(bytes)?;
-                        insert_edit_nc4_session(Nc4EditSession::new(appender, snapshot))?
+                        let snapshot = OpenFile::from_storage(storage)?;
+                        insert_edit_nc4_session(Nc4EditSession::new(appender, snapshot)?)?
                     }
                     #[cfg(not(feature = "netcdf4"))]
                     {
@@ -334,7 +322,7 @@ pub unsafe extern "C" fn nc_inq_format(ncid: c_int, formatp: *mut c_int) -> c_in
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                guard.snapshot.file.format()
+                guard.format
             }
         };
         // SAFETY: `write_opt` skips NULL pointers.
@@ -371,7 +359,7 @@ pub unsafe extern "C" fn nc_inq_format_extended(
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                let (fx, base_mode) = nc_format_extended(guard.snapshot.file.format());
+                let (fx, base_mode) = nc_format_extended(guard.format);
                 (fx, base_mode | NC_WRITE)
             }
         };
@@ -446,12 +434,12 @@ pub unsafe extern "C" fn nc_inq(
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                let group = guard.snapshot.group_ref(gid)?;
+                let grp = guard.group_entry(gid)?;
                 (
-                    group.dimensions.len(),
-                    group.variables.len() + guard.pending_vars_in_group(gid),
-                    group.attributes.len(),
-                    guard.snapshot.first_unlimited_dim_id(gid),
+                    grp.local_dim_ids.len(),
+                    grp.var_ids.len() + guard.pending_vars_in_group(gid),
+                    grp.attrs.len(),
+                    guard.first_unlimited_dim_id(gid),
                 )
             }
         };
@@ -571,7 +559,7 @@ fn resolve_dim_name_and_size(ncid: c_int, dimid: c_int) -> Result<(String, u64),
         #[cfg(feature = "netcdf4")]
         OpenHandle::EditNc4(session) => {
             let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-            let dim = guard.snapshot.dims.get(idx).ok_or(NC_EBADDIM)?;
+            let dim = guard.dims.get(idx).ok_or(NC_EBADDIM)?;
             Ok((dim.name.clone(), dim.size))
         }
     }
@@ -629,7 +617,7 @@ pub unsafe extern "C" fn nc_inq_dimid(ncid: c_int, name: *const c_char, idp: *mu
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                guard.snapshot.resolve_dim_id(gid, dim_name)
+                guard.resolve_dim_id(gid, dim_name)
             }
         }
         .ok_or(NC_EBADDIM)?;
@@ -737,17 +725,18 @@ fn resolve_var_meta(
                     pv.attrs.len(),
                 ));
             }
-            let (var, _) = guard.snapshot.variable_meta(gid, varid)?;
+            let slot = guard.var_slot(gid, varid)?;
+            let var = &guard.vars[slot];
             let ids = if need_dim_ids {
-                guard.snapshot.variable_dim_ids(gid, var)?
+                var.dim_ids.clone()
             } else {
-                vec![0; var.dimensions.len()]
+                vec![0; var.dim_ids.len()]
             };
             Ok((
                 var.name.clone(),
                 nc_type_code(&var.dtype),
                 ids,
-                var.attributes.len(),
+                var.attrs.len(),
             ))
         }
     }
@@ -831,10 +820,11 @@ pub unsafe extern "C" fn nc_inq_varid(
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(&id) = guard.snapshot.group_entry(gid)?.var_by_name.get(var_name) {
+                let grp = guard.group_entry(gid)?;
+                if let Some(&id) = grp.var_by_name.get(var_name) {
                     id
                 } else {
-                    let base_len = guard.snapshot.group_ref(gid)?.variables.len();
+                    let base_len = grp.var_ids.len();
                     let rel = guard
                         .pending_vars
                         .iter()
@@ -1013,22 +1003,8 @@ pub unsafe extern "C" fn nc_inq_att(
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                if varid != crate::constants::NC_GLOBAL {
-                    if let Some(pidx) = guard.pending_var_index(gid, varid)? {
-                        let attr = guard.pending_vars[pidx]
-                            .attrs
-                            .iter()
-                            .find(|a| a.name == att_name)
-                            .ok_or(NC_ENOTATT)?;
-                        attr_type_and_len(&attr.value)
-                    } else {
-                        let (_, attr) = guard.snapshot.find_attr_by_name(gid, varid, att_name)?;
-                        attr_type_and_len(&attr.value)
-                    }
-                } else {
-                    let (_, attr) = guard.snapshot.find_attr_by_name(gid, varid, att_name)?;
-                    attr_type_and_len(&attr.value)
-                }
+                let (_, attr) = guard.find_attr_by_name(gid, varid, att_name)?;
+                attr_type_and_len(&attr.value)
             }
         };
         // SAFETY: `write_opt` skips NULL pointers.
@@ -1093,17 +1069,7 @@ fn resolve_att_name(ncid: c_int, varid: c_int, attnum: c_int) -> Result<String, 
         #[cfg(feature = "netcdf4")]
         OpenHandle::EditNc4(session) => {
             let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-            if varid != crate::constants::NC_GLOBAL {
-                if let Some(pidx) = guard.pending_var_index(gid, varid)? {
-                    return Ok(guard.pending_vars[pidx]
-                        .attrs
-                        .get(idx)
-                        .ok_or(NC_ENOTATT)?
-                        .name
-                        .clone());
-                }
-            }
-            let attrs = guard.snapshot.attrs_for(gid, varid)?;
+            let attrs = guard.attrs_for(gid, varid)?;
             Ok(attrs.get(idx).ok_or(NC_ENOTATT)?.name.clone())
         }
     }
@@ -1180,22 +1146,7 @@ pub unsafe extern "C" fn nc_inq_attid(
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                if varid != crate::constants::NC_GLOBAL {
-                    if let Some(pidx) = guard.pending_var_index(gid, varid)? {
-                        return guard.pending_vars[pidx]
-                            .attrs
-                            .iter()
-                            .position(|a| a.name == att_name)
-                            .ok_or(NC_ENOTATT)
-                            .and_then(|pos| {
-                                let id = c_int::try_from(pos).map_err(|_| NC_EINVAL)?;
-                                // SAFETY: `write_opt` skips NULL pointers.
-                                unsafe { write_opt(idp, id) };
-                                Ok(NC_NOERR)
-                            });
-                    }
-                }
-                guard.snapshot.find_attr_by_name(gid, varid, att_name)?.0
+                guard.find_attr_by_name(gid, varid, att_name)?.0
             }
         };
         let id = c_int::try_from(idx).map_err(|_| NC_EINVAL)?;
@@ -1236,7 +1187,6 @@ pub unsafe extern "C" fn nc_inq_grps(ncid: c_int, numgrps: *mut c_int, ncids: *m
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 guard
-                    .snapshot
                     .group_entry(gid)?
                     .children
                     .iter()
@@ -1294,7 +1244,6 @@ pub unsafe extern "C" fn nc_inq_grp_ncid(
             OpenHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 guard
-                    .snapshot
                     .group_entry(gid)?
                     .children
                     .iter()
@@ -1354,7 +1303,7 @@ pub unsafe extern "C" fn nc_inq_var_chunking(
             }
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
-                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pidx) = guard.pending_var_index(gid, varid)? {
                     let pv = &guard.pending_vars[pidx];
                     if let Some(ref shape) = pv.chunk_shape {
@@ -1363,6 +1312,7 @@ pub unsafe extern "C" fn nc_inq_var_chunking(
                         (NC_CONTIGUOUS, None)
                     }
                 } else {
+                    guard.refresh_snapshot()?;
                     let (_, path) = guard.snapshot.variable_meta(gid, varid)?;
                     let info = guard
                         .snapshot
@@ -1433,11 +1383,12 @@ pub unsafe extern "C" fn nc_inq_var_deflate(
             }
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
-                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pidx) = guard.pending_var_index(gid, varid)? {
                     let pv = &guard.pending_vars[pidx];
                     (pv.shuffle, pv.deflate_level.map(c_int::from))
                 } else {
+                    guard.refresh_snapshot()?;
                     let (_, path) = guard.snapshot.variable_meta(gid, varid)?;
                     let info = guard
                         .snapshot
@@ -1515,11 +1466,12 @@ pub unsafe extern "C" fn nc_inq_var_fill(
             }
             #[cfg(feature = "netcdf4")]
             OpenHandle::EditNc4(session) => {
-                let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pidx) = guard.pending_var_index(gid, varid)? {
                     let pv = &guard.pending_vars[pidx];
                     (pv.no_fill, pv.dtype.clone(), pv.fill_value.clone())
                 } else {
+                    guard.refresh_snapshot()?;
                     let (var, path) = guard.snapshot.variable_meta(gid, varid)?;
                     let info = guard
                         .snapshot

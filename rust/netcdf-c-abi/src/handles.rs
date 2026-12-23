@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+#[cfg(feature = "netcdf4")]
+use netcdf_core::NcFormat;
 use netcdf_core::{NcAttrValue, NcAttribute, NcDimension, NcGroup, NcType, NcVariable};
 use netcdf_reader::NcFile;
 #[cfg(feature = "netcdf4")]
@@ -38,6 +40,7 @@ const MAX_FILE_ID: u16 = 0x7FFF;
 pub(crate) const MAX_GROUPS_PER_FILE: usize = 0x1_0000;
 
 /// Pre-indexed metadata for one dimension in an open file.
+#[derive(Clone)]
 pub struct DimEntry {
     pub name: String,
     pub size: u64,
@@ -75,8 +78,8 @@ impl OpenFile {
     }
 
     #[cfg(feature = "netcdf4")]
-    pub fn from_vec(bytes: Vec<u8>) -> Result<Self, c_int> {
-        let file = NcFile::from_vec(bytes).map_err(|e| map_reader_error(&e))?;
+    pub fn from_storage(storage: netcdf_reader::DynStorage) -> Result<Self, c_int> {
+        let file = NcFile::from_storage(storage).map_err(|e| map_reader_error(&e))?;
         Self::from_nc_file(file)
     }
 
@@ -780,11 +783,40 @@ pub struct PendingNc4Var {
     pub fill_value_le: Option<Vec<u8>>,
 }
 
+/// Incremental group metadata tracked inside an `Nc4EditSession`.
+#[cfg(feature = "netcdf4")]
+pub struct Nc4EditGroup {
+    pub path: String,
+    pub parent: Option<u16>,
+    pub children: Vec<(String, u16)>,
+    pub local_dim_ids: Vec<usize>,
+    pub local_dim_by_name: HashMap<String, usize>,
+    pub var_ids: Vec<usize>,
+    pub var_by_name: HashMap<String, usize>,
+    pub attrs: Vec<NcAttribute>,
+    pub att_by_name: HashMap<String, usize>,
+}
+
+/// Incremental variable metadata tracked inside an `Nc4EditSession`.
+#[cfg(feature = "netcdf4")]
+pub struct Nc4EditVar {
+    pub name: String,
+    pub full_path: String,
+    pub dtype: NcType,
+    pub dim_ids: Vec<usize>,
+    pub attrs: Vec<NcAttribute>,
+    pub att_by_name: HashMap<String, usize>,
+}
+
 /// Live NetCDF-4/HDF5 in-place read-write session opened with `NC_WRITE`.
 #[cfg(feature = "netcdf4")]
 pub struct Nc4EditSession {
     pub appender: Option<Nc4Appender<File>>,
     pub snapshot: Arc<OpenFile>,
+    pub format: NcFormat,
+    pub dims: Vec<DimEntry>,
+    pub groups: Vec<Nc4EditGroup>,
+    pub vars: Vec<Nc4EditVar>,
     pub in_define_mode: bool,
     pub dirty_snapshot: bool,
     pub pending_vars: Vec<PendingNc4Var>,
@@ -792,30 +824,274 @@ pub struct Nc4EditSession {
 
 #[cfg(feature = "netcdf4")]
 impl Nc4EditSession {
-    pub fn new(appender: Nc4Appender<File>, snapshot: OpenFile) -> Self {
-        Self {
+    pub fn new(appender: Nc4Appender<File>, snapshot: OpenFile) -> Result<Self, c_int> {
+        let format = snapshot.file.format();
+        let dims = snapshot.dims.clone();
+        let mut groups = Vec::with_capacity(snapshot.groups.len());
+        let mut vars = Vec::new();
+        for (gid_idx, ge) in snapshot.groups.iter().enumerate() {
+            let gid = u16::try_from(gid_idx).map_err(|_| NC_ENOMEM)?;
+            let nc_grp = snapshot.group_ref(gid)?;
+            let mut var_ids = Vec::with_capacity(nc_grp.variables.len());
+            for var in &nc_grp.variables {
+                let slot = vars.len();
+                let full_path = snapshot.variable_path(gid, &var.name)?;
+                let dim_ids = snapshot.variable_dim_ids(gid, var)?;
+                let att_by_name = var
+                    .attributes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (a.name.clone(), i))
+                    .collect();
+                vars.push(Nc4EditVar {
+                    name: var.name.clone(),
+                    full_path,
+                    dtype: var.dtype.clone(),
+                    dim_ids,
+                    attrs: var.attributes.clone(),
+                    att_by_name,
+                });
+                var_ids.push(slot);
+            }
+            groups.push(Nc4EditGroup {
+                path: ge.path.clone(),
+                parent: ge.parent,
+                children: ge.children.clone(),
+                local_dim_ids: ge.local_dim_ids.clone(),
+                local_dim_by_name: ge.local_dim_by_name.clone(),
+                var_ids,
+                var_by_name: ge.var_by_name.clone(),
+                attrs: nc_grp.attributes.clone(),
+                att_by_name: ge.att_by_name.clone(),
+            });
+        }
+        Ok(Self {
             appender: Some(appender),
             snapshot: Arc::new(snapshot),
+            format,
+            dims,
+            groups,
+            vars,
             in_define_mode: false,
             dirty_snapshot: false,
             pending_vars: Vec::new(),
-        }
+        })
     }
 
     pub fn appender_mut(&mut self) -> Result<&mut Nc4Appender<File>, c_int> {
         self.appender.as_mut().ok_or(NC_EBADID)
     }
 
+    /// Lazily reopen a range-backed read snapshot when a read/inquiry needs updated on-disk data.
     pub fn refresh_snapshot(&mut self) -> Result<(), c_int> {
         if !self.dirty_snapshot {
             return Ok(());
         }
-        let bytes = self
+        let storage = self
             .appender_mut()?
-            .read_file_bytes()
+            .open_reader_storage()
             .map_err(|e| map_writer_error(&e))?;
-        self.snapshot = Arc::new(OpenFile::from_vec(bytes)?);
+        self.snapshot = Arc::new(OpenFile::from_storage(storage)?);
         self.dirty_snapshot = false;
+        Ok(())
+    }
+
+    pub fn group_entry(&self, group_id: u16) -> Result<&Nc4EditGroup, c_int> {
+        self.groups.get(usize::from(group_id)).ok_or(NC_EBADGRPID)
+    }
+
+    pub fn group_entry_mut(&mut self, group_id: u16) -> Result<&mut Nc4EditGroup, c_int> {
+        self.groups
+            .get_mut(usize::from(group_id))
+            .ok_or(NC_EBADGRPID)
+    }
+
+    pub fn resolve_dim_id(&self, group_id: u16, name: &str) -> Option<usize> {
+        let mut current = Some(group_id);
+        while let Some(gid) = current {
+            let entry = self.groups.get(usize::from(gid))?;
+            if let Some(&dim_id) = entry.local_dim_by_name.get(name) {
+                return Some(dim_id);
+            }
+            current = entry.parent;
+        }
+        None
+    }
+
+    pub fn first_unlimited_dim_id(&self, group_id: u16) -> Option<usize> {
+        let mut current = Some(group_id);
+        while let Some(gid) = current {
+            let entry = self.groups.get(usize::from(gid))?;
+            for &dim_id in &entry.local_dim_ids {
+                if self.dims.get(dim_id).is_some_and(|d| d.is_unlimited) {
+                    return Some(dim_id);
+                }
+            }
+            current = entry.parent;
+        }
+        None
+    }
+
+    pub fn add_group(
+        &mut self,
+        parent_gid: u16,
+        name: String,
+        full_path: String,
+    ) -> Result<u16, c_int> {
+        if self.groups.len() >= MAX_GROUPS_PER_FILE {
+            return Err(NC_ENOMEM);
+        }
+        let child_gid = u16::try_from(self.groups.len()).map_err(|_| NC_ENOMEM)?;
+        self.groups.push(Nc4EditGroup {
+            path: full_path,
+            parent: Some(parent_gid),
+            children: Vec::new(),
+            local_dim_ids: Vec::new(),
+            local_dim_by_name: HashMap::new(),
+            var_ids: Vec::new(),
+            var_by_name: HashMap::new(),
+            attrs: Vec::new(),
+            att_by_name: HashMap::new(),
+        });
+        self.group_entry_mut(parent_gid)?
+            .children
+            .push((name, child_gid));
+        self.dirty_snapshot = true;
+        Ok(child_gid)
+    }
+
+    pub fn add_dim(
+        &mut self,
+        group_id: u16,
+        name: String,
+        size: u64,
+        is_unlimited: bool,
+    ) -> Result<usize, c_int> {
+        let dim_id = self.dims.len();
+        self.dims.push(DimEntry {
+            name: name.clone(),
+            size,
+            is_unlimited,
+        });
+        let grp = self.group_entry_mut(group_id)?;
+        grp.local_dim_ids.push(dim_id);
+        grp.local_dim_by_name.insert(name, dim_id);
+        self.dirty_snapshot = true;
+        Ok(dim_id)
+    }
+
+    pub fn var_slot(&self, group_id: u16, varid: c_int) -> Result<usize, c_int> {
+        let uid = usize::try_from(varid).map_err(|_| NC_ENOTVAR)?;
+        self.group_entry(group_id)?
+            .var_ids
+            .get(uid)
+            .copied()
+            .ok_or(NC_ENOTVAR)
+    }
+
+    pub fn var_meta_and_shape(
+        &self,
+        group_id: u16,
+        varid: c_int,
+    ) -> Result<(NcType, String, Vec<u64>, Vec<bool>), c_int> {
+        let slot = self.var_slot(group_id, varid)?;
+        let var = &self.vars[slot];
+        let mut shape = Vec::with_capacity(var.dim_ids.len());
+        let mut unlim = Vec::with_capacity(var.dim_ids.len());
+        for &dim_id in &var.dim_ids {
+            let dim = self.dims.get(dim_id).ok_or(NC_EBADID)?;
+            shape.push(dim.size);
+            unlim.push(dim.is_unlimited);
+        }
+        Ok((var.dtype.clone(), var.full_path.clone(), shape, unlim))
+    }
+
+    pub fn grow_unlimited_dims(
+        &mut self,
+        group_id: u16,
+        varid: c_int,
+        extents: &[u64],
+    ) -> Result<(), c_int> {
+        let slot = self.var_slot(group_id, varid)?;
+        for (i, &dim_id) in self.vars[slot].dim_ids.iter().enumerate() {
+            if let Some(dim) = self.dims.get_mut(dim_id) {
+                if dim.is_unlimited {
+                    let extent = extents.get(i).copied().unwrap_or(0);
+                    if extent > dim.size {
+                        dim.size = extent;
+                    }
+                }
+            }
+        }
+        self.dirty_snapshot = true;
+        Ok(())
+    }
+
+    pub fn attrs_for(&self, group_id: u16, varid: c_int) -> Result<&[NcAttribute], c_int> {
+        if varid == NC_GLOBAL {
+            return Ok(&self.group_entry(group_id)?.attrs);
+        }
+        if let Some(pidx) = self.pending_var_index(group_id, varid)? {
+            return Ok(&self.pending_vars[pidx].attrs);
+        }
+        let slot = self.var_slot(group_id, varid)?;
+        Ok(&self.vars[slot].attrs)
+    }
+
+    pub fn find_attr_by_name(
+        &self,
+        group_id: u16,
+        varid: c_int,
+        name: &str,
+    ) -> Result<(usize, &NcAttribute), c_int> {
+        if varid == NC_GLOBAL {
+            let grp = self.group_entry(group_id)?;
+            let idx = *grp.att_by_name.get(name).ok_or(NC_ENOTATT)?;
+            let attr = grp.attrs.get(idx).ok_or(NC_ENOTATT)?;
+            return Ok((idx, attr));
+        }
+        if let Some(pidx) = self.pending_var_index(group_id, varid)? {
+            return self.pending_vars[pidx]
+                .attrs
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.name == name)
+                .ok_or(NC_ENOTATT);
+        }
+        let slot = self.var_slot(group_id, varid)?;
+        let var = &self.vars[slot];
+        let idx = *var.att_by_name.get(name).ok_or(NC_ENOTATT)?;
+        let attr = var.attrs.get(idx).ok_or(NC_ENOTATT)?;
+        Ok((idx, attr))
+    }
+
+    pub fn upsert_attr(
+        &mut self,
+        group_id: u16,
+        varid: c_int,
+        attr: NcAttribute,
+    ) -> Result<(), c_int> {
+        if varid == NC_GLOBAL {
+            let grp = self.group_entry_mut(group_id)?;
+            if let Some(&idx) = grp.att_by_name.get(&attr.name) {
+                grp.attrs[idx] = attr;
+            } else {
+                let idx = grp.attrs.len();
+                grp.att_by_name.insert(attr.name.clone(), idx);
+                grp.attrs.push(attr);
+            }
+        } else {
+            let slot = self.var_slot(group_id, varid)?;
+            let var = &mut self.vars[slot];
+            if let Some(&idx) = var.att_by_name.get(&attr.name) {
+                var.attrs[idx] = attr;
+            } else {
+                let idx = var.attrs.len();
+                var.att_by_name.insert(attr.name.clone(), idx);
+                var.attrs.push(attr);
+            }
+        }
+        self.dirty_snapshot = true;
         Ok(())
     }
 
@@ -824,12 +1100,11 @@ impl Nc4EditSession {
         if pending.is_empty() {
             return Ok(());
         }
-        let app = self.appender_mut()?;
         for var in pending {
             let spec = AppendVariableSpec {
-                name: var.full_path,
+                name: var.full_path.clone(),
                 dim_names: var.dim_names,
-                dtype: var.dtype,
+                dtype: var.dtype.clone(),
                 chunk_shape: var.chunk_shape,
                 shuffle: var.shuffle,
                 deflate_level: var.deflate_level,
@@ -841,20 +1116,40 @@ impl Nc4EditSession {
                 },
                 fill_time: var.no_fill.then_some(NcFillTime::Never),
                 fill_value_le: var.fill_value_le,
-                attributes: var.attrs,
+                attributes: var.attrs.clone(),
             };
-            app.add_variable_raw_le_with_options(&spec, None, &[], NcEndianness::Little)
+            self.appender_mut()?
+                .add_variable_raw_le_with_options(&spec, None, &[], NcEndianness::Little)
                 .map_err(|e| map_writer_error(&e))?;
+            let slot = self.vars.len();
+            let att_by_name = var
+                .attrs
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (a.name.clone(), i))
+                .collect();
+            let grp = self.group_entry_mut(var.group_id)?;
+            let local_vid = grp.var_ids.len();
+            grp.var_ids.push(slot);
+            grp.var_by_name.insert(var.name.clone(), local_vid);
+            self.vars.push(Nc4EditVar {
+                name: var.name,
+                full_path: var.full_path,
+                dtype: var.dtype,
+                dim_ids: var.dim_ids,
+                attrs: var.attrs,
+                att_by_name,
+            });
         }
         self.dirty_snapshot = true;
-        self.refresh_snapshot()
+        Ok(())
     }
 
     pub fn pending_var_index(&self, group_id: u16, varid: c_int) -> Result<Option<usize>, c_int> {
         if varid < 0 {
             return Err(NC_ENOTVAR);
         }
-        let base_len = self.snapshot.group_ref(group_id)?.variables.len();
+        let base_len = self.group_entry(group_id)?.var_ids.len();
         let uid = varid as usize;
         if uid < base_len {
             return Ok(None);
@@ -993,9 +1288,8 @@ pub fn lookup_handle(ncid: c_int) -> Result<(OpenHandle, u16), c_int> {
         }
         #[cfg(feature = "netcdf4")]
         OpenHandle::EditNc4(session) => {
-            let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-            guard.refresh_snapshot()?;
-            if usize::from(group_id) >= guard.snapshot.groups.len() {
+            let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            if usize::from(group_id) >= guard.groups.len() {
                 return Err(NC_EBADGRPID);
             }
         }

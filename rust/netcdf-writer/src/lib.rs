@@ -497,6 +497,7 @@ struct VariableDef {
     dim_ids: Vec<DimensionId>,
     dtype: NcType,
     attributes: Vec<NcAttribute>,
+    attribute_metas: BTreeMap<String, NcAttrMeta>,
     data: Vec<u8>,
     data_encoding: VariableDataEncoding,
     string_values: Option<Vec<String>>,
@@ -568,8 +569,10 @@ impl VariableStorageDef {
 pub struct NcFileBuilder {
     dimensions: Vec<DimensionDef>,
     attributes: Vec<NcAttribute>,
+    attribute_metas: BTreeMap<String, NcAttrMeta>,
     groups: Vec<String>,
     group_attributes: Vec<GroupAttributeDef>,
+    group_attribute_metas: BTreeMap<(String, String), NcAttrMeta>,
     variables: Vec<VariableDef>,
     fill_mode: NcFillMode,
     layout_hints: LayoutHints,
@@ -614,9 +617,32 @@ impl NcFileBuilder {
     }
 
     pub fn add_attribute(&mut self, name: impl Into<String>, value: NcAttrValue) -> Result<()> {
+        self.add_attribute_inner(name, value, None)
+    }
+
+    /// Add a global attribute with explicit [`NcAttrMeta`] provenance (e.g. raw
+    /// non-UTF-8 `NC_CHAR` bytes).
+    pub fn add_attribute_with_meta(
+        &mut self,
+        name: impl Into<String>,
+        value: NcAttrValue,
+        meta: NcAttrMeta,
+    ) -> Result<()> {
+        self.add_attribute_inner(name, value, Some(meta))
+    }
+
+    fn add_attribute_inner(
+        &mut self,
+        name: impl Into<String>,
+        value: NcAttrValue,
+        meta: Option<NcAttrMeta>,
+    ) -> Result<()> {
         let name = name.into();
         validate_name(&name, "attribute")?;
         ensure_unique_attr(&self.attributes, &name)?;
+        if let Some(meta) = meta {
+            self.attribute_metas.insert(name.clone(), meta);
+        }
         self.attributes.push(NcAttribute { name, value });
         Ok(())
     }
@@ -625,6 +651,7 @@ impl NcFileBuilder {
     pub fn set_attribute(&mut self, name: impl Into<String>, value: NcAttrValue) -> Result<()> {
         let name = name.into();
         validate_name(&name, "attribute")?;
+        self.attribute_metas.remove(&name);
         if let Some(existing) = self.attributes.iter_mut().find(|a| a.name == name) {
             existing.value = value;
         } else {
@@ -647,6 +674,28 @@ impl NcFileBuilder {
         name: impl Into<String>,
         value: NcAttrValue,
     ) -> Result<()> {
+        self.add_group_attribute_inner(group_path, name, value, None)
+    }
+
+    /// Add a group attribute with explicit [`NcAttrMeta`] provenance (e.g. raw
+    /// non-UTF-8 `NC_CHAR` bytes).
+    pub fn add_group_attribute_with_meta(
+        &mut self,
+        group_path: impl Into<String>,
+        name: impl Into<String>,
+        value: NcAttrValue,
+        meta: NcAttrMeta,
+    ) -> Result<()> {
+        self.add_group_attribute_inner(group_path, name, value, Some(meta))
+    }
+
+    fn add_group_attribute_inner(
+        &mut self,
+        group_path: impl Into<String>,
+        name: impl Into<String>,
+        value: NcAttrValue,
+        meta: Option<NcAttrMeta>,
+    ) -> Result<()> {
         let group_path = validate_path_name(group_path.into(), "group")?;
         let name = name.into();
         validate_name(&name, "attribute")?;
@@ -658,6 +707,10 @@ impl NcFileBuilder {
             return Err(Error::InvalidDefinition(format!(
                 "duplicate attribute '{name}' on group '{group_path}'"
             )));
+        }
+        if let Some(meta) = meta {
+            self.group_attribute_metas
+                .insert((group_path.clone(), name.clone()), meta);
         }
         self.group_attributes.push(GroupAttributeDef {
             group_path,
@@ -676,6 +729,8 @@ impl NcFileBuilder {
         let group_path = validate_path_name(group_path.into(), "group")?;
         let name = name.into();
         validate_name(&name, "attribute")?;
+        self.group_attribute_metas
+            .remove(&(group_path.clone(), name.clone()));
         if let Some(existing) = self
             .group_attributes
             .iter_mut()
@@ -765,13 +820,38 @@ impl NcFileBuilder {
         name: impl Into<String>,
         value: NcAttrValue,
     ) -> Result<()> {
+        self.add_variable_attribute_inner(variable, name, value, None)
+    }
+
+    /// Add a variable attribute with explicit [`NcAttrMeta`] provenance (e.g. raw
+    /// non-UTF-8 `NC_CHAR` bytes).
+    pub fn add_variable_attribute_with_meta(
+        &mut self,
+        variable: VariableId,
+        name: impl Into<String>,
+        value: NcAttrValue,
+        meta: NcAttrMeta,
+    ) -> Result<()> {
+        self.add_variable_attribute_inner(variable, name, value, Some(meta))
+    }
+
+    fn add_variable_attribute_inner(
+        &mut self,
+        variable: VariableId,
+        name: impl Into<String>,
+        value: NcAttrValue,
+        meta: Option<NcAttrMeta>,
+    ) -> Result<()> {
         let name = name.into();
         validate_name(&name, "attribute")?;
         let variable = self.variable_mut(variable)?;
         ensure_unique_attr(&variable.attributes, &name)?;
         if name == FILL_VALUE_ATTR_NAME {
-            let fv = fill_value_from_attr(&variable.dtype, &value)?;
+            let fv = fill_value_from_attr_with_meta(&variable.dtype, &value, meta.as_ref())?;
             variable.fill_value = Some(fv);
+        }
+        if let Some(meta) = meta {
+            variable.attribute_metas.insert(name.clone(), meta);
         }
         variable.attributes.push(NcAttribute { name, value });
         Ok(())
@@ -787,6 +867,7 @@ impl NcFileBuilder {
         let name = name.into();
         validate_name(&name, "attribute")?;
         let variable = self.variable_mut(variable)?;
+        variable.attribute_metas.remove(&name);
         if name == FILL_VALUE_ATTR_NAME {
             let fv = fill_value_from_attr(&variable.dtype, &value)?;
             variable.fill_value = Some(fv);
@@ -2286,15 +2367,22 @@ impl NcFileBuilder {
             );
         }
         for attr in &self.attributes {
-            builder = builder.attribute(nc_attr_to_hdf5(attr)?);
+            builder = builder.attribute(nc_attr_to_hdf5_with_meta(
+                attr,
+                self.attribute_metas.get(&attr.name),
+            )?);
         }
         for group_path in &self.groups {
             builder = builder.group(group_path.as_str());
         }
         for group_attr in &self.group_attributes {
+            let meta = self.group_attribute_metas.get(&(
+                group_attr.group_path.clone(),
+                group_attr.attribute.name.clone(),
+            ));
             builder = builder.group_attribute(
                 group_attr.group_path.as_str(),
-                nc_attr_to_hdf5(&group_attr.attribute)?,
+                nc_attr_to_hdf5_with_meta(&group_attr.attribute, meta)?,
             );
         }
 
@@ -2378,26 +2466,17 @@ impl NcFileBuilder {
                     .virtual_layout(vds_spec.clone())
             } else if variable.dtype == NcType::String {
                 let empty = Vec::new();
-                let mut padded_strings: Option<Vec<String>> = None;
                 let values = match variable.string_values.as_ref() {
                     Some(values) => {
-                        if let Some(buffered_shape) = &variable.buffered_shape {
-                            if buffered_shape.as_slice() != shape.as_slice() {
-                                let fill_value =
-                                    variable.fill_value_string.clone().unwrap_or_default();
-                                let mut resized = values.clone();
-                                resize_variable_values(
-                                    &mut resized,
-                                    buffered_shape,
-                                    &shape,
-                                    fill_value,
-                                )?;
-                                padded_strings = Some(resized);
-                            }
-                        }
-                        padded_strings.as_ref().unwrap_or(values)
+                        let fill_value = variable.fill_value_string.clone().unwrap_or_default();
+                        maybe_resize_variable_values(
+                            values,
+                            variable.buffered_shape.as_deref(),
+                            &shape,
+                            fill_value,
+                        )?
                     }
-                    None if shape.contains(&0) => &empty,
+                    None if shape.contains(&0) => Cow::Borrowed(empty.as_slice()),
                     None => {
                         return Err(Error::InvalidDefinition(format!(
                             "NC_STRING variable '{}' has no string data",
@@ -2405,7 +2484,7 @@ impl NcFileBuilder {
                         )))
                     }
                 };
-                H5DatasetBuilder::vlen_string_data(h5_path, shape.clone(), values)
+                H5DatasetBuilder::vlen_string_data(h5_path, shape.clone(), values.as_ref())
                     .map_err(hdf5_error_to_unsupported)?
             } else if let NcType::VLen { base } = &variable.dtype {
                 if let Some(rows) = variable.vlen_nested_strings.as_ref() {
@@ -2427,20 +2506,13 @@ impl NcFileBuilder {
                     .map_err(hdf5_error_to_unsupported)?
                 } else {
                     let values = match variable.vlen_values.as_ref() {
-                        Some(values) => {
-                            let mut resized = values.clone();
-                            if let Some(buffered_shape) = &variable.buffered_shape {
-                                if buffered_shape.as_slice() != shape.as_slice() {
-                                    resize_variable_values(
-                                        &mut resized,
-                                        buffered_shape,
-                                        &shape,
-                                        Vec::new(),
-                                    )?;
-                                }
-                            }
-                            resized
-                        }
+                        Some(values) => maybe_resize_variable_values(
+                            values,
+                            variable.buffered_shape.as_deref(),
+                            &shape,
+                            Vec::new(),
+                        )?
+                        .into_owned(),
                         None if shape.contains(&0) => Vec::new(),
                         None => {
                             return Err(Error::InvalidDefinition(format!(
@@ -2462,25 +2534,19 @@ impl NcFileBuilder {
                     .as_mut()
                     .and_then(|v| v.get_mut(var_idx))
                     .map(std::mem::take);
-                if let Some(buffered_shape) = &variable.buffered_shape {
-                    if buffered_shape.as_slice() != shape.as_slice() {
-                        let elem_size = variable.dtype.size()?;
-                        let fill_pattern = slice_fill_pattern(
-                            variable,
-                            elem_size,
-                            variable.data_encoding,
-                            self.fill_mode,
-                        )?;
-                        let mut padded = raw_src.unwrap_or_else(|| variable.data.clone());
-                        resize_variable_data(
-                            &mut padded,
-                            buffered_shape,
-                            &shape,
-                            elem_size,
-                            &fill_pattern,
-                        )?;
-                        raw_src = Some(padded);
-                    }
+                if let Some(buf_shape) =
+                    needs_buffered_resize(variable.buffered_shape.as_deref(), &shape)
+                {
+                    let elem_size = variable.dtype.size()?;
+                    let fill_pattern = slice_fill_pattern(
+                        variable,
+                        elem_size,
+                        variable.data_encoding,
+                        self.fill_mode,
+                    )?;
+                    let mut padded = raw_src.unwrap_or_else(|| variable.data.clone());
+                    resize_variable_data(&mut padded, buf_shape, &shape, elem_size, &fill_pattern)?;
+                    raw_src = Some(padded);
                 }
                 let data = if let Some(ref q) = variable.storage.quantize {
                     let mut le_data = match (variable.data_encoding, raw_src) {
@@ -2683,7 +2749,10 @@ impl NcFileBuilder {
             }
 
             for attr in &variable.attributes {
-                dataset = dataset.attribute(nc_attr_to_hdf5(attr)?);
+                dataset = dataset.attribute(nc_attr_to_hdf5_with_meta(
+                    attr,
+                    variable.attribute_metas.get(&attr.name),
+                )?);
             }
 
             builder = builder.dataset(dataset);
@@ -2907,6 +2976,7 @@ impl NcFileBuilder {
             dim_ids: dimensions.to_vec(),
             dtype,
             attributes: Vec::new(),
+            attribute_metas: BTreeMap::new(),
             data: Vec::new(),
             data_encoding: VariableDataEncoding::ClassicBigEndian,
             string_values: None,
@@ -3337,25 +3407,7 @@ impl NcFileBuilder {
     fn select_format(&self, options: NcWriteOptions) -> Result<NcFormat> {
         match options.format {
             NcWriteFormat::Classic if self.layout_hints.auto_promote_classic => {
-                let start = if self.requires_cdf5() {
-                    NcFormat::Cdf5
-                } else {
-                    NcFormat::Classic
-                };
-                match self.validate_for_format(start) {
-                    Ok(()) => Ok(start),
-                    Err(Error::FormatCapacityExceeded { .. }) if start == NcFormat::Classic => {
-                        match self.validate_for_format(NcFormat::Offset64) {
-                            Ok(()) => Ok(NcFormat::Offset64),
-                            Err(Error::FormatCapacityExceeded { .. }) => {
-                                self.validate_for_format(NcFormat::Cdf5)?;
-                                Ok(NcFormat::Cdf5)
-                            }
-                            Err(err) => Err(err),
-                        }
-                    }
-                    Err(err) => Err(err),
-                }
+                promote_classic_format(self.requires_cdf5(), |fmt| self.validate_for_format(fmt))
             }
             NcWriteFormat::Classic => {
                 self.validate_for_format(NcFormat::Classic)?;
@@ -3372,25 +3424,7 @@ impl NcFileBuilder {
             NcWriteFormat::Nc4 => Ok(NcFormat::Nc4),
             NcWriteFormat::Nc4Classic => Ok(NcFormat::Nc4Classic),
             NcWriteFormat::AutoClassic => {
-                let preferred = if self.requires_cdf5() {
-                    NcFormat::Cdf5
-                } else {
-                    NcFormat::Classic
-                };
-                match self.validate_for_format(preferred) {
-                    Ok(()) => Ok(preferred),
-                    Err(Error::FormatCapacityExceeded { .. }) if preferred == NcFormat::Classic => {
-                        match self.validate_for_format(NcFormat::Offset64) {
-                            Ok(()) => Ok(NcFormat::Offset64),
-                            Err(Error::FormatCapacityExceeded { .. }) => {
-                                self.validate_for_format(NcFormat::Cdf5)?;
-                                Ok(NcFormat::Cdf5)
-                            }
-                            Err(err) => Err(err),
-                        }
-                    }
-                    Err(err) => Err(err),
-                }
+                promote_classic_format(self.requires_cdf5(), |fmt| self.validate_for_format(fmt))
             }
         }
     }
@@ -3825,7 +3859,12 @@ fn encode_header(
     });
     write_count(&mut out, format, num_records)?;
     encode_dimensions(&mut out, builder, format)?;
-    encode_attributes(&mut out, format, &builder.attributes)?;
+    encode_attributes_with_metas(
+        &mut out,
+        format,
+        &builder.attributes,
+        Some(&builder.attribute_metas),
+    )?;
     encode_variables(&mut out, builder, format, planned)?;
     Ok(out)
 }
@@ -3873,11 +3912,12 @@ pub(crate) fn write_classic_raw_attr(
     Ok(())
 }
 
-pub(crate) fn encode_classic_attr_iter<'a>(
+pub(crate) fn encode_classic_attr_iter_with_metas<'a>(
     out: &mut Vec<u8>,
     format: NcFormat,
     attrs: impl Iterator<Item = &'a NcAttribute>,
     count: usize,
+    metas: Option<&BTreeMap<String, NcAttrMeta>>,
 ) -> Result<()> {
     if count == 0 {
         out.extend_from_slice(&ABSENT.to_be_bytes());
@@ -3887,13 +3927,21 @@ pub(crate) fn encode_classic_attr_iter<'a>(
     out.extend_from_slice(&NC_ATTRIBUTE.to_be_bytes());
     write_count(out, format, count as u64)?;
     for attr in attrs {
-        write_classic_raw_attr(out, format, attr.name.as_bytes(), None, &attr.value)?;
+        let raw_char = metas
+            .and_then(|m| m.get(&attr.name))
+            .and_then(|meta| meta.raw_bytes.as_deref());
+        write_classic_raw_attr(out, format, attr.name.as_bytes(), raw_char, &attr.value)?;
     }
     Ok(())
 }
 
-fn encode_attributes(out: &mut Vec<u8>, format: NcFormat, attrs: &[NcAttribute]) -> Result<()> {
-    encode_classic_attr_iter(out, format, attrs.iter(), attrs.len())
+fn encode_attributes_with_metas(
+    out: &mut Vec<u8>,
+    format: NcFormat,
+    attrs: &[NcAttribute],
+    metas: Option<&BTreeMap<String, NcAttrMeta>>,
+) -> Result<()> {
+    encode_classic_attr_iter_with_metas(out, format, attrs.iter(), attrs.len(), metas)
 }
 
 /// Raw `(name_bytes, optional_char_value_bytes)` pair preserved across classic header rewrites.
@@ -3937,7 +3985,7 @@ pub(crate) fn encode_classic_var_entry_raw(
             }
         }
     } else {
-        encode_attributes(out, format, attrs)?;
+        encode_attributes_with_metas(out, format, attrs, None)?;
     }
     write_u32(
         out,
@@ -4004,16 +4052,43 @@ fn encode_variables(
     out.extend_from_slice(&NC_VARIABLE.to_be_bytes());
     write_count(out, format, planned.len() as u64)?;
     for var in planned {
-        encode_classic_var_entry(
-            out,
-            format,
-            &var.def.name,
-            var.def.dim_ids.iter().map(|d| d.0 as u64),
-            &var.def.attributes,
-            &var.def.dtype,
-            var.header_vsize,
-            var.begin,
-        )?;
+        if var.def.attribute_metas.is_empty() {
+            encode_classic_var_entry(
+                out,
+                format,
+                &var.def.name,
+                var.def.dim_ids.iter().map(|d| d.0 as u64),
+                &var.def.attributes,
+                &var.def.dtype,
+                var.header_vsize,
+                var.begin,
+            )?;
+        } else {
+            let raw_attrs: Vec<RawAttrBytesEntry> = var
+                .def
+                .attributes
+                .iter()
+                .map(|a| {
+                    let raw = var
+                        .def
+                        .attribute_metas
+                        .get(&a.name)
+                        .and_then(|m| m.raw_bytes.clone());
+                    (a.name.as_bytes().to_vec(), raw)
+                })
+                .collect();
+            encode_classic_var_entry_raw(
+                out,
+                format,
+                var.def.name.as_bytes(),
+                var.def.dim_ids.iter().map(|d| d.0 as u64),
+                &var.def.attributes,
+                Some(&raw_attrs),
+                &var.def.dtype,
+                var.header_vsize,
+                var.begin,
+            )?;
+        }
         let _ = builder;
     }
     Ok(())
@@ -6871,9 +6946,65 @@ pub(crate) fn swap_nc4_bytes_in_place(dtype: &NcType, bytes: &mut [u8]) -> Resul
     }
 }
 
+pub(crate) fn promote_classic_format(
+    requires_cdf5: bool,
+    mut try_format: impl FnMut(NcFormat) -> Result<()>,
+) -> Result<NcFormat> {
+    let start = if requires_cdf5 {
+        NcFormat::Cdf5
+    } else {
+        NcFormat::Classic
+    };
+    match try_format(start) {
+        Ok(()) => Ok(start),
+        Err(Error::FormatCapacityExceeded { .. }) if start == NcFormat::Classic => {
+            match try_format(NcFormat::Offset64) {
+                Ok(()) => Ok(NcFormat::Offset64),
+                Err(Error::FormatCapacityExceeded { .. }) => {
+                    try_format(NcFormat::Cdf5)?;
+                    Ok(NcFormat::Cdf5)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+fn needs_buffered_resize<'a>(
+    buffered_shape: Option<&'a [u64]>,
+    shape: &[u64],
+) -> Option<&'a [u64]> {
+    buffered_shape.filter(|&buf_shape| buf_shape != shape)
+}
+
+#[cfg(feature = "netcdf4")]
+fn maybe_resize_variable_values<'a, T: Clone>(
+    values: &'a [T],
+    buffered_shape: Option<&[u64]>,
+    shape: &[u64],
+    fill_value: T,
+) -> Result<Cow<'a, [T]>> {
+    if let Some(buf_shape) = needs_buffered_resize(buffered_shape, shape) {
+        let mut resized = values.to_vec();
+        resize_variable_values(&mut resized, buf_shape, shape, fill_value)?;
+        return Ok(Cow::Owned(resized));
+    }
+    Ok(Cow::Borrowed(values))
+}
+
 pub(crate) fn fill_value_from_attr(
     dtype: &NcType,
     value: &NcAttrValue,
+) -> Result<VariableFillValue> {
+    fill_value_from_attr_with_meta(dtype, value, None)
+}
+
+fn fill_value_from_attr_with_meta(
+    dtype: &NcType,
+    value: &NcAttrValue,
+    meta: Option<&NcAttrMeta>,
 ) -> Result<VariableFillValue> {
     #[cfg(feature = "netcdf4")]
     if let NcAttrValue::UserDefined {
@@ -6905,6 +7036,17 @@ pub(crate) fn fill_value_from_attr(
         }
         (NcType::Char, NcAttrValue::Chars(s)) if s.len() == 1 => {
             let b = s.as_bytes()[0];
+            (vec![b], vec![b])
+        }
+        (NcType::Char, NcAttrValue::Chars(_))
+            if meta
+                .and_then(|m| m.raw_bytes.as_deref())
+                .is_some_and(|raw| raw.len() == 1) =>
+        {
+            let b = meta
+                .and_then(|m| m.raw_bytes.as_deref())
+                .and_then(|raw| raw.first().copied())
+                .unwrap_or(0);
             (vec![b], vec![b])
         }
         (NcType::Short, NcAttrValue::Shorts(v)) if v.len() == 1 => {

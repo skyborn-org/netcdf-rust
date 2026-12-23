@@ -244,7 +244,9 @@ fn convert_attribute_value_with_meta(
             let is_scalar = attr.shape.is_empty();
             let decoded =
                 read_string_attribute_lossless(attr, source, size, *padding, *encoding, strict);
-            let raw_bytes = if !is_vlen && attr.raw_data.contains(&0) {
+            let raw_bytes = if !is_vlen
+                && (attr.raw_data.contains(&0) || std::str::from_utf8(&attr.raw_data).is_err())
+            {
                 Some(attr.raw_data.clone())
             } else {
                 None

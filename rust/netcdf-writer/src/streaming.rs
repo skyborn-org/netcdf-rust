@@ -24,7 +24,7 @@ use netcdf_core::{NcAttrValue, NcFormat, NcType};
 
 use crate::{
     checked_add, checked_mul_u64, checked_mul_usize, checked_shape_elements, effective_fill_mode,
-    plan_classic_layout, require_u32, require_usize, row_major_strides,
+    plan_classic_layout, promote_classic_format, require_u32, require_usize, row_major_strides,
     validate_classic_attr_value, validate_classic_type, validate_root_only_names,
     variable_fill_pattern, variable_is_record, write_count, write_fill_padding, write_zero_padding,
     ChunkPolicy, ChunkingConfig, DimensionId, Error, LayoutHints, NcFileBuilder, NcFillMode,
@@ -36,11 +36,12 @@ use crate::{
     collect_exempt_bits_f32, collect_exempt_bits_f64, effective_nc4_fill_time,
     empty_dimension_list_attribute, format_hidden_scale_name, hdf5_error_to_unsupported,
     insert_reserved_path_ancestors, nc4_coordinates_attribute, nc4_default_fill_bytes,
-    nc_attr_to_hdf5, nc_endianness_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5_with_order,
-    path_leaf_name, plan_cf_quant_container, plan_nc4_var_h5_paths, quantize_f32_le_in_place,
-    quantize_f64_le_in_place, quantize_float_type, quantize_metadata_attrs,
-    validate_nc4_classic_attr_value, validate_nc4_classic_model, validate_nc4_var_paths,
-    QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME, NC_PROPERTIES_VALUE,
+    nc_attr_to_hdf5_with_meta, nc_endianness_to_hdf5, nc_fill_time_to_hdf5,
+    nc_type_to_hdf5_with_order, path_leaf_name, plan_cf_quant_container, plan_nc4_var_h5_paths,
+    quantize_f32_le_in_place, quantize_f64_le_in_place, quantize_float_type,
+    quantize_metadata_attrs, validate_nc4_classic_attr_value, validate_nc4_classic_model,
+    validate_nc4_var_paths, QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME,
+    NC_PROPERTIES_VALUE,
 };
 
 /// Default per-variable interval cap for deferred classic fixed-variable
@@ -1025,28 +1026,11 @@ fn select_streaming_format(builder: &NcFileBuilder, options: NcWriteOptions) -> 
         NcWriteFormat::Classic => Ok(NcFormat::Classic),
         NcWriteFormat::Offset64 => Ok(NcFormat::Offset64),
         NcWriteFormat::Cdf5 => Ok(NcFormat::Cdf5),
-        NcWriteFormat::AutoClassic => {
-            if builder.requires_cdf5() {
-                return Ok(NcFormat::Cdf5);
-            }
-            validate_classic_schema(builder, NcFormat::Classic)?;
-            match plan_classic_layout(builder, NcFormat::Classic, 0) {
-                Ok(_) => Ok(NcFormat::Classic),
-                Err(Error::FormatCapacityExceeded { .. }) => {
-                    validate_classic_schema(builder, NcFormat::Offset64)?;
-                    match plan_classic_layout(builder, NcFormat::Offset64, 0) {
-                        Ok(_) => Ok(NcFormat::Offset64),
-                        Err(Error::FormatCapacityExceeded { .. }) => {
-                            validate_classic_schema(builder, NcFormat::Cdf5)?;
-                            let _ = plan_classic_layout(builder, NcFormat::Cdf5, 0)?;
-                            Ok(NcFormat::Cdf5)
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                Err(err) => Err(err),
-            }
-        }
+        NcWriteFormat::AutoClassic => promote_classic_format(builder.requires_cdf5(), |fmt| {
+            validate_classic_schema(builder, fmt)?;
+            let _ = plan_classic_layout(builder, fmt, 0)?;
+            Ok(())
+        }),
     }
 }
 
@@ -1582,17 +1566,20 @@ fn insert_written_span(
     if start >= end {
         return true;
     }
-    if let Some(last) = spans.last_mut() {
-        if start <= last.1 && end >= last.0 {
-            last.0 = last.0.min(start);
-            last.1 = last.1.max(end);
-            return true;
-        }
+    let len = spans.len();
+    if len > 0 {
+        let last = spans[len - 1];
         if start > last.1 {
-            if spans.len() >= max_spans {
+            if len >= max_spans {
                 return false;
             }
             spans.push((start, end));
+            return true;
+        }
+        if (len == 1 || start > spans[len - 2].1) && start <= last.1 && end >= last.0 {
+            let last_mut = &mut spans[len - 1];
+            last_mut.0 = last_mut.0.min(start);
+            last_mut.1 = last_mut.1.max(end);
             return true;
         }
     }
@@ -1840,13 +1827,7 @@ fn write_strided_rows_raw_be<W: Write + Seek>(
             is_already_be,
         )?;
         if row_idx + 1 < outer {
-            for d in (0..rank - 1).rev() {
-                coords[d] += 1;
-                if coords[d] < slab_shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
+            netcdf_core::advance_row_major_coords(&mut coords, &slab_shape[..rank - 1]);
         }
     }
     Ok(())
@@ -1891,13 +1872,19 @@ fn init_nc4_stream<W: Write + Seek>(
         );
     }
     for attr in &builder.attributes {
-        root_attrs.push(nc_attr_to_hdf5(attr)?);
+        root_attrs.push(nc_attr_to_hdf5_with_meta(
+            attr,
+            builder.attribute_metas.get(&attr.name),
+        )?);
     }
     let mut group_attrs = Vec::new();
     for ga in &builder.group_attributes {
+        let meta = builder
+            .group_attribute_metas
+            .get(&(ga.group_path.clone(), ga.attribute.name.clone()));
         group_attrs.push(H5GroupAttributeBuilder::new(
             ga.group_path.as_str(),
-            nc_attr_to_hdf5(&ga.attribute)?,
+            nc_attr_to_hdf5_with_meta(&ga.attribute, meta)?,
         ));
     }
 
@@ -2102,7 +2089,10 @@ fn init_nc4_stream<W: Write + Seek>(
             None
         };
         for attr in &variable.attributes {
-            def = def.attribute(nc_attr_to_hdf5(attr)?);
+            def = def.attribute(nc_attr_to_hdf5_with_meta(
+                attr,
+                variable.attribute_metas.get(&attr.name),
+            )?);
         }
 
         var_ds_indices.push(h5_defs.len());
@@ -2656,13 +2646,7 @@ fn quantize_stream_slab(
         })?;
         apply_stream_quantize(dtype, qstate, row_slice, elem_off)?;
         if row_idx + 1 < outer {
-            for d in (0..rank - 1).rev() {
-                coords[d] += 1;
-                if coords[d] < slab_shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
+            netcdf_core::advance_row_major_coords(&mut coords, &slab_shape[..rank - 1]);
         }
     }
     Ok(())
@@ -2757,5 +2741,21 @@ mod be_chunked_tests {
             .map(|i| (i as u32).wrapping_mul(2654435761))
             .collect();
         check_chunked_be(&big);
+    }
+
+    #[test]
+    fn insert_written_span_bridges_out_of_order_intervals_without_corrupting_order() {
+        let mut spans = Vec::new();
+        assert!(super::insert_written_span(&mut spans, 20, 30, 64));
+        assert!(super::insert_written_span(&mut spans, 10, 15, 64));
+        assert_eq!(spans, vec![(10, 15), (20, 30)]);
+        // Bridge interval [0, 25) spans across [10, 15) and merges into [20, 30).
+        assert!(super::insert_written_span(&mut spans, 0, 25, 64));
+        assert_eq!(spans, vec![(0, 30)]);
+
+        // Touching boundary start == prev.1 must also merge both intervals.
+        let mut touching = vec![(10, 15), (20, 30)];
+        assert!(super::insert_written_span(&mut touching, 15, 22, 64));
+        assert_eq!(touching, vec![(10, 30)]);
     }
 }

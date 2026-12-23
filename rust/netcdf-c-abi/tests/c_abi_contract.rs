@@ -2078,3 +2078,293 @@ fn nc4_long_names_exceeding_legacy_limit_roundtrip_safely() {
         assert_eq!(nc_close(ro), NC_NOERR);
     }
 }
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn nc_open_nc_write_nc4_pending_fill_value_contracts() {
+    let out = fresh_output_path("nc4_edit_pending_fill");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut dimid = -1;
+    let mut base_id = -1;
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_NETCDF4 | NC_CLOBBER, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 3, &mut dimid), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid, c"base".as_ptr(), NC_INT, 1, &dimid, &mut base_id),
+            NC_NOERR
+        );
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        assert_eq!(
+            nc_put_var_int(ncid, base_id, [10_i32, 20, 30].as_ptr()),
+            NC_NOERR
+        );
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+
+    let mut edit_id = -1;
+    let mut d_x = -1;
+    let mut f32_id = -1;
+    let mut s_def_id = -1;
+    let mut s_att_id = -1;
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut edit_id), NC_NOERR);
+        assert_eq!(nc_inq_dimid(edit_id, c"x".as_ptr(), &mut d_x), NC_NOERR);
+        assert_eq!(nc_redef(edit_id), NC_NOERR);
+        assert_eq!(
+            nc_def_var(edit_id, c"f32_v".as_ptr(), NC_FLOAT, 1, &d_x, &mut f32_id),
+            NC_NOERR
+        );
+        let bad_f64 = -999.0_f64;
+        assert_eq!(
+            nc_put_att_double(
+                edit_id,
+                f32_id,
+                c"_FillValue".as_ptr(),
+                NC_DOUBLE,
+                1,
+                &bad_f64
+            ),
+            NC_EBADTYPE
+        );
+        let two_f32 = [1.0_f32, 2.0_f32];
+        assert_eq!(
+            nc_put_att_float(
+                edit_id,
+                f32_id,
+                c"_FillValue".as_ptr(),
+                NC_FLOAT,
+                2,
+                two_f32.as_ptr()
+            ),
+            NC_EINVAL
+        );
+        let good_f32 = -999.5_f32;
+        assert_eq!(
+            nc_put_att_float(
+                edit_id,
+                f32_id,
+                c"_FillValue".as_ptr(),
+                NC_FLOAT,
+                1,
+                &good_f32
+            ),
+            NC_NOERR
+        );
+
+        assert_eq!(
+            nc_def_var(
+                edit_id,
+                c"s_def".as_ptr(),
+                NC_STRING,
+                1,
+                &d_x,
+                &mut s_def_id
+            ),
+            NC_NOERR
+        );
+        let fill_missing = c"missing".as_ptr();
+        assert_eq!(
+            nc_def_var_fill(
+                edit_id,
+                s_def_id,
+                NC_FILL,
+                (&fill_missing as *const *const c_char).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+
+        assert_eq!(
+            nc_def_var(
+                edit_id,
+                c"s_att".as_ptr(),
+                NC_STRING,
+                1,
+                &d_x,
+                &mut s_att_id
+            ),
+            NC_NOERR
+        );
+        let fill_na = c"NA".as_ptr();
+        assert_eq!(
+            nc_put_att_string(edit_id, s_att_id, c"_FillValue".as_ptr(), 1, &fill_na),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_put_att_text(edit_id, s_att_id, c"_FillValue".as_ptr(), 2, c"NA".as_ptr()),
+            NC_EBADTYPE
+        );
+
+        let mut no_fill = -1;
+        let mut queried_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            nc_inq_var_fill(
+                edit_id,
+                s_def_id,
+                &mut no_fill,
+                (&mut queried_ptr as *mut *mut c_char).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+        assert_eq!(no_fill, NC_FILL);
+        assert_eq!(CStr::from_ptr(queried_ptr).to_str().unwrap(), "missing");
+        assert_eq!(nc_free_string(1, &mut queried_ptr), NC_NOERR);
+
+        assert_eq!(nc_enddef(edit_id), NC_NOERR);
+        assert_eq!(
+            nc_put_var_float(edit_id, f32_id, [1.5_f32, 2.5, 3.5].as_ptr()),
+            NC_NOERR
+        );
+        let idx = 1_usize;
+        let ok_str = c"ok".as_ptr();
+        assert_eq!(
+            nc_put_var1_string(edit_id, s_def_id, &idx, &ok_str),
+            NC_NOERR
+        );
+        assert_eq!(nc_close(edit_id), NC_NOERR);
+    }
+
+    let ro = open_ro(&out.path);
+    // SAFETY: valid pointers and C strings on reopened file.
+    unsafe {
+        let mut ro_f32 = -1;
+        let mut ro_s_def = -1;
+        let mut ro_s_att = -1;
+        assert_eq!(nc_inq_varid(ro, c"f32_v".as_ptr(), &mut ro_f32), NC_NOERR);
+        assert_eq!(nc_inq_varid(ro, c"s_def".as_ptr(), &mut ro_s_def), NC_NOERR);
+        assert_eq!(nc_inq_varid(ro, c"s_att".as_ptr(), &mut ro_s_att), NC_NOERR);
+
+        let mut got_f32_fill = 0.0_f32;
+        assert_eq!(
+            nc_get_att_float(ro, ro_f32, c"_FillValue".as_ptr(), &mut got_f32_fill),
+            NC_NOERR
+        );
+        assert_eq!(got_f32_fill, -999.5_f32);
+
+        let mut att_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            nc_get_att_string(ro, ro_s_att, c"_FillValue".as_ptr(), &mut att_ptr),
+            NC_NOERR
+        );
+        assert_eq!(CStr::from_ptr(att_ptr).to_str().unwrap(), "NA");
+        assert_eq!(nc_free_string(1, &mut att_ptr), NC_NOERR);
+
+        let mut vals = [ptr::null_mut::<c_char>(); 3];
+        assert_eq!(nc_get_var_string(ro, ro_s_def, vals.as_mut_ptr()), NC_NOERR);
+        let got: Vec<String> = vals
+            .iter()
+            .map(|&p| CStr::from_ptr(p).to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got, vec!["missing", "ok", "missing"]);
+        assert_eq!(nc_free_string(vals.len(), vals.as_mut_ptr()), NC_NOERR);
+        assert_eq!(nc_close(ro), NC_NOERR);
+    }
+}
+
+#[test]
+fn edit_classic_and_nc4_strided_vars_coalesced_roundtrip() {
+    fn exercise_strided(path: &Path) {
+        let cpath = CString::new(path.to_str().expect("utf8 path")).expect("cstr path");
+        let mut ncid = -1;
+        let mut varid = -1;
+        // Write a strided slab over a 4x3x4 array with trailing stride-1 axes:
+        // start=[1,0,0], count=[2,3,4], stride=[2,1,1] -> writes slices [1,*,*] and [3,*,*].
+        let start = [1_usize, 0_usize, 0_usize];
+        let count = [2_usize, 3_usize, 4_usize];
+        let stride = [2_isize, 1_isize, 1_isize];
+        let payload: Vec<i32> = (100..124).collect();
+        // SAFETY: valid C strings, shapes, and stack/vec buffers.
+        unsafe {
+            assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut ncid), NC_NOERR);
+            assert_eq!(nc_inq_varid(ncid, c"cube".as_ptr(), &mut varid), NC_NOERR);
+            assert_eq!(
+                nc_put_vars_int(
+                    ncid,
+                    varid,
+                    start.as_ptr(),
+                    count.as_ptr(),
+                    stride.as_ptr(),
+                    payload.as_ptr(),
+                ),
+                NC_NOERR
+            );
+            let mut readback = vec![0_i32; payload.len()];
+            assert_eq!(
+                nc_get_vars_int(
+                    ncid,
+                    varid,
+                    start.as_ptr(),
+                    count.as_ptr(),
+                    stride.as_ptr(),
+                    readback.as_mut_ptr(),
+                ),
+                NC_NOERR
+            );
+            assert_eq!(readback, payload);
+
+            // Also test stride [2, 2, 1] (single trailing stride-1 axis).
+            let count2 = [2_usize, 2_usize, 4_usize];
+            let stride2 = [2_isize, 2_isize, 1_isize];
+            let mut readback2 = vec![0_i32; 16];
+            assert_eq!(
+                nc_get_vars_int(
+                    ncid,
+                    varid,
+                    [1_usize, 0, 0].as_ptr(),
+                    count2.as_ptr(),
+                    stride2.as_ptr(),
+                    readback2.as_mut_ptr(),
+                ),
+                NC_NOERR
+            );
+            let expected2: Vec<i32> = payload[0..4]
+                .iter()
+                .chain(&payload[8..12])
+                .chain(&payload[12..16])
+                .chain(&payload[20..24])
+                .copied()
+                .collect();
+            assert_eq!(readback2, expected2);
+            assert_eq!(nc_close(ncid), NC_NOERR);
+        }
+
+        let ro = open_ro(path);
+        let mut ro_var = -1;
+        let mut full = vec![0_i32; 48];
+        // SAFETY: valid pointers.
+        unsafe {
+            assert_eq!(nc_inq_varid(ro, c"cube".as_ptr(), &mut ro_var), NC_NOERR);
+            assert_eq!(nc_get_var_int(ro, ro_var, full.as_mut_ptr()), NC_NOERR);
+            assert_eq!(nc_close(ro), NC_NOERR);
+        }
+        assert_eq!(&full[0..12], &(0..12).collect::<Vec<_>>()[..]);
+        assert_eq!(&full[12..24], &payload[0..12]);
+        assert_eq!(&full[24..36], &(24..36).collect::<Vec<_>>()[..]);
+        assert_eq!(&full[36..48], &payload[12..24]);
+    }
+
+    let make_cube = |fmt: NcWriteFormat| -> Vec<u8> {
+        let mut b = NcFileBuilder::new();
+        let d0 = b.add_dimension("a", 4).unwrap();
+        let d1 = b.add_dimension("b", 3).unwrap();
+        let d2 = b.add_dimension("c", 4).unwrap();
+        let v = b.add_variable::<i32>("cube", &[d0, d1, d2]).unwrap();
+        let init: Vec<i32> = (0..48).collect();
+        b.write_variable(v, &init).unwrap();
+        b.to_vec(NcWriteOptions { format: fmt }).unwrap().1
+    };
+
+    let classic_fix = TempFixture::write("strided_classic", &make_cube(NcWriteFormat::Classic));
+    exercise_strided(&classic_fix.path);
+
+    #[cfg(feature = "netcdf4")]
+    {
+        let nc4_fix = TempFixture::write("strided_nc4", &make_cube(NcWriteFormat::Nc4));
+        exercise_strided(&nc4_fix.path);
+    }
+}

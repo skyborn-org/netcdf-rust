@@ -178,6 +178,15 @@ impl Nc4Appender<File> {
         let h5 = Hdf5Appender::open_file_swmr(file, options).map_err(hdf5_error_to_unsupported)?;
         Self::from_hdf5_appender(h5)
     }
+
+    /// Sync buffered updates and return an unleased range-backed reader
+    /// storage handle over the same file without self-conflicting with this
+    /// appender's exclusive writer lease.
+    pub fn open_reader_storage(&mut self) -> Result<hdf5_writer::DynStorage> {
+        self.h5
+            .open_reader_storage()
+            .map_err(hdf5_error_to_unsupported)
+    }
 }
 
 impl Nc4Appender<Cursor<Vec<u8>>> {
@@ -1042,43 +1051,53 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
 
         let target_order = nc_endianness_to_hdf5(endianness);
         let elem_size = nc4_hdf5_element_size(&spec.dtype)?;
-        let ordered_raw = if let Some(bytes) = raw_le_bytes {
-            let expected = require_usize(
-                checked_mul_u64(
-                    checked_shape_elements(&shape, "new variable element count")?,
-                    u64::try_from(elem_size).unwrap_or(0),
-                    "new variable byte size",
-                )?,
-                "new variable byte size",
-            )?;
-            if bytes.len() != expected {
-                return Err(Error::DataLengthMismatch {
-                    expected,
-                    actual: bytes.len(),
-                });
-            }
-            Some(swap_le_to_order(&spec.dtype, target_order, bytes)?)
-        } else {
-            None
-        };
-
+        let has_filters = spec.shuffle
+            || spec.deflate_level.is_some()
+            || spec.fletcher32
+            || !extra_filters.is_empty();
+        let expected_elems = checked_shape_elements(&shape, "new variable element count")?;
         let eff_fill_time = spec.fill_time.unwrap_or(match spec.fill_mode {
             NcFillMode::NoFill => NcFillTime::Never,
             NcFillMode::Fill => NcFillTime::IfSet,
         });
         let fill_time = nc_fill_time_to_hdf5(eff_fill_time);
         let mut resolved_fill_le = spec.fill_value_le.clone();
+        let mut resolved_fill_string: Option<String> = None;
+        if spec.dtype == NcType::String && resolved_fill_le.is_some() {
+            return Err(Error::InvalidDefinition(
+                "NC_STRING _FillValue must be supplied as a scalar string attribute".into(),
+            ));
+        }
         for attr in &spec.attributes {
             if attr.name == FILL_VALUE_ATTR_NAME {
-                let manual = fill_value_from_attr(&spec.dtype, &attr.value)?;
-                if let Some(existing) = &resolved_fill_le {
-                    if existing != &manual.hdf5_bytes {
-                        return Err(Error::InvalidDefinition(format!(
-                            "variable '{var_key}' has conflicting fill_value and _FillValue attribute"
-                        )));
+                if spec.dtype == NcType::String {
+                    match &attr.value {
+                        NcAttrValue::Strings(v) if v.len() == 1 => {
+                            if v[0].as_bytes().contains(&0) {
+                                return Err(Error::InvalidDefinition(
+                                    "NC_STRING _FillValue cannot contain NUL bytes".into(),
+                                ));
+                            }
+                            resolved_fill_string = Some(v[0].clone());
+                        }
+                        other => {
+                            return Err(Error::TypeMismatch {
+                                expected: "scalar String _FillValue".into(),
+                                actual: format!("{other:?}"),
+                            });
+                        }
                     }
                 } else {
-                    resolved_fill_le = Some(manual.hdf5_bytes);
+                    let manual_bytes = fill_value_from_attr(&spec.dtype, &attr.value)?.hdf5_bytes;
+                    if let Some(existing) = &resolved_fill_le {
+                        if existing != &manual_bytes {
+                            return Err(Error::InvalidDefinition(format!(
+                                "variable '{var_key}' has conflicting fill_value and _FillValue attribute"
+                            )));
+                        }
+                    } else {
+                        resolved_fill_le = Some(manual_bytes);
+                    }
                 }
             }
         }
@@ -1089,6 +1108,42 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         } else {
             None
         };
+        let is_contiguous = !has_unlimited && !has_filters && spec.chunk_shape.is_none();
+        let ordered_raw = if raw_le_bytes.is_some() || (is_contiguous && !shape.contains(&0)) {
+            let expected = require_usize(
+                checked_mul_u64(
+                    expected_elems,
+                    u64::try_from(elem_size).unwrap_or(0),
+                    "new variable byte size",
+                )?,
+                "new variable byte size",
+            )?;
+            if let Some(bytes) = raw_le_bytes {
+                if bytes.len() != expected {
+                    return Err(Error::DataLengthMismatch {
+                        expected,
+                        actual: bytes.len(),
+                    });
+                }
+                Some(swap_le_to_order(&spec.dtype, target_order, bytes)?)
+            } else {
+                // Contiguous variables flushed in define mode before data is written
+                // need backing storage allocated so subsequent region writes do not hit
+                // `UNDEFINED_ADDRESS` (pre-populated with fill bytes when active).
+                let mut buf = vec![0u8; expected];
+                if let Some(ref fv) = effective_fill_bytes {
+                    if !fv.is_empty() && fv.len() == elem_size {
+                        for chunk in buf.chunks_exact_mut(elem_size) {
+                            chunk.copy_from_slice(fv);
+                        }
+                    }
+                }
+                Some(Cow::Owned(buf))
+            }
+        } else {
+            None
+        };
+        let ordered_raw_ref = ordered_raw.as_deref();
         let var_parent = parent_group_path(&var_key);
         let var_leaf = path_leaf_name(&var_key);
         let collides_with_hidden_scale = self.dims.values().any(|d| {
@@ -1124,10 +1179,6 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 .collect();
             def = def.max_shape(max_shape);
         }
-        let has_filters = spec.shuffle
-            || spec.deflate_level.is_some()
-            || spec.fletcher32
-            || !extra_filters.is_empty();
         let is_unlim_flags: Vec<bool> = resolved_dims
             .iter()
             .map(|d| self.dims[d].is_unlimited)
@@ -1177,7 +1228,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
 
         let var_addr = self
             .h5
-            .add_dataset(&def, ordered_raw.as_deref(), &scale_addrs)
+            .add_dataset(&def, ordered_raw_ref, &scale_addrs)
             .map_err(hdf5_error_to_unsupported)?;
         for (dim_idx, dkey) in resolved_dims.iter().enumerate() {
             let scale_path = self.dims[dkey].scale_path.clone();
@@ -1192,7 +1243,20 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 .map_err(hdf5_error_to_unsupported)?;
         }
         self.var_h5_paths.insert(var_key.clone(), h5_path);
-        self.var_dims.insert(var_key, resolved_dims);
+        self.var_dims.insert(var_key.clone(), resolved_dims);
+        if spec.dtype == NcType::String
+            && eff_fill_time != NcFillTime::Never
+            && raw_le_bytes.is_none()
+            && !shape.contains(&0)
+            && expected_elems > 0
+        {
+            if let Some(fill_str) = resolved_fill_string {
+                let count = require_usize(expected_elems, "new string variable fill count")?;
+                let fill_vals = vec![fill_str; count];
+                let zeros = vec![0u64; shape.len()];
+                self.write_string_region(&var_key, &zeros, &shape, &fill_vals)?;
+            }
+        }
         Ok(())
     }
 

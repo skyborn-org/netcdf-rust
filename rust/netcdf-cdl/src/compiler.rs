@@ -7,9 +7,10 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use netcdf_core::{
-    checked_shape_elements, NcAttrValue, NcCompoundField, NcEnumMember, NcFormat, NcIntegerValue,
-    NcType, NcValue, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT,
-    NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
+    checked_shape_elements, NcAttrMeta, NcAttrValue, NcCompoundField, NcEnumMember, NcFormat,
+    NcIntegerValue, NcType, NcValue, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT,
+    NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64,
+    NC_FILL_USHORT,
 };
 use netcdf_writer::{DimensionId, NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId};
 
@@ -284,12 +285,13 @@ fn compile_group(
                 )?;
                 continue;
             }
-            let val = if attr.name == "_FillValue" {
-                let fv = compile_attr_value_for_type(attr, &dtype, scopes, &scope.types)?;
+            let (val, raw_opt) = if attr.name == "_FillValue" {
+                let (fv, raw) =
+                    compile_attr_value_for_type_with_raw(attr, &dtype, scopes, &scope.types)?;
                 fill_attr = Some(fv.clone());
-                fv
+                (fv, raw)
             } else {
-                compile_attr_value(attr, scopes, &scope.types)?
+                compile_attr_value_with_raw(attr, scopes, &scope.types)?
             };
             if matches!(
                 val,
@@ -305,7 +307,16 @@ fn compile_group(
                     }
                 }
             }
-            builder.add_variable_attribute(id, &attr.name, val)?;
+            if let Some(raw_bytes) = raw_opt {
+                let meta = NcAttrMeta {
+                    raw_type: Some(NcType::Char),
+                    raw_bytes: Some(raw_bytes),
+                    ..Default::default()
+                };
+                builder.add_variable_attribute_with_meta(id, &attr.name, val, meta)?;
+            } else {
+                builder.add_variable_attribute(id, &attr.name, val)?;
+            }
         }
         if let Some(level) = deflate_level {
             builder.set_variable_deflate(id, Some(level), shuffle)?;
@@ -393,14 +404,25 @@ fn compile_group(
             );
             continue;
         }
-        let val = compile_attr_value(attr, scopes, &scope.types)?;
+        let (val, raw_opt) = compile_attr_value_with_raw(attr, scopes, &scope.types)?;
         if matches!(
             val,
             NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. }
         ) {
             *requires_nc4 = true;
         }
-        if group_path.is_empty() {
+        if let Some(raw_bytes) = raw_opt {
+            let meta = NcAttrMeta {
+                raw_type: Some(NcType::Char),
+                raw_bytes: Some(raw_bytes),
+                ..Default::default()
+            };
+            if group_path.is_empty() {
+                builder.add_attribute_with_meta(&attr.name, val, meta)?;
+            } else {
+                builder.add_group_attribute_with_meta(group_path, &attr.name, val, meta)?;
+            }
+        } else if group_path.is_empty() {
             builder.add_attribute(&attr.name, val)?;
         } else {
             builder.add_group_attribute(group_path, &attr.name, val)?;
@@ -850,20 +872,20 @@ fn extract_bool_attr(attr: &CdlAttrDef) -> Result<bool> {
     }
 }
 
-fn compile_attr_value(
+fn compile_attr_value_with_raw(
     attr: &CdlAttrDef,
     ancestors: &[GroupScope],
     current_types: &BTreeMap<String, NcType>,
-) -> Result<NcAttrValue> {
+) -> Result<(NcAttrValue, Option<Vec<u8>>)> {
     if let Some(explicit) = &attr.explicit_type {
         let dtype = resolve_type_ref(explicit, ancestors, current_types, attr.span)?;
-        return compile_attr_value_for_type(attr, &dtype, ancestors, current_types);
+        return compile_attr_value_for_type_with_raw(attr, &dtype, ancestors, current_types);
     }
     if attr.values.is_empty() {
-        return Ok(NcAttrValue::Chars(String::new()));
+        return Ok((NcAttrValue::Chars(String::new()), None));
     }
     let Some(first) = attr.values.first() else {
-        return Ok(NcAttrValue::Chars(String::new()));
+        return Ok((NcAttrValue::Chars(String::new()), None));
     };
     match first {
         CdlAttrValue::Compound(_) => Err(sem_err(
@@ -876,11 +898,10 @@ fn compile_attr_value(
         CdlAttrValue::Scalar(CdlScalar::Str(_, _) | CdlScalar::RawStr(_, _)) => {
             if attr.values.len() == 1 {
                 if let CdlAttrValue::Scalar(CdlScalar::Str(s, _)) = first {
-                    return Ok(NcAttrValue::Chars(s.clone()));
+                    return Ok((NcAttrValue::Chars(s.clone()), None));
                 }
                 if let CdlAttrValue::Scalar(CdlScalar::RawStr(bytes, _)) = first {
-                    let s: String = bytes.iter().map(|&b| char::from(b)).collect();
-                    return Ok(NcAttrValue::Chars(s));
+                    return Ok(raw_bytes_to_chars_attr(bytes.clone()));
                 }
             }
             let mut items = Vec::with_capacity(attr.values.len());
@@ -901,7 +922,7 @@ fn compile_attr_value(
                     }
                 }
             }
-            Ok(NcAttrValue::Strings(items))
+            Ok((NcAttrValue::Strings(items), None))
         }
         CdlAttrValue::Scalar(CdlScalar::Float { is_f32, .. }) => {
             let ty = if *is_f32 {
@@ -909,7 +930,7 @@ fn compile_attr_value(
             } else {
                 NcType::Double
             };
-            compile_attr_value_for_type(attr, &ty, ancestors, current_types)
+            compile_attr_value_for_type_with_raw(attr, &ty, ancestors, current_types)
         }
         CdlAttrValue::Scalar(CdlScalar::Int { suffix, .. }) => {
             let ty = match suffix {
@@ -922,7 +943,7 @@ fn compile_attr_value(
                 IntSuffix::Int64 => NcType::Int64,
                 IntSuffix::UInt64 => NcType::UInt64,
             };
-            compile_attr_value_for_type(attr, &ty, ancestors, current_types)
+            compile_attr_value_for_type_with_raw(attr, &ty, ancestors, current_types)
         }
         CdlAttrValue::Scalar(CdlScalar::Char(_, _)) => {
             let mut bytes = Vec::with_capacity(attr.values.len());
@@ -937,9 +958,7 @@ fn compile_attr_value(
                     }
                 }
             }
-            Ok(NcAttrValue::Chars(
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ))
+            Ok(raw_bytes_to_chars_attr(bytes))
         }
         CdlAttrValue::Scalar(CdlScalar::OpaqueHex(_, _)) => Err(sem_err(
             attr.span,
@@ -959,12 +978,23 @@ fn compile_attr_value(
     }
 }
 
-fn compile_attr_value_for_type(
+fn raw_bytes_to_chars_attr(raw: Vec<u8>) -> (NcAttrValue, Option<Vec<u8>>) {
+    match String::from_utf8(raw) {
+        Ok(valid) => (NcAttrValue::Chars(valid), None),
+        Err(err) => {
+            let bytes = err.into_bytes();
+            let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+            (NcAttrValue::Chars(text), Some(bytes))
+        }
+    }
+}
+
+fn compile_attr_value_for_type_with_raw(
     attr: &CdlAttrDef,
     dtype: &NcType,
     _ancestors: &[GroupScope],
     _current_types: &BTreeMap<String, NcType>,
-) -> Result<NcAttrValue> {
+) -> Result<(NcAttrValue, Option<Vec<u8>>)> {
     let scalars = |expected: &str| -> Result<Vec<&CdlScalar>> {
         let mut out = Vec::with_capacity(attr.values.len());
         for v in &attr.values {
@@ -980,76 +1010,74 @@ fn compile_attr_value_for_type(
         }
         Ok(out)
     };
-    match dtype {
-        NcType::Byte => Ok(NcAttrValue::Bytes(
+    let val = match dtype {
+        NcType::Byte => NcAttrValue::Bytes(
             scalars("byte")?
                 .into_iter()
                 .map(|s| scalar_to_i8(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::UByte => Ok(NcAttrValue::UBytes(
+        ),
+        NcType::UByte => NcAttrValue::UBytes(
             scalars("ubyte")?
                 .into_iter()
                 .map(|s| scalar_to_u8(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::Short => Ok(NcAttrValue::Shorts(
+        ),
+        NcType::Short => NcAttrValue::Shorts(
             scalars("short")?
                 .into_iter()
                 .map(|s| scalar_to_i16(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::UShort => Ok(NcAttrValue::UShorts(
+        ),
+        NcType::UShort => NcAttrValue::UShorts(
             scalars("ushort")?
                 .into_iter()
                 .map(|s| scalar_to_u16(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::Int => Ok(NcAttrValue::Ints(
+        ),
+        NcType::Int => NcAttrValue::Ints(
             scalars("int")?
                 .into_iter()
                 .map(|s| scalar_to_i32(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::UInt => Ok(NcAttrValue::UInts(
+        ),
+        NcType::UInt => NcAttrValue::UInts(
             scalars("uint")?
                 .into_iter()
                 .map(|s| scalar_to_u32(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::Int64 => Ok(NcAttrValue::Int64s(
+        ),
+        NcType::Int64 => NcAttrValue::Int64s(
             scalars("int64")?
                 .into_iter()
                 .map(|s| scalar_to_i64(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::UInt64 => Ok(NcAttrValue::UInt64s(
+        ),
+        NcType::UInt64 => NcAttrValue::UInt64s(
             scalars("uint64")?
                 .into_iter()
                 .map(|s| scalar_to_u64_fill(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::Float => Ok(NcAttrValue::Floats(
+        ),
+        NcType::Float => NcAttrValue::Floats(
             scalars("float")?
                 .into_iter()
                 .map(|s| scalar_to_f32(s, None))
                 .collect::<Result<_>>()?,
-        )),
-        NcType::Double => Ok(NcAttrValue::Doubles(
+        ),
+        NcType::Double => NcAttrValue::Doubles(
             scalars("double")?
                 .into_iter()
                 .map(|s| scalar_to_f64(s, None))
                 .collect::<Result<_>>()?,
-        )),
+        ),
         NcType::Char => {
-            let mut out = String::new();
+            let mut raw = Vec::new();
             for s in scalars("char")? {
                 match s {
-                    CdlScalar::Str(st, _) => out.push_str(st),
-                    CdlScalar::RawStr(bytes, _) => {
-                        out.extend(bytes.iter().map(|&b| char::from(b)));
-                    }
-                    CdlScalar::Char(b, _) => out.push(*b as char),
+                    CdlScalar::Str(st, _) => raw.extend_from_slice(st.as_bytes()),
+                    CdlScalar::RawStr(bytes, _) => raw.extend_from_slice(bytes),
+                    CdlScalar::Char(b, _) => raw.push(*b),
                     other => {
                         return Err(sem_err(
                             other.span(),
@@ -1058,7 +1086,7 @@ fn compile_attr_value_for_type(
                     }
                 }
             }
-            Ok(NcAttrValue::Chars(out))
+            return Ok(raw_bytes_to_chars_attr(raw));
         }
         NcType::String => {
             let mut out = Vec::new();
@@ -1079,13 +1107,16 @@ fn compile_attr_value_for_type(
                     }
                 }
             }
-            Ok(NcAttrValue::Strings(out))
+            NcAttrValue::Strings(out)
         }
-        other => Err(sem_err(
-            attr.span,
-            format!("attribute type {other:?} is not yet supported by compiler"),
-        )),
-    }
+        other => {
+            return Err(sem_err(
+                attr.span,
+                format!("attribute type {other:?} is not yet supported by compiler"),
+            ));
+        }
+    };
+    Ok((val, None))
 }
 
 fn compile_data_stmt(

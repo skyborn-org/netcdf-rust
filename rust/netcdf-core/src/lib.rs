@@ -15,6 +15,19 @@ pub fn row_major_strides(shape: &[u64]) -> Result<Vec<u64>> {
     Ok(strides)
 }
 
+/// Advance a row-major coordinate vector `coords` within `shape`, returning `true`
+/// if another coordinate exists or `false` when the odometer wraps back to zero.
+pub fn advance_row_major_coords(coords: &mut [u64], shape: &[u64]) -> bool {
+    for d in (0..coords.len()).rev() {
+        coords[d] += 1;
+        if coords[d] < shape[d] {
+            return true;
+        }
+        coords[d] = 0;
+    }
+    false
+}
+
 /// Errors produced by shared NetCDF model helpers.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

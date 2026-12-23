@@ -156,8 +156,7 @@ impl NczarrDataset {
         let elem_size = require_fixed_elem_size(&meta.dtype)?;
         if let Some(shard) = &meta.sharding {
             let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
-            let apply_raw_f_order =
-                meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3;
+            let apply_raw_f_order = needs_raw_f_order(meta);
             let has_array_transform = !array_codecs.is_empty() || apply_raw_f_order;
             if !has_array_transform {
                 let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
@@ -337,9 +336,8 @@ impl NczarrDataset {
         } else {
             (Vec::new(), Vec::new())
         };
-        let has_shard_array_transform = meta.sharding.is_some()
-            && (!array_codecs.is_empty()
-                || (meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3));
+        let has_shard_array_transform =
+            meta.sharding.is_some() && (!array_codecs.is_empty() || needs_raw_f_order(meta));
         let tile_shape: &[u64] = match &meta.sharding {
             Some(s) if !has_shard_array_transform => s.chunk_shape.as_slice(),
             _ => &meta.chunk_shape,
@@ -765,8 +763,7 @@ fn decode_full_logical_shard(
         }
     }
 
-    if meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3 && physical_shape.len() > 1
-    {
+    if needs_raw_f_order(meta) && physical_shape.len() > 1 {
         let rev_shape: Vec<usize> = u64_dims_to_usize(&physical_shape, "shard dim")?
             .into_iter()
             .rev()
@@ -823,10 +820,7 @@ fn decode_v2_or_v3_chunk(
         &options.registry,
     )?;
     ensure_decoded_len("chunk", decoded.len(), expected_bytes)?;
-    if meta.order == ArrayOrder::F
-        && meta.format != ZarrFormat::ZarrV3
-        && chunk_shape_usize.len() > 1
-    {
+    if needs_raw_f_order(meta) && chunk_shape_usize.len() > 1 {
         let rev_shape: Vec<usize> = chunk_shape_usize.iter().copied().rev().collect();
         let rev_perm: Vec<usize> = (0..chunk_shape_usize.len()).rev().collect();
         decoded = transpose_bytes(&decoded, &rev_shape, elem_size, &rev_perm)?;
@@ -939,6 +933,10 @@ fn copy_tile_into_slice(
         }
     }
     Ok(())
+}
+
+fn needs_raw_f_order(meta: &ArrayMetadata) -> bool {
+    meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3
 }
 
 fn require_fixed_elem_size(dtype: &ZarrDType) -> Result<usize> {
@@ -1362,7 +1360,11 @@ impl NczarrWriter {
                             order.len()
                         )));
                     }
-                    *order = order.iter().map(|&ax| ndim - 1 - ax).collect();
+                    // Leave an explicit F-order reversal `(0..ndim).rev()` untouched;
+                    // otherwise compose F-order reversal after the existing transpose.
+                    if !order.iter().copied().eq((0..ndim).rev()) {
+                        order.reverse();
+                    }
                 }
             } else {
                 codecs.insert(
@@ -1504,8 +1506,7 @@ impl NczarrWriter {
             let key = meta.key_encoding.chunk_key(&meta.path, &coords);
             let encoded = if let Some(shard) = &meta.sharding {
                 let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
-                let apply_raw_f_order =
-                    meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3;
+                let apply_raw_f_order = needs_raw_f_order(&meta);
                 let has_outer_array = !array_codecs.is_empty() || apply_raw_f_order;
                 let (shard_data, physical_shape, physical_strides) = if has_outer_array {
                     let logical_origin: Vec<u64> = (0..ndim)
@@ -1616,7 +1617,7 @@ impl NczarrWriter {
                 )?;
                 let chunk_usize: Vec<usize> =
                     meta.chunk_shape.iter().map(|&d| d as usize).collect();
-                if meta.order == ArrayOrder::F && meta.format != ZarrFormat::ZarrV3 && ndim > 1 {
+                if needs_raw_f_order(&meta) && ndim > 1 {
                     let rev_perm: Vec<usize> = (0..ndim).rev().collect();
                     tile = transpose_bytes(&tile, &chunk_usize, elem_size, &rev_perm)?;
                 }

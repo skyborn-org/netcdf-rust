@@ -1637,3 +1637,71 @@ fn zarr_v3_fortran_order_roundtrips_via_transpose_codec() {
     assert_eq!(ds_str.array_metadata("v2_f").unwrap().order, ArrayOrder::F);
     assert_eq!(ds_str.read_variable_bytes("v2_f").unwrap(), d2);
 }
+
+#[test]
+fn zarr_v3_fortran_order_with_explicit_transpose_codec_is_not_inverted() {
+    let mem = Arc::new(MemoryStore::new());
+    let mut w =
+        NczarrWriter::new(mem.clone(), ZarrFormat::ZarrV3, WriteOptions::default()).unwrap();
+    w.define_dimension("", "z", 2, false).unwrap();
+    w.define_dimension("", "y", 3, false).unwrap();
+    w.define_dimension("", "x", 4, false).unwrap();
+
+    // Explicit F-order Transpose alongside ArrayOrder::F must stay `[2, 1, 0]` (not inverted to `[0, 1, 2]`).
+    let mut s_explicit = VariableSpec::new(
+        "v3_explicit_f",
+        ZarrDType::Int32,
+        vec!["z".into(), "y".into(), "x".into()],
+        vec![2, 3, 4],
+    );
+    s_explicit.order = ArrayOrder::F;
+    s_explicit.codecs = vec![CodecSpec::Transpose {
+        order: vec![2, 1, 0],
+    }];
+    w.define_variable("", s_explicit).unwrap();
+    let d3: Vec<u8> = (1i32..=24).flat_map(|v| v.to_le_bytes()).collect();
+    w.write_variable_bytes("v3_explicit_f", &d3).unwrap();
+
+    // Identity Transpose `[0, 1]` with ArrayOrder::F must compose into `[1, 0]`.
+    let mut s_ident = VariableSpec::new(
+        "v2_ident_f",
+        ZarrDType::Int32,
+        vec!["y".into(), "x".into()],
+        vec![3, 4],
+    );
+    s_ident.order = ArrayOrder::F;
+    s_ident.codecs = vec![CodecSpec::Transpose { order: vec![0, 1] }];
+    w.define_variable("", s_ident).unwrap();
+    let d2: Vec<u8> = (1i32..=12).flat_map(|v| v.to_le_bytes()).collect();
+    w.write_variable_bytes("v2_ident_f", &d2).unwrap();
+
+    w.finish().unwrap();
+
+    let v3_json: Value =
+        serde_json::from_slice(&mem.get("v3_explicit_f/zarr.json").unwrap().unwrap()).unwrap();
+    assert_eq!(v3_json["codecs"][0]["name"], "transpose");
+    assert_eq!(
+        v3_json["codecs"][0]["configuration"]["order"],
+        json!([2, 1, 0])
+    );
+
+    let v2_json: Value =
+        serde_json::from_slice(&mem.get("v2_ident_f/zarr.json").unwrap().unwrap()).unwrap();
+    assert_eq!(v2_json["codecs"][0]["name"], "transpose");
+    assert_eq!(
+        v2_json["codecs"][0]["configuration"]["order"],
+        json!([1, 0])
+    );
+
+    let ds = NczarrDataset::open(mem, OpenOptions::default()).unwrap();
+    assert_eq!(
+        ds.array_metadata("v3_explicit_f").unwrap().order,
+        ArrayOrder::F
+    );
+    assert_eq!(
+        ds.array_metadata("v2_ident_f").unwrap().order,
+        ArrayOrder::F
+    );
+    assert_eq!(ds.read_variable_bytes("v3_explicit_f").unwrap(), d3);
+    assert_eq!(ds.read_variable_bytes("v2_ident_f").unwrap(), d2);
+}

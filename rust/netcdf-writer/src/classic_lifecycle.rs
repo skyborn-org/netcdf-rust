@@ -890,13 +890,51 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         origin: &[u64],
         shape: &[u64],
     ) -> Result<Vec<u8>> {
+        let prep = self.prepare_var_slice_io(var_name, origin, shape, false)?;
+        if prep.total_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; prep.total_bytes];
+        self.read_prepared_be_bytes(&prep, origin, shape, &mut out)?;
+        Ok(out)
+    }
+
+    /// Read a contiguous slice `[origin, origin + shape)` of big-endian wire bytes
+    /// for variable `var_name` directly into caller-provided `out`.
+    pub fn read_variable_be_bytes_into(
+        &mut self,
+        var_name: &str,
+        origin: &[u64],
+        shape: &[u64],
+        out: &mut [u8],
+    ) -> Result<()> {
+        let prep = self.prepare_var_slice_io(var_name, origin, shape, false)?;
+        if out.len() != prep.total_bytes {
+            return Err(Error::DataLengthMismatch {
+                expected: prep.total_bytes,
+                actual: out.len(),
+            });
+        }
+        if prep.total_bytes == 0 {
+            return Ok(());
+        }
+        self.read_prepared_be_bytes(&prep, origin, shape, out)
+    }
+
+    fn prepare_var_slice_io(
+        &self,
+        var_name: &str,
+        origin: &[u64],
+        shape: &[u64],
+        allow_axis0_grow: bool,
+    ) -> Result<PreparedClassicVarIo> {
         if self.define_mode {
             return Err(Error::InvalidDefinition(
-                "cannot read variable bytes while in define mode; call enddef() first".into(),
+                "cannot access variable bytes while in define mode; call enddef() first".into(),
             ));
         }
         let vidx = self.find_var_index(var_name)?;
-        let var = self.header.vars[vidx].clone();
+        let var = &self.header.vars[vidx];
         let full_shape: Vec<u64> = var
             .dim_ids
             .iter()
@@ -909,62 +947,63 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
                 }
             })
             .collect();
-        validate_slice_bounds(var_name, &full_shape, origin, shape, false)?;
+        validate_slice_bounds(
+            var_name,
+            &full_shape,
+            origin,
+            shape,
+            allow_axis0_grow && var.is_record,
+        )?;
         let total_elems = require_usize(
-            checked_shape_elements(shape, "classic read slice elems")?,
-            "classic read slice elems",
+            checked_shape_elements(shape, "classic slice elems")?,
+            "classic slice elems",
         )?;
         let elem_size = var.dtype.size().map_err(Error::Core)?;
-        let total_bytes = checked_mul_usize(total_elems, elem_size, "classic read slice bytes")?;
-        if total_bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let mut out = vec![0u8; total_bytes];
-        let elem_u64 = elem_size as u64;
+        let total_bytes = checked_mul_usize(total_elems, elem_size, "classic slice bytes")?;
+        Ok(PreparedClassicVarIo {
+            begin: var.begin,
+            is_record: var.is_record,
+            is_scalar: var.dim_ids.is_empty(),
+            full_shape,
+            elem_size,
+            total_bytes,
+        })
+    }
+
+    fn read_prepared_be_bytes(
+        &mut self,
+        prep: &PreparedClassicVarIo,
+        origin: &[u64],
+        shape: &[u64],
+        out: &mut [u8],
+    ) -> Result<()> {
+        let elem_u64 = prep.elem_size as u64;
         let record_stride = self.header.record_size;
         let sink = self.sink_mut()?;
-        if var.dim_ids.is_empty() {
-            sink.seek(SeekFrom::Start(var.begin))?;
-            sink.read_exact(&mut out)?;
-            return Ok(out);
-        }
-        if var.is_record {
-            let rec_elems = require_usize(
-                checked_shape_elements(&shape[1..], "classic read rec slab elems")?,
-                "classic read rec slab elems",
-            )?;
-            let rec_bytes = checked_mul_usize(rec_elems, elem_size, "classic read rec slab bytes")?;
-            for r in 0..shape[0] {
-                let rec_addr = checked_add(
-                    var.begin,
-                    checked_mul_u64(origin[0] + r, record_stride, "classic read rec off")?,
-                    "classic read rec addr",
-                )?;
-                let dst_off = require_usize(r, "record index")?.saturating_mul(rec_bytes);
-                read_strided_rows_be(
-                    sink,
-                    rec_addr,
-                    &full_shape[1..],
-                    &origin[1..],
-                    &shape[1..],
-                    elem_u64,
-                    elem_size,
-                    &mut out[dst_off..dst_off + rec_bytes],
-                )?;
-            }
-        } else {
-            read_strided_rows_be(
-                sink,
-                var.begin,
-                &full_shape,
-                origin,
-                shape,
-                elem_u64,
-                elem_size,
-                &mut out,
-            )?;
-        }
-        Ok(out)
+        access_var_be_slabs(
+            prep,
+            record_stride,
+            origin,
+            shape,
+            |addr, full_s, org, shp, range| {
+                if prep.is_scalar {
+                    sink.seek(SeekFrom::Start(addr))?;
+                    sink.read_exact(&mut out[range])?;
+                    Ok(())
+                } else {
+                    read_strided_rows_be(
+                        sink,
+                        addr,
+                        full_s,
+                        org,
+                        shp,
+                        elem_u64,
+                        prep.elem_size,
+                        &mut out[range],
+                    )
+                }
+            },
+        )
     }
 
     /// Write a contiguous slice `[origin, origin + shape)` of big-endian wire bytes
@@ -977,96 +1016,52 @@ impl<F: Read + Write + Seek> ClassicFileEditor<F> {
         shape: &[u64],
         big_endian_bytes: &[u8],
     ) -> Result<()> {
-        if self.define_mode {
-            return Err(Error::InvalidDefinition(
-                "cannot write variable bytes while in define mode; call enddef() first".into(),
-            ));
-        }
-        let vidx = self.find_var_index(var_name)?;
-        let var = self.header.vars[vidx].clone();
-        let full_shape: Vec<u64> = var
-            .dim_ids
-            .iter()
-            .map(|&id| {
-                let d = &self.header.dims[id];
-                if d.is_unlimited {
-                    self.header.numrecs
-                } else {
-                    d.size
-                }
-            })
-            .collect();
-        validate_slice_bounds(var_name, &full_shape, origin, shape, var.is_record)?;
-        let total_elems = require_usize(
-            checked_shape_elements(shape, "classic write slice elems")?,
-            "classic write slice elems",
-        )?;
-        let elem_size = var.dtype.size().map_err(Error::Core)?;
-        let expected_bytes =
-            checked_mul_usize(total_elems, elem_size, "classic write slice bytes")?;
-        if big_endian_bytes.len() != expected_bytes {
+        let mut prep = self.prepare_var_slice_io(var_name, origin, shape, true)?;
+        if big_endian_bytes.len() != prep.total_bytes {
             return Err(Error::DataLengthMismatch {
-                expected: expected_bytes,
+                expected: prep.total_bytes,
                 actual: big_endian_bytes.len(),
             });
         }
-        if expected_bytes == 0 {
+        if prep.total_bytes == 0 {
             return Ok(());
         }
-        let elem_u64 = elem_size as u64;
-        if var.dim_ids.is_empty() {
-            let sink = self.sink_mut()?;
-            sink.seek(SeekFrom::Start(var.begin))?;
-            sink.write_all(big_endian_bytes)?;
-            self.file_len = self.file_len.max(var.begin + expected_bytes as u64);
-            return Ok(());
-        }
-        if var.is_record {
+        if prep.is_record {
             let rec_end = checked_add(origin[0], shape[0], "classic write rec end")?;
             if rec_end > self.header.numrecs {
                 let extra = rec_end - self.header.numrecs;
                 self.append_records(extra, &[])?;
+                prep.full_shape[0] = self.header.numrecs;
             }
-            let rec_elems = require_usize(
-                checked_shape_elements(&shape[1..], "classic write rec slab elems")?,
-                "classic write rec slab elems",
-            )?;
-            let rec_bytes =
-                checked_mul_usize(rec_elems, elem_size, "classic write rec slab bytes")?;
-            let record_stride = self.header.record_size;
+        }
+        let elem_u64 = prep.elem_size as u64;
+        if prep.is_scalar {
             let sink = self.sink_mut()?;
-            for r in 0..shape[0] {
-                let rec_addr = checked_add(
-                    var.begin,
-                    checked_mul_u64(origin[0] + r, record_stride, "classic write rec off")?,
-                    "classic write rec addr",
-                )?;
-                let src_off = require_usize(r, "record index")?.saturating_mul(rec_bytes);
+            sink.seek(SeekFrom::Start(prep.begin))?;
+            sink.write_all(big_endian_bytes)?;
+            self.file_len = self.file_len.max(prep.begin + prep.total_bytes as u64);
+            return Ok(());
+        }
+        let record_stride = self.header.record_size;
+        let sink = self.sink_mut()?;
+        access_var_be_slabs(
+            &prep,
+            record_stride,
+            origin,
+            shape,
+            |addr, full_s, org, shp, range| {
                 write_strided_rows_be(
                     sink,
-                    rec_addr,
-                    &full_shape[1..],
-                    &origin[1..],
-                    &shape[1..],
+                    addr,
+                    full_s,
+                    org,
+                    shp,
                     elem_u64,
-                    elem_size,
-                    &big_endian_bytes[src_off..src_off + rec_bytes],
-                )?;
-            }
-        } else {
-            let sink = self.sink_mut()?;
-            write_strided_rows_be(
-                sink,
-                var.begin,
-                &full_shape,
-                origin,
-                shape,
-                elem_u64,
-                elem_size,
-                big_endian_bytes,
-            )?;
-        }
-        Ok(())
+                    prep.elem_size,
+                    &big_endian_bytes[range],
+                )
+            },
+        )
     }
 
     /// Flush buffered writes (and call `sync_all` on disk-backed files).
@@ -2131,6 +2126,57 @@ fn validate_slice_bounds(
     Ok(())
 }
 
+struct PreparedClassicVarIo {
+    begin: u64,
+    is_record: bool,
+    is_scalar: bool,
+    full_shape: Vec<u64>,
+    elem_size: usize,
+    total_bytes: usize,
+}
+
+fn access_var_be_slabs(
+    prep: &PreparedClassicVarIo,
+    record_stride: u64,
+    origin: &[u64],
+    shape: &[u64],
+    mut on_slab: impl FnMut(u64, &[u64], &[u64], &[u64], std::ops::Range<usize>) -> Result<()>,
+) -> Result<()> {
+    if prep.is_scalar {
+        return on_slab(prep.begin, &[], &[], &[], 0..prep.total_bytes);
+    }
+    if prep.is_record {
+        let rec_elems = require_usize(
+            checked_shape_elements(&shape[1..], "classic rec slab elems")?,
+            "classic rec slab elems",
+        )?;
+        let rec_bytes = checked_mul_usize(rec_elems, prep.elem_size, "classic rec slab bytes")?;
+        for r in 0..shape[0] {
+            let rec_addr = checked_add(
+                prep.begin,
+                checked_mul_u64(origin[0] + r, record_stride, "classic rec off")?,
+                "classic rec addr",
+            )?;
+            let buf_off = require_usize(r, "record index")?.saturating_mul(rec_bytes);
+            on_slab(
+                rec_addr,
+                &prep.full_shape[1..],
+                &origin[1..],
+                &shape[1..],
+                buf_off..buf_off + rec_bytes,
+            )?;
+        }
+        return Ok(());
+    }
+    on_slab(
+        prep.begin,
+        &prep.full_shape,
+        origin,
+        shape,
+        0..prep.total_bytes,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared classic strided row IO helper"
@@ -2149,16 +2195,24 @@ fn access_strided_rows_be(
         return on_row(base_addr, 0, elem_size);
     }
     let dst_strides = row_major_strides(full_shape, "classic editor dst stride")?;
-    let row_elems = require_usize(slab_shape[rank - 1], "classic editor row elems")?;
-    let row_bytes = checked_mul_usize(row_elems, elem_size, "classic editor row bytes")?;
+    let mut split = rank - 1;
+    while split > 0 && origin[split] == 0 && slab_shape[split] == full_shape[split] {
+        split -= 1;
+    }
+    let chunk_elems = require_usize(
+        checked_shape_elements(&slab_shape[split..], "classic editor chunk elems")?,
+        "classic editor chunk elems",
+    )?;
+    let chunk_bytes = checked_mul_usize(chunk_elems, elem_size, "classic editor chunk bytes")?;
     let outer = require_usize(
-        checked_shape_elements(&slab_shape[..rank - 1], "classic editor outer rows")?,
+        checked_shape_elements(&slab_shape[..split], "classic editor outer rows")?,
         "classic editor outer rows",
     )?;
-    let mut coords = vec![0u64; rank - 1];
+    let mut coords = vec![0u64; split];
     for row_idx in 0..outer {
-        let mut dst_elem = origin[rank - 1];
-        for d in 0..rank - 1 {
+        let mut dst_elem =
+            checked_mul_u64(origin[split], dst_strides[split], "classic editor off")?;
+        for d in 0..split {
             dst_elem = checked_add(
                 dst_elem,
                 checked_mul_u64(origin[d] + coords[d], dst_strides[d], "classic editor off")?,
@@ -2170,16 +2224,10 @@ fn access_strided_rows_be(
             checked_mul_u64(dst_elem, elem_u64, "classic editor byte")?,
             "classic editor addr",
         )?;
-        let buf_off = row_idx.saturating_mul(row_bytes);
-        on_row(dst_addr, buf_off, row_bytes)?;
+        let buf_off = row_idx.saturating_mul(chunk_bytes);
+        on_row(dst_addr, buf_off, chunk_bytes)?;
         if row_idx + 1 < outer {
-            for d in (0..rank - 1).rev() {
-                coords[d] += 1;
-                if coords[d] < slab_shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
+            netcdf_core::advance_row_major_coords(&mut coords, &slab_shape[..split]);
         }
     }
     Ok(())
@@ -2313,5 +2361,47 @@ mod tests {
             .expect("lease must be dropped when lock re-acquisition fails");
         drop(reacquired);
         unlock_file(&holder);
+    }
+
+    #[test]
+    fn access_strided_rows_be_coalesces_trailing_full_axes() {
+        let mut calls = Vec::new();
+        access_strided_rows_be(
+            3,
+            1000,
+            &[4, 5, 6],
+            &[1, 0, 0],
+            &[2, 5, 6],
+            4,
+            4,
+            |addr, buf_off, len| {
+                calls.push((addr, buf_off, len));
+                Ok(())
+            },
+        )
+        .unwrap();
+        // [1..3, 0..5, 0..6] is one contiguous 60-element (240-byte) slab starting at 1000 + 30*4.
+        assert_eq!(calls, vec![(1120, 0, 240)]);
+
+        let mut partial_calls = Vec::new();
+        access_strided_rows_be(
+            3,
+            1000,
+            &[4, 5, 6],
+            &[0, 2, 0],
+            &[2, 2, 6],
+            4,
+            4,
+            |addr, buf_off, len| {
+                partial_calls.push((addr, buf_off, len));
+                Ok(())
+            },
+        )
+        .unwrap();
+        // Trailing axis 2 is full (0..6), so axis 1..2 (2*6 = 12 elems = 48 bytes) coalesces per outer idx.
+        assert_eq!(
+            partial_calls,
+            vec![(1000 + 12 * 4, 0, 48), (1000 + 42 * 4, 48, 48)]
+        );
     }
 }
