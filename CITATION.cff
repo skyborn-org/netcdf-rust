@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use netcdf-rust in your research or software, please cite it using the metadata below."
+title: "netcdf-rust: Pure-Rust NetCDF-3/CDF-5 and NetCDF-4 (HDF5) Engine and xarray Backend"
+type: software
+authors:
+  - family-names: Su
+    given-names: Qianye
+    email: suqianye2000@gmail.com
+version: 0.3.0
+license: Apache-2.0
+repository-code: "https://github.com/skyborn-org/netcdf-rust"
+url: "https://netcdf-rust.readthedocs.io/en/latest/"
+keywords:
+  - netcdf
+  - netcdf4
+  - hdf5
+  - cdf5
+  - rust
+  - python
+  - xarray
+  - climate
+  - meteorology
+  - atmospheric-science

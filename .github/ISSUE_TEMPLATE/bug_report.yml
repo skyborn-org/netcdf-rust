@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report incorrect NetCDF-3/4/HDF5 behavior, panic, performance regression, or Python/xarray issue
+title: "bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with `netcdf-rust`!
+        If you are reporting a security vulnerability (such as crafted-file memory safety or parsing crashes), please review [SECURITY.md](https://github.com/skyborn-org/netcdf-rust/blob/main/SECURITY.md) instead of posting publicly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected vs. actual behavior, and include the full error message or traceback if any.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: format
+    attributes:
+      label: File Format / Component
+      description: Which NetCDF/HDF5 format or component is involved?
+      options:
+        - NetCDF-4 / HDF5
+        - NetCDF-3 Classic (CDF-1)
+        - NetCDF-3 64-bit Offset (CDF-2)
+        - NetCDF-3 CDF-5
+        - NCZarr / OPeNDAP / Remote Object Store
+        - CDL / NcML / CLI (netcdf-rust / netcdfx / ncx)
+        - xarray / Compat / Planner
+        - Unknown / Multiple
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproducible Example (MRE)
+      description: Include a small self-contained Python snippet, CLI command, or Rust test that reproduces the issue (and `ncdump -h` / `netcdf-rust inspect` summary if applicable).
+      render: python
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment Diagnostics
+      description: |
+        Please paste the output of `netcdf-rust --version` and `netcdf-rust doctor --json` (or `python -c "import netcdfrust; print(netcdfrust.doctor())"`), plus your OS, Python, NumPy, and xarray versions.
+      render: bash
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I confirmed this still happens on the latest released version or main branch.
+          required: true
+        - label: I searched existing open issues to avoid duplicates.
+          required: true
+        - label: My snippet contains no private local paths, credentials, or sensitive data.
+          required: true

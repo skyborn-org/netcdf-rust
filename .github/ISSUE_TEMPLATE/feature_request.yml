@@ -1,0 +1,37 @@
+name: Feature Request
+description: Suggest a new NetCDF/HDF5 capability, codec, CLI command, or Python/xarray enhancement
+title: "feat: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Problem / Scientific Use Case
+      description: Describe what workflow or limitation you ran into and why this feature would help.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or Behavior
+      description: Share an example Python/CLI/Rust API sketch or expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reference
+    attributes:
+      label: Reference Compatibility (Optional)
+      description: Does this correspond to behavior in `Unidata/netcdf-c`, `HDFGroup/hdf5`, `netCDF4-python`, `h5netcdf`, or `xarray`?
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in helping test or submit a PR for this feature.
+          required: false
