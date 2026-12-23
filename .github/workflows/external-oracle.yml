@@ -101,7 +101,7 @@ jobs:
           python -m pip install --upgrade pip maturin numpy xarray pytest
 
       - name: Setup legacy C library generation (HDF5 & netcdf-c CLI toolchain)
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: oracle-clib
           create-args: >-
