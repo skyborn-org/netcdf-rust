@@ -72,8 +72,12 @@ jobs:
             netcdf_c: "4.9"
           - hdf5: "1.10"
             netcdf_c: "4.4"
+          - hdf5: "1.10"
+            netcdf_c: "4.9"
           - hdf5: "1.12"
             netcdf_c: "4.4"
+          - hdf5: "1.12"
+            netcdf_c: "4.7"
           - hdf5: "1.14"
             netcdf_c: "4.4"
           - hdf5: "1.14"
@@ -87,28 +91,35 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Setup multi-generation HDF5 & netcdf-c environment
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python build and test dependencies
+        run: |
+          python -m pip install --upgrade pip maturin numpy xarray pytest
+
+      - name: Setup legacy C library generation (HDF5 & netcdf-c CLI toolchain)
         uses: mamba-org/setup-micromamba@v2
         with:
-          environment-name: oracle-matrix
+          environment-name: oracle-clib
           create-args: >-
-            python=3.12
             hdf5=${{ matrix.hdf5 }}.*
             libnetcdf=${{ matrix.netcdf_c }}.*
-            netcdf4
-            h5py
-            numpy
-            xarray
-            pytest
-            maturin
+
+      - name: Record oracle C library bin directory
+        shell: bash -el {0}
+        run: |
+          echo "ORACLE_CLIB_BIN=$CONDA_PREFIX/bin" >> "$GITHUB_ENV"
 
       - name: Emit Rust writer parity fixtures & validate across library generation
-        shell: bash -el {0}
+        shell: bash
         run: |
           set -euo pipefail
           FIXTURES="$RUNNER_TEMP/archival-matrix-${{ matrix.hdf5 }}-${{ matrix.netcdf_c }}"
           cargo run --release -p netcdf-writer --example emit_parity_fixtures -- "$FIXTURES"
-          python -B tools/validate_archival_oracle.py \
+          PATH="$ORACLE_CLIB_BIN:$PATH" python -B tools/validate_archival_oracle.py \
             "$FIXTURES" \
             --require-tool h5stat \
             --require-tool h5debug \
@@ -120,13 +131,13 @@ jobs:
             --json
 
       - name: Build wheel & run archival compliance tests
-        shell: bash -el {0}
+        shell: bash
         run: |
           set -euo pipefail
           maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-          python -B -m pytest -p no:cacheprovider -v \
+          PATH="$ORACLE_CLIB_BIN:$PATH" python -B -m pytest -p no:cacheprovider -v \
             tests/test_cflint_archival.py \
             tests/test_archival_oracle_validator.py
 

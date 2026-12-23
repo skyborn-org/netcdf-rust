@@ -142,3 +142,44 @@ def test_validator_cli_json_output_is_clean_and_sanitized(tmp_path: Path, capsys
     assert len(payload["structural"]) == 2
     for item in payload["structural"]:
         assert item["ok"] is True
+
+
+def test_validator_handles_null_hdf5_reference_without_crashing() -> None:
+    mod = _load_validator_module()
+    cfg = mod.OracleValidatorConfig(enabled_tools=())
+
+    class _FakeDataset:
+        def __init__(self, attrs: dict, ndim: int = 1) -> None:
+            self.attrs = attrs
+            self.ndim = ndim
+            self.id = object()
+
+    class _FakeH5ds:
+        @staticmethod
+        def is_scale(_id: object) -> bool:
+            return False
+
+        @staticmethod
+        def is_attached(_a: object, _b: object, _ax: int) -> bool:
+            return True
+
+    class _FakeH5py:
+        Dataset = _FakeDataset
+        h5ds = _FakeH5ds
+
+    class _FakeFile:
+        def visititems(self, cb) -> None:
+            cb("tas", _FakeDataset({"DIMENSION_LIST": [[None]]}, ndim=1))
+
+        def __getitem__(self, _ref: object) -> object:
+            raise ValueError("must not dereference null ref")
+
+    orig = mod.importlib.import_module
+    try:
+        mod.importlib.import_module = lambda name: _FakeH5py if name == "h5py" else orig(name)  # type: ignore[method-assign]
+        errs: list[str] = []
+        ok = mod._check_h5py_nc4_hygiene(_FakeFile(), cfg, errs)
+    finally:
+        mod.importlib.import_module = orig  # type: ignore[method-assign]
+    assert ok is False
+    assert any("null HDF5 object reference" in e for e in errs)

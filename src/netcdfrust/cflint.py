@@ -14,6 +14,7 @@ import importlib
 import importlib.util
 import json
 import math
+import numbers
 import os
 import re
 import struct
@@ -592,21 +593,30 @@ def _attr_str(attrs: Mapping[str, Any], key: str) -> str | None:
     return None
 
 
-def _is_scalar_finite_number(val: Any) -> float | None:
+def _is_bool_like(val: Any) -> bool:
     if isinstance(val, bool):
+        return True
+    dtype = getattr(val, "dtype", None)
+    return dtype is not None and getattr(dtype, "kind", None) == "b"
+
+
+def _is_scalar_finite_number(val: Any) -> float | None:
+    if _is_bool_like(val) or val is None or isinstance(val, (str, bytes)):
         return None
-    if isinstance(val, (int, float)):
+    if isinstance(val, numbers.Real):
         fval = float(val)
         return fval if math.isfinite(fval) else None
+    if hasattr(val, "tolist"):
+        return _is_scalar_finite_number(val.tolist())
     if isinstance(val, (list, tuple)) and len(val) == 1:
         return _is_scalar_finite_number(val[0])
     return None
 
 
 def _flatten_numeric(val: Any) -> list[float]:
-    if isinstance(val, bool):
+    if _is_bool_like(val) or val is None or isinstance(val, (str, bytes)):
         return []
-    if isinstance(val, (int, float)):
+    if isinstance(val, numbers.Real):
         return [float(val)]
     if isinstance(val, (list, tuple)):
         out: list[float] = []
@@ -1138,7 +1148,16 @@ def _check_packing_and_fill_compat(
 
     if "_FillValue" in vattrs:
         fv_meta = handle.attribute_metadata("_FillValue", var_name=vname, group_path=grp_arg)
-        if fv_meta and fv_meta.get("raw_type") and fv_meta["raw_type"] != vdtype:
+        raw_fv_type = fv_meta.get("raw_type") if fv_meta else None
+        is_pack_mismatch = False
+        if raw_fv_type:
+            if vdtype == "object":
+                # NC_STRING and UDT variables expose `vdtype == "object"` in schema v1;
+                # flag only blatantly numeric _FillValue types here (Rust CF-FILL-001 checks exact UDTs).
+                is_pack_mismatch = raw_fv_type in _NUMERIC_DTYPES
+            elif raw_fv_type != vdtype:
+                is_pack_mismatch = True
+        if is_pack_mismatch:
             diags.append(
                 LintDiagnostic(
                     rule_id="CF-PACK-003",
@@ -1146,7 +1165,7 @@ def _check_packing_and_fill_compat(
                     severity="error",
                     location=_make_location(file_label, group_path, vname, "_FillValue"),
                     message=(
-                        f"'_FillValue' on-disk dtype {fv_meta['raw_type']!r} does not match "
+                        f"'_FillValue' on-disk dtype {raw_fv_type!r} does not match "
                         f"stored variable dtype {vdtype!r}"
                     ),
                 )
@@ -1742,7 +1761,38 @@ def _verify_h5py_dimension_scales(
             return
         for axis_idx, refs in enumerate(dim_list):
             for ref in refs:
-                target = hf[ref]
+                if not ref:
+                    ok = False
+                    diags.append(
+                        LintDiagnostic(
+                            rule_id="STRUCT-HDF5-002",
+                            cf_min_version="1.8",
+                            severity="error",
+                            location=_make_location(file_label, "/", name, "DIMENSION_LIST"),
+                            message=(
+                                f"null HDF5 object reference in DIMENSION_LIST on axis {axis_idx}"
+                            ),
+                            source="structural",
+                        )
+                    )
+                    continue
+                try:
+                    target = hf[ref]
+                except (KeyError, ValueError, RuntimeError) as exc:
+                    ok = False
+                    diags.append(
+                        LintDiagnostic(
+                            rule_id="STRUCT-HDF5-002",
+                            cf_min_version="1.8",
+                            severity="error",
+                            location=_make_location(file_label, "/", name, "DIMENSION_LIST"),
+                            message=(
+                                f"unresolvable DIMENSION_LIST reference on axis {axis_idx}: {exc}"
+                            ),
+                            source="structural",
+                        )
+                    )
+                    continue
                 if not h5py.h5ds.is_attached(obj.id, target.id, axis_idx):
                     ok = False
                     diags.append(

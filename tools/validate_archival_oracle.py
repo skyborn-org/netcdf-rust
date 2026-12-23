@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -454,15 +456,12 @@ def inspect_hdf5_structure(path: Path, cfg: OracleValidatorConfig) -> Structural
             counts[sig_s] = counts.get(sig_s, 0) + hits
 
     nc_properties: str | None = None
-    scales_checked = False
+    scales_checked: bool = False
     scales_ok: bool | None = None
-    try:
-        import h5py  # noqa: PLC0415
-    except ImportError:
-        h5py = None
+    h5py_mod = importlib.import_module("h5py") if importlib.util.find_spec("h5py") is not None else None
 
-    if h5py is not None:
-        with h5py.File(path, "r") as hf:
+    if h5py_mod is not None:
+        with h5py_mod.File(path, "r") as hf:
             if "_NCProperties" in hf.attrs:
                 raw_ncp = hf.attrs["_NCProperties"]
                 nc_properties = (
@@ -535,7 +534,7 @@ def inspect_hdf5_structure(path: Path, cfg: OracleValidatorConfig) -> Structural
 
 
 def _check_h5py_nc4_hygiene(hf: Any, cfg: OracleValidatorConfig, errors: list[str]) -> bool:
-    import h5py  # noqa: PLC0415
+    h5py_mod = importlib.import_module("h5py")
 
     ok = True
 
@@ -547,7 +546,7 @@ def _check_h5py_nc4_hygiene(hf: Any, cfg: OracleValidatorConfig, errors: list[st
                 if _SANITIZATION_LEAK_RE.search(text):
                     ok = False
                     errors.append(f"{name}@{ak} leaks environment path metadata")
-        if not isinstance(obj, h5py.Dataset):
+        if not isinstance(obj, h5py_mod.Dataset):
             return
         if "_Netcdf4Dimid" in obj.attrs:
             dimid = obj.attrs["_Netcdf4Dimid"]
@@ -561,7 +560,7 @@ def _check_h5py_nc4_hygiene(hf: Any, cfg: OracleValidatorConfig, errors: list[st
                 errors.append(
                     f"{name}: _Netcdf4Coordinates length ({len(coords)}) != rank ({obj.ndim})"
                 )
-        if not h5py.h5ds.is_scale(obj.id) and "DIMENSION_LIST" in obj.attrs:
+        if not h5py_mod.h5ds.is_scale(obj.id) and "DIMENSION_LIST" in obj.attrs:
             dim_list = obj.attrs["DIMENSION_LIST"]
             if len(dim_list) != obj.ndim:
                 ok = False
@@ -571,8 +570,21 @@ def _check_h5py_nc4_hygiene(hf: Any, cfg: OracleValidatorConfig, errors: list[st
                 return
             for ax, refs in enumerate(dim_list):
                 for ref in refs:
-                    scale_ds = hf[ref]
-                    if not h5py.h5ds.is_attached(obj.id, scale_ds.id, ax):
+                    if not ref:
+                        ok = False
+                        errors.append(
+                            f"{name}: null HDF5 object reference in DIMENSION_LIST at axis {ax}"
+                        )
+                        continue
+                    try:
+                        scale_ds = hf[ref]
+                    except (KeyError, ValueError, RuntimeError) as exc:
+                        ok = False
+                        errors.append(
+                            f"{name}: unresolvable DIMENSION_LIST reference at axis {ax}: {exc}"
+                        )
+                        continue
+                    if not h5py_mod.h5ds.is_attached(obj.id, scale_ds.id, ax):
                         ok = False
                         errors.append(
                             f"{name}: broken DIMENSION_LIST <-> REFERENCE_LIST link at axis {ax}"

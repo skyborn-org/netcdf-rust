@@ -344,3 +344,74 @@ def test_validate_archival_detects_truncated_hdf5_and_unsanitized_attr(tmp_path:
     assert leak_rep.valid is False
     assert leak_rep.structural["sanitized"] is False
     assert any(d.rule_id == "STRUCT-SANITIZE-001" for d in leak_rep.diagnostics)
+
+
+def test_cflint_accepts_float32_acdd_bounds_and_nc_string_fill_value(tmp_path: Path) -> None:
+    target = tmp_path / "f32_acdd_ncstring.nc"
+    ds = _build_archival_dataset()
+    ds["attrs"]["geospatial_lat_min"] = np.float32(-30.0)
+    ds["attrs"]["geospatial_lat_max"] = np.float32(30.0)
+    ds["attrs"]["geospatial_lon_min"] = np.int32(0)
+    ds["attrs"]["geospatial_lon_max"] = np.int32(180)
+    ds["vars"]["station_id"] = (
+        ("lat",),
+        np.array(["S1", "S2"], dtype=object),
+        {"long_name": "Station Identifier"},
+    )
+    ncr.to_netcdf(
+        ds,
+        str(target),
+        format="NETCDF4",
+        encoding={"station_id": {"_FillValue": "NA"}},
+    )
+    rep = lint_cf_archival(
+        target,
+        config=CfLintConfig(
+            strict=True,
+            acdd=AcddConfig(required_attrs=("title", "summary", "keywords")),
+        ),
+    )
+    rule_ids = {d.rule_id for d in rep.diagnostics}
+    assert "ACDD-GEO-001" not in rule_ids, rep.to_text()
+    assert "CF-PACK-003" not in rule_ids, rep.to_text()
+    assert rep.error_count == 0, rep.to_text()
+
+
+def test_verify_h5py_dimension_scales_handles_null_reference_gracefully() -> None:
+    from netcdfrust import cflint as cflint_mod
+
+    class _FakeDataset:
+        def __init__(self, attrs: dict, ndim: int = 1) -> None:
+            self.attrs = attrs
+            self.ndim = ndim
+            self.id = object()
+
+    class _FakeH5ds:
+        @staticmethod
+        def is_scale(_id: object) -> bool:
+            return False
+
+        @staticmethod
+        def is_attached(_a: object, _b: object, _ax: int) -> bool:
+            return True
+
+    class _FakeH5py:
+        Dataset = _FakeDataset
+        h5ds = _FakeH5ds
+
+    class _FakeFile:
+        def visititems(self, cb) -> None:
+            cb("tas", _FakeDataset({"DIMENSION_LIST": [[None]]}, ndim=1))
+
+        def __getitem__(self, _ref: object) -> object:
+            raise ValueError("must not dereference null ref")
+
+    orig = cflint_mod.importlib.import_module
+    try:
+        cflint_mod.importlib.import_module = lambda name: _FakeH5py if name == "h5py" else orig(name)  # type: ignore[method-assign]
+        diags: list[cflint_mod.LintDiagnostic] = []
+        ok = cflint_mod._verify_h5py_dimension_scales(_FakeFile(), "fake.nc", diags)
+    finally:
+        cflint_mod.importlib.import_module = orig  # type: ignore[method-assign]
+    assert ok is False
+    assert any(d.rule_id == "STRUCT-HDF5-002" and "null" in d.message for d in diags)
