@@ -1721,3 +1721,43 @@ class DapDatasetHandle:
         self,
         requests: list[tuple[str, list[tuple[bool, int, int, int]] | None]],
     ) -> list[Any]: ...
+
+# --- extract (#325) ---
+def extract_points_file(
+    path: str,
+    variable: str,
+    y: bytes,
+    x: bytes,
+    *,
+    config: Mapping[str, Any] | None = None,
+    security: SecurityOption = None,
+) -> dict[str, Any]: ...
+def extract_trajectory_file(
+    path: str,
+    variable: str,
+    t: bytes,
+    y: bytes,
+    x: bytes,
+    *,
+    config: Mapping[str, Any] | None = None,
+    security: SecurityOption = None,
+) -> dict[str, Any]: ...
+def extract_mask_file(
+    path: str,
+    variable: str,
+    mask: bytes,
+    *,
+    config: Mapping[str, Any] | None = None,
+    security: SecurityOption = None,
+) -> dict[str, Any]: ...
+# --- end extract (#325) ---
+
+# --- optimize (#327) ---
+def optimize_netcdf_file(
+    path: str,
+    *,
+    output: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    security: SecurityOption = None,
+) -> dict[str, Any]: ...
+def optimize_defaults() -> dict[str, Any]: ...
