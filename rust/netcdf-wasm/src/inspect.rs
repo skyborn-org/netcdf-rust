@@ -75,8 +75,41 @@ pub struct WasmSummary {
     pub format: String,
     pub total_len: u64,
     pub root: WasmGroup,
-    pub variables: Vec<WasmVariable>,
     pub stats: RangeBudgetStats,
+}
+
+impl WasmSummary {
+    /// Look up a variable by name or group-qualified path inside [`Self::root`].
+    pub fn variable(&self, path: &str) -> Option<&WasmVariable> {
+        let normalized = path.trim_start_matches('/');
+        find_variable_in_group(&self.root, normalized)
+    }
+
+    /// Collect references to all variables across the root group and nested subgroups.
+    pub fn all_variables(&self) -> Vec<&WasmVariable> {
+        let mut out = Vec::new();
+        collect_variables_in_group(&self.root, &mut out);
+        out
+    }
+}
+
+fn find_variable_in_group<'a>(group: &'a WasmGroup, path: &str) -> Option<&'a WasmVariable> {
+    if let Some(found) = group.variables.iter().find(|v| v.path == path) {
+        return Some(found);
+    }
+    for sub in &group.groups {
+        if let Some(found) = find_variable_in_group(sub, path) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_variables_in_group<'a>(group: &'a WasmGroup, out: &mut Vec<&'a WasmVariable>) {
+    out.extend(group.variables.iter());
+    for sub in &group.groups {
+        collect_variables_in_group(sub, out);
+    }
 }
 
 /// One axis element in a remote variable slice request.
@@ -300,7 +333,7 @@ fn convert_variable(var: &NcVariable, prefix: &str) -> WasmVariable {
     }
 }
 
-fn convert_group(group: &NcGroup, prefix: &str, flat_vars: &mut Vec<WasmVariable>) -> WasmGroup {
+fn convert_group(group: &NcGroup, prefix: &str) -> WasmGroup {
     let path = if prefix.is_empty() {
         "/".to_string()
     } else {
@@ -309,11 +342,7 @@ fn convert_group(group: &NcGroup, prefix: &str, flat_vars: &mut Vec<WasmVariable
     let variables: Vec<WasmVariable> = group
         .variables
         .iter()
-        .map(|v| {
-            let wv = convert_variable(v, prefix);
-            flat_vars.push(wv.clone());
-            wv
-        })
+        .map(|v| convert_variable(v, prefix))
         .collect();
     let groups = group
         .groups
@@ -324,7 +353,7 @@ fn convert_group(group: &NcGroup, prefix: &str, flat_vars: &mut Vec<WasmVariable
             } else {
                 format!("{prefix}/{}", sub.name)
             };
-            convert_group(sub, &sub_prefix, flat_vars)
+            convert_group(sub, &sub_prefix)
         })
         .collect();
     WasmGroup {
@@ -406,13 +435,11 @@ fn summarize_nc_file(
     stats: RangeBudgetStats,
 ) -> Result<WasmSummary> {
     let root_group = file.root_group().map_err(WasmError::from_netcdf)?;
-    let mut flat_vars = Vec::new();
-    let root = convert_group(root_group, "", &mut flat_vars);
+    let root = convert_group(root_group, "");
     Ok(WasmSummary {
         format: format_label(file.format()).to_string(),
         total_len,
         root,
-        variables: flat_vars,
         stats,
     })
 }
@@ -551,6 +578,19 @@ pub enum SessionStep<T> {
     NeedRange { offset: u64, len: usize },
 }
 
+fn check_replay_miss_or_err<T>(
+    sparse: &SparseRangeStorage,
+    res: std::result::Result<T, netcdf_reader::Error>,
+) -> Result<SessionStep<T>> {
+    if let Some(err) = sparse.take_last_error() {
+        return Err(err);
+    }
+    if let Some((offset, len)) = sparse.take_pending_miss() {
+        return Ok(SessionStep::NeedRange { offset, len });
+    }
+    res.map(SessionStep::Ready).map_err(WasmError::from_netcdf)
+}
+
 impl RemoteNetcdfSession {
     /// Create a new replay session for a remote resource of `total_len` bytes.
     pub fn new(total_len: u64, config: WasmRangeConfig) -> Result<Self> {
@@ -563,6 +603,11 @@ impl RemoteNetcdfSession {
         })
     }
 
+    /// Seed an already-fetched prefix starting at byte `0` (e.g. from length probing).
+    pub fn seed_prefix(&self, bytes: &[u8]) -> Result<()> {
+        self.sparse.seed_prefix(bytes)
+    }
+
     /// Feed bytes fetched for a prior `NeedRange` step into the sparse cache.
     pub fn feed_range(&self, offset: u64, bytes: &[u8]) -> Result<()> {
         self.sparse.insert_fetched_range(offset, bytes)
@@ -571,6 +616,11 @@ impl RemoteNetcdfSession {
     /// Snapshot current HTTP Range budget telemetry.
     pub fn stats(&self) -> RangeBudgetStats {
         self.sparse.stats()
+    }
+
+    /// Return the number of resident blocks in the underlying sparse cache.
+    pub fn cached_block_count(&self) -> usize {
+        self.sparse.cached_block_count()
     }
 
     /// Advance opening the NetCDF file, returning `NeedRange` whenever more bytes are required.
@@ -587,25 +637,23 @@ impl RemoteNetcdfSession {
 
         let dyn_storage: DynStorage = Arc::clone(&self.sparse) as DynStorage;
         let options = self.config.to_open_options();
-        let open_res = NcFile::from_storage_with_options(dyn_storage, options);
-        if let Some(err) = self.sparse.take_last_error() {
-            return Err(err);
+        let file = match check_replay_miss_or_err(
+            &self.sparse,
+            NcFile::from_storage_with_options(dyn_storage, options),
+        )? {
+            SessionStep::Ready(file) => file,
+            SessionStep::NeedRange { offset, len } => {
+                return Ok(SessionStep::NeedRange { offset, len });
+            }
+        };
+        let root_res = file.root_group().map(|_| ());
+        match check_replay_miss_or_err(&self.sparse, root_res)? {
+            SessionStep::Ready(()) => {
+                self.file = Some(file);
+                Ok(SessionStep::Ready(()))
+            }
+            SessionStep::NeedRange { offset, len } => Ok(SessionStep::NeedRange { offset, len }),
         }
-        if let Some((offset, len)) = self.sparse.take_pending_miss() {
-            return Ok(SessionStep::NeedRange { offset, len });
-        }
-
-        let file = open_res.map_err(WasmError::from_netcdf)?;
-        let root_res = file.root_group();
-        if let Some(err) = self.sparse.take_last_error() {
-            return Err(err);
-        }
-        if let Some((offset, len)) = self.sparse.take_pending_miss() {
-            return Ok(SessionStep::NeedRange { offset, len });
-        }
-        let _ = root_res.map_err(WasmError::from_netcdf)?;
-        self.file = Some(file);
-        Ok(SessionStep::Ready(()))
     }
 
     /// Return the metadata summary once [`Self::step_open`] has returned `Ready`.

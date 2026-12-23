@@ -4,20 +4,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
+use hdf5_reader::Storage;
 use netcdf_core::NcAttrValue;
 use netcdf_wasm::abi::{
     netcdf_wasm_alloc, netcdf_wasm_binary_len, netcdf_wasm_binary_ptr, netcdf_wasm_dealloc,
     netcdf_wasm_feed_range, netcdf_wasm_last_error_len, netcdf_wasm_last_error_ptr,
     netcdf_wasm_pending_len, netcdf_wasm_pending_offset, netcdf_wasm_result_len,
-    netcdf_wasm_result_ptr, netcdf_wasm_session_free, netcdf_wasm_session_new,
-    netcdf_wasm_stats_json, netcdf_wasm_step_open, netcdf_wasm_step_read_slice,
-    netcdf_wasm_summary_json,
+    netcdf_wasm_result_ptr, netcdf_wasm_seed_prefix, netcdf_wasm_session_free,
+    netcdf_wasm_session_new, netcdf_wasm_stats_json, netcdf_wasm_step_open,
+    netcdf_wasm_step_read_slice, netcdf_wasm_summary_json,
 };
 use netcdf_wasm::{
     AsyncByteRangeReader, AsyncRemoteNetcdfReader, BoxRangeFuture, BudgetedRangeStorage,
-    ByteRangeReader, InMemoryByteRangeReader, RemoteNetcdfReader, Result, WasmAttrValue, WasmError,
-    WasmRangeConfig, WasmSecurityConfig, WasmSliceElement, WasmSliceMetaJson, WasmSliceRequest,
-    WasmSummary,
+    ByteRangeReader, InMemoryByteRangeReader, RemoteNetcdfReader, Result, SparseRangeStorage,
+    WasmAttrValue, WasmError, WasmRangeConfig, WasmSecurityConfig, WasmSliceElement,
+    WasmSliceMetaJson, WasmSliceRequest, WasmSummary,
 };
 use netcdf_writer::{NcFileBuilder, NcWriteFormat, NcWriteOptions};
 
@@ -221,12 +222,8 @@ fn classic_http_range_summary_and_slice() {
 
     let summary = reader.summary().expect("classic summary");
     assert_eq!(summary.format, "classic");
-    assert_eq!(summary.variables.len(), 2);
-    let temp = summary
-        .variables
-        .iter()
-        .find(|v| v.name == "temp")
-        .expect("temp variable present");
+    assert_eq!(summary.all_variables().len(), 2);
+    let temp = summary.variable("temp").expect("temp variable present");
     assert_eq!(temp.shape, vec![3, 4, 5]);
     assert_eq!(temp.dtype, "f32");
 
@@ -280,15 +277,8 @@ fn netcdf4_chunked_deflate_range_summary_and_cf_slice() {
     let summary = reader.summary().expect("netcdf4 summary");
     assert_eq!(summary.format, "netcdf4");
     assert_eq!(summary.total_len, total_len as u64);
-    assert!(summary
-        .variables
-        .iter()
-        .any(|v| v.path == "diagnostics/mean_bias"));
-    let sst = summary
-        .variables
-        .iter()
-        .find(|v| v.path == "sst")
-        .expect("sst variable present");
+    assert!(summary.variable("diagnostics/mean_bias").is_some());
+    let sst = summary.variable("sst").expect("sst variable present");
     assert_eq!(sst.chunk_shape, Some(vec![2, 3, 4]));
 
     let slice = reader
@@ -480,6 +470,15 @@ fn wasm_c_abi_roundtrip_classic_and_netcdf4() {
         }
         assert_ne!(handle, 0);
 
+        let seed_ptr = netcdf_wasm_alloc(1);
+        // SAFETY: `seed_ptr` was allocated for 1 byte and `bytes` is non-empty.
+        unsafe {
+            *seed_ptr = bytes[0];
+            assert_eq!(netcdf_wasm_seed_prefix(handle, seed_ptr, 1), 0);
+            netcdf_wasm_dealloc(seed_ptr, 1);
+        }
+
+        let mut first_open_step = true;
         loop {
             let status = netcdf_wasm_step_open(handle);
             if status == 0 {
@@ -487,6 +486,10 @@ fn wasm_c_abi_roundtrip_classic_and_netcdf4() {
             }
             assert_eq!(status, 1, "unexpected open error");
             let off = usize::try_from(netcdf_wasm_pending_offset(handle)).unwrap();
+            if first_open_step {
+                assert_eq!(off, 1, "initial prefetch must skip already-seeded byte 0");
+                first_open_step = false;
+            }
             let len = netcdf_wasm_pending_len(handle);
             let slice = &bytes[off..off + len];
             let buf = netcdf_wasm_alloc(len);
@@ -505,7 +508,7 @@ fn wasm_c_abi_roundtrip_classic_and_netcdf4() {
         let summary_bytes = unsafe { std::slice::from_raw_parts(summary_ptr, summary_len) };
         let summary: WasmSummary =
             serde_json::from_slice(summary_bytes).expect("valid summary JSON");
-        assert!(summary.variables.iter().any(|v| v.path == var_name));
+        assert!(summary.variable(var_name).is_some());
         if summary.format == "classic" {
             assert!(matches!(
                 summary.root.attributes[0].value,
@@ -564,4 +567,49 @@ fn wasm_c_abi_roundtrip_classic_and_netcdf4() {
         assert!(netcdf_wasm_last_error_ptr().is_null());
         netcdf_wasm_session_free(handle);
     }
+}
+
+#[test]
+fn sparse_cache_honors_block_lru_eviction_and_rejects_empty_or_mismatched_feed() {
+    let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+    let config = WasmRangeConfig {
+        max_range_bytes: 128,
+        max_total_fetch_bytes: 4096,
+        speculative_prefetch_bytes: 0,
+        block_size: 128,
+        max_cached_blocks: 2,
+        ..WasmRangeConfig::default()
+    };
+    let sparse = SparseRangeStorage::new(payload.len() as u64, config).unwrap();
+
+    // Empty feed must be rejected rather than looping forever.
+    assert!(matches!(
+        sparse.insert_fetched_range(0, &[]),
+        Err(WasmError::InvalidRangeResponse(_))
+    ));
+
+    // Read blocks 0..4 sequentially; LRU capacity (2) must bound resident blocks.
+    for blk in 0..4u64 {
+        let off = blk * 128;
+        assert!(sparse.read_range(off, 128).is_err());
+        let (miss_off, miss_len) = sparse.take_pending_miss().expect("pending miss recorded");
+        assert_eq!((miss_off, miss_len), (off, 128));
+
+        // Mismatched feed must be rejected without clearing pending miss or corrupting cache.
+        assert!(matches!(
+            sparse.insert_fetched_range(off, &payload[off as usize..off as usize + 64]),
+            Err(WasmError::InvalidRangeResponse(_))
+        ));
+
+        sparse
+            .insert_fetched_range(
+                miss_off,
+                &payload[miss_off as usize..miss_off as usize + miss_len],
+            )
+            .expect("exact range insert succeeds");
+        let got = sparse.read_range(off, 128).expect("block hit after feed");
+        assert_eq!(got.as_ref(), &payload[off as usize..off as usize + 128]);
+        assert!(sparse.cached_block_count() <= 2);
+    }
+    assert_eq!(sparse.cached_block_count(), 2);
 }

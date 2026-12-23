@@ -1,6 +1,6 @@
-//! Synchronous, asynchronous, and sparse-replay HTTP Range storage adapters.
+//! Synchronous, asynchronous, and block-LRU replay HTTP Range storage adapters.
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -153,6 +153,41 @@ impl BudgetCounters {
     }
 }
 
+fn validate_range_bounds(total_len: u64, offset: u64, len: usize) -> Result<u64> {
+    let needed = u64::try_from(len)
+        .map_err(|_| WasmError::InvalidRangeResponse(format!("range length {len} exceeds u64")))?;
+    let end = offset.checked_add(needed).ok_or_else(|| {
+        WasmError::InvalidRangeResponse(format!("offset {offset} + {len} overflows"))
+    })?;
+    if end > total_len {
+        return Err(WasmError::InvalidRangeResponse(format!(
+            "requested {offset}..{end} exceeds remote length {total_len}"
+        )));
+    }
+    Ok(end)
+}
+
+fn compute_initial_prefetch_len(
+    total_len: u64,
+    config: &WasmRangeConfig,
+    already_cached: u64,
+    remaining_budget: u64,
+) -> usize {
+    if config.speculative_prefetch_bytes == 0 || total_len == 0 {
+        return 0;
+    }
+    let target_end = u64::try_from(config.speculative_prefetch_bytes)
+        .unwrap_or(u64::MAX)
+        .min(total_len);
+    if target_end <= already_cached {
+        return 0;
+    }
+    let needed = target_end.saturating_sub(already_cached);
+    let max_range = u64::try_from(config.max_range_bytes).unwrap_or(u64::MAX);
+    let clamped = needed.min(max_range).min(remaining_budget);
+    usize::try_from(clamped).unwrap_or(usize::MAX)
+}
+
 fn map_wasm_err_to_h5(err: WasmError, last_error: &Mutex<Option<WasmError>>) -> H5Error {
     let msg = err.to_string();
     let is_resource = matches!(
@@ -173,7 +208,7 @@ fn map_wasm_err_to_h5(err: WasmError, last_error: &Mutex<Option<WasmError>>) -> 
     }
 }
 
-fn check_bounds(total_len: u64, offset: u64, len: usize) -> H5Result<u64> {
+fn check_h5_bounds(total_len: u64, offset: u64, len: usize) -> H5Result<u64> {
     let needed = u64::try_from(len).map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
     let end = offset
         .checked_add(needed)
@@ -219,16 +254,7 @@ impl BudgetedRangeStorage {
                 max_range_bytes: self.config.max_range_bytes,
             });
         }
-        let needed = u64::try_from(len).unwrap_or(u64::MAX);
-        let end = offset.checked_add(needed).ok_or_else(|| {
-            WasmError::InvalidRangeResponse(format!("offset {offset} + {len} overflows"))
-        })?;
-        if end > self.total_len {
-            return Err(WasmError::InvalidRangeResponse(format!(
-                "requested {offset}..{end} exceeds remote length {}",
-                self.total_len
-            )));
-        }
+        let end = validate_range_bounds(self.total_len, offset, len)?;
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -246,17 +272,12 @@ impl BudgetedRangeStorage {
 
     /// Prefetch the configured `speculative_prefetch_bytes` prefix starting at byte `0`.
     pub fn prefetch_prefix(&self) -> Result<Option<Arc<[u8]>>> {
-        if self.config.speculative_prefetch_bytes == 0 || self.total_len == 0 {
-            return Ok(None);
-        }
-        let total_usize = usize::try_from(self.total_len).unwrap_or(usize::MAX);
-        let budget_usize = usize::try_from(self.config.max_total_fetch_bytes).unwrap_or(usize::MAX);
-        let prefetch_len = self
-            .config
-            .speculative_prefetch_bytes
-            .min(self.config.max_range_bytes)
-            .min(budget_usize)
-            .min(total_usize);
+        let prefetch_len = compute_initial_prefetch_len(
+            self.total_len,
+            &self.config,
+            0,
+            self.config.max_total_fetch_bytes,
+        );
         if prefetch_len == 0 {
             return Ok(None);
         }
@@ -285,7 +306,7 @@ impl Storage for BudgetedRangeStorage {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> H5Result<StorageBuffer> {
-        check_bounds(self.total_len, offset, len)?;
+        check_h5_bounds(self.total_len, offset, len)?;
         if len == 0 {
             return Ok(StorageBuffer::from_vec(Vec::new()));
         }
@@ -320,31 +341,95 @@ impl Storage for BudgetedRangeStorage {
     }
 }
 
-/// Coalesced sparse interval cache used by both async Rust and browser WASM ABI replay.
+#[derive(Default)]
+struct BlockLruCache {
+    prefix: Vec<u8>,
+    prefix_frozen: Option<Arc<[u8]>>,
+    last_exact: Option<(u64, Arc<[u8]>)>,
+    blocks: HashMap<u64, Arc<[u8]>>,
+    order: VecDeque<u64>,
+}
+
+impl BlockLruCache {
+    fn prefix_len(&self) -> u64 {
+        if let Some(frozen) = &self.prefix_frozen {
+            u64::try_from(frozen.len()).unwrap_or(u64::MAX)
+        } else {
+            u64::try_from(self.prefix.len()).unwrap_or(u64::MAX)
+        }
+    }
+
+    fn get_prefix_arc(&mut self) -> Arc<[u8]> {
+        if let Some(frozen) = &self.prefix_frozen {
+            return Arc::clone(frozen);
+        }
+        let arc: Arc<[u8]> = Arc::from(self.prefix.as_slice());
+        self.prefix_frozen = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn append_prefix(&mut self, offset: u64, bytes: &[u8]) {
+        let cur_len = self.prefix_len();
+        if offset == cur_len {
+            self.prefix_frozen = None;
+            self.prefix.extend_from_slice(bytes);
+        }
+    }
+
+    fn contains_block(&self, block_idx: u64) -> bool {
+        self.blocks.contains_key(&block_idx)
+    }
+
+    fn get_block(&mut self, block_idx: u64) -> Option<Arc<[u8]>> {
+        let block = self.blocks.get(&block_idx).cloned()?;
+        self.order.retain(|&idx| idx != block_idx);
+        self.order.push_back(block_idx);
+        Some(block)
+    }
+
+    fn insert_block(&mut self, block_idx: u64, block: Arc<[u8]>, max_blocks: usize) {
+        if self.blocks.contains_key(&block_idx) {
+            self.order.retain(|&idx| idx != block_idx);
+        } else {
+            while self.blocks.len() >= max_blocks {
+                let Some(evicted) = self.order.pop_front() else {
+                    break;
+                };
+                self.blocks.remove(&evicted);
+            }
+        }
+        self.order.push_back(block_idx);
+        self.blocks.insert(block_idx, block);
+    }
+}
+
+/// Block-aligned LRU sparse cache used by both async Rust and browser WASM ABI replay.
 ///
-/// Reads served from already-cached intervals succeed immediately; missing byte
-/// spans record a single bounded `pending_miss` request (aligned/expanded by
-/// `speculative_prefetch_bytes` and clamped to `max_range_bytes` and
-/// `max_total_fetch_bytes`) and return `ErrorKind::WouldBlock`.
+/// Cache hits return zero-copy [`StorageBuffer`] slices (`Arc<[u8]>`). Missing
+/// spans record a single bounded `pending_miss` aligned to `block_size` (and
+/// clamped to `max_range_bytes` / `max_total_fetch_bytes`) and return
+/// `ErrorKind::WouldBlock`.
 pub struct SparseRangeStorage {
     total_len: u64,
     config: WasmRangeConfig,
-    segments: Mutex<BTreeMap<u64, Vec<u8>>>,
+    cache: Mutex<BlockLruCache>,
     counters: BudgetCounters,
     pending_miss: Mutex<Option<(u64, usize)>>,
+    awaiting_range: Mutex<Option<(u64, usize)>>,
     last_error: Mutex<Option<WasmError>>,
 }
 
 impl SparseRangeStorage {
-    /// Create an empty sparse range cache for a remote file of `total_len` bytes.
+    /// Create an empty block-LRU range cache for a remote file of `total_len` bytes.
     pub fn new(total_len: u64, config: WasmRangeConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
             total_len,
             config,
-            segments: Mutex::new(BTreeMap::new()),
+            cache: Mutex::new(BlockLruCache::default()),
             counters: BudgetCounters::default(),
             pending_miss: Mutex::new(None),
+            awaiting_range: Mutex::new(None),
             last_error: Mutex::new(None),
         })
     }
@@ -359,9 +444,20 @@ impl SparseRangeStorage {
         &self.config
     }
 
+    /// Number of cached blocks currently resident in the block LRU cache.
+    pub fn cached_block_count(&self) -> usize {
+        self.cache.lock().map_or(0, |c| c.blocks.len())
+    }
+
     /// Take and clear the pending missing range `(offset, len)` if a cache miss occurred.
     pub fn take_pending_miss(&self) -> Option<(u64, usize)> {
-        self.pending_miss.lock().ok().and_then(|mut g| g.take())
+        let taken = self.pending_miss.lock().ok().and_then(|mut g| g.take());
+        if let Some(miss) = taken {
+            if let Ok(mut awaiting) = self.awaiting_range.lock() {
+                *awaiting = Some(miss);
+            }
+        }
+        taken
     }
 
     /// Take and clear the detailed budget/validation error if one occurred.
@@ -374,67 +470,184 @@ impl SparseRangeStorage {
         self.counters.snapshot(self.config.max_total_fetch_bytes)
     }
 
-    /// Record a fetched HTTP Range response into the sparse interval map.
-    pub fn insert_fetched_range(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+    /// Seed an initial prefix byte range (e.g., returned by a `GET Range: bytes=0-0` probe)
+    /// without counting against `max_total_fetch_bytes` unless `count_budget` is set.
+    pub fn seed_prefix(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         if bytes.len() > self.config.max_range_bytes {
             return Err(WasmError::RangeTooLarge {
                 requested: bytes.len(),
                 max_range_bytes: self.config.max_range_bytes,
             });
         }
-        let byte_len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let end = offset.checked_add(byte_len_u64).ok_or_else(|| {
-            WasmError::InvalidRangeResponse(format!("range {offset}+{} overflows", bytes.len()))
-        })?;
-        if end > self.total_len {
-            return Err(WasmError::InvalidRangeResponse(format!(
-                "inserted range {offset}..{end} exceeds total length {}",
-                self.total_len
-            )));
-        }
+        let _ = validate_range_bounds(self.total_len, 0, bytes.len())?;
+        self.counters
+            .reserve_fetch(bytes.len(), self.config.max_total_fetch_bytes)?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| WasmError::InvalidConfig("sparse range cache lock poisoned".into()))?;
+        self.store_span_into_cache(&mut cache, 0, bytes);
+        Ok(())
+    }
+
+    /// Record a fetched HTTP Range response into the block-LRU cache.
+    pub fn insert_fetched_range(&self, offset: u64, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
-            return Ok(());
+            return Err(WasmError::InvalidRangeResponse(
+                "empty HTTP Range response cannot satisfy a pending range request".to_string(),
+            ));
+        }
+        if bytes.len() > self.config.max_range_bytes {
+            return Err(WasmError::RangeTooLarge {
+                requested: bytes.len(),
+                max_range_bytes: self.config.max_range_bytes,
+            });
+        }
+        let _ = validate_range_bounds(self.total_len, offset, bytes.len())?;
+
+        let expected = self
+            .awaiting_range
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .or_else(|| self.pending_miss.lock().ok().and_then(|g| *g));
+        if let Some((expected_off, expected_len)) = expected {
+            if offset != expected_off || bytes.len() != expected_len {
+                return Err(WasmError::InvalidRangeResponse(format!(
+                    "received range {offset}..{} ({} bytes), expected {expected_off}..{} ({expected_len} bytes)",
+                    offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+                    bytes.len(),
+                    expected_off.saturating_add(u64::try_from(expected_len).unwrap_or(u64::MAX)),
+                )));
+            }
         }
 
         self.counters
             .reserve_fetch(bytes.len(), self.config.max_total_fetch_bytes)?;
 
-        let mut map = self
-            .segments
+        let mut cache = self
+            .cache
             .lock()
             .map_err(|_| WasmError::InvalidConfig("sparse range cache lock poisoned".into()))?;
-        merge_segment(&mut map, offset, bytes);
+        self.store_span_into_cache(&mut cache, offset, bytes);
+        drop(cache);
+
         if let Ok(mut miss) = self.pending_miss.lock() {
             *miss = None;
+        }
+        if let Ok(mut awaiting) = self.awaiting_range.lock() {
+            *awaiting = None;
         }
         Ok(())
     }
 
-    /// Seed the initial speculative prefix range if `speculative_prefetch_bytes > 0`.
-    pub fn initial_prefetch_span(&self) -> Option<(u64, usize)> {
-        if self.config.speculative_prefetch_bytes == 0 || self.total_len == 0 {
-            return None;
+    fn store_span_into_cache(&self, cache: &mut BlockLruCache, offset: u64, bytes: &[u8]) {
+        let max_prefix = u64::try_from(
+            self.config
+                .speculative_prefetch_bytes
+                .max(self.config.block_size),
+        )
+        .unwrap_or(u64::MAX);
+        let prefix_len = cache.prefix_len();
+        let end = offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if offset == prefix_len && end <= max_prefix {
+            cache.append_prefix(offset, bytes);
         }
-        let total_usize = usize::try_from(self.total_len).unwrap_or(usize::MAX);
-        let budget_usize = usize::try_from(self.config.max_total_fetch_bytes).unwrap_or(usize::MAX);
-        let len = self
-            .config
-            .speculative_prefetch_bytes
-            .min(self.config.max_range_bytes)
-            .min(budget_usize)
-            .min(total_usize);
-        if len == 0 {
-            None
-        } else {
-            Some((0, len))
+
+        let block_size_u64 = u64::try_from(self.config.block_size).unwrap_or(1);
+        let first_block = offset / block_size_u64;
+        let last_block = end.saturating_sub(1) / block_size_u64;
+        let mut stored_whole_block = false;
+        for block_idx in first_block..=last_block {
+            let block_start = block_idx.saturating_mul(block_size_u64);
+            let expected_block_len = usize::try_from(
+                self.total_len
+                    .saturating_sub(block_start)
+                    .min(block_size_u64),
+            )
+            .unwrap_or(0);
+            if expected_block_len == 0 {
+                continue;
+            }
+            let block_end =
+                block_start.saturating_add(u64::try_from(expected_block_len).unwrap_or(u64::MAX));
+            if offset <= block_start && end >= block_end {
+                let rel = usize::try_from(block_start.saturating_sub(offset)).unwrap_or(0);
+                if let Some(slice) = bytes.get(rel..rel.saturating_add(expected_block_len)) {
+                    cache.insert_block(block_idx, Arc::from(slice), self.config.max_cached_blocks);
+                    stored_whole_block = true;
+                }
+            }
+        }
+        if !stored_whole_block {
+            cache.last_exact = Some((offset, Arc::from(bytes)));
         }
     }
 
-    fn plan_miss_fetch(&self, miss_offset: u64, miss_needed: u64) -> Result<(u64, usize)> {
+    /// Compute the next uncached speculative prefix span `(offset, len)` at open time.
+    pub fn initial_prefetch_span(&self) -> Option<(u64, usize)> {
+        let already_cached = self.cache.lock().map_or(0, |c| c.prefix_len());
+        let remaining_budget = self
+            .config
+            .max_total_fetch_bytes
+            .saturating_sub(self.counters.bytes_fetched.load(Ordering::Acquire));
+        let len = compute_initial_prefetch_len(
+            self.total_len,
+            &self.config,
+            already_cached,
+            remaining_budget,
+        );
+        if len == 0 {
+            None
+        } else {
+            if let Ok(mut awaiting) = self.awaiting_range.lock() {
+                *awaiting = Some((already_cached, len));
+            }
+            Some((already_cached, len))
+        }
+    }
+
+    fn plan_block_miss(&self, block_idx: u64, min_needed_bytes: u64) -> Result<(u64, usize)> {
+        let block_size_u64 = u64::try_from(self.config.block_size).unwrap_or(1);
+        let block_start = block_idx.saturating_mul(block_size_u64);
+        let remaining_in_file = self.total_len.saturating_sub(block_start);
+        let block_len_u64 = remaining_in_file.min(block_size_u64);
+        let max_range_u64 = u64::try_from(self.config.max_range_bytes).unwrap_or(u64::MAX);
+
+        let fetched = self.counters.bytes_fetched.load(Ordering::Acquire);
+        let remaining_budget = self.config.max_total_fetch_bytes.saturating_sub(fetched);
+        let hard_min = min_needed_bytes.min(max_range_u64).min(remaining_in_file);
+        if hard_min > remaining_budget {
+            return Err(WasmError::FetchBudgetExceeded {
+                requested: hard_min,
+                fetched,
+                max_total_fetch_bytes: self.config.max_total_fetch_bytes,
+            });
+        }
+
+        let target = if block_len_u64 <= remaining_budget && block_len_u64 <= max_range_u64 {
+            block_len_u64
+        } else {
+            hard_min
+        };
+        let fetch_len = usize::try_from(target)
+            .map_err(|_| WasmError::InvalidConfig("fetch window exceeds usize".to_string()))?;
+        let extra = fetch_len.saturating_sub(usize::try_from(hard_min).unwrap_or(usize::MAX));
+        if extra > 0 {
+            self.counters
+                .prefetched_bytes
+                .fetch_add(u64::try_from(extra).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        Ok((block_start, fetch_len))
+    }
+
+    fn plan_exact_miss(&self, miss_offset: u64, miss_needed: u64) -> Result<(u64, usize)> {
         let remaining_in_file = self.total_len.saturating_sub(miss_offset);
         let max_range_u64 = u64::try_from(self.config.max_range_bytes).unwrap_or(u64::MAX);
         let min_wire = miss_needed.min(max_range_u64).min(remaining_in_file);
-
         let fetched = self.counters.bytes_fetched.load(Ordering::Acquire);
         let remaining_budget = self.config.max_total_fetch_bytes.saturating_sub(fetched);
         if min_wire > remaining_budget {
@@ -444,23 +657,22 @@ impl SparseRangeStorage {
                 max_total_fetch_bytes: self.config.max_total_fetch_bytes,
             });
         }
-
-        let target_window = u64::try_from(self.config.speculative_prefetch_bytes)
-            .unwrap_or(u64::MAX)
-            .max(min_wire)
-            .min(max_range_u64)
-            .min(remaining_in_file)
-            .min(remaining_budget);
-
-        let fetch_len = usize::try_from(target_window)
+        let fetch_len = usize::try_from(min_wire)
             .map_err(|_| WasmError::InvalidConfig("fetch window exceeds usize".to_string()))?;
-        let extra = fetch_len.saturating_sub(usize::try_from(min_wire).unwrap_or(usize::MAX));
-        if extra > 0 {
-            self.counters
-                .prefetched_bytes
-                .fetch_add(u64::try_from(extra).unwrap_or(u64::MAX), Ordering::Relaxed);
-        }
         Ok((miss_offset, fetch_len))
+    }
+
+    fn record_miss_and_err(&self, fetch_off: u64, fetch_len: usize) -> H5Error {
+        if let Ok(mut pending) = self.pending_miss.lock() {
+            if pending.is_none() {
+                *pending = Some((fetch_off, fetch_len));
+            }
+        }
+        let end = fetch_off.saturating_add(u64::try_from(fetch_len).unwrap_or(u64::MAX));
+        H5Error::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("missing byte range {fetch_off}..{end}"),
+        ))
     }
 }
 
@@ -470,151 +682,121 @@ impl Storage for SparseRangeStorage {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> H5Result<StorageBuffer> {
-        let end = check_bounds(self.total_len, offset, len)?;
+        let end = check_h5_bounds(self.total_len, offset, len)?;
         if len == 0 {
             return Ok(StorageBuffer::from_vec(Vec::new()));
         }
 
-        let map = self
-            .segments
+        let block_size_u64 = u64::try_from(self.config.block_size).unwrap_or(1);
+        let first_block = offset / block_size_u64;
+        let last_block = (end - 1) / block_size_u64;
+        let blocks_needed =
+            usize::try_from(last_block.saturating_sub(first_block).saturating_add(1))
+                .unwrap_or(usize::MAX);
+
+        let mut cache = self
+            .cache
             .lock()
             .map_err(|_| H5Error::InvalidData("sparse range cache lock poisoned".to_string()))?;
-        match try_read_from_segments(&map, offset, end, len) {
-            SegmentLookup::Hit(buf) => {
+
+        if end <= cache.prefix_len() {
+            let prefix_arc = cache.get_prefix_arc();
+            let start = usize::try_from(offset).map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
+            self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(StorageBuffer::from_shared(prefix_arc, start, len)?);
+        }
+
+        if let Some((exact_off, exact_buf)) = &cache.last_exact {
+            let exact_end = exact_off.saturating_add(u64::try_from(exact_buf.len()).unwrap_or(0));
+            if offset >= *exact_off && end <= exact_end {
+                let start = usize::try_from(offset.saturating_sub(*exact_off))
+                    .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
+                let hit = Arc::clone(exact_buf);
                 self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                Ok(StorageBuffer::from_vec(buf))
-            }
-            SegmentLookup::Miss {
-                miss_offset,
-                miss_needed,
-            } => {
-                drop(map);
-                self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
-                match self.plan_miss_fetch(miss_offset, miss_needed) {
-                    Ok((fetch_off, fetch_len)) => {
-                        if let Ok(mut pending) = self.pending_miss.lock() {
-                            if pending.is_none() {
-                                *pending = Some((fetch_off, fetch_len));
-                            }
-                        }
-                        Err(H5Error::Io(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            format!(
-                                "missing byte range {fetch_off}..{}",
-                                fetch_off + fetch_len as u64
-                            ),
-                        )))
-                    }
-                    Err(err) => Err(map_wasm_err_to_h5(err, &self.last_error)),
-                }
+                return Ok(StorageBuffer::from_shared(hit, start, len)?);
             }
         }
+
+        if blocks_needed > self.config.max_cached_blocks {
+            drop(cache);
+            self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
+            let err = WasmError::InvalidConfig(format!(
+                "range of {len} bytes spans {blocks_needed} blocks, exceeding max_cached_blocks ({})",
+                self.config.max_cached_blocks
+            ));
+            return Err(map_wasm_err_to_h5(err, &self.last_error));
+        }
+
+        for block_idx in first_block..=last_block {
+            if !cache.contains_block(block_idx) {
+                drop(cache);
+                self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
+                let block_start = block_idx.saturating_mul(block_size_u64);
+                let req_start = offset.max(block_start);
+                let req_end = end.min(block_start.saturating_add(block_size_u64));
+                let min_needed = req_end.saturating_sub(req_start);
+                let planned = match self.plan_block_miss(block_idx, min_needed) {
+                    Ok((off, planned_len))
+                        if u64::try_from(planned_len).unwrap_or(0)
+                            == self
+                                .total_len
+                                .saturating_sub(block_start)
+                                .min(block_size_u64) =>
+                    {
+                        Ok((off, planned_len))
+                    }
+                    Ok(_) => self.plan_exact_miss(req_start, min_needed),
+                    Err(err) => Err(err),
+                };
+                return match planned {
+                    Ok((fetch_off, fetch_len)) => {
+                        Err(self.record_miss_and_err(fetch_off, fetch_len))
+                    }
+                    Err(err) => Err(map_wasm_err_to_h5(err, &self.last_error)),
+                };
+            }
+        }
+
+        if first_block == last_block {
+            if let Some(block) = cache.get_block(first_block) {
+                let block_start = first_block.saturating_mul(block_size_u64);
+                let start = usize::try_from(offset.saturating_sub(block_start))
+                    .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
+                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(StorageBuffer::from_shared(block, start, len)?);
+            }
+        }
+
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|err| {
+            H5Error::ResourceLimit(format!("range allocation failed for {len} bytes: {err}"))
+        })?;
+        for block_idx in first_block..=last_block {
+            let Some(block) = cache.get_block(block_idx) else {
+                drop(cache);
+                return Err(H5Error::OffsetOutOfBounds(offset));
+            };
+            let block_start = block_idx.saturating_mul(block_size_u64);
+            let copy_start = offset.max(block_start);
+            let copy_end = end.min(block_start.saturating_add(block_size_u64));
+            let rel = usize::try_from(copy_start.saturating_sub(block_start))
+                .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
+            let copy_len = usize::try_from(copy_end.saturating_sub(copy_start))
+                .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
+            let Some(slice) = block.get(rel..rel.saturating_add(copy_len)) else {
+                return Err(H5Error::UnexpectedEof {
+                    offset: copy_start,
+                    needed: u64::try_from(copy_len).unwrap_or(u64::MAX),
+                    available: u64::try_from(block.len().saturating_sub(rel)).unwrap_or(0),
+                });
+            };
+            out.extend_from_slice(slice);
+        }
+        self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(StorageBuffer::from_vec(out))
     }
 
     fn storage_kind(&self) -> &'static str {
         "wasm_sparse_range"
     }
-}
-
-enum SegmentLookup {
-    Hit(Vec<u8>),
-    Miss { miss_offset: u64, miss_needed: u64 },
-}
-
-fn try_read_from_segments(
-    segments: &BTreeMap<u64, Vec<u8>>,
-    offset: u64,
-    end: u64,
-    len: usize,
-) -> SegmentLookup {
-    let mut out = Vec::with_capacity(len);
-    let mut cursor = offset;
-
-    for (&seg_start, seg_bytes) in segments
-        .range(..=offset)
-        .rev()
-        .take(1)
-        .chain(segments.range(offset.saturating_add(1)..))
-    {
-        if cursor >= end {
-            break;
-        }
-        let seg_end = seg_start.saturating_add(u64::try_from(seg_bytes.len()).unwrap_or(u64::MAX));
-        if seg_end <= cursor {
-            continue;
-        }
-        if seg_start > cursor {
-            return SegmentLookup::Miss {
-                miss_offset: cursor,
-                miss_needed: seg_start.min(end).saturating_sub(cursor),
-            };
-        }
-        let local_start = usize::try_from(cursor.saturating_sub(seg_start)).unwrap_or(usize::MAX);
-        let copy_end = seg_end.min(end);
-        let copy_len = usize::try_from(copy_end.saturating_sub(cursor)).unwrap_or(0);
-        if let Some(slice) = seg_bytes.get(local_start..local_start.saturating_add(copy_len)) {
-            out.extend_from_slice(slice);
-            cursor = copy_end;
-        } else {
-            return SegmentLookup::Miss {
-                miss_offset: cursor,
-                miss_needed: end.saturating_sub(cursor),
-            };
-        }
-    }
-
-    if cursor < end {
-        SegmentLookup::Miss {
-            miss_offset: cursor,
-            miss_needed: end.saturating_sub(cursor),
-        }
-    } else {
-        SegmentLookup::Hit(out)
-    }
-}
-
-fn merge_segment(segments: &mut BTreeMap<u64, Vec<u8>>, new_start: u64, new_bytes: &[u8]) {
-    if new_bytes.is_empty() {
-        return;
-    }
-    let new_end = new_start.saturating_add(u64::try_from(new_bytes.len()).unwrap_or(u64::MAX));
-
-    let mut merged_start = new_start;
-    let mut merged_end = new_end;
-    let mut overlapping_keys = Vec::new();
-
-    if let Some((&prev_start, prev_bytes)) = segments.range(..=new_start).next_back() {
-        let prev_end =
-            prev_start.saturating_add(u64::try_from(prev_bytes.len()).unwrap_or(u64::MAX));
-        if prev_end >= new_start {
-            merged_start = prev_start;
-            merged_end = merged_end.max(prev_end);
-            overlapping_keys.push(prev_start);
-        }
-    }
-
-    for (&seg_start, seg_bytes) in segments.range(new_start.saturating_add(1)..) {
-        if seg_start > merged_end {
-            break;
-        }
-        let seg_end = seg_start.saturating_add(u64::try_from(seg_bytes.len()).unwrap_or(u64::MAX));
-        merged_end = merged_end.max(seg_end);
-        overlapping_keys.push(seg_start);
-    }
-
-    let merged_len = usize::try_from(merged_end.saturating_sub(merged_start)).unwrap_or(0);
-    let mut merged = vec![0u8; merged_len];
-    for key in &overlapping_keys {
-        if let Some(old) = segments.remove(key) {
-            let rel = usize::try_from(key.saturating_sub(merged_start)).unwrap_or(0);
-            if let Some(dst) = merged.get_mut(rel..rel.saturating_add(old.len())) {
-                dst.copy_from_slice(&old);
-            }
-        }
-    }
-    let rel_new = usize::try_from(new_start.saturating_sub(merged_start)).unwrap_or(0);
-    if let Some(dst) = merged.get_mut(rel_new..rel_new.saturating_add(new_bytes.len())) {
-        dst.copy_from_slice(new_bytes);
-    }
-    segments.insert(merged_start, merged);
 }

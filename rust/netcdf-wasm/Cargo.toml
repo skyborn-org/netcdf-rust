@@ -44,10 +44,6 @@ thiserror = "2"
 [dev-dependencies]
 netcdf-writer = { path = "../netcdf-writer", default-features = false, features = ["netcdf4"] }
 
-[features]
-default = ["netcdf4"]
-netcdf4 = []
-
 [profile.fast-test]
 inherits = "dev"
 opt-level = 0

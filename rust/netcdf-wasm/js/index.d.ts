@@ -77,7 +77,6 @@ export interface DatasetSummary {
   format: "classic" | "cdf2" | "cdf5" | "netcdf4" | "netcdf4_classic";
   total_len: number;
   root: WasmGroup;
-  variables: WasmVariable[];
   stats: RangeBudgetStats;
 }
 

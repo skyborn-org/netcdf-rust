@@ -21,7 +21,23 @@ struct SessionSlot {
     pending_offset: u64,
     pending_len: usize,
     result_buf: Vec<u8>,
-    binary_buf: Vec<u8>,
+    #[cfg(target_endian = "little")]
+    binary_f64: Vec<f64>,
+    #[cfg(not(target_endian = "little"))]
+    binary_le: Vec<u8>,
+}
+
+impl SessionSlot {
+    fn record_need_range(&mut self, offset: u64, len: usize) -> i32 {
+        self.pending_offset = offset;
+        self.pending_len = len;
+        STATUS_NEED_RANGE
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_offset = 0;
+        self.pending_len = 0;
+    }
 }
 
 struct AbiRegistry {
@@ -54,19 +70,30 @@ fn registry() -> &'static Mutex<AbiRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(AbiRegistry::new()))
 }
 
-unsafe fn read_utf8_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a str> {
-    if len == 0 {
-        return Ok("");
+fn with_session_mut(handle: u32, f: impl FnOnce(&mut SessionSlot) -> Result<i32>) -> i32 {
+    let Ok(mut guard) = registry().lock() else {
+        return STATUS_ERROR;
+    };
+    guard.clear_error();
+    let res = match guard.sessions.get_mut(&handle) {
+        Some(slot) => f(slot),
+        None => Err(WasmError::InvalidConfig(format!(
+            "unknown session handle {handle}"
+        ))),
+    };
+    match res {
+        Ok(code) => code,
+        Err(err) => {
+            guard.set_error(err.to_string());
+            STATUS_ERROR
+        }
     }
-    if ptr.is_null() {
-        return Err(WasmError::InvalidConfig(
-            "null pointer passed with non-zero length".to_string(),
-        ));
-    }
-    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes inside WASM linear memory.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    std::str::from_utf8(bytes)
-        .map_err(|err| WasmError::InvalidConfig(format!("invalid UTF-8 payload: {err}")))
+}
+
+fn read_session_field<T: Copy>(handle: u32, default: T, f: impl FnOnce(&SessionSlot) -> T) -> T {
+    registry().lock().ok().map_or(default, |guard| {
+        guard.sessions.get(&handle).map_or(default, f)
+    })
 }
 
 unsafe fn read_byte_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8]> {
@@ -80,6 +107,13 @@ unsafe fn read_byte_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8]> {
     }
     // SAFETY: Caller guarantees `ptr` is valid for `len` bytes inside WASM linear memory.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn read_utf8_slice<'a>(ptr: *const u8, len: usize) -> Result<&'a str> {
+    // SAFETY: Caller satisfies `read_byte_slice` preconditions for `ptr..ptr+len`.
+    let bytes = unsafe { read_byte_slice(ptr, len)? };
+    std::str::from_utf8(bytes)
+        .map_err(|err| WasmError::InvalidConfig(format!("invalid UTF-8 payload: {err}")))
 }
 
 /// Allocate `len` bytes inside WASM linear memory for host-to-guest writes.
@@ -179,7 +213,10 @@ pub unsafe extern "C" fn netcdf_wasm_session_new(
             pending_offset: 0,
             pending_len: 0,
             result_buf: Vec::new(),
-            binary_buf: Vec::new(),
+            #[cfg(target_endian = "little")]
+            binary_f64: Vec::new(),
+            #[cfg(not(target_endian = "little"))]
+            binary_le: Vec::new(),
         },
     );
     handle
@@ -193,6 +230,32 @@ pub extern "C" fn netcdf_wasm_session_free(handle: u32) {
     }
 }
 
+/// Seed an initial prefix starting at byte `0` (e.g., returned by length probing).
+///
+/// # Safety
+/// When `data_len > 0`, `data_ptr` must reference `data_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn netcdf_wasm_seed_prefix(
+    handle: u32,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    // SAFETY: Caller satisfies byte buffer invariants documented on `netcdf_wasm_seed_prefix`.
+    let bytes = match unsafe { read_byte_slice(data_ptr, data_len) } {
+        Ok(b) => b,
+        Err(err) => {
+            if let Ok(mut guard) = registry().lock() {
+                guard.set_error(err.to_string());
+            }
+            return STATUS_ERROR;
+        }
+    };
+    with_session_mut(handle, |slot| {
+        slot.session.seed_prefix(bytes)?;
+        Ok(STATUS_OK)
+    })
+}
+
 /// Feed fetched HTTP Range bytes into a session (`0` = ok, `-1` = error).
 ///
 /// # Safety
@@ -204,121 +267,60 @@ pub unsafe extern "C" fn netcdf_wasm_feed_range(
     data_ptr: *const u8,
     data_len: usize,
 ) -> i32 {
-    let Ok(mut guard) = registry().lock() else {
-        return STATUS_ERROR;
-    };
-    guard.clear_error();
     // SAFETY: Caller satisfies byte buffer invariants documented on `netcdf_wasm_feed_range`.
     let bytes = match unsafe { read_byte_slice(data_ptr, data_len) } {
         Ok(b) => b,
         Err(err) => {
-            guard.set_error(err.to_string());
+            if let Ok(mut guard) = registry().lock() {
+                guard.set_error(err.to_string());
+            }
             return STATUS_ERROR;
         }
     };
-    let res = match guard.sessions.get(&handle) {
-        Some(slot) => slot.session.feed_range(offset, bytes),
-        None => Err(WasmError::InvalidConfig(format!(
-            "unknown session handle {handle}"
-        ))),
-    };
-    match res {
-        Ok(()) => STATUS_OK,
-        Err(err) => {
-            guard.set_error(err.to_string());
-            STATUS_ERROR
-        }
-    }
+    with_session_mut(handle, |slot| {
+        slot.session.feed_range(offset, bytes)?;
+        Ok(STATUS_OK)
+    })
 }
 
 /// Advance opening the remote dataset (`0` = ready, `1` = need range, `-1` = error).
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_step_open(handle: u32) -> i32 {
-    let Ok(mut guard) = registry().lock() else {
-        return STATUS_ERROR;
-    };
-    guard.clear_error();
-    let res = match guard.sessions.get_mut(&handle) {
-        Some(slot) => match slot.session.step_open() {
-            Ok(SessionStep::Ready(())) => {
-                slot.pending_offset = 0;
-                slot.pending_len = 0;
-                Ok(STATUS_OK)
-            }
-            Ok(SessionStep::NeedRange { offset, len }) => {
-                slot.pending_offset = offset;
-                slot.pending_len = len;
-                Ok(STATUS_NEED_RANGE)
-            }
-            Err(err) => Err(err),
-        },
-        None => Err(WasmError::InvalidConfig(format!(
-            "unknown session handle {handle}"
-        ))),
-    };
-    match res {
-        Ok(code) => code,
-        Err(err) => {
-            guard.set_error(err.to_string());
-            STATUS_ERROR
+    with_session_mut(handle, |slot| match slot.session.step_open()? {
+        SessionStep::Ready(()) => {
+            slot.clear_pending();
+            Ok(STATUS_OK)
         }
-    }
+        SessionStep::NeedRange { offset, len } => Ok(slot.record_need_range(offset, len)),
+    })
 }
 
 /// Pending byte offset when `step_*` returned `1` (`STATUS_NEED_RANGE`).
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_pending_offset(handle: u32) -> u64 {
-    registry().lock().ok().map_or(0, |guard| {
-        guard
-            .sessions
-            .get(&handle)
-            .map_or(0, |slot| slot.pending_offset)
-    })
+    read_session_field(handle, 0, |slot| slot.pending_offset)
 }
 
 /// Pending byte length when `step_*` returned `1` (`STATUS_NEED_RANGE`).
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_pending_len(handle: u32) -> usize {
-    registry().lock().ok().map_or(0, |guard| {
-        guard
-            .sessions
-            .get(&handle)
-            .map_or(0, |slot| slot.pending_len)
-    })
+    read_session_field(handle, 0, |slot| slot.pending_len)
 }
 
 /// Serialize the dataset summary to JSON in the session's result buffer (`0` = ok, `-1` = error).
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_summary_json(handle: u32) -> i32 {
-    let Ok(mut guard) = registry().lock() else {
-        return STATUS_ERROR;
-    };
-    guard.clear_error();
-    let res = match guard.sessions.get_mut(&handle) {
-        Some(slot) => slot
-            .session
-            .summary()
-            .and_then(|summary| serde_json::to_vec(&summary).map_err(WasmError::from))
-            .map(|json_bytes| {
-                slot.result_buf = json_bytes;
-            }),
-        None => Err(WasmError::InvalidConfig(format!(
-            "unknown session handle {handle}"
-        ))),
-    };
-    match res {
-        Ok(()) => STATUS_OK,
-        Err(err) => {
-            guard.set_error(err.to_string());
-            STATUS_ERROR
-        }
-    }
+    with_session_mut(handle, |slot| {
+        let summary = slot.session.summary()?;
+        slot.result_buf = serde_json::to_vec(&summary)?;
+        Ok(STATUS_OK)
+    })
 }
 
 /// Advance reading a variable slice (`0` = ready, `1` = need range, `-1` = error).
 ///
 /// On `0`, the session's result buffer holds JSON metadata and its binary buffer
-/// holds contiguous little-endian `f64` element bytes.
+/// holds contiguous little-endian `f64` element bytes (zero-copy on little-endian targets).
 ///
 /// # Safety
 /// When `req_json_len > 0`, `req_json_ptr` must reference `req_json_len` readable UTF-8 bytes.
@@ -328,132 +330,97 @@ pub unsafe extern "C" fn netcdf_wasm_step_read_slice(
     req_json_ptr: *const u8,
     req_json_len: usize,
 ) -> i32 {
-    let Ok(mut guard) = registry().lock() else {
-        return STATUS_ERROR;
-    };
-    guard.clear_error();
     // SAFETY: Caller satisfies UTF-8 buffer invariants documented on `netcdf_wasm_step_read_slice`.
     let req: WasmSliceRequest = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) }
         .and_then(|raw| serde_json::from_str(raw).map_err(WasmError::from))
     {
         Ok(r) => r,
         Err(err) => {
-            guard.set_error(err.to_string());
+            if let Ok(mut guard) = registry().lock() {
+                guard.set_error(err.to_string());
+            }
             return STATUS_ERROR;
         }
     };
-    let res = match guard.sessions.get_mut(&handle) {
-        Some(slot) => match slot.session.step_read_slice(&req) {
-            Ok(SessionStep::Ready(data)) => {
-                slot.pending_offset = 0;
-                slot.pending_len = 0;
-                match serde_json::to_vec(&data.to_meta_json()) {
-                    Ok(meta_bytes) => {
-                        slot.result_buf = meta_bytes;
-                        slot.binary_buf = data.to_f64_le_bytes();
-                        Ok(STATUS_OK)
-                    }
-                    Err(err) => Err(WasmError::from(err)),
-                }
+    with_session_mut(handle, |slot| match slot.session.step_read_slice(&req)? {
+        SessionStep::Ready(data) => {
+            slot.clear_pending();
+            slot.result_buf = serde_json::to_vec(&data.to_meta_json())?;
+            #[cfg(target_endian = "little")]
+            {
+                slot.binary_f64 = data.values;
             }
-            Ok(SessionStep::NeedRange { offset, len }) => {
-                slot.pending_offset = offset;
-                slot.pending_len = len;
-                Ok(STATUS_NEED_RANGE)
+            #[cfg(not(target_endian = "little"))]
+            {
+                slot.binary_le = data.to_f64_le_bytes();
             }
-            Err(err) => Err(err),
-        },
-        None => Err(WasmError::InvalidConfig(format!(
-            "unknown session handle {handle}"
-        ))),
-    };
-    match res {
-        Ok(code) => code,
-        Err(err) => {
-            guard.set_error(err.to_string());
-            STATUS_ERROR
+            Ok(STATUS_OK)
         }
-    }
+        SessionStep::NeedRange { offset, len } => Ok(slot.record_need_range(offset, len)),
+    })
 }
 
 /// Serialize current HTTP Range budget statistics into the session's result buffer.
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_stats_json(handle: u32) -> i32 {
-    let Ok(mut guard) = registry().lock() else {
-        return STATUS_ERROR;
-    };
-    guard.clear_error();
-    let res = match guard.sessions.get_mut(&handle) {
-        Some(slot) => serde_json::to_vec(&slot.session.stats())
-            .map_err(WasmError::from)
-            .map(|bytes| {
-                slot.result_buf = bytes;
-            }),
-        None => Err(WasmError::InvalidConfig(format!(
-            "unknown session handle {handle}"
-        ))),
-    };
-    match res {
-        Ok(()) => STATUS_OK,
-        Err(err) => {
-            guard.set_error(err.to_string());
-            STATUS_ERROR
-        }
-    }
+    with_session_mut(handle, |slot| {
+        slot.result_buf = serde_json::to_vec(&slot.session.stats())?;
+        Ok(STATUS_OK)
+    })
 }
 
 /// Pointer to the session's UTF-8 JSON result buffer.
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_result_ptr(handle: u32) -> *const u8 {
-    registry().lock().ok().map_or(std::ptr::null(), |guard| {
-        guard
-            .sessions
-            .get(&handle)
-            .map_or(std::ptr::null(), |slot| {
-                if slot.result_buf.is_empty() {
-                    std::ptr::null()
-                } else {
-                    slot.result_buf.as_ptr()
-                }
-            })
+    read_session_field(handle, std::ptr::null(), |slot| {
+        if slot.result_buf.is_empty() {
+            std::ptr::null()
+        } else {
+            slot.result_buf.as_ptr()
+        }
     })
 }
 
 /// Byte length of the session's UTF-8 JSON result buffer.
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_result_len(handle: u32) -> usize {
-    registry().lock().ok().map_or(0, |guard| {
-        guard
-            .sessions
-            .get(&handle)
-            .map_or(0, |slot| slot.result_buf.len())
-    })
+    read_session_field(handle, 0, |slot| slot.result_buf.len())
 }
 
 /// Pointer to the session's little-endian `f64` binary slice buffer.
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_binary_ptr(handle: u32) -> *const u8 {
-    registry().lock().ok().map_or(std::ptr::null(), |guard| {
-        guard
-            .sessions
-            .get(&handle)
-            .map_or(std::ptr::null(), |slot| {
-                if slot.binary_buf.is_empty() {
-                    std::ptr::null()
-                } else {
-                    slot.binary_buf.as_ptr()
-                }
-            })
+    read_session_field(handle, std::ptr::null(), |slot| {
+        #[cfg(target_endian = "little")]
+        {
+            if slot.binary_f64.is_empty() {
+                std::ptr::null()
+            } else {
+                slot.binary_f64.as_ptr().cast::<u8>()
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            if slot.binary_le.is_empty() {
+                std::ptr::null()
+            } else {
+                slot.binary_le.as_ptr()
+            }
+        }
     })
 }
 
 /// Byte length of the session's little-endian `f64` binary slice buffer.
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_binary_len(handle: u32) -> usize {
-    registry().lock().ok().map_or(0, |guard| {
-        guard
-            .sessions
-            .get(&handle)
-            .map_or(0, |slot| slot.binary_buf.len())
+    read_session_field(handle, 0, |slot| {
+        #[cfg(target_endian = "little")]
+        {
+            slot.binary_f64.len().saturating_mul(8)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            slot.binary_le.len()
+        }
     })
 }
