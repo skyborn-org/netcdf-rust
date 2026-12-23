@@ -24,8 +24,12 @@ NETCDF_RUST_EXTERNAL_VALIDATION=1 NETCDF_RUST_VALIDATOR_PYTHON=python3 \
   round-trip checks (skipped gracefully when tools are absent; non-zero exits
   fail hard).
 
-The `.github/workflows/external-oracle.yml` workflow runs this matrix on a
-weekly schedule and via manual `workflow_dispatch`.
+The `.github/workflows/external-oracle.yml` workflow runs this matrix across
+ABI-paired `HDF5 1.8 / 1.10 / 1.12 / 1.14` and `netcdf-c 4.4 / 4.7 / 4.9`
+environments alongside `tools/validate_archival_oracle.py` on a weekly schedule
+and via manual `workflow_dispatch`. See [Writer Compatibility & Maturity
+Matrix](writer_maturity_matrix.md) for the archival tier classification and
+dual-validation soak protocol.
 
 ## Cross-mode reader consistency
 

@@ -54,15 +54,15 @@
 <a id="highlights"></a>
 ## Highlights
 
-- **Zero C runtime dependencies & PEP 561 typed**: Self-contained prebuilt wheels (`~5.61 MiB` `[profile.dist]` wheel) for **Linux (`manylinux2014 x86_64 / aarch64`)**, **macOS (`arm64 / x86_64`)**, and **Windows (`win_amd64`)** across **Python `3.10–3.15` and free-threaded `3.14t`**. Requires only `numpy` and `xarray`, ships `py.typed` and `_netcdfrust_rs.pyi` stubs, and passes `ldd` / `otool -L` zero-C checks via `netcdfrust.doctor()`.
-- **Lazy imports & GIL-free parallel I/O**: `import netcdfrust`, `import netcdfx`, `netcdf-rust --version`, and `netcdfx --version` do not import NumPy or xarray. Heavy reads release the Python GIL and decode HDF5 chunks concurrently via Rayon without `libhdf5` global mutex serialization, supporting `auto`, `file` (`pread`/`seek_read`), `mmap`, `block_cache`, and zero-copy in-memory `bytes` storage modes.
-- **Full format & pure-Rust codec stack**: Reads and writes Classic `CDF-1`, `CDF-2` (64-bit offset), `CDF-5` (64-bit data), `NETCDF4`, and `NETCDF4_CLASSIC` with pure-Rust `Deflate`, `Shuffle`, `Fletcher32`, `Zstd`, `LZ4`, `Blosc1`/`Blosc2`, `Bitshuffle`, `BZip2`, `SZIP`/CCSDS, `N-Bit`, and `ScaleOffset` codecs, plus `BitGroom` / `GranularBitRound` / `BitRound` quantization and cloud-optimized paged file-space allocation.
-- **Drop-in `xarray`, `DataTree` & `netCDF4` compatibility**: Registers `engine="netcdf-rust"` (aliases `"netcdfrust"`, `"netcdfx"`) via `xarray.backends` entrypoints alongside `open_mfdataset`, `open_datatree`, `open_mfdatatree` (with optional coalesced Dask HLG fusion), and a `netCDF4`-style `compat` API (`Dataset`, `Group`, `MFDataset`, `createCompoundType`, `createEnumType`, `createVLType`, `num2date`/`date2num`, `chartostring`/`stringtoarr`).
-- **Zero-copy Arrow, Parquet/GeoParquet, Polars, DuckDB & DLPack**: Streams bounded-memory Arrow C Stream / C Data capsules (`to_arrow_stream`, `to_arrow_table`), atomic Parquet / GeoParquet exports (`to_parquet`), `polars.DataFrame` ingestion (`to_polars`), zero-copy SQL views (`register_duckdb`), and DLPack v1.0 / PEP 3118 CPU tensors (`read_tensor`, `read_dlpack`, `to_dlpack_capsule`).
-- **Cloud range reads, VirtualiZarr v2, Kerchunk & Icechunk**: Streams over `http://`, `https://`, `s3://`, `gs://`, `az://`, `obstore`, `fsspec`, and custom `read_range` adapters (`open_remote`, `RemoteRangeConfig`). Extracts metadata-only manifests without reading payloads via `chunk_manifest`, `to_kerchunk_refs`, `scan_manifests_parallel`, `NetcdfRustVirtualiZarrParser`, `build_zarr_v3_codecs`, and `commit_to_icechunk`.
+- **Zero C runtime dependencies & PEP 561 typed**: Self-contained prebuilt wheels (`~5.52 MiB` `[profile.dist]` wheel) for **Linux (`manylinux2014 x86_64 / aarch64`)**, **macOS (`arm64 / x86_64`)**, and **Windows (`win_amd64`)** across **Python `3.10–3.15` and free-threaded `3.14t`**. Requires only `numpy` and `xarray`, ships `py.typed` and `_netcdfrust_rs.pyi` stubs, and passes `ldd` / `otool -L` zero-C checks via `netcdfrust.doctor()`.
+- **Lazy imports & GIL-free parallel I/O**: `import netcdfrust`, `import netcdfx`, `netcdf-rust --version`, and `netcdfx --version` do not import NumPy or xarray. Heavy reads release the Python GIL and decode HDF5 chunks concurrently via Rayon without `libhdf5` global mutex serialization, supporting `auto`, `file` (`pread`/`seek_read`), `mmap`, `block_cache`, Linux `io_uring` `SolidState` async chunk prefetch, and zero-copy in-memory `bytes` storage modes.
+- **Full format, archival profile & pure-Rust codec stack**: Reads and writes Classic `CDF-1`, `CDF-2` (64-bit offset), `CDF-5` (64-bit data), `NETCDF4`, and `NETCDF4_CLASSIC` (including the deterministic `archival_nc4_classic` profile with `atomic=True` and `verify_on_close=True`) with pure-Rust `Deflate`, `Shuffle`, `Fletcher32`, `Zstd`, `LZ4`, `Blosc1`/`Blosc2`, `Bitshuffle`, `BZip2`, `SZIP`/CCSDS, `N-Bit`, and `ScaleOffset` codecs, plus `BitGroom` / `GranularBitRound` / `BitRound` quantization and cloud-optimized paged file-space allocation.
+- **Drop-in `xarray`, `DataTree`, `netCDF4` & `h5py` compatibility**: Registers `engine="netcdf-rust"` (aliases `"netcdfrust"`, `"netcdfx"`) via `xarray.backends` entrypoints alongside `open_mfdataset`, `open_datatree`, `open_mfdatatree` (with optional coalesced Dask HLG fusion), a `netCDF4`-style `compat` API (`Dataset`, `Group`, `MFDataset`, `createCompoundType`, `createEnumType`, `createVLType`, `num2date`/`date2num`, `chartostring`/`stringtoarr`), and a pure-Rust `compat.h5py` adapter.
+- **Zero-copy Arrow, Parquet/GeoParquet, Polars, DuckDB & DLPack**: Streams bounded-memory Arrow C Stream / C Data capsules (`to_arrow_stream`, `to_arrow_table`), chunk-pruning sparse extraction (`extract_points`, `extract_trajectory`, `extract_mask`), atomic Parquet / GeoParquet exports (`to_parquet`), `polars.DataFrame` ingestion (`to_polars`), zero-copy SQL views (`register_duckdb`), and DLPack v1.0 / PEP 3118 CPU & CUDA chunk-DMA staging (`read_tensor`, `read_dlpack`, `plan_chunk_dma`, `to_dlpack_capsule`).
+- **Cloud range reads, VirtualiZarr v2, Kerchunk & Icechunk**: Streams over `http://`, `https://`, `s3://`, `gs://`, `az://`, `obstore`, `fsspec`, and custom `read_range` adapters (`open_remote`, `RemoteRangeConfig`), plus standalone `netcdf-wasm` browser HTTP Range inspection. Extracts metadata-only manifests without reading payloads via `chunk_manifest`, `to_kerchunk_refs`, `scan_manifests_parallel`, `NetcdfRustVirtualiZarrParser`, `to_zarr_manifest_store`, `build_zarr_v3_codecs`, and `commit_to_icechunk`.
 - **Transparent compressed streams & archives**: Opens `.nc.gz`, `.nc.zst`, random-access Zstd Seekable Format, ZIP32/ZIP64 (`STORE` / `DEFLATE`), TAR (`USTAR` / `PAX` / `GNU`), and `.tar.gz`/`.tar.zst` archives directly through magic-byte detection with bounded decompression limits.
-- **Persistent SQLite catalog & scoped resource planner**: Opt-in WAL-mode `NetcdfCatalog` (`build`, `update`, `query`) keeps read-only data directories clean while `resource_budget(...)` scopes `max_mem`, `num_threads`, `auto_stream`, and planner policies across threads and `asyncio` tasks via `contextvars`.
-- **20-command CLI, corruption recovery & hardened security**: Ships pure-Rust `netcdf-rust` CLI (`info`, `stats`, `dump`, `gen`, `diff`, `cf-check`, `validate`, `copy`, `repack`, `cat`, `subset`, `convert`, `rechunk`, `scan`, `recover`, `trace`, `export-parquet`, `catalog`, `capabilities`, `doctor`). Untrusted files are gated by unified `SecurityLimits` with `cargo-fuzz` targets and verified C-oracle parity (`175/175` checks, `max_abs = 0.0`, `nan = 0`, `sha256 = 0`).
+- **Persistent SQLite/Lakehouse catalog & scoped resource planner**: Opt-in WAL-mode `NetcdfCatalog` (`build`, `update`, `query`, `to_stac_collection`, `to_geoparquet`, `to_iceberg`) keeps read-only data directories clean while `resource_budget(...)` scopes `max_mem`, `num_threads`, `auto_stream`, and planner policies across threads and `asyncio` tasks via `contextvars`.
+- **25-command CLI, archival linting & hardened security**: Ships pure-Rust `netcdf-rust` / `netcdfx` CLI (`info`, `stats`, `dump`, `gen`, `diff`, `cf-check`, `validate` with `--archival`, `copy`, `repack`, `optimize`, `cat`, `subset`, `convert`, `rechunk`, `extract`, `ensemble-mean`, `ensemble-diff`, `scan`, `recover`, `trace`, `watch`, `export-parquet`, `catalog`, `capabilities`, `doctor`). Untrusted files are gated by unified `SecurityLimits` with `cargo-fuzz` differential targets, CF-1.8–1.13 / ACDD-1.3 archival linting (`netcdfrust.cflint`), and verified C-oracle parity (`175/175` checks, `max_abs = 0.0`, `nan = 0`, `sha256 = 0`).
 
 ---
 
@@ -90,7 +90,7 @@ Measured on multi-file 4D compressed NetCDF-4 datasets (`float32`, `[profile.dis
 
 **Release artifact & synthetic microbenchmarks** (see [docs/benchmarks.md](docs/benchmarks.md) for `benchmarks/bench_vs_c.py`):
 
-- **Wheel & linkage (`main`, Linux `x86_64`, `[profile.dist]` stripped)**: `~5.61 MiB` `.whl` (`14` built-in filters including pure-Rust `FILTER_ZFP` `32013` and `FILTER_SZ3` `32024`), zero linked C codec/HDF5/NetCDF libraries (`ldd`: 8 system lines only), `import netcdfrust` `44.9 ms` (`50.9 MiB` RSS, zero eager NumPy/xarray imports), `doctor()` `clean=true`.
+- **Wheel & linkage (`main`, Linux `x86_64`, `[profile.dist]` stripped)**: `~5.52 MiB` `.whl` (`14` built-in filters including pure-Rust `FILTER_ZFP` `32013` and `FILTER_SZ3` `32024`), zero linked C codec/HDF5/NetCDF libraries (`ldd`: 8 system lines only), `import netcdfrust` `44.9 ms` (`50.9 MiB` RSS, zero eager NumPy/xarray imports), `doctor()` `clean=true`.
 - **Oracle parity**: `175/175` cross-engine checks passed (`worst_max_abs = 0`, `nan_mask_mismatches = 0`, `sha256_mismatches = 0`).
 - **Synthetic deflated NetCDF-4** (`benchmarks/bench_vs_c.py`, median latency, `workers=4`, `repeats=5`, Linux `x86_64`): `cold_metadata_open` `2.52` vs `249.10 ms` (**`99.0×`**), `compressed_4d_slice` `6.24` vs `264.97 ms` (**`42.5×`**), `concurrent_reads` `42.36` vs `455.03 ms` (**`10.7×`**), `open_mfdataset` `112.94` vs `311.98 ms` (**`2.8×`**).
 
@@ -265,17 +265,22 @@ netcdf-rust dump sample.nc -s -h
 netcdf-rust gen model.cdl -k netCDF-4 -o model.nc
 netcdf-rust diff left.nc right.nc --atol 1e-6 --stats
 netcdf-rust cf-check sample.nc --cf-version 1.12 --format sarif
-netcdf-rust validate sample.nc --strict --check-coord-monotonic
+netcdf-rust validate sample.nc --archival --strict --check-coord-monotonic
 
-# Repack, concatenate, subset, convert, streaming rechunk, scan & recover
+# Repack, optimize, concatenate, subset, extract, ensemble ops, scan & recover
 netcdf-rust copy in.nc -o out.nc -k nc4 -d 4 -s --fletcher32
 netcdf-rust repack in.nc -o packed.nc -k nc4 -c 16,64,64 -d 4 -s --jobs 4
+netcdf-rust optimize in.nc --apply -o optimized.nc
 netcdf-rust cat day1.nc day2.nc -o merged.nc --dim time --append-history
 netcdf-rust subset sample.nc -o sub.nc -v t2m -d time,0,24,1
+netcdf-rust extract sample.nc --points stations.csv -v t2m -o stations.parquet
+netcdf-rust ensemble-mean runs/model_*.nc -o clim.nc
+netcdf-rust ensemble-diff exp.nc ctrl.nc -o anom.nc
 netcdf-rust convert classic.nc -o modern.nc -k nc4 -d 4 -s
 netcdf-rust rechunk in.nc -o out.nc -c 1,128,128 --max-mem 1073741824 -d 4 -s
 netcdf-rust scan suspect.nc --json
 netcdf-rust recover damaged.nc -o salvaged.nc --report damage.json
+netcdf-rust watch sim_swmr.nc --interval 1.0
 
 # Telemetry, Parquet export, SQLite catalog, capabilities & diagnostics
 netcdf-rust trace sample.nc -v t2m --chrome-trace io.jsonl
@@ -330,7 +335,7 @@ netcdf-rust doctor --json
 | **HDF5 VDS & VFDs (`Family`/`Multi`/`Onion`/`Subfiling`)** | **Yes** | Varies | Partial | No |
 | **Zero-copy Arrow C Stream & DLPack v1.0** | **Yes** | No | No | No |
 | **VirtualiZarr v2 / Kerchunk / Icechunk manifests** | **Yes** | External | External | No |
-| **Built-in 20-command CLI & recovery** | **Yes** | Separate C tools | No | No |
+| **Built-in 25-command CLI & recovery** | **Yes** | Separate C tools | No | No |
 | **Untrusted-input `SecurityLimits` & fuzzing** | **Yes** | C library | C library | No |
 
 ---
@@ -341,11 +346,12 @@ netcdf-rust doctor --json
 | Guide | Summary |
 | :--- | :--- |
 | [Documentation Index](docs/index.md) | Overview and quickstart snippets |
-| [Architecture Guide](docs/architecture.md) ([full crate map](ARCHITECTURE.md)) | Layering across 14 Rust crates, storage modes, lazy imports, and security |
+| [Architecture Guide](docs/architecture.md) ([full crate map](ARCHITECTURE.md)) | Layering across 15 Rust crates, storage modes, lazy imports, and security |
 | [Benchmarks vs C-Backed Engines](docs/benchmarks.md) | Methodology, environment, and reproducible `benchmarks/bench_vs_c.py` suite |
 | [Runtime Diagnostics (`doctor`)](docs/doctor.md) | Zero-C linkage checks, CPU/NUMA/cgroup probes, and environment overrides |
-| [External C-Oracle Validation](docs/external-validation.md) | Writer validation against `libnetcdf`/`libhdf5` and cross-mode consistency |
-| [Fuzzing & `SecurityLimits`](docs/fuzzing.md) | Centralized resource bounds and `cargo-fuzz` differential targets |
+| [External C-Oracle Validation](docs/external-validation.md) | Multi-version archival oracle validation against `libnetcdf`/`libhdf5` and cross-mode parity |
+| [Writer Compatibility & Maturity Matrix](docs/writer_maturity_matrix.md) | Archival-ready vs Beta write paths and dual-validation soak protocol |
+| [Fuzzing & `SecurityLimits`](docs/fuzzing.md) | Centralized resource bounds and `cargo-fuzz` stateful differential targets |
 | [Security Policy](SECURITY.md) | Vulnerability reporting and trust boundaries |
 | [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [LLM Context](llms.txt) | Development workflow, release notes, and agent-friendly summary |
 
@@ -358,9 +364,9 @@ netcdf-rust doctor --json
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/skyborn-org/netcdf-rust/main/docs/assets/architecture-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/skyborn-org/netcdf-rust/main/docs/assets/architecture.svg" />
-    <img src="https://raw.githubusercontent.com/skyborn-org/netcdf-rust/main/docs/assets/architecture.svg" alt="netcdf-rust zero-C architecture across 14 Rust crates and 21 Python package files" width="100%" />
+    <img src="https://raw.githubusercontent.com/skyborn-org/netcdf-rust/main/docs/assets/architecture.svg" alt="netcdf-rust zero-C architecture across pure-Rust crates and Python package files" width="100%" />
   </picture><br />
-  <sub>14 pure-Rust crates (13 workspace + standalone optional <code>netcdf-c-abi</code>) and 21 Python/typing files with lazy module resolution and zero C library linkage.</sub>
+  <sub>15 pure-Rust crates (13 workspace + standalone optional <code>netcdf-c-abi</code> &amp; <code>netcdf-wasm</code>) with lazy module resolution and zero C library linkage.</sub>
 </p>
 
 ---
