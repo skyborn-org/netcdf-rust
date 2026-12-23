@@ -21,7 +21,7 @@ exclude = ["fuzz", "rust/netcdf-c-abi", "rust/netcdf-wasm"]
 [workspace.package]
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "Apache-2.0"
 authors = ["Qianye Su"]
 repository = "https://github.com/skyborn-org/netcdf-rust"
