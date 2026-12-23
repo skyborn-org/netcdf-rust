@@ -1558,6 +1558,19 @@ fn write_netcdf_dataset<'py>(
         var_encodings,
     };
     let out_path = path.to_string();
+    if write_mode == WriteDatasetMode::Append {
+        if let Ok(mut fh) = std::fs::File::open(&out_path) {
+            use std::io::Read as _;
+            let mut hdr = [0u8; 4];
+            if fh.read_exact(&mut hdr).is_ok()
+                && matches!(&hdr, b"CDF\x01" | b"CDF\x02" | b"CDF\x05")
+            {
+                return Err(PyValueError::new_err(
+                    "incremental mode='a' / append_dim in write_netcdf_dataset requires NetCDF-4 format, got NetCDF-3 Classic/CDF-5",
+                ));
+            }
+        }
+    }
     let var_refs: Vec<WriteVarRef<'_>> = parsed_vars.iter().map(PyWriteVarInput::as_ref).collect();
     let rep = detach_scoped(py, None, move || {
         rs_write_dataset_refs_ext(&out_path, &dims, &var_refs, &ext_dtypes, &opts)

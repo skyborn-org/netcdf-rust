@@ -199,10 +199,15 @@ fn dump_group_cdl<W: Write>(
             }
         }
 
-        let data_vars: Vec<&NcVariable> = vars
-            .into_iter()
-            .filter(|v| include_variable_data(v, &join_path(group_path, &v.name), options))
-            .collect();
+        let suppress_root_data =
+            is_root && options.groups.is_some() && !include_group(group_path, &group.name, options);
+        let data_vars: Vec<&NcVariable> = if suppress_root_data {
+            Vec::new()
+        } else {
+            vars.into_iter()
+                .filter(|v| include_variable_data(v, &join_path(group_path, &v.name), options))
+                .collect()
+        };
         if !data_vars.is_empty() {
             writeln!(out, "{indent}data:")?;
             for var in data_vars {

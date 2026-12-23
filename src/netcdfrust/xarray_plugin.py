@@ -9,7 +9,7 @@ import sys
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -1876,6 +1876,7 @@ def _detect_concat_dim(
     combine: str,
     *,
     group_path: str | None = None,
+    file_indices: Sequence[int] | None = None,
 ) -> str:
     if concat_dim is not None:
         return concat_dim
@@ -1893,7 +1894,8 @@ def _detect_concat_dim(
     if len(varying) == 1:
         return varying[0]
 
-    if group_path is None or group_path.strip("/") == "":
+    rel_group = group_path.strip("/") if group_path is not None else ""
+    if not rel_group:
         time_coords = store.cf_time_coordinates()
         if time_coords and time_coords[0]:
             time_dims = {entry["dimension"] for entry in time_coords[0]}
@@ -1910,6 +1912,53 @@ def _detect_concat_dim(
                 sub_time_dims.add(vdims[0])
         if len(sub_time_dims) == 1:
             return next(iter(sub_time_dims))
+
+    if len(metas) > 1:
+        f_indices = list(file_indices) if file_indices is not None else list(range(len(metas)))
+        vars_by_file = [{v[0]: v for v in m[3]} for m in metas]
+        varying_coords: list[str] = []
+        for vname, vdims, vshape, vdtype, _vattrs, *_extra in metas[0][3]:
+            if len(vdims) != 1 or vdims[0] != vname or len(vshape) != 1:
+                continue
+            coord_len = int(vshape[0])
+            if coord_len == 0:
+                continue
+            if not all(
+                vname in vmap
+                and list(vmap[vname][1]) == [vname]
+                and [int(s) for s in vmap[vname][2]] == [coord_len]
+                and vmap[vname][3] == vdtype
+                for vmap in vars_by_file[1:]
+            ):
+                continue
+            axes_spec = [("s", 0, coord_len, 1)]
+            if rel_group:
+                ref_vals = np.asarray(
+                    store.read_group_file_slice(f_indices[0], rel_group, vname, axes_spec)
+                )
+            else:
+                ref_vals = np.asarray(store.read_file_slice(f_indices[0], vname, axes_spec))
+            differs = False
+            for fidx in f_indices[1:]:
+                if rel_group:
+                    cur_vals = np.asarray(
+                        store.read_group_file_slice(fidx, rel_group, vname, axes_spec)
+                    )
+                else:
+                    cur_vals = np.asarray(store.read_file_slice(fidx, vname, axes_spec))
+                if not np.array_equal(cur_vals, ref_vals, equal_nan=(ref_vals.dtype.kind == "f")):
+                    differs = True
+                    break
+            if differs:
+                varying_coords.append(vname)
+                if len(varying_coords) > 1:
+                    break
+        if len(varying_coords) == 1:
+            return varying_coords[0]
+        if len(varying_coords) > 1:
+            raise ValueError(
+                "could not infer a unique concat_dim across files; pass concat_dim explicitly"
+            )
 
     unlim = [dname for dname, _dsize, is_unlim in metas[0][2] if is_unlim]
     if len(unlim) == 1:
