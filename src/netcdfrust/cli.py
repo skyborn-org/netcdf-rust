@@ -998,6 +998,12 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     ed_p.add_argument("--op", choices=("sub", "add", "mul", "div"), default="sub", help="Binary arithmetic operator (default: sub).")
     _add_ensemble_common_args(ed_p)
 
+    from .cli_extract import add_extract_parser
+    from .cli_optimize import add_optimize_parser
+
+    add_extract_parser(sub)
+    add_optimize_parser(sub)
+
 
 _KNOWN_COMMANDS = frozenset(
     {
@@ -1026,10 +1032,23 @@ _KNOWN_COMMANDS = frozenset(
         "ensemble-mean",
         "ensemble-diff",
         "anomaly",
+        "extract",
+        "optimize",
     }
 )
 _TRANSFORM_COMMANDS = frozenset(
-    {"cat", "subset", "convert", "rechunk", "copy", "repack", "ensemble-mean", "ensemble-diff", "anomaly"}
+    {
+        "cat",
+        "subset",
+        "convert",
+        "rechunk",
+        "copy",
+        "repack",
+        "ensemble-mean",
+        "ensemble-diff",
+        "anomaly",
+        "optimize",
+    }
 )
 _NCDUMP_SHORTCUT_BOOL_FLAGS = frozenset(
     {"-c", "--coords", "-k", "--kind", "-s", "--special", "-x", "--ncml", "-t", "--iso-times", "-tc", "-ct", "--full-data"}
@@ -1068,6 +1087,14 @@ _SHARED_VAL_FLAGS = frozenset(
         "--op",
         "--auto-stream",
         "--offline-policy",
+        "--access",
+        "--target-chunk-mb",
+        "--quantize",
+        "--codec",
+        "--sample-budget-mb",
+        "--time-dim",
+        "--probe-repeats",
+        "--min-variable-bytes",
     }
 )
 _PATH_VALUE_FLAGS = frozenset({"-o", "--output", "--temp-dir", "--report"})
@@ -1098,6 +1125,14 @@ _NONPATH_VALUE_FLAGS = frozenset(
         "--op",
         "--auto-stream",
         "--offline-policy",
+        "--access",
+        "--target-chunk-mb",
+        "--quantize",
+        "--codec",
+        "--sample-budget-mb",
+        "--time-dim",
+        "--probe-repeats",
+        "--min-variable-bytes",
     }
 )
 
@@ -2499,6 +2534,14 @@ def main(argv: list[str] | None = None) -> int:
                 rep = ensemble_diff(args.left, args.right, args.output, op=args.op, **common_kwargs)
             print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))
             return 0
+        if args.command == "extract":
+            from .cli_extract import cmd_extract
+
+            return cmd_extract(args)
+        if args.command == "optimize":
+            from .cli_optimize import cmd_optimize
+
+            return cmd_optimize(args)
         if args.command in ("cat", "subset", "convert", "rechunk", "scan", "recover", "trace"):
             return _cmd_ops(args)
     except BrokenPipeError:

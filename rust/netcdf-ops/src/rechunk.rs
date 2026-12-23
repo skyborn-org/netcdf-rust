@@ -9,8 +9,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use hdf5_core::FilterDescription;
+use hdf5_writer::QuantizeConfig;
 use netcdf_core::json::JsonWriter;
-use netcdf_core::{NcFormat, NcVariable};
+use netcdf_core::{NcAttrValue, NcAttribute, NcFormat, NcType, NcVariable};
 use netcdf_planner::chunk_plan::lcm_u128_capped;
 use netcdf_planner::{
     multistage_rechunking_plan, probe_system_memory, run_with_threads, MultiStageRechunkPlan,
@@ -26,8 +27,10 @@ use crate::common::{
     path_basename, read_var_slab_bytes_le, resolve_dim_path_in_ancestors, schema_add_variable,
     slice_for_box, split_parent_leaf, transpose_bytes, unique_temp_path, validate_permutation,
 };
+use crate::filters::{resolve_var_filters, VarFilterOptions};
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::ops::{validate_schema_for_format, SchemaVar};
+use crate::write_api::{quantize_bytes_slab, QuantizeSliceCtx};
 use crate::OpenLimits;
 use crate::{OpsError, Result};
 
@@ -549,6 +552,42 @@ struct RechunkVarMeta {
     plan: TwoStageRechunkPlan,
 }
 
+/// Per-variable codec override applied by [`rechunk_netcdf_ext`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepackVarCodec {
+    /// Compression codec name accepted by [`crate::filters::parse_compression_spec`] (`None` = uncompressed).
+    pub compression: Option<String>,
+    /// Optional codec level.
+    pub complevel: Option<u32>,
+    /// Enable the HDF5 shuffle pre-filter.
+    pub shuffle: bool,
+    /// Enable the Fletcher-32 checksum filter.
+    pub fletcher32: bool,
+}
+
+/// Per-variable codec overrides plus an explicit opt-in lossy quantization mode.
+///
+/// Variables listed in `per_variable` use the given filter pipeline instead of the
+/// inherited/global one. `quantize` (never defaulted) is applied only to `f32`/`f64`
+/// variables listed in `per_variable` and requires NetCDF-4 output.
+#[derive(Debug, Clone, Default)]
+pub struct RepackCodec {
+    pub per_variable: BTreeMap<String, RepackVarCodec>,
+    pub quantize: Option<QuantizeConfig>,
+}
+
+impl RepackCodec {
+    fn quantize_for(&self, rel_path: &str, dtype: &NcType) -> Option<QuantizeConfig> {
+        if !matches!(dtype, NcType::Float | NcType::Double) {
+            return None;
+        }
+        if !self.per_variable.contains_key(rel_path) {
+            return None;
+        }
+        self.quantize.clone()
+    }
+}
+
 /// Rechunk and/or transpose variables in `input`, writing atomically to `output`.
 pub fn rechunk_netcdf(
     input: impl AsRef<Path>,
@@ -556,6 +595,20 @@ pub fn rechunk_netcdf(
     opts: &RechunkOptions,
 ) -> Result<RechunkReport> {
     rechunk_with_hook(input.as_ref(), output.as_ref(), opts, None)
+}
+
+/// [`rechunk_netcdf`] with per-variable codec overrides and optional explicit quantization.
+pub fn rechunk_netcdf_ext(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    opts: &RechunkOptions,
+    codec: &RepackCodec,
+) -> Result<RechunkReport> {
+    let input = input.as_ref();
+    let output = output.as_ref();
+    run_with_threads(opts.jobs, || {
+        rechunk_inner(input, output, opts, codec, None)
+    })
 }
 
 /// Transpose variables according to `var_orders` (`dest_axis -> src_axis`) with optional rechunking.
@@ -579,7 +632,13 @@ pub(crate) fn rechunk_with_hook(
     after_stage1_hook: Option<StageHook<'_>>,
 ) -> Result<RechunkReport> {
     run_with_threads(opts.jobs, || {
-        rechunk_inner(input, output, opts, after_stage1_hook)
+        rechunk_inner(
+            input,
+            output,
+            opts,
+            &RepackCodec::default(),
+            after_stage1_hook,
+        )
     })
 }
 
@@ -587,6 +646,7 @@ fn rechunk_inner(
     input: &Path,
     output: &Path,
     opts: &RechunkOptions,
+    codec: &RepackCodec,
     after_stage1_hook: Option<StageHook<'_>>,
 ) -> Result<RechunkReport> {
     let nc = NcFile::open_with_options(input, opts.open_limits.to_nc_open_options())?;
@@ -751,6 +811,16 @@ fn rechunk_inner(
     );
 
     let mut spill_guard = TempSpillGuard::new();
+    let var_quant: Vec<Option<QuantizeConfig>> = var_metas
+        .iter()
+        .map(|vm| codec.quantize_for(&vm.rel_path, &vm.var.dtype))
+        .collect();
+    if var_quant.iter().any(Option::is_some) && !is_nc4_write_format(target_fmt) {
+        return Err(OpsError::IncompatibleFormat {
+            target: target_fmt,
+            reason: "quantization requires NetCDF-4 output".into(),
+        });
+    }
 
     if is_nc4_write_format(target_fmt) {
         let res = atomic_write_file(output, |writer| {
@@ -765,6 +835,7 @@ fn rechunk_inner(
             for (name, size, unlim) in &dims {
                 dim_ids.insert(name.clone(), sb.add_dim(name, *size, *unlim));
             }
+            let mut sink_var_count = 0usize;
             for vm in &var_metas {
                 let dst_dims: Vec<usize> = vm
                     .plan
@@ -781,17 +852,43 @@ fn rechunk_inner(
                     Some(vm.plan.target_chunks.clone())
                 };
                 let filters = if chunk_shape.is_some() {
-                    let src_filters = h5
-                        .as_ref()
-                        .and_then(|f| f.dataset(&h5_path(&vm.rel_path)).ok())
-                        .map(|ds| ds.filters().to_vec())
-                        .unwrap_or_default();
-                    build_rechunk_filters(&src_filters, opts, elem_sz)?
+                    if let Some(vc) = codec.per_variable.get(&vm.rel_path) {
+                        resolve_var_filters(
+                            &vm.var.dtype,
+                            chunk_shape.as_deref(),
+                            fill_value.as_deref(),
+                            VarFilterOptions {
+                                compression: vc.compression.as_deref(),
+                                complevel: vc.complevel,
+                                shuffle: vc.shuffle,
+                                blosc_shuffle: None,
+                                blocksize: None,
+                                fletcher32: vc.fletcher32,
+                            },
+                        )?
+                    } else {
+                        let src_filters = h5
+                            .as_ref()
+                            .and_then(|f| f.dataset(&h5_path(&vm.rel_path)).ok())
+                            .map(|ds| ds.filters().to_vec())
+                            .unwrap_or_default();
+                        build_rechunk_filters(&src_filters, opts, elem_sz)?
+                    }
                 } else {
                     Vec::new()
                 };
                 let _ = vm.group_path.len();
                 let _ = vm.src_chunks.len();
+                let mut var_attrs = vm.var.attributes.clone();
+                if let Some(q) = &var_quant[sink_var_count] {
+                    let attr_name = q.mode.netcdf_attr_name();
+                    var_attrs.retain(|a| a.name != attr_name);
+                    var_attrs.push(NcAttribute {
+                        name: attr_name.to_string(),
+                        value: NcAttrValue::Ints(vec![i32::from(q.precision)]),
+                    });
+                }
+                sink_var_count += 1;
                 sb.add_var(SinkVar {
                     path: vm.rel_path.clone(),
                     datatype: nc_type_to_h5(&vm.var.dtype)?,
@@ -801,7 +898,7 @@ fn rechunk_inner(
                     filters,
                     fill_value,
                     fill_time: None,
-                    attributes: vm.var.attributes.clone(),
+                    attributes: var_attrs,
                 });
             }
             let mut sink = sb.create(writer)?;
@@ -813,10 +910,32 @@ fn rechunk_inner(
                     &mut spill_guard,
                     after_stage1_hook,
                     |origin, box_shape, bytes| {
-                        if sink.chunk_shape(vidx).is_some() {
-                            sink.write_slab(vidx, origin, box_shape, bytes)
+                        let mut quantized;
+                        let payload = if let Some(q) = var_quant[vidx].as_ref() {
+                            quantized = bytes.to_vec();
+                            let elem_sz = vm.var.dtype.size().unwrap_or(1);
+                            let fill_le =
+                                extract_fill_bytes_le(&vm.var.attributes, &vm.var.dtype, elem_sz);
+                            quantize_bytes_slab(
+                                &vm.var.dtype,
+                                &mut quantized,
+                                q,
+                                QuantizeSliceCtx {
+                                    full_shape: &vm.plan.target_shape,
+                                    origin: Some(origin),
+                                    slab_shape: box_shape,
+                                    fill_le: fill_le.as_deref(),
+                                    attrs: &vm.var.attributes,
+                                },
+                            )?;
+                            quantized.as_slice()
                         } else {
-                            sink.write_contiguous_at(vidx, 0, bytes)
+                            bytes
+                        };
+                        if sink.chunk_shape(vidx).is_some() {
+                            sink.write_slab(vidx, origin, box_shape, payload)
+                        } else {
+                            sink.write_contiguous_at(vidx, 0, payload)
                         }
                     },
                 )?;

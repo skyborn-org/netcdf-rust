@@ -10,6 +10,23 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from .extract import (  # noqa: F401  (public re-exports)
+    ExtractBatch,
+    ExtractConfig,
+    ExtractResult,
+    extract_mask,
+    extract_points,
+    extract_trajectory,
+    iter_extract_mask,
+    iter_extract_points,
+    iter_extract_trajectory,
+)
+from .optimize import (  # noqa: F401  (public re-exports)
+    OptimizeConfig,
+    optimize_defaults,
+    optimize_netcdf,
+)
+
 
 def _parse_json_report(raw: Mapping[str, Any]) -> dict[str, Any]:
     payload = raw.get("json")
@@ -202,6 +219,12 @@ def validate_netcdf(
 _TRACE_LOCK = threading.Lock()
 _TRACE_DEPTH = 0
 _TRACE_SAVED_LEVEL: int | None = None
+_TRACE_LOCAL = threading.local()
+
+
+def _active_trace_report() -> TraceIoReport | None:
+    stack: list[TraceIoReport] | None = getattr(_TRACE_LOCAL, "stack", None)
+    return stack[-1] if stack else None
 
 
 @dataclass
@@ -246,9 +269,15 @@ def trace_io(level: str = "summary") -> Iterator[TraceIoReport]:
             _TRACE_SAVED_LEVEL = saved
         _TRACE_DEPTH += 1
     report = TraceIoReport(level=level)
+    stack: list[TraceIoReport] | None = getattr(_TRACE_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _TRACE_LOCAL.stack = stack
+    stack.append(report)
     try:
         yield report
     finally:
+        stack.pop()
         with _TRACE_LOCK:
             _TRACE_DEPTH -= 1
             if _TRACE_DEPTH == 0 and _TRACE_SAVED_LEVEL is not None:
