@@ -1098,7 +1098,7 @@ fn submit_and_wait_ring(
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
-fn reap_cqe_batch(ring: &dyn RingStorage, out: &mut Vec<IoUringCqe>) {
+fn reap_cqe_batch(ring: &dyn RingStorage, out: &mut Vec<IoUringCqe>, pending_cqes: &mut usize) {
     out.clear();
     let cq_mask = ring.cq_mask();
     // SAFETY: `ring` owns valid CQ head/tail ring words.
@@ -1120,6 +1120,7 @@ fn reap_cqe_batch(ring: &dyn RingStorage, out: &mut Vec<IoUringCqe>) {
     }
     if !out.is_empty() {
         cq_head.store(head, Ordering::Release);
+        *pending_cqes = pending_cqes.saturating_sub(out.len());
     }
 }
 
@@ -1137,7 +1138,6 @@ fn process_completed_cqes<FGet, FReopen>(
     scratch: &mut RingScratch,
     segments: &mut [ReadSegment],
     file: &File,
-    pending_cqes: &mut usize,
     progress: &mut RingProgress,
     ctx: &RingExecContext<'_, FGet, FReopen>,
 ) -> Result<BatchProcessAction> {
@@ -1145,7 +1145,6 @@ fn process_completed_cqes<FGet, FReopen>(
     let mut sleep_dur: Option<std::time::Duration> = None;
 
     for cqe in scratch.completed_batch.drain(..) {
-        *pending_cqes = pending_cqes.saturating_sub(1);
         progress.total_cqes += 1;
         let slot = usize::try_from(cqe.user_data).unwrap_or(usize::MAX);
         if slot >= scratch.ring_cap || scratch.slot_to_seg[slot] == usize::MAX {
@@ -1266,17 +1265,10 @@ where
         )? {
             return Ok(Some(reason));
         }
-        if let Some(ring) = guard.ring_mut() {
-            reap_cqe_batch(ring, &mut scratch.completed_batch);
+        if let Some(ring) = guard.ring_slot.as_deref_mut() {
+            reap_cqe_batch(ring, &mut scratch.completed_batch, &mut guard.pending_cqes);
         }
-        match process_completed_cqes(
-            scratch,
-            segments,
-            file,
-            &mut guard.pending_cqes,
-            progress,
-            ctx,
-        )? {
+        match process_completed_cqes(scratch, segments, file, progress, ctx)? {
             BatchProcessAction::Continue | BatchProcessAction::ReopenAndContinue => {}
             BatchProcessAction::Fallback(reason) => return Ok(Some(reason)),
         }
@@ -1347,18 +1339,11 @@ where
             return Ok(RingOutcome::Fallback(reason));
         }
 
-        if let Some(ring) = guard.ring_mut() {
-            reap_cqe_batch(ring, &mut scratch.completed_batch);
+        if let Some(ring) = guard.ring_slot.as_deref_mut() {
+            reap_cqe_batch(ring, &mut scratch.completed_batch, &mut guard.pending_cqes);
         }
 
-        match process_completed_cqes(
-            &mut scratch,
-            segments,
-            &file,
-            &mut guard.pending_cqes,
-            &mut progress,
-            ctx,
-        )? {
+        match process_completed_cqes(&mut scratch, segments, &file, &mut progress, ctx)? {
             BatchProcessAction::Continue => {}
             BatchProcessAction::ReopenAndContinue => {
                 if let Some(reason) = drain_and_reopen_after_estale(
@@ -2240,12 +2225,7 @@ mod tests {
             fn cq_cqes_ptr(&self) -> *mut IoUringCqe {
                 self.cq_cqes.as_ptr().cast_mut()
             }
-            fn enter(
-                &mut self,
-                to_submit: u32,
-                _min_complete: u32,
-                _flags: u32,
-            ) -> io::Result<u32> {
+            fn enter(&mut self, to_submit: u32, min_complete: u32, flags: u32) -> io::Result<u32> {
                 self.calls += 1;
                 if self.inject_eintr_once {
                     self.inject_eintr_once = false;
@@ -2277,6 +2257,12 @@ mod tests {
                     for cqe in produced {
                         self.push_cqe(cqe);
                     }
+                }
+                let available_cqes = (*self.cq_tail).wrapping_sub(*self.cq_head);
+                if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete > available_cqes {
+                    panic!(
+                        "simulated io_uring_enter would deadlock: min_complete={min_complete} > available_cqes={available_cqes}"
+                    );
                 }
                 Ok(consumed)
             }
@@ -2761,6 +2747,134 @@ mod tests {
                 IoUringDispatchMode::PositionedReadFallback(IoUringFallbackReason::RuntimeError)
             );
             assert_eq!(next_buf, data[128..192]);
+        }
+
+        #[test]
+        fn early_exit_with_multi_cqe_does_not_overwait_in_abort_drain() {
+            let (_dir, path, data) = make_pattern_file(2048);
+            let reader = PositionalReader::open(&path, FileOpenPolicy::default()).unwrap();
+            let file = reader.file();
+
+            // Case 1: 2 SQEs complete in one `enter`; CQE 0 fails with EOF while CQE 1
+            // is also already reaped in `completed_batch`. InFlightGuard::drop must see
+            // pending_cqes == 0 and NOT call enter(0, >0, IORING_ENTER_GETEVENTS).
+            let mut eof_buf = vec![0u8; 64];
+            let mut ok_buf = vec![0u8; 64];
+            let enter_calls_eof = Arc::new(AtomicUsize::new(0));
+            let enter_calls_eof_ref = Arc::clone(&enter_calls_eof);
+            let eof_prefetcher = IoUringPrefetcher::init_with_backend(
+                StorageMedium::SolidState,
+                IoUringPrefetchConfig::default(),
+                |entries| {
+                    let mut sim = SimulatedRing::new(Arc::clone(&file), entries);
+                    sim.reverse_cqes = false;
+                    struct CountedRing {
+                        inner: SimulatedRing,
+                        calls: Arc<AtomicUsize>,
+                    }
+                    delegate_ring_storage!(
+                        CountedRing,
+                        inner,
+                        |self, to_submit, min_complete, flags| {
+                            self.calls.fetch_add(1, Ordering::SeqCst);
+                            self.inner.enter(to_submit, min_complete, flags)
+                        }
+                    );
+                    Ok(Box::new(CountedRing {
+                        inner: sim,
+                        calls: Arc::clone(&enter_calls_eof_ref),
+                    }))
+                },
+            )
+            .unwrap();
+            let err = eof_prefetcher
+                .read_ranges_for_reader(
+                    &reader,
+                    &mut [
+                        (0u64, ok_buf.as_mut_slice()),
+                        (4096u64, eof_buf.as_mut_slice()),
+                    ],
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                GuardError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            // Only the initial submit enter ran; abort drain did not call enter again.
+            assert_eq!(enter_calls_eof.load(Ordering::SeqCst), 1);
+
+            // Case 2: 2 SQEs complete in one `enter`; CQE 0 returns -EINVAL (Fallback)
+            // while CQE 1 is already in `completed_batch`. InFlightGuard::drop must not
+            // over-wait, and the fallback finishes both segments cleanly.
+            struct MultiCqeFallbackRing {
+                inner: SimulatedRing,
+                calls: Arc<AtomicUsize>,
+            }
+            delegate_ring_storage!(
+                MultiCqeFallbackRing,
+                inner,
+                |self, to_submit, min_complete, flags| {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        to_submit > 0,
+                        "abort drain must not call enter with 0 to_submit"
+                    );
+                    let mut head = *self.inner.sq_head;
+                    let tail = *self.inner.sq_tail;
+                    let mut consumed = 0u32;
+                    while head != tail && consumed < to_submit {
+                        let arr_idx = (head & self.inner.sq_mask) as usize;
+                        let sqe_idx = (self.inner.sq_array[arr_idx] & self.inner.sq_mask) as usize;
+                        let sqe = self.inner.sqes[sqe_idx];
+                        let cqe = if consumed == 0 {
+                            IoUringCqe {
+                                user_data: sqe.user_data,
+                                res: -libc::EINVAL,
+                                flags: 0,
+                            }
+                        } else {
+                            self.inner.fulfill_sqe(&sqe)
+                        };
+                        self.inner.push_cqe(cqe);
+                        head = head.wrapping_add(1);
+                        consumed += 1;
+                    }
+                    *self.inner.sq_head = head;
+                    let available_cqes = (*self.inner.cq_tail).wrapping_sub(*self.inner.cq_head);
+                    if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete > available_cqes {
+                        panic!("would deadlock: min_complete={min_complete} > available={available_cqes}");
+                    }
+                    Ok(consumed)
+                }
+            );
+            let enter_calls_fb = Arc::new(AtomicUsize::new(0));
+            let enter_calls_fb_ref = Arc::clone(&enter_calls_fb);
+            let fb_prefetcher = IoUringPrefetcher::init_with_backend(
+                StorageMedium::SolidState,
+                IoUringPrefetchConfig::default(),
+                |entries| {
+                    Ok(Box::new(MultiCqeFallbackRing {
+                        inner: SimulatedRing::new(Arc::clone(&file), entries),
+                        calls: Arc::clone(&enter_calls_fb_ref),
+                    }))
+                },
+            )
+            .unwrap();
+            let mut fb_a = vec![0u8; 64];
+            let mut fb_b = vec![0u8; 64];
+            let out = fb_prefetcher
+                .read_ranges_for_reader(
+                    &reader,
+                    &mut [(0u64, fb_a.as_mut_slice()), (256u64, fb_b.as_mut_slice())],
+                )
+                .unwrap();
+            assert_eq!(
+                out.mode,
+                IoUringDispatchMode::PositionedReadFallback(IoUringFallbackReason::RuntimeError)
+            );
+            assert_eq!(enter_calls_fb.load(Ordering::SeqCst), 1);
+            assert_eq!(fb_a, data[0..64]);
+            assert_eq!(fb_b, data[256..320]);
         }
 
         #[test]
