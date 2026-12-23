@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://netcdf-rust.readthedocs.io/en/latest/
+    about: Read installation guides, architecture notes, CLI docs, and Python API reference.
+  - name: Security Advisories
+    url: https://github.com/skyborn-org/netcdf-rust/security/policy
+    about: Privately report security vulnerabilities instead of opening a public issue.
