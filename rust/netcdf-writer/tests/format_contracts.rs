@@ -100,6 +100,209 @@ fn streaming_auto_classic_upgrades_past_two_gib_offset_limit() {
 }
 
 #[test]
+fn streaming_auto_classic_promotes_past_four_gib_variable_to_cdf5() {
+    // Variable exceeds 4 GiB (CDF-2 32-bit vsize cap) even though each dimension fits in u32.
+    let mut s = StreamingNcSchema::new();
+    s.set_fill_off();
+    let d_rows = s.add_dimension("rows", 1_500_000).unwrap();
+    let d_cols = s.add_dimension("cols", 1_000).unwrap();
+    let _v1 = s.add_variable::<f32>("v1", &[d_rows, d_cols]).unwrap(); // 6.0 GB f32
+
+    let err_classic = match StreamingNetcdfWriter::create(
+        Cursor::new(Vec::new()),
+        s.clone(),
+        NcWriteOptions::classic(),
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("expected CDF-1 to reject >4 GiB variable"),
+    };
+    assert!(
+        matches!(
+            err_classic,
+            netcdf_writer::Error::FormatCapacityExceeded { .. }
+        ),
+        "expected FormatCapacityExceeded for CDF-1, got {err_classic:?}"
+    );
+    assert!(err_classic.to_string().contains("Cdf5"));
+
+    let err_offset64 = match StreamingNetcdfWriter::create(
+        Cursor::new(Vec::new()),
+        s.clone(),
+        NcWriteOptions::offset64(),
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("expected CDF-2 to reject >4 GiB variable"),
+    };
+    assert!(
+        matches!(
+            err_offset64,
+            netcdf_writer::Error::FormatCapacityExceeded { .. }
+        ),
+        "expected FormatCapacityExceeded for CDF-2, got {err_offset64:?}"
+    );
+    assert!(err_offset64.to_string().contains("Cdf5"));
+
+    let w = StreamingNetcdfWriter::create(
+        Cursor::new(Vec::new()),
+        s,
+        NcWriteOptions::default(), // AutoClassic
+    )
+    .unwrap();
+    assert_eq!(w.format(), NcFormat::Cdf5);
+    let bytes = w.finish().unwrap().into_inner();
+    assert_eq!(&bytes[..4], b"CDF\x05");
+}
+
+#[test]
+fn auto_promote_classic_promotes_to_cdf5_for_extended_types_and_large_layouts() {
+    use netcdf_writer::LayoutHints;
+
+    let mut b = NcFileBuilder::new();
+    b.set_layout_hints(LayoutHints::default().auto_promote_classic(true));
+    let x = b.add_dimension("x", 3).unwrap();
+    let v = b.add_variable::<u64>("ids", &[x]).unwrap();
+    b.write_variable(v, &[10_u64, 20, 30]).unwrap();
+
+    let (fmt, bytes) = b.to_vec(NcWriteOptions::classic()).unwrap();
+    assert_eq!(fmt, NcFormat::Cdf5);
+    assert_eq!(&bytes[..4], b"CDF\x05");
+}
+
+#[test]
+fn classic_streaming_deferred_prefill_eliminates_duplicate_writes_and_preserves_partial_fill() {
+    use netcdf_writer::{ClassicPrefillConfig, ClassicPrefillStrategy};
+    use std::io::{Seek, SeekFrom, Write};
+
+    struct WriteCountingCursor {
+        inner: Cursor<Vec<u8>>,
+        bytes_written: u64,
+    }
+
+    impl WriteCountingCursor {
+        fn new() -> Self {
+            Self {
+                inner: Cursor::new(Vec::new()),
+                bytes_written: 0,
+            }
+        }
+    }
+
+    impl Write for WriteCountingCursor {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.bytes_written += n as u64;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for WriteCountingCursor {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    let make_schema = |strategy: ClassicPrefillStrategy| {
+        let mut s = StreamingNcSchema::new();
+        s.set_classic_prefill(ClassicPrefillConfig {
+            strategy,
+            ..ClassicPrefillConfig::default()
+        });
+        let y = s.add_dimension("y", 64).unwrap();
+        let x = s.add_dimension("x", 64).unwrap();
+        let v_full = s.add_variable::<f32>("v_full", &[y, x]).unwrap();
+        let v_tiled = s.add_variable::<f32>("v_tiled", &[y, x]).unwrap();
+        let v_partial = s.add_variable::<f32>("v_partial", &[y, x]).unwrap();
+        let v_unwritten = s.add_variable::<f32>("v_unwritten", &[y, x]).unwrap();
+        s.set_variable_fill_value(v_partial, -777.0_f32).unwrap();
+        (s, v_full, v_tiled, v_partial, v_unwritten)
+    };
+
+    let full_data: Vec<f32> = (0..(64 * 64)).map(|i| i as f32).collect();
+    let half_a: Vec<f32> = (0..(32 * 64)).map(|i| (i as f32) + 10.0).collect();
+    let half_b: Vec<f32> = (0..(32 * 64)).map(|i| (i as f32) + 5000.0).collect();
+    let partial_slice: Vec<f32> = (0..(16 * 32)).map(|i| (i as f32) * 0.5).collect();
+
+    let run = |strategy: ClassicPrefillStrategy| {
+        let (s, v_full, v_tiled, v_partial, _v_unwritten) = make_schema(strategy);
+        let mut w =
+            StreamingNetcdfWriter::create(WriteCountingCursor::new(), s, NcWriteOptions::cdf5())
+                .unwrap();
+        w.write_variable(v_full, &full_data).unwrap();
+        w.write_slab(v_tiled, &[0, 0], &[32, 64], &half_a).unwrap();
+        w.write_slab(v_tiled, &[32, 0], &[32, 64], &half_b).unwrap();
+        w.write_slab(v_partial, &[16, 8], &[16, 32], &partial_slice)
+            .unwrap();
+        let sink = w.finish().unwrap();
+        (sink.bytes_written, sink.inner.into_inner())
+    };
+
+    let (deferred_written, deferred_bytes) = run(ClassicPrefillStrategy::Deferred);
+    let (eager_written, eager_bytes) = run(ClassicPrefillStrategy::Eager);
+
+    // Output bytes must be bit-exact between Deferred and Eager strategies.
+    assert_eq!(deferred_bytes, eager_bytes);
+    // Deferred skips prefill on v_full (16 KiB) and v_tiled (16 KiB) as well as the
+    // written region of v_partial (~2 KiB), saving >= 34 KiB of duplicate sink writes.
+    assert!(
+        eager_written - deferred_written >= 34_000,
+        "expected >= 34000 bytes saved, got eager={eager_written} deferred={deferred_written}"
+    );
+
+    let nc = NcFile::from_bytes(&deferred_bytes).unwrap();
+    assert_eq!(
+        nc.read_variable::<f32>("v_full")
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap(),
+        full_data.as_slice()
+    );
+    let tiled_read = nc.read_variable::<f32>("v_tiled").unwrap();
+    assert_eq!(
+        &tiled_read.as_slice_memory_order().unwrap()[..32 * 64],
+        half_a.as_slice()
+    );
+    assert_eq!(
+        &tiled_read.as_slice_memory_order().unwrap()[32 * 64..],
+        half_b.as_slice()
+    );
+    let unwritten_read = nc.read_variable::<f32>("v_unwritten").unwrap();
+    assert!(unwritten_read
+        .as_slice_memory_order()
+        .unwrap()
+        .iter()
+        .all(|v| v.to_bits() == NC_FILL_FLOAT.to_bits()));
+
+    // Verify strided overflow fallback past max_tracked_spans still produces bit-exact output.
+    let mut s_overflow = StreamingNcSchema::new();
+    s_overflow.set_classic_prefill(ClassicPrefillConfig {
+        strategy: ClassicPrefillStrategy::Deferred,
+        max_tracked_spans: 2,
+    });
+    let yo = s_overflow.add_dimension("y", 4).unwrap();
+    let xo = s_overflow.add_dimension("x", 4).unwrap();
+    let vo = s_overflow.add_variable::<i32>("vo", &[yo, xo]).unwrap();
+    let mut wo =
+        StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s_overflow, NcWriteOptions::cdf5())
+            .unwrap();
+    wo.write_slab(vo, &[0, 1], &[4, 2], &[1, 2, 3, 4, 5, 6, 7, 8])
+        .unwrap();
+    let obytes = wo.finish().unwrap().into_inner();
+    let onc = NcFile::from_bytes(&obytes).unwrap();
+    let f = netcdf_core::NC_FILL_INT;
+    assert_eq!(
+        onc.read_variable::<i32>("vo")
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap(),
+        &[f, 1, 2, f, f, 3, 4, f, f, 5, 6, f, f, 7, 8, f]
+    );
+}
+
+#[test]
 fn name_validation_rejects_trailing_space_and_control_chars_while_allowing_utf8() {
     let mut b = NcFileBuilder::new();
     assert!(b.add_dimension("lat ", 2).is_err());

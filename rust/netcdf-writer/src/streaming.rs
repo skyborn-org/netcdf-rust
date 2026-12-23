@@ -24,7 +24,7 @@ use netcdf_core::{NcAttrValue, NcFormat, NcType};
 
 use crate::{
     checked_add, checked_mul_u64, checked_mul_usize, checked_shape_elements, effective_fill_mode,
-    plan_classic_layout, require_u32, require_usize, row_major_strides,
+    plan_classic_layout, promote_classic_format, require_u32, require_usize, row_major_strides,
     validate_classic_attr_value, validate_classic_type, validate_root_only_names,
     variable_fill_pattern, variable_is_record, write_count, write_fill_padding, write_zero_padding,
     ChunkPolicy, ChunkingConfig, DimensionId, Error, LayoutHints, NcFileBuilder, NcFillMode,
@@ -36,12 +36,50 @@ use crate::{
     collect_exempt_bits_f32, collect_exempt_bits_f64, effective_nc4_fill_time,
     empty_dimension_list_attribute, format_hidden_scale_name, hdf5_error_to_unsupported,
     insert_reserved_path_ancestors, nc4_coordinates_attribute, nc4_default_fill_bytes,
-    nc_attr_to_hdf5, nc_endianness_to_hdf5, nc_fill_time_to_hdf5, nc_type_to_hdf5_with_order,
-    path_leaf_name, plan_cf_quant_container, plan_nc4_var_h5_paths, quantize_f32_le_in_place,
-    quantize_f64_le_in_place, quantize_float_type, quantize_metadata_attrs,
-    validate_nc4_classic_attr_value, validate_nc4_classic_model, validate_nc4_var_paths,
-    QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME, NC_PROPERTIES_VALUE,
+    nc_attr_to_hdf5_with_meta, nc_endianness_to_hdf5, nc_fill_time_to_hdf5,
+    nc_type_to_hdf5_with_order, path_leaf_name, plan_cf_quant_container, plan_nc4_var_h5_paths,
+    quantize_f32_le_in_place, quantize_f64_le_in_place, quantize_float_type,
+    quantize_metadata_attrs, validate_nc4_classic_attr_value, validate_nc4_classic_model,
+    validate_nc4_var_paths, QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME,
+    NC_PROPERTIES_VALUE,
 };
+
+/// Default per-variable interval cap for deferred classic fixed-variable
+/// prefill tracking.
+pub const DEFAULT_CLASSIC_MAX_TRACKED_SPANS: usize = 4096;
+
+/// Strategy governing how Classic (`CDF-1`/`CDF-2`/`CDF-5`) streaming writes
+/// prefill fixed-size variables under `NcFillMode::Fill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClassicPrefillStrategy {
+    /// Defer fixed-variable prefill until `finish()`, tracking written byte
+    /// spans up to `max_tracked_spans` and filling only unwritten/partial
+    /// regions.
+    #[default]
+    Deferred,
+    /// Eagerly prefill every `NcFillMode::Fill` fixed-size variable during
+    /// stream creation.
+    Eager,
+}
+
+/// Typed configuration for Classic (`CDF-1`/`CDF-2`/`CDF-5`) streaming
+/// fixed-variable prefill behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassicPrefillConfig {
+    pub strategy: ClassicPrefillStrategy,
+    /// Maximum disjoint written byte intervals tracked per fixed variable
+    /// before eagerly materializing prefill for the remaining unwritten spans.
+    pub max_tracked_spans: usize,
+}
+
+impl Default for ClassicPrefillConfig {
+    fn default() -> Self {
+        Self {
+            strategy: ClassicPrefillStrategy::Deferred,
+            max_tracked_spans: DEFAULT_CLASSIC_MAX_TRACKED_SPANS,
+        }
+    }
+}
 
 /// Schema builder for [`StreamingNetcdfWriter`].
 ///
@@ -49,6 +87,7 @@ use crate::{
 #[derive(Debug, Clone, Default)]
 pub struct StreamingNcSchema {
     inner: NcFileBuilder,
+    classic_prefill: ClassicPrefillConfig,
 }
 
 impl StreamingNcSchema {
@@ -269,6 +308,16 @@ impl StreamingNcSchema {
     ) -> Result<()> {
         self.inner.set_variable_quantize(variable, config)
     }
+
+    /// Configure how Classic streaming writes prefill fixed-size variables.
+    pub fn set_classic_prefill(&mut self, config: ClassicPrefillConfig) {
+        self.classic_prefill = config;
+    }
+
+    /// Return the active Classic streaming fixed-variable prefill settings.
+    pub fn classic_prefill(&self) -> ClassicPrefillConfig {
+        self.classic_prefill
+    }
 }
 
 /// Out-of-core NetCDF writer accepting slabs, records, or chunks incrementally.
@@ -293,6 +342,15 @@ enum StreamingBackend<W: Write + Seek> {
 
 const STREAM_SCRATCH_BYTES: usize = 64 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FixedPrefillState {
+    Done,
+    Deferred {
+        layout_vsize: u64,
+        written_spans: Vec<(u64, u64)>,
+    },
+}
+
 struct ClassicStreamingState<W: Write + Seek> {
     sink: W,
     format: NcFormat,
@@ -302,6 +360,8 @@ struct ClassicStreamingState<W: Write + Seek> {
     file_fill_mode: NcFillMode,
     dim_sizes: Vec<(u64, bool)>,
     vars: Vec<PlannedVar<'static>>,
+    fixed_prefill: Vec<FixedPrefillState>,
+    classic_prefill: ClassicPrefillConfig,
     fill_buf: Vec<u8>,
     fill_buf_pattern: Vec<u8>,
     encode_scratch: Vec<u8>,
@@ -369,7 +429,8 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
         let format = select_streaming_format(&schema.inner, options)?;
         match format {
             NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5 => {
-                let state = init_classic_stream(sink, &schema.inner, format)?;
+                let state =
+                    init_classic_stream(sink, &schema.inner, format, schema.classic_prefill)?;
                 Ok(Self {
                     format,
                     backend: StreamingBackend::Classic(state),
@@ -912,6 +973,7 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
     pub fn finish(self) -> Result<W> {
         match self.backend {
             StreamingBackend::Classic(mut c) => {
+                flush_deferred_classic_prefill(&mut c)?;
                 if matches!(c.format, NcFormat::Classic | NcFormat::Offset64) {
                     require_u32(c.num_records, "record count")?;
                 }
@@ -964,21 +1026,11 @@ fn select_streaming_format(builder: &NcFileBuilder, options: NcWriteOptions) -> 
         NcWriteFormat::Classic => Ok(NcFormat::Classic),
         NcWriteFormat::Offset64 => Ok(NcFormat::Offset64),
         NcWriteFormat::Cdf5 => Ok(NcFormat::Cdf5),
-        NcWriteFormat::AutoClassic => {
-            if builder.requires_cdf5() {
-                return Ok(NcFormat::Cdf5);
-            }
-            validate_classic_schema(builder, NcFormat::Classic)?;
-            match plan_classic_layout(builder, NcFormat::Classic, 0) {
-                Ok(_) => Ok(NcFormat::Classic),
-                Err(Error::FormatCapacityExceeded { .. }) => {
-                    validate_classic_schema(builder, NcFormat::Offset64)?;
-                    let _ = plan_classic_layout(builder, NcFormat::Offset64, 0)?;
-                    Ok(NcFormat::Offset64)
-                }
-                Err(err) => Err(err),
-            }
-        }
+        NcWriteFormat::AutoClassic => promote_classic_format(builder.requires_cdf5(), |fmt| {
+            validate_classic_schema(builder, fmt)?;
+            let _ = plan_classic_layout(builder, fmt, 0)?;
+            Ok(())
+        }),
     }
 }
 
@@ -1027,6 +1079,7 @@ fn init_classic_stream<W: Write + Seek>(
     mut sink: W,
     builder: &NcFileBuilder,
     format: NcFormat,
+    classic_prefill: ClassicPrefillConfig,
 ) -> Result<ClassicStreamingState<W>> {
     validate_classic_schema(builder, format)?;
     let (vars, header) = plan_classic_layout(builder, format, 0)?;
@@ -1045,19 +1098,27 @@ fn init_classic_stream<W: Write + Seek>(
         write_zero_padding(&mut sink, data_start - header_len)?;
     }
 
-    // Track cursor past fixed variables; in Fill mode prefill fixed variables once.
+    let eager_prefill = classic_prefill.strategy == ClassicPrefillStrategy::Eager
+        || classic_prefill.max_tracked_spans == 0;
+    // Track layout offset separately from physical cursor so deferred variables
+    // skip upfront full-region prefill writes without zero-filling over their
+    // payloads when alignment padding precedes later variables.
     let mut cursor = data_start;
+    let mut expected_end = data_start;
     let mut fill_buf = Vec::new();
     let mut fill_buf_pattern = Vec::new();
+    let mut fixed_prefill = Vec::with_capacity(vars.len());
     for var in &vars {
         if !var.is_record {
-            if var.begin > cursor {
-                write_zero_padding(&mut sink, var.begin - cursor)?;
+            if var.begin > expected_end {
+                sink.seek(SeekFrom::Start(expected_end))?;
+                write_zero_padding(&mut sink, var.begin - expected_end)?;
+                cursor = cursor.max(var.begin);
             }
             let var_end = checked_add(var.begin, var.layout_vsize, "fixed variable end")?;
-            if effective_fill_mode(builder.fill_mode, &var.def) != NcFillMode::NoFill
-                && var.layout_vsize > 0
-            {
+            let needs_fill = effective_fill_mode(builder.fill_mode, &var.def) != NcFillMode::NoFill
+                && var.layout_vsize > 0;
+            if needs_fill && eager_prefill {
                 let pattern = variable_fill_pattern(&var.def)?;
                 write_classic_fill_region(
                     &mut sink,
@@ -1067,14 +1128,26 @@ fn init_classic_stream<W: Write + Seek>(
                     &mut fill_buf,
                     &mut fill_buf_pattern,
                 )?;
+                cursor = cursor.max(var_end);
+                fixed_prefill.push(FixedPrefillState::Done);
+            } else if needs_fill {
+                fixed_prefill.push(FixedPrefillState::Deferred {
+                    layout_vsize: var.layout_vsize,
+                    written_spans: Vec::new(),
+                });
+            } else {
+                fixed_prefill.push(FixedPrefillState::Done);
             }
-            cursor = cursor.max(var_end);
+            expected_end = expected_end.max(var_end);
+        } else {
+            fixed_prefill.push(FixedPrefillState::Done);
         }
     }
     if let Some(first_rec) = vars.iter().find(|v| v.is_record) {
-        if first_rec.begin > cursor {
-            write_zero_padding(&mut sink, first_rec.begin - cursor)?;
-            cursor = first_rec.begin;
+        if first_rec.begin > expected_end {
+            sink.seek(SeekFrom::Start(expected_end))?;
+            write_zero_padding(&mut sink, first_rec.begin - expected_end)?;
+            cursor = cursor.max(first_rec.begin);
         }
     }
     let dim_sizes = builder
@@ -1093,6 +1166,8 @@ fn init_classic_stream<W: Write + Seek>(
         file_fill_mode: builder.fill_mode,
         dim_sizes,
         vars,
+        fixed_prefill,
+        classic_prefill,
         fill_buf,
         fill_buf_pattern,
         encode_scratch: Vec::new(),
@@ -1435,6 +1510,7 @@ fn classic_write_slab_raw<W: Write + Seek>(
         .map(|did| state.dim_sizes[did.0].0)
         .collect();
     if rank == 0 || (origin.iter().all(|&o| o == 0) && shape == full_shape) {
+        state.fixed_prefill[var.0] = FixedPrefillState::Done;
         state.sink.seek(SeekFrom::Start(pv.begin))?;
         write_raw_be_chunked(
             &mut state.sink,
@@ -1453,6 +1529,15 @@ fn classic_write_slab_raw<W: Write + Seek>(
             write_fill_padding(&mut state.sink, pad_len, &pat)?;
         }
     } else {
+        record_or_materialize_fixed_slab_prefill(
+            state,
+            var.0,
+            &pv,
+            &full_shape,
+            origin,
+            shape,
+            elem_u64,
+        )?;
         write_strided_rows_raw_be(
             &mut state.sink,
             &mut state.encode_scratch,
@@ -1469,6 +1554,202 @@ fn classic_write_slab_raw<W: Write + Seek>(
     state.cursor = state
         .cursor
         .max(checked_add(pv.begin, pv.layout_vsize, "fixed end")?);
+    Ok(())
+}
+
+fn insert_written_span(
+    spans: &mut Vec<(u64, u64)>,
+    start: u64,
+    end: u64,
+    max_spans: usize,
+) -> bool {
+    if start >= end {
+        return true;
+    }
+    let len = spans.len();
+    if len > 0 {
+        let last = spans[len - 1];
+        if start > last.1 {
+            if len >= max_spans {
+                return false;
+            }
+            spans.push((start, end));
+            return true;
+        }
+        if (len == 1 || start > spans[len - 2].1) && start <= last.1 && end >= last.0 {
+            let last_mut = &mut spans[len - 1];
+            last_mut.0 = last_mut.0.min(start);
+            last_mut.1 = last_mut.1.max(end);
+            return true;
+        }
+    }
+    let idx = spans.partition_point(|&(s, _)| s < start);
+    let merge_left = idx > 0 && spans[idx - 1].1 >= start;
+    let first = if merge_left { idx - 1 } else { idx };
+    let mut merged_start = if merge_left {
+        spans[first].0.min(start)
+    } else {
+        start
+    };
+    let mut merged_end = end;
+    let mut scan = first;
+    while scan < spans.len() && spans[scan].0 <= merged_end {
+        merged_start = merged_start.min(spans[scan].0);
+        merged_end = merged_end.max(spans[scan].1);
+        scan += 1;
+    }
+    let removed = scan - first;
+    if removed == 0 && spans.len() >= max_spans {
+        return false;
+    }
+    spans.splice(first..scan, std::iter::once((merged_start, merged_end)));
+    true
+}
+
+fn materialize_fixed_prefill_gaps<W: Write + Seek>(
+    sink: &mut W,
+    fill_buf: &mut Vec<u8>,
+    fill_buf_pattern: &mut Vec<u8>,
+    cursor: &mut u64,
+    pv: &PlannedVar<'_>,
+    layout_vsize: u64,
+    written_spans: &[(u64, u64)],
+) -> Result<()> {
+    let pattern = variable_fill_pattern(&pv.def)?;
+    let mut pos = 0u64;
+    for &(span_start, span_end) in written_spans {
+        let clamped_start = span_start.min(layout_vsize);
+        if pos < clamped_start {
+            let offset = checked_add(pv.begin, pos, "prefill gap offset")?;
+            let len = clamped_start - pos;
+            write_classic_fill_region(sink, offset, len, &pattern, fill_buf, fill_buf_pattern)?;
+            *cursor = (*cursor).max(checked_add(offset, len, "prefill gap end")?);
+        }
+        pos = pos.max(span_end.min(layout_vsize));
+    }
+    if pos < layout_vsize {
+        let offset = checked_add(pv.begin, pos, "prefill tail offset")?;
+        let len = layout_vsize - pos;
+        write_classic_fill_region(sink, offset, len, &pattern, fill_buf, fill_buf_pattern)?;
+        *cursor = (*cursor).max(checked_add(offset, len, "prefill tail end")?);
+    }
+    Ok(())
+}
+
+fn flush_deferred_classic_prefill<W: Write + Seek>(
+    state: &mut ClassicStreamingState<W>,
+) -> Result<()> {
+    for (idx, pv) in state.vars.iter().enumerate() {
+        let prev = std::mem::replace(&mut state.fixed_prefill[idx], FixedPrefillState::Done);
+        if let FixedPrefillState::Deferred {
+            layout_vsize,
+            written_spans,
+        } = prev
+        {
+            materialize_fixed_prefill_gaps(
+                &mut state.sink,
+                &mut state.fill_buf,
+                &mut state.fill_buf_pattern,
+                &mut state.cursor,
+                pv,
+                layout_vsize,
+                &written_spans,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn record_or_materialize_fixed_slab_prefill<W: Write + Seek>(
+    state: &mut ClassicStreamingState<W>,
+    var_idx: usize,
+    pv: &PlannedVar<'_>,
+    full_shape: &[u64],
+    origin: &[u64],
+    slab_shape: &[u64],
+    elem_u64: u64,
+) -> Result<()> {
+    let max_spans = state.classic_prefill.max_tracked_spans;
+    let FixedPrefillState::Deferred {
+        layout_vsize,
+        written_spans,
+    } = &mut state.fixed_prefill[var_idx]
+    else {
+        return Ok(());
+    };
+    let rank = full_shape.len();
+    let dst_strides = row_major_strides(full_shape, "classic prefill stride")?;
+    // Coalesce trailing axes that cover full extent so contiguous slabs record as 1 span.
+    let mut split_axis = rank;
+    while split_axis > 0
+        && origin[split_axis - 1] == 0
+        && slab_shape[split_axis - 1] == full_shape[split_axis - 1]
+    {
+        split_axis -= 1;
+    }
+    let contig_axis = split_axis.saturating_sub(1);
+    let contig_bytes = checked_mul_u64(
+        checked_mul_u64(
+            slab_shape[contig_axis],
+            dst_strides[contig_axis],
+            "classic prefill contig elems",
+        )?,
+        elem_u64,
+        "classic prefill contig bytes",
+    )?;
+    let outer_elems = if contig_axis == 0 {
+        1
+    } else {
+        require_usize(
+            checked_shape_elements(&slab_shape[..contig_axis], "classic prefill outer")?,
+            "classic prefill outer",
+        )?
+    };
+    let mut coords = vec![0u64; contig_axis];
+    let mut overflowed = false;
+    for outer_idx in 0..outer_elems {
+        let mut start_elem = checked_mul_u64(
+            origin[contig_axis],
+            dst_strides[contig_axis],
+            "classic prefill start elem",
+        )?;
+        for d in 0..contig_axis {
+            start_elem = checked_add(
+                start_elem,
+                checked_mul_u64(origin[d] + coords[d], dst_strides[d], "classic prefill off")?,
+                "classic prefill off",
+            )?;
+        }
+        let start_byte = checked_mul_u64(start_elem, elem_u64, "classic prefill start byte")?;
+        let end_byte = checked_add(start_byte, contig_bytes, "classic prefill end byte")?;
+        if !insert_written_span(written_spans, start_byte, end_byte, max_spans) {
+            overflowed = true;
+            break;
+        }
+        if outer_idx + 1 < outer_elems {
+            for d in (0..contig_axis).rev() {
+                coords[d] += 1;
+                if coords[d] < slab_shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+    }
+    if overflowed {
+        let layout_vsize = *layout_vsize;
+        let spans = std::mem::take(written_spans);
+        state.fixed_prefill[var_idx] = FixedPrefillState::Done;
+        materialize_fixed_prefill_gaps(
+            &mut state.sink,
+            &mut state.fill_buf,
+            &mut state.fill_buf_pattern,
+            &mut state.cursor,
+            pv,
+            layout_vsize,
+            &spans,
+        )?;
+    }
     Ok(())
 }
 
@@ -1546,13 +1827,7 @@ fn write_strided_rows_raw_be<W: Write + Seek>(
             is_already_be,
         )?;
         if row_idx + 1 < outer {
-            for d in (0..rank - 1).rev() {
-                coords[d] += 1;
-                if coords[d] < slab_shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
+            netcdf_core::advance_row_major_coords(&mut coords, &slab_shape[..rank - 1]);
         }
     }
     Ok(())
@@ -1597,13 +1872,19 @@ fn init_nc4_stream<W: Write + Seek>(
         );
     }
     for attr in &builder.attributes {
-        root_attrs.push(nc_attr_to_hdf5(attr)?);
+        root_attrs.push(nc_attr_to_hdf5_with_meta(
+            attr,
+            builder.attribute_metas.get(&attr.name),
+        )?);
     }
     let mut group_attrs = Vec::new();
     for ga in &builder.group_attributes {
+        let meta = builder
+            .group_attribute_metas
+            .get(&(ga.group_path.clone(), ga.attribute.name.clone()));
         group_attrs.push(H5GroupAttributeBuilder::new(
             ga.group_path.as_str(),
-            nc_attr_to_hdf5(&ga.attribute)?,
+            nc_attr_to_hdf5_with_meta(&ga.attribute, meta)?,
         ));
     }
 
@@ -1808,7 +2089,10 @@ fn init_nc4_stream<W: Write + Seek>(
             None
         };
         for attr in &variable.attributes {
-            def = def.attribute(nc_attr_to_hdf5(attr)?);
+            def = def.attribute(nc_attr_to_hdf5_with_meta(
+                attr,
+                variable.attribute_metas.get(&attr.name),
+            )?);
         }
 
         var_ds_indices.push(h5_defs.len());
@@ -2362,13 +2646,7 @@ fn quantize_stream_slab(
         })?;
         apply_stream_quantize(dtype, qstate, row_slice, elem_off)?;
         if row_idx + 1 < outer {
-            for d in (0..rank - 1).rev() {
-                coords[d] += 1;
-                if coords[d] < slab_shape[d] {
-                    break;
-                }
-                coords[d] = 0;
-            }
+            netcdf_core::advance_row_major_coords(&mut coords, &slab_shape[..rank - 1]);
         }
     }
     Ok(())
@@ -2463,5 +2741,21 @@ mod be_chunked_tests {
             .map(|i| (i as u32).wrapping_mul(2654435761))
             .collect();
         check_chunked_be(&big);
+    }
+
+    #[test]
+    fn insert_written_span_bridges_out_of_order_intervals_without_corrupting_order() {
+        let mut spans = Vec::new();
+        assert!(super::insert_written_span(&mut spans, 20, 30, 64));
+        assert!(super::insert_written_span(&mut spans, 10, 15, 64));
+        assert_eq!(spans, vec![(10, 15), (20, 30)]);
+        // Bridge interval [0, 25) spans across [10, 15) and merges into [20, 30).
+        assert!(super::insert_written_span(&mut spans, 0, 25, 64));
+        assert_eq!(spans, vec![(0, 30)]);
+
+        // Touching boundary start == prev.1 must also merge both intervals.
+        let mut touching = vec![(10, 15), (20, 30)];
+        assert!(super::insert_written_span(&mut touching, 15, 22, 64));
+        assert_eq!(touching, vec![(10, 30)]);
     }
 }

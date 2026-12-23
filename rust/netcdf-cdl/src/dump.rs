@@ -8,7 +8,7 @@ use netcdf_reader::NcFile;
 #[cfg(feature = "netcdf4")]
 use crate::format_value::format_nc_value_cdl;
 use crate::format_value::{
-    char_row_to_string, default_fill_i128, for_each_variable_batch, format_attr_value_cdl,
+    default_fill_i128, for_each_variable_batch, format_attr_value_cdl, format_cdl_char_bytes,
     format_cdl_ident, format_cdl_string, format_f32_cdl, format_f64_cdl, format_index_comment,
     format_int_value, include_group, include_variable, include_variable_data, join_path,
     special_var_attrs, split_char_rows, subtree_matches_group_filter, try_decode_cf_time_strings,
@@ -149,12 +149,12 @@ fn dump_group_cdl<W: Write>(
                     format_cdl_ident(&var.name)
                 )?;
                 for attr in &var.attributes {
+                    let formatted = format_var_attr_cdl(file, &var_path, attr, options.precision);
                     writeln!(
                         out,
-                        "{inner_indent}\t{}:{} = {} ;",
+                        "{inner_indent}\t{}:{} = {formatted} ;",
                         format_cdl_ident(&var.name),
                         format_cdl_ident(&attr.name),
-                        format_attr_value_cdl(&attr.value, options.precision)
                     )?;
                 }
                 if options.special_attrs {
@@ -182,11 +182,11 @@ fn dump_group_cdl<W: Write>(
                 writeln!(out, "{indent}// group attributes:")?;
             }
             for attr in &group.attributes {
+                let formatted = format_group_attr_cdl(file, group_path, attr, options.precision);
                 writeln!(
                     out,
-                    "{inner_indent}\t:{} = {} ;",
+                    "{inner_indent}\t:{} = {formatted} ;",
                     format_cdl_ident(&attr.name),
-                    format_attr_value_cdl(&attr.value, options.precision)
                 )?;
             }
             if has_special_format {
@@ -228,6 +228,43 @@ fn dump_group_cdl<W: Write>(
         writeln!(out, "{indent}}} // group {}", format_cdl_ident(&child.name))?;
     }
     Ok(())
+}
+
+fn format_group_attr_cdl(
+    file: &NcFile,
+    group_path: &str,
+    attr: &netcdf_core::NcAttribute,
+    precision: Option<(usize, usize)>,
+) -> String {
+    if matches!(attr.value, NcAttrValue::Chars(_)) {
+        let meta = if group_path.is_empty() {
+            file.global_attribute_meta(&attr.name)
+        } else {
+            file.group_attribute_meta(group_path, &attr.name)
+        };
+        if let Ok(Some(meta)) = meta {
+            if let Some(raw) = meta.raw_bytes.as_deref() {
+                return format_cdl_char_bytes(raw);
+            }
+        }
+    }
+    format_attr_value_cdl(&attr.value, precision)
+}
+
+fn format_var_attr_cdl(
+    file: &NcFile,
+    var_path: &str,
+    attr: &netcdf_core::NcAttribute,
+    precision: Option<(usize, usize)>,
+) -> String {
+    if matches!(attr.value, NcAttrValue::Chars(_)) {
+        if let Ok(Some(meta)) = file.variable_attribute_meta(var_path, &attr.name) {
+            if let Some(raw) = meta.raw_bytes.as_deref() {
+                return format_cdl_char_bytes(raw);
+            }
+        }
+    }
+    format_attr_value_cdl(&attr.value, precision)
 }
 
 fn write_types_section<W: Write>(
@@ -468,8 +505,7 @@ fn write_variable_data_cdl<W: Write>(
         }
         VariableBatch::CharBytes(bytes, shape) => {
             for row in split_char_rows(bytes, shape) {
-                let s = char_row_to_string(row);
-                emitter.push(&format_cdl_string(&s))?;
+                emitter.push(&format_cdl_char_bytes(row))?;
             }
             Ok(())
         }

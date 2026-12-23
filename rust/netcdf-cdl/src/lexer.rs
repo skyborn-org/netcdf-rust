@@ -6,7 +6,7 @@ use crate::{CdlError, Result};
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TokenKind {
     Ident(String),
-    Str(String),
+    Str(Vec<u8>),
     Char(u8),
     Hex(Vec<u8>, String),
     Int {
@@ -269,7 +269,7 @@ impl<'a> Lexer<'a> {
         Ok(byte)
     }
 
-    fn lex_string(&mut self, start: Span) -> Result<String> {
+    fn lex_string(&mut self, start: Span) -> Result<Vec<u8>> {
         self.bump(); // opening '"'
         let mut bytes = Vec::new();
         loop {
@@ -288,8 +288,7 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        String::from_utf8(bytes)
-            .map_err(|e| self.err(start, format!("string literal is not valid UTF-8: {e}")))
+        Ok(bytes)
     }
 
     fn lex_char(&mut self, start: Span) -> Result<u8> {

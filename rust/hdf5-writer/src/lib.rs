@@ -72,6 +72,7 @@ pub use filters::{
     DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
 };
 pub use free_space::{FreeSpaceConfig, DEFAULT_FREE_SPACE_ALIGNMENT, DEFAULT_MIN_FRAGMENT_BYTES};
+pub use hdf5_reader::storage::DynStorage;
 pub use io_guard::{FileLockingMode, GuardError, WriterGuards};
 pub use layout::{
     default_promoted_chunk_shape, promote_dataset_layout, LayoutPromotionConfig,

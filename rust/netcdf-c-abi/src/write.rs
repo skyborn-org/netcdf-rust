@@ -7,8 +7,10 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::ptr;
 
-use netcdf_core::{NcAttrValue, NcSliceInfo, NcType};
-use netcdf_writer::{NcFileBuilder, NcFillValueType, NcWriteFormat, NcWriteType, VariableId};
+use netcdf_core::{NcAttrValue, NcAttribute, NcSliceInfo, NcType};
+use netcdf_writer::{
+    ClassicEnddefParams, NcFileBuilder, NcFillValueType, NcWriteFormat, NcWriteType, VariableId,
+};
 
 use crate::constants::{
     map_writer_error, nc_type_code, nc_type_from_code, NC_64BIT_DATA, NC_64BIT_OFFSET, NC_BYTE,
@@ -21,12 +23,15 @@ use crate::constants::{
 use crate::convert::{convert_to_vec, NcCastFrom, NcCastSource};
 use crate::ffi_guard;
 use crate::handles::{
-    encode_ncid, insert_write_session, lookup_handle, lookup_write_handle, OpenHandle, WriteDim,
-    WriteGroup, WriteSession, WriteVar, MAX_GROUPS_PER_FILE,
+    encode_ncid, insert_write_session, lookup_handle, lookup_writable_handle, ClassicEditSession,
+    OpenHandle, WritableHandle, WriteDim, WriteGroup, WriteSession, WriteVar, MAX_GROUPS_PER_FILE,
 };
-use crate::inquiry::{read_c_str, read_object_name, write_opt};
+#[cfg(feature = "netcdf4")]
+use crate::handles::{Nc4EditSession, PendingNc4Var};
+use crate::inquiry::{read_c_str, read_object_name_for_format, write_opt};
 use crate::read::{
-    check_slice_byte_len, resolve_index_selection, resolve_selection, ResolvedSelection,
+    check_slice_byte_len, extract_origin_shape_steps, for_each_strided_write_chunk,
+    resolve_index_selection, resolve_selection, ResolvedSelection,
 };
 
 /// Hyperslab selection style for shared variable write entrypoints.
@@ -296,6 +301,253 @@ where
     Ok(range_err)
 }
 
+fn convert_slice_to_wire_bytes<Src: NcCastSource>(
+    src: &[Src],
+    target: &NcType,
+    big_endian: bool,
+) -> Result<(Vec<u8>, bool), c_int> {
+    macro_rules! enc {
+        ($dst:ty) => {{
+            let (vals, range_err) = convert_to_vec::<Src, $dst>(src);
+            let mut out = Vec::with_capacity(std::mem::size_of_val(vals.as_slice()));
+            if big_endian {
+                <$dst>::write_slice_be(&vals, &mut out);
+            } else {
+                <$dst>::write_slice_le(&vals, &mut out);
+            }
+            Ok((out, range_err))
+        }};
+    }
+    match target {
+        NcType::Byte => enc!(i8),
+        NcType::UByte => enc!(u8),
+        NcType::Short => enc!(i16),
+        NcType::UShort => enc!(u16),
+        NcType::Int => enc!(i32),
+        NcType::UInt => enc!(u32),
+        NcType::Int64 => enc!(i64),
+        NcType::UInt64 => enc!(u64),
+        NcType::Float => enc!(f32),
+        NcType::Double => enc!(f64),
+        NcType::Char => Err(NC_ECHAR),
+        _ => Err(NC_EBADTYPE),
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+fn attr_value_nc_type(attr: &NcAttrValue) -> Option<NcType> {
+    match attr {
+        NcAttrValue::Bytes(_) => Some(NcType::Byte),
+        NcAttrValue::UBytes(_) => Some(NcType::UByte),
+        NcAttrValue::Shorts(_) => Some(NcType::Short),
+        NcAttrValue::UShorts(_) => Some(NcType::UShort),
+        NcAttrValue::Ints(_) => Some(NcType::Int),
+        NcAttrValue::UInts(_) => Some(NcType::UInt),
+        NcAttrValue::Int64s(_) => Some(NcType::Int64),
+        NcAttrValue::UInt64s(_) => Some(NcType::UInt64),
+        NcAttrValue::Floats(_) => Some(NcType::Float),
+        NcAttrValue::Doubles(_) => Some(NcType::Double),
+        NcAttrValue::Chars(_) => Some(NcType::Char),
+        NcAttrValue::Strings(_) => Some(NcType::String),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+fn attr_value_to_pending_fill_le(attr: &NcAttrValue) -> Result<Option<Vec<u8>>, c_int> {
+    let mut le = Vec::new();
+    match attr {
+        NcAttrValue::Bytes(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::UBytes(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::Shorts(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::UShorts(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::Ints(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::UInts(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::Int64s(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::UInt64s(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::Floats(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::Doubles(v) if v.len() == 1 => v[0].write_one_le(&mut le),
+        NcAttrValue::Chars(s) if s.len() == 1 => le.push(s.as_bytes()[0]),
+        NcAttrValue::Strings(v) if v.len() == 1 => {
+            if v[0].as_bytes().contains(&0) {
+                return Err(NC_EINVAL);
+            }
+            return Ok(None);
+        }
+        _ => return Err(NC_EINVAL),
+    }
+    Ok(Some(le))
+}
+
+#[cfg(feature = "netcdf4")]
+fn validate_nc4_fill_attr(
+    dtype: &NcType,
+    attr_val: &NcAttrValue,
+) -> Result<Option<Vec<u8>>, c_int> {
+    if attr_value_nc_type(attr_val).as_ref() != Some(dtype) {
+        return Err(NC_EBADTYPE);
+    }
+    attr_value_to_pending_fill_le(attr_val)
+}
+
+#[cfg(feature = "netcdf4")]
+fn set_pending_nc4_fill(pv: &mut PendingNc4Var, attr_val: NcAttrValue) -> Result<(), c_int> {
+    let le = validate_nc4_fill_attr(&pv.dtype, &attr_val)?;
+    pv.fill_value = Some(attr_val.clone());
+    pv.fill_value_le = le;
+    pv.attrs.retain(|a| a.name != "_FillValue");
+    pv.attrs.push(NcAttribute {
+        name: "_FillValue".to_owned(),
+        value: attr_val,
+    });
+    Ok(())
+}
+
+fn decode_fill_c_void(dtype: &NcType, fill_value: *const c_void) -> Result<NcAttrValue, c_int> {
+    // SAFETY: caller guarantees `fill_value` points to one element of `dtype`.
+    unsafe {
+        match dtype {
+            NcType::Byte => Ok(NcAttrValue::Bytes(vec![ptr::read_unaligned(
+                fill_value.cast::<i8>(),
+            )])),
+            NcType::UByte => Ok(NcAttrValue::UBytes(vec![ptr::read_unaligned(
+                fill_value.cast::<u8>(),
+            )])),
+            NcType::Short => Ok(NcAttrValue::Shorts(vec![ptr::read_unaligned(
+                fill_value.cast::<i16>(),
+            )])),
+            NcType::UShort => Ok(NcAttrValue::UShorts(vec![ptr::read_unaligned(
+                fill_value.cast::<u16>(),
+            )])),
+            NcType::Int => Ok(NcAttrValue::Ints(vec![ptr::read_unaligned(
+                fill_value.cast::<i32>(),
+            )])),
+            NcType::UInt => Ok(NcAttrValue::UInts(vec![ptr::read_unaligned(
+                fill_value.cast::<u32>(),
+            )])),
+            NcType::Int64 => Ok(NcAttrValue::Int64s(vec![ptr::read_unaligned(
+                fill_value.cast::<i64>(),
+            )])),
+            NcType::UInt64 => Ok(NcAttrValue::UInt64s(vec![ptr::read_unaligned(
+                fill_value.cast::<u64>(),
+            )])),
+            NcType::Float => Ok(NcAttrValue::Floats(vec![ptr::read_unaligned(
+                fill_value.cast::<f32>(),
+            )])),
+            NcType::Double => Ok(NcAttrValue::Doubles(vec![ptr::read_unaligned(
+                fill_value.cast::<f64>(),
+            )])),
+            NcType::Char => {
+                let ch = ptr::read_unaligned(fill_value.cast::<u8>());
+                let s = std::str::from_utf8(std::slice::from_ref(&ch))
+                    .map_err(|_| NC_EINVAL)?
+                    .to_owned();
+                Ok(NcAttrValue::Chars(s))
+            }
+            NcType::String => {
+                let inner = ptr::read_unaligned(fill_value.cast::<*const c_char>());
+                let s = read_c_str(inner)?;
+                Ok(NcAttrValue::Strings(vec![s.to_owned()]))
+            }
+            _ => Err(NC_EBADTYPE),
+        }
+    }
+}
+
+unsafe fn parse_chunk_shape(rank: usize, chunksizesp: *const usize) -> Result<Vec<u64>, c_int> {
+    if rank == 0 || chunksizesp.is_null() {
+        return Err(NC_EINVAL);
+    }
+    check_slice_byte_len::<usize>(rank)?;
+    // SAFETY: caller guarantees `chunksizesp` holds `rank` readable entries.
+    let raw = unsafe { std::slice::from_raw_parts(chunksizesp, rank) };
+    if raw.contains(&0) {
+        return Err(NC_EINVAL);
+    }
+    Ok(raw.iter().map(|&c| c as u64).collect())
+}
+
+fn validate_contiguous(
+    has_unlim: bool,
+    has_chunking: bool,
+    shuffle: bool,
+    deflate_level: Option<u8>,
+) -> Result<(), c_int> {
+    if has_unlim || has_chunking || shuffle || deflate_level.is_some() {
+        return Err(NC_EINVAL);
+    }
+    Ok(())
+}
+
+fn classic_edit_write_meta(
+    guard: &ClassicEditSession,
+    varid: c_int,
+) -> Result<(String, NcType, Vec<u64>, Vec<bool>), c_int> {
+    let var = guard.find_var(varid)?;
+    let (shape, unlim) = guard.var_shape_and_unlim(varid)?;
+    Ok((var.name.clone(), var.dtype.clone(), shape, unlim))
+}
+
+unsafe fn prepare_edit_write_slice<T>(
+    shape: &[u64],
+    unlim: &[bool],
+    sel_mode: WriteSel,
+    op: *const T,
+) -> Result<Option<ResolvedSelection>, c_int> {
+    // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+    let sel = unsafe { resolve_write_sel_shape(shape, unlim, sel_mode)? };
+    if sel.total_elems == 0 {
+        return Ok(None);
+    }
+    if op.is_null() {
+        return Err(NC_EINVAL);
+    }
+    check_slice_byte_len::<T>(sel.total_elems)?;
+    Ok(Some(sel))
+}
+
+fn dispatch_edit_strided_write(
+    sel: &ResolvedSelection,
+    shape: &[u64],
+    elem_bytes: usize,
+    on_chunk: impl FnMut(&[u64], &[u64], std::ops::Range<usize>) -> Result<(), c_int>,
+) -> Result<(), c_int> {
+    let (origin, slice_shape, steps) = extract_origin_shape_steps(sel.slice.as_ref(), shape)?;
+    for_each_strided_write_chunk(&origin, &slice_shape, &steps, elem_bytes, on_chunk)
+}
+
+/// Resolve a `WriteSel` against explicit `(shape, unlim)`.
+///
+/// # Safety
+///
+/// Callers must uphold the pointer bounds of `resolve_selection` / `resolve_index_selection`.
+unsafe fn resolve_write_sel_shape(
+    shape: &[u64],
+    unlim: &[bool],
+    sel: WriteSel,
+) -> Result<ResolvedSelection, c_int> {
+    // SAFETY: pointer validity is forwarded from the enclosing `extern "C"` entrypoint.
+    unsafe {
+        match sel {
+            WriteSel::Full => resolve_selection(
+                shape,
+                unlim,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                false,
+                true,
+            ),
+            WriteSel::Slice {
+                startp,
+                countp,
+                stridep,
+            } => resolve_selection(shape, unlim, startp, countp, stridep, true, true),
+            WriteSel::Index { indexp } => resolve_index_selection(shape, unlim, indexp),
+        }
+    }
+}
+
 /// Resolve a `WriteSel` against a variable's current shape and unlimited flags.
 ///
 /// # Safety
@@ -308,25 +560,7 @@ unsafe fn resolve_write_sel(
 ) -> Result<ResolvedSelection, c_int> {
     let (shape, unlim) = guard.var_shape_and_unlim(slot);
     // SAFETY: pointer validity is forwarded from the enclosing `extern "C"` entrypoint.
-    unsafe {
-        match sel {
-            WriteSel::Full => resolve_selection(
-                &shape,
-                &unlim,
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                false,
-                true,
-            ),
-            WriteSel::Slice {
-                startp,
-                countp,
-                stridep,
-            } => resolve_selection(&shape, &unlim, startp, countp, stridep, true, true),
-            WriteSel::Index { indexp } => resolve_index_selection(&shape, &unlim, indexp),
-        }
-    }
+    unsafe { resolve_write_sel_shape(&shape, &unlim, sel) }
 }
 
 /// Read an array of `len` NUL-terminated UTF-8 C string pointers into owned `Vec<String>`.
@@ -385,12 +619,32 @@ pub unsafe extern "C" fn nc_create(path: *const c_char, cmode: c_int, ncidp: *mu
 #[no_mangle]
 pub extern "C" fn nc_redef(ncid: c_int) -> c_int {
     ffi_guard(|| {
-        let (session, _, _) = lookup_write_handle(ncid)?;
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.in_define_mode {
-            return Err(NC_EINDEFINE);
+        let (handle, _, _) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_define_mode {
+                    return Err(NC_EINDEFINE);
+                }
+                guard.in_define_mode = true;
+            }
+            WritableHandle::EditClassic(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let ed = guard.editor_mut()?;
+                if ed.in_define_mode() {
+                    return Err(NC_EINDEFINE);
+                }
+                ed.redef().map_err(|e| map_writer_error(&e))?;
+            }
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_define_mode {
+                    return Err(NC_EINDEFINE);
+                }
+                guard.in_define_mode = true;
+            }
         }
-        guard.in_define_mode = true;
         Ok(NC_NOERR)
     })
 }
@@ -407,6 +661,26 @@ pub extern "C" fn nc_enddef(ncid: c_int) -> c_int {
                 if !guard.in_define_mode {
                     return Err(NC_ENOTINDEFINE);
                 }
+                guard.in_define_mode = false;
+                Ok(NC_NOERR)
+            }
+            OpenHandle::EditClassic(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let ed = guard.editor_mut()?;
+                if !ed.in_define_mode() {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                ed.enddef(ClassicEnddefParams::default())
+                    .map_err(|e| map_writer_error(&e))?;
+                Ok(NC_NOERR)
+            }
+            #[cfg(feature = "netcdf4")]
+            OpenHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                guard.flush_pending_vars()?;
                 guard.in_define_mode = false;
                 Ok(NC_NOERR)
             }
@@ -427,6 +701,27 @@ pub extern "C" fn nc_sync(ncid: c_int) -> c_int {
                 guard.flush()?;
                 Ok(NC_NOERR)
             }
+            OpenHandle::EditClassic(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let ed = guard.editor_mut()?;
+                if ed.in_define_mode() {
+                    return Err(NC_EINDEFINE);
+                }
+                ed.sync().map_err(|e| map_writer_error(&e))?;
+                Ok(NC_NOERR)
+            }
+            #[cfg(feature = "netcdf4")]
+            OpenHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_define_mode {
+                    return Err(NC_EINDEFINE);
+                }
+                guard
+                    .appender_mut()?
+                    .sync()
+                    .map_err(|e| map_writer_error(&e))?;
+                Ok(NC_NOERR)
+            }
         }
     })
 }
@@ -443,50 +738,85 @@ pub unsafe extern "C" fn nc_def_grp(
     new_ncid: *mut c_int,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, file_id, gid) = lookup_write_handle(parent_ncid)?;
-        // SAFETY: validated non-NULL inside `read_object_name`.
-        let grp_name = unsafe { read_object_name(name)? };
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.is_netcdf4() {
-            return Err(NC_ENOTNC4);
+        let (handle, file_id, gid) = lookup_writable_handle(parent_ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.is_netcdf4() {
+                    return Err(NC_ENOTNC4);
+                }
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let grp_name = unsafe { read_object_name_for_format(name, true)? };
+                check_define_mode(&guard)?;
+                if guard.groups.len() >= MAX_GROUPS_PER_FILE {
+                    return Err(NC_ENOMEM);
+                }
+                let parent = guard.group(gid)?;
+                if parent
+                    .children
+                    .iter()
+                    .any(|(existing, _)| existing == grp_name)
+                {
+                    return Err(NC_ENAMEINUSE);
+                }
+                let child_path = guard.child_path(gid, grp_name)?;
+                let child_gid = u16::try_from(guard.groups.len()).map_err(|_| NC_ENOMEM)?;
+                guard
+                    .builder
+                    .add_group(&child_path)
+                    .map_err(|e| map_writer_error(&e))?;
+                guard.groups.push(WriteGroup {
+                    path: child_path,
+                    parent: Some(gid),
+                    children: Vec::new(),
+                    local_dim_ids: Vec::new(),
+                    local_dim_by_name: std::collections::HashMap::new(),
+                    var_ids: Vec::new(),
+                    var_by_name: std::collections::HashMap::new(),
+                    attrs: Vec::new(),
+                    att_by_name: std::collections::HashMap::new(),
+                });
+                guard
+                    .group_mut(gid)?
+                    .children
+                    .push((grp_name.to_owned(), child_gid));
+                guard.dirty = true;
+                // SAFETY: `write_opt` skips NULL pointers.
+                unsafe { write_opt(new_ncid, encode_ncid(file_id, child_gid)) };
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let grp_name = unsafe { read_object_name_for_format(name, true)? };
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let parent_grp = guard.group_entry(gid)?;
+                if parent_grp
+                    .children
+                    .iter()
+                    .any(|(existing, _)| existing == grp_name)
+                {
+                    return Err(NC_ENAMEINUSE);
+                }
+                let child_path = if parent_grp.path.is_empty() {
+                    grp_name.to_owned()
+                } else {
+                    format!("{}/{}", parent_grp.path, grp_name)
+                };
+                guard
+                    .appender_mut()?
+                    .create_group(&child_path)
+                    .map_err(|e| map_writer_error(&e))?;
+                let child_gid = guard.add_group(gid, grp_name.to_owned(), child_path)?;
+                // SAFETY: `write_opt` skips NULL pointers.
+                unsafe { write_opt(new_ncid, encode_ncid(file_id, child_gid)) };
+                Ok(NC_NOERR)
+            }
         }
-        check_define_mode(&guard)?;
-        if guard.groups.len() >= MAX_GROUPS_PER_FILE {
-            return Err(NC_ENOMEM);
-        }
-        let parent = guard.group(gid)?;
-        if parent
-            .children
-            .iter()
-            .any(|(existing, _)| existing == grp_name)
-        {
-            return Err(NC_ENAMEINUSE);
-        }
-        let child_path = guard.child_path(gid, grp_name)?;
-        let child_gid = u16::try_from(guard.groups.len()).map_err(|_| NC_ENOMEM)?;
-        guard
-            .builder
-            .add_group(&child_path)
-            .map_err(|e| map_writer_error(&e))?;
-        guard.groups.push(WriteGroup {
-            path: child_path,
-            parent: Some(gid),
-            children: Vec::new(),
-            local_dim_ids: Vec::new(),
-            local_dim_by_name: std::collections::HashMap::new(),
-            var_ids: Vec::new(),
-            var_by_name: std::collections::HashMap::new(),
-            attrs: Vec::new(),
-            att_by_name: std::collections::HashMap::new(),
-        });
-        guard
-            .group_mut(gid)?
-            .children
-            .push((grp_name.to_owned(), child_gid));
-        guard.dirty = true;
-        // SAFETY: `write_opt` skips NULL pointers.
-        unsafe { write_opt(new_ncid, encode_ncid(file_id, child_gid)) };
-        Ok(NC_NOERR)
     })
 }
 
@@ -503,42 +833,77 @@ pub unsafe extern "C" fn nc_def_dim(
     idp: *mut c_int,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        // SAFETY: validated non-NULL inside `read_object_name`.
-        let dim_name = unsafe { read_object_name(name)? };
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
-        if guard.group(gid)?.local_dim_by_name.contains_key(dim_name) {
-            return Err(NC_ENAMEINUSE);
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let allow_long = guard.supports_nc4_storage();
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let dim_name = unsafe { read_object_name_for_format(name, allow_long)? };
+                check_define_mode(&guard)?;
+                if guard.group(gid)?.local_dim_by_name.contains_key(dim_name) {
+                    return Err(NC_ENAMEINUSE);
+                }
+                let is_unlimited = len == 0;
+                if is_unlimited && !guard.is_netcdf4() && guard.dims.iter().any(|d| d.is_unlimited)
+                {
+                    return Err(NC_EUNLIMIT);
+                }
+                let dim_id = guard.dims.len();
+                let out_id = c_int::try_from(dim_id).map_err(|_| NC_ENOMEM)?;
+                let size = len as u64;
+                let full_path = guard.child_path(gid, dim_name)?;
+                let builder_id = match (gid == 0, is_unlimited) {
+                    (true, true) => guard.builder.add_unlimited_dimension(dim_name),
+                    (true, false) => guard.builder.add_dimension(dim_name, size),
+                    (false, true) => guard.builder.add_unlimited_dimension_path(full_path),
+                    (false, false) => guard.builder.add_dimension_path(full_path, size),
+                }
+                .map_err(|e| map_writer_error(&e))?;
+                guard.dims.push(WriteDim {
+                    name: dim_name.to_owned(),
+                    builder_id,
+                    size,
+                    is_unlimited,
+                });
+                let group = guard.group_mut(gid)?;
+                group.local_dim_ids.push(dim_id);
+                group.local_dim_by_name.insert(dim_name.to_owned(), dim_id);
+                guard.dirty = true;
+                // SAFETY: `write_opt` skips NULL pointers.
+                unsafe { write_opt(idp, out_id) };
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(_) => Err(NC_EPERM),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let dim_name = unsafe { read_object_name_for_format(name, true)? };
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let grp = guard.group_entry(gid)?;
+                if grp.local_dim_by_name.contains_key(dim_name) {
+                    return Err(NC_ENAMEINUSE);
+                }
+                let full_path = if grp.path.is_empty() {
+                    dim_name.to_owned()
+                } else {
+                    format!("{}/{}", grp.path, dim_name)
+                };
+                let is_unlimited = len == 0;
+                guard
+                    .appender_mut()?
+                    .add_dimension(&full_path, len as u64, is_unlimited)
+                    .map_err(|e| map_writer_error(&e))?;
+                let dim_id = guard.add_dim(gid, dim_name.to_owned(), len as u64, is_unlimited)?;
+                let out_id = c_int::try_from(dim_id).map_err(|_| NC_ENOMEM)?;
+                // SAFETY: `write_opt` skips NULL pointers.
+                unsafe { write_opt(idp, out_id) };
+                Ok(NC_NOERR)
+            }
         }
-        let is_unlimited = len == 0;
-        if is_unlimited && !guard.is_netcdf4() && guard.dims.iter().any(|d| d.is_unlimited) {
-            return Err(NC_EUNLIMIT);
-        }
-        let dim_id = guard.dims.len();
-        let out_id = c_int::try_from(dim_id).map_err(|_| NC_ENOMEM)?;
-        let size = len as u64;
-        let full_path = guard.child_path(gid, dim_name)?;
-        let builder_id = match (gid == 0, is_unlimited) {
-            (true, true) => guard.builder.add_unlimited_dimension(dim_name),
-            (true, false) => guard.builder.add_dimension(dim_name, size),
-            (false, true) => guard.builder.add_unlimited_dimension_path(full_path),
-            (false, false) => guard.builder.add_dimension_path(full_path, size),
-        }
-        .map_err(|e| map_writer_error(&e))?;
-        guard.dims.push(WriteDim {
-            name: dim_name.to_owned(),
-            builder_id,
-            size,
-            is_unlimited,
-        });
-        let group = guard.group_mut(gid)?;
-        group.local_dim_ids.push(dim_id);
-        group.local_dim_by_name.insert(dim_name.to_owned(), dim_id);
-        guard.dirty = true;
-        // SAFETY: `write_opt` skips NULL pointers.
-        unsafe { write_opt(idp, out_id) };
-        Ok(NC_NOERR)
     })
 }
 
@@ -558,9 +923,7 @@ pub unsafe extern "C" fn nc_def_var(
     varidp: *mut c_int,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        // SAFETY: validated non-NULL inside `read_object_name`.
-        let var_name = unsafe { read_object_name(name)? };
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
         let dtype = nc_type_from_code(xtype)?;
         let rank = usize::try_from(ndims).map_err(|_| NC_EINVAL)?;
         if rank > 0 && dimidsp.is_null() {
@@ -574,57 +937,133 @@ pub unsafe extern "C" fn nc_def_var(
             unsafe { std::slice::from_raw_parts(dimidsp, rank) }
         };
 
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
-        validate_type_for_session(&guard, &dtype)?;
-        if guard.group(gid)?.var_by_name.contains_key(var_name) {
-            return Err(NC_ENAMEINUSE);
-        }
-        let mut dim_ids = Vec::with_capacity(rank);
-        let mut builder_dims = Vec::with_capacity(rank);
-        for &raw in raw_dimids {
-            let dim_idx = usize::try_from(raw).map_err(|_| NC_EBADDIM)?;
-            let dim = guard.dims.get(dim_idx).ok_or(NC_EBADDIM)?;
-            if !guard.is_dim_visible(gid, dim_idx) {
-                return Err(NC_EBADDIM);
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let allow_long = guard.supports_nc4_storage();
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let var_name = unsafe { read_object_name_for_format(name, allow_long)? };
+                check_define_mode(&guard)?;
+                validate_type_for_session(&guard, &dtype)?;
+                if guard.group(gid)?.var_by_name.contains_key(var_name) {
+                    return Err(NC_ENAMEINUSE);
+                }
+                let mut dim_ids = Vec::with_capacity(rank);
+                let mut builder_dims = Vec::with_capacity(rank);
+                for &raw in raw_dimids {
+                    let dim_idx = usize::try_from(raw).map_err(|_| NC_EBADDIM)?;
+                    let dim = guard.dims.get(dim_idx).ok_or(NC_EBADDIM)?;
+                    if !guard.is_dim_visible(gid, dim_idx) {
+                        return Err(NC_EBADDIM);
+                    }
+                    dim_ids.push(dim_idx);
+                    builder_dims.push(dim.builder_id);
+                }
+                let full_path = guard.child_path(gid, var_name)?;
+                let builder_id = add_builder_var(
+                    &mut guard.builder,
+                    gid == 0,
+                    var_name,
+                    &full_path,
+                    &builder_dims,
+                    &dtype,
+                )
+                .map_err(|e| map_writer_error(&e))?;
+                let slot = guard.vars.len();
+                let local_id = guard.group(gid)?.var_ids.len();
+                let out_id = c_int::try_from(local_id).map_err(|_| NC_ENOMEM)?;
+                guard.vars.push(WriteVar {
+                    name: var_name.to_owned(),
+                    builder_id,
+                    dtype,
+                    dim_ids,
+                    attrs: Vec::new(),
+                    att_by_name: std::collections::HashMap::new(),
+                    no_fill: false,
+                    fill_value: None,
+                    chunking: None,
+                    shuffle: false,
+                    deflate_level: None,
+                    has_written_data: false,
+                });
+                let group = guard.group_mut(gid)?;
+                group.var_ids.push(slot);
+                group.var_by_name.insert(var_name.to_owned(), local_id);
+                guard.dirty = true;
+                // SAFETY: `write_opt` skips NULL pointers.
+                unsafe { write_opt(varidp, out_id) };
+                Ok(NC_NOERR)
             }
-            dim_ids.push(dim_idx);
-            builder_dims.push(dim.builder_id);
+            WritableHandle::EditClassic(_) => Err(NC_EPERM),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let var_name = unsafe { read_object_name_for_format(name, true)? };
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let grp = guard.group_entry(gid)?;
+                if grp.var_by_name.contains_key(var_name)
+                    || guard
+                        .pending_vars
+                        .iter()
+                        .any(|pv| pv.group_id == gid && pv.name == var_name)
+                {
+                    return Err(NC_ENAMEINUSE);
+                }
+                let parent_path = grp.path.clone();
+                let base_len = grp.var_ids.len();
+                let mut dim_ids = Vec::with_capacity(rank);
+                let mut dim_names = Vec::with_capacity(rank);
+                for &raw in raw_dimids {
+                    let dim_idx = usize::try_from(raw).map_err(|_| NC_EBADDIM)?;
+                    let dim = guard.dims.get(dim_idx).ok_or(NC_EBADDIM)?;
+                    let mut visible_full_name = None;
+                    let mut cur = Some(gid);
+                    while let Some(cgid) = cur {
+                        let g = guard.group_entry(cgid)?;
+                        if g.local_dim_ids.contains(&dim_idx) {
+                            visible_full_name = Some(if g.path.is_empty() {
+                                dim.name.clone()
+                            } else {
+                                format!("{}/{}", g.path, dim.name)
+                            });
+                            break;
+                        }
+                        cur = g.parent;
+                    }
+                    let dim_full_name = visible_full_name.ok_or(NC_EBADDIM)?;
+                    dim_ids.push(dim_idx);
+                    dim_names.push(dim_full_name);
+                }
+                let full_path = if parent_path.is_empty() {
+                    var_name.to_owned()
+                } else {
+                    format!("{parent_path}/{var_name}")
+                };
+                let rel = guard.pending_vars_in_group(gid);
+                let out_id = c_int::try_from(base_len + rel).map_err(|_| NC_ENOMEM)?;
+                guard.pending_vars.push(PendingNc4Var {
+                    name: var_name.to_owned(),
+                    full_path,
+                    group_id: gid,
+                    dtype,
+                    dim_names,
+                    dim_ids,
+                    attrs: Vec::new(),
+                    chunk_shape: None,
+                    shuffle: false,
+                    deflate_level: None,
+                    no_fill: false,
+                    fill_value: None,
+                    fill_value_le: None,
+                });
+                // SAFETY: `write_opt` skips NULL pointers.
+                unsafe { write_opt(varidp, out_id) };
+                Ok(NC_NOERR)
+            }
         }
-        let full_path = guard.child_path(gid, var_name)?;
-        let builder_id = add_builder_var(
-            &mut guard.builder,
-            gid == 0,
-            var_name,
-            &full_path,
-            &builder_dims,
-            &dtype,
-        )
-        .map_err(|e| map_writer_error(&e))?;
-        let slot = guard.vars.len();
-        let local_id = guard.group(gid)?.var_ids.len();
-        let out_id = c_int::try_from(local_id).map_err(|_| NC_ENOMEM)?;
-        guard.vars.push(WriteVar {
-            name: var_name.to_owned(),
-            builder_id,
-            dtype,
-            dim_ids,
-            attrs: Vec::new(),
-            att_by_name: std::collections::HashMap::new(),
-            no_fill: false,
-            fill_value: None,
-            chunking: None,
-            shuffle: false,
-            deflate_level: None,
-            has_written_data: false,
-        });
-        let group = guard.group_mut(gid)?;
-        group.var_ids.push(slot);
-        group.var_by_name.insert(var_name.to_owned(), local_id);
-        guard.dirty = true;
-        // SAFETY: `write_opt` skips NULL pointers.
-        unsafe { write_opt(varidp, out_id) };
-        Ok(NC_NOERR)
     })
 }
 
@@ -689,49 +1128,77 @@ pub unsafe extern "C" fn nc_def_var_chunking(
     chunksizesp: *const usize,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
-        let slot = require_var_slot(&guard, gid, varid)?;
-        if !guard.supports_nc4_storage() {
-            return Err(NC_ENOTNC4);
-        }
-        if guard.vars[slot].has_written_data {
-            return Err(NC_EINVAL);
-        }
-        match storage {
-            NC_CHUNKED => {
-                let rank = guard.vars[slot].dim_ids.len();
-                if rank == 0 || chunksizesp.is_null() {
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_define_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                if !guard.supports_nc4_storage() {
+                    return Err(NC_ENOTNC4);
+                }
+                if guard.vars[slot].has_written_data {
                     return Err(NC_EINVAL);
                 }
-                check_slice_byte_len::<usize>(rank)?;
-                // SAFETY: caller guarantees `chunksizesp` holds `rank` readable entries.
-                let raw = unsafe { std::slice::from_raw_parts(chunksizesp, rank) };
-                if raw.contains(&0) {
-                    return Err(NC_EINVAL);
+                match storage {
+                    NC_CHUNKED => {
+                        let rank = guard.vars[slot].dim_ids.len();
+                        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                        let chunks = unsafe { parse_chunk_shape(rank, chunksizesp)? };
+                        let builder_id = guard.vars[slot].builder_id;
+                        guard
+                            .builder
+                            .set_variable_chunking(builder_id, chunks.clone())
+                            .map_err(|e| map_writer_error(&e))?;
+                        guard.vars[slot].chunking = Some(chunks);
+                        guard.dirty = true;
+                        Ok(NC_NOERR)
+                    }
+                    NC_CONTIGUOUS => {
+                        let var = &guard.vars[slot];
+                        let has_unlim = var.dim_ids.iter().any(|&d| guard.dims[d].is_unlimited);
+                        validate_contiguous(
+                            has_unlim,
+                            var.chunking.is_some(),
+                            var.shuffle,
+                            var.deflate_level,
+                        )?;
+                        guard.dirty = true;
+                        Ok(NC_NOERR)
+                    }
+                    _ => Err(NC_EINVAL),
                 }
-                let chunks: Vec<u64> = raw.iter().map(|&c| c as u64).collect();
-                let builder_id = guard.vars[slot].builder_id;
-                guard
-                    .builder
-                    .set_variable_chunking(builder_id, chunks.clone())
-                    .map_err(|e| map_writer_error(&e))?;
-                guard.vars[slot].chunking = Some(chunks);
-                guard.dirty = true;
-                Ok(NC_NOERR)
             }
-            NC_CONTIGUOUS => {
-                let var = &guard.vars[slot];
-                let has_unlim = var.dim_ids.iter().any(|&d| guard.dims[d].is_unlimited);
-                if has_unlim || var.chunking.is_some() || var.shuffle || var.deflate_level.is_some()
-                {
-                    return Err(NC_EINVAL);
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
                 }
-                guard.dirty = true;
-                Ok(NC_NOERR)
+                let pidx = guard.pending_var_index(gid, varid)?.ok_or(NC_EINVAL)?;
+                match storage {
+                    NC_CHUNKED => {
+                        let rank = guard.pending_vars[pidx].dim_ids.len();
+                        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                        let chunks = unsafe { parse_chunk_shape(rank, chunksizesp)? };
+                        guard.pending_vars[pidx].chunk_shape = Some(chunks);
+                        Ok(NC_NOERR)
+                    }
+                    NC_CONTIGUOUS => {
+                        let pv = &guard.pending_vars[pidx];
+                        let has_unlim = pv.dim_ids.iter().any(|&d| guard.dims[d].is_unlimited);
+                        validate_contiguous(
+                            has_unlim,
+                            pv.chunk_shape.is_some(),
+                            pv.shuffle,
+                            pv.deflate_level,
+                        )?;
+                        Ok(NC_NOERR)
+                    }
+                    _ => Err(NC_EINVAL),
+                }
             }
-            _ => Err(NC_EINVAL),
         }
     })
 }
@@ -746,16 +1213,7 @@ pub extern "C" fn nc_def_var_deflate(
     deflate_level: c_int,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
-        let slot = require_var_slot(&guard, gid, varid)?;
-        if !guard.supports_nc4_storage() {
-            return Err(NC_ENOTNC4);
-        }
-        if guard.vars[slot].has_written_data || guard.vars[slot].dim_ids.is_empty() {
-            return Err(NC_EINVAL);
-        }
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
         let level = if deflate != 0 {
             if !(0..=9).contains(&deflate_level) {
                 return Err(NC_EINVAL);
@@ -765,15 +1223,43 @@ pub extern "C" fn nc_def_var_deflate(
             None
         };
         let shuffle_on = shuffle != 0;
-        let builder_id = guard.vars[slot].builder_id;
-        guard
-            .builder
-            .set_variable_deflate(builder_id, level, shuffle_on)
-            .map_err(|e| map_writer_error(&e))?;
-        guard.vars[slot].shuffle = shuffle_on;
-        guard.vars[slot].deflate_level = level;
-        guard.dirty = true;
-        Ok(NC_NOERR)
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_define_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                if !guard.supports_nc4_storage() {
+                    return Err(NC_ENOTNC4);
+                }
+                if guard.vars[slot].has_written_data || guard.vars[slot].dim_ids.is_empty() {
+                    return Err(NC_EINVAL);
+                }
+                let builder_id = guard.vars[slot].builder_id;
+                guard
+                    .builder
+                    .set_variable_deflate(builder_id, level, shuffle_on)
+                    .map_err(|e| map_writer_error(&e))?;
+                guard.vars[slot].shuffle = shuffle_on;
+                guard.vars[slot].deflate_level = level;
+                guard.dirty = true;
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let pidx = guard.pending_var_index(gid, varid)?.ok_or(NC_EINVAL)?;
+                if guard.pending_vars[pidx].dim_ids.is_empty() {
+                    return Err(NC_EINVAL);
+                }
+                guard.pending_vars[pidx].shuffle = shuffle_on;
+                guard.pending_vars[pidx].deflate_level = level;
+                Ok(NC_NOERR)
+            }
+        }
     })
 }
 
@@ -795,83 +1281,57 @@ pub unsafe extern "C" fn nc_def_var_fill(
             return Err(NC_EINVAL);
         }
         let is_no_fill = no_fill != NC_FILL;
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
-        let slot = require_var_slot(&guard, gid, varid)?;
-        if guard.vars[slot].has_written_data {
-            return Err(NC_EINVAL);
-        }
-        let dtype = guard.vars[slot].dtype.clone();
-        if is_no_fill && dtype == NcType::String {
-            return Err(NC_EINVAL);
-        }
-        let decoded_fill = if fill_value.is_null() {
-            None
-        } else {
-            // SAFETY: caller guarantees `fill_value` points to one element of `dtype`;
-            // `read_unaligned` handles arbitrary C `void*` alignment safely.
-            let attr_val = unsafe {
-                match dtype {
-                    NcType::Byte => {
-                        NcAttrValue::Bytes(vec![ptr::read_unaligned(fill_value.cast::<i8>())])
-                    }
-                    NcType::UByte => {
-                        NcAttrValue::UBytes(vec![ptr::read_unaligned(fill_value.cast::<u8>())])
-                    }
-                    NcType::Short => {
-                        NcAttrValue::Shorts(vec![ptr::read_unaligned(fill_value.cast::<i16>())])
-                    }
-                    NcType::UShort => {
-                        NcAttrValue::UShorts(vec![ptr::read_unaligned(fill_value.cast::<u16>())])
-                    }
-                    NcType::Int => {
-                        NcAttrValue::Ints(vec![ptr::read_unaligned(fill_value.cast::<i32>())])
-                    }
-                    NcType::UInt => {
-                        NcAttrValue::UInts(vec![ptr::read_unaligned(fill_value.cast::<u32>())])
-                    }
-                    NcType::Int64 => {
-                        NcAttrValue::Int64s(vec![ptr::read_unaligned(fill_value.cast::<i64>())])
-                    }
-                    NcType::UInt64 => {
-                        NcAttrValue::UInt64s(vec![ptr::read_unaligned(fill_value.cast::<u64>())])
-                    }
-                    NcType::Float => {
-                        NcAttrValue::Floats(vec![ptr::read_unaligned(fill_value.cast::<f32>())])
-                    }
-                    NcType::Double => {
-                        NcAttrValue::Doubles(vec![ptr::read_unaligned(fill_value.cast::<f64>())])
-                    }
-                    NcType::Char => {
-                        let ch = ptr::read_unaligned(fill_value.cast::<u8>());
-                        let s = std::str::from_utf8(std::slice::from_ref(&ch))
-                            .map_err(|_| NC_EINVAL)?
-                            .to_owned();
-                        NcAttrValue::Chars(s)
-                    }
-                    NcType::String => {
-                        let inner = ptr::read_unaligned(fill_value.cast::<*const c_char>());
-                        let s = read_c_str(inner)?;
-                        NcAttrValue::Strings(vec![s.to_owned()])
-                    }
-                    _ => return Err(NC_EBADTYPE),
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_define_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                if guard.vars[slot].has_written_data {
+                    return Err(NC_EINVAL);
                 }
-            };
-            Some(attr_val)
-        };
+                let dtype = guard.vars[slot].dtype.clone();
+                if is_no_fill && dtype == NcType::String {
+                    return Err(NC_EINVAL);
+                }
+                let decoded_fill = if fill_value.is_null() {
+                    None
+                } else {
+                    Some(decode_fill_c_void(&dtype, fill_value)?)
+                };
 
-        if let Some(attr_val) = decoded_fill {
-            apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+                if let Some(attr_val) = decoded_fill {
+                    apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+                }
+                let builder_id = guard.vars[slot].builder_id;
+                guard
+                    .builder
+                    .set_variable_no_fill(builder_id, is_no_fill)
+                    .map_err(|e| map_writer_error(&e))?;
+                guard.vars[slot].no_fill = is_no_fill;
+                guard.dirty = true;
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let pidx = guard.pending_var_index(gid, varid)?.ok_or(NC_EINVAL)?;
+                let dtype = guard.pending_vars[pidx].dtype.clone();
+                if is_no_fill && dtype == NcType::String {
+                    return Err(NC_EINVAL);
+                }
+                if !fill_value.is_null() {
+                    let attr_val = decode_fill_c_void(&dtype, fill_value)?;
+                    set_pending_nc4_fill(&mut guard.pending_vars[pidx], attr_val)?;
+                }
+                guard.pending_vars[pidx].no_fill = is_no_fill;
+                Ok(NC_NOERR)
+            }
         }
-        let builder_id = guard.vars[slot].builder_id;
-        guard
-            .builder
-            .set_variable_no_fill(builder_id, is_no_fill)
-            .map_err(|e| map_writer_error(&e))?;
-        guard.vars[slot].no_fill = is_no_fill;
-        guard.dirty = true;
-        Ok(NC_NOERR)
     })
 }
 
@@ -889,9 +1349,7 @@ unsafe fn put_att_numeric<Src: NcCastSource>(
     op: *const Src,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        // SAFETY: validated non-NULL inside `read_object_name`.
-        let att_name = unsafe { read_object_name(name)? };
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
         let target = nc_type_from_code(xtype)?;
         if target == NcType::Char {
             return Err(NC_ECHAR);
@@ -909,30 +1367,140 @@ unsafe fn put_att_numeric<Src: NcCastSource>(
             // SAFETY: caller guarantees `op` holds `len` readable `Src` elements.
             unsafe { std::slice::from_raw_parts(op, len) }
         };
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
-        validate_type_for_session(&guard, &target)?;
-        let slot_opt = if varid == NC_GLOBAL {
-            None
-        } else {
-            Some(guard.var_slot(gid, varid)?)
-        };
         let (attr_val, range_err) = convert_slice_to_attr(src, &target)?;
-        if att_name == "_FillValue" {
-            if let Some(slot) = slot_opt {
-                if nc_type_code(&guard.vars[slot].dtype) != xtype {
-                    return Err(NC_EBADTYPE);
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let allow_long = guard.supports_nc4_storage();
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let att_name = unsafe { read_object_name_for_format(name, allow_long)? };
+                check_define_mode(&guard)?;
+                validate_type_for_session(&guard, &target)?;
+                let slot_opt = if varid == NC_GLOBAL {
+                    None
+                } else {
+                    Some(guard.var_slot(gid, varid)?)
+                };
+                if att_name == "_FillValue" {
+                    if let Some(slot) = slot_opt {
+                        if nc_type_code(&guard.vars[slot].dtype) != xtype {
+                            return Err(NC_EBADTYPE);
+                        }
+                        if len != 1 {
+                            return Err(NC_EINVAL);
+                        }
+                        apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+                        return Ok(if range_err { NC_ERANGE } else { NC_NOERR });
+                    }
                 }
-                if len != 1 {
-                    return Err(NC_EINVAL);
-                }
-                apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
-                return Ok(if range_err { NC_ERANGE } else { NC_NOERR });
+                guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
+                Ok(if range_err { NC_ERANGE } else { NC_NOERR })
+            }
+            other => {
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                unsafe { put_attr_for_edit_handle(other, gid, varid, name, attr_val, true)? };
+                Ok(if range_err { NC_ERANGE } else { NC_NOERR })
             }
         }
-        guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
-        Ok(if range_err { NC_ERANGE } else { NC_NOERR })
     })
+}
+
+unsafe fn put_attr_for_edit_handle(
+    handle: WritableHandle,
+    gid: u16,
+    varid: c_int,
+    name: *const c_char,
+    attr_val: NcAttrValue,
+    allow_classic: bool,
+) -> Result<(), c_int> {
+    #[cfg(not(feature = "netcdf4"))]
+    let _ = gid;
+    match handle {
+        WritableHandle::EditClassic(session) => {
+            if !allow_classic {
+                return Err(NC_ENOTNC4);
+            }
+            // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+            let att_name = unsafe { read_object_name_for_format(name, false)? };
+            let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            let var_name = if varid == NC_GLOBAL {
+                None
+            } else {
+                Some(guard.find_var(varid)?.name.clone())
+            };
+            let ed = guard.editor_mut()?;
+            if !ed.in_define_mode() {
+                return Err(NC_ENOTINDEFINE);
+            }
+            ed.set_attribute(
+                var_name.as_deref(),
+                NcAttribute {
+                    name: att_name.to_owned(),
+                    value: attr_val,
+                },
+            )
+            .map_err(|e| map_writer_error(&e))?;
+            Ok(())
+        }
+        #[cfg(feature = "netcdf4")]
+        WritableHandle::EditNc4(session) => {
+            // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+            let att_name = unsafe { read_object_name_for_format(name, true)? };
+            let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.in_define_mode {
+                return Err(NC_ENOTINDEFINE);
+            }
+            put_nc4_edit_attr(&mut guard, gid, varid, att_name, attr_val)
+        }
+        WritableHandle::Write(_) => unreachable!("handled by caller"),
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+fn put_nc4_edit_attr(
+    guard: &mut Nc4EditSession,
+    gid: u16,
+    varid: c_int,
+    att_name: &str,
+    attr_val: NcAttrValue,
+) -> Result<(), c_int> {
+    if varid != NC_GLOBAL {
+        if let Some(pidx) = guard.pending_var_index(gid, varid)? {
+            let pv = &mut guard.pending_vars[pidx];
+            if att_name == "_FillValue" {
+                return set_pending_nc4_fill(pv, attr_val);
+            }
+            if let Some(existing) = pv.attrs.iter_mut().find(|a| a.name == att_name) {
+                existing.value = attr_val;
+            } else {
+                pv.attrs.push(NcAttribute {
+                    name: att_name.to_owned(),
+                    value: attr_val,
+                });
+            }
+            return Ok(());
+        }
+    }
+    let target_path = if varid == NC_GLOBAL {
+        let p = &guard.group_entry(gid)?.path;
+        (!p.is_empty()).then(|| p.clone())
+    } else {
+        let slot = guard.var_slot(gid, varid)?;
+        let var = &guard.vars[slot];
+        if att_name == "_FillValue" {
+            validate_nc4_fill_attr(&var.dtype, &attr_val)?;
+        }
+        Some(var.full_path.clone())
+    };
+    let attr_obj = NcAttribute {
+        name: att_name.to_owned(),
+        value: attr_val,
+    };
+    guard
+        .appender_mut()?
+        .set_attribute(target_path.as_deref(), &attr_obj)
+        .map_err(|e| map_writer_error(&e))?;
+    guard.upsert_attr(gid, varid, attr_obj)
 }
 
 /// Core generic numeric variable writer supporting full, `vara`, `vars`, and `var1`.
@@ -948,89 +1516,181 @@ unsafe fn put_var_numeric<Src: NcWriteType + NcCastSource>(
     op: *const Src,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_data_mode(&guard)?;
-        let slot = require_var_slot(&guard, gid, varid)?;
-        let dtype = guard.vars[slot].dtype.clone();
-        if dtype == NcType::Char {
-            return Err(NC_ECHAR);
-        }
-        let var_code = nc_type_code(&dtype);
-        if !matches!(
-            dtype,
-            NcType::Byte
-                | NcType::UByte
-                | NcType::Short
-                | NcType::UShort
-                | NcType::Int
-                | NcType::UInt
-                | NcType::Int64
-                | NcType::UInt64
-                | NcType::Float
-                | NcType::Double
-        ) {
-            return Err(NC_EBADTYPE);
-        }
-        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
-        let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
-        if sel.total_elems == 0 {
-            return Ok(NC_NOERR);
-        }
-        if op.is_null() {
-            return Err(NC_EINVAL);
-        }
-        check_slice_byte_len::<Src>(sel.total_elems)?;
-        // SAFETY: caller guarantees `op` holds `sel.total_elems` readable elements.
-        let src = unsafe { std::slice::from_raw_parts(op, sel.total_elems) };
-        let builder_id = guard.vars[slot].builder_id;
-        let range_err = if var_code == expected_code {
-            match &sel.slice {
-                None => guard.builder.write_variable(builder_id, src),
-                Some(slice_info) => guard
-                    .builder
-                    .write_variable_slice(builder_id, slice_info, src),
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_data_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                let dtype = guard.vars[slot].dtype.clone();
+                if dtype == NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                let var_code = nc_type_code(&dtype);
+                if !matches!(
+                    dtype,
+                    NcType::Byte
+                        | NcType::UByte
+                        | NcType::Short
+                        | NcType::UShort
+                        | NcType::Int
+                        | NcType::UInt
+                        | NcType::Int64
+                        | NcType::UInt64
+                        | NcType::Float
+                        | NcType::Double
+                ) {
+                    return Err(NC_EBADTYPE);
+                }
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
+                if sel.total_elems == 0 {
+                    return Ok(NC_NOERR);
+                }
+                if op.is_null() {
+                    return Err(NC_EINVAL);
+                }
+                check_slice_byte_len::<Src>(sel.total_elems)?;
+                // SAFETY: caller guarantees `op` holds `sel.total_elems` readable elements.
+                let src = unsafe { std::slice::from_raw_parts(op, sel.total_elems) };
+                let builder_id = guard.vars[slot].builder_id;
+                let range_err = if var_code == expected_code {
+                    match &sel.slice {
+                        None => guard.builder.write_variable(builder_id, src),
+                        Some(slice_info) => guard
+                            .builder
+                            .write_variable_slice(builder_id, slice_info, src),
+                    }
+                    .map_err(|e| map_writer_error(&e))?;
+                    false
+                } else {
+                    let slice = sel.slice.as_ref();
+                    match dtype {
+                        NcType::Byte => write_converted_typed::<Src, i8>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::UByte => write_converted_typed::<Src, u8>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::Short => write_converted_typed::<Src, i16>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::UShort => write_converted_typed::<Src, u16>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::Int => write_converted_typed::<Src, i32>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::UInt => write_converted_typed::<Src, u32>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::Int64 => write_converted_typed::<Src, i64>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::UInt64 => write_converted_typed::<Src, u64>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::Float => write_converted_typed::<Src, f32>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        NcType::Double => write_converted_typed::<Src, f64>(
+                            &mut guard.builder,
+                            builder_id,
+                            slice,
+                            src,
+                        )?,
+                        _ => return Err(NC_EBADTYPE),
+                    }
+                };
+                guard.grow_unlimited_dims(slot, &sel.extents);
+                Ok(if range_err { NC_ERANGE } else { NC_NOERR })
             }
-            .map_err(|e| map_writer_error(&e))?;
-            false
-        } else {
-            let slice = sel.slice.as_ref();
-            match dtype {
-                NcType::Byte => {
-                    write_converted_typed::<Src, i8>(&mut guard.builder, builder_id, slice, src)?
+            WritableHandle::EditClassic(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.editor()?.in_define_mode() {
+                    return Err(NC_EINDEFINE);
                 }
-                NcType::UByte => {
-                    write_converted_typed::<Src, u8>(&mut guard.builder, builder_id, slice, src)?
+                let (var_name, dtype, shape, unlim) = classic_edit_write_meta(&guard, varid)?;
+                if dtype == NcType::Char {
+                    return Err(NC_ECHAR);
                 }
-                NcType::Short => {
-                    write_converted_typed::<Src, i16>(&mut guard.builder, builder_id, slice, src)?
-                }
-                NcType::UShort => {
-                    write_converted_typed::<Src, u16>(&mut guard.builder, builder_id, slice, src)?
-                }
-                NcType::Int => {
-                    write_converted_typed::<Src, i32>(&mut guard.builder, builder_id, slice, src)?
-                }
-                NcType::UInt => {
-                    write_converted_typed::<Src, u32>(&mut guard.builder, builder_id, slice, src)?
-                }
-                NcType::Int64 => {
-                    write_converted_typed::<Src, i64>(&mut guard.builder, builder_id, slice, src)?
-                }
-                NcType::UInt64 => {
-                    write_converted_typed::<Src, u64>(&mut guard.builder, builder_id, slice, src)?
-                }
-                NcType::Float => {
-                    write_converted_typed::<Src, f32>(&mut guard.builder, builder_id, slice, src)?
-                }
-                NcType::Double => {
-                    write_converted_typed::<Src, f64>(&mut guard.builder, builder_id, slice, src)?
-                }
-                _ => return Err(NC_EBADTYPE),
+                let elem_bytes = dtype.size().map_err(|_| NC_EBADTYPE)?;
+                let var_code = nc_type_code(&dtype);
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) =
+                    (unsafe { prepare_edit_write_slice(&shape, &unlim, sel_mode, op)? })
+                else {
+                    return Ok(NC_NOERR);
+                };
+                // SAFETY: caller guarantees `op` holds `sel.total_elems` readable elements.
+                let src = unsafe { std::slice::from_raw_parts(op, sel.total_elems) };
+                let (be_bytes, range_err) = convert_slice_to_wire_bytes(src, &dtype, true)?;
+                let ed = guard.editor_mut()?;
+                dispatch_edit_strided_write(&sel, &shape, elem_bytes, |org, shp, range| {
+                    ed.write_variable_be_bytes(&var_name, org, shp, &be_bytes[range])
+                        .map_err(|e| map_writer_error(&e))
+                })?;
+                let report_range = range_err && var_code != expected_code;
+                Ok(if report_range { NC_ERANGE } else { NC_NOERR })
             }
-        };
-        guard.grow_unlimited_dims(slot, &sel.extents);
-        Ok(if range_err { NC_ERANGE } else { NC_NOERR })
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_define_mode {
+                    return Err(NC_EINDEFINE);
+                }
+                let (var_dtype, var_path, shape, unlim) = guard.var_meta_and_shape(gid, varid)?;
+                if var_dtype == NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                let elem_bytes = var_dtype.size().map_err(|_| NC_EBADTYPE)?;
+                let var_code = nc_type_code(&var_dtype);
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) =
+                    (unsafe { prepare_edit_write_slice(&shape, &unlim, sel_mode, op)? })
+                else {
+                    return Ok(NC_NOERR);
+                };
+                // SAFETY: caller guarantees `op` holds `sel.total_elems` readable elements.
+                let src = unsafe { std::slice::from_raw_parts(op, sel.total_elems) };
+                let (le_bytes, range_err) = convert_slice_to_wire_bytes(src, &var_dtype, false)?;
+                let app = guard.appender_mut()?;
+                dispatch_edit_strided_write(&sel, &shape, elem_bytes, |org, shp, range| {
+                    app.write_region_bytes(&var_path, var_dtype.clone(), org, shp, &le_bytes[range])
+                        .map_err(|e| map_writer_error(&e))
+                })?;
+                guard.grow_unlimited_dims(gid, varid, &sel.extents)?;
+                let report_range = range_err && var_code != expected_code;
+                Ok(if report_range { NC_ERANGE } else { NC_NOERR })
+            }
+        }
     })
 }
 
@@ -1240,34 +1900,88 @@ define_numeric_write_fns!(
 /// Pointer arguments follow the `<netcdf.h>` contract for the selected write mode.
 unsafe fn put_var_text(ncid: c_int, varid: c_int, sel_mode: WriteSel, tp: *const c_char) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_data_mode(&guard)?;
-        let slot = require_var_slot(&guard, gid, varid)?;
-        if guard.vars[slot].dtype != NcType::Char {
-            return Err(NC_ECHAR);
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_data_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                if guard.vars[slot].dtype != NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
+                if sel.total_elems == 0 {
+                    return Ok(NC_NOERR);
+                }
+                if tp.is_null() {
+                    return Err(NC_EINVAL);
+                }
+                check_slice_byte_len::<u8>(sel.total_elems)?;
+                // SAFETY: caller guarantees `tp` holds `sel.total_elems` readable bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(tp.cast::<u8>(), sel.total_elems) };
+                let builder_id = guard.vars[slot].builder_id;
+                match &sel.slice {
+                    None => guard.builder.write_char_variable(builder_id, bytes),
+                    Some(slice_info) => guard
+                        .builder
+                        .write_char_variable_slice(builder_id, slice_info, bytes),
+                }
+                .map_err(|e| map_writer_error(&e))?;
+                guard.grow_unlimited_dims(slot, &sel.extents);
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.editor()?.in_define_mode() {
+                    return Err(NC_EINDEFINE);
+                }
+                let (var_name, dtype, shape, unlim) = classic_edit_write_meta(&guard, varid)?;
+                if dtype != NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) = (unsafe {
+                    prepare_edit_write_slice(&shape, &unlim, sel_mode, tp.cast::<u8>())?
+                }) else {
+                    return Ok(NC_NOERR);
+                };
+                // SAFETY: caller guarantees `tp` holds `sel.total_elems` readable bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(tp.cast::<u8>(), sel.total_elems) };
+                let ed = guard.editor_mut()?;
+                dispatch_edit_strided_write(&sel, &shape, 1, |org, shp, range| {
+                    ed.write_variable_be_bytes(&var_name, org, shp, &bytes[range])
+                        .map_err(|e| map_writer_error(&e))
+                })?;
+                Ok(NC_NOERR)
+            }
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_define_mode {
+                    return Err(NC_EINDEFINE);
+                }
+                let (dtype, var_path, shape, unlim) = guard.var_meta_and_shape(gid, varid)?;
+                if dtype != NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) = (unsafe {
+                    prepare_edit_write_slice(&shape, &unlim, sel_mode, tp.cast::<u8>())?
+                }) else {
+                    return Ok(NC_NOERR);
+                };
+                // SAFETY: caller guarantees `tp` holds `sel.total_elems` readable bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(tp.cast::<u8>(), sel.total_elems) };
+                let app = guard.appender_mut()?;
+                dispatch_edit_strided_write(&sel, &shape, 1, |org, shp, range| {
+                    app.write_region_bytes(&var_path, NcType::Char, org, shp, &bytes[range])
+                        .map_err(|e| map_writer_error(&e))
+                })?;
+                guard.grow_unlimited_dims(gid, varid, &sel.extents)?;
+                Ok(NC_NOERR)
+            }
         }
-        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
-        let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
-        if sel.total_elems == 0 {
-            return Ok(NC_NOERR);
-        }
-        if tp.is_null() {
-            return Err(NC_EINVAL);
-        }
-        check_slice_byte_len::<u8>(sel.total_elems)?;
-        // SAFETY: caller guarantees `tp` holds `sel.total_elems` readable bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(tp.cast::<u8>(), sel.total_elems) };
-        let builder_id = guard.vars[slot].builder_id;
-        match &sel.slice {
-            None => guard.builder.write_char_variable(builder_id, bytes),
-            Some(slice_info) => guard
-                .builder
-                .write_char_variable_slice(builder_id, slice_info, bytes),
-        }
-        .map_err(|e| map_writer_error(&e))?;
-        guard.grow_unlimited_dims(slot, &sel.extents);
-        Ok(NC_NOERR)
     })
 }
 
@@ -1369,9 +2083,7 @@ pub unsafe extern "C" fn nc_put_att_text(
     op: *const c_char,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        // SAFETY: validated non-NULL inside `read_object_name`.
-        let att_name = unsafe { read_object_name(name)? };
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
         let bytes: &[u8] = if len == 0 {
             &[]
         } else {
@@ -1385,22 +2097,34 @@ pub unsafe extern "C" fn nc_put_att_text(
         let text = std::str::from_utf8(bytes)
             .map_err(|_| NC_EINVAL)?
             .to_owned();
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
         let attr_val = NcAttrValue::Chars(text);
-        if att_name == "_FillValue" && varid != NC_GLOBAL {
-            let slot = guard.var_slot(gid, varid)?;
-            if guard.vars[slot].dtype != NcType::Char {
-                return Err(NC_EBADTYPE);
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let allow_long = guard.supports_nc4_storage();
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let att_name = unsafe { read_object_name_for_format(name, allow_long)? };
+                check_define_mode(&guard)?;
+                if att_name == "_FillValue" && varid != NC_GLOBAL {
+                    let slot = guard.var_slot(gid, varid)?;
+                    if guard.vars[slot].dtype != NcType::Char {
+                        return Err(NC_EBADTYPE);
+                    }
+                    if len != 1 {
+                        return Err(NC_EINVAL);
+                    }
+                    apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+                    return Ok(NC_NOERR);
+                }
+                guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
+                Ok(NC_NOERR)
             }
-            if len != 1 {
-                return Err(NC_EINVAL);
+            other => {
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                unsafe { put_attr_for_edit_handle(other, gid, varid, name, attr_val, true)? };
+                Ok(NC_NOERR)
             }
-            apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
-            return Ok(NC_NOERR);
         }
-        guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
-        Ok(NC_NOERR)
     })
 }
 
@@ -1416,34 +2140,68 @@ unsafe fn put_var_string(
     op: *const *const c_char,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_data_mode(&guard)?;
-        let slot = require_var_slot(&guard, gid, varid)?;
-        let dtype = guard.vars[slot].dtype.clone();
-        if dtype == NcType::Char {
-            return Err(NC_ECHAR);
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_data_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                let dtype = guard.vars[slot].dtype.clone();
+                if dtype == NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                if dtype != NcType::String {
+                    return Err(NC_EBADTYPE);
+                }
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
+                if sel.total_elems == 0 {
+                    return Ok(NC_NOERR);
+                }
+                // SAFETY: validated inside `read_c_string_slice`.
+                let items = unsafe { read_c_string_slice(op, sel.total_elems)? };
+                let builder_id = guard.vars[slot].builder_id;
+                match &sel.slice {
+                    None => guard.builder.write_string_variable(builder_id, &items),
+                    Some(slice_info) => guard
+                        .builder
+                        .write_string_variable_slice(builder_id, slice_info, &items),
+                }
+                .map_err(|e| map_writer_error(&e))?;
+                guard.grow_unlimited_dims(slot, &sel.extents);
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_define_mode {
+                    return Err(NC_EINDEFINE);
+                }
+                let (dtype, var_path, shape, unlim) = guard.var_meta_and_shape(gid, varid)?;
+                if dtype == NcType::Char {
+                    return Err(NC_ECHAR);
+                }
+                if dtype != NcType::String {
+                    return Err(NC_EBADTYPE);
+                }
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                let Some(sel) =
+                    (unsafe { prepare_edit_write_slice(&shape, &unlim, sel_mode, op)? })
+                else {
+                    return Ok(NC_NOERR);
+                };
+                // SAFETY: validated inside `read_c_string_slice`.
+                let items = unsafe { read_c_string_slice(op, sel.total_elems)? };
+                let app = guard.appender_mut()?;
+                dispatch_edit_strided_write(&sel, &shape, 1, |org, shp, range| {
+                    app.write_string_region(&var_path, org, shp, &items[range])
+                        .map_err(|e| map_writer_error(&e))
+                })?;
+                guard.grow_unlimited_dims(gid, varid, &sel.extents)?;
+                Ok(NC_NOERR)
+            }
         }
-        if dtype != NcType::String {
-            return Err(NC_EBADTYPE);
-        }
-        // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
-        let sel = unsafe { resolve_write_sel(&guard, slot, sel_mode)? };
-        if sel.total_elems == 0 {
-            return Ok(NC_NOERR);
-        }
-        // SAFETY: validated inside `read_c_string_slice`.
-        let items = unsafe { read_c_string_slice(op, sel.total_elems)? };
-        let builder_id = guard.vars[slot].builder_id;
-        match &sel.slice {
-            None => guard.builder.write_string_variable(builder_id, &items),
-            Some(slice_info) => guard
-                .builder
-                .write_string_variable_slice(builder_id, slice_info, &items),
-        }
-        .map_err(|e| map_writer_error(&e))?;
-        guard.grow_unlimited_dims(slot, &sel.extents);
-        Ok(NC_NOERR)
     })
 }
 
@@ -1549,29 +2307,39 @@ pub unsafe extern "C" fn nc_put_att_string(
     op: *const *const c_char,
 ) -> c_int {
     ffi_guard(|| {
-        let (session, _, gid) = lookup_write_handle(ncid)?;
-        // SAFETY: validated non-NULL inside `read_object_name`.
-        let att_name = unsafe { read_object_name(name)? };
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
         // SAFETY: validated inside `read_c_string_slice`.
         let items = unsafe { read_c_string_slice(op, len)? };
-        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-        check_define_mode(&guard)?;
-        if !guard.is_netcdf4() {
-            return Err(NC_ENOTNC4);
-        }
         let attr_val = NcAttrValue::Strings(items);
-        if att_name == "_FillValue" && varid != NC_GLOBAL {
-            let slot = guard.var_slot(gid, varid)?;
-            if guard.vars[slot].dtype != NcType::String {
-                return Err(NC_EBADTYPE);
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                let allow_long = guard.supports_nc4_storage();
+                // SAFETY: validated non-NULL inside `read_object_name_for_format`.
+                let att_name = unsafe { read_object_name_for_format(name, allow_long)? };
+                check_define_mode(&guard)?;
+                if !guard.is_netcdf4() {
+                    return Err(NC_ENOTNC4);
+                }
+                if att_name == "_FillValue" && varid != NC_GLOBAL {
+                    let slot = guard.var_slot(gid, varid)?;
+                    if guard.vars[slot].dtype != NcType::String {
+                        return Err(NC_EBADTYPE);
+                    }
+                    if len != 1 {
+                        return Err(NC_EINVAL);
+                    }
+                    apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
+                    return Ok(NC_NOERR);
+                }
+                guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
+                Ok(NC_NOERR)
             }
-            if len != 1 {
-                return Err(NC_EINVAL);
+            other => {
+                // SAFETY: forwarded from enclosing `extern "C"` entrypoint.
+                unsafe { put_attr_for_edit_handle(other, gid, varid, name, attr_val, false)? };
+                Ok(NC_NOERR)
             }
-            apply_fill_from_attr_value(&mut guard, gid, varid, slot, attr_val)?;
-            return Ok(NC_NOERR);
         }
-        guard.upsert_attr(gid, varid, att_name.to_owned(), attr_val, false)?;
-        Ok(NC_NOERR)
     })
 }

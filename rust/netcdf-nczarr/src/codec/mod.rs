@@ -217,6 +217,16 @@ impl CodecSpec {
 
     /// Parse a Zarr v3 codec JSON object (`{"name": "...", "configuration": {...}}`).
     pub fn from_v3_json(val: &Value, registry: &CodecRegistry) -> Result<Self> {
+        Self::from_v3_json_with_ndim(val, None, registry)
+    }
+
+    /// Parse a Zarr v3 codec JSON object with optional array rank (`ndim`) so
+    /// `"transpose"` string shortcuts (`"F"` / `"C"`) can be expanded cleanly.
+    pub(crate) fn from_v3_json_with_ndim(
+        val: &Value,
+        ndim: Option<usize>,
+        registry: &CodecRegistry,
+    ) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::InvalidMetadata("Zarr v3 codec must be a JSON object".into()))?;
@@ -234,15 +244,40 @@ impl CodecSpec {
                 Ok(Self::Bytes { endian })
             }
             "transpose" => {
-                let order_val = cfg.get("order").and_then(Value::as_array).ok_or_else(|| {
-                    Error::InvalidMetadata("transpose codec missing 'order' array".into())
+                let raw_order = cfg.get("order").ok_or_else(|| {
+                    Error::InvalidMetadata("transpose codec missing 'order'".into())
                 })?;
-                let mut order = Vec::with_capacity(order_val.len());
-                for item in order_val {
-                    let axis = item.as_u64().ok_or_else(|| {
-                        Error::InvalidMetadata("transpose order entry must be integer".into())
-                    })? as usize;
-                    order.push(axis);
+                let order = if let Some(order_str) = raw_order.as_str() {
+                    let rank = ndim.ok_or_else(|| {
+                        Error::InvalidMetadata(format!(
+                            "transpose string order '{order_str}' requires array rank"
+                        ))
+                    })?;
+                    match order_str {
+                        "F" => (0..rank).rev().collect(),
+                        "C" => (0..rank).collect(),
+                        other => {
+                            return Err(Error::InvalidMetadata(format!(
+                                "unsupported transpose order '{other}'"
+                            )));
+                        }
+                    }
+                } else if let Some(order_val) = raw_order.as_array() {
+                    let mut order = Vec::with_capacity(order_val.len());
+                    for item in order_val {
+                        let axis = item.as_u64().ok_or_else(|| {
+                            Error::InvalidMetadata("transpose order entry must be integer".into())
+                        })? as usize;
+                        order.push(axis);
+                    }
+                    order
+                } else {
+                    return Err(Error::InvalidMetadata(
+                        "transpose codec 'order' must be an axis array or 'C'/'F'".into(),
+                    ));
+                };
+                if let Some(rank) = ndim {
+                    validate_permutation(&order, rank)?;
                 }
                 Ok(Self::Transpose { order })
             }

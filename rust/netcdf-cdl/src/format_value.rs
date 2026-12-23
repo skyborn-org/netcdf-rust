@@ -195,27 +195,74 @@ fn is_reserved_cdl_keyword(name: &str) -> bool {
         )
 }
 
+fn cdl_string_escape(b: u8) -> Option<&'static str> {
+    match b {
+        b'"' => Some("\\\""),
+        b'\\' => Some("\\\\"),
+        b'\n' => Some("\\n"),
+        b'\r' => Some("\\r"),
+        b'\t' => Some("\\t"),
+        0x08 => Some("\\b"),
+        0x0c => Some("\\f"),
+        _ => None,
+    }
+}
+
 /// Escape a string as a double-quoted CDL literal.
 pub(crate) fn format_cdl_string(s: &str) -> String {
+    format_cdl_string_inner(s, false)
+}
+
+fn format_cdl_string_inner(s: &str, escape_c1: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                let _ = write!(out, "\\{:03o}", c as u32);
+        let code = ch as u32;
+        if code < 0x80 {
+            if let Some(esc) = cdl_string_escape(ch as u8) {
+                out.push_str(esc);
+                continue;
             }
-            c => out.push(c),
+        }
+        if code < 0x20 || code == 0x7f || (escape_c1 && (0x80..=0x9f).contains(&code)) {
+            let _ = write!(out, "\\{:03o}", code);
+        } else {
+            out.push(ch);
         }
     }
     out.push('"');
     out
+}
+
+/// Format raw `NC_CHAR` row bytes as a double-quoted CDL literal, stopping at the
+/// first NUL byte and octal-escaping non-UTF-8 sequences matching `ncdump`.
+pub(crate) fn format_cdl_char_bytes(row: &[u8]) -> String {
+    let trimmed = match row.iter().position(|&b| b == 0) {
+        Some(idx) => &row[..idx],
+        None => row,
+    };
+    if let Ok(valid) = std::str::from_utf8(trimmed) {
+        return format_cdl_string(valid);
+    }
+    let mut out = String::with_capacity(trimmed.len() * 4 + 2);
+    out.push('"');
+    for &b in trimmed {
+        if let Some(esc) = cdl_string_escape(b) {
+            out.push_str(esc);
+        } else if (0x20..=0x7e).contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "\\{b:03o}");
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format an `NC_CHAR` attribute string as a double-quoted CDL literal,
+/// octal-escaping C1 control code points (`U+0080..=U+009F`).
+pub(crate) fn format_cdl_char_attr(s: &str) -> String {
+    format_cdl_string_inner(s, true)
 }
 
 /// Escape XML text or attribute values safely.
@@ -240,18 +287,17 @@ pub(crate) fn format_json_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+        let code = ch as u32;
+        if code < 0x80 {
+            if let Some(esc) = cdl_string_escape(ch as u8) {
+                out.push_str(esc);
+                continue;
             }
-            c => out.push(c),
+        }
+        if code < 0x20 {
+            let _ = write!(out, "\\u{:04x}", code);
+        } else {
+            out.push(ch);
         }
     }
     out.push('"');
@@ -578,7 +624,7 @@ pub(crate) fn format_attr_value_cdl(
     let f64_p = precision.map(|(_, d)| d);
     match value {
         NcAttrValue::Bytes(v) => join_mapped(v, |&x| format!("{x}b")),
-        NcAttrValue::Chars(s) => format_cdl_string(s),
+        NcAttrValue::Chars(s) => format_cdl_char_attr(s),
         NcAttrValue::Shorts(v) => join_mapped(v, |&x| format!("{x}s")),
         NcAttrValue::Ints(v) => join_mapped(v, |&x| x.to_string()),
         NcAttrValue::Floats(v) => join_mapped(v, |&x| format_f32_cdl(x, f32_p)),

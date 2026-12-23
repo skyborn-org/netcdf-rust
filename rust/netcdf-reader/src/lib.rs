@@ -383,6 +383,21 @@ impl NcFile {
         Self::open_with_options(path, NcOpenOptions::default())
     }
 
+    /// Probe a file's NetCDF format from its header magic bytes (plus HDF5 user
+    /// block offsets when needed) without parsing metadata or taking access leases.
+    pub fn probe_file_format(path: impl AsRef<Path>) -> Result<NcFormat> {
+        let mut file = io_guard::open_file_with_retry(path.as_ref(), IoRetryPolicy::default())?;
+        let (magic, n) = read_magic_prefix(&mut file)?;
+        let len = file.metadata()?.len();
+        let (format, _) = detect_format_past_user_block(&magic[..n], len, |offset| {
+            let mut bytes = [0u8; 8];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        Ok(format)
+    }
+
     /// Open a NetCDF file from in-memory bytes.
     ///
     /// The format is auto-detected from the magic bytes. The data is copied into an owned

@@ -831,3 +831,113 @@ fn classic_streaming_numrecs_preserves_records_across_append_and_redef() {
         }
     }
 }
+
+#[test]
+fn classic_editor_preserves_latin1_names_and_char_attributes() {
+    // Build a raw CDF-1 file with Latin-1 (non-UTF-8) dim, global attr, var, and var attr bytes.
+    let mut raw_cdf = Vec::new();
+    raw_cdf.extend_from_slice(b"CDF\x01");
+    raw_cdf.extend_from_slice(&0_u32.to_be_bytes()); // numrecs = 0
+
+    let push_raw_name = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    };
+
+    // Dim: b"d\xe9m!" (len 4)
+    raw_cdf.extend_from_slice(&10_u32.to_be_bytes()); // NC_DIMENSION
+    raw_cdf.extend_from_slice(&1_u32.to_be_bytes());
+    push_raw_name(&mut raw_cdf, b"d\xe9m!");
+    raw_cdf.extend_from_slice(&2_u32.to_be_bytes());
+
+    // Global attr: name b"g\xe4t", NC_CHAR, value b"caf\xe9\0"
+    raw_cdf.extend_from_slice(&12_u32.to_be_bytes()); // NC_ATTRIBUTE
+    raw_cdf.extend_from_slice(&1_u32.to_be_bytes());
+    push_raw_name(&mut raw_cdf, b"g\xe4t");
+    raw_cdf.extend_from_slice(&2_u32.to_be_bytes()); // NC_CHAR
+    push_raw_name(&mut raw_cdf, b"caf\xe9\0");
+
+    // Var: b"v\xe0r", shape [dim 0], 1 attr b"u\xf1it" = b"\xb0C", int32
+    raw_cdf.extend_from_slice(&11_u32.to_be_bytes()); // NC_VARIABLE
+    raw_cdf.extend_from_slice(&1_u32.to_be_bytes());
+    push_raw_name(&mut raw_cdf, b"v\xe0r");
+    raw_cdf.extend_from_slice(&1_u32.to_be_bytes()); // ndims
+    raw_cdf.extend_from_slice(&0_u32.to_be_bytes()); // dim 0
+    raw_cdf.extend_from_slice(&12_u32.to_be_bytes()); // NC_ATTRIBUTE
+    raw_cdf.extend_from_slice(&1_u32.to_be_bytes());
+    push_raw_name(&mut raw_cdf, b"u\xf1it");
+    raw_cdf.extend_from_slice(&2_u32.to_be_bytes()); // NC_CHAR
+    push_raw_name(&mut raw_cdf, b"\xb0C");
+    raw_cdf.extend_from_slice(&4_u32.to_be_bytes()); // NC_INT
+    raw_cdf.extend_from_slice(&8_u32.to_be_bytes()); // vsize = 8
+    let begin_pos = raw_cdf.len();
+    raw_cdf.extend_from_slice(&0_u32.to_be_bytes()); // placeholder begin
+    let data_start = raw_cdf.len() as u32;
+    raw_cdf[begin_pos..begin_pos + 4].copy_from_slice(&data_start.to_be_bytes());
+    raw_cdf.extend_from_slice(&42_i32.to_be_bytes());
+    raw_cdf.extend_from_slice(&43_i32.to_be_bytes());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("latin1_classic.nc");
+    std::fs::write(&path, &raw_cdf).unwrap();
+
+    let expected_reader = NcFile::open(&path).unwrap();
+    let expected_dim = expected_reader.dimensions().unwrap()[0].name.clone();
+    let expected_var = expected_reader.variables().unwrap()[0].name.clone();
+    let expected_gatt = expected_reader.global_attributes().unwrap()[0].clone();
+    let expected_vatt = expected_reader.variables().unwrap()[0].attributes[0].clone();
+    drop(expected_reader);
+    assert_eq!(expected_dim, "d\u{00e9}m!");
+    assert_eq!(expected_var, "v\u{00e0}r");
+    assert_eq!(expected_gatt.name, "g\u{00e4}t");
+    assert_eq!(
+        expected_gatt.value,
+        NcAttrValue::Chars("caf\u{00e9}".into())
+    );
+    assert_eq!(expected_vatt.name, "u\u{00f1}it");
+    assert_eq!(expected_vatt.value, NcAttrValue::Chars("\u{00b0}C".into()));
+
+    let mut editor = ClassicFileEditor::open_path(&path).unwrap();
+    assert_eq!(editor.dimension_names(), vec![expected_dim.as_str()]);
+    assert_eq!(editor.global_attributes()[0], &expected_gatt);
+    assert_eq!(
+        editor.variable(&expected_var).unwrap().attributes[0],
+        expected_vatt
+    );
+
+    // Edit an unrelated global attribute triggering full header rewrite fallback;
+    // untouched Latin-1 names & char attrs must survive byte-for-byte.
+    editor.redef().unwrap();
+    editor
+        .set_attribute(
+            None,
+            NcAttribute {
+                name: "added_history".into(),
+                value: NcAttrValue::Chars("H".repeat(256)),
+            },
+        )
+        .unwrap();
+    let outcome = editor.enddef(ClassicEnddefParams::default()).unwrap();
+    assert!(!outcome.in_place);
+    editor.finish().unwrap();
+
+    let reopened = NcFile::open(&path).unwrap();
+    assert_eq!(reopened.dimensions().unwrap()[0].name, expected_dim);
+    assert_eq!(reopened.variables().unwrap()[0].name, expected_var);
+    assert_eq!(reopened.global_attributes().unwrap()[0], expected_gatt);
+    assert_eq!(
+        reopened.variables().unwrap()[0].attributes[0],
+        expected_vatt
+    );
+    assert_eq!(
+        reopened
+            .read_variable::<i32>(&expected_var)
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap(),
+        &[42, 43]
+    );
+}

@@ -151,6 +151,8 @@ pub enum CdlScalar {
     Fill(Span),
     Ident(String, Span),
     Str(String, Span),
+    /// Non-UTF-8 raw byte string literal (e.g. `"\200\201"` for `NC_CHAR`).
+    RawStr(Vec<u8>, Span),
     Char(u8, Span),
     OpaqueHex(Vec<u8>, Span),
     Int {
@@ -174,10 +176,20 @@ impl CdlScalar {
             CdlScalar::Fill(s)
             | CdlScalar::Ident(_, s)
             | CdlScalar::Str(_, s)
+            | CdlScalar::RawStr(_, s)
             | CdlScalar::Char(_, s)
             | CdlScalar::OpaqueHex(_, s)
             | CdlScalar::Int { span: s, .. }
             | CdlScalar::Float { span: s, .. } => *s,
+        }
+    }
+
+    /// Return raw bytes when this scalar is a string or raw-byte literal.
+    pub fn as_str_bytes(&self) -> Option<&[u8]> {
+        match self {
+            CdlScalar::Str(s, _) => Some(s.as_bytes()),
+            CdlScalar::RawStr(b, _) => Some(b.as_slice()),
+            _ => None,
         }
     }
 }

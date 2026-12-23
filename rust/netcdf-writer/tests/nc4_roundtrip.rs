@@ -2564,3 +2564,117 @@ fn empty_netcdf4_subgroups_roundtrip_and_reject_classic() {
     assert!(s_nc.group("empty_top").is_ok());
     assert!(s_nc.group("nested/leaf/deep").is_ok());
 }
+
+#[test]
+fn interleaved_slice_writes_with_shared_and_multiple_unlimited_dims_pad_tails() {
+    use netcdf_core::{NcSliceInfo, NcSliceInfoElem};
+
+    let mut b = NcFileBuilder::new();
+    let t1 = b.add_unlimited_dimension("t1").unwrap();
+    let t2 = b.add_unlimited_dimension("t2").unwrap();
+    let v1 = b.add_variable::<i32>("v1", &[t1, t2]).unwrap();
+    let v2 = b.add_variable::<i32>("v2", &[t1]).unwrap();
+    b.set_variable_fill_value(v1, -99_i32).unwrap();
+
+    b.write_variable_slice(
+        v1,
+        &NcSliceInfo {
+            selections: vec![
+                NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                },
+                NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                },
+            ],
+        },
+        &[1_i32, 2, 3, 4],
+    )
+    .unwrap();
+
+    // Advance shared t1 via v2 to 4 before v1 writes its next slice.
+    b.write_variable_slice(
+        v2,
+        &NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            }],
+        },
+        &[10_i32, 20, 30, 40],
+    )
+    .unwrap();
+
+    // Writing [2..4, 0..2] on v1 must succeed using v1's own buffered shape [2, 2].
+    b.write_variable_slice(
+        v1,
+        &NcSliceInfo {
+            selections: vec![
+                NcSliceInfoElem::Slice {
+                    start: 2,
+                    end: 4,
+                    step: 1,
+                },
+                NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                },
+            ],
+        },
+        &[5_i32, 6, 7, 8],
+    )
+    .unwrap();
+
+    // Advance t1 again to 5 and t2 to 3 without updating v1 or v2 tails.
+    let v3 = b.add_variable::<i32>("v3", &[t1, t2]).unwrap();
+    b.write_variable_slice(
+        v3,
+        &NcSliceInfo {
+            selections: vec![
+                NcSliceInfoElem::Slice {
+                    start: 4,
+                    end: 5,
+                    step: 1,
+                },
+                NcSliceInfoElem::Slice {
+                    start: 2,
+                    end: 3,
+                    step: 1,
+                },
+            ],
+        },
+        &[77_i32],
+    )
+    .unwrap();
+
+    let (_, bytes) = b.to_vec(nc4_options()).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(nc.dimension("t1").unwrap().size, 5);
+    assert_eq!(nc.dimension("t2").unwrap().size, 3);
+
+    let v1_vals = nc.read_variable::<i32>("v1").unwrap();
+    assert_eq!(v1_vals.shape(), &[5, 3]);
+    assert_eq!(
+        v1_vals.as_slice_memory_order().unwrap(),
+        &[
+            1, 2, -99, //
+            3, 4, -99, //
+            5, 6, -99, //
+            7, 8, -99, //
+            -99, -99, -99, //
+        ]
+    );
+
+    let v2_vals = nc.read_variable::<i32>("v2").unwrap();
+    assert_eq!(v2_vals.shape(), &[5]);
+    assert_eq!(
+        v2_vals.as_slice_memory_order().unwrap(),
+        &[10, 20, 30, 40, netcdf_core::NC_FILL_INT]
+    );
+}

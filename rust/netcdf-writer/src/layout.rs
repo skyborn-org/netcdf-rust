@@ -32,8 +32,8 @@ pub struct LayoutHints {
     pub var_min_free: u64,
     /// Alignment boundary for the Classic record section start (`nc_record_align_size`).
     pub record_align: u64,
-    /// Automatically promote `Classic` (CDF-1) to `Offset64` (CDF-2) when
-    /// alignment padding pushes a variable offset past the 32-bit limit.
+    /// Automatically promote `Classic` (CDF-1) along `Classic -> Offset64 -> Cdf5`
+    /// when offset, variable size, or 64-bit schema limits are exceeded.
     pub auto_promote_classic: bool,
     /// Optional NetCDF-4 / HDF5 `(threshold, alignment)` pair (`nc_set_alignment`).
     #[cfg(feature = "netcdf4")]

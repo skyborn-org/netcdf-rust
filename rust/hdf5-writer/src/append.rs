@@ -450,6 +450,14 @@ impl Hdf5Appender<File> {
         app.sync_fn = Some(|f| f.sync_all());
         Ok(app)
     }
+
+    /// Sync buffered metadata/EOF writes and open an unleased range-backed
+    /// [`DynStorage`] handle over the same file without self-conflicting with
+    /// this appender's exclusive writer lease.
+    pub fn open_reader_storage(&mut self) -> Result<DynStorage> {
+        self.sync()?;
+        clone_file_storage(&self.file)
+    }
 }
 
 impl<F: Read + Write + Seek> Hdf5Appender<F> {

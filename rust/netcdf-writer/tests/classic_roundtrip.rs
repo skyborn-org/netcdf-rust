@@ -545,3 +545,82 @@ fn classic_reads_accept_the_paths_metadata_lookups_do() {
     assert!(file.read_variable::<f32>("/missing").is_err());
     assert!(file.read_variable::<f32>("group/values").is_err());
 }
+
+#[test]
+fn classic_shared_unlimited_slice_writes_pad_unwritten_tail_records() {
+    use netcdf_core::{NcSliceInfo, NcSliceInfoElem};
+
+    let mut b = NcFileBuilder::new();
+    let t = b.add_unlimited_dimension("time").unwrap();
+    let x = b.add_dimension("x", 2).unwrap();
+    let v1 = b.add_variable::<i32>("v1", &[t, x]).unwrap();
+    let v2 = b.add_variable::<i32>("v2", &[t]).unwrap();
+    b.set_variable_fill_value(v1, -99_i32).unwrap();
+
+    b.write_variable_slice(
+        v1,
+        &NcSliceInfo {
+            selections: vec![
+                NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                },
+                NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                },
+            ],
+        },
+        &[1_i32, 2, 3, 4],
+    )
+    .unwrap();
+
+    // Advance shared unlimited dimension to 4 records via v2.
+    b.write_variable_slice(
+        v2,
+        &NcSliceInfo {
+            selections: vec![NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            }],
+        },
+        &[10_i32, 20, 30, 40],
+    )
+    .unwrap();
+
+    // Interleaved slice write on v1 for record 2 leaves record 3 unwritten.
+    b.write_variable_slice(
+        v1,
+        &NcSliceInfo {
+            selections: vec![
+                NcSliceInfoElem::Slice {
+                    start: 2,
+                    end: 3,
+                    step: 1,
+                },
+                NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                },
+            ],
+        },
+        &[5_i32, 6],
+    )
+    .unwrap();
+
+    let (_, bytes) = b.to_vec(NcWriteOptions::cdf5()).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(nc.dimension("time").unwrap().size, 4);
+    let v1_vals = nc.read_variable::<i32>("v1").unwrap();
+    assert_eq!(v1_vals.shape(), &[4, 2]);
+    assert_eq!(
+        v1_vals.as_slice_memory_order().unwrap(),
+        &[1, 2, 3, 4, 5, 6, -99, -99]
+    );
+    let v2_vals = nc.read_variable::<i32>("v2").unwrap();
+    assert_eq!(v2_vals.as_slice_memory_order().unwrap(), &[10, 20, 30, 40]);
+}

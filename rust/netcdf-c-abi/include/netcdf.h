@@ -130,12 +130,14 @@ int nc_inq_unlimdim(int ncid, int *unlimdimidp);
 int nc_inq_dim(int ncid, int dimid, char *name, size_t *lenp);
 int nc_inq_dimid(int ncid, const char *name, int *idp);
 int nc_inq_dimname(int ncid, int dimid, char *name);
+int nc_inq_dimname_full(int ncid, int dimid, size_t buf_len, char *name, size_t *full_lenp);
 int nc_inq_dimlen(int ncid, int dimid, size_t *lenp);
 
 int nc_inq_var(int ncid, int varid, char *name, nc_type *xtypep,
                int *ndimsp, int *dimidsp, int *nattsp);
 int nc_inq_varid(int ncid, const char *name, int *varidp);
 int nc_inq_varname(int ncid, int varid, char *name);
+int nc_inq_varname_full(int ncid, int varid, size_t buf_len, char *name, size_t *full_lenp);
 int nc_inq_vartype(int ncid, int varid, nc_type *xtypep);
 int nc_inq_varndims(int ncid, int varid, int *ndimsp);
 int nc_inq_vardimid(int ncid, int varid, int *dimidsp);
@@ -144,6 +146,7 @@ int nc_inq_varnatts(int ncid, int varid, int *nattsp);
 int nc_inq_att(int ncid, int varid, const char *name, nc_type *xtypep, size_t *lenp);
 int nc_inq_attid(int ncid, int varid, const char *name, int *idp);
 int nc_inq_attname(int ncid, int varid, int attnum, char *name);
+int nc_inq_attname_full(int ncid, int varid, int attnum, size_t buf_len, char *name, size_t *full_lenp);
 int nc_inq_atttype(int ncid, int varid, const char *name, nc_type *xtypep);
 int nc_inq_attlen(int ncid, int varid, const char *name, size_t *lenp);
 
