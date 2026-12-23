@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import datetime as _dt
 import glob as _glob
+import importlib
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from . import compat_h5py as h5py
 
 import numpy as np
 
@@ -3131,7 +3135,20 @@ __all__ = [
     "date2index",
     "date2num",
     "default_fillvals",
+    "h5py",
     "num2date",
     "stringtoarr",
     "stringtochar",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "h5py":
+        mod = importlib.import_module(".compat_h5py", __package__)
+        globals()["h5py"] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
