@@ -7,6 +7,10 @@ use std::path::PathBuf;
 use crate::ffi_detach::detach_scoped;
 
 use netcdf_core::{nc_complex128_type, nc_complex64_type, NcAttrValue, NcAttribute, NcType};
+use netcdf_ops::ensemble::{
+    ensemble_diff as rs_ensemble_diff, ensemble_mean as rs_ensemble_mean, EnsembleBinaryOp,
+    EnsembleOptions, EnsembleReport,
+};
 use netcdf_ops::filters::{
     filter_name as rs_filter_name, supported_filters as rs_supported_filters,
     write_netcdf_with_encoding_mode as rs_write_netcdf_mode, VariableWriteSpec,
@@ -332,9 +336,23 @@ fn ops_err_to_py(err: OpsError) -> PyErr {
         OpsError::Hdf5Reader(h5_err) if h5_err.is_resource_limit() => {
             crate::exceptions::ResourceLimitError::new_err(err.to_string())
         }
+        OpsError::Planner(p_err) => match p_err {
+            netcdf_planner::PlannerError::InvalidArgument(_)
+            | netcdf_planner::PlannerError::DimensionMismatch { .. } => {
+                PyValueError::new_err(err.to_string())
+            }
+            netcdf_planner::PlannerError::Io(_)
+            | netcdf_planner::PlannerError::OfflineStorage(_) => {
+                PyIOError::new_err(err.to_string())
+            }
+            netcdf_planner::PlannerError::LeaseContended(_) => {
+                PyRuntimeError::new_err(err.to_string())
+            }
+        },
         OpsError::InvalidOption(_)
         | OpsError::SchemaMismatch(_)
         | OpsError::IncompatibleFormat { .. }
+        | OpsError::Unsupported(_)
         | OpsError::MissingTempDir => PyValueError::new_err(err.to_string()),
         _ => PyRuntimeError::new_err(err.to_string()),
     }
@@ -462,6 +480,263 @@ fn op_report_to_py<'py>(
     }
     d.set_item("entries", entries)?;
     Ok(d.unbind())
+}
+
+fn ensemble_report_to_py<'py>(py: Python<'py>, rep: &EnsembleReport) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("dry_run", rep.dry_run)?;
+    d.set_item("operation", &rep.operation)?;
+    d.set_item("input_count", rep.input_count)?;
+    d.set_item(
+        "output_path",
+        rep.output_path.as_ref().map(|p| p.display().to_string()),
+    )?;
+    d.set_item("target_format", &rep.target_format)?;
+    d.set_item("storage_medium", &rep.storage_medium)?;
+    d.set_item("max_open_files", rep.max_open_files)?;
+    d.set_item("peak_working_set_bytes", rep.peak_working_set_bytes)?;
+    d.set_item("warnings", &rep.warnings)?;
+    d.set_item("json", rep.to_json())?;
+    let vars = PyList::empty(py);
+    for vp in &rep.variables {
+        let vd = PyDict::new(py);
+        vd.set_item("variable", &vp.variable)?;
+        vd.set_item("shape", &vp.shape)?;
+        vd.set_item("window_shape", &vp.window_shape)?;
+        vd.set_item("should_stream", vp.should_stream)?;
+        vd.set_item("slab_count", vp.slab_count)?;
+        vd.set_item(
+            "estimated_working_set_bytes",
+            vp.estimated_working_set_bytes,
+        )?;
+        vars.append(vd)?;
+    }
+    d.set_item("variables", vars)?;
+    Ok(d.unbind())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds EnsembleOptions directly from PyO3 keyword arguments"
+)]
+fn build_ensemble_options(
+    variables: Option<Vec<String>>,
+    include_coords: bool,
+    max_mem_bytes: Option<u128>,
+    auto_stream: &str,
+    offline_storage_policy: &str,
+    storage_medium: Option<&str>,
+    format: Option<&str>,
+    deflate_level: Option<u8>,
+    shuffle: Option<bool>,
+    fletcher32: Option<bool>,
+    append_history: bool,
+    history_entry: Option<String>,
+    jobs: Option<usize>,
+    dry_run: bool,
+    max_open_files: Option<usize>,
+    chunk_cache_bytes: Option<usize>,
+    chunk_cache_slots: Option<usize>,
+    security: Option<&Bound<'_, PyAny>>,
+) -> PyResult<EnsembleOptions> {
+    let parsed_security = crate::security::parse_security_arg(security)?;
+    let parsed_auto = netcdf_planner::AutoStreamMode::parse(auto_stream)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let parsed_offline = netcdf_planner::OfflineStoragePolicy::parse(offline_storage_policy)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let parsed_medium = storage_medium
+        .map(crate::planner::parse_storage_medium)
+        .transpose()?;
+    let parsed_fmt = format
+        .map(common_parse_format)
+        .transpose()
+        .map_err(ops_err_to_py)?;
+    let defaults = EnsembleOptions::default();
+    Ok(EnsembleOptions {
+        variables,
+        include_coords,
+        max_mem_bytes,
+        auto_stream: parsed_auto,
+        offline_storage_policy: parsed_offline,
+        storage_medium: parsed_medium,
+        format: parsed_fmt,
+        deflate_level,
+        shuffle,
+        fletcher32,
+        append_history,
+        history_entry,
+        jobs,
+        dry_run,
+        max_open_files,
+        chunk_cache_bytes: chunk_cache_bytes.unwrap_or(defaults.chunk_cache_bytes),
+        chunk_cache_slots: chunk_cache_slots.unwrap_or(defaults.chunk_cache_slots),
+        open_limits: crate::security::ops_open_limits(parsed_security),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    inputs,
+    output,
+    *,
+    variables=None,
+    include_coords=true,
+    max_mem_bytes=None,
+    auto_stream="auto",
+    offline_storage_policy="sequential",
+    storage_medium=None,
+    format=None,
+    deflate_level=None,
+    shuffle=None,
+    fletcher32=None,
+    append_history=false,
+    history_entry=None,
+    jobs=None,
+    dry_run=false,
+    max_open_files=None,
+    chunk_cache_bytes=None,
+    chunk_cache_slots=None,
+    security=None,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors ensemble_mean options directly in Python"
+)]
+fn ensemble_mean<'py>(
+    py: Python<'py>,
+    inputs: Vec<String>,
+    output: &str,
+    variables: Option<Vec<String>>,
+    include_coords: bool,
+    max_mem_bytes: Option<u128>,
+    auto_stream: &str,
+    offline_storage_policy: &str,
+    storage_medium: Option<&str>,
+    format: Option<&str>,
+    deflate_level: Option<u8>,
+    shuffle: Option<bool>,
+    fletcher32: Option<bool>,
+    append_history: bool,
+    history_entry: Option<String>,
+    jobs: Option<usize>,
+    dry_run: bool,
+    max_open_files: Option<usize>,
+    chunk_cache_bytes: Option<usize>,
+    chunk_cache_slots: Option<usize>,
+    security: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let opts = build_ensemble_options(
+        variables,
+        include_coords,
+        max_mem_bytes,
+        auto_stream,
+        offline_storage_policy,
+        storage_medium,
+        format,
+        deflate_level,
+        shuffle,
+        fletcher32,
+        append_history,
+        history_entry,
+        jobs,
+        dry_run,
+        max_open_files,
+        chunk_cache_bytes,
+        chunk_cache_slots,
+        security,
+    )?;
+    let out_path = output.to_string();
+    let rep = detach_scoped(py, jobs, move || {
+        rs_ensemble_mean(&inputs, &out_path, &opts)
+    })
+    .map_err(ops_err_to_py)?;
+    ensemble_report_to_py(py, &rep)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    left,
+    right,
+    output,
+    *,
+    op="sub",
+    variables=None,
+    include_coords=true,
+    max_mem_bytes=None,
+    auto_stream="auto",
+    offline_storage_policy="sequential",
+    storage_medium=None,
+    format=None,
+    deflate_level=None,
+    shuffle=None,
+    fletcher32=None,
+    append_history=false,
+    history_entry=None,
+    jobs=None,
+    dry_run=false,
+    max_open_files=None,
+    chunk_cache_bytes=None,
+    chunk_cache_slots=None,
+    security=None,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors ensemble_diff options directly in Python"
+)]
+fn ensemble_diff<'py>(
+    py: Python<'py>,
+    left: &str,
+    right: &str,
+    output: &str,
+    op: &str,
+    variables: Option<Vec<String>>,
+    include_coords: bool,
+    max_mem_bytes: Option<u128>,
+    auto_stream: &str,
+    offline_storage_policy: &str,
+    storage_medium: Option<&str>,
+    format: Option<&str>,
+    deflate_level: Option<u8>,
+    shuffle: Option<bool>,
+    fletcher32: Option<bool>,
+    append_history: bool,
+    history_entry: Option<String>,
+    jobs: Option<usize>,
+    dry_run: bool,
+    max_open_files: Option<usize>,
+    chunk_cache_bytes: Option<usize>,
+    chunk_cache_slots: Option<usize>,
+    security: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyDict>> {
+    let parsed_op = EnsembleBinaryOp::parse(op).map_err(ops_err_to_py)?;
+    let opts = build_ensemble_options(
+        variables,
+        include_coords,
+        max_mem_bytes,
+        auto_stream,
+        offline_storage_policy,
+        storage_medium,
+        format,
+        deflate_level,
+        shuffle,
+        fletcher32,
+        append_history,
+        history_entry,
+        jobs,
+        dry_run,
+        max_open_files,
+        chunk_cache_bytes,
+        chunk_cache_slots,
+        security,
+    )?;
+    let left_path = left.to_string();
+    let right_path = right.to_string();
+    let out_path = output.to_string();
+    let rep = detach_scoped(py, jobs, move || {
+        rs_ensemble_diff(&left_path, &right_path, &out_path, parsed_op, &opts)
+    })
+    .map_err(ops_err_to_py)?;
+    ensemble_report_to_py(py, &rep)
 }
 
 #[pyfunction]
@@ -1641,6 +1916,8 @@ fn write_netcdf_bytes<'py>(
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(concat_netcdf, m)?)?;
+    m.add_function(wrap_pyfunction!(ensemble_mean, m)?)?;
+    m.add_function(wrap_pyfunction!(ensemble_diff, m)?)?;
     m.add_function(wrap_pyfunction!(subset_netcdf, m)?)?;
     m.add_function(wrap_pyfunction!(convert_netcdf_kind, m)?)?;
     m.add_function(wrap_pyfunction!(plan_two_stage_rechunk, m)?)?;

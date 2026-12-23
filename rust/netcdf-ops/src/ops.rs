@@ -300,13 +300,16 @@ impl ConvertOptions {
 
 /// Discovered logical variable metadata across root and nested groups.
 #[derive(Debug, Clone)]
-struct LogicalVar {
-    rel_path: String,
-    group_path: String,
-    var: NcVariable,
+pub(crate) struct LogicalVar {
+    pub(crate) rel_path: String,
+    pub(crate) group_path: String,
+    pub(crate) var: NcVariable,
 }
 
-fn discover_variables(root: &NcGroup, group_filter: Option<&BTreeSet<String>>) -> Vec<LogicalVar> {
+pub(crate) fn discover_variables(
+    root: &NcGroup,
+    group_filter: Option<&BTreeSet<String>>,
+) -> Vec<LogicalVar> {
     let mut groups = Vec::new();
     collect_groups(root, "", &mut groups);
     let mut vars = Vec::new();
@@ -342,7 +345,7 @@ fn discover_dims(root: &NcGroup) -> Vec<(String, u64, bool)> {
     dims
 }
 
-fn discover_dims_with_synthetic(
+pub(crate) fn discover_dims_with_synthetic(
     root: &NcGroup,
     vars: &[LogicalVar],
 ) -> (Vec<(String, u64, bool)>, BTreeSet<String>) {
@@ -365,7 +368,7 @@ fn var_shape_in_file(nc: &NcFile, rel_path: &str) -> Result<Vec<u64>> {
     Ok(nc.variable(rel_path)?.shape())
 }
 
-fn insert_group_and_ancestors(set: &mut BTreeSet<String>, path: &str) {
+pub(crate) fn insert_group_and_ancestors(set: &mut BTreeSet<String>, path: &str) {
     let mut cur = path.trim_matches('/');
     while !cur.is_empty() {
         if !set.insert(cur.to_string()) {
@@ -378,7 +381,7 @@ fn insert_group_and_ancestors(set: &mut BTreeSet<String>, path: &str) {
     }
 }
 
-fn resolve_var_dim_paths(lv: &LogicalVar, known_dims: &BTreeSet<String>) -> Vec<String> {
+pub(crate) fn resolve_var_dim_paths(lv: &LogicalVar, known_dims: &BTreeSet<String>) -> Vec<String> {
     lv.var
         .dimensions()
         .iter()
@@ -420,7 +423,7 @@ fn batch_len_axis0(shape: &[u64], elem_size: usize, max_mem_bytes: Option<u128>)
     u64::try_from(rows).unwrap_or(dim0).min(dim0)
 }
 
-fn stream_copy_var_slabs<F>(
+pub(crate) fn stream_copy_var_slabs<F>(
     nc: &NcFile,
     path: &str,
     dtype: &NcType,
@@ -556,7 +559,7 @@ pub(crate) fn validate_schema_for_format(
     Ok(())
 }
 
-fn collect_group_attrs(root: &NcGroup) -> Vec<(String, Vec<NcAttribute>)> {
+pub(crate) fn collect_group_attrs(root: &NcGroup) -> Vec<(String, Vec<NcAttribute>)> {
     let mut groups = Vec::new();
     collect_groups(root, "", &mut groups);
     groups
