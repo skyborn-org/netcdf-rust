@@ -107,6 +107,45 @@ opt-level = "s"
 [profile.release.package.rayon-core]
 opt-level = "s"
 
+[profile.release.package.crossbeam-deque]
+opt-level = "s"
+
+[profile.release.package.crossbeam-epoch]
+opt-level = "s"
+
+[profile.release.package.crossbeam-utils]
+opt-level = "s"
+
+[profile.release.package.hashbrown]
+opt-level = "s"
+
+[profile.release.package.lru]
+opt-level = "z"
+
+[profile.release.package.parking_lot]
+opt-level = "z"
+
+[profile.release.package.parking_lot_core]
+opt-level = "z"
+
+[profile.release.package.lock_api]
+opt-level = "z"
+
+[profile.release.package.smallvec]
+opt-level = "z"
+
+[profile.release.package.memmap2]
+opt-level = "z"
+
+[profile.release.package.once_cell]
+opt-level = "z"
+
+[profile.release.package.libc]
+opt-level = "z"
+
+[profile.release.package.pyo3-ffi]
+opt-level = "z"
+
 [profile.release.package.pyo3]
 opt-level = "z"
 

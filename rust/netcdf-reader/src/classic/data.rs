@@ -22,8 +22,6 @@ use std::any::TypeId;
 use std::mem::MaybeUninit;
 
 use ndarray::{ArrayD, IxDyn};
-#[cfg(feature = "rayon")]
-use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::types::{NcType, NcVariable};
@@ -846,24 +844,33 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
         elements_per_record,
         bytes_per_record,
     };
-    values
-        .par_chunks_mut(elements_per_chunk)
-        .enumerate()
-        .try_for_each(|(chunk, dst)| {
-            let first_record = chunk.checked_mul(records_per_chunk).ok_or_else(|| {
-                Error::InvalidData("classic record chunk offset exceeds platform usize".to_string())
-            })?;
-            let records = dst.len().checked_div(elements_per_record).ok_or_else(|| {
-                Error::InvalidData("classic record elements per record is zero".to_string())
-            })?;
-            read_record_chunk_into::<T, MaybeUninit<T>>(
-                storage,
-                &chunk_plan,
-                first_record as u64,
-                records,
-                dst,
-            )
+    let chunk_count = total_elements.div_ceil(elements_per_chunk);
+    let dst_base = SendDataPtr(values.as_mut_ptr());
+    crate::try_for_each_indexed(chunk_count, true, |chunk| {
+        let start_elem = chunk.checked_mul(elements_per_chunk).ok_or_else(|| {
+            Error::InvalidData("classic record chunk offset exceeds platform usize".to_string())
         })?;
+        let chunk_len = total_elements
+            .saturating_sub(start_elem)
+            .min(elements_per_chunk);
+        let base = dst_base;
+        // SAFETY: each chunk index owns the disjoint range `start_elem..start_elem + chunk_len`
+        // within `values`, which outlives this parallel loop.
+        let dst = unsafe { std::slice::from_raw_parts_mut(base.0.add(start_elem), chunk_len) };
+        let first_record = chunk.checked_mul(records_per_chunk).ok_or_else(|| {
+            Error::InvalidData("classic record chunk offset exceeds platform usize".to_string())
+        })?;
+        let records = dst.len().checked_div(elements_per_record).ok_or_else(|| {
+            Error::InvalidData("classic record elements per record is zero".to_string())
+        })?;
+        read_record_chunk_into::<T, MaybeUninit<T>>(
+            storage,
+            &chunk_plan,
+            first_record as u64,
+            records,
+            dst,
+        )
+    })?;
     // SAFETY: every disjoint chunk covering `values` succeeded and initialized all slots.
     let values = unsafe { assume_init_vec(values) };
 
@@ -1388,28 +1395,54 @@ pub(crate) fn read_contiguous_range_parallel<T: NcReadType>(
         .unwrap_or(1)
         .max(1);
     let mut values = try_uninit_vec::<T>(total_elements)?;
-    values
-        .par_chunks_mut(elements_per_chunk)
-        .enumerate()
-        .try_for_each(|(chunk, dst)| {
-            let start_element = chunk.checked_mul(elements_per_chunk).ok_or_else(|| {
-                Error::InvalidData(
-                    "classic parallel chunk offset exceeds platform usize".to_string(),
-                )
-            })?;
-            let byte_offset = crate::types::checked_mul_u64(
-                start_element as u64,
-                elem_size as u64,
-                "classic parallel byte offset",
-            )?;
-            let offset = base_offset.checked_add(byte_offset).ok_or_else(|| {
-                Error::InvalidData("classic parallel byte offset exceeds u64".to_string())
-            })?;
-            read_and_decode_range_into_uninit::<T>(storage, offset, dst)
+    let chunk_count = total_elements.div_ceil(elements_per_chunk);
+    let dst_base = SendDataPtr(values.as_mut_ptr());
+    crate::try_for_each_indexed(chunk_count, true, |chunk| {
+        let start_element = chunk.checked_mul(elements_per_chunk).ok_or_else(|| {
+            Error::InvalidData("classic parallel chunk offset exceeds platform usize".to_string())
         })?;
+        let chunk_len = total_elements
+            .saturating_sub(start_element)
+            .min(elements_per_chunk);
+        let base = dst_base;
+        // SAFETY: each chunk index owns the disjoint range `start_element..start_element + chunk_len`
+        // within `values`, which outlives this parallel loop.
+        let dst = unsafe { std::slice::from_raw_parts_mut(base.0.add(start_element), chunk_len) };
+        let byte_offset = crate::types::checked_mul_u64(
+            start_element as u64,
+            elem_size as u64,
+            "classic parallel byte offset",
+        )?;
+        let offset = base_offset.checked_add(byte_offset).ok_or_else(|| {
+            Error::InvalidData("classic parallel byte offset exceeds u64".to_string())
+        })?;
+        read_and_decode_range_into_uninit::<T>(storage, offset, dst)
+    })?;
     // SAFETY: every disjoint chunk covering `values` succeeded and initialized all slots.
     Ok(unsafe { assume_init_vec(values) })
 }
+
+#[cfg(feature = "rayon")]
+struct SendDataPtr<T>(*mut T);
+
+#[cfg(feature = "rayon")]
+impl<T> Clone for SendDataPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl<T> Copy for SendDataPtr<T> {}
+
+// SAFETY: only used to address disjoint chunk sub-slices of an exclusively
+// borrowed slice that outlives the scoped `try_for_each_indexed` call.
+#[cfg(feature = "rayon")]
+unsafe impl<T: Send> Send for SendDataPtr<T> {}
+
+// SAFETY: each parallel index accesses a strictly disjoint range of elements.
+#[cfg(feature = "rayon")]
+unsafe impl<T: Send> Sync for SendDataPtr<T> {}
 
 #[cfg(feature = "rayon")]
 struct RecordChunkReadPlan<'a> {

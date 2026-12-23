@@ -1199,7 +1199,18 @@ impl NcFile {
         pool: &ThreadPool,
     ) -> Result<ArrayD<T>> {
         match &self.inner {
-            NcFileInner::Classic(c) => pool.install(|| c.read_variable_parallel::<T>(name)),
+            NcFileInner::Classic(c) => {
+                let mut out: Option<Result<ArrayD<T>>> = None;
+                run_in_pool_erased(pool, &mut || {
+                    out = Some(c.read_variable_parallel::<T>(name));
+                });
+                match out {
+                    Some(res) => res,
+                    None => Err(Error::InvalidData(
+                        "thread pool task did not execute".into(),
+                    )),
+                }
+            }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_in_pool::<T>(name, pool)?),
         }
@@ -1635,7 +1646,16 @@ impl NcFile {
     ) -> Result<ArrayD<T>> {
         match &self.inner {
             NcFileInner::Classic(c) => {
-                pool.install(|| c.read_variable_slice_parallel::<T>(name, selection))
+                let mut out: Option<Result<ArrayD<T>>> = None;
+                run_in_pool_erased(pool, &mut || {
+                    out = Some(c.read_variable_slice_parallel::<T>(name, selection));
+                });
+                match out {
+                    Some(res) => res,
+                    None => Err(Error::InvalidData(
+                        "thread pool task did not execute".into(),
+                    )),
+                }
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_slice_in_pool::<T>(name, selection, pool)?),
@@ -1653,7 +1673,16 @@ impl NcFile {
     ) -> Result<()> {
         match &self.inner {
             NcFileInner::Classic(c) => {
-                pool.install(|| c.read_variable_slice_into_parallel::<T>(name, selection, dst))
+                let mut out: Option<Result<()>> = None;
+                run_in_pool_erased(pool, &mut || {
+                    out = Some(c.read_variable_slice_into_parallel::<T>(name, selection, dst));
+                });
+                match out {
+                    Some(res) => res,
+                    None => Err(Error::InvalidData(
+                        "thread pool task did not execute".into(),
+                    )),
+                }
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => {
@@ -2382,6 +2411,21 @@ pub fn active_rayon_threads() -> usize {
     }
 }
 
+#[cfg(feature = "rayon")]
+#[inline(never)]
+fn run_in_pool_erased(pool: &ThreadPool, f: &mut (dyn FnMut() + Send)) {
+    pool.install(f);
+}
+
+#[cfg(feature = "rayon")]
+#[inline(never)]
+fn try_for_each_indexed_par_erased(count: usize, step: &(dyn Fn(usize) -> bool + Sync)) {
+    use rayon::prelude::*;
+    let _ = (0..count)
+        .into_par_iter()
+        .try_for_each(|idx| if step(idx) { Ok(()) } else { Err(()) });
+}
+
 /// Run `f(idx)` for `0..count`, stealing across the active Rayon pool when
 /// `parallel` is true and `count > 1`.
 pub fn try_for_each_indexed<E, F>(count: usize, parallel: bool, f: F) -> std::result::Result<(), E>
@@ -2391,8 +2435,27 @@ where
 {
     #[cfg(feature = "rayon")]
     if parallel && count > 1 {
-        use rayon::prelude::*;
-        return (0..count).into_par_iter().try_for_each(&f);
+        let first_err: std::sync::Mutex<Option<E>> = std::sync::Mutex::new(None);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        try_for_each_indexed_par_erased(count, &|idx| {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            if let Err(err) = f(idx) {
+                if let Ok(mut slot) = first_err.lock() {
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                }
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            true
+        });
+        if let Some(err) = first_err.into_inner().ok().and_then(|g| g) {
+            return Err(err);
+        }
+        return Ok(());
     }
     let _ = parallel;
     for idx in 0..count {

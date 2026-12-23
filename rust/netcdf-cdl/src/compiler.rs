@@ -1717,18 +1717,23 @@ fn write_default_fill(
                 builder.write_variable(var_id, &vec![v; n])?;
             } else {
                 let mut buf = Vec::new();
-                for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
-                    let slab_elems = usize::try_from(checked_shape_elements(
-                        &slab_shape,
-                        "prefill slab element count",
-                    )?)
-                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
-                    if buf.len() != slab_elems {
-                        buf.resize(slab_elems, v);
-                    }
-                    builder.write_variable_slice(var_id, &sel, &buf)?;
-                    Ok(())
-                })?;
+                for_each_slab(
+                    shape,
+                    STREAM_BATCH_ELEMENTS,
+                    true,
+                    &mut |sel, slab_shape| {
+                        let slab_elems = usize::try_from(checked_shape_elements(
+                            &slab_shape,
+                            "prefill slab element count",
+                        )?)
+                        .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                        if buf.len() != slab_elems {
+                            buf.resize(slab_elems, v);
+                        }
+                        builder.write_variable_slice(var_id, &sel, &buf)?;
+                        Ok(())
+                    },
+                )?;
             }
         }};
     }
@@ -1747,127 +1752,157 @@ fn write_default_fill(
         NcType::Char => {
             let fill_byte = fill_char_byte(fill_attr);
             let mut buf = Vec::new();
-            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
-                let slab_elems = usize::try_from(checked_shape_elements(
-                    &slab_shape,
-                    "prefill char slab count",
-                )?)
-                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
-                if buf.len() != slab_elems {
-                    buf.resize(slab_elems, fill_byte);
-                }
-                if count <= STREAM_BATCH_ELEMENTS {
-                    builder.write_char_variable(var_id, &buf)?;
-                } else {
-                    builder.write_char_variable_slice(var_id, &sel, &buf)?;
-                }
-                Ok(())
-            })?;
+            for_each_slab(
+                shape,
+                STREAM_BATCH_ELEMENTS,
+                true,
+                &mut |sel, slab_shape| {
+                    let slab_elems = usize::try_from(checked_shape_elements(
+                        &slab_shape,
+                        "prefill char slab count",
+                    )?)
+                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                    if buf.len() != slab_elems {
+                        buf.resize(slab_elems, fill_byte);
+                    }
+                    if count <= STREAM_BATCH_ELEMENTS {
+                        builder.write_char_variable(var_id, &buf)?;
+                    } else {
+                        builder.write_char_variable_slice(var_id, &sel, &buf)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         NcType::String => {
             let fill_val = fill_string(fill_attr);
             let mut buf: Vec<&str> = Vec::new();
-            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
-                let slab_elems = usize::try_from(checked_shape_elements(
-                    &slab_shape,
-                    "prefill string slab count",
-                )?)
-                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
-                if buf.len() != slab_elems {
-                    buf.resize(slab_elems, fill_val);
-                }
-                if count <= STREAM_BATCH_ELEMENTS {
-                    builder.write_string_variable(var_id, &buf)?;
-                } else {
-                    builder.write_string_variable_slice(var_id, &sel, &buf)?;
-                }
-                Ok(())
-            })?;
+            for_each_slab(
+                shape,
+                STREAM_BATCH_ELEMENTS,
+                true,
+                &mut |sel, slab_shape| {
+                    let slab_elems = usize::try_from(checked_shape_elements(
+                        &slab_shape,
+                        "prefill string slab count",
+                    )?)
+                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                    if buf.len() != slab_elems {
+                        buf.resize(slab_elems, fill_val);
+                    }
+                    if count <= STREAM_BATCH_ELEMENTS {
+                        builder.write_string_variable(var_id, &buf)?;
+                    } else {
+                        builder.write_string_variable_slice(var_id, &sel, &buf)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         NcType::Enum { base, members } => {
             let fill_val = fill_enum_value(fill_attr, base, members)
                 .ok_or_else(|| sem_err(span, "enum variable has no members for default fill"))?;
             let mut buf = Vec::new();
-            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
-                let slab_elems = usize::try_from(checked_shape_elements(
-                    &slab_shape,
-                    "prefill enum slab count",
-                )?)
-                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
-                if buf.len() != slab_elems {
-                    buf.resize(slab_elems, fill_val);
-                }
-                if count <= STREAM_BATCH_ELEMENTS {
-                    builder.write_enum_variable(var_id, &buf)?;
-                } else {
-                    builder.write_enum_variable_slice(var_id, &sel, &buf)?;
-                }
-                Ok(())
-            })?;
+            for_each_slab(
+                shape,
+                STREAM_BATCH_ELEMENTS,
+                true,
+                &mut |sel, slab_shape| {
+                    let slab_elems = usize::try_from(checked_shape_elements(
+                        &slab_shape,
+                        "prefill enum slab count",
+                    )?)
+                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                    if buf.len() != slab_elems {
+                        buf.resize(slab_elems, fill_val);
+                    }
+                    if count <= STREAM_BATCH_ELEMENTS {
+                        builder.write_enum_variable(var_id, &buf)?;
+                    } else {
+                        builder.write_enum_variable_slice(var_id, &sel, &buf)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         NcType::Opaque { size, .. } => {
             let elem_len = usize::try_from(*size)
                 .map_err(|_| sem_err(span, "opaque element size exceeds usize"))?;
             let fill_blob = fill_opaque_bytes(fill_attr, elem_len);
             let mut buf: Vec<&[u8]> = Vec::new();
-            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
-                let slab_elems = usize::try_from(checked_shape_elements(
-                    &slab_shape,
-                    "prefill opaque slab count",
-                )?)
-                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
-                if buf.len() != slab_elems {
-                    buf.resize(slab_elems, fill_blob.as_slice());
-                }
-                if count <= STREAM_BATCH_ELEMENTS {
-                    builder.write_opaque_variable(var_id, &buf)?;
-                } else {
-                    builder.write_opaque_variable_slice(var_id, &sel, &buf)?;
-                }
-                Ok(())
-            })?;
+            for_each_slab(
+                shape,
+                STREAM_BATCH_ELEMENTS,
+                true,
+                &mut |sel, slab_shape| {
+                    let slab_elems = usize::try_from(checked_shape_elements(
+                        &slab_shape,
+                        "prefill opaque slab count",
+                    )?)
+                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                    if buf.len() != slab_elems {
+                        buf.resize(slab_elems, fill_blob.as_slice());
+                    }
+                    if count <= STREAM_BATCH_ELEMENTS {
+                        builder.write_opaque_variable(var_id, &buf)?;
+                    } else {
+                        builder.write_opaque_variable_slice(var_id, &sel, &buf)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         NcType::Compound { .. } | NcType::Array { .. } => {
             let elem_size = dtype.size()?;
             let mut buf = Vec::new();
-            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
-                let slab_elems = usize::try_from(checked_shape_elements(
-                    &slab_shape,
-                    "prefill udt slab count",
-                )?)
-                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
-                let byte_len = slab_elems
-                    .checked_mul(elem_size)
-                    .ok_or_else(|| sem_err(span, "prefill udt slab byte size overflows usize"))?;
-                if buf.len() != byte_len {
-                    buf.resize(byte_len, 0u8);
-                }
-                if count <= STREAM_BATCH_ELEMENTS {
-                    builder.write_user_defined_variable_bytes(var_id, &buf)?;
-                } else {
-                    builder.write_user_defined_variable_slice_bytes(var_id, &sel, &buf)?;
-                }
-                Ok(())
-            })?;
+            for_each_slab(
+                shape,
+                STREAM_BATCH_ELEMENTS,
+                true,
+                &mut |sel, slab_shape| {
+                    let slab_elems = usize::try_from(checked_shape_elements(
+                        &slab_shape,
+                        "prefill udt slab count",
+                    )?)
+                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                    let byte_len = slab_elems.checked_mul(elem_size).ok_or_else(|| {
+                        sem_err(span, "prefill udt slab byte size overflows usize")
+                    })?;
+                    if buf.len() != byte_len {
+                        buf.resize(byte_len, 0u8);
+                    }
+                    if count <= STREAM_BATCH_ELEMENTS {
+                        builder.write_user_defined_variable_bytes(var_id, &buf)?;
+                    } else {
+                        builder.write_user_defined_variable_slice_bytes(var_id, &sel, &buf)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         NcType::VLen { .. } => {
             let mut buf: Vec<&[u8]> = Vec::new();
-            for_each_slab(shape, STREAM_BATCH_ELEMENTS, true, |sel, slab_shape| {
-                let slab_elems = usize::try_from(checked_shape_elements(
-                    &slab_shape,
-                    "prefill vlen slab count",
-                )?)
-                .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
-                if buf.len() != slab_elems {
-                    buf.resize(slab_elems, &[]);
-                }
-                if count <= STREAM_BATCH_ELEMENTS {
-                    builder.write_vlen_variable_bytes(var_id, &buf)?;
-                } else {
-                    builder.write_vlen_variable_slice_bytes(var_id, &sel, &buf)?;
-                }
-                Ok(())
-            })?;
+            for_each_slab(
+                shape,
+                STREAM_BATCH_ELEMENTS,
+                true,
+                &mut |sel, slab_shape| {
+                    let slab_elems = usize::try_from(checked_shape_elements(
+                        &slab_shape,
+                        "prefill vlen slab count",
+                    )?)
+                    .map_err(|_| sem_err(span, "prefill slab exceeds usize"))?;
+                    if buf.len() != slab_elems {
+                        buf.resize(slab_elems, &[]);
+                    }
+                    if count <= STREAM_BATCH_ELEMENTS {
+                        builder.write_vlen_variable_bytes(var_id, &buf)?;
+                    } else {
+                        builder.write_vlen_variable_slice_bytes(var_id, &sel, &buf)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
     }
     Ok(())
