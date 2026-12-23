@@ -78,3 +78,11 @@ required-features = ["diff-oracle"]
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_stateful_diff_writer"
+path = "fuzz_targets/fuzz_stateful_diff_writer.rs"
+required-features = ["diff-oracle"]
+test = false
+doc = false
+bench = false
