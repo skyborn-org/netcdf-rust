@@ -1312,8 +1312,9 @@ pub unsafe extern "C" fn nc_inq_var_chunking(
                         (NC_CONTIGUOUS, None)
                     }
                 } else {
+                    let slot = guard.var_slot(gid, varid)?;
+                    let path = guard.vars[slot].full_path.clone();
                     guard.refresh_snapshot()?;
-                    let (_, path) = guard.snapshot.variable_meta(gid, varid)?;
                     let info = guard
                         .snapshot
                         .file
@@ -1388,8 +1389,9 @@ pub unsafe extern "C" fn nc_inq_var_deflate(
                     let pv = &guard.pending_vars[pidx];
                     (pv.shuffle, pv.deflate_level.map(c_int::from))
                 } else {
+                    let slot = guard.var_slot(gid, varid)?;
+                    let path = guard.vars[slot].full_path.clone();
                     guard.refresh_snapshot()?;
-                    let (_, path) = guard.snapshot.variable_meta(gid, varid)?;
                     let info = guard
                         .snapshot
                         .file
@@ -1471,18 +1473,21 @@ pub unsafe extern "C" fn nc_inq_var_fill(
                     let pv = &guard.pending_vars[pidx];
                     (pv.no_fill, pv.dtype.clone(), pv.fill_value.clone())
                 } else {
+                    let slot = guard.var_slot(gid, varid)?;
+                    let path = guard.vars[slot].full_path.clone();
+                    let dtype = guard.vars[slot].dtype.clone();
+                    let fill_attr = guard.vars[slot]
+                        .attrs
+                        .iter()
+                        .find(|a| a.name == "_FillValue")
+                        .map(|a| a.value.clone());
                     guard.refresh_snapshot()?;
-                    let (var, path) = guard.snapshot.variable_meta(gid, varid)?;
                     let info = guard
                         .snapshot
                         .file
                         .variable_storage_info(&path)
                         .map_err(|e| map_reader_error(&e))?;
-                    (
-                        info.no_fill,
-                        var.dtype.clone(),
-                        var.attribute("_FillValue").map(|a| a.value.clone()),
-                    )
+                    (info.no_fill, dtype, fill_attr)
                 }
             }
         };

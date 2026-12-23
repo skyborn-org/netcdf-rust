@@ -980,6 +980,17 @@ impl Nc4EditSession {
         Ok(dim_id)
     }
 
+    pub fn snapshot_gid_for_group_id(&self, group_id: u16) -> Result<u16, c_int> {
+        let path = &self.group_entry(group_id)?.path;
+        let idx = self
+            .snapshot
+            .groups
+            .iter()
+            .position(|ge| &ge.path == path)
+            .ok_or(NC_EBADGRPID)?;
+        u16::try_from(idx).map_err(|_| NC_ENOMEM)
+    }
+
     pub fn var_slot(&self, group_id: u16, varid: c_int) -> Result<usize, c_int> {
         let uid = usize::try_from(varid).map_err(|_| NC_ENOTVAR)?;
         self.group_entry(group_id)?
@@ -1318,7 +1329,8 @@ pub fn lookup_read_target(ncid: c_int) -> Result<(ReadTarget, u16), c_int> {
                 return Err(NC_EINDEFINE);
             }
             guard.refresh_snapshot()?;
-            Ok((ReadTarget::OpenFile(Arc::clone(&guard.snapshot)), group_id))
+            let snap_gid = guard.snapshot_gid_for_group_id(group_id)?;
+            Ok((ReadTarget::OpenFile(Arc::clone(&guard.snapshot)), snap_gid))
         }
         OpenHandle::Write(session) => {
             let guard = session.lock().unwrap_or_else(|e| e.into_inner());

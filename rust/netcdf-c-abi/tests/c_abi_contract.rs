@@ -2226,6 +2226,36 @@ fn nc_open_nc_write_nc4_pending_fill_value_contracts() {
             nc_put_var1_string(edit_id, s_def_id, &idx, &ok_str),
             NC_NOERR
         );
+
+        // Materialized EditNc4 variables must enforce the same `_FillValue` dtype & scalar contracts.
+        assert_eq!(nc_redef(edit_id), NC_NOERR);
+        assert_eq!(
+            nc_put_att_double(
+                edit_id,
+                f32_id,
+                c"_FillValue".as_ptr(),
+                NC_DOUBLE,
+                1,
+                &bad_f64
+            ),
+            NC_EBADTYPE
+        );
+        assert_eq!(
+            nc_put_att_float(
+                edit_id,
+                f32_id,
+                c"_FillValue".as_ptr(),
+                NC_FLOAT,
+                2,
+                two_f32.as_ptr()
+            ),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_put_att_text(edit_id, s_def_id, c"_FillValue".as_ptr(), 2, c"NA".as_ptr()),
+            NC_EBADTYPE
+        );
+        assert_eq!(nc_enddef(edit_id), NC_NOERR);
         assert_eq!(nc_close(edit_id), NC_NOERR);
     }
 
@@ -2263,6 +2293,99 @@ fn nc_open_nc_write_nc4_pending_fill_value_contracts() {
         assert_eq!(got, vec!["missing", "ok", "missing"]);
         assert_eq!(nc_free_string(vals.len(), vals.as_mut_ptr()), NC_NOERR);
         assert_eq!(nc_close(ro), NC_NOERR);
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn nc_open_nc_write_nc4_group_id_mapping_after_def_grp() {
+    let out = fresh_output_path("nc4_edit_gid_sync");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut g1 = -1;
+    let mut g2 = -1;
+    let mut d1 = -1;
+    let mut d2 = -1;
+    let mut v1 = -1;
+    let mut v2 = -1;
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_NETCDF4 | NC_CLOBBER, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_grp(ncid, c"g1".as_ptr(), &mut g1), NC_NOERR);
+        assert_eq!(nc_def_grp(ncid, c"g2".as_ptr(), &mut g2), NC_NOERR);
+        assert_eq!(nc_def_dim(g1, c"n1".as_ptr(), 2, &mut d1), NC_NOERR);
+        assert_eq!(nc_def_dim(g2, c"n2".as_ptr(), 2, &mut d2), NC_NOERR);
+        assert_eq!(
+            nc_def_var(g1, c"v1".as_ptr(), NC_INT, 1, &d1, &mut v1),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(g2, c"v2".as_ptr(), NC_INT, 1, &d2, &mut v2),
+            NC_NOERR
+        );
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        assert_eq!(nc_put_var_int(g1, v1, [11_i32, 12].as_ptr()), NC_NOERR);
+        assert_eq!(nc_put_var_int(g2, v2, [21_i32, 22].as_ptr()), NC_NOERR);
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+
+    let mut edit_id = -1;
+    let mut eg1 = -1;
+    let mut eg2 = -1;
+    let mut esub = -1;
+    let mut dsub = -1;
+    let mut vsub = -1;
+    let mut ev2 = -1;
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut edit_id), NC_NOERR);
+        assert_eq!(nc_inq_grp_ncid(edit_id, c"g1".as_ptr(), &mut eg1), NC_NOERR);
+        assert_eq!(nc_inq_grp_ncid(edit_id, c"g2".as_ptr(), &mut eg2), NC_NOERR);
+        assert_eq!(nc_inq_varid(eg2, c"v2".as_ptr(), &mut ev2), NC_NOERR);
+
+        // Append `/g1/sub` at the end of `Nc4EditSession.groups` (`gid = 3`), shifting
+        // DFS snapshot group order (`/g1/sub` becomes DFS index 2, `/g2` becomes index 3).
+        assert_eq!(nc_redef(edit_id), NC_NOERR);
+        assert_eq!(nc_def_grp(eg1, c"sub".as_ptr(), &mut esub), NC_NOERR);
+        assert_eq!(nc_def_dim(esub, c"ns".as_ptr(), 2, &mut dsub), NC_NOERR);
+        assert_eq!(
+            nc_def_var(esub, c"vsub".as_ptr(), NC_INT, 1, &dsub, &mut vsub),
+            NC_NOERR
+        );
+        assert_eq!(nc_enddef(edit_id), NC_NOERR);
+        assert_eq!(nc_put_var_int(esub, vsub, [31_i32, 32].as_ptr()), NC_NOERR);
+
+        let mut got_v2 = [0_i32; 2];
+        assert_eq!(nc_get_var_int(eg2, ev2, got_v2.as_mut_ptr()), NC_NOERR);
+        assert_eq!(got_v2, [21, 22]);
+
+        let mut storage = -1;
+        assert_eq!(
+            nc_inq_var_chunking(eg2, ev2, &mut storage, ptr::null_mut()),
+            NC_NOERR
+        );
+        let mut shuffle = -1;
+        let mut deflate = -1;
+        let mut level = -1;
+        assert_eq!(
+            nc_inq_var_deflate(eg2, ev2, &mut shuffle, &mut deflate, &mut level),
+            NC_NOERR
+        );
+        let mut no_fill = -1;
+        let mut fill_val = 0_i32;
+        assert_eq!(
+            nc_inq_var_fill(
+                eg2,
+                ev2,
+                &mut no_fill,
+                (&mut fill_val as *mut i32).cast::<c_void>()
+            ),
+            NC_NOERR
+        );
+        assert_eq!(nc_close(edit_id), NC_NOERR);
     }
 }
 

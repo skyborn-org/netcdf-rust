@@ -380,11 +380,19 @@ fn attr_value_to_pending_fill_le(attr: &NcAttrValue) -> Result<Option<Vec<u8>>, 
 }
 
 #[cfg(feature = "netcdf4")]
-fn set_pending_nc4_fill(pv: &mut PendingNc4Var, attr_val: NcAttrValue) -> Result<(), c_int> {
-    if attr_value_nc_type(&attr_val).as_ref() != Some(&pv.dtype) {
+fn validate_nc4_fill_attr(
+    dtype: &NcType,
+    attr_val: &NcAttrValue,
+) -> Result<Option<Vec<u8>>, c_int> {
+    if attr_value_nc_type(attr_val).as_ref() != Some(dtype) {
         return Err(NC_EBADTYPE);
     }
-    let le = attr_value_to_pending_fill_le(&attr_val)?;
+    attr_value_to_pending_fill_le(attr_val)
+}
+
+#[cfg(feature = "netcdf4")]
+fn set_pending_nc4_fill(pv: &mut PendingNc4Var, attr_val: NcAttrValue) -> Result<(), c_int> {
+    let le = validate_nc4_fill_attr(&pv.dtype, &attr_val)?;
     pv.fill_value = Some(attr_val.clone());
     pv.fill_value_le = le;
     pv.attrs.retain(|a| a.name != "_FillValue");
@@ -1478,7 +1486,11 @@ fn put_nc4_edit_attr(
         (!p.is_empty()).then(|| p.clone())
     } else {
         let slot = guard.var_slot(gid, varid)?;
-        Some(guard.vars[slot].full_path.clone())
+        let var = &guard.vars[slot];
+        if att_name == "_FillValue" {
+            validate_nc4_fill_attr(&var.dtype, &attr_val)?;
+        }
+        Some(var.full_path.clone())
     };
     let attr_obj = NcAttribute {
         name: att_name.to_owned(),
