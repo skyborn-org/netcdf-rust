@@ -47,6 +47,8 @@ use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
+mod extract;
+mod optimize;
 /// Owns a strong reference to an immutable Python `bytes` object so its raw
 /// buffer slice can be read across detached Rust execution without copying.
 pub(crate) struct PyBytesOwner {
@@ -1935,6 +1937,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(filter_name, m)?)?;
     m.add_function(wrap_pyfunction!(write_netcdf_with_encoding, m)?)?;
     m.add_function(wrap_pyfunction!(write_netcdf_bytes, m)?)?;
+    extract::register(m)?;
+    optimize::register(m)?;
     Ok(())
 }
 

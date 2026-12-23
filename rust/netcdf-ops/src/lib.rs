@@ -1,7 +1,9 @@
 //! Pure-Rust NetCDF file-operation layer built on `hdf5-reader`, `hdf5-writer`,
 //! `netcdf-reader`, `netcdf-writer`, and `netcdf-planner`.
 //!
-//! Provides four composable capabilities with zero external codecs:
+//! Provides composable capabilities with zero external codecs (see also
+//! [`extract`] for chunk-pruning sparse point, trajectory, and mask extraction,
+//! and [`optimize`] for deterministic chunk/codec layout advising and repacking):
 //! - [`ops`]: NCO/`nccopy`-parity concatenation (`ncrcat`/`ncecat`), subsetting
 //!   (`ncks`), and format/unlimited conversion (`nccopy -k/-u`) with
 //!   zero-decompression raw chunk passthrough.
@@ -17,9 +19,11 @@
 
 mod common;
 pub mod ensemble;
+pub mod extract;
 pub mod filters;
 mod nc4_sink;
 pub mod ops;
+pub mod optimize;
 pub mod rechunk;
 pub mod recovery;
 pub mod telemetry;
@@ -30,6 +34,10 @@ pub use common::{parse_write_format as common_parse_format, unique_temp_path};
 pub use ensemble::{
     ensemble_diff, ensemble_mean, EnsembleBinaryOp, EnsembleOptions, EnsembleReport,
     EnsembleVarPlan,
+};
+pub use extract::{
+    extract_mask, extract_points, extract_trajectory, ExtractConfig, ExtractIoSummary,
+    ExtractMethod, ExtractOutput, ExtractReport, MaskReduce, OutOfBounds,
 };
 pub use filters::{
     filter_name, parse_compression_spec, resolve_var_filters, supported_filters,
@@ -44,9 +52,14 @@ pub use ops::{
     concat_netcdf, convert_netcdf_kind, subset_netcdf, ConcatMode, ConcatOptions, ConvertOptions,
     CopyMode, OperationPlan, OperationReport, PlanEntry, SlabSpec, SubsetOptions, VarOverride,
 };
+pub use optimize::{
+    analyze_netcdf, chunk_amplification, optimize_netcdf, parse_quantize_spec, verify_bit_exact,
+    AccessPattern, AppliedRepack, CandidateMetrics, CodecPreset, OptimizeConfig, OptimizeReport,
+    QuantizationError, VariableAdvice,
+};
 pub use rechunk::{
-    plan_two_stage_rechunk, rechunk_netcdf, transpose_netcdf, RechunkOptions, RechunkReport,
-    TwoStageRechunkConfig, TwoStageRechunkPlan,
+    plan_two_stage_rechunk, rechunk_netcdf, rechunk_netcdf_ext, transpose_netcdf, RechunkOptions,
+    RechunkReport, RepackCodec, RepackVarCodec, TwoStageRechunkConfig, TwoStageRechunkPlan,
 };
 pub use recovery::{
     recover_file, scan_file, scan_storage, CorruptionPolicy, DamageEvent, DamageKind, FilledSlice,
