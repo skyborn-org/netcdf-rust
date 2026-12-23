@@ -165,9 +165,23 @@ impl PositionalReader {
         self.locking_mode
     }
 
+    /// Retry policy configured on this reader.
+    pub fn retry_policy(&self) -> IoRetryPolicy {
+        self.retry_policy
+    }
+
+    /// Whether snapshot drift is checked prior to every read call.
+    pub fn strict_snapshot(&self) -> bool {
+        self.strict_snapshot
+    }
+
     /// File snapshot recorded at open time.
     pub fn snapshot(&self) -> FileSnapshot {
         self.snapshot
+    }
+
+    pub(crate) fn snapshot_ref(&self) -> &FileSnapshot {
+        &self.snapshot
     }
 
     /// Display path (or `"<fd>"` if adopted without a path).
@@ -241,13 +255,33 @@ impl PositionalReader {
         )
     }
 
+    /// Construct an optional [`crate::io_uring::IoUringPrefetcher`] bound to
+    /// this reader's classified [`StorageMedium`].
+    pub fn io_uring_prefetcher(
+        &self,
+        config: crate::io_uring::IoUringPrefetchConfig,
+    ) -> Result<crate::io_uring::IoUringPrefetcher> {
+        crate::io_uring::IoUringPrefetcher::for_reader(self, config)
+    }
+
+    /// Fill multiple `(offset, dst)` ranges using `prefetcher`, strictly
+    /// gated on [`StorageMedium::SolidState`] with safe fallback to
+    /// [`PositionalReader::read_ranges_into`].
+    pub fn read_ranges_with_io_uring(
+        &self,
+        prefetcher: &crate::io_uring::IoUringPrefetcher,
+        ops: &mut [(u64, &mut [u8])],
+    ) -> Result<crate::io_uring::IoUringReadOutcome> {
+        prefetcher.read_ranges_for_reader(self, ops)
+    }
+
     /// Verify snapshot metadata after a bounds check failure so external
     /// truncation is reported as [`crate::GuardError::FileModifiedExternally`].
     pub fn verify_snapshot_after_eof(&self) -> Result<()> {
         self.check_snapshot()
     }
 
-    fn reopen_if_configured(&self) -> Result<()> {
+    pub(crate) fn reopen_if_configured(&self) -> Result<()> {
         let FileSlot::Reopenable {
             path,
             locking,
