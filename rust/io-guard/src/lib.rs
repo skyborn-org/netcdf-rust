@@ -5,6 +5,7 @@
 pub mod advice;
 pub mod consistency;
 pub mod fs_detect;
+pub mod io_uring;
 pub mod locking;
 pub mod path;
 pub mod reader;
@@ -34,6 +35,13 @@ pub use fs_detect::{
     ResolvedStorageKind, StorageMedium, MACOS_SF_DATALESS, MAX_SYSFS_SLAVE_DEPTH,
     WINDOWS_FILE_ATTRIBUTE_OFFLINE, WINDOWS_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     WINDOWS_FILE_ATTRIBUTE_RECALL_ON_OPEN,
+};
+pub use io_uring::{
+    IoUringDispatchMode, IoUringFallbackPolicy, IoUringFallbackReason, IoUringPrefetchConfig,
+    IoUringPrefetcher, IoUringReadOutcome, IoUringTelemetrySnapshot,
+    DEFAULT_IO_URING_MAX_BATCH_SIZE, DEFAULT_IO_URING_MAX_EINTR_RETRIES,
+    DEFAULT_IO_URING_MAX_SQE_BYTES, DEFAULT_IO_URING_MIN_BATCH_RANGES,
+    DEFAULT_IO_URING_QUEUE_DEPTH, MAX_IO_URING_SQE_BYTES,
 };
 pub use locking::{
     acquire_advisory_lock, parse_hdf5_file_locking_env, resolve_file_locking_mode,

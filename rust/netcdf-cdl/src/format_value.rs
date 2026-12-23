@@ -1132,15 +1132,12 @@ fn format_iso_datetime(dt: &netcdf_reader::cf::CfDateTime) -> String {
 ///
 /// When `allow_innermost_split` is `false` (used for `NC_CHAR` rows), the innermost axis is
 /// kept whole so individual string rows are never split across batches.
-pub(crate) fn for_each_slab<F>(
+pub(crate) fn for_each_slab(
     shape: &[u64],
     max_elems: u64,
     allow_innermost_split: bool,
-    mut on_slab: F,
-) -> Result<()>
-where
-    F: FnMut(NcSliceInfo, Vec<u64>) -> Result<()>,
-{
+    on_slab: &mut dyn FnMut(NcSliceInfo, Vec<u64>) -> Result<()>,
+) -> Result<()> {
     let total = checked_shape_elements(shape, "variable element count")?;
     if total == 0 {
         return Ok(());
@@ -1241,15 +1238,12 @@ where
 /// Streams in bounded slabs of at most [`STREAM_BATCH_ELEMENTS`] elements for numeric,
 /// `String`, user-defined, and rank >= 2 `Char` variables (rank-1 `Char` represents a
 /// single string token and is yielded whole).
-pub(crate) fn for_each_variable_batch<F>(
+pub(crate) fn for_each_variable_batch(
     file: &NcFile,
     var: &NcVariable,
     var_path: &str,
-    mut on_batch: F,
-) -> Result<()>
-where
-    F: FnMut(VariableBatch<'_>) -> Result<()>,
-{
+    on_batch: &mut dyn FnMut(VariableBatch<'_>) -> Result<()>,
+) -> Result<()> {
     let shape = var.shape();
     let total = checked_shape_elements(&shape, "variable element count")?;
     if total == 0 {
@@ -1257,11 +1251,16 @@ where
     }
     if matches!(var.dtype, NcType::Char) {
         if shape.len() >= 2 && total > STREAM_BATCH_ELEMENTS {
-            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, false, |sel, slab_shape| {
-                let raw = file.read_char_slice(var_path, &sel)?;
-                let bytes: Vec<u8> = raw.into_iter().collect();
-                on_batch(VariableBatch::CharBytes(&bytes, &slab_shape))
-            });
+            return for_each_slab(
+                &shape,
+                STREAM_BATCH_ELEMENTS,
+                false,
+                &mut |sel, slab_shape| {
+                    let raw = file.read_char_slice(var_path, &sel)?;
+                    let bytes: Vec<u8> = raw.into_iter().collect();
+                    on_batch(VariableBatch::CharBytes(&bytes, &slab_shape))
+                },
+            );
         }
         let raw = file.read_char_bytes(var_path)?;
         let bytes: Vec<u8> = raw.into_iter().collect();
@@ -1269,7 +1268,7 @@ where
     }
     if matches!(var.dtype, NcType::String) {
         if !shape.is_empty() && total > STREAM_BATCH_ELEMENTS {
-            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, |sel, _| {
+            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, &mut |sel, _| {
                 let strings = file.read_variable_strings_slice(var_path, &sel)?;
                 on_batch(VariableBatch::Strings(&strings))
             });
@@ -1280,7 +1279,7 @@ where
     #[cfg(feature = "netcdf4")]
     if !var.dtype.is_primitive() {
         if !shape.is_empty() && total > STREAM_BATCH_ELEMENTS {
-            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, |sel, _| {
+            return for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, &mut |sel, _| {
                 let values = file.read_variable_user_defined_slice(var_path, &sel)?;
                 let flat: Vec<NcValue> = values.into_iter().collect();
                 on_batch(VariableBatch::UserDefined(&flat))
@@ -1300,7 +1299,7 @@ where
     macro_rules! stream_typed {
         ($ty:ty, $variant:ident) => {{
             if !shape.is_empty() && total > STREAM_BATCH_ELEMENTS {
-                for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, |sel, _| {
+                for_each_slab(&shape, STREAM_BATCH_ELEMENTS, true, &mut |sel, _| {
                     let arr = file.read_variable_slice::<$ty>(var_path, &sel)?;
                     let flat: Vec<$ty> = arr.into_iter().collect();
                     on_batch(VariableBatch::$variant(&flat))
@@ -1354,7 +1353,7 @@ pub(crate) fn emit_batch_tokens(
     batch: VariableBatch<'_>,
     precision: Option<(usize, usize)>,
     json_mode: bool,
-    mut emit: impl FnMut(&str) -> Result<()>,
+    emit: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     let f32_p = precision.map(|(f, _)| f);
     let f64_p = precision.map(|(_, d)| d);

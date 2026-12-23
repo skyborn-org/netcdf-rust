@@ -85,10 +85,10 @@ impl Default for DumpOptions {
     }
 }
 
-pub(crate) fn dump_cdl_stream<W: Write>(
+pub(crate) fn dump_cdl_stream(
     file: &NcFile,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     let root = file.root_group()?;
     let name = options
@@ -102,13 +102,13 @@ pub(crate) fn dump_cdl_stream<W: Write>(
     Ok(())
 }
 
-fn dump_group_cdl<W: Write>(
+fn dump_group_cdl(
     file: &NcFile,
     group: &NcGroup,
     group_path: &str,
     depth: usize,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     let indent = "  ".repeat(depth);
     let inner_indent = "  ".repeat(depth + 1);
@@ -267,11 +267,11 @@ fn format_var_attr_cdl(
     format_attr_value_cdl(&attr.value, precision)
 }
 
-fn write_types_section<W: Write>(
+fn write_types_section(
     registry: &TypeRegistry,
     indent: &str,
     inner_indent: &str,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     if registry.declarations.is_empty() {
         return Ok(());
@@ -336,11 +336,11 @@ fn write_types_section<W: Write>(
     Ok(())
 }
 
-fn write_dimensions_section<W: Write>(
+fn write_dimensions_section(
     dims: &[NcDimension],
     indent: &str,
     inner_indent: &str,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     if dims.is_empty() {
         return Ok(());
@@ -366,13 +366,13 @@ fn write_dimensions_section<W: Write>(
     Ok(())
 }
 
-fn write_variable_data_cdl<W: Write>(
+fn write_variable_data_cdl(
     file: &NcFile,
     var: &NcVariable,
     var_path: &str,
     indent: &str,
     options: &DumpOptions,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<()> {
     let qname = format_cdl_ident(&var.name);
     let shape = var.shape();
@@ -402,7 +402,7 @@ fn write_variable_data_cdl<W: Write>(
     let use_fill_placeholder =
         |val: i128| default_fill.is_some_and(|df| value_is_fill_i128(val, var, df));
 
-    for_each_variable_batch(file, var, var_path, |batch| match batch {
+    for_each_variable_batch(file, var, var_path, &mut |batch| match batch {
         VariableBatch::Bytes(slice) => {
             for &v in slice {
                 if use_fill_placeholder(i128::from(v)) {
@@ -529,8 +529,8 @@ fn write_variable_data_cdl<W: Write>(
 }
 
 /// Line-wrapping value emitter with optional `-b` / `-f` index comments.
-struct RowEmitter<'a, W: Write> {
-    out: &'a mut W,
+struct RowEmitter<'a> {
+    out: &'a mut dyn Write,
     var_name: &'a str,
     dims: &'a [NcDimension],
     line_length: usize,
@@ -543,9 +543,9 @@ struct RowEmitter<'a, W: Write> {
     pending_sep: bool,
 }
 
-impl<'a, W: Write> RowEmitter<'a, W> {
+impl<'a> RowEmitter<'a> {
     fn new(
-        out: &'a mut W,
+        out: &'a mut dyn Write,
         indent: &str,
         var_name: &'a str,
         dims: &'a [NcDimension],

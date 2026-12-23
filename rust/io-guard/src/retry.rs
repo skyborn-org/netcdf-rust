@@ -11,12 +11,12 @@ use crate::{GuardError, Result};
 
 /// Safety ceiling on consecutive `EINTR` retries so fault-injecting tests or
 /// signal storms cannot loop indefinitely.
-const MAX_EINTR_RETRIES: usize = 64;
+pub(crate) const MAX_EINTR_RETRIES: usize = 64;
 
-/// Maximum transfer length passed to a single Unix `pread` call (Linux caps
-/// transfers at `0x7fff_f000`; macOS fails with `EINVAL` for lengths >= 2 GiB).
-#[cfg(any(unix, test))]
-const MAX_PREAD_LEN: usize = 0x7fff_f000;
+/// Maximum transfer length passed to a single Unix `pread` / Linux `io_uring`
+/// read call (Linux caps transfers at `0x7fff_f000`; macOS fails with `EINVAL`
+/// for lengths >= 2 GiB).
+pub(crate) const MAX_PREAD_LEN: usize = 0x7fff_f000;
 
 /// Policy governing retries of transient `EINTR`, `EAGAIN`, and `ESTALE` I/O errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,14 +524,12 @@ where
             }
         })?;
         if n == 0 {
-            if let Some(expected) = expected_snapshot {
-                let file = get_file();
-                check_snapshot(&file, expected, path_display)?;
-            }
-            return Err(GuardError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+            return Err(eof_with_snapshot_check(
+                &get_file(),
+                expected_snapshot,
+                path_display,
                 "failed to fill vectored buffer",
-            )));
+            ));
         }
         if n > remaining {
             return Err(GuardError::Io(io::Error::new(
@@ -559,6 +557,90 @@ where
     Ok(())
 }
 
+pub(crate) fn eof_with_snapshot_check(
+    file: &File,
+    expected_snapshot: Option<&FileSnapshot>,
+    path_display: &str,
+    msg: &'static str,
+) -> GuardError {
+    if let Some(expected) = expected_snapshot {
+        if let Err(err) = check_snapshot(file, expected, path_display) {
+            return err;
+        }
+    }
+    GuardError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, msg))
+}
+
+fn map_reopen_result(
+    res: Result<()>,
+    fatal_reopen_err: &mut Option<GuardError>,
+    last_lock_mode: &mut Option<crate::locking::FileLockingMode>,
+) -> io::Result<()> {
+    match res {
+        Ok(()) => {
+            *last_lock_mode = None;
+            Ok(())
+        }
+        Err(GuardError::Io(err)) => {
+            *last_lock_mode = None;
+            Err(err)
+        }
+        Err(GuardError::LockFailed { mode, source })
+            if is_eintr_error(&source) || is_eagain_error(&source) || is_estale_error(&source) =>
+        {
+            *last_lock_mode = Some(mode);
+            Err(source)
+        }
+        Err(other) => {
+            *last_lock_mode = None;
+            *fatal_reopen_err = Some(other);
+            Err(io::Error::other("guarded reopen aborted"))
+        }
+    }
+}
+
+fn finish_mapped_retry<T>(
+    res: io::Result<T>,
+    fatal_reopen_err: Option<GuardError>,
+    last_lock_mode: Option<crate::locking::FileLockingMode>,
+) -> Result<T> {
+    match res {
+        Ok(val) => Ok(val),
+        Err(io_err) => {
+            if let Some(err) = fatal_reopen_err {
+                return Err(err);
+            }
+            if let Some(mode) = last_lock_mode {
+                return Err(GuardError::LockFailed {
+                    mode,
+                    source: io_err,
+                });
+            }
+            Err(GuardError::Io(io_err))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn reopen_with_retry<FReopen>(
+    label: &str,
+    policy: IoRetryPolicy,
+    reopen: &mut FReopen,
+) -> Result<()>
+where
+    FReopen: FnMut() -> Result<()>,
+{
+    let mut fatal_reopen_err: Option<GuardError> = None;
+    let mut last_lock_mode: Option<crate::locking::FileLockingMode> = None;
+    let res = retry_io(
+        label,
+        policy,
+        || map_reopen_result(reopen(), &mut fatal_reopen_err, &mut last_lock_mode),
+        || Ok(()),
+    );
+    finish_mapped_retry(res, fatal_reopen_err, last_lock_mode)
+}
+
 fn run_retryable_read<FGet, FReopen, FOp>(
     _get_file: &FGet,
     reopen: &mut FReopen,
@@ -573,42 +655,10 @@ where
 {
     let mut fatal_reopen_err: Option<GuardError> = None;
     let mut last_lock_mode: Option<crate::locking::FileLockingMode> = None;
-    let read_result = retry_io(label, policy, op, || match reopen() {
-        Ok(()) => {
-            last_lock_mode = None;
-            Ok(())
-        }
-        Err(GuardError::Io(err)) => {
-            last_lock_mode = None;
-            Err(err)
-        }
-        Err(GuardError::LockFailed { mode, source })
-            if is_eintr_error(&source) || is_eagain_error(&source) || is_estale_error(&source) =>
-        {
-            last_lock_mode = Some(mode);
-            Err(source)
-        }
-        Err(other) => {
-            last_lock_mode = None;
-            fatal_reopen_err = Some(other);
-            Err(io::Error::other("guarded reopen aborted"))
-        }
+    let read_result = retry_io(label, policy, op, || {
+        map_reopen_result(reopen(), &mut fatal_reopen_err, &mut last_lock_mode)
     });
-    match read_result {
-        Ok(n) => Ok(n),
-        Err(io_err) => {
-            if let Some(err) = fatal_reopen_err {
-                return Err(err);
-            }
-            if let Some(mode) = last_lock_mode {
-                return Err(GuardError::LockFailed {
-                    mode,
-                    source: io_err,
-                });
-            }
-            Err(GuardError::Io(io_err))
-        }
-    }
+    finish_mapped_retry(read_result, fatal_reopen_err, last_lock_mode)
 }
 
 #[expect(
@@ -644,14 +694,12 @@ where
             read_once(&file, dst, offset)
         })?;
         if n == 0 {
-            if let Some(expected) = expected_snapshot {
-                let file = get_file();
-                check_snapshot(&file, expected, path_display)?;
-            }
-            return Err(GuardError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+            return Err(eof_with_snapshot_check(
+                &get_file(),
+                expected_snapshot,
+                path_display,
                 "failed to fill whole buffer",
-            )));
+            ));
         }
         if n > dst.len() {
             return Err(GuardError::Io(io::Error::new(

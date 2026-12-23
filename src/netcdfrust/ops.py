@@ -254,3 +254,150 @@ def trace_io(level: str = "summary") -> Iterator[TraceIoReport]:
             if _TRACE_DEPTH == 0 and _TRACE_SAVED_LEVEL is not None:
                 set_log_level(_TRACE_SAVED_LEVEL)
                 _TRACE_SAVED_LEVEL = None
+
+
+def _resolve_ensemble_budget_kwargs(
+    *,
+    max_mem_bytes: int | None,
+    auto_stream: str | None,
+    offline_storage_policy: str | None,
+    jobs: int | None,
+) -> tuple[int | None, str, str, int | None]:
+    from .budget import get_resource_budget
+
+    active = get_resource_budget()
+    eff_mem = max_mem_bytes if max_mem_bytes is not None else (active.max_mem if active is not None else None)
+    eff_stream: str = (
+        auto_stream
+        if auto_stream is not None
+        else (active.auto_stream if active is not None and active.auto_stream is not None else "auto")
+    )
+    eff_offline: str = (
+        offline_storage_policy
+        if offline_storage_policy is not None
+        else (
+            active.policy.offline_storage_policy
+            if active is not None and active.policy is not None
+            else "sequential"
+        )
+    )
+    eff_jobs = jobs if jobs is not None else (active.num_threads if active is not None else None)
+    return eff_mem, eff_stream, eff_offline, eff_jobs
+
+
+def ensemble_mean(
+    inputs: Sequence[str | os.PathLike[str]],
+    output: str | os.PathLike[str],
+    *,
+    variables: Sequence[str] | None = None,
+    include_coords: bool = True,
+    max_mem_bytes: int | None = None,
+    auto_stream: str | None = None,
+    offline_storage_policy: str | None = None,
+    storage_medium: str | None = None,
+    format: str | None = None,
+    deflate_level: int | None = None,
+    shuffle: bool | None = None,
+    fletcher32: bool | None = None,
+    append_history: bool = False,
+    history_entry: str | None = None,
+    jobs: int | None = None,
+    dry_run: bool = False,
+    max_open_files: int | None = None,
+    chunk_cache_bytes: int | None = None,
+    chunk_cache_slots: int | None = None,
+    security: Any = None,
+) -> dict[str, Any]:
+    """Compute a single-pass O(1)-memory streaming ensemble mean across ``inputs`` (``ncra`` parity)."""
+    from ._netcdfrust_rs import ensemble_mean as rs_ensemble_mean
+
+    eff_mem, eff_stream, eff_offline, eff_jobs = _resolve_ensemble_budget_kwargs(
+        max_mem_bytes=max_mem_bytes,
+        auto_stream=auto_stream,
+        offline_storage_policy=offline_storage_policy,
+        jobs=jobs,
+    )
+    raw = rs_ensemble_mean(
+        [os.fspath(p) for p in inputs],
+        os.fspath(output),
+        variables=list(variables) if variables is not None else None,
+        include_coords=include_coords,
+        max_mem_bytes=eff_mem,
+        auto_stream=eff_stream,
+        offline_storage_policy=eff_offline,
+        storage_medium=storage_medium,
+        format=format,
+        deflate_level=deflate_level,
+        shuffle=shuffle,
+        fletcher32=fletcher32,
+        append_history=append_history,
+        history_entry=history_entry,
+        jobs=eff_jobs,
+        dry_run=dry_run,
+        max_open_files=max_open_files,
+        chunk_cache_bytes=chunk_cache_bytes,
+        chunk_cache_slots=chunk_cache_slots,
+        security=security,
+    )
+    return _parse_json_report(raw)
+
+
+def ensemble_diff(
+    left: str | os.PathLike[str],
+    right: str | os.PathLike[str],
+    output: str | os.PathLike[str],
+    *,
+    op: str = "sub",
+    variables: Sequence[str] | None = None,
+    include_coords: bool = True,
+    max_mem_bytes: int | None = None,
+    auto_stream: str | None = None,
+    offline_storage_policy: str | None = None,
+    storage_medium: str | None = None,
+    format: str | None = None,
+    deflate_level: int | None = None,
+    shuffle: bool | None = None,
+    fletcher32: bool | None = None,
+    append_history: bool = False,
+    history_entry: str | None = None,
+    jobs: int | None = None,
+    dry_run: bool = False,
+    max_open_files: int | None = None,
+    chunk_cache_bytes: int | None = None,
+    chunk_cache_slots: int | None = None,
+    security: Any = None,
+) -> dict[str, Any]:
+    """Compute a streaming element-wise difference/anomaly between ``left`` and ``right`` (``ncbo`` parity)."""
+    from ._netcdfrust_rs import ensemble_diff as rs_ensemble_diff
+
+    eff_mem, eff_stream, eff_offline, eff_jobs = _resolve_ensemble_budget_kwargs(
+        max_mem_bytes=max_mem_bytes,
+        auto_stream=auto_stream,
+        offline_storage_policy=offline_storage_policy,
+        jobs=jobs,
+    )
+    raw = rs_ensemble_diff(
+        os.fspath(left),
+        os.fspath(right),
+        os.fspath(output),
+        op=op,
+        variables=list(variables) if variables is not None else None,
+        include_coords=include_coords,
+        max_mem_bytes=eff_mem,
+        auto_stream=eff_stream,
+        offline_storage_policy=eff_offline,
+        storage_medium=storage_medium,
+        format=format,
+        deflate_level=deflate_level,
+        shuffle=shuffle,
+        fletcher32=fletcher32,
+        append_history=append_history,
+        history_entry=history_entry,
+        jobs=eff_jobs,
+        dry_run=dry_run,
+        max_open_files=max_open_files,
+        chunk_cache_bytes=chunk_cache_bytes,
+        chunk_cache_slots=chunk_cache_slots,
+        security=security,
+    )
+    return _parse_json_report(raw)
