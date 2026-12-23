@@ -5,6 +5,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - "rust/**"
       - "src/**"
@@ -23,7 +24,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -198,6 +199,7 @@ jobs:
 
   build_macos:
     needs: [preflight]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     name: Build macOS wheels (${{ matrix.target }})
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
@@ -297,6 +299,7 @@ jobs:
 
   build_windows:
     needs: [preflight]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     name: Build Windows wheels (win_amd64)
     runs-on: windows-latest
     timeout-minutes: 45

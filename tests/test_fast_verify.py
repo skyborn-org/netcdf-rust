@@ -1,0 +1,232 @@
+"""Offline unit tests for tools/fast_verify.py diff-aware CI routing."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+import sys
+
+import pytest
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load_fast_verify():
+    path = REPO_ROOT / "tools" / "fast_verify.py"
+    spec = importlib.util.spec_from_file_location("fast_verify", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["fast_verify"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fast_verify = _load_fast_verify()
+
+
+def test_docs_and_metadata_files_skip_heavy_jobs() -> None:
+    plan = fast_verify.build_verification_plan(
+        [
+            "docs/index.md",
+            "README.md",
+            "CHANGELOG.md",
+            "AGENTS.md",
+            "CONTRIBUTING.md",
+            "LICENSE",
+            "NOTICE",
+            "CITATION.cff",
+            ".readthedocs.yaml",
+            ".github/dependabot.yml",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
+            "fuzz/README.md",
+        ],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "docs"
+    assert not plan.rust_quality
+    assert not plan.rust_test
+    assert not plan.standalone_c_abi
+    assert not plan.standalone_wasm
+    assert not plan.python_test
+    assert not plan.oracle_parity
+    assert not plan.regression_gate
+    assert not plan.free_threaded_test
+
+
+def test_python_only_edits_route_to_linux_fast_tier() -> None:
+    plan = fast_verify.build_verification_plan(
+        [
+            "src/netcdfrust/dataset.py",
+            "tests/test_fast_verify.py",
+            "tools/check_ci_guardrails.py",
+            ".github/workflows/build-wheels.yml",
+        ],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "L1"
+    assert not plan.rust_quality
+    assert not plan.rust_test
+    assert not plan.standalone_c_abi
+    assert not plan.standalone_wasm
+    assert plan.python_test
+    assert plan.oracle_parity
+    assert plan.regression_gate
+    assert plan.free_threaded_test
+    assert plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+
+def test_crate_dependency_closure_routes_downstream_crates_and_python() -> None:
+    cdl_plan = fast_verify.build_verification_plan(
+        ["rust/netcdf-cdl/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert cdl_plan.tier == "L2"
+    assert cdl_plan.rust_quality
+    assert cdl_plan.rust_test
+    assert cdl_plan.rust_crates == ("netcdf-cdl",)
+    assert cdl_plan.rust_test_args == "-p netcdf-cdl"
+    assert not cdl_plan.standalone_c_abi
+    assert not cdl_plan.standalone_wasm
+    assert cdl_plan.python_test
+    assert cdl_plan.oracle_parity
+    assert cdl_plan.regression_gate
+    assert cdl_plan.free_threaded_test
+
+    writer_plan = fast_verify.build_verification_plan(
+        ["rust/netcdf-writer/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert writer_plan.rust_crates == ("netcdf-cdl", "netcdf-ops", "netcdf-writer")
+    assert writer_plan.standalone_c_abi
+    assert writer_plan.standalone_wasm
+    assert writer_plan.python_test
+    assert writer_plan.oracle_parity
+
+    c_abi_plan = fast_verify.build_verification_plan(
+        ["rust/netcdf-c-abi/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert c_abi_plan.tier == "L2"
+    assert c_abi_plan.rust_quality
+    assert c_abi_plan.rust_test
+    assert c_abi_plan.rust_crates == ()
+    assert c_abi_plan.rust_test_args == ""
+    assert c_abi_plan.standalone_c_abi
+    assert not c_abi_plan.standalone_wasm
+    assert not c_abi_plan.python_test
+
+    core_plan = fast_verify.build_verification_plan(
+        ["rust/io-guard/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert "hdf5-reader" in core_plan.rust_crates
+    assert "netcdf-planner" in core_plan.rust_crates
+    assert "netcdf-writer" in core_plan.rust_crates
+    assert core_plan.standalone_c_abi
+    assert core_plan.standalone_wasm
+
+
+def test_fuzz_only_edits_run_rust_quality_only() -> None:
+    plan = fast_verify.build_verification_plan(
+        ["fuzz/fuzz_targets/fuzz_stateful_diff_writer.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert plan.tier == "L2"
+    assert plan.rust_quality
+    assert not plan.rust_test
+    assert not plan.python_test
+
+
+def test_full_ci_triggers_on_label_push_and_schedule() -> None:
+    labeled = fast_verify.build_verification_plan(
+        ["src/netcdfrust/dataset.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=True,
+    )
+    assert labeled.full_ci
+    assert labeled.rust_quality
+    assert labeled.rust_test
+    assert labeled.standalone_c_abi
+    assert labeled.standalone_wasm
+    assert labeled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert labeled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+
+    pushed = fast_verify.build_verification_plan(
+        ["rust/netcdf-cdl/src/lib.rs"],
+        event_name="push",
+        repo_private=False,
+        input_full_matrix=True,
+    )
+    assert pushed.full_ci
+    assert pushed.rust_crates == fast_verify.PURE_RUST_CRATES
+    assert pushed.rust_test_args == "--workspace --exclude netcdf-rust-py"
+    assert pushed.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+
+    scheduled = fast_verify.build_verification_plan(
+        [],
+        event_name="schedule",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert scheduled.full_ci
+    assert scheduled.rust_test
+    assert scheduled.standalone_c_abi
+    assert scheduled.standalone_wasm
+    assert scheduled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+
+
+def test_ci_plan_writes_expected_github_outputs(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("EVENT_NAME", "pull_request")
+    monkeypatch.setenv("REPO_PRIVATE", "false")
+    monkeypatch.setenv("INPUT_FULL_MATRIX", "false")
+    monkeypatch.setenv("PR_HAS_FULL_CI_LABEL", "false")
+
+    rc = fast_verify.main(
+        [
+            "--ci-plan",
+            "--github-output",
+            str(out_file),
+            "--files",
+            "src/netcdfrust/dataset.py",
+        ]
+    )
+    assert rc == 0
+    raw = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+    assert raw["tier"] == "L1"
+    assert raw["rust_quality"] == "false"
+    assert raw["rust_test"] == "false"
+    assert raw["python_test"] == "true"
+    assert raw["oracle_parity"] == "true"
+    assert raw["regression_gate"] == "true"
+    assert raw["free_threaded_test"] == "true"
+    assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
+    assert json.loads(raw["python_matrix"]) == [
+        {"os": "ubuntu-24.04", "python-version": "3.12"}
+    ]
