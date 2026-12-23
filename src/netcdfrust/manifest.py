@@ -121,24 +121,22 @@ def _json_safe_attr_value(value: Any) -> Any:
     return None
 
 
-def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    from ._netcdfrust_rs import NcFileHandle
-
-    handle = NcFileHandle.open(file_path)
-    global_attrs: dict[str, Any] = {}
+def _extract_all_attrs_from_handle(
+    handle: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Extract JSON-safe per-group and variable attribute dicts from an open ``NcFileHandle``."""
+    group_attrs: dict[str, dict[str, Any]] = {}
     var_attrs: dict[str, dict[str, Any]] = {}
 
     def _walk(group_path: str | None) -> None:
         _dims, vars_meta, raw_group, children = handle.group_metadata(group_path=group_path)
-        prefix = "" if not group_path else f"{group_path.strip('/')}/"
-        if group_path is None:
-            global_attrs.update(
-                {
-                    str(k): val
-                    for k, raw in raw_group.items()
-                    if (val := _json_safe_attr_value(raw)) is not None
-                }
-            )
+        norm_group = "" if not group_path else group_path.strip("/")
+        prefix = "" if not norm_group else f"{norm_group}/"
+        group_attrs[norm_group] = {
+            str(k): val
+            for k, raw in raw_group.items()
+            if (val := _json_safe_attr_value(raw)) is not None
+        }
         for entry in vars_meta:
             vname = f"{prefix}{entry[0]}"
             vraw = entry[4]
@@ -152,7 +150,27 @@ def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict
             _walk(child_path)
 
     _walk(None)
-    return global_attrs, var_attrs
+    return group_attrs, var_attrs
+
+
+def _extract_attrs_from_handle(handle: Any) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Extract JSON-safe global and variable attribute dicts from an open ``NcFileHandle``."""
+    group_attrs, var_attrs = _extract_all_attrs_from_handle(handle)
+    return group_attrs.get("", {}), var_attrs
+
+
+def _read_all_metadata_attrs(
+    file_path: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    from ._netcdfrust_rs import NcFileHandle
+
+    handle = NcFileHandle.open(file_path)
+    return _extract_all_attrs_from_handle(handle)
+
+
+def _read_metadata_attrs(file_path: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    group_attrs, var_attrs = _read_all_metadata_attrs(file_path)
+    return group_attrs.get("", {}), var_attrs
 
 
 def _decode_fill_value_raw(
@@ -173,6 +191,8 @@ def _decode_fill_value_raw(
         dt = np.dtype(f"{prefix}{dtype_tag}")
     else:
         return base64.b64encode(raw).decode("ascii")
+    if not strict_v2 and dtype_tag == "S1":
+        return bytes(raw[:1]) if raw else b"\x00"
     if len(raw) == dt.itemsize and dt.kind in ("i", "u", "f"):
         val = np.frombuffer(raw, dtype=dt)[0].item()
         if isinstance(val, float):
@@ -319,3 +339,86 @@ class NetcdfRustParser:
         except (ImportError, ModuleNotFoundError):
             return refs
         return KerchunkJSONParser()(refs)
+
+
+def to_zarr_manifest_store(
+    source: Any,
+    *,
+    variables: Iterable[str] | None = None,
+    path: str | None = None,
+    group_layout: str = "auto",
+    include_attrs: bool = True,
+    parallel: bool = True,
+    max_open_files: int | None = None,
+    num_threads: int | None = None,
+    virtual_chunk_bytes: int | None = None,
+    max_entries: int | None = None,
+    config: Any = None,
+    storage_options: Any = None,
+    as_virtualizarr: bool = False,
+    registry: Any = None,
+) -> Any:
+    """Build a Zarr v3 virtual ``ManifestStore`` (or VirtualiZarr store) with zero payload copy."""
+    from .virtualizarr_plugin import to_zarr_manifest_store as _impl
+
+    return _impl(
+        source,
+        variables=variables,
+        path=path,
+        group_layout=group_layout,
+        include_attrs=include_attrs,
+        parallel=parallel,
+        max_open_files=max_open_files,
+        num_threads=num_threads,
+        virtual_chunk_bytes=virtual_chunk_bytes,
+        max_entries=max_entries,
+        config=config,
+        storage_options=storage_options,
+        as_virtualizarr=as_virtualizarr,
+        registry=registry,
+    )
+
+
+def commit_to_icechunk(
+    source: Any,
+    repo_or_session: Any,
+    *,
+    branch: str = "main",
+    message: str = "ingest via netcdf-rust",
+    group: str | None = None,
+    variables: Iterable[str] | None = None,
+    path: str | None = None,
+    include_attrs: bool = True,
+    virtual_chunk_bytes: int | None = None,
+    max_entries: int | None = None,
+    config: Any = None,
+    storage_options: Any = None,
+    virtual_chunk_containers: Any = None,
+) -> Any:
+    """Validate Zarr v3 codecs and commit virtual chunk references into an Icechunk repository."""
+    from .virtualizarr_plugin import commit_to_icechunk as _impl
+
+    return _impl(
+        source,
+        repo_or_session,
+        branch=branch,
+        message=message,
+        group=group,
+        variables=variables,
+        path=path,
+        include_attrs=include_attrs,
+        virtual_chunk_bytes=virtual_chunk_bytes,
+        max_entries=max_entries,
+        config=config,
+        storage_options=storage_options,
+        virtual_chunk_containers=virtual_chunk_containers,
+    )
+
+
+__all__ = [
+    "NetcdfRustParser",
+    "chunk_manifest",
+    "commit_to_icechunk",
+    "to_kerchunk_refs",
+    "to_zarr_manifest_store",
+]
