@@ -6,7 +6,7 @@ authors:
   - family-names: Su
     given-names: Qianye
     email: suqianye2000@gmail.com
-version: 0.3.0
+version: 0.3.1
 license: Apache-2.0
 repository-code: "https://github.com/skyborn-org/netcdf-rust"
 url: "https://netcdf-rust.readthedocs.io/en/latest/"

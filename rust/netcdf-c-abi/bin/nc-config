@@ -6,7 +6,7 @@ CRATE_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 PREFIX="${NETCDF_RUST_PREFIX:-$CRATE_DIR}"
 INCLUDEDIR="${NETCDF_RUST_INCLUDEDIR:-$PREFIX/include}"
 LIBDIR="${NETCDF_RUST_LIBDIR:-$PREFIX/lib}"
-VERSION="0.3.0"
+VERSION="0.3.1"
 
 if [ $# -eq 0 ]; then
     set -- --all
