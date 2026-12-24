@@ -469,12 +469,17 @@ class NcFileHandle:
         mask_default_fill: bool = True,
         group_path: str | None = None,
     ) -> Any: ...
+    def group_udt_types(
+        self,
+        group_path: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]: ...
     def read_variable(
         self,
         name: str,
         group_path: str | None = None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def read_slice(
         self,
@@ -483,6 +488,7 @@ class NcFileHandle:
         group_path: str | None = None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def group_paths(self, group_path: str | None = None) -> list[str]: ...
     def walk_groups_metadata(
@@ -503,6 +509,9 @@ class NcFileHandle:
         name: str,
         axes: list[tuple[Any, ...]],
         group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def read_vectorized(
         self,

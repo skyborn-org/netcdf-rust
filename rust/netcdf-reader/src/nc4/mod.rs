@@ -200,6 +200,7 @@ pub struct Nc4File {
     metadata_tree: OnceLock<NcGroup>,
     dataset_index: OnceLock<Nc4DatasetIndex>,
     resolved_datasets: Mutex<HashMap<String, Option<String>>>,
+    committed_types_cache: Mutex<HashMap<String, Vec<(String, NcType)>>>,
 }
 
 impl Nc4File {
@@ -239,6 +240,7 @@ impl Nc4File {
             metadata_tree: OnceLock::new(),
             dataset_index: OnceLock::new(),
             resolved_datasets: Mutex::new(HashMap::new()),
+            committed_types_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -616,9 +618,19 @@ impl Nc4File {
     }
 
     /// Return all named (committed) HDF5 datatypes registered directly in `group_path`
-    /// (`""` or `"/"` for root).
-    pub fn group_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
-        let trimmed = group_path.trim_matches('/');
+    /// (`""` or `"/"` for root), caching results per group path so repeated lookups
+    /// incur zero extra I/O and files never querying UDTs pay zero scan overhead.
+    pub fn group_committed_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
+        let trimmed = normalize_group_path(group_path);
+        if let Some(cached) = self
+            .committed_types_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(trimmed)
+            .cloned()
+        {
+            return Ok(cached);
+        }
         let mut grp = self.hdf5.root_group()?;
         if !trimmed.is_empty() {
             for component in trimmed.split('/').filter(|p| !p.is_empty()) {
@@ -632,7 +644,17 @@ impl Nc4File {
                 out.push((name, nc_dt));
             }
         }
+        self.committed_types_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(trimmed.to_string(), out.clone());
         Ok(out)
+    }
+
+    /// Return all named (committed) HDF5 datatypes registered directly in `group_path`
+    /// (`""` or `"/"` for root).
+    pub fn group_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
+        self.group_committed_types(group_path)
     }
 
     /// Return metadata-only storage and filter properties for a NetCDF-4 variable
