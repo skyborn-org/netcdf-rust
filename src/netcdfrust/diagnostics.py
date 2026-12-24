@@ -118,19 +118,21 @@ def _read_pe_import_dlls(path: str) -> list[str] | None:
         virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, entry_off + 8)
         sections.append((virt_addr, max(virt_size, raw_size), raw_size, raw_ptr))
 
-    def rva_to_offset(rva: int) -> int | None:
+    def rva_to_offset(rva: int, size: int = 1) -> int | None:
+        if size <= 0:
+            return None
         for virt_addr, span, raw_size, raw_ptr in sections:
-            if virt_addr <= rva < virt_addr + span:
+            if virt_addr <= rva and rva + size <= virt_addr + span:
                 rel = rva - virt_addr
-                if rel >= raw_size:
+                if rel + size > raw_size:
                     return None
                 off = raw_ptr + rel
-                if off >= nbytes:
+                if off + size > nbytes:
                     return None
                 return off
         return None
 
-    import_off = rva_to_offset(import_rva)
+    import_off = rva_to_offset(import_rva, 20)
     if import_off is None:
         return None
 
@@ -139,8 +141,8 @@ def _read_pe_import_dlls(path: str) -> list[str] | None:
     dlls: list[str] = []
     terminated = False
     for idx in range(max_entries):
-        desc_off = import_off + idx * 20
-        if desc_off + 20 > nbytes:
+        desc_off = rva_to_offset(import_rva + idx * 20, 20)
+        if desc_off is None:
             return None
         desc = data[desc_off : desc_off + 20]
         if desc == b"\x00" * 20:
@@ -161,35 +163,40 @@ def _read_pe_import_dlls(path: str) -> list[str] | None:
     return dlls
 
 
+def _linkage_result(
+    ext_path: str | None,
+    *,
+    tool: str | None,
+    checked: bool,
+    clean: bool | None,
+    linked_c_libs: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "extension_path": ext_path,
+        "tool": tool,
+        "checked": checked,
+        "clean": clean,
+        "linked_c_libs": [] if linked_c_libs is None else linked_c_libs,
+    }
+
+
 def _probe_zero_c_linkage(ext_path: str | None) -> dict[str, Any]:
     if not ext_path or not os.path.isfile(ext_path):
-        return {
-            "extension_path": ext_path,
-            "tool": None,
-            "checked": False,
-            "clean": None,
-            "linked_c_libs": [],
-        }
+        return _linkage_result(ext_path, tool=None, checked=False, clean=None)
 
     system = platform.system()
     if system == "Windows":
         dlls = _read_pe_import_dlls(ext_path)
         if dlls is None:
-            return {
-                "extension_path": ext_path,
-                "tool": "pe_imports",
-                "checked": False,
-                "clean": None,
-                "linked_c_libs": [],
-            }
+            return _linkage_result(ext_path, tool="pe_imports", checked=False, clean=None)
         linked = [dll for dll in dlls if _is_c_lib_name(dll)]
-        return {
-            "extension_path": ext_path,
-            "tool": "pe_imports",
-            "checked": True,
-            "clean": len(linked) == 0,
-            "linked_c_libs": linked,
-        }
+        return _linkage_result(
+            ext_path,
+            tool="pe_imports",
+            checked=True,
+            clean=len(linked) == 0,
+            linked_c_libs=linked,
+        )
 
     cmd: list[str] | None = None
     if system == "Linux" and shutil.which("ldd"):
@@ -198,34 +205,22 @@ def _probe_zero_c_linkage(ext_path: str | None) -> dict[str, Any]:
         cmd = ["otool", "-L", ext_path]
 
     if cmd is None:
-        return {
-            "extension_path": ext_path,
-            "tool": None,
-            "checked": False,
-            "clean": None,
-            "linked_c_libs": [],
-        }
+        return _linkage_result(ext_path, tool=None, checked=False, clean=None)
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return {
-            "extension_path": ext_path,
-            "tool": cmd[0],
-            "checked": False,
-            "clean": None,
-            "linked_c_libs": [],
-        }
+        return _linkage_result(ext_path, tool=cmd[0], checked=False, clean=None)
 
     output = f"{proc.stdout}\n{proc.stderr}"
     linked = [line.strip() for line in output.splitlines() if _line_links_c_lib(line)]
-    return {
-        "extension_path": ext_path,
-        "tool": cmd[0],
-        "checked": proc.returncode == 0,
-        "clean": len(linked) == 0 if proc.returncode == 0 else None,
-        "linked_c_libs": linked,
-    }
+    return _linkage_result(
+        ext_path,
+        tool=cmd[0],
+        checked=proc.returncode == 0,
+        clean=len(linked) == 0 if proc.returncode == 0 else None,
+        linked_c_libs=linked,
+    )
 
 
 def _probe_xarray_backend() -> dict[str, Any]:

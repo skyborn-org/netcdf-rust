@@ -326,17 +326,24 @@ def test_compat_dataset_mkdir_parents_policy(
         v[:] = np.array([1.0, 2.0], dtype=np.float32)
     assert missing_target.is_file()
 
-    # sync() also verifies parent directory when mkdir_parents=False.
+    # sync() and close() also verify parent directory when mkdir_parents=False.
     ephemeral_dir = tmp_path / "ephemeral"
     ephemeral_dir.mkdir()
     ephemeral_file = ephemeral_dir / "s.nc"
     ds_sync = compat.Dataset(ephemeral_file, "w")
-    ds_sync.createDimension("x", 1)
-    ephemeral_dir.rmdir()
-    with pytest.raises(FileNotFoundError):
-        ds_sync.sync()
+    try:
+        ds_sync.createDimension("x", 1)
+        ephemeral_dir.rmdir()
+        with pytest.raises(FileNotFoundError):
+            ds_sync.sync()
+        with pytest.raises(FileNotFoundError):
+            ds_sync.close()
+        assert not ephemeral_dir.exists()
+    finally:
+        ephemeral_dir.mkdir(exist_ok=True)
+        ds_sync.close()
 
-    # diskless=True does not require parent directory existence.
+    # diskless=True, persist=False does not require parent directory existence.
     mem_target = tmp_path / "missing_diskless_dir" / "mem.nc"
     with compat.Dataset(mem_target, "w", diskless=True) as ds_mem:
         ds_mem.createDimension("x", 2)
@@ -344,6 +351,16 @@ def test_compat_dataset_mkdir_parents_policy(
         v_mem[:] = np.array([3.0, 4.0], dtype=np.float32)
         ds_mem.sync()
     assert not mem_target.parent.exists()
+
+    # diskless=True, persist=True enforces mkdir_parents consistently across __init__/sync/close.
+    persist_target = tmp_path / "missing_persist_dir" / "persist.nc"
+    with pytest.raises(FileNotFoundError):
+        compat.Dataset(persist_target, "w", diskless=True, persist=True)
+    with compat.Dataset(persist_target, "w", diskless=True, persist=True, mkdir_parents=True) as ds_persist:
+        ds_persist.createDimension("x", 2)
+        v_persist = ds_persist.createVariable("val", "f4", ("x",))
+        v_persist[:] = np.array([7.0, 8.0], dtype=np.float32)
+    assert persist_target.is_file()
 
     # Relative filename in existing cwd works without mkdir_parents=True.
     monkeypatch.chdir(tmp_path)
