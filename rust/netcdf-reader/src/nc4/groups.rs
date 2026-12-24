@@ -63,18 +63,21 @@ pub(crate) struct FileMetadataScan {
     pub(crate) has_dimension_scale: bool,
     pub(crate) non_coord_paths: HashMap<String, String>,
     pub(crate) dim_only_scale_paths: HashSet<String>,
+    pub(crate) committed_types_by_group: HashMap<String, Vec<(String, crate::types::NcType)>>,
     pub(crate) root: ScannedGroup,
 }
 
 /// Traverse the HDF5 group tree once, collecting unlimited-dimension extents,
-/// dimension-scale presence, `_nc4_non_coord_` dataset mappings, and member
-/// snapshots so building the full `NcGroup` tree performs zero extra walks.
+/// dimension-scale presence, `_nc4_non_coord_` dataset mappings, committed
+/// datatypes, and member snapshots so building the full `NcGroup` tree performs
+/// zero extra walks.
 pub(crate) fn scan_file_metadata(hdf5: &Hdf5File) -> Result<FileMetadataScan> {
     let root_group = hdf5.root_group()?;
     let mut extents = HashMap::new();
     let mut has_dimension_scale = false;
     let mut non_coord_paths = HashMap::new();
     let mut dim_only_scale_paths = HashSet::new();
+    let mut committed_types_by_group = HashMap::new();
     let mut extents_visited = HashSet::new();
     let root = scan_group(
         root_group,
@@ -86,6 +89,7 @@ pub(crate) fn scan_file_metadata(hdf5: &Hdf5File) -> Result<FileMetadataScan> {
         &mut has_dimension_scale,
         &mut non_coord_paths,
         &mut dim_only_scale_paths,
+        &mut committed_types_by_group,
         0,
     )?;
     Ok(FileMetadataScan {
@@ -93,13 +97,14 @@ pub(crate) fn scan_file_metadata(hdf5: &Hdf5File) -> Result<FileMetadataScan> {
         has_dimension_scale,
         non_coord_paths,
         dim_only_scale_paths,
+        committed_types_by_group,
         root,
     })
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-pass scan collects extents, scale flags, and path caches together"
+    reason = "single-pass scan collects extents, scale flags, committed types, and path caches together"
 )]
 fn scan_group(
     group: hdf5_reader::group::Group,
@@ -111,12 +116,24 @@ fn scan_group(
     has_dimension_scale: &mut bool,
     non_coord_paths: &mut HashMap<String, String>,
     dim_only_scale_paths: &mut HashSet<String>,
+    committed_types_by_group: &mut HashMap<String, Vec<(String, crate::types::NcType)>>,
     depth: usize,
 ) -> Result<ScannedGroup> {
     if depth > MAX_GROUP_DEPTH {
         return Err(Error::InvalidData("NetCDF group nesting exceeds 64".into()));
     }
-    let (hdf5_children, datasets) = group.members()?;
+    let (hdf5_children, datasets, committed_h5) = group.members_and_committed_datatypes()?;
+    if !committed_h5.is_empty() {
+        let mut converted = Vec::with_capacity(committed_h5.len());
+        for (tname, h5_dt) in committed_h5 {
+            if let Ok(nc_dt) = super::types::hdf5_to_nc_type(&h5_dt) {
+                converted.push((tname, nc_dt));
+            }
+        }
+        if !converted.is_empty() {
+            committed_types_by_group.insert(group_prefix.to_string(), converted);
+        }
+    }
     let sid = storage_id(&group);
     let record_extents = extents_visited.insert((sid, group.address()));
     let mut ids = if record_extents {
@@ -230,6 +247,7 @@ fn scan_group(
             has_dimension_scale,
             non_coord_paths,
             dim_only_scale_paths,
+            committed_types_by_group,
             depth + 1,
         )?);
     }

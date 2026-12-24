@@ -877,6 +877,26 @@ def _build_outer_index_tuple(
     return tuple(outer_idx)
 
 
+def _coerce_compound_value(value: Any, dt: np.dtype[Any]) -> Any:
+    """Convert sequences or object arrays of field-name mappings into a structured array."""
+    if isinstance(value, np.ndarray) and value.dtype != np.dtype(object):
+        return value
+    if not isinstance(value, (list, tuple, np.ndarray)):
+        return value
+    arr = np.asarray(value, dtype=object)
+    if not any(isinstance(item, Mapping) for item in arr.ravel()):
+        return value
+    out = np.zeros(arr.shape, dtype=dt)
+    for idx in np.ndindex(arr.shape):
+        item = arr[idx]
+        if isinstance(item, Mapping):
+            for fname, fval in item.items():
+                out[idx][fname] = fval
+        elif item is not None:
+            out[idx] = item
+    return out
+
+
 def _apply_mask_and_scale(
     raw: np.ndarray,
     dtype_tag: str,
@@ -886,7 +906,7 @@ def _apply_mask_and_scale(
     auto_scale: bool,
     always_mask: bool,
 ) -> Any:
-    if dtype_tag in {"object", "string"}:
+    if dtype_tag in {"object", "string"} or raw.dtype.kind == "V" or raw.dtype == np.dtype(object):
         return raw
     if dtype_tag == "S1":
         if not auto_mask or (
@@ -1001,6 +1021,13 @@ def _apply_mask_and_scale(
     return working
 
 
+_COMPAT_UDT_READ_KWARGS: dict[str, Any] = {
+    "decode_complex": False,
+    "compound_mode": "structured",
+    "enum_mode": "int",
+}
+
+
 class _AttrObject:
     """Shared dynamic attribute and ``*ncattr*`` accessors for groups and variables."""
 
@@ -1088,6 +1115,7 @@ class Variable(_AttrObject):
             "_group",
             "_attrs",
             "_dtype_tag",
+            "_udt_info",
             "_storage",
             "_write_spec",
             "_staged_data",
@@ -1103,9 +1131,11 @@ class Variable(_AttrObject):
         name: str,
         dimensions: tuple[str, ...],
         dtype_tag: str,
-        np_dtype: np.dtype[Any],
+        np_dtype: Any,
         attrs: dict[str, Any],
         *,
+        datatype: Any = None,
+        udt_info: Mapping[str, Any] | None = None,
         storage: Mapping[str, Any] | None = None,
         write_spec: dict[str, Any] | None = None,
         staged_data: np.ndarray | None = None,
@@ -1116,6 +1146,7 @@ class Variable(_AttrObject):
         object.__setattr__(self, "_group", group)
         object.__setattr__(self, "_attrs", attrs)
         object.__setattr__(self, "_dtype_tag", dtype_tag)
+        object.__setattr__(self, "_udt_info", dict(udt_info) if udt_info is not None else None)
         object.__setattr__(self, "_storage", dict(storage) if storage is not None else None)
         object.__setattr__(self, "_write_spec", write_spec)
         object.__setattr__(self, "_staged_data", staged_data)
@@ -1125,7 +1156,16 @@ class Variable(_AttrObject):
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "dimensions", dimensions)
         object.__setattr__(self, "dtype", np_dtype)
-        object.__setattr__(self, "datatype", np_dtype)
+        object.__setattr__(self, "datatype", np_dtype if datatype is None else datatype)
+
+    def _udt_kind(self) -> str | None:
+        if self._udt_info is not None:
+            kind = self._udt_info.get("kind")
+            if kind is not None:
+                return str(kind)
+        if self._dtype_tag == "string":
+            return "string"
+        return None
 
     def _attr_store(self) -> dict[str, Any]:
         return object.__getattribute__(self, "_attrs")
@@ -1356,33 +1396,40 @@ class Variable(_AttrObject):
         key: Any,
         cur_shape: tuple[int, ...],
     ) -> np.ndarray:
-        if self._dtype_tag in {"object", "string"}:
-            full = handle.read_variable(self.name, group_path=self._group._rel_path())
-            if isinstance(full, np.ndarray):
-                return np.asarray(full[key])
-            full_obj = np.empty(cur_shape, dtype=object)
-            if len(cur_shape) == 0:
-                full_obj[()] = full
-            else:
-                flat = list(full)
-                for idx, item in zip(np.ndindex(cur_shape), flat, strict=False):
-                    full_obj[idx] = item
-            return np.asarray(full_obj[key], dtype=object)
+        udt_kind = self._udt_kind()
+        is_udt_or_str = udt_kind is not None or self._dtype_tag in {"object", "string"}
+        udt_kwargs: dict[str, Any] = _COMPAT_UDT_READ_KWARGS if is_udt_or_str else {}
         normalized, bool_full, _scalar_axes = _parse_indexing_key(key, cur_shape)
-        if bool_full is not None:
+        is_full_native_udt = (
+            bool_full is None
+            and len(cur_shape) > 0
+            and udt_kind in {"enum", "compound"}
+            and all(
+                isinstance(elem, slice) and elem.indices(cur_shape[ax]) == (0, cur_shape[ax], 1)
+                for ax, elem in enumerate(normalized)
+            )
+        )
+        if bool_full is not None or len(cur_shape) == 0 or is_full_native_udt:
             full = np.asarray(
-                handle.read_variable(self.name, group_path=self._group._rel_path())
+                handle.read_variable(
+                    self.name,
+                    group_path=self._group._rel_path(),
+                    **udt_kwargs,
+                )
             )
             if self._dtype_tag == "S1":
                 full = full.view("S1")
-            return full[bool_full]
-        if len(cur_shape) == 0:
-            out = np.asarray(
-                handle.read_variable(self.name, group_path=self._group._rel_path())
+            return full[bool_full] if bool_full is not None else full
+        if is_udt_or_str:
+            axes = encode_outer_axes(tuple(normalized), cur_shape)
+            return np.asarray(
+                handle.read_outer(
+                    self.name,
+                    axes,
+                    group_path=self._group._rel_path(),
+                    **udt_kwargs,
+                )
             )
-            if self._dtype_tag == "S1":
-                out = out.view("S1")
-            return out
         return read_var_slice(
             handle,
             self.name,
@@ -1394,6 +1441,39 @@ class Variable(_AttrObject):
 
     def __getitem__(self, key: Any) -> Any:
         raw = self._read_raw(key)
+        udt_kind = self._udt_kind()
+        if udt_kind == "string":
+            if raw.ndim == 0:
+                val = raw.item()
+                return "" if val is None else str(val)
+            return raw
+        if udt_kind == "vlen":
+            if raw.ndim == 0 and raw.dtype == np.dtype(object):
+                return raw.item()
+            return raw
+        if udt_kind == "compound":
+            if self.ndim > 0 and raw.ndim == 0:
+                if raw.dtype.kind == "V":
+                    return raw[()]
+                if raw.dtype == np.dtype(object):
+                    return raw.item()
+            return raw
+        if udt_kind in {"opaque", "array"}:
+            if self.ndim > 0 and raw.ndim == 0 and raw.dtype == np.dtype(object):
+                return raw.item()
+            return raw
+        if udt_kind == "enum":
+            if not self._auto_mask:
+                return raw
+            base_tag = str(self._udt_info["base"]) if self._udt_info and "base" in self._udt_info else self._dtype_tag
+            return _apply_mask_and_scale(
+                raw,
+                base_tag,
+                self._attrs,
+                auto_mask=self._auto_mask,
+                auto_scale=False,
+                always_mask=self._always_mask,
+            )
         if not self._auto_mask and not self._auto_scale:
             return raw
         return _apply_mask_and_scale(
@@ -1409,6 +1489,9 @@ class Variable(_AttrObject):
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
         if isinstance(spec, dict) and spec.get("kind") == "compound":
             return np.zeros(shape, dtype=self.dtype)
+        if isinstance(spec, dict) and spec.get("kind") == "enum":
+            fill = self._attrs.get("_FillValue", 0)
+            return np.full(shape, fill, dtype=self.dtype)
         if self._dtype_tag in {"object", "string"}:
             return np.empty(shape, dtype=object)
         fill = self._attrs.get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
@@ -1454,11 +1537,16 @@ class Variable(_AttrObject):
     def _effective_fill_value(self) -> Any:
         if "_FillValue" in self._attrs:
             return self._attrs["_FillValue"]
-        if self._dtype_tag == "string" or (
-            self._dtype_tag == "object" and self.dtype == np.dtype(object)
+        udt_kind = self._udt_kind()
+        if udt_kind == "string" or self._dtype_tag == "string":
+            return ""
+        if udt_kind in {"vlen", "opaque", "array"} or (
+            self._dtype_tag == "object" and isinstance(self.dtype, np.dtype) and self.dtype == np.dtype(object)
         ):
             spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
             return "" if spec == "string" else None
+        if udt_kind == "enum" and self._udt_info and "base" in self._udt_info:
+            return default_fillvals.get(str(self._udt_info["base"]), 0)
         return default_fillvals.get(self._dtype_tag, 0)
 
     def _pack_for_write(self, arr: np.ndarray, *, is_unsigned_attr: bool) -> np.ndarray:
@@ -1487,9 +1575,15 @@ class Variable(_AttrObject):
 
     def _prepare_write_value(self, value: Any) -> Any:
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
-        is_udt = isinstance(spec, dict)
-        is_obj_target = self._dtype_tag == "string" or (
-            self._dtype_tag == "object" and self.dtype == np.dtype(object)
+        udt_kind = self._udt_kind()
+        is_udt = isinstance(spec, dict) or udt_kind is not None
+        is_obj_target = (
+            udt_kind in {"string", "vlen", "opaque", "array"}
+            or self._dtype_tag == "string"
+            or (
+                self._dtype_tag == "object"
+                and (not isinstance(self.dtype, np.dtype) or self.dtype == np.dtype(object))
+            )
         )
         should_scale = (
             self._auto_scale
@@ -1651,6 +1745,8 @@ class Variable(_AttrObject):
                 target_slot = self._staged_data[staged_key]
                 for fname, fval in value.items():
                     target_slot[fname] = fval
+        elif is_compound and self._staged_data.dtype.kind == "V":
+            self._staged_data[staged_key] = _coerce_compound_value(value, self._staged_data.dtype)
         else:
             self._staged_data[staged_key] = value
         root._dirty = True
@@ -1819,6 +1915,8 @@ class Variable(_AttrObject):
                 raise TypeError("Mapping assignment requires a fixed-field compound dtype")
             for fname, fval in value.items():
                 buf[fname][sel] = fval
+        elif is_compound and buf.dtype.kind == "V":
+            buf[sel] = _coerce_compound_value(value, buf.dtype)
         elif is_vlen_or_str:
             rhs_shape = (int(np.count_nonzero(bool_full)),) if bool_full is not None else buf[local_idx].shape
             rhs_arr = self._build_object_payload_array(
@@ -2292,7 +2390,10 @@ class Group(_AttrObject):
         fill_le: bytes | None = None
         attrs: dict[str, Any] = {}
         if fill_value is not None and fill_value is not False:
-            attrs["_FillValue"] = np_dtype.type(fill_value) if dtype_tag not in {"string", "object"} else fill_value
+            if isinstance(datatype, EnumType) or dtype_tag not in {"string", "object"}:
+                attrs["_FillValue"] = np_dtype.type(fill_value)
+            else:
+                attrs["_FillValue"] = fill_value
             if isinstance(dtype_spec, str) and dtype_spec not in {"string", "S1"}:
                 fill_le = np.asarray(fill_value, dtype=np_dtype.newbyteorder("<")).tobytes()
 
@@ -2410,13 +2511,30 @@ class Group(_AttrObject):
                 endian=endian,
             )
 
+        if isinstance(datatype, (CompoundType, EnumType, VLType)):
+            var_dtype: Any = datatype.dtype
+            var_datatype: Any = datatype
+            var_udt_info: Mapping[str, Any] | None = (
+                dtype_spec if isinstance(dtype_spec, dict) else None
+            )
+        elif dtype_tag == "string":
+            var_dtype = str
+            var_datatype = str
+            var_udt_info = {"kind": "string"}
+        else:
+            var_dtype = np_dtype
+            var_datatype = np_dtype
+            var_udt_info = None
+
         var = Variable(
             self,
             varname,
             dim_tuple,
             dtype_tag,
-            np_dtype,
+            var_dtype,
             attrs,
+            datatype=var_datatype,
+            udt_info=var_udt_info,
             storage=storage_dict,
             write_spec=write_spec,
             auto_mask=self._auto_mask,
@@ -2535,28 +2653,120 @@ class Group(_AttrObject):
     def __contains__(self, key: object) -> bool:
         return key in self.variables or key in self.groups
 
-    def _populate_from_handle(self, handle: NcFileHandle) -> None:
+    def _parse_udt_descriptor(
+        self,
+        udt: Mapping[str, Any],
+        *,
+        name: str = "",
+    ) -> EnumType | CompoundType | VLType | None:
+        kind = udt.get("kind")
+        if kind == "enum":
+            base_dt = dtype_from_tag(str(udt["base"]))
+            members = {str(k): int(v) for k, v in udt["members"].items()}
+            return EnumType(self, base_dt, name, members)
+        if kind == "compound":
+            descr = udt.get("numpy_descr")
+            cmp_dt = np.dtype(descr) if descr is not None else np.dtype(object)
+            return CompoundType(self, cmp_dt, name)
+        if kind == "vlen":
+            descr = udt.get("numpy_descr")
+            base_dt = np.dtype(descr) if descr is not None else dtype_from_tag(str(udt["base"]))
+            return VLType(self, base_dt, name)
+        return None
+
+    def _find_ancestor_udt(self, registry_attr: str, predicate: Any) -> Any | None:
+        cur: Group | None = self
+        while cur is not None:
+            for item in getattr(cur, registry_attr).values():
+                if predicate(item):
+                    return item
+            cur = cur.parent
+        return None
+
+    def _resolve_var_udt(
+        self,
+        vdtype_tag: str,
+        udt: Mapping[str, Any],
+    ) -> tuple[str, Any, Any]:
+        if udt.get("kind") == "string":
+            return "string", str, str
+        parsed = self._parse_udt_descriptor(udt)
+        if isinstance(parsed, EnumType):
+            matched = self._find_ancestor_udt(
+                "enumtypes",
+                lambda et: et.dtype == parsed.dtype and et.enum_dict == parsed.enum_dict,
+            )
+            et = matched if matched is not None else parsed
+            return vdtype_tag, et.dtype, et
+        if isinstance(parsed, CompoundType):
+            matched = self._find_ancestor_udt("cmptypes", lambda ct: ct.dtype == parsed.dtype)
+            ct = matched if matched is not None else parsed
+            return vdtype_tag, ct.dtype, ct
+        if isinstance(parsed, VLType):
+            matched = self._find_ancestor_udt("vltypes", lambda vt: vt.dtype == parsed.dtype)
+            vt = matched if matched is not None else parsed
+            return vdtype_tag, vt.dtype, vt
+        dt = dtype_from_tag(vdtype_tag)
+        return vdtype_tag, dt, dt
+
+    def _populate_from_handle(
+        self,
+        handle: NcFileHandle,
+        *,
+        _has_committed_types: bool | None = None,
+    ) -> None:
         dims_list, vars_list, attrs, child_names = handle.group_metadata(
             group_path=self._rel_path(),
             schema_version=2,
         )
+        if _has_committed_types is None:
+            _has_committed_types = bool(getattr(handle, "has_committed_types", False))
         self.dimensions.clear()
         for dname, dsize, is_unlim in dims_list:
             self.dimensions[dname] = Dimension(dname, dsize, is_unlimited=bool(is_unlim), owner=self)
         self._attrs.clear()
         self._attrs.update(attrs)
+        if self.enumtypes:
+            self.enumtypes.clear()
+        if self.cmptypes:
+            self.cmptypes.clear()
+        if self.vltypes:
+            self.vltypes.clear()
+        if _has_committed_types and hasattr(handle, "group_udt_types"):
+            udt_types = handle.group_udt_types(group_path=self._rel_path())
+            for key, reg in (
+                ("enum", self.enumtypes),
+                ("compound", self.cmptypes),
+                ("vlen", self.vltypes),
+            ):
+                for item in udt_types.get(key, ()):
+                    tname = str(item["name"])
+                    parsed = self._parse_udt_descriptor(item, name=tname)
+                    if parsed is not None:
+                        reg[tname] = parsed
         self.variables.clear()
         for entry in vars_list:
             vname = entry["name"]
             vdims = tuple(entry["dims"])
             vdtype_tag = entry["dtype"]
+            vudt = entry.get("udt")
+            if vudt is None:
+                resolved_tag = vdtype_tag
+                resolved_dtype: Any = dtype_from_tag(vdtype_tag)
+                resolved_datatype: Any = resolved_dtype
+            else:
+                resolved_tag, resolved_dtype, resolved_datatype = self._resolve_var_udt(
+                    vdtype_tag, vudt
+                )
             self.variables[vname] = Variable(
                 self,
                 vname,
                 vdims,
-                vdtype_tag,
-                dtype_from_tag(vdtype_tag),
+                resolved_tag,
+                resolved_dtype,
                 dict(entry["attrs"]),
+                datatype=resolved_datatype,
+                udt_info=vudt,
                 storage=entry.get("storage"),
                 auto_mask=self._auto_mask,
                 auto_scale=self._auto_scale,
@@ -2569,7 +2779,7 @@ class Group(_AttrObject):
             object.__setattr__(child, "_auto_mask", self._auto_mask)
             object.__setattr__(child, "_auto_scale", self._auto_scale)
             object.__setattr__(child, "_always_mask", self._always_mask)
-            child._populate_from_handle(handle)
+            child._populate_from_handle(handle, _has_committed_types=_has_committed_types)
             self.groups[cname] = child
 
     def _collect_spec(

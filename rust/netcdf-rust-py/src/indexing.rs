@@ -18,7 +18,10 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::{array_to_object_py, empty_object_array_py, nc_err_to_py, typed_value_to_py};
+use crate::{
+    array_to_object_py, empty_object_array_py, empty_udt_array_py, nc_err_to_py, read_strings_py,
+    read_structured_or_dict_py, typed_value_to_py, udt_values_slice_to_py, validate_udt_modes,
+};
 
 /// Normalized selection along one axis with exact Python semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,10 +71,6 @@ pub(crate) struct VectorizedPlan {
 pub(crate) struct VarReadTarget<'a> {
     pub(crate) file: &'a Arc<NcFile>,
     pub(crate) full_path: String,
-    #[expect(
-        dead_code,
-        reason = "retained for multi-file callers sharing VarReadTarget"
-    )]
     pub(crate) shape: &'a [u64],
     pub(crate) chunk_shape: Option<&'a [u64]>,
     pub(crate) threads: Option<usize>,
@@ -1286,13 +1285,63 @@ pub(crate) fn read_outer_object<'py>(
     axes: &[AxisSelection],
     out_shape: &[usize],
 ) -> PyResult<Py<PyAny>> {
+    read_outer_object_with_modes(py, target, dtype, axes, out_shape, false, "dict", "object")
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards outer selection target together with complex, compound, and enum decode modes"
+)]
+pub(crate) fn read_outer_object_with_modes<'py>(
+    py: Python<'py>,
+    target: VarReadTarget<'_>,
+    dtype: &NcType,
+    axes: &[AxisSelection],
+    out_shape: &[usize],
+    decode_complex: bool,
+    compound_mode: &str,
+    enum_mode: &str,
+) -> PyResult<Py<PyAny>> {
+    validate_udt_modes(compound_mode, enum_mode)?;
     if out_shape.contains(&0) {
-        return empty_object_array_py(py, out_shape);
+        return empty_udt_array_py(
+            py,
+            dtype,
+            out_shape,
+            decode_complex,
+            compound_mode,
+            enum_mode,
+        );
     }
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
     let threads = cap_threads_by_io(target.threads, target.io_cap);
     let io_cap = target.io_cap;
+    if out_shape.is_empty() && axes.is_empty() {
+        return match dtype {
+            NcType::String => read_strings_py(
+                py,
+                &file_cloned,
+                full_path,
+                target.shape,
+                None,
+                out_shape,
+                threads,
+            ),
+            _ => read_structured_or_dict_py(
+                py,
+                &file_cloned,
+                full_path,
+                dtype,
+                None,
+                out_shape,
+                threads,
+                decode_complex,
+                compound_mode,
+                enum_mode,
+            ),
+        };
+    }
     match dtype {
         NcType::String => {
             let reader = move |sel: &NcSliceInfo, t: Option<usize>| {
@@ -1322,12 +1371,22 @@ pub(crate) fn read_outer_object<'py>(
                 io_cap,
                 &reader,
             )?;
-            array_to_object_py(py, &values, |v| match v {
-                Some(inner) => typed_value_to_py(py, inner, dtype),
-                None => Err(PyRuntimeError::new_err(
-                    "missing user-defined slice element",
-                )),
-            })
+            let mut refs = Vec::with_capacity(values.len());
+            for item in values.iter() {
+                let inner = item
+                    .as_ref()
+                    .ok_or_else(|| PyRuntimeError::new_err("missing user-defined slice element"))?;
+                refs.push(inner);
+            }
+            udt_values_slice_to_py(
+                py,
+                dtype,
+                &refs,
+                out_shape,
+                decode_complex,
+                compound_mode,
+                enum_mode,
+            )
         }
     }
 }
