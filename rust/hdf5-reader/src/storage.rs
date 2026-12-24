@@ -189,6 +189,14 @@ pub trait Storage: Send + Sync {
     /// Total length in bytes.
     fn len(&self) -> u64;
 
+    /// Whether this backend permits bounded speculative over-reads (such as a
+    /// small initial peek when parsing HDF5 object headers to avoid multiple
+    /// short syscalls). Defaults to `false` so custom, remote, and recording
+    /// storages only ever receive exact requested byte ranges.
+    fn supports_speculative_peek(&self) -> bool {
+        false
+    }
+
     /// Returns `true` if the storage is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -342,6 +350,10 @@ impl Storage for OffsetStorage {
 
     fn is_zero_copy(&self) -> bool {
         self.inner.is_zero_copy()
+    }
+
+    fn supports_speculative_peek(&self) -> bool {
+        self.inner.supports_speculative_peek()
     }
 
     fn is_block_cached(&self) -> bool {
@@ -668,14 +680,36 @@ impl Storage for FileStorage {
         self.reader.len()
     }
 
+    fn supports_speculative_peek(&self) -> bool {
+        true
+    }
+
     fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
         if let Err(err) = check_storage_range(self.reader.len(), offset, len) {
             self.reader.verify_snapshot_after_eof()?;
             return Err(err);
         }
-        let mut buf = vec![0u8; len];
-        self.reader.read_exact_at(offset, &mut buf)?;
-        Ok(StorageBuffer::from_vec(buf))
+        if len == 0 {
+            return Ok(StorageBuffer::from_vec(Vec::new()));
+        }
+        let mut buf: Vec<MaybeUninit<u8>> = Vec::new();
+        buf.try_reserve_exact(len).map_err(|err| {
+            Error::ResourceLimit(format!(
+                "file read allocation failed for {len} bytes: {err}"
+            ))
+        })?;
+        // SAFETY: `try_reserve_exact(len)` allocated capacity for at least `len`
+        // `MaybeUninit<u8>` elements, which require no initialization.
+        unsafe { buf.set_len(len) };
+        self.reader.read_exact_at_uninit(offset, &mut buf)?;
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        let capacity = buf.capacity();
+        std::mem::forget(buf);
+        // SAFETY: `read_exact_at_uninit` succeeded and initialized all `len`
+        // bytes, `u8` and `MaybeUninit<u8>` have identical layout, and
+        // `std::mem::forget` transferred ownership of the allocation.
+        let init = unsafe { Vec::from_raw_parts(ptr, len, capacity) };
+        Ok(StorageBuffer::from_vec(init))
     }
 
     fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
@@ -1826,6 +1860,10 @@ impl Storage for BlockCacheStorage {
         self.inner.len()
     }
 
+    fn supports_speculative_peek(&self) -> bool {
+        self.inner.supports_speculative_peek()
+    }
+
     fn prefetch_range(&self, offset: u64, len: usize) {
         self.inner.prefetch_range(offset, len);
     }
@@ -2353,5 +2391,28 @@ mod tests {
         t_fallback.join().unwrap();
         assert_eq!(&buf_b, b"01234567");
         assert!(!*inner_b.is_direct.read());
+    }
+
+    #[test]
+    fn file_storage_read_range_handles_empty_exact_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uninit_read_range.bin");
+        let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let storage = FileStorage::open(&path).unwrap();
+        assert!(storage.read_range(0, 0).unwrap().is_empty());
+        assert_eq!(
+            storage.read_range(0, payload.len()).unwrap().as_ref(),
+            &payload[..]
+        );
+        assert_eq!(
+            storage.read_range(128, 256).unwrap().as_ref(),
+            &payload[128..384]
+        );
+        let Err(err) = storage.read_range(900, 200) else {
+            panic!("expected UnexpectedEof");
+        };
+        assert!(matches!(err, Error::UnexpectedEof { .. }));
     }
 }

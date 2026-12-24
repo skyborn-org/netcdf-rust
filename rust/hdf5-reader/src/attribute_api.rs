@@ -1,8 +1,9 @@
 use hdf5_core::{SecurityLimits, SecurityState};
 
+use crate::checksum::jenkins_lookup3;
 use crate::error::{Error, Result};
 use crate::filters::FilterRegistry;
-use crate::fractal_heap::FractalHeap;
+use crate::fractal_heap::{FractalHeap, FractalHeapDirectBlockCache};
 use crate::global_heap::{GlobalHeapCollection, GlobalHeapObject};
 use crate::io::Cursor;
 use crate::messages::attribute::AttributeMessage;
@@ -620,14 +621,16 @@ where
         length_size,
     )?;
 
-    let records = load_dense_attribute_records_storage(info, storage, offset_size, length_size)?;
+    let records =
+        load_dense_attribute_records_storage(info, storage, offset_size, length_size, false)?;
     if records.len() > remaining_attrs {
         return Err(Error::ResourceLimit(format!(
             "object dense attribute count exceeds max_attrs_per_object ({total_limit})"
         )));
     }
 
-    let mut attributes = Vec::new();
+    let mut attributes = Vec::with_capacity(records.len());
+    let mut direct_block_cache = FractalHeapDirectBlockCache::default();
     for record in records {
         let heap_id = match record {
             btree_v2::BTreeV2Record::AttributeNameHash { heap_id, .. }
@@ -635,11 +638,12 @@ where
             _ => continue,
         };
 
-        let managed_bytes = heap.get_object_storage_with_security(
+        let managed_bytes = heap.get_object_storage_cached_with_security(
             &heap_id,
             storage,
             offset_size,
             length_size,
+            &mut direct_block_cache,
             filter_registry,
             security,
         )?;
@@ -669,19 +673,135 @@ where
     Ok(attributes)
 }
 
+/// Check whether an object header (compact messages or dense attribute storage)
+/// contains an attribute with the given `name`, without decoding attribute
+/// payloads or allocating a full `Vec<Attribute>`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors collect_attribute_messages_storage for parity across compact and dense storage"
+)]
+pub(crate) fn has_attribute_storage(
+    header: &ObjectHeader,
+    name: &str,
+    storage: &dyn Storage,
+    offset_size: u8,
+    length_size: u8,
+    filter_registry: Option<&FilterRegistry>,
+    max_attrs: usize,
+    security: Option<(&SecurityLimits, &SecurityState)>,
+) -> Result<bool> {
+    let mut compact_count = 0usize;
+    let mut attribute_info: Option<&AttributeInfoMessage> = None;
+
+    for msg in &header.messages {
+        match msg {
+            HdfMessage::Attribute(attr) => {
+                if compact_count >= max_attrs {
+                    return Err(Error::ResourceLimit(format!(
+                        "object attribute count exceeds max_attrs_per_object ({max_attrs})"
+                    )));
+                }
+                compact_count += 1;
+                if attr.name == name {
+                    return Ok(true);
+                }
+            }
+            HdfMessage::AttributeInfo(info) => attribute_info = Some(info),
+            _ => {}
+        }
+    }
+
+    let Some(info) = attribute_info else {
+        return Ok(false);
+    };
+    if Cursor::is_undefined_offset(info.fractal_heap_address, offset_size) {
+        return Ok(false);
+    }
+
+    let remaining = max_attrs.saturating_sub(compact_count);
+    let target_hash = jenkins_lookup3(name.as_bytes());
+    let records =
+        load_dense_attribute_records_storage(info, storage, offset_size, length_size, true)?;
+    if records.len() > remaining {
+        return Err(Error::ResourceLimit(format!(
+            "object dense attribute count exceeds max_attrs_per_object ({max_attrs})"
+        )));
+    }
+
+    let mut candidate_heap_ids: Vec<&[u8]> = Vec::new();
+    for record in &records {
+        match record {
+            btree_v2::BTreeV2Record::AttributeNameHash { hash, heap_id, .. } => {
+                if *hash == target_hash {
+                    candidate_heap_ids.push(heap_id.as_slice());
+                }
+            }
+            btree_v2::BTreeV2Record::AttributeCreationOrder { heap_id, .. } => {
+                candidate_heap_ids.push(heap_id.as_slice());
+            }
+            _ => {}
+        }
+    }
+
+    if candidate_heap_ids.is_empty() {
+        return Ok(false);
+    }
+
+    let heap = FractalHeap::parse_at_storage(
+        storage,
+        info.fractal_heap_address,
+        offset_size,
+        length_size,
+    )?;
+    let mut direct_block_cache = FractalHeapDirectBlockCache::default();
+    for heap_id in candidate_heap_ids {
+        let managed_bytes = heap.get_object_storage_cached_with_security(
+            heap_id,
+            storage,
+            offset_size,
+            length_size,
+            &mut direct_block_cache,
+            filter_registry,
+            security,
+        )?;
+        let mut attr_cursor = Cursor::new(&managed_bytes);
+        let attr = messages::attribute::parse(
+            &mut attr_cursor,
+            offset_size,
+            length_size,
+            managed_bytes.len(),
+        )?;
+        if attr.name == name {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 fn load_dense_attribute_records_storage(
     info: &AttributeInfoMessage,
     storage: &dyn Storage,
     offset_size: u8,
     length_size: u8,
+    prefer_name_index: bool,
 ) -> Result<Vec<btree_v2::BTreeV2Record>> {
-    let mut addrs = Vec::new();
-    // Match compact-attribute and NetCDF enumeration order when the object
-    // provides a creation-order index; the name index remains the fallback.
-    if let Some(creation_order_addr) = info.btree_creation_order_address {
-        addrs.push(("creation-order", creation_order_addr));
+    let mut addrs = Vec::with_capacity(2);
+    if prefer_name_index {
+        // Prefer the name-hash B-tree so lookup only fetches fractal-heap
+        // objects whose Jenkins lookup3 hash matches the target name.
+        addrs.push(("name", info.btree_name_index_address));
+        if let Some(creation_order_addr) = info.btree_creation_order_address {
+            addrs.push(("creation-order", creation_order_addr));
+        }
+    } else {
+        // Match compact-attribute and NetCDF enumeration order when the object
+        // provides a creation-order index; the name index remains the fallback.
+        if let Some(creation_order_addr) = info.btree_creation_order_address {
+            addrs.push(("creation-order", creation_order_addr));
+        }
+        addrs.push(("name", info.btree_name_index_address));
     }
-    addrs.push(("name", info.btree_name_index_address));
 
     let mut last_error = None;
     for (index_name, addr) in addrs {
@@ -1187,9 +1307,12 @@ mod tests {
         };
         let storage = BytesStorage::new(Vec::new());
 
-        let err = load_dense_attribute_records_storage(&info, &storage, 8, 8).unwrap_err();
+        let err = load_dense_attribute_records_storage(&info, &storage, 8, 8, false).unwrap_err();
         assert!(matches!(err, Error::InvalidData(_)));
         assert!(err.to_string().contains("dense attribute"));
+        let err_name =
+            load_dense_attribute_records_storage(&info, &storage, 8, 8, true).unwrap_err();
+        assert!(matches!(err_name, Error::InvalidData(_)));
     }
 
     #[test]

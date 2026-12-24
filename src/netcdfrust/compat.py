@@ -38,7 +38,6 @@ from .dataset import (
     open_handle,
     read_var_slice,
 )
-from .write import _prepend_history_attr, _resolve_append_history
 
 Dimension = NetcdfDimension
 
@@ -897,6 +896,13 @@ def _coerce_compound_value(value: Any, dt: np.dtype[Any]) -> Any:
     return out
 
 
+def _or_mask(mask_arr: np.ndarray | None, cond: np.ndarray) -> np.ndarray:
+    if mask_arr is None:
+        return cond
+    np.logical_or(mask_arr, cond, out=mask_arr)
+    return mask_arr
+
+
 def _apply_mask_and_scale(
     raw: np.ndarray,
     dtype_tag: str,
@@ -913,23 +919,24 @@ def _apply_mask_and_scale(
             "_FillValue" not in attrs and "missing_value" not in attrs and not always_mask
         ):
             return raw
-        mask_arr = np.zeros(raw.shape, dtype=bool)
+        mask_arr: np.ndarray | None = None
         fill_s1: np.bytes_ | None = None
         if "_FillValue" in attrs:
             fill_s1 = _normalize_s1_fill(attrs["_FillValue"])
             if fill_s1 is not None:
-                mask_arr |= raw == fill_s1
+                mask_arr = raw == fill_s1
         if "missing_value" in attrs:
             for mv in np.atleast_1d(np.asarray(attrs["missing_value"])):
                 mv_s1 = _normalize_s1_fill(mv)
                 if mv_s1 is not None:
-                    mask_arr |= raw == mv_s1
-        if mask_arr.any() or always_mask:
-            if raw.ndim == 0 and bool(mask_arr.item()):
+                    mask_arr = _or_mask(mask_arr, raw == mv_s1)
+        if always_mask or (mask_arr is not None and bool(mask_arr.any())):
+            eff_mask = mask_arr if mask_arr is not None else np.zeros(raw.shape, dtype=bool)
+            if raw.ndim == 0 and bool(eff_mask.item()):
                 return np.ma.masked
             return np.ma.MaskedArray(
                 raw,
-                mask=mask_arr,
+                mask=eff_mask,
                 fill_value=fill_s1 if fill_s1 is not None else np.bytes_(b"\x00"),
             )
         return raw
@@ -941,7 +948,7 @@ def _apply_mask_and_scale(
     mask: np.ndarray | None = None
     fill_val: Any = None
     if auto_mask:
-        mask_arr = np.zeros(working.shape, dtype=bool)
+        mask_arr = None
         if "_FillValue" in attrs:
             fv_cast = _cast_fill_scalar(
                 attrs["_FillValue"],
@@ -951,13 +958,13 @@ def _apply_mask_and_scale(
             )
             fill_val = fv_cast
             if np.issubdtype(working.dtype, np.floating) and np.isnan(fv_cast):
-                mask_arr |= np.isnan(working)
+                mask_arr = np.isnan(working)
             else:
-                mask_arr |= working == fv_cast
+                mask_arr = working == fv_cast
         elif not is_unsigned_attr and dtype_tag in default_fillvals and dtype_tag != "S1":
             fill_val = default_fillvals[dtype_tag]
             fv_cast = np.asarray(fill_val, dtype=working.dtype).item()
-            mask_arr |= working == fv_cast
+            mask_arr = working == fv_cast
         if "missing_value" in attrs:
             for mv in np.atleast_1d(np.asarray(attrs["missing_value"])):
                 mv_cast = _cast_fill_scalar(
@@ -967,9 +974,10 @@ def _apply_mask_and_scale(
                     is_unsigned_attr=is_unsigned_attr,
                 )
                 if np.issubdtype(working.dtype, np.floating) and np.isnan(mv_cast):
-                    mask_arr |= np.isnan(working)
+                    cond = np.isnan(working)
                 else:
-                    mask_arr |= working == mv_cast
+                    cond = working == mv_cast
+                mask_arr = _or_mask(mask_arr, cond)
         if "valid_range" in attrs:
             vr = np.asarray(attrs["valid_range"]).ravel()
             if vr.size == 2:
@@ -979,7 +987,7 @@ def _apply_mask_and_scale(
                 hi = _resolve_valid_bound(
                     vr[1], raw.dtype, working.dtype, is_unsigned_attr=is_unsigned_attr
                 )
-                mask_arr |= (working < lo) | (working > hi)
+                mask_arr = _or_mask(mask_arr, (working < lo) | (working > hi))
         else:
             if "valid_min" in attrs:
                 vmin = _resolve_valid_bound(
@@ -988,7 +996,7 @@ def _apply_mask_and_scale(
                     working.dtype,
                     is_unsigned_attr=is_unsigned_attr,
                 )
-                mask_arr |= working < vmin
+                mask_arr = _or_mask(mask_arr, working < vmin)
             if "valid_max" in attrs:
                 vmax = _resolve_valid_bound(
                     attrs["valid_max"],
@@ -996,8 +1004,10 @@ def _apply_mask_and_scale(
                     working.dtype,
                     is_unsigned_attr=is_unsigned_attr,
                 )
-                mask_arr |= working > vmax
-        if mask_arr.any() or always_mask:
+                mask_arr = _or_mask(mask_arr, working > vmax)
+        if always_mask:
+            mask = mask_arr if mask_arr is not None else np.zeros(working.shape, dtype=bool)
+        elif mask_arr is not None and bool(mask_arr.any()):
             mask = mask_arr
 
     has_scale = "scale_factor" in attrs or "add_offset" in attrs
@@ -1132,7 +1142,7 @@ class Variable(_AttrObject):
         dimensions: tuple[str, ...],
         dtype_tag: str,
         np_dtype: Any,
-        attrs: dict[str, Any],
+        attrs: dict[str, Any] | None = None,
         *,
         datatype: Any = None,
         udt_info: Mapping[str, Any] | None = None,
@@ -1143,20 +1153,24 @@ class Variable(_AttrObject):
         auto_scale: bool = True,
         always_mask: bool = False,
     ) -> None:
-        object.__setattr__(self, "_group", group)
-        object.__setattr__(self, "_attrs", attrs)
-        object.__setattr__(self, "_dtype_tag", dtype_tag)
-        object.__setattr__(self, "_udt_info", dict(udt_info) if udt_info is not None else None)
-        object.__setattr__(self, "_storage", dict(storage) if storage is not None else None)
-        object.__setattr__(self, "_write_spec", write_spec)
-        object.__setattr__(self, "_staged_data", staged_data)
-        object.__setattr__(self, "_auto_mask", bool(auto_mask))
-        object.__setattr__(self, "_auto_scale", bool(auto_scale))
-        object.__setattr__(self, "_always_mask", bool(always_mask))
-        object.__setattr__(self, "name", name)
-        object.__setattr__(self, "dimensions", dimensions)
-        object.__setattr__(self, "dtype", np_dtype)
-        object.__setattr__(self, "datatype", np_dtype if datatype is None else datatype)
+        self.__dict__.update(
+            {
+                "_group": group,
+                "_attrs": attrs,
+                "_dtype_tag": dtype_tag,
+                "_udt_info": dict(udt_info) if udt_info is not None else None,
+                "_storage": dict(storage) if storage is not None else None,
+                "_write_spec": write_spec,
+                "_staged_data": staged_data,
+                "_auto_mask": bool(auto_mask),
+                "_auto_scale": bool(auto_scale),
+                "_always_mask": bool(always_mask),
+                "name": name,
+                "dimensions": dimensions,
+                "dtype": np_dtype,
+                "datatype": np_dtype if datatype is None else datatype,
+            }
+        )
 
     def _udt_kind(self) -> str | None:
         if self._udt_info is not None:
@@ -1168,7 +1182,30 @@ class Variable(_AttrObject):
         return None
 
     def _attr_store(self) -> dict[str, Any]:
-        return object.__getattribute__(self, "_attrs")
+        attrs = self.__dict__["_attrs"]
+        if attrs is None:
+            root = self._group._root()
+            handle = root._handle
+            if handle is not None and hasattr(handle, "variable_attrs"):
+                attrs = dict(
+                    handle.variable_attrs(self.name, group_path=self._group._rel_path())
+                )
+            else:
+                attrs = {}
+            self.__dict__["_attrs"] = attrs
+        return attrs
+
+    def _ensure_storage(self) -> dict[str, Any] | None:
+        storage = self.__dict__["_storage"]
+        if storage is None and self._write_spec is None:
+            root = self._group._root()
+            handle = root._handle
+            if handle is not None and hasattr(handle, "variable_storage_meta"):
+                storage = dict(
+                    handle.variable_storage_meta(self.name, group_path=self._group._rel_path())
+                )
+                self.__dict__["_storage"] = storage
+        return storage
 
     def _full_path(self) -> str:
         return _qualify_path(self._group.path, self.name)
@@ -1180,18 +1217,19 @@ class Variable(_AttrObject):
         dt_tag, norm_val = _attr_value_and_tag(value)
         if root._editor is not None:
             root._editor.set_attribute(self._full_path(), name, norm_val, dtype_tag=dt_tag)
-        self._attrs[name] = value
+        self._attr_store()[name] = value
         root._dirty = True
 
     def _on_del_attr(self, name: str) -> None:
         root = self._group._root()
         if root._mode == "r":
             raise RuntimeError("Dataset is opened read-only")
-        if name not in self._attrs:
+        store = self._attr_store()
+        if name not in store:
             raise AttributeError(f"NetCDF: Attribute not found: {name!r}")
         if root._editor is not None:
             root._editor.delete_attribute(self._full_path(), name)
-        del self._attrs[name]
+        del store[name]
         root._dirty = True
 
     def group(self) -> Group:
@@ -1243,8 +1281,9 @@ class Variable(_AttrObject):
         object.__setattr__(self, "_always_mask", bool(value))
 
     def chunking(self) -> str | list[int]:
-        if self._storage is not None and self._storage.get("layout") == "chunked":
-            chunks = self._storage.get("chunks")
+        storage = self._ensure_storage()
+        if storage is not None and storage.get("layout") == "chunked":
+            chunks = storage.get("chunks")
             if chunks is not None:
                 return [int(c) for c in chunks]
         if self._write_spec is not None and self._write_spec.get("chunks"):
@@ -1265,8 +1304,9 @@ class Variable(_AttrObject):
             "complevel": 0,
             "fletcher32": False,
         }
-        if self._storage is not None:
-            for flt in self._storage.get("filters") or []:
+        storage = self._ensure_storage()
+        if storage is not None:
+            for flt in storage.get("filters") or []:
                 fid = int(flt.get("id", 0))
                 cdata = flt.get("client_data") or []
                 if fid == 1:
@@ -1318,8 +1358,9 @@ class Variable(_AttrObject):
         return out
 
     def endian(self) -> str:
-        if self._storage is not None and self._storage.get("byte_order") in {"little", "big"}:
-            return str(self._storage["byte_order"])
+        storage = self._ensure_storage()
+        if storage is not None and storage.get("byte_order") in {"little", "big"}:
+            return str(storage["byte_order"])
         return "native"
 
     def get_var_chunk_cache(self) -> tuple[int, int, float] | None:
@@ -1469,7 +1510,7 @@ class Variable(_AttrObject):
             return _apply_mask_and_scale(
                 raw,
                 base_tag,
-                self._attrs,
+                self._attr_store(),
                 auto_mask=self._auto_mask,
                 auto_scale=False,
                 always_mask=self._always_mask,
@@ -1479,7 +1520,7 @@ class Variable(_AttrObject):
         return _apply_mask_and_scale(
             raw,
             self._dtype_tag,
-            self._attrs,
+            self._attr_store(),
             auto_mask=self._auto_mask,
             auto_scale=self._auto_scale,
             always_mask=self._always_mask,
@@ -1490,11 +1531,11 @@ class Variable(_AttrObject):
         if isinstance(spec, dict) and spec.get("kind") == "compound":
             return np.zeros(shape, dtype=self.dtype)
         if isinstance(spec, dict) and spec.get("kind") == "enum":
-            fill = self._attrs.get("_FillValue", 0)
+            fill = self._attr_store().get("_FillValue", 0)
             return np.full(shape, fill, dtype=self.dtype)
         if self._dtype_tag in {"object", "string"}:
             return np.empty(shape, dtype=object)
-        fill = self._attrs.get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
+        fill = self._attr_store().get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
         return np.full(shape, fill, dtype=self.dtype)
 
     def _sync_sibling_staged_for_dim(self, dim: Dimension, new_size: int) -> None:
@@ -1535,8 +1576,9 @@ class Variable(_AttrObject):
         return np.asarray(value).shape
 
     def _effective_fill_value(self) -> Any:
-        if "_FillValue" in self._attrs:
-            return self._attrs["_FillValue"]
+        attrs = self._attr_store()
+        if "_FillValue" in attrs:
+            return attrs["_FillValue"]
         udt_kind = self._udt_kind()
         if udt_kind == "string" or self._dtype_tag == "string":
             return ""
@@ -1550,11 +1592,12 @@ class Variable(_AttrObject):
         return default_fillvals.get(self._dtype_tag, 0)
 
     def _pack_for_write(self, arr: np.ndarray, *, is_unsigned_attr: bool) -> np.ndarray:
+        attrs = self._attr_store()
         out = np.asarray(arr, dtype=np.float64)
-        if "add_offset" in self._attrs:
-            out = out - float(np.asarray(self._attrs["add_offset"]).item())
-        if "scale_factor" in self._attrs:
-            out = out / float(np.asarray(self._attrs["scale_factor"]).item())
+        if "add_offset" in attrs:
+            out = out - float(np.asarray(attrs["add_offset"]).item())
+        if "scale_factor" in attrs:
+            out = out / float(np.asarray(attrs["scale_factor"]).item())
         target_dtype = (
             np.dtype(f"u{self.dtype.itemsize}")
             if is_unsigned_attr and self.dtype.kind == "i"
@@ -1574,6 +1617,7 @@ class Variable(_AttrObject):
         return packed.item() if arr.ndim == 0 else packed
 
     def _prepare_write_value(self, value: Any) -> Any:
+        attrs = self._attr_store()
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
         udt_kind = self._udt_kind()
         is_udt = isinstance(spec, dict) or udt_kind is not None
@@ -1590,9 +1634,9 @@ class Variable(_AttrObject):
             and not is_udt
             and not is_obj_target
             and self._dtype_tag != "S1"
-            and ("scale_factor" in self._attrs or "add_offset" in self._attrs)
+            and ("scale_factor" in attrs or "add_offset" in attrs)
         )
-        is_unsigned_attr = str(self._attrs.get("_Unsigned", "")).strip().lower() == "true"
+        is_unsigned_attr = str(attrs.get("_Unsigned", "")).strip().lower() == "true"
         if not np.ma.isMaskedArray(value):
             if not should_scale:
                 return value
@@ -1819,7 +1863,7 @@ class Variable(_AttrObject):
                 target_arr,
                 dtype_spec,
                 self.dtype,
-                fill_value=self._attrs.get("_FillValue"),
+                fill_value=self._attr_store().get("_FillValue"),
             )
             editor.write_vlen_region(self._full_path(), dtype_spec, origin, slab_shape, payload)
         elif is_udt_fixed:
@@ -1827,7 +1871,7 @@ class Variable(_AttrObject):
                 target_arr,
                 dtype_spec,
                 self.dtype,
-                fill_value=self._attrs.get("_FillValue"),
+                fill_value=self._attr_store().get("_FillValue"),
             )
             editor.write_region(self._full_path(), dtype_spec, origin, slab_shape, raw_le)
         else:
@@ -1897,7 +1941,7 @@ class Variable(_AttrObject):
                 buf = np.empty(tuple(slab_shape), dtype=object)
                 buf.fill(None)
             else:
-                fill = self._attrs.get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
+                fill = self._attr_store().get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
                 buf = np.full(tuple(slab_shape), fill, dtype=self.dtype)
             if read_arr is not None:
                 dst_slices = tuple(slice(0, read_hi[ax] - origin[ax]) for ax in range(rank))
@@ -2713,12 +2757,19 @@ class Group(_AttrObject):
         self,
         handle: NcFileHandle,
         *,
+        eager: bool = False,
         _has_committed_types: bool | None = None,
     ) -> None:
-        dims_list, vars_list, attrs, child_names = handle.group_metadata(
-            group_path=self._rel_path(),
-            schema_version=2,
-        )
+        use_compat = not eager and hasattr(handle, "group_metadata_compat")
+        if use_compat:
+            dims_list, vars_light, attrs, child_names = handle.group_metadata_compat(
+                group_path=self._rel_path(),
+            )
+        else:
+            dims_list, vars_list, attrs, child_names = handle.group_metadata(
+                group_path=self._rel_path(),
+                schema_version=2,
+            )
         if _has_committed_types is None:
             _has_committed_types = bool(getattr(handle, "has_committed_types", False))
         self.dimensions.clear()
@@ -2745,11 +2796,25 @@ class Group(_AttrObject):
                     if parsed is not None:
                         reg[tname] = parsed
         self.variables.clear()
-        for entry in vars_list:
-            vname = entry["name"]
-            vdims = tuple(entry["dims"])
-            vdtype_tag = entry["dtype"]
-            vudt = entry.get("udt")
+        var_records: Any = (
+            (
+                (vname, vdims, vdtype_tag, vudt, None, None)
+                for vname, vdims, _vshape, vdtype_tag, vudt in vars_light
+            )
+            if use_compat
+            else (
+                (
+                    entry["name"],
+                    tuple(entry["dims"]),
+                    entry["dtype"],
+                    entry.get("udt"),
+                    dict(entry["attrs"]),
+                    entry.get("storage"),
+                )
+                for entry in vars_list
+            )
+        )
+        for vname, vdims, vdtype_tag, vudt, vattrs, vstorage in var_records:
             if vudt is None:
                 resolved_tag = vdtype_tag
                 resolved_dtype: Any = dtype_from_tag(vdtype_tag)
@@ -2764,10 +2829,10 @@ class Group(_AttrObject):
                 vdims,
                 resolved_tag,
                 resolved_dtype,
-                dict(entry["attrs"]),
+                vattrs,
                 datatype=resolved_datatype,
                 udt_info=vudt,
-                storage=entry.get("storage"),
+                storage=vstorage,
                 auto_mask=self._auto_mask,
                 auto_scale=self._auto_scale,
                 always_mask=self._always_mask,
@@ -2779,7 +2844,11 @@ class Group(_AttrObject):
             object.__setattr__(child, "_auto_mask", self._auto_mask)
             object.__setattr__(child, "_auto_scale", self._auto_scale)
             object.__setattr__(child, "_always_mask", self._always_mask)
-            child._populate_from_handle(handle, _has_committed_types=_has_committed_types)
+            child._populate_from_handle(
+                handle,
+                eager=eager,
+                _has_committed_types=_has_committed_types,
+            )
             self.groups[cname] = child
 
     def _collect_spec(
@@ -2799,6 +2868,7 @@ class Group(_AttrObject):
         for vname, var in self.variables.items():
             spec = var._write_spec or {}
             dtype_spec = spec.get("dtype_spec", var._dtype_tag)
+            vattrs = var._attr_store()
             data_payload: Any = None
             staged = var._staged_data
             if staged is not None:
@@ -2806,9 +2876,9 @@ class Group(_AttrObject):
                     staged,
                     dtype_spec,
                     var.dtype,
-                    fill_value=var._attrs.get("_FillValue"),
+                    fill_value=vattrs.get("_FillValue"),
                 )
-            var_attrs = _var_attr_tuples(var._attrs, dtype_spec, spec.get("fill_value_le"))
+            var_attrs = _var_attr_tuples(vattrs, dtype_spec, spec.get("fill_value_le"))
             dim_paths = [_qualify_path(self._lookup_dimension(dn).group().path, dn) for dn in var.dimensions]
             vars_out.append(
                 {
@@ -2905,32 +2975,35 @@ class Dataset(Group):
         if fmt_norm is None:
             raise ValueError(f"unsupported NetCDF format {format!r}")
         path_str = os.fspath(filename) if isinstance(filename, (str, os.PathLike)) else ""
-        object.__setattr__(self, "_filename", path_str)
-        object.__setattr__(self, "_mode", mode)
-        object.__setattr__(self, "_format", fmt_norm)
-        object.__setattr__(self, "_diskless", bool(diskless))
-        object.__setattr__(self, "_persist", bool(persist))
-        object.__setattr__(self, "_mkdir_parents", bool(mkdir_parents))
-        object.__setattr__(self, "_phony_dims", normalize_phony_dims(phony_dims))
-        object.__setattr__(self, "_filter_registry", filter_registry)
-        object.__setattr__(self, "_chunk_cache_bytes", chunk_cache_bytes)
-        object.__setattr__(self, "_chunk_cache_slots", chunk_cache_slots)
-        object.__setattr__(self, "_lossy_metadata", lossy_metadata)
-        object.__setattr__(self, "_security", security)
-        object.__setattr__(
-            self,
-            "_append_history_entry",
-            _resolve_append_history(append_history, "netcdfrust.Dataset")
-            if mode in {"w", "x"}
-            else None,
+        append_history_entry: str | None = None
+        if mode in {"w", "x"}:
+            from .write import _resolve_append_history
+
+            append_history_entry = _resolve_append_history(append_history, "netcdfrust.Dataset")
+        self.__dict__.update(
+            {
+                "_filename": path_str,
+                "_mode": mode,
+                "_format": fmt_norm,
+                "_diskless": bool(diskless),
+                "_persist": bool(persist),
+                "_mkdir_parents": bool(mkdir_parents),
+                "_phony_dims": normalize_phony_dims(phony_dims),
+                "_filter_registry": filter_registry,
+                "_chunk_cache_bytes": chunk_cache_bytes,
+                "_chunk_cache_slots": chunk_cache_slots,
+                "_lossy_metadata": lossy_metadata,
+                "_security": security,
+                "_append_history_entry": append_history_entry,
+                "_history_applied": False,
+                "_handle": None,
+                "_editor": None,
+                "_closed": False,
+                "_dirty": False,
+                "_fill_mode": NC_FILL,
+                "_memory_bytes": None,
+            }
         )
-        object.__setattr__(self, "_history_applied", False)
-        object.__setattr__(self, "_handle", None)
-        object.__setattr__(self, "_editor", None)
-        object.__setattr__(self, "_closed", False)
-        object.__setattr__(self, "_dirty", False)
-        object.__setattr__(self, "_fill_mode", NC_FILL)
-        object.__setattr__(self, "_memory_bytes", None)
 
         if mode == "r":
             src = memory if memory is not None else filename
@@ -2944,10 +3017,10 @@ class Dataset(Group):
                 security=security,
             )
             if resolved_path is not None:
-                object.__setattr__(self, "_filename", resolved_path)
-            object.__setattr__(self, "_handle", handle)
-            object.__setattr__(self, "_format", data_model_from_format(handle.format))
-            self._populate_from_handle(handle)
+                self.__dict__["_filename"] = resolved_path
+            self.__dict__["_handle"] = handle
+            self.__dict__["_format"] = data_model_from_format(handle.format)
+            self._populate_from_handle(handle, eager=False)
             return
 
         if mode in {"w", "x", "a"} and not (diskless and not persist):
@@ -2969,9 +3042,9 @@ class Dataset(Group):
                 security=security,
             )
             model = data_model_from_format(handle.format)
-            object.__setattr__(self, "_format", model)
-            object.__setattr__(self, "_handle", handle)
-            self._populate_from_handle(handle)
+            self.__dict__["_format"] = model
+            self.__dict__["_handle"] = handle
+            self._populate_from_handle(handle, eager=True)
             if model in {"NETCDF4", "NETCDF4_CLASSIC"}:
                 object.__setattr__(self, "_handle", None)
                 del handle
@@ -3045,6 +3118,8 @@ class Dataset(Group):
 
     def _apply_pending_history(self) -> None:
         if not self._history_applied and self._append_history_entry is not None:
+            from .write import _prepend_history_attr
+
             _prepend_history_attr(self._attrs, self._append_history_entry)
             object.__setattr__(self, "_history_applied", True)
 

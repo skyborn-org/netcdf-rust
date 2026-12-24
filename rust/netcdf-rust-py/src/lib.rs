@@ -1087,6 +1087,27 @@ pub(crate) fn dims_to_py_list<'py>(
     PyList::new(py, items)
 }
 
+fn pack_group_metadata_tuple<'py>(
+    py: Python<'py>,
+    group: &NcGroup,
+    vars: Bound<'py, PyList>,
+) -> PyResult<Py<PyTuple>> {
+    let dims = dims_to_py_list(py, &group.dimensions)?;
+    let attrs = attrs_to_py_dict(py, &group.attributes)?;
+    let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
+    let children = PyList::new(py, child_names)?;
+    Ok(PyTuple::new(
+        py,
+        [
+            dims.into_any(),
+            vars.into_any(),
+            attrs.into_any(),
+            children.into_any(),
+        ],
+    )?
+    .unbind())
+}
+
 pub(crate) fn var_to_py_tuple<'py>(
     py: Python<'py>,
     var: &NcVariable,
@@ -1560,6 +1581,33 @@ pub(crate) fn group_by_path<'a>(
     }
 }
 
+fn ensure_root_metadata_detached(py: Python<'_>, file: &Arc<NcFile>) -> PyResult<()> {
+    let file_cloned = Arc::clone(file);
+    detach_serial(py, move || {
+        let _ = file_cloned.root_group()?;
+        Ok(())
+    })
+    .map_err(nc_err_to_py)
+}
+
+fn ensure_light_metadata_detached(py: Python<'_>, file: &Arc<NcFile>) -> PyResult<()> {
+    let file_cloned = Arc::clone(file);
+    detach_serial(py, move || {
+        let _ = file_cloned.light_root_group()?;
+        Ok(())
+    })
+    .map_err(nc_err_to_py)
+}
+
+fn light_group_by_path<'a>(file: &'a NcFile, group_path: Option<&str>) -> PyResult<&'a NcGroup> {
+    let raw = group_path.unwrap_or("").trim_matches('/');
+    if raw.is_empty() {
+        file.light_root_group().map_err(nc_err_to_py)
+    } else {
+        file.light_group(raw).map_err(nc_err_to_py)
+    }
+}
+
 fn group_by_path_detached(
     py: Python<'_>,
     file: &Arc<NcFile>,
@@ -1576,6 +1624,20 @@ fn group_by_path_detached(
         }
     });
     res.map_err(nc_err_to_py)
+}
+
+fn light_variable_schema_detached(
+    py: Python<'_>,
+    file: &Arc<NcFile>,
+    full_path: &str,
+) -> PyResult<(Vec<u64>, NcType, Option<Vec<u64>>)> {
+    ensure_light_metadata_detached(py, file)?;
+    let var = file.light_variable(full_path).map_err(nc_err_to_py)?;
+    Ok((
+        var.shape(),
+        var.dtype.clone(),
+        var.chunk_shape().map(|c| c.to_vec()),
+    ))
 }
 
 fn variable_detached(py: Python<'_>, file: &Arc<NcFile>, full_path: &str) -> PyResult<NcVariable> {
@@ -2759,6 +2821,52 @@ impl NcFileHandle {
         Ok(storage_meta_to_py_dict(py, &meta)?.unbind())
     }
 
+    #[pyo3(signature = (name, group_path=None))]
+    fn variable_attrs<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyDict>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let file_cloned = Arc::clone(&self.file);
+        let path_owned = full_path;
+        let attrs = detach_serial(py, move || file_cloned.variable_attributes(&path_owned))
+            .map_err(nc_err_to_py)?;
+        Ok(attrs_to_py_dict(py, &attrs)?.unbind())
+    }
+
+    #[pyo3(signature = (group_path=None))]
+    fn group_metadata_compat<'py>(
+        &self,
+        py: Python<'py>,
+        group_path: Option<&str>,
+    ) -> PyResult<Py<PyTuple>> {
+        ensure_light_metadata_detached(py, &self.file)?;
+        let group = light_group_by_path(&self.file, group_path)?;
+        let mut var_items: Vec<Bound<'py, PyTuple>> = Vec::with_capacity(group.variables.len());
+        for var in &group.variables {
+            let dim_names: Vec<&str> = var.dimensions.iter().map(|d| d.name.as_str()).collect();
+            let shape: Vec<u64> = var.shape();
+            let udt_py: Bound<'py, PyAny> = match udt_info_to_py(py, &var.dtype)? {
+                Some(obj) => obj.into_bound(py),
+                None => py.None().into_bound(py),
+            };
+            var_items.push(PyTuple::new(
+                py,
+                [
+                    var.name.as_str().into_pyobject(py)?.into_any(),
+                    PyTuple::new(py, dim_names)?.into_any(),
+                    PyTuple::new(py, shape)?.into_any(),
+                    nc_type_str(&var.dtype).into_pyobject(py)?.into_any(),
+                    udt_py,
+                ],
+            )?);
+        }
+        let vars = PyList::new(py, var_items)?;
+        pack_group_metadata_tuple(py, group, vars)
+    }
+
     #[pyo3(signature = (group_path=None, schema_version=1))]
     fn group_metadata<'py>(
         &self,
@@ -2766,8 +2874,8 @@ impl NcFileHandle {
         group_path: Option<&str>,
         schema_version: u8,
     ) -> PyResult<Py<PyTuple>> {
-        let group = group_by_path_detached(py, &self.file, group_path)?;
-        let dims = dims_to_py_list(py, &group.dimensions)?;
+        ensure_root_metadata_detached(py, &self.file)?;
+        let group = group_by_path(&self.file, group_path)?;
         let vars = vars_to_py_list(
             py,
             &self.file,
@@ -2775,19 +2883,7 @@ impl NcFileHandle {
             &group.variables,
             schema_version,
         )?;
-        let attrs = attrs_to_py_dict(py, &group.attributes)?;
-        let child_names: Vec<&str> = group.groups.iter().map(|g| g.name.as_str()).collect();
-        let children = PyList::new(py, child_names)?;
-        Ok(PyTuple::new(
-            py,
-            [
-                dims.into_any(),
-                vars.into_any(),
-                attrs.into_any(),
-                children.into_any(),
-            ],
-        )?
-        .unbind())
+        pack_group_metadata_tuple(py, group, vars)
     }
 
     #[getter]
@@ -2841,9 +2937,8 @@ impl NcFileHandle {
     ) -> PyResult<Py<PyAny>> {
         validate_udt_modes(compound_mode, enum_mode)?;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = variable_detached(py, &self.file, &full_path)?;
-        let dtype = var.dtype.clone();
-        let shape = var.shape();
+        let (shape, dtype, _chunk_shape) =
+            light_variable_schema_detached(py, &self.file, &full_path)?;
         let threads = self.effective_threads();
         match dtype {
             NcType::Byte => read_full_typed_with_io::<i8>(py, self, &full_path, &shape, threads),
@@ -2871,7 +2966,6 @@ impl NcFileHandle {
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             NcType::String => {
-                let shape = var.shape();
                 let out_shape: Vec<usize> = shape
                     .iter()
                     .map(|&d| usize::try_from(d))
@@ -2884,7 +2978,6 @@ impl NcFileHandle {
             | NcType::Opaque { .. }
             | NcType::Array { .. }
             | NcType::VLen { .. } => {
-                let shape = var.shape();
                 let out_shape: Vec<usize> = shape
                     .iter()
                     .map(|&d| usize::try_from(d))
@@ -2919,9 +3012,8 @@ impl NcFileHandle {
     ) -> PyResult<Py<PyAny>> {
         validate_udt_modes(compound_mode, enum_mode)?;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = variable_detached(py, &self.file, &full_path)?;
-        let shape = var.shape();
-        let dtype = var.dtype.clone();
+        let (shape, dtype, _chunk_shape) =
+            light_variable_schema_detached(py, &self.file, &full_path)?;
         let (slice_info, out_shape) = parse_selections(selections, &shape, &full_path)?;
         let sel_opt = if out_shape.is_empty() && slice_info.selections.is_empty() {
             None
@@ -3177,10 +3269,8 @@ impl NcFileHandle {
     ) -> PyResult<Py<PyAny>> {
         validate_udt_modes(compound_mode, enum_mode)?;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = variable_detached(py, &self.file, &full_path)?;
-        let shape = var.shape();
-        let dtype = var.dtype.clone();
-        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        let (shape, dtype, chunk_shape) =
+            light_variable_schema_detached(py, &self.file, &full_path)?;
         let (parsed_axes, out_shape) = indexing::parse_outer_axes(axes, &shape, &full_path)?;
         let threads = self.effective_threads();
         let cs = chunk_shape.as_deref();
@@ -3345,10 +3435,8 @@ impl NcFileHandle {
         group_path: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
-        let var = variable_detached(py, &self.file, &full_path)?;
-        let shape = var.shape();
-        let dtype = var.dtype.clone();
-        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        let (shape, dtype, chunk_shape) =
+            light_variable_schema_detached(py, &self.file, &full_path)?;
         let plan = indexing::parse_vectorized_axes(axes, vec_shape, &shape, &full_path)?;
         let threads = self.effective_threads();
         let decoupled_cfg = self.decoupled_cfg_for(threads);

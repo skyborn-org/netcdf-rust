@@ -110,7 +110,7 @@ fn is_plain_hdf5(hdf5: &Hdf5File) -> bool {
     let Ok(root) = hdf5.root_group() else {
         return false;
     };
-    if root.attribute("_NCProperties").is_ok() {
+    if root.has_attribute("_NCProperties").unwrap_or(false) {
         return false;
     }
     let mut visited = std::collections::HashSet::new();
@@ -199,7 +199,9 @@ pub struct Nc4File {
     metadata_mode: crate::NcMetadataMode,
     phony_dims: Option<crate::types::PhonyDimsMode>,
     is_plain_hdf5: bool,
+    is_classic_model: bool,
     pending_scan: Mutex<Option<groups::FileMetadataScan>>,
+    light_metadata_tree: OnceLock<NcGroup>,
     metadata_tree: OnceLock<NcGroup>,
     dataset_index: OnceLock<Nc4DatasetIndex>,
     resolved_datasets: Mutex<HashMap<String, Option<String>>>,
@@ -215,11 +217,25 @@ impl Nc4File {
         // NetCDF-4 files carry `_NCProperties` at root so we avoid any full-tree
         // scan during open. Only files lacking `_NCProperties` perform one
         // single-pass scan here, which is retained for `root_group()` so no
-        // second HDF5 tree traversal occurs.
-        let has_nc_props = hdf5
-            .root_group()
-            .ok()
-            .is_some_and(|root| root.attribute("_NCProperties").is_ok());
+        // second HDF5 tree traversal occurs. Both `_NCProperties` and
+        // `_nc3_strict` are checked via `Group::has_attribute` without decoding
+        // all root-group attributes.
+        let (has_nc_props, is_classic_model) = match hdf5.root_group() {
+            Ok(root) => {
+                let nc_props = match root.has_attribute("_NCProperties") {
+                    Ok(v) => v,
+                    Err(err) if err.is_resource_limit() => return Err(err.into()),
+                    Err(_) => false,
+                };
+                let nc3_strict = match root.has_attribute("_nc3_strict") {
+                    Ok(v) => v,
+                    Err(err) if err.is_resource_limit() => return Err(err.into()),
+                    Err(_) => false,
+                };
+                (nc_props, nc3_strict)
+            }
+            Err(_) => (false, false),
+        };
         let (plain_hdf5, pending_scan) = if has_nc_props {
             (false, None)
         } else {
@@ -239,7 +255,9 @@ impl Nc4File {
             metadata_mode,
             phony_dims,
             is_plain_hdf5: plain_hdf5,
+            is_classic_model,
             pending_scan: Mutex::new(pending_scan),
+            light_metadata_tree: OnceLock::new(),
             metadata_tree: OnceLock::new(),
             dataset_index: OnceLock::new(),
             resolved_datasets: Mutex::new(HashMap::new()),
@@ -333,11 +351,7 @@ impl Nc4File {
         Nc4File::from_hdf5(hdf5, metadata_mode, phony_dims)
     }
 
-    /// The root group (populated from one single-pass HDF5 traversal).
-    pub fn root_group(&self) -> Result<&NcGroup> {
-        if let Some(group) = self.metadata_tree.get() {
-            return Ok(group);
-        }
+    fn init_tree_from_scan(&self, include_var_attrs: bool) -> Result<NcGroup> {
         let scan = match self
             .pending_scan
             .lock()
@@ -347,12 +361,13 @@ impl Nc4File {
             Some(existing) => existing,
             None => groups::scan_file_metadata(&self.hdf5)?,
         };
-        let (tree, storage_by_path) = groups::build_root_group_from_scan(
+        let (tree, storage_by_path) = groups::build_root_group_from_scan_with_options(
             &scan.root,
             self.metadata_mode,
             !self.is_plain_hdf5,
             &scan.extents,
             self.phony_dims,
+            include_var_attrs,
         )?;
         let index = Nc4DatasetIndex::from_scan(
             scan.non_coord_paths,
@@ -362,16 +377,107 @@ impl Nc4File {
             &tree,
         );
         let _ = self.dataset_index.set(index);
+        Ok(tree)
+    }
+
+    /// Lightweight root group populated without decoding variable attributes.
+    ///
+    /// Group dimensions, group attributes, child groups, and variable schemas
+    /// (`name`, `dimensions`, `shape`, `dtype`, `chunk_shape`) are complete,
+    /// while `var.attributes` stays empty until [`Nc4File::variable_attributes`]
+    /// or [`Nc4File::root_group`] is called.
+    pub fn light_root_group(&self) -> Result<&NcGroup> {
+        if let Some(group) = self.metadata_tree.get() {
+            return Ok(group);
+        }
+        if let Some(group) = self.light_metadata_tree.get() {
+            return Ok(group);
+        }
+        let tree = self.init_tree_from_scan(false)?;
+        let _ = self.light_metadata_tree.set(tree);
+        self.light_metadata_tree.get().ok_or_else(|| {
+            Error::InvalidData("light metadata tree was not initialized".to_string())
+        })
+    }
+
+    fn populate_var_attrs_recursive(&self, group: &mut NcGroup, prefix: &str) -> Result<()> {
+        for var in &mut group.variables {
+            let full_path = if prefix.is_empty() {
+                var.name.clone()
+            } else {
+                format!("{prefix}/{}", var.name)
+            };
+            let ds = self.resolve_hdf5_dataset(&full_path)?;
+            var.attributes = attributes::extract_variable_attributes(&ds, self.metadata_mode)?;
+        }
+        for child in &mut group.groups {
+            let child_prefix = if prefix.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{prefix}/{}", child.name)
+            };
+            self.populate_var_attrs_recursive(child, &child_prefix)?;
+        }
+        Ok(())
+    }
+
+    /// The root group (populated from one single-pass HDF5 traversal).
+    pub fn root_group(&self) -> Result<&NcGroup> {
+        if let Some(group) = self.metadata_tree.get() {
+            return Ok(group);
+        }
+        if let Some(light) = self.light_metadata_tree.get() {
+            let mut full = light.clone();
+            self.populate_var_attrs_recursive(&mut full, "")?;
+            let _ = self.metadata_tree.set(full);
+            return self.metadata_tree.get().ok_or_else(|| {
+                Error::InvalidData("metadata tree was not initialized".to_string())
+            });
+        }
+        let tree = self.init_tree_from_scan(true)?;
         let _ = self.metadata_tree.set(tree);
         self.metadata_tree
             .get()
             .ok_or_else(|| Error::InvalidData("metadata tree was not initialized".to_string()))
     }
 
+    /// Look up a group in the lightweight metadata tree without decoding variable attributes.
+    pub fn light_group(&self, path: &str) -> Result<&NcGroup> {
+        let normalized = normalize_group_path(path);
+        let root = self.light_root_group()?;
+        if normalized.is_empty() {
+            return Ok(root);
+        }
+        root.group(normalized)
+            .ok_or_else(|| Error::GroupNotFound(path.to_string()))
+    }
+
+    /// Look up a variable schema in the lightweight metadata tree without decoding
+    /// attributes for every variable in the file.
+    pub fn light_variable(&self, path: &str) -> Result<&crate::types::NcVariable> {
+        self.light_root_group()?
+            .variable(path)
+            .ok_or_else(|| Error::VariableNotFound(path.to_string()))
+    }
+
+    /// Decode user-visible attributes for a single variable on demand.
+    pub fn variable_attributes(&self, path: &str) -> Result<Vec<crate::types::NcAttribute>> {
+        if let Some(tree) = self.metadata_tree.get() {
+            return tree
+                .variable(path)
+                .map(|v| v.attributes.clone())
+                .ok_or_else(|| Error::VariableNotFound(path.to_string()));
+        }
+        let normalized = normalize_dataset_path(path)?;
+        let _ = self.light_variable(normalized)?;
+        let ds = self.resolve_hdf5_dataset(normalized)?;
+        attributes::extract_variable_attributes(&ds, self.metadata_mode)
+    }
+
     /// Return cached metadata-only storage and filter descriptors captured
     /// during the initial metadata scan with zero extra file I/O.
     pub fn variable_storage_meta(&self, path: &str) -> Result<crate::types::NcVariableStorageMeta> {
-        let _ = self.root_group()?;
+        let _ = self.light_root_group()?;
         let normalized = normalize_dataset_path(path)?;
         if let Some(meta) = self
             .dataset_index
@@ -385,14 +491,9 @@ impl Nc4File {
 
     /// Check if this file uses the classic data model (`_nc3_strict`).
     ///
-    /// This checks the raw HDF5 root group attributes (before the internal
-    /// attribute filter removes `_nc3_strict`).
+    /// Cached once during open via `Group::has_attribute("_nc3_strict")`.
     pub fn is_classic_model(&self) -> bool {
-        self.hdf5
-            .root_group()
-            .ok()
-            .and_then(|g| g.attribute("_nc3_strict").ok())
-            .is_some()
+        self.is_classic_model
     }
 
     pub fn dimensions(&self) -> Result<&[crate::types::NcDimension]> {
@@ -622,9 +723,10 @@ impl Nc4File {
     }
 
     /// Return whether this file contains any committed (named) HDF5 datatypes.
-    /// Populates the metadata index once if needed; O(1) with zero I/O afterward.
+    /// Populates the lightweight metadata index once if needed (without decoding
+    /// variable attributes); O(1) with zero I/O afterward.
     pub fn has_committed_types(&self) -> Result<bool> {
-        let _ = self.root_group()?;
+        let _ = self.light_root_group()?;
         Ok(self
             .dataset_index
             .get()
@@ -633,12 +735,12 @@ impl Nc4File {
 
     /// Return all named (committed) HDF5 datatypes registered directly in `group_path`
     /// (`""` or `"/"` for root), reusing results captured during the single-pass metadata
-    /// scan (zero extra I/O) or caching per group path if queried before `root_group()`.
+    /// scan (zero extra I/O) or caching per group path if queried before scanning.
     pub fn group_committed_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
         let trimmed = normalize_group_path(group_path);
         if let Some(index) = self.dataset_index.get() {
             if !trimmed.is_empty() {
-                let _ = self.group(trimmed)?;
+                let _ = self.light_group(trimmed)?;
             }
             return Ok(index
                 .committed_types_by_group
@@ -1003,10 +1105,10 @@ impl Nc4File {
                 if let Some(cached_shape) = index.unlimited_shapes.get(normalized) {
                     cached_shape.clone()
                 } else {
-                    self.variable(normalized)?.shape()
+                    self.light_variable(normalized)?.shape()
                 }
             } else {
-                self.variable(normalized)?.shape()
+                self.light_variable(normalized)?.shape()
             };
             Ok(dataset.with_padded_shape(&shape)?)
         } else {

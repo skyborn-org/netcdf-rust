@@ -499,6 +499,28 @@ impl Group {
         .collect::<Result<Vec<_>>>()
     }
 
+    /// Check whether this group defines an attribute named `name` without
+    /// decoding attribute payloads or allocating a full `Vec<Attribute>`.
+    ///
+    /// Inspects compact header messages first, falling back to dense storage
+    /// only when an `AttributeInfo` message is present.
+    pub fn has_attribute(&self, name: &str) -> Result<bool> {
+        let header = self.cached_header(self.address)?;
+        crate::attribute_api::has_attribute_storage(
+            &header,
+            name,
+            self.context.storage.as_ref(),
+            self.offset_size(),
+            self.length_size(),
+            Some(self.context.filter_registry.as_ref()),
+            self.context.security_limits.max_attrs_per_object,
+            Some((
+                &self.context.security_limits,
+                self.context.security_state.as_ref(),
+            )),
+        )
+    }
+
     /// Find an attribute by name.
     pub fn attribute(&self, name: &str) -> Result<Attribute> {
         let attrs = self.attributes()?;
@@ -1383,5 +1405,24 @@ mod tests {
         assert!(!names.is_empty());
         // Only the root group's header should have been parsed.
         assert_eq!(file.context.header_cache.len(), 1);
+    }
+
+    #[test]
+    fn has_attribute_matches_attributes_for_compact_and_dense_storage() {
+        let dense_bytes: &[u8] = include_bytes!("../../../testdata/hdf5/dense_huge_attribute.h5");
+        let compact_bytes: &[u8] = include_bytes!("../../../testdata/hdf5/nested_groups.h5");
+        for bytes in [dense_bytes, compact_bytes] {
+            let file = Hdf5File::from_bytes(bytes).unwrap();
+            let root = file.root_group().unwrap();
+            let attrs = root.attributes().unwrap();
+            for attr in &attrs {
+                assert!(
+                    root.has_attribute(&attr.name).unwrap(),
+                    "expected has_attribute({:?}) == true",
+                    attr.name
+                );
+            }
+            assert!(!root.has_attribute("__definitely_missing_attr__").unwrap());
+        }
     }
 }

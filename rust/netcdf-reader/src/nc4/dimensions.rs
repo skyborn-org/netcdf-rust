@@ -29,8 +29,8 @@ pub(crate) fn is_dimension_scale(ds: &hdf5_reader::Dataset) -> bool {
 }
 
 pub(crate) fn is_dimension_scale_checked(ds: &hdf5_reader::Dataset, strict: bool) -> Result<bool> {
-    match ds.attribute("CLASS") {
-        Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
+    match ds.attribute_message("CLASS") {
+        Ok(attr) => match attributes::read_dataset_attr_msg_string_lossless(ds, attr) {
             Ok(value) => Ok(value == "DIMENSION_SCALE"),
             Err(err) if err.is_resource_limit() => Err(err),
             Err(err) if strict => Err(Error::InvalidData(format!(
@@ -41,6 +41,21 @@ pub(crate) fn is_dimension_scale_checked(ds: &hdf5_reader::Dataset, strict: bool
         },
         Err(err) if err.is_resource_limit() => Err(err.into()),
         Err(_) => Ok(false),
+    }
+}
+
+/// Scan-time helper returning `(is_scale, had_class_parse_err)` in one pass
+/// so strict-mode tree building only re-validates datasets whose `CLASS`
+/// attribute failed to decode.
+pub(crate) fn is_dimension_scale_scan(ds: &hdf5_reader::Dataset) -> Result<(bool, bool)> {
+    match ds.attribute_message("CLASS") {
+        Ok(attr) => match attributes::read_dataset_attr_msg_string_lossless(ds, attr) {
+            Ok(value) => Ok((value == "DIMENSION_SCALE", false)),
+            Err(err) if err.is_resource_limit() => Err(err),
+            Err(_) => Ok((false, true)),
+        },
+        Err(err) if err.is_resource_limit() => Err(err.into()),
+        Err(_) => Ok((false, false)),
     }
 }
 
@@ -60,12 +75,12 @@ fn resolve_scale_axis(
     let Some(id) = dimid else {
         return Ok(0);
     };
-    let attr = match ds.attribute("_Netcdf4Coordinates") {
+    let attr = match ds.attribute_message("_Netcdf4Coordinates") {
         Ok(attr) => attr,
         Err(err) if err.is_resource_limit() => return Err(err.into()),
         Err(_) => return Ok(0),
     };
-    let coords = match attr.read_1d::<i32>() {
+    let coords = match attributes::read_attr_msg_1d::<i32>(attr) {
         Ok(coords) => coords,
         Err(err) if err.is_resource_limit() => return Err(err.into()),
         Err(err) if strict => {
@@ -135,6 +150,48 @@ pub(crate) fn index_dimensions(
     index_dimensions_with_extents(datasets, metadata_mode, &HashMap::new())
 }
 
+pub(crate) fn index_dimensions_from_scanned(
+    scanned: &[super::groups::ScannedDataset],
+    metadata_mode: crate::NcMetadataMode,
+    extents: &HashMap<u64, u64>,
+) -> Result<DimensionIndex> {
+    let strict = metadata_mode == crate::NcMetadataMode::Strict;
+    let mut dims: Vec<(Option<i64>, NcDimension, u64)> = Vec::new();
+
+    for sd in scanned {
+        if !sd.is_scale {
+            if strict && sd.class_attr_err {
+                let _ = is_dimension_scale_checked(&sd.dataset, true)?;
+            }
+            continue;
+        }
+        if let Some((dimid, mut dim, address)) =
+            extract_dimension_entry_known_scale(&sd.dataset, metadata_mode)?
+        {
+            if dim.is_unlimited {
+                dim.size = dim.size.max(extents.get(&address).copied().unwrap_or(0));
+            }
+            dims.push((dimid, dim, address));
+        }
+    }
+
+    // Sort by _Netcdf4Dimid if available, otherwise preserve order
+    dims.sort_by_key(|(id, _, _)| id.unwrap_or(i64::MAX));
+
+    let by_address = dims.iter().map(|(_, d, addr)| (*addr, d.clone())).collect();
+    let by_id = dims
+        .iter()
+        .filter_map(|(id, d, _)| id.map(|id| (id, d.clone())))
+        .collect();
+    let dimensions = dims.into_iter().map(|(_, d, _)| d).collect();
+
+    Ok(DimensionIndex {
+        dimensions,
+        by_address,
+        by_id,
+    })
+}
+
 pub(crate) fn index_dimensions_with_extents(
     datasets: &[hdf5_reader::Dataset],
     metadata_mode: crate::NcMetadataMode,
@@ -178,8 +235,17 @@ fn extract_dimension_entry(
         return Ok(None);
     }
 
-    let name = match ds.attribute("NAME") {
-        Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
+    extract_dimension_entry_known_scale(ds, metadata_mode)
+}
+
+fn extract_dimension_entry_known_scale(
+    ds: &hdf5_reader::Dataset,
+    metadata_mode: crate::NcMetadataMode,
+) -> Result<Option<(Option<i64>, NcDimension, u64)>> {
+    let strict = metadata_mode == crate::NcMetadataMode::Strict;
+
+    let name = match ds.attribute_message("NAME") {
+        Ok(attr) => match attributes::read_dataset_attr_msg_string_lossless(ds, attr) {
             Ok(value) => {
                 if is_dimension_without_variable_name(&value) {
                     leaf_name(ds.name()).to_string()
@@ -200,8 +266,8 @@ fn extract_dimension_entry(
         Err(_) => leaf_name(ds.name()).to_string(),
     };
 
-    let dimid = match ds.attribute("_Netcdf4Dimid") {
-        Ok(attr) => match attr.read_scalar::<i32>() {
+    let dimid = match ds.attribute_message("_Netcdf4Dimid") {
+        Ok(attr) => match attributes::read_attr_msg_scalar::<i32>(attr) {
             Ok(id) => Some(id as i64),
             Err(err) if err.is_resource_limit() => return Err(err.into()),
             Err(err) if strict => {

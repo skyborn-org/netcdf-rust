@@ -617,6 +617,55 @@ impl NcFile {
         }
     }
 
+    /// Lightweight root group populated without eagerly decoding variable
+    /// attributes on NetCDF-4 files.
+    pub fn light_root_group(&self) -> Result<&NcGroup> {
+        match &self.inner {
+            NcFileInner::Classic(c) => Ok(c.root_group()),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.light_root_group(),
+        }
+    }
+
+    /// Find a group in the lightweight metadata tree without eagerly decoding
+    /// variable attributes on NetCDF-4 files.
+    pub fn light_group(&self, path: &str) -> Result<&NcGroup> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c
+                .root_group()
+                .group(path)
+                .ok_or_else(|| Error::GroupNotFound(path.to_string())),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.light_group(path),
+        }
+    }
+
+    /// Find a variable schema in the lightweight metadata tree without eagerly
+    /// decoding attributes for every variable in the file.
+    pub fn light_variable(&self, name: &str) -> Result<&NcVariable> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c
+                .root_group()
+                .variable(name)
+                .ok_or_else(|| Error::VariableNotFound(name.to_string())),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.light_variable(name),
+        }
+    }
+
+    /// Decode and return the attributes of a single variable on demand.
+    pub fn variable_attributes(&self, name: &str) -> Result<Vec<NcAttribute>> {
+        match &self.inner {
+            NcFileInner::Classic(c) => c
+                .root_group()
+                .variable(name)
+                .map(|v| v.attributes.clone())
+                .ok_or_else(|| Error::VariableNotFound(name.to_string())),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.variable_attributes(name),
+        }
+    }
+
     /// Find a variable by name or path relative to the root group.
     pub fn variable(&self, name: &str) -> Result<&NcVariable> {
         match &self.inner {
