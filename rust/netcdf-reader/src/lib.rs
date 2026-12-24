@@ -1083,14 +1083,34 @@ impl NcFile {
         }
     }
 
+    /// Return whether this file contains any committed (named) user-defined datatypes.
+    /// Always returns `false` for classic files.
+    pub fn has_committed_types(&self) -> Result<bool> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(false),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.has_committed_types(),
+        }
+    }
+
+    /// Return all named (committed) datatypes registered directly in `group_path`
+    /// (`""` or `"/"` for root). Always returns empty for classic files.
+    pub fn group_committed_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => {
+                let _ = group_path;
+                Ok(Vec::new())
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.group_committed_types(group_path),
+        }
+    }
+
     /// Return all named (committed) datatypes registered directly in `group_path`
     /// (`""` or `"/"` for root). Always returns empty for classic files.
     #[cfg(feature = "netcdf4")]
     pub fn group_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
-        match &self.inner {
-            NcFileInner::Classic(_) => Ok(Vec::new()),
-            NcFileInner::Nc4(n) => n.group_types(group_path),
-        }
+        self.group_committed_types(group_path)
     }
 
     /// Read a full variable under a [`netcdf_planner::PlannedSession`]'s scoped Rayon pool.
